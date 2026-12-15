@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -8,6 +8,10 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 
 # Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 def xa_air_rt_core_data():
@@ -841,10 +845,43 @@ def xa_air_rt_core_io_err_part_1b():
         ]
     ]]
 
+# Expand trap stub rows in exact order: `(routine "<name>" "<msg>")` -> void fatal trap;
+# `(routine "<name>" val "<target>")` -> val-typed wrapper calling `<target>`.
+# local
+def xa_air_rt_core_traps(rows, acc):
+    if (rows is None):
+        return reverse(acc)
+    else:
+        r = head(rows)
+        nm = nth(1, r)
+        built = (
+            [
+                sym("routine"),
+                nm,
+                None,
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard"), sym("noreturn")],
+                [sym("call-void"), nth(3, r)],
+                [sym("ret"), [None]]
+            ]
+            if al_eq(nth(2, r), sym("val"))
+            else [
+                sym("routine"),
+                nm,
+                None,
+                sym("->"),
+                None,
+                [sym("attrs"), sym("noguard"), sym("noreturn")],
+                [sym("tailcall"), "rt_fatal_str", [sym("data"), nth(2, r)]]
+            ]
+        )
+        return xa_air_rt_core_traps(tail(rows), cons(built, acc))
+
 # Core I/O and error-trap routines rt_type_name through rt_err_i64raw_ovf (part 2 of 4 of xa-air-rt-core-io-err-routines).
 # local
 def xa_air_rt_core_io_err_part_2():
-    return [
+    return cons(
         [
             sym("routine"),
             "rt_type_name",
@@ -908,193 +945,29 @@ def xa_air_rt_core_io_err_part_2():
                 [sym("ret"), [sym("data"), "rt_d_type_nil"]]
             ]
         ],
-        [
-            sym("routine"),
-            "rt_err_pair",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_pair"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_pair_val",
-            None,
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_err_pair"],
-            [sym("ret"), [None]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_not_num",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_not_num"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_not_str",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_not_str"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_not_vec",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_not_vec"]]
-        ],
-        [
-            sym("routine"),
-            "rt_div_zero",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_div_zero"]]
-        ],
-        [
-            sym("routine"),
-            "rt_prim_oob",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_oob"]]
-        ],
-        [
-            sym("routine"),
-            "rt_prim_oob_val",
-            None,
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_prim_oob"],
-            [sym("ret"), [None]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_str_big",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_str_big"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_str_big_val",
-            None,
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_err_str_big"],
-            [sym("ret"), [None]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_arity",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_arity"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_notfn",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_notfn"]]
-        ],
-        [
-            sym("routine"),
-            "rt_gc_oom",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_gc_oom"]]
-        ],
-        [
-            sym("routine"),
-            "rt_sb_stack_err",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_stk_ovf"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_user",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_user"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_type",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_type"]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_type_val",
-            None,
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_err_type"],
-            [sym("ret"), [None]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_not_str_val",
-            None,
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_err_not_str"],
-            [sym("ret"), [None]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_not_num_val",
-            None,
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("call-void"), "rt_err_not_num"],
-            [sym("ret"), [None]]
-        ],
-        [
-            sym("routine"),
-            "rt_err_i64raw_ovf",
-            None,
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard"), sym("noreturn")],
-            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_i64raw_ovf"]]
-        ]
-    ]
+        xa_air_rt_core_traps([
+            [sym("routine"), "rt_err_pair", "rt_d_msg_pair"],
+            [sym("routine"), "rt_err_pair_val", sym("val"), "rt_err_pair"],
+            [sym("routine"), "rt_err_not_num", "rt_d_msg_not_num"],
+            [sym("routine"), "rt_err_not_str", "rt_d_msg_not_str"],
+            [sym("routine"), "rt_err_not_vec", "rt_d_msg_not_vec"],
+            [sym("routine"), "rt_div_zero", "rt_d_msg_div_zero"],
+            [sym("routine"), "rt_prim_oob", "rt_d_msg_oob"],
+            [sym("routine"), "rt_prim_oob_val", sym("val"), "rt_prim_oob"],
+            [sym("routine"), "rt_err_str_big", "rt_d_msg_str_big"],
+            [sym("routine"), "rt_err_str_big_val", sym("val"), "rt_err_str_big"],
+            [sym("routine"), "rt_err_arity", "rt_d_msg_arity"],
+            [sym("routine"), "rt_err_notfn", "rt_d_msg_notfn"],
+            [sym("routine"), "rt_gc_oom", "rt_d_msg_gc_oom"],
+            [sym("routine"), "rt_sb_stack_err", "rt_d_msg_stk_ovf"],
+            [sym("routine"), "rt_err_user", "rt_d_msg_user"],
+            [sym("routine"), "rt_err_type", "rt_d_msg_type"],
+            [sym("routine"), "rt_err_type_val", sym("val"), "rt_err_type"],
+            [sym("routine"), "rt_err_not_str_val", sym("val"), "rt_err_not_str"],
+            [sym("routine"), "rt_err_not_num_val", sym("val"), "rt_err_not_num"],
+            [sym("routine"), "rt_err_i64raw_ovf", "rt_d_msg_i64raw_ovf"]
+        ], None)
+    )
 
 # Core I/O and error-trap routines rt_err_i64_msg through rt_clo_name (part 3 of 4 of xa-air-rt-core-io-err-routines).
 # local
@@ -2415,566 +2288,176 @@ def xa_air_rt_core_gc_routines():
     __th_1 = xa_air_rt_core_gc_part_2()
     return xa_append_fast(xa_air_rt_core_gc_part_1(), __th_1)
 
-# Core number and predicate routines rt_add2 through rt_b_fx_ge (part 1 of 3 of xa-air-rt-core-num-routines).
+# Core number and predicate routines rt_add2 through rt_b_fx_eq (part 1 of 3 of xa-air-rt-core-num-routines).
 # local
 def xa_air_rt_core_num_part_1():
-    return [
+    bin_t = [
+        sym("routine"),
+        sym("__nm__"),
+        [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
         [
-            sym("routine"),
-            "rt_add2",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+            sym("let"),
             [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("+"), sym("wa"), sym("wb")]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_sub2",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+                [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
+            ],
             [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("-"), sym("wa"), sym("wb")]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_mul2",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("*"), [sym("sar"), sym("wa"), 3], sym("wb")]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_div2",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("wb"), 0],
-                    [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [None]]]
-                ],
-                [
-                    sym("let*"),
-                    [
-                        [sym("ax"), sym("i64"), [sym("sar"), sym("wa"), 3]],
-                        [sym("bx"), sym("i64"), [sym("sar"), sym("wb"), 3]],
-                        [sym("q"), sym("i64"), [sym("sdiv"), sym("ax"), sym("bx")]],
-                        [sym("r"), sym("i64"), [sym("srem"), sym("ax"), sym("bx")]]
-                    ],
-                    [
-                        sym("if"),
-                        [sym("and"), [sym("!="), sym("r"), 0], [sym("<"), [sym("xor"), sym("r"), sym("bx")], 0]],
-                        [sym("set!"), sym("q"), [sym("-"), sym("q"), 1]]
-                    ],
-                    [sym("ret"), [sym("i64->val"), [sym("shl"), sym("q"), 3]]]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_mod2",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("wb"), 0],
-                    [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [None]]]
-                ],
-                [
-                    sym("let*"),
-                    [
-                        [sym("ax"), sym("i64"), [sym("sar"), sym("wa"), 3]],
-                        [sym("bx"), sym("i64"), [sym("sar"), sym("wb"), 3]],
-                        [sym("r"), sym("i64"), [sym("srem"), sym("ax"), sym("bx")]]
-                    ],
-                    [
-                        sym("if"),
-                        [sym("and"), [sym("!="), sym("r"), 0], [sym("<"), [sym("xor"), sym("r"), sym("bx")], 0]],
-                        [sym("set!"), sym("r"), [sym("+"), sym("r"), sym("bx")]]
-                    ],
-                    [sym("ret"), [sym("i64->val"), [sym("shl"), sym("r"), 3]]]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_lt",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("if"), [sym("<"), sym("wa"), sym("wb")], [sym("true")], [None]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_gt",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("if"), [sym(">"), sym("wa"), sym("wb")], [sym("true")], [None]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_le",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("if"), [sym("<="), sym("wa"), sym("wb")], [sym("true")], [None]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_ge",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("if"), [sym(">="), sym("wa"), sym("wb")], [sym("true")], [None]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_num_eq",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
-                ],
-                [sym("ret"), [sym("if"), [sym("=="), sym("wa"), sym("wb")], [sym("true")], [None]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_add",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_add2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_sub",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_sub2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_mul",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_mul2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_div",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_div2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_mod",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_mod2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_lt",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_b_lt", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_gt",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_b_gt", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_le",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_b_le", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fx_ge",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_b_ge", sym("a"), sym("b")]
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
+                [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+            ],
+            [sym("ret"), sym("__ret__")]
         ]
     ]
-
-# Core number and predicate routines rt_b_fx_eq through rt_b_add (part 2 of 3 of xa-air-rt-core-num-routines).
-# local
-def xa_air_rt_core_num_part_2():
-    return [
+    __th_1 = xa_air_rt_sub_rows(
         [
             sym("routine"),
-            "rt_b_fx_eq",
+            sym("__nm__"),
             [[sym("a"), sym("val")], [sym("b"), sym("val")]],
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_b_num_eq", sym("a"), sym("b")]
+            [sym("tailcall"), sym("__tgt__"), sym("a"), sym("b")]
         ],
+        [sym("__nm__"), sym("__tgt__")],
         [
-            sym("routine"),
-            "rt_b_fxand",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("tailcall"), "rt_err_not_num_val"]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("and"), sym("wa"), sym("wb")]]]
-            ]
+            [sym("routine"), "rt_b_fx_add", "rt_add2"],
+            [sym("routine"), "rt_b_fx_sub", "rt_sub2"],
+            [sym("routine"), "rt_b_fx_mul", "rt_mul2"],
+            [sym("routine"), "rt_b_fx_div", "rt_div2"],
+            [sym("routine"), "rt_b_fx_mod", "rt_mod2"],
+            [sym("routine"), "rt_b_fx_lt", "rt_b_lt"],
+            [sym("routine"), "rt_b_fx_gt", "rt_b_gt"],
+            [sym("routine"), "rt_b_fx_le", "rt_b_le"],
+            [sym("routine"), "rt_b_fx_ge", "rt_b_ge"],
+            [sym("routine"), "rt_b_fx_eq", "rt_b_num_eq"]
         ],
-        [
-            sym("routine"),
-            "rt_b_fxor",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+        None
+    )
+    __th_2 = xa_append_fast(
+        xa_air_rt_sub_rows(
+            bin_t,
+            [sym("__nm__"), sym("__ret__")],
             [
-                sym("let"),
+                [sym("routine"), "rt_b_lt", [sym("if"), [sym("<"), sym("wa"), sym("wb")], [sym("true")], [None]]],
+                [sym("routine"), "rt_b_gt", [sym("if"), [sym(">"), sym("wa"), sym("wb")], [sym("true")], [None]]],
+                [sym("routine"), "rt_b_le", [sym("if"), [sym("<="), sym("wa"), sym("wb")], [sym("true")], [None]]],
+                [sym("routine"), "rt_b_ge", [sym("if"), [sym(">="), sym("wa"), sym("wb")], [sym("true")], [None]]],
                 [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("tailcall"), "rt_err_not_num_val"]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("or"), sym("wa"), sym("wb")]]]
-            ]
-        ],
+                    sym("routine"),
+                    "rt_b_num_eq",
+                    [sym("if"), [sym("=="), sym("wa"), sym("wb")], [sym("true")], [None]]
+                ]
+            ],
+            None
+        ),
+        __th_1
+    )
+    __th_3 = xa_append_fast(
         [
-            sym("routine"),
-            "rt_b_fxxor",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
+                sym("routine"),
+                "rt_div2",
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
                 [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("tailcall"), "rt_err_not_num_val"]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("xor"), sym("wa"), sym("wb")]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fxshl",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("tailcall"), "rt_err_not_num_val"]
-                ],
-                [sym("ret"), [sym("i64->val"), [sym("shl"), sym("wa"), [sym("sar"), sym("wb"), 3]]]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fxshr",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("tailcall"), "rt_err_not_num_val"]
-                ],
-                [
-                    sym("ret"),
+                    sym("let"),
                     [
-                        sym("i64->val"),
-                        [sym("shl"), [sym("sar"), [sym("sar"), sym("wa"), 3], [sym("sar"), sym("wb"), 3]], 3]
-                    ]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_fxmulhi",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [
-                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
-                    [sym("tailcall"), "rt_err_not_num_val"]
-                ],
-                [
-                    sym("ret"),
-                    [sym("fix-word"), [sym("and"), [sym("shl"), [sym("mulh"), sym("wa"), sym("wb")], 1], -8]]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_numberp",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("x")], 7]]],
-                [
-                    sym("ret"),
+                        [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                        [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
+                    ],
                     [
                         sym("if"),
-                        [sym("or"), [sym("=="), sym("tg"), 0], [sym("=="), sym("tg"), 6]],
-                        [sym("true")],
-                        [None]
+                        [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
+                        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("wb"), 0],
+                        [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [None]]]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("ax"), sym("i64"), [sym("sar"), sym("wa"), 3]],
+                            [sym("bx"), sym("i64"), [sym("sar"), sym("wb"), 3]],
+                            [sym("q"), sym("i64"), [sym("sdiv"), sym("ax"), sym("bx")]],
+                            [sym("r"), sym("i64"), [sym("srem"), sym("ax"), sym("bx")]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("and"), [sym("!="), sym("r"), 0], [sym("<"), [sym("xor"), sym("r"), sym("bx")], 0]],
+                            [sym("set!"), sym("q"), [sym("-"), sym("q"), 1]]
+                        ],
+                        [sym("ret"), [sym("i64->val"), [sym("shl"), sym("q"), 3]]]
+                    ]
+                ]
+            ],
+            [
+                sym("routine"),
+                "rt_mod2",
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let"),
+                    [
+                        [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                        [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
+                        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("wb"), 0],
+                        [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [None]]]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("ax"), sym("i64"), [sym("sar"), sym("wa"), 3]],
+                            [sym("bx"), sym("i64"), [sym("sar"), sym("wb"), 3]],
+                            [sym("r"), sym("i64"), [sym("srem"), sym("ax"), sym("bx")]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("and"), [sym("!="), sym("r"), 0], [sym("<"), [sym("xor"), sym("r"), sym("bx")], 0]],
+                            [sym("set!"), sym("r"), [sym("+"), sym("r"), sym("bx")]]
+                        ],
+                        [sym("ret"), [sym("i64->val"), [sym("shl"), sym("r"), 3]]]
                     ]
                 ]
             ]
         ],
-        [
-            sym("routine"),
-            "rt_b_null",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard"), [sym("entry"), "rt_b_not"]],
-            [sym("ret"), [sym("if"), [sym("=="), [sym("val->i64"), sym("x")], 7], [sym("true")], [None]]]
-        ],
-        [
-            sym("routine"),
-            "rt_b_pairp",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+        __th_2
+    )
+    return xa_append_fast(
+        xa_air_rt_sub_rows(
+            bin_t,
+            [sym("__nm__"), sym("__ret__")],
             [
-                sym("ret"),
-                [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7], 1], [sym("true")], [None]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_symbolp",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("ret"),
-                [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7], 3], [sym("true")], [None]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_stringp",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("ret"),
-                [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7], 2], [sym("true")], [None]]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_functionp",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("ret"),
-                [sym("if"), [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7], 4], [sym("true")], [None]]
-            ]
-        ],
+                [sym("routine"), "rt_add2", [sym("i64->val"), [sym("+"), sym("wa"), sym("wb")]]],
+                [sym("routine"), "rt_sub2", [sym("i64->val"), [sym("-"), sym("wa"), sym("wb")]]],
+                [sym("routine"), "rt_mul2", [sym("i64->val"), [sym("*"), [sym("sar"), sym("wa"), 3], sym("wb")]]]
+            ],
+            None
+        ),
+        __th_3
+    )
+
+# Core number and predicate routines rt_b_fxand through rt_b_add (part 2 of 3 of xa-air-rt-core-num-routines).
+# local
+def xa_air_rt_core_num_part_2():
+    __th_1 = [
         [
             sym("routine"),
             "rt_b_vecp",
@@ -3117,14 +2600,130 @@ def xa_air_rt_core_num_part_2():
             ]
         ]
     ]
+    __th_2 = xa_append_fast(
+        xa_air_rt_sub_rows(
+            [
+                sym("routine"),
+                sym("__nm__"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("ret"),
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("and"), [sym("val->i64"), sym("x")], 7], sym("__tg__")],
+                        [sym("true")],
+                        [None]
+                    ]
+                ]
+            ],
+            [sym("__nm__"), sym("__tg__")],
+            [
+                [sym("routine"), "rt_b_pairp", 1],
+                [sym("routine"), "rt_b_symbolp", 3],
+                [sym("routine"), "rt_b_stringp", 2],
+                [sym("routine"), "rt_b_functionp", 4]
+            ],
+            None
+        ),
+        __th_1
+    )
+    __th_3 = xa_append_fast(
+        [
+            [
+                sym("routine"),
+                "rt_b_numberp",
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let"),
+                    [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("x")], 7]]],
+                    [
+                        sym("ret"),
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("=="), sym("tg"), 0], [sym("=="), sym("tg"), 6]],
+                            [sym("true")],
+                            [None]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                sym("routine"),
+                "rt_b_null",
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard"), [sym("entry"), "rt_b_not"]],
+                [sym("ret"), [sym("if"), [sym("=="), [sym("val->i64"), sym("x")], 7], [sym("true")], [None]]]
+            ]
+        ],
+        __th_2
+    )
+    return xa_append_fast(
+        xa_air_rt_sub_rows(
+            [
+                sym("routine"),
+                sym("__nm__"),
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let"),
+                    [
+                        [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                        [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
+                        [sym("tailcall"), "rt_err_not_num_val"]
+                    ],
+                    [sym("ret"), sym("__ret__")]
+                ]
+            ],
+            [sym("__nm__"), sym("__ret__")],
+            [
+                [sym("routine"), "rt_b_fxand", [sym("i64->val"), [sym("and"), sym("wa"), sym("wb")]]],
+                [sym("routine"), "rt_b_fxor", [sym("i64->val"), [sym("or"), sym("wa"), sym("wb")]]],
+                [sym("routine"), "rt_b_fxxor", [sym("i64->val"), [sym("xor"), sym("wa"), sym("wb")]]],
+                [
+                    sym("routine"),
+                    "rt_b_fxshl",
+                    [sym("i64->val"), [sym("shl"), sym("wa"), [sym("sar"), sym("wb"), 3]]]
+                ],
+                [
+                    sym("routine"),
+                    "rt_b_fxshr",
+                    [
+                        sym("i64->val"),
+                        [sym("shl"), [sym("sar"), [sym("sar"), sym("wa"), 3], [sym("sar"), sym("wb"), 3]], 3]
+                    ]
+                ],
+                [
+                    sym("routine"),
+                    "rt_b_fxmulhi",
+                    [sym("fix-word"), [sym("and"), [sym("shl"), [sym("mulh"), sym("wa"), sym("wb")], 1], -8]]
+                ]
+            ],
+            None
+        ),
+        __th_3
+    )
 
 # Core number and predicate routines rt_variadic_add through rt_mul2_fold (part 3 of 3 of xa-air-rt-core-num-routines).
 # local
 def xa_air_rt_core_num_part_3():
-    return [
+    vops = xa_air_rt_sub_rows(
         [
             sym("routine"),
-            "rt_variadic_add",
+            sym("__nm__"),
             [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]],
             sym("->"),
             [sym("val")],
@@ -3133,7 +2732,7 @@ def xa_air_rt_core_num_part_3():
                 sym("let"),
                 [
                     [sym("av"), sym("i64"), sym("argv")],
-                    [sym("acc"), sym("val"), [sym("i64->val"), 0]],
+                    [sym("acc"), sym("val"), [sym("i64->val"), sym("__init__")]],
                     [sym("i"), sym("i64"), 0]
                 ],
                 [
@@ -3155,7 +2754,7 @@ def xa_air_rt_core_num_part_3():
                             [
                                 sym("let"),
                                 [
-                                    [sym("facc"), sym("val"), [sym("call"), "rt_add2", sym("a0"), sym("a1")]],
+                                    [sym("facc"), sym("val"), [sym("call"), sym("__op__"), sym("a0"), sym("a1")]],
                                     [sym("j"), sym("i64"), 2]
                                 ],
                                 [
@@ -3173,7 +2772,7 @@ def xa_air_rt_core_num_part_3():
                                                 [sym("ret"), [None]]
                                             ]
                                         ],
-                                        [sym("set!"), sym("facc"), [sym("call"), "rt_add2", sym("facc"), sym("fe")]],
+                                        [sym("set!"), sym("facc"), [sym("call"), sym("__op__"), sym("facc"), sym("fe")]],
                                         [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
                                     ]
                                 ],
@@ -3188,237 +2787,145 @@ def xa_air_rt_core_num_part_3():
                     [
                         sym("let"),
                         [[sym("elem"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]]],
-                        [sym("set!"), sym("acc"), [sym("call"), "rt_add2", sym("acc"), sym("elem")]],
+                        [sym("set!"), sym("acc"), [sym("call"), sym("__op__"), sym("acc"), sym("elem")]],
                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                     ]
                 ],
                 [sym("ret"), sym("acc")]
             ]
         ],
+        [sym("__nm__"), sym("__init__"), sym("__op__")],
         [
-            sym("routine"),
-            "rt_b_mul",
-            [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [sym("tailcall"), "rt_variadic_mul", [None], sym("argc"), [sym("ptr->i64"), sym("argv")]]
+            [sym("routine"), "rt_variadic_add", 0, "rt_add2"],
+            [sym("routine"), "rt_variadic_mul", 8, "rt_mul2"]
         ],
-        [
-            sym("routine"),
-            "rt_variadic_mul",
-            [[sym("args"), sym("val")], [sym("argc"), sym("i64")], [sym("argv"), sym("i64")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+        None
+    )
+    return cons(
+        head(vops),
+        cons(
             [
-                sym("let"),
-                [
-                    [sym("av"), sym("i64"), sym("argv")],
-                    [sym("acc"), sym("val"), [sym("i64->val"), 8]],
-                    [sym("i"), sym("i64"), 0]
-                ],
-                [
-                    sym("if"),
-                    [sym(">="), sym("argc"), 2],
-                    [
-                        sym("let"),
-                        [
-                            [sym("a0"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), 0]],
-                            [sym("a1"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), 1]]
-                        ],
-                        [
-                            sym("if"),
-                            [
-                                sym("and"),
-                                [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a0")], 0],
-                                [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a1")], 0]
-                            ],
-                            [
-                                sym("let"),
-                                [
-                                    [sym("facc"), sym("val"), [sym("call"), "rt_mul2", sym("a0"), sym("a1")]],
-                                    [sym("j"), sym("i64"), 2]
-                                ],
-                                [
-                                    sym("while"),
-                                    [sym("<"), sym("j"), sym("argc")],
-                                    [
-                                        sym("let"),
-                                        [[sym("fe"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("j")]]],
-                                        [
-                                            sym("if"),
-                                            [sym("=="), [sym("call"), "rt_variadic_f64p", sym("fe")], 0],
-                                            [
-                                                sym("progn"),
-                                                [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("fe")]],
-                                                [sym("ret"), [None]]
-                                            ]
-                                        ],
-                                        [sym("set!"), sym("facc"), [sym("call"), "rt_mul2", sym("facc"), sym("fe")]],
-                                        [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
-                                    ]
-                                ],
-                                [sym("ret"), sym("facc")]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    sym("while"),
-                    [sym("<"), sym("i"), sym("argc")],
-                    [
-                        sym("let"),
-                        [[sym("elem"), sym("val"), [sym("call"), "rt_variadic_arg", sym("args"), sym("av"), sym("i")]]],
-                        [sym("set!"), sym("acc"), [sym("call"), "rt_mul2", sym("acc"), sym("elem")]],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
-                ],
-                [sym("ret"), sym("acc")]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_sub",
-            [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("if"),
-                [sym("<"), sym("argc"), 1],
-                [sym("progn"), [sym("call-void"), "rt_err_arity"], [sym("ret"), [None]]]
+                sym("routine"),
+                "rt_b_mul",
+                [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [sym("tailcall"), "rt_variadic_mul", [None], sym("argc"), [sym("ptr->i64"), sym("argv")]]
             ],
-            [
-                sym("let*"),
-                [
-                    [sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]],
-                    [sym("first"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 0, 8, 0]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("argc"), 1],
-                    [sym("tailcall"), "rt_sub2", [sym("i64->val"), 0], sym("first")]
-                ],
-                [
-                    sym("let"),
+            cons(
+                head(tail(vops)),
+                cons(
                     [
-                        [sym("acc"), sym("val"), sym("first")],
-                        [sym("f64_fold"), sym("i64"), 0],
-                        [sym("i"), sym("i64"), 1]
-                    ],
-                    [
-                        sym("if"),
+                        sym("routine"),
+                        "rt_b_sub",
+                        [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
+                        sym("->"),
+                        [sym("val")],
+                        [sym("attrs"), sym("noguard")],
                         [
-                            sym("and"),
-                            [sym(">="), sym("argc"), 3],
-                            [sym("!="), [sym("call"), "rt_variadic_f64p", sym("first")], 0]
+                            sym("if"),
+                            [sym("<"), sym("argc"), 1],
+                            [sym("progn"), [sym("call-void"), "rt_err_arity"], [sym("ret"), [None]]]
                         ],
                         [
-                            sym("set!"),
-                            sym("f64_fold"),
-                            [sym("call"), "rt_variadic_f64p", [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 1, 8, 0]]
+                            sym("let*"),
+                            [
+                                [sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]],
+                                [sym("first"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 0, 8, 0]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("argc"), 1],
+                                [sym("tailcall"), "rt_sub2", [sym("i64->val"), 0], sym("first")]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [sym("acc"), sym("val"), sym("first")],
+                                    [sym("f64_fold"), sym("i64"), 0],
+                                    [sym("i"), sym("i64"), 1]
+                                ],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym(">="), sym("argc"), 3],
+                                        [sym("!="), [sym("call"), "rt_variadic_f64p", sym("first")], 0]
+                                    ],
+                                    [
+                                        sym("set!"),
+                                        sym("f64_fold"),
+                                        [sym("call"), "rt_variadic_f64p", [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 1, 8, 0]]
+                                    ]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("<"), sym("i"), sym("argc")],
+                                    [
+                                        sym("let"),
+                                        [[sym("elem"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8, 0]]],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("!="), sym("f64_fold"), 0],
+                                                [sym("=="), [sym("call"), "rt_variadic_f64p", sym("elem")], 0]
+                                            ],
+                                            [
+                                                sym("progn"),
+                                                [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("elem")]],
+                                                [sym("ret"), [None]]
+                                            ]
+                                        ],
+                                        [sym("set!"), sym("acc"), [sym("call"), "rt_sub2", sym("acc"), sym("elem")]],
+                                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                                    ]
+                                ],
+                                [sym("ret"), sym("acc")]
+                            ]
                         ]
                     ],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("argc")],
+                    xa_air_rt_sub_rows(
                         [
-                            sym("let"),
-                            [[sym("elem"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8, 0]]],
+                            sym("routine"),
+                            sym("__nm__"),
+                            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                            sym("->"),
+                            [sym("val")],
+                            [sym("attrs"), sym("noguard")],
                             [
                                 sym("if"),
                                 [
                                     sym("and"),
-                                    [sym("!="), sym("f64_fold"), 0],
-                                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("elem")], 0]
+                                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
                                 ],
                                 [
                                     sym("progn"),
-                                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("elem")]],
+                                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
                                     [sym("ret"), [None]]
                                 ]
                             ],
-                            [sym("set!"), sym("acc"), [sym("call"), "rt_sub2", sym("acc"), sym("elem")]],
-                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                        ]
-                    ],
-                    [sym("ret"), sym("acc")]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_add2_fold",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("if"),
-                [
-                    sym("and"),
-                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
-                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
-                ],
-                [
-                    sym("progn"),
-                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
-                    [sym("ret"), [None]]
-                ]
-            ],
-            [sym("tailcall"), "rt_add2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_sub2_fold",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("if"),
-                [
-                    sym("and"),
-                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
-                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
-                ],
-                [
-                    sym("progn"),
-                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
-                    [sym("ret"), [None]]
-                ]
-            ],
-            [sym("tailcall"), "rt_sub2", sym("a"), sym("b")]
-        ],
-        [
-            sym("routine"),
-            "rt_mul2_fold",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("if"),
-                [
-                    sym("and"),
-                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
-                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
-                ],
-                [
-                    sym("progn"),
-                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
-                    [sym("ret"), [None]]
-                ]
-            ],
-            [sym("tailcall"), "rt_mul2", sym("a"), sym("b")]
-        ]
-    ]
+                            [sym("tailcall"), sym("__op__"), sym("a"), sym("b")]
+                        ],
+                        [sym("__nm__"), sym("__op__")],
+                        [
+                            [sym("routine"), "rt_add2_fold", "rt_add2"],
+                            [sym("routine"), "rt_sub2_fold", "rt_sub2"],
+                            [sym("routine"), "rt_mul2_fold", "rt_mul2"]
+                        ],
+                        None
+                    )
+                )
+            )
+        )
+    )
 
 # Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`).
 # local
 def xa_air_rt_core_bitop_routines():
-    return [
+    return cons(
         [
             sym("routine"),
             "rt_b_i64_bit_raw",
@@ -3505,73 +3012,38 @@ def xa_air_rt_core_bitop_routines():
                 ]
             ]
         ],
-        [
-            sym("routine"),
-            "rt_b_i64_popcnt",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+        xa_air_rt_sub_rows(
             [
-                sym("let"),
-                [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
-                [
-                    sym("if"),
-                    [sym("=="), [sym("and"), sym("w"), 7], 0],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("popcnt"), [sym("sar"), sym("w"), 3]], 3]]]
-                ],
+                sym("routine"),
+                sym("__nm__"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
                 [
                     sym("let"),
-                    [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("popcnt"), sym("u")], 3]]]
+                    [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("and"), sym("w"), 7], 0],
+                        [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("__op__"), [sym("sar"), sym("w"), 3]], 3]]]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+                        [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("__op__"), sym("u")], 3]]]
+                    ]
                 ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_i64_ctz",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
+            ],
+            [sym("__nm__"), sym("__op__")],
             [
-                sym("let"),
-                [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
-                [
-                    sym("if"),
-                    [sym("=="), [sym("and"), sym("w"), 7], 0],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("ctz"), [sym("sar"), sym("w"), 3]], 3]]]
-                ],
-                [
-                    sym("let"),
-                    [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("ctz"), sym("u")], 3]]]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_b_i64_clz",
-            [[sym("x"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
-                [
-                    sym("if"),
-                    [sym("=="), [sym("and"), sym("w"), 7], 0],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("clz"), [sym("sar"), sym("w"), 3]], 3]]]
-                ],
-                [
-                    sym("let"),
-                    [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
-                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("clz"), sym("u")], 3]]]
-                ]
-            ]
-        ]
-    ]
+                [sym("routine"), "rt_b_i64_popcnt", sym("popcnt")],
+                [sym("routine"), "rt_b_i64_ctz", sym("ctz")],
+                [sym("routine"), "rt_b_i64_clz", sym("clz")]
+            ],
+            None
+        )
+    )
 
 # Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 def xa_air_rt_core_num_routines():

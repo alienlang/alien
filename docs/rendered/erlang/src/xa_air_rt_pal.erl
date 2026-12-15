@@ -256,468 +256,321 @@ xa_air_rt_pal_import_names() ->
 %% Probe FSGSBASE and translate PAL open flags to native flag bits.
 % local
 xa_air_rt_pal_core_open_flags() ->
-    [[routine, "rt_pal_init_fsgsbase", nil, '->', nil, [attrs, noguard, 'no-tc'], [
-        impl,
-        [static, [ret]],
+    Binds = [
+        [p_no_avx, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_avx2"]], 14]]],
+        [p_no_fma, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_fma3"]], 14]]],
+        [p_no_sse, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sse42"]], 14]]],
         [
-            'x86-64-linux',
+            no_avx,
+            i64,
             [
-                'let*',
+                'if',
                 [
-                    [hw2, i64, ['call-ext-raw', "getauxval", 0, 26]],
-                    [p_no_avx, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_avx2"]], 14]]],
-                    [p_no_fma, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_fma3"]], 14]]],
-                    [p_no_sse, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sse42"]], 14]]],
-                    [
-                        no_avx,
-                        i64,
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['!=', p_no_avx, 0],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_avx], 0]], 49],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_avx], 1]], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ],
-                    [
-                        no_fma,
-                        i64,
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['!=', p_no_fma, 0],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_fma], 0]], 49],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_fma], 1]], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ],
-                    [
-                        no_sse,
-                        i64,
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['!=', p_no_sse, 0],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_sse], 0]], 49],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_sse], 1]], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ]
+                    'and',
+                    ['!=', p_no_avx, 0],
+                    ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_avx], 0]], 49],
+                    ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_avx], 1]], 0]
                 ],
-                [
-                    'store-rel',
-                    i64,
-                    ['i64->ptr', ['sym-addr', "rt_has_fsgsbase"]],
-                    0,
-                    ['if', ['!=', ['and', hw2, 2], 0], 1, 0]
-                ],
-                [
-                    'if',
-                    ['!=', no_sse, 0],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0, 2],
-                    ['if', ['!=', no_avx, 0], [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0, 8]]
-                ],
-                [
-                    'if',
-                    ['and', ['==', no_avx, 0], ['==', no_fma, 0]],
-                    [
-                        progn,
-                        ['call-void', "rt_x64_detect_avx2_fma"],
-                        [
-                            'let',
-                            [
-                                [
-                                    p_no_512,
-                                    i64,
-                                    ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_avx512"]], 14]]
-                                ]
-                            ],
-                            [
-                                'if',
-                                [
-                                    'or',
-                                    ['==', p_no_512, 0],
-                                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_512], 0]], 49],
-                                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_512], 1]], 0]
-                                ],
-                                ['call-void', "rt_x64_detect_avx512vl_dq"]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    'let',
-                    [[p_no_s41, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sse41"]], 14]]]],
-                    [
-                        'if',
-                        [
-                            'or',
-                            ['==', p_no_s41, 0],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_s41], 0]], 49],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_s41], 1]], 0]
-                        ],
-                        ['call-void', "rt_x64_detect_sse41"]
-                    ]
-                ],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0, 0],
-                [
-                    'let',
-                    [
-                        [
-                            p_no_sha,
-                            i64,
-                            ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sha_ni"]], 14]]
-                        ]
-                    ],
-                    [
-                        'if',
-                        [
-                            'or',
-                            ['==', p_no_sha, 0],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_sha], 0]], 49],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_sha], 1]], 0]
-                        ],
-                        ['call-void', "rt_x64_detect_sha_ni"]
-                    ]
-                ],
-                [ret]
+                1,
+                0
             ]
         ],
         [
-            'x86-64-linux-android',
+            no_fma,
+            i64,
             [
-                'let*',
+                'if',
                 [
-                    [p_no_avx, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_avx2"]], 14]]],
-                    [p_no_fma, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_fma3"]], 14]]],
-                    [p_no_sse, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sse42"]], 14]]],
-                    [
-                        no_avx,
-                        i64,
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['!=', p_no_avx, 0],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_avx], 0]], 49],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_avx], 1]], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ],
-                    [
-                        no_fma,
-                        i64,
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['!=', p_no_fma, 0],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_fma], 0]], 49],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_fma], 1]], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ],
-                    [
-                        no_sse,
-                        i64,
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['!=', p_no_sse, 0],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_sse], 0]], 49],
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_sse], 1]], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ]
+                    'and',
+                    ['!=', p_no_fma, 0],
+                    ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_fma], 0]], 49],
+                    ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_fma], 1]], 0]
                 ],
-                [
-                    'if',
-                    ['!=', no_sse, 0],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0, 2],
-                    ['if', ['!=', no_avx, 0], [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0, 8]]
-                ],
-                [
-                    'if',
-                    ['and', ['==', no_avx, 0], ['==', no_fma, 0]],
-                    [
-                        progn,
-                        ['call-void', "rt_x64_detect_avx2_fma"],
-                        [
-                            'let',
-                            [
-                                [
-                                    p_no_512,
-                                    i64,
-                                    ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_avx512"]], 14]]
-                                ]
-                            ],
-                            [
-                                'if',
-                                [
-                                    'or',
-                                    ['==', p_no_512, 0],
-                                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_512], 0]], 49],
-                                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_512], 1]], 0]
-                                ],
-                                ['call-void', "rt_x64_detect_avx512vl_dq"]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    'let',
-                    [[p_no_s41, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sse41"]], 14]]]],
-                    [
-                        'if',
-                        [
-                            'or',
-                            ['==', p_no_s41, 0],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_s41], 0]], 49],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_s41], 1]], 0]
-                        ],
-                        ['call-void', "rt_x64_detect_sse41"]
-                    ]
-                ],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0, 0],
-                [
-                    'let',
-                    [
-                        [
-                            p_no_sha,
-                            i64,
-                            ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sha_ni"]], 14]]
-                        ]
-                    ],
-                    [
-                        'if',
-                        [
-                            'or',
-                            ['==', p_no_sha, 0],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_sha], 0]], 49],
-                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_sha], 1]], 0]
-                        ],
-                        ['call-void', "rt_x64_detect_sha_ni"]
-                    ]
-                ],
-                [ret]
+                1,
+                0
             ]
         ],
-        [portable, [ret]]
-    ]], [
-        routine,
-        "rt_pal_map_open_flags",
-        [[pal_flags, i64]],
-        '->',
-        [i64],
-        [attrs, noguard],
+        [
+            no_sse,
+            i64,
+            [
+                'if',
+                [
+                    'and',
+                    ['!=', p_no_sse, 0],
+                    ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_sse], 0]], 49],
+                    ['==', [zext, i64, [load, i8, ['i64->ptr', p_no_sse], 1]], 0]
+                ],
+                1,
+                0
+            ]
+        ]
+    ],
+    Body = [
+        [
+            'if',
+            ['!=', no_sse, 0],
+            [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0, 2],
+            ['if', ['!=', no_avx, 0], [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0, 8]]
+        ],
+        [
+            'if',
+            ['and', ['==', no_avx, 0], ['==', no_fma, 0]],
+            [
+                progn,
+                ['call-void', "rt_x64_detect_avx2_fma"],
+                [
+                    'let',
+                    [
+                        [
+                            p_no_512,
+                            i64,
+                            ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_avx512"]], 14]]
+                        ]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', p_no_512, 0],
+                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_512], 0]], 49],
+                            ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_512], 1]], 0]
+                        ],
+                        ['call-void', "rt_x64_detect_avx512vl_dq"]
+                    ]
+                ]
+            ]
+        ],
         [
             'let',
-            [[out, i64, ['and', pal_flags, 3]]],
+            [[p_no_s41, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sse41"]], 14]]]],
             [
-                impl,
+                'if',
                 [
-                    apple,
-                    ['if', ['!=', ['and', pal_flags, 4], 0], ['set!', out, ['or', out, 512]]],
-                    ['if', ['!=', ['and', pal_flags, 8], 0], ['set!', out, ['or', out, 1024]]],
-                    ['if', ['!=', ['and', pal_flags, 16], 0], ['set!', out, ['or', out, 8]]],
-                    ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 4]]],
-                    ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 16777216]]],
-                    ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 256]]],
-                    ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 1048576]]],
-                    ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 2048]]],
-                    ['if', ['!=', ['and', pal_flags, 1024], 0], ['set!', out, ['or', out, 131072]]]
+                    'or',
+                    ['==', p_no_s41, 0],
+                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_s41], 0]], 49],
+                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_s41], 1]], 0]
                 ],
+                ['call-void', "rt_x64_detect_sse41"]
+            ]
+        ],
+        [store, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0, 0],
+        [
+            'let',
+            [
                 [
-                    aarch64,
-                    ['if', ['!=', ['and', pal_flags, 4], 0], ['set!', out, ['or', out, 64]]],
-                    ['if', ['!=', ['and', pal_flags, 8], 0], ['set!', out, ['or', out, 512]]],
-                    ['if', ['!=', ['and', pal_flags, 16], 0], ['set!', out, ['or', out, 1024]]],
-                    ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 2048]]],
-                    ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 524288]]],
-                    ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 32768]]],
-                    ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 16384]]],
-                    ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 128]]],
-                    ['if', ['!=', ['and', pal_flags, 1024], 0], ['set!', out, ['or', out, 256]]]
-                ],
-                [
-                    portable,
-                    ['if', ['!=', ['and', pal_flags, 4], 0], ['set!', out, ['or', out, 64]]],
-                    ['if', ['!=', ['and', pal_flags, 8], 0], ['set!', out, ['or', out, 512]]],
-                    ['if', ['!=', ['and', pal_flags, 16], 0], ['set!', out, ['or', out, 1024]]],
-                    ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 2048]]],
-                    ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 524288]]],
-                    ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 131072]]],
-                    ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 65536]]],
-                    ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 128]]],
-                    ['if', ['!=', ['and', pal_flags, 1024], 0], ['set!', out, ['or', out, 256]]]
+                    p_no_sha,
+                    i64,
+                    ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_pal_no_sha_ni"]], 14]]
                 ]
             ],
-            [ret, out]
-        ]
-    ]].
+            [
+                'if',
+                [
+                    'or',
+                    ['==', p_no_sha, 0],
+                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_sha], 0]], 49],
+                    ['!=', [zext, i64, [load, i8, ['i64->ptr', p_no_sha], 1]], 0]
+                ],
+                ['call-void', "rt_x64_detect_sha_ni"]
+            ]
+        ],
+        [ret]
+    ],
+    LinuxArm = ['let*' | [al_cons([hw2, i64, ['call-ext-raw', "getauxval", 0, 26]], Binds) | al_cons([
+    'store-rel',
+    i64,
+    ['i64->ptr', ['sym-addr', "rt_has_fsgsbase"]],
+    0,
+    ['if', ['!=', ['and', hw2, 2], 0], 1, 0]
+], Body)]],
+    AndroidArm = ['let*' | al_cons(Binds, Body)],
+    xa_air_rt_pal_ffi_sub(
+        [
+            [
+                routine,
+                "rt_pal_init_fsgsbase",
+                nil,
+                '->',
+                nil,
+                [attrs, noguard, 'no-tc'],
+                [
+                    impl,
+                    [static, [ret]],
+                    ['x86-64-linux', '__linux__'],
+                    ['x86-64-linux-android', '__android__'],
+                    [portable, [ret]]
+                ]
+            ],
+            [
+                routine,
+                "rt_pal_map_open_flags",
+                [[pal_flags, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[out, i64, ['and', pal_flags, 3]]],
+                    [
+                        impl,
+                        [
+                            apple,
+                            ['if', ['!=', ['and', pal_flags, 4], 0], ['set!', out, ['or', out, 512]]],
+                            ['if', ['!=', ['and', pal_flags, 8], 0], ['set!', out, ['or', out, 1024]]],
+                            ['if', ['!=', ['and', pal_flags, 16], 0], ['set!', out, ['or', out, 8]]],
+                            ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 4]]],
+                            ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 16777216]]],
+                            ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 256]]],
+                            ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 1048576]]],
+                            ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 2048]]],
+                            ['if', ['!=', ['and', pal_flags, 1024], 0], ['set!', out, ['or', out, 131072]]]
+                        ],
+                        [
+                            aarch64,
+                            ['if', ['!=', ['and', pal_flags, 4], 0], ['set!', out, ['or', out, 64]]],
+                            ['if', ['!=', ['and', pal_flags, 8], 0], ['set!', out, ['or', out, 512]]],
+                            ['if', ['!=', ['and', pal_flags, 16], 0], ['set!', out, ['or', out, 1024]]],
+                            ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 2048]]],
+                            ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 524288]]],
+                            ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 32768]]],
+                            ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 16384]]],
+                            ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 128]]],
+                            ['if', ['!=', ['and', pal_flags, 1024], 0], ['set!', out, ['or', out, 256]]]
+                        ],
+                        [
+                            portable,
+                            ['if', ['!=', ['and', pal_flags, 4], 0], ['set!', out, ['or', out, 64]]],
+                            ['if', ['!=', ['and', pal_flags, 8], 0], ['set!', out, ['or', out, 512]]],
+                            ['if', ['!=', ['and', pal_flags, 16], 0], ['set!', out, ['or', out, 1024]]],
+                            ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 2048]]],
+                            ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 524288]]],
+                            ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 131072]]],
+                            ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 65536]]],
+                            ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 128]]],
+                            ['if', ['!=', ['and', pal_flags, 1024], 0], ['set!', out, ['or', out, 256]]]
+                        ]
+                    ],
+                    [ret, out]
+                ]
+            ]
+        ],
+        [al_cons('__linux__', LinuxArm), al_cons('__android__', AndroidArm)]
+    ).
 
 %% Normalize host errno values for guarded and raw callers.
 % local
 xa_air_rt_pal_core_errno() ->
+    al_cons([
+    routine,
+    "rt_pal_map_os_errno",
+    [[e, i64]],
+    '->',
+    [i64],
+    [attrs, noguard, 'no-tc'],
     [
+        impl,
         [
-            routine,
-            "rt_pal_map_os_errno",
-            [[e, i64]],
-            '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
-            [
-                impl,
-                [
-                    apple,
-                    ['if', ['<=', e, 0], [ret, 22]],
-                    ['if', ['==', e, 11], [ret, 35]],
-                    ['if', ['<', e, 35], [ret, e]],
-                    ['if', ['==', e, 35], [ret, 11]],
-                    ['if', ['==', e, 36], [ret, 115]],
-                    ['if', ['==', e, 37], [ret, 114]],
-                    ['if', ['==', e, 38], [ret, 88]],
-                    ['if', ['==', e, 39], [ret, 89]],
-                    ['if', ['==', e, 40], [ret, 90]],
-                    ['if', ['==', e, 41], [ret, 91]],
-                    ['if', ['==', e, 42], [ret, 92]],
-                    ['if', ['==', e, 43], [ret, 93]],
-                    ['if', ['==', e, 44], [ret, 94]],
-                    ['if', ['==', e, 45], [ret, 95]],
-                    ['if', ['==', e, 47], [ret, 97]],
-                    ['if', ['==', e, 48], [ret, 98]],
-                    ['if', ['==', e, 49], [ret, 99]],
-                    ['if', ['==', e, 50], [ret, 100]],
-                    ['if', ['==', e, 51], [ret, 101]],
-                    ['if', ['==', e, 52], [ret, 102]],
-                    ['if', ['==', e, 53], [ret, 103]],
-                    ['if', ['==', e, 54], [ret, 104]],
-                    ['if', ['==', e, 55], [ret, 105]],
-                    ['if', ['==', e, 56], [ret, 106]],
-                    ['if', ['==', e, 57], [ret, 107]],
-                    ['if', ['==', e, 58], [ret, 108]],
-                    ['if', ['==', e, 59], [ret, 109]],
-                    ['if', ['==', e, 60], [ret, 110]],
-                    ['if', ['==', e, 61], [ret, 111]],
-                    ['if', ['==', e, 62], [ret, 40]],
-                    ['if', ['==', e, 63], [ret, 36]],
-                    ['if', ['==', e, 64], [ret, 112]],
-                    ['if', ['==', e, 65], [ret, 113]],
-                    ['if', ['==', e, 66], [ret, 39]],
-                    ['if', ['==', e, 69], [ret, 122]],
-                    ['if', ['==', e, 70], [ret, 116]],
-                    ['if', ['==', e, 77], [ret, 37]],
-                    ['if', ['==', e, 78], [ret, 38]],
-                    ['if', ['==', e, 84], [ret, 75]],
-                    ['if', ['==', e, 89], [ret, 125]],
-                    ['if', ['==', e, 90], [ret, 43]],
-                    ['if', ['==', e, 91], [ret, 42]],
-                    ['if', ['==', e, 92], [ret, 84]],
-                    ['if', ['==', e, 94], [ret, 74]],
-                    ['if', ['==', e, 96], [ret, 61]],
-                    ['if', ['==', e, 100], [ret, 71]],
-                    ['if', ['==', e, 101], [ret, 62]],
-                    ['if', ['==', e, 102], [ret, 95]],
-                    [ret, 5]
-                ],
-                [portable, [ret, ['if', ['<=', e, 0], 22, e]]]
-            ]
+            apple,
+            ['if', ['<=', e, 0], [ret, 22]],
+            ['if', ['==', e, 11], [ret, 35]],
+            ['if', ['<', e, 35], [ret, e]],
+            ['if', ['==', e, 35], [ret, 11]],
+            ['if', ['==', e, 36], [ret, 115]],
+            ['if', ['==', e, 37], [ret, 114]],
+            ['if', ['==', e, 38], [ret, 88]],
+            ['if', ['==', e, 39], [ret, 89]],
+            ['if', ['==', e, 40], [ret, 90]],
+            ['if', ['==', e, 41], [ret, 91]],
+            ['if', ['==', e, 42], [ret, 92]],
+            ['if', ['==', e, 43], [ret, 93]],
+            ['if', ['==', e, 44], [ret, 94]],
+            ['if', ['==', e, 45], [ret, 95]],
+            ['if', ['==', e, 47], [ret, 97]],
+            ['if', ['==', e, 48], [ret, 98]],
+            ['if', ['==', e, 49], [ret, 99]],
+            ['if', ['==', e, 50], [ret, 100]],
+            ['if', ['==', e, 51], [ret, 101]],
+            ['if', ['==', e, 52], [ret, 102]],
+            ['if', ['==', e, 53], [ret, 103]],
+            ['if', ['==', e, 54], [ret, 104]],
+            ['if', ['==', e, 55], [ret, 105]],
+            ['if', ['==', e, 56], [ret, 106]],
+            ['if', ['==', e, 57], [ret, 107]],
+            ['if', ['==', e, 58], [ret, 108]],
+            ['if', ['==', e, 59], [ret, 109]],
+            ['if', ['==', e, 60], [ret, 110]],
+            ['if', ['==', e, 61], [ret, 111]],
+            ['if', ['==', e, 62], [ret, 40]],
+            ['if', ['==', e, 63], [ret, 36]],
+            ['if', ['==', e, 64], [ret, 112]],
+            ['if', ['==', e, 65], [ret, 113]],
+            ['if', ['==', e, 66], [ret, 39]],
+            ['if', ['==', e, 69], [ret, 122]],
+            ['if', ['==', e, 70], [ret, 116]],
+            ['if', ['==', e, 77], [ret, 37]],
+            ['if', ['==', e, 78], [ret, 38]],
+            ['if', ['==', e, 84], [ret, 75]],
+            ['if', ['==', e, 89], [ret, 125]],
+            ['if', ['==', e, 90], [ret, 43]],
+            ['if', ['==', e, 91], [ret, 42]],
+            ['if', ['==', e, 92], [ret, 84]],
+            ['if', ['==', e, 94], [ret, 74]],
+            ['if', ['==', e, 96], [ret, 61]],
+            ['if', ['==', e, 100], [ret, 71]],
+            ['if', ['==', e, 101], [ret, 62]],
+            ['if', ['==', e, 102], [ret, 95]],
+            [ret, 5]
         ],
+        [portable, [ret, ['if', ['<=', e, 0], 22, e]]]
+    ]
+], xa_air_rt_sub_rows(
+    [
+        routine,
+        '__nm__',
+        nil,
+        '->',
+        [i64],
+        '__attrs__',
         [
-            routine,
-            "rt_pal_neg_errno",
-            nil,
-            '->',
-            [i64],
-            [attrs, noguard],
+            impl,
             [
-                impl,
+                apple,
                 [
-                    apple,
+                    'let',
+                    [[ep, i64, ['call-ext-raw', "__error", 0]]],
+                    ['if', ['==', ep, 0], [ret, -22]],
                     [
                         'let',
-                        [[ep, i64, ['call-ext-raw', "__error", 0]]],
-                        ['if', ['==', ep, 0], [ret, -22]],
-                        [
-                            'let',
-                            [[e, i64, [sext, i64, [load, i32, ['i64->ptr', ep], 0]]]],
-                            [ret, ['-', 0, [call, "rt_pal_map_os_errno", e]]]
-                        ]
+                        [[e, i64, [sext, i64, [load, i32, ['i64->ptr', ep], 0]]]],
+                        [ret, ['-', 0, [call, "rt_pal_map_os_errno", e]]]
                     ]
-                ],
-                [
-                    android,
-                    [
-                        'let',
-                        [[ep, i64, ['call-ext-raw', "__errno", 0]]],
-                        ['if', ['==', ep, 0], [ret, -22]],
-                        [
-                            'let',
-                            [[e, i64, [sext, i64, [load, i32, ['i64->ptr', ep], 0]]]],
-                            [ret, ['-', 0, ['if', ['<=', e, 0], 22, e]]]
-                        ]
-                    ]
-                ],
-                [portable, [ret, -22]]
-            ]
-        ],
-        [
-            routine,
-            "rt_pal_neg_errno_raw",
-            nil,
-            '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
+                ]
+            ],
             [
-                impl,
+                android,
                 [
-                    apple,
+                    'let',
+                    [[ep, i64, ['call-ext-raw', "__errno", 0]]],
+                    ['if', ['==', ep, 0], [ret, -22]],
                     [
                         'let',
-                        [[ep, i64, ['call-ext-raw', "__error", 0]]],
-                        ['if', ['==', ep, 0], [ret, -22]],
-                        [
-                            'let',
-                            [[e, i64, [sext, i64, [load, i32, ['i64->ptr', ep], 0]]]],
-                            [ret, ['-', 0, [call, "rt_pal_map_os_errno", e]]]
-                        ]
+                        [[e, i64, [sext, i64, [load, i32, ['i64->ptr', ep], 0]]]],
+                        [ret, ['-', 0, ['if', ['<=', e, 0], 22, e]]]
                     ]
-                ],
-                [
-                    android,
-                    [
-                        'let',
-                        [[ep, i64, ['call-ext-raw', "__errno", 0]]],
-                        ['if', ['==', ep, 0], [ret, -22]],
-                        [
-                            'let',
-                            [[e, i64, [sext, i64, [load, i32, ['i64->ptr', ep], 0]]]],
-                            [ret, ['-', 0, ['if', ['<=', e, 0], 22, e]]]
-                        ]
-                    ]
-                ],
-                [portable, [ret, -22]]
-            ]
+                ]
+            ],
+            [portable, [ret, -22]]
         ]
-    ].
+    ],
+    ['__nm__', '__attrs__'],
+    [
+        [routine, "rt_pal_neg_errno", [attrs, noguard]],
+        [routine, "rt_pal_neg_errno_raw", [attrs, noguard, 'no-tc']]
+    ],
+    nil
+)).
 
 %% Provide PAL mappings, page advice, protection, and JIT memory primitives.
 % local
@@ -1198,384 +1051,250 @@ xa_air_rt_pal_sync_net_threads() ->
 %% Provide pthread trampoline setup, teardown, and the fail-closed fallback.
 % local
 xa_air_rt_pal_sync_net_trampoline() ->
-    [
+    PrepBody = [
+        'let*',
         [
-            routine,
-            "rt_pal_pthread_trampoline_prep",
-            [[pkt, i64], [out_buf, i64]],
-            '->',
-            nil,
-            [attrs, noguard, 'no-tc'],
+            [pp, ptr, ['i64->ptr', pkt]],
+            [op, ptr, ['i64->ptr', out_buf]],
+            [entry_fn, i64, [load, i64, pp, 0]],
+            [arg, i64, [load, i64, pp, 8]],
+            [tc, i64, [load, i64, pp, 16]]
+        ],
+        ['call-ext-raw-void', "free", 0, pkt],
+        [store, i64, op, 0, entry_fn],
+        [store, i64, op, 8, arg],
+        [store, i64, op, 16, tc],
+        [store, i64, op, 24, 0],
+        [
+            'let',
+            [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
+            [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim]
+        ],
+        [store, i64, ['i64->ptr', ['+', tc, 70072]], 0, 1],
+        [
+            'if',
+            ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
             [
-                impl,
-                [
-                    apple,
-                    [
-                        'let*',
-                        [
-                            [pp, ptr, ['i64->ptr', pkt]],
-                            [op, ptr, ['i64->ptr', out_buf]],
-                            [entry_fn, i64, [load, i64, pp, 0]],
-                            [arg, i64, [load, i64, pp, 8]],
-                            [tc, i64, [load, i64, pp, 16]]
-                        ],
-                        ['call-ext-raw-void', "free", 0, pkt],
-                        [store, i64, op, 0, entry_fn],
-                        [store, i64, op, 8, arg],
-                        [store, i64, op, 16, tc],
-                        [store, i64, op, 24, 0],
-                        [
-                            'let',
-                            [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
-                            [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim]
-                        ],
-                        [store, i64, ['i64->ptr', ['+', tc, 70072]], 0, 1],
-                        [
-                            'if',
-                            ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
-                            [
-                                'let',
-                                [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
-                                ['call-ext-raw-void', "pthread_setspecific", 0, key, tc],
-                                [store, i64, op, 24, 1]
-                            ]
-                        ],
-                        [ret]
-                    ]
-                ],
-                [
-                    android,
-                    [
-                        'let*',
-                        [
-                            [pp, ptr, ['i64->ptr', pkt]],
-                            [op, ptr, ['i64->ptr', out_buf]],
-                            [entry_fn, i64, [load, i64, pp, 0]],
-                            [arg, i64, [load, i64, pp, 8]],
-                            [tc, i64, [load, i64, pp, 16]]
-                        ],
-                        ['call-ext-raw-void', "free", 0, pkt],
-                        [store, i64, op, 0, entry_fn],
-                        [store, i64, op, 8, arg],
-                        [store, i64, op, 16, tc],
-                        [store, i64, op, 24, 0],
-                        [
-                            'let',
-                            [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
-                            [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim]
-                        ],
-                        [store, i64, ['i64->ptr', ['+', tc, 70072]], 0, 1],
-                        [
-                            'if',
-                            ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
-                            [
-                                'let',
-                                [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
-                                ['call-ext-raw-void', "pthread_setspecific", 0, key, tc],
-                                [store, i64, op, 24, 1]
-                            ]
-                        ],
-                        [ret]
-                    ]
-                ],
-                [portable, [ret]]
+                'let',
+                [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
+                ['call-ext-raw-void', "pthread_setspecific", 0, key, tc],
+                [store, i64, op, 24, 1]
             ]
         ],
+        [ret]
+    ],
+    FiniBody = [
+        'if',
+        ['!=', tls_bound, 0],
         [
-            routine,
-            "rt_pal_pthread_trampoline_fini",
-            [[tls_bound, i64]],
-            '->',
-            nil,
-            [attrs, noguard, 'no-tc'],
-            [
-                impl,
-                [
-                    apple,
-                    [
-                        'if',
-                        ['!=', tls_bound, 0],
-                        [
-                            'let',
-                            [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
-                            ['call-ext-raw-void', "pthread_setspecific", 0, key, 0]
-                        ]
-                    ],
-                    [ret]
-                ],
-                [
-                    android,
-                    [
-                        'if',
-                        ['!=', tls_bound, 0],
-                        [
-                            'let',
-                            [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
-                            ['call-ext-raw-void', "pthread_setspecific", 0, key, 0]
-                        ]
-                    ],
-                    [ret]
-                ],
-                [portable, [ret]]
-            ]
-        ],
-        [
-            routine,
-            "rt_pal_pthread_trampoline",
-            [[pkt, i64]],
-            '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
-            [
-                impl,
-                [apple, ['call-ext-raw-void', "abort", 0], [ret, 0]],
-                [android, ['call-ext-raw-void', "abort", 0], [ret, 0]],
-                [portable, [ret, 0]]
-            ]
+            'let',
+            [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
+            ['call-ext-raw-void', "pthread_setspecific", 0, key, 0]
         ]
-    ].
+    ],
+    xa_air_rt_pal_ffi_sub(
+        [
+            [
+                routine,
+                "rt_pal_pthread_trampoline_prep",
+                [[pkt, i64], [out_buf, i64]],
+                '->',
+                nil,
+                [attrs, noguard, 'no-tc'],
+                [impl, [apple, '__prep__'], [android, '__prep__'], [portable, [ret]]]
+            ],
+            [
+                routine,
+                "rt_pal_pthread_trampoline_fini",
+                [[tls_bound, i64]],
+                '->',
+                nil,
+                [attrs, noguard, 'no-tc'],
+                [impl, [apple, '__fini__', [ret]], [android, '__fini__', [ret]], [portable, [ret]]]
+            ],
+            [
+                routine,
+                "rt_pal_pthread_trampoline",
+                [[pkt, i64]],
+                '->',
+                [i64],
+                [attrs, noguard, 'no-tc'],
+                [
+                    impl,
+                    [apple, ['call-ext-raw-void', "abort", 0], [ret, 0]],
+                    [android, ['call-ext-raw-void', "abort", 0], [ret, 0]],
+                    [portable, [ret, 0]]
+                ]
+            ]
+        ],
+        [al_cons('__prep__', PrepBody), al_cons('__fini__', FiniBody)]
+    ).
 
 %% Start runtime threads with a thread context and optional join handle.
 % local
 xa_air_rt_pal_sync_net_spawn_tc() ->
-    [[
-        routine,
-        "rt_pal_thread_spawn_tc_opts",
-        [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64], [joinable, i64], [counted, i64]],
-        '->',
-        [i64],
-        [attrs, noguard],
+    ArmT = [
         [
-            impl,
+            'if',
             [
-                apple,
-                [
-                    'if',
-                    [
-                        'or',
-                        ['==', entry_fn, ['sym-addr', "rt_pal_pthread_trampoline_prep"]],
-                        ['==', entry_fn, ['sym-addr', "rt_pal_pthread_trampoline_fini"]]
-                    ],
-                    [ret, -22]
-                ],
-                [
-                    'let',
-                    [[pkt, i64, ['call-ext-raw', "malloc", 0, 32]]],
-                    ['if', ['==', pkt, 0], [ret, -12]],
-                    [
-                        'let',
-                        [[pp, ptr, ['i64->ptr', pkt]]],
-                        [store, i64, pp, 0, entry_fn],
-                        [store, i64, pp, 8, arg],
-                        [store, i64, pp, 16, tc],
-                        [store, i64, pp, 24, 0]
-                    ],
-                    [
-                        'let*',
-                        [
-                            [attr_i, i64, ['ptr->i64', [alloca, 64]]],
-                            [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]]]
-                        ],
-                        [
-                            'if',
-                            ['!=', rc1, 0],
-                            [progn, ['call-ext-raw-void', "free", 0, pkt], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]]
-                        ],
-                        ['if', ['==', joinable, 0], ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 2]],
-                        [
-                            'let',
-                            [
-                                [
-                                    rc2,
-                                    i64,
-                                    [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]]
-                                ]
-                            ],
-                            [
-                                'if',
-                                ['!=', rc2, 0],
-                                [
-                                    progn,
-                                    ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
-                                    ['call-ext-raw-void', "free", 0, pkt],
-                                    [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc2]]]
-                                ]
-                            ],
-                            ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, 1]],
-                            [
-                                'let',
-                                [
-                                    [
-                                        rc3,
-                                        i64,
-                                        [
-                                            sext,
-                                            i64,
-                                            [
-                                                trunc,
-                                                i32,
-                                                [
-                                                    'call-ext-raw',
-                                                    "pthread_create",
-                                                    0,
-                                                    out_tid,
-                                                    attr_i,
-                                                    ['sym-addr', "rt_pal_pthread_trampoline"],
-                                                    pkt
-                                                ]
-                                            ]
-                                        ]
-                                    ]
-                                ],
-                                ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
-                                [
-                                    'if',
-                                    ['!=', rc3, 0],
-                                    [
-                                        progn,
-                                        ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
-                                        ['call-ext-raw-void', "free", 0, pkt],
-                                        [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]
-                                    ]
-                                ],
-                                [ret, 0]
-                            ]
-                        ]
-                    ]
-                ]
+                'or',
+                ['==', entry_fn, ['sym-addr', "rt_pal_pthread_trampoline_prep"]],
+                ['==', entry_fn, ['sym-addr', "rt_pal_pthread_trampoline_fini"]]
+            ],
+            [ret, -22]
+        ],
+        [
+            'let',
+            [[pkt, i64, ['call-ext-raw', "malloc", 0, 32]]],
+            ['if', ['==', pkt, 0], [ret, -12]],
+            [
+                'let',
+                [[pp, ptr, ['i64->ptr', pkt]]],
+                [store, i64, pp, 0, entry_fn],
+                [store, i64, pp, 8, arg],
+                [store, i64, pp, 16, tc],
+                [store, i64, pp, 24, 0]
             ],
             [
-                android,
+                'let*',
                 [
-                    'if',
-                    [
-                        'or',
-                        ['==', entry_fn, ['sym-addr', "rt_pal_pthread_trampoline_prep"]],
-                        ['==', entry_fn, ['sym-addr', "rt_pal_pthread_trampoline_fini"]]
-                    ],
-                    [ret, -22]
+                    [attr_i, i64, ['ptr->i64', [alloca, 64]]],
+                    [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]]]
                 ],
                 [
+                    'if',
+                    ['!=', rc1, 0],
+                    [progn, ['call-ext-raw-void', "free", 0, pkt], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]]
+                ],
+                '__detach__',
+                [
                     'let',
-                    [[pkt, i64, ['call-ext-raw', "malloc", 0, 32]]],
-                    ['if', ['==', pkt, 0], [ret, -12]],
                     [
-                        'let',
-                        [[pp, ptr, ['i64->ptr', pkt]]],
-                        [store, i64, pp, 0, entry_fn],
-                        [store, i64, pp, 8, arg],
-                        [store, i64, pp, 16, tc],
-                        [store, i64, pp, 24, 0]
+                        [
+                            rc2,
+                            i64,
+                            [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]]
+                        ]
                     ],
                     [
-                        'let*',
+                        'if',
+                        ['!=', rc2, 0],
                         [
-                            [attr_i, i64, ['ptr->i64', [alloca, 64]]],
-                            [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]]]
-                        ],
+                            progn,
+                            ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
+                            ['call-ext-raw-void', "free", 0, pkt],
+                            [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc2]]]
+                        ]
+                    ],
+                    ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, 1]],
+                    [
+                        'let',
                         [
-                            'if',
-                            ['!=', rc1, 0],
-                            [progn, ['call-ext-raw-void', "free", 0, pkt], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]]
-                        ],
-                        [
-                            'if',
-                            ['and', ['==', joinable, 0], ['!=', entry_fn, ['sym-addr', "rt_pool_worker_entry"]]],
-                            ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 1]
-                        ],
-                        [
-                            'let',
                             [
+                                rc3,
+                                i64,
                                 [
-                                    rc2,
+                                    sext,
                                     i64,
-                                    [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]]
-                                ]
-                            ],
-                            [
-                                'if',
-                                ['!=', rc2, 0],
-                                [
-                                    progn,
-                                    ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
-                                    ['call-ext-raw-void', "free", 0, pkt],
-                                    [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc2]]]
-                                ]
-                            ],
-                            ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, 1]],
-                            [
-                                'let',
-                                [
                                     [
-                                        rc3,
-                                        i64,
+                                        trunc,
+                                        i32,
                                         [
-                                            sext,
-                                            i64,
-                                            [
-                                                trunc,
-                                                i32,
-                                                [
-                                                    'call-ext-raw',
-                                                    "pthread_create",
-                                                    0,
-                                                    out_tid,
-                                                    attr_i,
-                                                    ['sym-addr', "rt_pal_pthread_trampoline"],
-                                                    pkt
-                                                ]
-                                            ]
+                                            'call-ext-raw',
+                                            "pthread_create",
+                                            0,
+                                            out_tid,
+                                            attr_i,
+                                            ['sym-addr', "rt_pal_pthread_trampoline"],
+                                            pkt
                                         ]
                                     ]
-                                ],
-                                ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
-                                [
-                                    'if',
-                                    ['!=', rc3, 0],
-                                    [
-                                        progn,
-                                        ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
-                                        ['call-ext-raw-void', "free", 0, pkt],
-                                        [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]
-                                    ]
-                                ],
-                                [ret, 0]
+                                ]
                             ]
-                        ]
+                        ],
+                        ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
+                        [
+                            'if',
+                            ['!=', rc3, 0],
+                            [
+                                progn,
+                                ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
+                                ['call-ext-raw-void', "free", 0, pkt],
+                                [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]
+                            ]
+                        ],
+                        [ret, 0]
                     ]
                 ]
-            ],
-            [portable, [ret, -38]]
+            ]
         ]
-    ], [
-        routine,
-        "rt_pal_thread_spawn_tc",
-        [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64]],
-        '->',
-        [i64],
-        [attrs, noguard],
-        [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 0, 0]
-    ], [
-        routine,
-        "rt_pal_thread_spawn_tc_lib",
-        [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64], [counted, i64]],
-        '->',
-        [i64],
-        [attrs, noguard],
+    ],
+    AppleArm = al_cons(apple, xa_air_rt_pal_ffi_sub(
+    ArmT,
+    [
         [
-            impl,
+            '__detach__',
+            'if',
+            ['==', joinable, 0],
+            ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 2]
+        ]
+    ]
+)),
+    AndroidArm = al_cons(android, xa_air_rt_pal_ffi_sub(
+    ArmT,
+    [
+        [
+            '__detach__',
+            'if',
+            ['and', ['==', joinable, 0], ['!=', entry_fn, ['sym-addr', "rt_pool_worker_entry"]]],
+            ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 1]
+        ]
+    ]
+)),
+    xa_air_rt_pal_ffi_sub(
+        [
             [
-                apple,
-                [
-                    'if',
-                    ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
-                    [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 1, counted]
-                ],
+                routine,
+                "rt_pal_thread_spawn_tc_opts",
+                [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64], [joinable, i64], [counted, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
+                [impl, '__apple__', '__android__', [portable, [ret, -38]]]
+            ],
+            [
+                routine,
+                "rt_pal_thread_spawn_tc",
+                [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
                 [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 0, 0]
             ],
-            [portable, [ret, -38]]
-        ]
-    ]].
+            [
+                routine,
+                "rt_pal_thread_spawn_tc_lib",
+                [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64], [counted, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
+                [
+                    impl,
+                    [
+                        apple,
+                        [
+                            'if',
+                            ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
+                            [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 1, counted]
+                        ],
+                        [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 0, 0]
+                    ],
+                    [portable, [ret, -38]]
+                ]
+            ]
+        ],
+        [al_cons('__apple__', AppleArm), al_cons('__android__', AndroidArm)]
+    ).
 
 %% Cache OS page size and initial main-stack VMA end from auxv once per process (never reset on shutdown).
 % local
@@ -4503,593 +4222,503 @@ xa_air_rt_pal_drop_fallback_tramp(Fns, Acc) ->
 %% current stack depth at TC+74224. Automatically revoked on export-c return/trap via TC[70064] (ffi-cleanup-top).
 % local
 xa_air_rt_pal_mut_bytes_core() ->
-    [
+    xa_append_fast(
         [
-            routine,
-            "rt_ffi_cmutbytes_to_val",
-            [[p, i64], [n, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
-                'if',
-                ['or', ['<', n, 0], ['>', n, 1073741824]],
-                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
-            ],
-            [
-                'if',
-                ['>', n, 0],
+                routine,
+                "rt_ffi_cmutbytes_to_val",
+                [[p, i64], [n, i64]],
+                '->',
+                [val],
+                [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
                 [
-                    progn,
+                    'if',
+                    ['or', ['<', n, 0], ['>', n, 1073741824]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['>', n, 0],
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['==', p, 0],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                        ],
+                        [call, "rt_ffi_ptr_add_raw", p, n]
+                    ]
+                ],
+                [
+                    'let*',
+                    [[tc0, i64, ['tc-load', base]], [d0, i64, [load, i64, ['i64->ptr', ['+', tc0, 74224]], 0]]],
                     [
                         'if',
-                        ['==', p, 0],
-                        [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
-                    ],
-                    [call, "rt_ffi_ptr_add_raw", p, n]
-                ]
-            ],
-            [
-                'let*',
-                [[tc0, i64, ['tc-load', base]], [d0, i64, [load, i64, ['i64->ptr', ['+', tc0, 74224]], 0]]],
-                [
-                    'if',
-                    ['u>=', d0, 64],
-                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_mb_cap"]], [ret, [nil]]]
-                ]
-            ],
-            [
-                'let*',
-                [
-                    [obj, i64, [call, "rt_alloc", 32]],
-                    [tc, i64, ['tc-load', base]],
-                    [depth, i64, [load, i64, ['i64->ptr', ['+', tc, 74224]], 0]],
-                    [gen, i64, 0]
+                        ['u>=', d0, 64],
+                        [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_mb_cap"]], [ret, [nil]]]
+                    ]
                 ],
                 [
-                    'if',
-                    ['u>=', depth, 64],
-                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_mb_cap"]], [ret, [nil]]]
-                ],
-                [
-                    impl,
+                    'let*',
                     [
-                        wasm32,
-                        [
-                            'let*',
-                            [[gp, ptr, ['i64->ptr', ['sym-addr', "rt_mut_bytes_gen"]]], [g1, i64, ['+', [load, i64, gp, 0], 1]]],
-                            ['if', ['==', g1, 0], ['set!', g1, 1]],
-                            [store, i64, gp, 0, g1],
-                            ['set!', gen, g1]
-                        ]
+                        [obj, i64, [call, "rt_alloc", 32]],
+                        [tc, i64, ['tc-load', base]],
+                        [depth, i64, [load, i64, ['i64->ptr', ['+', tc, 74224]], 0]],
+                        [gen, i64, 0]
                     ],
                     [
-                        portable,
+                        'if',
+                        ['u>=', depth, 64],
+                        [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_mb_cap"]], [ret, [nil]]]
+                    ],
+                    [
+                        impl,
                         [
-                            'let',
-                            [[g1, i64, ['+', [xadd, i64, ['i64->ptr', ['sym-addr', "rt_mut_bytes_gen"]], 0, 1], 1]]],
+                            wasm32,
                             [
-                                'if',
-                                ['==', g1, 0],
-                                ['set!', g1, ['+', [xadd, i64, ['i64->ptr', ['sym-addr', "rt_mut_bytes_gen"]], 0, 1], 1]]
-                            ],
-                            ['set!', gen, g1]
+                                'let*',
+                                [[gp, ptr, ['i64->ptr', ['sym-addr', "rt_mut_bytes_gen"]]], [g1, i64, ['+', [load, i64, gp, 0], 1]]],
+                                ['if', ['==', g1, 0], ['set!', g1, 1]],
+                                [store, i64, gp, 0, g1],
+                                ['set!', gen, g1]
+                            ]
                         ],
                         [
-                            'let',
-                            [[sp, ptr, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]]]],
+                            portable,
                             [
-                                while,
-                                ['==', ['and', ['load-acq', i64, sp, 0], 2], 0],
+                                'let',
+                                [[g1, i64, ['+', [xadd, i64, ['i64->ptr', ['sym-addr', "rt_mut_bytes_gen"]], 0, 1], 1]]],
                                 [
-                                    'let',
-                                    [[st, i64, ['load-acq', i64, sp, 0]]],
+                                    'if',
+                                    ['==', g1, 0],
+                                    ['set!', g1, ['+', [xadd, i64, ['i64->ptr', ['sym-addr', "rt_mut_bytes_gen"]], 0, 1], 1]]
+                                ],
+                                ['set!', gen, g1]
+                            ],
+                            [
+                                'let',
+                                [[sp, ptr, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]]]],
+                                [
+                                    while,
+                                    ['==', ['and', ['load-acq', i64, sp, 0], 2], 0],
                                     [
-                                        'if',
-                                        ['==', ['and', st, 8], 0],
-                                        ['let-mv', [['_o', i64], [ok, b1]], [cas, i64, sp, 0, st, ['or', st, 2]], ['if', ok, [break]]]
+                                        'let',
+                                        [[st, i64, ['load-acq', i64, sp, 0]]],
+                                        [
+                                            'if',
+                                            ['==', ['and', st, 8], 0],
+                                            ['let-mv', [['_o', i64], [ok, b1]], [cas, i64, sp, 0, st, ['or', st, 2]], ['if', ok, [break]]]
+                                        ]
                                     ]
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                [
-                    'let*',
-                    [
-                        [slot, i64, ['+', ['+', tc, 74240], ['*', depth, 48]]],
-                        [sp, ptr, ['i64->ptr', slot]],
-                        [op, ptr, ['i64->ptr', obj]]
                     ],
-                    [store, i64, sp, 0, ['tc-load', 'ffi-cleanup-top']],
-                    [store, i64, sp, 8, 1],
-                    [store, i64, sp, 16, gen],
-                    [store, i64, sp, 24, p],
-                    [store, i64, sp, 32, n],
-                    [store, i64, sp, 40, depth],
-                    [store, i64, ['i64->ptr', ['+', tc, 74224]], 0, ['+', depth, 1]],
-                    ['tc-store', 'ffi-cleanup-top', slot],
-                    [store, i64, op, 0, 8288],
-                    [store, i64, op, 8, depth],
-                    [store, i64, op, 16, gen],
-                    [store, i64, op, 24, tc],
-                    [ret, ['i64->val', ['or', obj, 5]]]
+                    [
+                        'let*',
+                        [
+                            [slot, i64, ['+', ['+', tc, 74240], ['*', depth, 48]]],
+                            [sp, ptr, ['i64->ptr', slot]],
+                            [op, ptr, ['i64->ptr', obj]]
+                        ],
+                        [store, i64, sp, 0, ['tc-load', 'ffi-cleanup-top']],
+                        [store, i64, sp, 8, 1],
+                        [store, i64, sp, 16, gen],
+                        [store, i64, sp, 24, p],
+                        [store, i64, sp, 32, n],
+                        [store, i64, sp, 40, depth],
+                        [store, i64, ['i64->ptr', ['+', tc, 74224]], 0, ['+', depth, 1]],
+                        ['tc-store', 'ffi-cleanup-top', slot],
+                        [store, i64, op, 0, 8288],
+                        [store, i64, op, 8, depth],
+                        [store, i64, op, 16, gen],
+                        [store, i64, op, 24, tc],
+                        [ret, ['i64->val', ['or', obj, 5]]]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_mut_bytes_resolve",
+                [[v, val]],
+                '->',
+                [i64, i64],
+                [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [progn, ['call-void', "rt_sb_cap_err"], [ret, 0, 0]]],
+                [
+                    'let',
+                    [[w, i64, ['val->i64', v]]],
+                    ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_type"], [ret, 0, 0]]],
+                    [
+                        'let*',
+                        [[op, ptr, ['i64->ptr', ['-', w, 5]]], [sub, i64, ['and', [load, i64, op, 0], 248]]],
+                        ['if', ['!=', sub, 96], [progn, ['call-void', "rt_err_type"], [ret, 0, 0]]],
+                        [
+                            'let',
+                            [
+                                [sidx, i64, [load, i64, op, 8]],
+                                [gen, i64, [load, i64, op, 16]],
+                                [otc, i64, [load, i64, op, 24]],
+                                [tc, i64, ['tc-load', base]]
+                            ],
+                            [
+                                'if',
+                                ['!=', otc, tc],
+                                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_wrong_thr"]], [ret, 0, 0]]
+                            ],
+                            [
+                                'if',
+                                ['or', ['==', gen, 0], ['u>=', sidx, 64]],
+                                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
+                            ],
+                            [
+                                'let',
+                                [[sp, ptr, ['i64->ptr', ['+', ['+', tc, 74240], ['*', sidx, 48]]]]],
+                                [
+                                    'if',
+                                    ['!=', [load, i64, sp, 16], gen],
+                                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
+                                ],
+                                [ret, [load, i64, sp, 24], [load, i64, sp, 32]]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_mut_bytes_p",
+                [[v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[w, i64, ['val->i64', v]]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['==', ['and', w, 7], 5],
+                            ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 96]
+                        ],
+                        [ret, [load, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0]],
+                        [ret, [nil]]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_mut_bytes_len",
+                [[v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let-mv',
+                    [[base, i64], [blen, i64]],
+                    [call, "rt_mut_bytes_resolve", v],
+                    [ret, ['i64->val', [shl, blen, 3]]]
                 ]
             ]
         ],
-        [
-            routine,
-            "rt_mut_bytes_resolve",
-            [[v, val]],
-            '->',
-            [i64, i64],
-            [attrs, noguard],
-            ['if', ['==', ['tc-load', sandbox], 2], [progn, ['call-void', "rt_sb_cap_err"], [ret, 0, 0]]],
-            [
-                'let',
-                [[w, i64, ['val->i64', v]]],
-                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_type"], [ret, 0, 0]]],
+        xa_append_fast(
+            xa_air_rt_sub_rows(
                 [
-                    'let*',
-                    [[op, ptr, ['i64->ptr', ['-', w, 5]]], [sub, i64, ['and', [load, i64, op, 0], 248]]],
-                    ['if', ['!=', sub, 96], [progn, ['call-void', "rt_err_type"], [ret, 0, 0]]],
+                    routine,
+                    '__nm__',
+                    [[v, val], [off_v, val]],
+                    '->',
+                    [val],
+                    [attrs, noguard],
                     [
                         'let',
+                        [[ow, i64, ['val->i64', off_v]]],
+                        ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
                         [
-                            [sidx, i64, [load, i64, op, 8]],
-                            [gen, i64, [load, i64, op, 16]],
-                            [otc, i64, [load, i64, op, 24]],
-                            [tc, i64, ['tc-load', base]]
-                        ],
-                        [
-                            'if',
-                            ['!=', otc, tc],
-                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_wrong_thr"]], [ret, 0, 0]]
-                        ],
-                        [
-                            'if',
-                            ['or', ['==', gen, 0], ['u>=', sidx, 64]],
-                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
-                        ],
-                        [
-                            'let',
-                            [[sp, ptr, ['i64->ptr', ['+', ['+', tc, 74240], ['*', sidx, 48]]]]],
+                            'let-mv',
+                            [[base, i64], [blen, i64]],
+                            [call, "rt_mut_bytes_resolve", v],
                             [
-                                'if',
-                                ['!=', [load, i64, sp, 16], gen],
-                                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
-                            ],
-                            [ret, [load, i64, sp, 24], [load, i64, sp, 32]]
+                                'let',
+                                [[off, i64, [sar, ow, 3]]],
+                                [
+                                    'if',
+                                    ['or', ['<', off, 0], ['<', blen, '__sz__'], ['u>', off, ['-', blen, '__sz__']]],
+                                    [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                                ],
+                                [ret, ['i64->val', [shl, [zext, i64, [load, '__ty__', ['i64->ptr', ['+', base, off]], 0]], 3]]]
+                            ]
+                        ]
+                    ]
+                ],
+                ['__nm__', '__sz__', '__ty__'],
+                [
+                    [routine, "rt_mut_bytes_u8_at", 1, i8],
+                    [routine, "rt_mut_bytes_u16_at", 2, i16],
+                    [routine, "rt_mut_bytes_u32_at", 4, i32]
+                ],
+                nil
+            ),
+            [
+                [
+                    routine,
+                    "rt_mut_bytes_i64_at",
+                    [[v, val], [off_v, val]],
+                    '->',
+                    [val],
+                    [
+                        'let',
+                        [[ow, i64, ['val->i64', off_v]]],
+                        ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                        [
+                            'let-mv',
+                            [[base, i64], [blen, i64]],
+                            [call, "rt_mut_bytes_resolve", v],
+                            [
+                                'let',
+                                [[off, i64, [sar, ow, 3]]],
+                                [
+                                    'if',
+                                    ['or', ['<', off, 0], ['<', blen, 8], ['u>', off, ['-', blen, 8]]],
+                                    [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                                ],
+                                [tailcall, "rt_i64_to_val", [load, i64, ['i64->ptr', ['+', base, off]], 0]]
+                            ]
                         ]
                     ]
                 ]
             ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_p",
-            [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[w, i64, ['val->i64', v]]],
-                [
-                    'if',
-                    [
-                        'and',
-                        ['==', ['and', w, 7], 5],
-                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 96]
-                    ],
-                    [ret, [load, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0]],
-                    [ret, [nil]]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_len",
-            [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let-mv',
-                [[base, i64], [blen, i64]],
-                [call, "rt_mut_bytes_resolve", v],
-                [ret, ['i64->val', [shl, blen, 3]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_u8_at",
-            [[v, val], [off_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]]],
-                ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 1], ['u>', off, ['-', blen, 1]]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [ret, ['i64->val', [shl, [zext, i64, [load, i8, ['i64->ptr', ['+', base, off]], 0]], 3]]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_u16_at",
-            [[v, val], [off_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]]],
-                ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 2], ['u>', off, ['-', blen, 2]]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [ret, ['i64->val', [shl, [zext, i64, [load, i16, ['i64->ptr', ['+', base, off]], 0]], 3]]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_u32_at",
-            [[v, val], [off_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]]],
-                ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 4], ['u>', off, ['-', blen, 4]]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [ret, ['i64->val', [shl, [zext, i64, [load, i32, ['i64->ptr', ['+', base, off]], 0]], 3]]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_i64_at",
-            [[v, val], [off_v, val]],
-            '->',
-            [val],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]]],
-                ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 8], ['u>', off, ['-', blen, 8]]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [tailcall, "rt_i64_to_val", [load, i64, ['i64->ptr', ['+', base, off]], 0]]
-                    ]
-                ]
-            ]
-        ]
-    ].
+        )
+    ).
 
 %% Checked LE byte/u16/u32/i64 writers and bulk fill/copy on `mut-bytes` (zero heap allocation, nogc).
 % local
 xa_air_rt_pal_mut_bytes_write() ->
-    [
-        [
-            routine,
-            "rt_mut_bytes_set_u8",
-            [[v, val], [off_v, val], [bv_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+    xa_append_fast(
+        xa_air_rt_sub_rows(
             [
-                'let',
-                [[ow, i64, ['val->i64', off_v]], [bw, i64, ['val->i64', bv_v]]],
+                routine,
+                '__nm__',
+                [[v, val], [off_v, val], [wv_v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
                 [
-                    'if',
-                    ['!=', ['and', ['or', ow, bw], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
+                    'let',
+                    [[ow, i64, ['val->i64', off_v]], [ww, i64, ['val->i64', wv_v]]],
                     [
-                        'let',
-                        [[off, i64, [sar, ow, 3]], [bv, i64, [sar, bw, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 1], ['u>', off, ['-', blen, 1]], ['u>', bv, 255]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [store, i8, ['i64->ptr', ['+', base, off]], 0, [trunc, i8, bv]],
-                        [ret, v]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_set_u16",
-            [[v, val], [off_v, val], [wv_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]], [ww, i64, ['val->i64', wv_v]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', ow, ww], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]], [wv, i64, [sar, ww, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 2], ['u>', off, ['-', blen, 2]], ['u>', wv, 65535]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [store, i16, ['i64->ptr', ['+', base, off]], 0, [trunc, i16, wv]],
-                        [ret, v]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_set_u32",
-            [[v, val], [off_v, val], [wv_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]], [ww, i64, ['val->i64', wv_v]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', ow, ww], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]], [wv, i64, [sar, ww, 3]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 4], ['u>', off, ['-', blen, 4]], ['u>', wv, 4294967295]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [store, i32, ['i64->ptr', ['+', base, off]], 0, [trunc, i32, wv]],
-                        [ret, v]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_set_i64",
-            [[v, val], [off_v, val], [wv_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]]],
-                ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]], [raw, i64, [call, "rt_val_to_raw_i64", wv_v]]],
-                        [
-                            'if',
-                            ['or', ['<', off, 0], ['<', blen, 8], ['u>', off, ['-', blen, 8]]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        [store, i64, ['i64->ptr', ['+', base, off]], 0, raw],
-                        [ret, v]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_fill",
-            [[v, val], [off_v, val], [cnt_v, val], [bv_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ow, i64, ['val->i64', off_v]], [cw, i64, ['val->i64', cnt_v]], [bw, i64, ['val->i64', bv_v]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', ow, ['or', cw, bw]], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [
-                    'let-mv',
-                    [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
-                    [
-                        'let',
-                        [[off, i64, [sar, ow, 3]], [cnt, i64, [sar, cw, 3]], [bv, i64, [sar, bw, 3]]],
-                        [
-                            'if',
-                            [
-                                'or',
-                                ['<', off, 0],
-                                ['<', cnt, 0],
-                                ['u>', off, blen],
-                                ['u>', cnt, ['-', blen, off]],
-                                ['u>', bv, 255]
-                            ],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
-                        ],
-                        ['if', ['>', cnt, 0], [memset, ['i64->ptr', ['+', base, off]], [trunc, i8, bv], cnt]],
-                        [ret, v]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_src_resolve",
-            [[src, val]],
-            '->',
-            [i64, i64],
-            [attrs, noguard],
-            [
-                'let*',
-                [[sw, i64, ['val->i64', src]], [tg, i64, ['and', sw, 7]]],
-                ['if', ['==', tg, 2], [ret, ['+', ['-', sw, 2], 16], [load, i64, ['i64->ptr', ['-', sw, 2]], 8]]],
-                [
-                    'if',
-                    ['==', tg, 5],
-                    [
-                        'let',
-                        [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', sw, 5]], 0], 248]]],
-                        ['if', ['==', sub, 248], [ret, ['+', ['-', sw, 5], 16], [load, i64, ['i64->ptr', ['-', sw, 5]], 8]]],
-                        ['if', ['==', sub, 96], [tailcall, "rt_mut_bytes_resolve", src]],
-                        ['if', ['==', sub, 64], [tailcall, "rt_ext_bytes_resolve", src]]
-                    ]
-                ],
-                ['call-void', "rt_err_type"],
-                [ret, 0, 0]
-            ]
-        ],
-        [
-            routine,
-            "rt_mut_bytes_copy_from",
-            [[v, val], [doff_v, val], [src, val], [soff_v, val], [cnt_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[dw, i64, ['val->i64', doff_v]], [sw, i64, ['val->i64', soff_v]], [cw, i64, ['val->i64', cnt_v]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', dw, ['or', sw, cw]], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [
-                    'let-mv',
-                    [[dbase, i64], [dlen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
+                        'if',
+                        ['!=', ['and', ['or', ow, ww], 7], 0],
+                        [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    ],
                     [
                         'let-mv',
-                        [[sbase, i64], [slen, i64]],
-                        [call, "rt_mut_bytes_src_resolve", src],
+                        [[base, i64], [blen, i64]],
+                        [call, "rt_mut_bytes_resolve", v],
                         [
                             'let',
-                            [[doff, i64, [sar, dw, 3]], [soff, i64, [sar, sw, 3]], [cnt, i64, [sar, cw, 3]]],
+                            [[off, i64, [sar, ow, 3]], [wv, i64, [sar, ww, 3]]],
                             [
                                 'if',
                                 [
                                     'or',
-                                    ['<', doff, 0],
-                                    ['<', soff, 0],
-                                    ['<', cnt, 0],
-                                    ['u>', doff, dlen],
-                                    ['u>', cnt, ['-', dlen, doff]],
-                                    ['u>', soff, slen],
-                                    ['u>', cnt, ['-', slen, soff]]
+                                    ['<', off, 0],
+                                    ['<', blen, '__sz__'],
+                                    ['u>', off, ['-', blen, '__sz__']],
+                                    ['u>', wv, '__max__']
                                 ],
                                 [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
                             ],
+                            [store, '__ty__', ['i64->ptr', ['+', base, off]], 0, [trunc, '__ty__', wv]],
+                            [ret, v]
+                        ]
+                    ]
+                ]
+            ],
+            ['__nm__', '__sz__', '__max__', '__ty__'],
+            [
+                [routine, "rt_mut_bytes_set_u8", 1, 255, i8],
+                [routine, "rt_mut_bytes_set_u16", 2, 65535, i16],
+                [routine, "rt_mut_bytes_set_u32", 4, 4294967295, i32]
+            ],
+            nil
+        ),
+        [
+            [
+                routine,
+                "rt_mut_bytes_set_i64",
+                [[v, val], [off_v, val], [wv_v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[ow, i64, ['val->i64', off_v]]],
+                    ['if', ['!=', ['and', ow, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                    [
+                        'let-mv',
+                        [[base, i64], [blen, i64]],
+                        [call, "rt_mut_bytes_resolve", v],
+                        [
+                            'let',
+                            [[off, i64, [sar, ow, 3]], [raw, i64, [call, "rt_val_to_raw_i64", wv_v]]],
                             [
                                 'if',
-                                ['>', cnt, 0],
-                                [
-                                    'let',
-                                    [[dp, i64, ['+', dbase, doff]], [sp, i64, ['+', sbase, soff]]],
-                                    ['if', ['==', dp, sp], [ret, v]],
-                                    [
-                                        'if',
-                                        ['and', ['u>', dp, sp], ['u<', ['-', dp, sp], cnt]],
-                                        [
-                                            'let',
-                                            [['rem', i64, cnt]],
-                                            [
-                                                while,
-                                                ['>=', 'rem', 8],
-                                                ['set!', 'rem', ['-', 'rem', 8]],
-                                                [store, i64, ['i64->ptr', ['+', dp, 'rem']], 0, [load, i64, ['i64->ptr', ['+', sp, 'rem']], 0]]
-                                            ],
-                                            [
-                                                while,
-                                                ['>', 'rem', 0],
-                                                ['set!', 'rem', ['-', 'rem', 1]],
-                                                [store, i8, ['i64->ptr', ['+', dp, 'rem']], 0, [load, i8, ['i64->ptr', ['+', sp, 'rem']], 0]]
-                                            ]
-                                        ],
-                                        [memcpy, ['i64->ptr', dp], ['i64->ptr', sp], cnt]
-                                    ]
-                                ]
+                                ['or', ['<', off, 0], ['<', blen, 8], ['u>', off, ['-', blen, 8]]],
+                                [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
                             ],
+                            [store, i64, ['i64->ptr', ['+', base, off]], 0, raw],
                             [ret, v]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_mut_bytes_fill",
+                [[v, val], [off_v, val], [cnt_v, val], [bv_v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[ow, i64, ['val->i64', off_v]], [cw, i64, ['val->i64', cnt_v]], [bw, i64, ['val->i64', bv_v]]],
+                    [
+                        'if',
+                        ['!=', ['and', ['or', ow, ['or', cw, bw]], 7], 0],
+                        [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    ],
+                    [
+                        'let-mv',
+                        [[base, i64], [blen, i64]],
+                        [call, "rt_mut_bytes_resolve", v],
+                        [
+                            'let',
+                            [[off, i64, [sar, ow, 3]], [cnt, i64, [sar, cw, 3]], [bv, i64, [sar, bw, 3]]],
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['<', off, 0],
+                                    ['<', cnt, 0],
+                                    ['u>', off, blen],
+                                    ['u>', cnt, ['-', blen, off]],
+                                    ['u>', bv, 255]
+                                ],
+                                [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                            ],
+                            ['if', ['>', cnt, 0], [memset, ['i64->ptr', ['+', base, off]], [trunc, i8, bv], cnt]],
+                            [ret, v]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_mut_bytes_src_resolve",
+                [[src, val]],
+                '->',
+                [i64, i64],
+                [attrs, noguard],
+                [
+                    'let*',
+                    [[sw, i64, ['val->i64', src]], [tg, i64, ['and', sw, 7]]],
+                    ['if', ['==', tg, 2], [ret, ['+', ['-', sw, 2], 16], [load, i64, ['i64->ptr', ['-', sw, 2]], 8]]],
+                    [
+                        'if',
+                        ['==', tg, 5],
+                        [
+                            'let',
+                            [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', sw, 5]], 0], 248]]],
+                            ['if', ['==', sub, 248], [ret, ['+', ['-', sw, 5], 16], [load, i64, ['i64->ptr', ['-', sw, 5]], 8]]],
+                            ['if', ['==', sub, 96], [tailcall, "rt_mut_bytes_resolve", src]],
+                            ['if', ['==', sub, 64], [tailcall, "rt_ext_bytes_resolve", src]]
+                        ]
+                    ],
+                    ['call-void', "rt_err_type"],
+                    [ret, 0, 0]
+                ]
+            ],
+            [
+                routine,
+                "rt_mut_bytes_copy_from",
+                [[v, val], [doff_v, val], [src, val], [soff_v, val], [cnt_v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[dw, i64, ['val->i64', doff_v]], [sw, i64, ['val->i64', soff_v]], [cw, i64, ['val->i64', cnt_v]]],
+                    [
+                        'if',
+                        ['!=', ['and', ['or', dw, ['or', sw, cw]], 7], 0],
+                        [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    ],
+                    [
+                        'let-mv',
+                        [[dbase, i64], [dlen, i64]],
+                        [call, "rt_mut_bytes_resolve", v],
+                        [
+                            'let-mv',
+                            [[sbase, i64], [slen, i64]],
+                            [call, "rt_mut_bytes_src_resolve", src],
+                            [
+                                'let',
+                                [[doff, i64, [sar, dw, 3]], [soff, i64, [sar, sw, 3]], [cnt, i64, [sar, cw, 3]]],
+                                [
+                                    'if',
+                                    [
+                                        'or',
+                                        ['<', doff, 0],
+                                        ['<', soff, 0],
+                                        ['<', cnt, 0],
+                                        ['u>', doff, dlen],
+                                        ['u>', cnt, ['-', dlen, doff]],
+                                        ['u>', soff, slen],
+                                        ['u>', cnt, ['-', slen, soff]]
+                                    ],
+                                    [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                                ],
+                                [
+                                    'if',
+                                    ['>', cnt, 0],
+                                    [
+                                        'let',
+                                        [[dp, i64, ['+', dbase, doff]], [sp, i64, ['+', sbase, soff]]],
+                                        ['if', ['==', dp, sp], [ret, v]],
+                                        [
+                                            'if',
+                                            ['and', ['u>', dp, sp], ['u<', ['-', dp, sp], cnt]],
+                                            [
+                                                'let',
+                                                [['rem', i64, cnt]],
+                                                [
+                                                    while,
+                                                    ['>=', 'rem', 8],
+                                                    ['set!', 'rem', ['-', 'rem', 8]],
+                                                    [store, i64, ['i64->ptr', ['+', dp, 'rem']], 0, [load, i64, ['i64->ptr', ['+', sp, 'rem']], 0]]
+                                                ],
+                                                [
+                                                    while,
+                                                    ['>', 'rem', 0],
+                                                    ['set!', 'rem', ['-', 'rem', 1]],
+                                                    [store, i8, ['i64->ptr', ['+', dp, 'rem']], 0, [load, i8, ['i64->ptr', ['+', sp, 'rem']], 0]]
+                                                ]
+                                            ],
+                                            [memcpy, ['i64->ptr', dp], ['i64->ptr', sp], cnt]
+                                        ]
+                                    ]
+                                ],
+                                [ret, v]
+                            ]
                         ]
                     ]
                 ]
             ]
         ]
-    ].
+    ).
 
 %% Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
 % local
