@@ -754,13 +754,30 @@
                (match r3 ((res/Ok id) (fx= id -1)) (_ nil))
                (not (css/css-matches-compiled? d root s-empty))
                (not (css/css-matches-compiled? d root s-mismatch))))))
-    (probe "html-esc-end clamps out-of-bounds end and negative start offsets cleanly"
+    (probe "html-esc-end clamps out-of-bounds end, negative end, and negative start offsets cleanly"
       (lambda () -> bool
         (and (fx= (h/html-esc-end "hello" 0 100 1) 5)
              (fx= (h/html-esc-end "hello" -1 5 1) 5)
+             (fx= (h/html-esc-end "hello" 0 -5 1) 0)
+             (fx= (h/html-esc-end "<a>" -5 -1 1) 0)
+             (fx= (h/html-esc-end "<a>" 2 -1 1) 0)
              (fx= (h/html-esc-end "<a>" -5 100 1) 0)
              (fx= (h/html-esc-end "ab&cd" 0 100 1) 2)
-             (fx= (h/html-esc-end "hello" 10 5 1) 5))))))
+             (fx= (h/html-esc-end "hello" 10 5 1) 5))))
+    (probe "html5_sanitize SWAR escape scanner handles text and attr escapes across >16B runs"
+      (lambda () -> bool
+        (let* ((nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+               (c2a (cat (bytes-byte 194) (bytes-byte 169)))
+               (inp (cat "<p title=\"0123456789abcdef&amp;&quot;&#13;" nbsp c2a "\">0123456789abcdef&amp;&lt;&gt;&#13;" nbsp c2a "</p>"))
+               (out (match (sz/html-sanitize inp) ((res/Ok s) s) ((res/Err _) ""))))
+          (equal out (cat "<p title=\"0123456789abcdef&amp;&quot;&#13;&nbsp;" c2a "\">0123456789abcdef&amp;&lt;&gt;&#13;&nbsp;" c2a "</p>")))))
+    (probe "html5_sanitize SWAR scanner escapes a quote and a decoded CR in the middle of long attr and text runs"
+      (lambda () -> bool
+        (let* ((inp "<p title='0123456789\"onmouseover=alert(1) x'>0123456789&#13;abcdefghij</p>")
+               (want "<p title=\"0123456789&quot;onmouseover=alert(1) x\">0123456789&#13;abcdefghij</p>")
+               (fast (sz/sanitize-opts-with-verify (sz/sanitize-default-opts) nil)))
+          (and (equal (match (sz/html-sanitize inp) ((res/Ok s) s) ((res/Err _) "")) want)
+               (equal (match (sz/html-sanitize-opts inp fast) ((res/Ok s) s) ((res/Err _) "")) want)))))))
 
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
