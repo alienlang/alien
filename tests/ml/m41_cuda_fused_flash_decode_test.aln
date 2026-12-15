@@ -1017,6 +1017,7 @@
       (assert-true (cat lbl " d=" (str di) " " (str ogot) " vs " (str oref)) (and (finite-p ogot) (not (f64> (f64-abs (f64- ogot oref)) tol))))
       (chk-d-list! lbl q k v go qb k0 d tkv sc cap mx inv tol (cdr ds)))))
 
+;; Verify output and LSE against the FP64 CPU reference for query heads [qi, qn) of batch b.
 (def- chk-heads-lp! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec) (gl f32-vec)
                      (b i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64) (qi i64) (qn i64)) -> bool
   (if (fx>= qi qn) t
@@ -1030,14 +1031,23 @@
            (lse-ref (f64+ mx (mp/log sm)))
            (lse-got (f32-vec-ref gl bhq))
            (ds (if (fx>= d 128) (list 0 63 64 127) (list 0 (fx- d 1)))))
-      (assert-true (cat lbl " q=" (str qi) " lse " (str lse-got) " vs " (str lse-ref))
+      (assert-true (cat lbl " b=" (str b) " q=" (str qi) " lse " (str lse-got) " vs " (str lse-ref))
                    (and (finite-p lse-got) (not (f64> (f64-abs (f64- lse-got lse-ref)) tol))))
-      (chk-d-list! (cat lbl " q=" (str qi)) q k v go qb k0 d tkv sc cap mx (f64/ 1.0 sm) tol ds)
+      (chk-d-list! (cat lbl " b=" (str b) " q=" (str qi)) q k v go qb k0 d tkv sc cap mx (f64/ 1.0 sm) tol ds)
       (chk-heads-lp! lbl q k v go gl b hq hkv d tkv sc cap tol (fx+ qi 1) qn))))
 
+;; Walk batches [bi, bn) verifying every query head [0, hq) output and LSE against the FP64 CPU reference.
+(def- chk-batches-lp! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec) (gl f32-vec)
+                       (bi i64) (bn i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64)) -> bool
+  (if (fx>= bi bn) t
+    (progn
+      (chk-heads-lp! lbl q k v go gl bi hq hkv d tkv sc cap tol 0 hq)
+      (chk-batches-lp! lbl q k v go gl (fx+ bi 1) bn hq hkv d tkv sc cap tol))))
+
+;; Verify all batches [0, bn) and all query heads [0, hq) output and LSE against the FP64 CPU reference.
 (def- chk-head-parity! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec) (gl f32-vec)
-                        (b i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64)) -> bool
-  (chk-heads-lp! lbl q k v go gl b hq hkv d tkv sc cap tol 0 (if (fx< hq 4) hq 4)))
+                        (bn i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64)) -> bool
+  (chk-batches-lp! lbl q k v go gl 0 bn hq hkv d tkv sc cap tol))
 
 (def- check-live-case! ((sess rt/RtSession) (lbl str) (c ffd/FlashDecodeCfg)) -> bool (!io !fs !net !try)
   (let* ((dt (ffd/flashdecodecfg-dt c)) (b (ffd/flashdecodecfg-batch c))
@@ -1058,7 +1068,7 @@
                                       (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
                                       hd (list hq-h hk-h hv-h hbt) nil)))
          (go (dl-dt! sess dt (at os 0))) (gl (dl-dt! sess 'f32 (at os 1))))
-    (chk-head-parity! lbl qr kr vr go gl 0 hq hkv d tkv (ffd/flashdecodecfg-scale c) (ffd/flashdecodecfg-softcap c) tol)
+    (chk-head-parity! lbl qr kr vr go gl b hq hkv d tkv (ffd/flashdecodecfg-scale c) (ffd/flashdecodecfg-softcap c) tol)
     (free-list! sess os) (free-list! sess (list hq-h hk-h hv-h hbt))
     (unwrap "pf" (ffd/ffd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
     (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
@@ -1113,7 +1123,7 @@
                                       (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
                                       hd (list hq-h hk-h hv-h hbt) nil)))
          (go (dl-dt! sess dt (at os 0))) (gl (dl-dt! sess 'f32 (at os 1))))
-    (chk-head-parity! lbl qr k0 v0 go gl 0 hq hkv d tkv (ffd/flashdecodecfg-scale c) (ffd/flashdecodecfg-softcap c) tol)
+    (chk-head-parity! lbl qr k0 v0 go gl b hq hkv d tkv (ffd/flashdecodecfg-scale c) (ffd/flashdecodecfg-softcap c) tol)
     (free-list! sess os) (free-list! sess (list hq-h hk-h hv-h hbt))
     (unwrap "pf" (ffd/ffd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
     (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
@@ -1224,7 +1234,7 @@
          (_c11 (check-odd-tile-ninf! sess "bf16_odd48_ninf_s1" 'bf16 48 nil))
          (_c12 (check-odd-tile-ninf! sess "f16_odd48_ninf_s1" 'f16 48 nil))
          (_c13 (check-odd-tile-ninf! sess "bf16_odd48_ninf_paged16_s1" 'bf16 48 t))
-         (_p2a (print "[PASS] Gate 2a: live GPU FP64 oracle parity (bf16/f16/f32, GQA 1..8, D=64..128, S=1..16, odd-tile Tkv=16/48 -Inf, paged, softcap, cgraph=0 & 1, 0 leaks)\n"))
+         (_p2a (print "[PASS] Gate 2a: live GPU FP64 CPU-ref parity (all batches & all query heads output+LSE, bf16/f16/f32, GQA 1..8, D=64..128, S=1..16, odd-tile Tkv=16/48 -Inf, paged, softcap, cgraph=0 & 1, 0 leaks)\n"))
          (_2b (run-gate-2b! sess)))
     (rt/rt-stop sess)
     t))
