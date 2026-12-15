@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 112 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -409,7 +409,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-// local
 [[nodiscard]] AlVal xa_r5x_vmem(auto acc, auto mmmmm, auto l, auto pp, auto opc, auto reg, auto base, auto disp) {
   const auto r_inv = ((reg >= int64_t{8}) ? int64_t{0} : int64_t{128});
   const auto b_inv = ((base >= int64_t{8}) ? int64_t{0} : int64_t{32});
@@ -1911,6 +1910,95 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
+[[nodiscard]] AlVal xa_r5x_rgba16_st(auto acc) {
+  return xa_asm(
+    xa_r5x_vex(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vex(
+                xa_r5x_vex(
+                  xa_r5x_vex(
+                    acc,
+                    int64_t{1},
+                    int64_t{0},
+                    int64_t{1},
+                    int64_t{3},
+                    int64_t{103},
+                    int64_t{3},
+                    int64_t{5},
+                    int64_t{-1}
+                  ),
+                  int64_t{1},
+                  int64_t{0},
+                  int64_t{1},
+                  int64_t{4},
+                  int64_t{103},
+                  int64_t{4},
+                  int64_t{14},
+                  int64_t{-1}
+                ),
+                int64_t{1},
+                int64_t{0},
+                int64_t{1},
+                int64_t{3},
+                int64_t{96},
+                int64_t{6},
+                int64_t{4},
+                int64_t{-1}
+              ),
+              int64_t{1},
+              int64_t{0},
+              int64_t{1},
+              int64_t{3},
+              int64_t{104},
+              int64_t{7},
+              int64_t{4},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{1},
+            int64_t{6},
+            int64_t{97},
+            int64_t{1},
+            int64_t{7},
+            int64_t{-1}
+          ),
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          int64_t{6},
+          int64_t{105},
+          int64_t{2},
+          int64_t{7},
+          int64_t{-1}
+        ),
+        int64_t{3},
+        int64_t{0},
+        int64_t{1},
+        int64_t{1},
+        int64_t{70},
+        int64_t{3},
+        int64_t{2},
+        int64_t{32}
+      ),
+      int64_t{3},
+      int64_t{0},
+      int64_t{1},
+      int64_t{1},
+      int64_t{70},
+      int64_t{4},
+      int64_t{2},
+      int64_t{49}
+    ),
+    vmovdqu_my(int64_t{6}, int64_t{0}, int64_t{3}),
+    vmovdqu_my(int64_t{6}, int64_t{32}, int64_t{4})
+  );
+}
+
 /// Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
 // local
 [[nodiscard]] AlVal xa_r5x_vp8_fancy_onto(auto acc) {
@@ -2333,91 +2421,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     int64_t{5},
     int64_t{6}
   );
-  const auto vf7 = xa_r5x_vex(
-    xa_r5x_vex(
-      xa_r5x_vex(
-        xa_r5x_vex(
-          xa_r5x_vex(
-            xa_r5x_vex(
-              xa_r5x_vex(
-                xa_r5x_vex(
-                  vf6,
-                  int64_t{1},
-                  int64_t{0},
-                  int64_t{1},
-                  int64_t{3},
-                  int64_t{103},
-                  int64_t{3},
-                  int64_t{5},
-                  int64_t{-1}
-                ),
-                int64_t{1},
-                int64_t{0},
-                int64_t{1},
-                int64_t{4},
-                int64_t{103},
-                int64_t{4},
-                int64_t{14},
-                int64_t{-1}
-              ),
-              int64_t{1},
-              int64_t{0},
-              int64_t{1},
-              int64_t{3},
-              int64_t{96},
-              int64_t{6},
-              int64_t{4},
-              int64_t{-1}
-            ),
-            int64_t{1},
-            int64_t{0},
-            int64_t{1},
-            int64_t{3},
-            int64_t{104},
-            int64_t{7},
-            int64_t{4},
-            int64_t{-1}
-          ),
-          int64_t{1},
-          int64_t{0},
-          int64_t{1},
-          int64_t{6},
-          int64_t{97},
-          int64_t{1},
-          int64_t{7},
-          int64_t{-1}
-        ),
-        int64_t{1},
-        int64_t{0},
-        int64_t{1},
-        int64_t{6},
-        int64_t{105},
-        int64_t{2},
-        int64_t{7},
-        int64_t{-1}
-      ),
-      int64_t{3},
-      int64_t{0},
-      int64_t{1},
-      int64_t{1},
-      int64_t{70},
-      int64_t{3},
-      int64_t{2},
-      int64_t{32}
-    ),
-    int64_t{3},
-    int64_t{0},
-    int64_t{1},
-    int64_t{1},
-    int64_t{70},
-    int64_t{4},
-    int64_t{2},
-    int64_t{49}
-  );
+  const auto vf7 = xa_r5x_rgba16_st(vf6);
   return xa_asm(
     vf7,
-    vmovdqu_my(int64_t{6}, int64_t{0}, int64_t{3}),
-    vmovdqu_my(int64_t{6}, int64_t{32}, int64_t{4}),
     add_ri(int64_t{2}, int64_t{16}),
     add_ri(int64_t{1}, int64_t{8}),
     add_ri(int64_t{10}, int64_t{8}),
@@ -2910,7 +2916,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     vzeroupper(),
     jmp(int64_t{29})
   );
-  const auto vf7 = xa_r5x_vp8_fancy_onto(v10);
+  const auto vf7 = xa_r5x_nv12_onto(xa_r5x_vp8_fancy_onto(v10));
   const auto c0 = xa_asm(
     vf7,
     label("Lr5c_ycc"),
@@ -2923,6 +2929,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     cmp_ri(int64_t{9}, int64_t{5}),
     jcc("e", "Lr5c_vp8_yuv"),
     label("Lr5c_ycc_chk"),
+    cmp_ri(int64_t{9}, int64_t{13}),
+    jcc("e", "Lr5c_nv12"),
     cmp_ri(int64_t{9}, int64_t{5}),
     jcc("e", "Lr5c_vp8_fancy"),
     cmp_ri(int64_t{9}, int64_t{14}),
@@ -4248,7 +4256,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8).
-// local
 [[nodiscard]] AlVal xa_r5x_vex(auto acc, auto mmmmm, auto w, auto l, auto vvvv, auto opc, auto reg, auto rm, auto imm) {
   const auto r_inv = ((reg >= int64_t{8}) ? int64_t{0} : int64_t{128});
   const auto b_inv = ((rm >= int64_t{8}) ? int64_t{0} : int64_t{32});
@@ -4262,7 +4269,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
-// local
 [[nodiscard]] AlVal xa_r5x_st32s(auto acc, auto tmp, auto off, auto ws) {
   if (al_is_null(ws)) {
     return acc;
@@ -15793,7 +15799,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`.
-// local
 [[nodiscard]] AlVal xa_r5x_vsplat32(auto acc, auto ymm, auto tmp, auto imm) {
   const auto a0 = xa_asm(acc, mov_ri(tmp, imm));
   const auto a1 = xa_r5x_vex(

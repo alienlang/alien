@@ -57,7 +57,7 @@
   (xa-asm (xa-r5x-st16 acc base 0 0) (shr-ri 0 16) (mov-mr8 base 2 0)))
 
 ;; Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-(def- xa-r5x-vmem (acc mmmmm l pp opc reg base disp)
+(def xa-r5x-vmem (acc mmmmm l pp opc reg base disp)
   (let* ((r-inv (if (>= reg 8) 0 128))
          (b-inv (if (>= base 8) 0 32))
          (b1 (+ r-inv 64 b-inv mmmmm))
@@ -146,6 +146,13 @@
          (a8 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a7 1 0 1 6 253 6 5 -1) 1 0 1 6 253 6 4 -1) 1 0 1 6 113 2 6 4)))
     (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a8 1 0 1 7 97 3 6 -1) 1 0 1 7 105 4 6 -1) 3 0 1 3 70 1 4 32) 3 0 1 3 70 2 4 49)))
 
+;; Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
+(def xa-r5x-rgba16-st (acc)
+  (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex acc
+    1 0 1 3 103 3 5 -1) 1 0 1 4 103 4 14 -1) 1 0 1 3 96 6 4 -1) 1 0 1 3 104 7 4 -1)
+    1 0 1 6 97 1 7 -1) 1 0 1 6 105 2 7 -1) 3 0 1 1 70 3 2 32) 3 0 1 1 70 4 2 49)
+    (vmovdqu-my 6 0 3) (vmovdqu-my 6 32 4)))
+
 ;; Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
 (def- xa-r5x-vp8-fancy-onto (acc)
   (let* ((vf0 (xa-asm acc (label "Lr5c_vp8_fancy") (push 3) (push 12) (push 13) (push 14) (sub-ri 4 136) (mov-mr 4 96 11)
@@ -190,13 +197,9 @@
          ;; B = (vpaddsw(y0, vpmulhuw(U<<8, ymm15=33050) - 17685) >> 6) -> ymm5 (only 1 stack load!).
          (vf6 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-asm vf5 (vmovdqu-ym 7 4 64))
                 1 0 1 1 228 5 15 -1) 1 0 1 5 249 5 7 -1) 1 0 1 0 237 5 5 -1) 1 0 1 5 113 4 5 6))
-         ;; 256-bit AVX2 pack+interleave+2x32B store: ymm3=[R,B], ymm4=[G,255] -> 2x vperm2i128 -> 64B in 10 ops!
-         (vf7 (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex vf6
-                1 0 1 3 103 3 5 -1) 1 0 1 4 103 4 14 -1)
-                1 0 1 3 96 6 4 -1) 1 0 1 3 104 7 4 -1)
-                1 0 1 6 97 1 7 -1) 1 0 1 6 105 2 7 -1)
-                3 0 1 1 70 3 2 32) 3 0 1 1 70 4 2 49)))
-    (xa-asm vf7 (vmovdqu-my 6 0 3) (vmovdqu-my 6 32 4)
+         ;; 256-bit AVX2 pack+interleave+2x32B store -> 64B in 10 ops!
+         (vf7 (xa-r5x-rgba16-st vf6)))
+    (xa-asm vf7
       (add-ri 2 16) (add-ri 1 8) (add-ri 10 8) (add-ri 12 8) (add-ri 13 8) (add-ri 6 64)
       (sub-ri 11 16) (jcc "e" "Lr5c_vf_ok")
       (cmp-ri 7 3) (jcc "ne" "Lr5c_vf_lp") (jmp "Lr5c_vf_nr")
@@ -245,14 +248,14 @@
          (v10 (xa-asm v9 (vmovdqu-my 6 0 3) (add-ri 2 8) (add-ri 1 8) (add-ri 10 8) (add-ri 6 32)
                 (sub-ri 11 8) (jcc "ne" "Lr5c_vp8_lp")
                 (mov-rm 0 4 64) (add-ri 4 72) (vzeroupper) (jmp 29)))
-         (vf7 (xa-r5x-vp8-fancy-onto v10))
-         ;; --- flt 9 (bpp 3/4) & flt 10 (bpp 3/4/5/11): IJG YCbCr->RGB24/RGBA32 & VP8 Fancy->RGBA32 ---
+         (vf7 (xa-r5x-nv12-onto (xa-r5x-vp8-fancy-onto v10)))
+         ;; --- flt 9 (bpp 3/4) & flt 10 (bpp 3/4/5/11/12/13/14/15): IJG YCbCr, VP8 Fancy & NV12/NV21->RGBA32 ---
          (c0 (xa-asm vf7 (label "Lr5c_ycc")
                ;; Defense-in-depth: require AVX2 (mode == 2 in low 4 bits of r11) and valid bpp before touching YMM.
                (mov-rr 0 11) (and-ri 0 15) (cmp-ri 0 2) (jcc "ne" 28)
                (cmp-ri 7 9) (jcc "ne" "Lr5c_ycc_chk")
                (cmp-ri 9 5) (jcc "e" "Lr5c_vp8_yuv")
-               (label "Lr5c_ycc_chk")
+               (label "Lr5c_ycc_chk") (cmp-ri 9 13) (jcc "e" "Lr5c_nv12")
                (cmp-ri 9 5) (jcc "e" "Lr5c_vp8_fancy") (cmp-ri 9 14) (jcc "e" "Lr5c_vp8_fancy") (cmp-ri 9 15) (jcc "e" "Lr5c_vp8_fancy")
                (cmp-ri 9 3) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 4) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 11) (jcc "e" "Lr5c_ycc_ok") (cmp-ri 9 12) (jcc "ne" 28)
                (label "Lr5c_ycc_ok")
@@ -446,7 +449,7 @@
       (sub-ri 11 8) (jcc "ne" "Lr5c_rgb420_lp")
       (mov-rr 0 14) (vzeroupper) (add-ri 4 216) (pop 14) (pop 13) (pop 12) (pop 3) (jmp 29))))
 ;; Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8).
-(def- xa-r5x-vex (acc mmmmm w l vvvv opc reg rm imm)
+(def xa-r5x-vex (acc mmmmm w l vvvv opc reg rm imm)
   (let* ((r-inv (if (>= reg 8) 0 128))
          (b-inv (if (>= rm 8) 0 32))
          (b1 (+ r-inv 64 b-inv mmmmm))
@@ -455,7 +458,7 @@
     (xa-r5x-raw acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
 
 ;; Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
-(def- xa-r5x-st32s (acc tmp off ws)
+(def xa-r5x-st32s (acc tmp off ws)
   (if (null ws) acc
     (xa-r5x-st32s (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp)) tmp (+ off 4) (cdr ws))))
 
@@ -2487,7 +2490,7 @@
       (xa-r5x-pack-i32-i16 (xa-asm (xa-r5x-sse2 a0 107 0 1) (movdqu-mx 4 do 0)) src-off dst-off (+ r 1)))))
 
 ;; Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`.
-(def- xa-r5x-vsplat32 (acc ymm tmp imm)
+(def xa-r5x-vsplat32 (acc ymm tmp imm)
   (let* ((a0 (xa-asm acc (mov-ri tmp imm)))
          (a1 (xa-r5x-vex a0 1 0 0 0 110 ymm tmp -1)))
     (xa-r5x-vex a1 2 0 1 0 88 ymm ymm -1)))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 85 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -8347,5 +8347,567 @@ def xa_r5x_vp8_lpf_plane_onto(acc):
         pop(5),
         mov_ri(0, 1),
         ret()
+    )
+
+# Emit AVX2 `flt 10 bpp=13` 16-pixel semi-planar NV12/NV21 -> RGBA32 (subm=(fbm>>12)&3: 0=NV12 studio, 1=NV12 full, 2=NV21 studio, 3=NV21 full).
+def xa_r5x_nv12_onto(acc):
+    a0 = xa_asm(
+        xa_r5x_vmem(
+            xa_r5x_vmem(
+                xa_r5x_st32s(
+                    xa_r5x_st32s(
+                        xa_asm(
+                            acc,
+                            label("Lr5c_nv12"),
+                            cmp_ri(7, 10),
+                            jcc("ne", 28),
+                            and_ri(8, -16),
+                            cmp_ri(8, 0),
+                            jcc("e", 28),
+                            sub_ri(4, 72),
+                            mov_rr(9, 8),
+                            mov_rr(10, 11),
+                            shr_ri(10, 4),
+                            and_ri(10, 3)
+                        ),
+                        0,
+                        0,
+                        [33685504, 101057540, 168429576, 235801612]
+                    ),
+                    0,
+                    16,
+                    [50528513, 117900549, 185272585, 252644621]
+                ),
+                1,
+                0,
+                2,
+                111,
+                6,
+                4,
+                0
+            ),
+            1,
+            0,
+            2,
+            111,
+            7,
+            4,
+            16
+        ),
+        test_ri(10, 2),
+        jcc("e", "Lr5c_nv_ns")
+    )
+    a1 = xa_asm(
+        xa_r5x_vmem(xa_r5x_vmem(a0, 1, 0, 2, 127, 7, 4, 0), 1, 0, 2, 127, 6, 4, 16),
+        label("Lr5c_nv_ns"),
+        test_ri(10, 1),
+        jcc("ne", "Lr5c_nv_fi")
+    )
+    s0 = xa_asm(
+        xa_r5x_vsplat32(
+            xa_r5x_vsplat32(
+                xa_r5x_vsplat32(
+                    xa_r5x_vsplat32(
+                        xa_r5x_vsplat32(
+                            xa_r5x_vsplat32(
+                                xa_r5x_vsplat32(
+                                    xa_r5x_vsplat32(
+                                        xa_asm(xa_r5x_vsplat32(a1, 7, 0, xa_r5x_p16(17685, 17685)), vmovdqu_my(4, 32, 7)),
+                                        8,
+                                        0,
+                                        xa_r5x_p16(19077, 19077)
+                                    ),
+                                    9,
+                                    0,
+                                    xa_r5x_p16(26149, 26149)
+                                ),
+                                10,
+                                0,
+                                xa_r5x_p16(-14234, -14234)
+                            ),
+                            11,
+                            0,
+                            xa_r5x_p16(6419, 6419)
+                        ),
+                        12,
+                        0,
+                        xa_r5x_p16(13320, 13320)
+                    ),
+                    13,
+                    0,
+                    xa_r5x_p16(8708, 8708)
+                ),
+                14,
+                0,
+                xa_r5x_p16(255, 255)
+            ),
+            15,
+            0,
+            xa_r5x_p16(33050, 33050)
+        ),
+        label("Lr5c_nv_slp")
+    )
+    s1 = xa_r5x_vex(
+        xa_r5x_vex(
+            xa_r5x_vex(
+                xa_r5x_vmem(
+                    xa_r5x_vex(
+                        xa_r5x_vex(
+                            xa_r5x_vex(
+                                xa_r5x_vmem(
+                                    xa_r5x_vex(
+                                        xa_r5x_vmem(xa_r5x_vmem(s0, 1, 0, 2, 111, 3, 1, 0), 1, 0, 2, 111, 6, 4, 0),
+                                        2,
+                                        0,
+                                        0,
+                                        3,
+                                        0,
+                                        4,
+                                        6,
+                                        -1
+                                    ),
+                                    1,
+                                    0,
+                                    2,
+                                    111,
+                                    6,
+                                    4,
+                                    16
+                                ),
+                                2,
+                                0,
+                                0,
+                                3,
+                                0,
+                                5,
+                                6,
+                                -1
+                            ),
+                            2,
+                            0,
+                            1,
+                            0,
+                            48,
+                            1,
+                            4,
+                            -1
+                        ),
+                        2,
+                        0,
+                        1,
+                        0,
+                        48,
+                        2,
+                        5,
+                        -1
+                    ),
+                    2,
+                    1,
+                    1,
+                    48,
+                    0,
+                    2,
+                    0
+                ),
+                1,
+                0,
+                1,
+                0,
+                113,
+                6,
+                0,
+                8
+            ),
+            1,
+            0,
+            1,
+            1,
+            113,
+            6,
+            1,
+            8
+        ),
+        1,
+        0,
+        1,
+        2,
+        113,
+        6,
+        2,
+        8
+    )
+    s2 = xa_r5x_vex(
+        xa_r5x_vex(
+            xa_r5x_vex(
+                xa_r5x_vex(
+                    xa_r5x_vex(
+                        xa_r5x_vex(
+                            xa_r5x_vex(
+                                xa_r5x_vex(
+                                    xa_r5x_vex(
+                                        xa_r5x_vex(xa_r5x_vex(s1, 1, 0, 1, 0, 228, 0, 8, -1), 1, 0, 1, 2, 228, 3, 9, -1),
+                                        1,
+                                        0,
+                                        1,
+                                        0,
+                                        253,
+                                        4,
+                                        10,
+                                        -1
+                                    ),
+                                    1,
+                                    0,
+                                    1,
+                                    3,
+                                    253,
+                                    3,
+                                    4,
+                                    -1
+                                ),
+                                1,
+                                0,
+                                1,
+                                3,
+                                113,
+                                4,
+                                3,
+                                6
+                            ),
+                            1,
+                            0,
+                            1,
+                            1,
+                            228,
+                            4,
+                            11,
+                            -1
+                        ),
+                        1,
+                        0,
+                        1,
+                        2,
+                        228,
+                        5,
+                        12,
+                        -1
+                    ),
+                    1,
+                    0,
+                    1,
+                    0,
+                    253,
+                    6,
+                    13,
+                    -1
+                ),
+                1,
+                0,
+                1,
+                6,
+                249,
+                6,
+                4,
+                -1
+            ),
+            1,
+            0,
+            1,
+            6,
+            249,
+            4,
+            5,
+            -1
+        ),
+        1,
+        0,
+        1,
+        4,
+        113,
+        4,
+        4,
+        6
+    )
+    s3 = xa_asm(
+        xa_r5x_rgba16_st(
+            xa_r5x_vex(
+                xa_r5x_vex(
+                    xa_r5x_vex(
+                        xa_r5x_vex(xa_asm(s2, vmovdqu_ym(7, 4, 32)), 1, 0, 1, 1, 228, 5, 15, -1),
+                        1,
+                        0,
+                        1,
+                        5,
+                        249,
+                        5,
+                        7,
+                        -1
+                    ),
+                    1,
+                    0,
+                    1,
+                    0,
+                    237,
+                    5,
+                    5,
+                    -1
+                ),
+                1,
+                0,
+                1,
+                5,
+                113,
+                4,
+                5,
+                6
+            )
+        ),
+        add_ri(2, 16),
+        add_ri(1, 16),
+        add_ri(6, 64),
+        sub_ri(9, 16),
+        jcc("ne", "Lr5c_nv_slp"),
+        jmp("Lr5c_nv_dn")
+    )
+    f0 = xa_asm(
+        xa_r5x_vmem(
+            xa_r5x_vmem(
+                xa_r5x_vsplat32(
+                    xa_r5x_vsplat32(
+                        xa_r5x_vsplat32(
+                            xa_r5x_vsplat32(
+                                xa_r5x_vsplat32(
+                                    xa_r5x_vsplat32(xa_asm(s3, label("Lr5c_nv_fi")), 8, 0, xa_r5x_p16(128, 128)),
+                                    9,
+                                    0,
+                                    16384
+                                ),
+                                10,
+                                0,
+                                xa_r5x_p16(13173, 13173)
+                            ),
+                            11,
+                            0,
+                            xa_r5x_p16(25297, 25297)
+                        ),
+                        12,
+                        0,
+                        xa_r5x_p16(-11277, -23401)
+                    ),
+                    14,
+                    0,
+                    xa_r5x_p16(255, 255)
+                ),
+                1,
+                0,
+                2,
+                111,
+                13,
+                4,
+                0
+            ),
+            1,
+            0,
+            2,
+            111,
+            15,
+            4,
+            16
+        ),
+        label("Lr5c_nv_flp")
+    )
+    f1 = xa_r5x_vex(
+        xa_r5x_vex(
+            xa_r5x_vmem(
+                xa_r5x_vex(
+                    xa_r5x_vex(
+                        xa_r5x_vex(
+                            xa_r5x_vex(xa_r5x_vmem(f0, 1, 0, 2, 111, 3, 1, 0), 2, 0, 0, 3, 0, 4, 13, -1),
+                            2,
+                            0,
+                            0,
+                            3,
+                            0,
+                            5,
+                            15,
+                            -1
+                        ),
+                        2,
+                        0,
+                        1,
+                        0,
+                        48,
+                        1,
+                        4,
+                        -1
+                    ),
+                    2,
+                    0,
+                    1,
+                    0,
+                    48,
+                    2,
+                    5,
+                    -1
+                ),
+                2,
+                1,
+                1,
+                48,
+                0,
+                2,
+                0
+            ),
+            1,
+            0,
+            1,
+            1,
+            249,
+            1,
+            8,
+            -1
+        ),
+        1,
+        0,
+        1,
+        2,
+        249,
+        2,
+        8,
+        -1
+    )
+    f2 = xa_r5x_vex(
+        xa_r5x_vex(
+            xa_r5x_vex(
+                xa_r5x_vex(
+                    xa_r5x_vex(xa_r5x_vex(f1, 2, 0, 1, 2, 11, 3, 10, -1), 1, 0, 1, 3, 253, 3, 2, -1),
+                    1,
+                    0,
+                    1,
+                    3,
+                    253,
+                    3,
+                    0,
+                    -1
+                ),
+                2,
+                0,
+                1,
+                1,
+                11,
+                5,
+                11,
+                -1
+            ),
+            1,
+            0,
+            1,
+            5,
+            253,
+            5,
+            1,
+            -1
+        ),
+        1,
+        0,
+        1,
+        5,
+        253,
+        5,
+        0,
+        -1
+    )
+    f3 = xa_r5x_vex(
+        xa_r5x_vex(
+            xa_r5x_vex(
+                xa_r5x_vex(
+                    xa_r5x_vex(
+                        xa_r5x_vex(
+                            xa_r5x_vex(
+                                xa_r5x_vex(
+                                    xa_r5x_vex(xa_r5x_vex(f2, 1, 0, 1, 1, 97, 6, 2, -1), 1, 0, 1, 1, 105, 7, 2, -1),
+                                    1,
+                                    0,
+                                    1,
+                                    6,
+                                    245,
+                                    6,
+                                    12,
+                                    -1
+                                ),
+                                1,
+                                0,
+                                1,
+                                7,
+                                245,
+                                7,
+                                12,
+                                -1
+                            ),
+                            1,
+                            0,
+                            1,
+                            6,
+                            254,
+                            6,
+                            9,
+                            -1
+                        ),
+                        1,
+                        0,
+                        1,
+                        7,
+                        254,
+                        7,
+                        9,
+                        -1
+                    ),
+                    1,
+                    0,
+                    1,
+                    6,
+                    114,
+                    4,
+                    6,
+                    15
+                ),
+                1,
+                0,
+                1,
+                7,
+                114,
+                4,
+                7,
+                15
+            ),
+            1,
+            0,
+            1,
+            6,
+            107,
+            4,
+            7,
+            -1
+        ),
+        1,
+        0,
+        1,
+        4,
+        253,
+        4,
+        0,
+        -1
+    )
+    return xa_asm(
+        xa_r5x_rgba16_st(f3),
+        add_ri(2, 16),
+        add_ri(1, 16),
+        add_ri(6, 64),
+        sub_ri(9, 16),
+        jcc("ne", "Lr5c_nv_flp"),
+        label("Lr5c_nv_dn"),
+        mov_rr(0, 8),
+        vzeroupper(),
+        add_ri(4, 72),
+        jmp(29)
     )
 
