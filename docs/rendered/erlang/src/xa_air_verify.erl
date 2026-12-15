@@ -5076,8 +5076,30 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
             false -> nil
         end
     end,
-    E0 = case ((PrivP =:= nil orelse PrivP =:= []) andalso
+    FullPrivP = (PrivP =:= true),
+    LeafAllocaP = case (PrivP =:= leaf) of
+        true ->
+            case (Opstr =:= "l.alloca") of
+                true ->
+                    case (is_list(Args) andalso Args =/= []) of
+                        true ->
+                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') of
+                                true ->
+                                    begin
+                                        N = xa_air_v_op_arg1(al_car(Args)),
+                                        (is_number(N) andalso (not is_float(N)) andalso (N >= 1) andalso (N =< 256))
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    E0 = case ((FullPrivP =:= nil orelse FullPrivP =:= []) andalso
         (FfiI2pP =:= nil orelse FfiI2pP =:= []) andalso
+        (LeafAllocaP =:= nil orelse LeafAllocaP =:= []) andalso
         (not ((OpFlags band 1024) =:= 0))) of
         true ->
             xa_air_v_push_err(
@@ -5089,7 +5111,7 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
             );
         false -> Errs
     end,
-    E1 = case al_truthy(PrivP) of
+    E1 = case al_truthy(FullPrivP) of
         true -> E0;
         false ->
             Ea = xa_air_v_check_cap_allowed(ExtraCap, FnCaps, FnName, BlkName, Src, Opstr, E0),
@@ -5177,7 +5199,7 @@ end bor RgTrap),
                     end
                 end,
                 U2 = ((((UsedEff bor Ceff) bor AttrEff) bor CallTrap) bor RecDiv),
-                E2 = case al_truthy(PrivP) of
+                E2 = case al_truthy(FullPrivP) of
                     true -> E1;
                     false ->
                         xa_air_v_check_cap_allowed(
@@ -5197,7 +5219,7 @@ end bor RgTrap),
     true -> 32;
     false -> 0
 end bor RgTrap),
-            U1 = case (al_truthy(PrivP) andalso al_truthy(HasAttrEff)) of
+            U1 = case (al_truthy(FullPrivP) andalso al_truthy(HasAttrEff)) of
                 true -> ((UsedEff bor AttrEff) bor CallTrap_1);
                 false -> (((UsedEff bor OpEff) bor AttrEff) bor CallTrap_1)
             end,
@@ -5325,10 +5347,12 @@ xa_air_v_check_caps_and_effects(Fn, ModAttrs, AllowPrivP, FnMap, Rpo, SuccsM, Rp
     FnName = xa_air_fn_name(Fn),
     Blocks = xa_air_fn_blocks(Fn),
     Nb = xa_air_v_nblks(Blocks),
-    PrivP = case al_truthy(AllowPrivP) of
-        true ->
-            xa_air_v_has_attr_p(ModAttrs, "privileged");
-        false -> nil
+    PrivP = case (AllowPrivP =:= leaf) of
+        true -> leaf;
+        false -> case (al_truthy(AllowPrivP) andalso al_truthy(xa_air_v_has_attr_p(ModAttrs, "privileged"))) of
+            true -> true;
+            false -> nil
+        end
     end,
     FnCaps = xa_air_fn_caps(Fn),
     DeclEff = begin
@@ -5546,7 +5570,19 @@ xa_air_v_verify_fn_opts2(Fn, ModAttrs, FnMap, DataMap, AllowPrivP, AllowLeafBail
                 true -> xa_air_v_check_consume_uses(Fn, RpoNum, RstackM, OrderedVars, UsesM, E10);
                 false -> E10
             end,
-            E12 = xa_air_v_check_caps_and_effects(Fn, ModAttrs, AllowPrivP, FnMap, Rpo, SuccsM, RpoNum, E11),
+            E12 = xa_air_v_check_caps_and_effects(
+                Fn,
+                ModAttrs,
+                case ((AllowPrivP =:= nil orelse AllowPrivP =:= []) andalso al_truthy(AllowLeafBailP)) of
+                    true -> leaf;
+                    false -> AllowPrivP
+                end,
+                FnMap,
+                Rpo,
+                SuccsM,
+                RpoNum,
+                E11
+            ),
             Errs_1 = lists:reverse(E12),
             [(Errs_1 =:= nil orelse Errs_1 =:= []), Errs_1]
     end.

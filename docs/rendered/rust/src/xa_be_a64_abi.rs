@@ -2237,7 +2237,9 @@ pub fn xa_be_a64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
         } else {
             let kind = nth(0, entry);
             let payload = nth(1, entry);
-            if (kind == "string") {
+            if (kind == "leaf-ro") {
+                xa_be_a64_emit(vec![sym("adr-lbl-add"), reg, payload, (if al_eq(head(nth(2, entry)), sym("str")) { 2 } else { 5 })], st)
+            } else if (kind == "string") {
                 xa_be_a64_load_const_reg(vec![sym("imm-str"), payload], reg, box_int_p, data_map, st)
             } else if (kind == "bytes") {
                 if stringp(payload) {

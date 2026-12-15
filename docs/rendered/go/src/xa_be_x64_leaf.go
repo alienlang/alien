@@ -1449,7 +1449,15 @@ func xaBeX64EmitExportCTrampsLoopOpt2(exps any, libPfx any, td any, fnLblMap any
 func xaBeX64EmitExportCTrampsTdData(exps any, libPfx any, td any, fnLblMap any, libP any, funcs any, irs any, modData any) any {
 	outP := (pairp(exps) && (!((!(td == nil)) && alTruthy(xaTgtWin64AbiP(td)))))
 	idx0 := func() any { if (alTruthy(libP) && alTruthy(xaBeX64LeafTargetP(td))) { return xaBeX64LeafIndex(funcs, irs, map[any]any{}) }; return nil }()
-	md := func() any { if (alTruthy(idx0) && pairp(modData)) { return xaBeLeafModDataPack(modData) }; return nil }()
+	md := func() any {
+		if ((idx0 == nil) || (modData == nil)) {
+			return nil
+		} else if (vecp(modData) && (alLen(modData) >= 4) && alEq(alVecRef(modData, 0), alSym("leaf-mod-data"))) {
+			return modData
+		} else {
+			return xaBeLeafModDataPack(modData)
+		}
+	}()
 	idx := func() any { if (alTruthy(idx0) && alTruthy(md)) { return alPut(idx0, alSym("xa-leaf-mod-data"), md) }; return idx0 }()
 	return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, nil)
 }

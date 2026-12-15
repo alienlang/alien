@@ -3824,6 +3824,27 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
                 else None
             )
     )(xa_air_v_get_attr(attrs, "cap"))
+    full_priv_p = al_eq(priv_p, True)
+    leaf_alloca_p = (
+        (
+            (
+                (
+                    (
+                        lambda n:
+                            (numberp(n) and (al_bool((not f64p(n))) and (al_bool((n >= 1)) and al_bool((n <= 256)))))
+                    )(xa_air_v_op_arg1(head(args)))
+                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))
+                    else None
+                )
+                if pairp(args)
+                else None
+            )
+            if al_equal(opstr, "l.alloca")
+            else None
+        )
+        if al_eq(priv_p, sym("leaf"))
+        else None
+    )
     e0 = (
         xa_air_v_push_err(
             errs,
@@ -3832,12 +3853,15 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
             src,
             ("Privileged op " + (opstr + " requires privileged module"))
         )
-        if ((priv_p is None) and (ffi_i2p_p is None) and (not al_num_eq((op_flags & 1024), 0)))
+        if ((full_priv_p is None) and
+            (ffi_i2p_p is None) and
+            (leaf_alloca_p is None) and
+            (not al_num_eq((op_flags & 1024), 0)))
         else errs
     )
     e1 = (
         e0
-        if al_truthy(priv_p)
+        if al_truthy(full_priv_p)
         else (
             lambda ea:
                 (
@@ -3900,7 +3924,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
             u2 = ((((used_eff | ceff) | attr_eff) | call_trap) | rec_div)
             e2 = (
                 e1
-                if al_truthy(priv_p)
+                if al_truthy(full_priv_p)
                 else xa_air_v_check_cap_allowed(xa_air_v_fn_eff_caps(cname, callee, fn_map), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
             )
             return cons(u2, e2)
@@ -3908,7 +3932,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
         call_trap = ((32 if al_equal(opstr, "call.rt") else 0) | rg_trap)
         u1 = (
             ((used_eff | attr_eff) | call_trap)
-            if (al_truthy(priv_p) and al_truthy(has_attr_eff))
+            if (al_truthy(full_priv_p) and al_truthy(has_attr_eff))
             else (((used_eff | op_eff) | attr_eff) | call_trap)
         )
         return cons(u1, e1)
@@ -3972,7 +3996,7 @@ def xa_air_v_check_caps_and_effects(fn, mod_attrs, allow_priv_p, fn_map, rpo, su
     fn_name = xa_air_fn_name(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
-    priv_p = (xa_air_v_has_attr_p(mod_attrs, "privileged") if al_truthy(allow_priv_p) else None)
+    priv_p = (sym("leaf") if al_eq(allow_priv_p, sym("leaf")) else (True if (al_truthy(allow_priv_p) and al_truthy(xa_air_v_has_attr_p(mod_attrs, "privileged"))) else None))
     fn_caps = xa_air_fn_caps(fn)
     decl_eff = (lambda de: (0 if (de is None) else de))(xa_air_fn_effects(fn))
     res = xa_air_v_caps_eff_blks(blocks, 0, nb, priv_p, fn_caps, fn_map, fn_name, 0, errs)
@@ -4169,7 +4193,7 @@ def xa_air_v_verify_fn_opts2(fn, mod_attrs, fn_map, data_map, allow_priv_p, allo
             if (not al_num_eq((feat_mask & 8), 0))
             else e10
         )
-        e12 = xa_air_v_check_caps_and_effects(fn, mod_attrs, allow_priv_p, fn_map, rpo, succs_m, rpo_num, e11)
+        e12 = xa_air_v_check_caps_and_effects(fn, mod_attrs, (sym("leaf") if ((allow_priv_p is None) and al_truthy(allow_leaf_bail_p)) else allow_priv_p), fn_map, rpo, succs_m, rpo_num, e11)
         errs = reverse(e12)
         return [al_bool((errs is None)), errs]
 

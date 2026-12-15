@@ -3836,8 +3836,17 @@ func xaAirVCheckOpCapsEff(_ op: Any?, _ args: Any?, _ attrs: Any?, _ src: Any?, 
                         return (Int64(sn.count) >= 11 && (stringEqAt(sn, 0, "__alien_cb_")) != nil)
                     }()) != nil)))
     }())
+    let fullPrivP = privP == true
+    let leafAllocaP = (privP == "leaf" &&
+        opstr == "l.alloca" &&
+        pairp(args) &&
+        xaAirVOpTag(args.0) == "imm-i" &&
+        ({
+            let n = xaAirVOpArg1(args.0)
+            return (numberp(n) && !f64p(n) && n >= 1 && n <= 256)
+        }()))
     let e0 = ({
-        if (privP == nil && ffiI2pP == nil && !((opFlags & 1024) == 0)) {
+        if (fullPrivP == nil && ffiI2pP == nil && leafAllocaP == nil && !((opFlags & 1024) == 0)) {
             return xaAirVPushErr(
                 errs,
                 fnName,
@@ -3850,7 +3859,7 @@ func xaAirVCheckOpCapsEff(_ op: Any?, _ args: Any?, _ attrs: Any?, _ src: Any?, 
         }
     }())
     let e1 = ({
-        if privP != nil {
+        if fullPrivP != nil {
             return e0
         } else {
             let ea = xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0)
@@ -3929,7 +3938,7 @@ func xaAirVCheckOpCapsEff(_ op: Any?, _ args: Any?, _ attrs: Any?, _ src: Any?, 
             }())
             let u2 = (((usedEff | ceff) | attrEff) | callTrap) | recDiv
             let e2 = ({
-                if privP != nil {
+                if fullPrivP != nil {
                     return e1
                 } else {
                     return xaAirVCheckCapAllowed(
@@ -3947,7 +3956,7 @@ func xaAirVCheckOpCapsEff(_ op: Any?, _ args: Any?, _ attrs: Any?, _ src: Any?, 
         }
     } else if (opstr == "call.rt" || opstr == "tailcall.rt") {
         let callTrap = ((opstr == "call.rt" ? 32 : 0)) | rgTrap
-        let u1 = ((privP != nil && hasAttrEff != nil) ? (usedEff | attrEff) | callTrap : ((usedEff | opEff) | attrEff) | callTrap)
+        let u1 = ((fullPrivP != nil && hasAttrEff != nil) ? (usedEff | attrEff) | callTrap : ((usedEff | opEff) | attrEff) | callTrap)
         return (u1, e1)
     } else if (opstr == "call.clo" || opstr == "h.mv.call") {
         return (((usedEff | opEff) | attrEff) | 32, e1)
@@ -4058,7 +4067,15 @@ func xaAirVCheckCapsAndEffects(_ fn: Any?, _ modAttrs: Any?, _ allowPrivP: Any?,
     let fnName = xaAirFnName(fn)
     let blocks = xaAirFnBlocks(fn)
     let nb = xaAirVNblks(blocks)
-    let privP = (allowPrivP != nil && (xaAirVHasAttrP(modAttrs, "privileged")) != nil)
+    let privP = ({
+        if allowPrivP == "leaf" {
+            return "leaf"
+        } else if (allowPrivP != nil && (xaAirVHasAttrP(modAttrs, "privileged")) != nil) {
+            return true
+        } else {
+            return nil
+        }
+    }())
     let fnCaps = xaAirFnCaps(fn)
     let declEff = ({
         let de = xaAirFnEffects(fn)
@@ -4221,7 +4238,16 @@ func xaAirVVerifyFnOpts2(_ fn: Any?, _ modAttrs: Any?, _ fnMap: Any?, _ dataMap:
             e9
         )
         let e11 = (!((featMask & 8) == 0) ? xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10) : e10)
-        let e12 = xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11)
+        let e12 = xaAirVCheckCapsAndEffects(
+            fn,
+            modAttrs,
+            ((allowPrivP == nil && allowLeafBailP != nil) ? "leaf" : allowPrivP),
+            fnMap,
+            rpo,
+            succsM,
+            rpoNum,
+            e11
+        )
         let errs = reverse(e12)
         return [errs == nil, errs]
     }

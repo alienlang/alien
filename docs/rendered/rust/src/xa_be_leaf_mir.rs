@@ -33,6 +33,7 @@ pub fn xa_be_x64_leaf_flags_may_write_p(ins: Val) -> Val {
                 3,
                 4,
                 14,
+                15,
                 16,
                 38,
                 39,
@@ -143,6 +144,7 @@ pub fn xa_be_a64_leaf_nzcv_may_write_p(ins: Val) -> Val {
                 sym("csinv"),
                 sym("csneg"),
                 sym("cset"),
+                sym("adr-lbl-add"),
                 sym("ldr-x"),
                 sym("str-x"),
                 sym("ldr-w"),
@@ -306,6 +308,7 @@ pub fn xa_be_x64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Va
                     12,
                     13,
                     14,
+                    15,
                     21,
                     22,
                     23,
@@ -506,7 +509,8 @@ pub fn xa_be_a64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Va
                     sym("csinc"),
                     sym("csinv"),
                     sym("csneg"),
-                    sym("cset")
+                    sym("cset"),
+                    sym("adr-lbl-add")
                 ]
             ),
             || al_or(
@@ -739,121 +743,39 @@ pub fn xa_be_leaf_x64_touches_fp_sp_p(ins: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!numberp(op)) {
         true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![9, 18, 19, 20, 59, 182]))) {
-        true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            0,
-            5,
-            6,
-            7,
-            8,
-            21,
-            51,
-            52,
-            83,
-            86,
-            87,
-            88,
-            89,
-            90,
-            91,
-            94,
-            116,
-            117,
-            152,
-            168,
-            184,
-            185,
-            191,
-            267,
-            195
-        ]
-    ))) {
-        None
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            4,
-            10,
-            11,
-            12,
-            13,
-            16,
-            31,
-            32,
-            33,
-            34,
-            35,
-            36,
-            57,
-            58,
-            61,
-            62,
-            63,
-            64,
-            65,
-            66,
-            67,
-            80,
-            96,
-            115,
-            137,
-            138,
-            141,
-            142,
-            183,
-            207,
-            266
-        ]
-    ))) {
-        xa_be_leaf_x64_fp_sp_p(nth(1, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![79, 92, 95, 114, 140]))) {
-        xa_be_leaf_x64_fp_sp_p(nth(2, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            1,
-            2,
-            14,
-            22,
-            23,
-            24,
-            25,
-            26,
-            27,
-            28,
-            29,
-            30,
-            37,
-            38,
-            56,
-            69,
-            77,
-            78,
-            135,
-            139,
-            143,
-            163,
-            189,
-            245,
-            261,
-            263
-        ]
-    ))) {
-        al_or(xa_be_leaf_x64_fp_sp_p(nth(1, ins)), || xa_be_leaf_x64_fp_sp_p(nth(2, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![3, 39, 136, 144]))) {
-        al_or(xa_be_leaf_x64_fp_sp_p(nth(1, ins)), || xa_be_leaf_x64_fp_sp_p(nth(3, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![76, 145, 196, 197]))) {
-        al_or(xa_be_leaf_x64_fp_sp_p(nth(2, ins)), || xa_be_leaf_x64_fp_sp_p(nth(3, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![40, 41, 42, 43, 44, 45, 120, 148, 187, 188, 246, 247, 248]))) {
-        al_or(
-            xa_be_leaf_x64_fp_sp_p(nth(1, ins)),
-            || al_or(xa_be_leaf_x64_fp_sp_p(nth(2, ins)), || xa_be_leaf_x64_fp_sp_p(nth(3, ins)))
-        )
     } else {
-        al_or(xa_be_x64_leaf_in_p(4, tail(ins)), || xa_be_x64_leaf_in_p(5, tail(ins)))
+        match op {
+            9 | 18 | 19 | 20 | 59 | 182 => {
+                true
+            }
+            0 | 5 | 6 | 7 | 8 | 21 | 51 | 52 | 83 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 116 | 117 | 152 | 168 | 184 | 185 | 191 | 267 | 195 => {
+                None
+            }
+            4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 80 | 96 | 115 | 137 | 138 | 141 | 142 | 183 | 207 | 266 => {
+                xa_be_leaf_x64_fp_sp_p(nth(1, ins))
+            }
+            79 | 92 | 95 | 114 | 140 => {
+                xa_be_leaf_x64_fp_sp_p(nth(2, ins))
+            }
+            1 | 2 | 14 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 38 | 56 | 69 | 77 | 78 | 135 | 139 | 143 | 163 | 189 | 245 | 261 | 263 => {
+                al_or(xa_be_leaf_x64_fp_sp_p(nth(1, ins)), || xa_be_leaf_x64_fp_sp_p(nth(2, ins)))
+            }
+            3 | 39 | 136 | 144 => {
+                al_or(xa_be_leaf_x64_fp_sp_p(nth(1, ins)), || xa_be_leaf_x64_fp_sp_p(nth(3, ins)))
+            }
+            76 | 145 | 196 | 197 => {
+                al_or(xa_be_leaf_x64_fp_sp_p(nth(2, ins)), || xa_be_leaf_x64_fp_sp_p(nth(3, ins)))
+            }
+            40 | 41 | 42 | 43 | 44 | 45 | 120 | 148 | 187 | 188 | 246 | 247 | 248 => {
+                al_or(
+                    xa_be_leaf_x64_fp_sp_p(nth(1, ins)),
+                    || al_or(xa_be_leaf_x64_fp_sp_p(nth(2, ins)), || xa_be_leaf_x64_fp_sp_p(nth(3, ins)))
+                )
+            }
+            _ => {
+                al_or(xa_be_x64_leaf_in_p(4, tail(ins)), || xa_be_x64_leaf_in_p(5, tail(ins)))
+            }
+        }
     }
 }
 
@@ -873,248 +795,64 @@ pub fn xa_be_leaf_a64_touches_fp_sp_p(ins: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!symbolp(op)) {
         true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("bl"), sym("blr")]))) {
-        true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("lbl"),
-            sym("nop"),
-            sym("ret"),
-            sym("b"),
-            sym("bcond"),
-            sym("fadd-d"),
-            sym("fsub-d"),
-            sym("fmul-d"),
-            sym("fdiv-d"),
-            sym("fsqrt-d"),
-            sym("frintm-d"),
-            sym("frintp-d"),
-            sym("frintz-d"),
-            sym("fmov-dd"),
-            sym("fcvt-ds"),
-            sym("fcvt-sd"),
-            sym("fmadd-d"),
-            sym("fmsub-d"),
-            sym("fcmp-d"),
-            sym("fcsel-d"),
-            sym("v-movi0"),
-            sym("fmov-di")
-        ]
-    ))) {
-        None
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("cbz"),
-            sym("cbnz"),
-            sym("tbz"),
-            sym("tbnz"),
-            sym("cmp-i"),
-            sym("cmn-i"),
-            sym("cmp-i12"),
-            sym("cmn-i12"),
-            sym("tst-bm"),
-            sym("tst-bm0"),
-            sym("movz"),
-            sym("movn"),
-            sym("movk"),
-            sym("cset"),
-            sym("adr-ldr-x"),
-            sym("fmov-xd")
-        ]
-    ))) {
-        xa_be_leaf_a64_fp_sp_p(nth(1, ins))
-    } else if al_eq(op, sym("ccmp-i")) {
-        xa_be_leaf_a64_fp_p(nth(1, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("fmov-dx"), sym("scvtf-dx")]))) {
-        xa_be_leaf_a64_fp_p(nth(2, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("mov-rr"),
-            sym("neg-r"),
-            sym("mvn-r"),
-            sym("clz"),
-            sym("rbit"),
-            sym("rev"),
-            sym("rev32"),
-            sym("add-i"),
-            sym("sub-i"),
-            sym("add-i12"),
-            sym("sub-i12"),
-            sym("ror-i32"),
-            sym("ror-i64"),
-            sym("ubfm"),
-            sym("sbfm"),
-            sym("adds-i"),
-            sym("subs-i"),
-            sym("adds-i12"),
-            sym("subs-i12")
-        ]
-    ))) {
-        al_or(xa_be_leaf_a64_fp_sp_p(nth(1, ins)), || xa_be_leaf_a64_fp_sp_p(nth(2, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![sym("and-bm"), sym("orr-bm"), sym("eor-bm"), sym("and-bm0"), sym("orr-bm0"), sym("eor-bm0")]
-    ))) {
-        al_or(xa_be_leaf_a64_fp_sp_p(nth(1, ins)), || xa_be_leaf_a64_fp_p(nth(2, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("cmp-r"),
-            sym("cmp-r-asr63"),
-            sym("tst-r"),
-            sym("cmp-r-lsl"),
-            sym("cmp-r-lsr"),
-            sym("cmp-r-asr"),
-            sym("tst-r-lsl"),
-            sym("tst-r-lsr"),
-            sym("tst-r-asr")
-        ]
-    ))) {
-        al_or(xa_be_leaf_a64_fp_p(nth(1, ins)), || xa_be_leaf_a64_fp_p(nth(2, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("add-r"),
-            sym("sub-r"),
-            sym("and-r"),
-            sym("bic-r"),
-            sym("orr-r"),
-            sym("orn-r"),
-            sym("eor-r"),
-            sym("mul"),
-            sym("smulh"),
-            sym("umulh"),
-            sym("lslv"),
-            sym("lsrv"),
-            sym("asrv"),
-            sym("rorv"),
-            sym("rorv32"),
-            sym("sdiv"),
-            sym("udiv"),
-            sym("add-r-lsl"),
-            sym("add-r-lsr"),
-            sym("add-r-asr"),
-            sym("sub-r-lsl"),
-            sym("sub-r-lsr"),
-            sym("sub-r-asr"),
-            sym("and-r-lsl"),
-            sym("and-r-lsr"),
-            sym("and-r-asr"),
-            sym("orr-r-lsl"),
-            sym("orr-r-lsr"),
-            sym("orr-r-asr"),
-            sym("eor-r-lsl"),
-            sym("eor-r-lsr"),
-            sym("eor-r-asr"),
-            sym("adds-r"),
-            sym("subs-r"),
-            sym("csel"),
-            sym("csinc"),
-            sym("csinv"),
-            sym("csneg")
-        ]
-    ))) {
-        al_or(
-            xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
-            || al_or(xa_be_leaf_a64_fp_p(nth(2, ins)), || xa_be_leaf_a64_fp_p(nth(3, ins)))
-        )
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("madd"), sym("msub")]))) {
-        al_or(
-            xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
-            || al_or(
-                xa_be_leaf_a64_fp_p(nth(2, ins)),
-                || al_or(xa_be_leaf_a64_fp_p(nth(3, ins)), || xa_be_leaf_a64_fp_p(nth(4, ins)))
-            )
-        )
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("ldr-x"),
-            sym("ldr-w"),
-            sym("ldrsw-x"),
-            sym("ldr-h"),
-            sym("ldrsh-x"),
-            sym("ldr-b"),
-            sym("ldrsb-x"),
-            sym("ldur-x"),
-            sym("ldur-w"),
-            sym("ldursw-x"),
-            sym("ldur-h"),
-            sym("ldursh-x"),
-            sym("ldur-b"),
-            sym("ldursb-x")
-        ]
-    ))) {
-        al_or(xa_be_leaf_a64_fp_sp_p(nth(1, ins)), || xa_be_leaf_a64_fp_sp_p(nth(2, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("str-x"),
-            sym("str-w"),
-            sym("str-h"),
-            sym("str-b"),
-            sym("stur-x"),
-            sym("stur-w"),
-            sym("stur-h"),
-            sym("stur-b")
-        ]
-    ))) {
-        al_or(xa_be_leaf_a64_fp_p(nth(1, ins)), || xa_be_leaf_a64_fp_sp_p(nth(2, ins)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("ldr-d"),
-            sym("ldr-s"),
-            sym("ldur-d"),
-            sym("ldur-s"),
-            sym("str-d"),
-            sym("str-s"),
-            sym("stur-d"),
-            sym("stur-s")
-        ]
-    ))) {
-        xa_be_leaf_a64_fp_sp_p(nth(2, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("ldr-rx"),
-            sym("ldr-rw"),
-            sym("ldr-rh"),
-            sym("ldr-rb"),
-            sym("ldrsw-rx"),
-            sym("ldrsh-rx"),
-            sym("ldrsb-rx")
-        ]
-    ))) {
-        al_or(
-            xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
-            || al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
-        )
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("str-rx"), sym("str-rw"), sym("str-rh"), sym("str-rb")]))) {
-        al_or(
-            xa_be_leaf_a64_fp_p(nth(1, ins)),
-            || al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
-        )
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldr-rd"), sym("ldr-rs"), sym("str-rd"), sym("str-rs")]))) {
-        al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
-    } else if al_eq(op, sym("ldp-off")) {
-        al_or(
-            xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
-            || al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
-        )
-    } else if al_eq(op, sym("stp-off")) {
-        al_or(
-            xa_be_leaf_a64_fp_p(nth(1, ins)),
-            || al_or(xa_be_leaf_a64_fp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
-        )
     } else {
-        al_or(
-            xa_be_x64_leaf_in_p(29, tail(ins)),
-            || al_or(xa_be_x64_leaf_in_p(30, tail(ins)), || xa_be_x64_leaf_in_p(31, tail(ins)))
-        )
+        let __xar_case_k = op;
+        if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") {
+            true
+        } else if __xar_case_k == sym("lbl") || __xar_case_k == sym("nop") || __xar_case_k == sym("ret") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("frintm-d") || __xar_case_k == sym("frintp-d") || __xar_case_k == sym("frintz-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("fmov-di") {
+            None
+        } else if __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("fmov-xd") {
+            xa_be_leaf_a64_fp_sp_p(nth(1, ins))
+        } else if __xar_case_k == sym("ccmp-i") {
+            xa_be_leaf_a64_fp_p(nth(1, ins))
+        } else if __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") {
+            xa_be_leaf_a64_fp_p(nth(2, ins))
+        } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") {
+            al_or(xa_be_leaf_a64_fp_sp_p(nth(1, ins)), || xa_be_leaf_a64_fp_sp_p(nth(2, ins)))
+        } else if __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") {
+            al_or(xa_be_leaf_a64_fp_sp_p(nth(1, ins)), || xa_be_leaf_a64_fp_p(nth(2, ins)))
+        } else if __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") {
+            al_or(xa_be_leaf_a64_fp_p(nth(1, ins)), || xa_be_leaf_a64_fp_p(nth(2, ins)))
+        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
+            al_or(
+                xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
+                || al_or(xa_be_leaf_a64_fp_p(nth(2, ins)), || xa_be_leaf_a64_fp_p(nth(3, ins)))
+            )
+        } else if __xar_case_k == sym("madd") || __xar_case_k == sym("msub") {
+            al_or(
+                xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
+                || al_or(
+                    xa_be_leaf_a64_fp_p(nth(2, ins)),
+                    || al_or(xa_be_leaf_a64_fp_p(nth(3, ins)), || xa_be_leaf_a64_fp_p(nth(4, ins)))
+                )
+            )
+        } else if __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") {
+            al_or(xa_be_leaf_a64_fp_p(nth(1, ins)), || xa_be_leaf_a64_fp_sp_p(nth(2, ins)))
+        } else if __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") {
+            xa_be_leaf_a64_fp_sp_p(nth(2, ins))
+        } else if __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldp-off") {
+            al_or(
+                xa_be_leaf_a64_fp_sp_p(nth(1, ins)),
+                || al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
+            )
+        } else if __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") {
+            al_or(
+                xa_be_leaf_a64_fp_p(nth(1, ins)),
+                || al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
+            )
+        } else if __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") {
+            al_or(xa_be_leaf_a64_fp_sp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
+        } else if __xar_case_k == sym("stp-off") {
+            al_or(
+                xa_be_leaf_a64_fp_p(nth(1, ins)),
+                || al_or(xa_be_leaf_a64_fp_p(nth(2, ins)), || xa_be_leaf_a64_fp_sp_p(nth(3, ins)))
+            )
+        } else {
+            al_or(
+                xa_be_x64_leaf_in_p(29, tail(ins)),
+                || al_or(xa_be_x64_leaf_in_p(30, tail(ins)), || xa_be_x64_leaf_in_p(31, tail(ins)))
+            )
+        }
     }
 }
 
@@ -1240,201 +978,31 @@ pub fn xa_be_a64_leaf_reads_gpr_p(ins: Val, r: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!symbolp(op)) {
         true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("lbl"),
-            sym("nop"),
-            sym("b"),
-            sym("bcond"),
-            sym("fadd-d"),
-            sym("fsub-d"),
-            sym("fmul-d"),
-            sym("fdiv-d"),
-            sym("fsqrt-d"),
-            sym("frintm-d"),
-            sym("frintp-d"),
-            sym("frintz-d"),
-            sym("fmov-dd"),
-            sym("fcvt-ds"),
-            sym("fcvt-sd"),
-            sym("fmadd-d"),
-            sym("fmsub-d"),
-            sym("fcmp-d"),
-            sym("fcsel-d"),
-            sym("v-movi0"),
-            sym("fmov-di"),
-            sym("movz"),
-            sym("movn"),
-            sym("cset"),
-            sym("adr-ldr-x"),
-            sym("fmov-xd")
-        ]
-    ))) {
-        None
-    } else if al_eq(op, sym("ret")) {
-        (((r >= 0) && (r <= 7)) || ((r >= 19) && (r <= 30)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("movk"),
-            sym("cbz"),
-            sym("cbnz"),
-            sym("tbz"),
-            sym("tbnz"),
-            sym("cmp-i"),
-            sym("cmn-i"),
-            sym("cmp-i12"),
-            sym("cmn-i12"),
-            sym("tst-bm"),
-            sym("tst-bm0"),
-            sym("ccmp-i")
-        ]
-    ))) {
-        (nth(1, ins) == r)
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("mov-rr"),
-            sym("neg-r"),
-            sym("mvn-r"),
-            sym("clz"),
-            sym("rbit"),
-            sym("rev"),
-            sym("rev32"),
-            sym("add-i"),
-            sym("sub-i"),
-            sym("add-i12"),
-            sym("sub-i12"),
-            sym("ror-i32"),
-            sym("ror-i64"),
-            sym("ubfm"),
-            sym("sbfm"),
-            sym("and-bm"),
-            sym("orr-bm"),
-            sym("eor-bm"),
-            sym("and-bm0"),
-            sym("orr-bm0"),
-            sym("eor-bm0"),
-            sym("adds-i"),
-            sym("subs-i"),
-            sym("adds-i12"),
-            sym("subs-i12"),
-            sym("fmov-dx"),
-            sym("scvtf-dx"),
-            sym("ldr-x"),
-            sym("ldr-w"),
-            sym("ldrsw-x"),
-            sym("ldr-h"),
-            sym("ldrsh-x"),
-            sym("ldr-b"),
-            sym("ldrsb-x"),
-            sym("ldur-x"),
-            sym("ldur-w"),
-            sym("ldursw-x"),
-            sym("ldur-h"),
-            sym("ldursh-x"),
-            sym("ldur-b"),
-            sym("ldursb-x"),
-            sym("ldr-d"),
-            sym("ldr-s"),
-            sym("ldur-d"),
-            sym("ldur-s"),
-            sym("str-d"),
-            sym("str-s"),
-            sym("stur-d"),
-            sym("stur-s")
-        ]
-    ))) {
-        (nth(2, ins) == r)
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("cmp-r"),
-            sym("cmp-r-asr63"),
-            sym("tst-r"),
-            sym("cmp-r-lsl"),
-            sym("cmp-r-lsr"),
-            sym("cmp-r-asr"),
-            sym("tst-r-lsl"),
-            sym("tst-r-lsr"),
-            sym("tst-r-asr"),
-            sym("str-x"),
-            sym("str-w"),
-            sym("str-h"),
-            sym("str-b"),
-            sym("stur-x"),
-            sym("stur-w"),
-            sym("stur-h"),
-            sym("stur-b")
-        ]
-    ))) {
-        ((nth(1, ins) == r) || (nth(2, ins) == r))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            sym("add-r"),
-            sym("sub-r"),
-            sym("and-r"),
-            sym("bic-r"),
-            sym("orr-r"),
-            sym("orn-r"),
-            sym("eor-r"),
-            sym("mul"),
-            sym("smulh"),
-            sym("umulh"),
-            sym("lslv"),
-            sym("lsrv"),
-            sym("asrv"),
-            sym("rorv"),
-            sym("rorv32"),
-            sym("sdiv"),
-            sym("udiv"),
-            sym("add-r-lsl"),
-            sym("add-r-lsr"),
-            sym("add-r-asr"),
-            sym("sub-r-lsl"),
-            sym("sub-r-lsr"),
-            sym("sub-r-asr"),
-            sym("and-r-lsl"),
-            sym("and-r-lsr"),
-            sym("and-r-asr"),
-            sym("orr-r-lsl"),
-            sym("orr-r-lsr"),
-            sym("orr-r-asr"),
-            sym("eor-r-lsl"),
-            sym("eor-r-lsr"),
-            sym("eor-r-asr"),
-            sym("adds-r"),
-            sym("subs-r"),
-            sym("csel"),
-            sym("csinc"),
-            sym("csinv"),
-            sym("csneg"),
-            sym("ldr-rx"),
-            sym("ldr-rw"),
-            sym("ldr-rh"),
-            sym("ldr-rb"),
-            sym("ldrsw-rx"),
-            sym("ldrsh-rx"),
-            sym("ldrsb-rx"),
-            sym("ldr-rd"),
-            sym("ldr-rs"),
-            sym("str-rd"),
-            sym("str-rs")
-        ]
-    ))) {
-        ((nth(2, ins) == r) || (nth(3, ins) == r))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("str-rx"), sym("str-rw"), sym("str-rh"), sym("str-rb")]))) {
-        ((nth(1, ins) == r) || ((nth(2, ins) == r) || (nth(3, ins) == r)))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("madd"), sym("msub")]))) {
-        ((nth(2, ins) == r) || ((nth(3, ins) == r) || (nth(4, ins) == r)))
-    } else if al_eq(op, sym("ldp-off")) {
-        (nth(3, ins) == r)
-    } else if al_eq(op, sym("stp-off")) {
-        ((nth(1, ins) == r) || ((nth(2, ins) == r) || (nth(3, ins) == r)))
     } else {
-        true
+        let __xar_case_k = op;
+        if __xar_case_k == sym("lbl") || __xar_case_k == sym("nop") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("frintm-d") || __xar_case_k == sym("frintp-d") || __xar_case_k == sym("frintz-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("fmov-di") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("fmov-xd") {
+            None
+        } else if __xar_case_k == sym("ret") {
+            (((r >= 0) && (r <= 7)) || ((r >= 19) && (r <= 30)))
+        } else if __xar_case_k == sym("movk") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("ccmp-i") {
+            (nth(1, ins) == r)
+        } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") {
+            (nth(2, ins) == r)
+        } else if __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") {
+            ((nth(1, ins) == r) || (nth(2, ins) == r))
+        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") {
+            ((nth(2, ins) == r) || (nth(3, ins) == r))
+        } else if __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") {
+            ((nth(1, ins) == r) || ((nth(2, ins) == r) || (nth(3, ins) == r)))
+        } else if __xar_case_k == sym("madd") || __xar_case_k == sym("msub") {
+            ((nth(2, ins) == r) || ((nth(3, ins) == r) || (nth(4, ins) == r)))
+        } else if __xar_case_k == sym("ldp-off") {
+            (nth(3, ins) == r)
+        } else if __xar_case_k == sym("stp-off") {
+            ((nth(1, ins) == r) || ((nth(2, ins) == r) || (nth(3, ins) == r)))
+        } else {
+            true
+        }
     }
 }
 
@@ -1443,110 +1011,13 @@ pub fn xa_be_a64_leaf_pure_def_gpr_p(ins: Val, r: Val) -> Val {
     if pairp(ins) {
         if (!(al_truthy(&(xa_be_a64_leaf_reads_gpr_p(ins, r))))) {
             {
-                let op = head(ins);
-                if (al_eq(op, sym("ldp-off")) && ((nth(1, ins) == r) || (nth(2, ins) == r))) {
-                    true
+                let __xar_case_k = head(ins);
+                if __xar_case_k == sym("ldp-off") {
+                    ((nth(1, ins) == r) || (nth(2, ins) == r))
+                } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") {
+                    (nth(1, ins) == r)
                 } else {
-                    if al_truthy(&(xa_be_x64_leaf_in_p(
-                            op,
-                            vec![
-                                sym("movz"),
-                                sym("movn"),
-                                sym("mov-rr"),
-                                sym("neg-r"),
-                                sym("mvn-r"),
-                                sym("clz"),
-                                sym("rbit"),
-                                sym("rev"),
-                                sym("rev32"),
-                                sym("add-i"),
-                                sym("sub-i"),
-                                sym("add-i12"),
-                                sym("sub-i12"),
-                                sym("ror-i32"),
-                                sym("ror-i64"),
-                                sym("ubfm"),
-                                sym("sbfm"),
-                                sym("and-bm"),
-                                sym("orr-bm"),
-                                sym("eor-bm"),
-                                sym("and-bm0"),
-                                sym("orr-bm0"),
-                                sym("eor-bm0"),
-                                sym("add-r"),
-                                sym("sub-r"),
-                                sym("and-r"),
-                                sym("bic-r"),
-                                sym("orr-r"),
-                                sym("orn-r"),
-                                sym("eor-r"),
-                                sym("mul"),
-                                sym("smulh"),
-                                sym("umulh"),
-                                sym("lslv"),
-                                sym("lsrv"),
-                                sym("asrv"),
-                                sym("rorv"),
-                                sym("rorv32"),
-                                sym("sdiv"),
-                                sym("udiv"),
-                                sym("madd"),
-                                sym("msub"),
-                                sym("add-r-lsl"),
-                                sym("add-r-lsr"),
-                                sym("add-r-asr"),
-                                sym("sub-r-lsl"),
-                                sym("sub-r-lsr"),
-                                sym("sub-r-asr"),
-                                sym("and-r-lsl"),
-                                sym("and-r-lsr"),
-                                sym("and-r-asr"),
-                                sym("orr-r-lsl"),
-                                sym("orr-r-lsr"),
-                                sym("orr-r-asr"),
-                                sym("eor-r-lsl"),
-                                sym("eor-r-lsr"),
-                                sym("eor-r-asr"),
-                                sym("adds-r"),
-                                sym("subs-r"),
-                                sym("adds-i"),
-                                sym("subs-i"),
-                                sym("adds-i12"),
-                                sym("subs-i12"),
-                                sym("csel"),
-                                sym("csinc"),
-                                sym("csinv"),
-                                sym("csneg"),
-                                sym("cset"),
-                                sym("adr-ldr-x"),
-                                sym("fmov-xd"),
-                                sym("ldr-x"),
-                                sym("ldr-w"),
-                                sym("ldrsw-x"),
-                                sym("ldr-h"),
-                                sym("ldrsh-x"),
-                                sym("ldr-b"),
-                                sym("ldrsb-x"),
-                                sym("ldur-x"),
-                                sym("ldur-w"),
-                                sym("ldursw-x"),
-                                sym("ldur-h"),
-                                sym("ldursh-x"),
-                                sym("ldur-b"),
-                                sym("ldursb-x"),
-                                sym("ldr-rx"),
-                                sym("ldr-rw"),
-                                sym("ldr-rh"),
-                                sym("ldr-rb"),
-                                sym("ldrsw-rx"),
-                                sym("ldrsh-rx"),
-                                sym("ldrsb-rx")
-                            ]
-                        ))) {
-                        (nth(1, ins) == r)
-                    } else {
-                        None
-                    }
+                    None
                 }
             }
         } else {
@@ -1736,6 +1207,12 @@ pub fn xa_be_leaf_x64_stk_at(code: Val, i: Val, stk_desc: Val, flo: Val, fhi: Va
         } else {
             0
         }
+    } else if (al_eq(head(rm), sym("bad")) &&
+        (head(ins) == 14) &&
+        (nth(2, ins) == 5) &&
+        (!(al_truthy(&(xa_be_leaf_x64_fp_sp_p(nth(1, ins)))))) &&
+        al_truthy(&(xa_be_leaf_priv_slot_p(nth(3, ins), flo, fhi)))) {
+        0
     } else if al_eq(head(rm), sym("bad")) {
         sym("bad")
     } else if ((!numberp(tail(rm))) || (tail(rm) < 0)) {
@@ -1848,7 +1325,14 @@ pub fn xa_be_leaf_a64_stk_at(code: Val, i: Val, stk_desc: Val, flo: Val, fhi: Va
             sym("bad")
         }
     } else if rm.is_none() {
-        if al_truthy(&(xa_be_leaf_a64_touches_fp_sp_p(ins))) {
+        if (al_eq(head(ins), sym("sub-i")) &&
+            (nth(2, ins) == 29) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) > 0) &&
+            (!(al_truthy(&(xa_be_leaf_a64_fp_sp_p(nth(1, ins)))))) &&
+            al_truthy(&(xa_be_leaf_priv_slot_p(al_wrap((0 - nth(3, ins))), flo, fhi)))) {
+            0
+        } else if al_truthy(&(xa_be_leaf_a64_touches_fp_sp_p(ins))) {
             sym("bad")
         } else {
             0
@@ -2215,109 +1699,27 @@ pub fn xa_be_x64_leaf_writes_p(ins: Val, r: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!numberp(op)) {
         true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            0,
-            5,
-            6,
-            7,
-            8,
-            21,
-            51,
-            191,
-            267,
-            10,
-            13,
-            22,
-            28,
-            91,
-            3,
-            39,
-            136,
-            144,
-            142,
-            41,
-            43,
-            45,
-            188,
-            248,
-            96,
-            115
-        ]
-    ))) {
-        None
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![63, 64, 65, 66]))) {
-        ((r == 0) || (r == 2))
-    } else if (op == 52) {
-        (r == 2)
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![76, 140, 145]))) {
-        (nth(2, ins) == r)
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92]
-    ))) {
-        None
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(
-        op,
-        vec![
-            1,
-            2,
-            4,
-            11,
-            12,
-            14,
-            16,
-            23,
-            24,
-            25,
-            26,
-            27,
-            29,
-            30,
-            31,
-            32,
-            33,
-            34,
-            35,
-            36,
-            37,
-            38,
-            40,
-            42,
-            44,
-            56,
-            57,
-            58,
-            61,
-            62,
-            67,
-            69,
-            77,
-            78,
-            80,
-            120,
-            135,
-            137,
-            138,
-            139,
-            141,
-            143,
-            148,
-            163,
-            183,
-            187,
-            189,
-            207,
-            245,
-            246,
-            247,
-            266
-        ]
-    ))) {
-        (nth(1, ins) == r)
     } else {
-        true
+        match op {
+            0 | 5 | 6 | 7 | 8 | 21 | 51 | 191 | 267 | 10 | 13 | 22 | 28 | 91 | 3 | 39 | 136 | 144 | 142 | 41 | 43 | 45 | 188 | 248 | 96 | 115 | 83 | 86 | 87 | 88 | 89 | 90 | 94 | 95 | 114 | 116 | 117 | 152 | 168 | 184 | 185 | 195 | 196 | 197 | 79 | 92 => {
+                None
+            }
+            63 | 64 | 65 | 66 => {
+                ((r == 0) || (r == 2))
+            }
+            52 => {
+                (r == 2)
+            }
+            76 | 140 | 145 => {
+                (nth(2, ins) == r)
+            }
+            1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 77 | 78 | 80 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 266 => {
+                (nth(1, ins) == r)
+            }
+            _ => {
+                true
+            }
+        }
     }
 }
 

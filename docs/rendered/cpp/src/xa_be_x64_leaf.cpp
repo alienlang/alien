@@ -2079,7 +2079,17 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_td_data(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto lib_p, auto funcs, auto irs, auto mod_data) {
   const auto out_p = (al_is_pair(exps) && (!((!al_is_null(td)) && al_truthy(xa_tgt_win64_abi_p(td)))));
   const auto idx0 = al_if((al_truthy(lib_p) && al_truthy(xa_be_x64_leaf_target_p(td))), [&]() { return xa_be_x64_leaf_index(funcs, irs, AlMap{}); }, [&]() { return nullptr; });
-  const auto md = al_if((al_truthy(idx0) && al_is_pair(mod_data)), [&]() { return xa_be_leaf_mod_data_pack(mod_data); }, [&]() { return nullptr; });
+  const auto md = [&]() -> AlVal {
+    if (al_is_null(idx0) || al_is_null(mod_data)) {
+      return nullptr;
+    } else if (al_is_vec(mod_data) &&
+      (al_len(mod_data) >= int64_t{4}) &&
+      al_eq(al_at_c<0>(mod_data), al_sym("leaf-mod-data"))) {
+      return mod_data;
+    } else {
+      return xa_be_leaf_mod_data_pack(mod_data);
+    }
+  }();
   const auto idx = al_if((al_truthy(idx0) && al_truthy(md)), [&]() { return al_put(idx0, al_sym("xa-leaf-mod-data"), md); }, [&]() { return idx0; });
   return xa_be_x64_emit_export_c_tramps_loop_opt(
     exps,

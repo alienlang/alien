@@ -3942,8 +3942,32 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
         : null
     );
   })();
+  const fullPrivP = al_eq(privP, true);
+  const leafAllocaP = (
+    al_eq(privP, sym("leaf"))
+      ? (
+        al_equal(opstr, "l.alloca")
+          ? (
+            pairp(args)
+              ? (
+                al_eq(xaAirVOpTag(head(args)), sym("imm-i"))
+                  ? (() => {
+                    const n = xaAirVOpArg1(head(args));
+                    return (numberp(n) && (al_bool((!f64p(n))) && (al_bool((n >= 1n)) && al_bool((n <= 256n)))));
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
   const e0 = (
-    ((privP === null) && (ffiI2pP === null) && (!((opFlags & 1024n) === 0n)))
+    ((fullPrivP === null) &&
+      (ffiI2pP === null) &&
+      (leafAllocaP === null) &&
+      (!((opFlags & 1024n) === 0n)))
       ? xaAirVPushErr(
         errs,
         fnName,
@@ -3954,7 +3978,7 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
       : errs
   );
   const e1 = (
-    al_truthy(privP)
+    al_truthy(fullPrivP)
       ? e0
       : (() => {
         const ea = xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0);
@@ -4014,7 +4038,7 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
       })();
       const u2 = ((((usedEff | ceff) | attrEff) | callTrap) | recDiv);
       const e2 = (
-        al_truthy(privP)
+        al_truthy(fullPrivP)
           ? e1
           : xaAirVCheckCapAllowed(xaAirVFnEffCaps(cname, callee, fnMap), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), e1)
       );
@@ -4023,7 +4047,7 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
   } else if ((al_equal(opstr, "call.rt") || al_equal(opstr, "tailcall.rt"))) {
     const callTrap = ((al_equal(opstr, "call.rt") ? 32n : 0n) | rgTrap);
     const u1 = (
-      (al_truthy(privP) && al_truthy(hasAttrEff))
+      (al_truthy(fullPrivP) && al_truthy(hasAttrEff))
         ? ((usedEff | attrEff) | callTrap)
         : (((usedEff | opEff) | attrEff) | callTrap)
     );
@@ -4100,7 +4124,7 @@ export function xaAirVCheckCapsAndEffects(fn: unknown, modAttrs: unknown, allowP
   const fnName = xaAirFnName(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);
-  const privP = (al_truthy(allowPrivP) ? xaAirVHasAttrP(modAttrs, "privileged") : null);
+  const privP = (al_eq(allowPrivP, sym("leaf")) ? sym("leaf") : ((al_truthy(allowPrivP) && al_truthy(xaAirVHasAttrP(modAttrs, "privileged"))) ? true : null));
   const fnCaps = xaAirFnCaps(fn);
   const declEff = (() => {
     const de = xaAirFnEffects(fn);
@@ -4280,7 +4304,7 @@ export function xaAirVVerifyFnOpts2(fn: unknown, modAttrs: unknown, fnMap: unkno
         ? xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10)
         : e10
     );
-    const e12 = xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11);
+    const e12 = xaAirVCheckCapsAndEffects(fn, modAttrs, (((allowPrivP === null) && al_truthy(allowLeafBailP)) ? sym("leaf") : allowPrivP), fnMap, rpo, succsM, rpoNum, e11);
     const errs = reverse(e12);
     return [al_bool((errs === null)), errs];
   }
