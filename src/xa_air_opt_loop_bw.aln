@@ -2725,11 +2725,11 @@
 ;;; 6. Generalized i32 DAG Intervals & Adaptive Constant-Broadcast Hoisting
 ;;; ============================================================================
 
-;; Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+;; Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 (def- xa-air-opt-lv-bc-key (ins)
   (let ((as (xa-air-inst-args ins)))
     (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "v.broadcast") (fx= (xa-list-len as) 2)
-             (pairp (nth 1 as)) (eq (car (nth 1 as)) 'imm-i) (pairp (xa-air-inst-dsts ins))) (str (nth 1 as)) nil)))
+             (pairp (nth 1 as)) (eq (car (nth 1 as)) 'imm-i) (pairp (xa-air-inst-dsts ins))) (str as) nil)))
 
 ;; Scan `insts[i..n)` collecting constant `v.broadcast` counts in `cnt`, first instruction in `fst`, and order `ord`.
 (def- xa-air-opt-lv-bc-scan (insts (i i64) (n i64) cnt fst ord)
@@ -2744,7 +2744,7 @@
 (def- xa-air-opt-lv-bc-pick (ks cnt fst (cap i64) all-p hlist sub bm)
   (if (or (null ks) (fx<= cap 0)) (list hlist sub bm cap)
     (let* ((k (car ks)) (ins (get fst k)) (nm (nth 0 (car (xa-air-inst-dsts ins)))))
-      (if (and (not (has sub k)) (or all-p (fx>= (get cnt k) 2) (equal k "(imm-i 0)")))
+      (if (and (not (has sub k)) (or all-p (fx>= (get cnt k) 2) (equal (nth 1 (xa-air-inst-args ins)) '(imm-i 0))))
         (xa-air-opt-lv-bc-pick (cdr ks) cnt fst (fx- cap 1) all-p (cons ins hlist) (put sub k (list 'var nm)) (put bm (cat "bc:" nm) t))
         (xa-air-opt-lv-bc-pick (cdr ks) cnt fst cap all-p hlist sub bm)))))
 
