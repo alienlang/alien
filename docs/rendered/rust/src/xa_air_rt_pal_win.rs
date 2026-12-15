@@ -4922,6 +4922,68 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
     vec![
         vec![
             sym("routine"),
+            "rt_lib_tc_los_bytes",
+            vec![vec![sym("tc"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("tab"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("tc"), 0],
+                            0,
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0]
+                        ]
+                    ],
+                    vec![sym("tot"), sym("i64"), 0]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("tab"), 0], vec![sym("ret"), 0]],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("len"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tab")], 8]],
+                        vec![sym("ep"), sym("i64"), vec![sym("+"), sym("tab"), 16]],
+                        vec![sym("i"), sym("i64"), 0]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("len")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("m"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("loadx"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], sym("i"), 8, 0],
+                                        -2
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("m"), 0],
+                                vec![
+                                    sym("set!"),
+                                    sym("tot"),
+                                    vec![sym("+"), sym("tot"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 0]]
+                                ]
+                            ]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                vec![sym("ret"), sym("tot")]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_lib_trim_tc_unused",
             vec![vec![sym("tc"), sym("i64")], vec![sym("hp"), sym("i64")], vec![sym("keep_floor"), sym("i64")]],
             sym("->"),
@@ -5067,7 +5129,11 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
                         ]
                     ]
                 ],
-                vec![sym("ret"), sym("tot")]
+                vec![
+                    sym("let"),
+                    vec![vec![sym("_dr"), sym("i64"), vec![sym("call"), "rt_w1s_slab_pool_op", 2, 0, 0]]],
+                    vec![sym("ret"), sym("tot")]
+                ]
             ]
         ],
         vec![

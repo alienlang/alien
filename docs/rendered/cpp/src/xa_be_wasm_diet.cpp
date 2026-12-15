@@ -724,9 +724,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_w1s_sbin_sweep",
     sexp(sexp(al_sym("tc"), al_sym("i64"))),
     al_sym("->"),
-    nullptr,
+    sexp(al_sym("i64")),
     sexp(al_sym("attrs"), al_sym("noguard")),
-    sexp(al_sym("ret"))
+    sexp(al_sym("ret"), int64_t{0})
   ), sexp(
     al_sym("routine"),
     "rt_w1s_slab_pool_op",

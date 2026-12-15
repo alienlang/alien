@@ -4335,6 +4335,64 @@ def xa_air_rt_pal_lib_trim_routines():
     return [
         [
             sym("routine"),
+            "rt_lib_tc_los_bytes",
+            [[sym("tc"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("tab"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("=="), sym("tc"), 0],
+                            0,
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648]], 0]
+                        ]
+                    ],
+                    [sym("tot"), sym("i64"), 0]
+                ],
+                [sym("if"), [sym("=="), sym("tab"), 0], [sym("ret"), 0]],
+                [
+                    sym("let"),
+                    [
+                        [sym("len"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8]],
+                        [sym("ep"), sym("i64"), [sym("+"), sym("tab"), 16]],
+                        [sym("i"), sym("i64"), 0]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("len")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("m"),
+                                    sym("i64"),
+                                    [sym("and"), [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("i"), 8, 0], -2]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("m"), 0],
+                                [
+                                    sym("set!"),
+                                    sym("tot"),
+                                    [sym("+"), sym("tot"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0]]
+                                ]
+                            ]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), sym("tot")]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_lib_trim_tc_unused",
             [[sym("tc"), sym("i64")], [sym("hp"), sym("i64")], [sym("keep_floor"), sym("i64")]],
             sym("->"),
@@ -4444,7 +4502,11 @@ def xa_air_rt_pal_lib_trim_routines():
                         ]
                     ]
                 ],
-                [sym("ret"), sym("tot")]
+                [
+                    sym("let"),
+                    [[sym("_dr"), sym("i64"), [sym("call"), "rt_w1s_slab_pool_op", 2, 0, 0]]],
+                    [sym("ret"), sym("tot")]
+                ]
             ]
         ],
         [

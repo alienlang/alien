@@ -784,6 +784,158 @@
       (and (s/contains raw-rb "(lbl \".L1\")") (s/contains raw-rb "(lbl \".L2\")")
            (s/contains hvc-rb "(lbl \".L1\")") (s/contains hvc-rb "(lbl \".L2\")")))))
 
+;; Wave B2 AArch64 --lib export/BTBL2 shaking, deep-frame epilogue merge, and -Os non-loop direct rt_alloc guard.
+(def- os-check-wave-b2-exports ((dir str) (alien str) (nm (? str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((readelf (os-tool '("readelf" "llvm-readelf") '("/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf")))
+         (cc (os-tool '("cc" "gcc" "clang") '("/usr/bin/cc" "/usr/bin/gcc" "/usr/bin/clang")))
+         (src (cat dir "/b2_exp.aln"))
+         (o-os (cat dir "/b2_exp_os.o"))
+         (o-osg (cat dir "/b2_exp_osg.o"))
+         (o-o2 (cat dir "/b2_exp_o2.o"))
+         (x-os (cat dir "/b2_exp_x_os.o"))
+         (x-o2 (cat dir "/b2_exp_x_o2.o"))
+         (h-c (cat dir "/b2_exp_host.c"))
+         (b-os (cat dir "/b2_exp_os"))
+         (b-o2 (cat dir "/b2_exp_o2")))
+    (write-file src
+      (cat "(export f-direct f-live call-bad)\n"
+           "(def f-direct ((x i64)) -> i64 (if (fx<= x 0) 0 (fx+ x (f-direct (fx- x 1)))))\n"
+           "(def f-live ((x i64) (y i64)) -> i64 (fx+ x y))\n"
+           "(def call-bad ((flag i64)) -> i64\n"
+           "  (if (fx= flag 0) (f-direct 5)\n"
+           "    (apply (if (fx= flag 1) f-live (lambda (a b) (fx+ a b))) (list 1))))\n"
+           "(export-c \"c_call_bad\" call-bad ((flag i64)) -> i64)\n"))
+    (os-run (list alien "--lib" "-Os" "--target" "aarch64-linux" "--file" src "--out-obj" o-os))
+    (os-run (list alien "--lib" "-Os" "-g" "--target" "aarch64-linux" "--file" src "--out-obj" o-osg))
+    (os-run (list alien "--lib" "-O2" "--target" "aarch64-linux" "--file" src "--out-obj" o-o2))
+    (if (not (null nm))
+      (let* ((n-os (os-run (list nm o-os)))
+             (n-osg (os-run (list nm o-osg)))
+             (n-o2 (os-run (list nm o-o2)))
+             (xen-os (os-count-substr n-os " xen_" 0 0))
+             (xen-osg (os-count-substr n-osg " xen_" 0 0))
+             (xen-o2 (os-count-substr n-o2 " xen_" 0 0))
+             (xclo-o2 (os-count-substr n-o2 " xclo_" 0 0)))
+        (os-chk (cat "AArch64 --lib -Os (no -g) drops dead xen_* (count=" (str xen-os) ") while keeping xa_exports_table")
+          (and (fx= xen-os 0) (s/contains n-os " xa_exports_table")))
+        (os-chk (cat "AArch64 --lib -Os -g preserves xen_* for debug backtraces (count=" (str xen-osg) ")")
+          (fx>= xen-osg 3))
+        (os-chk (cat "AArch64 --lib -O2 shakes unreferenced xclo_* (xclo=" (str xclo-o2) " == 2 for f-live+lambda) while keeping BTBL2 xen_* (" (str xen-o2) ")")
+          (and (fx= xclo-o2 2) (fx>= xen-o2 3))))
+      (progn (print "  [SKIP] Wave B2 nm xen_*/xclo_* check (no nm/llvm-nm)") t))
+    (if (not (null readelf))
+      (let* ((r-os (os-run (list readelf "-rW" o-os)))
+             (r-osg (os-run (list readelf "-rW" o-osg)))
+             (p-rd (string-find r-os "'.rela.data'" 0))
+             (p-rdg (string-find r-osg "'.rela.data'" 0))
+             (p-rd-end (if (fx< p-rd 0) -1 (string-find r-os "\nRelocation section" (fx+ p-rd 1))))
+             (p-rdg-end (if (fx< p-rdg 0) -1 (string-find r-osg "\nRelocation section" (fx+ p-rdg 1))))
+             (rd-os (if (fx< p-rd 0) "" (sub r-os p-rd (if (fx< p-rd-end 0) (len r-os) p-rd-end))))
+             (rd-osg (if (fx< p-rdg 0) "" (sub r-osg p-rdg (if (fx< p-rdg-end 0) (len r-osg) p-rdg-end))))
+             (n-os (os-count-substr rd-os "R_AARCH64_ABS64" 0 0))
+             (n-osg (os-count-substr rd-osg "R_AARCH64_ABS64" 0 0))
+             (d-os (os-run (list readelf "-x" ".data" o-os)))
+             (d-osg (os-run (list readelf "-x" ".data" o-osg))))
+        (os-chk (cat "AArch64 --lib -Os drops BTBL2 marker (0x42544143) & .rela.data relocs (" (str n-os) " vs -Os -g " (str n-osg) ")")
+          (and (fx>= p-rd 0) (fx>= p-rdg 0) (fx= n-os 2) (fx>= n-osg 10)
+               (s/contains rd-osg ".data +") (not (s/contains rd-os ".data +"))
+               (s/contains d-osg "43415442") (not (s/contains d-os "43415442"))
+               (s/contains d-os "00000000 00000000 00000000 00000000"))))
+      (progn (print "  [SKIP] Wave B2 readelf .rela.data/BTBL2 check (no readelf)") t))
+    (if (not (null cc))
+      (progn
+        (os-run (list alien "--lib" "-Os" "--target" "x86-64-linux" "--file" src "--out-obj" x-os))
+        (os-run (list alien "--lib" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" x-o2))
+        (write-file h-c
+          (cat "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
+               "extern int32_t alien_lib_init(void); extern int32_t alien_lib_shutdown(void);\n"
+               "extern const char *alien_last_error(void); extern int64_t c_call_bad(int64_t f);\n"
+               "int main(void) { if (alien_lib_init() != 0) return 1;\n"
+               "  if (c_call_bad(0) != 15) return 2;\n"
+               "  if (c_call_bad(1) != 0) return 3;\n"
+               "  const char *e = alien_last_error(); if (!e) return 4;\n"
+               "  printf(\"%s\\n\", e); alien_lib_shutdown(); return 0; }\n"))
+        (os-run (list cc "-O2" h-c x-os "-lpthread" "-lm" "-o" b-os))
+        (os-run (list cc "-O2" h-c x-o2 "-lpthread" "-lm" "-o" b-o2))
+        (let ((e-os (s/trim (os-run (list b-os))))
+              (e-o2 (s/trim (os-run (list b-o2)))))
+          (os-chk (cat "Live --lib -Os arity error cleanly falls back to 'function' (" e-os ")")
+            (s/contains e-os "Arity mismatch: function expects 2"))
+          (os-chk (cat "Live --lib -O2 preserves live closure name via rt_clo_name (" e-o2 ")")
+            (s/contains e-o2 "Arity mismatch: f-live expects 2"))))
+      (progn (print "  [SKIP] Wave B2 live rt_clo_name C host (no cc)") t))))
+
+;; Verify AArch64 deep-frame epilogue merge (+ negative control) and -Os direct non-loop vs loop/nested-loop rt_alloc lowering.
+(def- os-check-wave-b2-a64-body ((dir str) (alien str) (comp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((objd (os-tool '("llvm-objdump" "aarch64-linux-gnu-objdump")
+                        '("/opt/llvm/bin/llvm-objdump" "/usr/local/bin/objdump" "/usr/bin/llvm-objdump")))
+         (qemu (os-tool '("qemu-aarch64" "qemu-aarch64-static") '("/usr/bin/qemu-aarch64" "/usr/local/bin/qemu-aarch64")))
+         ;; Unit test + negative control for deep-frame epilogue restore merging (`sub r, x29, #off; ldr r/d, [r]`).
+         (dp-ok (s/trim (os-run (list comp "--call" "xa-be-a64-peep-pair-ldst-ex-bp" "--args"
+                  "(((lbl \"xfn_dp\") (cbz 0 \".L1\") (movz 0 1 0) (sub-i 25 29 312) (ldr-x 25 25 0) (sub-i 17 29 320) (ldr-d 8 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl \".L1\") (movz 0 2 0) (sub-i 25 29 312) (ldr-x 25 25 0) (sub-i 17 29 320) (ldr-d 8 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil nil nil)"))))
+         (dp-neg (s/trim (os-run (list comp "--call" "xa-be-a64-peep-pair-ldst-ex-bp" "--args"
+                   "(((lbl \"xfn_dn\") (cbz 0 \".L1\") (sub-i 25 29 312) (add-i 0 25 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl \".L1\") (sub-i 25 29 312) (add-i 0 25 2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil nil nil)"))))
+         (al-src (cat dir "/b2_alloc.aln"))
+         (al-o2 (cat dir "/b2_alloc_o2.a64"))
+         (al-os (cat dir "/b2_alloc_os.a64")))
+    (os-chk "AArch64 deep-frame epilogue merge merges paired sub+ldr restores and never swallows non-restore sub (negative control)"
+      (and (fx= (os-count-substr dp-ok "(sub-i 25 29 312)" 0 0) 1)
+           (fx= (os-count-substr dp-ok "(sub-i 17 29 320)" 0 0) 1)
+           (fx= (os-count-substr dp-neg "(sub-i 25 29 312)" 0 0) 2)))
+    (write-file al-src
+      (cat "(def mk-once ((x i64)) -> any\n"
+           "  (cond\n"
+           "    ((fx= x 1) (cons x 11))\n"
+           "    ((fx= x 2) (cons x 22))\n"
+           "    ((fx= x 3) (cons x 33))\n"
+           "    (t (cons x 44))))\n"
+           "(def mk-loop ((n i64) (i i64) (acc any)) -> any\n"
+           "  (if (fx>= i n) acc (mk-loop n (fx+ i 1) (cons (fx+ i 1) acc))))\n"
+           "(def mk-nested ((rows i64) (cols i64) (r i64) (acc any)) -> any\n"
+           "  (if (fx>= r rows) acc\n"
+           "    (let ((row (cons r cols)))\n"
+           "      (let ((inner (mk-loop cols 0 nil)))\n"
+           "        (mk-nested rows cols (fx+ r 1) (cons (cons row inner) acc))))))\n"
+           "(def sum-xs ((xs any) (acc i64)) -> i64\n"
+           "  (if (null xs) acc (sum-xs (cdr xs) (fx+ acc (car xs)))))\n"
+           "(def sum-nest ((rs any) (acc i64)) -> i64\n"
+           "  (if (null rs) acc\n"
+           "    (let ((e (car rs)))\n"
+           "      (sum-nest (cdr rs) (fx+ acc (fx+ (car (car e)) (sum-xs (cdr e) 0)))))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((p1 (mk-once 1)) (p2 (mk-once 2)) (p9 (mk-once 9)) (xs (mk-loop 10 0 nil)) (ns (mk-nested 4 5 0 nil)))\n"
+           "    (progn (print (cat (str (fx+ (car p1) (cdr p1))) \",\" (str (fx+ (car p2) (cdr p2))) \",\"\n"
+           "                       (str (fx+ (car p9) (cdr p9))) \",\" (str (sum-xs xs 0)) \",\" (str (sum-nest ns 0)))) 0)))\n"))
+    (os-run (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" al-src "--out-elf" al-o2))
+    (os-run (list alien "-Os" "--target" "aarch64-linux" "--verify-ir" "--file" al-src "--out-elf" al-os))
+    (if (not (null qemu))
+      (let ((out2 (s/trim (os-run (list qemu al-o2))))
+            (outs (s/trim (os-run (list qemu al-os)))))
+        (os-chk (cat "AArch64 -Os direct non-loop rt_alloc live parity (" outs " == " out2 ")")
+          (and (equal outs "12,24,53,55,66") (equal outs out2))))
+      (progn (print "  [SKIP] Wave B2 live qemu-aarch64 alloc parity (no qemu-aarch64)") t))
+    (let ((o2-obj (cat dir "/b2_alloc_o2.o"))
+          (os-obj (cat dir "/b2_alloc_os.o")))
+      (os-run (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" al-src "--out-obj" o2-obj))
+      (os-run (list alien "-Os" "--target" "aarch64-linux" "--verify-ir" "--file" al-src "--out-obj" os-obj))
+      (if (not (null objd))
+        (let* ((d2 (os-run (list objd "-d" o2-obj)))
+               (ds (os-run (list objd "-d" os-obj)))
+               (o2-once (os-fn-disasm d2 "xfn_1"))
+               (os-once (os-fn-disasm ds "xfn_1"))
+               (os-loop (os-fn-disasm ds "xfn_2"))
+               (os-nest (os-fn-disasm ds "xfn_3")))
+          (os-chk (cat "AArch64 -Os non-loop l.alloc uses direct bl rt_alloc (no cmp x16,x26) and shrinks (" (str (len os-once)) " < " (str (len o2-once)) ")")
+            (and (fx> (len os-once) 0) (fx> (len o2-once) 0)
+                 (s/contains os-once "<rt_alloc>")
+                 (not (s/contains os-once "cmp\tx16, x26"))
+                 (s/contains o2-once "cmp\tx16, x26")
+                 (fx< (len os-once) (len o2-once))))
+          (os-chk "AArch64 -Os preserves inline bump-pointer fast path inside simple & nested loops (cmp x16, x26)"
+            (and (fx> (len os-loop) 0) (s/contains os-loop "cmp\tx16, x26")
+                 (fx> (len os-nest) 0) (s/contains os-nest "cmp\tx16, x26"))))
+        (progn (print "  [SKIP] Wave B2 objdump alloc disassembly check (no objdump)") t)))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
          (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
@@ -799,6 +951,8 @@
     (os-check-alpha-splice-dyn dir alien nm)
     (os-check-wave-b1-a64-size dir alien comp)
     (os-check-wave-b1-flag-guards comp)
+    (os-check-wave-b2-exports dir alien nm)
+    (os-check-wave-b2-a64-body dir alien comp)
     (sh/rm-rf dir)
     (print "=== a64_os_size_and_tramp_test: ALL PASSED ===")
     0))

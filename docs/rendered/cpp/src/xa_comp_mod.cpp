@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 163 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2813,33 +2813,41 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// Assemble user data, optionally pooling native constants and appending the native backtrace extension.
-/// Build user `.data` with optional constant pooling, compact `BTBL2`, and `live-m` filtering of unreferenced `def-` closures.
-[[nodiscard]] AlVal xa_build_user_data_opts_live(auto mod, auto pool_p, auto btbl_p, auto live_m) {
+/// Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+// local
+[[nodiscard]] AlVal xa_emit_user_data_prefix(auto mod, auto pool_p) {
   const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod));
   const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod));
+  const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"), label("xa_const_globals_start"));
+  const auto d4 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = d0;
+    [[maybe_unused]] const auto _x_th_2 = xa_emit_data_bigslots(rbigs, mod, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_emit_data_quoslots(al_reverse(xa_cmod_xcmquos(mod)), mod, _x_th_2);
+    return xa_emit_data_symslots(rsyms, mod, _x_th_3);
+  }();
+  const auto d4d = xa_emit_data_globs(
+    al_reverse(xa_cmod_xcmglobord(mod)),
+    mod,
+    xa_asm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start"))
+  );
+  const auto d5 = xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
+  [[maybe_unused]] const auto _x_th_1 = d5;
+  [[maybe_unused]] const auto _x_th_2 = xa_emit_data_symstrs(rsyms, mod, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_emit_data_bigstrs(rbigs, mod, _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod)), mod, _x_th_3);
+  return xa_rev_prepend(
+    al_if(al_truthy(pool_p), [&]() { return xa_air_pool_raw_data(xa_cmod_xcmdata(mod)); }, [&]() { return al_reverse(xa_cmod_xcmdata(mod)); }),
+    _x_th_4
+  );
+}
+
+/// Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
+[[nodiscard]] AlVal xa_build_user_data_opts_live(auto mod, auto pool_p, auto btbl_p, auto live_m) {
   const auto exps = xa_host_export_names_for(mod);
   const auto exp_m = al_if(al_is_null(live_m), [&]() { return nullptr; }, [&]() { return xa_str_list_to_sb(exps, AlMap{}); });
-  const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"));
-  const auto d1 = xa_asm(d0, label("xa_const_globals_start"));
-  const auto d2 = xa_emit_data_bigslots(rbigs, mod, d1);
-  const auto d3 = xa_emit_data_quoslots(al_reverse(xa_cmod_xcmquos(mod)), mod, d2);
-  const auto d4 = xa_emit_data_symslots(rsyms, mod, d3);
-  const auto d4b = xa_asm(d4, label("xa_const_globals_end"));
-  const auto d4c = xa_asm(d4b, label("xa_mut_globals_start"));
-  const auto d4d = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod)), mod, d4c);
-  const auto d4e = xa_asm(d4d, label("xa_mut_globals_end"));
-  const auto d5 = xa_asm(d4e, label("xa_user_globals_end"));
-  const auto d6 = xa_emit_data_symstrs(rsyms, mod, d5);
-  const auto d7 = xa_emit_data_bigstrs(rbigs, mod, d6);
-  const auto d8 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod)), mod, d7);
-  const auto d8b = xa_rev_prepend(
-    al_if(al_truthy(pool_p), [&]() { return xa_air_pool_raw_data(xa_cmod_xcmdata(mod)); }, [&]() { return al_reverse(xa_cmod_xcmdata(mod)); }),
-    d8
-  );
+  const auto d8b = xa_emit_user_data_prefix(mod, pool_p);
   const auto d9 = xa_emit_data_fnclos_sel(xa_cmod_xcmfunord(mod), mod, exp_m, live_m, d8b);
-  const auto d10 = xa_asm(d9, label("xa_exports_table"));
-  const auto d11 = xa_emit_data_exports_body(exps, mod, d10);
+  const auto d11 = xa_emit_data_exports_body(exps, mod, xa_asm(d9, label("xa_exports_table")));
   const auto d12 = al_if(al_truthy(btbl_p), [&]() { return xa_emit_data_btbl(mod, d11); }, [&]() { return xa_emit_exports_term_onto(d11); });
   [[maybe_unused]] const auto _x_th_1 = d12;
   [[maybe_unused]] const auto _x_th_2 = xa_emit_data_prof_table(mod, _x_th_1);
@@ -3039,9 +3047,27 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
-/// while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
-[[nodiscard]] AlVal xa_build_user_data_shaken_fns(auto mod, auto live_m, auto kept_fns, auto kept_flbls) {
+/// Keep only export names whose `xclo_<id>` is live in `live-m` (for `rt_clo_name` without `rt_find_export`).
+// local
+[[nodiscard]] AlVal xa_filter_live_clo_exps(auto names, auto mod, auto live_m, auto acc) {
+  if (al_is_null(names)) {
+    return al_reverse(acc);
+  } else {
+    const auto nm = al_head(names);
+    const auto frec = al_tail(xa_sb_get(nm, xa_cmod_xcmfuns(mod)));
+    return xa_filter_live_clo_exps(
+      al_tail(names),
+      mod,
+      live_m,
+      al_if(al_truthy(xa_sb_has_p(xa_clo_lbl_of(al_head(frec), nm, mod), live_m)), [&]() { return al_cons(nm, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL2`.
+/// Without `rt_find_export`, drops unreachable export entries; with `btbl-p = nil` (`--lib -Os` without `-g`),
+/// emits only the 24B zero terminator for `xa_exports_table` (omitting `BTBL2` and dead `xen_*` strings).
+[[nodiscard]] AlVal xa_build_user_data_shaken_fns_opts(auto mod, auto live_m, auto kept_fns, auto kept_flbls, auto btbl_p) {
   const auto xdat = xa_filter_xcmdata_live(xa_cmod_xcmdata(mod), kept_flbls);
   const auto mod2 = al_if(al_is_null(kept_flbls), [&]() { return mod; }, [&]() { return xa_cmod_upd(mod, al_sym(":data"), xdat); });
   if (al_is_null(live_m) || (!(al_truthy(xa_sb_has_p("xa_exports_table", live_m))))) {
@@ -3050,38 +3076,52 @@ using XaCompPred = std::function<bool(A)>;
     return xa_build_user_data_opts(mod2, true, true);
   } else {
     const auto kept_ord = xa_filter_kept_fnames(xa_cmod_xcmfunord(mod2), kept_fns, nullptr);
-    const auto kept_exps = xa_filter_kept_fnames(xa_host_export_names_for(mod2), kept_fns, nullptr);
-    const auto xen_set = xa_build_xen_set(kept_ord, mod2, AlMap{});
-    const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod2));
-    const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod2));
-    const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"));
-    const auto d1 = xa_asm(d0, label("xa_const_globals_start"));
-    const auto d2 = xa_emit_data_bigslots(rbigs, mod2, d1);
-    const auto d3 = xa_emit_data_quoslots(al_reverse(xa_cmod_xcmquos(mod2)), mod2, d2);
-    const auto d4 = xa_emit_data_symslots(rsyms, mod2, d3);
-    const auto d4b = xa_asm(d4, label("xa_const_globals_end"));
-    const auto d4c = xa_asm(d4b, label("xa_mut_globals_start"));
-    const auto d4d = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod2)), mod2, d4c);
-    const auto d4e = xa_asm(d4d, label("xa_mut_globals_end"));
-    const auto d5 = xa_asm(d4e, label("xa_user_globals_end"));
-    const auto d6 = xa_emit_data_symstrs(rsyms, mod2, d5);
-    const auto d7 = xa_emit_data_bigstrs(rbigs, mod2, d6);
-    const auto d8 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod2)), mod2, d7);
-    const auto d8b = xa_rev_prepend(xa_air_pool_raw_data(xdat), d8);
-    const auto exp_m = xa_str_list_to_sb(kept_exps, AlMap{});
-    const auto d9 = xa_emit_data_fnclos_sel(kept_ord, mod2, exp_m, live_m, d8b);
-    const auto d10 = xa_asm(d9, label("xa_exports_table"));
-    const auto d11 = xa_emit_data_exports_body(kept_exps, mod2, d10);
-    const auto d12 = [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = d11;
-      [[maybe_unused]] const auto _x_th_2 = xa_emit_exports_btbl2_term_onto(_x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = xa_emit_data_btbl2_body(kept_ord, mod2, _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = xa_emit_data_lam_btbl2_fwd(al_reverse(xdat), mod2, xen_set, _x_th_3);
-      return xa_emit_btbl2_end_onto(_x_th_4);
+    const auto find_p = xa_sb_has_p("rt_find_export", live_m);
+    const auto keep_bt = al_or(find_p, [&]() -> AlVal { return btbl_p; });
+    const auto kept_exps0 = xa_filter_kept_fnames(xa_host_export_names_for(mod2), kept_fns, nullptr);
+    const auto kept_exps = [&]() -> AlVal {
+      if (al_truthy(find_p)) {
+        return kept_exps0;
+      } else if (al_truthy(keep_bt)) {
+        return xa_filter_live_clo_exps(kept_exps0, mod2, live_m, nullptr);
+      } else {
+        return nullptr;
+      }
     }();
-    const auto d13 = al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod2, d12); }, [&]() { return d12; });
-    return al_reverse(d13);
+    const auto xen_set = al_if(al_truthy(keep_bt), [&]() { return xa_build_xen_set(kept_ord, mod2, AlMap{}); }, [&]() { return AlMap{}; });
+    const auto d8b = xa_emit_user_data_prefix(mod2, true);
+    const auto d9 = [&]() -> AlVal {
+      if (al_truthy(keep_bt)) {
+        return xa_emit_data_fnclos_sel(
+          kept_ord,
+          mod2,
+          xa_str_list_to_sb(kept_exps, AlMap{}),
+          live_m,
+          d8b
+        );
+      } else {
+        return xa_emit_data_fnclos_live(kept_ord, mod2, live_m, d8b);
+      }
+    }();
+    const auto d11 = xa_emit_data_exports_body(kept_exps, mod2, xa_asm(d9, label("xa_exports_table")));
+    const auto d12 = [&]() -> AlVal {
+      if (al_truthy(keep_bt)) {
+        [[maybe_unused]] const auto _x_th_1 = d11;
+        [[maybe_unused]] const auto _x_th_2 = xa_emit_exports_btbl2_term_onto(_x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_emit_data_btbl2_body(kept_ord, mod2, _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_emit_data_lam_btbl2_fwd(al_reverse(xdat), mod2, xen_set, _x_th_3);
+        return xa_emit_btbl2_end_onto(_x_th_4);
+      } else {
+        return xa_emit_exports_term_onto(d11);
+      }
+    }();
+    return al_reverse(al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod2, d12); }, [&]() { return d12; }));
   }
+}
+
+/// Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
+[[nodiscard]] AlVal xa_build_user_data_shaken_fns(auto mod, auto live_m, auto kept_fns, auto kept_flbls) {
+  return xa_build_user_data_shaken_fns_opts(mod, live_m, kept_fns, kept_flbls, true);
 }
 
 /// Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
@@ -3089,22 +3129,7 @@ using XaCompPred = std::function<bool(A)>;
   if (al_is_null(live_m) || al_truthy(xa_sb_has_p("xa_exports_table", live_m))) {
     return xa_build_user_data_opts(mod, true, true);
   } else {
-    const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod));
-    const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod));
-    const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"));
-    const auto d1 = xa_asm(d0, label("xa_const_globals_start"));
-    const auto d2 = xa_emit_data_bigslots(rbigs, mod, d1);
-    const auto d3 = xa_emit_data_quoslots(al_reverse(xa_cmod_xcmquos(mod)), mod, d2);
-    const auto d4 = xa_emit_data_symslots(rsyms, mod, d3);
-    const auto d4b = xa_asm(d4, label("xa_const_globals_end"));
-    const auto d4c = xa_asm(d4b, label("xa_mut_globals_start"));
-    const auto d4d = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod)), mod, d4c);
-    const auto d4e = xa_asm(d4d, label("xa_mut_globals_end"));
-    const auto d5 = xa_asm(d4e, label("xa_user_globals_end"));
-    const auto d6 = xa_emit_data_symstrs(rsyms, mod, d5);
-    const auto d7 = xa_emit_data_bigstrs(rbigs, mod, d6);
-    const auto d8 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod)), mod, d7);
-    const auto d8b = xa_rev_prepend(xa_air_pool_raw_data(xa_cmod_xcmdata(mod)), d8);
+    const auto d8b = xa_emit_user_data_prefix(mod, true);
     const auto d9 = xa_emit_data_fnclos_live(xa_cmod_xcmfunord(mod), mod, live_m, d8b);
     const auto d10 = al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod, d9); }, [&]() { return d9; });
     return al_reverse(d10);

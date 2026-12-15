@@ -5866,11 +5866,33 @@ func xaAirRtPalFfiState() any {
 				},
 			},
 			[]any{
-				alSym("store"),
-				alSym("val"),
-				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_ffi_state_root"}},
-				0,
-				alSym("v"),
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("prev"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_ffi_state_root"}},
+							0,
+						},
+					},
+				},
+				[]any{
+					alSym("store"),
+					alSym("val"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_ffi_state_root"}},
+					0,
+					alSym("v"),
+				},
+				[]any{
+					alSym("call-void"),
+					"rt_lib_drop_idle_if_ten",
+					[]any{alSym("tc-load"), alSym("base")},
+					alSym("prev"),
+					[]any{alSym("val->i64"), alSym("v")},
+				},
 			},
 			[]any{alSym("ret"), alSym("v")},
 		},

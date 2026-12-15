@@ -4285,7 +4285,24 @@ private fun xaAirRtPalFfiState(): Any? {
                     )
                 )
             ),
-            listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L, "v"),
+            listOf(
+                "let",
+                listOf(
+                    listOf(
+                        "prev",
+                        "i64",
+                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L)
+                    )
+                ),
+                listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L, "v"),
+                listOf(
+                    "call-void",
+                    "rt_lib_drop_idle_if_ten",
+                    listOf("tc-load", "base"),
+                    "prev",
+                    listOf("val->i64", "v")
+                )
+            ),
             listOf("ret", "v")
         )
     )

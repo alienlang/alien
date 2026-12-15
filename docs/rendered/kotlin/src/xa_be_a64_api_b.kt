@@ -4265,7 +4265,8 @@ private fun xaBeA64PeepStripFtB(xs: Any?): Any? {
 
 // Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, fastRaP: Any?, checkP: Any?, target: Any?, svM: Any?, nhr: Any?, ipra: Any?, evP: Any?): Any? {
-    val airLFn0b = if (fastRaP != null) airLFn0 else xaBeA64HoistLoopConsts(airLFn0)
+    val airLFn0a = if (fastRaP != null) airLFn0 else xaBeA64HoistLoopConsts(airLFn0)
+    val airLFn0b = if (fastRaP != null) airLFn0a else xaBeA64MarkOsDirectAllocs(airLFn0a)
     val ipraM = if (ipra == null) null else ipra[1]
     val ipraLblM = if (ipra == null) null else ipra[2]
     val rm = xaBeA64RaRematNhrIpra(

@@ -3087,7 +3087,12 @@ function xaAirRtPalFfiHandlesRw(): unknown {
                   [sym("sb"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704n], [sym("shl"), sym("i"), 4n]]],
                   [sym("meta"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8n]]
                 ],
-                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, [null]],
+                [
+                  sym("let"),
+                  [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]]],
+                  [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, [null]],
+                  [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                ],
                 [
                   sym("store"),
                   sym("i64"),
@@ -3374,7 +3379,12 @@ function xaAirRtPalFfiHandlesRw(): unknown {
                   ]
                 ]
               ],
-              [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, sym("v")],
+              [
+                sym("let"),
+                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]]],
+                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, sym("v")],
+                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+              ],
               [sym("ret"), [sym("fix-word"), 8n]]
             ]
           ]
@@ -3556,7 +3566,12 @@ function xaAirRtPalFfiHandlesCtl(): unknown {
                   ]
                 ]
               ],
-              [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, sym("v")],
+              [
+                sym("let"),
+                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]]],
+                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, sym("v")],
+                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+              ],
               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8n, [sym("and"), sym("meta"), -5n]],
               [
                 sym("store"),
@@ -3636,7 +3651,12 @@ function xaAirRtPalFfiHandlesCtl(): unknown {
                 ],
                 [sym("ret"), [sym("fix-word"), 0n]]
               ],
-              [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, [null]],
+              [
+                sym("let"),
+                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]]],
+                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, [null]],
+                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+              ],
               [
                 sym("store"),
                 sym("i64"),
@@ -3734,7 +3754,12 @@ function xaAirRtPalFfiHandlesCtl(): unknown {
                 ],
                 [sym("ret"), [sym("fix-word"), 0n]]
               ],
-              [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, [null]],
+              [
+                sym("let"),
+                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]]],
+                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0n, [null]],
+                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+              ],
               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8n, [sym("and"), sym("meta"), -8n]],
               [
                 sym("store"),

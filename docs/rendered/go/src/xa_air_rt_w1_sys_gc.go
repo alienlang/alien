@@ -5148,7 +5148,7 @@ func xaAirRtW1sSbinRoutines() any {
 			"rt_w1s_sbin_sweep",
 			[]any{[]any{alSym("tc"), alSym("i64")}},
 			alSym("->"),
-			nil,
+			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
@@ -5163,6 +5163,7 @@ func xaAirRtW1sSbinRoutines() any {
 							0,
 						},
 					},
+					[]any{alSym("live_los"), alSym("i64"), 0},
 				},
 				[]any{
 					alSym("if"),
@@ -5195,7 +5196,8 @@ func xaAirRtW1sSbinRoutines() any {
 									alSym("if"),
 									[]any{alSym("!="), []any{alSym("and"), alSym("marked"), 1}, 0},
 									[]any{
-										alSym("progn"),
+										alSym("let"),
+										[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("and"), alSym("marked"), -2}}},
 										[]any{
 											alSym("storex"),
 											alSym("i64"),
@@ -5203,7 +5205,16 @@ func xaAirRtW1sSbinRoutines() any {
 											alSym("w"),
 											8,
 											0,
-											[]any{alSym("and"), alSym("marked"), -2},
+											alSym("m"),
+										},
+										[]any{
+											alSym("set!"),
+											alSym("live_los"),
+											[]any{
+												alSym("+"),
+												alSym("live_los"),
+												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("m")}, 0},
+											},
 										},
 										[]any{alSym("set!"), alSym("w"), []any{alSym("+"), alSym("w"), 1}},
 									},
@@ -5273,6 +5284,7 @@ func xaAirRtW1sSbinRoutines() any {
 						},
 					},
 				},
+				[]any{alSym("ret"), alSym("live_los")},
 			},
 		},
 	}

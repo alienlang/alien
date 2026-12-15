@@ -214,7 +214,8 @@
     "extern int32_t alien_lib_init(void); extern int64_t alien_lib_thread_trim(void);\n"
     "extern int32_t alien_lib_thread_detach(void); extern int32_t alien_lib_shutdown(void);\n"
     "extern const char *alien_last_error(void);\n"
-    "extern int64_t c_make_big(int64_t n); extern int64_t c_sum_bytes(const uint8_t *p, int64_t n);\n"
+    "extern int64_t c_make_big(int64_t n); extern int64_t c_midcall_gc(int64_t n); extern int64_t c_sum_bytes(const uint8_t *p, int64_t n);\n"
+    "extern int64_t c_pin_glob(int64_t n); extern int64_t c_read_pin(int64_t h); extern int64_t c_unpin_glob(int64_t h);\n"
     "extern int64_t c_small_work(int64_t x); extern int64_t c_boom(int64_t x); extern int64_t c_call_cb(int64_t m);\n"
     "static void *g_tls[16]; static unsigned g_nk = 1;\n"
     "int pthread_key_create(unsigned *k, void (*d)(void *)) { (void)d; *k = g_nk++; return 0; }\n"
@@ -237,13 +238,24 @@
     "  if (alien_lib_thread_trim() != -1) die(1); if (alien_lib_init() != 0) die(2); if (alien_lib_thread_trim() != 0) die(3);\n"
     "  g_in[sizeof(g_in)-1] = 42; long r0 = rss_kib();\n"
     "  if (c_make_big(24 * 1024 * 1024) != 131) die(4); long r1 = rss_kib();\n"
+    "  if (c_midcall_gc(12 * 1024 * 1024) != 200) die(15); long r1m = rss_kib();\n"
     "  if (c_sum_bytes(g_in, (int64_t)sizeof(g_in)) != (int64_t)sizeof(g_in) + 42) die(5); long r1b = rss_kib();\n"
     "  if (alien_lib_thread_trim() < 0) die(6);\n"
     "  long t0 = now_us(); int64_t acc = 0; for (int i = 0; i < 2000; i++) acc += c_small_work(i);\n"
     "  long dt = now_us() - t0, r2 = rss_kib(); int64_t tr2 = alien_lib_thread_trim();\n"
-    "  if (acc != 2013000) die(7); if (r0 <= 0 || r1 <= 0 || r1b <= 0 || r2 <= 0) die(13);\n"
-    "  if (r1 > r0 + 12288 || r1b > r0 + 12288 || r2 > r0 + 12288) die(8);\n"
-    "  if (tr2 < 0 || tr2 > 16 * 1024 * 1024 || dt > 1000000L) die(14);\n"
+    "  if (acc != 2013000) die(7); if (r0 <= 0 || r1 <= 0 || r1m <= 0 || r1b <= 0 || r2 <= 0) die(13);\n"
+    "  if (r1 > r0 + 12288 || r1m > r0 + 12288 || r1b > r0 + 12288 || r2 > r0 + 12288) die(8);\n"
+    "  if (tr2 < 0 || tr2 > (128L << 20) || dt > 1000000L) die(14);\n"
+    "  int64_t ph = c_pin_glob(6 * 1024 * 1024); if (ph <= 0 || c_read_pin(ph) != 77) die(16);\n"
+    "  uint8_t *tc = (uint8_t *)g_tls[1]; int64_t mc0 = tc ? *(int64_t *)(tc + 152) : -1;\n"
+    "  long tp0 = now_us(); int64_t pacc = 0; for (int i = 0; i < 500; i++) pacc += c_small_work(i);\n"
+    "  long dtp = now_us() - tp0; int64_t mc1 = tc ? *(int64_t *)(tc + 152) : -1;\n"
+    "  if (pacc != 128250 || dtp > 1000000L || mc0 < 0 || mc1 - mc0 > 2 || c_read_pin(ph) != 77) die(17);\n"
+    "  if (c_unpin_glob(ph) != 0 || c_midcall_gc(11 * 1024 * 1024) != 200) die(18);\n"
+    "  long r3 = rss_kib(); if (r3 <= 0 || r3 > r0 + 12288) die(19);\n"
+    "  int64_t ph2 = c_pin_glob(20 * 1024 * 1024); if (ph2 <= 0 || c_read_pin(ph2) != 77) die(20);\n"
+    "  if (c_unpin_glob(ph2) != 0 || c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) die(21);\n"
+    "  long r4 = rss_kib(); if (r4 <= 0 || r4 > r0 + 12288) die(22);\n"
     "  if (c_call_cb(1) != 17 || c_call_cb(2) != 77) die(9);\n"
     "  if (c_boom(0) != 0 || !hsub(alien_last_error(), \"s4a64_boom_err\")) die(10);\n"
     "  if (c_small_work(5) != 12 || alien_last_error() != 0) die(11);\n"
@@ -314,11 +326,21 @@
                          "(def make-big ((n i64)) -> i64\n"
                          "  (let* ((v1 (u8-vec-make n 65)) (v2 (u8-vec-make n 66)))\n"
                          "    (fx+ (u8-vec-ref v1 (fx- n 1)) (u8-vec-ref v2 (fx- n 1)))))\n"
+                         "(def midcall-gc ((n i64)) -> i64\n"
+                         "  (let* ((vlive (u8-vec-make n 70)) (t1 (u8-vec-make n 65)) (t2 (u8-vec-make n 65)))\n"
+                         "    (fx+ (u8-vec-ref vlive (fx- n 1)) (fx+ (u8-vec-ref t1 (fx- n 1)) (u8-vec-ref t2 (fx- n 1))))))\n"
+                         "(def pin-glob ((n i64)) -> i64 !ffi (ffi-handle-new (u8-vec-make n 77)))\n"
+                         "(def read-pin ((h i64)) -> i64 !ffi (u8-vec-ref (ffi-handle-get h) 0))\n"
+                         "(def unpin-glob ((h i64)) -> i64 !ffi (progn (ffi-handle-free h) 0))\n"
                          "(def sum-bytes ((b str)) -> i64 (fx+ (len b) (char-code-at b (fx- (len b) 1))))\n"
                          "(def small-work ((x i64)) -> i64 (let ((v (u8-vec-make 64 7))) (fx+ x (u8-vec-ref v 0))))\n"
                          "(def boom ((x i64)) -> i64 (if (fx= x 0) (error \"s4a64_boom_err\") (fx+ x 1)))\n"
                          "(def call-cb ((mode i64)) -> i64 !ffi (host-reent-cb mode))\n"
                          "(export-c \"c_make_big\" make-big ((n i64)) -> i64)\n"
+                         "(export-c \"c_midcall_gc\" midcall-gc ((n i64)) -> i64)\n"
+                         "(export-c \"c_pin_glob\" pin-glob ((n i64)) -> i64)\n"
+                         "(export-c \"c_read_pin\" read-pin ((h i64)) -> i64)\n"
+                         "(export-c \"c_unpin_glob\" unpin-glob ((h i64)) -> i64)\n"
                          "(export-c \"c_sum_bytes\" sum-bytes ((b c-bytes)) -> i64)\n"
                          "(export-c \"c_small_work\" small-work ((x i64)) -> i64)\n"
                          "(export-c \"c_boom\" boom ((x i64)) -> i64)\n"
@@ -358,6 +380,7 @@
          (wd (sh/mktemp-dir "lib-trim-test"))
          (lib-aln (sh/path-join wd "trim_lib.aln"))
          (lib-o (sh/path-join wd "trim_lib.o"))
+         (lib-probe-o (sh/path-join wd "trim_lib_probe.o"))
          (lib-h (sh/path-join wd "trim_lib.h"))
          (noalloc-aln (sh/path-join wd "noalloc_lib.aln"))
          (noalloc-o (sh/path-join wd "noalloc_lib.o"))
@@ -376,13 +399,41 @@
               "  (let* ((v1 (u8-vec-make n 65))\n"
               "         (v2 (u8-vec-make n 66)))\n"
               "    (fx+ (u8-vec-ref v1 (fx- n 1)) (u8-vec-ref v2 (fx- n 1)))))\n"
+              "(def midcall-gc ((n i64)) -> i64\n"
+              "  (let* ((vlive (u8-vec-make n 70)) (t1 (u8-vec-make n 65)) (t2 (u8-vec-make n 65)))\n"
+              "    (fx+ (u8-vec-ref vlive (fx- n 1)) (fx+ (u8-vec-ref t1 (fx- n 1)) (u8-vec-ref t2 (fx- n 1))))))\n"
+              "(def midcall-boom ((n i64)) -> i64\n"
+              "  (let* ((t1 (u8-vec-make n 65)) (t2 (u8-vec-make n 66)) (t3 (u8-vec-make n 67)))\n"
+              "    (if (fx> (fx+ (u8-vec-ref t1 0) (fx+ (u8-vec-ref t2 0) (u8-vec-ref t3 0))) 0)\n"
+              "      (error \"s4_pool_err\") 0)))\n"
+              "(def pin-glob ((n i64)) -> i64 !ffi (ffi-handle-new (u8-vec-make n 77)))\n"
+              "(def pin-imm ((x i64)) -> i64 !ffi (ffi-handle-new x))\n"
+              "(def pin-true () -> i64 !ffi (ffi-handle-new t))\n"
+              "(def pin-set-imm ((h i64) (x i64)) -> i64 !ffi (ffi-handle-set h x))\n"
+              "(def pin-set-cons ((h i64)) -> i64 !ffi (ffi-handle-set h (cons 1 2)))\n"
+              "(def take-boom ((h i64)) -> i64 !ffi (let ((_v (ffi-handle-take h))) (error \"s4_busy_err\")))\n"
+              "(def read-pin ((h i64)) -> i64 !ffi (u8-vec-ref (ffi-handle-get h) 0))\n"
+              "(def unpin-glob ((h i64)) -> i64 !ffi (progn (ffi-handle-free h) 0))\n"
               "(def small-work ((x i64)) -> i64\n"
               "  (let ((v (u8-vec-make 64 7))) (fx+ x (u8-vec-ref v 0))))\n"
+              "(def nur-burst ((k i64) (acc i64)) -> i64\n"
+              "  (if (fx<= k 0) acc (let ((v (u8-vec-make 16384 3))) (nur-burst (fx- k 1) (fx+ acc (u8-vec-ref v 0))))))\n"
               "(def boom ((x i64)) -> i64\n"
               "  (if (fx= x 0) (error \"s4_boom_err\") (fx+ x 1)))\n"
               "(def call-cb ((mode i64)) -> i64 !ffi (host-reent-cb mode))\n"
               "(export-c \"c_make_big\" make-big ((n i64)) -> i64)\n"
+              "(export-c \"c_midcall_gc\" midcall-gc ((n i64)) -> i64)\n"
+              "(export-c \"c_midcall_boom\" midcall-boom ((n i64)) -> i64)\n"
+              "(export-c \"c_pin_glob\" pin-glob ((n i64)) -> i64)\n"
+              "(export-c \"c_pin_imm\" pin-imm ((x i64)) -> i64)\n"
+              "(export-c \"c_pin_true\" pin-true () -> i64)\n"
+              "(export-c \"c_pin_set_imm\" pin-set-imm ((h i64) (x i64)) -> i64)\n"
+              "(export-c \"c_pin_set_cons\" pin-set-cons ((h i64)) -> i64)\n"
+              "(export-c \"c_take_boom\" take-boom ((h i64)) -> i64)\n"
+              "(export-c \"c_read_pin\" read-pin ((h i64)) -> i64)\n"
+              "(export-c \"c_unpin_glob\" unpin-glob ((h i64)) -> i64)\n"
               "(export-c \"c_small_work\" small-work ((x i64)) -> i64)\n"
+              "(export-c \"c_nur_burst\" nur-burst ((k i64) (acc i64)) -> i64)\n"
               "(export-c \"c_boom\" boom ((x i64)) -> i64)\n"
               "(export-c \"c_call_cb\" call-cb ((mode i64)) -> i64)\n")))
          (_w2
@@ -393,8 +444,20 @@
          (_w3
           (write-file host-c
             (cat
-              "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
+              "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n#include <pthread.h>\n"
               "#include \"trim_lib.h\"\n"
+              "extern uint64_t rt_lib_tc_key;\n"
+              "extern int64_t rt_slab_pool[];\n"
+              "static void *pool_filler_thr(void *arg) {\n"
+              "  (void)arg;\n"
+              "  for (int i = 0; i < 4; i++) {\n"
+              "    if (c_midcall_boom(6 * 1024 * 1024) != 0) return (void *)1;\n"
+              "    const char *e = alien_last_error();\n"
+              "    if (!e || !strstr(e, \"s4_pool_err\")) return (void *)2;\n"
+              "  }\n"
+              "  if (alien_lib_thread_detach() != 0) return (void *)3;\n"
+              "  return NULL;\n"
+              "}\n"
               "static long rss_kib(void) {\n"
               "  FILE *f = fopen(\"/proc/self/smaps_rollup\", \"r\"); if (!f) return -1;\n"
               "  char buf[256]; long r = -1;\n"
@@ -415,6 +478,8 @@
               "  long r0 = rss_kib();\n"
               "  if (c_make_big(24 * 1024 * 1024) != 131) return 4;\n"
               "  long r1 = rss_kib();\n"
+              "  if (c_midcall_gc(12 * 1024 * 1024) != 200) return 14;\n"
+              "  long r1m = rss_kib();\n"
               "  int64_t tr = alien_lib_thread_trim();\n"
               "  if (tr < 0) return 5;\n"
               "  long t0 = now_us(); int64_t acc = 0;\n"
@@ -422,7 +487,50 @@
               "  long dt = now_us() - t0;\n"
               "  long r2 = rss_kib();\n"
               "  if (acc != 2013000 || dt > 100000) { fprintf(stderr, \"thrash dt=%ld\\n\", dt); return 6; }\n"
-              "  if (r0 < 0 || r1 < 0 || r2 < 0 || r1 > r0 + 16384 || r2 > r0 + 16384) { fprintf(stderr, \"rss r0=%ld r1=%ld r2=%ld\\n\", r0, r1, r2); return 7; }\n"
+              "  if (r0 < 0 || r1 < 0 || r1m < 0 || r2 < 0 || r1 > r0 + 16384 || r1m > r0 + 16384 || r2 > r0 + 16384) { fprintf(stderr, \"rss r0=%ld r1=%ld r1m=%ld r2=%ld\\n\", r0, r1, r1m, r2); return 7; }\n"
+              "  int64_t ph = c_pin_glob(8 * 1024 * 1024); if (ph <= 0 || c_read_pin(ph) != 77) return 15;\n"
+              "  uint8_t *tc = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);\n"
+              "  if (!tc) return 25;\n"
+              "  long tp0 = now_us(); int64_t pacc = 0;\n"
+              "  for (int i = 0; i < 500; i++) pacc += c_small_work(i);\n"
+              "  long dtp = now_us() - tp0;\n"
+              "  if (pacc != 128250 || dtp > 100000 || c_read_pin(ph) != 77) { fprintf(stderr, \"pin thrash dtp=%ld\\n\", dtp); return 16; }\n"
+              "  int64_t mc0 = *(int64_t *)(tc + 152);\n"
+              "  for (int i = 0; i < 5; i++) {\n"
+              "    int64_t sh = c_pin_imm(42), th = c_pin_true();\n"
+              "    if (sh <= 0 || th <= 0 || c_unpin_glob(sh) != 0 || c_unpin_glob(th) != 0 || c_nur_burst(145, 0) != 435) return 26;\n"
+              "  }\n"
+              "  if (*(int64_t *)(tc + 152) != mc0 || c_read_pin(ph) != 77) { fprintf(stderr, \"scalar/t handle churn major gc %ld->%ld\\n\", (long)mc0, (long)*(int64_t *)(tc + 152)); return 27; }\n"
+              "  if (c_unpin_glob(ph) != 0 || c_midcall_gc(11 * 1024 * 1024) != 200) return 17;\n"
+              "  long r3 = rss_kib();\n"
+              "  if (r3 < 0 || r3 > r0 + 16384) { fprintf(stderr, \"unpin replace rss r0=%ld r3=%ld\\n\", r0, r3); return 18; }\n"
+              "  int64_t p1m = c_pin_glob(1 * 1024 * 1024), p20m = c_pin_glob(20 * 1024 * 1024);\n"
+              "  if (p1m <= 0 || p20m <= 0 || c_read_pin(p1m) != 77 || c_read_pin(p20m) != 77) return 19;\n"
+              "  if (c_pin_set_imm(p20m, 42) != 1 || c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) return 20;\n"
+              "  long r4 = rss_kib();\n"
+              "  if (r4 < 0 || r4 > r0 + 16384 || c_read_pin(p1m) != 77) { fprintf(stderr, \"non-nil overwrite decay rss r0=%ld r4=%ld\\n\", r0, r4); return 21; }\n"
+              "  int64_t p20c = c_pin_glob(20 * 1024 * 1024);\n"
+              "  if (p20c <= 0 || c_read_pin(p20c) != 77 || c_pin_set_cons(p20c) != 1) return 30;\n"
+              "  if (c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) return 31;\n"
+              "  long r4c = rss_kib();\n"
+              "  if (r4c < 0 || r4c > r0 + 16384 || c_read_pin(p1m) != 77) { fprintf(stderr, \"cons overwrite decay rss r0=%ld r4c=%ld\\n\", r0, r4c); return 32; }\n"
+              "  int64_t p20b = c_pin_glob(20 * 1024 * 1024);\n"
+              "  if (p20b <= 0 || c_read_pin(p20b) != 77) return 33;\n"
+              "  if (c_take_boom(p20b) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_busy_err\")) return 34;\n"
+              "  if (c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) return 35;\n"
+              "  long r4b = rss_kib();\n"
+              "  if (r4b < 0 || r4b > r0 + 16384 || c_read_pin(p1m) != 77) { fprintf(stderr, \"busy poison decay rss r0=%ld r4b=%ld\\n\", r0, r4b); return 36; }\n"
+              "  if (c_unpin_glob(p1m) != 0 || c_unpin_glob(p20m) != 0 || c_unpin_glob(p20c) != 0 || c_unpin_glob(p20b) != 0) return 28;\n"
+              "  pthread_t pt; void *pret = (void *)99;\n"
+              "  if (pthread_create(&pt, NULL, pool_filler_thr, NULL) != 0 || pthread_join(pt, &pret) != 0 || pret != NULL) return 22;\n"
+              "  int64_t pool_before = rt_slab_pool[2];\n"
+              "  int64_t ep_before = *(int64_t *)(tc + 144) + *(int64_t *)(tc + 152);\n"
+              "  if (pool_before <= 0) { fprintf(stderr, \"pool not refilled: %ld\\n\", (long)pool_before); return 29; }\n"
+              "  if (c_small_work(5) != 12) return 23;\n"
+              "  int64_t pool_after = rt_slab_pool[2];\n"
+              "  int64_t ep_after = *(int64_t *)(tc + 144) + *(int64_t *)(tc + 152);\n"
+              "  long r5 = rss_kib();\n"
+              "  if (pool_after != 0 || ep_after != ep_before || r5 < 0 || r5 > r0 + 16384) { fprintf(stderr, \"xthr pool drain pb=%ld pa=%ld ep=%ld->%ld r0=%ld r5=%ld\\n\", (long)pool_before, (long)pool_after, (long)ep_before, (long)ep_after, r0, r5); return 24; }\n"
               "  if (c_call_cb(1) != 17) { fprintf(stderr, \"reent ok\\n\"); return 8; }\n"
               "  if (c_call_cb(2) != 77) { fprintf(stderr, \"reent catch_r\\n\"); return 9; }\n"
               "  if (c_boom(0) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_boom_err\")) { fprintf(stderr, \"catch_f\\n\"); return 10; }\n"
@@ -462,13 +570,16 @@
               "         (ok (and (fx= (u8-vec-len v) 300000) (fx= (u8-vec-ref v 0) 42) (fx= (u8-vec-ref v 299999) 42))))\n"
               "    (print (if ok \"LOS_OK\" \"LOS_BAD\")) (if ok 0 1)))\n")))
          (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (objcp (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
          (has-cc (stringp cc))
+         (has-objcp (stringp objcp))
          (c1 (sh/exec-cmd (list alien "--lib" "-O1" "--caps" "ffi" "--emit-header" lib-h "--file" lib-aln "--out-obj" lib-o) ""))
          (c2 (sh/exec-cmd (list alien "--lib" "-O1" "--file" noalloc-aln "--out-obj" noalloc-o) ""))
          (c3 (sh/exec-cmd (list alien "--lib" "-O1" "--caps" "ffi" "--target" "x86-64-linux-android" "--file" lib-aln "--out-obj" tcr15-o) ""))
          (c4 (sh/exec-cmd (list alien "-O1" "--file" los-aln "--bin" los-bin) ""))
          (hdr (if (sh/file-p lib-h) (read-file lib-h) ""))
-         (cc1 (if (and has-cc (fx= (at c1 0) 0)) (sh/exec-cmd (list cc "-O2" "-I" wd host-c lib-o "-lpthread" "-o" host-bin) "") (vec 1 "" "skip")))
+         (oc1 (if (and has-cc has-objcp (fx= (at c1 0) 0)) (sh/exec-cmd (list objcp "--globalize-symbol=rt_lib_tc_key" "--globalize-symbol=rt_slab_pool" lib-o lib-probe-o) "") (vec 1 "" "skip")))
+         (cc1 (if (and has-cc has-objcp (fx= (at oc1 0) 0)) (sh/exec-cmd (list cc "-O2" "-I" wd host-c lib-probe-o "-lpthread" "-o" host-bin) "") (vec 1 "" (at oc1 2))))
          (cc2 (if (and has-cc (fx= (at c2 0) 0)) (sh/exec-cmd (list cc "-O2" na-c noalloc-o "-lpthread" "-o" na-bin) "") (vec 1 "" "skip")))
          (r1 (if (fx= (at cc1 0) 0) (sh/exec-cmd (list host-bin) "") (vec 1 "" "skip")))
          (r2 (if (fx= (at cc2 0) 0) (sh/exec-cmd (list na-bin) "") (vec 1 "" "skip")))
@@ -482,13 +593,14 @@
                  "single-threaded 300 KiB LOS leaf survives 2+ major GCs under GC64K" (cat (at c4 2) (at r3 1) (at r3 2)))))
          (fail0
           (if has-cc
-            (->> f0
-              (chk (and (fx= (at cc1 0) 0) (fx= (at r1 0) 0) (s/contains (at r1 1) "HOST_OK"))
-                (cat "outlined trampolines + 48 MiB RSS trim + reentrant/catch_f/catch_r: " (s/trim (at r1 1)))
-                (cat (at cc1 2) (at r1 2)))
-              (chk (and (fx= (at cc2 0) 0) (fx= (at r2 0) 0) (s/contains (at r2 1) "NOALLOC_OK"))
-                "no-alloc scalar --lib preserves alien_lib_thread_trim() before-init -1" (cat (at cc2 2) (at r2 2))))
-            (progn (print "  [SKIP] C-host live RSS/trampoline checks: no cc/gcc/clang on PATH") f0)))
+            (let ((f1 (chk (and (fx= (at cc2 0) 0) (fx= (at r2 0) 0) (s/contains (at r2 1) "NOALLOC_OK"))
+                        "no-alloc scalar --lib preserves alien_lib_thread_trim() before-init -1" (cat (at cc2 2) (at r2 2)) f0)))
+              (if has-objcp
+                (chk (and (fx= (at cc1 0) 0) (fx= (at r1 0) 0) (s/contains (at r1 1) "HOST_OK"))
+                  (cat "outlined trampolines + 48 MiB RSS trim + reentrant/catch_f/catch_r: " (s/trim (at r1 1)))
+                  (cat (at cc1 2) (at r1 2)) f1)
+                (progn (print "  [SKIP] outlined trampolines + RSS trim C-host probe: objcopy/llvm-objcopy not found") f1)))
+            (progn (print "  [SKIP] C-host live RSS/trampoline checks: cc/gcc/clang not found") f0)))
          (fail (check-a64-trim alien comp wd lib-aln noalloc-aln fail0))
          (_rm (sh/rm-rf wd)))
     (if (fx= fail 0)

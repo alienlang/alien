@@ -2719,22 +2719,31 @@ func xaBeA64EmitAlloc(dstXloc any, args any, attrs any, fillP any, valtbl any, l
 	}
 }
 
-// Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+// Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 // local
 func xaBeA64EmitAllocConst(dstXloc any, attrs any, fr any, saves any, st any, opHdr any, immEffSz any) any {
-	batchMemberP := xaBeA64AttrFlagP(attrs, "alloc-batch-member")
-	btH := xaAirVGetAttr(attrs, "alloc-batch-total")
-	ntot := func() any { if ((!(btH == nil)) && numberp(alTail(btH)) && (alTail(btH) >= immEffSz) && (alTail(btH) <= 32768)) { return alTail(btH) }; return immEffSz }()
-	return xaBeA64EmitAllocConstFast(
-		dstXloc,
-		immEffSz,
-		ntot,
-		xaAirVOpArg1(opHdr),
-		batchMemberP,
-		saves,
-		fr,
-		st,
-	)
+	if alTruthy(xaBeA64AttrFlagP(attrs, "alloc-direct")) {
+		__th_1 := st
+		__th_2 := xaBeA64EmitImm64(0, immEffSz, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("bl"), "rt_alloc"}, __th_2)
+		__th_4 := xaBeA64EmitImm64(16, xaAirVOpArg1(opHdr), __th_3)
+		__th_5 := xaBeA64Emit([]any{alSym("str-x"), 16, 0, 0}, __th_4)
+		return xaBeA64StoreGpr(dstXloc, 0, __th_5)
+	} else {
+		batchMemberP := xaBeA64AttrFlagP(attrs, "alloc-batch-member")
+		btH := xaAirVGetAttr(attrs, "alloc-batch-total")
+		ntot := func() any { if ((!(btH == nil)) && numberp(alTail(btH)) && (alTail(btH) >= immEffSz) && (alTail(btH) <= 32768)) { return alTail(btH) }; return immEffSz }()
+		return xaBeA64EmitAllocConstFast(
+			dstXloc,
+			immEffSz,
+			ntot,
+			xaAirVOpArg1(opHdr),
+			batchMemberP,
+			saves,
+			fr,
+			st,
+		)
+	}
 }
 
 // Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint

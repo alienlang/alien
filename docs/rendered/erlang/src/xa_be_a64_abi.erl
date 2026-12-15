@@ -2626,14 +2626,27 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
         case ((C2 =:= 99) andalso (Opstr =:= "l.clo.self")) of
             true -> xa_air_ra_mk_minst(Opstr, xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil), nil, nil, 0);
             false -> case ((C2 =:= 97) andalso (Opstr =:= "l.alloc")) of
-                true -> ColdConstP = xa_be_a64_alloc_const_fast_p(RawArgs),
-                Clobbers = case al_truthy(ColdConstP) of
-                    true -> nil;
-                    false -> ["x0", "x1"]
+                true -> DirP = xa_be_a64_attr_flag_p(xa_air_inst_attrs(Ins), "alloc-direct"),
+                ColdConstP = case (not al_truthy(DirP)) of true -> xa_be_a64_alloc_const_fast_p(RawArgs); false -> nil end,
+                Clobbers = case al_truthy(DirP) of
+                    true -> AllCallerClobs;
+                    false -> case al_truthy(ColdConstP) of
+                        true -> nil;
+                        false -> ["x0", "x1"]
+                    end
                 end,
                 Uses = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
                 Defs = xa_be_a64_mir_plain_defs(DefVids, VrepM),
-                xa_air_ra_mk_minst(Opstr, Uses, Defs, Clobbers, 257);
+                xa_air_ra_mk_minst(
+                    Opstr,
+                    Uses,
+                    Defs,
+                    Clobbers,
+                    case al_truthy(DirP) of
+                        true -> 1;
+                        false -> 257
+                    end
+                );
                 false -> case ((C2 =:= 97) andalso (Opstr =:= "l.alloc.fill")) of
                     true -> Uses_1 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
                     Defs_1 = xa_be_a64_mir_plain_defs(DefVids, VrepM),

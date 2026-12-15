@@ -7367,11 +7367,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
-        al_sym("store"),
-        al_sym("val"),
-        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_ffi_state_root")),
-        int64_t{0},
-        al_sym("v")
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("prev"),
+            al_sym("i64"),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_ffi_state_root")),
+              int64_t{0}
+            )
+          )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("val"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_ffi_state_root")),
+          int64_t{0},
+          al_sym("v")
+        ),
+        sexp(
+          al_sym("call-void"),
+          "rt_lib_drop_idle_if_ten",
+          sexp(al_sym("tc-load"), al_sym("base")),
+          al_sym("prev"),
+          sexp(al_sym("val->i64"), al_sym("v"))
+        )
       ),
       sexp(al_sym("ret"), al_sym("v"))
     )
