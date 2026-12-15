@@ -4460,20 +4460,19 @@ def xa_air_l_r1w_fx_def_p(insts, j, fx):
                             al_or(xa_air_l_r1w_fx_arg_p(a0, fx), lambda: xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))
                             if (not al_truthy(xa_air_l_r1w_mulh_next_p(insts, j)))
                             else None
-                        ) if al_equal(op, "l.mul") else ((xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None) if al_equal(op, "l.add") else ((
+                        ) if al_equal(op, "l.mul") else ((xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None) if (al_equal(op, "l.add") or al_equal(op, "l.or") or al_equal(op, "l.xor")) else ((
                             (xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None)
                             if (not (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and al_num_eq(xa_air_v_op_arg1(a0), 0)))
                             else None
                         ) if al_equal(op, "l.sub") else ((
-                            al_eq(xa_air_v_op_tag(a0), sym("var")) and
                             (
-                                al_bool((xa_air_v_op_arg1(a0) in fx)) and
-                                (
-                                    al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and
-                                    al_bool((xa_air_v_op_arg1(nth(1, as_)) in fx))
-                                )
+                                xa_air_l_r1w_fx_arg_p(nth(2, as_), fx)
+                                if al_truthy(xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))
+                                else None
                             )
-                        ) if (al_equal(op, "l.or") or al_equal(op, "l.xor")) else None))))))))))
+                            if pairp(tail(tail(as_)))
+                            else None
+                        ) if al_equal(op, "l.select") else None))))))))))
                 )(str(xa_air_v_param_type(head(ds))), head(as_))
                 if pairp(as_)
                 else None

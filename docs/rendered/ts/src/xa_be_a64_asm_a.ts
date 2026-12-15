@@ -567,7 +567,7 @@ export function xaBeA64PeepFlagSinkP(op: unknown): unknown {
   }
 }
 
-/** Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`). */
+/** Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`). */
 export function xaBeA64PeepFlagReaderP(op: unknown): unknown {
   switch (op) {
     case sym("bcond"):
@@ -579,9 +579,12 @@ export function xaBeA64PeepFlagReaderP(op: unknown): unknown {
     case sym("csneg"):
     case sym("ccmp-i"):
     case sym("fcsel-d"):
+    case sym("adc"):
+    case sym("adcs"):
     case sym("mrs-sysreg"):
     case sym("hvc"):
     case sym("smc"):
+    case sym("raw-u32"):
     {
       return true;
     }
@@ -749,7 +752,10 @@ function xaBeA64PeepFlagJmpResolve(fjmps: unknown, flagM: unknown, iters: unknow
 export function xaBeA64PeepFlagsDeadBothP(rest: unknown, tgt: unknown, flagM: unknown): unknown {
   return (
     al_truthy(xaBeA64PeepFlagsDeadNextP(rest, flagM, 16n))
-      ? (al_bool((!al_truthy(xaBeX64PeepLocalLblP(tgt)))) || al_bool(flagM.has(tgt)))
+      ? (
+        al_bool((!al_truthy(xaBeX64PeepLocalLblP(tgt)))) ||
+        (al_bool((!(flagM === null))) && al_bool(flagM.has(tgt)))
+      )
       : null
   );
 }
@@ -4619,6 +4625,8 @@ function xaBeA64PeepRetblkTake(xs: unknown, acc: unknown, n: unknown): unknown {
         case sym("br"):
         case sym("brk"):
         case sym("svc"):
+        case sym("hvc"):
+        case sym("smc"):
         case sym("nop"):
         case sym("dmb-ish"):
         case sym("dmb-ishld"):
@@ -4641,6 +4649,7 @@ function xaBeA64PeepRetblkTake(xs: unknown, acc: unknown, n: unknown): unknown {
         case sym("u64-lbl"):
         case sym("addr"):
         case sym("air-mark"):
+        case sym("raw-u32"):
         {
           return true;
         }

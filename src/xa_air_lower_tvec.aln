@@ -2882,12 +2882,11 @@
                     (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0)) (eq (xa-air-v-op-tag a1) 'var) (has fx (xa-air-v-op-arg1 a1))))))
              ((equal op "l.mul")
               (and (not (xa-air-l-r1w-mulh-next-p insts j)) (or (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx))))
-             ((equal op "l.add") (and (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
+             ((or (equal op "l.add") (equal op "l.or") (equal op "l.xor")) (and (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
              ((equal op "l.sub")
               (and (not (and (eq (xa-air-v-op-tag a0) 'imm-i) (= (xa-air-v-op-arg1 a0) 0)))
                    (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
-             ((or (equal op "l.or") (equal op "l.xor"))
-              (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0)) (eq (xa-air-v-op-tag (nth 1 as)) 'var) (has fx (xa-air-v-op-arg1 (nth 1 as)))))
+             ((equal op "l.select") (and (pairp (cddr as)) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx) (xa-air-l-r1w-fx-arg-p (nth 2 as) fx)))
              (t nil))))))
 
 ;; Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
