@@ -141,8 +141,8 @@ python3 -m http.server 8080 --directory examples/media/studio
 ## 8. Performance Highlights, Wasm32 Footprint, and Verified Ceilings
 
 - **Wasm32 Zero-Import Footprint (`--wasm-strip --wasm-compact`, 49 promoted parity modules):**
-  - Decode-only (`alien_media_decode.wasm`, 20 exports, 0 imports): **575,349 B** raw / **209,937 B** (`205.0 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
-  - Full (`alien_media_full.wasm`, 26 exports, 0 imports): **1,069,725 B** raw / **396,464 B** (`387.2 KiB`) `gzip -9n`.
+  - Decode-only (`alien_media_decode.wasm`, 21 exports, 0 imports): **575,349 B** raw / **209,937 B** (`205.0 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
+  - Full (`alien_media_full.wasm`, 27 exports, 0 imports): **1,069,725 B** raw / **396,464 B** (`387.2 KiB`) `gzip -9n`.
 - **Headline 23-Row Benchmark Highlights (`bench/media/results.json`, `publishable: false` exploratory snapshot, `22/23` strict `#1` over every rival, `23/23` beating at least one matched C baseline, and `ui840_pal8` within `1.3 us` / `0.14%` of `Wuffs` even with `58 us` of safe zero-init; `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, `Wuffs v0.4`):**
   - **JPEG Decode & Encode (4/4 `#1` sweep over `libjpeg-turbo 3.1.0` AVX2):**
     - 12 MP Progressive `photo12mp_prog_q85`: **`111.62 ms`** vs `libjpeg-turbo` AVX2 `134.65 ms` (**1.21x** faster, **1.69x** portable-C `189.07 ms`).

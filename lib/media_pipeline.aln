@@ -283,7 +283,9 @@
                (w-setup (mf/sat-work-add (if yuv-in? 256 0)
                           (mf/sat-work-add (if has-lut? 256 0)
                             (mf/sat-work-add w-fuse
-                              (mf/sat-work-mul 256 (mfilt/filterpreflight-n-lut fpf))))))
+                              (mf/sat-work-mul 256
+                                (mf/sat-work-add (mfilt/filterpreflight-n-lut fpf)
+                                                 (mfilt/filterpreflight-n-compose fpf)))))))
                (w-yuv (if yuv-in? (mf/sat-work-mul 16 (mf/sat-work-mul tot-sh src-w)) 0))
                (w-strip (if (and (not yuv-in?) need-strip?)
                           (mf/sat-work-mul pipe-ch (mf/sat-work-mul src-w tot-sh)) 0))
