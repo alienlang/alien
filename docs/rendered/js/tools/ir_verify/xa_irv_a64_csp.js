@@ -4219,169 +4219,134 @@ function xavA64CspCopySrc(st, ins, sl) {
 /** @param {string} tgt @returns {boolean} */
 function xavA64GcRtFixRetP(tgt) {
   return (
-    al_equal(tgt, "rt_b_len")
-      ? true
-      : (
-        al_equal(tgt, "rt_b_length")
-          ? true
-          : (
-            al_equal(tgt, "rt_b_string_length")
-              ? true
-              : (
-                al_equal(tgt, "rt_b_vec_len")
-                  ? true
-                  : (
-                    al_equal(tgt, "rt_b_u8_vec_len")
-                      ? true
-                      : (
-                        al_equal(tgt, "rt_b_i64_vec_len")
-                          ? true
-                          : (
-                            al_equal(tgt, "rt_b_f64_vec_len")
-                              ? true
-                              : (
-                                al_equal(tgt, "rt_b_i32_vec_len")
-                                  ? true
-                                  : (
-                                    al_equal(tgt, "rt_b_f32_vec_len")
-                                      ? true
-                                      : (
-                                        al_equal(tgt, "rt_b_map_len")
-                                          ? true
-                                          : (
-                                            al_equal(tgt, "rt_b_slice_len")
-                                              ? true
-                                              : (
-                                                al_equal(tgt, "rt_b_strbuf_len")
-                                                  ? true
-                                                  : (
-                                                    al_equal(tgt, "rt_b_u8_vec_ref")
-                                                      ? true
-                                                      : (
-                                                        al_equal(tgt, "rt_b_i32_vec_ref")
-                                                          ? true
-                                                          : (
-                                                            al_equal(tgt, "rt_b_char_code")
-                                                              ? true
-                                                              : (
-                                                                al_equal(tgt, "rt_b_char_code_at")
-                                                                  ? true
-                                                                  : (
-                                                                    al_equal(tgt, "rt_b_bytes_byte")
-                                                                      ? true
-                                                                      : (
-                                                                        al_equal(tgt, "rt_b_bytes_u16_at")
-                                                                          ? true
-                                                                          : (
-                                                                            al_equal(tgt, "rt_b_bytes_u32_at")
-                                                                              ? true
-                                                                              : (
-                                                                                al_equal(tgt, "rt_b_bytes_find_byte")
-                                                                                  ? true
-                                                                                  : (
-                                                                                    al_equal(tgt, "rt_b_bytes_find_byte_in")
-                                                                                      ? true
-                                                                                      : (
-                                                                                        al_equal(tgt, "rt_b_bytes_find_json_special")
-                                                                                          ? true
-                                                                                          : (
-                                                                                            al_equal(tgt, "rt_b_bytes_find_html_special")
-                                                                                              ? true
-                                                                                              : (
-                                                                                                al_equal(tgt, "rt_b_bytes_skip_ws")
-                                                                                                  ? true
-                                                                                                  : (
-                                                                                                    al_equal(tgt, "rt_b_bytes_skip_json_ws")
-                                                                                                      ? true
-                                                                                                      : (
-                                                                                                        al_equal(tgt, "rt_b_bytes_scan_atom")
-                                                                                                          ? true
-                                                                                                          : (
-                                                                                                            al_equal(tgt, "rt_b_bytes_crc32c")
-                                                                                                              ? true
-                                                                                                              : (
-                                                                                                                al_equal(tgt, "rt_b_string_find")
-                                                                                                                  ? true
-                                                                                                                  : (
-                                                                                                                    al_equal(tgt, "rt_b_string_index_of")
-                                                                                                                      ? true
-                                                                                                                      : (
-                                                                                                                        al_equal(tgt, "rt_ext_bytes_len")
-                                                                                                                          ? true
-                                                                                                                          : (
-                                                                                                                            al_equal(tgt, "rt_ext_bytes_u8_at")
-                                                                                                                              ? true
-                                                                                                                              : (
-                                                                                                                                al_equal(tgt, "rt_ext_bytes_u16_at")
-                                                                                                                                  ? true
-                                                                                                                                  : (
-                                                                                                                                    al_equal(tgt, "rt_ext_bytes_u32_at")
-                                                                                                                                      ? true
-                                                                                                                                      : (
-                                                                                                                                        al_equal(tgt, "rt_ext_bytes_crc32c")
-                                                                                                                                          ? true
-                                                                                                                                          : (
-                                                                                                                                            al_equal(tgt, "rt_ext_bytes_cmp_str_range")
-                                                                                                                                              ? true
-                                                                                                                                              : (
-                                                                                                                                                al_equal(tgt, "rt_mut_bytes_len")
-                                                                                                                                                  ? true
-                                                                                                                                                  : (
-                                                                                                                                                    al_equal(tgt, "rt_mut_bytes_u8_at")
-                                                                                                                                                      ? true
-                                                                                                                                                      : (
-                                                                                                                                                        al_equal(tgt, "rt_mut_bytes_u16_at")
-                                                                                                                                                          ? true
-                                                                                                                                                          : (
-                                                                                                                                                            al_equal(tgt, "rt_mut_bytes_u32_at")
-                                                                                                                                                              ? true
-                                                                                                                                                              : (
-                                                                                                                                                                al_equal(tgt, "rt_b_i64_popcnt")
-                                                                                                                                                                  ? true
-                                                                                                                                                                  : (
-                                                                                                                                                                    al_equal(tgt, "rt_b_i64_ctz")
-                                                                                                                                                                      ? true
-                                                                                                                                                                      : (al_equal(tgt, "rt_b_i64_clz") ? true : xavStrStartsWithP(tgt, "rt_b_fx_"))
-                                                                                                                                                                  )
-                                                                                                                                                              )
-                                                                                                                                                          )
-                                                                                                                                                      )
-                                                                                                                                                  )
-                                                                                                                                              )
-                                                                                                                                          )
-                                                                                                                                      )
-                                                                                                                                  )
-                                                                                                                              )
-                                                                                                                          )
-                                                                                                                      )
-                                                                                                                  )
-                                                                                                              )
-                                                                                                          )
-                                                                                                      )
-                                                                                                  )
-                                                                                              )
-                                                                                          )
+    al_equal(tgt, "rt_b_len") ||
+    (
+      al_equal(tgt, "rt_b_length") ||
+      (
+        al_equal(tgt, "rt_b_string_length") ||
+        (
+          al_equal(tgt, "rt_b_vec_len") ||
+          (
+            al_equal(tgt, "rt_b_u8_vec_len") ||
+            (
+              al_equal(tgt, "rt_b_i64_vec_len") ||
+              (
+                al_equal(tgt, "rt_b_f64_vec_len") ||
+                (
+                  al_equal(tgt, "rt_b_i32_vec_len") ||
+                  (
+                    al_equal(tgt, "rt_b_f32_vec_len") ||
+                    (
+                      al_equal(tgt, "rt_b_map_len") ||
+                      (
+                        al_equal(tgt, "rt_b_slice_len") ||
+                        (
+                          al_equal(tgt, "rt_b_strbuf_len") ||
+                          (
+                            al_equal(tgt, "rt_b_u8_vec_ref") ||
+                            (
+                              al_equal(tgt, "rt_b_i32_vec_ref") ||
+                              (
+                                al_equal(tgt, "rt_b_char_code") ||
+                                (
+                                  al_equal(tgt, "rt_b_char_code_at") ||
+                                  (
+                                    al_equal(tgt, "rt_b_bytes_u16_at") ||
+                                    (
+                                      al_equal(tgt, "rt_b_bytes_u32_at") ||
+                                      (
+                                        al_equal(tgt, "rt_b_bytes_find_byte") ||
+                                        (
+                                          al_equal(tgt, "rt_b_bytes_find_byte_in") ||
+                                          (
+                                            al_equal(tgt, "rt_b_bytes_find_json_special") ||
+                                            (
+                                              al_equal(tgt, "rt_b_bytes_find_html_special") ||
+                                              (
+                                                al_equal(tgt, "rt_b_bytes_skip_ws") ||
+                                                (
+                                                  al_equal(tgt, "rt_b_bytes_skip_json_ws") ||
+                                                  (
+                                                    al_equal(tgt, "rt_b_bytes_scan_atom") ||
+                                                    (
+                                                      al_equal(tgt, "rt_b_bytes_crc32c") ||
+                                                      (
+                                                        al_equal(tgt, "rt_b_string_find") ||
+                                                        (
+                                                          al_equal(tgt, "rt_ext_bytes_len") ||
+                                                          (
+                                                            al_equal(tgt, "rt_ext_bytes_u8_at") ||
+                                                            (
+                                                              al_equal(tgt, "rt_ext_bytes_u16_at") ||
+                                                              (
+                                                                al_equal(tgt, "rt_ext_bytes_u32_at") ||
+                                                                (
+                                                                  al_equal(tgt, "rt_ext_bytes_crc32c") ||
+                                                                  (
+                                                                    al_equal(tgt, "rt_ext_bytes_cmp_str_range") ||
+                                                                    (
+                                                                      al_equal(tgt, "rt_mut_bytes_len") ||
+                                                                      (
+                                                                        al_equal(tgt, "rt_mut_bytes_u8_at") ||
+                                                                        (
+                                                                          al_equal(tgt, "rt_mut_bytes_u16_at") ||
+                                                                          (
+                                                                            al_equal(tgt, "rt_mut_bytes_u32_at") ||
+                                                                            (
+                                                                              al_equal(tgt, "rt_b_i64_popcnt") ||
+                                                                              (
+                                                                                al_equal(tgt, "rt_b_i64_ctz") ||
+                                                                                (
+                                                                                  al_equal(tgt, "rt_b_i64_clz") ||
+                                                                                  (
+                                                                                    al_equal(tgt, "rt_b_fx_add") ||
+                                                                                    (
+                                                                                      al_equal(tgt, "rt_b_fx_sub") ||
+                                                                                      (
+                                                                                        al_equal(tgt, "rt_b_fx_sub_v") ||
+                                                                                        (al_equal(tgt, "rt_b_fx_mul") || (al_equal(tgt, "rt_b_fx_div") || al_equal(tgt, "rt_b_fx_mod")))
                                                                                       )
+                                                                                    )
                                                                                   )
+                                                                                )
                                                                               )
+                                                                            )
                                                                           )
+                                                                        )
                                                                       )
+                                                                    )
                                                                   )
+                                                                )
                                                               )
+                                                            )
                                                           )
+                                                        )
                                                       )
+                                                    )
                                                   )
+                                                )
                                               )
+                                            )
                                           )
+                                        )
                                       )
+                                    )
                                   )
+                                )
                               )
+                            )
                           )
+                        )
                       )
+                    )
                   )
+                )
               )
+            )
           )
+        )
       )
+    )
   );
 }
 

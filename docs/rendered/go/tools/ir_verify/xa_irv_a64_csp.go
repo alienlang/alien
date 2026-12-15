@@ -3888,7 +3888,6 @@ func xavA64GcRtFixRetP(tgt string) bool {
 		alEqual(tgt, "rt_b_i32_vec_ref") ||
 		alEqual(tgt, "rt_b_char_code") ||
 		alEqual(tgt, "rt_b_char_code_at") ||
-		alEqual(tgt, "rt_b_bytes_byte") ||
 		alEqual(tgt, "rt_b_bytes_u16_at") ||
 		alEqual(tgt, "rt_b_bytes_u32_at") ||
 		alEqual(tgt, "rt_b_bytes_find_byte") ||
@@ -3900,7 +3899,6 @@ func xavA64GcRtFixRetP(tgt string) bool {
 		alEqual(tgt, "rt_b_bytes_scan_atom") ||
 		alEqual(tgt, "rt_b_bytes_crc32c") ||
 		alEqual(tgt, "rt_b_string_find") ||
-		alEqual(tgt, "rt_b_string_index_of") ||
 		alEqual(tgt, "rt_ext_bytes_len") ||
 		alEqual(tgt, "rt_ext_bytes_u8_at") ||
 		alEqual(tgt, "rt_ext_bytes_u16_at") ||
@@ -3914,7 +3912,12 @@ func xavA64GcRtFixRetP(tgt string) bool {
 		alEqual(tgt, "rt_b_i64_popcnt") ||
 		alEqual(tgt, "rt_b_i64_ctz") ||
 		alEqual(tgt, "rt_b_i64_clz") ||
-		alTruthy(xavStrStartsWithP(tgt, "rt_b_fx_")))
+		alEqual(tgt, "rt_b_fx_add") ||
+		alEqual(tgt, "rt_b_fx_sub") ||
+		alEqual(tgt, "rt_b_fx_sub_v") ||
+		alEqual(tgt, "rt_b_fx_mul") ||
+		alEqual(tgt, "rt_b_fx_div") ||
+		alEqual(tgt, "rt_b_fx_mod"))
 }
 
 // Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.

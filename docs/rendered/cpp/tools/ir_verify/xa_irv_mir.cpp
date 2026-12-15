@@ -3287,7 +3287,8 @@ template <typename V = AlVal>
         (!(xav_amir_nhr_saved_p(fpm, int64_t{13}))))));
 }
 
-/// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+/// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes
+/// (excludes `rt_w1d_has_nan_mmap`-reaching equality/map helpers which read `r12` via `l.hp.get`).
 [[nodiscard]] bool xav_amir_rt_nhr_safe_p(std::string tgt, XaiStrSet strict_noalloc) {
   return ((al_len(tgt) >= int64_t{3}) &&
     al_string_eq_at(tgt, int64_t{0}, "rt_") &&
@@ -3295,8 +3296,20 @@ template <typename V = AlVal>
     (!(al_equal(tgt, "rt_rem_slot"))) &&
     (!(al_equal(tgt, "rt_w1d_in_nursery"))) &&
     (!(al_equal(tgt, "rt_w1d_vec_writable"))) &&
+    (!(al_equal(tgt, "rt_w1d_strbuf_writable"))) &&
     (!(al_equal(tgt, "rt_x64_wr_slow"))) &&
     (!(al_equal(tgt, "rt_w1d_hash_seed"))) &&
+    (!(al_equal(tgt, "rt_b_fx_sub_v"))) &&
+    (!(al_equal(tgt, "rt_b_equal"))) &&
+    (!(al_equal(tgt, "rt_equal_bool"))) &&
+    (!(al_equal(tgt, "rt_b_assoc"))) &&
+    (!(al_equal(tgt, "rt_b_member"))) &&
+    (!(al_equal(tgt, "rt_b_map_get"))) &&
+    (!(al_equal(tgt, "rt_b_map_has"))) &&
+    (!(al_equal(tgt, "rt_b_map_get_raw"))) &&
+    (!(al_equal(tgt, "rt_b_map_has_raw"))) &&
+    (!(al_equal(tgt, "rt_b_map_get_sym_raw"))) &&
+    (!(al_equal(tgt, "rt_b_map_has_sym_raw"))) &&
     (!(al_string_eq_at(tgt, int64_t{0}, "rt_arena_"))));
 }
 

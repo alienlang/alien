@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7265,6 +7265,54 @@ func xavA64CspNegVdupQCases() []any {
 	}
 }
 
+// Build an AArch64 framed fixture that calls `rt-nm`, adds 8 to `x0`, and stores `x0` in GC slot `[x29-24]` across `rt_b_cons`.
+// local
+func xavA64CspFxCmpDump(fname string, rtNm string) []any {
+	return xavA64CspTDump(
+		fname,
+		2,
+		[]any{
+			[]any{alSym("lbl"), fname},
+			[]any{alSym("stp-pre"), 29, 30, 31, -2},
+			[]any{alSym("mov-rr"), 29, 31},
+			[]any{alSym("sub-i"), 31, 31, 32},
+			[]any{alSym("movz"), 16, 2, 0},
+			[]any{alSym("stp-off"), 19, 16, 29, -2},
+			[]any{alSym("movz"), 16, 7, 0},
+			[]any{alSym("stur-x"), 16, 29, -24},
+			[]any{alSym("bl"), rtNm},
+			[]any{alSym("add-i"), 0, 0, 8},
+			[]any{alSym("stur-x"), 0, 29, -24},
+			[]any{alSym("movz"), 0, 7, 0},
+			[]any{alSym("movz"), 1, 7, 0},
+			[]any{alSym("bl"), "rt_b_cons"},
+			[]any{alSym("ldur-x"), 19, 29, -16},
+			[]any{alSym("mov-rr"), 31, 29},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("ret")},
+		},
+	)
+}
+
+// Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t) and `rt_b_bytes_byte` (cached 1-byte string) never return fixnums, so `add-i 0 0 8` is raw.
+// local
+func xavA64CspNegFxCmpCases() []any {
+	msg := "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons"
+	return []any{
+		[]any{"a64-r14-neg-fx-eq-not-fixnum", nil, xavA64CspFxCmpDump("xfn_fxc_n1", "rt_b_fx_eq"), msg},
+		[]any{"a64-r14-neg-fx-lt-not-fixnum", nil, xavA64CspFxCmpDump("xfn_fxc_n2", "rt_b_fx_lt"), msg},
+		[]any{"a64-r14-neg-fx-gt-not-fixnum", nil, xavA64CspFxCmpDump("xfn_fxc_n3", "rt_b_fx_gt"), msg},
+		[]any{"a64-r14-neg-fx-le-not-fixnum", nil, xavA64CspFxCmpDump("xfn_fxc_n4", "rt_b_fx_le"), msg},
+		[]any{"a64-r14-neg-fx-ge-not-fixnum", nil, xavA64CspFxCmpDump("xfn_fxc_n5", "rt_b_fx_ge"), msg},
+		[]any{
+			"a64-r14-neg-bytes-byte-not-fixnum",
+			nil,
+			xavA64CspFxCmpDump("xfn_fxc_n6", "rt_b_bytes_byte"),
+			msg,
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -7296,7 +7344,10 @@ func xavA64NegCspCases() []any {
 														xavA64CspNegMovwCases(),
 														append(
 															xavA64CspNegStrEqCases(),
-															append(xavA64CspNegVdupQCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+															append(
+																xavA64CspNegVdupQCases(),
+																append(xavA64CspNegFxCmpCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+															),
 														),
 													),
 												),

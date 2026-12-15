@@ -1386,7 +1386,7 @@
            (ev 1 (air-fn "caller")
              (tier2-v1 (sig (params val val) (rets val) legacy)
                (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))))))
-    ;; Audited `rax-only` (`rt_b_vec_len`) and `cca-set` (`rt_cmp`) helpers inside a `raw-mv` callee preserve `r8`/`rdi`.
+    ;; Audited `rax-only` (`rt_b_car`) and `cca-set` (`rt_b_char_code_at`) helpers inside a `raw-mv` callee preserve `r8`/`rdi`.
     (list "t2-pos-x64-raw-mv-rax-only-and-cca" nil
       '(xa-air-mir-dump-v2 "m4b" nil
          (air-module "m"
@@ -1398,7 +1398,7 @@
                (ret r1))))
          (("xfn_f_rt_mv" 0 0 0
            ((0 "xfn_f_rt_mv") (18 5) (1 5 4) (20 0) (12 4 8)
-            (1 8 6) (9 "rt_b_vec_len") (9 "rt_cmp") (1 2 8) (1 4 5) (19 5) (21)) ()
+            (1 8 6) (9 "rt_b_car") (9 "rt_b_char_code_at") (1 2 8) (1 4 5) (19 5) (21)) ()
            (ev 1 (air-fn "f_rt_mv")
              (tier2-v1 (sig (params val val) (rets val val) (raw-mv))
                (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))

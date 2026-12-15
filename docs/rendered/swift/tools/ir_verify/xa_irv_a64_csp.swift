@@ -3329,7 +3329,6 @@ func xavA64GcRtFixRetP(_ tgt: String) -> Bool {
         tgt == "rt_b_i32_vec_ref" ||
         tgt == "rt_b_char_code" ||
         tgt == "rt_b_char_code_at" ||
-        tgt == "rt_b_bytes_byte" ||
         tgt == "rt_b_bytes_u16_at" ||
         tgt == "rt_b_bytes_u32_at" ||
         tgt == "rt_b_bytes_find_byte" ||
@@ -3341,7 +3340,6 @@ func xavA64GcRtFixRetP(_ tgt: String) -> Bool {
         tgt == "rt_b_bytes_scan_atom" ||
         tgt == "rt_b_bytes_crc32c" ||
         tgt == "rt_b_string_find" ||
-        tgt == "rt_b_string_index_of" ||
         tgt == "rt_ext_bytes_len" ||
         tgt == "rt_ext_bytes_u8_at" ||
         tgt == "rt_ext_bytes_u16_at" ||
@@ -3355,7 +3353,12 @@ func xavA64GcRtFixRetP(_ tgt: String) -> Bool {
         tgt == "rt_b_i64_popcnt" ||
         tgt == "rt_b_i64_ctz" ||
         tgt == "rt_b_i64_clz" ||
-        (xavStrStartsWithP(tgt, "rt_b_fx_")) != nil)
+        tgt == "rt_b_fx_add" ||
+        tgt == "rt_b_fx_sub" ||
+        tgt == "rt_b_fx_sub_v" ||
+        tgt == "rt_b_fx_mul" ||
+        tgt == "rt_b_fx_div" ||
+        tgt == "rt_b_fx_mod")
 }
 
 /// Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.
