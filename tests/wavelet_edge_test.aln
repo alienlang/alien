@@ -555,7 +555,11 @@
          (bind ((s0 i64) (st i64) (cnt i64) (pk bool)) (wf/wavelet-morlet-worker-slice 3 8 33 14 4)
            (and (fx= s0 3) (fx= st 4) (fx= cnt 3) (not pk)))
          (bind ((s0 i64) (st i64) (cnt i64) (pk bool)) (wf/wavelet-morlet-worker-slice 4 8 33 14 4)
-           (and (fx= s0 14) (fx= st 4) (fx= cnt 5) pk)))))
+           (and (fx= s0 14) (fx= st 4) (fx= cnt 5) pk))
+         (fx= (wf/wavelet-clamp-bin-lo (f64/ 0.0 0.0) 16) 1)
+         (fx= (wf/wavelet-clamp-bin-hi (f64/ 0.0 0.0) 16) 0)
+         (fx= (wf/wavelet-clamp-bin-hi (f64/ 1.0 0.0) 16) 16)
+         (fx= (wf/wavelet-clamp-bin-hi (f64/ -1.0 0.0) 16) 0))))
 
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str

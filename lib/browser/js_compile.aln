@@ -378,21 +378,37 @@
               ((res/Err e) (if (equal e "BAIL") (js/js-exec-source-no-flush src realm limits) (res/Err e)))))))))
   ;; --- Forgiving web runtime: pure JNative builtins, bounded JSON, source-level statement runner, state snapshot ---
 
-  ;; Value of a JsVal as a number (ES ToNumber subset: strings parse as decimal numbers, otherwise NaN).
+  ;; Value of a JsVal as a number (ES ToNumber subset: decimal, Infinity, or 0x/0o/0b strings, otherwise NaN).
   (def- nat-num ((v js/JsVal)) -> f64
     (match v
       ((js/JNum x) x)
       ((js/JBool b) (if b 1.0 0.0))
       ((js/JNull) 0.0)
-      ((js/JStr s) (let ((r (bi/num-prefix s 0 (len s)))) (if (and (< (cdr r) 0) (= (len (bi/fg-trim s)) 0)) 0.0 (car r))))
+      ((js/JStr s)
+       (let* ((n (len s))
+              (rx (bi/radix-literal s))
+              (r (if (cdr rx) (cons (car rx) n) (bi/num-prefix s 0 n))))
+         (cond
+           ((< (cdr r) 0) (if (= (bi/js-skip-ws s 0 n) n) 0.0 (f64/ 0.0 0.0)))
+           ((= (bi/js-skip-ws s (cdr r) n) n) (car r))
+           (t (f64/ 0.0 0.0)))))
       (_ (f64/ 0.0 0.0))))
 
-  ;; Math.min / Math.max fold (NaN propagates).
+  ;; ECMA-262 Math.round(x): exact across all IEEE-754 doubles (including 0.5 - 2^-54, >= 2^52, and -0 in [-0.5, -0]).
+  (def- nat-round ((x f64)) -> f64
+    (cond
+      ((or (not (f64= x x)) (f64= x 0.0) (not (and (f64< x 4503599627370496.0) (f64> x -4503599627370496.0)))) x)
+      ((and (f64< x 0.0) (not (f64< x -0.5))) (f64* -1.0 0.0))
+      (t (let ((fl (bi/nat-floor x))) (if (f64< (f64- x fl) 0.5) fl (f64+ fl 1.0))))))
+
+  ;; Math.min / Math.max fold (NaN propagates; signed zero follows ECMA-262: -0 < +0).
   (def- num-fold ((xs (list js/JsVal)) (acc f64) (mx bool)) -> f64
     (if (null xs)
       acc
       (let ((x (nat-num (car xs))))
         (cond ((not (f64= x x)) x)
+              ((and (f64= x 0.0) (f64= acc 0.0))
+               (num-fold (cdr xs) (if (if mx (f64> (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 x) 0.0)) x acc) mx))
               ((if mx (f64> x acc) (f64< x acc)) (num-fold (cdr xs) x mx))
               (t (num-fold (cdr xs) acc mx))))))
 
@@ -402,7 +418,7 @@
       (cond
         ((equal m "floor") (js/JNum (bi/nat-floor x)))
         ((equal m "ceil") (js/JNum (bi/nat-ceil x)))
-        ((equal m "round") (js/JNum (bi/nat-floor (f64+ x 0.5))))
+        ((equal m "round") (js/JNum (nat-round x)))
         ((equal m "trunc") (js/JNum (if (f64< x 0.0) (bi/nat-ceil x) (bi/nat-floor x))))
         ((equal m "abs") (js/JNum (if (f64= x 0.0) 0.0 (if (f64< x 0.0) (f64* -1.0 x) x))))
         ((equal m "sign") (js/JNum (cond ((f64> x 0.0) 1.0) ((f64< x 0.0) -1.0) (t x))))
@@ -471,8 +487,7 @@
         ((equal key "parseInt")
          (let* ((s (arg-s xs 0)) (df (+ 1 (/ (len s) 16))))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
-             (let ((x (car (bi/num-prefix s 0 (len s)))))
-               (vec (res/Ok (js/JNum (if (f64< x 0.0) (bi/nat-ceil x) (bi/nat-floor x)))) df 8)))))
+             (vec (res/Ok (js/JNum (car (bi/int-prefix s 0 (len s))))) df 8))))
         ((equal key "isNaN")
          (let ((df (+ 1 (/ s0-len 16))))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
