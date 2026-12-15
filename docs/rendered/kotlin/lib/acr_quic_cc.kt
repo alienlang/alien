@@ -31,9 +31,9 @@ object AcrQuicCc {
     }
 
     // Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-    // and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+    // and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
     fun pathNextToken(p: QPath, ip: String, port: Long): Pair<QPath, String> {
-        val n = p.seq + 1L
+        val n = W.fxSatAdd(W.imax(0L, p.seq), 1L)
         val cnt = W.be32(n shr 32L) + W.be32(n)
         val tok = sub(sha256(p.secret + cnt + ip + ":" + port.toString()), 0L, 8L)
         return Pair(p.copy(seq = n), tok)
@@ -372,32 +372,36 @@ object AcrQuicCc {
         return localCidsLoop(cs.local, null)
     }
 
-    // Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
-    private fun issueLocalLoop(secret: String, seq: Long, rem: Long, loc: List<QLocalCid>, reg: List<String>, out: List<Pair<Long, Pair<String, String>>>): Pair<List<QLocalCid>, Pair<List<String>, List<Pair<Long, Pair<String, String>>>>> {
+    // Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
+    private fun issueLocalLoop(secret: String, seq: Long, rem: Long, newLoc: List<QLocalCid>, reg: List<String>, out: List<Pair<Long, Pair<String, String>>>): Pair<List<QLocalCid>, Pair<List<String>, List<Pair<Long, Pair<String, String>>>>> {
         if (rem <= 0L) {
-            return Pair(loc, Pair(reg, reverse(out)))
+            return Pair(reverse(newLoc), Pair(reg, reverse(out)))
         } else {
             val cid = sub(sha256(secret + "cid-id:" + seq.toString()), 0L, 8L)
             val tok = sub(sha256(secret + "cid-rst:" + seq.toString()), 0L, 16L)
-            return issueLocalLoop(
-                secret,
-                seq + 1L,
-                rem - 1L,
-                append(loc, listOf(QLocalCid(seq, cid))),
-                Pair(cid, reg),
-                Pair(Pair(seq, Pair(cid, tok)), out)
-            )
+            val loc1 = Pair(QLocalCid(seq, cid), newLoc)
+            val reg1 = Pair(cid, reg)
+            val out1 = Pair(Pair(seq, Pair(cid, tok)), out)
+            if (rem <= 1L) {
+                return Pair(reverse(loc1), Pair(reg1, reverse(out1)))
+            } else {
+                return issueLocalLoop(secret, seq + 1L, rem - 1L, loc1, reg1, out1)
+            }
         }
     }
 
-    // Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+    // Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
     fun cidsIssueLocal(cs: QCids, secret: String, count: Long): Pair<QCids, List<Pair<Long, Pair<String, String>>>> {
-        if (count <= 0L) {
+        val lmax = W.imax(0L, cs.localMax)
+        val headroom = 1152921504606846975L - lmax
+        val slotRoom = 64L - cs.local.size
+        val n = W.imin(W.imin(count, slotRoom), headroom)
+        if (n <= 0L) {
             return Pair(cs, null)
         } else {
-            val start = cs.localMax + 1L
-            val r = issueLocalLoop(secret, start, count, cs.local, cs.epReg, null)
-            val cs1 = QCids(cs.activeSeq, cs.retireHi, cs.peer, r.first, cs.localMax + count, r.second.first, cs.epUnreg)
+            val start = lmax + 1L
+            val r = issueLocalLoop(secret, start, n, null, cs.epReg, null)
+            val cs1 = QCids(cs.activeSeq, cs.retireHi, cs.peer, append(cs.local, r.first), lmax + n, r.second.first, cs.epUnreg)
             return Pair(cs1, r.second.second)
         }
     }

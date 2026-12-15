@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 13 structs | 2 effectful]
+// [Alien pure view (ts) | 155 fns, 13 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -93,22 +93,40 @@ export namespace acr_quic_wire {
     return (be32((v >> 32n)) + be32(v));
   }
 
-  /** Read a big-endian 24-bit integer at offset i. */
+  /** Read a big-endian 24-bit integer at offset i (returns 0 if out of range). */
   export function rd24(s: string, i: bigint): bigint {
-    return (al_wrap((al_at(s, i) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | al_at(s, al_wrap((i + 2n)))));
+    if (((i < 0n) || (i > al_wrap((al_len(s) - 3n))))) {
+      return 0n;
+    } else {
+      return (al_wrap((al_at(s, i) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | al_at(s, al_wrap((i + 2n)))));
+    }
   }
 
-  /** Read a big-endian 32-bit integer at offset i. */
+  /** Read a big-endian 32-bit integer at offset i (returns 0 if out of range). */
   export function rd32(s: string, i: bigint): bigint {
-    return (al_wrap((rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
+    if (((i < 0n) || (i > al_wrap((al_len(s) - 4n))))) {
+      return 0n;
+    } else {
+      return (al_wrap((rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
+    }
   }
 
-  /** Fold a bounded big-endian byte span into an integer for packet numbers and varints. */
-  export function beInt(s: string, i: bigint, end: bigint, acc: bigint): bigint {
+  /** Inner loop folding validated big-endian byte span s[i..end) into acc. */
+  // local
+  function beIntLoop(s: string, i: bigint, end: bigint, acc: bigint): bigint {
     if ((i >= end)) {
       return acc;
     } else {
-      return beInt(s, al_wrap((i + 1n)), end, (al_wrap((acc << 8n)) | al_at(s, i)));
+      return beIntLoop(s, al_wrap((i + 1n)), end, (al_wrap((acc << 8n)) | al_at(s, i)));
+    }
+  }
+
+  /** Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0). */
+  export function beInt(s: string, i: bigint, end: bigint, acc: bigint): bigint {
+    if ((i < 0n)) {
+      return acc;
+    } else {
+      return beIntLoop(s, i, imin(end, al_len(s)), acc);
     }
   }
 
@@ -148,10 +166,12 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks. */
+  /** XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks. */
   export function xorBytes(a: string, b: string): string {
-    const n = al_len(a);
-    if ((n === 1n)) {
+    const n = imin(al_len(a), al_len(b));
+    if ((n <= 0n)) {
+      return "";
+    } else if ((n === 1n)) {
       return bytesByte((al_at(a, 0n) ^ al_at(b, 0n)));
     } else if ((n === 2n)) {
       return (bytesByte((al_at(a, 0n) ^ al_at(b, 0n))) + bytesByte((al_at(a, 1n) ^ al_at(b, 1n))));
@@ -234,13 +254,19 @@ export namespace acr_quic_wire {
     return bytesByte(((v < 10n) ? al_wrap((48n + v)) : al_wrap((87n + v))));
   }
 
-  /** Hex-encode s from the end so the chunk list comes out in order. */
-  export function hexLoop(s: string, i: bigint, acc: readonly string[]): string {
+  /** Inner loop hex-encoding s[0..i] from the end for validated i < len(s). */
+  // local
+  function hexLoopGo(s: string, i: bigint, acc: readonly string[]): string {
     if ((i < 0n)) {
       return bytesConcat(acc);
     } else {
-      return hexLoop(s, al_wrap((i - 1n)), cons(hexNib((al_at(s, i) >> 4n)), cons(hexNib((al_at(s, i) & 15n)), acc)));
+      return hexLoopGo(s, al_wrap((i - 1n)), cons(hexNib((al_at(s, i) >> 4n)), cons(hexNib((al_at(s, i) & 15n)), acc)));
     }
+  }
+
+  /** Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order. */
+  export function hexLoop(s: string, i: bigint, acc: readonly string[]): string {
+    return hexLoopGo(s, imin(i, al_wrap((al_len(s) - 1n))), acc);
   }
 
   /** Decode one hex digit to 0..15, or -1 when invalid. */
@@ -322,28 +348,37 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Encoded size announced by the two high bits of the first byte. */
+  /** Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds). */
   export function vlqSizeAt(s: string, off: bigint): bigint {
-    return al_wrap((1n << ((al_at(s, off) >> 6n) & 63n)));
+    if (((off < 0n) || (off >= al_len(s)))) {
+      return 0n;
+    } else {
+      return al_wrap((1n << ((al_at(s, off) >> 6n) & 63n)));
+    }
   }
 
-  /** True when a complete varint fits before end and its value stays within the fixnum ceiling. */
+  /** True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling. */
   export function vlqOk(s: string, off: bigint, end: bigint): boolean {
+    const lim = imin(end, al_len(s));
     return (
       al_bool((off >= 0n)) &&
       (
-        al_bool((off < end)) &&
+        al_bool((off < lim)) &&
         (
-          al_bool((al_wrap((off + vlqSizeAt(s, off))) <= end)) &&
+          al_bool((al_wrap((off + vlqSizeAt(s, off))) <= lim)) &&
           (al_bool((al_at(s, off) < 192n)) || al_bool(((al_at(s, off) & 63n) < 16n)))
         )
       )
     );
   }
 
-  /** Value of the varint at off (caller has checked vlq-ok). */
+  /** Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing). */
   export function vlqAt(s: string, off: bigint): bigint {
-    return beInt(s, al_wrap((off + 1n)), al_wrap((off + vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+    if ((!(al_truthy(vlqOk(s, off, al_len(s)))))) {
+      return 0n;
+    } else {
+      return beInt(s, al_wrap((off + 1n)), al_wrap((off + vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+    }
   }
 
   /** Decode a varint at off as (value . next-offset), or nil when truncated or overflowing. */
@@ -366,13 +401,15 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers). */
+  /** Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers). */
   export function pnBytes(pn: bigint, n: bigint): string {
-    if ((n === 1n)) {
+    if ((n <= 0n)) {
+      return "";
+    } else if ((n === 1n)) {
       return bytesByte((pn & 255n));
     } else if ((n === 2n)) {
       return (bytesByte(((pn >> 8n) & 255n)) + bytesByte((pn & 255n)));
-    } else if ((n === 4n)) {
+    } else if ((n >= 4n)) {
       return be32(pn);
     } else {
       return al_sub(be32(pn), al_wrap((4n - n)), 4n);
@@ -391,11 +428,15 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Encode an ACK frame (type 0x02) from descending ranges. */
+  /** Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty). */
   export function encAck(delay: bigint, rs: readonly [bigint, bigint][]): string {
-    const hi = head(rs)[0];
-    const lo = head(rs)[1];
-    return (b1(2n) + vlq(hi) + vlq(delay) + vlq(al_wrap((al_len(rs) - 1n))) + vlq(al_wrap((hi - lo))) + encAckRanges(lo, tail(rs), null));
+    if ((rs === null)) {
+      return "";
+    } else {
+      const hi = head(rs)[0];
+      const lo = head(rs)[1];
+      return (b1(2n) + vlq(hi) + vlq(delay) + vlq(al_wrap((al_len(rs) - 1n))) + vlq(al_wrap((hi - lo))) + encAckRanges(lo, tail(rs), null));
+    }
   }
 
   /**
@@ -406,12 +447,22 @@ export namespace acr_quic_wire {
     return 288230376151711744n;
   }
 
-  /** Count a run of zero bytes (consecutive PADDING frames). */
-  export function zeroRun(s: string, i: bigint, end: bigint): bigint {
-    if (((i < end) && (al_at(s, i) === 0n))) {
-      return zeroRun(s, al_wrap((i + 1n)), end);
+  /** Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s). */
+  // local
+  function zeroRunLoop(s: string, i: bigint, lim: bigint): bigint {
+    if (((i < lim) && (al_at(s, i) === 0n))) {
+      return zeroRunLoop(s, al_wrap((i + 1n)), lim);
     } else {
       return i;
+    }
+  }
+
+  /** Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)). */
+  export function zeroRun(s: string, i: bigint, end: bigint): bigint {
+    if ((i < 0n)) {
+      return i;
+    } else {
+      return zeroRunLoop(s, i, imin(end, al_len(s)));
     }
   }
 
@@ -420,10 +471,12 @@ export namespace acr_quic_wire {
    * 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
    */
   export function streamCountAt(s: string, off: bigint, end: bigint): [bigint, bigint] | null {
-    if (al_truthy(vlqOk(s, off, end))) {
+    const lim = imin(end, al_len(s));
+    if (al_truthy(vlqOk(s, off, lim))) {
       return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
     } else if (((off >= 0n) &&
-      (al_wrap((off + 8n)) <= end) &&
+      (off < lim) &&
+      (8n <= al_wrap((lim - off))) &&
       (al_at(s, off) === 208n) &&
       (zeroRun(s, al_wrap((off + 1n)), al_wrap((off + 8n))) === al_wrap((off + 8n))))) {
       return cons(vlqCeiling(), al_wrap((off + 8n)));
@@ -457,14 +510,15 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Decode a varint length followed by that many bytes as (bytes . next), or nil. */
+  /** Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil. */
   export function decLenbytes(s: string, p: bigint, end: bigint): [string, bigint] | null {
-    if ((!(al_truthy(vlqOk(s, p, end))))) {
+    const lim = imin(end, al_len(s));
+    if ((!(al_truthy(vlqOk(s, p, lim))))) {
       return null;
     } else {
       const n = vlqAt(s, p);
       const q = al_wrap((p + vlqSizeAt(s, p)));
-      if (((n < 0n) || (n > al_wrap((end - q))))) {
+      if (((n < 0n) || (n > al_wrap((lim - q))))) {
         return null;
       } else {
         return cons(al_sub(s, q, al_wrap((q + n))), al_wrap((q + n)));
@@ -472,16 +526,24 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number. */
+  /** Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0). */
   export function pnNonce(iv: string, pn: bigint): string {
-    const w1 = (bytesU32At(iv, 4n) ^ swap32((pn >> 32n)));
-    const w2 = (bytesU32At(iv, 8n) ^ swap32(pn));
-    return (al_sub(iv, 0n, 4n) + bytesU32(w1) + bytesU32(w2));
+    if (((!(al_len(iv) === 12n)) || (pn < 0n))) {
+      return "";
+    } else {
+      const w1 = (bytesU32At(iv, 4n) ^ swap32((pn >> 32n)));
+      const w2 = (bytesU32At(iv, 8n) ^ swap32(pn));
+      return (al_sub(iv, 0n, 4n) + bytesU32(w1) + bytesU32(w2));
+    }
   }
 
-  /** ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample. */
+  /** ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B. */
   export function hpMask(hp: string, sample: string): string {
-    return al_sub((tls.chacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
+    if (((!(al_len(hp) === 32n)) || (!(al_len(sample) === 16n)))) {
+      return "";
+    } else {
+      return al_sub((tls.chacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
+    }
   }
 
   /** Append zero bytes (PADDING frames) until payload has at least n bytes. */
@@ -1972,7 +2034,7 @@ export namespace acr_quic_wire {
     const gone = dropRanges(all, 32n);
     return cons(
       takeRanges(all, 32n, null),
-      ((gone === null) ? floor : imax(floor, al_wrap((head(gone)[0] + 1n))))
+      ((gone === null) ? floor : imax(floor, fxSatAdd(head(gone)[0], 1n)))
     );
   }
 
@@ -2052,11 +2114,11 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Keys of map m whose value equals target. */
+  /** Keys of map m whose value equals target (skips keys absent from m). */
   export function mapKeysFor<V>(m: ReadonlyMap<string, V>, ks: readonly string[], target: V, acc: readonly string[]): readonly string[] {
     if ((ks === null)) {
       return acc;
-    } else if (al_equal((m.get(head(ks)) ?? null), target)) {
+    } else if ((m.has(head(ks)) && al_equal((m.get(head(ks)) ?? null), target))) {
       return mapKeysFor(m, tail(ks), target, cons(head(ks), acc));
     } else {
       return mapKeysFor(m, tail(ks), target, acc);
@@ -2123,24 +2185,25 @@ export namespace acr_quic_wire {
 
   /** Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil. */
   export function decStreamRaw(s: string, p: bigint, end: bigint, ft: bigint): [[[bigint, bigint], [string, boolean]], bigint] | null {
-    if ((!(al_truthy(vlqOk(s, p, end))))) {
+    const lim = imin(end, al_len(s));
+    if ((!(al_truthy(vlqOk(s, p, lim))))) {
       return null;
     } else {
       const sid = vlqAt(s, p);
       const p1 = al_wrap((p + vlqSizeAt(s, p)));
       const hasOff = al_bool(((ft & 4n) === 4n));
       const hasLen = al_bool(((ft & 2n) === 2n));
-      if ((al_truthy(hasOff) && (!(al_truthy(vlqOk(s, p1, end)))))) {
+      if ((al_truthy(hasOff) && (!(al_truthy(vlqOk(s, p1, lim)))))) {
         return null;
       } else {
         const off = (al_truthy(hasOff) ? vlqAt(s, p1) : 0n);
         const p2 = (al_truthy(hasOff) ? al_wrap((p1 + vlqSizeAt(s, p1))) : p1);
-        if ((al_truthy(hasLen) && (!(al_truthy(vlqOk(s, p2, end)))))) {
+        if ((al_truthy(hasLen) && (!(al_truthy(vlqOk(s, p2, lim)))))) {
           return null;
         } else {
-          const n = (al_truthy(hasLen) ? vlqAt(s, p2) : al_wrap((end - p2)));
+          const n = (al_truthy(hasLen) ? vlqAt(s, p2) : al_wrap((lim - p2)));
           const p3 = (al_truthy(hasLen) ? al_wrap((p2 + vlqSizeAt(s, p2))) : p2);
-          if (((n < 0n) || (n > al_wrap((end - p3))) || (off > al_wrap((vlqCeiling() - n))))) {
+          if (((n < 0n) || (n > al_wrap((lim - p3))) || (off > al_wrap((vlqCeiling() - n))))) {
             return null;
           } else {
             return cons(
@@ -2155,11 +2218,12 @@ export namespace acr_quic_wire {
 
   /** Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil. */
   export function decCloseRaw(s: string, p: bigint, end: bigint, app: boolean): [[[bigint, bigint], string], bigint] | null {
-    const r = vlqs(s, p, end, (al_truthy(app) ? 1n : 2n), null);
+    const lim = imin(end, al_len(s));
+    const r = vlqs(s, p, lim, (al_truthy(app) ? 1n : 2n), null);
     if ((r === null)) {
       return null;
     } else {
-      const rs = decLenbytes(s, tail(r), end);
+      const rs = decLenbytes(s, tail(r), lim);
       if ((rs === null)) {
         return null;
       } else {
@@ -2173,8 +2237,9 @@ export namespace acr_quic_wire {
    * Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
    */
   export function decNewCidRaw(s: string, p: bigint, end: bigint): [[bigint, bigint], [[string, string], bigint]] | null {
-    const r = vlqs(s, p, end, 2n, null);
-    if (((r === null) || (tail(r) >= end))) {
+    const lim = imin(end, al_len(s));
+    const r = vlqs(s, p, lim, 2n, null);
+    if (((r === null) || (tail(r) >= lim))) {
       return null;
     } else {
       const seq = nth(0n, head(r));
@@ -2184,7 +2249,7 @@ export namespace acr_quic_wire {
       const c0 = al_wrap((q + 1n));
       const c1 = al_wrap((c0 + cl));
       const nxt = al_wrap((c1 + 16n));
-      if (((seq < 1n) || (ret < 0n) || (ret > seq) || (cl < 1n) || (cl > 20n) || (nxt > end))) {
+      if (((seq < 1n) || (ret < 0n) || (ret > seq) || (cl < 1n) || (cl > 20n) || (nxt > lim))) {
         return null;
       } else {
         return cons(cons(seq, ret), cons(cons(al_sub(s, c0, c1), al_sub(s, c1, nxt)), nxt));
@@ -2192,14 +2257,16 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m. */
+  /** Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates). */
   export function streamTotalsMap(m: ReadonlyMap<bigint, QStream>, ks: readonly bigint[], b: bigint, n: bigint, off: bigint): readonly bigint[] {
     if ((ks === null)) {
       return [b, n, off];
+    } else if ((!m.has(head(ks)))) {
+      return streamTotalsMap(m, tail(ks), b, n, off);
     } else {
       const st = (m.get(head(ks)) ?? null);
       const ch = qstreamRxChunks(st);
-      return streamTotalsMap(m, tail(ks), al_wrap((b + ckBytes(ch))), al_wrap((n + ckCount(ch))), al_wrap((off + qstreamRxOff(st))));
+      return streamTotalsMap(m, tail(ks), fxSatAdd(b, ckBytes(ch)), fxSatAdd(n, ckCount(ch)), fxSatAdd(off, qstreamRxOff(st)));
     }
   }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 13 structs | 2 effectful]
+// [Alien pure view (rust) | 155 fns, 13 structs | 2 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -153,22 +153,40 @@ pub mod acr_quic_wire {
         concat(be32((v >> 32)), be32(v))
     }
 
-    /// Read a big-endian 24-bit integer at offset i.
+    /// Read a big-endian 24-bit integer at offset i (returns 0 if out of range).
     pub fn rd24(s: String, i: i64) -> i64 {
-        (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
+        if ((i < 0) || (i > al_wrap((s.len() - 3)))) {
+            0
+        } else {
+            (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
+        }
     }
 
-    /// Read a big-endian 32-bit integer at offset i.
+    /// Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
     pub fn rd32(s: String, i: i64) -> i64 {
-        (al_wrap((rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
+        if ((i < 0) || (i > al_wrap((s.len() - 4)))) {
+            0
+        } else {
+            (al_wrap((rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
+        }
     }
 
-    /// Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-    pub fn be_int(s: String, i: i64, end: i64, acc: i64) -> i64 {
+    /// Inner loop folding validated big-endian byte span s[i..end) into acc.
+    // local
+    fn be_int_loop(s: String, i: i64, end: i64, acc: i64) -> i64 {
         if (i >= end) {
             acc
         } else {
-            be_int(s, al_wrap((i + 1)), end, (al_wrap((acc << 8)) | al_at(s, i)))
+            be_int_loop(s, al_wrap((i + 1)), end, (al_wrap((acc << 8)) | al_at(s, i)))
+        }
+    }
+
+    /// Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0).
+    pub fn be_int(s: String, i: i64, end: i64, acc: i64) -> i64 {
+        if (i < 0) {
+            acc
+        } else {
+            be_int_loop(s, i, imin(end, s.len()), acc)
         }
     }
 
@@ -208,10 +226,12 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
+    /// XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks.
     pub fn xor_bytes(a: String, b: String) -> String {
-        let n = a.len();
-        if (n == 1) {
+        let n = imin(a.len(), b.len());
+        if (n <= 0) {
+            ""
+        } else if (n == 1) {
             bytes_byte((al_at(a, 0) ^ al_at(b, 0)))
         } else if (n == 2) {
             concat(bytes_byte((al_at(a, 0) ^ al_at(b, 0))), bytes_byte((al_at(a, 1) ^ al_at(b, 1))))
@@ -294,13 +314,19 @@ pub mod acr_quic_wire {
         bytes_byte((if (v < 10) { al_wrap((48 + v)) } else { al_wrap((87 + v)) }))
     }
 
-    /// Hex-encode s from the end so the chunk list comes out in order.
-    pub fn hex_loop(s: String, i: i64, acc: Vec<String>) -> String {
+    /// Inner loop hex-encoding s[0..i] from the end for validated i < len(s).
+    // local
+    fn hex_loop_go(s: String, i: i64, acc: Vec<String>) -> String {
         if (i < 0) {
             bytes_concat(acc)
         } else {
-            hex_loop(s, al_wrap((i - 1)), cons(hex_nib((al_at(s, i) >> 4)), cons(hex_nib((al_at(s, i) & 15)), acc)))
+            hex_loop_go(s, al_wrap((i - 1)), cons(hex_nib((al_at(s, i) >> 4)), cons(hex_nib((al_at(s, i) & 15)), acc)))
         }
+    }
+
+    /// Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order.
+    pub fn hex_loop(s: String, i: i64, acc: Vec<String>) -> String {
+        hex_loop_go(s, imin(i, al_wrap((s.len() - 1))), acc)
     }
 
     /// Decode one hex digit to 0..15, or -1 when invalid.
@@ -382,28 +408,37 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Encoded size announced by the two high bits of the first byte.
+    /// Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds).
     pub fn vlq_size_at(s: String, off: i64) -> i64 {
-        al_wrap((1 << ((al_at(s, off) >> 6) & 63)))
+        if ((off < 0) || (off >= s.len())) {
+            0
+        } else {
+            al_wrap((1 << ((al_at(s, off) >> 6) & 63)))
+        }
     }
 
-    /// True when a complete varint fits before end and its value stays within the fixnum ceiling.
+    /// True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
     pub fn vlq_ok(s: String, off: i64, end: i64) -> bool {
+        let lim = imin(end, s.len());
         (
             (off >= 0) &&
             (
-                (off < end) &&
+                (off < lim) &&
                 (
-                    (al_wrap((off + vlq_size_at(s, off))) <= end) &&
+                    (al_wrap((off + vlq_size_at(s, off))) <= lim) &&
                     ((al_at(s, off) < 192) || ((al_at(s, off) & 63) < 16))
                 )
             )
         )
     }
 
-    /// Value of the varint at off (caller has checked vlq-ok).
+    /// Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
     pub fn vlq_at(s: String, off: i64) -> i64 {
-        be_int(s, al_wrap((off + 1)), al_wrap((off + vlq_size_at(s, off))), (al_at(s, off) & 63))
+        if (!(al_truthy(&(vlq_ok(s, off, s.len()))))) {
+            0
+        } else {
+            be_int(s, al_wrap((off + 1)), al_wrap((off + vlq_size_at(s, off))), (al_at(s, off) & 63))
+        }
     }
 
     /// Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
@@ -426,13 +461,15 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
+    /// Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers).
     pub fn pn_bytes(pn: i64, n: i64) -> String {
-        if (n == 1) {
+        if (n <= 0) {
+            ""
+        } else if (n == 1) {
             bytes_byte((pn & 255))
         } else if (n == 2) {
             concat(bytes_byte(((pn >> 8) & 255)), bytes_byte((pn & 255)))
-        } else if (n == 4) {
+        } else if (n >= 4) {
             be32(pn)
         } else {
             (&be32(pn)[al_wrap((4 - n))..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -451,11 +488,15 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Encode an ACK frame (type 0x02) from descending ranges.
+    /// Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty).
     pub fn enc_ack(delay: i64, rs: Vec<(i64, i64)>) -> String {
-        let hi = head(head(rs));
-        let lo = tail(head(rs));
-        concat(b1(2), vlq(hi), vlq(delay), vlq(al_wrap((rs.len() - 1))), vlq(al_wrap((hi - lo))), enc_ack_ranges(lo, tail(rs), None))
+        if rs.is_none() {
+            ""
+        } else {
+            let hi = head(head(rs));
+            let lo = tail(head(rs));
+            concat(b1(2), vlq(hi), vlq(delay), vlq(al_wrap((rs.len() - 1))), vlq(al_wrap((hi - lo))), enc_ack_ranges(lo, tail(rs), None))
+        }
     }
 
     /// Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
@@ -464,22 +505,34 @@ pub mod acr_quic_wire {
         288230376151711744
     }
 
-    /// Count a run of zero bytes (consecutive PADDING frames).
-    pub fn zero_run(s: String, i: i64, end: i64) -> i64 {
-        if ((i < end) && (al_at(s, i) == 0)) {
-            zero_run(s, al_wrap((i + 1)), end)
+    /// Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s).
+    // local
+    fn zero_run_loop(s: String, i: i64, lim: i64) -> i64 {
+        if ((i < lim) && (al_at(s, i) == 0)) {
+            zero_run_loop(s, al_wrap((i + 1)), lim)
         } else {
             i
+        }
+    }
+
+    /// Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)).
+    pub fn zero_run(s: String, i: i64, end: i64) -> i64 {
+        if (i < 0) {
+            i
+        } else {
+            zero_run_loop(s, i, imin(end, s.len()))
         }
     }
 
     /// Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
     /// 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
     pub fn stream_count_at(s: String, off: i64, end: i64) -> Option<(i64, i64)> {
-        if al_truthy(&(vlq_ok(s, off, end))) {
+        let lim = imin(end, s.len());
+        if al_truthy(&(vlq_ok(s, off, lim))) {
             cons(vlq_at(s, off), al_wrap((off + vlq_size_at(s, off))))
         } else if ((off >= 0) &&
-            (al_wrap((off + 8)) <= end) &&
+            (off < lim) &&
+            (8 <= al_wrap((lim - off))) &&
             (al_at(s, off) == 208) &&
             (zero_run(s, al_wrap((off + 1)), al_wrap((off + 8))) == al_wrap((off + 8)))) {
             cons(vlq_ceiling(), al_wrap((off + 8)))
@@ -513,14 +566,15 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Decode a varint length followed by that many bytes as (bytes . next), or nil.
+    /// Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil.
     pub fn dec_lenbytes(s: String, p: i64, end: i64) -> Option<(String, i64)> {
-        if (!(al_truthy(&(vlq_ok(s, p, end))))) {
+        let lim = imin(end, s.len());
+        if (!(al_truthy(&(vlq_ok(s, p, lim))))) {
             None
         } else {
             let n = vlq_at(s, p);
             let q = al_wrap((p + vlq_size_at(s, p)));
-            if ((n < 0) || (n > al_wrap((end - q)))) {
+            if ((n < 0) || (n > al_wrap((lim - q)))) {
                 None
             } else {
                 cons(
@@ -531,20 +585,28 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
+    /// Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0).
     pub fn pn_nonce(iv: String, pn: i64) -> String {
-        let w1 = (bytes_u32_at(iv, 4) ^ swap32((pn >> 32)));
-        let w2 = (bytes_u32_at(iv, 8) ^ swap32(pn));
-        concat((&iv[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_u32(w1), bytes_u32(w2))
+        if ((!(iv.len() == 12)) || (pn < 0)) {
+            ""
+        } else {
+            let w1 = (bytes_u32_at(iv, 4) ^ swap32((pn >> 32)));
+            let w2 = (bytes_u32_at(iv, 8) ^ swap32(pn));
+            concat((&iv[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_u32(w1), bytes_u32(w2))
+        }
     }
 
-    /// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+    /// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B.
     pub fn hp_mask(hp: String, sample: String) -> String {
-        (&(tls::chacha20_block(
-            hp,
-            bytes_u32_at(sample, 0),
-            (&sample[4..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        ))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        if ((!(hp.len() == 32)) || (!(sample.len() == 16))) {
+            ""
+        } else {
+            (&(tls::chacha20_block(
+                hp,
+                bytes_u32_at(sample, 0),
+                (&sample[4..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            ))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
     }
 
     /// Append zero bytes (PADDING frames) until payload has at least n bytes.
@@ -2069,7 +2131,7 @@ pub mod acr_quic_wire {
         let gone = drop_ranges(all, 32);
         cons(
             take_ranges(all, 32, None),
-            (if gone.is_none() { floor } else { imax(floor, al_wrap((head(head(gone)) + 1))) })
+            (if gone.is_none() { floor } else { imax(floor, fx_sat_add(head(head(gone)), 1)) })
         )
     }
 
@@ -2153,11 +2215,11 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Keys of map m whose value equals target.
+    /// Keys of map m whose value equals target (skips keys absent from m).
     pub fn map_keys_for<V>(m: HashMap<String, V>, ks: Vec<String>, target: V, acc: Vec<String>) -> Vec<String> {
         if ks.is_none() {
             acc
-        } else if (m.get(head(ks)) == target) {
+        } else if (m.contains_key(head(ks)) && (m.get(head(ks)) == target)) {
             map_keys_for(m, tail(ks), target, cons(head(ks), acc))
         } else {
             map_keys_for(m, tail(ks), target, acc)
@@ -2224,24 +2286,25 @@ pub mod acr_quic_wire {
 
     /// Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
     pub fn dec_stream_raw(s: String, p: i64, end: i64, ft: i64) -> Option<(((i64, i64), (String, bool)), i64)> {
-        if (!(al_truthy(&(vlq_ok(s, p, end))))) {
+        let lim = imin(end, s.len());
+        if (!(al_truthy(&(vlq_ok(s, p, lim))))) {
             None
         } else {
             let sid = vlq_at(s, p);
             let p1 = al_wrap((p + vlq_size_at(s, p)));
             let has_off = ((ft & 4) == 4);
             let has_len = ((ft & 2) == 2);
-            if (al_truthy(&(has_off)) && (!(al_truthy(&(vlq_ok(s, p1, end)))))) {
+            if (al_truthy(&(has_off)) && (!(al_truthy(&(vlq_ok(s, p1, lim)))))) {
                 None
             } else {
                 let off = (if al_truthy(&(has_off)) { vlq_at(s, p1) } else { 0 });
                 let p2 = (if al_truthy(&(has_off)) { al_wrap((p1 + vlq_size_at(s, p1))) } else { p1 });
-                if (al_truthy(&(has_len)) && (!(al_truthy(&(vlq_ok(s, p2, end)))))) {
+                if (al_truthy(&(has_len)) && (!(al_truthy(&(vlq_ok(s, p2, lim)))))) {
                     None
                 } else {
-                    let n = (if al_truthy(&(has_len)) { vlq_at(s, p2) } else { al_wrap((end - p2)) });
+                    let n = (if al_truthy(&(has_len)) { vlq_at(s, p2) } else { al_wrap((lim - p2)) });
                     let p3 = (if al_truthy(&(has_len)) { al_wrap((p2 + vlq_size_at(s, p2))) } else { p2 });
-                    if ((n < 0) || (n > al_wrap((end - p3))) || (off > al_wrap((vlq_ceiling() - n)))) {
+                    if ((n < 0) || (n > al_wrap((lim - p3))) || (off > al_wrap((vlq_ceiling() - n)))) {
                         None
                     } else {
                         cons(
@@ -2262,11 +2325,12 @@ pub mod acr_quic_wire {
 
     /// Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
     pub fn dec_close_raw(s: String, p: i64, end: i64, app: bool) -> Option<(((i64, i64), String), i64)> {
-        let r = vlqs(s, p, end, (if al_truthy(&(app)) { 1 } else { 2 }), None);
+        let lim = imin(end, s.len());
+        let r = vlqs(s, p, lim, (if al_truthy(&(app)) { 1 } else { 2 }), None);
         if r.is_none() {
             None
         } else {
-            let rs = dec_lenbytes(s, tail(r), end);
+            let rs = dec_lenbytes(s, tail(r), lim);
             if rs.is_none() {
                 None
             } else {
@@ -2281,8 +2345,9 @@ pub mod acr_quic_wire {
     /// Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
     /// Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
     pub fn dec_new_cid_raw(s: String, p: i64, end: i64) -> Option<((i64, i64), ((String, String), i64))> {
-        let r = vlqs(s, p, end, 2, None);
-        if (r.is_none() || (tail(r) >= end)) {
+        let lim = imin(end, s.len());
+        let r = vlqs(s, p, lim, 2, None);
+        if (r.is_none() || (tail(r) >= lim)) {
             None
         } else {
             let seq = nth(0, head(r));
@@ -2292,7 +2357,7 @@ pub mod acr_quic_wire {
             let c0 = al_wrap((q + 1));
             let c1 = al_wrap((c0 + cl));
             let nxt = al_wrap((c1 + 16));
-            if ((seq < 1) || (ret < 0) || (ret > seq) || (cl < 1) || (cl > 20) || (nxt > end)) {
+            if ((seq < 1) || (ret < 0) || (ret > seq) || (cl < 1) || (cl > 20) || (nxt > lim)) {
                 None
             } else {
                 cons(
@@ -2309,14 +2374,16 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+    /// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates).
     pub fn stream_totals_map(m: HashMap<i64, QStream>, ks: Vec<i64>, b: i64, n: i64, off: i64) -> Vec<i64> {
         if ks.is_none() {
             vec![b, n, off]
+        } else if (!m.contains_key(head(ks))) {
+            stream_totals_map(m, tail(ks), b, n, off)
         } else {
             let st = m.get(head(ks));
             let ch = qstream_rx_chunks(st);
-            stream_totals_map(m, tail(ks), al_wrap((b + ck_bytes(ch))), al_wrap((n + ck_count(ch))), al_wrap((off + qstream_rx_off(st))))
+            stream_totals_map(m, tail(ks), fx_sat_add(b, ck_bytes(ch)), fx_sat_add(n, ck_count(ch)), fx_sat_add(off, qstream_rx_off(st)))
         }
     }
 
