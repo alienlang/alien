@@ -69,6 +69,10 @@
         (assert-true (cat "OOB topk_idx trap " nm)
                      (fx>= (string-find p "setp.ge.u32 %p1, %r11, %r2; @%p1 trap;" 0) 0))
         t)
+      (if (equal nm "mgd_aux_s3")
+        (assert-true "aux_s3 WAR bar.sync 0 at L_S3_NX"
+                     (fx>= (string-find p "L_S3_NX:\n  bar.sync 0;" 0) 0))
+        t)
       (if (equal nm "mgd_aux_s2")
         (assert-true "s2 sAlpha finite>=0"
                      (and (fx>= (string-find p "setp.ltu.f32 %p0, %f0, 0f00000000; @%p0 trap;" 0) 0)
@@ -240,20 +244,30 @@
       (pick-topk-lp p (i32-vec-set used bi 1) (i32-vec-set ti r bi) (f64-vec-set tw r bv)
                     (fx+ r 1) k e (f64+ tsum bv)))))
 
-;; Verify one token's topk_idx & topk_w against exact CPU reference and accumulate prob_sum[E].
-(def- chk-tok-topk-lp ((lbl str) (ti i32-vec) (tw f32-vec) (rti i32-vec) (rtw f64-vec)
-                       (base i64) (r i64) (k i64) (ren bool) (tsum f64) (tol f64) (exact-idx bool)) -> bool
-  (if (fx>= r k) t
+;; Verify one token's topk_idx & topk_w against exact FP64 CPU reference (including bf16/f16, renorm=t, & nonfinite).
+(def- chk-tok-topk-lp ((lbl str) (p f64-vec) (ti i32-vec) (tw f32-vec) (rti i32-vec) (rtw f64-vec)
+                       (base i64) (r i64) (k i64) (ren bool) (tsum f64) (tol f64) (exact-idx bool) (wsum f64)) -> bool
+  (if (fx>= r k)
+    (if (and ren (finite-p tsum) (f64> tsum 0.0))
+      (assert-true (cat lbl " renorm sum@" (str base) " " (str wsum) "!=1")
+                   (and (finite-p wsum) (not (f64> (f64-abs (f64- wsum 1.0)) tol))))
+      t)
     (let* ((gi (i32-vec-ref ti (fx+ base r))) (ei (i32-vec-ref rti r))
            (gw (f32-vec-ref tw (fx+ base r)))
            (rw0 (f64-vec-ref rtw r))
-           (ew (if (and ren (f64> tsum 0.0)) (f64/ rw0 tsum) rw0)))
-      (if exact-idx (assert-true (cat lbl " idx@" (str (fx+ base r)) " " (str gi) "!=" (str ei)) (fx= gi ei)) t)
-      (if (and exact-idx (finite-p ew))
+           (ew (if (and ren (finite-p tsum) (f64> tsum 0.0)) (f64/ rw0 tsum) rw0)))
+      (if exact-idx
+        (assert-true (cat lbl " idx@" (str (fx+ base r)) " " (str gi) "!=" (str ei)) (fx= gi ei))
+        (let ((pg (f64-vec-ref p gi)))
+          (if (finite-p rw0)
+            (assert-true (cat lbl " bf16/f16 prob@" (str (fx+ base r)) " " (str pg) " vs " (str rw0))
+                         (and (finite-p pg) (not (f64> (f64-abs (f64- pg rw0)) tol))))
+            (assert-true (cat lbl " nonfinite prob@" (str (fx+ base r))) (nan-p pg)))))
+      (if (finite-p ew)
         (assert-true (cat lbl " w@" (str (fx+ base r)) " " (str gw) "!=" (str ew))
                      (and (finite-p gw) (not (f64> (f64-abs (f64- gw ew)) tol))))
-        t)
-      (chk-tok-topk-lp lbl ti tw rti rtw base (fx+ r 1) k ren tsum tol exact-idx))))
+        (assert-true (cat lbl " nonfinite w@" (str (fx+ base r)) " got=" (str gw)) (nan-p gw)))
+      (chk-tok-topk-lp lbl p ti tw rti rtw base (fx+ r 1) k ren tsum tol exact-idx (f64+ wsum gw)))))
 
 (def- add-psum-lp ((ps f64-vec) (p f64-vec) (j i64) (e i64)) -> f64-vec
   (if (fx>= j e) ps (add-psum-lp (f64-vec-set ps j (f64+ (f64-vec-ref ps j) (f64-vec-ref p j))) p (fx+ j 1) e)))
@@ -267,7 +281,7 @@
            (sm (cdr ep))
            (p (row-norm-lp (car ep) 0 e (f64/ 1.0 sm)))
            (tk (pick-topk-lp p (i32-vec-make e 0) (i32-vec-make k 0) (f64-vec-make k 0.0) 0 k e 0.0)))
-      (chk-tok-topk-lp lbl ti tw (at tk 0) (at tk 1) (fx* tok k) 0 k ren (at tk 2) tol exact-idx)
+      (chk-tok-topk-lp lbl p ti tw (at tk 0) (at tk 1) (fx* tok k) 0 k ren (at tk 2) tol exact-idx 0.0)
       (ref-gate-tokens-lp lbl gr ti tw (add-psum-lp ps p 0 e) (fx+ tok 1) n e k ren tol exact-idx))))
 
 ;; Verify counts[E], exclusive prefix offsets[E+1], deterministic token-order slot_map[N*K],
@@ -318,20 +332,22 @@
 (def- tok-wsum-lp ((tw f32-vec) (base i64) (r i64) (k i64) (acc f64)) -> f64
   (if (fx>= r k) acc (tok-wsum-lp tw base (fx+ r 1) k (f64+ acc (f32-vec-ref tw (fx+ base r))))))
 
-(def- chk-yout-row-lp ((lbl str) (yo f32-vec) (xr f32-vec) (base i64) (wsum f64) (c i64) (d i64) (tol f64)) -> bool
+(def- chk-yout-row-lp ((lbl str) (yo f32-vec) (xr f32-vec) (base i64) (wsum f64) (c i64) (d i64) (tol f64) (ren bool)) -> bool
   (if (fx>= c d) t
-    (let ((gy (f32-vec-ref yo (fx+ base c))) (ey (f64* wsum (f32-vec-ref xr (fx+ base c)))))
+    (let* ((xv (f32-vec-ref xr (fx+ base c)))
+           (gy (f32-vec-ref yo (fx+ base c)))
+           (ey (if (and ren (finite-p wsum) (f64> wsum 0.0)) xv (f64* wsum xv))))
       (if (finite-p ey)
         (assert-true (cat lbl " yout@" (str (fx+ base c)) " " (str gy) "!=" (str ey))
                      (and (finite-p gy) (not (f64> (f64-abs (f64- gy ey)) tol))))
-        t)
-      (chk-yout-row-lp lbl yo xr base wsum (fx+ c 1) d tol))))
+        (assert-true (cat lbl " nonfinite yout@" (str (fx+ base c)) " got=" (str gy)) (nan-p gy)))
+      (chk-yout-row-lp lbl yo xr base wsum (fx+ c 1) d tol ren))))
 
-(def- chk-yout-lp ((lbl str) (yo f32-vec) (xr f32-vec) (tw f32-vec) (tok i64) (n i64) (k i64) (d i64) (tol f64) (step i64)) -> bool
+(def- chk-yout-lp ((lbl str) (yo f32-vec) (xr f32-vec) (tw f32-vec) (tok i64) (n i64) (k i64) (d i64) (tol f64) (step i64) (ren bool)) -> bool
   (if (fx>= tok n) t
     (let ((ws (tok-wsum-lp tw (fx* tok k) 0 k 0.0)))
-      (chk-yout-row-lp lbl yo xr (fx* tok d) ws 0 d tol)
-      (chk-yout-lp lbl yo xr tw (fx+ tok step) n k d tol step))))
+      (chk-yout-row-lp lbl yo xr (fx* tok d) ws 0 d tol ren)
+      (chk-yout-lp lbl yo xr tw (fx+ tok step) n k d tol step ren))))
 
 (def- ref-aux-lp ((rcnt i32-vec) (psum f64-vec) (j i64) (e i64) (n i64) (k i64) (acc f64)) -> f64
   (if (fx>= j e) acc
@@ -340,7 +356,7 @@
       (ref-aux-lp rcnt psum (fx+ j 1) e n k (f64+ acc (f64* f p))))))
 
 (def- check-live-with-logits! ((sess rt/RtSession) (lbl str) (c mgd/MoeGateDispatchCfg)
-                               (gv f32-vec) (exact-idx bool) (check-gate-ref bool)) -> bool (!io !fs !net !try)
+                               (gv f32-vec) (exact-idx bool)) -> bool (!io !fs !net !try)
   (let* ((dt (mgd/moegatedispatchcfg-dt c)) (n (mgd/moegatedispatchcfg-n-tok c))
          (d (mgd/moegatedispatchcfg-d-model c)) (e (mgd/moegatedispatchcfg-n-experts c))
          (k (mgd/moegatedispatchcfg-top-k c)) (ren (mgd/moegatedispatchcfg-renorm c))
@@ -372,14 +388,15 @@
          (_sm (chk-slot-map-lp lbl ti tw sm wp (copy-i32-lp offs (i32-vec-make e 0) 0 e) 0 nk))
          (xstep (if (fx> nk 4096) 17 1))
          (_xp (chk-xperm-lp lbl xr xp sm 0 nk k d xstep))
-         (_gr (if check-gate-ref
-                (let* ((psum (ref-gate-tokens-lp lbl gr ti tw (f64-vec-make e 0.0) 0 n e k ren tol exact-idx))
-                       (raux (f64* (f64* alpha (f64 e)) (ref-aux-lp rcnt psum 0 e n k 0.0))))
-                  (if (finite-p raux)
-                    (assert-true (cat lbl " aux " (str aux) " vs " (str raux))
-                                 (and (finite-p aux) (not (f64> (f64-abs (f64- aux raux)) 2e-3))))
-                    t))
-                (assert-true (cat lbl " aux finite >=0") (and (finite-p aux) (not (f64< aux 0.0))))))
+         (psum (ref-gate-tokens-lp lbl gr ti tw (f64-vec-make e 0.0) 0 n e k ren tol exact-idx))
+         (raux (f64* (f64* alpha (f64 e)) (ref-aux-lp rcnt psum 0 e n k 0.0)))
+         (aux-rtol (if (eq dt 'f32)
+                     (f64* 1e-4 (if (f64> (f64-abs raux) 1e-6) (f64-abs raux) 1e-6))
+                     (f64* 2e-3 (if (f64> (f64-abs raux) 1e-4) (f64-abs raux) 1e-4))))
+         (_ax (if (finite-p raux)
+                (assert-true (cat lbl " aux " (str aux) " vs " (str raux) " tol=" (str aux-rtol))
+                             (and (finite-p aux) (not (f64> (f64-abs (f64- aux raux)) aux-rtol))))
+                (assert-true (cat lbl " nonfinite aux got=" (str aux)) (nan-p aux))))
          (cks (mgd/mgd-combine-input-keys))
          (hc (unwrap (cat lbl "-cc") (mgd/mgd-combine-plan-compile!
                                        (lambda ((nm str) (p str) (bx i64)) (rt/rt-kernel-load-ptx sess nm p bx))
@@ -390,7 +407,7 @@
                                        hc (list (at od 0) (at od 6) (at od 3)) nil)))
          (yo (dl-dt! sess dt (at oc 0)))
          (ystep (if (fx> n 512) 13 1)))
-    (chk-yout-lp lbl yo xr tw 0 n k d tol ystep)
+    (chk-yout-lp lbl yo xr tw 0 n k d tol ystep ren)
     (free-list! sess oc) (free-list! sess od) (free-list! sess (list hx hg))
     (unwrap "pf1" (mgd/mgd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
     (unwrap "pf2" (mgd/mgd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hc))
@@ -398,7 +415,7 @@
 
 (def- check-live-case! ((sess rt/RtSession) (lbl str) (c mgd/MoeGateDispatchCfg)) -> bool (!io !fs !net !try)
   (let ((n (mgd/moegatedispatchcfg-n-tok c)) (e (mgd/moegatedispatchcfg-n-experts c)))
-    (check-live-with-logits! sess lbl c (det-f32 (fx* n e) 29 1.2) (eq (mgd/moegatedispatchcfg-dt c) 'f32) (fx<= n 256))))
+    (check-live-with-logits! sess lbl c (det-f32 (fx* n e) 29 1.2) (eq (mgd/moegatedispatchcfg-dt c) 'f32))))
 
 ;; Build hostile edge-case logits (N=4, E=37): tok 0=exact ties (all 0.5), tok 1=sparse ties + -Inf,
 ;; tok 2=all -Inf, tok 3=NaN at expert 5 + finite elsewhere.
@@ -458,10 +475,11 @@
          (_c1 (check-live-case! sess "bf16_e64_k4_aligned" (mgd/make-moegatedispatchcfg 'bf16 96 256 64 4 t 0.02)))
          (_c2 (check-live-case! sess "f16_e16_k2_unaligned" (mgd/make-moegatedispatchcfg 'f16 50 37 16 2 t 0.01)))
          (_c3 (check-live-case! sess "f32_e8_k1_noren" (mgd/make-moegatedispatchcfg 'f32 40 64 8 1 nil 0.05)))
+         (_c3b (check-live-case! sess "f32_e16_k4_renorm" (mgd/make-moegatedispatchcfg 'f32 48 64 16 4 t 0.02)))
          (_c4 (check-live-case! sess "f32_e37_k8_noren" (mgd/make-moegatedispatchcfg 'f32 24 32 37 8 nil 0.02)))
          (_c5 (check-live-with-logits! sess "f32_e37_k8_hostile_ties_inf_nan"
                                        (mgd/make-moegatedispatchcfg 'f32 4 32 37 8 nil 0.01)
-                                       (hostile-logits-e37) t t))
+                                       (hostile-logits-e37) t))
          (_c6 (check-live-case! sess "bf16_multipass_s3_n8224_e8_k2" (mgd/make-moegatedispatchcfg 'bf16 8224 16 8 2 t 0.01)))
          (_c7 (check-live-case! sess "bf16_multipass_s3_n4096_e64_k5" (mgd/make-moegatedispatchcfg 'bf16 4096 16 64 5 t 0.01)))
          (_p2a (print "[PASS] Gate 2a: live GPU CPU-ref parity (bf16/f16/f32, E=8..64 incl E=37 K=8, ties/-Inf/NaN, renorm=0/1, multi-pass aux_s3 N*K>16384, 0 leaks)\n"))
