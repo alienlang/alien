@@ -244,45 +244,57 @@
       (pick-topk-lp p (i32-vec-set used bi 1) (i32-vec-set ti r bi) (f64-vec-set tw r bv)
                     (fx+ r 1) k e (f64+ tsum bv)))))
 
-;; Verify one token's topk_idx & topk_w against exact FP64 CPU reference (including bf16/f16, renorm=t, & nonfinite).
+;; Verify one token's topk_idx (distinct & in [0, E)) and topk_w against exact FP64 CPU reference.
 (def- chk-tok-topk-lp ((lbl str) (p f64-vec) (ti i32-vec) (tw f32-vec) (rti i32-vec) (rtw f64-vec)
-                       (base i64) (r i64) (k i64) (ren bool) (tsum f64) (tol f64) (exact-idx bool) (wsum f64)) -> bool
+                       (seen i32-vec) (base i64) (r i64) (k i64) (e i64) (ren bool) (tsum f64)
+                       (wtol-rel f64) (exact-idx bool) (wsum f64)) -> bool
   (if (fx>= r k)
     (if (and ren (finite-p tsum) (f64> tsum 0.0))
       (assert-true (cat lbl " renorm sum@" (str base) " " (str wsum) "!=1")
-                   (and (finite-p wsum) (not (f64> (f64-abs (f64- wsum 1.0)) tol))))
+                   (and (finite-p wsum) (not (f64> (f64-abs (f64- wsum 1.0)) wtol-rel))))
       t)
     (let* ((gi (i32-vec-ref ti (fx+ base r))) (ei (i32-vec-ref rti r))
            (gw (f32-vec-ref tw (fx+ base r)))
            (rw0 (f64-vec-ref rtw r))
-           (ew (if (and ren (finite-p tsum) (f64> tsum 0.0)) (f64/ rw0 tsum) rw0)))
+           (ew (if (and ren (finite-p tsum) (f64> tsum 0.0)) (f64/ rw0 tsum) rw0))
+           (ew-tol (f64* wtol-rel (if (f64> (f64-abs ew) 1e-4) (f64-abs ew) 1e-4)))
+           (tie-tol (f64* 1e-4 (if (f64> (f64-abs rw0) 1e-6) (f64-abs rw0) 1e-6))))
+      (assert-true (cat lbl " idx range@" (str (fx+ base r)) " " (str gi)) (and (fx>= gi 0) (fx< gi e)))
+      (assert-true (cat lbl " dup idx@" (str (fx+ base r)) " " (str gi)) (fx= (i32-vec-ref seen gi) 0))
       (if exact-idx
         (assert-true (cat lbl " idx@" (str (fx+ base r)) " " (str gi) "!=" (str ei)) (fx= gi ei))
         (let ((pg (f64-vec-ref p gi)))
           (if (finite-p rw0)
-            (assert-true (cat lbl " bf16/f16 prob@" (str (fx+ base r)) " " (str pg) " vs " (str rw0))
-                         (and (finite-p pg) (not (f64> (f64-abs (f64- pg rw0)) tol))))
+            (assert-true (cat lbl " idx/tie@" (str (fx+ base r)) " gi=" (str gi) " ei=" (str ei) " pg=" (str pg) " rw=" (str rw0))
+                         (or (fx= gi ei)
+                             (and (finite-p pg) (not (f64> (f64-abs (f64- pg rw0)) tie-tol)))))
             (assert-true (cat lbl " nonfinite prob@" (str (fx+ base r))) (nan-p pg)))))
       (if (finite-p ew)
-        (assert-true (cat lbl " w@" (str (fx+ base r)) " " (str gw) "!=" (str ew))
-                     (and (finite-p gw) (not (f64> (f64-abs (f64- gw ew)) tol))))
+        (assert-true (cat lbl " w@" (str (fx+ base r)) " " (str gw) "!=" (str ew) " tol=" (str ew-tol))
+                     (and (finite-p gw) (not (f64> (f64-abs (f64- gw ew)) ew-tol))))
         (assert-true (cat lbl " nonfinite w@" (str (fx+ base r)) " got=" (str gw)) (nan-p gw)))
-      (chk-tok-topk-lp lbl p ti tw rti rtw base (fx+ r 1) k ren tsum tol exact-idx (f64+ wsum gw)))))
+      (chk-tok-topk-lp lbl p ti tw rti rtw (i32-vec-set seen gi 1) base (fx+ r 1) k e ren tsum wtol-rel exact-idx (f64+ wsum gw)))))
 
 (def- add-psum-lp ((ps f64-vec) (p f64-vec) (j i64) (e i64)) -> f64-vec
   (if (fx>= j e) ps (add-psum-lp (f64-vec-set ps j (f64+ (f64-vec-ref ps j) (f64-vec-ref p j))) p (fx+ j 1) e)))
 
-(def- ref-gate-tokens-lp ((lbl str) (gr f32-vec) (ti i32-vec) (tw f32-vec) (ps f64-vec)
-                          (tok i64) (n i64) (e i64) (k i64) (ren bool) (tol f64) (exact-idx bool)) -> f64-vec
-  (if (fx>= tok n) ps
+(def- add-rcnt-lp ((rc i32-vec) (rti i32-vec) (r i64) (k i64)) -> i32-vec
+  (if (fx>= r k) rc
+    (let ((ex (i32-vec-ref rti r)))
+      (add-rcnt-lp (i32-vec-set rc ex (fx+ (i32-vec-ref rc ex) 1)) rti (fx+ r 1) k))))
+
+(def- ref-gate-tokens-lp ((lbl str) (gr f32-vec) (ti i32-vec) (tw f32-vec) (ps f64-vec) (rc i32-vec)
+                          (tok i64) (n i64) (e i64) (k i64) (ren bool) (wtol-rel f64) (exact-idx bool)) -> (pair f64-vec i32-vec)
+  (if (fx>= tok n) (cons ps rc)
     (let* ((gbase (fx* tok e))
            (mx (row-max-lp gr gbase 0 e (f64/ -1.0 0.0)))
            (ep (row-exp-lp gr gbase 0 e mx (f64-vec-make e 0.0) 0.0))
            (sm (cdr ep))
            (p (row-norm-lp (car ep) 0 e (f64/ 1.0 sm)))
-           (tk (pick-topk-lp p (i32-vec-make e 0) (i32-vec-make k 0) (f64-vec-make k 0.0) 0 k e 0.0)))
-      (chk-tok-topk-lp lbl p ti tw (at tk 0) (at tk 1) (fx* tok k) 0 k ren (at tk 2) tol exact-idx 0.0)
-      (ref-gate-tokens-lp lbl gr ti tw (add-psum-lp ps p 0 e) (fx+ tok 1) n e k ren tol exact-idx))))
+           (tk (pick-topk-lp p (i32-vec-make e 0) (i32-vec-make k 0) (f64-vec-make k 0.0) 0 k e 0.0))
+           (rti (at tk 0)))
+      (chk-tok-topk-lp lbl p ti tw rti (at tk 1) (i32-vec-make e 0) (fx* tok k) 0 k e ren (at tk 2) wtol-rel exact-idx 0.0)
+      (ref-gate-tokens-lp lbl gr ti tw (add-psum-lp ps p 0 e) (add-rcnt-lp rc rti 0 k) (fx+ tok 1) n e k ren wtol-rel exact-idx))))
 
 ;; Verify counts[E], exclusive prefix offsets[E+1], deterministic token-order slot_map[N*K],
 ;; and W_perm[slot] == topk_w[i] across all N*K slots (catches any aux_s3 WAR race!).
@@ -388,8 +400,11 @@
          (_sm (chk-slot-map-lp lbl ti tw sm wp (copy-i32-lp offs (i32-vec-make e 0) 0 e) 0 nk))
          (xstep (if (fx> nk 4096) 17 1))
          (_xp (chk-xperm-lp lbl xr xp sm 0 nk k d xstep))
-         (psum (ref-gate-tokens-lp lbl gr ti tw (f64-vec-make e 0.0) 0 n e k ren tol exact-idx))
-         (raux (f64* (f64* alpha (f64 e)) (ref-aux-lp rcnt psum 0 e n k 0.0)))
+         (wtol-rel (if (eq dt 'f32) 1e-4 2e-3))
+         (ref-gate (ref-gate-tokens-lp lbl gr ti tw (f64-vec-make e 0.0) (i32-vec-make e 0) 0 n e k ren wtol-rel exact-idx))
+         (psum (car ref-gate))
+         (ref-cnt (cdr ref-gate))
+         (raux (f64* (f64* alpha (f64 e)) (ref-aux-lp ref-cnt psum 0 e n k 0.0)))
          (aux-rtol (if (eq dt 'f32)
                      (f64* 1e-4 (if (f64> (f64-abs raux) 1e-6) (f64-abs raux) 1e-6))
                      (f64* 2e-3 (if (f64> (f64-abs raux) 1e-4) (f64-abs raux) 1e-4))))
