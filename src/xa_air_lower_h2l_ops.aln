@@ -1842,7 +1842,7 @@
       (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub") (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
       (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64_floor") (equal rtn "rt_b_f64_ceil") (equal rtn "rt_b_f64_trunc") (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_dot")
       (equal rtn "rt_b_i64_vec_sum") (equal rtn "rt_b_i32_vec_sum") (equal rtn "rt_b_u8_vec_sum")
-      (equal rtn "rt_b_bytes_byte") (equal rtn "rt_b_bytes_u16_at") (equal rtn "rt_b_bytes_u32_at")
+      (equal rtn "rt_b_bytes_u16_at") (equal rtn "rt_b_bytes_u32_at")
       (equal rtn "rt_b_bytes_u56_at") (equal rtn "rt_b_bytes_u64_at") (equal rtn "rt_b_bytes_i64_at")
       (equal rtn "rt_b_length") (equal rtn "rt_b_len") (equal rtn "rt_b_string_length") (equal rtn "rt_b_vec_len")
       (equal rtn "rt_b_map_len") (equal rtn "rt_b_slice_len") (equal rtn "rt_b_char_code") (equal rtn "rt_b_char_code_at")
