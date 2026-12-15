@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 256 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2994,6 +2994,22 @@ pub fn xct_entry_args_loop(c: XaiCfgMap, kinds: XaiStrList, i: i64, idxs: Vec<Va
     }
 }
 
+/// Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
+// local
+fn xct_build_declass_map(xs: Vec<Val>, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if xs.is_none() {
+        m
+    } else {
+        let d = head(xs);
+        if pairp(d) {
+            let nm = tail(d);
+            xct_build_declass_map(tail(xs), (if al_eq(m.get(nm), true) { m } else { map_put(m, nm, sym("exact")) }))
+        } else {
+            xct_build_declass_map(tail(xs), map_put(m, d, true))
+        }
+    }
+}
+
 /// Fresh analysis context map shared by both levels.
 pub fn xct_new_ctx(declass: Vec<Val>) -> XaiCfgMap {
     let c = HashMap::new();
@@ -3009,17 +3025,18 @@ pub fn xct_new_ctx(declass: Vec<Val>) -> XaiCfgMap {
     let c_11 = map_put(c_10, "mchg", None);
     let c_12 = map_put(c_11, "dhdr", HashMap::new());
     let c_13 = map_put(c_12, "fld", HashMap::new());
-    map_put(c_13, "declass", xav_build_set_loop(declass, HashMap::new()))
+    map_put(c_13, "declass", xct_build_declass_map(declass, HashMap::new()))
 }
 
-/// True when fname is named by a --ct-declassify entry (exact or module-suffix match).
+/// True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match).
 pub fn xct_declass_p(c: XaiCfgMap, fname: String) -> bool {
-    xav_list_any_p(
-        (|d: String| -> bool {
-            xct_name_match_p(fname, d)
-        }),
-        map_keys(c.get("declass"))
-    )
+    al_map_fold((|acc: bool, k: String, v| -> bool {
+        if al_truthy(&(acc)) {
+            acc
+        } else {
+            (if al_eq(v, sym("exact")) { (fname == k) } else { xct_name_match_p(fname, k) })
+        }
+    }), None, c.get("declass"))
 }
 
 /// Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator.
@@ -3152,33 +3169,51 @@ pub fn xct_index_funcs(forms: Val, m: XaiCfgMap, names: Vec<Val>) -> Val {
     }
 }
 
-/// Resolve a requested function name against the ordered names: (values name-or-nil err).
-pub fn xct_resolve_name(names: Vec<Val>, want: String) -> Val {
-    let hits = xav_list_fold(
-        (|acc: Vec<Val>, n| -> Vec<Val> {
-            if al_truthy(&(xct_name_match_p(n, want))) {
-                cons(n, acc)
-            } else {
-                acc
-            }
-        }),
-        None,
-        names
-    );
-    if hits.is_none() {
-        (None, concat("function not found: ", want))
-    } else if al_truthy(&(xav_list_any_p(
-        (|n| -> bool {
-            (n == want)
-        }),
-        hits
-    ))) {
-        (want, None)
-    } else if tail(hits).is_none() {
-        (head(hits), None)
+/// Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err).
+pub fn xct_resolve_name_ex(names: Vec<Val>, want: String, exact_p: bool) -> Val {
+    if al_truthy(&(exact_p)) {
+        if al_truthy(&(xav_list_any_p(
+            (|n| -> bool {
+                (n == want)
+            }),
+            names
+        ))) {
+            (want, None)
+        } else {
+            (None, concat("function not found: ", want))
+        }
     } else {
-        (None, concat("ambiguous function name ", want, ": ", hits.to_string()))
+        let hits = xav_list_fold(
+            (|acc: Vec<Val>, n| -> Vec<Val> {
+                if al_truthy(&(xct_name_match_p(n, want))) {
+                    cons(n, acc)
+                } else {
+                    acc
+                }
+            }),
+            None,
+            names
+        );
+        if hits.is_none() {
+            (None, concat("function not found: ", want))
+        } else if al_truthy(&(xav_list_any_p(
+            (|n| -> bool {
+                (n == want)
+            }),
+            hits
+        ))) {
+            (want, None)
+        } else if tail(hits).is_none() {
+            (head(hits), None)
+        } else {
+            (None, concat("ambiguous function name ", want, ": ", hits.to_string()))
+        }
     }
+}
+
+/// Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
+pub fn xct_resolve_name(names: Vec<Val>, want: String) -> Val {
+    xct_resolve_name_ex(names, want, None)
 }
 
 /// Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
@@ -4911,14 +4946,16 @@ pub fn xct_noret_check(c: XaiCfgMap, who: String, r: Val) -> XaiCfgMap {
     }
 }
 
-/// Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+/// Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 /// Returns (values ok-p message violations resolved-name).
-pub fn xct_check_air(lmod: Val, want: String, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>) -> Val {
+pub fn xct_check_air(lmod: Val, want0: Val, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>) -> Val {
+    let exact_p = pairp(want0);
+    let want = (if pairp(want0) { tail(want0) } else { want0 });
     let (ok, fns, names, err) = xct_index_funcs((if pairp(lmod) { tail(lmod) } else { None }), HashMap::new(), None);
     if ok.is_none() {
         (None, err, None, None)
     } else {
-        let (name, rerr) = xct_resolve_name(names, want);
+        let (name, rerr) = xct_resolve_name_ex(names, want, exact_p);
         if name.is_none() {
             (None, rerr, None, None)
         } else {

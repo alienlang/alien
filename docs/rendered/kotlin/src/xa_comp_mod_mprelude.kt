@@ -3292,7 +3292,13 @@ fun xaAirPrepCmodHead(forms: Any?, capsStr: Any?, shk: Any?, prof: Any?, pure: A
     val mod1r = xaScanTopLoopPre(pforms, mod0)
     val mod1 = xaRstlLowerCmod(mod1r)
     val mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, shk == null))
-    val mod1s = xaAirShakeModU(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd, modInfo)
+    val mod1s = xaAirShakeModU(
+        mod1u,
+        shk,
+        xaAirMtStdRoots(mtOpts, mod1, stdRoots),
+        hasUserStd,
+        if (shk == "keep-mod") listOf(null, null, xaAirShakeInfoExp(modInfo)) else modInfo
+    )
     val _dead = xaAirCheckDroppedUserFnsU(mod1u, mod1s, xaAirShakeInfoExp(modInfo))
     val mod1c = xaCheckCapsMod(if (shk == null || xaCmodCaps(mod1s) == null) mod1s else xaCheckFnCapsMod(mod1s, true))
     val mres0 = if (o2 != null) xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) else null
@@ -4157,7 +4163,7 @@ fun xaDumpAirA64FnsEvLoop(funcs: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?
 // chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // !caps: (!jit !io !try)
 fun xaDumpAirA64MirSexpCore(forms: Any?, o2: Any?): Any? {
-    val cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2, null, null, true)
+    val cmod0 = xaAirPrepCmodOpts(forms, "all", "keep-mod", null, true, o2, null, null, true)
     val topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0L)
     val fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn)
     val lr = xaAirLLowerModCmodOpts(cmod0, topFn, listOf("module", true, null))

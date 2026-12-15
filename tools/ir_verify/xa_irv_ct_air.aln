@@ -1713,6 +1713,15 @@
     (bind (c2 av) (xct-entry-arg c (get-or ovr i (car kinds)) i (xav-list-any-p (lambda (j) -> bool (fx= j i)) idxs))
       (xct-entry-args-loop c2 (cdr kinds) (fx+ i 1) idxs ovr (cons av acc)))))
 
+;; Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
+(def- xct-build-declass-map ((xs list) (m map)) -> map
+  (if (null xs)
+    m
+    (let ((d (car xs)))
+      (if (pairp d)
+        (let ((nm (cdr d))) (xct-build-declass-map (cdr xs) (if (eq (get m nm) t) m (put m nm 'exact))))
+        (xct-build-declass-map (cdr xs) (put m d t))))))
+
 ;; Fresh analysis context map shared by both levels.
 (def xct-new-ctx ((declass list)) -> xai-cfg-map
   (let* ((c (map))
@@ -1728,11 +1737,14 @@
          (c (put c "mchg" nil))
          (c (put c "dhdr" (map)))
          (c (put c "fld" (map))))
-    (put c "declass" (xav-build-set-loop declass (map)))))
+    (put c "declass" (xct-build-declass-map declass (map)))))
 
-;; True when fname is named by a --ct-declassify entry (exact or module-suffix match).
+;; True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match).
 (def xct-declass-p ((c xai-cfg-map) (fname str)) -> bool
-  (xav-list-any-p (lambda ((d str)) -> bool (xct-name-match-p fname d)) (map-keys (get c "declass"))))
+  (map-fold
+    (lambda ((acc bool) (k str) v) -> bool
+      (or acc (if (eq v 'exact) (equal fname k) (xct-name-match-p fname k))))
+    nil (get c "declass")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; AIR-L function parsing
@@ -1811,14 +1823,22 @@
        (xct-index-funcs (cdr forms) (put m nm (car forms)) (cons nm names))))
     (t (xct-index-funcs (cdr forms) m names))))
 
-;; Resolve a requested function name against the ordered names: (values name-or-nil err).
+;; Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err).
+(def xct-resolve-name-ex ((names list) (want str) (exact-p bool))
+  (if exact-p
+    (if (xav-list-any-p (lambda (n) -> bool (equal n want)) names)
+      (values want nil)
+      (values nil (cat "function not found: " want)))
+    (let ((hits (xav-list-fold (lambda ((acc list) n) -> list (if (xct-name-match-p n want) (cons n acc) acc)) nil names)))
+      (cond
+        ((null hits) (values nil (cat "function not found: " want)))
+        ((xav-list-any-p (lambda (n) -> bool (equal n want)) hits) (values want nil))
+        ((null (cdr hits)) (values (car hits) nil))
+        (t (values nil (cat "ambiguous function name " want ": " (str hits))))))))
+
+;; Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
 (def xct-resolve-name ((names list) (want str))
-  (let ((hits (xav-list-fold (lambda ((acc list) n) -> list (if (xct-name-match-p n want) (cons n acc) acc)) nil names)))
-    (cond
-      ((null hits) (values nil (cat "function not found: " want)))
-      ((xav-list-any-p (lambda (n) -> bool (equal n want)) hits) (values want nil))
-      ((null (cdr hits)) (values (car hits) nil))
-      (t (values nil (cat "ambiguous function name " want ": " (str hits)))))))
+  (xct-resolve-name-ex names want nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Level A per-function fixpoint
@@ -2704,20 +2724,22 @@
                         (get c "viol")))
     c))
 
-;; Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+;; Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 ;; Returns (values ok-p message violations resolved-name).
-(def xct-check-air (lmod (want str) (idxs list) (ovr xct-amap) (declass list))
-  (bind (ok fns names err) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
-    (if (null ok)
-      (values nil err nil nil)
-      (bind (name rerr) (xct-resolve-name names want)
-        (if (null name)
-          (values nil rerr nil nil)
-          (let* ((f (get fns name))
-                 (kinds (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f))))
-                 (bad (xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)))
-            (if bad
-              (values nil (cat name ": secret parameter index out of range (arity " (str (xav-list-len kinds)) ")") nil name)
-              (bind (c0 avs) (xct-entry-args-loop (put (put (xct-new-ctx declass) "fns" fns) "pfs" (map)) kinds 0 idxs ovr nil)
-                (let ((viols (reverse (get (xct-rounds c0 name avs 0) "viol"))))
-                  (values (null viols) (if (null viols) "OK" (car viols)) viols name))))))))))
+(def xct-check-air (lmod want0 (idxs list) (ovr xct-amap) (declass list))
+  (let ((exact-p (pairp want0))
+        (want (if (pairp want0) (cdr want0) want0)))
+    (bind (ok fns names err) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
+      (if (null ok)
+        (values nil err nil nil)
+        (bind (name rerr) (xct-resolve-name-ex names want exact-p)
+          (if (null name)
+            (values nil rerr nil nil)
+            (let* ((f (get fns name))
+                   (kinds (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f))))
+                   (bad (xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)))
+              (if bad
+                (values nil (cat name ": secret parameter index out of range (arity " (str (xav-list-len kinds)) ")") nil name)
+                (bind (c0 avs) (xct-entry-args-loop (put (put (xct-new-ctx declass) "fns" fns) "pfs" (map)) kinds 0 idxs ovr nil)
+                  (let ((viols (reverse (get (xct-rounds c0 name avs 0) "viol"))))
+                    (values (null viols) (if (null viols) "OK" (car viols)) viols name)))))))))))

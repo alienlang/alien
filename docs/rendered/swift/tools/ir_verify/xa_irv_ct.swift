@@ -4323,16 +4323,18 @@ func xcbAdmitMirLabels(_ mir: Any?, _ arch: String) -> Any? {
 /// Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 /// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 /// "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-func xcbCheckMir(_ lmod: Any?, _ mir: [Any], _ want: String, _ idxs: [Any], _ ovr: XctAmap, _ declass: [Any], _ rtTbls: [Any], _ arch: String) -> Any? {
+func xcbCheckMir(_ lmod: Any?, _ mir: [Any], _ want0: Any?, _ idxs: [Any], _ ovr: XctAmap, _ declass: [Any], _ rtTbls: [Any], _ arch: String) -> Any? {
+    let exactP = pairp(want0)
+    let want = (pairp(want0) ? want0.1 : want0)
     let (okl, lerr, mlbls) = xcbAdmitMirLabels(mir, arch)
     if okl == nil {
         return (nil, lerr, nil)
     } else {
         let (okf, fns, lnames, errf) = xctIndexFuncs((pairp(lmod) ? lmod.1 : nil), [:], nil)
         let (mfns, mnames, labels) = xcbIndexMir(mir, (okf != nil ? lnames : nil), [:], [:], nil)
-        let (byAir, rerr) = ((okf != nil && lnames != nil && !(mfns.index(forKey: want) != nil)) ? xctResolveName(lnames, want) : (nil, nil))
+        let (byAir, rerr) = ((okf != nil && lnames != nil && (exactP != nil || !(mfns.index(forKey: want) != nil))) ? xctResolveNameEx(lnames, want, exactP) : (nil, nil))
         let lbl = ({
-            if (mfns.index(forKey: want) != nil) {
+            if (!(exactP != nil) && (mfns.index(forKey: want) != nil)) {
                 return want
             } else if byAir == nil {
                 return nil
@@ -4514,13 +4516,16 @@ func xcbSplitDump(_ form: Any?) -> Any? {
 
 /// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 /// type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-func xcbCheckForm(_ form: Any?, _ spec: String, _ tag: String, _ level: String, _ declass: [Any], _ rtTbls: [Any]) -> Any? {
+func xcbCheckForm(_ form: Any?, _ spec: Any?, _ tag: String, _ level: String, _ declass: [Any], _ rtTbls: [Any]) -> Any? {
     return xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, nil, nil)
 }
 
 /// Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-func xcbCheckFormPre(_ form: Any?, _ spec: String, _ tag: String, _ level: String, _ declass: [Any], _ rtTbls: [Any], _ airVerifiedP: Bool, _ airErr: Any?) -> Any? {
+func xcbCheckFormPre(_ form: Any?, _ spec0: Any?, _ tag: String, _ level: String, _ declass: [Any], _ rtTbls: [Any], _ airVerifiedP: Bool, _ airErr: Any?) -> Any? {
+    let exactP = pairp(spec0)
+    let spec = (pairp(spec0) ? spec0.1 : spec0)
     let (oks, fname, idxs, ovr, serr) = xctParseSpec(spec)
+    let want = (exactP != nil ? ("exact", fname) : fname)
     let (okd, lmod, mir, derr, arch) = xcbSplitDump(form)
     let (okv, verr, _nfv) = ({
         if airVerifiedP {
@@ -4540,8 +4545,8 @@ func xcbCheckFormPre(_ form: Any?, _ spec: String, _ tag: String, _ level: Strin
     } else if (xcbLevelMissing(level, lmod, mir)) != nil {
         return (nil, ["CT-CHECK FAIL [" + tag + "] " + spec + " " + xcbLevelMissing(level, lmod, mir)])
     } else {
-        let (oka, msga, va, namea) = ((!(level == "b") && lmod != nil) ? xctCheckAir(lmod, fname, idxs, ovr, declass) : (true, "skipped", nil, fname))
-        let (okb, msgb, vb) = ((!(level == "a") && mir != nil) ? xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch) : (true, "skipped", nil))
+        let (oka, msga, va, namea) = ((!(level == "b") && lmod != nil) ? xctCheckAir(lmod, want, idxs, ovr, declass) : (true, "skipped", nil, fname))
+        let (okb, msgb, vb) = ((!(level == "a") && mir != nil) ? xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) : (true, "skipped", nil))
         let ok = (oka != nil && okb != nil)
         let head = "CT-CHECK " + ((ok != nil ? "PASS" : "FAIL")) + " [" + tag + "] " + spec + " levelA=" + ({
             if !(msga == "skipped") {
