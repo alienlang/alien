@@ -2508,6 +2508,7 @@ function xaR5pAcFirstOnto(acc: unknown): unknown {
     jcc("ne", "Lr5jp_f0_eb"),
     addRi(8n, 16n),
     movRm(6n, 4n, 56n),
+    addRi(6n, 1n),
     cmpRr(8n, 6n),
     jcc("g", "Lr5jp_rb"),
     jmp("Lr5jp_f0_lp"),

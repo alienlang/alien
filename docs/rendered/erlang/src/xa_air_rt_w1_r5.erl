@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1r5_qrecip_bytes/0, xa_air_rt_w1r5_routines/0]).
 
@@ -4175,7 +4175,22 @@ xa_air_rt_w1r5_jpeg_prog_dc_routine() ->
                             impl,
                             [wasm32, [progn]],
                             [windows, [progn]],
-                            [aarch64, [progn]],
+                            [
+                                aarch64,
+                                [
+                                    'let',
+                                    [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
+                                    [
+                                        'if',
+                                        ['!=', ['and', fl, 4], 0],
+                                        [
+                                            progn,
+                                            [store, i64, ['i64->ptr', dp], ['+', doff, 56], roff],
+                                            ['call-void', "rt_w1r5_jpeg_prog_dc_sw", dp, rp, pp, doff]
+                                        ]
+                                    ]
+                                ]
+                            ],
                             [
                                 portable,
                                 [
@@ -4364,7 +4379,14 @@ xa_air_rt_w1r5_jpeg_prog_safe_routine() ->
                         impl,
                         [wasm32, [progn]],
                         [windows, [progn]],
-                        [aarch64, [progn]],
+                        [
+                            aarch64,
+                            [
+                                'let',
+                                [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
+                                ['if', ['!=', ['and', fl, 4], 0], ['call-void', "rt_w1r5_jpeg_prog_safe_sw", dp, rp, pp, nblks]]
+                            ]
+                        ],
                         [
                             portable,
                             [
@@ -4384,7 +4406,231 @@ xa_air_rt_w1r5_jpeg_prog_safe_routine() ->
         ]
     ].
 
-%% Checked R5 Progressive JPEG AC First (mode 0), AC Refine (mode 1), Strip IDCT (mode 2), DC (mode 3/4), SafeChk (mode 5) (flt 19).
+%% Exact 64-bit IJG jidctred scaled progressive strip IDCT (mode 6=4x4, 7=2x2, 8=1x1) on s16 zigzag coef plane.
+% local
+xa_air_rt_w1r5_jpeg_prog_idct_red_routine() ->
+    [routine, "rt_w1r5_jpeg_prog_idct_red", [[mode, i64], [dp, i64], [rp, i64], [pp, i64], [bw, i64], [nrows, i64]], '->', nil, [attrs, noguard], ['let*', [
+        [ms, i64, ['if', ['==', mode, 6], 4, ['if', ['==', mode, 7], 2, 1]]],
+        [dst_st, i64, ['*', bw, ms]],
+        [blk, ptr, [alloca, 512]],
+        [ws, ptr, [alloca, 256]],
+        [q0, i64, [sext, i64, [load, i16, ['i64->ptr', pp], 0]]],
+        [by, i64, 0]
+    ], [while, ['<', by, nrows], ['let', [[bx, i64, 0]], [while, ['<', bx, bw], ['let', [
+        [rp_b, i64, ['+', rp, [shl, ['+', ['*', by, bw], bx], 7]]],
+        [dp_b, i64, ['+', dp, ['+', ['*', ['*', by, ms], dst_st], ['*', bx, ms]]]]
+    ], ['if', ['==', mode, 8], [
+        'let',
+        [
+            [
+                v,
+                i64,
+                [
+                    call,
+                    "rt_w1r5_clamp255",
+                    ['+', 128, [sar, ['+', ['*', [sext, i64, [load, i16, ['i64->ptr', rp_b], 0]], q0], 4], 3]]
+                ]
+            ]
+        ],
+        [store, i8, ['i64->ptr', dp_b], 0, [trunc, i8, v]]
+    ], ['let', [[ac_or, i64, [shr, [load, i64, ['i64->ptr', rp_b], 0], 16]], [wi, i64, 1]], [
+        while,
+        ['<', wi, 16],
+        ['set!', ac_or, ['or', ac_or, [load, i64, ['i64->ptr', rp_b], [shl, wi, 3]]]],
+        ['set!', wi, ['+', wi, 1]]
+    ], [
+        'if',
+        ['==', ac_or, 0],
+        [
+            'let',
+            [
+                [
+                    v,
+                    i64,
+                    [
+                        call,
+                        "rt_w1r5_clamp255",
+                        ['+', 128, [sar, ['+', ['*', [sext, i64, [load, i16, ['i64->ptr', rp_b], 0]], q0], 4], 3]]
+                    ]
+                ],
+                [ry, i64, 0]
+            ],
+            [
+                while,
+                ['<', ry, ms],
+                [
+                    'let',
+                    [[rx, i64, 0]],
+                    [
+                        while,
+                        ['<', rx, ms],
+                        [store, i8, ['i64->ptr', dp_b], ['+', ['*', ry, dst_st], rx], [trunc, i8, v]],
+                        ['set!', rx, ['+', rx, 1]]
+                    ]
+                ],
+                ['set!', ry, ['+', ry, 1]]
+            ]
+        ],
+        [
+            progn,
+            [
+                'let',
+                [[k, i64, 0]],
+                [
+                    while,
+                    ['<', k, 64],
+                    [
+                        'let',
+                        [
+                            [nat, i64, [zext, i64, [load, i8, ['i64->ptr', pp], ['+', 128, k]]]],
+                            [cv, i64, [sext, i64, [load, i16, ['i64->ptr', rp_b], [shl, k, 1]]]],
+                            [qv, i64, [sext, i64, [load, i16, ['i64->ptr', pp], [shl, k, 1]]]]
+                        ],
+                        [store, i64, blk, [shl, nat, 3], ['*', cv, qv]]
+                    ],
+                    ['set!', k, ['+', k, 1]]
+                ]
+            ],
+            [
+                'if',
+                ['==', mode, 7],
+                [
+                    progn,
+                    [
+                        'let',
+                        [[c, i64, 0]],
+                        [
+                            while,
+                            ['<', c, 8],
+                            [
+                                'let',
+                                [
+                                    [d0, i64, [load, i64, blk, [shl, c, 3]]],
+                                    [d1, i64, [load, i64, blk, [shl, ['+', c, 8], 3]]],
+                                    [d3, i64, [load, i64, blk, [shl, ['+', c, 24], 3]]],
+                                    [d5, i64, [load, i64, blk, [shl, ['+', c, 40], 3]]],
+                                    [d7, i64, [load, i64, blk, [shl, ['+', c, 56], 3]]]
+                                ],
+                                [
+                                    'if',
+                                    ['==', ['or', ['or', d1, d3], ['or', d5, d7]], 0],
+                                    ['let', [[dc, i64, [shl, d0, 2]]], [store, i64, ws, [shl, c, 3], dc], [store, i64, ws, [shl, ['+', c, 8], 3], dc]],
+                                    ['let', [[t0, i64, [shl, d0, 15]], [t10, i64, ['+', ['+', ['*', d7, -5906], ['*', d5, 6967]], ['+', ['*', d3, -10426], ['*', d1, 29692]]]]], [store, i64, ws, [shl, c, 3], [sar, ['+', ['+', t0, t10], 4096], 13]], [store, i64, ws, [shl, ['+', c, 8], 3], [sar, ['+', ['-', t0, t10], 4096], 13]]]
+                                ]
+                            ],
+                            ['set!', c, ['if', ['==', c, 0], 1, ['+', c, 2]]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[r, i64, 0]],
+                        [
+                            while,
+                            ['<', r, 2],
+                            [
+                                'let*',
+                                [
+                                    [rb, i64, [shl, r, 3]],
+                                    [w0, i64, [load, i64, ws, [shl, rb, 3]]],
+                                    [w1, i64, [load, i64, ws, [shl, ['+', rb, 1], 3]]],
+                                    [w3, i64, [load, i64, ws, [shl, ['+', rb, 3], 3]]],
+                                    [w5, i64, [load, i64, ws, [shl, ['+', rb, 5], 3]]],
+                                    [w7, i64, [load, i64, ws, [shl, ['+', rb, 7], 3]]],
+                                    [t0, i64, [shl, w0, 15]],
+                                    [t10, i64, ['+', ['+', ['*', w7, -5906], ['*', w5, 6967]], ['+', ['*', w3, -10426], ['*', w1, 29692]]]],
+                                    [p0, i64, [call, "rt_w1r5_clamp255", ['+', 128, [sar, ['+', ['+', t0, t10], 524288], 20]]]],
+                                    [p1, i64, [call, "rt_w1r5_clamp255", ['+', 128, [sar, ['+', ['-', t0, t10], 524288], 20]]]]
+                                ],
+                                [store, i8, ['i64->ptr', dp_b], ['*', r, dst_st], [trunc, i8, p0]],
+                                [store, i8, ['i64->ptr', dp_b], ['+', ['*', r, dst_st], 1], [trunc, i8, p1]]
+                            ],
+                            ['set!', r, ['+', r, 1]]
+                        ]
+                    ]
+                ],
+                [
+                    progn,
+                    [
+                        'let',
+                        [[c, i64, 0]],
+                        [
+                            while,
+                            ['<', c, 8],
+                            [
+                                'if',
+                                ['!=', c, 4],
+                                [
+                                    'let',
+                                    [[d0, i64, [load, i64, blk, [shl, c, 3]]], [d1, i64, [load, i64, blk, [shl, ['+', c, 8], 3]]], [d2, i64, [load, i64, blk, [shl, ['+', c, 16], 3]]], [d3, i64, [load, i64, blk, [shl, ['+', c, 24], 3]]], [d5, i64, [load, i64, blk, [shl, ['+', c, 40], 3]]], [d6, i64, [load, i64, blk, [shl, ['+', c, 48], 3]]], [d7, i64, [load, i64, blk, [shl, ['+', c, 56], 3]]]],
+                                    ['if', ['==', ['or', ['or', ['or', d1, d2], ['or', d3, d5]], ['or', d6, d7]], 0], ['let', [[dc, i64, [shl, d0, 2]]], [store, i64, ws, [shl, c, 3], dc], [store, i64, ws, [shl, ['+', c, 8], 3], dc], [store, i64, ws, [shl, ['+', c, 16], 3], dc], [store, i64, ws, [shl, ['+', c, 24], 3], dc]], ['let*', [[e0, i64, [shl, d0, 14]], [e2, i64, ['+', ['*', d2, 15137], ['*', d6, -6270]]], [t10, i64, ['+', e0, e2]], [t12, i64, ['-', e0, e2]], [o0, i64, ['+', ['+', ['*', d7, -1730], ['*', d5, 11893]], ['+', ['*', d3, -17799], ['*', d1, 8697]]]], [o2, i64, ['+', ['+', ['*', d7, -4176], ['*', d5, -4926]], ['+', ['*', d3, 7373], ['*', d1, 20995]]]]], [store, i64, ws, [shl, c, 3], [sar, ['+', ['+', t10, o2], 2048], 12]], [store, i64, ws, [shl, ['+', c, 8], 3], [sar, ['+', ['+', t12, o0], 2048], 12]], [store, i64, ws, [shl, ['+', c, 16], 3], [sar, ['+', ['-', t12, o0], 2048], 12]], [store, i64, ws, [shl, ['+', c, 24], 3], [sar, ['+', ['-', t10, o2], 2048], 12]]]]
+                                ]
+                            ],
+                            ['set!', c, ['+', c, 1]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[r, i64, 0]],
+                        [
+                            while,
+                            ['<', r, 4],
+                            [
+                                'let*',
+                                [
+                                    [rb, i64, [shl, r, 3]],
+                                    [w0, i64, [load, i64, ws, [shl, rb, 3]]],
+                                    [w1, i64, [load, i64, ws, [shl, ['+', rb, 1], 3]]],
+                                    [w2, i64, [load, i64, ws, [shl, ['+', rb, 2], 3]]],
+                                    [w3, i64, [load, i64, ws, [shl, ['+', rb, 3], 3]]],
+                                    [w5, i64, [load, i64, ws, [shl, ['+', rb, 5], 3]]],
+                                    [w6, i64, [load, i64, ws, [shl, ['+', rb, 6], 3]]],
+                                    [w7, i64, [load, i64, ws, [shl, ['+', rb, 7], 3]]],
+                                    [e0, i64, [shl, w0, 14]],
+                                    [e2, i64, ['+', ['*', w2, 15137], ['*', w6, -6270]]],
+                                    [t10, i64, ['+', e0, e2]],
+                                    [t12, i64, ['-', e0, e2]],
+                                    [o0, i64, ['+', ['+', ['*', w7, -1730], ['*', w5, 11893]], ['+', ['*', w3, -17799], ['*', w1, 8697]]]],
+                                    [o2, i64, ['+', ['+', ['*', w7, -4176], ['*', w5, -4926]], ['+', ['*', w3, 7373], ['*', w1, 20995]]]],
+                                    [ro, i64, ['*', r, dst_st]]
+                                ],
+                                [
+                                    store,
+                                    i8,
+                                    ['i64->ptr', dp_b],
+                                    ro,
+                                    [trunc, i8, [call, "rt_w1r5_clamp255", ['+', 128, [sar, ['+', ['+', t10, o2], 262144], 19]]]]
+                                ],
+                                [
+                                    store,
+                                    i8,
+                                    ['i64->ptr', dp_b],
+                                    ['+', ro, 1],
+                                    [trunc, i8, [call, "rt_w1r5_clamp255", ['+', 128, [sar, ['+', ['+', t12, o0], 262144], 19]]]]
+                                ],
+                                [
+                                    store,
+                                    i8,
+                                    ['i64->ptr', dp_b],
+                                    ['+', ro, 2],
+                                    [trunc, i8, [call, "rt_w1r5_clamp255", ['+', 128, [sar, ['+', ['-', t12, o0], 262144], 19]]]]
+                                ],
+                                [
+                                    store,
+                                    i8,
+                                    ['i64->ptr', dp_b],
+                                    ['+', ro, 3],
+                                    [trunc, i8, [call, "rt_w1r5_clamp255", ['+', 128, [sar, ['+', ['-', t10, o2], 262144], 19]]]]
+                                ]
+                            ],
+                            ['set!', r, ['+', r, 1]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]]], ['set!', bx, ['+', bx, 1]]]], ['set!', by, ['+', by, 1]]]], [ret]]].
+
+%% Checked R5 Progressive JPEG AC First (0), AC Refine (1), Strip IDCT 8x8/4x4/2x2/1x1 (2/6/7/8), DC (3/4), SafeChk (5) (flt 19).
 % local
 xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
     [routine, "rt_w1r5_jpeg_prog_ext", [
@@ -4435,7 +4681,7 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
         [dlen, i64, [load, i64, ['i64->ptr', dw], 3]],
         [plen, i64, [load, i64, ['i64->ptr', pw], 3]],
         [sb, i64, ['tc-load', sandbox]]
-    ], ['if', ['u>', mode, 5], [tailcall, "rt_prim_oob_val"]], ['if', ['==', mode, 5], [tailcall, "rt_w1r5_jpeg_prog_safe", dst, raw, prev, rb, affine]], [
+    ], ['if', ['u>', mode, 8], [tailcall, "rt_prim_oob_val"]], ['if', ['==', mode, 5], [tailcall, "rt_w1r5_jpeg_prog_safe", dst, raw, prev, rb, affine]], [
         'if',
         ['==', mode, 3],
         [tailcall, "rt_w1r5_jpeg_prog_dc", dst, doff, raw, roff, prev, poff, affine]
@@ -4445,7 +4691,7 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
         [tailcall, "rt_w1r5_jpeg_prog_dc_sc", dst, doff, raw, roff, poff, rb, affine]
     ], [
         'if',
-        ['==', mode, 2],
+        ['or', ['==', mode, 2], ['>=', mode, 6]],
         [
             'let',
             [[rtg, i64, ['and', rw, 7]]],
@@ -4478,7 +4724,8 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
                     [bw, i64, doff],
                     [by0, i64, roff],
                     [nrows, i64, rb],
-                    [dst_off, i64, poff]
+                    [dst_off, i64, poff],
+                    [bpx, i64, ['if', ['==', mode, 2], 64, ['if', ['==', mode, 6], 16, ['if', ['==', mode, 7], 4, 1]]]]
                 ],
                 [
                     'if',
@@ -4493,25 +4740,29 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
                         ['<', plen, 192],
                         ['<', dst_off, 0],
                         ['u>', dst_off, dlen],
-                        ['u>', ['*', ['*', bw, nrows], 64], ['-', dlen, dst_off]],
+                        ['u>', ['*', ['*', bw, nrows], bpx], ['-', dlen, dst_off]],
                         ['u>', ['*', ['*', ['+', by0, nrows], bw], 128], rbytes]
                     ],
                     [tailcall, "rt_prim_oob_val"]
                 ],
                 [
                     'let',
-                    [[k, i64, 0], [ok, i64, 1]],
+                    [[zp, i64, ['+', pw, 11]]],
                     [
-                        while,
-                        ['<', k, 64],
+                        'if',
                         [
-                            'if',
-                            ['u>', [zext, i64, [load, i8, ['i64->ptr', ['+', pw, 11]], ['+', 128, k]]], 63],
-                            ['set!', ok, 0]
+                            'or',
+                            ['!=', [load, i64, ['i64->ptr', zp], 128], 721422603256332544],
+                            ['!=', [load, i64, ['i64->ptr', zp], 136], 361426042455332881],
+                            ['!=', [load, i64, ['i64->ptr', zp], 144], 2461551620246868748],
+                            ['!=', [load, i64, ['i64->ptr', zp], 152], 2023539030901986331],
+                            ['!=', [load, i64, ['i64->ptr', zp], 160], 2606232030701234723],
+                            ['!=', [load, i64, ['i64->ptr', zp], 168], 3687363006075704861],
+                            ['!=', [load, i64, ['i64->ptr', zp], 176], 3325661098664016698],
+                            ['!=', [load, i64, ['i64->ptr', zp], 184], 4557140548858494005]
                         ],
-                        ['set!', k, ['+', k, 1]]
-                    ],
-                    ['if', ['==', ok, 0], [tailcall, "rt_prim_oob_val"]]
+                        [tailcall, "rt_prim_oob_val"]
+                    ]
                 ],
                 ['if', ['==', sb, 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, ['*', bw, nrows]]]],
                 [
@@ -4540,22 +4791,42 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
                         [pp, i64, ['+', ['val->i64', prev], 11]]
                     ],
                     [
-                        impl,
-                        [wasm32, [progn]],
-                        [windows, [progn]],
-                        [aarch64, [progn]],
+                        'if',
+                        ['>=', mode, 6],
+                        ['call-void', "rt_w1r5_jpeg_prog_idct_red", mode, dp, rp, pp, bw, nrows],
                         [
-                            portable,
+                            impl,
+                            [wasm32, [progn]],
+                            [windows, [progn]],
                             [
-                                'let',
-                                [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
+                                aarch64,
                                 [
-                                    'if',
-                                    ['!=', ['and', fl, 4], 0],
+                                    'let',
+                                    [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
                                     [
-                                        'let',
-                                        [[fbm, i64, ['or', 15, ['or', 128, [shl, bw, 8]]]]],
-                                        ['call-void', "rt_r5_png_unfilter_hw", fbm, dp, rp, pp, nrows]
+                                        'if',
+                                        ['!=', ['and', fl, 4], 0],
+                                        [
+                                            'let',
+                                            [[fbm, i64, ['or', 15, ['or', 128, [shl, bw, 12]]]]],
+                                            ['call-void', "rt_r5_jdec_hw", fbm, dp, rp, pp, nrows]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [
+                                portable,
+                                [
+                                    'let',
+                                    [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
+                                    [
+                                        'if',
+                                        ['!=', ['and', fl, 4], 0],
+                                        [
+                                            'let',
+                                            [[fbm, i64, ['or', 15, ['or', 128, [shl, bw, 8]]]]],
+                                            ['call-void', "rt_r5_png_unfilter_hw", fbm, dp, rp, pp, nrows]
+                                        ]
                                     ]
                                 ]
                             ]
@@ -4653,7 +4924,18 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
                         impl,
                         [wasm32, [progn]],
                         [windows, [progn]],
-                        [aarch64, [progn]],
+                        [
+                            aarch64,
+                            [
+                                'let',
+                                [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
+                                [
+                                    'if',
+                                    ['!=', ['and', fl, 4], 0],
+                                    ['call-void', "rt_w1r5_jpeg_prog_ac_sw", mode, dp, rp, pp, st_off, send]
+                                ]
+                            ]
+                        ],
                         [
                             portable,
                             [
@@ -7745,6 +8027,7 @@ xa_air_rt_w1r5_routines() ->
     xa_air_rt_w1r5_jpeg_prog_dc_routine(),
     xa_air_rt_w1r5_jpeg_prog_dc_sc_routine(),
     xa_air_rt_w1r5_jpeg_prog_safe_routine(),
+    xa_air_rt_w1r5_jpeg_prog_idct_red_routine(),
     xa_air_rt_w1r5_jpeg_prog_ext_routine(),
     xa_air_rt_w1r5_vp8_lpf_plane_routine(),
     xa_air_rt_w1r5_vp8_p0_row_routine(),

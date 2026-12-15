@@ -2819,6 +2819,7 @@ private func xaR5pAcFirstOnto(_ acc: Any?) -> Any? {
         jcc("ne", "Lr5jp_f0_eb"),
         addRi(8, 16),
         movRm(6, 4, 56),
+        addRi(6, 1),
         cmpRr(8, 6),
         jcc("g", "Lr5jp_rb"),
         jmp("Lr5jp_f0_lp"),

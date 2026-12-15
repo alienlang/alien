@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_a64_r5_media_leaf_ir/2]).
 
@@ -1199,7 +1199,140 @@ xa_r5a_color_ir(Lbl) ->
     al_cons([ret], _Th11)
 end).
 
-%% Top-level AArch64 NEON baseline/scaled JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6).
+%% Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
+%% Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
+% local
+xa_r5a_jprog_idct_onto(Acc) ->
+    A0 = begin
+        _Th1 = Acc,
+        _Th2 = al_cons([lbl, ".Lr5a_jprog_idct"], _Th1),
+        _Th3 = al_cons(['sub-i', 31, 31, 640], _Th2),
+        _Th4 = al_cons(['str-x', 19, 31, 512], _Th3),
+        _Th5 = al_cons(['str-x', 20, 31, 520], _Th4),
+        _Th6 = al_cons(['str-x', 21, 31, 528], _Th5),
+        _Th7 = al_cons(['str-x', 22, 31, 536], _Th6),
+        _Th8 = al_cons(['str-x', 23, 31, 544], _Th7),
+        _Th9 = al_cons(['str-x', 24, 31, 552], _Th8),
+        _Th10 = al_cons(['str-x', 25, 31, 560], _Th9),
+        _Th11 = al_cons(['str-x', 26, 31, 568], _Th10),
+        _Th12 = al_cons(['str-x', 27, 31, 576], _Th11),
+        _Th13 = al_cons(['mov-rr', 19, 1], _Th12),
+        _Th14 = al_cons(['mov-rr', 20, 2], _Th13),
+        _Th15 = al_cons(['mov-rr', 21, 3], _Th14),
+        _Th16 = al_cons(['mov-rr', 22, 15], _Th15),
+        _Th17 = al_cons(['mov-rr', 23, 4], _Th16),
+        _Th18 = al_cons([ubfm, 24, 15, 61, 60], _Th17),
+        _Th19 = al_cons([movz, 25, 0, 0], _Th18),
+        _Th20 = al_cons([lbl, ".Lr5a_jpi_by"], _Th19),
+        _Th21 = al_cons(['cmp-r', 25, 23], _Th20),
+        _Th22 = al_cons([bcond, "hs", ".Lr5a_jpi_dn"], _Th21),
+        _Th23 = al_cons([movz, 26, 0, 0], _Th22),
+        _Th24 = al_cons([lbl, ".Lr5a_jpi_bx"], _Th23),
+        _Th25 = al_cons(['cmp-r', 26, 22], _Th24),
+        _Th26 = al_cons([bcond, "hs", ".Lr5a_jpi_byn"], _Th25),
+        _Th27 = al_cons([mul, 6, 25, 22], _Th26),
+        _Th28 = al_cons(['add-r', 6, 6, 26], _Th27),
+        _Th29 = al_cons(['add-r-lsl', 6, 20, 6, 7], _Th28),
+        _Th30 = al_cons([ubfm, 0, 25, 61, 60], _Th29),
+        _Th31 = al_cons([mul, 27, 0, 24], _Th30),
+        _Th32 = al_cons(['add-r-lsl', 27, 27, 26, 3], _Th31),
+        _Th33 = al_cons(['add-r', 27, 27, 19], _Th32),
+        _Th34 = al_cons(['ldr-x', 0, 6, 0], _Th33),
+        _Th35 = al_cons([ubfm, 0, 0, 16, 63], _Th34),
+        _Th36 = al_cons([movz, 7, 8, 0], _Th35),
+        _Th37 = al_cons([lbl, ".Lr5a_jpi_dck"], _Th36),
+        _Th38 = al_cons(['add-r', 1, 6, 7], _Th37),
+        _Th39 = al_cons(['ldr-x', 1, 1, 0], _Th38),
+        _Th40 = al_cons(['orr-r', 0, 0, 1], _Th39),
+        _Th41 = al_cons(['add-i', 7, 7, 8], _Th40),
+        _Th42 = al_cons(['cmp-i', 7, 128], _Th41),
+        _Th43 = al_cons([bcond, "lo", ".Lr5a_jpi_dck"], _Th42),
+        _Th44 = al_cons([cbnz, 0, ".Lr5a_jpi_fl"], _Th43),
+        _Th45 = al_cons(['ldr-h', 0, 6, 0], _Th44),
+        _Th46 = al_cons([sbfm, 0, 0, 0, 15], _Th45),
+        _Th47 = al_cons(['ldr-h', 1, 21, 0], _Th46),
+        _Th48 = al_cons([sbfm, 1, 1, 0, 15], _Th47),
+        _Th49 = al_cons([mul, 0, 0, 1], _Th48),
+        _Th50 = al_cons(['add-i', 0, 0, 4], _Th49),
+        _Th51 = al_cons([sbfm, 0, 0, 3, 63], _Th50),
+        _Th52 = al_cons(['add-i', 0, 0, 128], _Th51),
+        _Th53 = al_cons(['cmp-i', 0, 0], _Th52),
+        _Th54 = al_cons([bcond, "ge", ".Lr5a_jpi_dc1"], _Th53),
+        _Th55 = al_cons([movz, 0, 0, 0], _Th54),
+        _Th56 = al_cons([lbl, ".Lr5a_jpi_dc1"], _Th55),
+        _Th57 = al_cons(['cmp-i', 0, 255], _Th56),
+        _Th58 = al_cons([bcond, "le", ".Lr5a_jpi_dc2"], _Th57),
+        _Th59 = al_cons([movz, 0, 255, 0], _Th58),
+        _Th60 = al_cons([lbl, ".Lr5a_jpi_dc2"], _Th59),
+        _Th61 = al_cons(xa_r4a_r2(1308691456, 0, 0), _Th60),
+        _Th62 = al_cons(['mov-rr', 1, 27], _Th61),
+        _Th63 = al_cons([movz, 2, 8, 0], _Th62),
+        _Th64 = al_cons([lbl, ".Lr5a_jpi_dcl"], _Th63),
+        _Th65 = al_cons(['str-d', 0, 1, 0], _Th64),
+        _Th66 = al_cons(['add-r', 1, 1, 24], _Th65),
+        _Th67 = al_cons(['sub-i', 2, 2, 1], _Th66),
+        _Th68 = al_cons([cbnz, 2, ".Lr5a_jpi_dcl"], _Th67),
+        _Th69 = al_cons([b, ".Lr5a_jpi_bxn"], _Th68),
+        _Th70 = al_cons([lbl, ".Lr5a_jpi_fl"], _Th69),
+        _Th71 = al_cons([movz, 7, 0, 0], _Th70),
+        _Th72 = al_cons(['add-i', 8, 21, 128], _Th71),
+        _Th73 = al_cons([lbl, ".Lr5a_jpi_sc"], _Th72),
+        _Th74 = al_cons(['add-r-lsl', 9, 6, 7, 1], _Th73),
+        _Th75 = al_cons(['ldr-h', 0, 9, 0], _Th74),
+        _Th76 = al_cons([sbfm, 0, 0, 0, 15], _Th75),
+        _Th77 = al_cons(['add-r-lsl', 10, 21, 7, 1], _Th76),
+        _Th78 = al_cons(['ldr-h', 1, 10, 0], _Th77),
+        _Th79 = al_cons([sbfm, 1, 1, 0, 15], _Th78),
+        _Th80 = al_cons([mul, 0, 0, 1], _Th79),
+        _Th81 = al_cons(['add-r', 11, 8, 7], _Th80),
+        _Th82 = al_cons(['ldr-b', 2, 11, 0], _Th81),
+        _Th83 = al_cons(['add-i', 12, 31, 0], _Th82),
+        _Th84 = al_cons(['add-r-lsl', 12, 12, 2, 2], _Th83),
+        _Th85 = al_cons(['str-w', 0, 12, 0], _Th84),
+        _Th86 = al_cons(['add-i', 7, 7, 1], _Th85),
+        _Th87 = al_cons(['cmp-i', 7, 64], _Th86),
+        al_cons([bcond, "lo", ".Lr5a_jpi_sc"], _Th87)
+    end,
+    A1 = xa_r5a_idct_pass_onto(A0, ".Lr5a_jpip1", 0, 0, 1024, 11),
+    A2 = xa_r5a_trn_quad(
+        xa_r5a_trn_quad(xa_r5a_trn_quad(xa_r5a_trn_quad(A1, 0, 256), 16, 384), 128, 272),
+        144,
+        400
+    ),
+    A3 = xa_r5a_idct_pass_onto(A2, ".Lr5a_jpip2", 256, 0, 131072, 18),
+    _Th1_2 = xa_r5a_idct_st8_half(
+        xa_r5a_idct_st8_half(
+            begin
+                _Th1_1 = A3,
+                _Th2_1 = xa_r5a_dup_s4(27, 128, _Th1_1),
+                _Th3_1 = al_cons(['mov-rr', 0, 27], _Th2_1),
+                al_cons(['mov-rr', 1, 24], _Th3_1)
+            end,
+            0
+        ),
+        16
+    ),
+    _Th2_2 = al_cons([lbl, ".Lr5a_jpi_bxn"], _Th1_2),
+    _Th3_2 = al_cons(['add-i', 26, 26, 1], _Th2_2),
+    _Th4_1 = al_cons([b, ".Lr5a_jpi_bx"], _Th3_2),
+    _Th5_1 = al_cons([lbl, ".Lr5a_jpi_byn"], _Th4_1),
+    _Th6_1 = al_cons(['add-i', 25, 25, 1], _Th5_1),
+    _Th7_1 = al_cons([b, ".Lr5a_jpi_by"], _Th6_1),
+    _Th8_1 = al_cons([lbl, ".Lr5a_jpi_dn"], _Th7_1),
+    _Th9_1 = al_cons(['ldr-x', 19, 31, 512], _Th8_1),
+    _Th10_1 = al_cons(['ldr-x', 20, 31, 520], _Th9_1),
+    _Th11_1 = al_cons(['ldr-x', 21, 31, 528], _Th10_1),
+    _Th12_1 = al_cons(['ldr-x', 22, 31, 536], _Th11_1),
+    _Th13_1 = al_cons(['ldr-x', 23, 31, 544], _Th12_1),
+    _Th14_1 = al_cons(['ldr-x', 24, 31, 552], _Th13_1),
+    _Th15_1 = al_cons(['ldr-x', 25, 31, 560], _Th14_1),
+    _Th16_1 = al_cons(['ldr-x', 26, 31, 568], _Th15_1),
+    _Th17_1 = al_cons(['ldr-x', 27, 31, 576], _Th16_1),
+    _Th18_1 = al_cons(['add-i', 31, 31, 640], _Th17_1),
+    _Th19_1 = al_cons([movz, 0, 1, 0], _Th18_1),
+    al_cons([b, ".Lr5a_jd_r"], _Th19_1).
+
+%% Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6 & flt 19 bpp=8 8x8 prog IDCT).
 % local
 xa_r5a_jdec_ir(Lbl) ->
     lists:reverse(begin
@@ -1207,14 +1340,17 @@ xa_r5a_jdec_ir(Lbl) ->
     _Th2 = al_cons([ubfm, 15, 0, 12, 63], _Th1),
     _Th3 = al_cons([ubfm, 5, 0, 4, 7], _Th2),
     _Th4 = al_cons([ubfm, 0, 0, 0, 3], _Th3),
-    _Th5 = al_cons(['cmp-i', 5, 2], _Th4),
-    _Th6 = al_cons([bcond, "ne", ".Lr5a_jd_z"], _Th5),
-    _Th7 = xa_r5a_jdec_row_onto(_Th6),
-    _Th8 = al_cons([lbl, ".Lr5a_jd_z"], _Th7),
-    _Th9 = al_cons([movz, 0, 0, 0], _Th8),
-    _Th10 = al_cons([lbl, ".Lr5a_jd_r"], _Th9),
-    _Th11 = al_cons(['str-x', 31, 28, 224], _Th10),
-    al_cons([ret], _Th11)
+    _Th5 = al_cons(['cmp-i', 5, 8], _Th4),
+    _Th6 = al_cons([bcond, "eq", ".Lr5a_jprog_idct"], _Th5),
+    _Th7 = al_cons(['cmp-i', 5, 2], _Th6),
+    _Th8 = al_cons([bcond, "ne", ".Lr5a_jd_z"], _Th7),
+    _Th9 = xa_r5a_jdec_row_onto(_Th8),
+    _Th10 = xa_r5a_jprog_idct_onto(_Th9),
+    _Th11 = al_cons([lbl, ".Lr5a_jd_z"], _Th10),
+    _Th12 = al_cons([movz, 0, 0, 0], _Th11),
+    _Th13 = al_cons([lbl, ".Lr5a_jd_r"], _Th12),
+    _Th14 = al_cons(['str-x', 31, 28, 224], _Th13),
+    al_cons([ret], _Th14)
 end).
 
 %% Top-level AArch64 NEON fused JPEG encoder leaf (`rt_r5_jenc_hw`: flt 15 modes 0/1/11/12/13).
