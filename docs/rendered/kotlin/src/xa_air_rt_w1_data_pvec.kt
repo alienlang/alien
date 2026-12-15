@@ -6070,6 +6070,20 @@ private fun xaAirRtW1dPvecP12(): Any? {
                         "k_lim"
                     )
                 )
+            ),
+            listOf(
+                "aarch64",
+                listOf(
+                    "tailcall",
+                    "rt_w1x_i32_filter_write_avx",
+                    "vp",
+                    "dst",
+                    "lo",
+                    "hi",
+                    "min_v",
+                    listOf("+", "min_v", "span"),
+                    "k_lim"
+                )
             )
         ),
         listOf(
@@ -6252,6 +6266,18 @@ private fun xaAirRtW1dPvecP12(): Any? {
                         "min_v",
                         listOf("+", "min_v", "span")
                     )
+                )
+            ),
+            listOf(
+                "aarch64",
+                listOf(
+                    "tailcall",
+                    "rt_w1x_i32_filter_count_avx",
+                    "vp",
+                    "lo",
+                    "hi",
+                    "min_v",
+                    listOf("+", "min_v", "span")
                 )
             )
         ),
