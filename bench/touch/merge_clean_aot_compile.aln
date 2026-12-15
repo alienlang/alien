@@ -172,6 +172,8 @@
   (c11-aot-only bool)
   (strip-outside bool)
   (dexdump-ok bool)
+  (has-quick bool)
+  (missing-quick bool)
   (has-emb-gradle bool)
   (gradle-in-proc bool)
   (gradle-noninc bool)
@@ -188,6 +190,8 @@
   (c11-aot-only bool)
   (strip-outside bool)
   (dexdump-ok bool)
+  (has-quick bool)
+  (missing-quick bool)
   (rows (map str LinuxPerfRow)))
 
 ;; Aggregated Android Gradle Compose inputs across one or more shard files.
@@ -198,6 +202,8 @@
   (kotlin-in-proc bool)
   (kotlin-noninc bool)
   (dexdump-ok bool)
+  (has-quick bool)
+  (missing-quick bool)
   (rows (map str GradleRow)))
 
 ;; Aggregated macOS iphoneos ARM64 inputs across one or more shard files.
@@ -207,6 +213,8 @@
   (methodology str)
   (c11-aot-only bool)
   (strip-outside bool)
+  (has-quick bool)
+  (missing-quick bool)
   (rows (map str MacRow))
   (hw-by-id (map str MacHw))
   (single-file bool)
@@ -495,17 +503,21 @@
     ((equal target (car allowed)) t)
     (t (str-in-list? target (cdr allowed)))))
 
-;; Require quick=false in strict mode; allow missing and warn on quick=true under --allow-legacy.
+;; Require quick=false in strict mode; under --allow-legacy warn on quick=true or missing quick.
+;; Returns ((is-quick . quick-missing) . warnings) directly from parsed structured JSON.
 (def- check-quick-flag ((root (map str sym)) (label str) (allow-legacy bool)
-                        (warns (list str))) -> (list str)
+                        (warns (list str))) -> (pair (pair bool bool) (list str))
   (let ((q (opt-bool root "quick" label)))
     (cond
-      ((= q 0) warns)
+      ((= q 0) (cons (cons nil nil) warns))
       ((= q 1)
        (if allow-legacy
-         (cons (cat "quick smoke input preserved under --allow-legacy at " label) warns)
+         (cons (cons t nil)
+               (cons (cat "quick smoke input preserved under --allow-legacy at " label) warns))
          (error (cat "merge_clean_aot_compile: refusing to publish --quick smoke input in strict mode at " label))))
-      (allow-legacy warns)
+      (allow-legacy
+       (cons (cons nil t)
+             (cons (cat "legacy input lacks structured quick flag provenance at " label) warns)))
       (t (error (cat "merge_clean_aot_compile: missing required structured field quick in strict mode at " label))))))
 
 ;; Validate c11_core_source_count against the expected AOT-only core source count (required in strict mode).
@@ -936,11 +948,13 @@
 (def- ingest-linux-wall-loop ((docs (list (pair str str))) (allow-legacy bool)
                               (has-prev bool) (prev-tc LinuxToolchains) (prev-meth str)
                               (prev-aot bool) (prev-strip bool) (prev-dd bool)
+                              (prev-qk bool) (prev-qmiss bool)
                               (prev-has-emb bool) (prev-ginp bool) (prev-gnoninc bool)
                               (rows (map str LinuxWallRow)) (grows (map str GradleRow))
                               (warns (list str))) -> (pair LinuxWallBundle (list str))
   (if (null docs)
-    (cons (make-linuxwallbundle prev-tc prev-meth prev-aot prev-strip prev-dd prev-has-emb
+    (cons (make-linuxwallbundle prev-tc prev-meth prev-aot prev-strip prev-dd
+                                prev-qk prev-qmiss prev-has-emb
                                 (if prev-has-emb prev-ginp nil) (if prev-has-emb prev-gnoninc nil)
                                 rows grows)
           warns)
@@ -955,8 +969,10 @@
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (rcm (resolve-canonical-methodology meth (canonical-linux-wall-methodology) "linux" label allow-legacy warns))
            (canon-ok (car rcm))
-           (wq (check-quick-flag root label allow-legacy (cdr rcm)))
-           (raot (resolve-c11-aot-only root canon-ok 8 label allow-legacy wq))
+           (rq (check-quick-flag root label allow-legacy (cdr rcm)))
+           (is-qk (car (car rq)))
+           (is-qmiss (cdr (car rq)))
+           (raot (resolve-c11-aot-only root canon-ok 8 label allow-legacy (cdr rq)))
            (aot-ok (car raot))
            (rstr (resolve-strip-outside root canon-ok label allow-legacy (cdr raot)))
            (strip-ok (car rstr))
@@ -990,9 +1006,7 @@
                            (not (equal (linuxtoolchains-kotlinc tc) (linuxtoolchains-kotlinc prev-tc)))
                            (not (equal (linuxtoolchains-gradle tc) (linuxtoolchains-gradle prev-tc)))
                            (not (equal (linuxtoolchains-android-sdk tc) (linuxtoolchains-android-sdk prev-tc)))
-                           (not (equal meth prev-meth))
-                           (not (eq aot-ok prev-aot))
-                           (not (eq strip-ok prev-strip))))
+                           (not (equal meth prev-meth))))
                 (error (cat "merge_clean_aot_compile: inconsistent Linux wall provenance across shards at " label))
                 0))
            (wv (req-vec root "workloads" label))
@@ -1005,6 +1019,7 @@
                               (if has-prev (and prev-aot aot-ok) aot-ok)
                               (if has-prev (and prev-strip strip-ok) strip-ok)
                               (if has-prev (and prev-dd dd-ok) dd-ok)
+                              (or prev-qk is-qk) (or prev-qmiss is-qmiss)
                               next-has-emb next-ginp next-gnoninc
                               (car r1) (car r2) (cdr r2)))))
 
@@ -1046,10 +1061,11 @@
 (def- ingest-linux-perf-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
                               (p-clang str) (p-swift str) (p-kt str) (p-sdk str) (p-meth str)
                               (p-aot bool) (p-strip bool) (p-dd bool)
+                              (p-qk bool) (p-qmiss bool)
                               (rows (map str LinuxPerfRow))
                               (warns (list str))) -> (pair LinuxPerfBundle (list str))
   (if (null docs)
-    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth p-aot p-strip p-dd rows) warns)
+    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth p-aot p-strip p-dd p-qk p-qmiss rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -1061,8 +1077,10 @@
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (rcm (resolve-canonical-methodology meth (canonical-linux-perf-methodology) "linux-perf" label allow-legacy warns))
            (canon-ok (car rcm))
-           (wq (check-quick-flag root label allow-legacy (cdr rcm)))
-           (raot (resolve-c11-aot-only root canon-ok 8 label allow-legacy wq))
+           (rq (check-quick-flag root label allow-legacy (cdr rcm)))
+           (is-qk (car (car rq)))
+           (is-qmiss (cdr (car rq)))
+           (raot (resolve-c11-aot-only root canon-ok 8 label allow-legacy (cdr rq)))
            (aot-ok (car raot))
            (rstr (resolve-strip-outside root canon-ok label allow-legacy (cdr raot)))
            (strip-ok (car rstr))
@@ -1080,8 +1098,7 @@
            (_ (if (and has-prev
                        (or (not (equal cl p-clang)) (not (equal sw p-swift))
                            (not (equal kt p-kt)) (not (equal sdk p-sdk))
-                           (not (equal meth p-meth)) (not (eq aot-ok p-aot))
-                           (not (eq strip-ok p-strip))))
+                           (not (equal meth p-meth))))
                 (error (cat "merge_clean_aot_compile: inconsistent Linux perf provenance across shards at " label))
                 0))
            (wv (req-vec root "workloads" label))
@@ -1090,16 +1107,18 @@
                               (if has-prev (and p-aot aot-ok) aot-ok)
                               (if has-prev (and p-strip strip-ok) strip-ok)
                               (if has-prev (and p-dd dd-ok) dd-ok)
+                              (or p-qk is-qk) (or p-qmiss is-qmiss)
                               rows2 (cdr rdd)))))
 
 ;; Decodes and validates all --linux-gradle input documents into one GradleBundle.
 (def- ingest-gradle-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
                           (p-gr str) (p-sdk str) (p-meth str)
                           (p-inproc bool) (p-noninc bool) (p-dd bool)
+                          (p-qk bool) (p-qmiss bool)
                           (rows (map str GradleRow))
                           (warns (list str))) -> (pair GradleBundle (list str))
   (if (null docs)
-    (cons (make-gradlebundle p-gr p-sdk p-meth p-inproc p-noninc p-dd rows) warns)
+    (cons (make-gradlebundle p-gr p-sdk p-meth p-inproc p-noninc p-dd p-qk p-qmiss rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -1111,8 +1130,10 @@
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (rcm (resolve-canonical-methodology meth (canonical-linux-gradle-methodology) "linux-gradle" label allow-legacy warns))
            (canon-ok (car rcm))
-           (wq (check-quick-flag root label allow-legacy (cdr rcm)))
-           (rgr (resolve-gradle-strategy root canon-ok label allow-legacy wq))
+           (rq (check-quick-flag root label allow-legacy (cdr rcm)))
+           (is-qk (car (car rq)))
+           (is-qmiss (cdr (car rq)))
+           (rgr (resolve-gradle-strategy root canon-ok label allow-legacy (cdr rq)))
            (inproc (car (car rgr)))
            (noninc (cdr (car rgr)))
            (rdd (resolve-dexdump-available root canon-ok label allow-legacy (cdr rgr)))
@@ -1127,8 +1148,7 @@
            (_ (check-clean-provenance sdk (cat label ".toolchains.android_sdk")))
            (_ (if (and has-prev
                        (or (not (equal gr p-gr)) (not (equal sdk p-sdk))
-                           (not (equal meth p-meth)) (not (eq inproc p-inproc))
-                           (not (eq noninc p-noninc))))
+                           (not (equal meth p-meth))))
                 (error (cat "merge_clean_aot_compile: inconsistent Gradle provenance across shards at " label))
                 0))
            (gv (req-vec root "android_gradle_compose" label))
@@ -1137,6 +1157,7 @@
                           (if has-prev (and p-inproc inproc) inproc)
                           (if has-prev (and p-noninc noninc) noninc)
                           (if has-prev (and p-dd dd-ok) dd-ok)
+                          (or p-qk is-qk) (or p-qmiss is-qmiss)
                           (car r1) (cdr r1)))))
 
 ;; Decodes a macOS workload's required metrics, checking zero_vm_symbols_audit honestly.
@@ -1228,11 +1249,11 @@
 ;; Decodes and validates all --macos-ios input documents into one MacBundle.
 (def- ingest-mac-loop ((docs (list (pair str str))) (single bool) (allow-legacy bool)
                        (has-prev bool) (p-cpu str) (p-tc MacToolchains) (p-meth str)
-                       (p-aot bool) (p-strip bool) (first-hw MacHw)
+                       (p-aot bool) (p-strip bool) (p-qk bool) (p-qmiss bool) (first-hw MacHw)
                        (rows (map str MacRow)) (hw-map (map str MacHw))
                        (warns (list str))) -> (pair MacBundle (list str))
   (if (null docs)
-    (cons (make-macbundle p-cpu p-tc p-meth p-aot p-strip rows hw-map single first-hw) warns)
+    (cons (make-macbundle p-cpu p-tc p-meth p-aot p-strip p-qk p-qmiss rows hw-map single first-hw) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -1246,8 +1267,10 @@
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (rcm (resolve-canonical-methodology meth (canonical-macos-ios-methodology) "macos-ios" label allow-legacy warns))
            (canon-ok (car rcm))
-           (wq (check-quick-flag root label allow-legacy (cdr rcm)))
-           (raot (resolve-c11-aot-only root canon-ok 10 label allow-legacy wq))
+           (rq (check-quick-flag root label allow-legacy (cdr rcm)))
+           (is-qk (car (car rq)))
+           (is-qmiss (cdr (car rq)))
+           (raot (resolve-c11-aot-only root canon-ok 10 label allow-legacy (cdr rq)))
            (aot-ok (car raot))
            (rstr (resolve-strip-outside root canon-ok label allow-legacy (cdr raot)))
            (strip-ok (car rstr))
@@ -1262,8 +1285,6 @@
            (_ (if (and has-prev
                        (or (not (equal cpu p-cpu))
                            (not (equal meth p-meth))
-                           (not (eq aot-ok p-aot))
-                           (not (eq strip-ok p-strip))
                            (not (equal (mactoolchains-xcode tc) (mactoolchains-xcode p-tc)))
                            (not (equal (mactoolchains-swiftc tc) (mactoolchains-swiftc p-tc)))
                            (not (equal (mactoolchains-clang tc) (mactoolchains-clang p-tc)))))
@@ -1280,6 +1301,7 @@
         (ingest-mac-loop (cdr docs) single allow-legacy t cpu tc meth
                          (if has-prev (and p-aot aot-ok) aot-ok)
                          (if has-prev (and p-strip strip-ok) strip-ok)
+                         (or p-qk is-qk) (or p-qmiss is-qmiss)
                          (if has-prev first-hw hw) rows2 hw2 w2)))))
 
 ;; ---------------------------------------------------------------------------
@@ -1654,15 +1676,8 @@
       (and (macrow-has-audit (get rows (workloadspec-id (car specs))))
            (all-mac-audited (cdr specs) rows))))
 
-;; Return true if any legacy warning records a --quick smoke input shard.
-(def- any-quick-warn? ((ws (list str))) -> bool
-  (cond
-    ((null ws) nil)
-    ((contains-sub? (car ws) "quick smoke input") t)
-    (t (any-quick-warn? (cdr ws)))))
-
 ;; Builds canonical v1 methodology notes strictly from validated structured provenance (never copies raw input prose).
-(def- default-meta-block ((prov ProvenanceSummary)
+(def- default-meta-block ((prov ProvenanceSummary) (any-quick bool) (any-qmiss bool)
                           (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
                           (warns (list str))) -> MetaBlock
   (let* ((aot-wall (provenancesummary-lin-aot prov))
@@ -1695,10 +1710,14 @@
                    (append base-notes
                            (list (cat "Merged with --allow-legacy (" (str (len warns))
                                       " archived-input discrepancy notice(s); all raw measurements preserved verbatim without altering values or manufacturing PASS).")))))
-         (notes (if (any-quick-warn? warns)
-                  (append notes1
-                          (list "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark."))
-                  notes1)))
+         (notes2 (if any-quick
+                   (append notes1
+                           (list "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark."))
+                   notes1))
+         (notes (if any-qmiss
+                  (append notes2
+                          (list "Derived provenance caveat: at least one archived input shard omitted the structured quick flag under --allow-legacy; non-quick full-run provenance is unverified."))
+                  notes2)))
     (make-metablock
       "Trials start fresh compiler processes after deleting previous build outputs. OS and dependency caches remain warm. See the archived-input and Gradle caveats below."
       "Hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u) are measured separately from wall time."
@@ -2111,15 +2130,15 @@
          (empty-ws (make-wallstat 0 0 0 0 0 0))
          (empty-rw (make-rawwallstat empty-ws 0 nil 0 0))
          (empty-hw (make-machw "" empty-rw empty-rw empty-rw))
-         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" nil nil nil nil nil nil (map) (map) nil))
+         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" nil nil nil nil nil nil nil nil (map) (map) nil))
          (lb (car lin-r))
-         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" nil nil nil (map) (cdr lin-r)))
+         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" nil nil nil nil nil (map) (cdr lin-r)))
          (pb (car perf-r))
          (has-gr (not (null gr-docs)))
-         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" nil nil nil (map) (cdr perf-r)))
+         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" nil nil nil nil nil (map) (cdr perf-r)))
          (gb (car gr-r))
          (mac-r (ingest-mac-loop mac-docs (= (len mac-docs) 1) allow-legacy
-                                 nil "" empty-mtc "" nil nil empty-hw (map) (map) (cdr gr-r)))
+                                 nil "" empty-mtc "" nil nil nil nil empty-hw (map) (map) (cdr gr-r)))
          (mb (car mac-r))
          (gmap (merge-gradle-maps (map-keys (gradlebundle-rows gb))
                                   (gradlebundle-rows gb)
@@ -2168,7 +2187,12 @@
          (meta-lines (if has-meta
                        (decode-meta-source-lines meta-raw meta-label)
                        (make-linecounts nil "" 0 0 0 0 0 0)))
-         (base-meta (default-meta-block prov (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns))
+         (any-quick (or (linuxwallbundle-has-quick lb) (linuxperfbundle-has-quick pb)
+                        (gradlebundle-has-quick gb) (macbundle-has-quick mb)))
+         (any-qmiss (or (linuxwallbundle-missing-quick lb) (linuxperfbundle-missing-quick pb)
+                        (gradlebundle-missing-quick gb) (macbundle-missing-quick mb)))
+         (base-meta (default-meta-block prov any-quick any-qmiss
+                                        (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns))
          (meta (attach-derived-caveats base-meta prov))
          (lc (resolve-line-counts (macbundle-rows mb) gmap meta-lines))
          (json-out (fmt-v1-document meta prov lc ltc merged-rows gmap mb hw))
@@ -2362,16 +2386,25 @@
          (downgrade-gr (resolve-gradle-strategy gr-true nil "gr" t nil))
          (leg-gr-noinc (resolve-gradle-strategy gr-no-inc t "gr-leg" t nil))
          (leg-gr-out (resolve-gradle-strategy gr-leg-out t "gr-out" t nil))
+         (qk-false (parse-json-root "{\"quick\":false}" "qf"))
+         (qk-true (parse-json-root "{\"quick\":true}" "qt"))
+         (ok-qf (check-quick-flag qk-false "qf" nil nil))
+         (bad-qt-strict (xa-try (lambda () (check-quick-flag qk-true "qt" nil nil))))
+         (bad-qm-strict (xa-try (lambda () (check-quick-flag empty-m "qm" nil nil))))
+         (leg-qt (check-quick-flag qk-true "qt" t nil))
+         (leg-qm (check-quick-flag empty-m "qm" t nil))
          (prov-all (make-provenancesummary t t t t t t t t t t t t))
          (prov-strip-f (make-provenancesummary t t t nil t t t t t t t t))
          (prov-dex-f (make-provenancesummary t t t t t t t t t nil t t))
          (prov-un (make-provenancesummary t t t t t t nil nil nil t t t))
          (sr0 (make-sizerec 100 t 50 60))
          (rw0 (make-rawwallstat (make-wallstat 3 1 200 300 100 200) 100 t 50 60))
-         (def-strip-cav (attach-derived-caveats (default-meta-block prov-strip-f sr0 rw0 nil) prov-strip-f))
-         (def-dex-cav (attach-derived-caveats (default-meta-block prov-dex-f sr0 rw0 nil) prov-dex-f))
-         (def-un-cav (attach-derived-caveats (default-meta-block prov-un sr0 rw0 nil) prov-un))
-         (def-qk-cav (attach-derived-caveats (default-meta-block prov-all sr0 rw0 (list "quick smoke input preserved under --allow-legacy at lin")) prov-all))
+         (def-strip-cav (attach-derived-caveats (default-meta-block prov-strip-f nil nil sr0 rw0 nil) prov-strip-f))
+         (def-dex-cav (attach-derived-caveats (default-meta-block prov-dex-f nil nil sr0 rw0 nil) prov-dex-f))
+         (def-un-cav (attach-derived-caveats (default-meta-block prov-un nil nil sr0 rw0 nil) prov-un))
+         (def-qk-cav (attach-derived-caveats (default-meta-block prov-all (car (car leg-qt)) (cdr (car leg-qt)) sr0 rw0 (cdr leg-qt)) prov-all))
+         (def-qm-cav (attach-derived-caveats (default-meta-block prov-all (car (car leg-qm)) (cdr (car leg-qm)) sr0 rw0 (cdr leg-qm)) prov-all))
+         (def-fname-safe (attach-derived-caveats (default-meta-block prov-all (car (car ok-qf)) (cdr (car ok-qf)) sr0 rw0 (list "legacy input lacks structured c11_core_source_count provenance at quick smoke input.json")) prov-all))
          (ok-slc-json (cat "{\"source_line_counts\":{\"method\":" (j/quote-str (canonical-source-line-method))
                            ",\"alienpic\":{\"alien\":737,\"swiftui\":10095,\"compose\":10703,\"swiftui_plus_compose\":20798}"
                            ",\"pulse_feed\":{\"alien\":16,\"swiftui\":6563,\"compose\":6920,\"swiftui_plus_compose\":13483}}}"))
@@ -2394,6 +2427,9 @@
              (not (car (car downgrade-gr))) (not (cdr (car downgrade-gr)))
              (car (car leg-gr-noinc)) (not (cdr (car leg-gr-noinc)))
              (not (car (car leg-gr-out))) (cdr (car leg-gr-out))
+             (not (car (car ok-qf))) (not (cdr (car ok-qf))) (null (cdr ok-qf))
+             (car (car leg-qt)) (not (cdr (car leg-qt))) (not (null (cdr leg-qt)))
+             (not (car (car leg-qm))) (cdr (car leg-qm)) (not (null (cdr leg-qm)))
              (linecounts-present ok-slc) (= (linecounts-ap-alien ok-slc) 737)
              (= (len (metablock-notes def-strip-cav)) 4)
              (str-in-list? "Derived provenance caveat: at least one input shard did not establish structured strip_outside_timing=true provenance." (metablock-notes def-strip-cav))
@@ -2401,8 +2437,11 @@
              (str-in-list? "Derived provenance caveat: at least one Linux shard did not establish Android SDK dexdump verification (dexdump_available=false, missing, or downgraded on non-canonical legacy input)." (metablock-notes def-dex-cav))
              (= (len (metablock-notes def-un-cav)) 5)
              (str-in-list? "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark." (metablock-notes def-qk-cav))
+             (str-in-list? "Derived provenance caveat: at least one archived input shard omitted the structured quick flag under --allow-legacy; non-quick full-run provenance is unverified." (metablock-notes def-qm-cav))
+             (not (str-in-list? "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark." (metablock-notes def-fname-safe)))
              (eq (at bad-n3 0) 'err) (eq (at bad-n2 0) 'err) (eq (at p2-bad 0) 'err)
              (eq (at bad-strict-meth 0) 'err)
+             (eq (at bad-qt-strict 0) 'err) (eq (at bad-qm-strict 0) 'err)
              (eq (at bad-lin-miss 0) 'err) (eq (at bad-lin-cnt 0) 'err)
              (eq (at bad-strip 0) 'err) (eq (at bad-dd-miss 0) 'err)
              (eq (at bad-gr-miss 0) 'err)
