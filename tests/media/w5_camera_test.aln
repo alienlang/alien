@@ -1196,7 +1196,26 @@
   (if (fx<= n 0) acc
     (mk-1d-stages (fx- n 1) (cons (mfilt/FilterBrightness 0) acc))))
 
-;; Verifies fusion preserves intermediate clipping and rounding, alpha, and boundaries around saturation.
+;; Applies filter stages one at a time via filter-frame to form an independent unfused reference.
+(def- apply-stages-stepwise ((fr mf/Frame) (xs (list mfilt/FilterStage)) (fl mf/FrameLimits)
+                              (pl mf/PipelineLimits)) -> (res/Result mf/Frame str)
+  (if (null xs)
+    (res/Ok fr)
+    (match (mfilt/filter-frame fr (list (car xs)) fl pl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok next) (apply-stages-stepwise next (cdr xs) fl pl)))))
+
+;; Fills a 256x1 RGBA8 ramp covering every byte value 0..255 across R, G, B and distinct alpha.
+(def- fill-ramp256-rgba ((v !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i 256)
+    v
+    (let* ((o (fxshl i 2))
+           ((v1 !u8-vec) (u8-vec-set v o i))
+           ((v2 !u8-vec) (u8-vec-set v1 (fx+ o 1) (fx- 255 i)))
+           ((v3 !u8-vec) (u8-vec-set v2 (fx+ o 2) (fxand (fx+ (fx* i 5) 17) 255))))
+      (fill-ramp256-rgba (u8-vec-set v3 (fx+ o 3) (fxand (fx+ (fx* i 3) 11) 255)) (fx+ i 1)))))
+
+;; Verifies fusion preserves intermediate clipping and rounding, alpha, and exact resource-admission ledgers.
 (def- test-stream-and-fusion ((errs (list str))) -> (list str)
   (let* ((e1 (chk (and (run-stream-resize 3 127 (mres/ResizeArea))
                        (run-stream-resize 4 127 (mres/ResizeArea))
@@ -1217,8 +1236,46 @@
                 (chk (match (mfilt/filter-frame fr (mk-1d-stages 4000 nil) fl pl)
                        ((res/Err _) nil)
                        ((res/Ok out) (mf/frame-equal? fr out)))
-                     "fused-4000-stage-identity" e2)))))
-    e3))
+                     "fused-4000-stage-identity" e2))))
+         ;; Exhaustive 256-value clipping/rounding + alpha parity: fused chain vs step-by-step application.
+         (clip-chain (list (mfilt/FilterBrightness 200) (mfilt/FilterBrightness -200)
+                           (mfilt/FilterContrast 700) (mfilt/FilterBrightness 37) (mfilt/FilterContrast 1024)))
+         (e4 (match (mf/frame-make-packed 256 1 'rgba8 (fill-ramp256-rgba (u8-vec-make 1024 0) 0) fl)
+               ((res/Err _) (chk nil "fused-clip-src" e3))
+               ((res/Ok fr)
+                (chk (match (mfilt/filter-frame fr clip-chain fl pl)
+                       ((res/Err _) nil)
+                       ((res/Ok fused)
+                        (match (apply-stages-stepwise fr clip-chain fl pl)
+                          ((res/Err _) nil)
+                          ((res/Ok step) (mf/frame-equal? fused step)))))
+                     "fused-clip-rounding-alpha-256" e3))))
+         ;; Exact admission regressions: streamed horizontal row overlap + LUT composition work + plan-list bytes.
+         (admit-ok
+          (and (match (mres/resize-admit 257 513 193 769 3 (mres/ResizeBilinear) 1 nil fl
+                        (mf/pipeline-limits 67108864 1486552) 1486552)
+                 ((res/Err _) t)
+                 ((res/Ok _) nil))
+               (match (mres/resize-admit 257 513 193 769 3 (mres/ResizeBilinear) 1 nil fl
+                        (mf/pipeline-limits 67108864 1540978) 1540978)
+                 ((res/Ok b) (and (fx= (mres/resizebudget-tot-band-src-h b) 560)
+                                  (fx= (mres/resizebudget-work b) 1540978)))
+                 ((res/Err _) nil))
+               (match (mf/frame-make-packed 1 1 'rgb8 (u8-vec-make 3 99) fl)
+                 ((res/Err _) nil)
+                 ((res/Ok f1)
+                  (let ((st100 (mk-1d-stages 100 nil)))
+                    (and (match (mfilt/filter-frame f1 st100 fl (mf/pipeline-limits 67108864 27516))
+                           ((res/Err _) t)
+                           ((res/Ok _) nil))
+                         (match (mfilt/filter-frame f1 st100 fl (mf/pipeline-limits 67108864 52860))
+                           ((res/Ok out) (fx= (u8-vec-ref (mf/frame-buffer out 0) 0) 99))
+                           ((res/Err _) nil))
+                         (match (mfilt/filter-frame f1 st100 fl (mf/pipeline-limits 33152 67108864))
+                           ((res/Err _) t)
+                           ((res/Ok _) nil))))))))
+         (e5 (chk admit-ok "stream-and-fusion-exact-admission-ledger" e4)))
+    e5))
 
 ;; Builds n identity FilterSaturation/FilterBrightness/FilterGrain stages for Wasm32 --wasm-no-tail-call O(1)-stack testing.
 (def- mk-many-stages ((n i64) (acc (list mfilt/FilterStage))) -> (list mfilt/FilterStage)
