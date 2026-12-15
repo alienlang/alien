@@ -1,0 +1,201 @@
+;; regress: modes=o1,o2,noa64
+;; Verify ALIEN_GC_STATS=1 true monotonic high-water marks (TRUE_PEAK_LIVE, PEAK_LOS, ARENA_PEAK):
+;; 1. A transient >= 1 MiB live heap retained across GC then dropped and collected must keep
+;;    TRUE_PEAK_LIVE >= 1,000,000 and strictly greater than final PEAK_LIVE (last-GC survivor bytes).
+;; 2. A transient 512 KiB with-arena block must record ARENA_PEAK >= 524,288.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Parses an integer value after token "KEY=" (at start-of-line or after space) in ALIEN_GC_STATS stderr, or -1.
+(def- gc-stat-val ((text str) (key str)) -> i64
+  (let* ((pat (cat key "="))
+         (p0 (if (s/starts-with text pat) 0 (let ((p (s/index-of text (cat " " pat)))) (if (fx< p 0) -1 (fx+ p 1))))))
+    (if (fx< p0 0)
+      -1
+      (scan-digits text (fx+ p0 (len pat)) 0 0))))
+
+;; Scans unsigned decimal digits starting at i; returns -1 when no digits were found.
+(def- scan-digits ((text str) (i i64) (acc i64) (n i64)) -> i64
+  (if (fx>= i (len text))
+    (if (fx> n 0) acc -1)
+    (let ((c (at text i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (scan-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ n 1))
+        (if (fx> n 0) acc -1)))))
+
+;; Child program source exercising:
+;; 1. 512 KiB with-arena block (normal exit + mv exit + arena crossing GC with small nursery).
+;; 2. >= 4 MiB transient live heap + 384 KiB LOS promoted during major GC, then a second minor GC while LOS is live,
+;;    then dropped and collected so TRUE_PEAK_LIVE > PEAK_LIVE/LIVE_BYTES and PEAK_LOS >= 393,216.
+(def- probe-src () -> str
+  (cat
+    "(def- arena-small ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (let ((v (u8-vec-make 4096 0))) (arena-small (fx- n 1) (fx+ acc (u8-vec-len v))))))\n"
+    "(def- churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (let ((v (u8-vec-make 8192 0))) (churn (fx- n 1) (fx+ acc (u8-vec-len v))))))\n"
+    "(def- mk-list ((n i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons (u8-vec-make 4096 0) acc))))\n"
+    "(def- sum-list ((xs (list any)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (u8-vec-len (car xs))))))\n"
+    "(def- phase1 () -> i64\n"
+    "  (let* ((los (u8-vec-make 393216 0))\n"
+    "         (big (mk-list 512 nil))\n"
+    "         (p_tmp (mk-list 512 nil))\n"
+    "         (c1 (churn 512 0))\n"
+    "         (s1 (fx+ (sum-list big 0) (sum-list p_tmp 0))))\n"
+    "    (fx+ (fx+ s1 (u8-vec-len los)) (if (fx> c1 0) 0 1))))\n"
+    "(def- phase2 ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (let* ((tmp (mk-list 256 nil))\n"
+    "           (s (sum-list tmp 0)))\n"
+    "      (phase2 (fx- k 1) (fx+ acc s)))))\n"
+    "(def main () -> i64\n"
+    "  (let* ((a1 (with-arena (let ((buf (u8-vec-make 524288 0))) (u8-vec-len buf))))\n"
+    "         (a2 (with-arena (arena-small 128 0)))\n"
+    "         (p1 (phase1))\n"
+    "         (p2 (phase2 12 0))\n"
+    "         (c2 (churn 512 0)))\n"
+    "    (if (and (fx= a1 524288) (fx= a2 524288) (fx= p1 4587520) (fx> p2 0) (fx> c2 0)) 0 1)))\n"
+    ";; Post-GC larger arena segment: prefill 48 KiB of 64 KiB nursery, enter arena, allocate 24 KiB\n"
+    ";; (triggers GC #1 and rebases arena), then allocate 200 KiB inside the same open arena.\n"
+    "(def post-gc-arena () -> i64\n"
+    "  (let* ((pre (arena-small 12 0))\n"
+    "         (res (with-arena\n"
+    "                (let* ((s1 (arena-small 6 0))\n"
+    "                       (s2 (arena-small 50 0)))\n"
+    "                  (fx+ s1 s2)))))\n"
+    "    (if (and (fx= pre 49152) (fx= res 229376)) 0 1)))\n"
+    ";; Nonlocal catch-return unwinding out of with-arena with 0 GCs (exercises rt_arena_unwind_to).\n"
+    "(def unwind-arena () -> i64\n"
+    "  (let ((n (catch-return\n"
+    "             (with-arena\n"
+    "               (let ((buf (u8-vec-make 131072 0)))\n"
+    "                 (return-val (u8-vec-len buf)))))))\n"
+    "    (if (fx= n 131072) 0 1)))\n"
+    ";; Nested clean with-arena (96 KiB outer + 96 KiB inner = 192 KiB live simultaneously, 0 GCs).\n"
+    "(def nested-arena () -> i64\n"
+    "  (let ((n (with-arena\n"
+    "             (let* ((b1 (u8-vec-make 98304 0))\n"
+    "                    (inner (with-arena (let ((b2 (u8-vec-make 98304 0))) (u8-vec-len b2)))))\n"
+    "               (fx+ (u8-vec-len b1) inner)))))\n"
+    "    (if (fx= n 196608) 0 1)))\n"
+    ";; Work-steal scratch reset probe (single pmap, ALIEN_POOL_MAX_WORKERS=2 = caller + 1 worker):\n"
+    ";; Spawn a child actor to warm 2 x 1 MiB f64-vec slabs into process-wide rt_slab_pool so the caller TC\n"
+    ";; starts with PEAK_LOS=0 and TRUE_PEAK_LIVE=0. Then ONE pmap runs 2 x task-0 (~2.64 MiB live across GC)\n"
+    ";; strictly before 24 x task-1 (1 MiB pooled worker f64-vec LOS + scan, no GC). Because all task-0 precede\n"
+    ";; all task-1 in the single pmap atomic counter, asserting PEAK_LOS >= 1,048,576 AND TRUE_PEAK_LIVE >= 2,500,000\n"
+    ";; proves the caller ran task-0 then task-1 across rt_w2p_pool_reset_scratch; asserting TRUE_PEAK_LIVE < 3,200,000\n"
+    ";; rejects stale gc-bytes-live carryover (which inflates to 3,712,056 without the reset).\n"
+    "(def- mk1m ((x i64)) -> any (f64-vec-make 131072 0.0))\n"
+    "(def- sum-f64 ((v any) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc (sum-f64 v (fx+ i 16) n (+ acc (f64-vec-ref v i)))))\n"
+    "(def- force-maj () -> i64\n"
+    "  (let ((live (mk-list 2048 nil))) (sum-list live 0)))\n"
+    "(def- warm-alloc () -> i64 (!actors)\n"
+    "  (let ((w (pmap mk1m (list 0 1)))) (f64-vec-len (car w))))\n"
+    "(def- warm-actor ((parent any)) -> i64 (!actors)\n"
+    "  (let ((go (recv-timeout 5000)))\n"
+    "    (if (not (and (pairp go) (eq (cdr go) 'start)))\n"
+    "      0\n"
+    "      (let* ((wl (warm-alloc))\n"
+    "             (fm (force-maj)))\n"
+    "        (send parent (if (and (fx= wl 131072) (fx= fm 8388608)) 'warm-ok 'warm-bad))\n"
+    "        0))))\n"
+    "(def- mk-rep ((n i64) (v i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx<= n 0) acc (mk-rep (fx- n 1) v (cons v acc))))\n"
+    "(def- scratch-task ((id i64)) -> i64\n"
+    "  (if (fx= id 0)\n"
+    "    (let* ((big (mk-list 640 nil)) (c (churn 256 0)) (s (sum-list big 0))) (if (fx> c 0) s 0))\n"
+    "    (let* ((los (f64-vec-make 131072 0.0)) (ck (sum-f64 los 0 131072 0.0)))\n"
+    "      (if (= ck 0.0) (f64-vec-len los) 0))))\n"
+    "(def scratch-two () -> i64 (!actors)\n"
+    "  (let* ((me (self))\n"
+    "         (c (spawn warm-actor (list me)))\n"
+    "         (_m (monitor c))\n"
+    "         (_s (send c 'start))\n"
+    "         (m1 (recv-timeout 5000))\n"
+    "         (m2 (if (and (pairp m1) (eq (cdr m1) 'warm-ok)) (recv-timeout 5000) nil))\n"
+    "         (d (if (pairp m2) (cdr m2) nil))\n"
+    "         (dn-ok (and (pairp d) (eq (car d) 'down) (equal (nth 1 d) c) (eq (nth 2 d) 'normal)))\n"
+    "         (jobs (mk-rep 12 0 (mk-rep 36 1 nil)))\n"
+    "         (rs (if dn-ok (pmap scratch-task jobs) nil)))\n"
+    "    (if (and dn-ok (fx= (car rs) 2621440) (fx= (nth 12 rs) 131072)) 0 1)))\n"))
+
+;; Verifies one execution result (stdout == "0", rc == 0, strict monotonic peak invariants).
+(def- check-run-ok ((r any) (legacy-key str)) -> bool
+  (let* ((err (at r 2))
+         (pk (gc-stat-val err legacy-key))
+         (tpk (gc-stat-val err "TRUE_PEAK_LIVE"))
+         (plos (gc-stat-val err "PEAK_LOS"))
+         (apk (gc-stat-val err "ARENA_PEAK")))
+    (and (fx= (at r 0) 0)
+         (equal (s/trim (at r 1)) "0")
+         (fx>= pk 0)
+         (fx>= tpk 4000000)
+         (fx> tpk pk)
+         (fx>= plos 393216)
+         (fx>= apk 524288))))
+
+;; Runs scratch-two (up to tries attempts if an OS schedule starved the caller of task-0 or task-1).
+;; Fails immediately on any non-zero exit, non-"0" stdout, or TRUE_PEAK_LIVE >= 3,200,000 (stale carryover),
+;; and passes only once a single run proves caller executed task-0 (>= 2.5M) then task-1 (PEAK_LOS >= 1M) < 3.2M.
+(def- run-scratch-check ((bin str) (tries i64)) -> bool (!fs-ro !fs !exec !try)
+  (if (fx<= tries 0)
+    nil
+    (let* ((r (sh/exec-env (list (cons "ALIEN_GC_STATS" "1") (cons "ALIEN_POOL_MAX_WORKERS" "2"))
+                           (list bin "--gc-size" "2097152" "--call" "scratch-two") ""))
+           (err (at r 2))
+           (tpk (gc-stat-val err "TRUE_PEAK_LIVE"))
+           (plos (gc-stat-val err "PEAK_LOS")))
+      (cond
+        ((or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "0"))) nil)
+        ((fx>= tpk 3200000) nil)
+        ((and (fx>= plos 1048576) (fx>= tpk 2500000)) t)
+        (t (run-scratch-check bin (fx- tries 1)))))))
+
+;; Compiles and runs the probe under ALIEN_GC_STATS=1 on x86-64 (and AArch64 under qemu-aarch64 when available).
+(def main () -> (list bool) (!fs-ro !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "alien-true-peak-gc-"))
+         (src (cat td "/probe.aln"))
+         (bin (cat td "/probe.elf"))
+         (a64 (cat td "/probe.a64.elf"))
+         (_w (sh/write-atomic src (probe-src) nil))
+         (alien (if (sh/exec-p "build/alien") "build/alien" "../build/alien"))
+         (cb (sh/exec-cmd (list alien "--file" src "-O2" "--target" "x86-64-linux" "--out-elf" bin) ""))
+         (ca (sh/exec-cmd (list alien "--file" src "-O2" "--target" "aarch64-linux" "--out-elf" a64) ""))
+         (rb (if (fx= (at cb 0) 0)
+               (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "2097152" "--call" "main") "")
+               (vec 1 "" (cat "compile failed: " (at cb 2)))))
+         (rb64k (if (fx= (at cb 0) 0)
+                  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "65536" "--call" "post-gc-arena") "")
+                  (vec 1 "" "skip")))
+         (rbunw (if (fx= (at cb 0) 0)
+                  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "4194304" "--call" "unwind-arena") "")
+                  (vec 1 "" "skip")))
+         (rbnst (if (fx= (at cb 0) 0)
+                  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list bin "--gc-size" "4194304" "--call" "nested-arena") "")
+                  (vec 1 "" "skip")))
+         (scr-ok (if (fx= (at cb 0) 0) (run-scratch-check bin 8) nil))
+         (qa (sh/which "qemu-aarch64"))
+         (ra (if (and (fx= (at ca 0) 0) (stringp qa))
+               (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list qa a64 "--gc-size" "2097152" "--call" "main") "")
+               nil))
+         (_rm (sh/rm-rf td)))
+    (list (fx= (at cb 0) 0)
+          (check-run-ok rb "PEAK_LIVE")
+          (and (fx= (at rb64k 0) 0)
+               (equal (s/trim (at rb64k 1)) "0")
+               (fx> (gc-stat-val (at rb64k 2) "GC_COLLECTIONS") 0)
+               (fx>= (gc-stat-val (at rb64k 2) "ARENA_PEAK") 150000)
+               (fx= (at rbunw 0) 0)
+               (equal (s/trim (at rbunw 1)) "0")
+               (fx= (gc-stat-val (at rbunw 2) "GC_COLLECTIONS") 0)
+               (fx>= (gc-stat-val (at rbunw 2) "ARENA_PEAK") 131072)
+               (fx= (at rbnst 0) 0)
+               (equal (s/trim (at rbnst 1)) "0")
+               (fx= (gc-stat-val (at rbnst 2) "GC_COLLECTIONS") 0)
+               (fx>= (gc-stat-val (at rbnst 2) "ARENA_PEAK") 196608)
+               scr-ok)
+          (and (fx= (at ca 0) 0)
+               (or (null ra) (check-run-ok ra "LIVE_BYTES"))))))
