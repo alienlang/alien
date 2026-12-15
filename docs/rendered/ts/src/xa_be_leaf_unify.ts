@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -126,6 +126,8 @@ export function xaBeLeafUbStep(ref: unknown, step: unknown): unknown {
     return xaBeLeafRwR11F64(ref0);
   } else if (al_eq(rule, sym("r11p"))) {
     return xaBeLeafRwR11Ptr(ref0, a);
+  } else if (al_eq(rule, sym("r16"))) {
+    return xaBeLeafRwR16(ref0, a);
   } else if (al_eq(rule, sym("r12"))) {
     return xaBeLeafRwR12Opt(ref0, a, null);
   } else if (al_eq(rule, sym("r12g"))) {
@@ -942,7 +944,7 @@ export function xaBeLeafUbRounds(s: unknown, r: unknown, cap: unknown, prevIr: u
 
 /**
  * Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
- * select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+ * select fusion (R15, on its own attempt counter), the untagging passes (R11p, R16, R12, R13, and the loop-raw R14 / R12g
  * variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
  * witnessed `nz`, and dead-code removal.
  */
@@ -967,7 +969,7 @@ export function xaBeLeafUbFinish(s: unknown, f: unknown, usedNc: unknown): unkno
 }
 
 /**
- * Final-round completion with the two untagging variants: the base variant (R11p, R12, R13) completed through
+ * Final-round completion with the two untagging variants: the base variant (R11p, R16, R12, R13) completed through
  * `xa-be-leaf-ub-finish-pick`, and the loop-raw variant (R11p, R14 raw loop carriers, R12g generalized distribution,
  * R13), carried past R14 only when R14 applied and completed only when its live cost could still win. The loop-raw
  * completion is kept only when it passes every completion check with no more bailout blocks and a loop-weighted
@@ -999,7 +1001,7 @@ export function xaBeLeafUbR15Pass(s2: unknown, f: unknown): unknown {
 }
 
 /**
- * True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14
+ * True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R16, R12, R13 or R14
  * candidates), so both variants would complete exactly as the tail on s2 (a search-side shortcut; the replay replays
  * the recorded steps).
  */
@@ -1008,12 +1010,15 @@ export function xaBeLeafUbUntagIdleP(s2: unknown, s1p: unknown): unknown {
   return (
     al_eq(nth(1n, s1p), nth(1n, s2)) &&
     (
-      al_bool((xaBeLeafUbR12Cands(ref, (ref.get("order") ?? null), null, null) === null)) &&
+      al_bool((xaBeLeafUbR16Cands(ref) === null)) &&
       (
-        al_bool((xaBeLeafUbIv8Cands(ref, tail((ref.get("order") ?? null)), null) === null)) &&
+        al_bool((xaBeLeafUbR12Cands(ref, (ref.get("order") ?? null), null, null) === null)) &&
         (
-          al_bool((!al_truthy(xaBeLeafUbBackEdgeP(ref)))) ||
-          al_bool((xaBeLeafUbR14Cands(ref, tail((ref.get("order") ?? null)), null) === null))
+          al_bool((xaBeLeafUbIv8Cands(ref, tail((ref.get("order") ?? null)), null) === null)) &&
+          (
+            al_bool((!al_truthy(xaBeLeafUbBackEdgeP(ref)))) ||
+            al_bool((xaBeLeafUbR14Cands(ref, tail((ref.get("order") ?? null)), null) === null))
+          )
         )
       )
     )
@@ -1209,14 +1214,20 @@ export function xaBeLeafUbFinishBetter(s2: unknown, r: unknown, f: unknown, used
 
 /**
  * Final-round tail after the untagging passes: guarded W2 injection (`R9g`) and witnessed `nz` / `u32` stripping
- * (`R9`) on the final untagged IR, then dead-code and dead-parameter removal.
+ * (`R9`) on the final untagged IR, then dead-code and dead-parameter removal (and dead code once more when a pruned
+ * parameter leaves its edge arguments dead).
  */
 export function xaBeLeafUbFinishTail(s2: unknown, f: unknown): unknown {
   const s2g = xaBeLeafUbTryEach(xaBeLeafUbWarm(s2), f, sym("r9g"), xaBeLeafUbInstsWhere(nth(0n, s2), ((nth(0n, s2)).get("order") ?? null), ["l.sdiv", "l.srem", "l.udiv", "l.urem"], null, null));
   const s2w = xaBeLeafUbWarm(s2g);
   const s3 = xaBeLeafUbTryEach(s2w, f, sym("r9"), xaBeLeafUbInstsWhere(nth(0n, s2w), ((nth(0n, s2w)).get("order") ?? null), ["l.sdiv", "l.srem", "l.udiv", "l.urem"], null, null));
   const s4 = xaBeLeafUbDce(s3, f, 128n);
-  return xaBeLeafUbTryDps(s4, f, xaBeLeafUbDeadParams(nth(0n, s4), tail(((nth(0n, s4)).get("order") ?? null)), null));
+  const s5 = xaBeLeafUbTryDps(s4, f, xaBeLeafUbDeadParams(nth(0n, s4), tail(((nth(0n, s4)).get("order") ?? null)), null));
+  if (al_eq(nth(1n, s5), nth(1n, s4))) {
+    return s5;
+  } else {
+    return xaBeLeafUbDce(s5, f, 128n);
+  }
 }
 
 /**
@@ -1242,8 +1253,8 @@ export function xaBeLeafUbFinishOkP(s: unknown, usedNc: unknown): unknown {
 
 /**
  * Untagging passes of the final round f, after R6final and before R9g/R9 so division witnesses are computed on the
- * untagged IR: R11p raw `c-ptr` carriers, R12 shift-pair cancellation to a fixpoint, R13 scaled induction-variable
- * descale. They draw on their own attempt counter (the global budget is restored afterwards), and
+ * untagged IR: R11p raw `c-ptr` carriers, R16 return words, R12 shift-pair cancellation to a fixpoint, R13 scaled
+ * induction-variable descale. They draw on their own attempt counter (the global budget is restored afterwards), and
  * `xa-be-leaf-ub-finish` falls back to the tail without them when the untagged completion fails any check, so they
  * never turn a qualifying clone into a decline.
  */
@@ -1259,7 +1270,20 @@ export function xaBeLeafUbUntagR11p(s: unknown, f: unknown): unknown {
 /**
  * The untagging passes after R11p (state s1p) on the pre-untag state s. The loop-raw variant (g) stops right after
  * R14 when R14 applied nothing: its caller then discards it.
+ * R16 candidates: `i64` words of a structurally `Z` fix.word, in block order.
  */
+export function xaBeLeafUbR16Cands(ref: unknown): unknown {
+  return xaBeLeafUbR16Keep(ref, xaBeLeafUbInstsWhere(ref, (ref.get("order") ?? null), ["l.val.bits"], "i64", null), null);
+}
+
+export function xaBeLeafUbR16Keep(ref: unknown, ws: unknown, acc: unknown): unknown {
+  if ((ws === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeLeafUbR16Keep(ref, tail(ws), (al_truthy(xaBeLeafRwR16X(ref, head(ws))) ? cons(head(ws), acc) : acc));
+  }
+}
+
 export function xaBeLeafUbUntagRest(s1p: unknown, s: unknown, f: unknown, g: unknown): unknown {
   const c14 = (
     (al_truthy(g) && al_truthy(xaBeLeafUbBackEdgeP(nth(0n, s1p))))
@@ -1270,7 +1294,8 @@ export function xaBeLeafUbUntagRest(s1p: unknown, s: unknown, f: unknown, g: unk
   if ((al_truthy(g) && (!(al_truthy(xaBeLeafUbRuleInP(nth(1n, s1), sym("r14"))))))) {
     return [nth(0n, s1), nth(1n, s1), nth(2n, s1), nth(3n, s)];
   } else {
-    const s2 = xaBeLeafUbR12Fix(s1, f, (al_truthy(g) ? 8n : 4n), g);
+    const s16 = xaBeLeafUbTryEach(s1, f, sym("r16"), xaBeLeafUbR16Cands(nth(0n, s1)));
+    const s2 = xaBeLeafUbR12Fix(s16, f, (al_truthy(g) ? 8n : 4n), g);
     const c13 = xaBeLeafUbIv8Cands(nth(0n, s2), tail(((nth(0n, s2)).get("order") ?? null)), null);
     const s3 = ((c13 === null) ? s2 : xaBeLeafUbTryEachW(s2, f, sym("r13"), c13));
     return [nth(0n, s3), nth(1n, s3), nth(2n, s3), nth(3n, s)];
@@ -2717,7 +2742,7 @@ export function xaBeLeafUbSearchData(fnPre: unknown, cps: unknown, cret: unknown
 
 /**
  * The unboxer search with the untagging passes enabled only when untag-p: t tries both untagging variants, 'base
- * only the base variant (R11p, R12, R13, no loop-raw R14 / R12g), nil none.
+ * only the base variant (R11p, R16, R12, R13, no loop-raw R14 / R12g), nil none.
  */
 export function xaBeLeafUbSearchDataOpt(fnPre: unknown, cps: unknown, cret: unknown, mdata: unknown, untagP: unknown): unknown {
   const bs = xaAirFnBlocks(fnPre);
@@ -2993,7 +3018,7 @@ export function xaBeLeafUnboxAirWitsModData(fn: unknown, fnMap: unknown, params:
 
 /**
  * The same with the untagging passes enabled only when untag-p: `(lfn tags wits retry)`, retry non-nil when the
- * replayed script applied an untagging step (R11p, R12, R13), so a backend decline of this clone is retried without
+ * replayed script applied an untagging step (R11p, R16, R12, R13), so a backend decline of this clone is retried without
  * them (a clone that qualifies is never compiled twice); retry is 'r9g when the script also has a guarded W2 injection
  * (R9g), the one way untagging can add a bailout and so turn a Tier-1 clone into a Tier-2 one, and 'loopraw when it
  * has a loop-raw R14 step, so the driver also compiles the base variant and keeps the better machine code.
@@ -3151,7 +3176,10 @@ export function xaBeLeafUbRuleInP(sc: unknown, rule: unknown): unknown {
 export function xaBeLeafUbUntagScriptP(sc: unknown): unknown {
   if ((sc === null)) {
     return null;
-  } else if (al_truthy(member(nth(1n, head(sc)), [sym("r11p"), sym("r12"), sym("r12g"), sym("r13"), sym("r14")]))) {
+  } else if (al_truthy(member(
+    nth(1n, head(sc)),
+    [sym("r11p"), sym("r12"), sym("r12g"), sym("r13"), sym("r14"), sym("r16")]
+  ))) {
     return true;
   } else {
     return xaBeLeafUbUntagScriptP(tail(sc));
