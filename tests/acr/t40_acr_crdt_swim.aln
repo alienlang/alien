@@ -945,6 +945,36 @@
 ;; 4. Live 5-Node SWIM Cluster End-to-End Test
 ;; ---------------------------------------------------------------------------
 
+;; Verify stopped and crashed node RPCs fast-fail without leaking stale DOWN notices.
+(def- run-swim-dead-node-checks ((n1 swim/SwimPid) (n5 swim/SwimPid)) -> bool (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (m-dead (swim/swim-members n1))
+         (a-dead (swim/swim-alive-members n5))
+         (s-dead (swim/swim-stop n1))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
+    (assert-ok "dead-node: swim-members returns nil" (null m-dead))
+    (assert-ok "dead-node: swim-alive-members on crashed returns nil" (null a-dead))
+    (assert-ok "dead-node: second swim-stop returns nil" (not s-dead))
+    (assert-ok "dead-node: RPCs fast-fail (< 500ms)" (fx< dt-ms 500))
+    (assert-ok "dead-node: zero stale DOWN notices" (not stale)))
+  t)
+
+;; Verify SWIM dead-retention clamping and 61-bit monotonic timer saturation without wrap.
+(def- run-swim-timer-saturation-checks ((n1 swim/SwimPid)) -> bool !actors
+  (assert-ok "swim-dead-retention-ns clamps 61-bit overflow"
+    (fx> (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 100000000000 3 3)) 0))
+  (assert-ok "swim-dead-retention-ns clamps negative timeout"
+    (fx= (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 -5 3 3)) 0))
+  (let* ((hi-now 1152921504606846000)
+         (hi-st (swim/swim-state-new "hi-node" n1 (swim/swim-default-config) hi-now))
+         (hi-st2 (swim/swim-state-tick hi-st hi-now)))
+    (assert-ok "swim-state-new saturates next-tick-ns at 2^60-1 without negative wrap"
+      (fx= (swim/swim-state-next-tick-ns hi-st) 1152921504606846975))
+    (assert-ok "swim-state-tick saturates next-tick-ns at 2^60-1 without negative wrap"
+      (fx= (swim/swim-state-next-tick-ns hi-st2) 1152921504606846975)))
+  t)
+
 ;; Run the full 5-node SWIM cluster lifecycle: join, CRDT convergence, refutation, crash, shutdown.
 (def- run-swim-cluster-test () -> bool (!io !actors)
   (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
@@ -1078,23 +1108,10 @@
       (assert-ok "n5 absent from n1 alive"
         (not (str-in-list "n5" (swim/swim-alive-members n1))))
 
-      ;; Clean shutdown of all surviving nodes + dead-node RPC fast-fail regression
+      ;; Clean shutdown of all surviving nodes + dead-node RPC fast-fail & timer saturation regressions
       (stop-all-nodes survivors)
-      (let* ((t0 (sys-time-ns))
-             (m-dead (swim/swim-members n1))
-             (a-dead (swim/swim-alive-members n5))
-             (s-dead (swim/swim-stop n1))
-             (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-             (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
-        (assert-ok "dead-node: swim-members returns nil" (null m-dead))
-        (assert-ok "dead-node: swim-alive-members on crashed returns nil" (null a-dead))
-        (assert-ok "dead-node: second swim-stop returns nil" (not s-dead))
-        (assert-ok "dead-node: RPCs fast-fail (< 500ms)" (fx< dt-ms 500))
-        (assert-ok "dead-node: zero stale DOWN notices" (not stale)))
-      (assert-ok "swim-dead-retention-ns clamps 61-bit overflow"
-        (fx> (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 100000000000 3 3)) 0))
-      (assert-ok "swim-dead-retention-ns clamps negative timeout"
-        (fx= (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 -5 3 3)) 0))
+      (run-swim-dead-node-checks n1 n5)
+      (run-swim-timer-saturation-checks n1)
       t)))
 
 ;; Entry point: run randomized CRDT property tests and live 5-node SWIM cluster tests.
