@@ -2264,27 +2264,29 @@
       (xa-air-r1-lh-build-rmaps (cdr ks) cand-m vt (put taken rnm t) (put rmap pi rnm) (put pmap pnm rnm)))))
 
 ;; Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
-(def- xa-air-r1-lh-scan ((blocks vec) (b i64) (nb i64) in-m def-m vt)
+(def- xa-air-r1-lh-scan ((blocks vec) (b i64) (nb i64) in-m def-m vt allow-lv)
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (es (get in-m b))
-           (is-lv (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "lv-bce-fh")))
+           (is-lv (and allow-lv (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "lv-bce-fh"))))
       (if (or (fx= b 0) (null ps) (null es) (eq es 'sw)
               (not (or is-lv (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "loop-header"))))
-        (xa-air-r1-lh-scan blocks (fx+ b 1) nb in-m def-m vt)
+        (xa-air-r1-lh-scan blocks (fx+ b 1) nb in-m def-m vt allow-lv)
         (let* ((hnm (xa-air-blk-name blk))
                (c0 (xa-air-r1-lh-fix-slots ps 0 vt (map)))
                (cm (xa-air-r1-lh-close blocks nb hnm c0 (fx+ (map-len c0) 1))))
           (if (and (fx> (map-len cm) 0) (xa-air-r1-lh-group-prof blocks nb hnm (map-keys cm) cm es def-m is-lv 0 t))
             (let ((rm (xa-air-r1-lh-build-rmaps (map-keys cm) cm vt (map) (map) (map))))
               (list b hnm (car rm) (cdr rm)))
-            (xa-air-r1-lh-scan blocks (fx+ b 1) nb in-m def-m vt)))))))
+            (xa-air-r1-lh-scan blocks (fx+ b 1) nb in-m def-m vt allow-lv)))))))
 
 (def- xa-air-r1-lh-loop (fn (rounds i64))
   (if (fx<= rounds 0) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
            (in-m (xa-air-r1-collect-in blocks 0 nb blkidx (map)))
            (def-m (xa-air-r1-defm-blks blocks 0 nb (map)))
-           (hit (xa-air-r1-lh-scan blocks 1 nb in-m def-m vt)))
+           (caps (xa-air-fn-caps fn))
+           (allow-lv (or (not (numberp caps)) (fx= (fxand caps 512) 0)))
+           (hit (xa-air-r1-lh-scan blocks 1 nb in-m def-m vt allow-lv)))
       (if (null hit) fn
         (let ((nfn (xa-air-opt-rebuild-fn fn
                      (xa-air-r1-lh-apply-g blocks 0 nb (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) def-m vt (map) blkidx (map) nb nil nil))))
