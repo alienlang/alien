@@ -1731,11 +1731,11 @@ def xa_air_rt_w1f_media_hw_routines():
                                     [
                                         sym("if"),
                                         [sym("and"), [sym("=="), sym("c0"), 50], [sym("=="), sym("c1"), 0]],
-                                        [sym("set!"), sym("v"), [sym("and"), sym("hw"), -21]],
+                                        [sym("set!"), sym("v"), [sym("and"), sym("hw"), -117]],
                                         [
                                             sym("if"),
                                             [sym("and"), [sym("=="), sym("c0"), 51], [sym("=="), sym("c1"), 0]],
-                                            [sym("set!"), sym("v"), [sym("and"), sym("hw"), -17]],
+                                            [sym("set!"), sym("v"), [sym("and"), sym("hw"), -113]],
                                             [sym("set!"), sym("v"), sym("hw")]
                                         ]
                                     ]

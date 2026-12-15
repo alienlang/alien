@@ -853,7 +853,10 @@ private func xaAirRtBcloTableB(_ m1: Any?) -> Any? {
             ["vecx_sub", 3],
             ["vecx_take", 2],
             ["vecx_drop", 2],
-            ["vecx_tail", 1]
+            ["vecx_tail", 1],
+            ["i32_vec_simd_batch", 5],
+            ["i32_vec_cms3_add", 5],
+            ["i32_vec_cms3_sum", 4]
         ],
         __th_3
     )

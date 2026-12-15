@@ -1215,7 +1215,7 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 - **`u8-vec-byte-op`:**
   - **Signature:** `(u8-vec-byte-op op dst doff a aoff b boff count) -> u8-vec`
   - **Cap:** `pure`
-  - **Description:** Byte-lane binary operation over `count` bytes (`op` in `0..5`: wrapping add, wrapping sub, exact floor average `(a+b)>>1`, absdiff, min, max) where `a` and `b` accept `u8-vec` or `str`. Preserves exact pre-write snapshot semantics on overlapping two-source aliases, supports affine `!u8-vec` FBIP updates, and dispatches to AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128 (disable at compile time via `--wasm-no-simd`), or portable scalar (`ALIEN_NO_HW_MEDIA=1` forces scalar and `=2` forces SSSE3 on native targets).
+  - **Description:** Byte-lane binary operation over `count` bytes (`op` in `0..5`: wrapping add, wrapping sub, exact floor average `(a+b)>>1`, absdiff, min, max) where `a` and `b` accept `u8-vec` or `str`. Preserves exact pre-write snapshot semantics on overlapping two-source aliases, supports affine `!u8-vec` FBIP updates, and dispatches to AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128 (disable at compile time via `--wasm-no-simd`), or portable scalar (`ALIEN_NO_HW_MEDIA=1` forces scalar on Linux/Android/Apple targets; `=2` forces SSSE3 on Linux/Android x86-64 targets).
 - **`u8-vec-lut256`:**
   - **Signature:** `(u8-vec-lut256 dst doff src soff lut count) -> u8-vec`
   - **Cap:** `pure`
@@ -1256,6 +1256,18 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(i32-vec-jpeg-idct8x8 dst doff stride4 coeffs coff) -> i32-vec`
   - **Cap:** `pure`
   - **Description:** Runs bit-exact `libjpeg-turbo` `islow` 8x8 integer IDCT reading 64 natural-order dequantized `i64-vec` coefficients `coeffs[coff..coff+63]` in `[-2147483647, 2147483647]` and writing 8 rows of 8 clamped `u8` pixels packed 4-pixels-per-`i32` into `dst[doff..]` with `i32` row stride `stride4 >= 2`. Uses provably overflow-free direct dot-product SIMD when all 64 coefficients lie in `[-1024, 1024]` and exact 64-bit scalar fallback otherwise.
+- **`i32-vec-simd-batch`:**
+  - **Signature:** `(i32-vec-simd-batch op dst a b n) -> i32-vec`
+  - **Cap:** `pure`
+  - **Description:** Applies lane-wise batch SIMD operation `op` over the first `n` lanes (`0 <= n <= min(len(dst), len(a))`, and `n <= len(b)` for binary ops `2`/`3`; unary ops ignore `b`) writing into `dst` (supports affine `!i32-vec` FBIP in-place updates and `dst == a` / `dst == b` aliasing): `op = 0` proleptic Gregorian epoch days (`[-1887938, 72329337]`) to packed `(year << 9) | (month << 5) | day` (raises on out-of-range days), `op = 1` packed civil dates (`year in [-3199, 200000]`, exact leap-year calendar validation) to epoch days (raises on invalid dates), `op = 2` biased-`i32` (`u32 XOR 0x80000000`) saturating `u32` add `a + b`, `op = 3` biased-`i32` saturating `u32` min `min(a, b)`, `op = 4/5/6` unpack packed date year/month/day. Dispatches to x86-64 AVX-512F / AVX2, AArch64 NEON, or portable scalar (`wasm32` / Win64 / tails).
+- **`i32-vec-cms3-add`:**
+  - **Signature:** `(i32-vec-cms3-add cells keys width seed weight) -> i32-vec`
+  - **Cap:** `pure`
+  - **Description:** Updates a 3-row biased-`i32` saturating-`u32` Count-Min Sketch `cells` (length `== 3 * width`, `1 <= width <= 1048576`) by adding `weight` (`0 <= weight <= 4294967295`) across all `i64-vec` `keys` using `fmix64(k ^ seed)` + double-hashing + Murmur3 column mix + Lemire fast-range. Supports affine `!i32-vec` FBIP updates on `cells` and dispatches to x86-64 AVX-512DQ / AVX2, AArch64 NEON, or portable scalar.
+- **`i32-vec-cms3-sum`:**
+  - **Signature:** `(i32-vec-cms3-sum cells keys width seed) -> i64`
+  - **Cap:** `pure`
+  - **Description:** Queries a 3-row biased-`i32` saturating-`u32` Count-Min Sketch `cells` (length `== 3 * width`, `1 <= width <= 1048576`) across all `i64-vec` `keys` (min across 3 rows per key) and returns the sum of unbiased `u32` estimates as a 61-bit fixnum `i64`. Borrows `!i32-vec` read-only and dispatches to x86-64 AVX-512DQ / AVX2, AArch64 NEON, or portable scalar.
 - **`i64-vec-jpeg-fdct8x8`:**
   - **Signature:** `(i64-vec-jpeg-fdct8x8 ws coff src soff stride quant qoff) -> i64-vec`
   - **Cap:** `pure`
@@ -1473,7 +1485,7 @@ Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32
   - **Cap:** `pure`
   - **Description:** Combine two canonical RFC 1950 Adler-32 checksums where `adler2` is the suffix checksum of `len2 >= 0` bytes computed from seed `1`, returning `i64` (rejects non-canonical states and negative `len2`).
 - **Hardware acceleration control (`ALIEN_NO_HW_MEDIA`):**
-  - On Linux and Android x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ/VPCLMULQDQ checksum leaves and forces the portable fallbacks; setting `ALIEN_NO_HW_MEDIA=2` on x86-64 disables AVX2 and VPCLMULQDQ leaves (bits 2 and 4) to exercise SSSE3 and 128-bit SSE PCLMULQDQ; setting `ALIEN_NO_HW_MEDIA=3` on x86-64 disables only the 256-bit VPCLMULQDQ leaf (bit 4) while keeping AVX2 and 128-bit PCLMULQDQ enabled. Windows uses the portable path and Apple targets ignore this variable.
+  - On Linux, Android, and Apple x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ/VPCLMULQDQ/AVX-512 leaves and forces the portable fallbacks; on Linux and Android x86-64, setting `ALIEN_NO_HW_MEDIA=2` disables AVX2, VPCLMULQDQ, AVX-512F, and AVX-512DQ leaves (bits 2, 4, 5, and 6) to exercise SSSE3 and 128-bit SSE PCLMULQDQ, and setting `ALIEN_NO_HW_MEDIA=3` disables VPCLMULQDQ, AVX-512F, and AVX-512DQ leaves (bits 4, 5, and 6) while keeping AVX2 and 128-bit PCLMULQDQ enabled. Windows uses the portable path.
 - **`bytes-find-byte-in`:**
   - **Signature:** `(bytes-find-byte-in s start end ch)`
   - **Cap:** `pure`

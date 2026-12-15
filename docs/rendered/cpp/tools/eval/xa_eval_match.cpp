@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 221 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 224 fns, 0 structs | 22 effectful]
 // effects: sys-exec=1, io=4
 
 #include <any>
@@ -609,6 +609,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 [[nodiscard]] bool xae_xat_chk_locals(auto stk);
 [[nodiscard]] AlVal xae_trait_macro_hit_l(auto ms, std::string tlow, auto mset);
 [[nodiscard]] AlVal xae_html_special_at(auto s, auto i, auto n);
+[[nodiscard]] AlVal xae_arity_exact(auto args, int64_t n, auto name);
 
 /// Builds the struct/ADT table the compiler's xa-mac-collect-structs gives match expansion, from top-level forms only:
 /// "s:<name>" -> struct field count, "v:<variant>" -> #(type nfields), "d:<type>" -> #(type variants tparams) with
@@ -4553,12 +4554,44 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_237 = []() -> int {
+/// Builtin handler for i32-vec-simd-batch delegating to the host SIMD/portable batch primitive.
+[[nodiscard]] AlVal xae_b_i32_vec_simd_batch(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity_exact(args, int64_t{5}, "i32-vec-simd-batch"));
+  const auto op = xae_expect_cidx(al_nth(int64_t{0}, args), "i32-vec-simd-batch");
+  const auto n = xae_expect_cidx(al_nth(int64_t{4}, args), "i32-vec-simd-batch");
+  const auto dst = xae_expect_i32vec(al_nth(int64_t{1}, args), "i32-vec-simd-batch");
+  const auto a = xae_expect_i32vec(al_nth(int64_t{2}, args), "i32-vec-simd-batch");
+  const auto b = xae_expect_i32vec(al_nth(int64_t{3}, args), "i32-vec-simd-batch");
+  return i32_vec_simd_batch(op, dst, a, b, n);
+}
+
+/// Builtin handler for i32-vec-cms3-add delegating to the host 3-row saturating CMS batch-add primitive.
+[[nodiscard]] AlVal xae_b_i32_vec_cms3_add(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity_exact(args, int64_t{5}, "i32-vec-cms3-add"));
+  const auto c = xae_expect_i32vec(al_nth(int64_t{0}, args), "i32-vec-cms3-add");
+  const auto k = xae_expect_i64vec(al_nth(int64_t{1}, args), "i32-vec-cms3-add");
+  const auto w = xae_expect_cidx(al_nth(int64_t{2}, args), "i32-vec-cms3-add");
+  const auto s = xae_expect_cidx(al_nth(int64_t{3}, args), "i32-vec-cms3-add");
+  const auto wt = xae_expect_cidx(al_nth(int64_t{4}, args), "i32-vec-cms3-add");
+  return i32_vec_cms3_add(c, k, w, s, wt);
+}
+
+/// Builtin handler for i32-vec-cms3-sum delegating to the host 3-row saturating CMS batch-query-sum primitive.
+[[nodiscard]] AlVal xae_b_i32_vec_cms3_sum(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity4(args, "i32-vec-cms3-sum"));
+  const auto c = xae_expect_i32vec(al_nth(int64_t{0}, args), "i32-vec-cms3-sum");
+  const auto k = xae_expect_i64vec(al_nth(int64_t{1}, args), "i32-vec-cms3-sum");
+  const auto w = xae_expect_cidx(al_nth(int64_t{2}, args), "i32-vec-cms3-sum");
+  const auto s = xae_expect_cidx(al_nth(int64_t{3}, args), "i32-vec-cms3-sum");
+  return i32_vec_cms3_sum(c, k, w, s);
+}
+
+[[maybe_unused]] static const int xar_init_240 = []() -> int {
   (void)(xae_def_b(xae_b_u8_vecp, "u8-vecp", u8_vecp, any));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_238 = []() -> int {
+[[maybe_unused]] static const int xar_init_241 = []() -> int {
   (void)(xae_def_b(xae_b_u8_vec_len, "u8-vec-len", u8_vec_len, u8vec));
   return 0;
 }();
@@ -4582,12 +4615,12 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   return al_u8_vec_from_list(xs);
 }
 
-[[maybe_unused]] static const int xar_init_241 = []() -> int {
+[[maybe_unused]] static const int xar_init_244 = []() -> int {
   (void)(xae_def_b_ref(xae_b_u8_vec_ref, "u8-vec-ref", u8vec, cidx, u8_vec_len, u8_vec_ref));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_242 = []() -> int {
+[[maybe_unused]] static const int xar_init_245 = []() -> int {
   (void)(xae_def_b_set(xae_b_u8_vec_set, "u8-vec-set", u8vec, u8, u8_vec_len, u8_vec_set));
   return 0;
 }();
@@ -4692,7 +4725,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   }
 }
 
-[[maybe_unused]] static const int xar_init_249 = []() -> int {
+[[maybe_unused]] static const int xar_init_252 = []() -> int {
   (void)(xae_def_b(xae_b_u8_vec_sum, "u8-vec-sum", u8_vec_sum, u8vec));
   return 0;
 }();
@@ -4707,57 +4740,57 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   }
 }
 
-[[maybe_unused]] static const int xar_init_251 = []() -> int {
+[[maybe_unused]] static const int xar_init_254 = []() -> int {
   (void)(xae_def_b(xae_b_f64_to_int, "f64->int", f64_to_int, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_252 = []() -> int {
+[[maybe_unused]] static const int xar_init_255 = []() -> int {
   (void)(xae_def_b(xae_b_f64_to_str, "f64->str", f64_to_str, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_253 = []() -> int {
+[[maybe_unused]] static const int xar_init_256 = []() -> int {
   (void)(xae_def_b(xae_b_f64p, "f64p", f64p, any));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_254 = []() -> int {
+[[maybe_unused]] static const int xar_init_257 = []() -> int {
   (void)(xae_def_b(xae_b_f64_add, "f64+", f64_plus_, f64num, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_255 = []() -> int {
+[[maybe_unused]] static const int xar_init_258 = []() -> int {
   (void)(xae_def_b(xae_b_f64_sub, "f64-", f64_, f64num, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_256 = []() -> int {
+[[maybe_unused]] static const int xar_init_259 = []() -> int {
   (void)(xae_def_b(xae_b_f64_mul, "f64*", f64_star_, f64num, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_257 = []() -> int {
+[[maybe_unused]] static const int xar_init_260 = []() -> int {
   (void)(xae_def_b(xae_b_f64_div, "f64/", f64_div_, f64num, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_258 = []() -> int {
+[[maybe_unused]] static const int xar_init_261 = []() -> int {
   (void)(xae_def_b(xae_b_f64sqrt, "f64sqrt", f64sqrt, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_259 = []() -> int {
+[[maybe_unused]] static const int xar_init_262 = []() -> int {
   (void)(xae_def_b(xae_b_f64_lt, "f64<", f64_lt_, f64num, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_260 = []() -> int {
+[[maybe_unused]] static const int xar_init_263 = []() -> int {
   (void)(xae_def_b(xae_b_f64_gt, "f64>", f64_gt_, f64num, f64num));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_261 = []() -> int {
+[[maybe_unused]] static const int xar_init_264 = []() -> int {
   (void)(xae_def_b(xae_b_f64_eq, "f64=", f64_eq_, f64num, f64num));
   return 0;
 }();
@@ -4771,32 +4804,32 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   }
 }
 
-[[maybe_unused]] static const int xar_init_263 = []() -> int {
+[[maybe_unused]] static const int xar_init_266 = []() -> int {
   (void)(xae_def_b(xae_b_pvec_empty, "pvec-empty", pvec_empty));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_264 = []() -> int {
+[[maybe_unused]] static const int xar_init_267 = []() -> int {
   (void)(xae_def_b(xae_b_pvecp, "pvecp", pvecp, any));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_265 = []() -> int {
+[[maybe_unused]] static const int xar_init_268 = []() -> int {
   (void)(xae_def_b(xae_b_pvec_len, "pvec-len", pvec_len, pvec));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_266 = []() -> int {
+[[maybe_unused]] static const int xar_init_269 = []() -> int {
   (void)(xae_def_b_ref(xae_b_pvec_ref, "pvec-ref", pvec, idx, pvec_len, pvec_ref));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_267 = []() -> int {
+[[maybe_unused]] static const int xar_init_270 = []() -> int {
   (void)(xae_def_b_set(xae_b_pvec_set, "pvec-set", pvec, any, pvec_len, pvec_set));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_268 = []() -> int {
+[[maybe_unused]] static const int xar_init_271 = []() -> int {
   (void)(xae_def_b(xae_b_pvec_push, "pvec-push", pvec_push, pvec, any));
   return 0;
 }();

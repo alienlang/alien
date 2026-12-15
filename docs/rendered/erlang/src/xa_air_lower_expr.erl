@@ -954,7 +954,8 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
                 false -> case ((Argc =:= 9) andalso (Bn =:= "u8-vec-png-unfilter-row")) of
                     true -> 2;
                     false -> case (((Argc =:= 8) andalso (Bn =:= "u8-vec-byte-op")) orelse
-                        ((Argc =:= 6) andalso ((Bn =:= "i32-vec-vp8l-xform") orelse (Bn =:= "u8-vec-vp8-lpf")))) of
+                        ((Argc =:= 6) andalso ((Bn =:= "i32-vec-vp8l-xform") orelse (Bn =:= "u8-vec-vp8-lpf"))) orelse
+                        ((Argc =:= 5) andalso (Bn =:= "i32-vec-simd-batch"))) of
                         true -> 1;
                         false -> case (((Argc =:= 8) andalso
                                 ((Bn =:= "u8-vec-blit-2d") orelse
@@ -971,7 +972,10 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
                                     (Bn =:= "i32-vec-argon2-fill-block") orelse
                                     (Bn =:= "i64-vec-jpeg-fdct8x8"))) orelse
                             ((Argc =:= 6) andalso ((Bn =:= "u8-vec-lut256") orelse (Bn =:= "u8-vec-swizzle4"))) orelse
-                            ((Argc =:= 5) andalso ((Bn =:= "u8-vec-copy") orelse (Bn =:= "i32-vec-jpeg-idct8x8")))) of
+                            ((Argc =:= 5) andalso
+                                ((Bn =:= "u8-vec-copy") orelse
+                                    (Bn =:= "i32-vec-jpeg-idct8x8") orelse
+                                    (Bn =:= "i32-vec-cms3-add")))) of
                             true -> 0;
                             false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
                                 true -> 6;
@@ -1005,7 +1009,9 @@ xa_air_l_ro_upd_base(Bn) ->
         (Bn =:= "u8-vec-resample-h") orelse
         (Bn =:= "i32-vec-argon2-fill-block") orelse
         (Bn =:= "i32-vec-vp8l-xform") orelse
-        (Bn =:= "i32-vec-jpeg-idct8x8")) of
+        (Bn =:= "i32-vec-jpeg-idct8x8") orelse
+        (Bn =:= "i32-vec-simd-batch") orelse
+        (Bn =:= "i32-vec-cms3-add")) of
         true -> "i32-vec";
         false -> case ((Bn =:= "u8-vec-blit-2d") orelse
             (Bn =:= "u8-vec-copy") orelse

@@ -2238,6 +2238,35 @@
 
 (xae-def-b xae-b-i32-vec-sum "i32-vec-sum" i32-vec-sum i32vec)
 
+;; Builtin handler for i32-vec-simd-batch delegating to the host SIMD/portable batch primitive.
+(def xae-b-i32-vec-simd-batch (args genv)
+  (xae-arity-exact args 5 "i32-vec-simd-batch")
+  (let* ((op (xae-expect-cidx (nth 0 args) "i32-vec-simd-batch"))
+         (n (xae-expect-cidx (nth 4 args) "i32-vec-simd-batch"))
+         (dst (xae-expect-i32vec (nth 1 args) "i32-vec-simd-batch"))
+         (a (xae-expect-i32vec (nth 2 args) "i32-vec-simd-batch"))
+         (b (xae-expect-i32vec (nth 3 args) "i32-vec-simd-batch")))
+    (i32-vec-simd-batch op dst a b n)))
+
+;; Builtin handler for i32-vec-cms3-add delegating to the host 3-row saturating CMS batch-add primitive.
+(def xae-b-i32-vec-cms3-add (args genv)
+  (xae-arity-exact args 5 "i32-vec-cms3-add")
+  (let* ((c (xae-expect-i32vec (nth 0 args) "i32-vec-cms3-add"))
+         (k (xae-expect-i64vec (nth 1 args) "i32-vec-cms3-add"))
+         (w (xae-expect-cidx (nth 2 args) "i32-vec-cms3-add"))
+         (s (xae-expect-cidx (nth 3 args) "i32-vec-cms3-add"))
+         (wt (xae-expect-cidx (nth 4 args) "i32-vec-cms3-add")))
+    (i32-vec-cms3-add c k w s wt)))
+
+;; Builtin handler for i32-vec-cms3-sum delegating to the host 3-row saturating CMS batch-query-sum primitive.
+(def xae-b-i32-vec-cms3-sum (args genv)
+  (xae-arity4 args "i32-vec-cms3-sum")
+  (let* ((c (xae-expect-i32vec (nth 0 args) "i32-vec-cms3-sum"))
+         (k (xae-expect-i64vec (nth 1 args) "i32-vec-cms3-sum"))
+         (w (xae-expect-cidx (nth 2 args) "i32-vec-cms3-sum"))
+         (s (xae-expect-cidx (nth 3 args) "i32-vec-cms3-sum")))
+    (i32-vec-cms3-sum c k w s)))
+
 (xae-def-b xae-b-u8-vecp "u8-vecp" u8-vecp any)
 (xae-def-b xae-b-u8-vec-len "u8-vec-len" u8-vec-len u8vec)
 

@@ -752,7 +752,8 @@ def xa_air_l_ro_upd_idx(bn, argc):
     elif (al_num_eq(argc, 9) and al_equal(bn, "u8-vec-png-unfilter-row")):
         return 2
     elif ((al_num_eq(argc, 8) and al_equal(bn, "u8-vec-byte-op")) or
-        (al_num_eq(argc, 6) and (al_equal(bn, "i32-vec-vp8l-xform") or al_equal(bn, "u8-vec-vp8-lpf")))):
+        (al_num_eq(argc, 6) and (al_equal(bn, "i32-vec-vp8l-xform") or al_equal(bn, "u8-vec-vp8-lpf"))) or
+        (al_num_eq(argc, 5) and al_equal(bn, "i32-vec-simd-batch"))):
         return 1
     elif ((al_num_eq(argc, 8) and
             (al_equal(bn, "u8-vec-blit-2d") or
@@ -769,7 +770,10 @@ def xa_air_l_ro_upd_idx(bn, argc):
                 al_equal(bn, "i32-vec-argon2-fill-block") or
                 al_equal(bn, "i64-vec-jpeg-fdct8x8"))) or
         (al_num_eq(argc, 6) and (al_equal(bn, "u8-vec-lut256") or al_equal(bn, "u8-vec-swizzle4"))) or
-        (al_num_eq(argc, 5) and (al_equal(bn, "u8-vec-copy") or al_equal(bn, "i32-vec-jpeg-idct8x8")))):
+        (al_num_eq(argc, 5) and
+            (al_equal(bn, "u8-vec-copy") or
+                al_equal(bn, "i32-vec-jpeg-idct8x8") or
+                al_equal(bn, "i32-vec-cms3-add")))):
         return 0
     elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
         return 6
@@ -796,7 +800,9 @@ def xa_air_l_ro_upd_base(bn):
         al_equal(bn, "u8-vec-resample-h") or
         al_equal(bn, "i32-vec-argon2-fill-block") or
         al_equal(bn, "i32-vec-vp8l-xform") or
-        al_equal(bn, "i32-vec-jpeg-idct8x8")):
+        al_equal(bn, "i32-vec-jpeg-idct8x8") or
+        al_equal(bn, "i32-vec-simd-batch") or
+        al_equal(bn, "i32-vec-cms3-add")):
         return "i32-vec"
     elif (al_equal(bn, "u8-vec-blit-2d") or
         al_equal(bn, "u8-vec-copy") or
