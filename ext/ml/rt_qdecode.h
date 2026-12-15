@@ -201,6 +201,42 @@ static inline float rt_qd_block_amax(const float *xb, RtQdTier tier) {
     return amax;
 }
 
+/* Quantizes one 32-value block into qb, *db, *corrb; returns false on NaN/Inf or fp16 scale overflow. */
+static inline bool rt_qd_quant_block(const float *xb, int32_t bias, int8_t *qb, float *db, int32_t *corrb,
+                                     RtQdTier tier) {
+    float amax = rt_qd_block_amax(xb, tier);
+    if (amax < 0.0f) return false;
+    uint16_t h = rt_qd_f32_to_f16(amax / 127.0f);
+    if ((h & 0x7C00u) == 0x7C00u) return false;
+    *db = rt_qd_f16_to_f32(h);
+    int32_t sum = 0;
+    if ((h & 0x7FFFu) == 0) {
+        memset(qb, 0, RT_QD_QK);
+    } else {
+        float id = 127.0f / amax; /* amax >= 127 * 2^-25 here, so id is finite */
+#if defined(__AVX512F__)
+        if (tier == RT_QD_TIER_VNNI512) {
+            __m512 vid = _mm512_set1_ps(id);
+            __m512i q0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb), vid),
+                                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m512i q1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), vid),
+                                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
+            q0 = _mm512_min_epi32(_mm512_max_epi32(q0, lo), hi);
+            q1 = _mm512_min_epi32(_mm512_max_epi32(q1, lo), hi);
+            _mm_storeu_si128((__m128i *)(void *)qb, _mm512_cvtsepi32_epi8(q0));
+            _mm_storeu_si128((__m128i *)(void *)(qb + 16), _mm512_cvtsepi32_epi8(q1));
+            sum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        } else
+#endif
+        {
+            sum = rt_qd_quant_block_scalar(xb, id, qb);
+        }
+    }
+    *corrb = -bias * sum;
+    return true;
+}
+
 /* Quantizes an activation row of k = 32 * nb values: q (k int8), d (nb f32 holding fp16 values) and
  * corr (nb int32 = -bias * sum(q)). The fp16 scale d = fp16(amax / 127) is computed first: a block whose
  * scale rounds to zero contributes exactly 0 to every output, so all tiers store q = 0 for it (127 / amax
@@ -208,38 +244,8 @@ static inline float rt_qd_block_amax(const float *xb, RtQdTier tier) {
 static bool rt_qd_quant_row(const float *x, int64_t nb, int32_t bias, int8_t *q, float *d, int32_t *corr,
                             RtQdTier tier) {
     for (int64_t b = 0; b < nb; ++b) {
-        const float *xb = x + b * RT_QD_QK;
-        int8_t *qb = q + b * RT_QD_QK;
-        float amax = rt_qd_block_amax(xb, tier);
-        if (amax < 0.0f) return false;
-        uint16_t h = rt_qd_f32_to_f16(amax / 127.0f);
-        if ((h & 0x7C00u) == 0x7C00u) return false;
-        d[b] = rt_qd_f16_to_f32(h);
-        int32_t sum = 0;
-        if ((h & 0x7FFFu) == 0) {
-            memset(qb, 0, RT_QD_QK);
-        } else {
-            float id = 127.0f / amax; /* amax >= 127 * 2^-25 here, so id is finite */
-#if defined(__AVX512F__)
-            if (tier == RT_QD_TIER_VNNI512) {
-                __m512 vid = _mm512_set1_ps(id);
-                __m512i q0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb), vid),
-                                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-                __m512i q1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), vid),
-                                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-                const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
-                q0 = _mm512_min_epi32(_mm512_max_epi32(q0, lo), hi);
-                q1 = _mm512_min_epi32(_mm512_max_epi32(q1, lo), hi);
-                _mm_storeu_si128((__m128i *)(void *)qb, _mm512_cvtsepi32_epi8(q0));
-                _mm_storeu_si128((__m128i *)(void *)(qb + 16), _mm512_cvtsepi32_epi8(q1));
-                sum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
-            } else
-#endif
-            {
-                sum = rt_qd_quant_block_scalar(xb, id, qb);
-            }
-        }
-        corr[b] = -bias * sum;
+        if (!rt_qd_quant_block(x + b * RT_QD_QK, bias, q + b * RT_QD_QK, &d[b], &corr[b], tier))
+            return false;
     }
     return true;
 }
@@ -376,10 +382,13 @@ static void rt_qd_panel_avx2(RtQdFmt f, const int8_t *qa, const float *da, const
 #define RT_QD_Q8_PF_BYTES 2048
 #define RT_QD_Q8_PF_FAR_BYTES 8192
 
-/* M = 1 matvec of a panel pair: outputs rows [16p, 16p + 32) of one activation row. */
-static void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da, const int32_t *corr,
-                             const uint8_t *w0, const uint16_t *s0, int64_t nb, float *out32) {
+/* M = 1 matvec of a panel pair: outputs rows [16p, 16p + 32) of one activation row.
+ * When pf_next is true, caller guarantees a contiguous adjacent pair follows [w0, w0 + 2*nb*2*pb)
+ * and [s0, s0 + 2*nb*2*RT_QD_NR); every prefetch offset is strictly bounded by total_b. */
+static void rt_qd_gemv2_vnni_ex(RtQdFmt f, const int8_t *qa, const float *da, const int32_t *corr,
+                                const uint8_t *w0, const uint16_t *s0, int64_t nb, float *out32, bool pf_next) {
     const int64_t pb = rt_qd_panel_block_bytes(f);
+    const int64_t total_b = pf_next ? (2 * nb) : nb;
     const uint8_t *w1 = w0 + pb;
     const uint16_t *s1 = s0 + RT_QD_NR;
     const __m512i m4 = _mm512_set1_epi32(0x0F0F0F0F);
@@ -390,17 +399,33 @@ static void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da, const
         __m512i x0 = _mm512_set1_epi32(corr[b]), x1 = x0;
         __m512i y0 = _mm512_setzero_si512(), y1 = y0;
         if (f == RT_QD_Q8_0) {
-            /* Integer address math: the last blocks prefetch past the pack, never via an out-of-range pointer. */
-            const uintptr_t pf = (uintptr_t)wb0 + RT_QD_Q8_PF_BYTES, pf2 = (uintptr_t)wb0 + RT_QD_Q8_PF_FAR_BYTES;
-            _Pragma("GCC unroll 16") for (int i = 0; i < 16; ++i) {
-                _mm_prefetch((const char *)(pf + 64u * (unsigned)i), _MM_HINT_T0);
-                _mm_prefetch((const char *)(pf2 + 64u * (unsigned)i), _MM_HINT_T1);
+            if (b + 3 <= total_b) {
+                const uintptr_t pf = (uintptr_t)wb0 + RT_QD_Q8_PF_BYTES;
+                _Pragma("GCC unroll 16") for (int i = 0; i < 16; ++i)
+                    _mm_prefetch((const char *)(pf + 64u * (unsigned)i), _MM_HINT_T0);
             }
+            if (b + 9 <= total_b) {
+                const uintptr_t pf2 = (uintptr_t)wb0 + RT_QD_Q8_PF_FAR_BYTES;
+                _Pragma("GCC unroll 16") for (int i = 0; i < 16; ++i)
+                    _mm_prefetch((const char *)(pf2 + 64u * (unsigned)i), _MM_HINT_T1);
+            }
+            if (b + 5 <= total_b) _mm_prefetch((const char *)((uintptr_t)(s0 + b * 2 * RT_QD_NR) + 256u), _MM_HINT_T0);
             RT_QD_VNNI_Q8_GROUP(0);
             RT_QD_VNNI_Q8_GROUP(2);
             RT_QD_VNNI_Q8_GROUP(4);
             RT_QD_VNNI_Q8_GROUP(6);
         } else {
+            if (b + 5 <= total_b) {
+                const uintptr_t pf = (uintptr_t)wb0 + 2048u;
+                _Pragma("GCC unroll 8") for (int i = 0; i < 8; ++i)
+                    _mm_prefetch((const char *)(pf + 64u * (unsigned)i), _MM_HINT_T0);
+            }
+            if (b + 17 <= total_b) {
+                const uintptr_t pf2 = (uintptr_t)wb0 + 8192u;
+                _Pragma("GCC unroll 8") for (int i = 0; i < 8; ++i)
+                    _mm_prefetch((const char *)(pf2 + 64u * (unsigned)i), _MM_HINT_T1);
+            }
+            if (b + 5 <= total_b) _mm_prefetch((const char *)((uintptr_t)(s0 + b * 2 * RT_QD_NR) + 256u), _MM_HINT_T0);
             RT_QD_VNNI_Q4_GROUP(0);
             RT_QD_VNNI_Q4_GROUP(1);
             RT_QD_VNNI_Q4_GROUP(2);
@@ -414,6 +439,11 @@ static void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da, const
     }
     _mm512_storeu_ps(out32, acc0);
     _mm512_storeu_ps(out32 + 16, acc1);
+}
+
+static inline void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da, const int32_t *corr,
+                                    const uint8_t *w0, const uint16_t *s0, int64_t nb, float *out32) {
+    rt_qd_gemv2_vnni_ex(f, qa, da, corr, w0, s0, nb, out32, false);
 }
 
 /* MR activation rows x one panel pair over all blocks (prefill microkernel). Row i reads qa + i * k,
@@ -544,22 +574,37 @@ static inline int64_t rt_qd_src_row(int64_t r, int64_t n, int64_t heads) {
     return h * hd + 2 * i + s;
 }
 
-/* Packs panels [p0, p1) of a GGUF tensor (n rows of nb raw blocks) into the interleaved weight layout. */
+/* Packs panels [p0, p1) of a GGUF tensor (n rows of nb raw blocks) into the interleaved weight layout.
+ * Precomputes the 16 row pointers per panel and moves 4-byte K groups via uint32_t loads/stores. */
 static void rt_qd_pack_w_range(RtQdFmt f, const uint8_t *raw, int64_t n, int64_t nb, int64_t heads,
                                uint8_t *dst, int64_t p0, int64_t p1) {
     const int64_t bs = rt_qd_raw_block_bytes(f), pb = rt_qd_panel_block_bytes(f);
+    const int64_t row_bytes = nb * bs;
+    const uint32_t xorm = f == RT_QD_Q8_0 ? 0x80808080u : 0u;
+    const uint32_t padv = f == RT_QD_Q8_0 ? 0x80808080u : 0x88888888u;
     const int groups = f == RT_QD_Q8_0 ? 8 : 4;
     for (int64_t p = p0; p < p1; ++p) {
+        const uint8_t *rptr[RT_QD_NR];
+        for (int r = 0; r < RT_QD_NR; ++r) {
+            int64_t row = p * RT_QD_NR + r;
+            rptr[r] = row < n ? raw + rt_qd_src_row(row, n, heads) * row_bytes + 2 : NULL;
+        }
+        uint8_t *dp_base = dst + (p / 2) * nb * 2 * pb + (p & 1) * pb;
         for (int64_t b = 0; b < nb; ++b) {
-            uint8_t *db = dst + (((p / 2) * nb + b) * 2 + (p & 1)) * pb;
+            uint8_t *db = dp_base + b * 2 * pb;
+            int64_t boff = b * bs;
             for (int r = 0; r < RT_QD_NR; ++r) {
-                int64_t row = p * RT_QD_NR + r;
-                const uint8_t *qs = row < n ? raw + (rt_qd_src_row(row, n, heads) * nb + b) * bs + 2 : NULL;
-                for (int g = 0; g < groups; ++g)
-                    for (int j = 0; j < 4; ++j) {
-                        uint8_t v = qs ? qs[4 * g + j] : (f == RT_QD_Q8_0 ? 0x00u : 0x88u);
-                        db[g * 64 + r * 4 + j] = f == RT_QD_Q8_0 ? (uint8_t)(v ^ 0x80u) : v;
+                const uint8_t *qs = rptr[r] ? rptr[r] + boff : NULL;
+                if (qs) {
+                    for (int g = 0; g < groups; ++g) {
+                        uint32_t v;
+                        memcpy(&v, qs + 4 * g, 4);
+                        v ^= xorm;
+                        memcpy(db + g * 64 + r * 4, &v, 4);
                     }
+                } else {
+                    for (int g = 0; g < groups; ++g) memcpy(db + g * 64 + r * 4, &padv, 4);
+                }
             }
         }
     }
@@ -568,20 +613,73 @@ static void rt_qd_pack_w_range(RtQdFmt f, const uint8_t *raw, int64_t n, int64_t
 /* Gathers the fp16 scales of panels [p0, p1) into [pair][b][32]; returns false on an Inf/NaN scale. */
 static bool rt_qd_pack_s_range(RtQdFmt f, const uint8_t *raw, int64_t n, int64_t nb, int64_t heads,
                                uint16_t *dst, int64_t p0, int64_t p1) {
-    const int64_t bs = rt_qd_raw_block_bytes(f);
+    const int64_t bs = rt_qd_raw_block_bytes(f), row_bytes = nb * bs;
     bool ok = true;
-    for (int64_t p = p0; p < p1; ++p)
-        for (int64_t b = 0; b < nb; ++b)
+    for (int64_t p = p0; p < p1; ++p) {
+        const uint8_t *rptr[RT_QD_NR];
+        for (int r = 0; r < RT_QD_NR; ++r) {
+            int64_t row = p * RT_QD_NR + r;
+            rptr[r] = row < n ? raw + rt_qd_src_row(row, n, heads) * row_bytes : NULL;
+        }
+        uint16_t *sp_base = dst + (p / 2) * nb * 2 * RT_QD_NR + (p & 1) * RT_QD_NR;
+        for (int64_t b = 0; b < nb; ++b) {
+            uint16_t *sb = sp_base + b * 2 * RT_QD_NR;
+            int64_t boff = b * bs;
             for (int r = 0; r < RT_QD_NR; ++r) {
-                int64_t row = p * RT_QD_NR + r;
                 uint16_t h = 0;
-                if (row < n) {
-                    const uint8_t *blk = raw + (rt_qd_src_row(row, n, heads) * nb + b) * bs;
+                if (rptr[r]) {
+                    const uint8_t *blk = rptr[r] + boff;
                     h = (uint16_t)(blk[0] | (blk[1] << 8));
                     if ((h & 0x7C00u) == 0x7C00u) ok = false;
                 }
-                dst[((p / 2) * nb + b) * 2 * RT_QD_NR + (p & 1) * RT_QD_NR + r] = h;
+                sb[r] = h;
             }
+        }
+    }
+    return ok;
+}
+
+/* Single-pass combined pack of weights and fp16 scales for panels [p0, p1); returns false on Inf/NaN scale. */
+static bool rt_qd_pack_ws_range(RtQdFmt f, const uint8_t *raw, int64_t n, int64_t nb, int64_t heads,
+                                uint8_t *dw, uint16_t *ds, int64_t p0, int64_t p1) {
+    const int64_t bs = rt_qd_raw_block_bytes(f), pb = rt_qd_panel_block_bytes(f);
+    const int64_t row_bytes = nb * bs;
+    const uint32_t xorm = f == RT_QD_Q8_0 ? 0x80808080u : 0u;
+    const uint32_t padv = f == RT_QD_Q8_0 ? 0x80808080u : 0x88888888u;
+    const int groups = f == RT_QD_Q8_0 ? 8 : 4;
+    bool ok = true;
+    for (int64_t p = p0; p < p1; ++p) {
+        const uint8_t *rptr[RT_QD_NR];
+        for (int r = 0; r < RT_QD_NR; ++r) {
+            int64_t row = p * RT_QD_NR + r;
+            rptr[r] = row < n ? raw + rt_qd_src_row(row, n, heads) * row_bytes : NULL;
+        }
+        uint8_t *dp_base = dw + (p / 2) * nb * 2 * pb + (p & 1) * pb;
+        uint16_t *sp_base = ds + (p / 2) * nb * 2 * RT_QD_NR + (p & 1) * RT_QD_NR;
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t *db = dp_base + b * 2 * pb;
+            uint16_t *sb = sp_base + b * 2 * RT_QD_NR;
+            int64_t boff = b * bs;
+            for (int r = 0; r < RT_QD_NR; ++r) {
+                const uint8_t *blk = rptr[r] ? rptr[r] + boff : NULL;
+                if (blk) {
+                    uint16_t h = (uint16_t)(blk[0] | (blk[1] << 8));
+                    if ((h & 0x7C00u) == 0x7C00u) ok = false;
+                    sb[r] = h;
+                    const uint8_t *qs = blk + 2;
+                    for (int g = 0; g < groups; ++g) {
+                        uint32_t v;
+                        memcpy(&v, qs + 4 * g, 4);
+                        v ^= xorm;
+                        memcpy(db + g * 64 + r * 4, &v, 4);
+                    }
+                } else {
+                    sb[r] = 0;
+                    for (int g = 0; g < groups; ++g) memcpy(db + g * 64 + r * 4, &padv, 4);
+                }
+            }
+        }
+    }
     return ok;
 }
 
@@ -673,6 +771,25 @@ typedef struct {
 
 /* Runs work units [u0, u1) (panel-pair major, row tiles minor) and stores the valid output columns. */
 static void rt_qd_gemm_units(const RtQdGemmTask *t, int64_t u0, int64_t u1) {
+#if RT_QD_HAVE_VNNI512
+    if (t->m == 1 && t->tier == RT_QD_TIER_VNNI512) {
+        const int64_t pb = rt_qd_panel_block_bytes(t->f);
+        const int64_t pair_w = t->nb * 2 * pb, pair_s = t->nb * 2 * RT_QD_NR;
+        float tile32[32];
+        for (int64_t u = u0; u < u1; ++u) {
+            int64_t c0 = u * 32, nc = t->n - c0 < 32 ? t->n - c0 : 32;
+            if (nc == 32) {
+                rt_qd_gemv2_vnni_ex(t->f, t->qa, t->da, t->corr, t->qw + u * pair_w, t->sc + u * pair_s,
+                                    t->nb, t->out + c0, u + 1 < u1);
+            } else {
+                rt_qd_gemv2_vnni_ex(t->f, t->qa, t->da, t->corr, t->qw + u * pair_w, t->sc + u * pair_s,
+                                    t->nb, tile32, u + 1 < u1);
+                memcpy(t->out + c0, tile32, (size_t)nc * sizeof(float));
+            }
+        }
+        return;
+    }
+#endif
     float tile[RT_QD_ROWS_PER_UNIT * 32];
     for (int64_t u = u0; u < u1; ++u) {
         int64_t pair = u / t->rtiles, row0 = (u % t->rtiles) * RT_QD_ROWS_PER_UNIT;
@@ -685,17 +802,18 @@ static void rt_qd_gemm_units(const RtQdGemmTask *t, int64_t u0, int64_t u1) {
     }
 }
 
-/* Pool entry: claims chunks of work units from a shared counter, so a preempted thread delays only the
- * chunk it holds. Every output element is still computed by exactly one kernel call. */
+/* Pool entry: 100% dynamic work-stealing with fine chunks so any delayed or preempted vCPU never stalls
+ * the other threads at the join barrier. Every output element is computed by exactly one kernel call. */
 static void rt_qd_gemm_worker(void *arg, int tid, int nt) {
     RtQdGemmTask *t = (RtQdGemmTask *)arg;
     int64_t units = t->pairs * t->rtiles;
     (void)tid;
     (void)nt;
+    int64_t ch = t->chunk;
     for (;;) {
-        int64_t u0 = atomic_fetch_add_explicit(&t->next, t->chunk, memory_order_relaxed);
+        int64_t u0 = atomic_fetch_add_explicit(&t->next, ch, memory_order_relaxed);
         if (u0 >= units) break;
-        rt_qd_gemm_units(t, u0, u0 + t->chunk < units ? u0 + t->chunk : units);
+        rt_qd_gemm_units(t, u0, u0 + ch < units ? u0 + ch : units);
     }
 }
 
@@ -794,14 +912,34 @@ typedef struct {
     int64_t n, nb, heads, np;
     uint8_t *w;
     uint16_t *s;
+    bool use_sigbus;
     _Atomic bool bad;
+    _Atomic bool sigbus;
 } RtQdPackTask;
 
-/* Pool entry: packs an even split of the panels. */
+/* Pool entry: packs an even split of the panels (with SIGBUS guard when reading an mmap'd file). */
 static void rt_qd_pack_worker(void *arg, int tid, int nt) {
     RtQdPackTask *t = (RtQdPackTask *)arg;
     int64_t p0 = t->np * tid / nt, p1 = t->np * (tid + 1) / nt;
-    if (t->w) {
+    if (t->use_sigbus) {
+        RT_SIGBUS_TRY_BEGIN()
+            if (t->w && t->s) {
+                if (!rt_qd_pack_ws_range(t->f, t->raw, t->n, t->nb, t->heads, t->w, t->s, p0, p1))
+                    atomic_store_explicit(&t->bad, true, memory_order_relaxed);
+            } else if (t->w) {
+                rt_qd_pack_w_range(t->f, t->raw, t->n, t->nb, t->heads, t->w, p0, p1);
+            } else if (!rt_qd_pack_s_range(t->f, t->raw, t->n, t->nb, t->heads, t->s, p0, p1)) {
+                atomic_store_explicit(&t->bad, true, memory_order_relaxed);
+            }
+        RT_SIGBUS_CATCH()
+            atomic_store_explicit(&t->sigbus, true, memory_order_relaxed);
+        RT_SIGBUS_TRY_END()
+        return;
+    }
+    if (t->w && t->s) {
+        if (!rt_qd_pack_ws_range(t->f, t->raw, t->n, t->nb, t->heads, t->w, t->s, p0, p1))
+            atomic_store_explicit(&t->bad, true, memory_order_relaxed);
+    } else if (t->w) {
         rt_qd_pack_w_range(t->f, t->raw, t->n, t->nb, t->heads, t->w, p0, p1);
     } else if (!rt_qd_pack_s_range(t->f, t->raw, t->n, t->nb, t->heads, t->s, p0, p1)) {
         atomic_store_explicit(&t->bad, true, memory_order_relaxed);
@@ -840,8 +978,10 @@ static bool rt_qd_op_pack(RtState *st, bool weights, const char *fmt_s, const Rt
     rt_wp_hugepage_hint(st->slots[slot].host_ptr, (size_t)out_n * (weights ? 1u : 2u));
     task.w = weights ? (uint8_t *)st->slots[slot].host_ptr : NULL;
     task.s = weights ? NULL : (uint16_t *)st->slots[slot].host_ptr;
+    task.use_sigbus = false;
     atomic_init(&task.bad, false);
-    int nt = nbp >= 4096 ? (np < RT_POOL_MAX_THREADS ? (int)np : RT_POOL_MAX_THREADS) : 1;
+    atomic_init(&task.sigbus, false);
+    int nt = nbp >= 256 ? (np < RT_POOL_MAX_THREADS ? (int)np : RT_POOL_MAX_THREADS) : 1;
     rt_pool_run(&st->pool, nt, rt_qd_pack_worker, &task);
     if (atomic_load_explicit(&task.bad, memory_order_relaxed)) {
         rt_free_slot_idx(st, slot);
@@ -849,6 +989,125 @@ static bool rt_qd_op_pack(RtState *st, bool weights, const char *fmt_s, const Rt
         return rt_qd_err(errcode, errbuf, errsz, "NON_FINITE", "Inf or NaN fp16 scale in QD_PACK source");
     }
     return true;
+}
+
+/* Packs an already-mapped file region and verifies post-read fstat so same-page truncation cannot zero-fill. */
+static bool rt_qd_pack_mapped_fd(RtState *st, int fd, void *mm, size_t map_len, uint64_t delta,
+                                 RtQdFmt f, int64_t offset, int64_t raw_n, int64_t n, int64_t nb,
+                                 int64_t heads, int64_t np, int64_t nbp, int64_t w_n, int64_t sc_n,
+                                 RtSlot *sc_slot, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    size_t sc_bytes = (size_t)sc_n * sizeof(uint16_t);
+    uint16_t *sc_tmp = (uint16_t *)malloc(sc_bytes);
+    if (!sc_tmp) {
+        munmap(mm, map_len);
+        close(fd);
+        return rt_qd_err(errcode, errbuf, errsz, "OOM", "CPU_QD_PACK_FILE scale staging buffer");
+    }
+    int slot = rt_alloc_slot_ex(st, DT_U8, w_n, false, out_h, errbuf, errsz);
+    if (slot < 0) {
+        free(sc_tmp);
+        munmap(mm, map_len);
+        close(fd);
+        return rt_qd_err(errcode, NULL, 0, "OOM", "");
+    }
+    rt_wp_hugepage_hint(st->slots[slot].host_ptr, (size_t)w_n);
+    rt_wp_hugepage_hint(sc_slot->host_ptr, sc_bytes);
+    rt_sigbus_init();
+    RtQdPackTask task;
+    task.f = f;
+    task.raw = (const uint8_t *)mm + delta;
+    task.n = n;
+    task.nb = nb;
+    task.heads = heads;
+    task.np = np;
+    task.w = (uint8_t *)st->slots[slot].host_ptr;
+    task.s = sc_tmp;
+    task.use_sigbus = true;
+    atomic_init(&task.bad, false);
+    atomic_init(&task.sigbus, false);
+    int nt = nbp >= 256 ? (np < RT_POOL_MAX_THREADS ? (int)np : RT_POOL_MAX_THREADS) : 1;
+    rt_pool_run(&st->pool, nt, rt_qd_pack_worker, &task);
+    munmap(mm, map_len);
+    /* Re-verify file size after reading so same-page ftruncate cannot silently zero-fill packed data. */
+    struct stat sb_after;
+    bool trunc_after = (fstat(fd, &sb_after) != 0 || !S_ISREG(sb_after.st_mode) || sb_after.st_size < 0 ||
+                        (uint64_t)offset > (uint64_t)sb_after.st_size ||
+                        (uint64_t)raw_n > (uint64_t)sb_after.st_size - (uint64_t)offset);
+    close(fd);
+    if (atomic_load_explicit(&task.sigbus, memory_order_relaxed) || trunc_after) {
+        free(sc_tmp);
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        return rt_qd_err(errcode, errbuf, errsz, "IO_ERROR", "CPU_QD_PACK_FILE source truncated during read");
+    }
+    if (atomic_load_explicit(&task.bad, memory_order_relaxed)) {
+        free(sc_tmp);
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        return rt_qd_err(errcode, errbuf, errsz, "NON_FINITE", "Inf or NaN fp16 scale in CPU_QD_PACK_FILE source");
+    }
+    memcpy(sc_slot->host_ptr, sc_tmp, sc_bytes);
+    free(sc_tmp);
+    return true;
+}
+
+/* Single-pass mmap-backed GGUF tensor pack: reads raw blocks directly from a path-guarded regular file
+ * via read-only mmap (zero FILE_READ heap copy) and writes both packed u8 weights (returned handle) and
+ * fp16 scales (caller-allocated sc_slot) in one parallel pass across st->pool. */
+static bool rt_qd_op_pack_file(RtState *st, const char *fmt_s, const char *path, int64_t offset,
+                               int64_t n, int64_t k, int64_t heads, RtSlot *sc_slot,
+                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    RtQdFmt f = rt_qd_parse_fmt(fmt_s);
+    if (st->is_cuda || (sc_slot && sc_slot->is_cuda))
+        return rt_qd_err(errcode, errbuf, errsz, "UNSUPPORTED_BACKEND", "CPU_QD_PACK_FILE is CPU-only");
+    if (f == RT_QD_NONE)
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_QD_PACK_FILE format must be ggml_q8_0 or ggml_q4_0");
+    if (!path || path[0] == '\0' || offset < 0)
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_QD_PACK_FILE needs path and offset >= 0");
+    for (const unsigned char *c = (const unsigned char *)path; *c; ++c)
+        if (*c < 0x20 || *c == 0x7f)
+            return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_QD_PACK_FILE path contains a control byte");
+    if (n < 1 || k < RT_QD_QK || k % RT_QD_QK != 0)
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_QD_PACK_FILE needs n >= 1 and k a multiple of 32");
+    if (heads < 0 || (heads > 0 && (n % heads != 0 || (n / heads) % 2 != 0)))
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_QD_PACK_FILE heads must split n into even head rows");
+    if (!sc_slot || sc_slot->dtype != DT_F16 || sc_slot->is_mmap || sc_slot->is_kv_pool || !sc_slot->host_ptr)
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_DTYPE", "CPU_QD_PACK_FILE scale slot must be writable f16");
+    int64_t nb = k / RT_QD_QK, np = rt_qd_alloc_panels(n), raw_n = 0, nbp = 0, w_n = 0, sc_n = 0;
+    if (__builtin_mul_overflow(n, nb, &raw_n) || __builtin_mul_overflow(raw_n, rt_qd_raw_block_bytes(f), &raw_n) ||
+        __builtin_mul_overflow(np, nb, &nbp) || __builtin_mul_overflow(nbp, rt_qd_panel_block_bytes(f), &w_n) ||
+        __builtin_mul_overflow(nbp, (int64_t)RT_QD_NR, &sc_n) ||
+        (size_t)raw_n > RT_MAX_SLOT_BYTES || (size_t)w_n > RT_MAX_SLOT_BYTES)
+        return rt_qd_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_QD_PACK_FILE size overflow");
+    if (sc_slot->numel != sc_n)
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_QD_PACK_FILE scale slot numel mismatch");
+    RtPathRef ref;
+    const char *pcode = NULL, *pmsg = NULL;
+    if (!rt_pg_resolve(st, path, false, &ref, &pcode, &pmsg)) {
+        const char *code = (pcode && strcmp(pcode, "ERR_IO") == 0) ? "IO_ERROR" : "BAD_ARGS";
+        return rt_qd_err(errcode, errbuf, errsz, code, pmsg ? pmsg : "CPU_QD_PACK_FILE path rejected");
+    }
+    int fd = rt_pg_open_read(&ref);
+    rt_pg_release(&ref);
+    if (fd < 0) return rt_qd_err(errcode, errbuf, errsz, "IO_ERROR", RT_PG_MSG_OPEN);
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 ||
+        (uint64_t)offset > (uint64_t)sb.st_size || (uint64_t)raw_n > (uint64_t)sb.st_size - (uint64_t)offset) {
+        close(fd);
+        return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_QD_PACK_FILE range is not inside a regular file");
+    }
+    long pg_l = sysconf(_SC_PAGESIZE);
+    uint64_t pg = pg_l > 0 ? (uint64_t)pg_l : 4096u;
+    uint64_t map_off = ((uint64_t)offset / pg) * pg;
+    uint64_t delta = (uint64_t)offset - map_off;
+    size_t map_len = (size_t)(delta + (uint64_t)raw_n);
+    void *mm = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, (off_t)map_off);
+    if (mm == MAP_FAILED) {
+        close(fd);
+        return rt_qd_err(errcode, errbuf, errsz, "IO_ERROR", "CPU_QD_PACK_FILE mmap failed");
+    }
+    return rt_qd_pack_mapped_fd(st, fd, mm, map_len, delta, f, offset, raw_n, n, nb, heads, np, nbp,
+                                w_n, sc_n, sc_slot, out_h, errcode, errbuf, errsz);
 }
 
 /* Shared state of a parallel reference quantization. */

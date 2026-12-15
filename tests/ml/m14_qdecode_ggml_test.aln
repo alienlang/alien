@@ -317,10 +317,14 @@
                       (kernel-case! sess "q8" 64 256 2 7 0) (kernel-case! sess "q4" 33 256 1 8 0)
                       (attn-case! sess 100 21) (attn-case! sess 300 22))))
 
-;; Writes a daemon wrapper exporting env pairs, returning its path.
+;; Quotes s as a single POSIX shell word, safely escaping embedded apostrophes.
+(def- shell-quote ((s str)) -> str
+  (cat "'" (strx/replace-all s "'" "'\"'\"'") "'"))
+
+;; Writes an executable wrapper script under dir launching bin with env.
 (def- wrapper! ((dir str) (bin str) (name str) (env str)) -> str (!fs !exec)
   (let ((p (sh/path-join dir name)))
-    (write-file p (cat "#!/bin/sh\n" env "exec '" bin "' \"$@\"\n"))
+    (write-file p (cat "#!/bin/sh\n" env "exec " (shell-quote bin) " \"$@\"\n"))
     (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
     p))
 
@@ -357,6 +361,13 @@
     (err! "file read past end" (ql! sess (cat "FILE_READ " (sh/path-join dir "rt_best.sh") " 4 u8 100000")) "BAD_ARGS")
     (err! "file read directory" (ql! sess (cat "FILE_READ " dir " 0 u8 1")) "BAD_ARGS")
     (err! "file read missing" (ql! sess (cat "FILE_READ " (sh/path-join dir "nope") " 0 u8 1")) "IO_ERROR")
+    ;; CPU_QD_PACK_FILE rejects path escapes, bad format, and out-of-range offsets without leaks.
+    (let ((sc (car (ok! "alloc sc" (rt/rt-batch-run sess nil '(0) (list "ALLOC f16 64 UNINIT"))))))
+      (err! "pack_file /etc/passwd" (ql! sess (cat "CPU_QD_PACK_FILE ggml_q8_0 /etc/passwd 0 16 64 0 h:" (str sc))) "BAD_ARGS")
+      (err! "pack_file traversal" (ql! sess (cat "CPU_QD_PACK_FILE ggml_q8_0 /tmp/../etc/passwd 0 16 64 0 h:" (str sc))) "BAD_ARGS")
+      (err! "pack_file bad fmt" (ql! sess (cat "CPU_QD_PACK_FILE badfmt " (sh/path-join dir "rt_best.sh") " 0 16 64 0 h:" (str sc))) "BAD_ARGS")
+      (err! "pack_file past end" (ql! sess (cat "CPU_QD_PACK_FILE ggml_q8_0 " (sh/path-join dir "rt_best.sh") " 4 16 64 0 h:" (str sc))) "BAD")
+      (rt/rt-free sess sc))
     (rt/rt-free sess w) (rt/rt-free sess bad) (rt/rt-free sess xn) (rt/rt-free sess (car hs)) (rt/rt-free sess (cadr hs))
     (print "[PASS] malformed QD_QUANTIZE / QD_PACK / QGEMM / QGATHER / FILE_READ requests are rejected")
     t))
@@ -636,23 +647,86 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Rejects any --rt-bin=* equals-form token in raw argv before runtime-flag stripping.
+(def- reject-rt-bin-eq! ((args (list str))) -> bool
+  (cond
+    ((null args) t)
+    ((strx/starts-with (car args) "--rt-bin=") (error (cat "unknown argument: " (car args))))
+    (t (reject-rt-bin-eq! (cdr args)))))
+
+;; Drops Alien runtime flags (--call, --args, --gc-size, --bench, --gc-stats, --profile) before parsing.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args))
+          (fx> (len (car (cdr args))) 0)
+          (not (strx/starts-with (car (cdr args)) "-")))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Strictly parses optional --rt-bin from argv, rejecting duplicates, empty/flag-like values, and unknown flags.
+(def- parse-test-rt-flag ((args (list str)) (seen (? str))) -> (? str)
+  (cond
+    ((null args) seen)
+    ((equal (car args) "--rt-bin")
+     (cond
+       ((not (null seen)) (error "--rt-bin given more than once"))
+       ((or (null (cdr args)) (fx= (len (car (cdr args))) 0) (strx/starts-with (car (cdr args)) "-"))
+        (error "--rt-bin requires a non-empty executable path"))
+       (t (parse-test-rt-flag (cdr (cdr args)) (car (cdr args))))))
+    (t (error (cat "unknown argument: " (car args))))))
+
+;; Reads the highest-precedence set runtime env var; nil if all 3 are unset, or raises if explicitly empty.
+(def- resolve-rt-env-opt! () -> (? str) !exec
+  (let* ((a (sh/getenv "ALIEN_ML_RT"))
+         (b (if (stringp a) a (sh/getenv "ALIEN_TEST_RT_BIN")))
+         (v (if (stringp b) b (sh/getenv "ALIEN_ML_RT_BIN"))))
+    (cond
+      ((null v) nil)
+      ((fx= (len v) 0) (error "explicit runtime env override is empty"))
+      (t v))))
+
+;; Resolves and validates --rt-bin or env overrides (failing closed on bad flags, empty env, or unusable path).
+(def- resolve-rt-env! () -> str (!io !fs-ro !exec)
+  (let* ((raw (sys-argv))
+         (tail-argv (if (pairp raw) (cdr raw) nil))
+         (_no-eq (reject-rt-bin-eq! tail-argv))
+         (argv (drop-runtime-flags tail-argv nil))
+         (flag-rt (parse-test-rt-flag argv nil))
+         (env-rt (if (not (null flag-rt)) flag-rt (resolve-rt-env-opt!))))
+    (cond
+      ((null env-rt) "")
+      ((and (sh/file-p env-rt) (sh/exec-p env-rt)) env-rt)
+      (t (error (cat "specified runtime binary is missing or not executable: " env-rt))))))
+
 ;; Runs every section; prints M14_QDECODE_GGML_PASSED on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((dir (sh/mktemp-dir "m14-qdecode."))
-         (bin (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-         (best (suite-under! (wrapper! dir bin "rt_best.sh" "export ALIEN_ML_THREADS=8\n") "best tier, 8 threads"))
-         (one (suite-under! (wrapper! dir bin "rt_one.sh" "export ALIEN_ML_THREADS=1\n") "best tier, 1 thread"))
-         (avx2 (suite-under! (wrapper! dir bin "rt_avx2.sh" "export ALIEN_ML_THREADS=4 ALIEN_ML_QGEMM_IMPL=avx2\n") "avx2 tier"))
-         (scal (suite-under! (wrapper! dir bin "rt_scalar.sh" "export ALIEN_ML_THREADS=3 ALIEN_ML_QGEMM_IMPL=scalar\n") "scalar tier"))
-         (_t (check "outputs identical across tiers and thread counts" (and (equal best one) (equal best avx2) (equal best scal))))
-         (_tp (print "[PASS] QGEMM and decode PAGED_ATTN outputs bit-identical across tiers and 1 / 3 / 4 / 8 threads"))
-         (sess (ok! "rt-start" (rt/rt-start (sh/path-join dir "rt_best.sh") "cpu")))
-         (_e (error-paths! sess dir))
-         (_g (gguf-suite! sess dir))
-         (info (ok! "info" (rt/rt-info sess)))
-         (_s (ok! "rt-stop" (rt/rt-stop sess))))
-    (sh/rm-rf dir)
-    (check (cat "no leaked daemon handles (active_handles=" (map-get-or info "active_handles" "?") ")")
-           (equal (map-get-or info "active_handles" "?") "0"))
-    (print "M14_QDECODE_GGML_PASSED")
-    0))
+  (let* ((env-rt (resolve-rt-env!))
+         (dir (sh/mktemp-dir "m14-qdecode."))
+         (res
+           (xa-try
+             (lambda ()
+               (let* ((bin (if (fx> (len env-rt) 0) env-rt
+                             (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+                      (best (suite-under! (wrapper! dir bin "rt_best.sh" "export ALIEN_ML_THREADS=8\n") "best tier, 8 threads"))
+                      (one (suite-under! (wrapper! dir bin "rt_one.sh" "export ALIEN_ML_THREADS=1\n") "best tier, 1 thread"))
+                      (avx2 (suite-under! (wrapper! dir bin "rt_avx2.sh" "export ALIEN_ML_THREADS=4 ALIEN_ML_QGEMM_IMPL=avx2\n") "avx2 tier"))
+                      (scal (suite-under! (wrapper! dir bin "rt_scalar.sh" "export ALIEN_ML_THREADS=3 ALIEN_ML_QGEMM_IMPL=scalar\n") "scalar tier"))
+                      (_t (check "outputs identical across tiers and thread counts" (and (equal best one) (equal best avx2) (equal best scal))))
+                      (_tp (print "[PASS] QGEMM and decode PAGED_ATTN outputs bit-identical across tiers and 1 / 3 / 4 / 8 threads"))
+                      (sess (ok! "rt-start" (rt/rt-start (sh/path-join dir "rt_best.sh") "cpu")))
+                      (_e (error-paths! sess dir))
+                      (_g (gguf-suite! sess dir))
+                      (info (ok! "info" (rt/rt-info sess)))
+                      (_s (ok! "rt-stop" (rt/rt-stop sess))))
+                 (check (cat "no leaked daemon handles (active_handles=" (map-get-or info "active_handles" "?") ")")
+                        (equal (map-get-or info "active_handles" "?") "0"))
+                 (print "M14_QDECODE_GGML_PASSED")
+                 0))))
+         (_rm (sh/rm-rf dir)))
+    (if (and (vecp res) (eq (at res 0) 'ok)) (at res 1)
+      (error (cat "M14_QDECODE_GGML FAILED: " (format-sexp res))))))
