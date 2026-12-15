@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1855,6 +1855,37 @@ def xa_str_in_list_p(s: str, xs: XaCompAnaStrList) -> bool:
 
 # Maps a builtin (or `__xa_b_` alias) to its required static capability (`io`, `fs-ro`, `fs-rw`, `net`,
 # `exec`, `actors`, `jit`, `try`).
+# Decode 1-byte capability code from `xa-kv-code` to its static capability string, or nil.
+# local
+def xa_cap_decode(c: int):
+    __xar_case_k = c
+    if al_equal(__xar_case_k, 97):
+        return "actors"
+    elif al_equal(__xar_case_k, 101):
+        return "exec"
+    elif al_equal(__xar_case_k, 102):
+        return "ffi"
+    elif al_equal(__xar_case_k, 114):
+        return "fs-ro"
+    elif al_equal(__xar_case_k, 119):
+        return "fs-rw"
+    elif al_equal(__xar_case_k, 105):
+        return "io"
+    elif al_equal(__xar_case_k, 70):
+        return "io+ffi"
+    elif al_equal(__xar_case_k, 82):
+        return "io+fs-ro"
+    elif al_equal(__xar_case_k, 87):
+        return "io+fs-rw"
+    elif al_equal(__xar_case_k, 106):
+        return "jit"
+    elif al_equal(__xar_case_k, 110):
+        return "net"
+    elif al_equal(__xar_case_k, 116):
+        return "try"
+    else:
+        return None
+
 def xa_op_required_cap(hname0):
     nm = xa_bi_name(hname0)
     n = al_len(nm)
@@ -1863,15 +1894,10 @@ def xa_op_required_cap(hname0):
     else:
         __xar_case_k = al_at(nm, 0)
         if al_equal(__xar_case_k, 95):
-            if (al_equal(nm, "__xa_recv_stash_take") or
-                al_equal(nm, "__xa_recv_stash_put") or
-                al_equal(nm, "__xa_recv_deadline") or
-                al_equal(nm, "__xa_recv_mbox_raw")):
-                return "actors"
-            elif al_equal(nm, "__xa_ffi_cb"):
-                return "ffi"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(
+                nm,
+                " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f "
+            ))
         elif al_equal(__xar_case_k, 97):
             if al_equal(nm, "append-file"):
                 return "fs-rw"
@@ -1888,210 +1914,47 @@ def xa_op_required_cap(hname0):
             else:
                 return None
         elif al_equal(__xar_case_k, 102):
-            if (al_equal(nm, "ffi-ptr-add") or
-                al_equal(nm, "ffi-read-bytes") or
-                al_equal(nm, "ffi-write-bytes") or
-                al_equal(nm, "ffi-read-str") or
-                al_equal(nm, "ffi-read-cstr") or
-                al_equal(nm, "ffi-read-i64") or
-                al_equal(nm, "ffi-read-i64-fx") or
-                al_equal(nm, "ffi-write-i64") or
-                al_equal(nm, "ffi-read-i32") or
-                al_equal(nm, "ffi-read-u32") or
-                al_equal(nm, "ffi-write-i32") or
-                al_equal(nm, "ffi-read-f64") or
-                al_equal(nm, "ffi-write-f64") or
-                al_equal(nm, "ffi-read-f32") or
-                al_equal(nm, "ffi-write-f32") or
-                al_equal(nm, "ffi-read-u32-be") or
-                al_equal(nm, "ffi-write-u32-be") or
-                al_equal(nm, "ffi-read-u64-be") or
-                al_equal(nm, "ffi-write-u64-be") or
-                al_equal(nm, "ffi-alloc-buf") or
-                al_equal(nm, "ffi-free-buf") or
-                al_equal(nm, "ffi-read-u8") or
-                al_equal(nm, "ffi-state-get") or
-                al_equal(nm, "ffi-state-set") or
-                al_equal(nm, "ffi-handle-new") or
-                al_equal(nm, "ffi-handle-get") or
-                al_equal(nm, "ffi-handle-set") or
-                al_equal(nm, "ffi-handle-take") or
-                al_equal(nm, "ffi-handle-put") or
-                al_equal(nm, "ffi-handle-poison") or
-                al_equal(nm, "ffi-handle-free") or
-                al_equal(nm, "ffi-handle-valid-p") or
-                al_equal(nm, "ffi-ext-bytes-wrap") or
-                al_equal(nm, "ffi-secret-alloc") or
-                al_equal(nm, "ffi-zeroize!") or
-                al_equal(nm, "ffi-write-u8") or
-                al_equal(nm, "ffi-memcpy") or
-                al_equal(nm, "ffi-copy-at") or
-                al_equal(nm, "ffi-memset") or
-                al_equal(nm, "ffi-find-json-special") or
-                al_equal(nm, "ffi-skip-json-ws") or
-                al_equal(nm, "ffi-span-eq") or
-                al_equal(nm, "ffi-memeq") or
-                al_equal(nm, "ffi-scan-copy-json-str") or
-                al_equal(nm, "ffi-parse-i64-to") or
-                al_equal(nm, "ffi-parse-f64-to") or
-                al_equal(nm, "ffi-read-leb128-to") or
-                al_equal(nm, "ffi-read-zigzag-to") or
-                al_equal(nm, "ffi-read-zigzag-array") or
-                al_equal(nm, "ffi-write-leb128") or
-                al_equal(nm, "ffi-write-zigzag") or
-                al_equal(nm, "ffi-write-zigzag-from") or
-                al_equal(nm, "ffi-write-zigzag-array") or
-                al_equal(nm, "ffi-write-i64-dec") or
-                al_equal(nm, "ffi-read-f64-vec") or
-                al_equal(nm, "ffi-read-f64-vec-into!") or
-                al_equal(nm, "ffi-write-f64-vec") or
-                al_equal(nm, "ffi-read-i64-vec") or
-                al_equal(nm, "ffi-write-i64-vec") or
-                al_equal(nm, "ffi-read-i32-vec") or
-                al_equal(nm, "ffi-read-i32-vec-into!") or
-                al_equal(nm, "ffi-write-i32-vec") or
-                al_equal(nm, "ffi-read-bytes-into!") or
-                al_equal(nm, "ffi-crc32c") or
-                al_equal(nm, "ffi-xxh64") or
-                al_equal(nm, "ffi-find-byte") or
-                al_equal(nm, "ffi-f64-dot-ptr") or
-                al_equal(nm, "ffi-f64-dot-norm-ptr")):
-                return "ffi"
-            elif (al_equal(nm, "fd-pread") or
-                al_equal(nm, "fd-pread-u8") or
-                al_equal(nm, "fd-size") or
-                al_equal(nm, "fd-mmap-ro") or
-                al_equal(nm, "fd-munmap") or
-                al_equal(nm, "fd-mmap-len") or
-                al_equal(nm, "fd-mmap-read-u8") or
-                al_equal(nm, "fd-mmap-read-i64") or
-                al_equal(nm, "fd-mmap-read-i64-vec") or
-                al_equal(nm, "fd-mmap-read-f64-vec") or
-                al_equal(nm, "fd-mmap-read-i32-vec") or
-                al_equal(nm, "fd-mmap-read-f32-vec")):
-                return "fs-ro"
-            elif (al_equal(nm, "fd-open") or
-                al_equal(nm, "fd-close") or
-                al_equal(nm, "fd-pwrite") or
-                al_equal(nm, "fd-write-append") or
-                al_equal(nm, "fd-pwrite-u8") or
-                al_equal(nm, "fd-pwrite-u8-slice") or
-                al_equal(nm, "fd-fdatasync") or
-                al_equal(nm, "fd-ftruncate") or
-                al_equal(nm, "fd-fallocate") or
-                al_equal(nm, "fd-fallocate-keep-size") or
-                al_equal(nm, "fd-fsync-dir") or
-                al_equal(nm, "fd-flock")):
-                return "fs-rw"
+            __xar_case_k_2 = al_at(nm, 1)
+            if al_equal(__xar_case_k_2, 102):
+                return xa_cap_decode(xa_kv_code(
+                    nm,
+                    " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f "
+                ))
+            elif al_equal(__xar_case_k_2, 100):
+                return xa_cap_decode(xa_kv_code(
+                    nm,
+                    " fd-pread:r fd-pread-u8:r fd-size:r fd-mmap-ro:r fd-munmap:r fd-mmap-len:r fd-mmap-read-u8:r fd-mmap-read-i64:r fd-mmap-read-i64-vec:r fd-mmap-read-f64-vec:r fd-mmap-read-i32-vec:r fd-mmap-read-f32-vec:r fd-open:w fd-close:w fd-pwrite:w fd-write-append:w fd-pwrite-u8:w fd-pwrite-u8-slice:w fd-fdatasync:w fd-ftruncate:w fd-fallocate:w fd-fallocate-keep-size:w fd-fsync-dir:w fd-flock:w "
+                ))
             else:
                 return None
         elif al_equal(__xar_case_k, 109):
-            if al_equal(nm, "mmap-file"):
-                return "fs-ro"
-            elif al_equal(nm, "make-pid"):
-                return "net"
-            elif al_equal(nm, "monitor"):
-                return "actors"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(nm, " mmap-file:r make-pid:n monitor:a "))
         elif al_equal(__xar_case_k, 110):
-            if (al_equal(nm, "node-listen") or al_equal(nm, "node-connect")):
-                return "net"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(nm, " node-listen:n node-connect:n "))
         elif al_equal(__xar_case_k, 112):
-            if (al_equal(nm, "print") or al_equal(nm, "print-err")):
-                return "io"
-            elif al_equal(nm, "pmap"):
-                return "actors"
-            elif (al_equal(nm, "proc-spawn") or
-                al_equal(nm, "proc-write") or
-                al_equal(nm, "proc-read-line") or
-                al_equal(nm, "proc-wait")):
-                return "exec"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(
+                nm,
+                " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e "
+            ))
         elif al_equal(__xar_case_k, 114):
-            if al_equal(nm, "read-line"):
-                return "io"
-            elif al_equal(nm, "read-file"):
-                return "fs-ro"
-            elif (al_equal(nm, "recv") or al_equal(nm, "recv-timeout")):
-                return "actors"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(nm, " read-line:i read-file:r recv:a recv-timeout:a "))
         elif al_equal(__xar_case_k, 115):
-            if (al_equal(nm, "sys-argv") or al_equal(nm, "sys-time-ns") or al_equal(nm, "sys-wall-seconds")):
-                return "io"
-            elif al_equal(nm, "sys-fd-read-bytes"):
-                return "io+fs-ro"
-            elif al_equal(nm, "sys-fd-write-bytes"):
-                return "io+fs-rw"
-            elif (al_equal(nm, "sys-fd-read-ptr") or
-                al_equal(nm, "sys-fd-read-exact-ptr") or
-                al_equal(nm, "sys-fd-write-ptr")):
-                return "io+ffi"
-            elif (al_equal(nm, "sys-stat") or
-                al_equal(nm, "sys-readdir") or
-                al_equal(nm, "sys-lstat") or
-                al_equal(nm, "sys-readlink") or
-                al_equal(nm, "sys-getcwd") or
-                al_equal(nm, "sys-random-bytes") or
-                al_equal(nm, "secret-slot-random")):
-                return "fs-ro"
-            elif al_equal(nm, "secret-slot-from-ffi"):
-                return "ffi"
-            elif (al_equal(nm, "sys-mkdir") or al_equal(nm, "sys-rename") or al_equal(nm, "sys-unlink")):
-                return "fs-rw"
-            elif al_equal(nm, "sys-exec"):
-                return "exec"
-            elif (al_equal(nm, "spawn") or al_equal(nm, "self") or al_equal(nm, "send")):
-                return "actors"
-            elif (al_equal(nm, "shm-ring-attach") or
-                al_equal(nm, "shm-ring-call") or
-                al_equal(nm, "shm-ring-close")):
-                return "net"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(
+                nm,
+                " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n "
+            ))
         elif al_equal(__xar_case_k, 117):
-            if (al_equal(nm, "unix-listen") or
-                al_equal(nm, "unix-accept") or
-                al_equal(nm, "unix-connect") or
-                al_equal(nm, "unix-read-line") or
-                al_equal(nm, "unix-read-line-bounded") or
-                al_equal(nm, "unix-write") or
-                al_equal(nm, "unix-write-bounded") or
-                al_equal(nm, "unix-close")):
-                return "net"
-            elif (al_equal(nm, "uring-probe") or
-                al_equal(nm, "uring-batch-pread-u8") or
-                al_equal(nm, "uring-open") or
-                al_equal(nm, "uring-close") or
-                al_equal(nm, "uring-ring-pread-u8")):
-                return "fs-ro"
-            elif (al_equal(nm, "uring-batch-pwrite-sync") or al_equal(nm, "uring-ring-pwrite-sync")):
-                return "fs-rw"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(
+                nm,
+                " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w "
+            ))
         elif al_equal(__xar_case_k, 119):
-            if al_equal(nm, "write-file"):
-                return "fs-rw"
-            elif al_equal(nm, "write-stdout"):
-                return "io"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(nm, " write-file:w write-stdout:i "))
         elif al_equal(__xar_case_k, 120):
-            if al_equal(nm, "xa-try"):
-                return "try"
-            elif al_equal(nm, "xa-write-elf-raw"):
-                return "fs-rw"
-            elif (al_equal(nm, "xa-jit-call") or
-                al_equal(nm, "xa-jit-sandbox") or
-                al_equal(nm, "xa-jit-sandbox-stats") or
-                al_equal(nm, "xa-jit-sandbox-isolated")):
-                return "jit"
-            else:
-                return None
+            return xa_cap_decode(xa_kv_code(
+                nm,
+                " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j "
+            ))
         else:
             return None
 

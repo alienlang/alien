@@ -461,192 +461,51 @@ func xaAirOptHEqEdgeFacts(fm any, carcdrM any, aOp any, bOp any) any {
 
 // Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 func xaAirOptHRtProvenFact(rtn any) any {
-	if (!(xaAirRtSimdFact(rtn) == nil)) {
-		return xaAirRtSimdFact(rtn)
-	} else if (alEqual(rtn, "rt_b_f64") ||
-		alEqual(rtn, "rt_b_f64_i64") ||
-		alEqual(rtn, "rt_b_f64_add") ||
-		alEqual(rtn, "rt_b_f64_sub") ||
-		alEqual(rtn, "rt_b_f64_mul") ||
-		alEqual(rtn, "rt_b_f64_div") ||
-		alEqual(rtn, "rt_b_f64_sqrt") ||
-		alEqual(rtn, "rt_b_f64_floor") ||
-		alEqual(rtn, "rt_b_f64_ceil") ||
-		alEqual(rtn, "rt_b_f64_trunc") ||
-		alEqual(rtn, "rt_f64_box") ||
-		alEqual(rtn, "rt_b_f64_vec_ref") ||
-		alEqual(xaWordRtKind(rtn), "f64") ||
-		alEqual(rtn, "rt_b_f32_vec_ref") ||
-		alEqual(rtn, "rt_b_f32_vec_sum") ||
-		alEqual(rtn, "rt_b_f32_vec_dot") ||
-		alEqual(rtn, "rt_b_f64_vec_sum") ||
-		alEqual(rtn, "rt_b_f64_vec_dot") ||
-		alEqual(rtn, "rt_ffi_read_f64") ||
-		alEqual(rtn, "rt_ffi_read_f32") ||
-		alEqual(rtn, "rt_ffi_f64_dot_ptr")) {
-		return []any{"kind", "f64"}
-	} else if (alEqual(rtn, "rt_b_f64_to_str") ||
-		alEqual(rtn, "rt_b_number_to_string") ||
-		alEqual(rtn, "rt_b_substring") ||
-		alEqual(rtn, "rt_b_str") ||
-		alEqual(rtn, "rt_b_string_downcase") ||
-		alEqual(rtn, "rt_b_string_append") ||
-		alEqual(xaWordRtKind(rtn), "string") ||
-		alEqual(rtn, "rt_str_append2") ||
-		alEqual(rtn, "rt_b_symbol_to_string") ||
-		alEqual(rtn, "rt_b_string_ref") ||
-		alEqual(rtn, "rt_b_string_join") ||
-		alEqual(rtn, "rt_b_slice_to_string") ||
-		alEqual(rtn, "rt_b_format_sexp") ||
-		alEqual(rtn, "rt_b_sha256") ||
-		alEqual(rtn, "rt_str_range_to_str") ||
-		alEqual(rtn, "rt_b_mmap_file") ||
-		alEqual(rtn, "rt_b_read_file") ||
-		alEqual(rtn, "rt_b_bytes_concat") ||
-		alEqual(rtn, "rt_b_bytes_byte") ||
-		alEqual(rtn, "rt_ffi_read_str")) {
-		return []any{"kind", "string"}
-	} else if (alEqual(rtn, "rt_b_string_length") ||
-		alEqual(rtn, "rt_b_vec_len") ||
-		alEqual(rtn, "rt_b_char_code") ||
-		alEqual(rtn, "rt_b_char_code_at") ||
-		alEqual(rtn, "rt_b_map_len") ||
-		alEqual(rtn, "rt_b_f64_vec_len") ||
-		alEqual(rtn, "rt_b_i64_vec_len") ||
-		alEqual(rtn, "rt_b_i32_vec_len") ||
-		alEqual(rtn, "rt_b_f32_vec_len") ||
-		alEqual(rtn, "rt_b_u8_vec_len") ||
-		alEqual(rtn, "rt_b_i32_vec_ref") ||
-		alEqual(rtn, "rt_b_u8_vec_ref") ||
-		alEqual(rtn, "rt_b_len") ||
-		alEqual(rtn, "rt_b_length") ||
-		alEqual(rtn, "rt_b_string_find") ||
-		alEqual(rtn, "rt_b_bytes_skip_ws") ||
-		alEqual(rtn, "rt_b_bytes_scan_atom") ||
-		alEqual(rtn, "rt_b_bytes_find_byte") ||
-		alTruthy(xaWordRtFixresP(rtn)) ||
-		alEqual(rtn, "rt_b_bytes_crc32c") ||
-		alEqual(rtn, "rt_b_i64_vec_count_distinct_sel") ||
-		alEqual(rtn, "rt_b_bytes_find_json_special") ||
-		alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
-		alEqual(rtn, "rt_b_bytes_find_byte_in") ||
-		alEqual(rtn, "rt_b_bytes_find_non_ascii") ||
-		alEqual(rtn, "rt_b_bytes_find_html_special") ||
-		alEqual(rtn, "rt_ffi_read_u8") ||
-		alEqual(rtn, "rt_ffi_read_i64_fx") ||
-		alEqual(rtn, "rt_ffi_read_i32") ||
-		alEqual(rtn, "rt_ffi_read_u32") ||
-		alEqual(rtn, "rt_ffi_read_u32_be") ||
-		alEqual(rtn, "rt_ffi_memcpy") ||
-		alEqual(rtn, "rt_ffi_memset") ||
-		alEqual(rtn, "rt_ffi_find_json_special") ||
-		alEqual(rtn, "rt_ffi_skip_json_ws") ||
-		alEqual(rtn, "rt_ffi_copy_at") ||
-		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
-		alEqual(rtn, "rt_ffi_parse_i64_to") ||
-		alEqual(rtn, "rt_ffi_read_leb128_to") ||
-		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
-		alEqual(rtn, "rt_ffi_read_zigzag_array") ||
-		alEqual(rtn, "rt_ffi_parse_f64_to") ||
-		alEqual(rtn, "rt_ffi_write_leb128") ||
-		alEqual(rtn, "rt_ffi_write_zigzag") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
-		alEqual(rtn, "rt_ffi_write_bytes") ||
-		alEqual(rtn, "rt_ffi_write_i64_dec") ||
-		alEqual(rtn, "rt_ffi_crc32c") ||
-		alEqual(rtn, "rt_ffi_find_byte") ||
-		alEqual(rtn, "rt_ffi_write_i32_vec")) {
-		return "fix"
-	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
-		alEqual(rtn, "rt_ffi_write_i32") ||
-		alEqual(rtn, "rt_ffi_write_u8") ||
-		alEqual(rtn, "rt_ffi_write_f64") ||
-		alEqual(rtn, "rt_ffi_write_f32") ||
-		alEqual(rtn, "rt_ffi_write_u32_be") ||
-		alEqual(rtn, "rt_ffi_write_u64_be")) {
-		return []any{"tag", 7}
-	} else if (alEqual(rtn, "rt_ffi_read_i64_vec") ||
-		alEqual(rtn, "rt_b_i64_vec_make") ||
-		alEqual(rtn, "rt_b_fd_mmap_read_i64_vec") ||
-		alEqual(rtn, "rt_b_i64_vec_from_list") ||
-		alEqual(rtn, "rt_b_i64_vec_set") ||
-		alEqual(rtn, "rt_b_bytes_to_i64_vec") ||
-		alEqual(rtn, "rt_fbip_i64_vec_set") ||
-		alEqual(rtn, "rt_b_i32_vec_hist") ||
-		alTruthy(xaWordNttRtP(rtn))) {
-		return []any{"kind", "i64-vec"}
-	} else if (alEqual(rtn, "rt_b_i32_vec_make") ||
-		alEqual(rtn, "rt_b_i32_vec_from_list") ||
-		alEqual(rtn, "rt_b_fd_mmap_read_i32_vec") ||
-		alEqual(rtn, "rt_b_bytes_to_i32_vec") ||
-		alEqual(rtn, "rt_b_i32_vec_set") ||
-		alEqual(rtn, "rt_fbip_i32_vec_set") ||
-		alEqual(rtn, "rt_b_i32_vec_filter_range") ||
-		alEqual(rtn, "rt_b_f64_vec_filter_sel") ||
-		alEqual(rtn, "rt_b_i32_vec_add") ||
-		alEqual(rtn, "rt_b_i32_vec_pack_cond") ||
-		alEqual(rtn, "rt_b_i32_vec_filter_sel") ||
-		alEqual(rtn, "rt_ffi_read_i32_vec") ||
-		alEqual(rtn, "rt_ffi_read_i32_vec_into") ||
-		alEqual(rtn, "rt_fbip_ffi_read_i32_vec_into")) {
-		return []any{"kind", "i32-vec"}
-	} else if (alEqual(rtn, "rt_b_f32_vec_make") ||
-		alEqual(rtn, "rt_b_f32_vec_from_list") ||
-		alEqual(rtn, "rt_b_fd_mmap_read_f32_vec") ||
-		alEqual(rtn, "rt_b_f32_vec_set") ||
-		alEqual(rtn, "rt_fbip_f32_vec_set") ||
-		alEqual(rtn, "rt_b_bytes_to_f32_vec") ||
-		alEqual(rtn, "rt_b_f32_vec_add") ||
-		alEqual(rtn, "rt_b_f32_vec_scale")) {
-		return []any{"kind", "f32-vec"}
-	} else if (alEqual(rtn, "rt_b_u8_vec_make") ||
-		alEqual(rtn, "rt_b_u8_vec_from_list") ||
-		alEqual(rtn, "rt_b_fd_mmap_read_u8") ||
-		alEqual(rtn, "rt_b_u8_vec_set") ||
-		alEqual(rtn, "rt_fbip_u8_vec_set") ||
-		alEqual(rtn, "rt_b_i32_vec_mask_range") ||
-		alEqual(rtn, "rt_b_u8_vec_copy_str") ||
-		alEqual(rtn, "rt_fbip_u8_vec_copy_str") ||
-		alEqual(rtn, "rt_b_f64_vec_mask_filter") ||
-		alEqual(rtn, "rt_b_u8_vec_copy_str_2d") ||
-		alEqual(rtn, "rt_fbip_u8_vec_copy_str_2d") ||
-		alEqual(rtn, "rt_b_u8_vec_blit_2d") ||
-		alEqual(rtn, "rt_fbip_u8_vec_blit_2d") ||
-		alEqual(rtn, "rt_ffi_read_bytes") ||
-		alEqual(rtn, "rt_ffi_read_bytes_into") ||
-		alEqual(rtn, "rt_fbip_ffi_read_bytes_into")) {
-		return []any{"kind", "u8-vec"}
-	} else if (alEqual(rtn, "rt_b_make_map") ||
-		alEqual(rtn, "rt_b_map_put") ||
-		alEqual(rtn, "rt_fbip_map_put") ||
-		alEqual(rtn, "rt_b_map_from_pairs") ||
-		alEqual(rtn, "rt_b_map_merge") ||
-		alEqual(rtn, "rt_b_map_del")) {
-		return []any{"kind", "map"}
-	} else if (alEqual(rtn, "rt_b_sym") ||
-		alEqual(rtn, "rt_b_string_to_symbol") ||
-		alEqual(rtn, "rt_str_range_to_sym") ||
-		alEqual(rtn, "rt_intern_buf_ptr") ||
-		alEqual(rtn, "rt_intern_buf")) {
-		return []any{"kind", "symbol"}
-	} else if (alEqual(rtn, "rt_b_f64_vec_from_list") ||
-		alEqual(rtn, "rt_b_f64_vec_set") ||
-		alEqual(rtn, "rt_fbip_f64_vec_set") ||
-		alEqual(rtn, "rt_b_f64_vec_add") ||
-		alEqual(rtn, "rt_b_f64_vec_mul") ||
-		alEqual(rtn, "rt_b_f64_vec_scale") ||
-		alEqual(rtn, "rt_b_f64_vec_axpy") ||
-		alEqual(rtn, "rt_fbip_f64_vec_axpy") ||
-		alEqual(rtn, "rt_b_fd_mmap_read_f64_vec") ||
-		alEqual(rtn, "rt_b_bytes_to_f64_vec") ||
-		alEqual(rtn, "rt_ffi_read_f64_vec") ||
-		alEqual(rtn, "rt_b_f64_vec_scatter_add") ||
-		alEqual(rtn, "rt_b_f64_vec_mul_add1") ||
-		alEqual(rtn, "rt_b_f64_vec_make")) {
-		return []any{"kind", "f64-vec"}
+	sf := xaAirRtSimdFact(rtn)
+	if (!(sf == nil)) {
+		return sf
 	} else {
-		return xaWordRtKindFact(rtn)
+		c := xaKvCode(
+			rtn,
+			" rt_b_f64:2 rt_b_f64_i64:2 rt_b_f64_add:2 rt_b_f64_sub:2 rt_b_f64_mul:2 rt_b_f64_div:2 rt_b_f64_sqrt:2 rt_b_f64_floor:2 rt_b_f64_ceil:2 rt_b_f64_trunc:2 rt_f64_box:2 rt_b_f64_vec_ref:2 rt_b_f32_vec_ref:2 rt_b_f32_vec_sum:2 rt_b_f32_vec_dot:2 rt_b_f64_vec_sum:2 rt_b_f64_vec_dot:2 rt_ffi_read_f64:2 rt_ffi_read_f32:2 rt_ffi_f64_dot_ptr:2 rt_b_f64_to_str:3 rt_b_number_to_string:3 rt_b_substring:3 rt_b_str:3 rt_b_string_downcase:3 rt_b_string_append:3 rt_str_append2:3 rt_b_symbol_to_string:3 rt_b_string_ref:3 rt_b_string_join:3 rt_b_slice_to_string:3 rt_b_format_sexp:3 rt_b_sha256:3 rt_str_range_to_str:3 rt_b_mmap_file:3 rt_b_read_file:3 rt_b_bytes_concat:3 rt_b_bytes_byte:3 rt_ffi_read_str:3 rt_b_string_length:0 rt_b_vec_len:0 rt_b_char_code:0 rt_b_char_code_at:0 rt_b_map_len:0 rt_b_f64_vec_len:0 rt_b_i64_vec_len:0 rt_b_i32_vec_len:0 rt_b_f32_vec_len:0 rt_b_u8_vec_len:0 rt_b_i32_vec_ref:0 rt_b_u8_vec_ref:0 rt_b_len:0 rt_b_length:0 rt_b_string_find:0 rt_b_bytes_skip_ws:0 rt_b_bytes_scan_atom:0 rt_b_bytes_find_byte:0 rt_b_bytes_crc32c:0 rt_b_i64_vec_count_distinct_sel:0 rt_b_bytes_find_json_special:0 rt_b_bytes_skip_json_ws:0 rt_b_bytes_find_byte_in:0 rt_b_bytes_find_non_ascii:0 rt_b_bytes_find_html_special:0 rt_ffi_read_u8:0 rt_ffi_read_i64_fx:0 rt_ffi_read_i32:0 rt_ffi_read_u32:0 rt_ffi_read_u32_be:0 rt_ffi_memcpy:0 rt_ffi_memset:0 rt_ffi_find_json_special:0 rt_ffi_skip_json_ws:0 rt_ffi_copy_at:0 rt_ffi_scan_copy_json_str:0 rt_ffi_parse_i64_to:0 rt_ffi_read_leb128_to:0 rt_ffi_read_zigzag_to:0 rt_ffi_read_zigzag_array:0 rt_ffi_parse_f64_to:0 rt_ffi_write_leb128:0 rt_ffi_write_zigzag:0 rt_ffi_write_zigzag_from:0 rt_ffi_write_zigzag_array:0 rt_ffi_write_bytes:0 rt_ffi_write_i64_dec:0 rt_ffi_crc32c:0 rt_ffi_find_byte:0 rt_ffi_write_i32_vec:0 rt_ffi_write_i64:1 rt_ffi_write_i32:1 rt_ffi_write_u8:1 rt_ffi_write_f64:1 rt_ffi_write_f32:1 rt_ffi_write_u32_be:1 rt_ffi_write_u64_be:1 rt_ffi_read_i64_vec:4 rt_b_i64_vec_make:4 rt_b_fd_mmap_read_i64_vec:4 rt_b_i64_vec_from_list:4 rt_b_i64_vec_set:4 rt_b_bytes_to_i64_vec:4 rt_fbip_i64_vec_set:4 rt_b_i32_vec_hist:4 rt_b_i32_vec_make:5 rt_b_i32_vec_from_list:5 rt_b_fd_mmap_read_i32_vec:5 rt_b_bytes_to_i32_vec:5 rt_b_i32_vec_set:5 rt_fbip_i32_vec_set:5 rt_b_i32_vec_filter_range:5 rt_b_f64_vec_filter_sel:5 rt_b_i32_vec_add:5 rt_b_i32_vec_pack_cond:5 rt_b_i32_vec_filter_sel:5 rt_ffi_read_i32_vec:5 rt_ffi_read_i32_vec_into:5 rt_fbip_ffi_read_i32_vec_into:5 rt_b_f32_vec_make:6 rt_b_f32_vec_from_list:6 rt_b_fd_mmap_read_f32_vec:6 rt_b_f32_vec_set:6 rt_fbip_f32_vec_set:6 rt_b_bytes_to_f32_vec:6 rt_b_f32_vec_add:6 rt_b_f32_vec_scale:6 rt_b_u8_vec_make:7 rt_b_u8_vec_from_list:7 rt_b_fd_mmap_read_u8:7 rt_b_u8_vec_set:7 rt_fbip_u8_vec_set:7 rt_b_i32_vec_mask_range:7 rt_b_u8_vec_copy_str:7 rt_fbip_u8_vec_copy_str:7 rt_b_f64_vec_mask_filter:7 rt_b_u8_vec_copy_str_2d:7 rt_fbip_u8_vec_copy_str_2d:7 rt_b_u8_vec_blit_2d:7 rt_fbip_u8_vec_blit_2d:7 rt_ffi_read_bytes:7 rt_ffi_read_bytes_into:7 rt_fbip_ffi_read_bytes_into:7 rt_b_make_map:8 rt_b_map_put:8 rt_fbip_map_put:8 rt_b_map_from_pairs:8 rt_b_map_merge:8 rt_b_map_del:8 rt_b_sym:9 rt_b_string_to_symbol:9 rt_str_range_to_sym:9 rt_intern_buf_ptr:9 rt_intern_buf:9 rt_b_f64_vec_from_list:a rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_f64_vec_add:a rt_b_f64_vec_mul:a rt_b_f64_vec_scale:a rt_b_f64_vec_axpy:a rt_fbip_f64_vec_axpy:a rt_b_fd_mmap_read_f64_vec:a rt_b_bytes_to_f64_vec:a rt_ffi_read_f64_vec:a rt_b_f64_vec_scatter_add:a rt_b_f64_vec_mul_add1:a rt_b_f64_vec_make:a ",
+		)
+		if (c > 0) {
+			__xar_case_k := c
+			switch __xar_case_k {
+			case 48:
+				return "fix"
+			case 49:
+				return []any{"tag", 7}
+			case 50:
+				return []any{"kind", "f64"}
+			case 51:
+				return []any{"kind", "string"}
+			case 52:
+				return []any{"kind", "i64-vec"}
+			case 53:
+				return []any{"kind", "i32-vec"}
+			case 54:
+				return []any{"kind", "f32-vec"}
+			case 55:
+				return []any{"kind", "u8-vec"}
+			case 56:
+				return []any{"kind", "map"}
+			case 57:
+				return []any{"kind", "symbol"}
+			default:
+				return []any{"kind", "f64-vec"}
+			}
+		} else if alEqual(xaWordRtKind(rtn), "f64") {
+			return []any{"kind", "f64"}
+		} else if alEqual(xaWordRtKind(rtn), "string") {
+			return []any{"kind", "string"}
+		} else if alTruthy(xaWordRtFixresP(rtn)) {
+			return "fix"
+		} else if alTruthy(xaWordNttRtP(rtn)) {
+			return []any{"kind", "i64-vec"}
+		} else {
+			return xaWordRtKindFact(rtn)
+		}
 	}
 }
 

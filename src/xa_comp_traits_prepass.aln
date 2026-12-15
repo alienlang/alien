@@ -1461,104 +1461,38 @@
 
 ;; Maps a builtin (or `__xa_b_` alias) to its required static capability (`io`, `fs-ro`, `fs-rw`, `net`,
 ;; `exec`, `actors`, `jit`, `try`).
+;; Decode 1-byte capability code from `xa-kv-code` to its static capability string, or nil.
+(def- xa-cap-decode ((c i64))
+  (case c
+    (97 "actors") (101 "exec") (102 "ffi") (114 "fs-ro") (119 "fs-rw")
+    (105 "io") (70 "io+ffi") (82 "io+fs-ro") (87 "io+fs-rw")
+    (106 "jit") (110 "net") (116 "try") (else nil)))
+
 (def xa-op-required-cap (hname0)
   (let* ((nm (xa-bi-name hname0))
          (n (len nm)))
     (if (fx< n 4)
       nil
       (case (at nm 0)
-        (95
-         (cond
-           ((or (equal nm "__xa_recv_stash_take") (equal nm "__xa_recv_stash_put")
-                (equal nm "__xa_recv_deadline") (equal nm "__xa_recv_mbox_raw"))
-            "actors")
-           ((equal nm "__xa_ffi_cb") "ffi")
-           (t nil)))
+        (95 (xa-cap-decode (xa-kv-code nm " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f ")))
         (97 (if (equal nm "append-file") "fs-rw" nil))
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))
         (102
-         (cond
-           ((or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes") (equal nm "ffi-write-bytes")
-                (equal nm "ffi-read-str") (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64") (equal nm "ffi-read-i64-fx")
-                (equal nm "ffi-write-i64") (equal nm "ffi-read-i32") (equal nm "ffi-read-u32") (equal nm "ffi-write-i32") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64") (equal nm "ffi-read-f32") (equal nm "ffi-write-f32") (equal nm "ffi-read-u32-be") (equal nm "ffi-write-u32-be") (equal nm "ffi-read-u64-be") (equal nm "ffi-write-u64-be")
-                (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
-                (equal nm "ffi-state-get") (equal nm "ffi-state-set")
-                (equal nm "ffi-handle-new") (equal nm "ffi-handle-get") (equal nm "ffi-handle-set")
-                (equal nm "ffi-handle-take") (equal nm "ffi-handle-put")
-                (equal nm "ffi-handle-poison") (equal nm "ffi-handle-free") (equal nm "ffi-handle-valid-p")
-                (equal nm "ffi-ext-bytes-wrap")
-                (equal nm "ffi-secret-alloc") (equal nm "ffi-zeroize!")
-                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq") (equal nm "ffi-memeq") (equal nm "ffi-scan-copy-json-str") (equal nm "ffi-parse-i64-to") (equal nm "ffi-parse-f64-to") (equal nm "ffi-read-leb128-to") (equal nm "ffi-read-zigzag-to") (equal nm "ffi-read-zigzag-array") (equal nm "ffi-write-leb128") (equal nm "ffi-write-zigzag") (equal nm "ffi-write-zigzag-from") (equal nm "ffi-write-zigzag-array") (equal nm "ffi-write-i64-dec")
-                (equal nm "ffi-read-f64-vec") (equal nm "ffi-read-f64-vec-into!")
-                (equal nm "ffi-write-f64-vec") (equal nm "ffi-read-i64-vec")
-                (equal nm "ffi-write-i64-vec") (equal nm "ffi-read-i32-vec")
-                (equal nm "ffi-read-i32-vec-into!") (equal nm "ffi-write-i32-vec")
-                (equal nm "ffi-read-bytes-into!") (equal nm "ffi-crc32c")
-                (equal nm "ffi-xxh64") (equal nm "ffi-find-byte")
-                (equal nm "ffi-f64-dot-ptr")
-                (equal nm "ffi-f64-dot-norm-ptr")) "ffi")
-           ((or (equal nm "fd-pread") (equal nm "fd-pread-u8") (equal nm "fd-size") (equal nm "fd-mmap-ro") (equal nm "fd-munmap") (equal nm "fd-mmap-len") (equal nm "fd-mmap-read-u8") (equal nm "fd-mmap-read-i64") (equal nm "fd-mmap-read-i64-vec") (equal nm "fd-mmap-read-f64-vec") (equal nm "fd-mmap-read-i32-vec") (equal nm "fd-mmap-read-f32-vec")) "fs-ro")
-           ((or (equal nm "fd-open") (equal nm "fd-close") (equal nm "fd-pwrite") (equal nm "fd-write-append") (equal nm "fd-pwrite-u8") (equal nm "fd-pwrite-u8-slice") (equal nm "fd-fdatasync") (equal nm "fd-ftruncate") (equal nm "fd-fallocate") (equal nm "fd-fallocate-keep-size") (equal nm "fd-fsync-dir") (equal nm "fd-flock")) "fs-rw")
-           (t nil)))
-        (109
-         (cond
-           ((equal nm "mmap-file") "fs-ro")
-           ((equal nm "make-pid") "net")
-           ((equal nm "monitor") "actors")
-           (t nil)))
-        (110
-         (if (or (equal nm "node-listen") (equal nm "node-connect")) "net" nil))
-        (112
-         (cond
-           ((or (equal nm "print") (equal nm "print-err")) "io")
-           ((equal nm "pmap") "actors")
-           ((or (equal nm "proc-spawn") (equal nm "proc-write") (equal nm "proc-read-line") (equal nm "proc-wait")) "exec")
-           (t nil)))
-        (114
-         (cond
-           ((equal nm "read-line") "io")
-           ((equal nm "read-file") "fs-ro")
-           ((or (equal nm "recv") (equal nm "recv-timeout")) "actors")
-           (t nil)))
-        (115
-         (cond
-           ((or (equal nm "sys-argv") (equal nm "sys-time-ns") (equal nm "sys-wall-seconds")) "io")
-           ;; Any fd: an inherited host fd (3+) is file access on top of `io`; a call on a literal stdio fd needs only
-           ;; `io` (`xa-op-call-required-cap`).
-           ((equal nm "sys-fd-read-bytes") "io+fs-ro")
-           ((equal nm "sys-fd-write-bytes") "io+fs-rw")
-           ((or (equal nm "sys-fd-read-ptr") (equal nm "sys-fd-read-exact-ptr") (equal nm "sys-fd-write-ptr")) "io+ffi")
-           ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes") (equal nm "secret-slot-random")) "fs-ro")
-           ((equal nm "secret-slot-from-ffi") "ffi")
-           ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
-           ((equal nm "sys-exec") "exec")
-           ((or (equal nm "spawn") (equal nm "self") (equal nm "send")) "actors")
-           ((or (equal nm "shm-ring-attach") (equal nm "shm-ring-call") (equal nm "shm-ring-close")) "net")
-           (t nil)))
-        (117
-         (cond
-           ((or (equal nm "unix-listen") (equal nm "unix-accept") (equal nm "unix-connect")
-                (equal nm "unix-read-line") (equal nm "unix-read-line-bounded")
-                (equal nm "unix-write") (equal nm "unix-write-bounded") (equal nm "unix-close")) "net")
-           ((or (equal nm "uring-probe") (equal nm "uring-batch-pread-u8")
-                (equal nm "uring-open") (equal nm "uring-close") (equal nm "uring-ring-pread-u8")) "fs-ro")
-           ((or (equal nm "uring-batch-pwrite-sync") (equal nm "uring-ring-pwrite-sync")) "fs-rw")
-           (t nil)))
-        (119
-         (cond
-           ((equal nm "write-file") "fs-rw")
-           ((equal nm "write-stdout") "io")
-           (t nil)))
-        (120
-         (cond
-           ((equal nm "xa-try") "try")
-           ((equal nm "xa-write-elf-raw") "fs-rw")
-           ((or (equal nm "xa-jit-call") (equal nm "xa-jit-sandbox")
-              (equal nm "xa-jit-sandbox-stats") (equal nm "xa-jit-sandbox-isolated"))
-            "jit")
-           (t nil)))
+         (case (at nm 1)
+           (102 (xa-cap-decode (xa-kv-code nm " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f ")))
+           (100 (xa-cap-decode (xa-kv-code nm " fd-pread:r fd-pread-u8:r fd-size:r fd-mmap-ro:r fd-munmap:r fd-mmap-len:r fd-mmap-read-u8:r fd-mmap-read-i64:r fd-mmap-read-i64-vec:r fd-mmap-read-f64-vec:r fd-mmap-read-i32-vec:r fd-mmap-read-f32-vec:r fd-open:w fd-close:w fd-pwrite:w fd-write-append:w fd-pwrite-u8:w fd-pwrite-u8-slice:w fd-fdatasync:w fd-ftruncate:w fd-fallocate:w fd-fallocate-keep-size:w fd-fsync-dir:w fd-flock:w ")))
+           (else nil)))
+        (109 (xa-cap-decode (xa-kv-code nm " mmap-file:r make-pid:n monitor:a ")))
+        (110 (xa-cap-decode (xa-kv-code nm " node-listen:n node-connect:n ")))
+        (112 (xa-cap-decode (xa-kv-code nm " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e ")))
+        (114 (xa-cap-decode (xa-kv-code nm " read-line:i read-file:r recv:a recv-timeout:a ")))
+        (115 (xa-cap-decode (xa-kv-code nm " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n ")))
+        (117 (xa-cap-decode (xa-kv-code nm " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w ")))
+        (119 (xa-cap-decode (xa-kv-code nm " write-file:w write-stdout:i ")))
+        (120 (xa-cap-decode (xa-kv-code nm " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j ")))
         (else nil)))))
+
 
 ;; Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2.
 (def xa-op-stdio-fd-lit-p (args)

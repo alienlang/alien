@@ -552,16 +552,21 @@
 (def xa-fixnum-fits (n) (and (not (f64p n)) (>= n -1152921504606846976) (<= n 1152921504606846975)))
 
 ;; Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
+;; Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
+(def xa-kv-code (k tbl) -> i64
+  (if (or (not (stringp k)) (fx= (len k) 0) (fx>= (string-find k " " 0) 0) (fx>= (string-find k ":" 0) 0))
+    0
+    (let ((p0 (xa-tbl-find tbl k (len k) 1)))
+      (if (fx< p0 0) 0 (char-code-at tbl p0)))))
+
 ;; Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 (def- xa-bi-tbl (name tbl)
   (if (or (not (stringp name)) (fx= (len name) 0) (fx>= (string-find name " " 0) 0) (fx>= (string-find name ":" 0) 0))
     nil
-    (let* ((pat (cat " " (cat name ":")))
-           (pos (string-find tbl pat 0)))
-      (if (fx< pos 0)
+    (let ((p0 (xa-tbl-find tbl name (len name) 1)))
+      (if (fx< p0 0)
         nil
-        (let* ((p0 (fx+ pos (len pat)))
-               (sp (string-find tbl " " p0))
+        (let* ((sp (string-find tbl " " p0))
                (c1 (string-find tbl ":" p0)))
           (if (or (fx< c1 0) (fx> c1 sp))
             (let ((ar (xa-bi-parse-int tbl p0 sp 0 0))

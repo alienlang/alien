@@ -1606,174 +1606,52 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             if (pairp(args) and al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")))
             else None
         )
-        if (al_equal(rtn, "rt_b_f64_add") or
-            al_equal(rtn, "rt_b_f64_sub") or
-            al_equal(rtn, "rt_b_f64_mul") or
-            al_equal(rtn, "rt_b_f64_div") or
-            al_equal(rtn, "rt_b_f64_fma") or
-            al_equal(rtn, "rt_b_f32_fma") or
-            al_equal(rtn, "rt_b_f64_sqrt") or
-            al_equal(rtn, "rt_b_f64_floor") or
-            al_equal(rtn, "rt_b_f64_ceil") or
-            al_equal(rtn, "rt_b_f64_trunc") or
-            al_equal(rtn, "rt_b_f64") or
-            al_equal(rtn, "rt_b_f64_i64")):
+        c = xa_kv_code(
+            rtn,
+            " rt_b_f64_add:0 rt_b_f64_sub:0 rt_b_f64_mul:0 rt_b_f64_div:0 rt_b_f64_fma:0 rt_b_f32_fma:0 rt_b_f64_sqrt:0 rt_b_f64_floor:0 rt_b_f64_ceil:0 rt_b_f64_trunc:0 rt_b_f64:0 rt_b_f64_i64:0 rt_b_make_map:1 rt_b_map_put:1 rt_fbip_map_put:1 rt_b_map_from_pairs:1 rt_b_map_merge:1 rt_b_map_del:1 rt_b_sym:2 rt_b_string_to_symbol:2 rt_str_range_to_sym:2 rt_b_f64_to_str:3 rt_b_str:3 rt_str_append2:3 rt_b_string_append:3 rt_b_number_to_string:3 rt_b_symbol_to_string:3 rt_b_mmap_file:3 rt_b_read_file:3 rt_b_bytes_concat:3 rt_b_strbuf_to_str:3 rt_b_print_str:3 rt_b_print_err_str:3 rt_b_vec:4 rt_b_vec_set:4 rt_fbip_vec_set:4 rt_b_f64_vec_ref:0 rt_b_f32_vec_ref:0 rt_ext_bytes_f32_dot_at:0 rt_ext_bytes_f32_l2_at:0 rt_ffi_read_f64:0 rt_ffi_read_f32:0 rt_ffi_f64_dot_ptr:0 rt_b_i64_vec_make:5 rt_b_i64_vec_from_list:5 rt_b_i64_vec_set:5 rt_fbip_i64_vec_set:5 rt_b_fd_mmap_read_i64_vec:5 rt_b_bytes_to_i64_vec:5 rt_b_i32_vec_hist:5 rt_b_f64_vec_from_list:6 rt_b_f64_vec_set:6 rt_fbip_f64_vec_set:6 rt_b_fd_mmap_read_f64_vec:6 rt_b_bytes_to_f64_vec:6 rt_b_f64_vec_scatter_add:6 rt_b_f64_vec_mul_add1:6 rt_b_i32_vec_make:7 rt_b_i32_vec_from_list:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_fd_mmap_read_i32_vec:7 rt_b_bytes_to_i32_vec:7 rt_b_i32_vec_filter_range:7 rt_b_f64_vec_filter_sel:7 rt_b_i32_vec_pack_cond:7 rt_b_i32_vec_filter_sel:7 rt_b_f32_vec_make:8 rt_b_f32_vec_from_list:8 rt_b_f32_vec_set:8 rt_fbip_f32_vec_set:8 rt_b_fd_mmap_read_f32_vec:8 rt_b_bytes_to_f32_vec:8 rt_b_u8_vec_make:9 rt_b_u8_vec_from_list:9 rt_b_u8_vec_set:9 rt_fbip_u8_vec_set:9 rt_b_fd_mmap_read_u8:9 rt_b_i32_vec_mask_range:9 rt_b_f64_vec_mask_filter:9 rt_ext_bytes_from_str:a rt_ext_bytes_slice:a rt_ffi_ext_bytes_wrap:a rt_mut_bytes_set_u8:b rt_mut_bytes_set_u16:b rt_mut_bytes_set_u32:b rt_mut_bytes_set_i64:b rt_mut_bytes_fill:b rt_mut_bytes_copy_from:b rt_mut_bytes_swizzle4:b rt_mut_bytes_color_conv:b rt_mut_bytes_png_unfilter:b rt_mut_bytes_yuv420_to_rgba:b rt_ext_bytes_to_str:3 rt_ext_bytes_len:c rt_ext_bytes_u8_at:c rt_ext_bytes_u16_at:c rt_ext_bytes_u32_at:c rt_ext_bytes_crc32c:c rt_ext_bytes_cmp_str_range:c rt_mut_bytes_len:c rt_mut_bytes_u8_at:c rt_mut_bytes_u16_at:c rt_mut_bytes_u32_at:c rt_b_i64_vec_ref:d rt_i64_to_val:d rt_u64_to_val:d rt_b_f64_to_int:d rt_b_int:d rt_ffi_i64_to_val:d rt_ffi_u64_to_val:d rt_ffi_read_i64:d rt_ffi_read_i32:d rt_ffi_read_u32:d rt_ffi_read_u8:d rt_ffi_read_u32_be:d rt_ffi_read_u64_be:d rt_add2:e rt_sub2:e rt_mul2:e rt_div2:e rt_mod2:e rt_neg:e rt_b_future:f rt_b_len:c rt_b_length:c rt_b_i64_vec_len:c rt_b_f64_vec_len:c rt_b_i32_vec_len:c rt_b_f32_vec_len:c rt_b_u8_vec_len:c rt_b_i32_vec_ref:c rt_b_u8_vec_ref:c rt_b_vec_len:c rt_b_string_length:c rt_b_bytes_skip_ws:c rt_b_bytes_scan_atom:c rt_b_bytes_find_byte:c rt_b_bytes_crc32c:c rt_b_i64_vec_count_distinct_sel:c rt_b_bytes_find_byte_in:c rt_b_bytes_find_json_special:c rt_b_bytes_find_html_special:c rt_b_bytes_skip_json_ws:c rt_b_strbuf_len:c "
+        )
+        if (c > 0):
+            __xar_case_k = c
+            if al_equal(__xar_case_k, 48):
+                return "f64"
+            elif al_equal(__xar_case_k, 49):
+                return "map"
+            elif al_equal(__xar_case_k, 50):
+                return "symbol"
+            elif al_equal(__xar_case_k, 51):
+                return "string"
+            elif al_equal(__xar_case_k, 52):
+                return "vec"
+            elif al_equal(__xar_case_k, 53):
+                return "i64-vec"
+            elif al_equal(__xar_case_k, 54):
+                return "f64-vec"
+            elif al_equal(__xar_case_k, 55):
+                return "i32-vec"
+            elif al_equal(__xar_case_k, 56):
+                return "f32-vec"
+            elif al_equal(__xar_case_k, 57):
+                return "u8-vec"
+            elif al_equal(__xar_case_k, 97):
+                return "ext-bytes"
+            elif al_equal(__xar_case_k, 98):
+                return "mut-bytes"
+            elif al_equal(__xar_case_k, 99):
+                return "fix"
+            elif al_equal(__xar_case_k, 100):
+                return "int"
+            elif al_equal(__xar_case_k, 101):
+                return "number"
+            else:
+                return "future"
+        elif (al_equal(rtn, "rt_b_at") and
+            al_num_eq(xa_list_len(args), 3) and
+            (al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f64-vec")) or
+                al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f32-vec")))):
             return "f64"
-        elif (al_equal(rtn, "rt_b_make_map") or
-            al_equal(rtn, "rt_b_map_put") or
-            al_equal(rtn, "rt_fbip_map_put") or
-            al_equal(rtn, "rt_b_map_from_pairs") or
-            al_equal(rtn, "rt_b_map_merge") or
-            al_equal(rtn, "rt_b_map_del")):
-            return "map"
-        elif (al_equal(rtn, "rt_b_sym") or
-            al_equal(rtn, "rt_b_string_to_symbol") or
-            al_equal(rtn, "rt_str_range_to_sym")):
-            return "symbol"
-        elif (al_equal(rtn, "rt_b_f64_to_str") or
-            al_equal(rtn, "rt_b_str") or
-            al_equal(rtn, "rt_str_append2") or
-            al_equal(rtn, "rt_b_string_append") or
-            al_equal(rtn, "rt_b_number_to_string") or
-            al_equal(rtn, "rt_b_symbol_to_string") or
-            al_equal(rtn, "rt_b_mmap_file") or
-            al_equal(rtn, "rt_b_read_file") or
-            al_equal(rtn, "rt_b_bytes_concat") or
-            al_equal(rtn, "rt_b_strbuf_to_str") or
-            al_equal(rtn, "rt_b_print_str") or
-            al_equal(rtn, "rt_b_print_err_str")):
-            return "string"
-        elif (al_equal(rtn, "rt_b_vec") or al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
-            return "vec"
-        elif (al_equal(rtn, "rt_b_f64_vec_ref") or
-            al_equal(rtn, "rt_b_f32_vec_ref") or
-            al_equal(rtn, "rt_ext_bytes_f32_dot_at") or
-            al_equal(rtn, "rt_ext_bytes_f32_l2_at") or
-            al_equal(rtn, "rt_ffi_read_f64") or
-            al_equal(rtn, "rt_ffi_read_f32") or
-            al_equal(rtn, "rt_ffi_f64_dot_ptr") or
-            (al_equal(rtn, "rt_b_at") and
-                al_num_eq(xa_list_len(args), 3) and
-                (al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f64-vec")) or
-                    al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f32-vec"))))):
-            return "f64"
-        elif (al_equal(rtn, "rt_b_i64_vec_make") or
-            al_equal(rtn, "rt_b_i64_vec_from_list") or
-            al_equal(rtn, "rt_b_i64_vec_set") or
-            al_equal(rtn, "rt_fbip_i64_vec_set") or
-            al_truthy(xa_word_ntt_rt_p(rtn)) or
-            al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") or
-            al_equal(rtn, "rt_b_bytes_to_i64_vec") or
-            al_equal(rtn, "rt_b_i32_vec_hist")):
+        elif al_truthy(xa_word_ntt_rt_p(rtn)):
             return "i64-vec"
-        elif (al_equal(rtn, "rt_b_f64_vec_from_list") or
-            al_equal(rtn, "rt_b_f64_vec_set") or
-            al_equal(rtn, "rt_fbip_f64_vec_set") or
-            al_equal(rtn, "rt_b_fd_mmap_read_f64_vec") or
-            al_equal(rtn, "rt_b_bytes_to_f64_vec") or
-            al_equal(rtn, "rt_b_f64_vec_scatter_add") or
-            al_equal(rtn, "rt_b_f64_vec_mul_add1")):
-            return "f64-vec"
-        elif (al_equal(rtn, "rt_b_i32_vec_make") or
-            al_equal(rtn, "rt_b_i32_vec_from_list") or
-            al_equal(rtn, "rt_b_i32_vec_set") or
-            al_equal(rtn, "rt_fbip_i32_vec_set") or
-            al_equal(rtn, "rt_b_fd_mmap_read_i32_vec") or
-            al_equal(rtn, "rt_b_bytes_to_i32_vec") or
-            al_equal(rtn, "rt_b_i32_vec_filter_range") or
-            al_equal(rtn, "rt_b_f64_vec_filter_sel") or
-            al_equal(rtn, "rt_b_i32_vec_pack_cond") or
-            al_equal(rtn, "rt_b_i32_vec_filter_sel")):
-            return "i32-vec"
-        elif (al_equal(rtn, "rt_b_f32_vec_make") or
-            al_equal(rtn, "rt_b_f32_vec_from_list") or
-            al_equal(rtn, "rt_b_f32_vec_set") or
-            al_equal(rtn, "rt_fbip_f32_vec_set") or
-            al_equal(rtn, "rt_b_fd_mmap_read_f32_vec") or
-            al_equal(rtn, "rt_b_bytes_to_f32_vec")):
-            return "f32-vec"
-        elif (al_equal(rtn, "rt_b_u8_vec_make") or
-            al_equal(rtn, "rt_b_u8_vec_from_list") or
-            al_equal(rtn, "rt_b_u8_vec_set") or
-            al_equal(rtn, "rt_fbip_u8_vec_set") or
-            al_equal(rtn, "rt_b_fd_mmap_read_u8") or
-            al_equal(rtn, "rt_b_i32_vec_mask_range") or
-            al_equal(rtn, "rt_b_f64_vec_mask_filter")):
-            return "u8-vec"
-        elif (al_equal(rtn, "rt_ext_bytes_from_str") or
-            al_equal(rtn, "rt_ext_bytes_slice") or
-            al_equal(rtn, "rt_ffi_ext_bytes_wrap")):
-            return "ext-bytes"
-        elif (al_equal(rtn, "rt_mut_bytes_set_u8") or
-            al_equal(rtn, "rt_mut_bytes_set_u16") or
-            al_equal(rtn, "rt_mut_bytes_set_u32") or
-            al_equal(rtn, "rt_mut_bytes_set_i64") or
-            al_equal(rtn, "rt_mut_bytes_fill") or
-            al_equal(rtn, "rt_mut_bytes_copy_from") or
-            al_equal(rtn, "rt_mut_bytes_swizzle4") or
-            al_equal(rtn, "rt_mut_bytes_color_conv") or
-            al_equal(rtn, "rt_mut_bytes_png_unfilter") or
-            al_equal(rtn, "rt_mut_bytes_yuv420_to_rgba")):
-            return "mut-bytes"
-        elif al_equal(rtn, "rt_ext_bytes_to_str"):
-            return "string"
-        elif (al_equal(rtn, "rt_ext_bytes_len") or
-            al_equal(rtn, "rt_ext_bytes_u8_at") or
-            al_equal(rtn, "rt_ext_bytes_u16_at") or
-            al_equal(rtn, "rt_ext_bytes_u32_at") or
-            al_equal(rtn, "rt_ext_bytes_crc32c") or
-            al_equal(rtn, "rt_ext_bytes_cmp_str_range") or
-            al_equal(rtn, "rt_mut_bytes_len") or
-            al_equal(rtn, "rt_mut_bytes_u8_at") or
-            al_equal(rtn, "rt_mut_bytes_u16_at") or
-            al_equal(rtn, "rt_mut_bytes_u32_at")):
-            return "fix"
-        elif (al_equal(rtn, "rt_b_i64_vec_ref") or
-            al_equal(rtn, "rt_i64_to_val") or
-            al_equal(rtn, "rt_u64_to_val") or
-            al_equal(rtn, "rt_b_f64_to_int") or
-            al_equal(rtn, "rt_b_int") or
-            al_equal(rtn, "rt_ffi_i64_to_val") or
-            al_equal(rtn, "rt_ffi_u64_to_val") or
-            al_equal(rtn, "rt_ffi_read_i64") or
-            al_equal(rtn, "rt_ffi_read_i32") or
-            al_equal(rtn, "rt_ffi_read_u32") or
-            al_equal(rtn, "rt_ffi_read_u8") or
-            al_equal(rtn, "rt_ffi_read_u32_be") or
-            al_equal(rtn, "rt_ffi_read_u64_be")):
-            return "int"
-        elif (al_equal(rtn, "rt_add2") or
-            al_equal(rtn, "rt_sub2") or
-            al_equal(rtn, "rt_mul2") or
-            al_equal(rtn, "rt_div2") or
-            al_equal(rtn, "rt_mod2") or
-            al_equal(rtn, "rt_neg")):
-            return "number"
-        elif al_equal(rtn, "rt_b_future"):
-            return "future"
-        elif (al_equal(rtn, "rt_b_len") or
-            al_equal(rtn, "rt_b_length") or
-            al_equal(rtn, "rt_b_i64_vec_len") or
-            al_equal(rtn, "rt_b_f64_vec_len") or
-            al_equal(rtn, "rt_b_i32_vec_len") or
-            al_equal(rtn, "rt_b_f32_vec_len") or
-            al_equal(rtn, "rt_b_u8_vec_len") or
-            al_equal(rtn, "rt_b_i32_vec_ref") or
-            al_equal(rtn, "rt_b_u8_vec_ref") or
-            al_equal(rtn, "rt_b_vec_len") or
-            al_equal(rtn, "rt_b_string_length") or
-            al_equal(rtn, "rt_b_bytes_skip_ws") or
-            al_equal(rtn, "rt_b_bytes_scan_atom") or
-            al_equal(rtn, "rt_b_bytes_find_byte") or
-            al_truthy(xa_word_rt_fix_p(rtn)) or
-            al_equal(rtn, "rt_b_bytes_crc32c") or
-            al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") or
-            al_equal(rtn, "rt_b_bytes_find_byte_in") or
-            al_equal(rtn, "rt_b_bytes_find_json_special") or
-            al_equal(rtn, "rt_b_bytes_find_html_special") or
-            al_equal(rtn, "rt_b_bytes_skip_json_ws") or
-            al_equal(rtn, "rt_b_strbuf_len") or
-            al_truthy(xa_air_h2l_at_fix_p(rtn, args, kind_map))):
+        elif (al_truthy(xa_word_rt_fix_p(rtn)) or al_truthy(xa_air_h2l_at_fix_p(rtn, args, kind_map))):
             return "fix"
         else:
             return xa_word_rt_kind(rtn)

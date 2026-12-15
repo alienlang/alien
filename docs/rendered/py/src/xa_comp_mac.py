@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -758,6 +758,20 @@ def xa_fixnum_fits(n):
     )
 
 # Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
+# Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
+def xa_kv_code(k, tbl) -> int:
+    if ((not stringp(k)) or
+        al_num_eq(al_len(k), 0) or
+        (string_find(k, " ", 0) >= 0) or
+        (string_find(k, ":", 0) >= 0)):
+        return 0
+    else:
+        p0 = xa_tbl_find(tbl, k, al_len(k), 1)
+        if (p0 < 0):
+            return 0
+        else:
+            return al_at(tbl, p0)
+
 # Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 # local
 def xa_bi_tbl(name, tbl):
@@ -767,12 +781,10 @@ def xa_bi_tbl(name, tbl):
         (string_find(name, ":", 0) >= 0)):
         return None
     else:
-        pat = (" " + (name + ":"))
-        pos = string_find(tbl, pat, 0)
-        if (pos < 0):
+        p0 = xa_tbl_find(tbl, name, al_len(name), 1)
+        if (p0 < 0):
             return None
         else:
-            p0 = al_wrap((pos + al_len(pat)))
             sp = string_find(tbl, " ", p0)
             c1 = string_find(tbl, ":", p0)
             if ((c1 < 0) or (c1 > sp)):
