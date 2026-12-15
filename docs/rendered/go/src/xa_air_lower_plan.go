@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
@@ -151,6 +152,17 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Finalize a lowered expression value for the current tail/multi-value context and invoke the
 // continuation machine.
@@ -5767,5 +5779,418 @@ func xaAirLEmitSb2Br(bTier1 any, st any) any {
 	__th_1 := alTail(bo)
 	__th_2 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cr), bTier1, alHead(bo)), __th_1)
 	return xaAirLOpenBlk(alHead(bo), nil, nil, __th_2)
+}
+
+// Collect `sr -> w` for `(sr = l.sar (var w) (imm-i 3))` and `k -> C` for `(k = l.add (imm-i 8*c) (imm-i 0))` (`c != 0`).
+// local
+func xaAirLR1wSar3I(insts any, j any, n any, sm any, cm any) any {
+	if (j >= n) {
+		return alCons(sm, cm)
+	} else {
+		ins := alVecRef(insts, j)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		ok2 := (pairp(ds) &&
+			(alTail(ds) == nil) &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			(alTail(alTail(as)) == nil))
+		sm1 := func() any {
+			if (alTruthy(ok2) &&
+				alEqual(op, "l.sar") &&
+				alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+				alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+				(xaAirVOpArg1(nth(1, as)) == 3)) {
+				return alPut(sm, xaAirVDstName(alHead(ds)), xaAirVOpArg1(nth(0, as)))
+			} else {
+				return sm
+			}
+		}()
+		cm1 := func() any {
+			if (alTruthy(ok2) &&
+				alEqual(op, "l.add") &&
+				alEq(xaAirVOpTag(nth(0, as)), alSym("imm-i")) &&
+				alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+				(xaAirVOpArg1(nth(1, as)) == 0) &&
+				alTruthy(func() any {
+					c := xaAirVOpArg1(nth(0, as))
+					return (numberp(c) && (!f64p(c)) && (!(c == 0)) && (alMod(c, 8) == 0))
+				}())) {
+				return alPut(cm, xaAirVDstName(alHead(ds)), xaAirVOpArg1(nth(0, as)))
+			} else {
+				return cm
+			}
+		}()
+		return xaAirLR1wSar3I(insts, alWrap((j + 1)), n, sm1, cm1)
+	}
+}
+
+// Collect `sar3` and hoisted-multiple-of-8 maps across `blocks[b..nb)`.
+// local
+func xaAirLR1wSar3B(blocks any, b any, nb any, sm any, cm any) any {
+	if (b >= nb) {
+		return alCons(sm, cm)
+	} else {
+		is := xaAirBlkInsts(alVecRef(blocks, b))
+		r := xaAirLR1wSar3I(is, 0, alLen(is), sm, cm)
+		return xaAirLR1wSar3B(blocks, alWrap((b + 1)), nb, alHead(r), alTail(r))
+	}
+}
+
+// Count occurrences of keys of `watch` across operand list `ops` (strictly tail-recursive over `blk-ref`/`sw-arm`).
+// local
+func xaAirLR1wCntOps(ops any, watch any, cnt any) any {
+	if (ops == nil) {
+		return cnt
+	} else {
+		a := alHead(ops)
+		rest := alTail(ops)
+		tg := func() any { if pairp(a) { return alHead(a) }; return nil }()
+		if (alEq(tg, alSym("var")) && alHas(watch, nth(1, a))) {
+			nm := nth(1, a)
+			return xaAirLR1wCntOps(
+				rest,
+				watch,
+				alPut(cnt, nm, alWrap((func() any {
+					v := alGet(cnt, nm)
+					if (v == nil) {
+						return 0
+					} else {
+						return v
+					}
+				}() + 1))),
+			)
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirLR1wCntOps(xaAppendFast(nth(2, a), rest), watch, cnt)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirLR1wCntOps(alCons(nth(2, a), rest), watch, cnt)
+		} else {
+			return xaAirLR1wCntOps(rest, watch, cnt)
+		}
+	}
+}
+
+// Count occurrences of `watch` keys across instruction vector `insts[j..n)`.
+// local
+func xaAirLR1wCntI(insts any, j any, n any, watch any, cnt any) any {
+	if (j >= n) {
+		return cnt
+	} else {
+		return xaAirLR1wCntI(
+			insts,
+			alWrap((j + 1)),
+			n,
+			watch,
+			xaAirLR1wCntOps(xaAirInstArgs(alVecRef(insts, j)), watch, cnt),
+		)
+	}
+}
+
+// Count occurrences of `watch` keys across all instructions and terminators in `blocks[b..nb)`.
+// local
+func xaAirLR1wCntB(blocks any, b any, nb any, watch any, cnt any) any {
+	if (b >= nb) {
+		return cnt
+	} else {
+		blk := alVecRef(blocks, b)
+		is := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		c1 := xaAirLR1wCntI(is, 0, alLen(is), watch, cnt)
+		return xaAirLR1wCntB(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			watch,
+			func() any { if (tm == nil) { return c1 }; return xaAirLR1wCntOps(xaAirTermArgs(tm), watch, c1) }(),
+		)
+	}
+}
+
+// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx`) and `ac` is `(imm-i 8*c)` or hoisted `(var k)` in `cm`,
+// return `(list w new-c-op k-or-nil)` (`ok-cm` is `nil` on pass 1, or the map of all-uses-rewritten hoisted keys on pass 2).
+// local
+func xaAirLR1wSmPair(av any, ac any, fx_2 any, sar3m any, cm any, okCm any) any {
+	w := func() any { if alEq(xaAirVOpTag(av), alSym("var")) { return alGet(sar3m, xaAirVOpArg1(av)) }; return nil }()
+	if ((w == nil) || (!(alHas(fx_2, w)))) {
+		return nil
+	} else if alEq(xaAirVOpTag(ac), alSym("imm-i")) {
+		c := xaAirVOpArg1(ac)
+		if (numberp(c) && (!f64p(c)) && (!(c == 0)) && (alMod(c, 8) == 0)) {
+			return []any{w, []any{alSym("imm-i"), alDiv(c, 8)}, nil}
+		} else {
+			return nil
+		}
+	} else if alEq(xaAirVOpTag(ac), alSym("var")) {
+		kn := xaAirVOpArg1(ac)
+		c := func() any { if alEqual(kn, w) { return nil }; return alGet(cm, kn) }()
+		c8 := func() any { if (c == nil) { return 0 }; return alDiv(c, 8) }()
+		if (c == nil) {
+			return nil
+		} else if ((c8 >= -2147483648) && (c8 <= 2147483647)) {
+			return []any{w, []any{alSym("imm-i"), c8}, kn}
+		} else if ((okCm == nil) || alHas(okCm, kn)) {
+			return []any{w, ac, kn}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` in `fx`.
+// local
+func xaAirLR1wSmI(insts any, j any, n any, fx_2 any, sar3m any, cm any, okCm any, acc any, rw any, krw any) any {
+	if (j >= n) {
+		return []any{xaAirListToVec(reverse(acc)), rw, krw}
+	} else {
+		ins := alVecRef(insts, j)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		okm := (alEqual(op, "l.mul") &&
+			pairp(ds) &&
+			(alTail(ds) == nil) &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			(alTail(alTail(as)) == nil) &&
+			(!(alTruthy(xaAirLR1wMulhNextP(insts, j)))))
+		p0 := func() any { if alTruthy(okm) { return xaAirLR1wSmPair(nth(0, as), nth(1, as), fx_2, sar3m, cm, okCm) }; return nil }()
+		p1 := func() any { if (alTruthy(okm) && (p0 == nil)) { return xaAirLR1wSmPair(nth(1, as), nth(0, as), fx_2, sar3m, cm, okCm) }; return nil }()
+		ni := func() any {
+			if (!(p0 == nil)) {
+				return xaAirMkInst(
+					ds,
+					"l.mul",
+					[]any{[]any{alSym("var"), nth(0, p0)}, nth(1, p0)},
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				)
+			} else if (!(p1 == nil)) {
+				return xaAirMkInst(
+					ds,
+					"l.mul",
+					[]any{nth(1, p1), []any{alSym("var"), nth(0, p1)}},
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				)
+			} else {
+				return ins
+			}
+		}()
+		rw1 := func() any {
+			if (!(p0 == nil)) {
+				return alPut(rw, xaAirVOpArg1(nth(0, as)), true)
+			} else if (!(p1 == nil)) {
+				return alPut(rw, xaAirVOpArg1(nth(1, as)), true)
+			} else {
+				return rw
+			}
+		}()
+		kn := func() any {
+			if (!(p0 == nil)) {
+				return nth(2, p0)
+			} else if (!(p1 == nil)) {
+				return nth(2, p1)
+			} else {
+				return nil
+			}
+		}()
+		krw1 := func() any {
+			if (kn == nil) {
+				return krw
+			} else {
+				return alPut(krw, kn, alWrap((func() any {
+					v := alGet(krw, kn)
+					if (v == nil) {
+						return 0
+					} else {
+						return v
+					}
+				}() + 1)))
+			}
+		}()
+		return xaAirLR1wSmI(
+			insts,
+			alWrap((j + 1)),
+			n,
+			xaAirLR1wFxStep(insts, j, fx_2),
+			sar3m,
+			cm,
+			okCm,
+			alCons(ni, acc),
+			rw1,
+			krw1,
+		)
+	}
+}
+
+// Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+// local
+func xaAirLR1wSmB(blocks any, b any, nb any, fxIn any, sar3m any, cm any, okCm any, acc any, rw any, krw any) any {
+	if (b >= nb) {
+		return []any{xaAirListToVec(reverse(acc)), rw, krw}
+	} else {
+		blk := alVecRef(blocks, b)
+		bfx := alGet(fxIn, b)
+		if (bfx == nil) {
+			return xaAirLR1wSmB(blocks, alWrap((b + 1)), nb, fxIn, sar3m, cm, okCm, alCons(blk, acc), rw, krw)
+		} else {
+			is := xaAirBlkInsts(blk)
+			r := xaAirLR1wSmI(is, 0, alLen(is), bfx, sar3m, cm, okCm, nil, rw, krw)
+			return xaAirLR1wSmB(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				fxIn,
+				sar3m,
+				cm,
+				okCm,
+				alCons(xaAirMkBlk(
+					xaAirBlkId(blk),
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					nth(0, r),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				), acc),
+				nth(1, r),
+				nth(2, r),
+			)
+		}
+	}
+}
+
+// Keep hoisted constant keys `k` where every use in the function was rewritten (`krw[k] == tot[k]`).
+// local
+func xaAirLR1wSmOkK(ks any, krw any, tot any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		t0 := alGet(tot, k)
+		return xaAirLR1wSmOkK(
+			alTail(ks),
+			krw,
+			tot,
+			func() any { if ((!(t0 == nil)) && (alGet(krw, k) == t0)) { return alPut(acc, k, true) }; return acc }(),
+		)
+	}
+}
+
+// Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8 (clearing stale facts/attrs).
+// local
+func xaAirLR1wSmFinI(insts any, j any, n any, deadC any, live any, okCm any, cm any, acc any) any {
+	if (j >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := alVecRef(insts, j)
+		ds := xaAirInstDsts(ins)
+		nm := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		drop := ((!(nm == nil)) && alHas(deadC, nm) && (!(alHas(live, nm))))
+		ni := func() any {
+			if ((!alTruthy(drop)) && (!(nm == nil)) && alHas(okCm, nm)) {
+				return xaAirMkInst(
+					ds,
+					"l.add",
+					[]any{[]any{alSym("imm-i"), alDiv(alGet(cm, nm), 8)}, []any{alSym("imm-i"), 0}},
+					nil,
+					xaAirInstSrc(ins),
+					nil,
+				)
+			} else {
+				return ins
+			}
+		}()
+		return xaAirLR1wSmFinI(
+			insts,
+			alWrap((j + 1)),
+			n,
+			deadC,
+			live,
+			okCm,
+			cm,
+			func() any { if alTruthy(drop) { return acc }; return alCons(ni, acc) }(),
+		)
+	}
+}
+
+// Apply `xa-air-l-r1w-sm-fin-i` across `blocks[b..nb)`.
+// local
+func xaAirLR1wSmFin(blocks any, b any, nb any, deadC any, live any, okCm any, cm any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		is := xaAirBlkInsts(blk)
+		return xaAirLR1wSmFin(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			deadC,
+			live,
+			okCm,
+			cm,
+			alCons(xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				xaAirLR1wSmFinI(is, 0, alLen(is), deadC, live, okCm, cm, nil),
+				xaAirBlkTerm(blk),
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// Insert all keys in list `ks` into map `a`.
+// local
+func xaAirLR1wSmMrg(ks any, a any) any {
+	if (ks == nil) {
+		return a
+	} else {
+		return xaAirLR1wSmMrg(alTail(ks), alPut(a, alHead(ks), true))
+	}
+}
+
+// Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
+func xaAirLR1wSarmulRun(blocks any, nb any, fxIn any) any {
+	if (alLen(fxIn) == 0) {
+		return nil
+	} else {
+		sc := xaAirLR1wSar3B(blocks, 0, nb, map[any]any{}, map[any]any{})
+		sar3m := alHead(sc)
+		cm := alTail(sc)
+		if (alLen(sar3m) == 0) {
+			return nil
+		} else {
+			r0 := xaAirLR1wSmB(blocks, 0, nb, fxIn, sar3m, cm, nil, nil, map[any]any{}, map[any]any{})
+			krw0 := nth(2, r0)
+			okCm := func() any {
+				if (alLen(krw0) == 0) {
+					return map[any]any{}
+				} else {
+					return xaAirLR1wSmOkK(
+						mapKeys(krw0),
+						krw0,
+						xaAirLR1wCntB(blocks, 0, nb, krw0, map[any]any{}),
+						map[any]any{},
+					)
+				}
+			}()
+			r := func() any { if (alLen(okCm) == alLen(krw0)) { return r0 }; return xaAirLR1wSmB(blocks, 0, nb, fxIn, sar3m, cm, okCm, nil, map[any]any{}, map[any]any{}) }()
+			rw := nth(1, r)
+			if (alLen(rw) == 0) {
+				return nil
+			} else {
+				deadC := xaAirLR1wSmMrg(mapKeys(nth(2, r)), rw)
+				live := xaAirLR1wCntB(nth(0, r), 0, nb, deadC, map[any]any{})
+				return xaAirLR1wSmFin(nth(0, r), 0, nb, deadC, live, okCm, cm, nil)
+			}
+		}
+	}
 }
 

@@ -1117,10 +1117,10 @@ func xaAirLR1wBlks(blocks any, b any, nb any, tm any, acc any, chg any) any {
 	}
 }
 
-// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 // local
 func xaAirLR1wNeedInsts(insts any, i int64, n int64, mask int64) int64 {
-	if ((i >= n) || (mask == 3)) {
+	if ((i >= n) || (mask == 7)) {
 		return mask
 	} else {
 		ins := alVecRef(insts, i)
@@ -1131,6 +1131,8 @@ func xaAirLR1wNeedInsts(insts any, i int64, n int64, mask int64) int64 {
 				return (mask | 1)
 			} else if alEqual(op, "l.fix.word") {
 				return (mask | 2)
+			} else if alEqual(op, "l.sar") {
+				return (mask | 4)
 			} else {
 				return mask
 			}
@@ -1139,16 +1141,19 @@ func xaAirLR1wNeedInsts(insts any, i int64, n int64, mask int64) int64 {
 	}
 }
 
-// True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+// Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
 // local
-func xaAirLR1wNeedsP(blocks any, b int64, nb int64, mask int64) bool {
-	if (mask == 3) {
-		return true
-	} else if (b >= nb) {
-		return nil
+func xaAirLR1wNeedsMask(blocks any, b int64, nb int64, mask int64) int64 {
+	if ((mask == 7) || (b >= nb)) {
+		return mask
 	} else {
 		insts := xaAirBlkInsts(alVecRef(blocks, b))
-		return xaAirLR1wNeedsP(blocks, alWrap((b + 1)), nb, xaAirLR1wNeedInsts(insts, 0, alLen(insts), mask))
+		return xaAirLR1wNeedsMask(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirLR1wNeedInsts(insts, 0, alLen(insts), mask),
+		)
 	}
 }
 
@@ -1156,17 +1161,47 @@ func xaAirLR1wNeedsP(blocks any, b int64, nb int64, mask int64) bool {
 // Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 // built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 // shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 func xaAirLR1wFn(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
-	if ((nb == 0) || (!(alTruthy(xaAirLR1wNeedsP(blocks, 0, nb, 0))))) {
+	mask := func() any { if (nb == 0) { return 0 }; return xaAirLR1wNeedsMask(blocks, 0, nb, 0) }()
+	if ((!((mask & 3) == 3)) && (!((mask & 5) == 5))) {
 		return fn
 	} else {
-		var preds0 map[any]any = alPut(map[any]any{}, xaAirBlkName(alVecRef(blocks, 0)), alCons(1, -1)) // !unique
-		preds := xaAirLR1wPreds(blocks, 0, nb, preds0)
 		fxIn := xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-		tm := xaAirLR1wTaintFix(blocks, nb, fn, preds, map[any]any{}, fxIn)
-		nbs := func() any { if (alLen(tm) == 0) { return nil }; return xaAirLR1wBlks(blocks, 0, nb, tm, nil, nil) }()
+		smBs := func() any { if ((mask & 4) == 0) { return nil }; return xaAirLR1wSarmulRun(blocks, nb, fxIn) }()
+		bs1 := func() any { if (smBs == nil) { return blocks }; return smBs }()
+		fn1 := func() any {
+			if (smBs == nil) {
+				return fn
+			} else {
+				return xaAirMkFn(
+					xaAirFnName(fn),
+					xaAirFnParams(fn),
+					xaAirFnRets(fn),
+					xaAirFnEffects(fn),
+					xaAirFnCaps(fn),
+					bs1,
+					xaAirFnValtbl(fn),
+					xaAirFnValord(fn),
+					xaAirFnBlkidx(fn),
+					xaAirFnAttrs(fn),
+				)
+			}
+		}()
+		fxIn1 := func() any { if ((smBs == nil) || (!((mask & 3) == 3))) { return fxIn }; return xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn)) }()
+		tm := func() any {
+			if (!((mask & 3) == 3)) {
+				return map[any]any{}
+			} else {
+				var preds0 map[any]any = alPut(map[any]any{}, xaAirBlkName(alVecRef(bs1, 0)), alCons(1, -1)) // !unique
+				preds := xaAirLR1wPreds(bs1, 0, nb, preds0)
+				return xaAirLR1wTaintFix(bs1, nb, fn1, preds, map[any]any{}, fxIn1)
+			}
+		}()
+		tb := func() any { if (alLen(tm) == 0) { return nil }; return xaAirLR1wBlks(bs1, 0, nb, tm, nil, nil) }()
+		nbs := func() any { if (tb == nil) { return smBs }; return tb }()
 		if (nbs == nil) {
 			return fn
 		} else {

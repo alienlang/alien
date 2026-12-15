@@ -839,30 +839,28 @@ pub fn xa_air_l_r1w_blks(blocks: Val, b: Val, nb: Val, tm: Val, acc: Val, chg: V
     }
 }
 
-/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 // local
 fn xa_air_l_r1w_need_insts(insts: Val, i: i64, n: i64, mask: i64) -> i64 {
-    if ((i >= n) || (mask == 3)) {
+    if ((i >= n) || (mask == 7)) {
         mask
     } else {
         let ins = al_vec_ref(insts, i);
         let o0 = (if vecp(ins) { ins[2] } else { xa_air_inst_op(ins) });
         let op = (if stringp(o0) { o0 } else { o0.to_string() });
-        let m1 = (if ((op == "l.mul") || (op == "l.mul.ovf")) { (mask | 1) } else { (if (op == "l.fix.word") { (mask | 2) } else { mask }) });
+        let m1 = (if ((op == "l.mul") || (op == "l.mul.ovf")) { (mask | 1) } else { (if (op == "l.fix.word") { (mask | 2) } else { (if (op == "l.sar") { (mask | 4) } else { mask }) }) });
         xa_air_l_r1w_need_insts(insts, al_wrap((i + 1)), n, m1)
     }
 }
 
-/// True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+/// Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
 // local
-fn xa_air_l_r1w_needs_p(blocks: Val, b: i64, nb: i64, mask: i64) -> bool {
-    if (mask == 3) {
-        true
-    } else if (b >= nb) {
-        None
+fn xa_air_l_r1w_needs_mask(blocks: Val, b: i64, nb: i64, mask: i64) -> i64 {
+    if ((mask == 7) || (b >= nb)) {
+        mask
     } else {
         let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
-        xa_air_l_r1w_needs_p(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_need_insts(insts, 0, insts.len(), mask))
+        xa_air_l_r1w_needs_mask(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_need_insts(insts, 0, insts.len(), mask))
     }
 }
 
@@ -870,17 +868,49 @@ fn xa_air_l_r1w_needs_p(blocks: Val, b: i64, nb: i64, mask: i64) -> bool {
 /// Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 /// built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 /// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+/// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
-    if ((nb == 0) || (!(al_truthy(&(xa_air_l_r1w_needs_p(blocks, 0, nb, 0)))))) {
+    let mask = (if (nb == 0) { 0 } else { xa_air_l_r1w_needs_mask(blocks, 0, nb, 0) });
+    if ((!((mask & 3) == 3)) && (!((mask & 5) == 5))) {
         fn_
     } else {
-        let preds0: HashMap<Val, Val> = map_put(HashMap::new(), xa_air_blk_name(blocks[0]), cons(1, -1)); // !unique
-        let preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0);
         let fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn_));
-        let tm = xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, HashMap::new(), fx_in);
-        let nbs = (if (tm.len() == 0) { None } else { xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None) });
+        let sm_bs = (if ((mask & 4) == 0) { None } else { xa_air_l_r1w_sarmul_run(blocks, nb, fx_in) });
+        let bs1 = (if sm_bs.is_none() { blocks } else { sm_bs });
+        let fn1 = if sm_bs.is_none() {
+            fn_
+        } else {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                bs1,
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                xa_air_fn_attrs(fn_)
+            )
+        };
+        let fx_in1 = if (sm_bs.is_none() || (!((mask & 3) == 3))) {
+            fx_in
+        } else {
+            xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn_))
+        };
+        let tm = if (!((mask & 3) == 3)) {
+            HashMap::new()
+        } else {
+            {
+                let preds0: HashMap<Val, Val> = map_put(HashMap::new(), xa_air_blk_name(bs1[0]), cons(1, -1)); // !unique
+                let preds = xa_air_l_r1w_preds(bs1, 0, nb, preds0);
+                xa_air_l_r1w_taint_fix(bs1, nb, fn1, preds, HashMap::new(), fx_in1)
+            }
+        };
+        let tb = (if (tm.len() == 0) { None } else { xa_air_l_r1w_blks(bs1, 0, nb, tm, None, None) });
+        let nbs = (if tb.is_none() { sm_bs } else { tb });
         if nbs.is_none() {
             fn_
         } else {
