@@ -4185,7 +4185,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(op, al_sym("movz")) &&
       al_truthy(fixnump(xav_i2(ins))) &&
       al_truthy(fixnump(xav_i3(ins)))) {
-      return al_shl(xav_i2(ins), al_fx_mul(int64_t{16}, xav_i3(ins)));
+      return xav_a64_movw_k48(al_sym("movz"), xav_i2(ins), xav_i3(ins));
     } else {
       return nullptr;
     }

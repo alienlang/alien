@@ -2895,8 +2895,9 @@ fn xa_be_a64_peep_has_mv_store_p(xs: Val) -> Val {
     }
 }
 
-/// Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-/// Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+/// Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+/// Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+/// prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 // local
 fn xa_be_a64_peep_epi_mv_pref(rem: Val) -> Val {
     let s0 = head(rem);
@@ -2910,15 +2911,15 @@ fn xa_be_a64_peep_epi_mv_pref(rem: Val) -> Val {
         )
     );
     let r2 = (if al_truthy(&(has_ldr)) { tail(r1) } else { r1 });
-    let has_cnt = (
+    let has_cnt0 = (
         pairp(r2) &&
         (
             (head(r2) == vec![sym("str-x"), 16, 28, 216]) ||
             (head(r2) == vec![sym("stur-x"), 16, 28, 216])
         )
     );
-    let r3 = (if al_truthy(&(has_cnt)) { tail(r2) } else { r2 });
-    let has_mov = if al_truthy(&(has_cnt)) {
+    let r3 = (if al_truthy(&(has_cnt0)) { tail(r2) } else { r2 });
+    let has_mov = if al_truthy(&(has_cnt0)) {
         (
             pairp(r3) &&
             (al_eq(head(head(r3)), sym("movz")) && ((nth(1, head(r3)) == 16) && (nth(3, head(r3)) == 0)))
@@ -2926,12 +2927,17 @@ fn xa_be_a64_peep_epi_mv_pref(rem: Val) -> Val {
     } else {
         None
     };
-    let p0 = vec![s0];
-    let p1 = (if al_truthy(&(has_ldr)) { cons(head(r1), p0) } else { p0 });
-    let p2 = (if al_truthy(&(has_cnt)) { cons(head(r2), p1) } else { p1 });
-    let p3 = (if al_truthy(&(has_mov)) { cons(head(r3), p2) } else { p2 });
-    let n = al_wrap((1 + al_wrap(((if al_truthy(&(has_ldr)) { 1 } else { 0 }) + al_wrap(((if al_truthy(&(has_cnt)) { 1 } else { 0 }) + (if al_truthy(&(has_mov)) { 1 } else { 0 })))))));
-    cons(n, p3)
+    let has_cnt = has_mov;
+    if (((r == 16) || (r == 17)) && (!al_truthy(&(has_ldr)))) {
+        None
+    } else {
+        let p0 = vec![s0];
+        let p1 = (if al_truthy(&(has_ldr)) { cons(head(r1), p0) } else { p0 });
+        let p2 = (if al_truthy(&(has_cnt)) { cons(head(r2), p1) } else { p1 });
+        let p3 = (if al_truthy(&(has_mov)) { cons(head(r3), p2) } else { p2 });
+        let n = al_wrap((1 + al_wrap(((if al_truthy(&(has_ldr)) { 1 } else { 0 }) + al_wrap(((if al_truthy(&(has_cnt)) { 1 } else { 0 }) + (if al_truthy(&(has_mov)) { 1 } else { 0 })))))));
+        cons(n, p3)
+    }
 }
 
 /// Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
@@ -2960,7 +2966,11 @@ fn xa_be_a64_peep_epi_match(term: Val, rev_pref: Val, has_mv: Val) -> Val {
             None
         } else if al_truthy(&(is_mv_pub)) {
             let mv = xa_be_a64_peep_epi_mv_pref(rem);
-            vec![al_wrap((n + head(mv))), None, cons(term, xa_append_fast(tail(mv), core))]
+            if mv.is_none() {
+                vec![n, None, cons(term, core)]
+            } else {
+                vec![al_wrap((n + head(mv))), None, cons(term, xa_append_fast(tail(mv), core))]
+            }
         } else {
             vec![n, has_clr, cons(term, core)]
         }

@@ -2189,7 +2189,10 @@ xav_a64_csp_entry_fix_names(Af, Eqv, Bid, Fuel, M) ->
                                     false -> M
                                 end
                             );
-                            false -> M
+                            false -> case (Bid =:= 0) of
+                                true -> xav_a64_csp_entry_fix_ptw(Af, Eqv, M);
+                                false -> M
+                            end
                         end
                     end;
                 false -> M
@@ -3114,7 +3117,9 @@ xav_a64_csp_const_word(Pi) ->
             Arg = al_nth(0, al_nth(2, Pi)),
             case ((is_list(Arg) andalso Arg =/= []) andalso
                 (xav_a64_csp_head(Arg) =:= "i") andalso
-                al_truthy(fixnump(al_nth(1, Arg)))) of
+                al_truthy(fixnump(al_nth(1, Arg))) andalso
+                (al_nth(1, Arg) >= -35184372088832) andalso
+                (al_nth(1, Arg) =< 35184372088831)) of
                 true -> al_wrap((al_nth(1, Arg) bsl 3));
                 false -> case (Arg =:= nil orelse Arg =:= []) of
                     true -> 7;

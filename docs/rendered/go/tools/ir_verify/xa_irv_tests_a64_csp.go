@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -356,7 +356,7 @@ func xavA64CspFCall(fname string, ins []any) []any {
 // Positive machine-only csp-v1 fixtures.
 // local
 func xavA64CspPosCases() []any {
-	return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append([]any{
+	return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append(xavA64CspPosMovwCases(), append([]any{
 		[]any{"a64-csp-pos-trap-user", nil, xavA64CspTDump("xfn_csp3", 5, xavA64CspFTrapu("xfn_csp3"))},
 		[]any{
 			"a64-csp-pos-trap-user-far-scrub",
@@ -739,7 +739,7 @@ func xavA64CspPosCases() []any {
 				},
 			),
 		},
-	}, xavA64PosR703Cases())))
+	}, xavA64PosR703Cases()))))
 }
 
 // Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
@@ -6107,6 +6107,387 @@ func xavA64CspNegTag0Cases() []any {
 	}
 }
 
+// Positive A-CSP/GC fixture for legitimate 64-bit `hw = 3` tagged fixnum constants (`movz`/`movk`) in GC slots and roots.
+// local
+func xavA64CspPosMovwCases() []any {
+	return []any{
+		[]any{
+			"a64-csp-pos-movw-hw3-64bit-fixnum",
+			true,
+			xavA64CspTDump(
+				"xfn_movw_p1",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_p1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("movz"), 1, 57080, 0},
+					[]any{alSym("movk"), 1, 39612, 1},
+					[]any{alSym("movk"), 1, 22136, 2},
+					[]any{alSym("movk"), 1, 4660, 3},
+					[]any{alSym("stur-x"), 1, 29, -24},
+					[]any{alSym("movz"), 19, 32768, 3},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+	}
+}
+
+// Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
+// local
+func xavA64CspNegMovwCases() []any {
+	return []any{
+		[]any{
+			"a64-csp-neg-movz-hw3-hdr-wrap",
+			true,
+			xavA64CspV2(
+				"xfn_movw_n1",
+				0,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 8192, 3},
+					[]any{alSym("stur-x"), 16, 29, -8},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						0,
+						-1,
+						[]any{alSym("imap")},
+						[]any{alSym("def")},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{8, []any{alSym("call"), "rt_b_cons"}, 1}},
+					},
+				},
+			),
+			"store to the count header [x29 - 8] outside the prologue",
+		},
+		[]any{
+			"a64-csp-neg-movk-hw3-hdr-nil-wrap",
+			true,
+			xavA64CspV2(
+				"xfn_movw_n2",
+				1,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n2"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 1, 0},
+					[]any{alSym("movk"), 16, 8192, 3},
+					[]any{alSym("stur-x"), 16, 29, -8},
+					[]any{alSym("movz"), 17, 7, 0},
+					[]any{alSym("movk"), 17, 8192, 3},
+					[]any{alSym("stur-x"), 17, 29, -16},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						1,
+						9,
+						[]any{alSym("imap")},
+						[]any{alSym("def")},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{12, []any{alSym("call"), "rt_b_cons"}, 1}},
+					},
+				},
+			),
+			"differs from the prologue",
+		},
+		[]any{
+			"a64-csp-neg-movk-hw3-neon-nil-wrap",
+			true,
+			xavA64CspV2(
+				"xfn_movw_n3",
+				5,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n3"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 64},
+					[]any{alSym("movz"), 16, 5, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("movk"), 16, 8192, 3},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16},
+					[]any{alSym("stp-q-off"), 31, 31, 29, -3},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						5,
+						9,
+						[]any{alSym("imap")},
+						[]any{alSym("def")},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{10, []any{alSym("call"), "rt_b_cons"}, 1}},
+					},
+				},
+			),
+			"differs from the prologue",
+		},
+		[]any{
+			"a64-r14-neg-movk-hw3-postpro-tag7",
+			true,
+			xavA64CspTDump(
+				"xfn_movw_n4",
+				1,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n4"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 1, 0},
+					[]any{alSym("stur-x"), 16, 29, -8},
+					[]any{alSym("movz"), 17, 7, 0},
+					[]any{alSym("stur-x"), 17, 29, -16},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("movk"), 1, 8192, 3},
+					[]any{alSym("stur-x"), 1, 29, -16},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot [x29-16]",
+		},
+		[]any{
+			"a64-r14-neg-movk-hw3-x19-tag3",
+			true,
+			xavA64CspTDump(
+				"xfn_movw_n5",
+				1,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n5"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 1, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 19, 3, 0},
+					[]any{alSym("movk"), 19, 32768, 3},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw unboxed value in callee-saved GC root reg x19",
+		},
+		[]any{
+			"a64-r14-neg-movn-movk-hw3-tag3",
+			true,
+			xavA64CspTDump(
+				"xfn_movw_n6",
+				1,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n6"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 1, 0},
+					[]any{alSym("stur-x"), 16, 29, -8},
+					[]any{alSym("movz"), 17, 7, 0},
+					[]any{alSym("stur-x"), 17, 29, -16},
+					[]any{alSym("movn"), 1, 0, 0},
+					[]any{alSym("movk"), 1, 3, 0},
+					[]any{alSym("movk"), 1, 0, 1},
+					[]any{alSym("movk"), 1, 0, 2},
+					[]any{alSym("movk"), 1, 8192, 3},
+					[]any{alSym("stur-x"), 1, 29, -16},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot [x29-16]",
+		},
+		[]any{
+			"a64-r14-neg-movk-hw3-csinc-nil",
+			true,
+			xavA64CspTDump(
+				"xfn_movw_n7",
+				1,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n7"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 1, 0},
+					[]any{alSym("stur-x"), 16, 29, -8},
+					[]any{alSym("movz"), 17, 7, 0},
+					[]any{alSym("stur-x"), 17, 29, -16},
+					[]any{alSym("movz"), 16, 6, 0},
+					[]any{alSym("movk"), 16, 8192, 3},
+					[]any{alSym("cmp-i"), 0, 0},
+					[]any{alSym("csinc"), 17, 31, 16, "eq"},
+					[]any{alSym("stur-x"), 17, 29, -16},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot [x29-16]",
+		},
+		[]any{
+			"a64-r14-neg-movk-hw3-hdr-neg-2p63",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_movw_n8",
+						1,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_movw_n8"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("movz"), 16, 1, 0},
+							[]any{alSym("movk"), 16, 32768, 3},
+							[]any{alSym("stur-x"), 16, 29, -8},
+							[]any{alSym("stur-x"), 31, 29, -16},
+							[]any{alSym("movz"), 0, 0, 0},
+							[]any{alSym("movz"), 1, 7, 0},
+							[]any{alSym("bl"), "rt_b_cons"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"R4 violation: GC-capable call rt_b_cons without counted frame header [x29-8]",
+		},
+		[]any{
+			"a64-r14-neg-movk-hw3-postpro-tag15",
+			true,
+			xavA64CspTDump(
+				"xfn_movw_n9",
+				1,
+				[]any{
+					[]any{alSym("lbl"), "xfn_movw_n9"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 1, 0},
+					[]any{alSym("stur-x"), 16, 29, -8},
+					[]any{alSym("movz"), 17, 7, 0},
+					[]any{alSym("stur-x"), 17, 29, -16},
+					[]any{alSym("movz"), 1, 15, 0},
+					[]any{alSym("movk"), 1, 8192, 3},
+					[]any{alSym("stur-x"), 1, 29, -16},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot [x29-16]",
+		},
+		[]any{
+			"a64-neg-movz-hw3-alloc-clo-arity",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_movw_n10",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_movw_n10"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("adr-lbl"), 0, "xfn_lam_movw10"},
+							[]any{alSym("movz"), 1, 1, 3},
+							[]any{alSym("movz"), 2, 0, 0},
+							[]any{alSym("movz"), 3, 7, 0},
+							[]any{alSym("bl"), "rt_alloc_clo"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_lam_movw10",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_movw10"},
+							[]any{alSym("add-r"), 0, 0, 1},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"declares arity <no same-block constant> in x1, but its body reads 2",
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -6130,7 +6511,10 @@ func xavA64NegCspCases() []any {
 										xavA64NegR703Cases(),
 										append(
 											xavA64NegL2Cases(),
-											append(xavA64CspNegR1074Cases(), append(xavA64CspNegTag0Cases(), xavA64NegX27PinCases())),
+											append(
+												xavA64CspNegR1074Cases(),
+												append(xavA64CspNegTag0Cases(), append(xavA64CspNegMovwCases(), xavA64NegX27PinCases())),
+											),
 										),
 									),
 								),

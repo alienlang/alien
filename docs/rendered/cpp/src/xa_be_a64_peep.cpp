@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -500,9 +500,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_a64_own_uniq_br(auto iv, auto ov, auto dv, auto i, auto n, auto best);
 [[nodiscard]] AlVal xa_be_a64_ev_scratch_only_p(auto rs);
 [[nodiscard]] AlVal xa_be_a64_own_op_count(auto xv, auto j, auto e, auto op, auto k);
+[[nodiscard]] AlVal xa_be_a64_own_tail_count(auto xv, auto j, auto e, auto ins, auto k);
+[[nodiscard]] AlVal xa_be_a64_own_imm_count(auto xv, auto j, auto e, auto ins, auto k);
 [[nodiscard]] AlVal xa_be_a64_own_unused(auto i, auto lo, auto used, auto acc);
-[[nodiscard]] AlVal xa_be_a64_own_source(auto ins, auto iv, auto dv, auto nth);
+[[nodiscard]] AlVal xa_be_a64_own_source(auto ins, auto iv, auto dv, auto nth, auto nt, auto ni);
+[[nodiscard]] AlVal xa_be_a64_own_nth_same_tail(auto ins, auto iv, auto dv, auto i, auto k);
 [[nodiscard]] AlVal xa_be_a64_own_same_tail(auto ins, auto iv, auto dv, auto e);
+[[nodiscard]] AlVal xa_be_a64_own_nth_same_imm(auto ins, auto iv, auto dv, auto i, auto k);
 [[nodiscard]] AlVal xa_be_a64_own_same_imm(auto ins, auto iv, auto dv, auto e);
 [[nodiscard]] AlVal xa_be_a64_own_nth_op(auto op, auto iv, auto dv, auto i, auto k);
 [[nodiscard]] AlVal xa_be_a64_own_last_op(auto op, auto iv, auto dv, auto e);
@@ -3044,12 +3048,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           (xa_be_a64_own_nth_op(al_head(ins), iv, dv, int64_t{0}, int64_t{0}) < int64_t{0})) {
           return nullptr;
         } else {
-          return al_at(ov, xa_be_a64_own_source(
+          const auto nth = xa_be_a64_own_op_count(xv, j0, j, al_head(ins), int64_t{0});
+          const auto o1 = al_at(ov, xa_be_a64_own_source(
             ins,
             iv,
             dv,
-            xa_be_a64_own_op_count(xv, j0, j, al_head(ins), int64_t{0})
+            nth,
+            xa_be_a64_own_tail_count(xv, j0, j, ins, int64_t{0}),
+            xa_be_a64_own_imm_count(xv, j0, j, ins, int64_t{0})
           ));
+          if (al_is_vec(o1) &&
+            al_is_vec(po) &&
+            (!al_truthy(al_at_c<2>(po))) &&
+            (!al_truthy(al_at_c<2>(o1))) &&
+            (al_at_c<0>(o1) == al_at_c<0>(po)) &&
+            (al_at_c<1>(o1) < al_at_c<1>(po))) {
+            return al_at(ov, xa_be_a64_own_source(ins, iv, dv, nth, int64_t{-1}, int64_t{-1}));
+          } else {
+            return o1;
+          }
         }
       }(), acc),
       long_p
@@ -3142,6 +3159,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+[[nodiscard]] AlVal xa_be_a64_own_tail_count(auto xv, auto j, auto e, auto ins, auto k) {
+  if (j >= e) {
+    return k;
+  } else if (al_eq(al_head(al_at(xv, j)), al_head(ins)) &&
+    al_is_pair(al_tail(al_tail(al_at(xv, j)))) &&
+    al_equal(al_tail(al_tail(al_at(xv, j))), al_tail(al_tail(ins)))) {
+    return xa_be_a64_own_tail_count(xv, al_fx_add(j, int64_t{1}), e, ins, al_fx_add(k, int64_t{1}));
+  } else {
+    return xa_be_a64_own_tail_count(xv, al_fx_add(j, int64_t{1}), e, ins, k);
+  }
+}
+
+/// Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+[[nodiscard]] AlVal xa_be_a64_own_imm_count(auto xv, auto j, auto e, auto ins, auto k) {
+  if (j >= e) {
+    return k;
+  } else if (al_eq(al_head(al_at(xv, j)), al_head(ins)) &&
+    al_is_pair(al_tail(al_tail(al_tail(al_at(xv, j))))) &&
+    al_equal(al_tail(al_tail(al_tail(al_at(xv, j)))), al_tail(al_tail(al_tail(ins))))) {
+    return xa_be_a64_own_imm_count(xv, al_fx_add(j, int64_t{1}), e, ins, al_fx_add(k, int64_t{1}));
+  } else {
+    return xa_be_a64_own_imm_count(xv, al_fx_add(j, int64_t{1}), e, ins, k);
+  }
+}
+
 /// Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
 [[nodiscard]] AlVal xa_be_a64_own_unused(auto i, auto lo, auto used, auto acc) {
   if (i <= lo) {
@@ -3154,14 +3197,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index among the non-empty `dv` of the instruction a new instruction `ins` was rewritten from: for a register
-/// move, the last writing its destination (a move a pass adds restores a register whose value the replaced code
-/// computed, such as a shrink-wrap restore of a renamed prefix temporary); else the last of the same opcode writing the
-/// same register (a forwarded reload); else the `nth`
-/// instruction of the same opcode (`nth`: the earlier new instructions of that opcode in the run; several fused
-/// computations keep their order), else the last of the same opcode (a fused computation keeps the opcode of the
-/// instruction computing its value; the moves around it are glue), else the last writing `ins`'s first destination
-/// register (a pair load of two loads, a fused move), else the first.
-[[nodiscard]] AlVal xa_be_a64_own_source(auto ins, auto iv, auto dv, auto nth) {
+/// move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
+/// tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
+/// tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+[[nodiscard]] AlVal xa_be_a64_own_source(auto ins, auto iv, auto dv, auto nth, auto nt, auto ni) {
   const auto ds = xa_be_a64_ev_dst_regs(ins);
   const auto kw = al_if(al_is_null(ds), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_own_last_writes(al_head(ds), iv, dv, al_len(dv)); });
   const auto kwn = [&]() -> AlVal {
@@ -3172,7 +3211,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_be_a64_own_last_nonmov_writes(al_head(ds), iv, dv, al_len(dv));
     }
   }();
-  const auto km0 = al_if(al_is_pair(al_tail(al_tail(ins))), [&]() { return xa_be_a64_own_same_tail(ins, iv, dv, al_len(dv)); }, [&]() { return int64_t{-1}; });
+  const auto km0a = al_if(al_is_pair(al_tail(al_tail(ins))), [&]() { return xa_be_a64_own_nth_same_tail(ins, iv, dv, int64_t{0}, nt); }, [&]() { return int64_t{-1}; });
+  const auto km0 = [&]() -> AlVal {
+    if (km0a >= int64_t{0}) {
+      return km0a;
+    } else if (al_is_pair(al_tail(al_tail(ins)))) {
+      return xa_be_a64_own_same_tail(ins, iv, dv, al_len(dv));
+    } else {
+      return int64_t{-1};
+    }
+  }();
   const auto km = [&]() -> AlVal {
     if (km0 >= int64_t{0}) {
       return km0;
@@ -3197,7 +3245,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_sym("eor-bm"),
         al_sym("tst-bm")
       )))) {
-      return xa_be_a64_own_same_imm(ins, iv, dv, al_len(dv));
+      const auto kia = xa_be_a64_own_nth_same_imm(ins, iv, dv, int64_t{0}, ni);
+      if (kia >= int64_t{0}) {
+        return kia;
+      } else {
+        return xa_be_a64_own_same_imm(ins, iv, dv, al_len(dv));
+      }
     } else {
       return int64_t{-1};
     }
@@ -3226,6 +3279,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+[[nodiscard]] AlVal xa_be_a64_own_nth_same_tail(auto ins, auto iv, auto dv, auto i, auto k) {
+  if ((k < int64_t{0}) || (i >= al_len(dv))) {
+    return int64_t{-1};
+  } else {
+    const auto prev = al_at(iv, al_at(dv, i));
+    if (!(al_eq(al_head(prev), al_head(ins)) &&
+      al_equal(al_tail(al_tail(prev)), al_tail(al_tail(ins))))) {
+      return xa_be_a64_own_nth_same_tail(ins, iv, dv, al_fx_add(i, int64_t{1}), k);
+    } else if (k == int64_t{0}) {
+      return al_at(dv, i);
+    } else {
+      return xa_be_a64_own_nth_same_tail(
+        ins,
+        iv,
+        dv,
+        al_fx_add(i, int64_t{1}),
+        al_fx_sub(k, int64_t{1})
+      );
+    }
+  }
+}
+
 /// Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
 [[nodiscard]] AlVal xa_be_a64_own_same_tail(auto ins, auto iv, auto dv, auto e) {
   if (e <= int64_t{0}) {
@@ -3237,6 +3313,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_at(dv, al_fx_sub(e, int64_t{1}));
     } else {
       return xa_be_a64_own_same_tail(ins, iv, dv, al_fx_sub(e, int64_t{1}));
+    }
+  }
+}
+
+/// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+[[nodiscard]] AlVal xa_be_a64_own_nth_same_imm(auto ins, auto iv, auto dv, auto i, auto k) {
+  if ((k < int64_t{0}) || (i >= al_len(dv))) {
+    return int64_t{-1};
+  } else {
+    const auto prev = al_at(iv, al_at(dv, i));
+    if (!(al_eq(al_head(prev), al_head(ins)) &&
+      al_is_pair(al_tail(al_tail(al_tail(prev)))) &&
+      al_equal(al_tail(al_tail(al_tail(prev))), al_tail(al_tail(al_tail(ins)))))) {
+      return xa_be_a64_own_nth_same_imm(ins, iv, dv, al_fx_add(i, int64_t{1}), k);
+    } else if (k == int64_t{0}) {
+      return al_at(dv, i);
+    } else {
+      return xa_be_a64_own_nth_same_imm(
+        ins,
+        iv,
+        dv,
+        al_fx_add(i, int64_t{1}),
+        al_fx_sub(k, int64_t{1})
+      );
     }
   }
 }

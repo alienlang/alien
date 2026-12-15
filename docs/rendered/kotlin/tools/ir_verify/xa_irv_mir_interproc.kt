@@ -3137,7 +3137,7 @@ fun xavA64BlkRegSrc(imap: List<Any?>, i: Long, r: Long, rem: Long, wantLbl: Bool
                 return xavI2(ins)
             }
             (!wantLbl && op == "movz" && fixnump(xavI2(ins)) != null && fixnump(xavI3(ins)) != null) -> {
-                return xavI2(ins) shl (16L * xavI3(ins))
+                return xavA64MovwK48("movz", xavI2(ins), xavI3(ins))
             }
             else -> {
                 return null

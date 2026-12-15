@@ -4142,7 +4142,12 @@ func xavA64GcFnFixVarsInsts(insts any, cand XaiStrIntMap, acc XaiStrSet) XaiStrS
 													},
 												),
 												func() any {
-													return xavA64GcInstHasFixFactP(alTail(alTail(alTail(it))))
+													return alOr(
+														xavA64GcLselFixP(dst, rhs, acc),
+														func() any {
+															return xavA64GcInstHasFixFactP(alTail(alTail(alTail(it))))
+														},
+													)
 												},
 											)
 										},
@@ -4201,10 +4206,10 @@ func xavA64GcFnFixVarsFp(blks any, cand XaiStrIntMap, jmap map[any]any, bad XaiS
 	}
 }
 
-// Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+// Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 // local
 func xavA64GcFnFixVarsBlks(blks any, cand XaiStrIntMap, acc XaiStrSet) XaiStrSet {
-	a1 := xavA64GcFnFixVarsBlksRaw(blks, cand, acc)
+	a1 := xavA64GcFnFixVarsBlksRaw(blks, cand, xavA64GcEntryFixGuards(blks, acc))
 	if (!(alTruthy(xavA64GcAnyNonentryBparamsP(blks, nil)))) {
 		a2 := xavA64GcFnFixVarsBlksRaw(blks, cand, a1)
 		if (alLen(a2) == alLen(a1)) {
@@ -6036,43 +6041,26 @@ func xavA64GcStepGpr(ins []any, st0 []any) []any {
 	cs := alAt(st0, 9)
 	pfix := alAt(st0, 14)
 	om := alAt(st0, 15)
-	if alEq(op, alSym("movz")) {
+	if (alEq(op, alSym("movz")) || alEq(op, alSym("movn"))) {
 		rd := xavI1(ins)
 		imm := xavI2(ins)
 		sh := xavI3(ins)
-		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(imm)) && alTruthy(fixnump(sh)))) {
+		if (!(alTruthy(fixnump(rd)) &&
+			alTruthy(fixnump(imm)) &&
+			alTruthy(fixnump(sh)) &&
+			(sh >= 0) &&
+			(sh <= 3))) {
 			return st0
 		} else {
-			v := alWrap(alShl(imm, alWrap((sh * 16))))
-			fx0 := ((v & 7) == 0)
+			v := xavA64MovwK48(op, imm, sh)
+			fx0 := func() any { if alEq(op, alSym("movz")) { return ((sh > 0) || ((imm & 7) == 0)) }; return ((sh == 0) && ((imm & 7) == 7)) }()
+			tagP := alOr(fx0, func() any { return alAnd(fixnump(v), func() any { return xavA64GcConstTagP(v) }) })
 			keepCi := ((!(rd == alAt(st0, 13))) && ((alAt(st0, 12) & xavBit(rd)) == 0))
 			return xavA64GcUpdGpr(
 				st0,
 				rd,
-				xavA64GcConstTagP(v),
-				(!alTruthy(fx0)),
-				fx0,
-				nil,
-				v,
-				func() any { if alTruthy(keepCi) { return alAt(st0, 12) }; return 0 }(),
-				func() any { if alTruthy(keepCi) { return alAt(st0, 13) }; return -2 }(),
-			)
-		}
-	} else if alEq(op, alSym("movn")) {
-		rd := xavI1(ins)
-		imm := xavI2(ins)
-		sh := xavI3(ins)
-		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(imm)) && alTruthy(fixnump(sh)))) {
-			return st0
-		} else {
-			v := (alWrap(alShl(imm, alWrap((sh * 16)))) ^ -1)
-			fx0 := ((v & 7) == 0)
-			keepCi := ((!(rd == alAt(st0, 13))) && ((alAt(st0, 12) & xavBit(rd)) == 0))
-			return xavA64GcUpdGpr(
-				st0,
-				rd,
-				xavA64GcConstTagP(v),
-				(!alTruthy(fx0)),
+				tagP,
+				alAnd(tagP, func() any { return (!alTruthy(fx0)) }),
 				fx0,
 				nil,
 				v,
@@ -6084,18 +6072,30 @@ func xavA64GcStepGpr(ins []any, st0 []any) []any {
 		rd := xavI1(ins)
 		imm := xavI2(ins)
 		sh0 := xavI3(ins)
-		if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(imm)) && alTruthy(fixnump(sh0)))) {
+		if (!(alTruthy(fixnump(rd)) &&
+			alTruthy(fixnump(imm)) &&
+			alTruthy(fixnump(sh0)) &&
+			(sh0 >= 0) &&
+			(sh0 <= 3))) {
 			return st0
 		} else {
-			sh := alWrap((sh0 * 16))
-			v := func() any { if alHas(cs, rd) { return ((alGet(cs, rd) & (alWrap(alShl(65535, sh)) ^ -1)) | alWrap(alShl(imm, sh))) }; return nil }()
-			fx0 := alAnd(fixnump(v), func() any { return ((v & 7) == 0) })
+			v := func() any { if alHas(cs, rd) { return xavA64MovkK48(alGet(cs, rd), imm, sh0) }; return nil }()
+			fx0 := func() any {
+				if alTruthy(fixnump(v)) {
+					return ((v & 7) == 0)
+				} else if (sh0 > 0) {
+					return xavA64GcRegPfixP(rd, pfix)
+				} else {
+					return nil
+				}
+			}()
+			tagP := alOr(fx0, func() any { return alAnd(fixnump(v), func() any { return xavA64GcConstTagP(v) }) })
 			keepCi := ((!(rd == alAt(st0, 13))) && ((alAt(st0, 12) & xavBit(rd)) == 0))
 			return xavA64GcUpdGpr(
 				st0,
 				rd,
-				alAnd(fixnump(v), func() any { return xavA64GcConstTagP(v) }),
-				alAnd(fixnump(v), func() any { return (!alTruthy(fx0)) }),
+				tagP,
+				alAnd(tagP, func() any { return (!alTruthy(fx0)) }),
 				fx0,
 				nil,
 				v,

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -419,7 +419,20 @@ def xav_a64_csp_const(v: list[Any], i: int, k: int, r: int, acc: int) -> int:
         return acc
     else:
         ins = al_at(v, i)
-        return xav_a64_csp_const(v, al_wrap((i + 1)), k, r, (al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63))) if (al_eq(head(ins), sym("movz")) and al_equal(xav_i1(ins), r)) else ((al_wrap((acc - (acc & al_wrap((65535 << (al_wrap((16 * xav_i3(ins))) & 63)))))) | al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))) if (al_eq(head(ins), sym("movk")) and al_equal(xav_i1(ins), r) and (acc >= 0)) else (-1 if (not al_num_eq((xav_a64_gpr_write_mask(ins) & xav_bit(r)), 0)) else acc))))
+        return xav_a64_csp_const(v, al_wrap((i + 1)), k, r, ((
+            lambda nv:
+                (nv if (al_truthy(fixnump(nv)) and (nv >= 0)) else -1)
+        )(xav_a64_movw_k48(sym("movz"), xav_i2(ins), xav_i3(ins))) if (al_eq(head(ins), sym("movz")) and
+            al_equal(xav_i1(ins), r) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            al_truthy(fixnump(xav_i3(ins)))) else ((
+            lambda nv:
+                (nv if (al_truthy(fixnump(nv)) and (nv >= 0)) else -1)
+        )(xav_a64_movk_k48(acc, xav_i2(ins), xav_i3(ins))) if (al_eq(head(ins), sym("movk")) and
+            al_equal(xav_i1(ins), r) and
+            (acc >= 0) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            al_truthy(fixnump(xav_i3(ins)))) else (-1 if (not al_num_eq((xav_a64_gpr_write_mask(ins) & xav_bit(r)), 0)) else acc))))
 
 # First index of the frame push `(stp-pre 29 30 31 -2)` in v[i, n), or -1.
 # local
@@ -533,17 +546,22 @@ def xav_a64_csp_kb_step(ins: list[Any], kb: Any) -> Any:
     wm = xav_a64_gpr_write_mask(ins)
     old = (xav_a64_csp_alist(d, kb) if al_truthy(fixnump(d)) else None)
     kb1 = xav_a64_csp_xb_drop_mask(kb, wm)
-    if al_eq(op, sym("movz")):
-        return cons(cons(d, al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))), kb1)
-    elif (al_eq(op, sym("movk")) and pairp(old)):
-        acc = tail(old)
-        return cons(
-            cons(
-                d,
-                (al_wrap((acc - (acc & al_wrap((65535 << (al_wrap((16 * xav_i3(ins))) & 63)))))) | al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63))))
-            ),
-            kb1
-        )
+    if (al_eq(op, sym("movz")) and al_truthy(fixnump(xav_i2(ins))) and al_truthy(fixnump(xav_i3(ins)))):
+        nv = xav_a64_movw_k48(sym("movz"), xav_i2(ins), xav_i3(ins))
+        if al_truthy(fixnump(nv)):
+            return cons(cons(d, nv), kb1)
+        else:
+            return kb1
+    elif (al_eq(op, sym("movk")) and
+        pairp(old) and
+        al_truthy(fixnump(tail(old))) and
+        al_truthy(fixnump(xav_i2(ins))) and
+        al_truthy(fixnump(xav_i3(ins)))):
+        nv = xav_a64_movk_k48(tail(old), xav_i2(ins), xav_i3(ins))
+        if al_truthy(fixnump(nv)):
+            return cons(cons(d, nv), kb1)
+        else:
+            return kb1
     else:
         return kb1
 
@@ -2468,6 +2486,52 @@ def xav_a64_csp_step_csop(op: str, st: list[Any], ins: list[Any], d: Any, j: int
     else:
         return xav_a64_csp_step_mem(st, ins, j, cx)
 
+# Token after `movz`/`movn` (`op`, 16-bit `imm`, halfword `hw`): exact signed 48-bit `(k . v)`, `tag0` for a wider
+# fixnum (low 3 bits clear), else fresh `fr`.
+# local
+def xav_a64_csp_movw_tok(op, imm, hw, fr):
+    if (not (al_truthy(fixnump(imm)) and al_truthy(fixnump(hw)) and (hw >= 0) and (hw <= 3))):
+        return fr
+    else:
+        nv = xav_a64_movw_k48(op, imm, hw)
+        if al_truthy(fixnump(nv)):
+            return cons(sym("k"), nv)
+        elif al_truthy((
+            (al_bool((hw > 0)) or al_bool(al_num_eq((imm & 7), 0)))
+            if al_eq(op, sym("movz"))
+            else (al_bool(al_num_eq(hw, 0)) and al_bool(al_num_eq((imm & 7), 7)))
+        )):
+            return sym("tag0")
+        else:
+            return fr
+
+# Token after `movk` (`imm`, halfword `hw`) on prior token `c`: updates exact signed 48-bit `(k . v)`, keeps `tag0`
+# when upper halfwords (`hw > 0`) preserve low-3-bit zero provenance, keeps frame/TC/pointer taint, else `fr`.
+# local
+def xav_a64_csp_movk_tok(c, imm, hw, cx: list[Any], fr):
+    if (pairp(c) and
+        al_eq(head(c), sym("k")) and
+        al_truthy(fixnump(tail(c))) and
+        al_truthy(fixnump(imm)) and
+        al_truthy(fixnump(hw))):
+        nv = xav_a64_movk_k48(tail(c), imm, hw)
+        if al_truthy(fixnump(nv)):
+            return cons(sym("k"), nv)
+        elif ((hw > 0) and (hw <= 3) and al_num_eq((tail(c) & 7), 0)):
+            return sym("tag0")
+        else:
+            return fr
+    elif (al_eq(c, sym("tag0")) and al_truthy(fixnump(hw)) and (hw > 0) and (hw <= 3)):
+        return sym("tag0")
+    elif al_truthy(xav_a64_csp_frame_tok_p(c)):
+        return sym("fpu")
+    elif al_truthy(xav_a64_csp_tc_tok_p(c)):
+        return sym("tcu")
+    elif al_truthy(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6))):
+        return cons(sym("dp"), tail(fr))
+    else:
+        return fr
+
 # State after instruction `ins` at `j` (`cx` = `(vec defs calls vt nn names raw)`: def anchors `j -> ((name . slot)
 # ...)`, call facts `j -> (g f sp-p)`, fresh-word names of xav-a64-csp-move-names, the raw roots of each safepoint call,
 # xav-a64-csp-raw-roots), before its def anchors are applied (xav-a64-csp-step).
@@ -2554,10 +2618,8 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
             return xav_a64_csp_gset(st, d, sym("gcok"))
         else:
             return xav_a64_csp_step_mem(st, ins, j, cx)
-    elif al_equal(__xar_case_k, sym("movz")):
-        return xav_a64_csp_gset(st, d, cons(sym("k"), al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))))
-    elif al_equal(__xar_case_k, sym("movn")):
-        return xav_a64_csp_gset(st, d, cons(sym("k"), al_wrap((-1 - al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))))))
+    elif al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movn")):
+        return xav_a64_csp_gset(st, d, xav_a64_csp_movw_tok(op, xav_i2(ins), xav_i3(ins), fr))
     elif al_equal(__xar_case_k, sym("ubfm")):
         c = xav_a64_csp_gtok(st, xav_i2(ins), None)
         if ((not al_truthy(xav_a64_csp_frame_tok_p(c))) and
@@ -2679,11 +2741,7 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
         else:
             return s1
     elif al_equal(__xar_case_k, sym("movk")):
-        c = xav_a64_csp_gtok(st, d, None)
-        return xav_a64_csp_gset(st, d, (cons(
-            sym("k"),
-            (al_wrap((tail(c) - (tail(c) & al_wrap((65535 << (al_wrap((16 * xav_i3(ins))) & 63)))))) | al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63))))
-        ) if (pairp(c) and al_eq(head(c), sym("k"))) else (sym("fpu") if al_truthy(xav_a64_csp_frame_tok_p(c)) else (sym("tcu") if al_truthy(xav_a64_csp_tc_tok_p(c)) else (cons(sym("dp"), tail(fr)) if al_truthy(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6))) else fr)))))
+        return xav_a64_csp_gset(st, d, xav_a64_csp_movk_tok(xav_a64_csp_gtok(st, d, None), xav_i2(ins), xav_i3(ins), cx, fr))
     elif al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("v-mov")):
         return map_put(st, al_wrap((32 + d)), al_at(st, al_wrap((32 + xav_i2(ins)))))
     elif al_equal(__xar_case_k, sym("fmov-xd")):

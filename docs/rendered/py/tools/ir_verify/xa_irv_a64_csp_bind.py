@@ -1815,7 +1815,10 @@ def xav_a64_csp_entry_fix_names(af: list[Any], eqv: dict[Any, Any], bid: int, fu
                 v = xav_a64_csp_fix_guard_var(b, cn, "l.ne")
                 return xav_a64_csp_entry_fix_names(af, eqv, t1, al_wrap((fuel - 1)), (map_put(m, xav_a64_csp_root(eqv, v, 16), sym("tag0")) if stringp(v) else m))
             else:
-                return m
+                if al_num_eq(bid, 0):
+                    return xav_a64_csp_entry_fix_ptw(af, eqv, m)
+                else:
+                    return m
         else:
             return m
 
@@ -2581,7 +2584,11 @@ def xav_a64_csp_bad_sel_clob(o1: list[Any], r0: list[Any], v: list[Any], cfg: li
 def xav_a64_csp_const_word(pi: list[Any]) -> Any:
     if (al_equal(nth(1, pi), "h.const") and pairp(nth(2, pi))):
         arg = nth(0, nth(2, pi))
-        if (pairp(arg) and al_equal(xav_a64_csp_head(arg), "i") and al_truthy(fixnump(nth(1, arg)))):
+        if (pairp(arg) and
+            al_equal(xav_a64_csp_head(arg), "i") and
+            al_truthy(fixnump(nth(1, arg))) and
+            (nth(1, arg) >= -35184372088832) and
+            (nth(1, arg) <= 35184372088831)):
             return al_wrap((nth(1, arg) << 3))
         elif (arg is None):
             return 7

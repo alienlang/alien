@@ -2279,7 +2279,11 @@ func xavA64CspEntryFixNames(af []any, eqv map[any]any, bid int64, fuel int64, m 
 					func() any { if stringp(v) { return alPut(m, xavA64CspRoot(eqv, v, 16), alSym("tag0")) }; return m }(),
 				)
 			} else {
-				return m
+				if (bid == 0) {
+					return xavA64CspEntryFixPtw(af, eqv, m)
+				} else {
+					return m
+				}
 			}
 		} else {
 			return m
@@ -3157,7 +3161,11 @@ func xavA64CspBadSelClob(o1 []any, r0 []any, v []any, cfg []any, p int64, ch []a
 func xavA64CspConstWord(pi []any) any {
 	if (alEqual(nth(1, pi), "h.const") && pairp(nth(2, pi))) {
 		arg := nth(0, nth(2, pi))
-		if (pairp(arg) && alEqual(xavA64CspHead(arg), "i") && alTruthy(fixnump(nth(1, arg)))) {
+		if (pairp(arg) &&
+			alEqual(xavA64CspHead(arg), "i") &&
+			alTruthy(fixnump(nth(1, arg))) &&
+			(nth(1, arg) >= -35184372088832) &&
+			(nth(1, arg) <= 35184372088831)) {
 			return alWrap(alShl(nth(1, arg), 3))
 		} else if (arg == nil) {
 			return 7

@@ -2688,7 +2688,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_if(al_is_str(v), [&]() { return al_put(m, xav_a64_csp_root(eqv, v, int64_t{16}), al_sym("tag0")); }, [&]() { return m; })
         );
       } else {
-        return m;
+        if (bid == int64_t{0}) {
+          return xav_a64_csp_entry_fix_ptw(af, eqv, m);
+        } else {
+          return m;
+        }
       }
     } else {
       return m;
@@ -3616,7 +3620,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto arg = al_nth(int64_t{0}, al_nth(int64_t{2}, pi));
     if (al_is_pair(arg) &&
       al_equal(xav_a64_csp_head(arg), "i") &&
-      al_truthy(fixnump(al_nth(int64_t{1}, arg)))) {
+      al_truthy(fixnump(al_nth(int64_t{1}, arg))) &&
+      (al_nth(int64_t{1}, arg) >= int64_t{-35184372088832LL}) &&
+      (al_nth(int64_t{1}, arg) <= int64_t{35184372088831LL})) {
       return al_shl(al_nth(int64_t{1}, arg), int64_t{3});
     } else if (al_is_null(arg)) {
       return int64_t{7};

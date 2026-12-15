@@ -4136,13 +4136,12 @@ pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
     } else {
         xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2))))
     };
-    xa_air_opt_l_o2_post_pre(
-        if al_truthy(&(wasm_p)) {
-            f3
-        } else {
-            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f3))
-        }
-    )
+    let f4 = xa_air_opt_l_o2_post_pre(f3);
+    if al_truthy(&(wasm_p)) {
+        f4
+    } else {
+        xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f4))
+    }
 }
 
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {

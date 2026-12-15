@@ -3146,8 +3146,9 @@ func xaBeA64PeepHasMvStoreP(xs any) any {
 	}
 }
 
-// Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-// Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+// Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+// Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+// prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 // local
 func xaBeA64PeepEpiMvPref(rem any) any {
 	s0 := alHead(rem)
@@ -3158,12 +3159,12 @@ func xaBeA64PeepEpiMvPref(rem any) any {
 		(alEqual(alHead(r1), []any{alSym("ldr-x"), 16, 29, 0}) ||
 			alEqual(alHead(r1), []any{alSym("ldur-x"), 16, 29, 0})))
 	r2 := func() any { if alTruthy(hasLdr) { return alTail(r1) }; return r1 }()
-	hasCnt := (pairp(r2) &&
+	hasCnt0 := (pairp(r2) &&
 		(alEqual(alHead(r2), []any{alSym("str-x"), 16, 28, 216}) ||
 			alEqual(alHead(r2), []any{alSym("stur-x"), 16, 28, 216})))
-	r3 := func() any { if alTruthy(hasCnt) { return alTail(r2) }; return r2 }()
+	r3 := func() any { if alTruthy(hasCnt0) { return alTail(r2) }; return r2 }()
 	hasMov := alAnd(
-		hasCnt,
+		hasCnt0,
 		func() any {
 			return (pairp(r3) &&
 				alEq(alHead(alHead(r3)), alSym("movz")) &&
@@ -3171,12 +3172,17 @@ func xaBeA64PeepEpiMvPref(rem any) any {
 				alEqual(nth(3, alHead(r3)), 0))
 		},
 	)
-	p0 := []any{s0}
-	p1 := func() any { if alTruthy(hasLdr) { return alCons(alHead(r1), p0) }; return p0 }()
-	p2 := func() any { if alTruthy(hasCnt) { return alCons(alHead(r2), p1) }; return p1 }()
-	p3 := func() any { if alTruthy(hasMov) { return alCons(alHead(r3), p2) }; return p2 }()
-	n := alWrap((1 + alWrap((func() any { if alTruthy(hasLdr) { return 1 }; return 0 }() + alWrap((func() any { if alTruthy(hasCnt) { return 1 }; return 0 }() + func() any { if alTruthy(hasMov) { return 1 }; return 0 }()))))))
-	return alCons(n, p3)
+	hasCnt := hasMov
+	if ((alEqual(r, 16) || alEqual(r, 17)) && (!alTruthy(hasLdr))) {
+		return nil
+	} else {
+		p0 := []any{s0}
+		p1 := func() any { if alTruthy(hasLdr) { return alCons(alHead(r1), p0) }; return p0 }()
+		p2 := func() any { if alTruthy(hasCnt) { return alCons(alHead(r2), p1) }; return p1 }()
+		p3 := func() any { if alTruthy(hasMov) { return alCons(alHead(r3), p2) }; return p2 }()
+		n := alWrap((1 + alWrap((func() any { if alTruthy(hasLdr) { return 1 }; return 0 }() + alWrap((func() any { if alTruthy(hasCnt) { return 1 }; return 0 }() + func() any { if alTruthy(hasMov) { return 1 }; return 0 }()))))))
+		return alCons(n, p3)
+	}
 }
 
 // Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
@@ -3204,7 +3210,11 @@ func xaBeA64PeepEpiMatch(term any, revPref any, hasMv any) any {
 			return nil
 		} else if alTruthy(isMvPub) {
 			mv := xaBeA64PeepEpiMvPref(rem)
-			return []any{alWrap((n + alHead(mv))), nil, alCons(term, xaAppendFast(alTail(mv), core))}
+			if (mv == nil) {
+				return []any{n, nil, alCons(term, core)}
+			} else {
+				return []any{alWrap((n + alHead(mv))), nil, alCons(term, xaAppendFast(alTail(mv), core))}
+			}
 		} else {
 			return []any{n, hasClr, alCons(term, core)}
 		}

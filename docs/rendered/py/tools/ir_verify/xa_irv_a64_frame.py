@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2101,6 +2101,42 @@ def xav_a64_movw_hi(op, imm: int, hw: int) -> int:
     else:
         return w
 
+# Exact signed 48-bit constant (`[-2^48, 2^48 - 1]`) written by `movz`/`movn` (`imm` in 0..65535, `hw` in 0..3),
+# or nil when bits 48..63 are neither all-0 nor all-1 (preventing 61-bit `fxshl` wrap on `hw = 3`).
+def xav_a64_movw_k48(op, imm: int, hw: int) -> int | None:
+    if (not ((imm >= 0) and (imm <= 65535) and (hw >= 0) and (hw <= 3))):
+        return None
+    else:
+        lo = xav_a64_movw_lo(op, imm, hw)
+        hi = xav_a64_movw_hi(op, imm, hw)
+        if al_num_eq(hi, 0):
+            return lo
+        elif al_num_eq(hi, 65535):
+            return al_wrap((lo - 281474976710656))
+        else:
+            return None
+
+# Exact signed 48-bit constant after `movk` (`imm` in 0..65535, `hw` in 0..3) onto prior `k48` value `old`, or nil
+# when the resulting 64-bit word leaves `[-2^48, 2^48 - 1]` (preventing 61-bit `fxshl` wrap on `hw = 3`).
+def xav_a64_movk_k48(old: int, imm: int, hw: int) -> int | None:
+    if (not (al_truthy(xav_a64_k48_p(old)) and (imm >= 0) and (imm <= 65535) and (hw >= 0) and (hw <= 3))):
+        return None
+    else:
+        lo0 = (old & 281474976710655)
+        if (hw <= 2):
+            sh = al_wrap((hw * 16))
+            lo = ((lo0 & (al_wrap((65535 << (sh & 63))) ^ 281474976710655)) | al_wrap((imm << (sh & 63))))
+            if (old < 0):
+                return al_wrap((lo - 281474976710656))
+            else:
+                return lo
+        elif al_num_eq(imm, 0):
+            return lo0
+        elif al_num_eq(imm, 65535):
+            return al_wrap((lo0 - 281474976710656))
+        else:
+            return None
+
 # True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
 # tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
 # local
@@ -2238,4 +2274,250 @@ def xav_a64_rmv_tail_err(tgt, rmv_m: XaiStrIntMap, ret_m: int, fn_name: str, idx
         return ""
     else:
         return (fn_name + "@" + str(idx) + ": raw-mv function tail-transfers to target " + str(tgt) + " that does not return all required GPR lanes")
+
+# True when AIR-L operand `a` is a proven tagged fixnum for `l.select` (`(i 0)` or an SSA var already in `acc`).
+# local
+def xav_a64_gc_lsel_arm_fix_p(a, acc: XaiStrSet) -> bool:
+    return (
+        True
+        if (pairp(a) and al_equal(xav_air_id(head(a)), "i") and pairp(tail(a)) and al_equal(nth(1, a), 0))
+        else (lambda sn: (stringp(sn) and al_bool((sn in acc))))(xav_air_id(a))
+    )
+
+# True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums.
+def xav_a64_gc_lsel_fix_p(dst, rhs, acc: XaiStrSet) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xav_a64_gc_lsel_arm_fix_p(nth(3, rhs), acc)
+                                if al_truthy(xav_a64_gc_lsel_arm_fix_p(nth(2, rhs), acc))
+                                else None
+                            )
+                            if al_num_eq(xav_list_len(rhs), 4)
+                            else None
+                        )
+                        if al_equal(xav_air_id(head(rhs)), "l.select")
+                        else None
+                    )
+                    if pairp(rhs)
+                    else None
+                )
+                if al_equal(xav_air_id(nth(1, dst)), "val")
+                else None
+            )
+            if pairp(tail(dst))
+            else None
+        )
+        if pairp(dst)
+        else None
+    )
+
+# True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause.
+# local
+def xav_a64_gc_any_handler_p(blks) -> bool:
+    if (not pairp(blks)):
+        return None
+    elif al_truthy((
+        lambda b:
+            (
+                lambda body:
+                    (
+                        (
+                            (
+                                xav_a64_gc_attrs_has_p(tail(head(body)), "handler")
+                                if al_equal(xav_air_id(head(head(body))), "attrs")
+                                else None
+                            )
+                            if pairp(head(body))
+                            else None
+                        )
+                        if pairp(body)
+                        else None
+                    )
+            )((
+                    tail(tail(tail(b)))
+                    if (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4))
+                    else None
+                ))
+    )(head(blks))):
+        return True
+    else:
+        return xav_a64_gc_any_handler_p(tail(blks))
+
+# Build `(values entry-name bmap pred-cnt)` across AIR-L `blks` (counting incoming terminator/operand edges per block).
+# local
+def xav_a64_gc_entry_cfg(blks, entry, bm: dict[Any, Any], pc: XaiStrIntMap) -> tuple[Any, dict[Any, Any], XaiStrIntMap]:
+    if (not pairp(blks)):
+        return (entry, bm, pc)
+    else:
+        b = head(blks)
+        if (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4)):
+            bn = xav_air_id(nth(1, b))
+            body = tail(tail(tail(b)))
+            tm = xav_a64_gc_last_elem(body)
+            pc1 = xav_a64_gc_inc_refs(xav_a64_gc_bparam_term_edges(tm), pc)
+            return xav_a64_gc_entry_cfg(tail(blks), (bn if (entry is None) else entry), (map_put(bm, bn, b) if stringp(bn) else bm), pc1)
+        else:
+            return xav_a64_gc_entry_cfg(tail(blks), entry, bm, pc)
+
+# Increment incoming-edge counts in `pc` for each `(bname . args)` edge in `refs`.
+# local
+def xav_a64_gc_inc_refs(refs: list[Any], pc: XaiStrIntMap) -> XaiStrIntMap:
+    if (refs is None):
+        return pc
+    else:
+        bn = head(head(refs))
+        return xav_a64_gc_inc_refs(tail(refs), (map_put(pc, bn, al_wrap((al_map_get_or(pc, bn, 0) + 1))) if stringp(bn) else pc))
+
+# True when block `bn` in `bm` is a pure trap block with zero instructions before `(trap ...)`.
+# local
+def xav_a64_gc_pure_trap_p(bm: dict[Any, Any], bn: str) -> bool:
+    b = al_map_get_or(bm, bn, None)
+    if (not (pairp(b) and (xav_list_len(b) >= 4))):
+        return None
+    else:
+        body0 = tail(tail(tail(b)))
+        body = (
+            tail(body0)
+            if (pairp(body0) and pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs"))
+            else body0
+        )
+        return (
+            pairp(body) and
+            (
+                al_bool((tail(body) is None)) and
+                (pairp(head(body)) and al_equal(xav_air_id(head(head(body))), "trap"))
+            )
+        )
+
+# True when block body `insts` (excluding its terminator) contains no calls or catch-enter ops.
+# local
+def xav_a64_gc_guard_body_pure_p(insts) -> bool:
+    if ((not pairp(insts)) or (tail(insts) is None)):
+        return True
+    else:
+        it = head(insts)
+        rhs = (
+            nth(2, it)
+            if (pairp(it) and al_equal(xav_air_id(head(it)), "=") and (xav_list_len(it) >= 3))
+            else it
+        )
+        op = (xav_air_id(head(rhs)) if pairp(rhs) else "")
+        if (al_equal(op, "call") or
+            al_equal(op, "call.u") or
+            al_equal(op, "call.clo") or
+            al_equal(op, "call.rt") or
+            al_equal(op, "h.catch.enter") or
+            al_equal(op, "l.catch.enter")):
+            return None
+        else:
+            return xav_a64_gc_guard_body_pure_p(tail(insts))
+
+# Extract the plain block name of a zero-argument `br` target `ref` (`bname` or `(bname)`), else nil.
+# local
+def xav_a64_gc_plain_bref(ref) -> Any:
+    if pairp(ref):
+        if (tail(ref) is None):
+            return xav_air_id(head(ref))
+        else:
+            return None
+    else:
+        return xav_air_id(ref)
+
+# Match `(= (cond-nm b1) (want-op (l.and (l.val.bits V) (i 7)) (i 0)))` in `defs`, returning SSA var `V` or nil.
+# local
+def xav_a64_gc_match_fix_guard(defs: dict[Any, Any], cond_nm: str, want_op: str) -> Any:
+    p1 = al_map_get_or(defs, cond_nm, None)
+    if (not (pairp(p1) and al_equal(xav_air_id(head(p1)), want_op) and al_num_eq(xav_list_len(p1), 3))):
+        return None
+    else:
+        a1 = nth(1, p1)
+        a2 = nth(2, p1)
+        mnm = (xav_air_id(a1) if (pairp(a2) and al_equal(xav_air_id(head(a2)), "i") and al_equal(nth(1, a2), 0)) else (xav_air_id(a2) if (pairp(a1) and al_equal(xav_air_id(head(a1)), "i") and al_equal(nth(1, a1), 0)) else None))
+        p2 = (al_map_get_or(defs, mnm, None) if stringp(mnm) else None)
+        if (not (pairp(p2) and al_equal(xav_air_id(head(p2)), "l.and") and al_num_eq(xav_list_len(p2), 3))):
+            return None
+        else:
+            b1 = nth(1, p2)
+            b2 = nth(2, p2)
+            bnm = (xav_air_id(b1) if (pairp(b2) and al_equal(xav_air_id(head(b2)), "i") and al_equal(nth(1, b2), 7)) else (xav_air_id(b2) if (pairp(b1) and al_equal(xav_air_id(head(b1)), "i") and al_equal(nth(1, b1), 7)) else None))
+            p3 = (al_map_get_or(defs, bnm, None) if stringp(bnm) else None)
+            if (pairp(p3) and al_equal(xav_air_id(head(p3)), "l.val.bits") and al_num_eq(xav_list_len(p3), 2)):
+                return xav_air_id(nth(1, p3))
+            else:
+                return None
+
+# Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`.
+# local
+def xav_a64_gc_blk_defs(insts, m: dict[Any, Any]) -> dict[Any, Any]:
+    if ((not pairp(insts)) or (tail(insts) is None)):
+        return m
+    else:
+        it = head(insts)
+        m1 = (
+            (lambda dnm: (map_put(m, dnm, nth(2, it)) if stringp(dnm) else m))(xav_air_id(head(nth(1, it))))
+            if (pairp(it) and
+                al_equal(xav_air_id(head(it)), "=") and
+                (xav_list_len(it) >= 3) and
+                pairp(nth(1, it)) and
+                (not pairp(head(nth(1, it)))))
+            else m
+        )
+        return xav_a64_gc_blk_defs(tail(insts), m1)
+
+# Walk the straight-line single-predecessor entry trap-guard chain from `bn`, adding guarded fixnum vars to `acc`.
+# local
+def xav_a64_gc_entry_guards_loop(bm: dict[Any, Any], pc: XaiStrIntMap, bn, vis: XaiStrSet, fuel: int, acc: XaiStrSet) -> XaiStrSet:
+    if ((fuel <= 0) or (not stringp(bn)) or (bn in vis) or (not (bn in bm))):
+        return acc
+    else:
+        b = bm.get(bn)
+        body0 = tail(tail(tail(b)))
+        body = (
+            tail(body0)
+            if (pairp(body0) and pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs"))
+            else body0
+        )
+        tm = xav_a64_gc_last_elem(body)
+        if (not (al_truthy(xav_a64_gc_guard_body_pure_p(body)) and
+            pairp(tm) and
+            al_equal(xav_air_id(head(tm)), "br") and
+            al_num_eq(xav_list_len(tm), 4))):
+            return acc
+        else:
+            cn = xav_air_id(nth(1, tm))
+            t0 = xav_a64_gc_plain_bref(nth(2, tm))
+            t1 = xav_a64_gc_plain_bref(nth(3, tm))
+            tr0 = (xav_a64_gc_pure_trap_p(bm, t0) if stringp(t0) else None)
+            tr1 = (xav_a64_gc_pure_trap_p(bm, t1) if stringp(t1) else None)
+            defs = (xav_a64_gc_blk_defs(body, {}) if (stringp(cn) and (al_truthy(tr0) or al_truthy(tr1))) else {})
+            if (al_truthy(tr1) and
+                (not al_truthy(tr0)) and
+                stringp(t0) and
+                al_num_eq(al_map_get_or(pc, t0, 0), 1)):
+                v = (xav_a64_gc_match_fix_guard(defs, cn, "l.eq") if stringp(cn) else None)
+                return xav_a64_gc_entry_guards_loop(bm, pc, t0, map_put(vis, bn, True), al_wrap((fuel - 1)), (map_put(acc, v, True) if stringp(v) else acc))
+            elif (al_truthy(tr0) and
+                (not al_truthy(tr1)) and
+                stringp(t1) and
+                al_num_eq(al_map_get_or(pc, t1, 0), 1)):
+                v = (xav_a64_gc_match_fix_guard(defs, cn, "l.ne") if stringp(cn) else None)
+                return xav_a64_gc_entry_guards_loop(bm, pc, t1, map_put(vis, bn, True), al_wrap((fuel - 1)), (map_put(acc, v, True) if stringp(v) else acc))
+            else:
+                return acc
+
+# Add entry-dominating fixnum trap-guard variables of AIR-L `blks` into `acc` (skipped when any `handler` block exists).
+def xav_a64_gc_entry_fix_guards(blks, acc: XaiStrSet) -> XaiStrSet:
+    if ((not pairp(blks)) or al_truthy(xav_a64_gc_any_handler_p(blks))):
+        return acc
+    else:
+        entry, bm, pc = xav_a64_gc_entry_cfg(blks, None, {}, {})
+        if (stringp(entry) and al_num_eq(al_map_get_or(pc, entry, 0), 0)):
+            return xav_a64_gc_entry_guards_loop(bm, pc, entry, {}, 16, acc)
+        else:
+            return acc
 

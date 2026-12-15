@@ -3057,7 +3057,10 @@ fn xav_a64_gc_fn_fix_vars_insts(insts: Val, cand: XaiStrIntMap, acc: XaiStrSet) 
                                     } else {
                                         None
                                     },
-                                    || xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
+                                    || al_or(
+                                        xav_a64_gc_lsel_fix_p(dst, rhs, acc),
+                                        || xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
+                                    )
                                 )
                             }
                         }
@@ -3108,10 +3111,10 @@ fn xav_a64_gc_fn_fix_vars_fp(blks: Val, cand: XaiStrIntMap, jmap: HashMap<Val, V
     }
 }
 
-/// Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+/// Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 // local
 fn xav_a64_gc_fn_fix_vars_blks(blks: Val, cand: XaiStrIntMap, acc: XaiStrSet) -> XaiStrSet {
-    let a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, acc);
+    let a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, xav_a64_gc_entry_fix_guards(blks, acc));
     if (!(al_truthy(&(xav_a64_gc_any_nonentry_bparams_p(blks, None))))) {
         let a2 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, a1);
         if (a2.len() == a1.len()) {
@@ -4746,46 +4749,51 @@ fn xav_a64_gc_step_gpr(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
     let cs = al_at(st0, 9);
     let pfix = al_at(st0, 14);
     let om = al_at(st0, 15);
-    if al_eq(op, sym("movz")) {
+    if (al_eq(op, sym("movz")) || al_eq(op, sym("movn"))) {
         let rd = xav_i1(ins);
         let imm = xav_i2(ins);
         let sh = xav_i3(ins);
-        if (!(al_truthy(&(fixnump(rd))) && al_truthy(&(fixnump(imm))) && al_truthy(&(fixnump(sh))))) {
+        if (!(al_truthy(&(fixnump(rd))) &&
+            al_truthy(&(fixnump(imm))) &&
+            al_truthy(&(fixnump(sh))) &&
+            (sh >= 0) &&
+            (sh <= 3))) {
             st0
         } else {
-            let v = al_wrap((imm << (al_wrap((sh * 16)) & 63)));
-            let fx0 = ((v & 7) == 0);
+            let v = xav_a64_movw_k48(op, imm, sh);
+            let fx0 = if al_eq(op, sym("movz")) {
+                ((sh > 0) || ((imm & 7) == 0))
+            } else {
+                ((sh == 0) && ((imm & 7) == 7))
+            };
+            let tag_p = if al_truthy(&(fx0)) {
+                fx0
+            } else {
+                (if al_truthy(&(fixnump(v))) { xav_a64_gc_const_tag_p(v) } else { None })
+            };
             let keep_ci = ((!(rd == al_at(st0, 13))) && ((al_at(st0, 12) & xav_bit(rd)) == 0));
-            xav_a64_gc_upd_gpr(st0, rd, xav_a64_gc_const_tag_p(v), (!al_truthy(&(fx0))), fx0, None, v, (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 }), (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 }))
-        }
-    } else if al_eq(op, sym("movn")) {
-        let rd = xav_i1(ins);
-        let imm = xav_i2(ins);
-        let sh = xav_i3(ins);
-        if (!(al_truthy(&(fixnump(rd))) && al_truthy(&(fixnump(imm))) && al_truthy(&(fixnump(sh))))) {
-            st0
-        } else {
-            let v = (al_wrap((imm << (al_wrap((sh * 16)) & 63))) ^ -1);
-            let fx0 = ((v & 7) == 0);
-            let keep_ci = ((!(rd == al_at(st0, 13))) && ((al_at(st0, 12) & xav_bit(rd)) == 0));
-            xav_a64_gc_upd_gpr(st0, rd, xav_a64_gc_const_tag_p(v), (!al_truthy(&(fx0))), fx0, None, v, (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 }), (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 }))
+            xav_a64_gc_upd_gpr(st0, rd, tag_p, (if al_truthy(&(tag_p)) { (!al_truthy(&(fx0))) } else { None }), fx0, None, v, (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 }), (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 }))
         }
     } else if al_eq(op, sym("movk")) {
         let rd = xav_i1(ins);
         let imm = xav_i2(ins);
         let sh0 = xav_i3(ins);
-        if (!(al_truthy(&(fixnump(rd))) && al_truthy(&(fixnump(imm))) && al_truthy(&(fixnump(sh0))))) {
+        if (!(al_truthy(&(fixnump(rd))) &&
+            al_truthy(&(fixnump(imm))) &&
+            al_truthy(&(fixnump(sh0))) &&
+            (sh0 >= 0) &&
+            (sh0 <= 3))) {
             st0
         } else {
-            let sh = al_wrap((sh0 * 16));
-            let v = if cs.contains_key(rd) {
-                ((cs.get(rd) & (al_wrap((65535 << (sh & 63))) ^ -1)) | al_wrap((imm << (sh & 63))))
+            let v = (if cs.contains_key(rd) { xav_a64_movk_k48(cs.get(rd), imm, sh0) } else { None });
+            let fx0 = (if al_truthy(&(fixnump(v))) { ((v & 7) == 0) } else { (if (sh0 > 0) { xav_a64_gc_reg_pfix_p(rd, pfix) } else { None }) });
+            let tag_p = if al_truthy(&(fx0)) {
+                fx0
             } else {
-                None
+                (if al_truthy(&(fixnump(v))) { xav_a64_gc_const_tag_p(v) } else { None })
             };
-            let fx0 = (if al_truthy(&(fixnump(v))) { ((v & 7) == 0) } else { None });
             let keep_ci = ((!(rd == al_at(st0, 13))) && ((al_at(st0, 12) & xav_bit(rd)) == 0));
-            xav_a64_gc_upd_gpr(st0, rd, (if al_truthy(&(fixnump(v))) { xav_a64_gc_const_tag_p(v) } else { None }), (if al_truthy(&(fixnump(v))) { (!al_truthy(&(fx0))) } else { None }), fx0, None, v, (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 }), (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 }))
+            xav_a64_gc_upd_gpr(st0, rd, tag_p, (if al_truthy(&(tag_p)) { (!al_truthy(&(fx0))) } else { None }), fx0, None, v, (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 }), (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 }))
         }
     } else if al_eq(op, sym("mov-rr")) {
         let rd = xav_i1(ins);

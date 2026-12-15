@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_noreturn_p/1, xav_a64_csp_pro_p/4, xav_a64_csp_pro_end/5, xav_a64_csp_frame/1, xav_a64_csp_prep/3, xav_a64_csp_prep_form/4, xav_a64_csp_strict_tbls/1, xav_a64_csp_raw_lmod/1, xav_a64_csp_legacy_tbls/1, xav_a64_csp_legacy_p/1, xav_a64_csp_air_fn/1, xav_a64_csp_live_across/4, xav_a64_csp_air_sp/2, xav_a64_csp_eligible_p/4, xav_a64_gc_rt_fix_ret_p/1, xav_a64_gc_mv_call_fix/4, xav_a64_sa_str_len_ld_p/9, xav_a64_gc_andbm_t7_mask/4, xav_a64_gc_orrm_kill/3, xav_a64_gc_om_inter/4, xav_a64_gc_om_call_keep/3, xav_a64_gc_cset_om/4, xav_a64_gc_refine_slot_pfix/2, xav_a64_gc_bcond_slot_pfix/3, xav_a64_gc_andbm_slot_om/6, xav_a64_gc_cmp_slot_om/4, xav_a64_sa_str_pay_ld_p/6, xav_a64_sa_bc_str_read_p/5, xav_a64_gc_bm0_fix_p/2, xav_a64_gc_fxv_addr_p/3, xav_a64_gc_fxv_flag_om/3, xav_a64_gc_fxv_bcond/3, xav_a64_nzcv_cc_eval/2]).
 
@@ -410,10 +410,25 @@ xav_a64_csp_const(V, I, K, R, Acc) ->
                 al_wrap((I + 1)),
                 K,
                 R,
-                case ((al_car(Ins) =:= movz) andalso (xav_i1(Ins) =:= R)) of
-                    true -> al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63)));
-                    false -> case ((al_car(Ins) =:= movk) andalso (xav_i1(Ins) =:= R) andalso (Acc >= 0)) of
-                        true -> (al_wrap((Acc - (Acc band al_wrap((65535 bsl (al_wrap((16 * xav_i3(Ins))) band 63)))))) bor al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63))));
+                case ((al_car(Ins) =:= movz) andalso
+                    (xav_i1(Ins) =:= R) andalso
+                    al_truthy(fixnump(xav_i2(Ins))) andalso
+                    al_truthy(fixnump(xav_i3(Ins)))) of
+                    true -> Nv = xav_a64_movw_k48(movz, xav_i2(Ins), xav_i3(Ins)),
+                    case (al_truthy(fixnump(Nv)) andalso (Nv >= 0)) of
+                        true -> Nv;
+                        false -> -1
+                    end;
+                    false -> case ((al_car(Ins) =:= movk) andalso
+                        (xav_i1(Ins) =:= R) andalso
+                        (Acc >= 0) andalso
+                        al_truthy(fixnump(xav_i2(Ins))) andalso
+                        al_truthy(fixnump(xav_i3(Ins)))) of
+                        true -> Nv_1 = xav_a64_movk_k48(Acc, xav_i2(Ins), xav_i3(Ins)),
+                        case (al_truthy(fixnump(Nv_1)) andalso (Nv_1 >= 0)) of
+                            true -> Nv_1;
+                            false -> -1
+                        end;
                         false -> case (not ((xav_a64_gpr_write_mask(Ins) band xav_bit(R)) =:= 0)) of
                             true -> -1;
                             false -> Acc
@@ -586,11 +601,22 @@ xav_a64_csp_kb_step(Ins, Kb) ->
         false -> nil
     end,
     Kb1 = xav_a64_csp_xb_drop_mask(Kb, Wm),
-    case (Op =:= movz) of
-        true -> al_cons(al_cons(D, al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63)))), Kb1);
-        false -> case ((Op =:= movk) andalso (is_list(Old) andalso Old =/= [])) of
-            true -> Acc = al_cdr(Old),
-            al_cons(al_cons(D, (al_wrap((Acc - (Acc band al_wrap((65535 bsl (al_wrap((16 * xav_i3(Ins))) band 63)))))) bor al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63))))), Kb1);
+    case ((Op =:= movz) andalso al_truthy(fixnump(xav_i2(Ins))) andalso al_truthy(fixnump(xav_i3(Ins)))) of
+        true -> Nv = xav_a64_movw_k48(movz, xav_i2(Ins), xav_i3(Ins)),
+        case al_truthy(fixnump(Nv)) of
+            true -> al_cons(al_cons(D, Nv), Kb1);
+            false -> Kb1
+        end;
+        false -> case ((Op =:= movk) andalso
+            (is_list(Old) andalso Old =/= []) andalso
+            al_truthy(fixnump(al_cdr(Old))) andalso
+            al_truthy(fixnump(xav_i2(Ins))) andalso
+            al_truthy(fixnump(xav_i3(Ins)))) of
+            true -> Nv_1 = xav_a64_movk_k48(al_cdr(Old), xav_i2(Ins), xav_i3(Ins)),
+            case al_truthy(fixnump(Nv_1)) of
+                true -> al_cons(al_cons(D, Nv_1), Kb1);
+                false -> Kb1
+            end;
             false -> Kb1
         end
     end.
@@ -3078,6 +3104,59 @@ xav_a64_csp_step_csop(Op, St, Ins, D, J, Cx) ->
         false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
     end.
 
+%% Token after `movz`/`movn` (`op`, 16-bit `imm`, halfword `hw`): exact signed 48-bit `(k . v)`, `tag0` for a wider
+%% fixnum (low 3 bits clear), else fresh `fr`.
+% local
+xav_a64_csp_movw_tok(Op, Imm, Hw, Fr) ->
+    case (not (al_truthy(fixnump(Imm)) andalso al_truthy(fixnump(Hw)) andalso (Hw >= 0) andalso (Hw =< 3))) of
+        true -> Fr;
+        false ->
+            Nv = xav_a64_movw_k48(Op, Imm, Hw),
+            case al_truthy(fixnump(Nv)) of
+                true -> al_cons(k, Nv);
+                false -> case al_truthy(case (Op =:= movz) of
+                    true -> ((Hw > 0) orelse ((Imm band 7) =:= 0));
+                    false -> ((Hw =:= 0) andalso ((Imm band 7) =:= 7))
+                end) of
+                    true -> tag0;
+                    false -> Fr
+                end
+            end
+    end.
+
+%% Token after `movk` (`imm`, halfword `hw`) on prior token `c`: updates exact signed 48-bit `(k . v)`, keeps `tag0`
+%% when upper halfwords (`hw > 0`) preserve low-3-bit zero provenance, keeps frame/TC/pointer taint, else `fr`.
+% local
+% -spec xav_a64_csp_movk_tok(any(), any(), any(), list(), any()) -> any().
+xav_a64_csp_movk_tok(C, Imm, Hw, Cx, Fr) ->
+    case ((is_list(C) andalso C =/= []) andalso
+        (al_car(C) =:= k) andalso
+        al_truthy(fixnump(al_cdr(C))) andalso
+        al_truthy(fixnump(Imm)) andalso
+        al_truthy(fixnump(Hw))) of
+        true -> Nv = xav_a64_movk_k48(al_cdr(C), Imm, Hw),
+        case al_truthy(fixnump(Nv)) of
+            true -> al_cons(k, Nv);
+            false -> case ((Hw > 0) andalso (Hw =< 3) andalso ((al_cdr(C) band 7) =:= 0)) of
+                true -> tag0;
+                false -> Fr
+            end
+        end;
+        false -> case ((C =:= tag0) andalso al_truthy(fixnump(Hw)) andalso (Hw > 0) andalso (Hw =< 3)) of
+            true -> tag0;
+            false -> case al_truthy(xav_a64_csp_frame_tok_p(C)) of
+                true -> fpu;
+                false -> case al_truthy(xav_a64_csp_tc_tok_p(C)) of
+                    true -> tcu;
+                    false -> case al_truthy(xav_a64_csp_ptr_src_p(C, al_at(Cx, 2), al_at(Cx, 6))) of
+                        true -> al_cons(dp, al_cdr(Fr));
+                        false -> Fr
+                    end
+                end
+            end
+        end
+    end.
+
 %% State after instruction `ins` at `j` (`cx` = `(vec defs calls vt nn names raw)`: def anchors `j -> ((name . slot)
 %% ...)`, call facts `j -> (g f sp-p)`, fresh-word names of xav-a64-csp-move-names, the raw roots of each safepoint call,
 %% xav-a64-csp-raw-roots), before its def anchors are applied (xav-a64-csp-step).
@@ -3167,16 +3246,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             true -> xav_a64_csp_gset(St, D, gcok);
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;
-        movz -> xav_a64_csp_gset(
-            St,
-            D,
-            al_cons(k, al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63))))
-        );
-        movn -> xav_a64_csp_gset(
-            St,
-            D,
-            al_cons(k, al_wrap((-1 - al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63))))))
-        );
+        AlCase_3 when AlCase_3 =:= movz; AlCase_3 =:= movn -> xav_a64_csp_gset(St, D, xav_a64_csp_movw_tok(Op, xav_i2(Ins), xav_i3(Ins), Fr));
         ubfm -> C = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         case ((not al_truthy(xav_a64_csp_frame_tok_p(C))) andalso
             (not al_truthy(xav_a64_csp_tc_tok_p(C))) andalso
@@ -3208,8 +3278,8 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             true -> xav_a64_csp_gset(St, D, xav_a64_csp_csel_tok(A_2, tag0, al_at(Cx, 6)));
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;
-        AlCase_3 when AlCase_3 =:= csinc; AlCase_3 =:= csinv -> xav_a64_csp_step_csop(Op, St, Ins, D, J, Cx);
-        AlCase_4 when AlCase_4 =:= 'orr-r-lsl'; AlCase_4 =:= 'add-r-lsl'; AlCase_4 =:= 'sub-r-lsl'; AlCase_4 =:= 'eor-r-lsl'; AlCase_4 =:= 'and-r-lsl' -> A_3 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        AlCase_4 when AlCase_4 =:= csinc; AlCase_4 =:= csinv -> xav_a64_csp_step_csop(Op, St, Ins, D, J, Cx);
+        AlCase_5 when AlCase_5 =:= 'orr-r-lsl'; AlCase_5 =:= 'add-r-lsl'; AlCase_5 =:= 'sub-r-lsl'; AlCase_5 =:= 'eor-r-lsl'; AlCase_5 =:= 'and-r-lsl' -> A_3 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         B_3 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
         Sh = xav_i4(Ins),
         case ((not al_truthy(xav_a64_csp_frame_tok_p(A_3))) andalso
@@ -3244,7 +3314,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
                 end;
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;
-        AlCase_5 when AlCase_5 =:= 'and-bm'; AlCase_5 =:= 'orr-bm'; AlCase_5 =:= 'eor-bm' -> C_1 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        AlCase_6 when AlCase_6 =:= 'and-bm'; AlCase_6 =:= 'orr-bm'; AlCase_6 =:= 'eor-bm' -> C_1 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         M8 = case al_truthy(fixnump(xav_i3(Ins))) of
             true ->
                 case al_truthy(fixnump(xav_i4(Ins))) of
@@ -3282,7 +3352,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
                 false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
             end
         end;
-        AlCase_6 when AlCase_6 =:= 'and-bm0'; AlCase_6 =:= 'orr-bm0'; AlCase_6 =:= 'eor-bm0' -> C_2 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        AlCase_7 when AlCase_7 =:= 'and-bm0'; AlCase_7 =:= 'orr-bm0'; AlCase_7 =:= 'eor-bm0' -> C_2 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         case (al_truthy(fixnump(xav_i3(Ins))) andalso
             al_truthy(fixnump(xav_i4(Ins))) andalso
             al_truthy(xav_a64_gc_bm0_fix_p(xav_i3(Ins), xav_i4(Ins))) andalso
@@ -3293,41 +3363,28 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             true -> xav_a64_csp_gset(St, D, tag0);
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;
-        AlCase_7 when AlCase_7 =:= 'orr-r'; AlCase_7 =:= 'eor-r'; AlCase_7 =:= 'and-r'; AlCase_7 =:= madd; AlCase_7 =:= msub; AlCase_7 =:= 'neg-r'; AlCase_7 =:= lslv -> S1 = xav_a64_csp_step_tag0(St, Ins, D, al_at(Cx, 2), al_at(Cx, 6)),
+        AlCase_8 when AlCase_8 =:= 'orr-r'; AlCase_8 =:= 'eor-r'; AlCase_8 =:= 'and-r'; AlCase_8 =:= madd; AlCase_8 =:= msub; AlCase_8 =:= 'neg-r'; AlCase_8 =:= lslv -> S1 = xav_a64_csp_step_tag0(St, Ins, D, al_at(Cx, 2), al_at(Cx, 6)),
         case (S1 =:= nil orelse S1 =:= []) of
             true -> xav_a64_csp_step_mem(St, Ins, J, Cx);
             false -> S1
         end;
-        movk -> C_3 = xav_a64_csp_gtok(St, D, nil),
-        xav_a64_csp_gset(
+        movk -> xav_a64_csp_gset(
             St,
             D,
-            case ((is_list(C_3) andalso C_3 =/= []) andalso (al_car(C_3) =:= k)) of
-                true -> al_cons(k, (al_wrap((al_cdr(C_3) - (al_cdr(C_3) band al_wrap((65535 bsl (al_wrap((16 * xav_i3(Ins))) band 63)))))) bor al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63)))));
-                false -> case al_truthy(xav_a64_csp_frame_tok_p(C_3)) of
-                    true -> fpu;
-                    false -> case al_truthy(xav_a64_csp_tc_tok_p(C_3)) of
-                        true -> tcu;
-                        false -> case al_truthy(xav_a64_csp_ptr_src_p(C_3, al_at(Cx, 2), al_at(Cx, 6))) of
-                            true -> al_cons(dp, al_cdr(Fr));
-                            false -> Fr
-                        end
-                    end
-                end
-            end
+            xav_a64_csp_movk_tok(xav_a64_csp_gtok(St, D, nil), xav_i2(Ins), xav_i3(Ins), Cx, Fr)
         );
-        AlCase_8 when AlCase_8 =:= 'fmov-dd'; AlCase_8 =:= 'v-mov' -> al_put(St, al_wrap((32 + D)), al_at(St, al_wrap((32 + xav_i2(Ins)))));
+        AlCase_9 when AlCase_9 =:= 'fmov-dd'; AlCase_9 =:= 'v-mov' -> al_put(St, al_wrap((32 + D)), al_at(St, al_wrap((32 + xav_i2(Ins)))));
         'fmov-xd' -> xav_a64_csp_gset(St, D, al_at(St, al_wrap((32 + xav_i2(Ins)))));
         'fmov-dx' -> al_put(St, al_wrap((32 + D)), xav_a64_csp_gtok(St, xav_i2(Ins), nil));
         'v-dup-gpr' -> al_put(St, al_wrap((32 + xav_i2(Ins))), begin
-    C_4 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
-    case ((is_list(C_4) andalso C_4 =/= []) andalso (al_car(C_4) =:= k)) of
-        true -> C_4;
-        false -> case al_truthy(xav_a64_csp_frame_tok_p(C_4)) of
+    C_3 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
+    case ((is_list(C_3) andalso C_3 =/= []) andalso (al_car(C_3) =:= k)) of
+        true -> C_3;
+        false -> case al_truthy(xav_a64_csp_frame_tok_p(C_3)) of
             true -> fpu;
-            false -> case al_truthy(xav_a64_csp_tc_tok_p(C_4)) of
+            false -> case al_truthy(xav_a64_csp_tc_tok_p(C_3)) of
                 true -> tcu;
-                false -> case al_truthy(xav_a64_csp_ptr_src_p(C_4, al_at(Cx, 2), al_at(Cx, 6))) of
+                false -> case al_truthy(xav_a64_csp_ptr_src_p(C_3, al_at(Cx, 2), al_at(Cx, 6))) of
                     true -> al_cons(dp, al_cdr(Fr));
                     false -> Fr
                 end
@@ -3335,7 +3392,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
         end
     end
 end);
-        AlCase_9 when AlCase_9 =:= bl; AlCase_9 =:= blr -> Ci = al_map_get_or(al_at(Cx, 1), J, [8, 8, true]),
+        AlCase_10 when AlCase_10 =:= bl; AlCase_10 =:= blr -> Ci = al_map_get_or(al_at(Cx, 1), J, [8, 8, true]),
         S3 = xav_a64_csp_step_call(
             St,
             J,
@@ -3357,7 +3414,7 @@ end);
         end;
         'stp-pre' -> xav_a64_csp_step_stp_pre(St, Ins);
         'ldp-post' -> xav_a64_csp_step_ldp_post(St, Ins, J, Cx);
-        AlCase_10 when AlCase_10 =:= 'add-ext'; AlCase_10 =:= 'sub-ext' -> case (D =:= 31) of
+        AlCase_11 when AlCase_11 =:= 'add-ext'; AlCase_11 =:= 'sub-ext' -> case (D =:= 31) of
             true ->
                 al_put(St, 31, xav_a64_csp_tadd_r(
     xav_a64_csp_gtok(St, xav_i2(Ins), true),

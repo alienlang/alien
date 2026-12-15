@@ -3450,6 +3450,7 @@ private func xavA64GcFnFixVarsInsts(_ insts: Any?, _ cand: XaiStrIntMap, _ acc: 
                                 let sn = xavAirId(nth(1, rhs))
                                 return (stringp(sn) && (acc.index(forKey: sn) != nil))
                             }())) ||
+                        (xavA64GcLselFixP(dst, rhs, acc)) != nil ||
                         xavA64GcInstHasFixFactP(it.1.1.1))
                     if (stringp(dnm) && isFx != nil) {
                         return acc.merging([dnm: true]) { _, new in new }
@@ -3495,9 +3496,9 @@ private func xavA64GcFnFixVarsFp(_ blks: Any?, _ cand: XaiStrIntMap, _ jmap: [An
     }
 }
 
-/// Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+/// Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 private func xavA64GcFnFixVarsBlks(_ blks: Any?, _ cand: XaiStrIntMap, _ acc: XaiStrSet) -> XaiStrSet {
-    let a1 = xavA64GcFnFixVarsBlksRaw(blks, cand, acc)
+    let a1 = xavA64GcFnFixVarsBlksRaw(blks, cand, xavA64GcEntryFixGuards(blks, acc))
     if !(xavA64GcAnyNonentryBparamsP(blks, nil)) {
         let a2 = xavA64GcFnFixVarsBlksRaw(blks, cand, a1)
         if Int64(a2.count) == Int64(a1.count) {
@@ -5060,43 +5061,22 @@ private func xavA64GcStepGpr(_ ins: [Any], _ st0: [Any]) -> [Any] {
     let cs = st0[9]
     let pfix = st0[14]
     let om = st0[15]
-    if op == "movz" {
+    if (op == "movz" || op == "movn") {
         let rd = xavI1(ins)
         let imm = xavI2(ins)
         let sh = xavI3(ins)
-        if !(fixnump(rd) != nil && fixnump(imm) != nil && fixnump(sh) != nil) {
+        if !(fixnump(rd) != nil && fixnump(imm) != nil && fixnump(sh) != nil && sh >= 0 && sh <= 3) {
             return st0
         } else {
-            let v = imm << (sh * 16)
-            let fx0 = (v & 7) == 0
+            let v = xavA64MovwK48(op, imm, sh)
+            let fx0 = (op == "movz" ? (sh > 0 || (imm & 7) == 0) : (sh == 0 && (imm & 7) == 7))
+            let tagP = (fx0 != nil || (fixnump(v) != nil && xavA64GcConstTagP(v)))
             let keepCi = (!(rd == st0[13]) && (st0[12] & xavBit(rd)) == 0)
             return xavA64GcUpdGpr(
                 st0,
                 rd,
-                xavA64GcConstTagP(v),
-                !(fx0 != nil),
-                fx0,
-                nil,
-                v,
-                (keepCi != nil ? st0[12] : 0),
-                (keepCi != nil ? st0[13] : -2)
-            )
-        }
-    } else if op == "movn" {
-        let rd = xavI1(ins)
-        let imm = xavI2(ins)
-        let sh = xavI3(ins)
-        if !(fixnump(rd) != nil && fixnump(imm) != nil && fixnump(sh) != nil) {
-            return st0
-        } else {
-            let v = (imm << (sh * 16)) ^ -1
-            let fx0 = (v & 7) == 0
-            let keepCi = (!(rd == st0[13]) && (st0[12] & xavBit(rd)) == 0)
-            return xavA64GcUpdGpr(
-                st0,
-                rd,
-                xavA64GcConstTagP(v),
-                !(fx0 != nil),
+                tagP,
+                (tagP != nil && !(fx0 != nil)),
                 fx0,
                 nil,
                 v,
@@ -5108,18 +5088,26 @@ private func xavA64GcStepGpr(_ ins: [Any], _ st0: [Any]) -> [Any] {
         let rd = xavI1(ins)
         let imm = xavI2(ins)
         let sh0 = xavI3(ins)
-        if !(fixnump(rd) != nil && fixnump(imm) != nil && fixnump(sh0) != nil) {
+        if !(fixnump(rd) != nil && fixnump(imm) != nil && fixnump(sh0) != nil && sh0 >= 0 && sh0 <= 3) {
             return st0
         } else {
-            let sh = sh0 * 16
-            let v = ((cs.index(forKey: rd) != nil) ? (cs[rd] & ((65535 << sh) ^ -1)) | (imm << sh) : nil)
-            let fx0 = (fixnump(v) != nil && (v & 7) == 0)
+            let v = ((cs.index(forKey: rd) != nil) ? xavA64MovkK48(cs[rd], imm, sh0) : nil)
+            let fx0 = ({
+                if fixnump(v) != nil {
+                    return (v & 7) == 0
+                } else if sh0 > 0 {
+                    return xavA64GcRegPfixP(rd, pfix)
+                } else {
+                    return nil
+                }
+            }())
+            let tagP = (fx0 != nil || (fixnump(v) != nil && xavA64GcConstTagP(v)))
             let keepCi = (!(rd == st0[13]) && (st0[12] & xavBit(rd)) == 0)
             return xavA64GcUpdGpr(
                 st0,
                 rd,
-                (fixnump(v) != nil && xavA64GcConstTagP(v)),
-                (fixnump(v) != nil && !(fx0 != nil)),
+                tagP,
+                (tagP != nil && !(fx0 != nil)),
                 fx0,
                 nil,
                 v,

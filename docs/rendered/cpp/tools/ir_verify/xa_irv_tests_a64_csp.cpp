@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 75 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 77 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -416,6 +416,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 [[nodiscard]] std::vector<AlVal> xav_a64_r14_phi_dump(std::string prefix, AlSym mode);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_r1074_cases();
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_tag0_cases();
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_movw_cases();
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_drop_n(std::vector<AlVal> xs, int64_t k);
 [[nodiscard]] std::string xav_a64_csp_far_binds(int64_t i, std::vector<AlVal> acc);
 [[nodiscard]] std::string xav_a64_csp_far_uses(int64_t i, std::vector<AlVal> acc);
@@ -604,7 +605,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 /// Positive machine-only csp-v1 fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_cases() {
-  return al_append(xav_a64_csp_pos_r1074_cases(), al_append(xav_a64_csp_pos_tag0_cases(), al_append(al_list(
+  return al_append(xav_a64_csp_pos_r1074_cases(), al_append(xav_a64_csp_pos_tag0_cases(), al_append(xav_a64_csp_pos_movw_cases(), al_append(al_list(
     al_list(
       "a64-csp-pos-trap-user",
       nullptr,
@@ -1013,7 +1014,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         )
       )
     )
-  ), xav_a64_pos_r703_cases())));
+  ), xav_a64_pos_r703_cases()))));
 }
 
 /// Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
@@ -6737,10 +6738,391 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
+/// Positive A-CSP/GC fixture for legitimate 64-bit `hw = 3` tagged fixnum constants (`movz`/`movk`) in GC slots and roots.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_movw_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-csp-pos-movw-hw3-64bit-fixnum",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_movw_p1",
+        int64_t{2},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_p1"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{57080}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{39612}, int64_t{1}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{22136}, int64_t{2}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{4660}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("movz"), int64_t{19}, int64_t{32768}, int64_t{3}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+  };
+}
+
+/// Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neg_movw_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-csp-neg-movz-hw3-hdr-wrap",
+      true,
+      xav_a64_csp_v2(
+        "xfn_movw_n1",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n1"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("ev"),
+          int64_t{1},
+          sexp(
+            al_sym("csp-v1"),
+            int64_t{0},
+            int64_t{-1},
+            sexp(al_sym("imap")),
+            sexp(al_sym("def")),
+            sexp(al_sym("use")),
+            sexp(al_sym("calls"), sexp(int64_t{8}, sexp(al_sym("call"), "rt_b_cons"), int64_t{1}))
+          )
+        )
+      ),
+      "store to the count header [x29 - 8] outside the prologue"
+    ),
+    al_list(
+      "a64-csp-neg-movk-hw3-hdr-nil-wrap",
+      true,
+      xav_a64_csp_v2(
+        "xfn_movw_n2",
+        int64_t{1},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n2"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{16}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+          sexp(al_sym("movz"), int64_t{17}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{17}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{17}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("ev"),
+          int64_t{1},
+          sexp(
+            al_sym("csp-v1"),
+            int64_t{1},
+            int64_t{9},
+            sexp(al_sym("imap")),
+            sexp(al_sym("def")),
+            sexp(al_sym("use")),
+            sexp(al_sym("calls"), sexp(int64_t{12}, sexp(al_sym("call"), "rt_b_cons"), int64_t{1}))
+          )
+        )
+      ),
+      "differs from the prologue"
+    ),
+    al_list(
+      "a64-csp-neg-movk-hw3-neon-nil-wrap",
+      true,
+      xav_a64_csp_v2(
+        "xfn_movw_n3",
+        int64_t{5},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n3"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{64}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{5}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{16}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{31}, int64_t{16}),
+          sexp(al_sym("stp-q-off"), int64_t{31}, int64_t{31}, int64_t{29}, int64_t{-3}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("ev"),
+          int64_t{1},
+          sexp(
+            al_sym("csp-v1"),
+            int64_t{5},
+            int64_t{9},
+            sexp(al_sym("imap")),
+            sexp(al_sym("def")),
+            sexp(al_sym("use")),
+            sexp(al_sym("calls"), sexp(int64_t{10}, sexp(al_sym("call"), "rt_b_cons"), int64_t{1}))
+          )
+        )
+      ),
+      "differs from the prologue"
+    ),
+    al_list(
+      "a64-r14-neg-movk-hw3-postpro-tag7",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_movw_n4",
+        int64_t{1},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n4"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+          sexp(al_sym("movz"), int64_t{17}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{17}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ),
+    al_list(
+      "a64-r14-neg-movk-hw3-x19-tag3",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_movw_n5",
+        int64_t{1},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n5"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{19}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{19}, int64_t{32768}, int64_t{3}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+    ),
+    al_list(
+      "a64-r14-neg-movn-movk-hw3-tag3",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_movw_n6",
+        int64_t{1},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n6"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+          sexp(al_sym("movz"), int64_t{17}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{17}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movn"), int64_t{1}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{0}, int64_t{1}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ),
+    al_list(
+      "a64-r14-neg-movk-hw3-csinc-nil",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_movw_n7",
+        int64_t{1},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n7"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+          sexp(al_sym("movz"), int64_t{17}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{17}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{6}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{16}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
+          sexp(al_sym("csinc"), int64_t{17}, int64_t{31}, int64_t{16}, "eq"),
+          sexp(al_sym("stur-x"), int64_t{17}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ),
+    al_list(
+      "a64-r14-neg-movk-hw3-hdr-neg-2p63",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_movw_n8",
+            int64_t{1},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_movw_n8"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+              sexp(al_sym("movk"), int64_t{16}, int64_t{32768}, int64_t{3}),
+              sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+              sexp(al_sym("stur-x"), int64_t{31}, int64_t{29}, int64_t{-16}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("bl"), "rt_b_cons"),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "R4 violation: GC-capable call rt_b_cons without counted frame header [x29-8]"
+    ),
+    al_list(
+      "a64-r14-neg-movk-hw3-postpro-tag15",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_movw_n9",
+        int64_t{1},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_movw_n9"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+          sexp(al_sym("movz"), int64_t{17}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{17}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{15}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{1}, int64_t{8192}, int64_t{3}),
+          sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ),
+    al_list(
+      "a64-neg-movz-hw3-alloc-clo-arity",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_movw_n10",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_movw_n10"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("adr-lbl"), int64_t{0}, "xfn_lam_movw10"),
+              sexp(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{3}),
+              sexp(al_sym("movz"), int64_t{2}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{3}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("bl"), "rt_alloc_clo"),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "xfn_lam_movw10",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_lam_movw10"),
+              sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{1}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "declares arity <no same-block constant> in x1, but its body reads 2"
+    ),
+  };
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_csp_cases() {
-  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), xav_a64_neg_x27_pin_cases()))))))))))));
+  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), xav_a64_neg_x27_pin_cases())))))))))))));
 }
 
 /// `xs` without its first `k` elements.

@@ -5231,7 +5231,19 @@ private func xaAirR2S3fCinsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ b: Int64
                 return nil
             }
         }())
-        let cv = ((bv == nil && bv2 == nil) ? xaAirR2S3fCmpVar(op, `as`, defM, swM, m8M) : nil)
+        let cv0 = ((bv == nil && bv2 == nil) ? xaAirR2S3fCmpVar(op, `as`, defM, swM, m8M) : nil)
+        let cv = ({
+            if (cv0 != nil &&
+                (!(isLh != nil) ||
+                    ({
+                        let cdp = defbM[cv0]
+                        return (pairp(cdp) && !(cdp.0 == b))
+                    }()))) {
+                return cv0
+            } else {
+                return nil
+            }
+        }())
         let tv = ({
             if bv != nil {
                 return bv

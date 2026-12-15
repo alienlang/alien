@@ -6479,7 +6479,19 @@ func xaAirR2S3fCinsts(insts []any, i int64, n int64, b int64, isLh any, defM any
 				return nil
 			}
 		}()
-		cv := func() any { if ((bv == nil) && (bv2 == nil)) { return xaAirR2S3fCmpVar(op, as, defM, swM, m8M) }; return nil }()
+		cv0 := func() any { if ((bv == nil) && (bv2 == nil)) { return xaAirR2S3fCmpVar(op, as, defM, swM, m8M) }; return nil }()
+		cv := func() any {
+			if ((!(cv0 == nil)) &&
+				((!alTruthy(isLh)) ||
+					alTruthy(func() any {
+						cdp := alGet(defbM, cv0)
+						return (pairp(cdp) && (!(alHead(cdp) == b)))
+					}()))) {
+				return cv0
+			} else {
+				return nil
+			}
+		}()
 		tv := func() any {
 			if (!(bv == nil)) {
 				return bv
