@@ -3435,11 +3435,14 @@ private fun xaAirRtW1sSbinRoutines(): Any? {
             "rt_w1s_sbin_sweep",
             listOf(listOf("tc", "i64")),
             "->",
-            null,
+            listOf("i64"),
             listOf("attrs", "noguard"),
             listOf(
                 "let",
-                listOf(listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L))),
+                listOf(
+                    listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L)),
+                    listOf("live_los", "i64", 0L)
+                ),
                 listOf(
                     "if",
                     listOf("!=", "tab", 0L),
@@ -3461,8 +3464,14 @@ private fun xaAirRtW1sSbinRoutines(): Any? {
                                     "if",
                                     listOf("!=", listOf("and", "marked", 1L), 0L),
                                     listOf(
-                                        "progn",
-                                        listOf("storex", "i64", listOf("i64->ptr", "ep"), "w", 8L, 0L, listOf("and", "marked", -2L)),
+                                        "let",
+                                        listOf(listOf("m", "i64", listOf("and", "marked", -2L))),
+                                        listOf("storex", "i64", listOf("i64->ptr", "ep"), "w", 8L, 0L, "m"),
+                                        listOf(
+                                            "set!",
+                                            "live_los",
+                                            listOf("+", "live_los", listOf("load", "i64", listOf("i64->ptr", "m"), 0L))
+                                        ),
                                         listOf("set!", "w", listOf("+", "w", 1L))
                                     ),
                                     listOf("call-void", "rt_w1s_slab_drop_tc", "tc", "marked")
@@ -3498,7 +3507,8 @@ private fun xaAirRtW1sSbinRoutines(): Any? {
                         listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
                         listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L)
                     )
-                )
+                ),
+                listOf("ret", "live_los")
             )
         )
     )

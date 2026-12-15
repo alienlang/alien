@@ -2306,7 +2306,12 @@ xa_air_rt_pal_ffi_handles_rw() ->
                             [
                                 'let*',
                                 [[sb, i64, ['+', ['+', tc, 72704], [shl, i, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
-                                [store, val, ['i64->ptr', sb], 0, [nil]],
+                                [
+                                    'let',
+                                    [[prev, i64, [load, i64, ['i64->ptr', sb], 0]]],
+                                    [store, val, ['i64->ptr', sb], 0, [nil]],
+                                    ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, 7]
+                                ],
                                 [store, i64, ['i64->ptr', sb], 8, ['or', ['and', meta, -5], 2]],
                                 ['set!', lm, ['and', lm, ['xor', [shl, 1, i], -1]]]
                             ]
@@ -2498,7 +2503,12 @@ xa_air_rt_pal_ffi_handles_rw() ->
                                     ]
                                 ]
                             ],
-                            [store, val, ['i64->ptr', sb], 0, v],
+                            [
+                                'let',
+                                [[prev, i64, [load, i64, ['i64->ptr', sb], 0]]],
+                                [store, val, ['i64->ptr', sb], 0, v],
+                                ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, ['val->i64', v]]
+                            ],
                             [ret, ['fix-word', 8]]
                         ]
                     ]
@@ -2623,7 +2633,12 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                                     ]
                                 ]
                             ],
-                            [store, val, ['i64->ptr', sb], 0, v],
+                            [
+                                'let',
+                                [[prev, i64, [load, i64, ['i64->ptr', sb], 0]]],
+                                [store, val, ['i64->ptr', sb], 0, v],
+                                ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, ['val->i64', v]]
+                            ],
                             [store, i64, ['i64->ptr', sb], 8, ['and', meta, -5]],
                             [
                                 store,
@@ -2678,7 +2693,12 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                                 ['or', ['==', ['and', meta, 1], 0], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
                                 [ret, ['fix-word', 0]]
                             ],
-                            [store, val, ['i64->ptr', sb], 0, [nil]],
+                            [
+                                'let',
+                                [[prev, i64, [load, i64, ['i64->ptr', sb], 0]]],
+                                [store, val, ['i64->ptr', sb], 0, [nil]],
+                                ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, 7]
+                            ],
                             [store, i64, ['i64->ptr', sb], 8, ['or', ['and', meta, -5], 2]],
                             [
                                 store,
@@ -2745,7 +2765,12 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                                 ],
                                 [ret, ['fix-word', 0]]
                             ],
-                            [store, val, ['i64->ptr', sb], 0, [nil]],
+                            [
+                                'let',
+                                [[prev, i64, [load, i64, ['i64->ptr', sb], 0]]],
+                                [store, val, ['i64->ptr', sb], 0, [nil]],
+                                ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, 7]
+                            ],
                             [store, i64, ['i64->ptr', sb], 8, ['and', meta, -8]],
                             [
                                 store,

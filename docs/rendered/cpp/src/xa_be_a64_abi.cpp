@@ -3409,11 +3409,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         int64_t{0}
       );
     } else if ((c2 == int64_t{97}) && al_equal(opstr, "l.alloc")) {
-      const auto cold_const_p = xa_be_a64_alloc_const_fast_p(raw_args);
-      const auto clobbers = al_if(al_truthy(cold_const_p), [&]() { return nullptr; }, [&]() { return sexp("x0", "x1"); });
+      const auto dir_p = xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "alloc-direct");
+      const auto cold_const_p = al_and(
+        (!al_truthy(dir_p)),
+        [&]() -> AlVal {
+          return xa_be_a64_alloc_const_fast_p(raw_args);
+        }
+      );
+      const auto clobbers = [&]() -> AlVal {
+        if (al_truthy(dir_p)) {
+          return all_caller_clobs;
+        } else if (al_truthy(cold_const_p)) {
+          return nullptr;
+        } else {
+          return sexp("x0", "x1");
+        }
+      }();
       const auto uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, nullptr);
       const auto defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);
-      return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, int64_t{257});
+      return xa_air_ra_mk_minst(
+        opstr,
+        uses,
+        defs,
+        clobbers,
+        (al_truthy(dir_p) ? int64_t{1} : int64_t{257})
+      );
     } else if ((c2 == int64_t{97}) && al_equal(opstr, "l.alloc.fill")) {
       const auto uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, nullptr);
       const auto defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);

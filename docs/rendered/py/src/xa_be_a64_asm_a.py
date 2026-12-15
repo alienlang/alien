@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2437,8 +2437,7 @@ def xa_be_a64_peep_fold_dead_fp_init(xs, acc):
         else:
             return xa_be_a64_peep_fold_dead_fp_init(r1, cons(ins, acc))
 
-# True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
-# `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
+# True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 # local
 def xa_be_a64_peep_epi_op_p(ins):
     op = head(ins)
@@ -2450,7 +2449,7 @@ def xa_be_a64_peep_epi_op_p(ins):
                 (
                     al_eq(op, sym("ldp-off")) and
                     (
-                        al_bool(al_num_eq(nth(3, ins), 29)) and
+                        (al_bool(al_num_eq(nth(3, ins), 29)) or al_bool(al_num_eq(nth(3, ins), 31))) and
                         (
                             al_bool((nth(1, ins) >= 19)) and
                             (
@@ -2464,7 +2463,7 @@ def xa_be_a64_peep_epi_op_p(ins):
                     (
                         (al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldr-x"))) and
                         (
-                            al_bool(al_num_eq(nth(2, ins), 29)) and
+                            (al_bool(al_num_eq(nth(2, ins), 29)) or al_bool(al_num_eq(nth(2, ins), 31))) and
                             (al_bool((nth(1, ins) >= 19)) and al_bool((nth(1, ins) <= 28)))
                         )
                     ) or
@@ -2472,7 +2471,7 @@ def xa_be_a64_peep_epi_op_p(ins):
                         (
                             al_eq(op, sym("ldp-d-off")) and
                             (
-                                al_bool(al_num_eq(nth(3, ins), 29)) and
+                                (al_bool(al_num_eq(nth(3, ins), 29)) or al_bool(al_num_eq(nth(3, ins), 31))) and
                                 (
                                     al_bool((nth(1, ins) >= 8)) and
                                     (
@@ -2486,7 +2485,7 @@ def xa_be_a64_peep_epi_op_p(ins):
                             (
                                 (al_eq(op, sym("ldur-d")) or al_eq(op, sym("ldr-d"))) and
                                 (
-                                    al_bool(al_num_eq(nth(2, ins), 29)) and
+                                    (al_bool(al_num_eq(nth(2, ins), 29)) or al_bool(al_num_eq(nth(2, ins), 31))) and
                                     (al_bool((nth(1, ins) >= 8)) and al_bool((nth(1, ins) <= 15)))
                                 )
                             ) or
@@ -2501,13 +2500,59 @@ def xa_be_a64_peep_epi_op_p(ins):
         )
     )
 
-# Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`.
+# True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`).
+# local
+def xa_be_a64_peep_epi_deep_pair_p(prev, cur):
+    pop = head(prev)
+    cop = head(cur)
+    return (
+        (al_eq(pop, sym("sub-i")) or al_eq(pop, sym("sub-i12"))) and
+        (
+            al_bool(al_num_eq(nth(2, prev), 29)) and
+            (
+                (
+                    al_eq(cop, sym("ldr-x")) and
+                    (
+                        al_bool(al_num_eq(nth(3, cur), 0)) and
+                        (
+                            al_bool(al_num_eq(nth(1, prev), nth(2, cur))) and
+                            (
+                                (al_bool(al_num_eq(nth(1, cur), nth(2, cur))) or al_bool(al_num_eq(nth(2, cur), 17))) and
+                                (al_bool((nth(1, cur) >= 19)) and al_bool((nth(1, cur) <= 28)))
+                            )
+                        )
+                    )
+                ) or
+                (
+                    al_eq(cop, sym("ldr-d")) and
+                    (
+                        al_bool(al_num_eq(nth(3, cur), 0)) and
+                        (
+                            al_bool(al_num_eq(nth(2, cur), 17)) and
+                            (
+                                al_bool(al_num_eq(nth(1, prev), 17)) and
+                                (al_bool((nth(1, cur) >= 8)) and al_bool((nth(1, cur) <= 15)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`.
 # local
 def xa_be_a64_peep_epi_take(rev_pref, acc, n):
-    if ((rev_pref is None) or (n >= 12) or (not al_truthy(xa_be_a64_peep_epi_op_p(head(rev_pref))))):
+    if ((rev_pref is None) or (n >= 20)):
         return [n, acc, rev_pref]
-    else:
+    elif al_truthy(xa_be_a64_peep_epi_op_p(head(rev_pref))):
         return xa_be_a64_peep_epi_take(tail(rev_pref), cons(head(rev_pref), acc), al_wrap((n + 1)))
+    elif ((n <= 18) and
+        pairp(tail(rev_pref)) and
+        al_truthy(xa_be_a64_peep_epi_deep_pair_p(head(tail(rev_pref)), head(rev_pref)))):
+        return xa_be_a64_peep_epi_take(tail(tail(rev_pref)), cons(head(tail(rev_pref)), cons(head(rev_pref), acc)), al_wrap((n + 2)))
+    else:
+        return [n, acc, rev_pref]
 
 # True when `ins` is a tail-mergeable return or external tail-call terminator.
 # local

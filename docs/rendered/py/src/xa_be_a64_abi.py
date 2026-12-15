@@ -2383,11 +2383,12 @@ def xa_be_a64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
                 0
             )
         elif (al_num_eq(c2, 97) and al_equal(opstr, "l.alloc")):
-            cold_const_p = xa_be_a64_alloc_const_fast_p(raw_args)
-            clobbers = (None if al_truthy(cold_const_p) else ["x0", "x1"])
+            dir_p = xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "alloc-direct")
+            cold_const_p = (xa_be_a64_alloc_const_fast_p(raw_args) if (not al_truthy(dir_p)) else None)
+            clobbers = (all_caller_clobs if al_truthy(dir_p) else (None if al_truthy(cold_const_p) else ["x0", "x1"]))
             uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None)
             defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m)
-            return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, 257)
+            return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, (1 if al_truthy(dir_p) else 257))
         elif (al_num_eq(c2, 97) and al_equal(opstr, "l.alloc.fill")):
             uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None)
             defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m)

@@ -2921,7 +2921,12 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                     listOf("sb", "i64", listOf("+", listOf("+", "tc", 72704L), listOf("shl", "i", 4L))),
                                     listOf("meta", "i64", listOf("load", "i64", listOf("i64->ptr", "sb"), 8L))
                                 ),
-                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L))),
+                                    listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                    listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                ),
                                 listOf(
                                     "store",
                                     "i64",
@@ -3202,7 +3207,12 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                     )
                                 )
                             ),
-                            listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
+                            listOf(
+                                "let",
+                                listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L))),
+                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
+                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
+                            ),
                             listOf("ret", listOf("fix-word", 8L))
                         )
                     )
@@ -3383,7 +3393,12 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                     )
                                 )
                             ),
-                            listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
+                            listOf(
+                                "let",
+                                listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L))),
+                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
+                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
+                            ),
                             listOf("store", "i64", listOf("i64->ptr", "sb"), 8L, listOf("and", "meta", -5L)),
                             listOf(
                                 "store",
@@ -3463,7 +3478,12 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 ),
                                 listOf("ret", listOf("fix-word", 0L))
                             ),
-                            listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                            listOf(
+                                "let",
+                                listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L))),
+                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                            ),
                             listOf(
                                 "store",
                                 "i64",
@@ -3561,7 +3581,12 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 ),
                                 listOf("ret", listOf("fix-word", 0L))
                             ),
-                            listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                            listOf(
+                                "let",
+                                listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L))),
+                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                            ),
                             listOf("store", "i64", listOf("i64->ptr", "sb"), 8L, listOf("and", "meta", -8L)),
                             listOf(
                                 "store",

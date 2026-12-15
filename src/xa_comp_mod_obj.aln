@@ -1023,13 +1023,18 @@
   (let ((fns (xa-air-mod-funcs lmod)))
     (and (pairp fns) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "opt-size"))))
 
+;; True when `BTBL2` backtrace metadata should be emitted (omitted only for stripped `--lib -Os` without `-g`).
+(def- xa-obj-keep-btbl-p (lib-p lmod cmod td)
+  (not (and lib-p (xa-obj-lmod-opt-size-p lmod) (null (xa-cmod-xcmdbg cmod))
+            (null (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil)))))
+
 ;; Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
 (def- xa-obj-life-names-opt (lib-pfx eb-p)
   (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
 
 ;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p) (!fs-ro !try)
+                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p) (!fs-ro !try)
   (let* ((_chk-chain (if (equal (xa-air-rt-target-chain "x86-64") (cons "static" (xa-air-rt-target-chain "x86-64-linux"))) nil (error "xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")))
          (hyb (xa-obj-x64-compile-rt-hybrid tgt-desc u-refs0 extra-roots link-mode bclo-refs0 bclo-tbl cmod0 cmod2 ra-tgt))
          (cmod3 (nth 0 hyb))
@@ -1053,7 +1058,7 @@
                       (xa-obj-x64-irs-collect-ref-lbls rt-irs)
                       (xa-obj-x64-irs-collect-ref-lbls u-irs)
                       (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl)))
-         (udata0 (xa-build-user-data-shaken-fns modf code-refs kept-fns kept-flbls))
+         (udata0 (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls btbl-p))
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
          (pre-refs (xa-obj-x64-collect-ref-lbls udata code-refs))
          (tramp-base (xa-obj-x64-tramps-shaken nil nil nil (or lib-p has-ffi) nil
@@ -1158,7 +1163,7 @@
              (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux"))
              (xa-air-m4b-tmpl-have-p))
       (xa-obj-finish-x64-tmpl cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p)
+        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
       (let* ((rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode tgt-desc lmod1 extra-roots nil link-mode))
              (rt-mod (car rt-pr))
              (rt-lbl-map (cdr rt-pr))
@@ -1189,7 +1194,7 @@
                                (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl))
                              nil))
              (udata0 (if (not (null code-refs-nt))
-                       (xa-build-user-data-shaken-fns modf code-refs-nt kept-fns kept-flbls)
+                       (xa-build-user-data-shaken-fns-opts modf code-refs-nt kept-fns kept-flbls (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
                        (xa-air-m4b-user-data-qs modf qs-data)))
              (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
              (pre-refs (->> (xa-obj-x64-collect-ref-lbls udata (map))
@@ -1442,7 +1447,9 @@
                         (xa-obj-a64-collect-ref-lbls cb-ir)
                         (xa-obj-a64-collect-ref-lbls init-ir)
                         (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl))))
-         (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-shaken-fns modf code-refs kept-fns kept-flbls) nil))
+         (udata0 (xa-be-a64-x86data-to-a64-loop
+                   (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls
+                     (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc)) nil))
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (pre-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls udata code-refs)))
          (shani-p (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs)))

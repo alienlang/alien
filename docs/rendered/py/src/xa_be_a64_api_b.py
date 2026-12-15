@@ -3505,7 +3505,8 @@ def xa_be_a64_peep_strip_ft_b(xs):
 # Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 # local
 def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra, ev_p):
-    air_l_fn0b = (air_l_fn0 if al_truthy(fast_ra_p) else xa_be_a64_hoist_loop_consts(air_l_fn0))
+    air_l_fn0a = (air_l_fn0 if al_truthy(fast_ra_p) else xa_be_a64_hoist_loop_consts(air_l_fn0))
+    air_l_fn0b = (air_l_fn0a if al_truthy(fast_ra_p) else xa_be_a64_mark_os_direct_allocs(air_l_fn0a))
     ipra_m = (None if (ipra is None) else ipra[1])
     ipra_lbl_m = (None if (ipra is None) else ipra[2])
     rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0b, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0b, cmod, fast_ra_p), ipra_m, xa_be_a64_csp_mode_ok_p(cmod, fast_ra_p, fn_lbl_map))

@@ -1382,7 +1382,20 @@
 ;; Pure-OSS C-FFI attached-thread RSS/VMA page trimming (`rt_lib_trim_tc_unused`, `rt_lib_thread_trim`).
 (def xa-air-rt-pal-lib-trim-routines ()
   '(
-    ;; Trim unallocated `--lib` TC pages past `keep_floor` in active nursery & old-gen plus all of inactive `old-alt`.
+    ;; Sum mapped bytes of all LOS/sbin slabs held by `tc` (`TC+69648` hold table; 0 when empty).
+    (routine "rt_lib_tc_los_bytes" ((tc i64)) -> (i64)
+      (attrs noguard no-tc)
+      (let ((tab i64 (if (== tc 0) 0 (load i64 (i64->ptr (+ tc 69648)) 0))) (tot i64 0))
+        (if (== tab 0) (ret 0))
+        (let ((len i64 (load i64 (i64->ptr tab) 8)) (ep i64 (+ tab 16)) (i i64 0))
+          (while (< i len)
+            (let ((m i64 (and (loadx i64 (i64->ptr ep) i 8 0) -2)))
+              (if (!= m 0) (set! tot (+ tot (load i64 (i64->ptr m) 0)))))
+            (set! i (+ i 1))))
+        (ret tot)))
+
+    ;; Trim unallocated `--lib` TC pages past `keep_floor` in active nursery & old-gen plus all of inactive `old-alt`,
+    ;; and drain idle cached large leaf slabs from `rt_slab_pool` on Linux/Android.
     (routine "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (keep_floor i64)) -> (i64)
       (attrs noguard no-tc)
       (if (== tc 0) (ret 0))
@@ -1401,7 +1414,7 @@
           (let* ((nfl i64 (+ ns keep_floor)) (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp))
                  (nslot i64 (if (== adep 0) 73776 0)))
             (if (u> ne nlo) (set! tot (+ tot (call "rt_pal_trim_region" tc nslot nlo ne))))))
-        (ret tot)))
+        (let ((_dr i64 (call "rt_w1s_slab_pool_op" 2 0 0))) (ret tot))))
 
     ;; Public C-ABI `<pfx>alien_lib_thread_trim()`: trims unused pages of calling `--lib` TC past a 1 MiB warm floor.
     (routine "rt_lib_thread_trim" () -> (i64)

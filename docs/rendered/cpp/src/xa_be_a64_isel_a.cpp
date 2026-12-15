@@ -3733,31 +3733,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+/// Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 // local
 [[nodiscard]] AlVal xa_be_a64_emit_alloc_const(auto dst_xloc, auto attrs, auto fr, auto saves, auto st, auto op_hdr, auto imm_eff_sz) {
-  const auto batch_member_p = xa_be_a64_attr_flag_p(attrs, "alloc-batch-member");
-  const auto bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
-  const auto ntot = [&]() -> AlVal {
-    if ((!al_is_null(bt_h)) &&
-      al_is_int(al_tail(bt_h)) &&
-      (al_tail(bt_h) >= imm_eff_sz) &&
-      (al_tail(bt_h) <= int64_t{32768})) {
-      return al_tail(bt_h);
-    } else {
-      return imm_eff_sz;
-    }
-  }();
-  return xa_be_a64_emit_alloc_const_fast(
-    dst_xloc,
-    imm_eff_sz,
-    ntot,
-    xa_air_v_op_arg1(op_hdr),
-    batch_member_p,
-    saves,
-    fr,
-    st
-  );
+  if (al_truthy(xa_be_a64_attr_flag_p(attrs, "alloc-direct"))) {
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_imm64(int64_t{0}, imm_eff_sz, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("bl"), "rt_alloc"), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit_imm64(int64_t{16}, xa_air_v_op_arg1(op_hdr), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(al_list(al_sym("str-x"), int64_t{16}, int64_t{0}, int64_t{0}), _x_th_4);
+    return xa_be_a64_store_gpr(dst_xloc, int64_t{0}, _x_th_5);
+  } else {
+    const auto batch_member_p = xa_be_a64_attr_flag_p(attrs, "alloc-batch-member");
+    const auto bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
+    const auto ntot = [&]() -> AlVal {
+      if ((!al_is_null(bt_h)) &&
+        al_is_int(al_tail(bt_h)) &&
+        (al_tail(bt_h) >= imm_eff_sz) &&
+        (al_tail(bt_h) <= int64_t{32768})) {
+        return al_tail(bt_h);
+      } else {
+        return imm_eff_sz;
+      }
+    }();
+    return xa_be_a64_emit_alloc_const_fast(
+      dst_xloc,
+      imm_eff_sz,
+      ntot,
+      xa_air_v_op_arg1(op_hdr),
+      batch_member_p,
+      saves,
+      fr,
+      st
+    );
+  }
 }
 
 /// Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint

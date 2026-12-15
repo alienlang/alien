@@ -4486,7 +4486,8 @@ function xaBeA64PeepStripFtB(xs) {
 /** Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state. */
 // local
 function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra, evP) {
-  const airLFn0b = (al_truthy(fastRaP) ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0));
+  const airLFn0a = (al_truthy(fastRaP) ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0));
+  const airLFn0b = (al_truthy(fastRaP) ? airLFn0a : xaBeA64MarkOsDirectAllocs(airLFn0a));
   const ipraM = ((ipra === null) ? null : al_vec_ref(ipra, 1n));
   const ipraLblM = ((ipra === null) ? null : al_vec_ref(ipra, 2n));
   const rm = xaBeA64RaRematNhrIpra(airLFn0b, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP), ipraM, xaBeA64CspModeOkP(cmod, fastRaP, fnLblMap));

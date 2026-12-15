@@ -2860,6 +2860,37 @@ xa_air_rt_pal_lib_trim_routines() ->
     [
         [
             routine,
+            "rt_lib_tc_los_bytes",
+            [[tc, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [
+                    [tab, i64, ['if', ['==', tc, 0], 0, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]]],
+                    [tot, i64, 0]
+                ],
+                ['if', ['==', tab, 0], [ret, 0]],
+                [
+                    'let',
+                    [[len, i64, [load, i64, ['i64->ptr', tab], 8]], [ep, i64, ['+', tab, 16]], [i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, len],
+                        [
+                            'let',
+                            [[m, i64, ['and', [loadx, i64, ['i64->ptr', ep], i, 8, 0], -2]]],
+                            ['if', ['!=', m, 0], ['set!', tot, ['+', tot, [load, i64, ['i64->ptr', m], 0]]]]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [ret, tot]
+            ]
+        ],
+        [
+            routine,
             "rt_lib_trim_tc_unused",
             [[tc, i64], [hp, i64], [keep_floor, i64]],
             '->',
@@ -2913,7 +2944,7 @@ xa_air_rt_pal_lib_trim_routines() ->
                         ['if', ['u>', ne, nlo], ['set!', tot, ['+', tot, [call, "rt_pal_trim_region", tc, nslot, nlo, ne]]]]
                     ]
                 ],
-                [ret, tot]
+                ['let', [['_dr', i64, [call, "rt_w1s_slab_pool_op", 2, 0, 0]]], [ret, tot]]
             ]
         ],
         [
