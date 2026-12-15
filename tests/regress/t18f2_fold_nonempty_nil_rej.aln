@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Non-empty pair-seeded map-fold with a nil branch must never widen to gradual any and pass -> i64.
+
+;; Returning the fold result as i64 must fail statically instead of crashing at runtime on nil.
+(def run ((m (map str i64))) -> i64
+  (map-fold (lambda (acc k v) (if (> v 0) nil (cons v acc))) (cons 0 (cons 1 nil)) m))
+
+;; Call entrypoint so run is typechecked in every mode.
+(def main () -> i64 (run (put (map) "a" 5)))

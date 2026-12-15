@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 204 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3904,7 +3904,8 @@ def xa_be_x64_fpx_args_priv_p(args, rem, p) -> bool:
             nm = xa_air_v_op_arg1(o)
             s = (nm if stringp(nm) else str(nm))
             if (al_truthy(xa_be_x64_fpx_private_label_p(s)) or
-                (al_truthy(p) and al_truthy(xa_sb_get_val(s, p)))):
+                (al_truthy(p) and
+                    (al_truthy(xa_sb_get_val(s, p)) or ((not stringp(nm)) and al_truthy(xa_sb_get_val(nm, p)))))):
                 return True
             else:
                 return xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
@@ -3916,13 +3917,37 @@ def xa_be_x64_fpx_args_priv_p(args, rem, p) -> bool:
                 return xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
         elif al_eq(tag, sym("sw-arm")):
             br = xa_air_v_op_arg2(o)
-            a2 = (xa_air_v_op_arg2(br) if (pairp(br) and al_eq(head(br), sym("blk-ref"))) else None)
-            if pairp(a2):
-                return xa_be_x64_fpx_args_priv_p(a2, (cons(tail(args), rem) if pairp(tail(args)) else rem), p)
+            if (pairp(br) and al_eq(head(br), sym("blk-ref"))):
+                a2 = xa_air_v_op_arg2(br)
+                if pairp(a2):
+                    return xa_be_x64_fpx_args_priv_p(a2, (cons(tail(args), rem) if pairp(tail(args)) else rem), p)
+                else:
+                    return xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
+            elif pairp(br):
+                return xa_be_x64_fpx_args_priv_p(cons(br, tail(args)), rem, p)
             else:
                 return xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
         else:
             return xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
+
+# True when `call.rt` or `tailcall.rt` carries a non-`imm-sym` callee (`imm-str`, bare string, or symbol) naming a private `rt_*` or `p` key.
+# local
+def xa_be_x64_fpx_rt_callee_priv_p(op, args, p) -> bool:
+    return (
+        (
+            lambda cn:
+                (
+                    al_or(
+                        xa_be_x64_fpx_private_label_p(cn),
+                        lambda: (xa_sb_get_val(cn, p) if al_truthy(p) else None)
+                    )
+                    if stringp(cn)
+                    else None
+                )
+        )(xa_air_v_callee_name(args))
+        if (al_equal(op, "call.rt") or al_equal(op, "tailcall.rt"))
+        else None
+    )
 
 # True when `op` can trigger FP feature legalization or cached-flag folding.
 # local
@@ -3970,14 +3995,18 @@ def xa_be_x64_fpx_op_interesting_p(op0):
         else None
     )
 
-# One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+# One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, `p` key, or list fixture exists.
 # local
 def xa_be_x64_fpx_user_needs_p(bs, b: int, nb: int, is_, i: int, ni: int, p) -> bool:
     if (i < ni):
         in_ = al_vec_ref(is_, i)
         op = xa_air_inst_op(in_)
+        as_ = xa_air_inst_args(in_)
         if (al_truthy(xa_be_x64_fpx_op_interesting_p(op)) or
-            al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(in_), None, p))):
+            (pairp(as_) and
+                al_truthy((lambda a0: (al_bool((not pairp(a0))) or al_eq(head(a0), sym("imm-str"))))(head(as_))) and
+                al_truthy(xa_be_x64_fpx_rt_callee_priv_p(op, as_, p))) or
+            al_truthy(xa_be_x64_fpx_args_priv_p(as_, None, p))):
             return True
         else:
             return xa_be_x64_fpx_user_needs_p(bs, b, nb, is_, al_wrap((i + 1)), ni, p)
@@ -3986,17 +4015,36 @@ def xa_be_x64_fpx_user_needs_p(bs, b: int, nb: int, is_, i: int, ni: int, p) -> 
     else:
         blk = al_vec_ref(bs, b)
         tm = xa_air_blk_term(blk)
-        if ((not (tm is None)) and al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_term_args(tm), None, p))):
+        if ((not (tm is None)) and
+            al_truthy((
+                lambda tas:
+                    al_or(
+                        (
+                            (
+                                xa_be_x64_fpx_rt_callee_priv_p(xa_air_term_op(tm), tas, p)
+                                if al_truthy((lambda a0: (al_bool((not pairp(a0))) or al_eq(head(a0), sym("imm-str"))))(head(tas)))
+                                else None
+                            )
+                            if pairp(tas)
+                            else None
+                        ),
+                        lambda: xa_be_x64_fpx_args_priv_p(tas, None, p)
+                    )
+            )(xa_air_term_args(tm)))):
             return True
         else:
             nis = xa_air_blk_insts(blk)
-            return xa_be_x64_fpx_user_needs_p(bs, al_wrap((b + 1)), nb, nis, 0, al_len(nis), p)
+            if vecp(nis):
+                return xa_be_x64_fpx_user_needs_p(bs, al_wrap((b + 1)), nb, nis, 0, al_len(nis), p)
+            else:
+                return True
 
 # Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 def xa_be_x64_legalize_fpx(orig, p, runtime):
     bs0 = xa_air_fn_blocks(orig)
     if ((runtime is None) and
-        (not al_truthy(xa_be_x64_fpx_user_needs_p(bs0, 0, xa_air_v_nblks(bs0), None, 0, 0, p)))):
+        vecp(bs0) and
+        (not al_truthy(xa_be_x64_fpx_user_needs_p(bs0, 0, al_len(bs0), None, 0, 0, p)))):
         return orig
     else:
         fn = xa_be_x64_fpx_fold(orig)

@@ -2334,6 +2334,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
               al_equal(lbl, "rt_b_at") ||
               al_equal(lbl, "rt_b_cons") ||
               al_equal(lbl, "rt_b_equal") ||
+              al_equal(lbl, "rt_b_str_eq") ||
               al_equal(lbl, "rt_b_bytes_skip_ws") ||
               al_equal(lbl, "rt_b_bytes_find_html_special") ||
               al_equal(lbl, "rt_b_bytes_scan_atom") ||

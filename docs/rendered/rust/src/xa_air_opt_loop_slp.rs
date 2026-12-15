@@ -3860,7 +3860,7 @@ pub fn xa_air_opt_lv_w4_ety_p(ety: Val, gs: Val) -> Val {
     } else if (ety == "f32") {
         xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), vec!["v.add", "v.mul", "v.fma"], HashMap::new())
     } else if (ety == "i32") {
-        xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), vec!["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"], HashMap::new())
+        xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), vec!["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"], HashMap::new())
     } else if (ety == "i8") {
         xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), vec!["v.xor", "v.or"], HashMap::new())
     } else {

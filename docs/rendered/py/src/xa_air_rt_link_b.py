@@ -168,8 +168,11 @@ def xa_air_rt_cli_min_u_ref_ok_p(nm):
                                                                                                                                         (
                                                                                                                                             al_equal(nm, "rt_b_string_eq_at") or
                                                                                                                                             (
-                                                                                                                                                al_equal(nm, "rt_b_string_find") or
-                                                                                                                                                (al_equal(nm, "rt_write_all") or al_equal(nm, "rt_write_cstr"))
+                                                                                                                                                al_equal(nm, "rt_b_str_eq") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(nm, "rt_b_string_find") or
+                                                                                                                                                    (al_equal(nm, "rt_write_all") or al_equal(nm, "rt_write_cstr"))
+                                                                                                                                                )
                                                                                                                                             )
                                                                                                                                         )
                                                                                                                                     )

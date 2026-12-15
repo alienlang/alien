@@ -979,7 +979,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
             listOf(listOf("seed", "i64"), listOf("base", "i64"), listOf("len", "i64")),
             "->",
             listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "let*",
                 listOf(
@@ -1101,7 +1101,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
             listOf(listOf("seed", "i64"), listOf("base", "i64"), listOf("len", "i64")),
             "->",
             listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "impl",
                 listOf(

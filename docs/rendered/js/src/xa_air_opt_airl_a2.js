@@ -1011,26 +1011,29 @@ function xaAirOptLSbposRtPureP(rtn) {
                 (
                   al_equal(rtn, "rt_b_string_eq_at") ||
                   (
-                    al_equal(rtn, "rt_b_char_code_at") ||
+                    al_equal(rtn, "rt_b_str_eq") ||
                     (
-                      al_equal(rtn, "rt_add2") ||
+                      al_equal(rtn, "rt_b_char_code_at") ||
                       (
-                        al_equal(rtn, "rt_sub2") ||
+                        al_equal(rtn, "rt_add2") ||
                         (
-                          al_equal(rtn, "rt_mul2") ||
+                          al_equal(rtn, "rt_sub2") ||
                           (
-                            al_equal(rtn, "rt_add2_fold") ||
+                            al_equal(rtn, "rt_mul2") ||
                             (
-                              al_equal(rtn, "rt_sub2_fold") ||
+                              al_equal(rtn, "rt_add2_fold") ||
                               (
-                                al_equal(rtn, "rt_mul2_fold") ||
+                                al_equal(rtn, "rt_sub2_fold") ||
                                 (
-                                  al_equal(rtn, "rt_b_lt") ||
+                                  al_equal(rtn, "rt_mul2_fold") ||
                                   (
-                                    al_equal(rtn, "rt_b_le") ||
+                                    al_equal(rtn, "rt_b_lt") ||
                                     (
-                                      al_equal(rtn, "rt_b_gt") ||
-                                      (al_equal(rtn, "rt_b_ge") || (al_equal(rtn, "rt_b_eq") || al_equal(rtn, "rt_f64_unbox")))
+                                      al_equal(rtn, "rt_b_le") ||
+                                      (
+                                        al_equal(rtn, "rt_b_gt") ||
+                                        (al_equal(rtn, "rt_b_ge") || (al_equal(rtn, "rt_b_eq") || al_equal(rtn, "rt_f64_unbox")))
+                                      )
                                     )
                                   )
                                 )
@@ -5226,6 +5229,7 @@ function xaAirIpaSvnmX64RtMap() {
     "rt_b_char_code_at",
     "rt_b_string_downcase",
     "rt_b_string_eq_at",
+    "rt_b_str_eq",
     "rt_b_string_find",
     "rt_b_symbol_to_string",
     "rt_b_string_to_symbol",

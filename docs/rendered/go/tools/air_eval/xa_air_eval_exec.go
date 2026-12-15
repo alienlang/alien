@@ -570,6 +570,16 @@ func xaireCallRtNumStr(rname string, vals XaaeAnyList, st XaaeState) any {
 					alValues(true, []any{func() any { if alTruthy(eqr) { return true }; return nil }()}),
 				),
 			)
+		case "rt_b_str_eq":
+			return xaireReqArity(
+				2,
+				"rt_b_str_eq",
+				vals,
+				xaireOkStar(
+					(a(xaireDerefMem(nth(0, vals), dgen, mem)))(b(xaireDerefMem(nth(1, vals), dgen, mem))),
+					func() any { if (stringp(a) && stringp(b)) { return alValues(true, []any{func() any { if alEqual(a, b) { return true }; return nil }()}) }; return alValues(nil, []any{alSym("trap"), "type", "Expected string\n"}) }(),
+				),
+			)
 		case "rt_b_numberp":
 			return xaireReqArity(
 				1,

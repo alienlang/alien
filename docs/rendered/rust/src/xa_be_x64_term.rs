@@ -4788,7 +4788,10 @@ fn xa_be_x64_ovf_dead_p(r: Val, xs: Val, lt_m: Val, call_arity_m: Val, ret_mask:
                     xa_be_x64_ovf_dead_p(r, tail(xs), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
                 }
             } else {
-                ((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb) == 0)
+                (
+                    (!(al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins)))))) &&
+                    ((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb) == 0)
+                )
             }
         } else if (((op == 7) || (op == 8)) && lt_m.contains_key(nth(1, ins))) {
             xa_be_x64_ovf_dead_p(r, lt_m.get(nth(1, ins)), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
@@ -4986,11 +4989,7 @@ pub fn xa_be_x64_ovf_undo(ir: Val, call_arity_m: Val, mv_ret_p: Val) -> Val {
         (!al_truthy(&(xa_be_x64_ovf_has_jo_p(ir))))) {
         ir
     } else {
-        let rm = if (al_truthy(&(mv_ret_p)) || al_truthy(&(xa_be_x64_ovf_has_mv_p(ir)))) {
-            61759
-        } else {
-            61497
-        };
+        let rm = (if al_truthy(&(xa_be_x64_lv_has_lcall_p(ir, None, None))) { 131071 } else { (if (al_truthy(&(mv_ret_p)) || al_truthy(&(xa_be_x64_ovf_has_mv_p(ir)))) { 61759 } else { 61497 }) });
         xa_be_x64_ovf_walk(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), call_arity_m, rm, concat(".Lovf_", nth(1, head(ir)), "_"), 0, None, None)
     }
 }

@@ -334,6 +334,7 @@ func xaBeX64RtImmRetP(rtn any) any {
 		alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 		alEqual(rtn, "rt_b_bytes_find_html_special") ||
 		alEqual(rtn, "rt_b_equal") ||
+		alEqual(rtn, "rt_b_str_eq") ||
 		alEqual(rtn, "rt_b_len"))
 }
 

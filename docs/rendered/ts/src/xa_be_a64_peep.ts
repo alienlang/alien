@@ -192,7 +192,8 @@ export function xaBeA64EmitF64ImmToFpr(xloc: unknown, op: unknown, st: unknown):
 
 /**
  * Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
- * variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+ * variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` (including `rt_w1d_has_nan_mmap`-reaching
+ * equality and map lookups) or touch GC metadata.
  */
 export function xaBeA64RtNhrP(callee: unknown): unknown {
   return (
@@ -220,12 +221,42 @@ export function xaBeA64RtNhrP(callee: unknown): unknown {
                             (
                               al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
                               (
-                                al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                                al_bool((!(al_equal(callee, "rt_b_equal")))) &&
                                 (
-                                  al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                  al_bool((!(al_equal(callee, "rt_equal_bool")))) &&
                                   (
-                                    al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
-                                    (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                    al_bool((!(al_equal(callee, "rt_b_assoc")))) &&
+                                    (
+                                      al_bool((!(al_equal(callee, "rt_b_member")))) &&
+                                      (
+                                        al_bool((!(al_equal(callee, "rt_b_map_get")))) &&
+                                        (
+                                          al_bool((!(al_equal(callee, "rt_b_map_has")))) &&
+                                          (
+                                            al_bool((!(al_equal(callee, "rt_b_map_get_raw")))) &&
+                                            (
+                                              al_bool((!(al_equal(callee, "rt_b_map_has_raw")))) &&
+                                              (
+                                                al_bool((!(al_equal(callee, "rt_b_map_get_sym_raw")))) &&
+                                                (
+                                                  al_bool((!(al_equal(callee, "rt_b_map_has_sym_raw")))) &&
+                                                  (
+                                                    al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                                                    (
+                                                      al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                                      (
+                                                        al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
+                                                        (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
                                   )
                                 )
                               )

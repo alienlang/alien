@@ -4489,7 +4489,10 @@ def xa_be_x64_ovf_dead_p(r, xs, lt_m, call_arity_m, ret_mask, fuel: int):
                 else:
                     return xa_be_x64_ovf_dead_p(r, tail(xs), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
             else:
-                return al_bool(al_num_eq((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb), 0))
+                return (
+                    al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) and
+                    al_bool(al_num_eq((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb), 0))
+                )
         elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in lt_m)):
             return xa_be_x64_ovf_dead_p(r, lt_m.get(nth(1, ins)), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
         elif (((al_num_eq(op, 4) or al_num_eq(op, 15) or al_num_eq(op, 16) or al_num_eq(op, 70)) and
@@ -4677,7 +4680,7 @@ def xa_be_x64_ovf_undo(ir, call_arity_m, mv_ret_p):
         (not al_truthy(xa_be_x64_ovf_has_jo_p(ir)))):
         return ir
     else:
-        rm = (61759 if (al_truthy(mv_ret_p) or al_truthy(xa_be_x64_ovf_has_mv_p(ir))) else 61497)
+        rm = (131071 if al_truthy(xa_be_x64_lv_has_lcall_p(ir, None, None)) else (61759 if (al_truthy(mv_ret_p) or al_truthy(xa_be_x64_ovf_has_mv_p(ir))) else 61497))
         return xa_be_x64_ovf_walk(ir, xa_be_x64_pp_lbl_tails(ir, {}), call_arity_m, rm, (".Lovf_" + nth(1, head(ir)) + "_"), 0, None, None)
 
 # Run final microarchitectural polish over a compiled x86-64 function IR (guarded or raw).

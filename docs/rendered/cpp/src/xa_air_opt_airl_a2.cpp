@@ -1591,6 +1591,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_equal(rtn, "rt_b_bytes_find_html_special") ||
         al_equal(rtn, "rt_b_bytes_u32_at") ||
         al_equal(rtn, "rt_b_string_eq_at") ||
+        al_equal(rtn, "rt_b_str_eq") ||
         al_equal(rtn, "rt_b_char_code_at") ||
         al_equal(rtn, "rt_add2") ||
         al_equal(rtn, "rt_sub2") ||
@@ -7803,6 +7804,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       "rt_b_char_code_at",
       "rt_b_string_downcase",
       "rt_b_string_eq_at",
+      "rt_b_str_eq",
       "rt_b_string_find",
       "rt_b_symbol_to_string",
       "rt_b_string_to_symbol",

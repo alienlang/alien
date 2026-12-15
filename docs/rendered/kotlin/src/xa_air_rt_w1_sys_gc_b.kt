@@ -667,7 +667,12 @@ private fun xaAirRtW1sRtGcRunPreambleStmts(acrPoolP: Any?): Any? {
             listOf(
                 "if",
                 listOf("!=", listOf("call", "rt_pal_darwin_reuse_all"), 0L),
-                listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
+                listOf(
+                    "progn",
+                    listOf("tc-store", "is-major", 0L),
+                    listOf("call-void", "rt_gc_oom"),
+                    listOf("ret")
+                )
             )
         )
     ), append(run {
@@ -4975,6 +4980,19 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
                     listOf("rr", "i64", listOf("-", listOf("tc-load", "old-alt-end"), "sb"))
                 ),
                 listOf("if", listOf("==", listOf("and", "rs", 1L), 0L), listOf("ret")),
+                listOf(
+                    "impl",
+                    listOf(
+                        "apple",
+                        listOf(
+                            "store",
+                            "i64",
+                            listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73792L)),
+                            0L,
+                            0L
+                        )
+                    )
+                ),
                 listOf("tc-store", "old-alt-start", 0L),
                 listOf("tc-store", "old-alt-end", 0L),
                 listOf("sys-void", "munmap", "sb", "rr"),

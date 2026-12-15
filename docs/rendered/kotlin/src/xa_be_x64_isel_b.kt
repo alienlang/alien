@@ -174,6 +174,7 @@ private fun xaBeX64RtImmRetP(rtn: Any?): Any? {
         rtn == "rt_b_bytes_find_byte_in" ||
         rtn == "rt_b_bytes_find_html_special" ||
         rtn == "rt_b_equal" ||
+        rtn == "rt_b_str_eq" ||
         rtn == "rt_b_len")
 }
 

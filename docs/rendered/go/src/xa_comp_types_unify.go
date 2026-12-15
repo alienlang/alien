@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1917,11 +1917,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			alEqual(alHead(t2), "uv") &&
 			(alTruthy(xaGtypJaP(xaGtypDerefRaw(alHead(pr), subst))) ||
 				alTruthy(xaGtypEaP(xaGtypDerefRaw(alHead(pr), subst))))) {
-			return xaGtypUnifyLoopN(
-				rem,
-				xaAvlPut(xaGtypUvKey(nth(1, t2)), xaGtypDerefRaw(alHead(pr), subst), subst),
-				n,
-			)
+			return xaGtypUnifyLoopN(rem, xaGtypBindJaSafe(nth(1, t2), xaGtypDerefRaw(alHead(pr), subst), subst), n)
 		} else if ((t1 == nil) && pairp(t2) && (!(alEqual(alHead(t2), "eff")))) {
 			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(alTail(pr), subst), n)
 		} else if (alEqual(t2, "__err__") && pairp(t1) && alEqual(alHead(t1), "uv")) {
@@ -3430,6 +3426,16 @@ func xaGtypPidSplitP(d1 any, d2 any, subst any) any {
 	)
 }
 
+// Binds open unification variable `uid` to join/explicit-any provenance `t1`, collapsing self-referential `"ja"` to
+// `("ja" 'over)` so join provenance can never install a cyclic substitution.
+func xaGtypBindJaSafe(uid any, t1 any, subst any) any {
+	return xaAvlPut(
+		xaGtypUvKey(uid),
+		func() any { if (alTruthy(xaGtypJaP(t1)) && alTruthy(xaGtypOccursP(uid, []any{t1}, subst))) { return []any{"ja", alSym("over")} }; return t1 }(),
+		subst,
+	)
+}
+
 // Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 // an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
@@ -3443,7 +3449,7 @@ func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
 	)
 	d2 := func() any { if alTruthy(p1) { return xaGtypDerefRaw(t2, alHead(dyn)) }; return nil }()
 	if (alTruthy(p1) && alTruthy(xaGtypOpenUvP(d2))) {
-		return alCons(true, alCons(xaAvlPut(xaGtypUvKey(nth(1, d2)), t1, alHead(dyn)), alTail(dyn)))
+		return alCons(true, alCons(xaGtypBindJaSafe(nth(1, d2), t1, alHead(dyn)), alTail(dyn)))
 	} else if (alTruthy(a1) && alTruthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, alHead(dyn))))) {
 		return alCons(nil, dyn)
 	} else if alTruthy(a1) {
@@ -4096,8 +4102,32 @@ func xaGtypJoinEff(e1 any, e2 any) any {
 	}
 }
 
-// Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens 1-element
-// `("g" "pair" (A "nil"))` to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
+// Element type `el` when `t0` is a homogeneous proper pair-spine ending in `"nil"` or `("g" "list" (el))`, else nil.
+// local
+func xaGtypProperPairElemLoop(t0 any, el any, n any) any {
+	if (n > 64) {
+		return nil
+	} else if alEqual(t0, "nil") {
+		return el
+	} else if (pairp(t0) &&
+		alEqual(alHead(t0), "g") &&
+		alEqual(nth(1, t0), "list") &&
+		(xaListLen(nth(2, t0)) == 1) &&
+		alEqual(alHead(nth(2, t0)), el)) {
+		return el
+	} else if (pairp(t0) &&
+		alEqual(alHead(t0), "g") &&
+		alEqual(nth(1, t0), "pair") &&
+		(xaListLen(nth(2, t0)) == 2) &&
+		alEqual(nth(0, nth(2, t0)), el)) {
+		return xaGtypProperPairElemLoop(nth(1, nth(2, t0)), el, alWrap((n + 1)))
+	} else {
+		return nil
+	}
+}
+
+// Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens homogeneous proper
+// pair-spines to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
 func xaGtypJoinNilWith(t0 any, strictP any) any {
 	if (alEqual(t0, "nil") || alEqual(t0, "bool") || alEqual(t0, "list")) {
 		return t0
@@ -4114,6 +4144,18 @@ func xaGtypJoinNilWith(t0 any, strictP any) any {
 		return []any{"g", "list", []any{nth(0, nth(2, t0))}}
 	} else if alTruthy(strictP) {
 		return xaGtypMkOpt(t0)
+	} else if (pairp(t0) &&
+		alEqual(alHead(t0), "g") &&
+		alEqual(nth(1, t0), "pair") &&
+		(xaListLen(nth(2, t0)) == 2) &&
+		alTruthy(func() any {
+			el := nth(0, nth(2, t0))
+			return ((!(el == nil)) &&
+				(xaGtypJaP(el) == nil) &&
+				(xaGtypEaP(el) == nil) &&
+				(!(xaGtypProperPairElemLoop(nth(1, nth(2, t0)), el, 0) == nil)))
+		}())) {
+		return []any{"g", "list", []any{nth(0, nth(2, t0))}}
 	} else {
 		return nil
 	}

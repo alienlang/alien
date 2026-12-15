@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 32 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 29 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -529,6 +529,15 @@ def xaire_tests_25_harden(acc: XaaeStList) -> XaaeStList:
     __th_16 = xaire_st_check("70o.simd_shr_bigpos_trap", m_ub3, "main", None, 500, None, sym("trap"), "type", __th_15)
     return xaire_st_check("70p.simd_shr_bigneg_trap", m_ub4, "main", None, 500, None, sym("trap"), "type", __th_16)
 
+# Regression tests for Wave S1 `rt_b_str_eq` specialized string equality (equal, unequal, and non-string type trap).
+# !caps: (!io !try)
+def xaire_tests_26_str_eq(acc: XaaeStList) -> XaaeStList:
+    m_eq = "(air-module m (data s1 string \"alpha\") (data s2 string \"alpha\") (data s3 string \"beta\") (func main () -> (val val) (block entry () (= a (h.const (data s1))) (= b (h.const (data s2))) (= c (h.const (data s3))) (= r1 (call.rt (sym rt_b_str_eq) a b)) (= r2 (call.rt (sym rt_b_str_eq) a c)) (ret r1 r2))))"
+    m_bad = "(air-module m (data s1 string \"alpha\") (func main () -> (val) (block entry () (= a (h.const (data s1))) (= n (h.const 42)) (= r (call.rt (sym rt_b_str_eq) a n)) (ret r))))"
+    __th_1 = acc
+    __th_2 = xaire_st_check("71a.rt_b_str_eq_vals", m_eq, "main", None, 500, None, sym("done"), "(values t nil)", __th_1)
+    return xaire_st_check("71b.rt_b_str_eq_type_trap", m_bad, "main", None, 500, None, sym("trap"), "type", __th_2)
+
 # Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 # fact-check, and privileged-op regression suite.
 # !caps: (!io !try)
@@ -559,7 +568,8 @@ def xaire_run_all_self_tests() -> XaaeStList:
     __th_24 = xaire_tests_23_vred(__th_23)
     __th_25 = xaire_tests_24_word_rt(__th_24)
     __th_26 = xaire_tests_25_harden(__th_25)
-    return reverse(__th_26)
+    __th_27 = xaire_tests_26_str_eq(__th_26)
+    return reverse(__th_27)
 
 # Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 def xaire_repeat_wrap(n: int, inner: str) -> str:

@@ -1408,7 +1408,7 @@ private fun xavFpxSmKill(sm: Map<Any?, Any?>, ks: List<Any?>, wdisp: Long, acc: 
 // True when MIR opcode `op` never modifies EFLAGS on x86-64.
 private fun xavFpxKeepFlagsP(op: Long): Boolean {
     when (op) {
-        0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 14L, 15L, 16L, 17L, 18L, 19L, 79L, 80L, 142L -> {
+        0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 14L, 15L, 16L, 17L, 18L, 19L, 79L, 80L, 142L, 259L, 273L, 274L, 275L, 276L -> {
             return true
         }
         else -> {

@@ -3107,58 +3107,54 @@ function xaAirH2lRtNumRetP(rtn: unknown): unknown {
                                                                                                                                 al_equal(rtn, "rt_b_u8_vec_sum")
                                                                                                                                   ? true
                                                                                                                                   : (
-                                                                                                                                    al_equal(rtn, "rt_b_bytes_byte")
+                                                                                                                                    al_equal(rtn, "rt_b_bytes_u16_at")
                                                                                                                                       ? true
                                                                                                                                       : (
-                                                                                                                                        al_equal(rtn, "rt_b_bytes_u16_at")
+                                                                                                                                        al_equal(rtn, "rt_b_bytes_u32_at")
                                                                                                                                           ? true
                                                                                                                                           : (
-                                                                                                                                            al_equal(rtn, "rt_b_bytes_u32_at")
+                                                                                                                                            al_equal(rtn, "rt_b_bytes_u56_at")
                                                                                                                                               ? true
                                                                                                                                               : (
-                                                                                                                                                al_equal(rtn, "rt_b_bytes_u56_at")
+                                                                                                                                                al_equal(rtn, "rt_b_bytes_u64_at")
                                                                                                                                                   ? true
                                                                                                                                                   : (
-                                                                                                                                                    al_equal(rtn, "rt_b_bytes_u64_at")
+                                                                                                                                                    al_equal(rtn, "rt_b_bytes_i64_at")
                                                                                                                                                       ? true
                                                                                                                                                       : (
-                                                                                                                                                        al_equal(rtn, "rt_b_bytes_i64_at")
+                                                                                                                                                        al_equal(rtn, "rt_b_length")
                                                                                                                                                           ? true
                                                                                                                                                           : (
-                                                                                                                                                            al_equal(rtn, "rt_b_length")
+                                                                                                                                                            al_equal(rtn, "rt_b_len")
                                                                                                                                                               ? true
                                                                                                                                                               : (
-                                                                                                                                                                al_equal(rtn, "rt_b_len")
+                                                                                                                                                                al_equal(rtn, "rt_b_string_length")
                                                                                                                                                                   ? true
                                                                                                                                                                   : (
-                                                                                                                                                                    al_equal(rtn, "rt_b_string_length")
+                                                                                                                                                                    al_equal(rtn, "rt_b_vec_len")
                                                                                                                                                                       ? true
                                                                                                                                                                       : (
-                                                                                                                                                                        al_equal(rtn, "rt_b_vec_len")
+                                                                                                                                                                        al_equal(rtn, "rt_b_map_len")
                                                                                                                                                                           ? true
                                                                                                                                                                           : (
-                                                                                                                                                                            al_equal(rtn, "rt_b_map_len")
+                                                                                                                                                                            al_equal(rtn, "rt_b_slice_len")
                                                                                                                                                                               ? true
                                                                                                                                                                               : (
-                                                                                                                                                                                al_equal(rtn, "rt_b_slice_len")
+                                                                                                                                                                                al_equal(rtn, "rt_b_char_code")
                                                                                                                                                                                   ? true
                                                                                                                                                                                   : (
-                                                                                                                                                                                    al_equal(rtn, "rt_b_char_code")
+                                                                                                                                                                                    al_equal(rtn, "rt_b_char_code_at")
                                                                                                                                                                                       ? true
                                                                                                                                                                                       : (
-                                                                                                                                                                                        al_equal(rtn, "rt_b_char_code_at")
+                                                                                                                                                                                        al_equal(rtn, "rt_b_i64_popcnt")
                                                                                                                                                                                           ? true
                                                                                                                                                                                           : (
-                                                                                                                                                                                            al_equal(rtn, "rt_b_i64_popcnt")
+                                                                                                                                                                                            al_equal(rtn, "rt_b_i64_ctz")
                                                                                                                                                                                               ? true
                                                                                                                                                                                               : (
-                                                                                                                                                                                                al_equal(rtn, "rt_b_i64_ctz")
+                                                                                                                                                                                                al_equal(rtn, "rt_b_i64_clz")
                                                                                                                                                                                                   ? true
-                                                                                                                                                                                                  : (
-                                                                                                                                                                                                    al_equal(rtn, "rt_b_i64_clz")
-                                                                                                                                                                                                      ? true
-                                                                                                                                                                                                      : al_or(stringEqAt(rtn, 0n, "rt_b_fx"), () => stringEqAt(rtn, 0n, "rt_b_u64"))
-                                                                                                                                                                                                  )
+                                                                                                                                                                                                  : al_or(stringEqAt(rtn, 0n, "rt_b_fx"), () => stringEqAt(rtn, 0n, "rt_b_u64"))
                                                                                                                                                                                               )
                                                                                                                                                                                           )
                                                                                                                                                                                       )

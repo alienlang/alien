@@ -2456,6 +2456,9 @@ fun xaBeX64PpSldLvCtx(ir: Any?, noMvRetP: Any?, lvCtx: Any?): Any? {
         val lblToBid = nth(1L, sp)
         val retMask = run {
             when {
+                (xaBeX64LvHasLcallP(ir, null, null)) != null -> {
+                    131071L
+                }
                 (nth(2L, sp)) != null -> {
                     61759L
                 }
@@ -2870,7 +2873,7 @@ private fun xaBeX64PpSldLastNftP(xs: Any?, ok: Boolean): Boolean {
 
 // Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 fun xaBeX64PpSinkLd32CmpEx(ir: Any?, noMvRetP: Any?, lvCtx: Any?): Any? {
-    if (!xaBeX64PpSldHasCandP(ir)) {
+    if (!xaBeX64PpSldHasCandP(ir) || (xaBeX64PpLocalCtlP(ir, null, null)) != null) {
         return Pair(ir, lvCtx)
     } else {
         val ltM = xaBeX64PpDm120LblMap(ir, emptyMap())
@@ -4120,9 +4123,10 @@ private fun xaBeX64LcfScanPfx1(xs: Any?, rem: Long, refM: Any?, inTail: Boolean,
     }
 }
 
-// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+// before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 // Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
-private fun xaBeX64LcfScanPfx2(xs: Any?, rem: Long, refM: Any?, a: Any?, lim: Any?, shk: Long, disp: Long, keepM: Long, rwm: Any?, dm: Any?, acc: Any?): Any? {
+private fun xaBeX64LcfScanPfx2(xs: Any?, rem: Long, refM: Any?, a: Any?, lim: Any?, shk: Long, disp: Long, keepM: Long, fok: Boolean, rwm: Any?, dm: Any?, acc: Any?): Any? {
     if (xs == null || rem <= 0L) {
         return null
     } else {
@@ -4141,14 +4145,14 @@ private fun xaBeX64LcfScanPfx2(xs: Any?, rem: Long, refM: Any?, a: Any?, lim: An
             when {
                 op == 0L -> {
                     if ((xaBeX64PeepLocalLblP(nth(1L, ins))) != null && !(refM.containsKey(nth(1L, ins)))) {
-                        return xaBeX64LcfScanPfx2(r1, rem - 1L, refM, a, lim, shk, disp, keepM, rwm, dm, acc)
+                        return xaBeX64LcfScanPfx2(r1, rem - 1L, refM, a, lim, shk, disp, keepM, fok, rwm, dm, acc)
                     } else {
                         return null
                     }
                 }
                 (op == 5L || op == 6L) -> {
-                    if ((xaBeX64PeepLocalLblP(nth(2L, ins))) != null) {
-                        return xaBeX64LcfScanPfx2(r1, rem - 1L, refM, a, lim, shk, disp, keepM, rwm, dm, Pair(ins, acc))
+                    if (fok && (xaBeX64PeepLocalLblP(nth(2L, ins))) != null) {
+                        return xaBeX64LcfScanPfx2(r1, rem - 1L, refM, a, lim, shk, disp, keepM, true, rwm, dm, Pair(ins, acc))
                     } else {
                         return null
                     }
@@ -4156,8 +4160,28 @@ private fun xaBeX64LcfScanPfx2(xs: Any?, rem: Long, refM: Any?, a: Any?, lim: An
                 !xaBeX64LcNoStoreP(op) -> {
                     return null
                 }
+                (!fok && (op == 76L || op == 140L)) -> {
+                    return null
+                }
                 else -> {
                     val rwd = xaBeX64LcRwDef(ins)
+                    val fok1 = (fok ||
+                        op == 10L ||
+                        op == 11L ||
+                        op == 12L ||
+                        op == 13L ||
+                        op == 22L ||
+                        op == 23L ||
+                        op == 24L ||
+                        op == 25L ||
+                        op == 26L ||
+                        op == 27L ||
+                        op == 28L ||
+                        op == 31L ||
+                        op == 32L ||
+                        op == 33L ||
+                        op == 61L ||
+                        op == 163L)
                     if (rwd == null || !((rwd.first and keepM) == 0L)) {
                         return null
                     } else {
@@ -4170,6 +4194,7 @@ private fun xaBeX64LcfScanPfx2(xs: Any?, rem: Long, refM: Any?, a: Any?, lim: An
                             shk,
                             disp,
                             keepM,
+                            fok1,
                             rwm or rwd.first,
                             dm or rwd.second,
                             Pair(ins, acc)
@@ -4280,7 +4305,7 @@ private fun xaBeX64LcfMatchFma(xs: Any?, rv: Long, r1: Long, r2: Long, a: Long, 
                                     !(rres == rw) &&
                                     !(rres == rt) &&
                                     (!(hmw != null) || !(rw == rdst)) &&
-                                    (rxm and (1L shl rw)) == 0L &&
+                                    (rxm and ((1L shl rw) or (1L shl rt))) == 0L &&
                                     st.first == 43L &&
                                     nth(1L, st) == a &&
                                     nth(2L, st) == rw &&
@@ -4391,7 +4416,7 @@ private fun xaBeX64LcfTryP0s(p0s: Any?, hdr: Any?, r1: Any?, cands: Any?, ltM: A
             val r2i = nth(0L, ld2)
             val rv2 = nth(1L, ld2)
             val keepM = (1L shl r1i) or ((1L shl rv1) or ((1L shl r2i) or (1L shl rv2)))
-            val p2 = xaBeX64LcfScanPfx2(nth(8L, ld2), 8L, refM, a, lim, shk, disp, keepM, 0L, 0L, null)
+            val p2 = xaBeX64LcfScanPfx2(nth(8L, ld2), 8L, refM, a, lim, shk, disp, keepM, null, 0L, 0L, null)
             val ld3 = if (p2 == null) null else nth(1L, p2)
             val fm = run {
                 if (ld3 == null) {
@@ -4448,7 +4473,7 @@ private fun xaBeX64LcfTryP0s(p0s: Any?, hdr: Any?, r1: Any?, cands: Any?, ltM: A
                     nth(2L, fi0) == a &&
                     nth(3L, fi0) == iv &&
                     xaIdxDisp(fi0) <= 2147483600L &&
-                    ((allDm or rdstBit) and invM) == 0L &&
+                    ((allDm or rdstBit) and (invM or 48L)) == 0L &&
                     (keepM and (p1m or (1L shl rv))) == 0L &&
                     xaBeX64LcU2PfxOkP(pfx0.second, ivem, ltM) &&
                     p1m >= 0L &&
@@ -4594,7 +4619,7 @@ fun xaBeX64PpLcFma(ir: Any?, noMvRetP: Any?, lvCtx: Any?): Any? {
 // Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 fun xaBeX64PpLcStlf(ir: Any?, noMvRetP: Any?, lvCtx: Any?): Any? {
     if (!(xaBeX64LcHasLdstP(ir, null, null)) ||
-        xaBeX64PpHasIndirectLblP(ir) != null ||
+        xaBeX64PpHasIndOr60P(ir) != null ||
         !(xaBeX64PpSldLastNftP(ir, null)) ||
         (xaBeX64PpCsfFrameSplitP(ir.second, null)) != null) {
         return ir

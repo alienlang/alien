@@ -1087,8 +1087,8 @@ def xav_a64_csp_rt_nogc_names() -> list[Any]:
         "rt_ffi_memcpy_raw"
     ]
 
-# nogc runtime routines that are still no no-heap-regs callees (arena, variadic argv, GC metadata and the fixnum
-# helpers that may promote), the verifier's copy of xa-be-a64-rt-nhr-p's exclusions.
+# nogc runtime routines that are still no no-heap-regs callees (arena, variadic argv, GC metadata, `rt_w1d_has_nan_mmap`-
+# reaching equality/map helpers that read `x27`, and the fixnum helpers), the verifier's copy of `xa-be-a64-rt-nhr-p`'s exclusions.
 # local
 def xav_a64_csp_rt_nhr_excl_p(c: str) -> bool:
     return al_or(
@@ -1121,6 +1121,16 @@ def xav_a64_csp_rt_nhr_excl_p(c: str) -> bool:
                 "rt_w1d_vec_writable",
                 "rt_w1d_hash_seed",
                 "rt_w1d_strbuf_writable",
+                "rt_b_equal",
+                "rt_equal_bool",
+                "rt_b_assoc",
+                "rt_b_member",
+                "rt_b_map_get",
+                "rt_b_map_has",
+                "rt_b_map_get_raw",
+                "rt_b_map_has_raw",
+                "rt_b_map_get_sym_raw",
+                "rt_b_map_has_sym_raw",
                 "rt_b_fx_add",
                 "rt_b_fx_sub",
                 "rt_b_fx_mul",

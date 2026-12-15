@@ -4672,59 +4672,54 @@ func xaAirH2lRtNumRetP(rtn any) any {
 																																																																alEqual(rtn, "rt_b_u8_vec_sum"),
 																																																																func() any {
 																																																																	return alOr(
-																																																																		alEqual(rtn, "rt_b_bytes_byte"),
+																																																																		alEqual(rtn, "rt_b_bytes_u16_at"),
 																																																																		func() any {
 																																																																			return alOr(
-																																																																				alEqual(rtn, "rt_b_bytes_u16_at"),
+																																																																				alEqual(rtn, "rt_b_bytes_u32_at"),
 																																																																				func() any {
 																																																																					return alOr(
-																																																																						alEqual(rtn, "rt_b_bytes_u32_at"),
+																																																																						alEqual(rtn, "rt_b_bytes_u56_at"),
 																																																																						func() any {
 																																																																							return alOr(
-																																																																								alEqual(rtn, "rt_b_bytes_u56_at"),
+																																																																								alEqual(rtn, "rt_b_bytes_u64_at"),
 																																																																								func() any {
 																																																																									return alOr(
-																																																																										alEqual(rtn, "rt_b_bytes_u64_at"),
+																																																																										alEqual(rtn, "rt_b_bytes_i64_at"),
 																																																																										func() any {
 																																																																											return alOr(
-																																																																												alEqual(rtn, "rt_b_bytes_i64_at"),
+																																																																												alEqual(rtn, "rt_b_length"),
 																																																																												func() any {
 																																																																													return alOr(
-																																																																														alEqual(rtn, "rt_b_length"),
+																																																																														alEqual(rtn, "rt_b_len"),
 																																																																														func() any {
 																																																																															return alOr(
-																																																																																alEqual(rtn, "rt_b_len"),
+																																																																																alEqual(rtn, "rt_b_string_length"),
 																																																																																func() any {
 																																																																																	return alOr(
-																																																																																		alEqual(rtn, "rt_b_string_length"),
+																																																																																		alEqual(rtn, "rt_b_vec_len"),
 																																																																																		func() any {
 																																																																																			return alOr(
-																																																																																				alEqual(rtn, "rt_b_vec_len"),
+																																																																																				alEqual(rtn, "rt_b_map_len"),
 																																																																																				func() any {
 																																																																																					return alOr(
-																																																																																						alEqual(rtn, "rt_b_map_len"),
+																																																																																						alEqual(rtn, "rt_b_slice_len"),
 																																																																																						func() any {
 																																																																																							return alOr(
-																																																																																								alEqual(rtn, "rt_b_slice_len"),
+																																																																																								alEqual(rtn, "rt_b_char_code"),
 																																																																																								func() any {
 																																																																																									return alOr(
-																																																																																										alEqual(rtn, "rt_b_char_code"),
+																																																																																										alEqual(rtn, "rt_b_char_code_at"),
 																																																																																										func() any {
 																																																																																											return alOr(
-																																																																																												alEqual(rtn, "rt_b_char_code_at"),
+																																																																																												alEqual(rtn, "rt_b_i64_popcnt"),
 																																																																																												func() any {
 																																																																																													return alOr(
-																																																																																														alEqual(rtn, "rt_b_i64_popcnt"),
+																																																																																														alEqual(rtn, "rt_b_i64_ctz"),
 																																																																																														func() any {
 																																																																																															return alOr(
-																																																																																																alEqual(rtn, "rt_b_i64_ctz"),
+																																																																																																alEqual(rtn, "rt_b_i64_clz"),
 																																																																																																func() any {
-																																																																																																	return alOr(
-																																																																																																		alEqual(rtn, "rt_b_i64_clz"),
-																																																																																																		func() any {
-																																																																																																			return alOr(stringEqAt(rtn, 0, "rt_b_fx"), func() any { return stringEqAt(rtn, 0, "rt_b_u64") })
-																																																																																																		},
-																																																																																																	)
+																																																																																																	return alOr(stringEqAt(rtn, 0, "rt_b_fx"), func() any { return stringEqAt(rtn, 0, "rt_b_u64") })
 																																																																																																},
 																																																																																															)
 																																																																																														},

@@ -1126,6 +1126,7 @@ func xaAirOptLSbposRtPureP(rtn any) any {
 				alEqual(rtn, "rt_b_bytes_find_html_special") ||
 				alEqual(rtn, "rt_b_bytes_u32_at") ||
 				alEqual(rtn, "rt_b_string_eq_at") ||
+				alEqual(rtn, "rt_b_str_eq") ||
 				alEqual(rtn, "rt_b_char_code_at") ||
 				alEqual(rtn, "rt_add2") ||
 				alEqual(rtn, "rt_sub2") ||
@@ -6672,6 +6673,7 @@ func xaAirIpaSvnmX64RtMap() any {
 			"rt_b_char_code_at",
 			"rt_b_string_downcase",
 			"rt_b_string_eq_at",
+			"rt_b_str_eq",
 			"rt_b_string_find",
 			"rt_b_symbol_to_string",
 			"rt_b_string_to_symbol",

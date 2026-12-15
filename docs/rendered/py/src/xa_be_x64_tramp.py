@@ -2583,7 +2583,7 @@ def xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx):
         )
         blks_raw = nth(0, sp)
         lbl_to_bid = nth(1, sp)
-        ret_mask = (61759 if al_truthy(nth(2, sp)) else (61497 if al_eq(no_mv_ret_p, sym("sr1")) else 61501))
+        ret_mask = (131071 if al_truthy(xa_be_x64_lv_has_lcall_p(ir, None, None)) else (61759 if al_truthy(nth(2, sp)) else (61497 if al_eq(no_mv_ret_p, sym("sr1")) else 61501)))
         blks = (
             None
             if (blks_raw is None)
@@ -3021,7 +3021,8 @@ def xa_be_x64_pp_sld_last_nft_p(xs, ok: bool) -> bool:
 
 # Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 def xa_be_x64_pp_sink_ld32_cmp_ex(ir, no_mv_ret_p, lv_ctx):
-    if (not al_truthy(xa_be_x64_pp_sld_has_cand_p(ir))):
+    if ((not al_truthy(xa_be_x64_pp_sld_has_cand_p(ir))) or
+        al_truthy(xa_be_x64_pp_local_ctl_p(ir, None, None))):
         return cons(ir, lv_ctx)
     else:
         lt_m = xa_be_x64_pp_dm120_lbl_map(ir, {})
@@ -4040,10 +4041,11 @@ def xa_be_x64_lcf_scan_pfx1(xs, rem: int, ref_m, in_tail: bool, rwm, dm, hrw, hd
                 else:
                     return xa_be_x64_lcf_scan_pfx1(r1, al_wrap((rem - 1)), ref_m, None, (rwm | head(rwd)), (dm | tail(rwd)), (hrw | head(rwd)), cons(ins, hd), tl)
 
-# Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+# Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+# before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 # Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
 # local
-def xa_be_x64_lcf_scan_pfx2(xs, rem: int, ref_m, a, lim, shk: int, disp: int, keep_m: int, rwm, dm, acc):
+def xa_be_x64_lcf_scan_pfx2(xs, rem: int, ref_m, a, lim, shk: int, disp: int, keep_m: int, fok: bool, rwm, dm, acc):
     if ((xs is None) or (rem <= 0)):
         return None
     else:
@@ -4061,22 +4063,68 @@ def xa_be_x64_lcf_scan_pfx2(xs, rem: int, ref_m, a, lim, shk: int, disp: int, ke
             op = head(ins)
             if al_num_eq(op, 0):
                 if (al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and (not (nth(1, ins) in ref_m))):
-                    return xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, rwm, dm, acc)
+                    return xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, fok, rwm, dm, acc)
                 else:
                     return None
             elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
-                if al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins))):
-                    return xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, rwm, dm, cons(ins, acc))
+                if (al_truthy(fok) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins)))):
+                    return xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, True, rwm, dm, cons(ins, acc))
                 else:
                     return None
             elif (not al_truthy(xa_be_x64_lc_no_store_p(op))):
                 return None
+            elif ((not al_truthy(fok)) and (al_num_eq(op, 76) or al_num_eq(op, 140))):
+                return None
             else:
                 rwd = xa_be_x64_lc_rw_def(ins)
+                fok1 = (
+                    fok
+                    if al_truthy(fok)
+                    else (
+                        al_bool(al_num_eq(op, 10)) or
+                        (
+                            al_bool(al_num_eq(op, 11)) or
+                            (
+                                al_bool(al_num_eq(op, 12)) or
+                                (
+                                    al_bool(al_num_eq(op, 13)) or
+                                    (
+                                        al_bool(al_num_eq(op, 22)) or
+                                        (
+                                            al_bool(al_num_eq(op, 23)) or
+                                            (
+                                                al_bool(al_num_eq(op, 24)) or
+                                                (
+                                                    al_bool(al_num_eq(op, 25)) or
+                                                    (
+                                                        al_bool(al_num_eq(op, 26)) or
+                                                        (
+                                                            al_bool(al_num_eq(op, 27)) or
+                                                            (
+                                                                al_bool(al_num_eq(op, 28)) or
+                                                                (
+                                                                    al_bool(al_num_eq(op, 31)) or
+                                                                    (
+                                                                        al_bool(al_num_eq(op, 32)) or
+                                                                        (al_bool(al_num_eq(op, 33)) or (al_bool(al_num_eq(op, 61)) or al_bool(al_num_eq(op, 163))))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
                 if ((rwd is None) or (not al_num_eq((head(rwd) & keep_m), 0))):
                     return None
                 else:
-                    return xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, (rwm | head(rwd)), (dm | tail(rwd)), cons(ins, acc))
+                    return xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, fok1, (rwm | head(rwd)), (dm | tail(rwd)), cons(ins, acc))
 
 # Match FMA + i32 range-check + store + loop latch after `ld3` (inline or via 1-test threaded latch block).
 # Returns `(list rdst iv end cc ex-l tail-inc thr-p dm-fma)` or nil.
@@ -4210,7 +4258,7 @@ def xa_be_x64_lcf_match_fma(xs, rv: int, r1: int, r2: int, a: int, lim: int, shk
                                     (not al_num_eq(rres, rw)) and
                                     (not al_num_eq(rres, rt)) and
                                     ((not al_truthy(hmw)) or (not al_num_eq(rw, rdst))) and
-                                    al_num_eq((rxm & al_wrap((1 << (rw & 63)))), 0) and
+                                    al_num_eq((rxm & (al_wrap((1 << (rw & 63))) | al_wrap((1 << (rt & 63))))), 0) and
                                     al_num_eq(head(st), 43) and
                                     al_num_eq(nth(1, st), a) and
                                     al_num_eq(nth(2, st), rw) and
@@ -4295,7 +4343,7 @@ def xa_be_x64_lcf_try_p0s(p0s, hdr, r1, cands, lt_m, ref_m, no_mv_ret_p, lv_ctx)
             r2i = nth(0, ld2)
             rv2 = nth(1, ld2)
             keep_m = (al_wrap((1 << (r1i & 63))) | (al_wrap((1 << (rv1 & 63))) | (al_wrap((1 << (r2i & 63))) | al_wrap((1 << (rv2 & 63))))))
-            p2 = xa_be_x64_lcf_scan_pfx2(nth(8, ld2), 8, ref_m, a, lim, shk, disp, keep_m, 0, 0, None)
+            p2 = xa_be_x64_lcf_scan_pfx2(nth(8, ld2), 8, ref_m, a, lim, shk, disp, keep_m, None, 0, 0, None)
             ld3 = (None if (p2 is None) else nth(1, p2))
             fm = (
                 None
@@ -4416,7 +4464,7 @@ def xa_be_x64_lcf_try_p0s(p0s, hdr, r1, cands, lt_m, ref_m, no_mv_ret_p, lv_ctx)
                                             if al_num_eq((keep_m & (p1m | al_wrap((1 << (rv & 63))))), 0)
                                             else None
                                         )
-                                        if al_num_eq(((all_dm | rdst_bit) & inv_m), 0)
+                                        if al_num_eq(((all_dm | rdst_bit) & (inv_m | 48)), 0)
                                         else None
                                     )
                                     if (xa_idx_disp(fi0) <= 2147483600)
@@ -4541,7 +4589,7 @@ def xa_be_x64_pp_lc_fma(ir, no_mv_ret_p, lv_ctx):
 # Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 def xa_be_x64_pp_lc_stlf(ir, no_mv_ret_p, lv_ctx):
     if ((not al_truthy(xa_be_x64_lc_has_ldst_p(ir, None, None))) or
-        al_truthy(xa_be_x64_pp_has_indirect_lbl_p(ir)) or
+        al_truthy(xa_be_x64_pp_has_ind_or_60_p(ir)) or
         (not al_truthy(xa_be_x64_pp_sld_last_nft_p(ir, None))) or
         al_truthy(xa_be_x64_pp_csf_frame_split_p(tail(ir), None))):
         return ir

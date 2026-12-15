@@ -4382,7 +4382,7 @@ fun xaAirOptLvW4EtyP(ety: Any?, gs: Any?): Any? {
         ety == "i32" -> {
             return xaAirOptLvW4OpsP(
                 xaAirOptLvMsTrees(gs, null),
-                listOf("v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"),
+                listOf("v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"),
                 emptyMap()
             )
         }
@@ -6125,21 +6125,25 @@ private fun xaAirOptLvVtI32(a: Any?, tagP: Any?, cx: Any?, lds: Any?, memo: Any?
             return Pair(memo[mkey], memo)
         }
         numberp(cv) -> {
-            if (tagP != null) {
-                if ((cv % 8L) == 0L) {
-                    val u = cv / 8L
-                    if (u >= -2147483648L && u <= 2147483647L) {
-                        return Pair(listOf("ic", u), memo)
+            when {
+                tagP != null -> {
+                    if ((cv % 8L) == 0L) {
+                        val u = cv / 8L
+                        if (u >= -2147483648L && u <= 2147483647L) {
+                            return Pair(listOf("ic", u), memo)
+                        } else {
+                            return null
+                        }
                     } else {
                         return null
                     }
-                } else {
+                }
+                (cv >= -2147483648L && cv <= 2147483647L) -> {
+                    return Pair(listOf("ic", cv), memo)
+                }
+                else -> {
                     return null
                 }
-            } else if (cv >= -2147483648L && cv <= 2147483647L) {
-                return Pair(listOf("ic", cv), memo)
-            } else {
-                return null
             }
         }
         !(xaAirOptLicmVarP(r) != null) -> {

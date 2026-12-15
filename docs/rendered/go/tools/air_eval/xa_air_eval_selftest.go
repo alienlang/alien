@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 32 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 29 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2074,6 +2074,36 @@ func xaireTests25Harden(acc XaaeStList) XaaeStList {
 	)
 }
 
+// Regression tests for Wave S1 `rt_b_str_eq` specialized string equality (equal, unequal, and non-string type trap).
+// !caps: (!io !try)
+func xaireTests26StrEq(acc XaaeStList) XaaeStList {
+	mEq := "(air-module m (data s1 string \"alpha\") (data s2 string \"alpha\") (data s3 string \"beta\") (func main () -> (val val) (block entry () (= a (h.const (data s1))) (= b (h.const (data s2))) (= c (h.const (data s3))) (= r1 (call.rt (sym rt_b_str_eq) a b)) (= r2 (call.rt (sym rt_b_str_eq) a c)) (ret r1 r2))))"
+	mBad := "(air-module m (data s1 string \"alpha\") (func main () -> (val) (block entry () (= a (h.const (data s1))) (= n (h.const 42)) (= r (call.rt (sym rt_b_str_eq) a n)) (ret r))))"
+	__th_1 := acc
+	__th_2 := xaireStCheck(
+		"71a.rt_b_str_eq_vals",
+		mEq,
+		"main",
+		nil,
+		500,
+		nil,
+		alSym("done"),
+		"(values t nil)",
+		__th_1,
+	)
+	return xaireStCheck(
+		"71b.rt_b_str_eq_type_trap",
+		mBad,
+		"main",
+		nil,
+		500,
+		nil,
+		alSym("trap"),
+		"type",
+		__th_2,
+	)
+}
+
 // Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 // fact-check, and privileged-op regression suite.
 // !caps: (!io !try)
@@ -2104,7 +2134,8 @@ func xaireRunAllSelfTests() XaaeStList {
 	__th_24 := xaireTests23Vred(__th_23)
 	__th_25 := xaireTests24WordRt(__th_24)
 	__th_26 := xaireTests25Harden(__th_25)
-	return reverse(__th_26)
+	__th_27 := xaireTests26StrEq(__th_26)
+	return reverse(__th_27)
 }
 
 // Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

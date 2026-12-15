@@ -3404,57 +3404,53 @@ def xa_air_h2l_rt_num_ret_p(rtn):
                                                                                                                                     if al_equal(rtn, "rt_b_u8_vec_sum")
                                                                                                                                     else (
                                                                                                                                         True
-                                                                                                                                        if al_equal(rtn, "rt_b_bytes_byte")
+                                                                                                                                        if al_equal(rtn, "rt_b_bytes_u16_at")
                                                                                                                                         else (
                                                                                                                                             True
-                                                                                                                                            if al_equal(rtn, "rt_b_bytes_u16_at")
+                                                                                                                                            if al_equal(rtn, "rt_b_bytes_u32_at")
                                                                                                                                             else (
                                                                                                                                                 True
-                                                                                                                                                if al_equal(rtn, "rt_b_bytes_u32_at")
+                                                                                                                                                if al_equal(rtn, "rt_b_bytes_u56_at")
                                                                                                                                                 else (
                                                                                                                                                     True
-                                                                                                                                                    if al_equal(rtn, "rt_b_bytes_u56_at")
+                                                                                                                                                    if al_equal(rtn, "rt_b_bytes_u64_at")
                                                                                                                                                     else (
                                                                                                                                                         True
-                                                                                                                                                        if al_equal(rtn, "rt_b_bytes_u64_at")
+                                                                                                                                                        if al_equal(rtn, "rt_b_bytes_i64_at")
                                                                                                                                                         else (
                                                                                                                                                             True
-                                                                                                                                                            if al_equal(rtn, "rt_b_bytes_i64_at")
+                                                                                                                                                            if al_equal(rtn, "rt_b_length")
                                                                                                                                                             else (
                                                                                                                                                                 True
-                                                                                                                                                                if al_equal(rtn, "rt_b_length")
+                                                                                                                                                                if al_equal(rtn, "rt_b_len")
                                                                                                                                                                 else (
                                                                                                                                                                     True
-                                                                                                                                                                    if al_equal(rtn, "rt_b_len")
+                                                                                                                                                                    if al_equal(rtn, "rt_b_string_length")
                                                                                                                                                                     else (
                                                                                                                                                                         True
-                                                                                                                                                                        if al_equal(rtn, "rt_b_string_length")
+                                                                                                                                                                        if al_equal(rtn, "rt_b_vec_len")
                                                                                                                                                                         else (
                                                                                                                                                                             True
-                                                                                                                                                                            if al_equal(rtn, "rt_b_vec_len")
+                                                                                                                                                                            if al_equal(rtn, "rt_b_map_len")
                                                                                                                                                                             else (
                                                                                                                                                                                 True
-                                                                                                                                                                                if al_equal(rtn, "rt_b_map_len")
+                                                                                                                                                                                if al_equal(rtn, "rt_b_slice_len")
                                                                                                                                                                                 else (
                                                                                                                                                                                     True
-                                                                                                                                                                                    if al_equal(rtn, "rt_b_slice_len")
+                                                                                                                                                                                    if al_equal(rtn, "rt_b_char_code")
                                                                                                                                                                                     else (
                                                                                                                                                                                         True
-                                                                                                                                                                                        if al_equal(rtn, "rt_b_char_code")
+                                                                                                                                                                                        if al_equal(rtn, "rt_b_char_code_at")
                                                                                                                                                                                         else (
                                                                                                                                                                                             True
-                                                                                                                                                                                            if al_equal(rtn, "rt_b_char_code_at")
+                                                                                                                                                                                            if al_equal(rtn, "rt_b_i64_popcnt")
                                                                                                                                                                                             else (
                                                                                                                                                                                                 True
-                                                                                                                                                                                                if al_equal(rtn, "rt_b_i64_popcnt")
+                                                                                                                                                                                                if al_equal(rtn, "rt_b_i64_ctz")
                                                                                                                                                                                                 else (
                                                                                                                                                                                                     True
-                                                                                                                                                                                                    if al_equal(rtn, "rt_b_i64_ctz")
-                                                                                                                                                                                                    else (
-                                                                                                                                                                                                        True
-                                                                                                                                                                                                        if al_equal(rtn, "rt_b_i64_clz")
-                                                                                                                                                                                                        else al_or(string_eq_at(rtn, 0, "rt_b_fx"), lambda: string_eq_at(rtn, 0, "rt_b_u64"))
-                                                                                                                                                                                                    )
+                                                                                                                                                                                                    if al_equal(rtn, "rt_b_i64_clz")
+                                                                                                                                                                                                    else al_or(string_eq_at(rtn, 0, "rt_b_fx"), lambda: string_eq_at(rtn, 0, "rt_b_u64"))
                                                                                                                                                                                                 )
                                                                                                                                                                                             )
                                                                                                                                                                                         )

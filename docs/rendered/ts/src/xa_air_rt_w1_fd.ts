@@ -1024,7 +1024,7 @@ function xaAirRtW1fCrc32cRoutines(): unknown {
       [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let*"),
         [
@@ -1154,7 +1154,7 @@ function xaAirRtW1fCrc32cRoutines(): unknown {
       [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("impl"),
         [

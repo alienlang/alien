@@ -1467,7 +1467,8 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           al_equal(rt_name, "rt_b_sys_exec") ||
           al_equal(rt_name, "rt_b_sys_fd_read_bytes") ||
           al_equal(rt_name, "rt_b_slice_ref") ||
-          al_equal(rt_name, "rt_b_slice_eq")) {
+          al_equal(rt_name, "rt_b_slice_eq") ||
+          al_equal(rt_name, "rt_b_str_eq")) {
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_b_substring") ||
           al_equal(rt_name, "rt_b_string_eq_at") ||

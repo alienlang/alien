@@ -272,6 +272,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                     (RtName =:= "rt_b_fx_sub") orelse
                                                     (RtName =:= "rt_b_member") orelse
                                                     (RtName =:= "rt_b_num_eq") orelse
+                                                    (RtName =:= "rt_b_str_eq") orelse
                                                     (RtName =:= "rt_rem_slot")) of
                                                     true -> 2;
                                                     false -> case (RtName =:= "rt_call_clo") of

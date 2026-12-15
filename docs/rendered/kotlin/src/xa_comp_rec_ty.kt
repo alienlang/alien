@@ -538,11 +538,15 @@ fun xaGtrecUnifyRm(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
                 }
                 (pairp(dv) && dv.first == "uv") -> {
                     val ct = xaGtrecCommonType(fs, subst, "none")
-                    return xaGtypUnifyLoopN(
-                        Pair(Pair("sym", dk), rem),
-                        xaAvlPut(xaGtypUvKey(nth(1L, dv)), if (ct == "none") null else ct, subst),
-                        n
-                    )
+                    if (!(ct == "none") && ct != null && (xaGtypOccursP(nth(1L, dv), listOf(ct), subst)) != null) {
+                        return Pair(null, subst)
+                    } else {
+                        return xaGtypUnifyLoopN(
+                            Pair(Pair("sym", dk), rem),
+                            xaAvlPut(xaGtypUvKey(nth(1L, dv)), if (ct == "none") null else ct, subst),
+                            n
+                        )
+                    }
                 }
                 else -> {
                     return xaGtypUnifyLoopN(Pair(Pair("sym", dk), xaGtrecPushToOne(fs, dv, rem)), subst, n)

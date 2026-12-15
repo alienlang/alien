@@ -322,8 +322,10 @@
               (cons nil subst)))
            ((and (pairp dv) (equal (car dv) "uv"))
             (let ((ct (xa-gtrec-common-type fs subst 'none)))
-              (xa-gtyp-unify-loop-n (cons (cons "sym" dk) rem)
-                (xa-avl-put (xa-gtyp-uv-key (nth 1 dv)) (if (eq ct 'none) nil ct) subst) n)))
+              (if (and (not (eq ct 'none)) (not (null ct)) (xa-gtyp-occurs-p (nth 1 dv) (list ct) subst))
+                (cons nil subst)
+                (xa-gtyp-unify-loop-n (cons (cons "sym" dk) rem)
+                  (xa-avl-put (xa-gtyp-uv-key (nth 1 dv)) (if (eq ct 'none) nil ct) subst) n))))
            (t (xa-gtyp-unify-loop-n (cons (cons "sym" dk) (xa-gtrec-push-to-one fs dv rem)) subst n)))))
       (t (cons nil subst)))))
 

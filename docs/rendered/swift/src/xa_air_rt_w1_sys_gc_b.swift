@@ -495,7 +495,7 @@ private func xaAirRtW1sRtGcRunPreambleStmts(_ acrPoolP: Any?) -> Any? {
             [
                 "if",
                 ["!=", ["call", "rt_pal_darwin_reuse_all"], 0],
-                ["progn", ["call-void", "rt_gc_oom"], ["ret"]]
+                ["progn", ["tc-store", "is-major", 0], ["call-void", "rt_gc_oom"], ["ret"]]
             ]
         ]
     ], append(
@@ -3993,6 +3993,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
                     ["rr", "i64", ["-", ["tc-load", "old-alt-end"], "sb"]]
                 ],
                 ["if", ["==", ["and", "rs", 1], 0], ["ret"]],
+                ["impl", ["apple", ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73792]], 0, 0]]],
                 ["tc-store", "old-alt-start", 0],
                 ["tc-store", "old-alt-end", 0],
                 ["sys-void", "munmap", "sb", "rr"],

@@ -2372,7 +2372,7 @@ pub fn xa_be_x64_pp_sld_lv_ctx(ir: Val, no_mv_ret_p: Val, lv_ctx: Val) -> Val {
         );
         let blks_raw = nth(0, sp);
         let lbl_to_bid = nth(1, sp);
-        let ret_mask = (if al_truthy(&(nth(2, sp))) { 61759 } else { (if al_eq(no_mv_ret_p, sym("sr1")) { 61497 } else { 61501 }) });
+        let ret_mask = (if al_truthy(&(xa_be_x64_lv_has_lcall_p(ir, None, None))) { 131071 } else { (if al_truthy(&(nth(2, sp))) { 61759 } else { (if al_eq(no_mv_ret_p, sym("sr1")) { 61497 } else { 61501 }) }) });
         let blks = if blks_raw.is_none() {
             None
         } else {
@@ -2831,7 +2831,8 @@ fn xa_be_x64_pp_sld_last_nft_p(xs: Val, ok: bool) -> bool {
 
 /// Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 pub fn xa_be_x64_pp_sink_ld32_cmp_ex(ir: Val, no_mv_ret_p: Val, lv_ctx: Val) -> Val {
-    if (!al_truthy(&(xa_be_x64_pp_sld_has_cand_p(ir)))) {
+    if ((!al_truthy(&(xa_be_x64_pp_sld_has_cand_p(ir)))) ||
+        al_truthy(&(xa_be_x64_pp_local_ctl_p(ir, None, None)))) {
         cons(ir, lv_ctx)
     } else {
         let lt_m = xa_be_x64_pp_dm120_lbl_map(ir, HashMap::new());
@@ -3944,10 +3945,11 @@ fn xa_be_x64_lcf_scan_pfx1(xs: Val, rem: i64, ref_m: Val, in_tail: bool, rwm: Va
     }
 }
 
-/// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+/// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+/// before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 /// Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
 // local
-fn xa_be_x64_lcf_scan_pfx2(xs: Val, rem: i64, ref_m: Val, a: Val, lim: Val, shk: i64, disp: i64, keep_m: i64, rwm: Val, dm: Val, acc: Val) -> Val {
+fn xa_be_x64_lcf_scan_pfx2(xs: Val, rem: i64, ref_m: Val, a: Val, lim: Val, shk: i64, disp: i64, keep_m: i64, fok: bool, rwm: Val, dm: Val, acc: Val) -> Val {
     if (xs.is_none() || (rem <= 0)) {
         None
     } else {
@@ -3965,24 +3967,61 @@ fn xa_be_x64_lcf_scan_pfx2(xs: Val, rem: i64, ref_m: Val, a: Val, lim: Val, shk:
             let op = head(ins);
             if (op == 0) {
                 if (al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins)))) && (!(ref_m.contains_key(nth(1, ins))))) {
-                    xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, rwm, dm, acc)
+                    xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, fok, rwm, dm, acc)
                 } else {
                     None
                 }
             } else if ((op == 5) || (op == 6)) {
-                if al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins)))) {
-                    xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, rwm, dm, cons(ins, acc))
+                if (al_truthy(&(fok)) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins))))) {
+                    xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, true, rwm, dm, cons(ins, acc))
                 } else {
                     None
                 }
             } else if (!al_truthy(&(xa_be_x64_lc_no_store_p(op)))) {
                 None
+            } else if ((!al_truthy(&(fok))) && ((op == 76) || (op == 140))) {
+                None
             } else {
                 let rwd = xa_be_x64_lc_rw_def(ins);
+                let fok1 = if al_truthy(&(fok)) {
+                    fok
+                } else {
+                    (
+                        (op == 10) ||
+                        (
+                            (op == 11) ||
+                            (
+                                (op == 12) ||
+                                (
+                                    (op == 13) ||
+                                    (
+                                        (op == 22) ||
+                                        (
+                                            (op == 23) ||
+                                            (
+                                                (op == 24) ||
+                                                (
+                                                    (op == 25) ||
+                                                    (
+                                                        (op == 26) ||
+                                                        (
+                                                            (op == 27) ||
+                                                            ((op == 28) || ((op == 31) || ((op == 32) || ((op == 33) || ((op == 61) || (op == 163))))))
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                };
                 if (rwd.is_none() || (!((head(rwd) & keep_m) == 0))) {
                     None
                 } else {
-                    xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, (rwm | head(rwd)), (dm | tail(rwd)), cons(ins, acc))
+                    xa_be_x64_lcf_scan_pfx2(r1, al_wrap((rem - 1)), ref_m, a, lim, shk, disp, keep_m, fok1, (rwm | head(rwd)), (dm | tail(rwd)), cons(ins, acc))
                 }
             }
         }
@@ -4112,7 +4151,7 @@ fn xa_be_x64_lcf_match_fma(xs: Val, rv: i64, r1: i64, r2: i64, a: i64, lim: i64,
                                     (!(rres == rw)) &&
                                     (!(rres == rt)) &&
                                     ((!al_truthy(&(hmw))) || (!(rw == rdst))) &&
-                                    ((rxm & al_wrap((1 << (rw & 63)))) == 0) &&
+                                    ((rxm & (al_wrap((1 << (rw & 63))) | al_wrap((1 << (rt & 63))))) == 0) &&
                                     (head(st) == 43) &&
                                     (nth(1, st) == a) &&
                                     (nth(2, st) == rw) &&
@@ -4215,7 +4254,7 @@ fn xa_be_x64_lcf_try_p0s(p0s: Val, hdr: Val, r1: Val, cands: Val, lt_m: Val, ref
             let r2i = nth(0, ld2);
             let rv2 = nth(1, ld2);
             let keep_m = (al_wrap((1 << (r1i & 63))) | (al_wrap((1 << (rv1 & 63))) | (al_wrap((1 << (r2i & 63))) | al_wrap((1 << (rv2 & 63))))));
-            let p2 = xa_be_x64_lcf_scan_pfx2(nth(8, ld2), 8, ref_m, a, lim, shk, disp, keep_m, 0, 0, None);
+            let p2 = xa_be_x64_lcf_scan_pfx2(nth(8, ld2), 8, ref_m, a, lim, shk, disp, keep_m, None, 0, 0, None);
             let ld3 = (if p2.is_none() { None } else { nth(1, p2) });
             let fm = if ld3.is_none() {
                 None
@@ -4267,7 +4306,7 @@ fn xa_be_x64_lcf_try_p0s(p0s: Val, hdr: Val, r1: Val, cands: Val, lt_m: Val, ref
                         if (nth(2, fi0) == a) {
                             if (nth(3, fi0) == iv) {
                                 if (xa_idx_disp(fi0) <= 2147483600) {
-                                    if (((all_dm | rdst_bit) & inv_m) == 0) {
+                                    if (((all_dm | rdst_bit) & (inv_m | 48)) == 0) {
                                         if ((keep_m & (p1m | al_wrap((1 << (rv & 63))))) == 0) {
                                             if al_truthy(&(xa_be_x64_lc_u2_pfx_ok_p(tail(pfx0), ivem, lt_m))) {
                                                 if (p1m >= 0) {
@@ -4477,7 +4516,7 @@ pub fn xa_be_x64_pp_lc_fma(ir: Val, no_mv_ret_p: Val, lv_ctx: Val) -> Val {
 /// Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 pub fn xa_be_x64_pp_lc_stlf(ir: Val, no_mv_ret_p: Val, lv_ctx: Val) -> Val {
     if ((!(al_truthy(&(xa_be_x64_lc_has_ldst_p(ir, None, None))))) ||
-        al_truthy(&(xa_be_x64_pp_has_indirect_lbl_p(ir))) ||
+        al_truthy(&(xa_be_x64_pp_has_ind_or_60_p(ir))) ||
         (!(al_truthy(&(xa_be_x64_pp_sld_last_nft_p(ir, None))))) ||
         al_truthy(&(xa_be_x64_pp_csf_frame_split_p(tail(ir), None)))) {
         ir

@@ -385,6 +385,21 @@ fn xaire_call_rt_num_str(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val
                     )
                 )
             }
+            "rt_b_str_eq" => {
+                xaire_req_arity(
+                    2,
+                    "rt_b_str_eq",
+                    vals,
+                    xaire_ok_star_(
+                        (a(xaire_deref_mem(nth(0, vals), dgen, mem)))(b(xaire_deref_mem(nth(1, vals), dgen, mem))),
+                        if (stringp(a) && stringp(b)) {
+                            (true, vec![(if (a == b) { true } else { None })])
+                        } else {
+                            (None, vec![sym("trap"), "type", "Expected string\n"])
+                        }
+                    )
+                )
+            }
             "rt_b_numberp" => {
                 xaire_req_arity(
                     1,

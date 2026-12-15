@@ -1670,7 +1670,8 @@
     (cond
       ((equal m0 "__het__") (cons "__het__" dyn))
       ((and (xa-gtyp-open-uv-p dm) (or (xa-gtyp-ja-p t0) (xa-gtyp-ea-p t0)))
-       (cons t0 (cons (xa-avl-put (xa-gtyp-uv-key (nth 1 dm)) t0 subst) (cdr dyn))))
+       (let ((s1 (xa-gtyp-bind-ja-safe (nth 1 dm) t0 subst)))
+         (cons (xa-gtyp-deref-raw dm s1) (cons s1 (cdr dyn)))))
       ((xa-gtyp-ja-wash-p t0 m0 subst)
        (let ((jr (xa-gtyp-join2-strict t0 m0 dyn t)))
          (if (or (null (car jr)) (xa-gtyp-ja-p (car jr))) (cons "__het__" (cdr jr)) jr)))

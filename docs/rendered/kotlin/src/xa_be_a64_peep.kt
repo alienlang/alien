@@ -131,7 +131,8 @@ fun xaBeA64EmitF64ImmToFpr(xloc: Any?, op: Any?, st: Any?): Any? {
 }
 
 // Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
-// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` (including `rt_w1d_has_nan_mmap`-reaching
+// equality and map lookups) or touch GC metadata.
 fun xaBeA64RtNhrP(callee: Any?): Any? {
     return (stringp(callee) &&
         xaBeA64RtNogcP(callee) != null &&
@@ -145,6 +146,16 @@ fun xaBeA64RtNhrP(callee: Any?): Any? {
         !(callee == "rt_w1d_vec_writable") &&
         !(callee == "rt_w1d_hash_seed") &&
         !(callee == "rt_w1d_strbuf_writable") &&
+        !(callee == "rt_b_equal") &&
+        !(callee == "rt_equal_bool") &&
+        !(callee == "rt_b_assoc") &&
+        !(callee == "rt_b_member") &&
+        !(callee == "rt_b_map_get") &&
+        !(callee == "rt_b_map_has") &&
+        !(callee == "rt_b_map_get_raw") &&
+        !(callee == "rt_b_map_has_raw") &&
+        !(callee == "rt_b_map_get_sym_raw") &&
+        !(callee == "rt_b_map_has_sym_raw") &&
         !(callee == "rt_b_fx_add") &&
         !(callee == "rt_b_fx_sub") &&
         !(callee == "rt_b_fx_mul") &&

@@ -1566,6 +1566,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{224}:
       case int64_t{225}:
       case int64_t{226}:
+      case int64_t{259}:
       case int64_t{262}:
       case int64_t{264}:
       case int64_t{265}:
@@ -2045,6 +2046,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{71}:
       case int64_t{79}:
       case int64_t{92}:
+      case int64_t{259}:
       {
         return al_list(
           op,
@@ -2402,7 +2404,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (op == int64_t{262}) ||
         (op == int64_t{264}) ||
         (op == int64_t{265}) ||
-        ((op >= int64_t{268}) && (op <= int64_t{270}))) {
+        ((op >= int64_t{268}) && (op <= int64_t{270})) ||
+        ((op >= int64_t{273}) && (op <= int64_t{276}))) {
         return xa_be_x64_rcs_can_strip_frame_p(al_tail(xs), seen_pro);
       } else if ((op == int64_t{57}) ||
         (op == int64_t{58}) ||
@@ -2436,7 +2439,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (op == int64_t{92}) ||
         (op == int64_t{95}) ||
         (op == int64_t{97}) ||
-        (op == int64_t{114})) {
+        (op == int64_t{114}) ||
+        (op == int64_t{259})) {
         if ((al_nth(int64_t{2}, ins) == int64_t{4}) || (al_nth(int64_t{2}, ins) == int64_t{5})) {
           return nullptr;
         } else {

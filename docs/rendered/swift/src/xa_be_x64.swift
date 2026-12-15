@@ -739,7 +739,8 @@ func xaBeX64RtFixedArityBHi(_ rtName: Any?, _ c5: Any?) -> Any? {
             rtName == "rt_b_sys_exec" ||
             rtName == "rt_b_sys_fd_read_bytes" ||
             rtName == "rt_b_slice_ref" ||
-            rtName == "rt_b_slice_eq") {
+            rtName == "rt_b_slice_eq" ||
+            rtName == "rt_b_str_eq") {
             return 2
         } else if (rtName == "rt_b_substring" ||
             rtName == "rt_b_string_eq_at" ||

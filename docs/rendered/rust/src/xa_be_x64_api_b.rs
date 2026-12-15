@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 240 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2640,11 +2640,12 @@ fn xa_be_x64_ra_remat_once(air_fn: Val, fast_ra_p: Val, check_p: Val, target: Va
     } else {
         xa_air_ra_allocate_opts(nth(0, mir0), target, check_p)
     };
-    let fn1 = if al_truthy(&(fast_ra_p)) {
+    let fn1a = if al_truthy(&(fast_ra_p)) {
         None
     } else {
         xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target)
     };
+    let fn1 = (if fn1a.is_none() { None } else { xa_air_l_r1w_fn(fn1a) });
     if fn1.is_none() {
         vec![air_fn, mir0, ra0]
     } else {
@@ -2682,8 +2683,10 @@ fn xa_be_x64_r1w_post_ra_fix(air_fn: Val, mir: Val, ra: Val, fast_ra_p: Val, che
 /// (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 /// unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 pub fn xa_be_x64_ra_remat_core(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, nogc_fns: Val, ipra_m: Val, fn_lbl_map: Val) -> Val {
-    let air_fn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(air_fn00));
-    let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
+    let air_fn0a = xa_air_l_r1w_fn(air_fn00);
+    let air_fn0 = xa_be_x64_vsib_fold_fn(air_fn0a);
+    let air_fn1 = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
+    let air_fn = (if al_eq(air_fn1, air_fn0a) { air_fn1 } else { xa_air_l_r1w_fn(air_fn1) });
     let r0 = xa_be_x64_ra_remat_once(air_fn, fast_ra_p, check_p, target, nogc_fns, ipra_m);
     xa_be_x64_r1w_post_ra_fix(nth(0, r0), nth(1, r0), nth(2, r0), fast_ra_p, check_p, target, nogc_fns, ipra_m, fn_lbl_map, 3)
 }
@@ -5015,6 +5018,16 @@ fn xa_be_x64_pp_es32_fold_cmp(d: i64, s: i64, nx: Val) -> Val {
     }
 }
 
+/// Fail-closed deadness wrapper for `elim-sext32`: never prove a register dead when `ctx` is `'nodead`.
+// local
+fn xa_be_x64_pp_es32_dead_p(d: i64, xs: Val, lt_m: Val, no_mv_ret_p: Val, ctx: Val) -> bool {
+    if (!(al_eq(ctx, sym("nodead")))) {
+        xa_be_x64_pp_sld_dead_p(d, xs, lt_m, no_mv_ret_p, ctx)
+    } else {
+        None
+    }
+}
+
 /// Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`.
 // local
 fn xa_be_x64_pp_es32_rw(xs: Val, ft: bool, s32: i64, in_m: Val, has_ind: bool, lt_m: Val, no_mv_ret_p: Val, ctx: Val, chg: bool, acc: Val) -> Val {
@@ -5060,11 +5073,11 @@ fn xa_be_x64_pp_es32_rw(xs: Val, ft: bool, s32: i64, in_m: Val, has_ind: bool, l
                 (!(d == 5)) &&
                 pairp(r1) &&
                 (!((xa_be_x64_pp_es32_fold_cmp(d, s, head(r1))).is_none())) &&
-                al_truthy(&(xa_be_x64_pp_sld_dead_p(d, tail(r1), lt_m, no_mv_ret_p, ctx)))) {
+                al_truthy(&(xa_be_x64_pp_es32_dead_p(d, tail(r1), lt_m, no_mv_ret_p, ctx)))) {
                 xa_be_x64_pp_es32_rw(tail(r1), true, (s32 & (65535 ^ al_wrap((1 << (d & 63))))), in_m, has_ind, lt_m, no_mv_ret_p, ctx, true, cons(xa_be_x64_pp_es32_fold_cmp(d, s, head(r1)), acc))
             } else if ((!(d == 4)) &&
                 (!(d == 5)) &&
-                al_truthy(&(xa_be_x64_pp_sld_dead_p(d, r1, lt_m, no_mv_ret_p, ctx)))) {
+                al_truthy(&(xa_be_x64_pp_es32_dead_p(d, r1, lt_m, no_mv_ret_p, ctx)))) {
                 xa_be_x64_pp_es32_rw(r1, true, (s32 & (65535 ^ al_wrap((1 << (d & 63))))), in_m, has_ind, lt_m, no_mv_ret_p, ctx, true, acc)
             } else {
                 xa_be_x64_pp_es32_rw(r1, true, (s32 | al_wrap((1 << (d & 63)))), in_m, has_ind, lt_m, no_mv_ret_p, ctx, true, cons(vec![1, d, s], acc))
@@ -5073,7 +5086,7 @@ fn xa_be_x64_pp_es32_rw(xs: Val, ft: bool, s32: i64, in_m: Val, has_ind: bool, l
             (!(nth(1, ins) == 4)) &&
             (!(nth(1, ins) == 5)) &&
             ((nth(1, ins) == nth(2, ins)) ||
-                al_truthy(&(xa_be_x64_pp_sld_dead_p(nth(1, ins), r1, lt_m, no_mv_ret_p, ctx))))) {
+                al_truthy(&(xa_be_x64_pp_es32_dead_p(nth(1, ins), r1, lt_m, no_mv_ret_p, ctx))))) {
             xa_be_x64_pp_es32_rw(r1, ft, (if al_truthy(&(ft)) { (s32 & (65535 ^ al_wrap((1 << (nth(1, ins) & 63))))) } else { 0 }), in_m, has_ind, lt_m, no_mv_ret_p, ctx, true, acc)
         } else if ((op == 7) ||
             (op == 8) ||
@@ -5089,7 +5102,7 @@ fn xa_be_x64_pp_es32_rw(xs: Val, ft: bool, s32: i64, in_m: Val, has_ind: bool, l
 
 /// Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`.
 // local
-fn xa_be_x64_pp_has_60_or_lcall_p(xs: Vec<Val>) -> bool {
+fn xa_be_x64_pp_has_60_or_lcall_p(xs: Val) -> bool {
     if xs.is_none() {
         None
     } else if ((head(head(xs)) == 60) ||
@@ -5100,8 +5113,33 @@ fn xa_be_x64_pp_has_60_or_lcall_p(xs: Vec<Val>) -> bool {
     }
 }
 
-pub fn xa_be_x64_pp_has_ind_or_60_p(xs: Vec<Val>) -> bool {
+/// Return true if `xs` has an indirect label reference, indirect jump (`op 60`), or direct local-label call (`op 9`).
+pub fn xa_be_x64_pp_has_ind_or_60_p(xs: Val) -> bool {
     al_or(xa_be_x64_pp_has_indirect_lbl_p(xs), || xa_be_x64_pp_has_60_or_lcall_p(xs))
+}
+
+/// Return true if `xs` calls a local label directly (`op 9`) or via `op 59` while any local label's address is taken.
+pub fn xa_be_x64_pp_local_ctl_p(xs: Val, c59: bool, la: bool) -> bool {
+    if (al_truthy(&(c59)) && al_truthy(&(la))) {
+        true
+    } else if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 9) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
+            true
+        } else if (op == 59) {
+            xa_be_x64_pp_local_ctl_p(tail(xs), true, la)
+        } else if ((op == 47) ||
+            (((op == 15) || (op == 16) || (op == 180)) &&
+                al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins))))) ||
+            ((op == 17) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins)))))) {
+            xa_be_x64_pp_local_ctl_p(tail(xs), c59, true)
+        } else {
+            xa_be_x64_pp_local_ctl_p(tail(xs), c59, la)
+        }
+    }
 }
 
 /// Public entry for R26-1: returns `(cons new-ir lv-ctx)`.
@@ -5111,16 +5149,21 @@ pub fn xa_be_x64_pp_elim_sext32(ir: Val, no_mv_ret_p: Val, lv_ctx: Val) -> Val {
         cons(ir, lv_ctx)
     } else {
         let has_145 = (k == 2);
-        let has_ind = (if al_truthy(&(has_145)) { xa_be_x64_pp_has_ind_or_60_p(ir) } else { true });
+        let lctl = xa_be_x64_pp_local_ctl_p(ir, None, None);
+        let has_ind = if al_truthy(&(lctl)) {
+            lctl
+        } else {
+            (if al_truthy(&(has_145)) { xa_be_x64_pp_has_ind_or_60_p(ir) } else { true })
+        };
         let in_m = if al_truthy(&(has_ind)) {
             HashMap::new()
         } else {
             xa_be_x64_pp_es32_solve(ir, HashMap::new(), 8)
         };
         let lt_m = xa_be_x64_pp_dm120_lbl_map(ir, HashMap::new());
-        let ctx = (if al_truthy(&(has_145)) { xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx) } else { lv_ctx });
+        let ctx = (if al_truthy(&(lctl)) { sym("nodead") } else { (if al_truthy(&(has_145)) { xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx) } else { lv_ctx }) });
         let rw = xa_be_x64_pp_es32_rw(ir, true, 0, in_m, has_ind, lt_m, no_mv_ret_p, ctx, None, None);
-        cons((if rw.is_none() { ir } else { rw }), ctx)
+        cons((if rw.is_none() { ir } else { rw }), (if al_truthy(&(lctl)) { lv_ctx } else { ctx }))
     }
 }
 

@@ -2295,7 +2295,7 @@ xa_be_x64_collect_ref_lbls(Xs, M) ->
                         false -> M
                     end
                 );
-                AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8; AlCase_2 =:= 17; AlCase_2 =:= 47 -> Lbl_1 = al_car(al_cdr(Ins)),
+                AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8; AlCase_2 =:= 9; AlCase_2 =:= 17; AlCase_2 =:= 47 -> Lbl_1 = al_car(al_cdr(Ins)),
                 xa_be_x64_collect_ref_lbls(
                     al_cdr(Xs),
                     case al_truthy(xa_be_x64_peep_local_lbl_p(Lbl_1)) of
@@ -3275,7 +3275,7 @@ xa_be_x64_pp_flags_dead_p(Xs, Fuel) ->
         false ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
-            case ((Op =:= 9) orelse
+            case (((Op =:= 9) andalso (not al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins))))) orelse
                 (Op =:= 21) orelse
                 (Op =:= 10) orelse
                 (Op =:= 11) orelse

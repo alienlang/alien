@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_ret_type/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list_need_p/2, xa_gtyp_primary_list/3, xa_gtyp_primary_list_loop/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/7, xa_gtyp_evars_minus/3, xa_gtyp_eff_subst_one/5, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_inv_unk/3, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_push_eff_pairs/4, xa_gtyp_push_eff_one_to_all/4, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/4, xa_gtyp_push_eff_or_ors/4, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_mark/4, xa_gtyp_tag_inv_g/7, xa_gtyp_push_eff_g_pairs/8, xa_gtyp_type_evars_split/4, xa_gtyp_bind_eff_unknown_pair/6, xa_gtyp_reconcile_eff_maps/3, xa_gtyp_ret_only_evars/2, xa_gtyp_ret_only_eff/4, xa_gtyp_bind_ro_loop/3, xa_gtyp_bind_ret_only/5, xa_gtyp_ret_only_tmap/4, xa_gtyp_ro_tmap_loop/3, xa_gtyp_eff_at_unknown_p/2, xa_gtyp_bind_eff_work/5, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/5, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_scope_evars/1, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_chk_worker_pure/4, xa_gtyp_chk_worker_eff/3, xa_gtyp_chk_workers_pure/4, xa_gtyp_apply_vec_elem/5, xa_gtyp_get_claim_val/2, xa_gtyp_chk_pure_ho_args/4, xa_gtyp_chk_pure_ho_idxs/5, xa_gtyp_chk_apply_claims/7, xa_gtyp_chk_claim_arg/5, xa_gtyp_chk_apply_rest_claims/7, xa_gtyp_chk_apply_rest_or/6, xa_gtyp_chk_apply_lit_claims/6, xa_gtyp_chk_apply_same_claims/5, xa_gtyp_chk_apply_each_claim/5, xa_gtyp_apply_neg_ets/4, xa_gtyp_chk_apply_sinks/5, xa_gtyp_chk_apply_hard_loop/5, xa_gtyp_apply_soft_loop/5]).
 
@@ -1465,36 +1465,64 @@ xa_gtyp_inst_poly_eval(Tp, MinGid, Uvmap, Kstk, Gid) ->
 
 %% Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
 xa_gtyp_has_uv_ge_p(Stk, MinGid, Subst) ->
+    xa_gtyp_has_uv_ge_loop(Stk, MinGid, Subst, nil).
+
+%% Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time.
+% local
+xa_gtyp_has_uv_ge_loop(Stk, MinGid, Subst, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
-            T0 = xa_gtyp_deref_raw(al_car(Stk), Subst),
+            T0 = al_car(Stk),
             Rem = al_cdr(Stk),
             case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "uv")) of
-                true -> case (al_nth(1, T0) >= MinGid) of
-                    true -> true;
-                    false -> xa_gtyp_has_uv_ge_p(Rem, MinGid, Subst)
+                true -> Id = al_nth(1, T0),
+                case (al_truthy(Subst) andalso maps:is_key(xa_gtyp_uv_key(Id), Subst)) of
+                    true -> Key = xa_gtyp_uv_key(Id),
+                    case al_truthy(xa_sb_has_p(Key, Seen)) of
+                        true -> xa_gtyp_has_uv_ge_loop(Rem, MinGid, Subst, Seen);
+                        false ->
+                            V = maps:get(Key, Subst, nil),
+                            xa_gtyp_has_uv_ge_loop(
+                                case (V =:= nil orelse V =:= []) of
+                                    true -> Rem;
+                                    false -> al_cons(V, Rem)
+                                end,
+                                MinGid,
+                                Subst,
+                                xa_avl_put(Key, true, Seen)
+                            )
+                    end;
+                    false -> case (Id >= MinGid) of
+                        true -> true;
+                        false -> xa_gtyp_has_uv_ge_loop(Rem, MinGid, Subst, Seen)
+                    end
                 end;
                 false -> case ((is_list(T0) andalso T0 =/= []) andalso ((al_car(T0) =:= "g") orelse (al_car(T0) =:= "m"))) of
-                    true -> xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(2, T0), Rem), MinGid, Subst);
+                    true -> xa_gtyp_has_uv_ge_loop(xa_rev_prepend(al_nth(2, T0), Rem), MinGid, Subst, Seen);
                     false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "values")) of
-                        true -> xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(1, T0), Rem), MinGid, Subst);
+                        true -> xa_gtyp_has_uv_ge_loop(xa_rev_prepend(al_nth(1, T0), Rem), MinGid, Subst, Seen);
                         false -> case al_truthy(xa_gtyp_or_p(T0)) of
-                            true -> xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(1, T0), Rem), MinGid, Subst);
+                            true -> xa_gtyp_has_uv_ge_loop(xa_rev_prepend(al_nth(1, T0), Rem), MinGid, Subst, Seen);
                             false -> case (al_truthy(xa_gtyp_ja_p(T0)) andalso al_pairp(al_nth(1, T0))) of
-                                true -> xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(1, T0), Rem), MinGid, Subst);
+                                true -> xa_gtyp_has_uv_ge_loop(xa_rev_prepend(al_nth(1, T0), Rem), MinGid, Subst, Seen);
                                 false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "?")) of
-                                    true -> xa_gtyp_has_uv_ge_p(al_cons(al_nth(1, T0), Rem), MinGid, Subst);
+                                    true -> xa_gtyp_has_uv_ge_loop(al_cons(al_nth(1, T0), Rem), MinGid, Subst, Seen);
                                     false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "fn")) of
-                                        true -> xa_gtyp_has_uv_ge_p(al_cons(al_nth(2, T0), xa_rev_prepend(al_nth(1, T0), Rem)), MinGid, Subst);
+                                        true -> xa_gtyp_has_uv_ge_loop(
+                                            al_cons(al_nth(2, T0), xa_rev_prepend(al_nth(1, T0), Rem)),
+                                            MinGid,
+                                            Subst,
+                                            Seen
+                                        );
                                         false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "u")) of
-                                            true -> xa_gtyp_has_uv_ge_p([al_nth(1, T0) | al_cons(al_nth(2, T0), Rem)], MinGid, Subst);
+                                            true -> xa_gtyp_has_uv_ge_loop([al_nth(1, T0) | al_cons(al_nth(2, T0), Rem)], MinGid, Subst, Seen);
                                             false -> case al_truthy(xa_gtyp_vn_p(T0)) of
                                                 true -> case al_truthy(xa_vlu_len_has_uv_ge_p(al_nth(3, T0), MinGid, Subst)) of
                                                     true -> true;
-                                                    false -> xa_gtyp_has_uv_ge_p(al_cons(al_nth(2, T0), Rem), MinGid, Subst)
+                                                    false -> xa_gtyp_has_uv_ge_loop(al_cons(al_nth(2, T0), Rem), MinGid, Subst, Seen)
                                                 end;
-                                                false -> xa_gtyp_has_uv_ge_p(Rem, MinGid, Subst)
+                                                false -> xa_gtyp_has_uv_ge_loop(Rem, MinGid, Subst, Seen)
                                             end
                                         end
                                     end

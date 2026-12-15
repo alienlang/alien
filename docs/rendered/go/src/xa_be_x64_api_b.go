@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 240 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3048,7 +3048,8 @@ func xaBeX64R1wStripAllFn(fn any) any {
 func xaBeX64RaRematOnce(airFn any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
 	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
-	fn1 := func() any { if alTruthy(fastRaP) { return nil }; return xaAirRaRematFn(airFn, nth(0, mir0), ra0, target) }()
+	fn1a := func() any { if alTruthy(fastRaP) { return nil }; return xaAirRaRematFn(airFn, nth(0, mir0), ra0, target) }()
+	fn1 := func() any { if (fn1a == nil) { return nil }; return xaAirLR1wFn(fn1a) }()
 	if (fn1 == nil) {
 		return []any{airFn, mir0, ra0}
 	} else {
@@ -3097,8 +3098,10 @@ func xaBeX64R1wPostRaFix(airFn any, mir any, ra any, fastRaP any, checkP any, ta
 // (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 // unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 func xaBeX64RaRematCore(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any, fnLblMap any) any {
-	airFn0 := xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00))
-	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
+	airFn0a := xaAirLR1wFn(airFn00)
+	airFn0 := xaBeX64VsibFoldFn(airFn0a)
+	airFn1 := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
+	airFn := func() any { if alEq(airFn1, airFn0a) { return airFn1 }; return xaAirLR1wFn(airFn1) }()
 	r0 := xaBeX64RaRematOnce(airFn, fastRaP, checkP, target, nogcFns, ipraM)
 	return xaBeX64R1wPostRaFix(
 		nth(0, r0),
@@ -5680,6 +5683,12 @@ func xaBeX64PpEs32FoldCmp(d int64, s int64, nx any) any {
 	}
 }
 
+// Fail-closed deadness wrapper for `elim-sext32`: never prove a register dead when `ctx` is `'nodead`.
+// local
+func xaBeX64PpEs32DeadP(d int64, xs any, ltM any, noMvRetP any, ctx any) bool {
+	return ((!(alEq(ctx, alSym("nodead")))) && alTruthy(xaBeX64PpSldDeadP(d, xs, ltM, noMvRetP, ctx)))
+}
+
 // Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`.
 // local
 func xaBeX64PpEs32Rw(xs any, ft bool, s32 int64, inM any, hasInd bool, ltM any, noMvRetP any, ctx any, chg bool, acc any) any {
@@ -5730,7 +5739,7 @@ func xaBeX64PpEs32Rw(xs any, ft bool, s32 int64, inM any, hasInd bool, ltM any, 
 				(!(d == 5)) &&
 				pairp(r1) &&
 				(!(xaBeX64PpEs32FoldCmp(d, s, alHead(r1)) == nil)) &&
-				alTruthy(xaBeX64PpSldDeadP(d, alTail(r1), ltM, noMvRetP, ctx))) {
+				alTruthy(xaBeX64PpEs32DeadP(d, alTail(r1), ltM, noMvRetP, ctx))) {
 				return xaBeX64PpEs32Rw(
 					alTail(r1),
 					true,
@@ -5743,7 +5752,7 @@ func xaBeX64PpEs32Rw(xs any, ft bool, s32 int64, inM any, hasInd bool, ltM any, 
 					true,
 					alCons(xaBeX64PpEs32FoldCmp(d, s, alHead(r1)), acc),
 				)
-			} else if ((!(d == 4)) && (!(d == 5)) && alTruthy(xaBeX64PpSldDeadP(d, r1, ltM, noMvRetP, ctx))) {
+			} else if ((!(d == 4)) && (!(d == 5)) && alTruthy(xaBeX64PpEs32DeadP(d, r1, ltM, noMvRetP, ctx))) {
 				return xaBeX64PpEs32Rw(
 					r1,
 					true,
@@ -5774,7 +5783,7 @@ func xaBeX64PpEs32Rw(xs any, ft bool, s32 int64, inM any, hasInd bool, ltM any, 
 			(!(nth(1, ins) == 4)) &&
 			(!(nth(1, ins) == 5)) &&
 			((nth(1, ins) == nth(2, ins)) ||
-				alTruthy(xaBeX64PpSldDeadP(nth(1, ins), r1, ltM, noMvRetP, ctx)))) {
+				alTruthy(xaBeX64PpEs32DeadP(nth(1, ins), r1, ltM, noMvRetP, ctx)))) {
 			return xaBeX64PpEs32Rw(
 				r1,
 				ft,
@@ -5812,7 +5821,7 @@ func xaBeX64PpEs32Rw(xs any, ft bool, s32 int64, inM any, hasInd bool, ltM any, 
 
 // Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`.
 // local
-func xaBeX64PpHas60OrLcallP(xs []any) bool {
+func xaBeX64PpHas60OrLcallP(xs any) bool {
 	if (xs == nil) {
 		return nil
 	} else if ((alHead(alHead(xs)) == 60) ||
@@ -5823,8 +5832,32 @@ func xaBeX64PpHas60OrLcallP(xs []any) bool {
 	}
 }
 
-func xaBeX64PpHasIndOr60P(xs []any) bool {
+// Return true if `xs` has an indirect label reference, indirect jump (`op 60`), or direct local-label call (`op 9`).
+func xaBeX64PpHasIndOr60P(xs any) bool {
 	return (alTruthy(xaBeX64PpHasIndirectLblP(xs)) || alTruthy(xaBeX64PpHas60OrLcallP(xs)))
+}
+
+// Return true if `xs` calls a local label directly (`op 9`) or via `op 59` while any local label's address is taken.
+func xaBeX64PpLocalCtlP(xs any, c59 bool, la bool) bool {
+	if (alTruthy(c59) && alTruthy(la)) {
+		return true
+	} else if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 9) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) {
+			return true
+		} else if (op == 59) {
+			return xaBeX64PpLocalCtlP(alTail(xs), true, la)
+		} else if ((op == 47) ||
+			(((op == 15) || (op == 16) || (op == 180)) && alTruthy(xaBeX64PeepLocalLblP(nth(2, ins)))) ||
+			((op == 17) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins))))) {
+			return xaBeX64PpLocalCtlP(alTail(xs), c59, true)
+		} else {
+			return xaBeX64PpLocalCtlP(alTail(xs), c59, la)
+		}
+	}
 }
 
 // Public entry for R26-1: returns `(cons new-ir lv-ctx)`.
@@ -5834,12 +5867,26 @@ func xaBeX64PpElimSext32(ir any, noMvRetP any, lvCtx any) any {
 		return alCons(ir, lvCtx)
 	} else {
 		has145 := (k == 2)
-		hasInd := func() any { if alTruthy(has145) { return xaBeX64PpHasIndOr60P(ir) }; return true }()
+		lctl := xaBeX64PpLocalCtlP(ir, nil, nil)
+		hasInd := alOr(
+			lctl,
+			func() any {
+				return func() any { if alTruthy(has145) { return xaBeX64PpHasIndOr60P(ir) }; return true }()
+			},
+		)
 		inM := func() any { if alTruthy(hasInd) { return map[any]any{} }; return xaBeX64PpEs32Solve(ir, map[any]any{}, 8) }()
 		ltM := xaBeX64PpDm120LblMap(ir, map[any]any{})
-		ctx := func() any { if alTruthy(has145) { return xaBeX64PpSldLvCtx(ir, noMvRetP, lvCtx) }; return lvCtx }()
+		ctx := func() any {
+			if alTruthy(lctl) {
+				return alSym("nodead")
+			} else if alTruthy(has145) {
+				return xaBeX64PpSldLvCtx(ir, noMvRetP, lvCtx)
+			} else {
+				return lvCtx
+			}
+		}()
 		rw := xaBeX64PpEs32Rw(ir, true, 0, inM, hasInd, ltM, noMvRetP, ctx, nil, nil)
-		return alCons(func() any { if (rw == nil) { return ir }; return rw }(), ctx)
+		return alCons(func() any { if (rw == nil) { return ir }; return rw }(), func() any { if alTruthy(lctl) { return lvCtx }; return ctx }())
 	}
 }
 

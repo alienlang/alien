@@ -3332,7 +3332,7 @@ def xa_air_opt_lv_w4_ety_p(ety, gs):
     elif al_equal(ety, "f32"):
         return xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), ["v.add", "v.mul", "v.fma"], {})
     elif al_equal(ety, "i32"):
-        return xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"], {})
+        return xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"], {})
     elif al_equal(ety, "i8"):
         return xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None), ["v.xor", "v.or"], {})
     else:

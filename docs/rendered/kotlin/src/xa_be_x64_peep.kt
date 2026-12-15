@@ -1310,6 +1310,7 @@ fun xaBeX64PeepRtSvP(lbl: Any?): Any? {
                         lbl == "rt_b_at" ||
                         lbl == "rt_b_cons" ||
                         lbl == "rt_b_equal" ||
+                        lbl == "rt_b_str_eq" ||
                         lbl == "rt_b_bytes_skip_ws" ||
                         lbl == "rt_b_bytes_find_html_special" ||
                         lbl == "rt_b_bytes_scan_atom" ||
@@ -6186,7 +6187,7 @@ fun xaBeX64LvFoldBtMask(ins: Any?, rem: Any?, out: Any?, outLives: Any?, lblToBi
 }
 
 fun xaBeX64PpR2PassEx4(ir: Any?, noMvRetP: Any?, unrefOkP: Any?, hbLblOkP: Any?): Any? {
-    if (ir == null) {
+    if (ir == null || (xaBeX64LvHasLcallP(ir, null, null)) != null) {
         return ir
     } else {
         val lt1 = xaBeX64PpLblTails(ir, emptyMap())

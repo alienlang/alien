@@ -1526,7 +1526,7 @@ func xavFpxSmKill(sm map[any]any, ks []any, wdisp int64, acc map[any]any) map[an
 func xavFpxKeepFlagsP(op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142:
+	case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142, 259, 273, 274, 275, 276:
 		return true
 	default:
 		return nil

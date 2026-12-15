@@ -2337,7 +2337,7 @@ func xaBeX64CollectRefLbls(xs any, m any) any {
 				alTail(xs),
 				func() any { if alTruthy(xaBeX64PeepLocalLblP(lbl)) { return alPut(m, lbl, true) }; return m }(),
 			)
-		case 7, 8, 17, 47:
+		case 7, 8, 9, 17, 47:
 			lbl := alHead(alTail(ins))
 			return xaBeX64CollectRefLbls(
 				alTail(xs),
@@ -3299,7 +3299,7 @@ func xaBeX64PpFlagsDeadP(xs any, fuel int64) any {
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
-		if ((op == 9) ||
+		if (((op == 9) && (!(alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))))) ||
 			(op == 21) ||
 			(op == 10) ||
 			(op == 11) ||

@@ -2072,7 +2072,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       al_sym("->"),
       sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
       sexp(
         al_sym("let*"),
         sexp(
@@ -2251,7 +2251,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       al_sym("->"),
       sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
       sexp(
         al_sym("impl"),
         sexp(
