@@ -257,7 +257,7 @@ fn xa_air_opt_dce_live_ops(wl: Val, live: HashMap<Val, Val>) -> HashMap<Val, Val
 /// In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 // local
 // !unique: live: !map
-fn xa_air_opt_dce_live_sweep(blocks: Val, todo: Val, live: HashMap<Val, Val>, edits: Val, b: Val, insts: Val, i: Val, acc: Val, changed: Val, dst_tail: Val) -> Val {
+fn xa_air_opt_dce_live_sweep(blocks: Vec<Val>, todo: Val, live: HashMap<Val, Val>, edits: Val, b: i64, insts: Val, i: i64, acc: Val, changed: Val, dst_tail: Val) -> Val {
     if (i >= 0) {
         let ins = al_vec_ref(insts, i);
         let first = al_eq(dst_tail, sym("start"));

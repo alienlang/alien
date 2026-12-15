@@ -240,7 +240,7 @@ private func xaAirOptDceLiveOps(_ wl: Any?, _ live: [AnyHashable: Any]) -> [AnyH
 /// Sweep one block backwards, retaining a unique mark set across both instructions and block boundaries.
 /// In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 // !unique: live: !map
-private func xaAirOptDceLiveSweep(_ blocks: Any?, _ todo: Any?, _ live: [AnyHashable: Any], _ edits: Any?, _ b: Any?, _ insts: Any?, _ i: Any?, _ acc: Any?, _ changed: Any?, _ dstTail: Any?) -> Any? {
+private func xaAirOptDceLiveSweep(_ blocks: [Any], _ todo: Any?, _ live: [AnyHashable: Any], _ edits: Any?, _ b: Int64, _ insts: Any?, _ i: Int64, _ acc: Any?, _ changed: Any?, _ dstTail: Any?) -> Any? {
     if i >= 0 {
         let ins = insts[Int(i)]
         let first = dstTail == "start"
