@@ -121,12 +121,13 @@
     (recv-match
       ((AdmMintGrant ref g now-u reply)
        (let* ((g1 (purge-expired-grants (map-keys grants) now-u grants))
-              (max-grants (fx* max-global 4))
-              (ok (and (fx< (len (map-keys g1)) max-grants) (fx<= now-u (live/attachgrant-exp-unix g)))))
+              (max-grants (if (fx> max-global 288230376151711743) 1152921504606846975 (fx* max-global 4)))
+              (gid (live/attachgrant-id g))
+              (ok (and (not (has g1 gid)) (fx< (len (map-keys g1)) max-grants) (fx<= now-u (live/attachgrant-exp-unix g)))))
          (if ok
            (progn
              (send reply (AdmRepBool ref t))
-             (adm-loop (put g1 (live/attachgrant-id g) g) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+             (adm-loop (put g1 gid g) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
            (progn
              (send reply (AdmRepBool ref nil))
              (adm-loop g1 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))))
@@ -199,9 +200,11 @@
              (adm-loop grants l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
       ((AdmStop) t)))
 
-  ;; Start the LiveAdmissionController actor with per-principal and global slot caps.
+  ;; Start the LiveAdmissionController actor with per-principal and global slot caps (each clamped to [1, 268435456]).
   (def live-admission-start ((max-per-princ i64) (max-global i64)) -> (pid AdmCmd) !actors
-    (spawn (lambda () (adm-loop (map) (map) (map) (map) 0 (map) 1 max-per-princ max-global)) nil))
+    (let ((mp (cond ((fx< max-per-princ 1) 1) ((fx> max-per-princ 268435456) 268435456) (t max-per-princ)))
+          (mg (cond ((fx< max-global 1) 1) ((fx> max-global 268435456) 268435456) (t max-global))))
+      (spawn (lambda () (adm-loop (map) (map) (map) (map) 0 (map) 1 mp mg)) nil)))
 
   ;; Mint an AttachGrant into the controller, purging grants expired at now-u first (req-ID matched reply).
   (def live-admission-mint ((adm (pid AdmCmd)) (g live/AttachGrant) (now-u i64)) -> bool (!io !actors)

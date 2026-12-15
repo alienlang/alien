@@ -113,6 +113,14 @@
     (and (= (wk/stmts-cost ss) 4000)
          (null (wk/trips-violations ss)))))
 
+;; Group 7: call-bound handles non-positive block/control period without div-by-zero and frames = 2^60 - 1 without wrapping.
+(def- t-runs-guards () -> bool
+  (let ((t1 (wk/make-template 1 1 1 1))
+        (k0 (ir/make-kernel "b0" 128 1 1 (list 48000) 4 0 0 nil 1000000 nil (list (step-of (ir/SKBlock 0) 5))))
+        (k1 (ir/make-kernel "b1" 128 1 1 (list 48000) 4 0 0 nil 1000000 nil (list (step-of (ir/SKBlock 1) 1)))))
+    (and (= (wk/call-bound k0 t1 128) 130)
+         (= (wk/call-bound k1 t1 1152921504606846975) (+ (* 1152921504606846975 3) 4)))))
+
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
   (cond ((null rs) 0)
@@ -121,4 +129,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact) (t-deep-o1-stack)) 1))
+  (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact) (t-deep-o1-stack) (t-runs-guards)) 1))
