@@ -625,7 +625,7 @@
             (render (dec-sign d) ds dot nil 0)
             (render (dec-sign d) ds dot t (- left dot)))))))
 
-  ;; Python's format(d, 'f'): plain notation; Err when the text would exceed max-chars.
+  ;; Python's format(d, 'f'): plain notation; Err when the text would exceed max-chars or the 64 MiB string ceiling.
   (def dec-to-plain ((lim DecLimits) (d Dec)) -> (r/Result str str)
     (let ((e (dec-ex d)))
       (if (and (int-zero-p (dec-coef d)) (> e 0))
@@ -638,8 +638,10 @@
                    ((= e 0) n)
                    ((>= (- 0 e) n) (+ (- 0 e) 2))
                    (t (+ n 1))))
-               (size (+ sgn body)))
-          (if (> size (declimits-max-chars lim))
+               (size (+ sgn body))
+               (mc (declimits-max-chars lim))
+               (cap (if (fx> mc 67108864) 67108864 mc)))
+          (if (> size cap)
             (r/Err "decimal: limit: formatted text too long")
             (let ((ds (str (dec-coef d)))) (r/Ok (render (dec-sign d) ds (+ e (len ds)) nil 0))))))))
 
