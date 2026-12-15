@@ -999,7 +999,7 @@ function acr_http_parse__parseHeadersLoop(raw, pos, n, acc, dups, rejectDupHost)
     if (((eol < n) && ((al_wrap((eol + 1n)) >= n) || (!(al_at(raw, al_wrap((eol + 1n))) === 10n))))) {
       return null;
     } else if ((eol === pos)) {
-      return acr_http_parse__parseHeadersLoop(raw, nextPos, n, acc, dups, rejectDupHost);
+      return null;
     } else {
       const colon = bytesFindByte(raw, pos, 58n);
       const k = (((colon > pos) && (colon < eol)) ? acr_http_parse__parseHeaderName(raw, pos, colon) : null);
@@ -2326,10 +2326,12 @@ function acr_http_parse__delimDlLoop(s, parts, total, tail_2, delim, cap, dl) {
   }
 }
 
-/** Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial. */
+/** Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial. */
 /** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} want @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
 function acr_http_parse__readExactLoopDl(s, buf, want, dl) {
-  if ((al_len(buf) >= want)) {
+  if ((want <= 0n)) {
+    return acr_http_parse__makeDlres(sym("ok"), "", buf, s);
+  } else if ((al_len(buf) >= want)) {
     return acr_http_parse__makeDlres(sym("ok"), al_sub(buf, 0n, want), al_sub(buf, want, al_len(buf)), s);
   } else {
     return acr_http_parse__exactDlLoop(s, [buf], al_len(buf), want, dl);
@@ -2617,10 +2619,15 @@ function acr_http_parse__httpHeadFramingOkP(blk) {
   return acr_http_parse__headFramingOkP(blk);
 }
 
-/** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers. */
+/** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds. */
 /** @param {string} raw @param {bigint} pos @param {bigint} n @returns {(AcrHttpParse__HttpHeaders | null)} */
 function acr_http_parse__httpParseHeaders(raw, pos, n) {
-  return acr_http_parse__parseHeadersLoop(raw, pos, n, new Map(), null, null);
+  const rlen = al_len(raw);
+  if (((pos < 0n) || (n < 0n) || (n > rlen))) {
+    return null;
+  } else {
+    return acr_http_parse__parseHeadersLoop(raw, pos, n, new Map(), null, null);
+  }
 }
 
 /** Reads exactly want body bytes starting from buf then fd (exported read-exact-body). */
@@ -3277,11 +3284,11 @@ function acr_http_parse__formatHttpResponseParts(status0, hdrs, body0, keepAlive
   } else if (((hlen === 1n) && hdrs.has("content-type"))) {
     const ct = (hdrs.get("content-type") ?? null);
     return acr_http_parse__formatSimpleResponse(statusLine, (() => {
-      const __xar_t18_tmp535 = acr_http_parse__canonicalContentTypeLine(ct);
-      if ((__xar_t18_tmp535 === null)) {
+      const __xar_t18_tmp536 = acr_http_parse__canonicalContentTypeLine(ct);
+      if ((__xar_t18_tmp536 === null)) {
         return ("content-type: " + acr_http_parse__sanitizeHdrStr(al_str(ct)) + "\r\n");
       } else {
-        const line = __xar_t18_tmp535;
+        const line = __xar_t18_tmp536;
         return line;
       }
     })(), connHdr, body, al_len(body0), noBody);
