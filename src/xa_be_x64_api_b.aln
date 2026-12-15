@@ -2852,6 +2852,10 @@
        (list 22 (if (fx= (nth 1 nx) d) s (nth 1 nx)) (if (fx= (nth 2 nx) d) s (nth 2 nx))))
       (t nil))))
 
+;; Fail-closed deadness wrapper for `elim-sext32`: never prove a register dead when `ctx` is `'nodead`.
+(def- xa-be-x64-pp-es32-dead-p ((d i64) xs lt-m no-mv-ret-p ctx) -> bool
+  (and (not (eq ctx 'nodead)) (xa-be-x64-pp-sld-dead-p d xs lt-m no-mv-ret-p ctx)))
+
 ;; Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`.
 (def- xa-be-x64-pp-es32-rw (xs (ft bool) (s32 i64) in-m (has-ind bool) lt-m no-mv-ret-p ctx (chg bool) acc)
   (if (null xs) (if chg (reverse acc) nil)
@@ -2874,15 +2878,15 @@
              ((fx= d s) (xa-be-x64-pp-es32-rw r1 t s32 in-m has-ind lt-m no-mv-ret-p ctx t acc))
              ((and (not (fx= d 4)) (not (fx= d 5)) (pairp r1)
                    (not (null (xa-be-x64-pp-es32-fold-cmp d s (car r1))))
-                   (xa-be-x64-pp-sld-dead-p d (cdr r1) lt-m no-mv-ret-p ctx))
+                   (xa-be-x64-pp-es32-dead-p d (cdr r1) lt-m no-mv-ret-p ctx))
               (xa-be-x64-pp-es32-rw (cdr r1) t (fxand s32 (fxxor 65535 (fxshl 1 d))) in-m has-ind lt-m no-mv-ret-p ctx t
                 (cons (xa-be-x64-pp-es32-fold-cmp d s (car r1)) acc)))
-             ((and (not (fx= d 4)) (not (fx= d 5)) (xa-be-x64-pp-sld-dead-p d r1 lt-m no-mv-ret-p ctx))
+             ((and (not (fx= d 4)) (not (fx= d 5)) (xa-be-x64-pp-es32-dead-p d r1 lt-m no-mv-ret-p ctx))
               (xa-be-x64-pp-es32-rw r1 t (fxand s32 (fxxor 65535 (fxshl 1 d))) in-m has-ind lt-m no-mv-ret-p ctx t acc))
              (t (xa-be-x64-pp-es32-rw r1 t (fxor s32 (fxshl 1 d)) in-m has-ind lt-m no-mv-ret-p ctx t
                   (cons (list 1 d s) acc))))))
         ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
-              (or (fx= (nth 1 ins) (nth 2 ins)) (xa-be-x64-pp-sld-dead-p (nth 1 ins) r1 lt-m no-mv-ret-p ctx)))
+              (or (fx= (nth 1 ins) (nth 2 ins)) (xa-be-x64-pp-es32-dead-p (nth 1 ins) r1 lt-m no-mv-ret-p ctx)))
          (xa-be-x64-pp-es32-rw r1 ft (if ft (fxand s32 (fxxor 65535 (fxshl 1 (nth 1 ins)))) 0)
            in-m has-ind lt-m no-mv-ret-p ctx t acc))
         ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
@@ -2892,27 +2896,51 @@
              in-m has-ind lt-m no-mv-ret-p ctx chg (cons ins acc)))))))
 
 ;; Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`.
-(def- xa-be-x64-pp-has-60-or-lcall-p ((xs (list any))) -> bool
+(def- xa-be-x64-pp-has-60-or-lcall-p (xs) -> bool
   (cond
     ((null xs) nil)
     ((or (fx= (car (car xs)) 60)
          (and (fx= (car (car xs)) 9) (xa-be-x64-peep-local-lbl-p (nth 1 (car xs))))) t)
     (t (xa-be-x64-pp-has-60-or-lcall-p (cdr xs)))))
 
-(def xa-be-x64-pp-has-ind-or-60-p ((xs (list any))) -> bool
+;; Return true if `xs` has an indirect label reference, indirect jump (`op 60`), or direct local-label call (`op 9`).
+(def xa-be-x64-pp-has-ind-or-60-p (xs) -> bool
   (or (xa-be-x64-pp-has-indirect-lbl-p xs) (xa-be-x64-pp-has-60-or-lcall-p xs)))
+
+;; Return true if `xs` calls a local label directly (`op 9`) or via `op 59` while any local label's address is taken.
+(def xa-be-x64-pp-local-ctl-p (xs (c59 bool) (la bool)) -> bool
+  (cond
+    ((and c59 la) t)
+    ((null xs) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (cond
+         ((and (fx= op 9) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) t)
+         ((fx= op 59) (xa-be-x64-pp-local-ctl-p (cdr xs) t la))
+         ((or (fx= op 47)
+              (and (or (fx= op 15) (fx= op 16) (fx= op 180))
+                   (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+              (and (fx= op 17) (xa-be-x64-peep-local-lbl-p (nth 1 ins))))
+          (xa-be-x64-pp-local-ctl-p (cdr xs) c59 t))
+         (t (xa-be-x64-pp-local-ctl-p (cdr xs) c59 la)))))))
 
 ;; Public entry for R26-1: returns `(cons new-ir lv-ctx)`.
 (def xa-be-x64-pp-elim-sext32 (ir no-mv-ret-p lv-ctx)
   (let ((k (xa-be-x64-pp-es32-cand-k ir 0)))
-    (if (fx= k 0) (cons ir lv-ctx)
+    (if (fx= k 0)
+      (cons ir lv-ctx)
       (let* ((has-145 (fx= k 2))
-             (has-ind (if has-145 (xa-be-x64-pp-has-ind-or-60-p ir) t))
+             (lctl (xa-be-x64-pp-local-ctl-p ir nil nil))
+             (has-ind (or lctl (if has-145 (xa-be-x64-pp-has-ind-or-60-p ir) t)))
              (in-m (if has-ind (map) (xa-be-x64-pp-es32-solve ir (map) 8)))
              (lt-m (xa-be-x64-pp-dm120-lbl-map ir (map)))
-             (ctx (if has-145 (xa-be-x64-pp-sld-lv-ctx ir no-mv-ret-p lv-ctx) lv-ctx))
+             (ctx
+               (cond
+                 (lctl 'nodead)
+                 (has-145 (xa-be-x64-pp-sld-lv-ctx ir no-mv-ret-p lv-ctx))
+                 (t lv-ctx)))
              (rw (xa-be-x64-pp-es32-rw ir t 0 in-m has-ind lt-m no-mv-ret-p ctx nil nil)))
-        (cons (if (null rw) ir rw) ctx)))))
+        (cons (if (null rw) ir rw) (if lctl lv-ctx ctx))))))
 
 ;; Shared helpers for R26-2 (`xa-be-x64-pp-lc-fma` in `xa_be_x64_tramp.aln`).
 (def xa-be-x64-lcf-has-mul-p (xs) -> bool
