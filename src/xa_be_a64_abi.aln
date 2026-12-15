@@ -826,9 +826,11 @@
           (xa-be-a64-mem-xloc (fx- -16 (fx* 8 (nth 1 loc))) fr))
          ((eq tag 'raw-slot)
           (let ((off (get (xa-be-a64-fr-raw-map fr) (nth 1 loc))))
-            (if (null off)
-              (error (cat "Missing raw-slot offset: " (str (nth 1 loc))))
-              (if simd-p (cons 'mem-simd off) (xa-be-a64-mem-xloc off fr)))))
+            (cond
+              ((null off)
+               (error (cat "Missing raw-slot offset: " (str (nth 1 loc)))))
+              (simd-p (cons 'mem-simd off))
+              (t (xa-be-a64-mem-xloc off fr)))))
          ((eq tag 'simd-slot)
           (let ((off (get (xa-be-a64-fr-raw-map fr) (nth 1 loc))))
             (if (null off)
@@ -1199,6 +1201,8 @@
            (let ((kind (nth 0 entry))
                  (payload (nth 1 entry)))
              (cond
+               ((equal kind "leaf-ro")
+                (xa-be-a64-emit (list 'adr-lbl-add reg payload (if (eq (car (nth 2 entry)) 'str) 2 5)) st))
                ((equal kind "string")
                 (xa-be-a64-load-const-reg (list 'imm-str payload) reg box-int-p data-map st))
                ((equal kind "bytes")

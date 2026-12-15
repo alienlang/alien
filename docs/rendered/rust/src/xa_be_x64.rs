@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1046,28 +1046,17 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
 pub fn xa_be_x64_rt_fixed_arity_1(rt_name: Val) -> Val {
     if (rt_name.len() < 6) {
         -1
-    } else if al_truthy(&(xa_word_rt_arity2_p(rt_name))) {
-        2
-    } else if al_truthy(&(xa_word_rt_arity1_p(rt_name))) {
-        1
-    } else if al_truthy(&(xa_word_rt_arity4_p(rt_name))) {
-        4
-    } else if al_truthy(&(xa_word_rt_arity3_p(rt_name))) {
-        3
-    } else if al_truthy(&(xa_word_rt_arity5_p(rt_name))) {
-        5
-    } else if al_truthy(&(xa_word_rt_arity6_p(rt_name))) {
-        6
-    } else if al_truthy(&(xa_word_rt_arity7_p(rt_name))) {
-        7
-    } else if al_truthy(&(xa_word_rt_arity8_p(rt_name))) {
-        8
-    } else if al_truthy(&(xa_word_rt_arity9_p(rt_name))) {
-        9
-    } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
-        xa_be_x64_rt_fixed_arity_b(rt_name)
     } else {
-        xa_be_x64_rt_fixed_arity_2(rt_name)
+        let a = if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
+            xa_be_x64_rt_fixed_arity_b(rt_name)
+        } else {
+            xa_be_x64_rt_fixed_arity_2(rt_name)
+        };
+        if (a >= 0) {
+            a
+        } else {
+            xa_word_rt_arity(rt_name)
+        }
     }
 }
 
@@ -3094,6 +3083,29 @@ pub fn xa_be_x64_vec_to_list(v: Val) -> Val {
     }
 }
 
+/// Emit a typed vector constant (`u8-vec`/`i32-vec`/`i64-vec`) into `cmod` data and load its tagged address into `reg`.
+pub fn xa_be_x64_load_const_tvec(kind: Val, payload: Val, reg: Val, st: Val) -> Val {
+    let lp = xa_be_x64_new_data_lbl("xbx_dtv_", st);
+    let lbl = head(lp);
+    let st1 = tail(lp);
+    let xs = (if payload.is_none() { None } else { xa_be_x64_vec_to_list(payload) });
+    let n = xa_list_len(xs);
+    let knum = (if (kind == "u8-vec") { 248 } else { (if (kind == "i32-vec") { 184 } else { 136 }) });
+    let eb = (if (kind == "u8-vec") { 1 } else { (if (kind == "i32-vec") { 4 } else { 8 }) });
+    let hdr = (knum + (xa_be_x64_align_up((16 + (n * eb)), 8) * 256));
+    let cm1 = {
+        let __th_1 = nth(2, st1);
+        let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
+        let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
+        let __th_4 = xa_cmod_emit_data(vec![46, hdr], __th_3);
+        xa_cmod_emit_data(vec![46, n], __th_4)
+    };
+    let __th_1 = (if (kind == "u8-vec") { xa_be_x64_emit_byte_list_data(xs, cm1) } else { (if (kind == "i32-vec") { xa_be_x64_emit_i32_list_data(xs, cm1) } else { xa_be_x64_emit_i64_list_data(xs, cm1) }) });
+    let __th_2 = vec![nth(0, st1), nth(1, st1), __th_1];
+    let __th_3 = xa_be_x64_emit(vec![15, reg, lbl], __th_2);
+    xa_be_x64_emit(vec![11, reg, 5], __th_3)
+}
+
 /// Load constant operand into GPR `reg`, updating `cmod` in `st`
 pub fn xa_be_x64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val, st: Val) -> Val {
     let tag = xa_air_v_op_tag(op);
@@ -3171,7 +3183,13 @@ pub fn xa_be_x64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
         } else {
             let kind = nth(0, entry);
             let payload = nth(1, entry);
-            if (kind == "string") {
+            if (kind == "leaf-ro") {
+                let dlbl = payload;
+                let tag_2 = (if al_eq(head(nth(2, entry)), sym("str")) { 2 } else { 5 });
+                let __th_1 = st;
+                let __th_2 = xa_be_x64_emit(vec![15, reg, dlbl], __th_1);
+                xa_be_x64_emit(vec![11, reg, tag_2], __th_2)
+            } else if (kind == "string") {
                 xa_be_x64_load_const_reg(vec![sym("imm-str"), payload], reg, box_int_p, data_map, st)
             } else if (kind == "bytes") {
                 if stringp(payload) {
@@ -3241,26 +3259,7 @@ pub fn xa_be_x64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
                     xa_be_x64_load_const_reg(vec![sym("imm-f"), s], reg, box_int_p, data_map, st)
                 }
             } else if ((kind == "u8-vec") || (kind == "i32-vec") || (kind == "i64-vec")) {
-                let lp = xa_be_x64_new_data_lbl("xbx_dtv_", st);
-                let lbl = head(lp);
-                let st1 = tail(lp);
-                let xs = (if payload.is_none() { None } else { xa_be_x64_vec_to_list(payload) });
-                let n = xa_list_len(xs);
-                let knum = (if (kind == "u8-vec") { 248 } else { (if (kind == "i32-vec") { 184 } else { 136 }) });
-                let eb = (if (kind == "u8-vec") { 1 } else { (if (kind == "i32-vec") { 4 } else { 8 }) });
-                let aligned = xa_be_x64_align_up((16 + (n * eb)), 8);
-                let hdr = (knum + (aligned * 256));
-                let cm1 = {
-                    let __th_1 = nth(2, st1);
-                    let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
-                    let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
-                    let __th_4 = xa_cmod_emit_data(vec![46, hdr], __th_3);
-                    xa_cmod_emit_data(vec![46, n], __th_4)
-                };
-                let __th_1 = (if (kind == "u8-vec") { xa_be_x64_emit_byte_list_data(xs, cm1) } else { (if (kind == "i32-vec") { xa_be_x64_emit_i32_list_data(xs, cm1) } else { xa_be_x64_emit_i64_list_data(xs, cm1) }) });
-                let __th_2 = vec![nth(0, st1), nth(1, st1), __th_1];
-                let __th_3 = xa_be_x64_emit(vec![15, reg, lbl], __th_2);
-                xa_be_x64_emit(vec![11, reg, 5], __th_3)
+                xa_be_x64_load_const_tvec(kind, payload, reg, st)
             } else if ((kind == "pair") || (kind == "vec") || (kind == "map")) {
                 let cm = nth(2, st);
                 let pair = xa_be_x64_data_quote(kind, a1, payload, cm);
