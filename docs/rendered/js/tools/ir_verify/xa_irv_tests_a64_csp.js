@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 82 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 84 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5974,6 +5974,52 @@ function xavA64CspNegVdupQCases() {
   ];
 }
 
+/** Build an AArch64 framed fixture that calls `rt-nm`, adds 8 to `x0`, and stores `x0` in GC slot `[x29-24]` across `rt_b_cons`. */
+// local
+/** @param {string} fname @param {string} rtNm @returns {readonly unknown[]} */
+function xavA64CspFxCmpDump(fname, rtNm) {
+  return xavA64CspTDump(fname, 2n, [
+    [sym("lbl"), fname],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 32n],
+    [sym("movz"), 16n, 2n, 0n],
+    [sym("stp-off"), 19n, 16n, 29n, -2n],
+    [sym("movz"), 16n, 7n, 0n],
+    [sym("stur-x"), 16n, 29n, -24n],
+    [sym("bl"), rtNm],
+    [sym("add-i"), 0n, 0n, 8n],
+    [sym("stur-x"), 0n, 29n, -24n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("movz"), 1n, 7n, 0n],
+    [sym("bl"), "rt_b_cons"],
+    [sym("ldur-x"), 19n, 29n, -16n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ]);
+}
+
+/** Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t) and `rt_b_bytes_byte` (cached 1-byte string) never return fixnums, so `add-i 0 0 8` is raw. */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64CspNegFxCmpCases() {
+  const msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons";
+  return [
+    ["a64-r14-neg-fx-eq-not-fixnum", null, xavA64CspFxCmpDump("xfn_fxc_n1", "rt_b_fx_eq"), msg],
+    ["a64-r14-neg-fx-lt-not-fixnum", null, xavA64CspFxCmpDump("xfn_fxc_n2", "rt_b_fx_lt"), msg],
+    ["a64-r14-neg-fx-gt-not-fixnum", null, xavA64CspFxCmpDump("xfn_fxc_n3", "rt_b_fx_gt"), msg],
+    ["a64-r14-neg-fx-le-not-fixnum", null, xavA64CspFxCmpDump("xfn_fxc_n4", "rt_b_fx_le"), msg],
+    ["a64-r14-neg-fx-ge-not-fixnum", null, xavA64CspFxCmpDump("xfn_fxc_n5", "rt_b_fx_ge"), msg],
+    [
+      "a64-r14-neg-bytes-byte-not-fixnum",
+      null,
+      xavA64CspFxCmpDump("xfn_fxc_n6", "rt_b_bytes_byte"),
+      msg
+    ]
+  ];
+}
+
 /** All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures. */
 // local
 /** @returns {readonly unknown[]} */
@@ -6006,7 +6052,10 @@ function xavA64NegCspCases() {
                             xavA64CspNegMovwCases(),
                             append(
                               xavA64CspNegStrEqCases(),
-                              append(xavA64CspNegVdupQCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                              append(
+                                xavA64CspNegVdupQCases(),
+                                append(xavA64CspNegFxCmpCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                              )
                             )
                           )
                         )

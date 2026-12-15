@@ -3023,129 +3023,94 @@ def xav_a64_csp_copy_src(st: list[Any], ins: list[Any], sl: int) -> Any:
 # True when runtime helper `tgt` always returns a tagged fixnum (`(w & 7) == 0`) in `x0`.
 def xav_a64_gc_rt_fix_ret_p(tgt: str) -> bool:
     return (
-        True
-        if al_equal(tgt, "rt_b_len")
-        else (
-            True
-            if al_equal(tgt, "rt_b_length")
-            else (
-                True
-                if al_equal(tgt, "rt_b_string_length")
-                else (
-                    True
-                    if al_equal(tgt, "rt_b_vec_len")
-                    else (
-                        True
-                        if al_equal(tgt, "rt_b_u8_vec_len")
-                        else (
-                            True
-                            if al_equal(tgt, "rt_b_i64_vec_len")
-                            else (
-                                True
-                                if al_equal(tgt, "rt_b_f64_vec_len")
-                                else (
-                                    True
-                                    if al_equal(tgt, "rt_b_i32_vec_len")
-                                    else (
-                                        True
-                                        if al_equal(tgt, "rt_b_f32_vec_len")
-                                        else (
-                                            True
-                                            if al_equal(tgt, "rt_b_map_len")
-                                            else (
-                                                True
-                                                if al_equal(tgt, "rt_b_slice_len")
-                                                else (
-                                                    True
-                                                    if al_equal(tgt, "rt_b_strbuf_len")
-                                                    else (
-                                                        True
-                                                        if al_equal(tgt, "rt_b_u8_vec_ref")
-                                                        else (
-                                                            True
-                                                            if al_equal(tgt, "rt_b_i32_vec_ref")
-                                                            else (
-                                                                True
-                                                                if al_equal(tgt, "rt_b_char_code")
-                                                                else (
-                                                                    True
-                                                                    if al_equal(tgt, "rt_b_char_code_at")
-                                                                    else (
-                                                                        True
-                                                                        if al_equal(tgt, "rt_b_bytes_byte")
-                                                                        else (
-                                                                            True
-                                                                            if al_equal(tgt, "rt_b_bytes_u16_at")
-                                                                            else (
-                                                                                True
-                                                                                if al_equal(tgt, "rt_b_bytes_u32_at")
-                                                                                else (
-                                                                                    True
-                                                                                    if al_equal(tgt, "rt_b_bytes_find_byte")
-                                                                                    else (
-                                                                                        True
-                                                                                        if al_equal(tgt, "rt_b_bytes_find_byte_in")
-                                                                                        else (
-                                                                                            True
-                                                                                            if al_equal(tgt, "rt_b_bytes_find_json_special")
-                                                                                            else (
-                                                                                                True
-                                                                                                if al_equal(tgt, "rt_b_bytes_find_html_special")
-                                                                                                else (
-                                                                                                    True
-                                                                                                    if al_equal(tgt, "rt_b_bytes_skip_ws")
-                                                                                                    else (
-                                                                                                        True
-                                                                                                        if al_equal(tgt, "rt_b_bytes_skip_json_ws")
-                                                                                                        else (
-                                                                                                            True
-                                                                                                            if al_equal(tgt, "rt_b_bytes_scan_atom")
-                                                                                                            else (
-                                                                                                                True
-                                                                                                                if al_equal(tgt, "rt_b_bytes_crc32c")
-                                                                                                                else (
-                                                                                                                    True
-                                                                                                                    if al_equal(tgt, "rt_b_string_find")
-                                                                                                                    else (
-                                                                                                                        True
-                                                                                                                        if al_equal(tgt, "rt_b_string_index_of")
-                                                                                                                        else (
-                                                                                                                            True
-                                                                                                                            if al_equal(tgt, "rt_ext_bytes_len")
-                                                                                                                            else (
-                                                                                                                                True
-                                                                                                                                if al_equal(tgt, "rt_ext_bytes_u8_at")
-                                                                                                                                else (
-                                                                                                                                    True
-                                                                                                                                    if al_equal(tgt, "rt_ext_bytes_u16_at")
-                                                                                                                                    else (
-                                                                                                                                        True
-                                                                                                                                        if al_equal(tgt, "rt_ext_bytes_u32_at")
-                                                                                                                                        else (
-                                                                                                                                            True
-                                                                                                                                            if al_equal(tgt, "rt_ext_bytes_crc32c")
-                                                                                                                                            else (
-                                                                                                                                                True
-                                                                                                                                                if al_equal(tgt, "rt_ext_bytes_cmp_str_range")
-                                                                                                                                                else (
-                                                                                                                                                    True
-                                                                                                                                                    if al_equal(tgt, "rt_mut_bytes_len")
-                                                                                                                                                    else (
-                                                                                                                                                        True
-                                                                                                                                                        if al_equal(tgt, "rt_mut_bytes_u8_at")
-                                                                                                                                                        else (
-                                                                                                                                                            True
-                                                                                                                                                            if al_equal(tgt, "rt_mut_bytes_u16_at")
-                                                                                                                                                            else (
-                                                                                                                                                                True
-                                                                                                                                                                if al_equal(tgt, "rt_mut_bytes_u32_at")
-                                                                                                                                                                else (
-                                                                                                                                                                    True
-                                                                                                                                                                    if al_equal(tgt, "rt_b_i64_popcnt")
-                                                                                                                                                                    else (
-                                                                                                                                                                        True
-                                                                                                                                                                        if al_equal(tgt, "rt_b_i64_ctz")
-                                                                                                                                                                        else (True if al_equal(tgt, "rt_b_i64_clz") else xav_str_starts_with_p(tgt, "rt_b_fx_"))
+        al_equal(tgt, "rt_b_len") or
+        (
+            al_equal(tgt, "rt_b_length") or
+            (
+                al_equal(tgt, "rt_b_string_length") or
+                (
+                    al_equal(tgt, "rt_b_vec_len") or
+                    (
+                        al_equal(tgt, "rt_b_u8_vec_len") or
+                        (
+                            al_equal(tgt, "rt_b_i64_vec_len") or
+                            (
+                                al_equal(tgt, "rt_b_f64_vec_len") or
+                                (
+                                    al_equal(tgt, "rt_b_i32_vec_len") or
+                                    (
+                                        al_equal(tgt, "rt_b_f32_vec_len") or
+                                        (
+                                            al_equal(tgt, "rt_b_map_len") or
+                                            (
+                                                al_equal(tgt, "rt_b_slice_len") or
+                                                (
+                                                    al_equal(tgt, "rt_b_strbuf_len") or
+                                                    (
+                                                        al_equal(tgt, "rt_b_u8_vec_ref") or
+                                                        (
+                                                            al_equal(tgt, "rt_b_i32_vec_ref") or
+                                                            (
+                                                                al_equal(tgt, "rt_b_char_code") or
+                                                                (
+                                                                    al_equal(tgt, "rt_b_char_code_at") or
+                                                                    (
+                                                                        al_equal(tgt, "rt_b_bytes_u16_at") or
+                                                                        (
+                                                                            al_equal(tgt, "rt_b_bytes_u32_at") or
+                                                                            (
+                                                                                al_equal(tgt, "rt_b_bytes_find_byte") or
+                                                                                (
+                                                                                    al_equal(tgt, "rt_b_bytes_find_byte_in") or
+                                                                                    (
+                                                                                        al_equal(tgt, "rt_b_bytes_find_json_special") or
+                                                                                        (
+                                                                                            al_equal(tgt, "rt_b_bytes_find_html_special") or
+                                                                                            (
+                                                                                                al_equal(tgt, "rt_b_bytes_skip_ws") or
+                                                                                                (
+                                                                                                    al_equal(tgt, "rt_b_bytes_skip_json_ws") or
+                                                                                                    (
+                                                                                                        al_equal(tgt, "rt_b_bytes_scan_atom") or
+                                                                                                        (
+                                                                                                            al_equal(tgt, "rt_b_bytes_crc32c") or
+                                                                                                            (
+                                                                                                                al_equal(tgt, "rt_b_string_find") or
+                                                                                                                (
+                                                                                                                    al_equal(tgt, "rt_ext_bytes_len") or
+                                                                                                                    (
+                                                                                                                        al_equal(tgt, "rt_ext_bytes_u8_at") or
+                                                                                                                        (
+                                                                                                                            al_equal(tgt, "rt_ext_bytes_u16_at") or
+                                                                                                                            (
+                                                                                                                                al_equal(tgt, "rt_ext_bytes_u32_at") or
+                                                                                                                                (
+                                                                                                                                    al_equal(tgt, "rt_ext_bytes_crc32c") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(tgt, "rt_ext_bytes_cmp_str_range") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(tgt, "rt_mut_bytes_len") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(tgt, "rt_mut_bytes_u8_at") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(tgt, "rt_mut_bytes_u16_at") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(tgt, "rt_mut_bytes_u32_at") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(tgt, "rt_b_i64_popcnt") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(tgt, "rt_b_i64_ctz") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(tgt, "rt_b_i64_clz") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(tgt, "rt_b_fx_add") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(tgt, "rt_b_fx_sub") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(tgt, "rt_b_fx_sub_v") or
+                                                                                                                                                                                (al_equal(tgt, "rt_b_fx_mul") or (al_equal(tgt, "rt_b_fx_div") or al_equal(tgt, "rt_b_fx_mod")))
+                                                                                                                                                                            )
+                                                                                                                                                                        )
                                                                                                                                                                     )
                                                                                                                                                                 )
                                                                                                                                                             )

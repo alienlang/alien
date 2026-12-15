@@ -2298,7 +2298,8 @@ xav_amir_nhr_unsaved_decl_p(Fpm) ->
             ((not (xav_amir_nhr_exp_off(Fpm, 13) =:= 0)) andalso
                 (not al_truthy(xav_amir_nhr_saved_p(Fpm, 13)))))).
 
-%% True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+%% True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes
+%% (excludes `rt_w1d_has_nan_mmap`-reaching equality/map helpers which read `r12` via `l.hp.get`).
 % -spec xav_amir_rt_nhr_safe_p(string(), xai_str_set()) -> boolean().
 xav_amir_rt_nhr_safe_p(Tgt, StrictNoalloc) ->
     case (al_len(Tgt) >= 3) of
@@ -2309,8 +2310,20 @@ xav_amir_rt_nhr_safe_p(Tgt, StrictNoalloc) ->
                         (not (Tgt =:= "rt_rem_slot")) andalso
                         (not (Tgt =:= "rt_w1d_in_nursery")) andalso
                         (not (Tgt =:= "rt_w1d_vec_writable")) andalso
+                        (not (Tgt =:= "rt_w1d_strbuf_writable")) andalso
                         (not (Tgt =:= "rt_x64_wr_slow")) andalso
                         (not (Tgt =:= "rt_w1d_hash_seed")) andalso
+                        (not (Tgt =:= "rt_b_fx_sub_v")) andalso
+                        (not (Tgt =:= "rt_b_equal")) andalso
+                        (not (Tgt =:= "rt_equal_bool")) andalso
+                        (not (Tgt =:= "rt_b_assoc")) andalso
+                        (not (Tgt =:= "rt_b_member")) andalso
+                        (not (Tgt =:= "rt_b_map_get")) andalso
+                        (not (Tgt =:= "rt_b_map_has")) andalso
+                        (not (Tgt =:= "rt_b_map_get_raw")) andalso
+                        (not (Tgt =:= "rt_b_map_has_raw")) andalso
+                        (not (Tgt =:= "rt_b_map_get_sym_raw")) andalso
+                        (not (Tgt =:= "rt_b_map_has_sym_raw")) andalso
                         (not al_truthy(string_eq_at(Tgt, 0, "rt_arena_"))));
                 false -> nil
             end;

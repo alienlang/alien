@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 82 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 84 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7908,10 +7908,83 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
+/// Build an AArch64 framed fixture that calls `rt-nm`, adds 8 to `x0`, and stores `x0` in GC slot `[x29-24]` across `rt_b_cons`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_fx_cmp_dump(std::string fname, std::string rt_nm) {
+  return xav_a64_csp_t_dump(
+    fname,
+    int64_t{2},
+    std::vector<AlVal>{
+      al_list(al_sym("lbl"), fname),
+      sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+      sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+      sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+      sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-24}),
+      al_list(al_sym("bl"), rt_nm),
+      sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{8}),
+      sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-24}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+      sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+      sexp(al_sym("bl"), "rt_b_cons"),
+      sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+      sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+      sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+      sexp(al_sym("ret")),
+    }
+  );
+}
+
+/// Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t) and `rt_b_bytes_byte` (cached 1-byte string) never return fixnums, so `add-i 0 0 8` is raw.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neg_fx_cmp_cases() {
+  const auto msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons";
+  return std::vector<AlVal>{
+    al_list(
+      "a64-r14-neg-fx-eq-not-fixnum",
+      nullptr,
+      xav_a64_csp_fx_cmp_dump("xfn_fxc_n1", "rt_b_fx_eq"),
+      msg
+    ),
+    al_list(
+      "a64-r14-neg-fx-lt-not-fixnum",
+      nullptr,
+      xav_a64_csp_fx_cmp_dump("xfn_fxc_n2", "rt_b_fx_lt"),
+      msg
+    ),
+    al_list(
+      "a64-r14-neg-fx-gt-not-fixnum",
+      nullptr,
+      xav_a64_csp_fx_cmp_dump("xfn_fxc_n3", "rt_b_fx_gt"),
+      msg
+    ),
+    al_list(
+      "a64-r14-neg-fx-le-not-fixnum",
+      nullptr,
+      xav_a64_csp_fx_cmp_dump("xfn_fxc_n4", "rt_b_fx_le"),
+      msg
+    ),
+    al_list(
+      "a64-r14-neg-fx-ge-not-fixnum",
+      nullptr,
+      xav_a64_csp_fx_cmp_dump("xfn_fxc_n5", "rt_b_fx_ge"),
+      msg
+    ),
+    al_list(
+      "a64-r14-neg-bytes-byte-not-fixnum",
+      nullptr,
+      xav_a64_csp_fx_cmp_dump("xfn_fxc_n6", "rt_b_bytes_byte"),
+      msg
+    ),
+  };
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_csp_cases() {
-  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), al_append(xav_a64_csp_neg_str_eq_cases(), al_append(xav_a64_csp_neg_vdup_q_cases(), al_append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases()))))))))))))))));
+  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), al_append(xav_a64_csp_neg_str_eq_cases(), al_append(xav_a64_csp_neg_vdup_q_cases(), al_append(xav_a64_csp_neg_fx_cmp_cases(), al_append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())))))))))))))))));
 }
 
 /// `xs` without its first `k` elements.

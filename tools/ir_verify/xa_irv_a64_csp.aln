@@ -1679,17 +1679,18 @@
       (equal tgt "rt_b_f64_vec_len") (equal tgt "rt_b_i32_vec_len") (equal tgt "rt_b_f32_vec_len")
       (equal tgt "rt_b_map_len") (equal tgt "rt_b_slice_len") (equal tgt "rt_b_strbuf_len")
       (equal tgt "rt_b_u8_vec_ref") (equal tgt "rt_b_i32_vec_ref") (equal tgt "rt_b_char_code")
-      (equal tgt "rt_b_char_code_at") (equal tgt "rt_b_bytes_byte") (equal tgt "rt_b_bytes_u16_at")
+      (equal tgt "rt_b_char_code_at") (equal tgt "rt_b_bytes_u16_at")
       (equal tgt "rt_b_bytes_u32_at") (equal tgt "rt_b_bytes_find_byte") (equal tgt "rt_b_bytes_find_byte_in")
       (equal tgt "rt_b_bytes_find_json_special") (equal tgt "rt_b_bytes_find_html_special")
       (equal tgt "rt_b_bytes_skip_ws") (equal tgt "rt_b_bytes_skip_json_ws") (equal tgt "rt_b_bytes_scan_atom")
-      (equal tgt "rt_b_bytes_crc32c") (equal tgt "rt_b_string_find") (equal tgt "rt_b_string_index_of")
+      (equal tgt "rt_b_bytes_crc32c") (equal tgt "rt_b_string_find")
       (equal tgt "rt_ext_bytes_len") (equal tgt "rt_ext_bytes_u8_at") (equal tgt "rt_ext_bytes_u16_at")
       (equal tgt "rt_ext_bytes_u32_at") (equal tgt "rt_ext_bytes_crc32c") (equal tgt "rt_ext_bytes_cmp_str_range")
       (equal tgt "rt_mut_bytes_len") (equal tgt "rt_mut_bytes_u8_at") (equal tgt "rt_mut_bytes_u16_at")
       (equal tgt "rt_mut_bytes_u32_at")
       (equal tgt "rt_b_i64_popcnt") (equal tgt "rt_b_i64_ctz") (equal tgt "rt_b_i64_clz")
-      (xav-str-starts-with-p tgt "rt_b_fx_")))
+      (equal tgt "rt_b_fx_add") (equal tgt "rt_b_fx_sub") (equal tgt "rt_b_fx_sub_v")
+      (equal tgt "rt_b_fx_mul") (equal tgt "rt_b_fx_div") (equal tgt "rt_b_fx_mod")))
 
 ;; Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.
 (def xav-a64-gc-mv-call-fix (dsts (i i64) (cm i64) (acc xai-str-set)) -> xai-str-set

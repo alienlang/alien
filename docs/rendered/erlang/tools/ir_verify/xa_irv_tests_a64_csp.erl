@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -6150,11 +6150,59 @@ xav_a64_csp_neg_vdup_q_cases() ->
         ]
     ].
 
+%% Build an AArch64 framed fixture that calls `rt-nm`, adds 8 to `x0`, and stores `x0` in GC slot `[x29-24]` across `rt_b_cons`.
+% local
+% -spec xav_a64_csp_fx_cmp_dump(string(), string()) -> list().
+xav_a64_csp_fx_cmp_dump(Fname, RtNm) ->
+    xav_a64_csp_t_dump(
+        Fname,
+        2,
+        [
+            [lbl, Fname],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            [movz, 16, 2, 0],
+            ['stp-off', 19, 16, 29, -2],
+            [movz, 16, 7, 0],
+            ['stur-x', 16, 29, -24],
+            [bl, RtNm],
+            ['add-i', 0, 0, 8],
+            ['stur-x', 0, 29, -24],
+            [movz, 0, 7, 0],
+            [movz, 1, 7, 0],
+            [bl, "rt_b_cons"],
+            ['ldur-x', 19, 29, -16],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ]
+    ).
+
+%% Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t) and `rt_b_bytes_byte` (cached 1-byte string) never return fixnums, so `add-i 0 0 8` is raw.
+% local
+% -spec xav_a64_csp_neg_fx_cmp_cases() -> list().
+xav_a64_csp_neg_fx_cmp_cases() ->
+    Msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons",
+    [
+        ["a64-r14-neg-fx-eq-not-fixnum", nil, xav_a64_csp_fx_cmp_dump("xfn_fxc_n1", "rt_b_fx_eq"), Msg],
+        ["a64-r14-neg-fx-lt-not-fixnum", nil, xav_a64_csp_fx_cmp_dump("xfn_fxc_n2", "rt_b_fx_lt"), Msg],
+        ["a64-r14-neg-fx-gt-not-fixnum", nil, xav_a64_csp_fx_cmp_dump("xfn_fxc_n3", "rt_b_fx_gt"), Msg],
+        ["a64-r14-neg-fx-le-not-fixnum", nil, xav_a64_csp_fx_cmp_dump("xfn_fxc_n4", "rt_b_fx_le"), Msg],
+        ["a64-r14-neg-fx-ge-not-fixnum", nil, xav_a64_csp_fx_cmp_dump("xfn_fxc_n5", "rt_b_fx_ge"), Msg],
+        [
+            "a64-r14-neg-bytes-byte-not-fixnum",
+            nil,
+            xav_a64_csp_fx_cmp_dump("xfn_fxc_n6", "rt_b_bytes_byte"),
+            Msg
+        ]
+    ].
+
 %% All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_csp_neg_str_eq_cases() ++ (xav_a64_csp_neg_vdup_q_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases())))))))))))))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_csp_neg_str_eq_cases() ++ (xav_a64_csp_neg_vdup_q_cases() ++ (xav_a64_csp_neg_fx_cmp_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases()))))))))))))))))).
 
 %% `xs` without its first `k` elements.
 % local
