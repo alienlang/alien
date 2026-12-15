@@ -709,6 +709,7 @@
       (attrs noguard)
       (if (u> nbytes 536870912)
         (progn (call-void "rt_prim_oob") (ret 0)))
+      (impl (apple (if (!= (call "rt_pal_darwin_reuse_nur") 0) (progn (call-void "rt_gc_oom") (ret 0)))))
       (let* ((sz i64 (if (== nbytes 0) 8 (and (+ nbytes 7) -8)))
              (p i64 (hp-get))
              (np i64 (+ p sz)))
@@ -819,6 +820,7 @@
   '(
     (routine "rt_gc_run" () -> ()
       (attrs noguard)
+      (impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (call-void "rt_gc_oom") (ret)))))
       (let* ((tc i64 (tc-load base))
              (from_s i64 (tc-load nursery-start))
              (from_e i64 (tc-load nursery-end))
@@ -889,6 +891,7 @@
 
     (routine "rt_gc_grow_for" ((nbytes i64)) -> ()
       (attrs noguard)
+      (impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (call-void "rt_gc_oom") (ret)))))
       (let* ((cur_s i64 (tc-load nursery-start))
              (cur_e i64 (tc-load nursery-end))
              (cur_hp i64 (hp-get))

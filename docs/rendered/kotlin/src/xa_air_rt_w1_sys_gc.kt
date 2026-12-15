@@ -1475,17 +1475,26 @@ private fun xaAirRtW1sGcArenaRoutinesPart03(): Any? {
                 ),
                 listOf(
                     "if",
-                    listOf(
-                        "and",
-                        listOf("u<", "se", "ne"),
-                        listOf("u<=", listOf("hp-get"), "se"),
-                        listOf("==", listOf("hl-get"), "ne")
-                    ),
+                    listOf("and", listOf("u<", "se", "ne"), listOf("u<=", listOf("hp-get"), "se")),
                     listOf(
                         "progn",
-                        listOf("tc-store", "nursery-end", "se"),
-                        listOf("hl-set", "se"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L, 0L)
+                        listOf(
+                            "impl",
+                            listOf(
+                                "apple",
+                                listOf("if", listOf("!=", listOf("call", "rt_pal_darwin_reuse_nur"), 0L), listOf("ret"))
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf("==", listOf("hl-get"), "ne"),
+                            listOf(
+                                "progn",
+                                listOf("tc-store", "nursery-end", "se"),
+                                listOf("hl-set", "se"),
+                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L, 0L)
+                            )
+                        )
                     ),
                     listOf(
                         "if",
@@ -1691,6 +1700,19 @@ private fun xaAirRtW1sGcArenaRoutinesPart04(): Any? {
                         listOf("alt_e", "i64", listOf("tc-load", "old-alt-end"))
                     ),
                     listOf(
+                        "impl",
+                        listOf(
+                            "apple",
+                            listOf(
+                                "store",
+                                "i64",
+                                listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73792L)),
+                                0L,
+                                0L
+                            )
+                        )
+                    ),
+                    listOf(
                         "if",
                         listOf("!=", listOf("and", "alt_s", 1L), 0L),
                         listOf("call-void", "rt_w1s_ring_leave", 0L, 0L),
@@ -1820,6 +1842,17 @@ private fun xaAirRtW1sGcArenaRoutinesPart04(): Any? {
                         listOf(
                             "if",
                             listOf("u>", listOf("+", "ob", "sz"), "oe"),
+                            listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", 0L))
+                        )
+                    )
+                ),
+                listOf(
+                    "impl",
+                    listOf(
+                        "apple",
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("call", "rt_pal_darwin_reuse_old"), 0L),
                             listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", 0L))
                         )
                     )
@@ -1999,7 +2032,17 @@ private fun xaAirRtW1sGcArenaRoutinesPart04(): Any? {
 
 // Part 5 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 2 routines.
 private fun xaAirRtW1sGcArenaRoutinesPart05(): Any? {
-    return listOf(listOf("routine", "rt_w1s_arena_evac_val", listOf(listOf("v_i", "i64"), listOf("a_s", "i64"), listOf("a_e", "i64")), "->", listOf("i64"), listOf("attrs", "noguard"), listOf("let*", listOf(
+    return listOf(listOf("routine", "rt_w1s_arena_evac_val", listOf(listOf("v_i", "i64"), listOf("a_s", "i64"), listOf("a_e", "i64")), "->", listOf("i64"), listOf("attrs", "noguard"), listOf(
+        "impl",
+        listOf(
+            "apple",
+            listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_pal_darwin_reuse_old"), 0L),
+                listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", "v_i"))
+            )
+        )
+    ), listOf("let*", listOf(
         listOf("tc", "i64", listOf("tc-load", "base")),
         listOf("ob0", "i64", listOf("tc-load", "old-bump")),
         listOf("root_i", "i64", listOf("call", "rt_w1s_arena_evac_copy", "v_i", "a_s", "a_e")),
@@ -2613,6 +2656,10 @@ private fun xaAirRtW1sGcArenaRoutinesPart07(): Any? {
                 listOf(
                     listOf("alt_s", "i64", listOf("tc-load", "old-alt-start")),
                     listOf("alt_e", "i64", listOf("tc-load", "old-alt-end"))
+                ),
+                listOf(
+                    "impl",
+                    listOf("apple", listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73792L)), 0L, 0L))
                 ),
                 listOf(
                     "if",
@@ -5497,20 +5544,37 @@ fun xaAirRtW1sNurseryRoutines(): Any? {
                         listOf("!=", "rb", 0L),
                         listOf("==", "ns", "rb"),
                         listOf("!=", listOf("tc-load", "sandbox"), 2L),
-                        listOf("==", listOf("hl-get"), "ne"),
                         listOf("u<", "ne", "full")
                     ),
                     listOf(
                         "progn",
                         listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73768L)),
-                            0L,
-                            0L
+                            "impl",
+                            listOf(
+                                "apple",
+                                listOf(
+                                    "if",
+                                    listOf("!=", listOf("call", "rt_pal_darwin_reuse_nur"), 0L),
+                                    listOf("ret", listOf("hl-get"))
+                                )
+                            )
                         ),
-                        listOf("tc-store", "nursery-end", "full"),
-                        listOf("hl-set", "full")
+                        listOf(
+                            "if",
+                            listOf("==", listOf("hl-get"), "ne"),
+                            listOf(
+                                "progn",
+                                listOf(
+                                    "store",
+                                    "i64",
+                                    listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73768L)),
+                                    0L,
+                                    0L
+                                ),
+                                listOf("tc-store", "nursery-end", "full"),
+                                listOf("hl-set", "full")
+                            )
+                        )
                     )
                 ),
                 listOf("ret", listOf("hl-get"))

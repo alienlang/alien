@@ -1689,6 +1689,17 @@ def xa_air_rt_core_gc_part_1():
                 [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0]]
             ],
             [
+                sym("impl"),
+                [
+                    sym("apple"),
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("call"), "rt_pal_darwin_reuse_nur"], 0],
+                        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0]]
+                    ]
+                ]
+            ],
+            [
                 sym("let*"),
                 [
                     [
@@ -2049,7 +2060,17 @@ def xa_air_rt_core_gc_part_1():
 # Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 # local
 def xa_air_rt_core_gc_part_2():
-    return [[sym("routine"), "rt_gc_run", None, sym("->"), None, [sym("attrs"), sym("noguard")], [sym("let*"), [
+    return [[sym("routine"), "rt_gc_run", None, sym("->"), None, [sym("attrs"), sym("noguard")], [
+        sym("impl"),
+        [
+            sym("apple"),
+            [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_pal_darwin_reuse_all"], 0],
+                [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+            ]
+        ]
+    ], [sym("let*"), [
         [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
         [sym("from_s"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
         [sym("from_e"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
@@ -2292,6 +2313,17 @@ def xa_air_rt_core_gc_part_2():
         sym("->"),
         None,
         [sym("attrs"), sym("noguard")],
+        [
+            sym("impl"),
+            [
+                sym("apple"),
+                [
+                    sym("if"),
+                    [sym("!="), [sym("call"), "rt_pal_darwin_reuse_all"], 0],
+                    [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                ]
+            ]
+        ],
         [
             sym("let*"),
             [

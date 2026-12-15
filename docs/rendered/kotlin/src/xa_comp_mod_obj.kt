@@ -209,6 +209,8 @@ fun xaObjRtExtraRootsOpts(libP: Any?, hasFfiP: Any?, exactFfiP: Any?, bcloFlbls:
                 "rt_lib_init",
                 "rt_lib_attach_tc",
                 "rt_lib_thread_detach",
+                "rt_lib_thread_trim",
+                "rt_lib_exit_maybe_trim",
                 "rt_lib_shutdown",
                 "rt_lib_last_error",
                 "rt_lib_init_globals_on_tc",
@@ -687,10 +689,8 @@ fun xaObjA64EmitTrampsIndexedLoop(exps: Any?, libPfx: Any?, tgtDesc: Any?, fnLbl
             (outP == "size" && (xaObjA64IrUsesBlP(base, "__xa_a64_tramp_enter_os")) != null) -> {
                 return xaAppendFast(base, xaBeA64TrampSharedHelpersOs(libP, tgtDesc, lseP))
             }
-            (outP != null &&
-                !(outP == "size") &&
-                (xaObjA64IrUsesBlP(base, "__xa_a64_tramp_tc_save")) != null) -> {
-                return xaAppendFast(base, xaBeA64TrampSharedHelpers())
+            (outP != null && !(outP == "size") && (xaObjA64IrUsesBlP(base, "__xa_a64_tramp_entry")) != null) -> {
+                return xaAppendFast(base, xaBeA64TrampSharedHelpersO2(libP, tgtDesc, lseP))
             }
             else -> {
                 return base
@@ -715,25 +715,17 @@ fun xaObjA64EmitTrampsIndexedLoop(exps: Any?, libPfx: Any?, tgtDesc: Any?, fnLbl
 }
 
 // Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+// Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 fun xaObjA64EmitTrampsIndexed(exps: Any?, libPfx: Any?, tgtDesc: Any?, fnLblMap: Any?, libP: Any?, idx: Any?, lseP: Any?, acc: Any?): Any? {
-    return xaObjA64EmitTrampsIndexedLoop(
-        exps,
-        libPfx,
-        tgtDesc,
-        fnLblMap,
-        libP,
-        idx,
-        lseP,
-        pairp(exps),
-        acc
-    )
+    val outP = (pairp(exps) && !(xaObjLeafShortCatchP(tgtDesc) != null))
+    return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc)
 }
 
 // Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 fun xaObjA64EmitTrampsIndexedSize(exps: Any?, libPfx: Any?, tgtDesc: Any?, fnLblMap: Any?, libP: Any?, idx: Any?, lseP: Any?, sizeP: Any?, acc: Any?): Any? {
     val outP = run {
         when {
-            !pairp(exps) -> {
+            (!pairp(exps) || xaObjLeafShortCatchP(tgtDesc) != null) -> {
                 null
             }
             sizeP != null -> {

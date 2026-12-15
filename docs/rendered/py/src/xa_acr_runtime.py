@@ -4537,6 +4537,19 @@ def xa_acr_rt_abi_move_old_space():
                     [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]
                 ],
                 [
+                    sym("impl"),
+                    [
+                        sym("apple"),
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73792]],
+                            0,
+                            0
+                        ]
+                    ]
+                ],
+                [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("alt_s"), 1], 0],
                     [sym("call-void"), "rt_w1s_ring_leave", 0, 0],
@@ -4717,6 +4730,13 @@ def xa_acr_rt_abi_move_old_space():
                         ],
                         [sym("ret"), 0]
                     ]
+                ]
+            ],
+            [
+                sym("impl"),
+                [
+                    sym("apple"),
+                    [sym("if"), [sym("!="), [sym("call"), "rt_pal_darwin_reuse_old"], 0], [sym("ret"), 0]]
                 ]
             ],
             [sym("tc-store"), sym("old-bump"), [sym("+"), sym("ob"), sym("sz")]],

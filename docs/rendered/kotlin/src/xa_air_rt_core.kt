@@ -1611,6 +1611,17 @@ private fun xaAirRtCoreGcPart1(): Any? {
                 listOf("progn", listOf("call-void", "rt_prim_oob"), listOf("ret", 0L))
             ),
             listOf(
+                "impl",
+                listOf(
+                    "apple",
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("call", "rt_pal_darwin_reuse_nur"), 0L),
+                        listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", 0L))
+                    )
+                )
+            ),
+            listOf(
                 "let*",
                 listOf(
                     listOf(
@@ -1935,6 +1946,16 @@ private fun xaAirRtCoreGcPart1(): Any? {
 // Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 private fun xaAirRtCoreGcPart2(): Any? {
     return listOf(listOf("routine", "rt_gc_run", null, "->", null, listOf("attrs", "noguard"), listOf(
+        "impl",
+        listOf(
+            "apple",
+            listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_pal_darwin_reuse_all"), 0L),
+                listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
+            )
+        )
+    ), listOf(
         "let*",
         listOf(
             listOf("tc", "i64", listOf("tc-load", "base")),
@@ -2131,6 +2152,17 @@ private fun xaAirRtCoreGcPart2(): Any? {
         "->",
         null,
         listOf("attrs", "noguard"),
+        listOf(
+            "impl",
+            listOf(
+                "apple",
+                listOf(
+                    "if",
+                    listOf("!=", listOf("call", "rt_pal_darwin_reuse_all"), 0L),
+                    listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
+                )
+            )
+        ),
         listOf(
             "let*",
             listOf(

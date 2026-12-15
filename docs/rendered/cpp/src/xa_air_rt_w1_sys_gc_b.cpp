@@ -1355,7 +1355,17 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
 /// lazily initialize the 2-gen old-gen on the first GC.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_preamble_stmts(auto acr_pool_p) {
-  return al_append(al_append([&]() -> AlVal {
+  return al_cons(sexp(
+    al_sym("impl"),
+    sexp(
+      al_sym("apple"),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_all"), int64_t{0}),
+        sexp(al_sym("progn"), sexp(al_sym("call-void"), "rt_gc_oom"), sexp(al_sym("ret")))
+      )
+    )
+  ), al_append(al_append([&]() -> AlVal {
     if (al_truthy(acr_pool_p)) {
       return al_quasiquote(sexp(
         sexp(
@@ -1766,7 +1776,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("gc-bytes-alloc"),
       sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("gc-bytes-alloc")), al_sym("used_n"))
     )
-  )), al_list(xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p)));
+  )), al_list(xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p))));
 }
 
 /// Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -8302,6 +8312,17 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("impl"),
+        sexp(
+          al_sym("apple"),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_all"), int64_t{0}),
+            sexp(al_sym("progn"), sexp(al_sym("call-void"), "rt_gc_oom"), sexp(al_sym("ret")))
+          )
+        )
+      ),
       sexp(
         al_sym("let*"),
         sexp(

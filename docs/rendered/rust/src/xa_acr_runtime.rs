@@ -5005,6 +5005,19 @@ fn xa_acr_rt_abi_move_old_space() -> Val {
                 vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]]
             ],
             vec![
+                sym("impl"),
+                vec![
+                    sym("apple"),
+                    vec![
+                        sym("store"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 73792]],
+                        0,
+                        0
+                    ]
+                ]
+            ],
+            vec![
                 sym("if"),
                 vec![sym("!="), vec![sym("and"), sym("alt_s"), 1], 0],
                 vec![sym("call-void"), "rt_w1s_ring_leave", 0, 0],
@@ -5204,6 +5217,17 @@ fn xa_acr_rt_abi_move_old_space() -> Val {
                         vec![sym("=="), vec![sym("tc-load"), sym("old-start")], 0],
                         vec![sym("u>"), vec![sym("+"), sym("ob"), sym("sz")], sym("oe")]
                     ],
+                    vec![sym("ret"), 0]
+                ]
+            ]
+        ],
+        vec![
+            sym("impl"),
+            vec![
+                sym("apple"),
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_old"], 0],
                     vec![sym("ret"), 0]
                 ]
             ]

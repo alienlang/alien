@@ -380,6 +380,8 @@ func xaObjRtExtraRootsOpts(libP any, hasFfiP any, exactFfiP any, bcloFlbls any) 
 				"rt_lib_init",
 				"rt_lib_attach_tc",
 				"rt_lib_thread_detach",
+				"rt_lib_thread_trim",
+				"rt_lib_exit_maybe_trim",
 				"rt_lib_shutdown",
 				"rt_lib_last_error",
 				"rt_lib_init_globals_on_tc",
@@ -874,8 +876,8 @@ func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap a
 			return xaAppendFast(base, xaBeA64TrampSharedHelpersOs(libP, tgtDesc, lseP))
 		} else if (alTruthy(outP) &&
 			(!(alEq(outP, alSym("size")))) &&
-			alTruthy(xaObjA64IrUsesBlP(base, "__xa_a64_tramp_tc_save"))) {
-			return xaAppendFast(base, xaBeA64TrampSharedHelpers())
+			alTruthy(xaObjA64IrUsesBlP(base, "__xa_a64_tramp_entry"))) {
+			return xaAppendFast(base, xaBeA64TrampSharedHelpersO2(libP, tgtDesc, lseP))
 		} else {
 			return base
 		}
@@ -898,24 +900,16 @@ func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap a
 }
 
 // Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+// Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, acc any) any {
-	return xaObjA64EmitTrampsIndexedLoop(
-		exps,
-		libPfx,
-		tgtDesc,
-		fnLblMap,
-		libP,
-		idx,
-		lseP,
-		pairp(exps),
-		acc,
-	)
+	outP := (pairp(exps) && (!alTruthy(xaObjLeafShortCatchP(tgtDesc))))
+	return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc)
 }
 
 // Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 func xaObjA64EmitTrampsIndexedSize(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, sizeP any, acc any) any {
 	outP := func() any {
-		if (!pairp(exps)) {
+		if ((!pairp(exps)) || alTruthy(xaObjLeafShortCatchP(tgtDesc))) {
 			return nil
 		} else if alTruthy(sizeP) {
 			return alSym("size")
