@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 267 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -86,10 +86,11 @@ def xa_be_leaf_iv_fdiv(x, d):
 
 # Round x up / down to a multiple of 8.
 def xa_be_leaf_iv_ceil8(x):
-    if al_num_eq((x % 8), 0):
+    r = (x % 8)
+    if al_num_eq(r, 0):
         return x
     else:
-        return (x + (8 - (x % 8)))
+        return (x + (8 - r))
 
 def xa_be_leaf_iv_floor8(x):
     return (x - (x % 8))
@@ -128,10 +129,13 @@ def xa_be_leaf_iv_top():
 # One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
 # cross-view inference), and `Z` rounds both views inward to multiples of 8.
 def xa_be_leaf_iv_bridge(lo, hi, ulo, uhi, z):
-    u1lo = (xa_be_leaf_iv_max(ulo, lo) if (lo >= 0) else ulo)
-    u1hi = (xa_be_leaf_iv_min(uhi, hi) if (lo >= 0) else uhi)
-    s1lo = (xa_be_leaf_iv_max(lo, u1lo) if (u1hi <= xa_be_leaf_iv_smax()) else lo)
-    s1hi = (xa_be_leaf_iv_min(hi, u1hi) if (u1hi <= xa_be_leaf_iv_smax()) else hi)
+    p0 = al_bool((lo >= 0))
+    u1lo = ((lo if (ulo < lo) else ulo) if al_truthy(p0) else ulo)
+    u1hi = ((uhi if (uhi < hi) else hi) if al_truthy(p0) else uhi)
+    smax = xa_be_leaf_iv_smax()
+    p1 = al_bool((u1hi <= smax))
+    s1lo = ((u1lo if (lo < u1lo) else lo) if al_truthy(p1) else lo)
+    s1hi = ((hi if (hi < u1hi) else u1hi) if al_truthy(p1) else hi)
     if al_truthy(z):
         return [
             xa_be_leaf_iv_ceil8(s1lo),
@@ -142,43 +146,77 @@ def xa_be_leaf_iv_bridge(lo, hi, ulo, uhi, z):
     else:
         return [s1lo, s1hi, u1lo, u1hi]
 
+# Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
+# local
+def xa_be_leaf_iv_norm_step(lo, hi, ulo, uhi, z, smax, pass2):
+    p0 = al_bool((lo >= 0))
+    u1lo = ((lo if (ulo < lo) else ulo) if al_truthy(p0) else ulo)
+    u1hi = ((uhi if (uhi < hi) else hi) if al_truthy(p0) else uhi)
+    p1 = al_bool((u1hi <= smax))
+    s1lo = ((u1lo if (lo < u1lo) else lo) if al_truthy(p1) else lo)
+    s1hi = ((hi if (hi < u1hi) else u1hi) if al_truthy(p1) else hi)
+    r0 = (xa_be_leaf_iv_ceil8(s1lo) if al_truthy(z) else s1lo)
+    r1 = (xa_be_leaf_iv_floor8(s1hi) if al_truthy(z) else s1hi)
+    r2 = (xa_be_leaf_iv_ceil8(u1lo) if al_truthy(z) else u1lo)
+    r3 = (xa_be_leaf_iv_floor8(u1hi) if al_truthy(z) else u1hi)
+    if (al_truthy(pass2) or
+        (al_num_eq(r0, lo) and al_num_eq(r1, hi) and al_num_eq(r2, ulo) and al_num_eq(r3, uhi))):
+        if ((r0 > r1) or (r2 > r3)):
+            return sym("bot")
+        else:
+            return [r0, r1, r2, r3, (True if al_truthy(z) else None)]
+    else:
+        return xa_be_leaf_iv_norm_step(r0, r1, r2, r3, z, smax, True)
+
 # Normalize raw bounds into an AV: clamp to the word ranges, bridge twice, and return 'bot when any view is empty
 # (an inverted interval is never stored).
 def xa_be_leaf_iv_norm(lo, hi, ulo, uhi, z):
-    b1 = xa_be_leaf_iv_bridge(xa_be_leaf_iv_max(lo, xa_be_leaf_iv_smin()), xa_be_leaf_iv_min(hi, xa_be_leaf_iv_smax()), xa_be_leaf_iv_max(ulo, 0), xa_be_leaf_iv_min(uhi, xa_be_leaf_iv_umax()), z)
-    b2 = xa_be_leaf_iv_bridge(nth(0, b1), nth(1, b1), nth(2, b1), nth(3, b1), z)
-    if ((nth(0, b2) > nth(1, b2)) or (nth(2, b2) > nth(3, b2))):
-        return sym("bot")
-    else:
-        return [nth(0, b2), nth(1, b2), nth(2, b2), nth(3, b2), (True if al_truthy(z) else None)]
+    smin = xa_be_leaf_iv_smin()
+    smax = xa_be_leaf_iv_smax()
+    umax = xa_be_leaf_iv_umax()
+    return xa_be_leaf_iv_norm_step((smin if (lo < smin) else lo), (hi if (hi < smax) else smax), (0 if (ulo < 0) else ulo), (uhi if (uhi < umax) else umax), z, smax, None)
 
 # An AV from a signed interval only (top unsigned view), or top_s when `ok` is false or the bounds leave the word.
 def xa_be_leaf_iv_sv(ok, lo, hi, z):
-    if (al_truthy(ok) and (lo >= xa_be_leaf_iv_smin()) and (hi <= xa_be_leaf_iv_smax()) and (lo <= hi)):
-        return xa_be_leaf_iv_norm(lo, hi, 0, xa_be_leaf_iv_umax(), z)
+    smin = xa_be_leaf_iv_smin()
+    smax = xa_be_leaf_iv_smax()
+    umax = xa_be_leaf_iv_umax()
+    if (al_truthy(ok) and (lo >= smin) and (hi <= smax) and (lo <= hi)):
+        return xa_be_leaf_iv_norm_step(lo, hi, 0, umax, z, smax, None)
     else:
-        return xa_be_leaf_iv_norm(xa_be_leaf_iv_smin(), xa_be_leaf_iv_smax(), 0, xa_be_leaf_iv_umax(), z)
+        return xa_be_leaf_iv_norm_step(smin, smax, 0, umax, z, smax, None)
 
 # Combine an S result `sv` and a U result `(uok ulo uhi)` into one AV (each view keeps its own proof).
 def xa_be_leaf_iv_su(sv, uok, ulo, uhi, z):
-    u_ok = (
-        (al_bool((ulo >= 0)) and (al_bool((uhi <= xa_be_leaf_iv_umax())) and al_bool((ulo <= uhi))))
-        if al_truthy(uok)
-        else None
-    )
     if al_eq(sv, sym("bot")):
         return sym("bot")
     else:
-        return xa_be_leaf_iv_norm(xa_be_leaf_iv_lo(sv), xa_be_leaf_iv_hi(sv), (ulo if al_truthy(u_ok) else 0), (uhi if al_truthy(u_ok) else xa_be_leaf_iv_umax()), z)
+        umax = xa_be_leaf_iv_umax()
+        u_ok = (
+            (al_bool((ulo >= 0)) and (al_bool((uhi <= umax)) and al_bool((ulo <= uhi))))
+            if al_truthy(uok)
+            else None
+        )
+        return xa_be_leaf_iv_norm(sv[0], sv[1], (ulo if al_truthy(u_ok) else 0), (uhi if al_truthy(u_ok) else umax), z)
 
 # Hull (non-loop block-parameter join); 'bot is the identity.
 def xa_be_leaf_iv_join(a, b):
-    if al_eq(a, sym("bot")):
+    if al_eq(a, b):
+        return a
+    elif al_eq(a, sym("bot")):
         return b
     elif al_eq(b, sym("bot")):
         return a
     else:
-        return xa_be_leaf_iv_norm(xa_be_leaf_iv_min(xa_be_leaf_iv_lo(a), xa_be_leaf_iv_lo(b)), xa_be_leaf_iv_max(xa_be_leaf_iv_hi(a), xa_be_leaf_iv_hi(b)), xa_be_leaf_iv_min(xa_be_leaf_iv_ulo(a), xa_be_leaf_iv_ulo(b)), xa_be_leaf_iv_max(xa_be_leaf_iv_uhi(a), xa_be_leaf_iv_uhi(b)), (xa_be_leaf_iv_z(b) if al_truthy(xa_be_leaf_iv_z(a)) else None))
+        al = a[0]
+        bl = b[0]
+        ah = a[1]
+        bh = b[1]
+        aul = a[2]
+        bul = b[2]
+        auh = a[3]
+        buh = b[3]
+        return xa_be_leaf_iv_norm((al if (al < bl) else bl), (bh if (ah < bh) else ah), (aul if (aul < bul) else bul), (buh if (auh < buh) else auh), (b[4] if al_truthy(a[4]) else None))
 
 # Intersection (refinement); 'bot when empty.
 def xa_be_leaf_iv_meet(a, b):
@@ -188,12 +226,24 @@ def xa_be_leaf_iv_meet(a, b):
         return b
     elif (b is None):
         return a
+    elif al_eq(a, b):
+        return a
     else:
-        return xa_be_leaf_iv_norm(xa_be_leaf_iv_max(xa_be_leaf_iv_lo(a), xa_be_leaf_iv_lo(b)), xa_be_leaf_iv_min(xa_be_leaf_iv_hi(a), xa_be_leaf_iv_hi(b)), xa_be_leaf_iv_max(xa_be_leaf_iv_ulo(a), xa_be_leaf_iv_ulo(b)), xa_be_leaf_iv_min(xa_be_leaf_iv_uhi(a), xa_be_leaf_iv_uhi(b)), al_or(xa_be_leaf_iv_z(a), lambda: xa_be_leaf_iv_z(b)))
+        al = a[0]
+        bl = b[0]
+        ah = a[1]
+        bh = b[1]
+        aul = a[2]
+        bul = b[2]
+        auh = a[3]
+        buh = b[3]
+        return xa_be_leaf_iv_norm((bl if (al < bl) else al), (ah if (ah < bh) else bh), (bul if (aul < bul) else aul), (auh if (auh < buh) else buh), al_or(a[4], lambda: b[4]))
 
 # Containment `a subset-of b` (every concretization of a is one of b).
 def xa_be_leaf_iv_leq(a, b):
-    if al_eq(a, sym("bot")):
+    if al_eq(a, b):
+        return True
+    elif al_eq(a, sym("bot")):
         return True
     elif al_eq(b, sym("bot")):
         return None
@@ -201,24 +251,37 @@ def xa_be_leaf_iv_leq(a, b):
         return (
             (
                 (
-                    (
-                        (True if (not al_truthy(xa_be_leaf_iv_z(b))) else xa_be_leaf_iv_z(a))
-                        if (xa_be_leaf_iv_uhi(a) <= xa_be_leaf_iv_uhi(b))
-                        else None
-                    )
-                    if (xa_be_leaf_iv_ulo(a) >= xa_be_leaf_iv_ulo(b))
+                    ((True if (not al_truthy(b[4])) else a[4]) if (a[3] <= b[3]) else None)
+                    if (a[2] >= b[2])
                     else None
                 )
-                if (xa_be_leaf_iv_hi(a) <= xa_be_leaf_iv_hi(b))
+                if (a[1] <= b[1])
                 else None
             )
-            if (xa_be_leaf_iv_lo(a) >= xa_be_leaf_iv_lo(b))
+            if (a[0] >= b[0])
             else None
         )
 
 # Exact equality of two AVs.
 def xa_be_leaf_iv_eqv(a, b):
-    return (xa_be_leaf_iv_leq(b, a) if al_truthy(xa_be_leaf_iv_leq(a, b)) else None)
+    if al_eq(a, b):
+        return True
+    elif (al_eq(a, sym("bot")) or al_eq(b, sym("bot"))):
+        return None
+    else:
+        return (
+            al_bool(al_num_eq(a[0], b[0])) and
+            (
+                al_bool(al_num_eq(a[1], b[1])) and
+                (
+                    al_bool(al_num_eq(a[2], b[2])) and
+                    (
+                        al_bool(al_num_eq(a[3], b[3])) and
+                        al_eq((True if al_truthy(a[4]) else None), (True if al_truthy(b[4]) else None))
+                    )
+                )
+            )
+        )
 
 # Raw `i64` immediate k normalized to its 64-bit machine word FIRST (Sol R4-1): `u = k mod 2^64`,
 # `s = u - 2^64` if `u >= 2^63`; returns `(s . u)`.

@@ -2558,80 +2558,42 @@ pub fn xa_trdyn_opaque_chk(hn: Val, t0: Val, state: Val) -> Val {
 /// dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 /// in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 pub fn xa_trdyn_bi_opaque(hn: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val {
-    if al_truthy(&(xa_str_in(
-        hn,
-        "at",
-        "vec-ref",
-        "elt",
-        "nth",
-        "len",
-        "vec-len",
-        "length",
-        "equal",
-        "eq",
-        "=",
-        "hash",
-        "vec->list",
-        "vec-slice",
-        "vec-sub",
-        "vec-append",
-        "vec-take",
-        "vec-drop",
-        "vec-tail",
-        "vec-copy",
-        "vec-concat",
-        "pvec-ref",
-        "pvec-get",
-        "pvec-get-or",
-        "pvec-len",
-        "slice",
-        "sub",
-        "car",
-        "cdr",
-        "first",
-        "rest",
-        "reverse",
-        "string-length",
-        "aref"
-    ))) {
-        xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 1000)
-    } else if al_truthy(&(xa_str_in(
-        hn,
-        "put",
-        "get",
-        "get-or",
-        "map-get",
-        "map-get-or",
-        "map-put",
-        "has",
-        "map-has",
-        "del",
-        "map-del",
-        "vec-set",
-        "vec-get-or"
-    ))) {
-        xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 2)
-    } else if al_truthy(&(xa_str_in(hn, "vec-push", "pvec-push", "pvec-set"))) {
-        xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 1)
-    } else if (hn == "pmap-vec") {
-        if (pairp(arg_vals) && pairp(tail(arg_vals))) {
-            xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(1, arg_vals), head(dyn_)), state)
-        } else {
+    match xa_kv_code(
+    hn,
+    " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m "
+) {
+        97 => {
+            xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 1000)
+        }
+        98 => {
+            xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 2)
+        }
+        99 => {
+            xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 1)
+        }
+        112 => {
+            if (pairp(arg_vals) && pairp(tail(arg_vals))) {
+                xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(1, arg_vals), head(dyn_)), state)
+            } else {
+                true
+            }
+        }
+        102 => {
+            if (pairp(arg_vals) &&
+                pairp(tail(arg_vals)) &&
+                pairp(tail(tail(arg_vals))) &&
+                pairp(tail(tail(tail(arg_vals))))) {
+                xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(3, arg_vals), head(dyn_)), state)
+            } else {
+                true
+            }
+        }
+        109 => {
+            xa_trdyn_opaque_keys(hn, arg_vals, state, dyn_)
+        }
+        _ => {
             true
         }
-    } else if (hn == "pfold") {
-        if (pairp(arg_vals) &&
-            pairp(tail(arg_vals)) &&
-            pairp(tail(tail(arg_vals))) &&
-            pairp(tail(tail(tail(arg_vals))))) {
-            xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(3, arg_vals), head(dyn_)), state)
-        } else {
-            true
-        }
-    } else if (hn == "map") {
-        xa_trdyn_opaque_keys(hn, arg_vals, state, dyn_)
-    } else {
-        true
     }
 }
 

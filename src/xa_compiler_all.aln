@@ -239626,7 +239626,9 @@ fI U2 ^ !fI0 xA8w
 (def xa-be-leaf-iv-fdiv (x d) (/ (- x (mod x d)) d))
 
 ;; Round x up / down to a multiple of 8.
-(def xa-be-leaf-iv-ceil8 (x) (if (= (mod x 8) 0) x (+ x (- 8 (mod x 8)))))
+(def xa-be-leaf-iv-ceil8 (x)
+  (let ((r (mod x 8)))
+    (if (= r 0) x (+ x (- 8 r)))))
 (def xa-be-leaf-iv-floor8 (x) (- x (mod x 8)))
 
 ;; Smallest 2^k - 1 >= max(a, b) for non-negative a, b (`bit_ceil_mask`).
@@ -239650,48 +239652,72 @@ fI U2 ^ !fI0 xA8w
 ;; One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
 ;; cross-view inference), and `Z` rounds both views inward to multiples of 8.
 (def xa-be-leaf-iv-bridge (lo hi ulo uhi z)
-  (let* ((u1lo (if (>= lo 0) (xa-be-leaf-iv-max ulo lo) ulo))
-         (u1hi (if (>= lo 0) (xa-be-leaf-iv-min uhi hi) uhi))
-         (s1lo (if (<= u1hi (xa-be-leaf-iv-smax)) (xa-be-leaf-iv-max lo u1lo) lo))
-         (s1hi (if (<= u1hi (xa-be-leaf-iv-smax)) (xa-be-leaf-iv-min hi u1hi) hi)))
+  (let* ((p0 (>= lo 0))
+         (u1lo (if p0 (if (< ulo lo) lo ulo) ulo))
+         (u1hi (if p0 (if (< uhi hi) uhi hi) uhi))
+         (smax (xa-be-leaf-iv-smax))
+         (p1 (<= u1hi smax))
+         (s1lo (if p1 (if (< lo u1lo) u1lo lo) lo))
+         (s1hi (if p1 (if (< hi u1hi) hi u1hi) hi)))
     (if z
       (list (xa-be-leaf-iv-ceil8 s1lo) (xa-be-leaf-iv-floor8 s1hi) (xa-be-leaf-iv-ceil8 u1lo) (xa-be-leaf-iv-floor8 u1hi))
       (list s1lo s1hi u1lo u1hi))))
 
+;; Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
+(def- xa-be-leaf-iv-norm-step (lo hi ulo uhi z smax pass2)
+  (let* ((p0 (>= lo 0))
+         (u1lo (if p0 (if (< ulo lo) lo ulo) ulo))
+         (u1hi (if p0 (if (< uhi hi) uhi hi) uhi))
+         (p1 (<= u1hi smax))
+         (s1lo (if p1 (if (< lo u1lo) u1lo lo) lo))
+         (s1hi (if p1 (if (< hi u1hi) hi u1hi) hi))
+         (r0 (if z (xa-be-leaf-iv-ceil8 s1lo) s1lo))
+         (r1 (if z (xa-be-leaf-iv-floor8 s1hi) s1hi))
+         (r2 (if z (xa-be-leaf-iv-ceil8 u1lo) u1lo))
+         (r3 (if z (xa-be-leaf-iv-floor8 u1hi) u1hi)))
+    (if (or pass2 (and (= r0 lo) (= r1 hi) (= r2 ulo) (= r3 uhi)))
+      (if (or (> r0 r1) (> r2 r3)) 'bot (vec r0 r1 r2 r3 (if z t nil)))
+      (xa-be-leaf-iv-norm-step r0 r1 r2 r3 z smax t))))
+
 ;; Normalize raw bounds into an AV: clamp to the word ranges, bridge twice, and return 'bot when any view is empty
 ;; (an inverted interval is never stored).
 (def xa-be-leaf-iv-norm (lo hi ulo uhi z)
-  (let* ((b1 (xa-be-leaf-iv-bridge (xa-be-leaf-iv-max lo (xa-be-leaf-iv-smin)) (xa-be-leaf-iv-min hi (xa-be-leaf-iv-smax))
-               (xa-be-leaf-iv-max ulo 0) (xa-be-leaf-iv-min uhi (xa-be-leaf-iv-umax)) z))
-         (b2 (xa-be-leaf-iv-bridge (nth 0 b1) (nth 1 b1) (nth 2 b1) (nth 3 b1) z)))
-    (if (or (> (nth 0 b2) (nth 1 b2)) (> (nth 2 b2) (nth 3 b2)))
-      'bot
-      (vec (nth 0 b2) (nth 1 b2) (nth 2 b2) (nth 3 b2) (if z t nil)))))
+  (let ((smin (xa-be-leaf-iv-smin))
+        (smax (xa-be-leaf-iv-smax))
+        (umax (xa-be-leaf-iv-umax)))
+    (xa-be-leaf-iv-norm-step
+      (if (< lo smin) smin lo) (if (< hi smax) hi smax)
+      (if (< ulo 0) 0 ulo) (if (< uhi umax) uhi umax) z smax nil)))
 
 ;; An AV from a signed interval only (top unsigned view), or top_s when `ok` is false or the bounds leave the word.
 (def xa-be-leaf-iv-sv (ok lo hi z)
-  (if (and ok (>= lo (xa-be-leaf-iv-smin)) (<= hi (xa-be-leaf-iv-smax)) (<= lo hi))
-    (xa-be-leaf-iv-norm lo hi 0 (xa-be-leaf-iv-umax) z)
-    (xa-be-leaf-iv-norm (xa-be-leaf-iv-smin) (xa-be-leaf-iv-smax) 0 (xa-be-leaf-iv-umax) z)))
+  (let ((smin (xa-be-leaf-iv-smin))
+        (smax (xa-be-leaf-iv-smax))
+        (umax (xa-be-leaf-iv-umax)))
+    (if (and ok (>= lo smin) (<= hi smax) (<= lo hi))
+      (xa-be-leaf-iv-norm-step lo hi 0 umax z smax nil)
+      (xa-be-leaf-iv-norm-step smin smax 0 umax z smax nil))))
 
 ;; Combine an S result `sv` and a U result `(uok ulo uhi)` into one AV (each view keeps its own proof).
 (def xa-be-leaf-iv-su (sv uok ulo uhi z)
-  (let ((u-ok (and uok (>= ulo 0) (<= uhi (xa-be-leaf-iv-umax)) (<= ulo uhi))))
-    (if (eq sv 'bot)
-      'bot
-      (xa-be-leaf-iv-norm (xa-be-leaf-iv-lo sv) (xa-be-leaf-iv-hi sv)
-        (if u-ok ulo 0) (if u-ok uhi (xa-be-leaf-iv-umax)) z))))
+  (if (eq sv 'bot)
+    'bot
+    (let* ((umax (xa-be-leaf-iv-umax))
+           (u-ok (and uok (>= ulo 0) (<= uhi umax) (<= ulo uhi))))
+      (xa-be-leaf-iv-norm (vec-ref sv 0) (vec-ref sv 1)
+        (if u-ok ulo 0) (if u-ok uhi umax) z))))
 
 ;; Hull (non-loop block-parameter join); 'bot is the identity.
 (def xa-be-leaf-iv-join (a b)
   (cond
+    ((eq a b) a)
     ((eq a 'bot) b)
     ((eq b 'bot) a)
-    (t (xa-be-leaf-iv-norm (xa-be-leaf-iv-min (xa-be-leaf-iv-lo a) (xa-be-leaf-iv-lo b))
-         (xa-be-leaf-iv-max (xa-be-leaf-iv-hi a) (xa-be-leaf-iv-hi b))
-         (xa-be-leaf-iv-min (xa-be-leaf-iv-ulo a) (xa-be-leaf-iv-ulo b))
-         (xa-be-leaf-iv-max (xa-be-leaf-iv-uhi a) (xa-be-leaf-iv-uhi b))
-         (and (xa-be-leaf-iv-z a) (xa-be-leaf-iv-z b))))))
+    (t (let ((al (vec-ref a 0)) (bl (vec-ref b 0)) (ah (vec-ref a 1)) (bh (vec-ref b 1))
+             (aul (vec-ref a 2)) (bul (vec-ref b 2)) (auh (vec-ref a 3)) (buh (vec-ref b 3)))
+         (xa-be-leaf-iv-norm (if (< al bl) al bl) (if (< ah bh) bh ah)
+           (if (< aul bul) aul bul) (if (< auh buh) buh auh)
+           (and (vec-ref a 4) (vec-ref b 4)))))))
 
 ;; Intersection (refinement); 'bot when empty.
 (def xa-be-leaf-iv-meet (a b)
@@ -239699,24 +239725,31 @@ fI U2 ^ !fI0 xA8w
     ((or (eq a 'bot) (eq b 'bot)) 'bot)
     ((null a) b)
     ((null b) a)
-    (t (xa-be-leaf-iv-norm (xa-be-leaf-iv-max (xa-be-leaf-iv-lo a) (xa-be-leaf-iv-lo b))
-         (xa-be-leaf-iv-min (xa-be-leaf-iv-hi a) (xa-be-leaf-iv-hi b))
-         (xa-be-leaf-iv-max (xa-be-leaf-iv-ulo a) (xa-be-leaf-iv-ulo b))
-         (xa-be-leaf-iv-min (xa-be-leaf-iv-uhi a) (xa-be-leaf-iv-uhi b))
-         (or (xa-be-leaf-iv-z a) (xa-be-leaf-iv-z b))))))
+    ((eq a b) a)
+    (t (let ((al (vec-ref a 0)) (bl (vec-ref b 0)) (ah (vec-ref a 1)) (bh (vec-ref b 1))
+             (aul (vec-ref a 2)) (bul (vec-ref b 2)) (auh (vec-ref a 3)) (buh (vec-ref b 3)))
+         (xa-be-leaf-iv-norm (if (< al bl) bl al) (if (< ah bh) ah bh)
+           (if (< aul bul) bul aul) (if (< auh buh) auh buh)
+           (or (vec-ref a 4) (vec-ref b 4)))))))
 
 ;; Containment `a subset-of b` (every concretization of a is one of b).
 (def xa-be-leaf-iv-leq (a b)
   (cond
+    ((eq a b) t)
     ((eq a 'bot) t)
     ((eq b 'bot) nil)
-    (t (and (>= (xa-be-leaf-iv-lo a) (xa-be-leaf-iv-lo b)) (<= (xa-be-leaf-iv-hi a) (xa-be-leaf-iv-hi b))
-            (>= (xa-be-leaf-iv-ulo a) (xa-be-leaf-iv-ulo b)) (<= (xa-be-leaf-iv-uhi a) (xa-be-leaf-iv-uhi b))
-            (or (not (xa-be-leaf-iv-z b)) (xa-be-leaf-iv-z a))))))
+    (t (and (>= (vec-ref a 0) (vec-ref b 0)) (<= (vec-ref a 1) (vec-ref b 1))
+            (>= (vec-ref a 2) (vec-ref b 2)) (<= (vec-ref a 3) (vec-ref b 3))
+            (or (not (vec-ref b 4)) (vec-ref a 4))))))
 
 ;; Exact equality of two AVs.
 (def xa-be-leaf-iv-eqv (a b)
-  (and (xa-be-leaf-iv-leq a b) (xa-be-leaf-iv-leq b a)))
+  (cond
+    ((eq a b) t)
+    ((or (eq a 'bot) (eq b 'bot)) nil)
+    (t (and (= (vec-ref a 0) (vec-ref b 0)) (= (vec-ref a 1) (vec-ref b 1))
+            (= (vec-ref a 2) (vec-ref b 2)) (= (vec-ref a 3) (vec-ref b 3))
+            (eq (if (vec-ref a 4) t nil) (if (vec-ref b 4) t nil))))))
 
 ;; Raw `i64` immediate k normalized to its 64-bit machine word FIRST (Sol R4-1): `u = k mod 2^64`,
 ;; `s = u - 2^64` if `u >= 2^63`; returns `(s . u)`.
@@ -335226,13 +335259,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Rejects special forms and macro/definition heads as `->>` pipeline steps (preserving One Reader parity).
 (def xa-mac-thread-bad-head-p (hn)
-  (xa-str-in hn
-    "quote" "__xa_vec_lit" "if" "cond" "case" "match" "recv-match" "let"
-    "let*" "par-let" "mv-let" "bind" "lambda" "progn" "and" "or" "def"
-    "defun" "def-" "defun-local" "struct" "defstruct" "data" "module"
-    "import" "export" "setq" "defvar" "while" "with-arena" "catch-return"
-    "return-val" "values" "future" "map" "->>" "quasiquote" "unquote"
-    "unquote-splicing" "defmacro" "if-some" "when-some" "if-match" "when-match" "pack-dyn" "newtype"))
+  (fx> (xa-kv-code hn " quote:1 __xa_vec_lit:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 struct:1 defstruct:1 data:1 module:1 import:1 export:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 quasiquote:1 unquote:1 unquote-splicing:1 defmacro:1 if-some:1 when-some:1 if-match:1 when-match:1 pack-dyn:1 newtype:1 ") 0))
 
 ;; Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.
 (def xa-chk-shape-thread-steps (steps)
@@ -348704,24 +348731,16 @@ fI U2 ^ !fI0 xA8w
 
 ;; Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 (def xa-tr-builtin-ty (hn tys)
-  (cond
-    ((xa-str-in hn "len" "fx+" "fx-" "fx*" "fx/" "string-find" "int" "byte") 'i64)
-    ((xa-str-in hn "cat" "str" "sub" "string-downcase" "string-upcase" "format-sexp") 'str)
-    ((equal hn "sym") 'sym)
-    ((xa-str-in hn "null" "pairp" "vecp" "mapp" "numberp" "stringp" "symbolp" "f64p" "not"
-       "equal" "eq" "<" ">" "<=" ">=" "=" "fx<" "fx>" "fx<=" "fx>=" "fx=" "f64<" "f64>" "f64=")
-     'bool)
-    ((xa-str-in hn "f64+" "f64-" "f64*" "f64/" "float") 'f64)
-    ((equal hn "list")
-     (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'list u))))
-    ((equal hn "vec")
-     (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'vec u))))
-    ((xa-str-in hn "+" "-" "*")
-     (cond
-       ((xa-tr-all-ty-p tys "i64") 'i64)
-       ((xa-tr-all-ty-p tys "f64") 'f64)
-       (t nil)))
-    (t nil)))
+  (case (xa-kv-code hn " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a ")
+    (105 'i64)
+    (115 'str)
+    (121 'sym)
+    (98 'bool)
+    (102 'f64)
+    (108 (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'list u))))
+    (118 (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'vec u))))
+    (97 (cond ((xa-tr-all-ty-p tys "i64") 'i64) ((xa-tr-all-ty-p tys "f64") 'f64) (t nil)))
+    (else nil)))
 
 ;; Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
 (def xa-tr-rec-ty (ty tps ctx)
@@ -360388,26 +360407,18 @@ fI U2 ^ !fI0 xA8w
 ;; dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 ;; in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 (def xa-trdyn-bi-opaque (hn arg-vals state dyn)
-  (cond
-    ((xa-str-in hn "at" "vec-ref" "elt" "nth" "len" "vec-len" "length" "equal" "eq" "=" "hash" "vec->list" "vec-slice"
-       "vec-sub" "vec-append" "vec-take" "vec-drop" "vec-tail" "vec-copy" "vec-concat"
-       "pvec-ref" "pvec-get" "pvec-get-or" "pvec-len"
-       "slice" "sub" "car" "cdr" "first" "rest" "reverse" "string-length" "aref")
-     (xa-trdyn-opaque-args hn arg-vals state dyn 0 1000))
-    ((xa-str-in hn "put" "get" "get-or" "map-get" "map-get-or" "map-put" "has" "map-has" "del" "map-del" "vec-set" "vec-get-or")
-     (xa-trdyn-opaque-args hn arg-vals state dyn 0 2))
-    ((xa-str-in hn "vec-push" "pvec-push" "pvec-set")
-     (xa-trdyn-opaque-args hn arg-vals state dyn 0 1))
-    ((equal hn "pmap-vec")
-     (if (and (pairp arg-vals) (pairp (cdr arg-vals)))
-       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 1 arg-vals) (car dyn)) state)
-       t))
-    ((equal hn "pfold")
-     (if (and (pairp arg-vals) (pairp (cdr arg-vals)) (pairp (cdr (cdr arg-vals))) (pairp (cdr (cdr (cdr arg-vals)))))
-       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 3 arg-vals) (car dyn)) state)
-       t))
-    ((equal hn "map") (xa-trdyn-opaque-keys hn arg-vals state dyn))
-    (t t)))
+  (case (xa-kv-code hn " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m ")
+    (97 (xa-trdyn-opaque-args hn arg-vals state dyn 0 1000))
+    (98 (xa-trdyn-opaque-args hn arg-vals state dyn 0 2))
+    (99 (xa-trdyn-opaque-args hn arg-vals state dyn 0 1))
+    (112 (if (and (pairp arg-vals) (pairp (cdr arg-vals)))
+           (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 1 arg-vals) (car dyn)) state)
+           t))
+    (102 (if (and (pairp arg-vals) (pairp (cdr arg-vals)) (pairp (cdr (cdr arg-vals))) (pairp (cdr (cdr (cdr arg-vals)))))
+           (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 3 arg-vals) (car dyn)) state)
+           t))
+    (109 (xa-trdyn-opaque-keys hn arg-vals state dyn))
+    (else t)))
 
 ;; Opacity check of argument positions `i` up to (not including) `lim`.
 (def xa-trdyn-opaque-args (hn vals state dyn i lim)
@@ -419731,35 +419742,14 @@ fI U2 ^ !fI0 xA8w
 
 ;; Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
 (def xa-vlin-sv-set-subtag (rtn)
-  (cond
-    ((or (equal rtn "rt_b_f64_vec_set") (equal rtn "rt_fbip_f64_vec_set")) 56)
-    ((or (equal rtn "rt_b_i64_vec_set") (equal rtn "rt_fbip_i64_vec_set")
-         (equal rtn "rt_b_i64_vec_jpeg_fdct8x8") (equal rtn "rt_fbip_i64_vec_jpeg_fdct8x8")) 136)
-    ((or (equal rtn "rt_b_f32_vec_set") (equal rtn "rt_fbip_f32_vec_set")) 88)
-    ((or (equal rtn "rt_b_i32_vec_set") (equal rtn "rt_fbip_i32_vec_set")
-         (equal rtn "rt_b_u8_vec_resample_h") (equal rtn "rt_fbip_u8_vec_resample_h")
-         (equal rtn "rt_b_i32_vec_argon2_fill_block") (equal rtn "rt_fbip_i32_vec_argon2_fill_block")
-         (equal rtn "rt_b_i32_vec_vp8l_xform") (equal rtn "rt_fbip_i32_vec_vp8l_xform")
-         (equal rtn "rt_b_i32_vec_jpeg_idct8x8") (equal rtn "rt_fbip_i32_vec_jpeg_idct8x8")) 184)
-    ((or (equal rtn "rt_b_u8_vec_set") (equal rtn "rt_fbip_u8_vec_set")
-         (equal rtn "rt_b_u8_vec_set_u16") (equal rtn "rt_fbip_u8_vec_set_u16")
-         (equal rtn "rt_b_u8_vec_set_u32") (equal rtn "rt_fbip_u8_vec_set_u32")
-         (equal rtn "rt_b_u8_vec_set_u56") (equal rtn "rt_fbip_u8_vec_set_u56")
-         (equal rtn "rt_b_u8_vec_copy") (equal rtn "rt_fbip_u8_vec_copy")
-         (equal rtn "rt_b_u8_vec_fill") (equal rtn "rt_fbip_u8_vec_fill")
-         (equal rtn "rt_b_secret_slot_aead_seal_into") (equal rtn "rt_fbip_secret_slot_aead_seal_into")
-         (equal rtn "rt_b_secret_slot_quic_1rtt_seal_into") (equal rtn "rt_fbip_secret_slot_quic_1rtt_seal_into")
-         (equal rtn "rt_b_u8_vec_lut256") (equal rtn "rt_fbip_u8_vec_lut256")
-         (equal rtn "rt_b_u8_vec_swizzle4") (equal rtn "rt_fbip_u8_vec_swizzle4")
-         (equal rtn "rt_b_u8_vec_deinterleave") (equal rtn "rt_fbip_u8_vec_deinterleave")
-         (equal rtn "rt_b_u8_vec_interleave") (equal rtn "rt_fbip_u8_vec_interleave")
-         (equal rtn "rt_b_u8_vec_macc_u8") (equal rtn "rt_fbip_u8_vec_macc_u8")
-         (equal rtn "rt_b_u8_vec_resample_v16") (equal rtn "rt_fbip_u8_vec_resample_v16")
-         (equal rtn "rt_b_u8_vec_png_unfilter_row") (equal rtn "rt_fbip_u8_vec_png_unfilter_row")
-         (and (stringp rtn) (or (string-eq-at rtn 0 "rt_b_r5_") (string-eq-at rtn 0 "rt_fbip_r5_")))
-         (equal rtn "rt_b_u8_vec_vp8_lpf") (equal rtn "rt_fbip_u8_vec_vp8_lpf")) 248)
-    ((or (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set")) 104)
-    (t nil)))
+  (case (xa-kv-code rtn " rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f ")
+    (97 56)
+    (98 136)
+    (99 88)
+    (100 184)
+    (101 248)
+    (102 104)
+    (else (if (and (stringp rtn) (or (string-eq-at rtn 0 "rt_b_r5_") (string-eq-at rtn 0 "rt_fbip_r5_"))) 248 nil))))
 
 ;; Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent.
 (def xa-vlin-sv-km (st)

@@ -2230,67 +2230,22 @@ def xa_trdyn_opaque_chk(hn, t0, state):
 # dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 # in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 def xa_trdyn_bi_opaque(hn, arg_vals, state, dyn):
-    if al_truthy(xa_str_in(
-        hn,
-        "at",
-        "vec-ref",
-        "elt",
-        "nth",
-        "len",
-        "vec-len",
-        "length",
-        "equal",
-        "eq",
-        "=",
-        "hash",
-        "vec->list",
-        "vec-slice",
-        "vec-sub",
-        "vec-append",
-        "vec-take",
-        "vec-drop",
-        "vec-tail",
-        "vec-copy",
-        "vec-concat",
-        "pvec-ref",
-        "pvec-get",
-        "pvec-get-or",
-        "pvec-len",
-        "slice",
-        "sub",
-        "car",
-        "cdr",
-        "first",
-        "rest",
-        "reverse",
-        "string-length",
-        "aref"
-    )):
+    __xar_case_k = xa_kv_code(
+    hn,
+    " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m "
+)
+    if al_equal(__xar_case_k, 97):
         return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, 0, 1000)
-    elif al_truthy(xa_str_in(
-        hn,
-        "put",
-        "get",
-        "get-or",
-        "map-get",
-        "map-get-or",
-        "map-put",
-        "has",
-        "map-has",
-        "del",
-        "map-del",
-        "vec-set",
-        "vec-get-or"
-    )):
+    elif al_equal(__xar_case_k, 98):
         return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, 0, 2)
-    elif al_truthy(xa_str_in(hn, "vec-push", "pvec-push", "pvec-set")):
+    elif al_equal(__xar_case_k, 99):
         return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, 0, 1)
-    elif al_equal(hn, "pmap-vec"):
+    elif al_equal(__xar_case_k, 112):
         if (pairp(arg_vals) and pairp(tail(arg_vals))):
             return xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(1, arg_vals), head(dyn)), state)
         else:
             return True
-    elif al_equal(hn, "pfold"):
+    elif al_equal(__xar_case_k, 102):
         if (pairp(arg_vals) and
             pairp(tail(arg_vals)) and
             pairp(tail(tail(arg_vals))) and
@@ -2298,7 +2253,7 @@ def xa_trdyn_bi_opaque(hn, arg_vals, state, dyn):
             return xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(3, arg_vals), head(dyn)), state)
         else:
             return True
-    elif al_equal(hn, "map"):
+    elif al_equal(__xar_case_k, 109):
         return xa_trdyn_opaque_keys(hn, arg_vals, state, dyn)
     else:
         return True

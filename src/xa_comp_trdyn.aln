@@ -1491,26 +1491,18 @@
 ;; dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 ;; in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 (def xa-trdyn-bi-opaque (hn arg-vals state dyn)
-  (cond
-    ((xa-str-in hn "at" "vec-ref" "elt" "nth" "len" "vec-len" "length" "equal" "eq" "=" "hash" "vec->list" "vec-slice"
-       "vec-sub" "vec-append" "vec-take" "vec-drop" "vec-tail" "vec-copy" "vec-concat"
-       "pvec-ref" "pvec-get" "pvec-get-or" "pvec-len"
-       "slice" "sub" "car" "cdr" "first" "rest" "reverse" "string-length" "aref")
-     (xa-trdyn-opaque-args hn arg-vals state dyn 0 1000))
-    ((xa-str-in hn "put" "get" "get-or" "map-get" "map-get-or" "map-put" "has" "map-has" "del" "map-del" "vec-set" "vec-get-or")
-     (xa-trdyn-opaque-args hn arg-vals state dyn 0 2))
-    ((xa-str-in hn "vec-push" "pvec-push" "pvec-set")
-     (xa-trdyn-opaque-args hn arg-vals state dyn 0 1))
-    ((equal hn "pmap-vec")
-     (if (and (pairp arg-vals) (pairp (cdr arg-vals)))
-       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 1 arg-vals) (car dyn)) state)
-       t))
-    ((equal hn "pfold")
-     (if (and (pairp arg-vals) (pairp (cdr arg-vals)) (pairp (cdr (cdr arg-vals))) (pairp (cdr (cdr (cdr arg-vals)))))
-       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 3 arg-vals) (car dyn)) state)
-       t))
-    ((equal hn "map") (xa-trdyn-opaque-keys hn arg-vals state dyn))
-    (t t)))
+  (case (xa-kv-code hn " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m ")
+    (97 (xa-trdyn-opaque-args hn arg-vals state dyn 0 1000))
+    (98 (xa-trdyn-opaque-args hn arg-vals state dyn 0 2))
+    (99 (xa-trdyn-opaque-args hn arg-vals state dyn 0 1))
+    (112 (if (and (pairp arg-vals) (pairp (cdr arg-vals)))
+           (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 1 arg-vals) (car dyn)) state)
+           t))
+    (102 (if (and (pairp arg-vals) (pairp (cdr arg-vals)) (pairp (cdr (cdr arg-vals))) (pairp (cdr (cdr (cdr arg-vals)))))
+           (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 3 arg-vals) (car dyn)) state)
+           t))
+    (109 (xa-trdyn-opaque-keys hn arg-vals state dyn))
+    (else t)))
 
 ;; Opacity check of argument positions `i` up to (not including) `lim`.
 (def xa-trdyn-opaque-args (hn vals state dyn i lim)

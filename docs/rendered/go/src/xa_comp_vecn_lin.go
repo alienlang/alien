@@ -1275,65 +1275,30 @@ func xaVlinSvMakeSubtag(rtn any) any {
 
 // Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
 func xaVlinSvSetSubtag(rtn any) any {
-	if (alEqual(rtn, "rt_b_f64_vec_set") || alEqual(rtn, "rt_fbip_f64_vec_set")) {
+	__xar_case_k := xaKvCode(
+		rtn,
+		" rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f ",
+	)
+	switch __xar_case_k {
+	case 97:
 		return 56
-	} else if (alEqual(rtn, "rt_b_i64_vec_set") ||
-		alEqual(rtn, "rt_fbip_i64_vec_set") ||
-		alEqual(rtn, "rt_b_i64_vec_jpeg_fdct8x8") ||
-		alEqual(rtn, "rt_fbip_i64_vec_jpeg_fdct8x8")) {
+	case 98:
 		return 136
-	} else if (alEqual(rtn, "rt_b_f32_vec_set") || alEqual(rtn, "rt_fbip_f32_vec_set")) {
+	case 99:
 		return 88
-	} else if (alEqual(rtn, "rt_b_i32_vec_set") ||
-		alEqual(rtn, "rt_fbip_i32_vec_set") ||
-		alEqual(rtn, "rt_b_u8_vec_resample_h") ||
-		alEqual(rtn, "rt_fbip_u8_vec_resample_h") ||
-		alEqual(rtn, "rt_b_i32_vec_argon2_fill_block") ||
-		alEqual(rtn, "rt_fbip_i32_vec_argon2_fill_block") ||
-		alEqual(rtn, "rt_b_i32_vec_vp8l_xform") ||
-		alEqual(rtn, "rt_fbip_i32_vec_vp8l_xform") ||
-		alEqual(rtn, "rt_b_i32_vec_jpeg_idct8x8") ||
-		alEqual(rtn, "rt_fbip_i32_vec_jpeg_idct8x8")) {
+	case 100:
 		return 184
-	} else if (alEqual(rtn, "rt_b_u8_vec_set") ||
-		alEqual(rtn, "rt_fbip_u8_vec_set") ||
-		alEqual(rtn, "rt_b_u8_vec_set_u16") ||
-		alEqual(rtn, "rt_fbip_u8_vec_set_u16") ||
-		alEqual(rtn, "rt_b_u8_vec_set_u32") ||
-		alEqual(rtn, "rt_fbip_u8_vec_set_u32") ||
-		alEqual(rtn, "rt_b_u8_vec_set_u56") ||
-		alEqual(rtn, "rt_fbip_u8_vec_set_u56") ||
-		alEqual(rtn, "rt_b_u8_vec_copy") ||
-		alEqual(rtn, "rt_fbip_u8_vec_copy") ||
-		alEqual(rtn, "rt_b_u8_vec_fill") ||
-		alEqual(rtn, "rt_fbip_u8_vec_fill") ||
-		alEqual(rtn, "rt_b_secret_slot_aead_seal_into") ||
-		alEqual(rtn, "rt_fbip_secret_slot_aead_seal_into") ||
-		alEqual(rtn, "rt_b_secret_slot_quic_1rtt_seal_into") ||
-		alEqual(rtn, "rt_fbip_secret_slot_quic_1rtt_seal_into") ||
-		alEqual(rtn, "rt_b_u8_vec_lut256") ||
-		alEqual(rtn, "rt_fbip_u8_vec_lut256") ||
-		alEqual(rtn, "rt_b_u8_vec_swizzle4") ||
-		alEqual(rtn, "rt_fbip_u8_vec_swizzle4") ||
-		alEqual(rtn, "rt_b_u8_vec_deinterleave") ||
-		alEqual(rtn, "rt_fbip_u8_vec_deinterleave") ||
-		alEqual(rtn, "rt_b_u8_vec_interleave") ||
-		alEqual(rtn, "rt_fbip_u8_vec_interleave") ||
-		alEqual(rtn, "rt_b_u8_vec_macc_u8") ||
-		alEqual(rtn, "rt_fbip_u8_vec_macc_u8") ||
-		alEqual(rtn, "rt_b_u8_vec_resample_v16") ||
-		alEqual(rtn, "rt_fbip_u8_vec_resample_v16") ||
-		alEqual(rtn, "rt_b_u8_vec_png_unfilter_row") ||
-		alEqual(rtn, "rt_fbip_u8_vec_png_unfilter_row") ||
-		(stringp(rtn) &&
-			(alTruthy(stringEqAt(rtn, 0, "rt_b_r5_")) || alTruthy(stringEqAt(rtn, 0, "rt_fbip_r5_")))) ||
-		alEqual(rtn, "rt_b_u8_vec_vp8_lpf") ||
-		alEqual(rtn, "rt_fbip_u8_vec_vp8_lpf")) {
+	case 101:
 		return 248
-	} else if (alEqual(rtn, "rt_b_vec_set") || alEqual(rtn, "rt_fbip_vec_set")) {
+	case 102:
 		return 104
-	} else {
-		return nil
+	default:
+		if (stringp(rtn) &&
+			(alTruthy(stringEqAt(rtn, 0, "rt_b_r5_")) || alTruthy(stringEqAt(rtn, 0, "rt_fbip_r5_")))) {
+			return 248
+		} else {
+			return nil
+		}
 	}
 }
 
