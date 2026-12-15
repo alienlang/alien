@@ -1116,7 +1116,8 @@
          (f-opt (parse-def-form et "(def exif-parse-tiff-orientation-opt "))
          (f-u8 (parse-def-form et "(def exif-parse-tiff-orientation-u8 "))
          (f-fori (def-body-expr (parse-def-form mf "(def frame-orient ")))
-         (f-frow (def-body-expr (parse-def-form mf "(def- orient-row! ")))
+         (f-fsrc (def-body-expr (parse-def-form mf "(def- orient-src-at ")))
+         (f-fdisp (def-body-expr (parse-def-form mf "(def- orient-dispatch! ")))
          (f-iori (def-body-expr (parse-def-form im "(def image-apply-orientation ")))
          (f-irow (def-body-expr (parse-def-form im "(def- orient-flat-row! ")))
          (f-oori (def-body-expr (parse-def-form io "(def apply-exif-orientation ")))
@@ -1145,10 +1146,14 @@
                    (live-exact-unshadowed? f-fori (list "eg/d4-dst-w" "sw" "sh" "orientation") (list "orientation")))
              (list "media_frame:frame-orient:d4-dst-h"
                    (live-exact-unshadowed? f-fori (list "eg/d4-dst-h" "sw" "sh" "orientation") (list "orientation")))
-             (list "media_frame:orient-row!:d4-map-x"
-                   (live-exact-unshadowed? f-frow (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy") d4-ori))
-             (list "media_frame:orient-row!:d4-map-y"
-                   (live-exact-unshadowed? f-frow (list "eg/d4-map-y" "sw" "sh" "ori" "dx" "dy") d4-ori))
+             (list "media_frame:orient-src-at:d4-map-x"
+                   (live-exact-unshadowed? f-fsrc (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy") d4-ori))
+             (list "media_frame:orient-src-at:d4-map-y"
+                   (live-exact-unshadowed? f-fsrc (list "eg/d4-map-y" "sw" "sh" "ori" "dx" "dy") d4-ori))
+             (list "media_frame:orient-dispatch!:orient-src-at"
+                   (live-exact-unshadowed? f-fdisp
+                     (list "orient-src-at" "soff" "sstride" "sw" "sh" "ori" "ch" "0" "0")
+                     (list "soff" "sstride" "sw" "sh" "ori" "ch")))
              (list "image:apply-orientation:d4-dst-w"
                    (live-exact-unshadowed? f-iori (list "eg/d4-dst-w" "sw" "sh" "orient") (list "orient")))
              (list "image:apply-orientation:d4-dst-h"
@@ -1487,7 +1492,7 @@
        (progn (print-err "[FAIL] media proof self-test: late exif-ifd-hdr-ok on u8-vec path was accepted") 1))
       ((not (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss31))
        (progn (print-err "[FAIL] media proof self-test: conditional bypass of exif-ifd-hdr-ok on u8-vec path was accepted") 1))
-      ((not (str-in-list? "media_frame:orient-row!:d4-map-x" miss32))
+      ((not (str-in-list? "media_frame:orient-src-at:d4-map-x" miss32))
        (progn (print-err "[FAIL] media proof self-test: shadowed D4 coordinate dx was accepted") 1))
       (t 0))))
 
