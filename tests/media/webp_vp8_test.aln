@@ -1,6 +1,7 @@
 ;;; Comprehensive Wave 8 VP8 lossy, VP8X, ALPH, ANIM/ANMF, budget, and mutant test suite.
 
 (import result :as res)
+(import base64 :as b64)
 (import image :as img)
 (import image_codec :as c)
 (import media_geom :as mg)
@@ -13,6 +14,7 @@
 (import webp_vp8_pred :as pred)
 (import webp_vp8_loop :as lf)
 (import webp_vp8_decode :as vd)
+(import webp_vp8_tile :as vt)
 (import webp_vp8_yuv :as vy)
 (import webp_lossless :as wl)
 (import webp_huffman :as wh)
@@ -2087,6 +2089,125 @@
                        "m2e 64x64 lossless ALPH pal2 R5->i32 fallback + R5 fast-path single-charge work parity")))
     (fx+ f-pal2 (fx+ f-meta5 f-ap2))))
 
+;; FNV-1a 32-bit hash over a u8-vec for exact pixel-buffer golden verification.
+(def- m2f-fnv32 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (m2f-fnv32 v (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref v i)) 16777619) 4294967295))))
+
+;; Encodes n alternating I16x16 macroblock modes into a Partition 0 BoolEnc.
+(def- m2f-enc-mbs ((e BoolEnc) (n i64)) -> BoolEnc
+  (if (fx<= n 0) e
+    (m2f-enc-mbs (encode-mb-i16-mode e (fxand n 3) (fxand (fxshr n 1) 3)) (fx- n 1))))
+
+;; Deterministic plane initializer for direct flt=20 mode=7 LPF wrap regression tests.
+(def- m2f-lpf-fill-pat ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (m2f-lpf-fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) (fxshr i 4)) 255)) (fx+ i 1) n)))
+
+;; Deterministic 4-MB LPF metadata initializer for direct flt=20 mode=7 wrap regression tests.
+(def- m2f-lpf-fill-meta ((v !u8-vec) (i i64) (n i64) (lvl i64) (il i64) (hev i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let* (((v1 !u8-vec) (u8-vec-set v i lvl))
+           ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) il))
+           ((v3 !u8-vec) (u8-vec-set v2 (fx+ i 2) hev)))
+      (m2f-lpf-fill-meta (u8-vec-set v3 (fx+ i 3) 0) (fx+ i 4) n lvl il hev))))
+
+;; Runs direct whole-plane LPF (flt=20 mode=7) on a 2x2 MB plane and returns FNV-32 hash.
+(def- m2f-lpf-wrap-hash ((is-y i64) (lvl i64) (il i64) (hev i64)) -> i64
+  (let* ((sz (if (fx= is-y 1) 1024 256))
+         ((pl0 !u8-vec) (m2f-lpf-fill-pat (u8-vec-make sz 0) 0 sz))
+         ((m0 u8-vec) (m2f-lpf-fill-meta (u8-vec-make 16 0) 0 16 lvl il hev))
+         ((pl1 !u8-vec) (u8-vec-png-unfilter-row 20 7 pl0 is-y m0 2 m0 2 0)))
+    (m2f-fnv32 pl1 0 sz 2166136261)))
+
+;; Helper: verifies webp-decode succeeds with exact dimensions, pinned libwebp FNV-32 hash, and YUV+RGBA parity.
+(def- m2f-check-golden ((wbytes str) (exp-w i64) (exp-h i64) (exp-hash i64) (label str)) -> i64 !io
+  (check (match (webp/webp-decode wbytes)
+           ((res/Ok im)
+            (let ((px (img/image-bytes im)))
+              (and (fx= (img/image-width im) exp-w) (fx= (img/image-height im) exp-h)
+                   (fx= (m2f-fnv32 px 0 (u8-vec-len px) 2166136261) exp-hash)
+                   (match (vd/vp8-decode-yuv-limits wbytes 20 (len wbytes) 16383 16383 8388608 33554432)
+                     ((res/Ok yuv)
+                      (let ((rg (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
+                                                    (u8-vec-make 0 0) exp-w exp-h
+                                                    (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
+                        (u8-vec-eq-range px 0 rg 0 (u8-vec-len px))))
+                     ((res/Err _) nil)))))
+           ((res/Err _) nil))
+         label))
+
+;; Regression tests for Wave M2F: libwebp-pinned 0xFF token partition parity (multi-row, 4-part, short/EOF, tile) + AArch64 LPF wrap parity.
+(def- test-m2f-p0-0xff-and-a64-lpf () -> i64 !io
+  (let* ((repro-b64
+          (cat "UklGRgYCAABXRUJQVlA4IPoBAADwAgCdASoQABAAAQAYAAAUIP43f4z/7///GL75L/fP7Tf/9/X/mEHj//5fXr78e//b39/5nfh+fadn/9/x/a/Pzf6AVP/4nfYB9o/xO+JR/0ufBr//3dlfzNGz+//qz/u/J3j/+8h9o/N2/rPpZZ9XP1c5N6P9Lnq5//R7RhY7/vv/0ufaP8gz/M7v9Vft/+z8P+TJ6/1c/M47hsT/id8nfP//6ueG+H5+//0ufZf/3e/9eLXx/b//4udf+Z33/78D/n/wbffq5yfg1/M6//B7yv735/wv3X/n/+lc/5//xi/v//J3pZzP/bxX8vj+9+6fjtpvuuC1+MX/7eF/b+J391/9//5//k6o/aP8zvw0P9XPb+XsNb/8Wb/aP9o3fyOP6Kn/jt//7/5n/Br+Z1v//M79WhL/Vz8zvz/87/yHl8zv8Sp4oXC+5O3ybX/9/xO+0frfvz6/3lLy+J34xf0uc/9b2b/63//q5+Tvydpn+Ynsv+rhZq76f/n/vgP63C/3X/pvyzkfuf/E2//X/iA/0uY/8GohbieLr/0/z91/v/zgP68KS2hntf/r/1/7f9Lhf9f8df//lg/iK8n8/+//TAfzX/yd0/45sn4/pn/P/n/fj3Pb3if7/9efz3I/h/u/H2n+YvE/2M0G0fW/8/+f/OA/v/6i1+zoAA=="))
+         (repro-raw (match (b64/base64-decode repro-b64) ((res/Ok s) s) ((res/Err _) "")))
+         (ff-bytes (sub repro-raw 53 526))
+         (pad "0000000000000000000000000000000000000000000000000000000000000000")
+         ;; Exact 526B P0/0xFF reproducer pinned against libwebp (FNV-32 2402757157 + corner pixels).
+         (f-repro (fx+ (m2f-check-golden repro-raw 16 16 2402757157
+                                         "m2f 526B P0/0xFF reproducer libwebp golden (2402757157) + stream/YUV parity")
+                       (check (and (fx= (len repro-raw) 526)
+                                   (match (webp/webp-decode repro-raw)
+                                     ((res/Ok im)
+                                      (let ((px (img/image-bytes im)))
+                                        (and (fx= (u8-vec-ref px 0) 95) (fx= (u8-vec-ref px 28) 94) (fx= (u8-vec-ref px 1020) 90))))
+                                     ((res/Err _) nil)))
+                              "m2f 526B P0/0xFF reproducer exact corner RGBA bytes")))
+         ;; 32x32 lf_level=24 normal VP8 frame exercising 16-wide Y LPF + paired/unpaired UV LPF parity.
+         (defp (tbl/vp8-default-coeffs-proba))
+         (p0-a (cat (be-finish (encode-mb-i16-mode (encode-mb-i16-mode (encode-mb-i16-mode (encode-mb-i16-mode
+                                (encode-p0-hdr 0 24 0 0 0 0 12 0 0 0 0 0 0 0) 0 0) 1 2) 2 1) 3 3)) pad))
+         (t-lpf (be-finish (encode-eobs (encode-eobs (encode-eob (encode-one-tok (be-new) defp 1 0 0 0) defp 1 1 1)
+                                                     defp 0 1 0 16) defp 2 0 0 8)))
+         (f-lpf (check-vp8-frame-parity (mk-vp8-frame 32 32 p0-a (cat t-lpf pad pad pad pad))
+                                        "m2f 32x32 lf_level=24 16-wide Y + paired/unpaired UV LPF parity"))
+         ;; (a) 32x32 multi-row single-partition 0xFF frame pinned to libwebp golden (1494960550; kills dropped mbst[452] save).
+         (wa (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 32 32 p0-a (cat ff-bytes pad pad)))))
+         (f-a (m2f-check-golden wa 32 32 1494960550
+                                "m2f (a) 32x32 multi-row 0xFF single-partition libwebp golden (1494960550)"))
+         ;; (b) 32x64 4-partition frame with 0xFF on partition 2 only pinned to libwebp golden (226288662).
+         (p0-b (cat (be-finish (m2f-enc-mbs (encode-p0-hdr-ex 0 0 0 0 12 0 0 0 0 2 12 0 0 0 0 0 0 0) 8)) pad))
+         (p-norm (cat pad pad))
+         (p-ff (cat ff-bytes pad))
+         (tok-b (cat (u24-str (len p-norm)) (u24-str (len p-norm)) (u24-str (len p-ff))
+                     p-norm p-norm p-ff p-norm))
+         (wb (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 32 64 p0-b tok-b))))
+         (f-b (m2f-check-golden wb 32 64 226288662
+                                "m2f (b) 32x64 4-partition 0xFF on part 2 libwebp golden (226288662)"))
+         ;; (c) 5-byte truncated 0xFF token partition exercises VP8LoadFinalBytes + EOF latch (matches libwebp ERR).
+         (p0-c (cat (be-finish (encode-mb-i16-mode (encode-p0-hdr 0 4 0 0 0 0 12 0 0 0 0 0 0 0) 0 0)) pad))
+         (wc5 (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 16 16 p0-c (sub ff-bytes 0 5)))))
+         (f-c (check (match (webp/webp-decode wc5)
+                       ((res/Err e) (equal e "webp: truncated VP8 token partition"))
+                       ((res/Ok _) nil))
+                     "m2f (c) 5-byte truncated 0xFF partition hits EOF latch matching libwebp ERR"))
+         ;; (d) Tile/region path vp8-decode-yuv-prefix on 0xFF reproducer + multi-row case (a) pinned to libwebp goldens.
+         (f-d (check (and (match (vt/vp8-decode-yuv-prefix repro-raw 20 526 1 t 1000000)
+                            ((res/Ok pr)
+                             (let* ((y (car pr))
+                                    (rg (vy/vp8-yuv-to-rgba (vd/vp8yuv-y y) (vd/vp8yuv-u y) (vd/vp8yuv-v y)
+                                                            (u8-vec-make 0 0) 16 16
+                                                            (vd/vp8yuv-y-stride y) (vd/vp8yuv-uv-stride y))))
+                               (fx= (m2f-fnv32 rg 0 (u8-vec-len rg) 2166136261) 2402757157)))
+                            ((res/Err _) nil))
+                          (match (vt/vp8-decode-yuv-prefix wa 20 (len wa) 2 t 1000000)
+                            ((res/Ok pr)
+                             (let* ((y (car pr))
+                                    (rg (vy/vp8-yuv-to-rgba (vd/vp8yuv-y y) (vd/vp8yuv-u y) (vd/vp8yuv-v y)
+                                                            (u8-vec-make 0 0) 32 32
+                                                            (vd/vp8yuv-y-stride y) (vd/vp8yuv-uv-stride y))))
+                               (fx= (m2f-fnv32 rg 0 (u8-vec-len rg) 2166136261) 1494960550)))
+                            ((res/Err _) nil)))
+                     "m2f (d) vp8-decode-yuv-prefix tile path on 0xFF repro + multi-row matches libwebp goldens"))
+         ;; (e) Direct flt=20 mode=7 LPF u8 blim/mblim truncation parity for (126,10,1) and (255,255,0) across Y & UV.
+         (f-e (check (and (fx= (m2f-lpf-wrap-hash 1 126 10 1) 1181818437)
+                          (fx= (m2f-lpf-wrap-hash 1 255 255 0) 3216078883)
+                          (fx= (m2f-lpf-wrap-hash 0 126 10 1) 1172808037)
+                          (fx= (m2f-lpf-wrap-hash 0 255 255 0) 3550900437))
+                     "m2f (e) direct flt=20 mode=7 LPF u8 blim/mblim wrap golden parity (126/10 & 255/255)")))
+    (fx+ f-repro (fx+ f-lpf (fx+ f-a (fx+ f-b (fx+ f-c (fx+ f-d f-e))))))))
+
 ;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
 (def- run-suite ((n-mut i64)) -> str (!io !fs-ro)
   (let ((fails (fx+ (test-bool-and-geom)
@@ -2108,7 +2229,8 @@
                                                                                                (fx+ (test-m5b-32mp-and-alpha-blend)
                                                                                                     (fx+ (test-m2d-vp8-neon-corners)
                                                                                                          (fx+ (test-m2e-anim-alpha-and-vp8-opts)
-                                                                                                              (test-m2e-r5-fallback-single-charge))))))))))))))))))))))
+                                                                                                              (fx+ (test-m2e-r5-fallback-single-charge)
+                                                                                                                   (test-m2f-p0-0xff-and-a64-lpf)))))))))))))))))))))))
     (if (fx= fails 0)
       (cat "MEDIA_WEBP_VP8_OK n=" (str n-mut) " transcript=" (run-mutants n-mut))
       (error (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))))))
