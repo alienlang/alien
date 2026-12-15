@@ -606,11 +606,22 @@
   (list 'routine nm '((a val) (b val)) '-> '(val) '(attrs noguard) '(call-void "rt_err_not_num") '(ret (nil))))
 
 ;; Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false.
+;; No-float arithmetic and `rt_b_int` overrides when closed-world analysis proves no `f64` values exist.
 (def- xa-be-wasm-diet-no-f64-arith (rt-set)
   (let* ((r0 (if (not (null (get rt-set "rt_b_f64_div"))) (list (xa-be-wasm-diet-no-f64-one "rt_b_f64_div")) nil))
          (r1 (if (not (null (get rt-set "rt_b_f64_mul"))) (cons (xa-be-wasm-diet-no-f64-one "rt_b_f64_mul") r0) r0))
-         (r2 (if (not (null (get rt-set "rt_b_f64_sub"))) (cons (xa-be-wasm-diet-no-f64-one "rt_b_f64_sub") r1) r1)))
-    (if (not (null (get rt-set "rt_b_f64_add"))) (cons (xa-be-wasm-diet-no-f64-one "rt_b_f64_add") r2) r2)))
+         (r2 (if (not (null (get rt-set "rt_b_f64_sub"))) (cons (xa-be-wasm-diet-no-f64-one "rt_b_f64_sub") r1) r1))
+         (r3 (if (not (null (get rt-set "rt_b_f64_add"))) (cons (xa-be-wasm-diet-no-f64-one "rt_b_f64_add") r2) r2)))
+    (if (not (null (get rt-set "rt_b_int")))
+      (cons '(routine "rt_b_int" ((x val)) -> (val)
+               (attrs noguard)
+               (let* ((w i64 (val->i64 x)) (tg i64 (and w 7)))
+                 (if (or (== tg 0) (== tg 6)) (ret x))
+                 (if (== tg 2) (tailcall "rt_b_string_to_number" x))
+                 (call-void "rt_err_expects" (data "rt_d_ef_int") w)
+                 (ret (nil))))
+            r3)
+      r3)))
 
 ;; Compact HAMT map entrypoints delegating to the generic `rt_w1d_map_put_slow` / `rt_w1d_map_find_slow` routines,
 ;; dropping ~16 KiB of duplicated 2-level unrolled native-x64 HAMT specializations while keeping exact semantics.
@@ -1370,14 +1381,12 @@
          (r0a (if (not (null (get caps "uses-arena"))) r0
                 (xa-append-fast '((routine "rt_w1s_arena_grow" ((need i64)) -> (i64) (attrs noguard) (ret 0))
                                   (routine "rt_w1s_sync_arenas" ((tc i64) (base_hp i64)) -> () (attrs noguard) (ret))) r0)))
-         (r0b (if compact-p
-                (xa-append-fast (xa-be-wasm-diet-compact-gc-loops)
-                  (xa-append-fast (xa-be-wasm-diet-compact-gc-run)
-                    (xa-append-fast (xa-be-wasm-diet-compact-sha256-routine)
-                      (xa-append-fast (xa-be-wasm-diet-compact-heap-routines)
-                        (xa-append-fast (xa-be-wasm-diet-compact-vec-routines)
-                          (xa-append-fast (xa-be-wasm-diet-compact-fbip-beam-routines) r0a))))))
-                r0a))
+         (r0b0 (xa-append-fast (xa-be-wasm-diet-compact-gc-loops)
+                 (xa-append-fast (xa-be-wasm-diet-compact-gc-run)
+                   (xa-append-fast (xa-be-wasm-diet-compact-heap-routines)
+                     (xa-append-fast (xa-be-wasm-diet-compact-vec-routines)
+                       (xa-append-fast (xa-be-wasm-diet-compact-fbip-beam-routines) r0a))))))
+         (r0b (if compact-p (xa-append-fast (xa-be-wasm-diet-compact-sha256-routine) r0b0) r0b0))
          (r0c (if (not (null (get caps "has-map"))) r0b
                 (xa-append-fast '((routine "rt_w1d_hnode_eq" ((hn1 val) (hn2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))
                                   (routine "rt_w1d_hnode_eq_sb" ((hn1 val) (hn2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))
@@ -1391,7 +1400,7 @@
          (r2 (cons '(routine "rt_f64_parse_fast_raw" ((s val) (slen i64)) -> (val)
                       (attrs noguard) (tailcall "rt_w1n_f64_parse_general" s slen))
                    r1))
-         (r3 (xa-append-fast (xa-be-wasm-diet-fmt-num-routines has-big compact-p)
+         (r3 (xa-append-fast (xa-be-wasm-diet-fmt-num-routines has-big t)
                (xa-append-fast (xa-be-wasm-diet-strbuf-i64-routines)
                  (xa-append-fast (xa-be-wasm-diet-crc32c-routines)
                    (xa-append-fast (xa-be-wasm-diet-error-routines)
@@ -2013,7 +2022,15 @@
       (if (or (equal cn "rt_b_print") (equal cn "rt_b_print_err") (equal cn "rt_b_str"))
         t (xa-be-wasm-insts-has-ps-p insts (fx+ i 1) n)))))
 
-;; Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`.
+;; True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6).
+(def- xa-be-wasm-int-rt-p (nm)
+  (xa-be-wasm-str-case nm
+    (("rt_b_i64_vec_ref" "rt_b_i32_vec_ref" "rt_b_u8_vec_ref" "rt_i64_to_val" "rt_u64_to_val"
+      "rt_b_int" "rt_b_f64_to_int" "rt_b_len" "rt_b_length" "rt_b_string_length" "rt_b_vec_len"
+      "rt_b_i64_vec_len" "rt_b_i32_vec_len" "rt_b_u8_vec_len" "rt_b_f64_vec_len" "rt_b_f32_vec_len") t)
+    (else nil)))
+
+;; Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 (def- xa-be-wasm-sf-insts (insts i n dm sm fm)
   (if (fx>= i n)
     (cons sm fm)
@@ -2025,7 +2042,9 @@
                (op (str (xa-air-inst-op ins)))
                (args (xa-air-inst-args ins))
                (fk (xa-air-h2l-extract-fact-kind (xa-air-inst-facts ins)))
+               (v0 (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)) (xa-air-v-op-arg1 (car args)) nil))
                (is-s (or (equal fk "string")
+                         (and (or (equal op "h.refine") (equal op "l.copy")) v0 (not (null (get sm v0))))
                          (and (equal op "h.const") (pairp args)
                               (or (eq (xa-air-v-op-tag (car args)) 'imm-str)
                                   (and (eq (xa-air-v-op-tag (car args)) 'imm-data)
@@ -2035,8 +2054,13 @@
                               (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
                               (equal (xa-air-v-op-arg1 (nth 1 args)) 2))
                          (and (equal op "call.rt") (xa-be-wasm-str-rt-p (xa-air-v-callee-name args)))))
-               (is-f (or (equal fk "fix")
+               (is-f (or (equal fk "fix") (equal fk "int")
                          (equal op "l.fix.word")
+                         (and (or (equal op "h.refine") (equal op "l.copy")) v0 (not (null (get fm v0))))
+                         (and (equal op "l.tag") (pairp (cdr args))
+                              (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+                              (equal (xa-air-v-op-arg1 (nth 1 args)) 0))
+                         (and (equal op "call.rt") (xa-be-wasm-int-rt-p (xa-air-v-callee-name args)))
                          (and (equal op "h.const") (pairp args)
                               (eq (xa-air-v-op-tag (car args)) 'imm-i)
                               (numberp (xa-air-v-op-arg1 (car args)))
@@ -2408,7 +2432,7 @@
            (fs (xa-air-v-param-facts p))
            (kf (xa-air-v-get-fact fs "kind"))
            (is-s (and (pairp kf) (equal (str (cdr kf)) "string")))
-           (is-f (xa-air-v-has-fact-p fs "fix")))
+           (is-f (or (xa-air-v-has-fact-p fs "fix") (and (pairp kf) (equal (str (cdr kf)) "int")))))
       (xa-be-wasm-sf-seed-params (cdr ps) (if is-s (put sm pn t) sm) (if is-f (put fm pn t) fm)))))
 
 ;; Apply flow-sensitive string-print and string/fixnum-`str` specialization across function list `fns`.
@@ -2431,10 +2455,11 @@
                        (eff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) sg))
                        (fg (xa-be-wasm-seed-fix-guards blks 0 nb entry reach (nth 0 rcfg) (map)))
                        (feff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) fg))
-                       (sm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) eff (nth 0 st))))
+                       (sm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) eff (nth 0 st)))
+                       (fm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) feff (nth 1 st))))
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-                    (xa-be-wasm-spec-blks blks 0 nb reach eff feff sm (nth 1 st) nil)
+                    (xa-be-wasm-spec-blks blks 0 nb reach eff feff sm fm nil)
                     (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
               acc)))))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4152,6 +4152,21 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
     }
 }
 
+/// Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
+// local
+fn xa_be_wasm_prep_user_lmod(lmod: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val, lib_p: Val, exps: Val, shake_p: Val) -> Val {
+    let l0 = if (al_truthy(&(shake_p)) && (!al_truthy(&(lib_p))) && exps.is_none()) {
+        xa_air_opt_no_sb2_mod(xa_air_ptw_collapse_cw_mod(lmod, HashMap::new(), top_fn))
+    } else {
+        lmod
+    };
+    if al_truthy(&(shake_p)) {
+        xa_be_wasm_shake_user_lmod(l0, cmod, top_fn, fn_lbl_map, lib_p, exps)
+    } else {
+        l0
+    }
+}
+
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
@@ -4166,11 +4181,7 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     let td = tgt_desc;
     let wasi = xa_tgt_wasi_p(td);
     let has_ffi = ((!exps.is_none()) || (!exts.is_none()));
-    let lmod1 = if al_truthy(&(shake_p)) {
-        xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps)
-    } else {
-        lmod
-    };
+    let lmod1 = xa_be_wasm_prep_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps, shake_p);
     let wl_pr = xa_be_wasm_prep_leaf_mod(lmod1, exps, td);
     let lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(head(wl_pr), data_map), cmod, td);
     let bclo_tbl = xa_air_rt_bclo_table();

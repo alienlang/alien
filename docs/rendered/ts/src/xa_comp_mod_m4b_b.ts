@@ -468,7 +468,13 @@ export function xaAirM4bStage1UserMtFpc(forms: unknown, capsStr: unknown, shk: u
   const usesJitP = xaAirM4bModUsesJitP(lmod0, bcloRefs0);
   const lmod = (
     ((!al_truthy(usesJitP)) && (xaCmodSandboxP(cmod0b) === null))
-      ? xaAirOptNoSb2Mod(lmod0)
+      ? xaAirOptNoSb2Mod(
+        (
+          ((!al_truthy(xaCmodOutObjP(cmod0b))) && (!al_truthy(xaCmodLibModeP(cmod0b))))
+            ? xaAirPtwCollapseCwMod(lmod0, xaHostExportNamesFor(cmod0b), topFn)
+            : lmod0
+        )
+      )
       : lmod0
   );
   const _verify = (al_truthy(verifyP) ? xaAirM4bVerifyUser(lmod) : true);
@@ -2412,7 +2418,13 @@ function xaAirM4bFinishHmodChk(cmod0: unknown, topFn: unknown, prof: unknown, in
   const usesJitP = xaAirM4bModUsesJitP(lmod0b, bcloRefs0);
   const lmod = (
     ((!al_truthy(usesJitP)) && (xaCmodSandboxP(cmod0b) === null))
-      ? xaAirOptNoSb2Mod(lmod0b)
+      ? xaAirOptNoSb2Mod(
+        (
+          ((prof === null) && (!al_truthy(xaCmodOutObjP(cmod0b))) && (!al_truthy(xaCmodLibModeP(cmod0b))))
+            ? xaAirPtwCollapseCwMod(lmod0b, xaHostExportNamesFor(cmod0b), topFn)
+            : lmod0b
+        )
+      )
       : lmod0b
   );
   const _verify = (al_truthy(verifyIr) ? xaAirM4bVerifyUser(lmod) : true);

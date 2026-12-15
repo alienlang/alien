@@ -393,7 +393,7 @@ func xaAirM4bStage1UserMtFpc(_ forms: Any?, _ capsStr: Any?, _ shk: Any?, _ pure
     let lmod0 = nth(3, resPr)
     let bcloRefs0 = xaAirRtCollectBcloRefs(lmod0, cmod0b)
     let usesJitP = xaAirM4bModUsesJitP(lmod0, bcloRefs0)
-    let lmod = ((!(usesJitP != nil) && xaCmodSandboxP(cmod0b) == nil) ? xaAirOptNoSb2Mod(lmod0) : lmod0)
+    let lmod = ((!(usesJitP != nil) && xaCmodSandboxP(cmod0b) == nil) ? xaAirOptNoSb2Mod(((!(xaCmodOutObjP(cmod0b) != nil) && !(xaCmodLibModeP(cmod0b) != nil)) ? xaAirPtwCollapseCwMod(lmod0, xaHostExportNamesFor(cmod0b), topFn) : lmod0)) : lmod0)
     let _verify = (verifyP != nil ? xaAirM4bVerifyUser(lmod) : true)
     return [topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0]
 }
@@ -2244,7 +2244,7 @@ private func xaAirM4bFinishHmodChk(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _
     let bcloTbl = (optRes.1 == nil ? xaAirRtBcloTable() : optRes.1)
     let bcloRefs0 = xaAirM4bCollectBcloRefsTbl(lmod0b, cmod0b, bcloTbl)
     let usesJitP = xaAirM4bModUsesJitP(lmod0b, bcloRefs0)
-    let lmod = ((!(usesJitP != nil) && xaCmodSandboxP(cmod0b) == nil) ? xaAirOptNoSb2Mod(lmod0b) : lmod0b)
+    let lmod = ((!(usesJitP != nil) && xaCmodSandboxP(cmod0b) == nil) ? xaAirOptNoSb2Mod(((prof == nil && !(xaCmodOutObjP(cmod0b) != nil) && !(xaCmodLibModeP(cmod0b) != nil)) ? xaAirPtwCollapseCwMod(lmod0b, xaHostExportNamesFor(cmod0b), topFn) : lmod0b)) : lmod0b)
     let _verify = (verifyIr != nil ? xaAirM4bVerifyUser(lmod) : true)
     let jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b)
     let s2 = xaAirM4bStage2RtOptsTbl(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP, bcloTbl)
