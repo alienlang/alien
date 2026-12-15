@@ -1244,7 +1244,7 @@ fun xaBeA64PeepBwdFuseCsetCmp(ins: Any?, out: Any?, lout: Any?, flagM: Any?, ftF
                 val tgt = nth(2L, o1)
                 if ((liveAft and rbit) == 0L &&
                     (xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16L)) != null &&
-                    (!(xaBeX64PeepLocalLblP(tgt) != null) || flagM.containsKey(tgt))) {
+                    (!(xaBeX64PeepLocalLblP(tgt) != null) || (flagM != null && flagM.containsKey(tgt)))) {
                     val effCc = if (nth(1L, o1) == "ne") cc else xaBeA64InvertCc(cc)
                     return listOf(listOf("bcond", effCc, tgt), tailOut, tailLout)
                 } else {
@@ -1405,7 +1405,7 @@ fun xaBeA64PeepBwdFuse3(ins: Any?, out: Any?, lout: Any?, flagM: Any?, ftFdead: 
                     b < 31L &&
                     (lout.first and xaBeA64PeepGbit(d)) == 0L &&
                     (if (tailOut == null) ftFdead else xaBeA64PeepFlagsDeadBlkP(tailOut, flagM, 16L)) != null &&
-                    (!(xaBeX64PeepLocalLblP(tgt) != null) || flagM.containsKey(tgt))) {
+                    (!(xaBeX64PeepLocalLblP(tgt) != null) || (flagM != null && flagM.containsKey(tgt)))) {
                     val cop = run {
                         when (sk.first) {
                             "lsl" -> {
@@ -1541,7 +1541,7 @@ fun xaBeA64PeepBwdFuse3(ins: Any?, out: Any?, lout: Any?, flagM: Any?, ftFdead: 
                                     val afterO3 = tailOut.second.second
                                     val tgt = nth(2L, o3)
                                     ((if (afterO3 == null) ftFdead else xaBeA64PeepFlagsDeadBlkP(afterO3, flagM, 16L)) != null &&
-                                        (!(xaBeX64PeepLocalLblP(tgt) != null) || flagM.containsKey(tgt)))
+                                        (!(xaBeX64PeepLocalLblP(tgt) != null) || (flagM != null && flagM.containsKey(tgt))))
                                 }) != null)
                         }) != null) -> {
                         val dst = nth(1L, o1)
@@ -1594,7 +1594,7 @@ fun xaBeA64PeepBwdFuse3(ins: Any?, out: Any?, lout: Any?, flagM: Any?, ftFdead: 
                             (run {
                                 val tgt = nth(2L, o1)
                                 ((xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16L)) != null &&
-                                    (!(xaBeX64PeepLocalLblP(tgt) != null) || flagM.containsKey(tgt)))
+                                    (!(xaBeX64PeepLocalLblP(tgt) != null) || (flagM != null && flagM.containsKey(tgt))))
                             }) != null) -> {
                             val effCc = if (nth(1L, o1) == "ne") cc else xaBeA64InvertCc(cc)
                             return listOf("cset2", ins, listOf("bcond", effCc, nth(2L, o1)), tailOut, tailLout, laft)
@@ -3527,17 +3527,21 @@ private fun xaBeA64BpGuardStrip(xs: Any?, tok: Any?, acc: Any?): Any? {
 
 // Run `xa-be-a64-peep-pair-ldst-ex-bp` while preventing `merge-epilogues` from threading or deduping across any `bp-lbls` edge.
 fun xaBeA64PeepPairLdstBp(xs: Any?, fpOnly: Any?, bpLbls: Any?): Any? {
-    if (fpOnly != null || bpLbls == null || bpLbls.size == 0L) {
-        return xaBeA64PeepPairLdstExBp(xs, null, fpOnly, bpLbls)
-    } else if (!((xaBeA64BpGuardNeededP(xs, bpLbls)) != null)) {
-        return xaBeA64PeepPairLdstExBp(xs, null, fpOnly, bpLbls)
-    } else {
-        val tok = listOf("nop")
-        return xaBeA64BpGuardStrip(
-            xaBeA64PeepPairLdstExBp(xaBeA64BpGuardInsert(xs, bpLbls, tok, null), null, fpOnly, bpLbls),
-            tok,
-            null
-        )
+    when {
+        (fpOnly != null || bpLbls == null || bpLbls.size == 0L) -> {
+            return xaBeA64PeepPairLdstExBp(xs, null, fpOnly, bpLbls)
+        }
+        !((xaBeA64BpGuardNeededP(xs, bpLbls)) != null) -> {
+            return xaBeA64PeepPairLdstExBp(xs, null, fpOnly, bpLbls)
+        }
+        else -> {
+            val tok = listOf("nop")
+            return xaBeA64BpGuardStrip(
+                xaBeA64PeepPairLdstExBp(xaBeA64BpGuardInsert(xs, bpLbls, tok, null), null, fpOnly, bpLbls),
+                tok,
+                null
+            )
+        }
     }
 }
 

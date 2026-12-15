@@ -1302,7 +1302,7 @@ export function xaBeA64PeepBwdFuseCsetCmp(ins: unknown, out: unknown, lout: unkn
       const tgt = nth(2n, o1);
       if ((((liveAft & rbit) === 0n) &&
         al_truthy(xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16n)) &&
-        ((!al_truthy(xaBeX64PeepLocalLblP(tgt))) || flagM.has(tgt)))) {
+        ((!al_truthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM === null)) && flagM.has(tgt))))) {
         const effCc = (al_equal(nth(1n, o1), "ne") ? cc : xaBeA64InvertCc(cc));
         return [[sym("bcond"), effCc, tgt], tailOut, tailLout];
       } else {
@@ -1498,7 +1498,7 @@ export function xaBeA64PeepBwdFuse3(ins: unknown, out: unknown, lout: unknown, f
         (b < 31n) &&
         ((head(lout) & xaBeA64PeepGbit(d)) === 0n) &&
         al_truthy(((tailOut === null) ? ftFdead : xaBeA64PeepFlagsDeadBlkP(tailOut, flagM, 16n))) &&
-        ((!al_truthy(xaBeX64PeepLocalLblP(tgt))) || flagM.has(tgt)))) {
+        ((!al_truthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM === null)) && flagM.has(tgt))))) {
         const cop = (() => {
           switch (head(sk)) {
             case sym("lsl"):
@@ -1648,7 +1648,10 @@ export function xaBeA64PeepBwdFuse3(ins: unknown, out: unknown, lout: unknown, f
                                                     const tgt = nth(2n, o3);
                                                     return (
                                                       al_truthy(((afterO3 === null) ? ftFdead : xaBeA64PeepFlagsDeadBlkP(afterO3, flagM, 16n)))
-                                                        ? (al_bool((!al_truthy(xaBeX64PeepLocalLblP(tgt)))) || al_bool(flagM.has(tgt)))
+                                                        ? (
+                                                          al_bool((!al_truthy(xaBeX64PeepLocalLblP(tgt)))) ||
+                                                          (al_bool((!(flagM === null))) && al_bool(flagM.has(tgt)))
+                                                        )
                                                         : null
                                                     );
                                                   })()
@@ -1715,7 +1718,10 @@ export function xaBeA64PeepBwdFuse3(ins: unknown, out: unknown, lout: unknown, f
             const tgt = nth(2n, o1);
             return (
               al_truthy(xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16n))
-                ? (al_bool((!al_truthy(xaBeX64PeepLocalLblP(tgt)))) || al_bool(flagM.has(tgt)))
+                ? (
+                  al_bool((!al_truthy(xaBeX64PeepLocalLblP(tgt)))) ||
+                  (al_bool((!(flagM === null))) && al_bool(flagM.has(tgt)))
+                )
                 : null
             );
           })()))) {

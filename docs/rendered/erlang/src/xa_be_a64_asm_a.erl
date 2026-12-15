@@ -481,10 +481,10 @@ xa_be_a64_peep_flag_sink_p(Op) ->
         _ -> nil
     end.
 
-%% Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+%% Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 xa_be_a64_peep_flag_reader_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cset; AlCase_1 =:= csel; AlCase_1 =:= csinc; AlCase_1 =:= csinv; AlCase_1 =:= csneg; AlCase_1 =:= 'ccmp-i'; AlCase_1 =:= 'fcsel-d'; AlCase_1 =:= 'mrs-sysreg'; AlCase_1 =:= hvc; AlCase_1 =:= smc -> true;
+        AlCase_1 when AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cset; AlCase_1 =:= csel; AlCase_1 =:= csinc; AlCase_1 =:= csinv; AlCase_1 =:= csneg; AlCase_1 =:= 'ccmp-i'; AlCase_1 =:= 'fcsel-d'; AlCase_1 =:= adc; AlCase_1 =:= adcs; AlCase_1 =:= 'mrs-sysreg'; AlCase_1 =:= hvc; AlCase_1 =:= smc; AlCase_1 =:= 'raw-u32' -> true;
         _ -> nil
     end.
 
@@ -630,7 +630,8 @@ xa_be_a64_peep_flag_jmp_resolve(Fjmps, FlagM, Iters) ->
 xa_be_a64_peep_flags_dead_both_p(Rest, Tgt, FlagM) ->
     case al_truthy(xa_be_a64_peep_flags_dead_next_p(Rest, FlagM, 16)) of
         true ->
-            ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse maps:is_key(Tgt, FlagM));
+            ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse
+                ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt, FlagM)));
         false -> nil
     end.
 
@@ -3054,7 +3055,7 @@ xa_be_a64_peep_retblk_take(Xs, Acc, N) ->
                     false -> nil
                 end;
                 false -> case al_truthy(case Op of
-                    AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= br; AlCase_1 =:= brk; AlCase_1 =:= svc; AlCase_1 =:= nop; AlCase_1 =:= 'dmb-ish'; AlCase_1 =:= 'dmb-ishld'; AlCase_1 =:= 'dmb-osh'; AlCase_1 =:= 'dmb-oshld'; AlCase_1 =:= 'dsb-ish'; AlCase_1 =:= 'dsb-ishst'; AlCase_1 =:= 'dsb-sy'; AlCase_1 =:= isb; AlCase_1 =:= wfi; AlCase_1 =:= yield; AlCase_1 =:= clrex; AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32; AlCase_1 =:= bytes; AlCase_1 =:= zeros; AlCase_1 =:= u32; AlCase_1 =:= u64; AlCase_1 =:= 'u64-lbl'; AlCase_1 =:= addr; AlCase_1 =:= 'air-mark' -> true;
+                    AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= br; AlCase_1 =:= brk; AlCase_1 =:= svc; AlCase_1 =:= hvc; AlCase_1 =:= smc; AlCase_1 =:= nop; AlCase_1 =:= 'dmb-ish'; AlCase_1 =:= 'dmb-ishld'; AlCase_1 =:= 'dmb-osh'; AlCase_1 =:= 'dmb-oshld'; AlCase_1 =:= 'dsb-ish'; AlCase_1 =:= 'dsb-ishst'; AlCase_1 =:= 'dsb-sy'; AlCase_1 =:= isb; AlCase_1 =:= wfi; AlCase_1 =:= yield; AlCase_1 =:= clrex; AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32; AlCase_1 =:= bytes; AlCase_1 =:= zeros; AlCase_1 =:= u32; AlCase_1 =:= u64; AlCase_1 =:= 'u64-lbl'; AlCase_1 =:= addr; AlCase_1 =:= 'air-mark'; AlCase_1 =:= 'raw-u32' -> true;
                     _ -> nil
                 end) of
                     true -> nil;

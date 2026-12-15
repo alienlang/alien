@@ -699,13 +699,9 @@ def xa_be_a64_ccsw_cold_callee_p(lbl):
         )
     )
 
-# True if `ins` reads NZCV flags.
+# True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 def xa_be_a64_ccsw_reads_flags_p(ins):
-    __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("fcsel-d")):
-        return True
-    else:
-        return None
+    return xa_be_a64_peep_flag_reader_p(head(ins))
 
 # Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
 def xa_be_a64_ccsw_setup_ok_p(xs, d16, d17, df):

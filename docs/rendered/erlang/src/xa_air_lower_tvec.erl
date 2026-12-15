@@ -5697,7 +5697,7 @@ xa_air_l_r1w_fx_def_p(Insts, J, Fx) ->
                                                                     end;
                                                                 false -> nil
                                                             end;
-                                                            false -> case (Op =:= "l.add") of
+                                                            false -> case ((Op =:= "l.add") orelse (Op =:= "l.or") orelse (Op =:= "l.xor")) of
                                                                 true -> case al_truthy(xa_air_l_r1w_fx_arg_p(A0, Fx)) of
                                                                     true ->
                                                                         xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx);
@@ -5713,11 +5713,16 @@ xa_air_l_r1w_fx_def_p(Insts, J, Fx) ->
                                                                             end;
                                                                         false -> nil
                                                                     end;
-                                                                    false -> case ((Op =:= "l.or") orelse (Op =:= "l.xor")) of
-                                                                        true -> ((xa_air_v_op_tag(A0) =:= var) andalso
-                                                                            maps:is_key(xa_air_v_op_arg1(A0), Fx) andalso
-                                                                            (xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
-                                                                            maps:is_key(xa_air_v_op_arg1(al_nth(1, As)), Fx));
+                                                                    false -> case (Op =:= "l.select") of
+                                                                        true -> case al_pairp(al_cdr(al_cdr(As))) of
+                                                                            true ->
+                                                                                case al_truthy(xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx)) of
+                                                                                    true ->
+                                                                                        xa_air_l_r1w_fx_arg_p(al_nth(2, As), Fx);
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
                                                                         false -> nil
                                                                     end
                                                                 end

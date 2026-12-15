@@ -5185,7 +5185,7 @@ fn xa_air_l_r1w_fx_def_p(insts: Val, j: Val, fx: Val) -> Val {
                         } else {
                             None
                         }
-                    } else if (op == "l.add") {
+                    } else if ((op == "l.add") || (op == "l.or") || (op == "l.xor")) {
                         if al_truthy(&(xa_air_l_r1w_fx_arg_p(a0, fx))) {
                             xa_air_l_r1w_fx_arg_p(nth(1, as_), fx)
                         } else {
@@ -5201,17 +5201,16 @@ fn xa_air_l_r1w_fx_def_p(insts: Val, j: Val, fx: Val) -> Val {
                         } else {
                             None
                         }
-                    } else if ((op == "l.or") || (op == "l.xor")) {
-                        (
-                            al_eq(xa_air_v_op_tag(a0), sym("var")) &&
-                            (
-                                fx.contains_key(xa_air_v_op_arg1(a0)) &&
-                                (
-                                    al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) &&
-                                    fx.contains_key(xa_air_v_op_arg1(nth(1, as_)))
-                                )
-                            )
-                        )
+                    } else if (op == "l.select") {
+                        if pairp(tail(tail(as_))) {
+                            if al_truthy(&(xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))) {
+                                xa_air_l_r1w_fx_arg_p(nth(2, as_), fx)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }

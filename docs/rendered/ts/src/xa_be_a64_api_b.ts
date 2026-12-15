@@ -868,26 +868,9 @@ export function xaBeA64CcswColdCalleeP(lbl: unknown): unknown {
   );
 }
 
-/** True if `ins` reads NZCV flags. */
+/** True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`). */
 export function xaBeA64CcswReadsFlagsP(ins: unknown): unknown {
-  switch (head(ins)) {
-    case sym("bcond"):
-    case sym("bcond-far"):
-    case sym("cset"):
-    case sym("csel"):
-    case sym("csinc"):
-    case sym("csinv"):
-    case sym("csneg"):
-    case sym("ccmp-i"):
-    case sym("fcsel-d"):
-    {
-      return true;
-    }
-    default:
-    {
-      return null;
-    }
-  }
+  return xaBeA64PeepFlagReaderP(head(ins));
 }
 
 /** Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it. */
