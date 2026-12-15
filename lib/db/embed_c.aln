@@ -32,7 +32,8 @@
   ;; PK point lookups use (get tbl k) directly, the expansion dsl/defquery-pk now emits as a defmacro: a macro
   ;; defined by a macro inside a (module ...) body is not visible to that module, so q-acct-pk calls failed with
   ;; "Unbound variable: q-acct-pk" and this library no longer compiled.
-  (dsl/defquery-sum-ge q-acct-sum-ge Acct "balance")
+  ;; Core-lite C-ABI module: emit only the native filtered-SUM kernel without unused SQL QueryAst / db.sql_render deps.
+  (dsl/defquery-sum-ge-native q-acct-sum-ge)
 
   ;; Deterministic balance generator matching C baseline bit-for-bit.
   (def- gen-bal ((id i64)) -> i64
