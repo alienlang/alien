@@ -1804,7 +1804,8 @@ pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val)
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||
         (opstr == "v.xor") ||
-        (opstr == "v.or")) {
+        (opstr == "v.or") ||
+        (opstr == "v.and")) {
         (
             (!pairp(tail(args))) ||
             (
@@ -1813,6 +1814,25 @@ pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val)
                     (xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0) ||
                     (xa_be_x64_v_binop_opc(opstr, nth(0, xa_be_x64_vec_info(d0_ty)), 32)).is_none()
                 )
+            )
+        )
+    } else if (opstr == "v.umulhs") {
+        (
+            (!(xa_list_len(args) == 3)) ||
+            (
+                (xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0) ||
+                (
+                    (xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0) ||
+                    (!(nth(0, xa_be_x64_vec_info(d0_ty)) == "i32"))
+                )
+            )
+        )
+    } else if ((opstr == "v.shr") || (opstr == "v.shl")) {
+        (
+            (!(xa_list_len(args) == 2)) ||
+            (
+                (xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0) ||
+                (!(nth(0, xa_be_x64_vec_info(d0_ty)) == "i32"))
             )
         )
     } else if (opstr == "v.fma") {

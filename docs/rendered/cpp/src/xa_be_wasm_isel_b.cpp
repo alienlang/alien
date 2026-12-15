@@ -4151,6 +4151,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_equal(op, "v.cmpeq") ||
     al_equal(op, "v.cmpgt") ||
     al_equal(op, "v.fma") ||
+    al_equal(op, "v.umulhs") ||
+    al_equal(op, "v.shr") ||
+    al_equal(op, "v.shl") ||
     al_equal(op, "v.sdot") ||
     al_equal(op, "v.broadcast") ||
     al_equal(op, "v.pack") ||

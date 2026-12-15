@@ -2002,6 +2002,9 @@ fun xaBeX64InstMayUseTmpP(ins: Any?): Any? {
         op == "v.div" ||
         op == "v.sqrt" ||
         op == "v.fma" ||
+        op == "v.umulhs" ||
+        op == "v.shr" ||
+        op == "v.shl" ||
         op == "v.cmpeq" ||
         op == "v.cmpgt" ||
         op == "v.movemask" ||

@@ -2981,22 +2981,31 @@ pub fn xa_be_wasm_simd_op_p(op: Val) -> Val {
                                             (
                                                 (op == "v.fma") ||
                                                 (
-                                                    (op == "v.sdot") ||
+                                                    (op == "v.umulhs") ||
                                                     (
-                                                        (op == "v.broadcast") ||
+                                                        (op == "v.shr") ||
                                                         (
-                                                            (op == "v.pack") ||
+                                                            (op == "v.shl") ||
                                                             (
-                                                                (op == "v.packh") ||
+                                                                (op == "v.sdot") ||
                                                                 (
-                                                                    (op == "v.extract") ||
+                                                                    (op == "v.broadcast") ||
                                                                     (
-                                                                        (op == "v.movemask") ||
+                                                                        (op == "v.pack") ||
                                                                         (
-                                                                            (op == "v.widen") ||
+                                                                            (op == "v.packh") ||
                                                                             (
-                                                                                (op == "v.reduce") ||
-                                                                                ((op == "v.div") || ((op == "v.sqrt") || ((op == "v.f16.widen") || (op == "v.f16.narrow"))))
+                                                                                (op == "v.extract") ||
+                                                                                (
+                                                                                    (op == "v.movemask") ||
+                                                                                    (
+                                                                                        (op == "v.widen") ||
+                                                                                        (
+                                                                                            (op == "v.reduce") ||
+                                                                                            ((op == "v.div") || ((op == "v.sqrt") || ((op == "v.f16.widen") || (op == "v.f16.narrow"))))
+                                                                                        )
+                                                                                    )
+                                                                                )
                                                                             )
                                                                         )
                                                                     )

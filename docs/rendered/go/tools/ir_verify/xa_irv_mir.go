@@ -917,6 +917,18 @@ func xavAmirCheckAvx2Lane(ins any, fnName string, idx int64, op int64, alen int6
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid vcmppd operand in op 270")
 		}
+	} else if (op == 276) {
+		if ((alen == 5) &&
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			alTruthy(xavRegOkP(xavI2(ins))) &&
+			alTruthy(xavRegOkP(xavI3(ins))) &&
+			alTruthy(fixnump(xavI4(ins))) &&
+			(xavI4(ins) >= 0) &&
+			(xavI4(ins) <= 255)) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid vpblendd operand in op 276")
+		}
 	} else if ((alen == 4) &&
 		alTruthy(xavRegOkP(xavI1(ins))) &&
 		alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -941,12 +953,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 272) ||
+			(op > 276) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..272: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..276: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -985,7 +997,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				return xavCheckFpxInst(ins, fnName, idx, op, alen)
 			case 217, 218, 219, 220, 221, 222, 223, 224:
 				return xavCheckFpxInst(ins, fnName, idx, op, alen)
-			case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252, 264, 268, 269:
+			case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252, 264, 268, 269, 273:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1136,7 +1148,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid SSE/SHA-NI reg-reg operand in op ", alStr(op))
 				}
-			case 155, 157, 239, 253, 254, 255, 262, 265:
+			case 155, 157, 239, 253, 254, 255, 262, 265, 274, 275:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1147,7 +1159,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid SSE/SSSE3 xxi imm8 operand in op ", alStr(op))
 				}
-			case 257, 258, 270:
+			case 257, 258, 270, 276:
 				return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen)
 			case 161, 162:
 				if ((alen == 4) &&
@@ -1519,7 +1531,7 @@ func xavFpxKeepFlagsP(op int64) bool {
 func xavFpxKeepSmP(op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272:
+	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276:
 		return true
 	default:
 		return nil
@@ -2543,7 +2555,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 272) ||
+			(op > 276) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||

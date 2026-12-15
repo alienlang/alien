@@ -1945,6 +1945,9 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "v.div") ||
 		alEqual(op, "v.sqrt") ||
 		alEqual(op, "v.fma") ||
+		alEqual(op, "v.umulhs") ||
+		alEqual(op, "v.shr") ||
+		alEqual(op, "v.shl") ||
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
 		alEqual(op, "v.movemask") ||

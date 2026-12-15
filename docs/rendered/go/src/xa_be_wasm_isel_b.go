@@ -3285,6 +3285,9 @@ func xaBeWasmSimdOpP(op any) any {
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
 		alEqual(op, "v.fma") ||
+		alEqual(op, "v.umulhs") ||
+		alEqual(op, "v.shr") ||
+		alEqual(op, "v.shl") ||
 		alEqual(op, "v.sdot") ||
 		alEqual(op, "v.broadcast") ||
 		alEqual(op, "v.pack") ||

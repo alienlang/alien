@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 259 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4968,6 +4968,116 @@ export function xaAirOptLvMmtI32(b: unknown, d: bigint, tagP: unknown, lp: unkno
     } else {
       return xaAirOptLvMapLeaf(b, "i32", "i32-vec", 4n, true, lp, iv, fx);
     }
+  }
+}
+
+/**
+ * Preload all `i32` input vectors in `lnames` and build the combined per-chunk range-guard mask for `[-B, B - 1]`.
+ * Uses `u_all = OR_i (x_i + B)` and (when `B < 2^30`) `u_all | (u_all > 2*B - 1)`: sign bit is 0 iff all `x_i in [-B, B-1]`.
+ */
+export function xaAirOptLvI32GuardLoads(lnames: unknown, b: unknown, cx: unknown, env: unknown, lds: unknown, vty: unknown, ms: unknown, bad: unknown): unknown {
+  const fx = al_vec_ref(cx, 1n);
+  if ((lnames === null)) {
+    if (((bad === null) || (b === 1073741824n))) {
+      return [bad, ms];
+    } else {
+      const ch = xaAirOptLvSvIc(((2n * b) - 1n), vty, ms, fx);
+      const gt = xaAirOptLoopEmit(tail(ch), "lv_g1", vty, "v.cmpgt", [bad, head(ch)], fx);
+      const fn = xaAirOptLoopEmit(tail(gt), "lv_gf", vty, "v.or", [bad, head(gt)], fx);
+      return [head(fn), tail(fn)];
+    }
+  } else {
+    const lnm = head(lnames);
+    const args = xaAirInstArgs(tail((lds.get(lnm) ?? null)));
+    const bo = xaAirOptLvSvBoff(
+      nth(2n, args),
+      xaAirOptLoopImm(nth(3n, args)),
+      xaAirOptLoopImm(nth(4n, args)),
+      env,
+      al_vec_ref(cx, 3n),
+      ms,
+      fx
+    );
+    const vb = xaAirOptSubstOp(xaAirOptLvURes(nth(1n, args), al_vec_ref(cx, 3n), 0n), env);
+    const ld = xaAirOptLoopEmit(tail(bo), "lv_vl", vty, "v.load", [[sym("imm-type"), vty], vb, head(bo)], fx);
+    const ms1 = [
+      al_vec_ref(tail(ld), 0n),
+      al_vec_ref(tail(ld), 1n),
+      mapPut(al_vec_ref(tail(ld), 2n), lnm, head(ld))
+    ];
+    const cb = xaAirOptLvSvIc(b, vty, ms1, fx);
+    const bd = xaAirOptLoopEmit(tail(cb), "lv_gb", vty, "v.add", [head(ld), head(cb)], fx);
+    const cb2 = ((bad === null) ? bd : xaAirOptLoopEmit(tail(bd), "lv_go", vty, "v.or", [bad, head(bd)], fx));
+    return xaAirOptLvI32GuardLoads(tail(lnames), b, cx, env, lds, vty, tail(cb2), head(cb2));
+  }
+}
+
+/** True when `v` matches a stored untagged `i32` value of `plan` (so its `'r32-lo`/`'r32-hi`/`'r32-eq` check is proven by `plan[7]`). */
+export function xaAirOptLvI32StValP(v: unknown, gs: unknown, cx: unknown): unknown {
+  if ((gs === null)) {
+    return null;
+  } else {
+    const fx = al_vec_ref(cx, 1n);
+    const pb = al_vec_ref(cx, 3n);
+    const e = ((al_vec_ref(head(gs), 1n)).get(0n) ?? null);
+    const sv = xaAirOptLvURes(nth(8n, e), pb, 0n);
+    const tr = (
+      (al_truthy(xaAirOptLicmVarP(sv)) && al_equal(xaAirOptLoopDefOp(sv, fx), "l.trunc"))
+        ? xaAirOptLvURes(nth(1n, xaAirOptLoopDefArgs(sv, fx)), pb, 0n)
+        : null
+    );
+    if (((!(tr === null)) && al_equal(v, tr))) {
+      return true;
+    } else {
+      return xaAirOptLvI32StValP(v, tail(gs), cx);
+    }
+  }
+}
+
+/** Exact power `2^n` (BigInt-safe for `n >= 0`). */
+export function xaAirOptLvPow2(n: bigint, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAirOptLvPow2(al_wrap((n - 1n)), (acc * 2n));
+  }
+}
+
+/** Exact integer value (including full 64-bit magic immediates) of `op` or hoisted `(l.add (imm-i C) (imm-i 0))`. */
+export function xaAirOptLvI64Const(op: unknown, cx: unknown): unknown {
+  const r = xaAirOptLvURes(op, al_vec_ref(cx, 3n), 0n);
+  const c = (
+    (pairp(r) &&
+      al_eq(head(r), sym("imm-i")) &&
+      pairp(tail(r)) &&
+      numberp(nth(1n, r)) &&
+      (!(f64p(nth(1n, r)))))
+      ? nth(1n, r)
+      : null
+  );
+  if (numberp(c)) {
+    return c;
+  } else if ((al_truthy(xaAirOptLicmVarP(r)) && al_equal(xaAirOptLoopDefOp(r, al_vec_ref(cx, 1n)), "l.add"))) {
+    const as = xaAirOptLoopDefArgs(r, al_vec_ref(cx, 1n));
+    const a0 = ((xaListLen(as) === 2n) ? nth(0n, as) : null);
+    const a1 = ((xaListLen(as) === 2n) ? nth(1n, as) : null);
+    const c0 = (
+      (pairp(a0) && al_eq(head(a0), sym("imm-i")) && numberp(nth(1n, a0)) && (!(f64p(nth(1n, a0)))))
+        ? nth(1n, a0)
+        : null
+    );
+    const c1 = (
+      (pairp(a1) && al_eq(head(a1), sym("imm-i")) && numberp(nth(1n, a1)) && (!(f64p(nth(1n, a1)))))
+        ? nth(1n, a1)
+        : null
+    );
+    if ((numberp(c0) && numberp(c1))) {
+      return (c0 + c1);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 }
 

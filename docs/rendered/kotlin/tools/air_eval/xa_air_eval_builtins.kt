@@ -4047,7 +4047,7 @@ private fun xaireExecInst(inst: XaaeAnyList, st: XaaeState): Any? {
         "l.alloc", "l.alloc.fill", "l.tag", "l.addr", "l.load", "l.load.imm", "l.load.vol", "l.store", "l.store.vol", "l.loadx", "l.storex", "l.store.wb", "l.memcpy", "l.memset", "l.tc.load", "l.tc.store", "l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd" -> {
             return xaireEvalLMem(inst, st)
         }
-        "v.load", "v.store", "v.add", "v.sub", "v.mul", "v.div", "v.sqrt", "v.min", "v.max", "v.fma", "v.sdot", "v.f16.widen", "v.f16.narrow", "v.broadcast", "v.cmpeq", "v.cmpgt", "v.movemask", "v.reduce", "v.or", "v.and", "v.xor", "v.widen", "v.extract", "v.zeroupper" -> {
+        "v.load", "v.store", "v.add", "v.sub", "v.mul", "v.div", "v.sqrt", "v.min", "v.max", "v.fma", "v.sdot", "v.f16.widen", "v.f16.narrow", "v.broadcast", "v.cmpeq", "v.cmpgt", "v.movemask", "v.reduce", "v.or", "v.and", "v.xor", "v.widen", "v.extract", "v.zeroupper", "v.umulhs", "v.shr", "v.shl" -> {
             return xaireEvalSimd(inst, st)
         }
         else -> {

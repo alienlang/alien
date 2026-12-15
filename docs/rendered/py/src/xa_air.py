@@ -1935,6 +1935,12 @@ def xa_air_op_info_v(op):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.fma"):
         return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.umulhs"):
+        return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.shr"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.shl"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.sdot"):
         return ["l", "op", 3, 3, 0, 0]
     elif al_equal(op, "v.f16.widen"):

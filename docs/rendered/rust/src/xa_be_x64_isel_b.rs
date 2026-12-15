@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2575,6 +2575,8 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
         } else if (opstr == "v.sub") {
             if (ety == "f64") {
                 212
+            } else if (ety == "i32") {
+                273
             } else {
                 None
             }
@@ -2614,6 +2616,8 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             }
         } else if (opstr == "v.or") {
             174
+        } else if (opstr == "v.and") {
+            250
         } else if (opstr == "v.xor") {
             if al_truthy(&(xa_be_x64_v_float_p(ety))) {
                 None
@@ -2772,7 +2776,7 @@ pub fn xa_be_x64_v_fast_broadcast(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map
             None
         } else {
             let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![79, dx, sg], __th_1);
+            let __th_2 = xa_be_x64_emit(vec![259, dx, sg], __th_1);
             xa_be_x64_emit(vec![133, dx, dx], __th_2)
         }
     } else if ((tb == 32) && ((ety == "i32") || (ety == "i64"))) {
@@ -2780,12 +2784,12 @@ pub fn xa_be_x64_v_fast_broadcast(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map
         let bop = (if (ety == "i32") { 166 } else { 165 });
         if (sg >= 0) {
             let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![79, dx, sg], __th_1);
+            let __th_2 = xa_be_x64_emit(vec![259, dx, sg], __th_1);
             xa_be_x64_emit(vec![bop, dx, dx], __th_2)
         } else if (al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i"))) {
             let __th_1 = st;
             let __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, None, __th_1);
-            let __th_3 = xa_be_x64_emit(vec![79, dx, 11], __th_2);
+            let __th_3 = xa_be_x64_emit(vec![259, dx, 11], __th_2);
             xa_be_x64_emit(vec![bop, dx, dx], __th_3)
         } else {
             None
@@ -2849,6 +2853,8 @@ pub fn xa_be_x64_emit_v_fast(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, va
         xa_be_x64_v_fast_sqrt(head(rem), d0_xloc, d0_ty, loc_map, vmap, fr, st)
     } else if (opstr == "v.fma") {
         xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st)
+    } else if ((opstr == "v.umulhs") || (opstr == "v.shr") || (opstr == "v.shl")) {
+        xa_be_x64_v_fast_i32_ext(opstr, args, d0_xloc, d0_ty, loc_map, vmap, fr, st)
     } else if (opstr == "v.broadcast") {
         xa_be_x64_v_fast_broadcast(head(rem), d0_xloc, d0_ty, loc_map, vmap, fr, st)
     } else if (opstr == "v.movemask") {
@@ -3040,6 +3046,132 @@ pub fn xa_be_x64_emit_v_widen_lanes(k: Val, lanes: Val, fl_p: Val, tmp0: Val, tm
                 xa_be_x64_emit(vec![3, 5, al_wrap((tmp1 + al_wrap((8 * k)))), 11], __th_4)
             }
         })
+    }
+}
+
+/// Register-resident 32-byte AVX2 lowering for `v.umulhs` (u32*u32 >> (32+s)), `v.shr` (`vpsrld`), and `v.shl` (`vpslld`).
+/// Uses native AVX2 ops (`251`/`255`/`274`/`275`/`276`), scratch `t0` (spilled only if live), and a saved `t1` when `ax != bx` and `dx` aliases `ax`/`bx`.
+pub fn xa_be_x64_v_fast_i32_ext(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let vi = xa_be_x64_vec_info(d0_ty);
+    let ety = nth(0, vi);
+    let tb = nth(3, vi);
+    let um_p = (opstr == "v.umulhs");
+    let dx = xa_be_x64_op_xmm_id(d0_xloc);
+    let ax = xa_be_x64_v_op_xid(nth(0, args), loc_map, vmap, fr);
+    let bx = (if al_truthy(&(um_p)) { xa_be_x64_v_op_xid(nth(1, args), loc_map, vmap, fr) } else { 0 });
+    let k = xa_air_v_op_arg1(nth((if al_truthy(&(um_p)) { 2 } else { 1 }), args));
+    if ((!(tb == 32)) || (!(ety == "i32")) || (dx < 0) || (ax < 0) || (al_truthy(&(um_p)) && (bx < 0))) {
+        None
+    } else if ((!al_truthy(&(um_p))) && (k == 0)) {
+        if (dx == ax) {
+            st
+        } else {
+            xa_be_x64_emit(vec![164, dx, ax], st)
+        }
+    } else if (!al_truthy(&(um_p))) {
+        xa_be_x64_emit(vec![(if (opstr == "v.shr") { 274 } else { 275 }), dx, ax, k], st)
+    } else {
+        let same_ab = (ax == bx);
+        let reuse_dx = ((!(dx == ax)) && (!(dx == bx)));
+        let need_t1 = ((!al_truthy(&(same_ab))) && (!al_truthy(&(reuse_dx))));
+        let t0 = xa_be_x64_pick_xmm_temp(fr, vec![dx, ax, bx]);
+        let t1 = (if al_truthy(&(need_t1)) { xa_be_x64_pick_xmm_temp(fr, vec![dx, ax, bx, t0]) } else { dx });
+        let f0 = xa_be_x64_xmm_free_p(fr, t0);
+        let f1 = (if (!al_truthy(&(need_t1))) { true } else { xa_be_x64_xmm_free_p(fr, t1) });
+        let tmp3 = xa_be_x64_fr_tmp3(fr);
+        let tmp1 = xa_be_x64_fr_tmp1(fr);
+        let s0 = (if al_truthy(&(f0)) { st } else { xa_be_x64_emit(vec![128, 5, tmp3, t0], st) });
+        let s1 = (if al_truthy(&(f1)) { s0 } else { xa_be_x64_emit(vec![128, 5, tmp1, t1], s0) });
+        let s2 = if al_truthy(&(same_ab)) {
+            {
+                let __th_1 = s1;
+                let __th_2 = xa_be_x64_emit(vec![255, t0, ax, 245], __th_1);
+                xa_be_x64_emit(vec![251, t0, t0, t0], __th_2)
+            }
+        } else {
+            {
+                let __th_1 = s1;
+                let __th_2 = xa_be_x64_emit(vec![255, t0, ax, 245], __th_1);
+                let __th_3 = xa_be_x64_emit(vec![255, t1, bx, 245], __th_2);
+                xa_be_x64_emit(vec![251, t0, t0, t1], __th_3)
+            }
+        };
+        let s3 = {
+            let __th_1 = s2;
+            let __th_2 = xa_be_x64_emit(vec![251, dx, ax, bx], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![255, dx, dx, 245], __th_2);
+            xa_be_x64_emit(vec![276, dx, dx, t0, 170], __th_3)
+        };
+        let s4 = (if (k > 0) { xa_be_x64_emit(vec![274, dx, dx, k], s3) } else { s3 });
+        let s5 = (if al_truthy(&(f1)) { s4 } else { xa_be_x64_emit(vec![127, t1, 5, tmp1], s4) });
+        if al_truthy(&(f0)) {
+            s5
+        } else {
+            xa_be_x64_emit(vec![127, t0, 5, tmp3], s5)
+        }
+    }
+}
+
+/// Lane loop for 128-bit staged fallback of `v.umulhs`, `v.shr`, and `v.shl` over `i32` lanes.
+pub fn xa_be_x64_v_i32_ext_loop(opstr: Val, k: Val, idx: Val, lanes: Val, tmp0: Val, tmp1: Val, st: Val) -> Val {
+    if (idx >= lanes) {
+        st
+    } else {
+        let d_a = al_wrap((tmp0 + al_wrap((idx * 4))));
+        let s1 = xa_be_x64_emit(vec![135, 0, 5, d_a], st);
+        let s2 = (if (opstr == "v.umulhs") { {
+            let __th_1 = s1;
+            let __th_2 = xa_be_x64_emit(vec![135, 11, 5, al_wrap((tmp1 + al_wrap((idx * 4))))], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![37, 0, 11], __th_2);
+            xa_be_x64_emit(vec![35, 0, al_wrap((32 + k))], __th_3)
+        } } else { (if ((opstr == "v.shr") && (k > 0)) { xa_be_x64_emit(vec![35, 0, k], s1) } else { (if ((opstr == "v.shl") && (k > 0)) { xa_be_x64_emit(vec![34, 0, k], s1) } else { s1 }) }) });
+        xa_be_x64_v_i32_ext_loop(opstr, k, al_wrap((idx + 1)), lanes, tmp0, tmp1, xa_be_x64_emit(vec![136, 5, d_a, 0], s2))
+    }
+}
+
+/// 128-bit staged scalar fallback for `v.umulhs`, `v.shr`, and `v.shl` on `(vec i32 4)` (baseline SSE2, zero SSE4.1).
+pub fn xa_be_x64_emit_v_i32_ext(opstr: Val, d0_xloc: Val, d0_ty: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let um_p = (opstr == "v.umulhs");
+    let lanes = nth(1, xa_be_x64_vec_info(d0_ty));
+    let op_a = nth(0, args);
+    let op_b = (if al_truthy(&(um_p)) { nth(1, args) } else { None });
+    let k = xa_air_v_op_arg1(nth((if al_truthy(&(um_p)) { 2 } else { 1 }), args));
+    let tmp0 = xa_be_x64_fr_tmp0(fr);
+    let tmp1 = xa_be_x64_fr_tmp1(fr);
+    let tmp2 = xa_be_x64_fr_tmp2(fr);
+    let ax = xa_be_x64_v_op_xid(op_a, loc_map, vmap, fr);
+    let bx = (if al_truthy(&(um_p)) { xa_be_x64_v_op_xid(op_b, loc_map, vmap, fr) } else { -1 });
+    let tx = xa_be_x64_pick_xmm_temp(fr, vec![ax, bx]);
+    let s0 = {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp2, tx, __th_1);
+        xa_be_x64_emit(vec![18, 0], __th_2)
+    };
+    let s1 = {
+        let __th_1 = s0;
+        let __th_2 = xa_be_x64_load_op_xmm(op_a, tx, loc_map, vmap, fr, data_map, __th_1);
+        xa_be_x64_emit(vec![98, 5, tmp0, tx], __th_2)
+    };
+    let s2 = if (!al_truthy(&(um_p))) {
+        s1
+    } else {
+        {
+            let __th_1 = s1;
+            let __th_2 = xa_be_x64_load_op_xmm(op_b, tx, loc_map, vmap, fr, data_map, __th_1);
+            xa_be_x64_emit(vec![98, 5, tmp1, tx], __th_2)
+        }
+    };
+    let s3 = {
+        let __th_1 = s2;
+        let __th_2 = xa_be_x64_v_i32_ext_loop(opstr, k, 0, lanes, tmp0, tmp1, __th_1);
+        let __th_3 = xa_be_x64_emit(vec![19, 0], __th_2);
+        xa_be_x64_emit_xmm_tmp_rest(fr, tx, 5, tmp2, __th_3)
+    };
+    let dx = xa_be_x64_op_xmm_id(d0_xloc);
+    if (dx >= 0) {
+        xa_be_x64_emit(vec![97, dx, 5, tmp0], s3)
+    } else {
+        xa_be_x64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp0), fr, s3)
     }
 }
 

@@ -286,7 +286,7 @@
           (vec-ref (cdr e) 1))))
 
 ;; Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
-;; header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+;; header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
 ;; any edge copies run after the upper halves are clean.
 (def xa-air-opt-lv-avx2-vz (vz-nm href-nm hvars)
   (xa-air-mk-blk -1 vz-nm nil (vec (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil))
@@ -2574,7 +2574,7 @@
   (if (null hdrs) nil
     (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (bi (vec-ref fx 1)) (key (cat "vec:" hn))
            (skip (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0")) (has bi (cat hn "_vec0"))))
-           (lp (if skip nil (xa-air-opt-loop-rec h fx)))
+           (lp (if skip nil (xa-air-opt-loop-rec-n h fx 48)))
            (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
       (cond
         (skip (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
@@ -2896,3 +2896,22 @@
       (if (and t0 (nth 2 (xa-air-opt-lv-fr-scan (list t0) nil nil nil 0)))
         (xa-air-opt-lv-fr-match-b (cdr accs) hps lp iv fx (cons (list k op af t0) out))
         nil))))
+
+;; Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization.
+(def xa-air-opt-lv-i32-wrap (x) (let ((u (mod x 4294967296))) (if (>= u 2147483648) (- u 4294967296) u)))
+;; Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1.
+(def xa-air-opt-lv-i32-p2 (d (k i64))
+  (cond ((or (< d 2) (fx> k 30)) -1) ((= d 2) (fx+ k 1)) ((not (= (mod d 2) 0)) -1) (t (xa-air-opt-lv-i32-p2 (/ d 2) (fx+ k 1)))))
+;; Integer floor of `log2(d)` for `d >= 2`.
+(def xa-air-opt-lv-ilog2 (d (k i64)) (if (< d 2) k (xa-air-opt-lv-ilog2 (/ d 2) (fx+ k 1))))
+
+;; Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
+(def- xa-air-opt-lv-match-srem (rem cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3))
+         (as (if (and (xa-air-opt-licm-var-p rem) (equal (xa-air-opt-loop-def-op rem fx) "l.sub"))
+               (xa-air-opt-loop-def-args rem fx) nil)))
+    (if (not (fx= (xa-list-len as) 2)) nil
+      (let* ((x (xa-air-opt-lv-u-res (nth 0 as) pb 0)) (pr (xa-air-opt-lv-u-res (nth 1 as) pb 0))
+             (qv (xa-air-opt-lv-lin-mul-root pr cx 0)) (sd (if (null qv) nil (xa-air-opt-lv-match-sdiv qv cx))))
+        (if (and (pairp sd) (equal (car sd) x) (equal (xa-air-opt-lv-lin-mul pr qv cx 0) (cdr sd)))
+          (list x (cdr sd) qv) nil)))))

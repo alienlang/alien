@@ -2224,6 +2224,10 @@ function xaBeX64LeaCse(xs, ref, lm, acc) {
         case 268n:
         case 269n:
         case 270n:
+        case 273n:
+        case 274n:
+        case 275n:
+        case 276n:
         {
           return true;
         }
@@ -2865,6 +2869,10 @@ function xaBeX64FcsWriteCsMask(ins) {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return 0n;
     }
@@ -6834,6 +6842,10 @@ function xaBeX64LrFnOk(xs, gcLo, safeMin, slotOk) {
         case 268n:
         case 269n:
         case 270n:
+        case 273n:
+        case 274n:
+        case 275n:
+        case 276n:
         {
           return null;
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 91 fns, 0 structs | 5 effectful]
 package alien
 
 import alMath "math"
@@ -2891,6 +2891,69 @@ func xaireSdotLanes(cs any, xs any, ys any, count any, out any) any {
 	}
 }
 
+// Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`.
+// local
+func xaireUmulhsLanes(xs any, ys any, sh int64, out any) any {
+	if (xs == nil) {
+		return reverse(out)
+	} else {
+		a := alMod(alHead(xs), 4294967296)
+		b := alMod(alHead(ys), 4294967296)
+		q := alDiv((a * b), (4294967296 * alWrap(alShl(1, alWrap((sh - 32))))))
+		return xaireUmulhsLanes(alTail(xs), alTail(ys), sh, alCons(xaireIntWrap(q, 32), out))
+	}
+}
+
+// Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`.
+// local
+func xaireShift32Lanes(xs any, k int64, shrP any, out any) any {
+	if (xs == nil) {
+		return reverse(out)
+	} else {
+		u := alMod(alHead(xs), 4294967296)
+		r := func() any { if alTruthy(shrP) { return alShr(u, k) }; return (u * alWrap(alShl(1, k))) }()
+		return xaireShift32Lanes(alTail(xs), k, shrP, alCons(xaireIntWrap(r, 32), out))
+	}
+}
+
+// Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`.
+// local
+func xaireEvalVI32Ext(op string, args XaaeAnyList, env any, mdata any, vt any) any {
+	umP := alEqual(op, "v.umulhs")
+	need := func() any { if alTruthy(umP) { return 3 }; return 2 }()
+	if (!(xaireListLen(args) == need)) {
+		return xaireTrap("arity", alCat(op, " expects ", alStr(need), " operands"))
+	} else {
+		kOp := nth(alWrap((need - 1)), args)
+		k := func() any { if (pairp(kOp) && alEq(alHead(kOp), alSym("imm-i"))) { return nth(1, kOp) }; return -1 }()
+		if (!(numberp(k) && (!f64p(k)) && (k >= 0) && (k <= 31))) {
+			return xaireTrap("type", alCat(op, " expects immediate shift 0..31"))
+		} else {
+			return xaireOkStar(
+				(xs(xaireEvalOps(args, env, mdata, vt)))(),
+				func() any {
+					v0 := nth(0, xs)
+					v1 := func() any { if alTruthy(umP) { return nth(1, xs) }; return v0 }()
+					n0 := func() any { if alTruthy(xaireTagHeadP(v0, alSym("xaire-vec"))) { return xaireListLen(nth(2, v0)) }; return 0 }()
+					n1 := func() any { if alTruthy(xaireTagHeadP(v1, alSym("xaire-vec"))) { return xaireListLen(nth(2, v1)) }; return 0 }()
+					if ((!(alTruthy(xaireTagHeadP(v0, alSym("xaire-vec"))))) ||
+						(!(alTruthy(xaireTagHeadP(v1, alSym("xaire-vec"))))) ||
+						(!(alEqual(nth(1, v0), "i32"))) ||
+						(!(alEqual(nth(1, v1), "i32"))) ||
+						(!(n0 == n1)) ||
+						(!((n0 == 4) || (n0 == 8)))) {
+						return xaireTrap("type", alCat(op, " expects matching (vec i32 4|8) operands"))
+					} else if alTruthy(umP) {
+						return alValues(true, xaireMkVec("i32", xaireUmulhsLanes(nth(2, v0), nth(2, v1), alWrap((32 + k)), nil)))
+					} else {
+						return alValues(true, xaireMkVec("i32", xaireShift32Lanes(nth(2, v0), k, alEqual(op, "v.shr"), nil)))
+					}
+				}(),
+			)
+		}
+	}
+}
+
 // Check operand lane kinds and widths before interpreting the signed-dot groups.
 // local
 func xaireSdot(cs any, xs any, ys any) (any, any) {
@@ -3089,6 +3152,8 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 					(vs(xaireEvalOps(args, env, mdata, vt)))(v(xaireSdot(nth(0, vs), nth(1, vs), nth(2, vs)))),
 					xaireFinish1(st, dsts, v, facts),
 				)
+			case "v.umulhs", "v.shr", "v.shl":
+				return xaireOkStar((v(xaireEvalVI32Ext(op, args, env, mdata, vt)))(), xaireFinish1(st, dsts, v, facts))
 			case "v.fma":
 				if (xaireListLen(args) < 3) {
 					return xaireTrap("arity", "v.fma expects 3 vectors")

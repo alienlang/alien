@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15,6 +15,7 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Seed `s61-m` with every `i64` param whose `(range lo hi)` fact lies inside signed 61-bit `[-2^60, 2^60-1]`.
@@ -1338,6 +1339,449 @@ fn xa_air_r1_dom_s3a_list(es: Val, k: i64, b: i64, idx: i64, self_dn: Val, ctx: 
             vec![sym("bin"), "l.add", vec![sym("var"), s1], vec![sym("imm"), dk]]
         } else {
             xa_air_r1_dom_s3a_list(tail(es), k, b, idx, self_dn, ctx)
+        }
+    }
+}
+
+/// Coefficient `k` when `op` is a linear constant multiple `qv * k` (`l.mul`, `l.shl`, or `l.add`/`l.sub`).
+pub fn xa_air_opt_lv_lin_mul(op: Val, qv: Val, cx: Val, d: i64) -> Val {
+    let r = xa_air_opt_lv_u_res(op, cx[3], 0);
+    let fx = cx[1];
+    if (d > 4) {
+        None
+    } else if (r == qv) {
+        1
+    } else if (!al_truthy(&(xa_air_opt_licm_var_p(r)))) {
+        None
+    } else {
+        xa_air_opt_lv_lin_mul_op(xa_air_opt_loop_def_op(r, fx), xa_air_opt_loop_def_args(r, fx), qv, cx, d)
+    }
+}
+
+/// Mutual helper for `xa-air-opt-lv-lin-mul` over binary arithmetic/shift ops.
+// local
+fn xa_air_opt_lv_lin_mul_op(iop: Val, as_: Val, qv: Val, cx: Val, d: i64) -> Val {
+    if (!(xa_list_len(as_) == 2)) {
+        None
+    } else {
+        let a0 = xa_air_opt_lv_u_res(nth(0, as_), cx[3], 0);
+        let a1 = xa_air_opt_lv_u_res(nth(1, as_), cx[3], 0);
+        let c0 = xa_air_opt_lv_i64_const(nth(0, as_), cx);
+        let c1 = xa_air_opt_lv_i64_const(nth(1, as_), cx);
+        if (iop == "l.mul") {
+            if ((a0 == qv) && numberp(c1)) {
+                c1
+            } else if ((a1 == qv) && numberp(c0)) {
+                c0
+            } else {
+                None
+            }
+        } else if (iop == "l.shl") {
+            if ((a0 == qv) && numberp(c1) && (c1 >= 0) && (c1 <= 30)) {
+                al_wrap((1 << (c1 & 63)))
+            } else {
+                None
+            }
+        } else if ((iop == "l.add") || (iop == "l.sub")) {
+            let k0 = xa_air_opt_lv_lin_mul(nth(0, as_), qv, cx, al_wrap((d + 1)));
+            let k1 = xa_air_opt_lv_lin_mul(nth(1, as_), qv, cx, al_wrap((d + 1)));
+            if (numberp(k0) && numberp(k1)) {
+                if (iop == "l.add") {
+                    (k0 + k1)
+                } else {
+                    (k0 - k1)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Candidate variable leaf inside a `lin-mul` expression `pr`.
+pub fn xa_air_opt_lv_lin_mul_root(pr: Val, cx: Val, d: i64) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    if ((d > 4) || (!al_truthy(&(xa_air_opt_licm_var_p(pr))))) {
+        None
+    } else {
+        let iop = xa_air_opt_loop_def_op(pr, fx);
+        let as_ = xa_air_opt_loop_def_args(pr, fx);
+        if ((iop == "l.mul") && (xa_list_len(as_) == 2)) {
+            xa_air_opt_lv_u_res(
+                nth((if numberp(xa_air_opt_lv_i64_const(nth(1, as_), cx)) { 0 } else { 1 }), as_),
+                pb,
+                0
+            )
+        } else if ((iop == "l.shl") && (xa_list_len(as_) == 2)) {
+            xa_air_opt_lv_u_res(nth(0, as_), pb, 0)
+        } else if (((iop == "l.add") || (iop == "l.sub")) && (xa_list_len(as_) == 2)) {
+            xa_air_opt_lv_lin_mul_root(xa_air_opt_lv_u_res(nth(0, as_), pb, 0), cx, al_wrap((d + 1)))
+        } else {
+            pr
+        }
+    }
+}
+
+/// Match 64-bit `trunc_sdiv(x, d)` (`l.sdiv`, `l.mulh` magic multiply, or pow2 shift): returns `(x . d)` or nil.
+pub fn xa_air_opt_lv_match_sdiv(r: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    let iop = (if al_truthy(&(xa_air_opt_licm_var_p(r))) { xa_air_opt_loop_def_op(r, fx) } else { "" });
+    let as_ = (if al_truthy(&(xa_air_opt_licm_var_p(r))) { xa_air_opt_loop_def_args(r, fx) } else { None });
+    if ((iop == "l.sdiv") && (xa_list_len(as_) == 2)) {
+        let d = xa_air_opt_lv_i64_const(nth(1, as_), cx);
+        if (numberp(d) && (d >= 2) && (d <= 2147483647)) {
+            cons(xa_air_opt_lv_u_res(nth(0, as_), pb, 0), d)
+        } else {
+            None
+        }
+    } else if ((iop == "l.add") && (xa_list_len(as_) == 2)) {
+        let a0 = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        let a1 = xa_air_opt_lv_u_res(nth(1, as_), pb, 0);
+        let s0 = if al_truthy(&(xa_air_opt_licm_var_p(a0))) {
+            (
+                (xa_air_opt_loop_def_op(a0, fx) == "l.shr") &&
+                (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(a0, fx)), cx) == 63)
+            )
+        } else {
+            None
+        };
+        let s1 = if al_truthy(&(xa_air_opt_licm_var_p(a1))) {
+            (
+                (xa_air_opt_loop_def_op(a1, fx) == "l.shr") &&
+                (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(a1, fx)), cx) == 63)
+            )
+        } else {
+            None
+        };
+        if al_truthy(&(s1)) {
+            xa_air_opt_lv_match_sdiv_mulh(a0, xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(a1, fx)), pb, 0), cx)
+        } else if al_truthy(&(s0)) {
+            xa_air_opt_lv_match_sdiv_mulh(a1, xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(a0, fx)), pb, 0), cx)
+        } else {
+            None
+        }
+    } else if ((iop == "l.sar") && (xa_list_len(as_) == 2)) {
+        let k = xa_air_opt_lv_i64_const(nth(1, as_), cx);
+        let sum_2 = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        if (numberp(k) &&
+            (k >= 1) &&
+            (k <= 30) &&
+            al_truthy(&(xa_air_opt_licm_var_p(sum_2))) &&
+            (xa_air_opt_loop_def_op(sum_2, fx) == "l.add")) {
+            xa_air_opt_lv_match_sdiv_p2(xa_air_opt_loop_def_args(sum_2, fx), k, cx)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Recover and verify constant divisor `d` from the `l.mulh` + opt `l.add x` + opt `l.sar s` half of `trunc_sdiv(x, d)`.
+// local
+fn xa_air_opt_lv_match_sdiv_mulh(sh: Val, x: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    let sop = (if al_truthy(&(xa_air_opt_licm_var_p(sh))) { xa_air_opt_loop_def_op(sh, fx) } else { "" });
+    let sas = (if al_truthy(&(xa_air_opt_licm_var_p(sh))) { xa_air_opt_loop_def_args(sh, fx) } else { None });
+    let has_s = (
+        (sop == "l.sar") &&
+        ((xa_list_len(sas) == 2) && numberp(xa_air_opt_lv_i64_const(nth(1, sas), cx)))
+    );
+    let s = (if al_truthy(&(has_s)) { xa_air_opt_lv_i64_const(nth(1, sas), cx) } else { 0 });
+    let mid = (if al_truthy(&(has_s)) { xa_air_opt_lv_u_res(nth(0, sas), pb, 0) } else { sh });
+    let mas = if (al_truthy(&(xa_air_opt_licm_var_p(mid))) && (xa_air_opt_loop_def_op(mid, fx) == "l.add")) {
+        xa_air_opt_loop_def_args(mid, fx)
+    } else {
+        None
+    };
+    let add_x = (
+        (xa_list_len(mas) == 2) &&
+        (
+            (xa_air_opt_lv_u_res(nth(0, mas), pb, 0) == x) ||
+            (xa_air_opt_lv_u_res(nth(1, mas), pb, 0) == x)
+        )
+    );
+    let mh = (if (!al_truthy(&(add_x))) { mid } else { (if (xa_air_opt_lv_u_res(nth(0, mas), pb, 0) == x) { xa_air_opt_lv_u_res(nth(1, mas), pb, 0) } else { xa_air_opt_lv_u_res(nth(0, mas), pb, 0) }) });
+    if (!((s >= 0) &&
+        (s <= 62) &&
+        al_truthy(&(xa_air_opt_licm_var_p(mh))) &&
+        (xa_air_opt_loop_def_op(mh, fx) == "l.mulh"))) {
+        None
+    } else {
+        let ha = xa_air_opt_loop_def_args(mh, fx);
+        let h0 = xa_air_opt_lv_u_res(nth(0, ha), pb, 0);
+        let h1 = xa_air_opt_lv_u_res(nth(1, ha), pb, 0);
+        let ms = (if (h0 == x) { xa_air_opt_lv_i64_const(h1, cx) } else { (if (h1 == x) { xa_air_opt_lv_i64_const(h0, cx) } else { None }) });
+        if ((!numberp(ms)) || (!(al_eq((ms < 0), add_x)))) {
+            None
+        } else {
+            let mu = (if (ms < 0) { (ms + 18446744073709551616i128) } else { ms });
+            let d = (if (mu > 0) { al_div((xa_air_opt_lv_pow2(al_wrap((64 + s)), 1) + (mu - 1)), mu) } else { 0 });
+            let mg = (if ((d >= 3) && (d <= 2147483647)) { xa_air_opt_sdiv_magic(d) } else { None });
+            if (pairp(mg) && (head(mg) == s) && (xa_air_opt_i64_wrap(tail(mg)) == ms)) {
+                cons(x, d)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Match power-of-2 `trunc_sdiv(x, 2^k)` sign-rounding addend.
+// local
+fn xa_air_opt_lv_match_sdiv_p2(as_: Val, k: i64, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    let a0 = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+    let a1 = xa_air_opt_lv_u_res(nth(1, as_), pb, 0);
+    if al_truthy(&(xa_air_opt_lv_sdiv_p2_adj(a1, a0, k, fx, pb, cx))) {
+        cons(a0, al_wrap((1 << (k & 63))))
+    } else if al_truthy(&(xa_air_opt_lv_sdiv_p2_adj(a0, a1, k, fx, pb, cx))) {
+        cons(a1, al_wrap((1 << (k & 63))))
+    } else {
+        None
+    }
+}
+
+/// True when `adj` is the sign-rounding bias of `trunc_sdiv(x, 2^k)`.
+// local
+fn xa_air_opt_lv_sdiv_p2_adj(adj: Val, x: Val, k: i64, fx: Val, pb: Val, cx: Val) -> Val {
+    if (!(al_truthy(&(xa_air_opt_licm_var_p(adj))) && (xa_air_opt_loop_def_op(adj, fx) == "l.shr"))) {
+        None
+    } else {
+        let as_ = xa_air_opt_loop_def_args(adj, fx);
+        let sh = xa_air_opt_lv_i64_const(nth(1, as_), cx);
+        let in_ = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        if ((k == 1) && (sh == 63) && (in_ == x)) {
+            true
+        } else {
+            if (k >= 2) {
+                if (sh == al_wrap((64 - k))) {
+                    if al_truthy(&(xa_air_opt_licm_var_p(in_))) {
+                        (
+                            (xa_air_opt_loop_def_op(in_, fx) == "l.sar") &&
+                            (
+                                (xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(in_, fx)), pb, 0) == x) &&
+                                (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(in_, fx)), cx) == 63)
+                            )
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Match untagged `floor_div(x, d)` = `q_t + ((x - q_t * d) >>s 63)`: returns `(x . d)` or nil.
+pub fn xa_air_opt_lv_match_fdiv(r: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    if (!(al_truthy(&(xa_air_opt_licm_var_p(r))) && (xa_air_opt_loop_def_op(r, fx) == "l.add"))) {
+        None
+    } else {
+        let as_ = xa_air_opt_loop_def_args(r, fx);
+        let a0 = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        let a1 = xa_air_opt_lv_u_res(nth(1, as_), pb, 0);
+        let r1 = xa_air_opt_lv_match_fdiv_pair(a0, a1, cx);
+        if al_truthy(&(r1)) {
+            r1
+        } else {
+            xa_air_opt_lv_match_fdiv_pair(a1, a0, cx)
+        }
+    }
+}
+
+/// Helper for `xa-air-opt-lv-match-fdiv` testing `(q_t, adj)` in one order.
+// local
+fn xa_air_opt_lv_match_fdiv_pair(qt: Val, adj: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    if (!(al_truthy(&(xa_air_opt_licm_var_p(adj))) &&
+        (xa_air_opt_loop_def_op(adj, fx) == "l.sar") &&
+        (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(adj, fx)), cx) == 63))) {
+        None
+    } else {
+        let sr = xa_air_opt_lv_match_srem(xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(adj, fx)), pb, 0), cx);
+        if (pairp(sr) && (nth(2, sr) == qt)) {
+            cons(nth(0, sr), nth(1, sr))
+        } else {
+            None
+        }
+    }
+}
+
+/// Match `floor_mod(x, d)` = `rem + ((rem >>s 63) & d)` or `x - fdiv(x, d) * d`: returns `(x . d)` or nil.
+pub fn xa_air_opt_lv_match_fmod(r: Val, tag_p: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    let iop = (if al_truthy(&(xa_air_opt_licm_var_p(r))) { xa_air_opt_loop_def_op(r, fx) } else { "" });
+    let as_ = (if al_truthy(&(xa_air_opt_licm_var_p(r))) { xa_air_opt_loop_def_args(r, fx) } else { None });
+    if ((!al_truthy(&(tag_p))) && (iop == "l.add") && (xa_list_len(as_) == 2)) {
+        let a0 = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        let a1 = xa_air_opt_lv_u_res(nth(1, as_), pb, 0);
+        let m1 = xa_air_opt_lv_match_fmod_pair(a0, a1, cx);
+        if al_truthy(&(m1)) {
+            m1
+        } else {
+            xa_air_opt_lv_match_fmod_pair(a1, a0, cx)
+        }
+    } else if ((iop == "l.sub") && (xa_list_len(as_) == 2)) {
+        let x = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        let pr = xa_air_opt_lv_u_res(nth(1, as_), pb, 0);
+        let qv0 = xa_air_opt_lv_lin_mul_root(pr, cx, 0);
+        let sh3 = if al_truthy(&(tag_p)) {
+            if al_truthy(&(xa_air_opt_licm_var_p(qv0))) {
+                (
+                    (xa_air_opt_loop_def_op(qv0, fx) == "l.shl") &&
+                    (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(qv0, fx)), cx) == 3)
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let qv = if al_truthy(&(sh3)) {
+            xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(qv0, fx)), pb, 0)
+        } else {
+            qv0
+        };
+        let fd = (if qv.is_none() { None } else { xa_air_opt_lv_match_fdiv(qv, cx) });
+        let xm = if pairp(fd) {
+            if (!al_truthy(&(tag_p))) {
+                (head(fd) == x)
+            } else {
+                al_or(
+                    if al_truthy(&(xa_air_opt_licm_var_p(head(fd)))) {
+                        (
+                            (xa_air_opt_loop_def_op(head(fd), fx) == "l.sar") &&
+                            (
+                                (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(head(fd), fx)), cx) == 3) &&
+                                (xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(head(fd), fx)), pb, 0) == x)
+                            )
+                        )
+                    } else {
+                        None
+                    },
+                    || if al_truthy(&(xa_air_opt_licm_var_p(x))) {
+                        (
+                            (xa_air_opt_loop_def_op(x, fx) == "l.shl") &&
+                            (
+                                (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(x, fx)), cx) == 3) &&
+                                (xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(x, fx)), pb, 0) == head(fd))
+                            )
+                        )
+                    } else {
+                        None
+                    }
+                )
+            }
+        } else {
+            None
+        };
+        let want = if pairp(fd) {
+            (if (al_truthy(&(tag_p)) && (!al_truthy(&(sh3)))) { (8 * tail(fd)) } else { tail(fd) })
+        } else {
+            None
+        };
+        if (al_truthy(&(xm)) && (xa_air_opt_lv_lin_mul(pr, qv0, cx, 0) == want)) {
+            cons(x, tail(fd))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Helper for `xa-air-opt-lv-match-fmod` testing `(rem, (rem >>s 63) & d)` in one order.
+// local
+fn xa_air_opt_lv_match_fmod_pair(rem: Val, adj: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    if (!(al_truthy(&(xa_air_opt_licm_var_p(adj))) && (xa_air_opt_loop_def_op(adj, fx) == "l.and"))) {
+        None
+    } else {
+        let aa = xa_air_opt_loop_def_args(adj, fx);
+        let sr = xa_air_opt_lv_match_srem(rem, cx);
+        let d = (if pairp(sr) { nth(1, sr) } else { None });
+        let a0 = xa_air_opt_lv_u_res(nth(0, aa), pb, 0);
+        let a1 = xa_air_opt_lv_u_res(nth(1, aa), pb, 0);
+        let sgn = (if (numberp(d) && (xa_air_opt_lv_i64_const(a1, cx) == d)) { a0 } else { (if (numberp(d) && (xa_air_opt_lv_i64_const(a0, cx) == d)) { a1 } else { None }) });
+        if ((!sgn.is_none()) &&
+            al_truthy(&(xa_air_opt_licm_var_p(sgn))) &&
+            (xa_air_opt_loop_def_op(sgn, fx) == "l.sar") &&
+            (xa_air_opt_lv_u_res(nth(0, xa_air_opt_loop_def_args(sgn, fx)), pb, 0) == rem) &&
+            (xa_air_opt_lv_i64_const(nth(1, xa_air_opt_loop_def_args(sgn, fx)), cx) == 63)) {
+            cons(nth(0, sr), d)
+        } else {
+            None
+        }
+    }
+}
+
+/// Unwrap any nested `'idg` wrappers to get the inner node.
+pub fn xa_air_opt_lv_i32_unwrap(nd: Val) -> Val {
+    if (pairp(nd) && al_eq(head(nd), sym("idg"))) {
+        xa_air_opt_lv_i32_unwrap(nth(2, nd))
+    } else {
+        nd
+    }
+}
+
+/// Interval `(lo . hi)` of `nd` from `ivmap` (falling back to `[-2^31, 2^31-1]`).
+pub fn xa_air_opt_lv_i32_get_iv(nd: Val, ivmap: Val) -> Val {
+    if (pairp(nd) && al_eq(head(nd), sym("ic"))) {
+        cons(nth(1, nd), nth(1, nd))
+    } else if (pairp(nd) &&
+        al_eq(head(nd), sym("idg")) &&
+        (!ivmap.is_none()) &&
+        ivmap.contains_key(nth(1, nd))) {
+        ivmap.get(nth(1, nd))
+    } else if ((!ivmap.is_none()) && ivmap.contains_key(concat("iv:", nd.to_string()))) {
+        ivmap.get(concat("iv:", nd.to_string()))
+    } else {
+        cons(-2147483648, 2147483647)
+    }
+}
+
+/// Deduplicated trace load names in order from load leaves `ls`.
+pub fn xa_air_opt_lv_i32_lnames(ls: Val, acc: Val, seen: Val) -> Val {
+    if ls.is_none() {
+        reverse(acc)
+    } else if seen.contains_key(nth(8, head(ls))) {
+        xa_air_opt_lv_i32_lnames(tail(ls), acc, seen)
+    } else {
+        xa_air_opt_lv_i32_lnames(tail(ls), cons(nth(8, head(ls)), acc), map_put(seen, nth(8, head(ls)), true))
+    }
+}
+
+/// Emit small-range unsigned `floor(x / d)` via `(x * M) >>> k` when exact for `[0, hi]`, else nil.
+pub fn xa_air_opt_lv_sv_small_div(vx: Val, hi: Val, d: Val, ks: Val, vty: Val, ms: Val, fx: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else {
+        let k = head(ks);
+        let p2 = al_wrap((1 << (k & 63)));
+        let m = al_div((p2 + (d - 1)), d);
+        let rem = ((m * d) - p2);
+        if (((hi * m) < 4294967296) && ((hi * rem) < p2)) {
+            let cm = xa_air_opt_lv_sv_ic(m, vty, ms, fx);
+            let pr = xa_air_opt_loop_emit(tail(cm), "lv_dm", vty, "v.mul", vec![vx, head(cm)], fx);
+            xa_air_opt_loop_emit(tail(pr), "lv_ds", vty, "v.shr", vec![head(pr), vec![sym("imm-i"), k]], fx)
+        } else {
+            xa_air_opt_lv_sv_small_div(vx, hi, d, tail(ks), vty, ms, fx)
         }
     }
 }

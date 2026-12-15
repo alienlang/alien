@@ -1870,6 +1870,8 @@ export function xaBeX64LowerInstOpV(ins: unknown, ipos: unknown, airFn: unknown,
     return xaBeX64EmitF16(ins, d0Xloc, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xaBeX64EmitVFma(ins, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+  } else if ((al_equal(opstr, "v.umulhs") || al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl"))) {
+    return xaBeX64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "v.movemask")) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));

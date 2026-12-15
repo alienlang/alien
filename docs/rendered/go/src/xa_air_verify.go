@@ -2697,7 +2697,10 @@ func xaAirVTypingVecAOpP(opstr any) bool {
 		alEqual(opstr, "v.packh") ||
 		alEqual(opstr, "v.widen") ||
 		alEqual(opstr, "v.div") ||
-		alEqual(opstr, "v.sqrt"))
+		alEqual(opstr, "v.sqrt") ||
+		alEqual(opstr, "v.umulhs") ||
+		alEqual(opstr, "v.shr") ||
+		alEqual(opstr, "v.shl"))
 }
 
 // SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -2808,6 +2811,95 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 			return e1
 		} else {
 			return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type")
+		}
+	} else if alEqual(opstr, "v.umulhs") {
+		k := func() any { if (xaListLen(args) == 3) { return nth(2, args) }; return nil }()
+		kv := func() any { if alEq(xaAirVOpTag(k), alSym("imm-i")) { return xaAirVOpArg1(k) }; return nil }()
+		ok := alAnd(
+			(ndsts == 1),
+			func() any {
+				return alAnd(
+					xaAirVVecTypeP(d0ty),
+					func() any {
+						return alAnd(
+							alEqual(alStr(nth(1, d0ty)), "i32"),
+							func() any {
+								return alAnd(
+									(alEqual(nth(2, d0ty), 4) || alEqual(nth(2, d0ty), 8)),
+									func() any {
+										return alAnd(
+											(xaListLen(args) == 3),
+											func() any {
+												return alAnd(
+													xaAirTypeEqP(xaAirVOpType(nth(0, args), valtbl), d0ty),
+													func() any {
+														return alAnd(
+															xaAirTypeEqP(xaAirVOpType(nth(1, args), valtbl), d0ty),
+															func() any {
+																return (numberp(kv) && (!f64p(kv)) && (kv >= 0) && (kv <= 31))
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return errs
+		} else {
+			return xaAirVPushErr(
+				errs,
+				fnName,
+				blkName,
+				src,
+				"v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31",
+			)
+		}
+	} else if (alEqual(opstr, "v.shr") || alEqual(opstr, "v.shl")) {
+		k := func() any { if (xaListLen(args) == 2) { return nth(1, args) }; return nil }()
+		kv := func() any { if alEq(xaAirVOpTag(k), alSym("imm-i")) { return xaAirVOpArg1(k) }; return nil }()
+		ok := alAnd(
+			(ndsts == 1),
+			func() any {
+				return alAnd(
+					xaAirVVecTypeP(d0ty),
+					func() any {
+						return alAnd(
+							alEqual(alStr(nth(1, d0ty)), "i32"),
+							func() any {
+								return alAnd(
+									(alEqual(nth(2, d0ty), 4) || alEqual(nth(2, d0ty), 8)),
+									func() any {
+										return alAnd(
+											(xaListLen(args) == 2),
+											func() any {
+												return alAnd(
+													xaAirTypeEqP(xaAirVOpType(nth(0, args), valtbl), d0ty),
+													func() any {
+														return (numberp(kv) && (!f64p(kv)) && (kv >= 0) && (kv <= 31))
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return errs
+		} else {
+			return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " expects (vec i32 4|8), imm 0..31"))
 		}
 	} else if alEqual(opstr, "v.widen") {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))

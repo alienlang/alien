@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4282,4 +4282,101 @@ def xa_air_opt_lv_mmt_i32(b, d: int, tag_p, lp, iv, fx):
             return None
         else:
             return xa_air_opt_lv_map_leaf(b, "i32", "i32-vec", 4, True, lp, iv, fx)
+
+# Preload all `i32` input vectors in `lnames` and build the combined per-chunk range-guard mask for `[-B, B - 1]`.
+# Uses `u_all = OR_i (x_i + B)` and (when `B < 2^30`) `u_all | (u_all > 2*B - 1)`: sign bit is 0 iff all `x_i in [-B, B-1]`.
+def xa_air_opt_lv_i32_guard_loads(lnames, b, cx, env, lds, vty, ms, bad):
+    fx = cx[1]
+    if (lnames is None):
+        if ((bad is None) or al_num_eq(b, 1073741824)):
+            return [bad, ms]
+        else:
+            ch = xa_air_opt_lv_sv_ic(((2 * b) - 1), vty, ms, fx)
+            gt = xa_air_opt_loop_emit(tail(ch), "lv_g1", vty, "v.cmpgt", [bad, head(ch)], fx)
+            fn = xa_air_opt_loop_emit(tail(gt), "lv_gf", vty, "v.or", [bad, head(gt)], fx)
+            return [head(fn), tail(fn)]
+    else:
+        lnm = head(lnames)
+        args = xa_air_inst_args(tail(lds.get(lnm)))
+        bo = xa_air_opt_lv_sv_boff(
+            nth(2, args),
+            xa_air_opt_loop_imm(nth(3, args)),
+            xa_air_opt_loop_imm(nth(4, args)),
+            env,
+            cx[3],
+            ms,
+            fx
+        )
+        vb = xa_air_opt_subst_op(xa_air_opt_lv_u_res(nth(1, args), cx[3], 0), env)
+        ld = xa_air_opt_loop_emit(tail(bo), "lv_vl", vty, "v.load", [[sym("imm-type"), vty], vb, head(bo)], fx)
+        ms1 = [tail(ld)[0], tail(ld)[1], map_put(tail(ld)[2], lnm, head(ld))]
+        cb = xa_air_opt_lv_sv_ic(b, vty, ms1, fx)
+        bd = xa_air_opt_loop_emit(tail(cb), "lv_gb", vty, "v.add", [head(ld), head(cb)], fx)
+        cb2 = (
+            bd
+            if (bad is None)
+            else xa_air_opt_loop_emit(tail(bd), "lv_go", vty, "v.or", [bad, head(bd)], fx)
+        )
+        return xa_air_opt_lv_i32_guard_loads(tail(lnames), b, cx, env, lds, vty, tail(cb2), head(cb2))
+
+# True when `v` matches a stored untagged `i32` value of `plan` (so its `'r32-lo`/`'r32-hi`/`'r32-eq` check is proven by `plan[7]`).
+def xa_air_opt_lv_i32_st_val_p(v, gs, cx):
+    if (gs is None):
+        return None
+    else:
+        fx = cx[1]
+        pb = cx[3]
+        e = head(gs)[1].get(0)
+        sv = xa_air_opt_lv_u_res(nth(8, e), pb, 0)
+        tr = (
+            xa_air_opt_lv_u_res(nth(1, xa_air_opt_loop_def_args(sv, fx)), pb, 0)
+            if (al_truthy(xa_air_opt_licm_var_p(sv)) and al_equal(xa_air_opt_loop_def_op(sv, fx), "l.trunc"))
+            else None
+        )
+        if ((not (tr is None)) and al_equal(v, tr)):
+            return True
+        else:
+            return xa_air_opt_lv_i32_st_val_p(v, tail(gs), cx)
+
+# Exact power `2^n` (BigInt-safe for `n >= 0`).
+def xa_air_opt_lv_pow2(n: int, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_air_opt_lv_pow2(al_wrap((n - 1)), (acc * 2))
+
+# Exact integer value (including full 64-bit magic immediates) of `op` or hoisted `(l.add (imm-i C) (imm-i 0))`.
+def xa_air_opt_lv_i64_const(op, cx):
+    r = xa_air_opt_lv_u_res(op, cx[3], 0)
+    c = (
+        nth(1, r)
+        if (pairp(r) and
+            al_eq(head(r), sym("imm-i")) and
+            pairp(tail(r)) and
+            numberp(nth(1, r)) and
+            (not f64p(nth(1, r))))
+        else None
+    )
+    if numberp(c):
+        return c
+    elif (al_truthy(xa_air_opt_licm_var_p(r)) and al_equal(xa_air_opt_loop_def_op(r, cx[1]), "l.add")):
+        as_ = xa_air_opt_loop_def_args(r, cx[1])
+        a0 = (nth(0, as_) if al_num_eq(xa_list_len(as_), 2) else None)
+        a1 = (nth(1, as_) if al_num_eq(xa_list_len(as_), 2) else None)
+        c0 = (
+            nth(1, a0)
+            if (pairp(a0) and al_eq(head(a0), sym("imm-i")) and numberp(nth(1, a0)) and (not f64p(nth(1, a0))))
+            else None
+        )
+        c1 = (
+            nth(1, a1)
+            if (pairp(a1) and al_eq(head(a1), sym("imm-i")) and numberp(nth(1, a1)) and (not f64p(nth(1, a1))))
+            else None
+        )
+        if (numberp(c0) and numberp(c1)):
+            return (c0 + c1)
+        else:
+            return None
+    else:
+        return None
 
