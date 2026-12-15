@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 90 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -17,6 +17,14 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -63,6 +71,7 @@ struct AlVal {
   operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
   explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
   operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
   template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
   template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
   template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
@@ -159,6 +168,7 @@ struct AlPair {
 
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
@@ -220,6 +230,25 @@ template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) * AlVal(b); }
+}
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
 }
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -323,6 +352,11 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -370,9 +404,6 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_b(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_c(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_d(auto acc);
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_e(auto acc);
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_f(auto acc);
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_g(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_clo_ir_core_a(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_clo_ir_opts_b(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_try_unwind_ir_opts(auto acc, auto ffi_p);
@@ -385,7 +416,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_a(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_b(auto acc);
-[[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_c(auto acc);
+[[nodiscard]] AlVal xa_air_m4b_tramp_clone_only_ir(auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_fpx_override(auto word, auto prefix, auto disabled, auto acc);
 [[nodiscard]] AlVal xa_air_m4b_tramp_detect_f16c(auto acc);
 [[nodiscard]] AlVal xa_ffi_cstr_leaf_tramp_try(auto d, auto flbl, auto fn_lbl_map, auto idx, auto td);
@@ -587,6 +618,38 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Shared profile + GC-stats epilogue for custom CLI and generic startup paths.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tramp_prof_gc_epi(auto gc_lbl, auto exit_lbl, auto acc) {
+  return xa_asm(
+    acc,
+    mov_rrip(int64_t{0}, "m4b_opt_profile"),
+    mov_rrip(int64_t{1}, "m4b_opt_profjson"),
+    or_rr(int64_t{0}, int64_t{1}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", gc_lbl),
+    mov_rr(int64_t{7}, int64_t{1}),
+    call("rt_print_profile"),
+    label(gc_lbl),
+    mov_rrip(int64_t{0}, "m4b_opt_gcstats"),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", exit_lbl),
+    call("m4b_print_gc_stats")
+  );
+}
+
+/// Emit a stderr string print (`rt_write_cstr(2, msg_lbl + 2)`).
+// local
+[[nodiscard]] AlVal xa_air_m4b_write_cstr_fd2(auto msg_lbl, auto acc) {
+  return xa_asm(
+    acc,
+    mov_ri(int64_t{7}, int64_t{2}),
+    lea_rip(int64_t{6}, msg_lbl),
+    add_ri(int64_t{6}, int64_t{2}),
+    call("rt_write_cstr")
+  );
+}
+
 /// Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
 [[nodiscard]] AlVal xa_air_m4b_tramp_start_custom_ir(auto acc) {
   return xa_asm(
@@ -596,18 +659,7 @@ inline std::string al_string_downcase(std::string s) {
     mov_rr(int64_t{2}, int64_t{4}),
     call("rt_call_clo"),
     mov_rr(int64_t{14}, int64_t{0}),
-    mov_rrip(int64_t{0}, "m4b_opt_profile"),
-    mov_rrip(int64_t{1}, "m4b_opt_profjson"),
-    or_rr(int64_t{0}, int64_t{1}),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_climain_gc"),
-    mov_rr(int64_t{7}, int64_t{1}),
-    call("rt_print_profile"),
-    label(".Lm4b_climain_gc"),
-    mov_rrip(int64_t{0}, "m4b_opt_gcstats"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_climain_exit"),
-    call("m4b_print_gc_stats"),
+    xa_air_m4b_tramp_prof_gc_epi(".Lm4b_climain_gc", ".Lm4b_climain_exit"),
     label(".Lm4b_climain_exit"),
     mov_ri(int64_t{7}, int64_t{0}),
     test_ri(int64_t{14}, int64_t{7}),
@@ -625,18 +677,7 @@ inline std::string al_string_downcase(std::string s) {
     label(".Lm4b_nocli"),
     call("rt_cli_validate_flags"),
     call("m4b_run_cli_call"),
-    mov_rrip(int64_t{0}, "m4b_opt_profile"),
-    mov_rrip(int64_t{1}, "m4b_opt_profjson"),
-    or_rr(int64_t{0}, int64_t{1}),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_nocli_gc"),
-    mov_rr(int64_t{7}, int64_t{1}),
-    call("rt_print_profile"),
-    label(".Lm4b_nocli_gc"),
-    mov_rrip(int64_t{0}, "m4b_opt_gcstats"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_exit0"),
-    call("m4b_print_gc_stats")
+    xa_air_m4b_tramp_prof_gc_epi(".Lm4b_nocli_gc", ".Lm4b_exit0")
   );
 }
 
@@ -845,26 +886,17 @@ inline std::string al_string_downcase(std::string s) {
     label("m4b_print_gc_stats"),
     push(int64_t{5}),
     mov_rr(int64_t{5}, int64_t{4}),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_gc_pfx"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_gc_pfx"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_rgs(int64_t{6}, int64_t{144}),
     mov_rgs(int64_t{0}, int64_t{152}),
     add_rr(int64_t{6}, int64_t{0}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_gc_peak"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_gc_peak"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_rgs(int64_t{6}, int64_t{168}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_gc_alloc"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_gc_alloc"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_rgs(int64_t{6}, int64_t{160}),
     mov_rr(int64_t{0}, int64_t{12}),
@@ -872,31 +904,19 @@ inline std::string al_string_downcase(std::string s) {
     sub_rr(int64_t{0}, int64_t{1}),
     add_rr(int64_t{6}, int64_t{0}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_gc_minor"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_gc_minor"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_rgs(int64_t{6}, int64_t{144}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_gc_major"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_gc_major"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_rgs(int64_t{6}, int64_t{152}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_gc_wswept"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_gc_wswept"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_rrip(int64_t{6}, "rt_weak_swept"),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_nl"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_nl"),
     pop(int64_t{5}),
     ret()
   );
@@ -962,19 +982,106 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Compare `argv[rbp-40]` against `flag-lbl` via `m4b_cstr_eq` and branch on `jcc-kind` to `target`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_cli_cmp(auto flag_lbl, auto jcc_kind, auto target, auto acc) {
+  return xa_asm(
+    acc,
+    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
+    mov_rrip(int64_t{9}, "rt_cli_argv"),
+    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
+    lea_rip(int64_t{6}, flag_lbl),
+    call("m4b_cstr_eq"),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc(jcc_kind, target)
+  );
+}
+
+/// Advance CLI loop index `[rbp-40]`, validate `< rt_cli_argc`, and load next `argv[i]` into `dst-reg`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_cli_next_arg(auto dst_reg, auto acc) {
+  return xa_asm(
+    acc,
+    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
+    add_ri(int64_t{1}, int64_t{1}),
+    mov_rrip(int64_t{8}, "rt_cli_argc"),
+    cmp_rr(int64_t{1}, int64_t{8}),
+    jcc("ge", ".Lm4b_cf_bad"),
+    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
+    mov_rrip(int64_t{9}, "rt_cli_argv"),
+    mov_rx64(dst_reg, int64_t{9}, int64_t{1})
+  );
+}
+
+/// Store immediate `rax=1` into each global option label in `opts`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_cli_set_opts(auto opts, auto acc) {
+  if (al_is_null(opts)) {
+    return acc;
+  } else {
+    return xa_air_m4b_cli_set_opts(al_tail(opts), xa_asm(acc, mov_ripr(al_head(opts), int64_t{0})));
+  }
+}
+
+/// Table-driven CLI flag matcher loop for `m4b_run_cli_call` (`str`, `cons`, and `bool` flag kinds).
+// local
+[[nodiscard]] AlVal xa_air_m4b_cli_flags_loop(auto specs, auto acc) {
+  if (al_is_null(specs)) {
+    return acc;
+  } else {
+    const auto sp = al_head(specs);
+    const auto kind = al_nth(int64_t{0}, sp);
+    const auto lbl = al_nth(int64_t{1}, sp);
+    const auto flag = al_nth(int64_t{2}, sp);
+    const auto nxt = al_nth(int64_t{3}, sp);
+    const auto a0 = al_if(al_is_null(lbl), [&]() { return acc; }, [&]() { return xa_asm(acc, label(lbl)); });
+    const auto a1 = xa_air_m4b_cli_cmp(flag, "e", nxt, a0);
+    const auto a2 = [&]() -> AlVal {
+      if (al_eq(kind, al_sym("str"))) {
+        return xa_asm(
+          a1,
+          xa_air_m4b_cli_next_arg(int64_t{0}),
+          mov_ripr(al_nth(int64_t{4}, sp), int64_t{0}),
+          jmp(".Lm4b_cf_nx")
+        );
+      } else if (al_eq(kind, al_sym("cons"))) {
+        return xa_asm(
+          a1,
+          xa_air_m4b_cli_next_arg(int64_t{7}),
+          call(al_nth(int64_t{4}, sp)),
+          mov_rr(int64_t{7}, int64_t{0}),
+          mov_rm(int64_t{6}, int64_t{5}, int64_t{-16}),
+          call("rt_b_cons"),
+          mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
+          jmp(".Lm4b_cf_nx")
+        );
+      } else {
+        return xa_asm(
+          xa_air_m4b_cli_set_opts(
+            al_nth(int64_t{4}, sp),
+            xa_asm(a1, mov_ri(int64_t{0}, int64_t{1}))
+          ),
+          jmp(".Lm4b_cf_nx")
+        );
+      }
+    }();
+    return xa_air_m4b_cli_flags_loop(al_tail(specs), a2);
+  }
+}
+
 /// Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 [[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
   [[maybe_unused]] const auto _x_th_2 = xa_air_m4b_tramp_cli_call_ir_a(_x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_air_m4b_tramp_cli_call_ir_b(_x_th_2);
   [[maybe_unused]] const auto _x_th_4 = xa_air_m4b_tramp_cli_call_ir_c(_x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_air_m4b_tramp_cli_call_ir_d(_x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = xa_air_m4b_tramp_cli_call_ir_e(_x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = xa_air_m4b_tramp_cli_call_ir_f(_x_th_6);
-  return xa_air_m4b_tramp_cli_call_ir_g(_x_th_7);
+  return xa_air_m4b_tramp_cli_call_ir_d(_x_th_4);
 }
 
-/// Segment A of `xa-air-m4b-tramp-cli-call-ir`: emits `m4b_run_cli_call`.
+/// Segment A of `xa-air-m4b-tramp-cli-call-ir`: loop header and `--call` / `--arg` / `--int-arg` / `--args` / `--bench`.
+/// Stack slots off rbp: -16 acc args list, -24 tmp parsed list, -32 result, -40 loop idx,
+/// -48 bench iters, -56 bench rem, -64 clo, -72 bench ms, -80 bench frac.
+// local
 [[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_a(auto acc) {
   return xa_asm(
     acc,
@@ -999,61 +1106,21 @@ inline std::string al_string_downcase(std::string s) {
     call("m4b_cstr_eq"),
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("ne", ".Lm4b_cf_dn"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_call"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_arg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_call_cstr", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_arg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_arg"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_intarg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    call("rt_w1s_str_from_cstr"),
-    mov_rr(int64_t{7}, int64_t{0}),
-    mov_rm(int64_t{6}, int64_t{5}, int64_t{-16}),
-    call("rt_b_cons"),
-    mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
+    xa_air_m4b_cli_flags_loop(
+      sexp(
+        sexp(al_sym("str"), nullptr, "m4b_fl_call", ".Lm4b_cf_arg", "m4b_opt_call_cstr"),
+        sexp(
+          al_sym("cons"),
+          ".Lm4b_cf_arg",
+          "m4b_fl_arg",
+          ".Lm4b_cf_intarg",
+          "rt_w1s_str_from_cstr"
+        )
+      )
+    ),
     label(".Lm4b_cf_intarg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_intarg"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_args"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
+    xa_air_m4b_cli_cmp("m4b_fl_intarg", "e", ".Lm4b_cf_args"),
+    xa_air_m4b_cli_next_arg(int64_t{7}),
     mov_mr(int64_t{5}, int64_t{-48}, int64_t{7}),
     call("m4b_cstr_len"),
     mov_rm(int64_t{7}, int64_t{5}, int64_t{-48}),
@@ -1063,30 +1130,10 @@ inline std::string al_string_downcase(std::string s) {
     mov_rm(int64_t{6}, int64_t{5}, int64_t{-16}),
     call("rt_b_cons"),
     mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
-    jmp(".Lm4b_cf_nx")
-  );
-}
-
-/// Segment B of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_args` .. `.Lm4b_cf_raw`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_b(auto acc) {
-  return xa_asm(
-    acc,
+    jmp(".Lm4b_cf_nx"),
     label(".Lm4b_cf_args"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_args"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_bench"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
+    xa_air_m4b_cli_cmp("m4b_fl_args", "e", ".Lm4b_cf_bench"),
+    xa_air_m4b_cli_next_arg(int64_t{7}),
     call("rt_w1s_str_from_cstr"),
     mov_rr(int64_t{7}, int64_t{0}),
     call("rt_b_parse_lisp"),
@@ -1107,21 +1154,8 @@ inline std::string al_string_downcase(std::string s) {
     mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
     jmp(".Lm4b_cfa_lp"),
     label(".Lm4b_cf_bench"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_bench"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_gcs"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
+    xa_air_m4b_cli_cmp("m4b_fl_bench", "e", ".Lm4b_cf_gcs"),
+    xa_air_m4b_cli_next_arg(int64_t{7}),
     mov_ri(int64_t{0}, int64_t{0}),
     mov_ri(int64_t{1}, int64_t{0}),
     label(".Lm4b_bn_lp"),
@@ -1143,360 +1177,141 @@ inline std::string al_string_downcase(std::string s) {
     cmp_ri(int64_t{1}, int64_t{0}),
     jcc("e", ".Lm4b_cf_bad"),
     mov_ripr("m4b_opt_bench", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_gcs"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_gcstats"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_raw"),
-    mov_ri(int64_t{0}, int64_t{1}),
-    mov_ripr("m4b_opt_gcstats", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_raw"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_raw"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_skipgc"),
-    mov_ri(int64_t{0}, int64_t{1}),
-    mov_ripr("m4b_opt_raw", int64_t{0}),
     jmp(".Lm4b_cf_nx")
   );
 }
 
-/// Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skipgc` .. `.Lm4b_cf_out`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_c(auto acc) {
+/// Segment B of `xa-air-m4b-tramp-cli-call-ir`: table-driven boolean, file-arg, output, and REPL CLI flags.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_b(auto acc) {
   return xa_asm(
     acc,
+    xa_air_m4b_cli_flags_loop(
+      sexp(
+        sexp(
+          al_sym("bool"),
+          ".Lm4b_cf_gcs",
+          "m4b_fl_gcstats",
+          ".Lm4b_cf_raw",
+          sexp("m4b_opt_gcstats")
+        ),
+        sexp(
+          al_sym("bool"),
+          ".Lm4b_cf_raw",
+          "m4b_fl_raw",
+          ".Lm4b_cf_skipgc",
+          sexp("m4b_opt_raw")
+        )
+      )
+    ),
     label(".Lm4b_cf_skipgc"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_filearg"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("ne", ".Lm4b_cf_do_filearg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_filearg2"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_alnfilearg"),
+    xa_air_m4b_cli_cmp("m4b_fl_filearg", "ne", ".Lm4b_cf_do_filearg"),
+    xa_air_m4b_cli_cmp("m4b_fl_filearg2", "e", ".Lm4b_cf_alnfilearg"),
     label(".Lm4b_cf_do_filearg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
+    xa_air_m4b_cli_next_arg(int64_t{7}),
     call("rt_cli_file_arg"),
     mov_rr(int64_t{7}, int64_t{0}),
     mov_rm(int64_t{6}, int64_t{5}, int64_t{-16}),
     call("rt_b_cons"),
     mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
     jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_alnfilearg"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_alnfilearg"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_alnmanifest"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    call("rt_cli_aln_file_arg"),
-    mov_rr(int64_t{7}, int64_t{0}),
-    mov_rm(int64_t{6}, int64_t{5}, int64_t{-16}),
-    call("rt_b_cons"),
-    mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_alnmanifest"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_alnmanifest"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_out"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    call("rt_cli_aln_manifest"),
-    mov_rr(int64_t{7}, int64_t{0}),
-    mov_rm(int64_t{6}, int64_t{5}, int64_t{-16}),
-    call("rt_b_cons"),
-    mov_mr(int64_t{5}, int64_t{-16}, int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_out"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_out"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_outelf"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_out_cstr", int64_t{0}),
-    jmp(".Lm4b_cf_nx")
+    xa_air_m4b_cli_flags_loop(
+      sexp(
+        sexp(
+          al_sym("cons"),
+          ".Lm4b_cf_alnfilearg",
+          "m4b_fl_alnfilearg",
+          ".Lm4b_cf_alnmanifest",
+          "rt_cli_aln_file_arg"
+        ),
+        sexp(
+          al_sym("cons"),
+          ".Lm4b_cf_alnmanifest",
+          "m4b_fl_alnmanifest",
+          ".Lm4b_cf_out",
+          "rt_cli_aln_manifest"
+        ),
+        sexp(al_sym("str"), ".Lm4b_cf_out", "m4b_fl_out", ".Lm4b_cf_outelf", "m4b_opt_out_cstr"),
+        sexp(
+          al_sym("str"),
+          ".Lm4b_cf_outelf",
+          "m4b_fl_outelf",
+          ".Lm4b_cf_outelfhex",
+          "m4b_opt_outelf_cstr"
+        ),
+        sexp(
+          al_sym("str"),
+          ".Lm4b_cf_outelfhex",
+          "m4b_fl_outelfhex",
+          ".Lm4b_cf_jitaln",
+          "m4b_opt_outelfhex_cstr"
+        ),
+        sexp(
+          al_sym("str"),
+          ".Lm4b_cf_jitaln",
+          "m4b_fl_jitaln",
+          ".Lm4b_cf_prof",
+          "m4b_opt_jit_cstr"
+        ),
+        sexp(
+          al_sym("bool"),
+          ".Lm4b_cf_prof",
+          "m4b_fl_profile",
+          ".Lm4b_cf_profj",
+          sexp("m4b_opt_profile")
+        ),
+        sexp(
+          al_sym("bool"),
+          ".Lm4b_cf_profj",
+          "m4b_fl_profjson",
+          ".Lm4b_cf_fmtp",
+          sexp("m4b_opt_profile", "m4b_opt_profjson")
+        ),
+        sexp(
+          al_sym("bool"),
+          ".Lm4b_cf_fmtp",
+          "m4b_fl_fmtprog",
+          ".Lm4b_cf_compd",
+          sexp("m4b_opt_fmtprog")
+        ),
+        sexp(
+          al_sym("bool"),
+          ".Lm4b_cf_compd",
+          "m4b_fl_compd",
+          ".Lm4b_cf_rinit",
+          sexp("m4b_opt_compd")
+        ),
+        sexp(al_sym("str"), ".Lm4b_cf_rinit", "m4b_fl_rinit", ".Lm4b_cf_rstep", "m4b_opt_rinit"),
+        sexp(
+          al_sym("str"),
+          ".Lm4b_cf_rstep",
+          "m4b_fl_rstep",
+          ".Lm4b_cf_rreply",
+          "m4b_opt_rstep"
+        ),
+        sexp(
+          al_sym("str"),
+          ".Lm4b_cf_rreply",
+          "m4b_fl_rreply",
+          ".Lm4b_cf_tsep",
+          "m4b_opt_rreply"
+        ),
+        sexp(al_sym("str"), ".Lm4b_cf_tsep", "m4b_fl_tsep", ".Lm4b_cf_sfile", "m4b_opt_tsep"),
+        sexp(al_sym("str"), ".Lm4b_cf_sfile", "m4b_fl_sfile", ".Lm4b_cf_skgc2", "m4b_opt_sfile")
+      )
+    )
   );
 }
 
-/// Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_outelf` .. `.Lm4b_cf_fmtp`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_d(auto acc) {
-  return xa_asm(
-    acc,
-    label(".Lm4b_cf_outelf"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_outelf"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_outelfhex"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_outelf_cstr", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_outelfhex"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_outelfhex"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_jitaln"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_outelfhex_cstr", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_jitaln"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_jitaln"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_prof"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_jit_cstr", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_prof"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_profile"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_profj"),
-    mov_ri(int64_t{0}, int64_t{1}),
-    mov_ripr("m4b_opt_profile", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_profj"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_profjson"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_fmtp"),
-    mov_ri(int64_t{0}, int64_t{1}),
-    mov_ripr("m4b_opt_profile", int64_t{0}),
-    mov_ripr("m4b_opt_profjson", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_fmtp"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_fmtprog"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_compd"),
-    mov_ri(int64_t{0}, int64_t{1}),
-    mov_ripr("m4b_opt_fmtprog", int64_t{0}),
-    jmp(".Lm4b_cf_nx")
-  );
-}
-
-/// Segment E of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_compd` .. `.Lm4b_cf_sfile`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_e(auto acc) {
-  return xa_asm(
-    acc,
-    label(".Lm4b_cf_compd"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_compd"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_rinit"),
-    mov_ri(int64_t{0}, int64_t{1}),
-    mov_ripr("m4b_opt_compd", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_rinit"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_rinit"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_rstep"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_rinit", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_rstep"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_rstep"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_rreply"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_rstep", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_rreply"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_rreply"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_tsep"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_rreply", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_tsep"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_tsep"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_sfile"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_tsep", int64_t{0}),
-    jmp(".Lm4b_cf_nx"),
-    label(".Lm4b_cf_sfile"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_sfile"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_skgc2"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    add_ri(int64_t{1}, int64_t{1}),
-    mov_rrip(int64_t{8}, "rt_cli_argc"),
-    cmp_rr(int64_t{1}, int64_t{8}),
-    jcc("ge", ".Lm4b_cf_bad"),
-    mov_mr(int64_t{5}, int64_t{-40}, int64_t{1}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{0}, int64_t{9}, int64_t{1}),
-    mov_ripr("m4b_opt_sfile", int64_t{0}),
-    jmp(".Lm4b_cf_nx")
-  );
-}
-
-/// Segment F of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_f(auto acc) {
+/// Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
+// local
+[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_c(auto acc) {
   return xa_asm(
     acc,
     label(".Lm4b_cf_skgc2"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_gcsize"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("ne", ".Lm4b_cf_sk1"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_gcthresh"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("ne", ".Lm4b_cf_sk1"),
-    mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
-    mov_rrip(int64_t{9}, "rt_cli_argv"),
-    mov_rx64(int64_t{7}, int64_t{9}, int64_t{1}),
-    lea_rip(int64_t{6}, "m4b_fl_gcs"),
-    call("m4b_cstr_eq"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lm4b_cf_nx"),
+    xa_air_m4b_cli_cmp("m4b_fl_gcsize", "ne", ".Lm4b_cf_sk1"),
+    xa_air_m4b_cli_cmp("m4b_fl_gcthresh", "ne", ".Lm4b_cf_sk1"),
+    xa_air_m4b_cli_cmp("m4b_fl_gcs", "e", ".Lm4b_cf_nx"),
     label(".Lm4b_cf_sk1"),
     mov_rm(int64_t{1}, int64_t{5}, int64_t{-40}),
     add_ri(int64_t{1}, int64_t{1}),
@@ -1563,8 +1378,9 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Segment G of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_g(auto acc) {
+/// Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
+// local
+[[nodiscard]] AlVal xa_air_m4b_tramp_cli_call_ir_d(auto acc) {
   return xa_asm(
     acc,
     label(".Lm4b_rc_hi"),
@@ -1615,24 +1431,15 @@ inline std::string al_string_downcase(std::string s) {
     div_r(int64_t{1}),
     mov_mr(int64_t{5}, int64_t{-72}, int64_t{0}),
     mov_mr(int64_t{5}, int64_t{-80}, int64_t{2}),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_bench_pfx"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_bench_pfx"),
     mov_rm(int64_t{6}, int64_t{5}, int64_t{-72}),
     mov_ri(int64_t{7}, int64_t{2}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_dot"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_dot"),
     mov_rm(int64_t{6}, int64_t{5}, int64_t{-80}),
     mov_ri(int64_t{7}, int64_t{2}),
     call("m4b_write_u64"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_nl"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_nl"),
     label(".Lm4b_rc_out"),
     mov_rm(int64_t{7}, int64_t{5}, int64_t{-32}),
     mov_rrip(int64_t{6}, "m4b_opt_fmtprog"),
@@ -1653,10 +1460,7 @@ inline std::string al_string_downcase(std::string s) {
     pop(int64_t{5}),
     ret(),
     label(".Lm4b_cf_bad"),
-    mov_ri(int64_t{7}, int64_t{2}),
-    lea_rip(int64_t{6}, "m4b_msg_bad_cli"),
-    add_ri(int64_t{6}, int64_t{2}),
-    call("rt_write_cstr"),
+    xa_air_m4b_write_cstr_fd2("m4b_msg_bad_cli"),
     mov_ri(int64_t{7}, int64_t{2}),
     mov_ri(int64_t{0}, int64_t{231}),
     syscall()
@@ -1919,6 +1723,135 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Save a list of `(tc-off . fp-off)` TC slots onto `[rbp + fp-off]` via scratch `reg`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tc_save_loop(auto reg, auto pairs, auto acc) {
+  if (al_is_null(pairs)) {
+    return acc;
+  } else {
+    const auto p = al_head(pairs);
+    return xa_air_m4b_tc_save_loop(
+      reg,
+      al_tail(pairs),
+      xa_asm(acc, mov_rgs(reg, al_head(p)), mov_mr(int64_t{5}, al_tail(p), reg))
+    );
+  }
+}
+
+/// Restore a list of `(tc-off . fp-off)` TC slots from `[rbp + fp-off]` via scratch `reg`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tc_restore_loop(auto reg, auto pairs, auto acc) {
+  if (al_is_null(pairs)) {
+    return acc;
+  } else {
+    const auto p = al_head(pairs);
+    return xa_air_m4b_tc_restore_loop(
+      reg,
+      al_tail(pairs),
+      xa_asm(acc, mov_rm(reg, int64_t{5}, al_tail(p)), mov_gsr(al_head(p), reg))
+    );
+  }
+}
+
+/// TC-offset/frame-offset pairs saved and restored by `rt_b_xa_try` / `rt_try_catch`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_try_tc_pairs(auto with_adepth) {
+  return al_append(al_append(sexp(
+    al_cons(int64_t{320}, int64_t{-56}),
+    al_cons(int64_t{344}, int64_t{-64}),
+    al_cons(int64_t{352}, int64_t{-72}),
+    al_cons(int64_t{360}, int64_t{-80}),
+    al_cons(int64_t{376}, int64_t{-88}),
+    al_cons(int64_t{384}, int64_t{-96}),
+    al_cons(int64_t{392}, int64_t{-104}),
+    al_cons(int64_t{208}, int64_t{-112}),
+    al_cons(int64_t{224}, int64_t{-120}),
+    al_cons(int64_t{504}, int64_t{-128})
+  ), al_if(al_truthy(with_adepth), [&]() { return sexp(al_cons(int64_t{65496}, int64_t{-136})); }, [&]() { return nullptr; })), sexp(
+    al_cons(int64_t{496}, int64_t{-144}),
+    al_cons(int64_t{63400}, int64_t{-152}),
+    al_cons(int64_t{65528}, int64_t{-160}),
+    al_cons(int64_t{69696}, int64_t{-168}),
+    al_cons(int64_t{63408}, int64_t{-176}),
+    al_cons(int64_t{69656}, int64_t{-184}),
+    al_cons(int64_t{69664}, int64_t{-192}),
+    al_cons(int64_t{69672}, int64_t{-200}),
+    al_cons(int64_t{69680}, int64_t{-208}),
+    al_cons(int64_t{69688}, int64_t{-216})
+  ));
+}
+
+/// TC-offset/frame-offset pairs saved and restored by `rt_jit_invoke_tramp` / `rt_sb_catch`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_jit_tc_pairs(auto with_extra) {
+  return al_append(al_append(sexp(
+    al_cons(int64_t{320}, int64_t{-112}),
+    al_cons(int64_t{344}, int64_t{-120}),
+    al_cons(int64_t{352}, int64_t{-128}),
+    al_cons(int64_t{360}, int64_t{-136}),
+    al_cons(int64_t{376}, int64_t{-144}),
+    al_cons(int64_t{384}, int64_t{-152}),
+    al_cons(int64_t{392}, int64_t{-160}),
+    al_cons(int64_t{208}, int64_t{-168}),
+    al_cons(int64_t{224}, int64_t{-176}),
+    al_cons(int64_t{496}, int64_t{-184}),
+    al_cons(int64_t{504}, int64_t{-192})
+  ), [&]() -> AlVal {
+    if (al_truthy(with_extra)) {
+      return sexp(
+        al_cons(int64_t{65496}, int64_t{-200}),
+        al_cons(int64_t{408}, int64_t{-208}),
+        al_cons(int64_t{416}, int64_t{-216}),
+        al_cons(int64_t{424}, int64_t{-224})
+      );
+    } else {
+      return nullptr;
+    }
+  }()), sexp(al_cons(int64_t{368}, int64_t{-232})));
+}
+
+/// Emit `rt_m4b_ur_arena_r15(rdi=val, r9=catch_frame)`: rt_arena_unwind_to(frame rbp, frame) on a 16-aligned stack,
+/// preserving rdi and r9; rbp-framed so the Win64 unwinder never depends on the dynamic `and rsp, -16`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_ur_arena_r15_onto(auto acc) {
+  return xa_asm(
+    acc,
+    label("rt_m4b_ur_arena_r15"),
+    push(int64_t{5}),
+    mov_rr(int64_t{5}, int64_t{4}),
+    push(int64_t{7}),
+    push(int64_t{9}),
+    and_ri(int64_t{4}, int64_t{-16}),
+    mov_rm(int64_t{7}, int64_t{9}, int64_t{8}),
+    mov_rr(int64_t{6}, int64_t{9}),
+    call("rt_arena_unwind_to"),
+    lea_rm(int64_t{4}, int64_t{5}, int64_t{-16}),
+    pop(int64_t{9}),
+    pop(int64_t{7}),
+    pop(int64_t{5}),
+    ret()
+  );
+}
+
+/// Emit `rt_sb_longjmp(rdi=msg)` honoring `tc-r15-p` (never clobbering r15 under tc-r15).
+// local
+[[nodiscard]] AlVal xa_air_m4b_tramp_sblj_onto(auto tc_r15_p, auto acc) {
+  const auto a1 = xa_asm(
+    acc,
+    label("rt_sb_longjmp"),
+    mov_rr(int64_t{0}, int64_t{7}),
+    mov_rgs(int64_t{5}, int64_t{344}),
+    mov_rgs(int64_t{4}, int64_t{352}),
+    mov_rgs(int64_t{3}, int64_t{376}),
+    mov_rgs(int64_t{14}, int64_t{384})
+  );
+  return xa_asm(
+    al_if(al_truthy(tc_r15_p), [&]() { return a1; }, [&]() { return xa_asm(a1, mov_rgs(int64_t{15}, int64_t{392})); }),
+    mov_rgs(int64_t{11}, int64_t{360}),
+    jmp_r(int64_t{11})
+  );
+}
+
 /// Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 [[nodiscard]] AlVal xa_air_m4b_tramp_try_unwind_ir(auto acc) {
   return xa_air_m4b_tramp_try_unwind_ir_opts(acc, nullptr);
@@ -2037,48 +1970,7 @@ inline std::string al_string_downcase(std::string s) {
     push(int64_t{7}),
     push_i(int64_t{7}),
     sub_ri(int64_t{4}, int64_t{176}),
-    mov_rgs(int64_t{8}, int64_t{320}),
-    mov_mr(int64_t{5}, int64_t{-56}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{344}),
-    mov_mr(int64_t{5}, int64_t{-64}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{352}),
-    mov_mr(int64_t{5}, int64_t{-72}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{360}),
-    mov_mr(int64_t{5}, int64_t{-80}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{376}),
-    mov_mr(int64_t{5}, int64_t{-88}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{384}),
-    mov_mr(int64_t{5}, int64_t{-96}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{392}),
-    mov_mr(int64_t{5}, int64_t{-104}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{208}),
-    mov_mr(int64_t{5}, int64_t{-112}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{224}),
-    mov_mr(int64_t{5}, int64_t{-120}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{504}),
-    mov_mr(int64_t{5}, int64_t{-128}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{65496}),
-    mov_mr(int64_t{5}, int64_t{-136}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{496}),
-    mov_mr(int64_t{5}, int64_t{-144}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{63400}),
-    mov_mr(int64_t{5}, int64_t{-152}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{65528}),
-    mov_mr(int64_t{5}, int64_t{-160}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{69696}),
-    mov_mr(int64_t{5}, int64_t{-168}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{63408}),
-    mov_mr(int64_t{5}, int64_t{-176}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{69656}),
-    mov_mr(int64_t{5}, int64_t{-184}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{69664}),
-    mov_mr(int64_t{5}, int64_t{-192}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{69672}),
-    mov_mr(int64_t{5}, int64_t{-200}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{69680}),
-    mov_mr(int64_t{5}, int64_t{-208}, int64_t{8}),
-    mov_rgs(int64_t{8}, int64_t{69688}),
-    mov_mr(int64_t{5}, int64_t{-216}, int64_t{8})
+    xa_air_m4b_tc_save_loop(int64_t{8}, xa_air_m4b_try_tc_pairs(true))
   );
 }
 
@@ -2098,6 +1990,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
 /// rt_try_catch TC restore.
 [[nodiscard]] AlVal xa_air_m4b_tramp_try_ir_b(auto acc) {
+  const auto rpairs = xa_air_m4b_try_tc_pairs(nullptr);
   return xa_asm(
     acc,
     call("rt_catch_barrier"),
@@ -2138,46 +2031,7 @@ inline std::string al_string_downcase(std::string s) {
     mov_rr(int64_t{2}, int64_t{4}),
     call("rt_call_clo"),
     mov_mr(int64_t{5}, int64_t{-40}, int64_t{0}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-56}),
-    mov_gsr(int64_t{320}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-64}),
-    mov_gsr(int64_t{344}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-72}),
-    mov_gsr(int64_t{352}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-80}),
-    mov_gsr(int64_t{360}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-88}),
-    mov_gsr(int64_t{376}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-96}),
-    mov_gsr(int64_t{384}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-104}),
-    mov_gsr(int64_t{392}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-112}),
-    mov_gsr(int64_t{208}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-120}),
-    mov_gsr(int64_t{224}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-128}),
-    mov_gsr(int64_t{504}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-144}),
-    mov_gsr(int64_t{496}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-152}),
-    mov_gsr(int64_t{63400}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-160}),
-    mov_gsr(int64_t{65528}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-168}),
-    mov_gsr(int64_t{69696}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-176}),
-    mov_gsr(int64_t{63408}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-184}),
-    mov_gsr(int64_t{69656}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-192}),
-    mov_gsr(int64_t{69664}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-200}),
-    mov_gsr(int64_t{69672}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-208}),
-    mov_gsr(int64_t{69680}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-216}),
-    mov_gsr(int64_t{69688}, int64_t{8}),
+    xa_air_m4b_tc_restore_loop(int64_t{8}, rpairs),
     mov_ri(int64_t{8}, int64_t{0}),
     mov_gsr(int64_t{200}, int64_t{8}),
     lea_rip(int64_t{7}, "m4b_str_ok_raw"),
@@ -2190,46 +2044,7 @@ inline std::string al_string_downcase(std::string s) {
     mov_rm(int64_t{14}, int64_t{5}, int64_t{-24}),
     mov_rm(int64_t{15}, int64_t{5}, int64_t{-32}),
     mov_mr(int64_t{5}, int64_t{-40}, int64_t{0}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-56}),
-    mov_gsr(int64_t{320}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-64}),
-    mov_gsr(int64_t{344}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-72}),
-    mov_gsr(int64_t{352}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-80}),
-    mov_gsr(int64_t{360}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-88}),
-    mov_gsr(int64_t{376}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-96}),
-    mov_gsr(int64_t{384}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-104}),
-    mov_gsr(int64_t{392}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-112}),
-    mov_gsr(int64_t{208}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-120}),
-    mov_gsr(int64_t{224}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-128}),
-    mov_gsr(int64_t{504}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-144}),
-    mov_gsr(int64_t{496}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-152}),
-    mov_gsr(int64_t{63400}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-160}),
-    mov_gsr(int64_t{65528}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-168}),
-    mov_gsr(int64_t{69696}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-176}),
-    mov_gsr(int64_t{63408}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-184}),
-    mov_gsr(int64_t{69656}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-192}),
-    mov_gsr(int64_t{69664}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-200}),
-    mov_gsr(int64_t{69672}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-208}),
-    mov_gsr(int64_t{69680}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-216}),
-    mov_gsr(int64_t{69688}, int64_t{8}),
+    xa_air_m4b_tc_restore_loop(int64_t{8}, rpairs),
     mov_ri(int64_t{8}, int64_t{0}),
     mov_gsr(int64_t{200}, int64_t{8})
   );
@@ -2342,54 +2157,24 @@ inline std::string al_string_downcase(std::string s) {
     nullptr
   ));
   if (al_truthy(tc_r15_p)) {
-    return xa_asm(
-      xa_rev_prepend(xa_air_m4b_patch_r15_try_loop(fwd, nullptr), acc),
-      label("rt_m4b_ur_arena_r15"),
-      push(int64_t{5}),
-      mov_rr(int64_t{5}, int64_t{4}),
-      push(int64_t{7}),
-      push(int64_t{9}),
-      and_ri(int64_t{4}, int64_t{-16}),
-      mov_rm(int64_t{7}, int64_t{9}, int64_t{8}),
-      mov_rr(int64_t{6}, int64_t{9}),
-      call("rt_arena_unwind_to"),
-      lea_rm(int64_t{4}, int64_t{5}, int64_t{-16}),
-      pop(int64_t{9}),
-      pop(int64_t{7}),
-      pop(int64_t{5}),
-      ret()
-    );
+    return xa_air_m4b_ur_arena_r15_onto(xa_rev_prepend(xa_air_m4b_patch_r15_try_loop(fwd, nullptr), acc));
   } else {
     return xa_rev_prepend(fwd, acc);
   }
 }
 
-/// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
-/// selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
+/// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets);
+/// ffi-p selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
 [[nodiscard]] AlVal xa_air_m4b_tramp_try_unwind_ir_td(auto acc, auto tc_r15_p, auto ffi_p) {
   if (al_truthy(tc_r15_p)) {
-    return xa_asm(
+    return xa_air_m4b_ur_arena_r15_onto(
       xa_rev_prepend(
         xa_air_m4b_patch_r15_try_loop(
           al_reverse(xa_air_m4b_tramp_try_unwind_ir_opts(nullptr, ffi_p)),
           nullptr
         ),
         acc
-      ),
-      label("rt_m4b_ur_arena_r15"),
-      push(int64_t{5}),
-      mov_rr(int64_t{5}, int64_t{4}),
-      push(int64_t{7}),
-      push(int64_t{9}),
-      and_ri(int64_t{4}, int64_t{-16}),
-      mov_rm(int64_t{7}, int64_t{9}, int64_t{8}),
-      mov_rr(int64_t{6}, int64_t{9}),
-      call("rt_arena_unwind_to"),
-      lea_rm(int64_t{4}, int64_t{5}, int64_t{-16}),
-      pop(int64_t{9}),
-      pop(int64_t{7}),
-      pop(int64_t{5}),
-      ret()
+      )
     );
   } else {
     return xa_air_m4b_tramp_try_unwind_ir_opts(acc, ffi_p);
@@ -2407,14 +2192,7 @@ inline std::string al_string_downcase(std::string s) {
       label("rt_clone_thread"),
       mov_ri(int64_t{0}, int64_t{-38}),
       ret(),
-      label("rt_sb_longjmp"),
-      mov_rr(int64_t{0}, int64_t{7}),
-      mov_rgs(int64_t{5}, int64_t{344}),
-      mov_rgs(int64_t{4}, int64_t{352}),
-      mov_rgs(int64_t{3}, int64_t{376}),
-      mov_rgs(int64_t{14}, int64_t{384}),
-      mov_rgs(int64_t{11}, int64_t{360}),
-      jmp_r(int64_t{11}),
+      xa_air_m4b_tramp_sblj_onto(true),
       label("rt_jit_invoke_tramp"),
       cmp_ri(int64_t{1}, int64_t{0}),
       jcc("ne", ".Lm4b_jit_r15_deny"),
@@ -2432,6 +2210,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+/// Under tc-r15 (Win64/Android), !jit is denied and r15 is never touched.
 [[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_opts(auto acc, auto tc_r15_p) {
   if (al_truthy(tc_r15_p)) {
     return xa_asm(
@@ -2439,14 +2218,7 @@ inline std::string al_string_downcase(std::string s) {
       label("rt_clone_thread"),
       mov_ri(int64_t{0}, int64_t{-38}),
       ret(),
-      label("rt_sb_longjmp"),
-      mov_rr(int64_t{0}, int64_t{7}),
-      mov_rgs(int64_t{5}, int64_t{344}),
-      mov_rgs(int64_t{4}, int64_t{352}),
-      mov_rgs(int64_t{3}, int64_t{376}),
-      mov_rgs(int64_t{14}, int64_t{384}),
-      mov_rgs(int64_t{11}, int64_t{360}),
-      jmp_r(int64_t{11}),
+      xa_air_m4b_tramp_sblj_onto(true),
       label("rt_jit_invoke_tramp"),
       mov_ri(int64_t{0}, int64_t{7}),
       ret()
@@ -2459,77 +2231,18 @@ inline std::string al_string_downcase(std::string s) {
 /// Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 [[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
-  [[maybe_unused]] const auto _x_th_2 = xa_air_m4b_tramp_par_sb_ir_a(_x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_air_m4b_tramp_par_sb_ir_b(_x_th_2);
-  return xa_air_m4b_tramp_par_sb_ir_c(_x_th_3);
+  [[maybe_unused]] const auto _x_th_2 = xa_air_m4b_tramp_clone_only_ir(_x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_air_m4b_tramp_sblj_onto(nullptr, _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_air_m4b_tramp_par_sb_ir_a(_x_th_3);
+  return xa_air_m4b_tramp_par_sb_ir_b(_x_th_4);
 }
 
-/// Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_clone_thread`, `rt_sb_longjmp`, `rt_jit_invoke_tramp`.
+/// Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_jit_invoke_tramp` entry, TC saves, sandbox setup, and invocation.
+/// ABI: rt_jit_invoke_tramp(rdi=entry, rsi=argc, rdx=argv_i, rcx=sb_mode, r8=fuel, r9=mem, gs:[512]=caps).
+// local
 [[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_a(auto acc) {
   return xa_asm(
     acc,
-    label("rt_clone_thread"),
-    and_ri(int64_t{2}, int64_t{-16}),
-    sub_ri(int64_t{2}, int64_t{32}),
-    mov_mr(int64_t{2}, int64_t{0}, int64_t{7}),
-    mov_mr(int64_t{2}, int64_t{8}, int64_t{6}),
-    mov_mr(int64_t{2}, int64_t{16}, int64_t{1}),
-    mov_ri(int64_t{0}, int64_t{0}),
-    mov_mr(int64_t{2}, int64_t{24}, int64_t{0}),
-    mov_ri(int64_t{7}, int64_t{331520}),
-    mov_rr(int64_t{6}, int64_t{2}),
-    mov_ri(int64_t{2}, int64_t{0}),
-    mov_ri(int64_t{10}, int64_t{0}),
-    mov_ri(int64_t{8}, int64_t{0}),
-    mov_ri(int64_t{0}, int64_t{56}),
-    syscall(),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("ne", ".Lm4b_ct_parent"),
-    mov_rm(int64_t{14}, int64_t{4}, int64_t{0}),
-    mov_rm(int64_t{15}, int64_t{4}, int64_t{8}),
-    mov_rm(int64_t{3}, int64_t{4}, int64_t{16}),
-    add_ri(int64_t{4}, int64_t{32}),
-    mov_ri(int64_t{7}, int64_t{4097}),
-    mov_rr(int64_t{6}, int64_t{3}),
-    mov_ri(int64_t{0}, int64_t{158}),
-    syscall(),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("l", ".Lm4b_ct_fail"),
-    mov_gsr(int64_t{0}, int64_t{3}),
-    mov_ri(int64_t{5}, int64_t{0}),
-    mov_rgs(int64_t{12}, int64_t{16}),
-    mov_rgs(int64_t{13}, int64_t{24}),
-    mov_rgs(int64_t{0}, int64_t{504}),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("ne", ".Lm4b_ct_slok"),
-    mov_rr(int64_t{0}, int64_t{4}),
-    sub_ri(int64_t{0}, int64_t{262144}),
-    mov_gsr(int64_t{504}, int64_t{0}),
-    label(".Lm4b_ct_slok"),
-    mov_rr(int64_t{0}, int64_t{14}),
-    mov_rr(int64_t{7}, int64_t{15}),
-    mov_ri(int64_t{3}, int64_t{7}),
-    mov_ri(int64_t{14}, int64_t{7}),
-    mov_ri(int64_t{15}, int64_t{7}),
-    call_r(int64_t{0}),
-    xor_rr(int64_t{7}, int64_t{7}),
-    mov_ri(int64_t{0}, int64_t{60}),
-    syscall(),
-    label(".Lm4b_ct_fail"),
-    mov_ri(int64_t{7}, int64_t{1}),
-    mov_ri(int64_t{0}, int64_t{60}),
-    syscall(),
-    label(".Lm4b_ct_parent"),
-    ret(),
-    label("rt_sb_longjmp"),
-    mov_rr(int64_t{0}, int64_t{7}),
-    mov_rgs(int64_t{5}, int64_t{344}),
-    mov_rgs(int64_t{4}, int64_t{352}),
-    mov_rgs(int64_t{3}, int64_t{376}),
-    mov_rgs(int64_t{14}, int64_t{384}),
-    mov_rgs(int64_t{15}, int64_t{392}),
-    mov_rgs(int64_t{11}, int64_t{360}),
-    jmp_r(int64_t{11}),
     label("rt_jit_invoke_tramp"),
     mov_rgs(int64_t{10}, int64_t{512}),
     mov_ri(int64_t{0}, int64_t{0}),
@@ -2558,45 +2271,7 @@ inline std::string al_string_downcase(std::string s) {
     mov_mr(int64_t{5}, int64_t{-88}, int64_t{8}),
     mov_mr(int64_t{5}, int64_t{-96}, int64_t{9}),
     mov_mr(int64_t{5}, int64_t{-104}, int64_t{10}),
-    mov_rgs(int64_t{11}, int64_t{320}),
-    mov_mr(int64_t{5}, int64_t{-112}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{344}),
-    mov_mr(int64_t{5}, int64_t{-120}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{352})
-  );
-}
-
-/// Segment B of `xa-air-m4b-tramp-par-sb-ir`: continues `rt_jit_invoke_tramp` (`.Lm4b_jit_stk` .. `.Lm4b_jit_invoke`).
-[[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_b(auto acc) {
-  return xa_asm(
-    acc,
-    mov_mr(int64_t{5}, int64_t{-128}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{360}),
-    mov_mr(int64_t{5}, int64_t{-136}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{376}),
-    mov_mr(int64_t{5}, int64_t{-144}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{384}),
-    mov_mr(int64_t{5}, int64_t{-152}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{392}),
-    mov_mr(int64_t{5}, int64_t{-160}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{208}),
-    mov_mr(int64_t{5}, int64_t{-168}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{224}),
-    mov_mr(int64_t{5}, int64_t{-176}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{496}),
-    mov_mr(int64_t{5}, int64_t{-184}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{504}),
-    mov_mr(int64_t{5}, int64_t{-192}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{65496}),
-    mov_mr(int64_t{5}, int64_t{-200}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{408}),
-    mov_mr(int64_t{5}, int64_t{-208}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{416}),
-    mov_mr(int64_t{5}, int64_t{-216}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{424}),
-    mov_mr(int64_t{5}, int64_t{-224}, int64_t{11}),
-    mov_rgs(int64_t{11}, int64_t{368}),
-    mov_mr(int64_t{5}, int64_t{-232}, int64_t{11}),
+    xa_air_m4b_tc_save_loop(int64_t{11}, xa_air_m4b_jit_tc_pairs(true)),
     call("rt_catch_barrier"),
     mov_gsr(int64_t{344}, int64_t{5}),
     mov_gsr(int64_t{352}, int64_t{4}),
@@ -2666,35 +2341,14 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Segment C of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
-[[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_c(auto acc) {
+/// Segment B of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tramp_par_sb_ir_b(auto acc) {
+  const auto rpairs = xa_air_m4b_jit_tc_pairs(nullptr);
   return xa_asm(
     acc,
     label(".Lm4b_jit_rst"),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-112}),
-    mov_gsr(int64_t{320}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-120}),
-    mov_gsr(int64_t{344}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-128}),
-    mov_gsr(int64_t{352}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-136}),
-    mov_gsr(int64_t{360}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-144}),
-    mov_gsr(int64_t{376}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-152}),
-    mov_gsr(int64_t{384}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-160}),
-    mov_gsr(int64_t{392}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-168}),
-    mov_gsr(int64_t{208}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-176}),
-    mov_gsr(int64_t{224}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-184}),
-    mov_gsr(int64_t{496}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-192}),
-    mov_gsr(int64_t{504}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-232}),
-    mov_gsr(int64_t{368}, int64_t{8}),
+    xa_air_m4b_tc_restore_loop(int64_t{8}, rpairs),
     mov_ri(int64_t{8}, int64_t{0}),
     mov_gsr(int64_t{200}, int64_t{8}),
     mov_rgs(int64_t{0}, int64_t{65496}),
@@ -2723,30 +2377,7 @@ inline std::string al_string_downcase(std::string s) {
     jcc("e", ".Lm4b_jcat_rst"),
     mov_rr(int64_t{13}, int64_t{0}),
     label(".Lm4b_jcat_rst"),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-112}),
-    mov_gsr(int64_t{320}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-120}),
-    mov_gsr(int64_t{344}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-128}),
-    mov_gsr(int64_t{352}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-136}),
-    mov_gsr(int64_t{360}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-144}),
-    mov_gsr(int64_t{376}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-152}),
-    mov_gsr(int64_t{384}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-160}),
-    mov_gsr(int64_t{392}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-168}),
-    mov_gsr(int64_t{208}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-176}),
-    mov_gsr(int64_t{224}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-184}),
-    mov_gsr(int64_t{496}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-192}),
-    mov_gsr(int64_t{504}, int64_t{8}),
-    mov_rm(int64_t{8}, int64_t{5}, int64_t{-232}),
-    mov_gsr(int64_t{368}, int64_t{8}),
+    xa_air_m4b_tc_restore_loop(int64_t{8}, rpairs),
     mov_ri(int64_t{8}, int64_t{0}),
     mov_gsr(int64_t{200}, int64_t{8}),
     mov_rgs(int64_t{0}, int64_t{65496}),
@@ -2832,7 +2463,7 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Emit only `rt_clone_thread` (Linux `clone`), omitting `rt_sb_longjmp` and `rt_jit_invoke_tramp`.
+/// Emit only `rt_clone_thread(rdi=entry, rsi=arg, rdx=child_stack_top, rcx=tc_ptr) -> rax=tid` (Linux `clone`).
 [[nodiscard]] AlVal xa_air_m4b_tramp_clone_only_ir(auto acc) {
   return xa_asm(
     acc,
@@ -2894,36 +2525,8 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0).
 [[nodiscard]] AlVal xa_air_m4b_tramp_sblj_raw_ir(auto acc, auto tc_r15_p) {
-  const auto a1 = [&]() -> AlVal {
-    if (al_truthy(tc_r15_p)) {
-      return xa_asm(
-        acc,
-        label("rt_sb_longjmp"),
-        mov_rr(int64_t{0}, int64_t{7}),
-        mov_rgs(int64_t{5}, int64_t{344}),
-        mov_rgs(int64_t{4}, int64_t{352}),
-        mov_rgs(int64_t{3}, int64_t{376}),
-        mov_rgs(int64_t{14}, int64_t{384}),
-        mov_rgs(int64_t{11}, int64_t{360}),
-        jmp_r(int64_t{11})
-      );
-    } else {
-      return xa_asm(
-        acc,
-        label("rt_sb_longjmp"),
-        mov_rr(int64_t{0}, int64_t{7}),
-        mov_rgs(int64_t{5}, int64_t{344}),
-        mov_rgs(int64_t{4}, int64_t{352}),
-        mov_rgs(int64_t{3}, int64_t{376}),
-        mov_rgs(int64_t{14}, int64_t{384}),
-        mov_rgs(int64_t{15}, int64_t{392}),
-        mov_rgs(int64_t{11}, int64_t{360}),
-        jmp_r(int64_t{11})
-      );
-    }
-  }();
   return xa_asm(
-    a1,
+    xa_air_m4b_tramp_sblj_onto(tc_r15_p, acc),
     label("rt_jit_invoke_tramp"),
     cmp_ri(int64_t{1}, int64_t{0}),
     jcc("ne", ".Lm4b_jit_raw_deny"),
@@ -3102,6 +2705,57 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Emit shared 9/10-byte PEXT continuation and bounded byte-by-byte LEB128 tail decoder.
+// local
+[[nodiscard]] AlVal xa_rt_ffi_bmi2_dec_910_tail_onto(auto pext_rbx, auto l_910, auto l_10, auto l_tail, auto l_tb, auto l_tb9, auto l_st, auto l_done, auto acc) {
+  return xa_asm(
+    acc,
+    label(l_910),
+    ascii(pext_rbx),
+    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{8}),
+    cmp_ri(int64_t{10}, int64_t{128}),
+    jcc("ae", l_10),
+    shl_ri(int64_t{10}, int64_t{56}),
+    or_rr(int64_t{0}, int64_t{10}),
+    add_ri(int64_t{6}, int64_t{9}),
+    jmp(l_st),
+    label(l_10),
+    and_ri(int64_t{10}, int64_t{127}),
+    shl_ri(int64_t{10}, int64_t{56}),
+    or_rr(int64_t{0}, int64_t{10}),
+    movzx_rm8(int64_t{11}, int64_t{6}, int64_t{9}),
+    cmp_ri(int64_t{11}, int64_t{1}),
+    jcc("a", ".Lbd_err"),
+    shl_ri(int64_t{11}, int64_t{63}),
+    or_rr(int64_t{0}, int64_t{11}),
+    add_ri(int64_t{6}, int64_t{10}),
+    jmp(l_st),
+    label(l_tail),
+    xor_rr(int64_t{0}, int64_t{0}),
+    xor_rr(int64_t{1}, int64_t{1}),
+    label(l_tb),
+    cmp_rr(int64_t{6}, int64_t{2}),
+    jcc("ae", ".Lbd_err"),
+    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{0}),
+    add_ri(int64_t{6}, int64_t{1}),
+    cmp_ri(int64_t{1}, int64_t{63}),
+    jcc("e", l_tb9),
+    mov_rr(int64_t{11}, int64_t{10}),
+    and_ri(int64_t{11}, int64_t{127}),
+    shl_rcl(int64_t{11}),
+    or_rr(int64_t{0}, int64_t{11}),
+    cmp_ri(int64_t{10}, int64_t{128}),
+    jcc("b", l_done),
+    add_ri(int64_t{1}, int64_t{7}),
+    jmp(l_tb),
+    label(l_tb9),
+    cmp_ri(int64_t{10}, int64_t{1}),
+    jcc("a", ".Lbd_err"),
+    shl_ri(int64_t{10}, int64_t{63}),
+    or_rr(int64_t{0}, int64_t{10})
+  );
+}
+
 /// Emit `rt_ffi_leb128_dec_bmi2` part A: frameless 1-byte single fast path + bulk ZigZag array PEXT loop.
 // local
 [[nodiscard]] AlVal xa_rt_ffi_bmi2_dec_arr_onto(auto acc) {
@@ -3179,49 +2833,16 @@ inline std::string al_string_downcase(std::string s) {
     sub_ri(int64_t{8}, int64_t{1}),
     jcc("ne", ".Lbd_arr_lp"),
     jmp(".Lbd_done"),
-    label(".Lbd_arr_910"),
-    ascii(pext_rax_rbx),
-    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{8}),
-    cmp_ri(int64_t{10}, int64_t{128}),
-    jcc("ae", ".Lbd_arr_10"),
-    shl_ri(int64_t{10}, int64_t{56}),
-    or_rr(int64_t{0}, int64_t{10}),
-    add_ri(int64_t{6}, int64_t{9}),
-    jmp(".Lbd_arr_zz"),
-    label(".Lbd_arr_10"),
-    and_ri(int64_t{10}, int64_t{127}),
-    shl_ri(int64_t{10}, int64_t{56}),
-    or_rr(int64_t{0}, int64_t{10}),
-    movzx_rm8(int64_t{11}, int64_t{6}, int64_t{9}),
-    cmp_ri(int64_t{11}, int64_t{1}),
-    jcc("a", ".Lbd_err"),
-    shl_ri(int64_t{11}, int64_t{63}),
-    or_rr(int64_t{0}, int64_t{11}),
-    add_ri(int64_t{6}, int64_t{10}),
-    jmp(".Lbd_arr_zz"),
-    label(".Lbd_arr_tail"),
-    xor_rr(int64_t{0}, int64_t{0}),
-    xor_rr(int64_t{1}, int64_t{1}),
-    label(".Lbd_at_b"),
-    cmp_rr(int64_t{6}, int64_t{2}),
-    jcc("ae", ".Lbd_err"),
-    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{0}),
-    add_ri(int64_t{6}, int64_t{1}),
-    cmp_ri(int64_t{1}, int64_t{63}),
-    jcc("e", ".Lbd_at_b9"),
-    mov_rr(int64_t{11}, int64_t{10}),
-    and_ri(int64_t{11}, int64_t{127}),
-    shl_rcl(int64_t{11}),
-    or_rr(int64_t{0}, int64_t{11}),
-    cmp_ri(int64_t{10}, int64_t{128}),
-    jcc("b", ".Lbd_at_st"),
-    add_ri(int64_t{1}, int64_t{7}),
-    jmp(".Lbd_at_b"),
-    label(".Lbd_at_b9"),
-    cmp_ri(int64_t{10}, int64_t{1}),
-    jcc("a", ".Lbd_err"),
-    shl_ri(int64_t{10}, int64_t{63}),
-    or_rr(int64_t{0}, int64_t{10}),
+    xa_rt_ffi_bmi2_dec_910_tail_onto(
+      pext_rax_rbx,
+      ".Lbd_arr_910",
+      ".Lbd_arr_10",
+      ".Lbd_arr_tail",
+      ".Lbd_at_b",
+      ".Lbd_at_b9",
+      ".Lbd_arr_zz",
+      ".Lbd_at_st"
+    ),
     label(".Lbd_at_st"),
     mov_rr(int64_t{11}, int64_t{0}),
     shr_ri(int64_t{0}, int64_t{1}),
@@ -3268,49 +2889,16 @@ inline std::string al_string_downcase(std::string s) {
     shr_ri(int64_t{10}, int64_t{3}),
     add_rr(int64_t{6}, int64_t{10}),
     jmp(".Lbd_one_st"),
-    label(".Lbd_one_910"),
-    ascii(pext_rax_rbx),
-    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{8}),
-    cmp_ri(int64_t{10}, int64_t{128}),
-    jcc("ae", ".Lbd_one_10"),
-    shl_ri(int64_t{10}, int64_t{56}),
-    or_rr(int64_t{0}, int64_t{10}),
-    add_ri(int64_t{6}, int64_t{9}),
-    jmp(".Lbd_one_st"),
-    label(".Lbd_one_10"),
-    and_ri(int64_t{10}, int64_t{127}),
-    shl_ri(int64_t{10}, int64_t{56}),
-    or_rr(int64_t{0}, int64_t{10}),
-    movzx_rm8(int64_t{11}, int64_t{6}, int64_t{9}),
-    cmp_ri(int64_t{11}, int64_t{1}),
-    jcc("a", ".Lbd_err"),
-    shl_ri(int64_t{11}, int64_t{63}),
-    or_rr(int64_t{0}, int64_t{11}),
-    add_ri(int64_t{6}, int64_t{10}),
-    jmp(".Lbd_one_st"),
-    label(".Lbd_one_tail"),
-    xor_rr(int64_t{0}, int64_t{0}),
-    xor_rr(int64_t{1}, int64_t{1}),
-    label(".Lbd_ot_b"),
-    cmp_rr(int64_t{6}, int64_t{2}),
-    jcc("ae", ".Lbd_err"),
-    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{0}),
-    add_ri(int64_t{6}, int64_t{1}),
-    cmp_ri(int64_t{1}, int64_t{63}),
-    jcc("e", ".Lbd_ot_b9"),
-    mov_rr(int64_t{11}, int64_t{10}),
-    and_ri(int64_t{11}, int64_t{127}),
-    shl_rcl(int64_t{11}),
-    or_rr(int64_t{0}, int64_t{11}),
-    cmp_ri(int64_t{10}, int64_t{128}),
-    jcc("b", ".Lbd_one_st"),
-    add_ri(int64_t{1}, int64_t{7}),
-    jmp(".Lbd_ot_b"),
-    label(".Lbd_ot_b9"),
-    cmp_ri(int64_t{10}, int64_t{1}),
-    jcc("a", ".Lbd_err"),
-    shl_ri(int64_t{10}, int64_t{63}),
-    or_rr(int64_t{0}, int64_t{10}),
+    xa_rt_ffi_bmi2_dec_910_tail_onto(
+      pext_rax_rbx,
+      ".Lbd_one_910",
+      ".Lbd_one_10",
+      ".Lbd_one_tail",
+      ".Lbd_ot_b",
+      ".Lbd_ot_b9",
+      ".Lbd_one_st",
+      ".Lbd_one_st"
+    ),
     label(".Lbd_one_st"),
     cmp_ri(int64_t{8}, int64_t{-1}),
     jcc("e", ".Lbd_one_raw"),
