@@ -424,6 +424,86 @@
                                                                       "0" "4" "0.000001" "0")))
       (print "[PASS] VIT_ADAMW bitwise, VIT_GEMM, malformed requests (alignment, overlap, grid bounds) rejected"))))
 
+;; Finds a host C compiler via CC or PATH (cc / clang / gcc) without hardcoding user paths.
+(def- find-cc () -> (? str) (!io !fs-ro !exec)
+  (let ((env (sh/getenv "CC")))
+    (cond ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
+          ((sh/which "cc") (sh/which "cc"))
+          ((sh/which "clang") (sh/which "clang"))
+          (t (sh/which "gcc")))))
+
+;; Compiles and runs the C unit test for rt_vit_bf16_bad_splitk() fail-closed & reduction-scheme gating.
+(def- check-bf16-splitk-guard-c! () -> any (!io !fs !fs-ro !exec !try)
+  (let ((cc (find-cc))
+        (src "tests/ml/m14_vit_bf16_splitk_guard_test.c"))
+    (cond ((not (stringp cc))
+           (print "[SKIP] rt_vit_bf16_bad_splitk C guard test: cc/clang/gcc not found"))
+          ((not (sh/file-p src))
+           (error (cat "M14 VIT FAIL: missing " src)))
+          (t
+           (let* ((tmp (cat "/tmp/m14_vit_bf16_splitk_guard_" (sh/rand-hex 4)))
+                  (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wno-overlength-strings"
+                                        "-Iext/ml" src "-o" tmp "-pthread" "-ldl" "-lm") nil))
+                  (brc (at b 0)) (berr (at b 2)))
+             (if (not (fx= brc 0))
+               (progn (sh/rm-rf tmp) (error (cat "M14 VIT FAIL: compile " src " failed: " berr)))
+               (let* ((r (sh/exec-cmd (list tmp) nil))
+                      (rrc (at r 0)) (rout (at r 1)) (rerr (at r 2)))
+                 (sh/rm-rf tmp)
+                 (check (cat "rt_vit_bf16_bad_splitk C guard test failed (rc=" (str rrc) "): " rerr)
+                        (and (fx= rrc 0) (s/contains rout "[PASS] rt_vit_bf16_bad_splitk:")))
+                 (print (s/trim-right rout)))))))))
+
+;; Checks that stderr contains `[VIT_SPLITK_PROOF] M=16 N=16 K=<k> splitK=<sk>=2.. red=2`.
+(def- verify-splitk-proof-line ((err str) (k-dim i64)) -> str
+  (let* ((pfx (cat "[VIT_SPLITK_PROOF] M=16 N=16 K=" (str k-dim) " splitK="))
+         (pos (s/index-of err pfx)))
+    (check (cat "missing forced split-K proof line for K=" (str k-dim) " in stderr: " err) (fx>= pos 0))
+    (let* ((rest (sub err (fx+ pos (len pfx)) (len err)))
+           (nl (s/index-of rest "\n"))
+           (tail (if (fx>= nl 0) (sub rest 0 nl) rest))
+           (sp (s/index-of tail " red=")))
+      (check (cat "malformed split-K proof line for K=" (str k-dim) ": " tail) (fx>= sp 0))
+      (let ((sk (s/parse-int-strict (sub tail 0 sp)))
+            (red (s/parse-int-strict (sub tail (fx+ sp 5) (len tail)))))
+        (check (cat "forced split-K proof expected splitK>=2 red=2 for K=" (str k-dim) ", got sk="
+                    (str sk) " red=" (str red))
+               (and (fx>= sk 2) (fx= red 2)))
+        (cat pfx tail)))))
+
+;; Runs only the BF16 split-K cancellation cases (invoked as a subprocess under ALIEN_ML_VIT_FORCE_SPLITK_TEST=1).
+(def- live-splitk-proof-only ((rt-bin str)) -> any (!io !fs !fs-ro !net !exec !try)
+  (let ((r (rt/rt-start-device rt-bin "cuda" 0)))
+    (if (eq (car r) 'err)
+      (error (cat "M14 VIT FAIL: split-K proof CUDA start failed: " (str (cdr r))))
+      (let ((sess (cdr r)))
+        (vit! sess "VIT_PREPARE" nil)
+        (must (rt/rt-epoch-push sess) "epoch")
+        (let ((ws (must (cg/cg-alloc! sess "f32" 1048576) "ws")))
+          (live-vit-bf16-cancel sess ws))
+        (must (rt/rt-sync sess) "sync")
+        (must (rt/rt-epoch-pop sess nil) "epoch-pop")
+        (let ((ah (s/parse-int-strict (map-get-or (must (rt/rt-info sess) "info") "active_handles" "-1"))))
+          (rt/rt-stop sess)
+          (check (cat "split-K proof active_handles == 0 (" (str ah) ")") (fx= ah 0)))))))
+
+;; Spawns a fresh runtime with ALIEN_ML_VIT_FORCE_SPLITK_TEST=1 and asserts splitK>=2 + red=2 on K=2048 & K=8192.
+(def- live-forced-splitk-proof! ((rt-bin str)) -> any (!io !fs !fs-ro !net !exec !try)
+  (let* ((runner (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))
+         (res (sh/exec-env (list (cons "ALIEN_ML_VIT_FORCE_SPLITK_TEST" "1"))
+                           (list runner "--lib-dir" "lib" "tests/ml/m14_vit_parity_test.aln" "--"
+                                 "--rt" rt-bin "--only-splitk-proof")
+                           nil))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (check (cat "forced split-K proof subprocess failed (rc=" (str rc) "): " out "\n" err) (fx= rc 0))
+    (let ((l1 (verify-splitk-proof-line err 2048))
+          (l2 (verify-splitk-proof-line err 8192)))
+      (print l1)
+      (print l2)
+      (print "[PASS] live: forced BF16 splitK >= 2 (COMPUTE_TYPE red=2) cancellation verified at K=2048 and K=8192"))))
+
 ;; Live CUDA parity; [SKIP] without a device or runtime.
 (def- live ((rt-bin str)) -> any (!io !fs !fs-ro !net !exec !try)
   (let ((r (rt/rt-start-device rt-bin "cuda" 0)))
@@ -441,7 +521,16 @@
         (let ((ah (s/parse-int-strict (map-get-or (must (rt/rt-info sess) "info") "active_handles" "-1"))))
           (rt/rt-stop sess)
           (check (cat "active_handles == 0 (" (str ah) ")") (fx= ah 0))
-          (print "[PASS] live: active_handles == 0"))))))
+          (print "[PASS] live: active_handles == 0")
+          (if (not (equal (sh/getenv "ALIEN_ML_VIT_FORCE_SPLITK_TEST") "1"))
+            (live-forced-splitk-proof! rt-bin)
+            nil))))))
+
+;; Returns true when flag appears in argv.
+(def- argv-has-p ((xs (list any)) (flag str)) -> bool
+  (cond ((null xs) nil)
+        ((equal (car xs) flag) t)
+        (t (argv-has-p (cdr xs) flag))))
 
 ;; Looks up `--flag value` in argv.
 (def- argv-opt ((xs (list any)) (name str) (dflt str)) -> str
@@ -458,18 +547,26 @@
 
 ;; Entry point.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (check-max-diff-nan!)
-  (let ((dev (equal (argv-opt (sys-argv) "--skip-scorecard" "0") "1")))
-    (check-hygiene (append (list "bench/ml/bench_a100_vit_models.py" "bench/ml/bench_a100_vit_models.aln"
-                                 "tests/ml/m14_vit_parity_test.aln" "ext/ml/rt_cuda_vit_fused.h")
-                           (if dev nil (list "bench/ml/results_a100_vit.json"))))
-    (if dev
-      (print "[SKIP] scorecard: --skip-scorecard 1 (development run)")
-      (check-scorecard "bench/ml/results_a100_vit.json")))
-  (let ((rt-bin (runtime (sys-argv))))
-    (if (fx= (len rt-bin) 0) (print "[SKIP] m14_vit live parity: no alien-ml-rt build") (live rt-bin)))
-  (print "M14_VIT_PARITY_OK")
-  0)
+  (let ((args (sys-argv)))
+    (if (argv-has-p args "--only-splitk-proof")
+      (let ((rt-bin (runtime args)))
+        (check "missing runtime for --only-splitk-proof" (fx> (len rt-bin) 0))
+        (live-splitk-proof-only rt-bin)
+        0)
+      (progn
+        (check-max-diff-nan!)
+        (check-bf16-splitk-guard-c!)
+        (let ((dev (equal (argv-opt args "--skip-scorecard" "0") "1")))
+          (check-hygiene (append (list "bench/ml/bench_a100_vit_models.py" "bench/ml/bench_a100_vit_models.aln"
+                                       "tests/ml/m14_vit_parity_test.aln" "ext/ml/rt_cuda_vit_fused.h")
+                                 (if dev nil (list "bench/ml/results_a100_vit.json"))))
+          (if dev
+            (print "[SKIP] scorecard: --skip-scorecard 1 (development run)")
+            (check-scorecard "bench/ml/results_a100_vit.json")))
+        (let ((rt-bin (runtime args)))
+          (if (fx= (len rt-bin) 0) (print "[SKIP] m14_vit live parity: no alien-ml-rt build") (live rt-bin)))
+        (print "M14_VIT_PARITY_OK")
+        0))))
 
 ;; Exposes main for alien-run script execution.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
