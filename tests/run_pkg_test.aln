@@ -4208,6 +4208,7 @@
       (transcript-parity repo alien tmp "heat_transfer" file)
       (run-modes repo alien "heat transfer cancellation and scaling regressions" review args review-ok (all-modes))
       (run-pure-a64-marker repo alien tmp "heat_transfer_review" review review-ok)
+      (run-pure-wasm32-compact repo alien tmp "heat_transfer" file)
       (heat-edges repo alien tmp))))
 
 ;; Run both hostile-input heaps below a hard elapsed time, heap and (with GNU time) RSS bound.
