@@ -370,7 +370,10 @@
         (list "w4e_u64_rd_neg" 0)
         (list "w4e_u64_rd_s" 0)
         (list "w4e_rot_loop" 1)
-        (list "w4e_rot_acc" 1)))
+        (list "w4e_rot_acc" 1)
+        (list "w4e_ovl" 1)
+        (list "w4e_r16_a4" 1)
+        (list "w4e_r16_stretch" 1)))
 
 ;; Qualify Wave 4E coverage-unlock leaves across all 8 targets (fails closed if fixture missing).
 (def- q-w4e-matrix (st comp od dd dir src ts) (!io !fs !fs-ro !exec)
@@ -382,7 +385,22 @@
     st
     (progn
       (print (cat "=== W4E " (car ts) " ==="))
-      (q-w4e-matrix-loop (q-gate-target st comp od dd dir src (car ts) (q-w4e-want (car ts))) comp od dd dir src (cdr ts)))))
+      (q-w4e-matrix-loop (q-w4e-pins (q-gate-target st comp od dd dir src (car ts) (q-w4e-want (car ts))) od (car ts) (cat dir "/q_" (car ts) ".o"))
+        comp od dd dir src (cdr ts)))))
+
+;; R16 no-growth pins on the `-O2` object: the review reproducers `w4e_r16_a4` and `w4e_r16_stretch` keep their fast
+;; bodies within the sizes they have without R16 (Section 7.13).
+(def- q-w4e-pins (st od target path) (!io !fs-ro !exec)
+  (let* ((o (q-read path)) (dis (if (null o) nil (q-disasm od path)))
+         (recs (if (null o) nil (car (q-meta-decode (q-o-meta o) (q-o-tsz o)))))
+         (w64 (equal target "x86-64-pc-windows-msvc")) (x64 (s/starts-with target "x86-64")))
+    (q-w4e-pin-cap (q-w4e-pin-cap st target dis recs "w4e_r16_a4" 40)
+      target dis recs "w4e_r16_stretch" (cond (w64 136) (x64 116) (t 77)))))
+(def- q-w4e-pin-cap (st target dis recs nm cap) !io
+  (let* ((r (q-w4g-rec recs nm)) (rows (if r (q-w4g-rows dis (q-r-foff r) (fx+ (q-r-foff r) (q-r-flen r)) nil) nil))
+         (k (q-w4g-count rows q-w4g-non-nop-p 0)))
+    (q-chk st (cat target ": W4E " nm " fast body size pin: " (str k) " instructions <= " (str cap) " (R16 never grows it)")
+      (and (pairp rows) (fx<= k cap)))))
 
 ;; Resolve the untagged-leaf fixture `pc_w4g.aln` (LEAF_W4G_SRC env override or script-relative default).
 (def- q-w4g-src-path () (!fs-ro !exec)

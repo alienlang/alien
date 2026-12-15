@@ -249075,6 +249075,44 @@ aI U2 ^ !aI0 xA8w
       ((and (equal sop "l.lt") (> k (- 0 (xa-be-leaf-iv-smax) 1))) (list xv 'hi (- k 1)))
       (t nil))))
 
+;; (R16) A tagged word `(= (w i64) (l.val.bits y))` of a fix.word `(l.fix.word x)` becomes x itself when x's low 3
+;; bits are structurally zero (`xa-be-leaf-rw-r14-zs-p`): the fix.word's bits are then x on every reading. y may also be
+;; the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
+;; the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
+(def xa-be-leaf-rw-r16 (ref w)
+  (let ((x (xa-be-leaf-rw-r16-x ref w)))
+    (if x
+      (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst ref w (list 'var x)) w 'R16) (list 'R16 w)))
+      'fail)))
+;; The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter).
+(def xa-be-leaf-rw-r16-x (ref w)
+  (let* ((i (xa-be-leaf-rw-dop ref w "l.val.bits")) (wd (xa-be-leaf-rw-def ref w)) (wbn (if (pairp wd) (car wd) nil))
+         (x (if (and i wbn (fx= (xa-list-len (xa-air-inst-args i)) 1) (equal (xa-be-leaf-rw-dty i) "i64"))
+              (xa-be-leaf-rw-r16-src ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 0)) wbn) nil)))
+    (if (and x (xa-be-leaf-rw-r14-zs-p ref x) (xa-be-leaf-rw-r16-ret-p ref w wbn (xa-be-leaf-rw-sites ref w))) x nil)))
+;; True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn whose only read is wbn's `ret` (an R6
+;; return conversion).
+(def xa-be-leaf-rw-r16-ret-p (ref w wbn ss)
+  (let* ((s (if (and (pairp ss) (null (cdr ss)) (eq (nth 1 (car ss)) 'inst) (equal (nth 0 (car ss)) wbn)) (car ss) nil))
+         (t1 (if s (xa-be-leaf-rw-d0 (nth 2 s)) nil))
+         (s2 (if (and t1 (xa-be-leaf-rw-sar-a-uses-p ss w 3 nil)) (xa-be-leaf-rw-sites ref t1) nil)))
+    (and (pairp s2) (null (cdr s2)) (eq (nth 1 (car s2)) 'term) (equal (nth 0 (car s2)) wbn)
+         (equal (str (xa-air-term-op (nth 2 (car s2)))) "ret"))))
+;; The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
+;; in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
+;; edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
+;; wbn and its predecessor.
+(def xa-be-leaf-rw-r16-src (ref y wbn)
+  (let* ((d (if y (xa-be-leaf-rw-def ref y) nil))
+         (rs (if (equal wbn (car (get ref "order"))) nil (xa-be-leaf-rw-refs-to ref wbn)))
+         (pb (if (and (pairp rs) (null (cdr rs)) (not (equal (nth 0 (car rs)) wbn))) (nth 0 (car rs)) nil))
+         (j (if (and pb (pairp d) (eq (cdr d) 'param) (equal (car d) wbn)) (xa-be-leaf-rw-pidx (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref wbn)) y 0) nil))
+         (z (cond (j (xa-be-leaf-rw-vname (nth j (nth 2 (car rs))))) ((and (pairp d) (not (eq (cdr d) 'param))) y) (t nil)))
+         (zd (if z (xa-be-leaf-rw-def ref z) nil)))
+    (if (and (pairp zd) (fx= (xa-be-leaf-rw-nuses ref y) 1) (fx= (xa-be-leaf-rw-nuses ref z) 1)
+             (if j (equal (car zd) pb) (or (equal (car zd) wbn) (and pb (equal (car zd) pb)))))
+      (xa-be-leaf-rw-r14-fixw ref z) nil)))
+
 ;;; src/xa_be_leaf_unify.aln -- Unified AIR-L leaf pipeline driver and ordered two-sided rewrite replay validator
 ;;; (Wave 4A-1 Part A; docs/ALIEN-LEAF-CABI-DESIGN.md Sections 3.1 Steps 2-4, 3.4, 3.5, 5.1).
 ;;; `xa-be-leaf-unbox-air` runs Steps 3a-3f as an iterate-to-fixpoint search over the checked rewrite catalogue
@@ -249127,6 +249165,7 @@ aI U2 ^ !aI0 xA8w
       ((eq rule 'R11bj) (xa-be-leaf-rw-r11-bool-joint ref0))
       ((eq rule 'R11f) (xa-be-leaf-rw-r11-f64 ref0))
       ((eq rule 'R11p) (xa-be-leaf-rw-r11-ptr ref0 a))
+      ((eq rule 'R16) (xa-be-leaf-rw-r16 ref0 a))
       ((eq rule 'R12) (xa-be-leaf-rw-r12-opt ref0 a nil))
       ((eq rule 'R12g) (xa-be-leaf-rw-r12-opt ref0 a t))
       ((eq rule 'R12w) (xa-be-leaf-rw-dirty ref0))
@@ -249524,7 +249563,7 @@ aI U2 ^ !aI0 xA8w
       (t (xa-be-leaf-ub-rounds s2 (fx+ r 1) cap cur-ir)))))
 
 ;; Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
-;; select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+;; select fusion (R15, on its own attempt counter), the untagging passes (R11p, R16, R12, R13, and the loop-raw R14 / R12g
 ;; variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
 ;; witnessed `nz`, and dead-code removal.
 (def xa-be-leaf-ub-finish (s f used-nc)
@@ -249540,7 +249579,7 @@ aI U2 ^ !aI0 xA8w
           ((get (nth 0 s2) "no-loopraw") (xa-be-leaf-ub-finish-pick s2 (xa-be-leaf-ub-untag s2 f nil) f used-nc))
           (t (xa-be-leaf-ub-finish-loopraw s2 f used-nc)))))
 
-;; Final-round completion with the two untagging variants: the base variant (R11p, R12, R13) completed through
+;; Final-round completion with the two untagging variants: the base variant (R11p, R16, R12, R13) completed through
 ;; `xa-be-leaf-ub-finish-pick`, and the loop-raw variant (R11p, R14 raw loop carriers, R12g generalized distribution,
 ;; R13), carried past R14 only when R14 applied and completed only when its live cost could still win. The loop-raw
 ;; completion is kept only when it passes every completion check with no more bailout blocks and a loop-weighted
@@ -249558,12 +249597,12 @@ aI U2 ^ !aI0 xA8w
   (let* ((cs (xa-be-leaf-ub-insts-where (nth 0 s2) (get (nth 0 s2) "order") '("l.select") nil nil))
          (r (if (null cs) s2 (xa-be-leaf-ub-try-each (list (nth 0 s2) (nth 1 s2) (nth 2 s2) (xa-list-len cs)) f 'R15 cs))))
     (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 s2))))
-;; True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14
+;; True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R16, R12, R13 or R14
 ;; candidates), so both variants would complete exactly as the tail on s2 (a search-side shortcut; the replay replays
 ;; the recorded steps).
 (def xa-be-leaf-ub-untag-idle-p (s2 s1p)
   (let ((ref (nth 0 s1p)))
-    (and (eq (nth 1 s1p) (nth 1 s2)) (null (xa-be-leaf-ub-r12-cands ref (get ref "order") nil nil))
+    (and (eq (nth 1 s1p) (nth 1 s2)) (null (xa-be-leaf-ub-r16-cands ref)) (null (xa-be-leaf-ub-r12-cands ref (get ref "order") nil nil))
          (null (xa-be-leaf-ub-iv8-cands ref (cdr (get ref "order")) nil))
          (or (not (xa-be-leaf-ub-back-edge-p ref)) (null (xa-be-leaf-ub-r14-cands ref (cdr (get ref "order")) nil))))))
 ;; True when some block reference targets a block at or before its source in block order (every CFG cycle has one).
@@ -249647,14 +249686,16 @@ aI U2 ^ !aI0 xA8w
     (if (and (xa-be-leaf-ub-finish-ok-p r0 used-nc) (fx= (xa-be-leaf-ub-count-bails (nth 0 r0) (get (nth 0 r0) "order") 0) 0)) r0 r)))
 
 ;; Final-round tail after the untagging passes: guarded W2 injection (`R9g`) and witnessed `nz` / `u32` stripping
-;; (`R9`) on the final untagged IR, then dead-code and dead-parameter removal.
+;; (`R9`) on the final untagged IR, then dead-code and dead-parameter removal (and dead code once more when a pruned
+;; parameter leaves its edge arguments dead).
 (def xa-be-leaf-ub-finish-tail (s2 f)
   (let* ((s2g (xa-be-leaf-ub-try-each (xa-be-leaf-ub-warm s2) f 'R9g
                 (xa-be-leaf-ub-insts-where (nth 0 s2) (get (nth 0 s2) "order") '("l.sdiv" "l.srem" "l.udiv" "l.urem") nil nil)))
          (s2w (xa-be-leaf-ub-warm s2g))
          (s3 (xa-be-leaf-ub-try-each s2w f 'R9 (xa-be-leaf-ub-insts-where (nth 0 s2w) (get (nth 0 s2w) "order") '("l.sdiv" "l.srem" "l.udiv" "l.urem") nil nil)))
-         (s4 (xa-be-leaf-ub-dce s3 f 128)))
-    (xa-be-leaf-ub-try-dps s4 f (xa-be-leaf-ub-dead-params (nth 0 s4) (cdr (get (nth 0 s4) "order")) nil))))
+         (s4 (xa-be-leaf-ub-dce s3 f 128))
+         (s5 (xa-be-leaf-ub-try-dps s4 f (xa-be-leaf-ub-dead-params (nth 0 s4) (cdr (get (nth 0 s4) "order")) nil))))
+    (if (eq (nth 1 s5) (nth 1 s4)) s5 (xa-be-leaf-ub-dce s5 f 128))))
 
 ;; True when finished search state s passes the completion checks of `xa-be-leaf-ub-search-data` (budget left, block
 ;; cap, R8nc profitability when used-nc, re-derived final obligations, clone size cap).
@@ -249665,8 +249706,8 @@ aI U2 ^ !aI0 xA8w
          (xa-be-leaf-ub-size-ok-p (xa-be-leaf-ub-mk-unpriv ref)))))
 
 ;; Untagging passes of the final round f, after R6final and before R9g/R9 so division witnesses are computed on the
-;; untagged IR: R11p raw `c-ptr` carriers, R12 shift-pair cancellation to a fixpoint, R13 scaled induction-variable
-;; descale. They draw on their own attempt counter (the global budget is restored afterwards), and
+;; untagged IR: R11p raw `c-ptr` carriers, R16 return words, R12 shift-pair cancellation to a fixpoint, R13 scaled
+;; induction-variable descale. They draw on their own attempt counter (the global budget is restored afterwards), and
 ;; `xa-be-leaf-ub-finish` falls back to the tail without them when the untagged completion fails any check, so they
 ;; never turn a qualifying clone into a decline.
 (def xa-be-leaf-ub-untag (s f g) (xa-be-leaf-ub-untag-rest (xa-be-leaf-ub-untag-r11p s f) s f g))
@@ -249674,12 +249715,17 @@ aI U2 ^ !aI0 xA8w
 (def xa-be-leaf-ub-untag-r11p (s f) (xa-be-leaf-ub-try-each s f 'R11p (xa-be-leaf-ub-ptr-params (nth 0 s) (get (nth 0 s) "params") nil)))
 ;; The untagging passes after R11p (state s1p) on the pre-untag state s. The loop-raw variant (g) stops right after
 ;; R14 when R14 applied nothing: its caller then discards it.
+;; R16 candidates: `i64` words of a structurally `Z` fix.word, in block order.
+(def xa-be-leaf-ub-r16-cands (ref) (xa-be-leaf-ub-r16-keep ref (xa-be-leaf-ub-insts-where ref (get ref "order") '("l.val.bits") "i64" nil) nil))
+(def xa-be-leaf-ub-r16-keep (ref ws acc)
+  (cond ((null ws) (reverse acc)) (t (xa-be-leaf-ub-r16-keep ref (cdr ws) (if (xa-be-leaf-rw-r16-x ref (car ws)) (cons (car ws) acc) acc)))))
 (def xa-be-leaf-ub-untag-rest (s1p s f g)
   (let* ((c14 (if (and g (xa-be-leaf-ub-back-edge-p (nth 0 s1p))) (xa-be-leaf-ub-r14-cands (nth 0 s1p) (cdr (get (nth 0 s1p) "order")) nil) nil))
          (s1 (if (null c14) s1p (xa-be-leaf-ub-try-each s1p f 'R14 c14))))
     (if (and g (not (xa-be-leaf-ub-rule-in-p (nth 1 s1) 'R14)))
       (list (nth 0 s1) (nth 1 s1) (nth 2 s1) (nth 3 s))
-      (let* ((s2 (xa-be-leaf-ub-r12-fix s1 f (if g 8 4) g))
+      (let* ((s16 (xa-be-leaf-ub-try-each s1 f 'R16 (xa-be-leaf-ub-r16-cands (nth 0 s1))))
+             (s2 (xa-be-leaf-ub-r12-fix s16 f (if g 8 4) g))
              (c13 (xa-be-leaf-ub-iv8-cands (nth 0 s2) (cdr (get (nth 0 s2) "order")) nil))
              (s3 (if (null c13) s2 (xa-be-leaf-ub-try-each-w s2 f 'R13 c13))))
         (list (nth 0 s3) (nth 1 s3) (nth 2 s3) (nth 3 s))))))
@@ -250313,7 +250359,7 @@ aI U2 ^ !aI0 xA8w
 ;; Run the unboxer search on fn-pre with optional packed module data `mdata`: `(lfn-unpriv script ref)` or nil.
 (def xa-be-leaf-ub-search-data (fn-pre cps cret mdata) (xa-be-leaf-ub-search-data-opt fn-pre cps cret mdata t))
 ;; The unboxer search with the untagging passes enabled only when untag-p: t tries both untagging variants, 'base
-;; only the base variant (R11p, R12, R13, no loop-raw R14 / R12g), nil none.
+;; only the base variant (R11p, R16, R12, R13, no loop-raw R14 / R12g), nil none.
 (def xa-be-leaf-ub-search-data-opt (fn-pre cps cret mdata untag-p)
   (let* ((bs (xa-air-fn-blocks fn-pre)) (nb0 (xa-air-v-nblks bs)) (ni0 (xa-be-leaf-ub-ninsts bs 0 nb0 0))
          (budget (fx+ 1024 (fx* 12 (fx+ nb0 ni0))))
@@ -250435,7 +250481,7 @@ aI U2 ^ !aI0 xA8w
 ;; Backend entry of the unified clone drivers with optional helper splicing and module static data: `(lfn tags wits)` or nil.
 (def xa-be-leaf-unbox-air-wits-mod-data (fn fn-map params ret-ty mdata) (xa-be-leaf-unbox-air-wits-mod-data-opt fn fn-map params ret-ty mdata t))
 ;; The same with the untagging passes enabled only when untag-p: `(lfn tags wits retry)`, retry non-nil when the
-;; replayed script applied an untagging step (R11p, R12, R13), so a backend decline of this clone is retried without
+;; replayed script applied an untagging step (R11p, R16, R12, R13), so a backend decline of this clone is retried without
 ;; them (a clone that qualifies is never compiled twice); retry is 'r9g when the script also has a guarded W2 injection
 ;; (R9g), the one way untagging can add a bailout and so turn a Tier-1 clone into a Tier-2 one, and 'loopraw when it
 ;; has a loop-raw R14 step, so the driver also compiles the base variant and keeps the better machine code.
@@ -250497,7 +250543,7 @@ aI U2 ^ !aI0 xA8w
 (def xa-be-leaf-ub-rule-in-p (sc rule) (cond ((null sc) nil) ((eq (nth 1 (car sc)) rule) t) (t (xa-be-leaf-ub-rule-in-p (cdr sc) rule))))
 ;; True when script sc holds an R11p, R12 or R13 step.
 (def xa-be-leaf-ub-untag-script-p (sc)
-  (cond ((null sc) nil) ((member (nth 1 (car sc)) '(R11p R12 R12g R13 R14)) t) (t (xa-be-leaf-ub-untag-script-p (cdr sc)))))
+  (cond ((null sc) nil) ((member (nth 1 (car sc)) '(R11p R12 R12g R13 R14 R16)) t) (t (xa-be-leaf-ub-untag-script-p (cdr sc)))))
 
 ;; True when tags only use the representations the shared legacy (freestanding) leaf entries pack identically.
 (def xa-be-leaf-legacy-tags-p (tags)
