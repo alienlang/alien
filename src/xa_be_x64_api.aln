@@ -676,7 +676,7 @@
     (148 (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
     (1 (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4))))
     ((3 39 41 43 45 188 190 248 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
-    ((17 56 71 79) (fx= (nth 2 ins) 5))
+    ((17 56 71 79 259) (fx= (nth 2 ins) 5))
     (else nil)))
 
 ;; Run the steady-state peephole passes a prescan mask selected: stub hoisting (with join-reload forwarding), then

@@ -1363,7 +1363,7 @@
 ;; True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
 (def- xa-be-wasm-tree-multieval-p (op dty)
   (or (equal op "v.fma") (equal op "v.f16.widen") (equal op "v.f16.narrow")
-      (equal op "v.sdot") (equal op "v.reduce") (equal op "l.fmin") (equal op "l.fmax")
+      (equal op "v.sdot") (equal op "v.umulhs") (equal op "v.reduce") (equal op "l.fmin") (equal op "l.fmax")
       (and (equal op "v.mul") (pairp dty) (equal (str (nth 1 dty)) "i8"))
       (and (or (equal op "v.min") (equal op "v.max")) (pairp dty) (equal (str (nth 1 dty)) "i64"))))
 
