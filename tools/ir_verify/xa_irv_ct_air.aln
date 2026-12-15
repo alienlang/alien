@@ -128,7 +128,10 @@
   (if (xct-fix-p c)
     (let* ((lo (fxand c 65535))
            (v (xct-mk nil (fxxor lo 65535) lo (and (>= c 0) (< c 65536)) t nil nil)))
-      (if (>= c 0) (xct-with-nn v) v))
+      (cond
+        ((and (>= c 65536) (<= c 2147483648)) (put (xct-with-nn v) 12 (fx+ c 1)))
+        ((>= c 0) (xct-with-nn v))
+        (t v)))
     (xct-pub)))
 
 ;; Copy v with a new secret flag.
@@ -195,6 +198,9 @@
     ((fx<= u 512) 512)
     ((fx<= u 1024) 1024)
     ((fx<= u 4096) 4096)
+    ((fx<= u 65536) 65536)
+    ((fx<= u 16777216) 16777216)
+    ((fx<= u 2147483649) 2147483649)
     (t nil)))
 
 ;; Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
@@ -279,31 +285,23 @@
 ;;; frame address rewritten by any of them (xor with the heap pointer, not, a shift, a multiply, a zero extension)
 ;;; becomes unattributed, never a pointer into the other operand's regions alone.
 
-;; Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
-;; a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
-;; `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
-(def xct-and (a b)
-  (let* ((hz (or (xct-hz a) (xct-hz b)))
-         (nfx (or (and (xct-nn a) (xct-fx a)) (and (xct-nn b) (xct-fx b))))
-         (r (xct-mk (or (xct-s a) (xct-s b)) (fxor (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b)) hz
-                    (or hz nfx (and (xct-fx a) (xct-fx b))) (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)) nil))
-         (r1 (if (or (xct-nn a) (xct-nn b)) (xct-with-nn r) r))
-         (ua (if (and (xct-nn a) (xct-scalar-p a) (xct-scalar-p b)) (xct-uub a) nil))
-         (ub (if (and (xct-nn b) (xct-scalar-p a) (xct-scalar-p b)) (xct-uub b) nil))
-         (u (cond ((and (numberp ua) (numberp ub)) (if (fx< ua ub) ua ub)) ((numberp ua) ua) ((numberp ub) ub) (t nil))))
-    (if (and (numberp u) (not (xct-known-p r1))) (put r1 12 u) r1)))
+;; Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
+(def xct-and (a b) (xct-and-raw a b nil))
 
-;; Bitwise or.
+;; Bitwise or: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 (def xct-or (a b)
-  (xct-mk (or (xct-s a) (xct-s b)) (fxand (xct-kz a) (xct-kz b)) (fxor (xct-ko a) (xct-ko b))
-          (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b)) (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)) nil))
+  (let ((rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b))))
+    (xct-mk (or (xct-s a) (xct-s b)) (fxand (xct-kz a) (xct-kz b)) (fxor (xct-ko a) (xct-ko b))
+            (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
+            (if (null rs0) nil (xct-rs-add-unk rs0)) nil)))
 
-;; Bitwise xor.
+;; Bitwise xor: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 (def xct-xor (a b)
-  (let ((kz (fxor (fxand (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b))))
-        (ko (fxor (fxand (xct-kz a) (xct-ko b)) (fxand (xct-ko a) (xct-kz b)))))
+  (let* ((kz (fxor (fxand (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b))))
+         (ko (fxor (fxand (xct-kz a) (xct-ko b)) (fxand (xct-ko a) (xct-kz b))))
+         (rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b))))
     (xct-mk (or (xct-s a) (xct-s b)) kz ko (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
-            (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)) nil)))
+            (if (null rs0) nil (xct-rs-add-unk rs0)) nil)))
 
 ;; True when v carries no pointer provenance (neither heap/global/TCB region set nor stack offset).
 (def xct-scalar-p (v) -> bool
@@ -360,7 +358,7 @@
     (if (and (not sub-p) pure (xct-nn a) (xct-nn b) (not (xct-known-p r1)))
       (let ((ma (xct-max-of a))
             (mb (xct-max-of b)))
-        (if (and (numberp ma) (numberp mb) (fx<= ma 67108864) (fx<= mb 67108864))
+        (if (and (numberp ma) (numberp mb) (or (xct-hz a) (fx<= ma 4096)) (or (xct-hz b) (fx<= mb 4096)))
           (let* ((sm (fx+ ma mb))
                  (r2 (put (xct-with-nn r1) 4 t))
                  (r3 (if (fx< sm 65536) (put r2 3 t) r2)))
@@ -958,6 +956,8 @@
          (equal name "rt_b_bytes_aes128_ecb_decrypt_block") (equal name "rt_b_bytes_aes256_ecb_decrypt_block")) "aead-ecb")
     ((equal name "rt_b_bytes_aes128_cbc_mac") "aead-cbcmac")
     ((equal name "rt_b_bytes_aes128_ctr32be") "aead-ctr")
+    ((equal name "rt_b_bytes_chacha20_block") "cc-blk")
+    ((equal name "rt_b_bytes_chacha20_xor") "cc-xor")
     ((or (equal name "rt_b_bytes_aes128_gcm_seal") (equal name "rt_b_bytes_aes256_gcm_seal")
          (equal name "rt_b_bytes_aes128_gcm_seal_iv") (equal name "rt_b_bytes_aes256_gcm_seal_iv")
          (equal name "rt_b_bytes_chacha20_poly1305_seal") (equal name "rt_b_bytes_aes256_gcm_siv_seal")) "aead-seal")
@@ -989,8 +989,13 @@
     ((equal name "rt_aead_hw_probe") "hw-probe")
     ((or (equal name "rt_aead_aes128_gcm_hw") (equal name "rt_aead_aes256_gcm_hw")) "zc-gcm-hw")
     ((or (equal name "rt_aead_chacha20_avx2") (equal name "rt_aead_chacha20_avx512")) "zc-cc-hw")
+    ((equal name "rt_aead_chacha20_block_hw") "zc-cc-blk-hw")
+    ((equal name "rt_aead_chacha20_xor_hw") "zc-cc-xor-hw")
     ((equal name "rt_sha256_blocks_shani") "zc-shani")
-    ((or (equal name "rt_ffi_zc_sha256") (equal name "rt_ffi_zc_hmac_sha256")) "zc-ffi-hash")
+    ((or (equal name "rt_ffi_zc_sha256") (equal name "rt_ffi_zc_hmac_sha256")
+         (equal name "rt_ffi_zc_chacha20_hp_mask")) "zc-ffi-hash")
+    ((equal name "rt_ffi_zc_chacha20_block") "zc-ffi-cc7")
+    ((equal name "rt_ffi_zc_chacha20_xor") "zc-ffi-cc9")
     ((or (equal name "rt_ffi_zc_aes128_gcm_seal") (equal name "rt_ffi_zc_aes128_gcm_open")
          (equal name "rt_ffi_zc_aes256_gcm_seal") (equal name "rt_ffi_zc_aes256_gcm_open")
          (equal name "rt_ffi_zc_chacha20_poly1305_seal") (equal name "rt_ffi_zc_chacha20_poly1305_open")) "zc-ffi-aead")
@@ -1116,6 +1121,8 @@
       ((or (equal kind "aead-ecb") (equal kind "aead-cbcmac") (equal kind "aead-ctr")
            (equal kind "aead-seal") (equal kind "aead-open"))
        (xct-rt-aead c kind name args site where))
+      ((or (equal kind "cc-blk") (equal kind "cc-xor"))
+       (xct-rt-cc-stream c (equal kind "cc-xor") name args site where))
       ((or (equal kind "sslot-seal-into") (equal kind "sslot-open-into"))
        (xct-rt-sslot-aead-into c (equal kind "sslot-open-into") name args site where))
       ((or (equal kind "sslot-quic-seal") (equal kind "sslot-quic-open"))
@@ -1647,11 +1654,15 @@
        (if (not (get c "rt-mode"))
          (values (xct-viol c (cat where ": privileged HW crypto leaf " name " forbidden outside --ct-rt (fail closed)")) (xct-sec) nil)
          (bind (c2 r) (xct-rt-zc-aead-hw c (equal kind "zc-gcm-hw") name args where) (values c2 r t))))
+      ((or (equal kind "zc-cc-blk-hw") (equal kind "zc-cc-xor-hw"))
+       (if (not (get c "rt-mode"))
+         (values (xct-viol c (cat where ": privileged HW crypto leaf " name " forbidden outside --ct-rt (fail closed)")) (xct-sec) nil)
+         (bind (c2 r) (xct-rt-zc-cc-hw c (equal kind "zc-cc-xor-hw") name args where) (values c2 r t))))
       ((equal kind "zc-shani")
        (if (not (get c "rt-mode"))
          (values (xct-viol c (cat where ": privileged HW crypto leaf " name " forbidden outside --ct-rt (fail closed)")) (xct-sec) nil)
          (bind (c2 r) (xct-rt-zc-shani c name args where) (values c2 r t))))
-      ((or (equal kind "zc-ffi-hash") (equal kind "zc-ffi-aead"))
+      ((or (equal kind "zc-ffi-hash") (equal kind "zc-ffi-cc7") (equal kind "zc-ffi-cc9") (equal kind "zc-ffi-aead"))
        (bind (c2 r) (xct-rt-zc-ffi c name args where) (values c2 r t)))
       (t (bind (c2 r) (xct-rt-write c kind name args site where) (values c2 r t))))))
 
@@ -1669,7 +1680,7 @@
     (if (fx< k 1)
       (values nil nil nil nil (cat "invalid --ct-check spec (expected <fn>:<i,j,...>): " spec))
       (let ((r (xct-parse-idx-list (sub spec (fx+ k 1) (len spec)) 0 0 nil nil (map))))
-        (if (eq r 'bad)
+        (if (or (eq r 'bad) (not (xct-span-ovr-ok-p (car r) (cdr r))))
           (values nil nil nil nil (cat "invalid secret parameter index list in --ct-check spec: " spec))
           (values t (sub spec 0 k) (car r) (cdr r) nil))))))
 
@@ -1686,21 +1697,37 @@
         ((fx= b 112) "rawbuf-s") ((fx= b 80) "rawbuf-p") (t nil)))
 
 ;; Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-;; (indices . overrides) or 'bad.
+;; (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
 (def xct-parse-idx-list ((s str) (i i64) (acc i64) (have bool) (out list) (ovr xct-amap))
-  (cond
-    ((fx>= i (len s)) (cond (have (cons (reverse (cons acc out)) ovr)) ((null out) (cons nil ovr)) (t 'bad)))
-    ((fx= (at s i) 44) (if have (xct-parse-idx-list s (fx+ i 1) 0 nil (cons acc out) ovr) 'bad))
-    ((and (fx>= (at s i) 48) (fx<= (at s i) 57) (fx< acc 100000))
-     (xct-parse-idx-list s (fx+ i 1) (fx+ (fx* acc 10) (fx- (at s i) 48)) t out ovr))
-    ((and have (not (null (xct-suffix-kind (at s i)))) (or (fx= (fx+ i 1) (len s)) (fx= (at s (fx+ i 1)) 44)))
-     (xct-parse-idx-list s (fx+ i 1) acc have out (put ovr acc (xct-suffix-kind (at s i)))))
-    ((and have (xct-struct-open-p s i))
-     (let ((r (xct-parse-struct s i)))
-       (if (and (pairp r) (or (fx= (cdr r) (len s)) (fx= (at s (cdr r)) 44)))
-         (xct-parse-idx-list s (cdr r) acc have out (put ovr acc (car r)))
-         'bad)))
-    (t 'bad)))
+  (let ((in-out (lambda ((k i64)) -> bool (xav-list-any-p (lambda ((j i64)) -> bool (fx= j k)) out))))
+    (cond
+      ((fx>= i (len s))
+       (cond ((and have (xct-span-entry-p (get ovr acc)) (funcall in-out acc)) 'bad)
+             (have (cons (reverse (cons acc out)) ovr))
+             ((null out) (cons nil ovr))
+             (t 'bad)))
+      ((fx= (at s i) 44)
+       (if (and have (not (and (xct-span-entry-p (get ovr acc)) (funcall in-out acc))))
+         (xct-parse-idx-list s (fx+ i 1) 0 nil (cons acc out) ovr)
+         'bad))
+      ((and (fx>= (at s i) 48) (fx<= (at s i) 57) (fx< acc 100000))
+       (xct-parse-idx-list s (fx+ i 1) (fx+ (fx* acc 10) (fx- (at s i) 48)) t out ovr))
+      ((and have (not (null (xct-suffix-kind (at s i)))) (or (fx= (fx+ i 1) (len s)) (fx= (at s (fx+ i 1)) 44)))
+       (if (xct-span-entry-p (get ovr acc))
+         'bad
+         (xct-parse-idx-list s (fx+ i 1) acc have out (put ovr acc (xct-suffix-kind (at s i))))))
+      ((and have (or (fx= (at s i) 112) (fx= (at s i) 80)) (fx< (fx+ i 1) (len s)) (fx= (at s (fx+ i 1)) 61))
+       (let ((r (xct-parse-span-cap s i acc)))
+         (if (and (pairp r) (not (has ovr acc)) (not (funcall in-out acc)))
+           (xct-parse-idx-list s (cdr r) acc have out (put ovr acc (car r)))
+           'bad)))
+      ((and have (xct-struct-open-p s i))
+       (let ((r (xct-parse-struct s i)))
+         (if (and (pairp r) (not (xct-span-entry-p (get ovr acc)))
+                  (or (fx= (cdr r) (len s)) (fx= (at s (cdr r)) 44)))
+           (xct-parse-idx-list s (cdr r) acc have out (put ovr acc (car r)))
+           'bad)))
+      (t 'bad))))
 
 ;; True when a struct field list opens at i: "[" (boxed struct), "r[" (raw Alien struct), or "c[" (raw C-ABI struct).
 (def xct-struct-open-p ((s str) (i i64)) -> bool
@@ -1786,7 +1813,9 @@
     ((equal kind "i64fix") (values (xct-rg-put c id nil secret t "i64vec") (xct-ptr-av id "i64vec")))
     ((equal kind "rawbuf-s") (values (xct-rg-put c id t t nil "rawbuf") (xct-with-po (xct-mk nil 0 0 nil nil (put (map) id t) nil) 0)))
     ((equal kind "rawbuf-p") (values (xct-rg-put c id nil nil nil "rawbuf") (xct-with-po (xct-mk nil 0 0 nil nil (put (map) id t) nil) 0)))
-    (t (values (xct-rg-put c id secret secret nil "obj") (xct-mk secret 0 0 nil nil (put (map) id t) nil)))))
+    (t (values (xct-rg-put c id secret secret nil "obj")
+               (let ((av (xct-mk secret 0 0 nil nil (put (map) id t) nil)))
+                 (if secret av (put av 13 "val0")))))))
 
 ;; Entry struct region id for spec (list mode fields): mode `'c` builds a raw C-ABI struct (`xct-entry-c-struct`),
 ;; mode `t` builds a raw Alien struct, and mode `nil` builds a boxed Alien struct.
@@ -2293,13 +2322,14 @@
       ((equal op "l.mul") (xct-def c dst (if narrow (xct-data (list a b)) (xct-mul a b))))
       ((equal op "l.and")
        (if narrow
-         (xct-def c dst (xct-data (list a b)))
-         (xct-def (if (and (symbolp (nth 0 args)) (not (null (nth 0 args))) (xct-known-p b) (fx= (xct-ko b) 7))
-                    (put c "cdefs" (put (get c "cdefs") (cat "t7:" dst) (str (nth 0 args))))
-                    c)
-                  dst (xct-and a b))))
-      ((equal op "l.or") (xct-def c dst (if narrow (xct-data (list a b)) (xct-or a b))))
-      ((equal op "l.xor") (xct-def c dst (if narrow (xct-data (list a b)) (xct-xor a b))))
+         (xct-def c dst (xct-data-unattr (list a b)))
+         (let ((ut (or (equal (xct-imm (nth 0 args)) -8) (equal (xct-imm (nth 1 args)) -8))))
+           (xct-def (if (and (symbolp (nth 0 args)) (not (null (nth 0 args))) (xct-known-p b) (fx= (xct-ko b) 7))
+                      (put c "cdefs" (put (get c "cdefs") (cat "t7:" dst) (str (nth 0 args))))
+                      c)
+                    dst (xct-and-raw a b ut)))))
+      ((equal op "l.or") (xct-def c dst (if narrow (xct-data-unattr (list a b)) (xct-or a b))))
+      ((equal op "l.xor") (xct-def c dst (if narrow (xct-data-unattr (list a b)) (xct-xor a b))))
       ((and (equal op "l.rotr32") (null (xct-imm (nth 1 args))) (xct-s b))
        (xct-def (xct-viol c (cat (xct-where c) ": secret variable shift count in " op)) dst (xct-data (list a b))))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
@@ -2372,7 +2402,7 @@
         ((equal op "l.zext")
          (let ((sw (xct-ty-width (get-or (get c "tys") (str src-op) "i64"))))
            (xct-def c dst (if (and narrow (fx>= sw dw)) (xct-data (list a)) (xct-zext a sw)))))
-        ((equal op "l.trunc") (xct-def c dst (xct-data (list a))))
+        ((equal op "l.trunc") (xct-def c dst (xct-data-unattr (list a))))
         ((equal op "l.not") (xct-def c dst (if narrow (xct-data (list a)) (xct-not a))))
         (t (xct-def c dst (xct-data (list a))))))))
 
@@ -2459,13 +2489,13 @@
 ;; h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
 ;; when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
 ;; public pointers into constant data.
-(def xct-eval-hconst ((c xai-cfg-map) (dst str) (args list))
+(def xct-eval-hconst ((c xai-cfg-map) (dst str) (args list) cls)
   (let ((x (car args)))
     (xct-def c dst
              (cond
                ((and (pairp x) (equal (xav-air-id (car x)) "i")) (xct-hconst-int (nth 1 x)))
-               ((and (pairp x) (equal (xav-air-id (car x)) "str")) (xct-ptr-av "cstr" "str"))
-               (t (xct-ptr-av "const" "obj"))))))
+               ((xct-hconst-str-p x cls) (xct-ptr-av "cstr" "str"))
+               (t (put (xct-ptr-av "const" "obj") 13 "val0"))))))
 
 ;; Abstract value of the h.const integer literal n (the tagged word 8n of a fixnum, else a BigInt pointer).
 (def xct-hconst-int (n)
@@ -2482,7 +2512,7 @@
          (dst (if (null dsts) "" (car (car dsts))))
          (c (if (null dsts) c (put c "tys" (put (get c "tys") dst (cdr (car dsts)))))))
     (cond
-      ((equal op "h.const") (xct-eval-hconst c dst args))
+      ((equal op "h.const") (xct-eval-hconst c dst args (nth 3 ins)))
       ((xct-load-op-p op) (xct-eval-load c op dsts args))
       ((xct-store-op-p op) (xct-eval-store c op args))
       ((or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar")) (xct-eval-shift c op dst args))
@@ -2577,7 +2607,8 @@
        (values (xct-viol c (cat where ": trusted HW leaf " name " is shadowed by a module stub in --ct-rt dump (fail closed)")) (xct-top)))
       ((and (or (equal op "call") (equal op "tailcall") (and (get c "rt-mode") (or (equal op "call.rt") (equal op "tailcall.rt"))))
             (has (get c "fns") name))
-       (xct-call-fn c name avs dst))
+       (bind (c2 r) (xct-call-fn c name avs dst)
+         (values (xct-resolve-diz-au c2 dst (cdr args)) r)))
       ((equal name "rt_x64_wr_slow")
        (values (xct-viol c (cat where ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")) (xct-top)))
       (t
@@ -2706,8 +2737,11 @@
              (bmax (if (and (not (xct-s b)) (xct-scalar-p b) (xct-nn b)) (xct-max-of b) nil))
              (uf (lambda ((strict bool)) -> list
                    (let ((u (if (numberp bmax) (if strict bmax (fx+ bmax 1)) nil)))
-                     (if (and (numberp u) (fx> u 0) (fx< u 65536)) (funcall both (cat "u:" (str u) ":")) nil))))
-             (ubs (lambda ((strict bool)) -> list (append (funcall uf strict) (append (funcall both "ub:") (xct-sh3-ub-facts c nm va)))))
+                     (if (and (numberp u) (fx> u 0) (fx<= u 2147483649)) (funcall both (cat "u:" (str u) ":")) nil))))
+             (ubs (lambda ((strict bool)) -> list
+                    (if (or (xct-known-p b) (xct-hz b))
+                      (append (funcall uf strict) (append (funcall both "ub:") (xct-sh3-ub-facts c nm va)))
+                      (funcall uf strict))))
              (ufx (lambda ((strict bool)) -> list
                     (let ((base (if (and (not (xct-s b)) (xct-scalar-p b) (xct-fx b) (not (xct-s a)) (xct-scalar-p a))
                                   (append (funcall both "") (funcall both "fx:"))
@@ -2726,8 +2760,8 @@
           ((equal (car d) "ule") (cons (funcall ufx nil) nil))
           ((equal (car d) "uge") (cons nil (funcall ufx t)))
           ((equal (car d) "ugt") (cons nil (funcall ufx nil)))
-          ((not (and (or (xct-known-p b) (xct-hz b)) (not (xct-s b)) (xct-scalar-p b)
-                     (not (xct-s a)) (xct-scalar-p a)))
+          ((not (and (or (xct-known-p b) (xct-hz b) (and (numberp bmax) (fx<= bmax 2147483648)))
+                     (not (xct-s b)) (xct-scalar-p b) (not (xct-s a)) (xct-scalar-p a)))
            (cons nil nil))
           ((equal (car d) "lt") (cons (funcall ubs t) (funcall both "")))
           ((equal (car d) "le") (cons (funcall ubs nil) (funcall both "")))
@@ -2758,7 +2792,7 @@
            (ndi (xct-di-inter old-di di))
            (may-z (fx= (xct-ko r) 0))
            (old-dz (get c "ret-diz"))
-           (ndz (if may-z (xct-di-inter old-dz di) old-dz))
+           (ndz (if may-z (xct-di-inter old-dz (xct-ret-diz-facts c di)) old-dz))
            (chg (or (null old) (not (xct-same-p old nv))
                     (not (equal (xct-di-ser old-di) (xct-di-ser ndi)))
                     (not (equal (xct-di-ser old-dz) (xct-di-ser ndz))))))
@@ -2940,14 +2974,17 @@
             (values nil rerr nil nil)
             (let* ((f (get fns name))
                    (kinds (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f))))
-                   (bad (xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)))
-              (if bad
-                (values nil (cat name ": secret parameter index out of range (arity " (str (xav-list-len kinds)) ")") nil name)
-                (bind (c0 avs) (xct-entry-args-loop (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "fns" fns) "pfs" (map))
-                                                         "rec-fns" (xct-precompute-rec-fns fns rt-mode))
-                                                    kinds 0 idxs ovr nil)
-                  (let ((viols (reverse (get (xct-rounds c0 name avs 0) "viol"))))
-                    (values (null viols) (if (null viols) "OK" (car viols)) viols name)))))))))))
+                   (bad (xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs))
+                   (serr (xct-span-bind-err name kinds idxs ovr)))
+              (cond
+                (bad (values nil (cat name ": secret parameter index out of range (arity " (str (xav-list-len kinds)) ")") nil name))
+                ((not (null serr)) (values nil serr nil name))
+                (t
+                 (bind (c0 avs) (xct-entry-args-loop (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "fns" fns) "pfs" (map))
+                                                          "rec-fns" (xct-precompute-rec-fns fns rt-mode))
+                                                     kinds 0 idxs ovr nil)
+                   (let ((viols (reverse (get (xct-rounds c0 name avs 0) "viol"))))
+                     (values (null viols) (if (null viols) "OK" (car viols)) viols name))))))))))))
 
 ;; Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 ;; Returns (values ok-p message violations resolved-name).

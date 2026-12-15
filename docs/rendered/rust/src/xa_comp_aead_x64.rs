@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 258 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,18 +13,17 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
 /// Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
-// local
-fn xa_aead_emit_bytes(acc: Val, bs: Val) -> Val {
+pub fn xa_aead_emit_bytes(acc: Val, bs: Val) -> Val {
     xa_asm(acc, ascii(xa_md_bytes_loop(bs, None)))
 }
 
 /// Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
-// local
-fn xa_aead_store_u32s(acc: Val, tmp: Val, off: Val, ws: Val) -> Val {
+pub fn xa_aead_store_u32s(acc: Val, tmp: Val, off: Val, ws: Val) -> Val {
     if ws.is_none() {
         acc
     } else {
@@ -39,24 +38,21 @@ fn xa_aead_load_xmm128(acc: Val, xmm: Val, tmp: Val, off: Val, ws: Val) -> Val {
 }
 
 /// Emit `66 [REX] 0F opc2 ModRM` (e.g., pand=0xDB, por=0xEB).
-// local
-fn xa_aead_sse2(acc: Val, opc2: Val, dst: Val, src: Val) -> Val {
+pub fn xa_aead_sse2(acc: Val, opc2: Val, dst: Val, src: Val) -> Val {
     let rex = xa_md_rex(dst, src);
     let m = xa_md_modrm(dst, src);
     xa_aead_emit_bytes(acc, (if (rex == 0) { vec![102, 15, opc2, m] } else { vec![102, rex, 15, opc2, m] }))
 }
 
 /// Emit `66 [REX] 0F 38 opc3 ModRM` (aesenc=0xDC, aesenclast=0xDD).
-// local
-fn xa_aead_sse38(acc: Val, opc3: Val, dst: Val, src: Val) -> Val {
+pub fn xa_aead_sse38(acc: Val, opc3: Val, dst: Val, src: Val) -> Val {
     let rex = xa_md_rex(dst, src);
     let m = xa_md_modrm(dst, src);
     xa_aead_emit_bytes(acc, (if (rex == 0) { vec![102, 15, 56, opc3, m] } else { vec![102, rex, 15, 56, opc3, m] }))
 }
 
 /// Emit `66 [REX] 0F 3A opc3 ModRM imm8` (aeskeygenassist=0xDF, pclmulqdq=0x44).
-// local
-fn xa_aead_sse3a_imm(acc: Val, opc3: Val, dst: Val, src: Val, imm: Val) -> Val {
+pub fn xa_aead_sse3a_imm(acc: Val, opc3: Val, dst: Val, src: Val, imm: Val) -> Val {
     let rex = xa_md_rex(dst, src);
     let m = xa_md_modrm(dst, src);
     xa_aead_emit_bytes(acc, if (rex == 0) {
@@ -86,68 +82,37 @@ fn xa_aead_vex256(acc: Val, mmmmm: Val, vvvv: Val, opc: Val, reg: Val, rm: Val, 
 }
 
 /// Emit `aesenc dst, src`.
-// local
-fn xa_aead_aesenc(acc: Val, dst: Val, src: Val) -> Val {
+pub fn xa_aead_aesenc(acc: Val, dst: Val, src: Val) -> Val {
     xa_aead_sse38(acc, 220, dst, src)
 }
 
 /// Emit `aesenclast dst, src`.
-// local
-fn xa_aead_aesenclast(acc: Val, dst: Val, src: Val) -> Val {
+pub fn xa_aead_aesenclast(acc: Val, dst: Val, src: Val) -> Val {
     xa_aead_sse38(acc, 221, dst, src)
 }
 
 /// Emit `aeskeygenassist dst, src, imm8`.
-// local
-fn xa_aead_aeskeygen(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+pub fn xa_aead_aeskeygen(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
     xa_aead_sse3a_imm(acc, 223, dst, src, imm)
 }
 
 /// Emit `pclmulqdq dst, src, imm8`.
-// local
-fn xa_aead_pclmul(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+pub fn xa_aead_pclmul(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
     xa_aead_sse3a_imm(acc, 68, dst, src, imm)
 }
 
 /// Emit `pslldq dst, imm8` (byte shift left).
-// local
-fn xa_aead_pslldq(acc: Val, dst: Val, imm: Val) -> Val {
+pub fn xa_aead_pslldq(acc: Val, dst: Val, imm: Val) -> Val {
     xa_aead_sse_shift(acc, 115, 7, dst, imm)
 }
 
-/// Emit `psrldq dst, imm8` (byte shift right).
-// local
-fn xa_aead_psrldq(acc: Val, dst: Val, imm: Val) -> Val {
-    xa_aead_sse_shift(acc, 115, 3, dst, imm)
-}
-
-/// Emit `psllq dst, imm8` (64-bit lane shift left).
-// local
-fn xa_aead_psllq(acc: Val, dst: Val, imm: Val) -> Val {
-    xa_aead_sse_shift(acc, 115, 6, dst, imm)
-}
-
-/// Emit `psrlq dst, imm8` (64-bit lane shift right).
-// local
-fn xa_aead_psrlq(acc: Val, dst: Val, imm: Val) -> Val {
-    xa_aead_sse_shift(acc, 115, 2, dst, imm)
-}
-
-/// Emit `psrad dst, imm8` (32-bit lane arithmetic shift right).
-// local
-fn xa_aead_psrad(acc: Val, dst: Val, imm: Val) -> Val {
-    xa_aead_sse_shift(acc, 114, 4, dst, imm)
-}
-
 /// Emit `pand dst, src`.
-// local
-fn xa_aead_pand(acc: Val, dst: Val, src: Val) -> Val {
+pub fn xa_aead_pand(acc: Val, dst: Val, src: Val) -> Val {
     xa_aead_sse2(acc, 219, dst, src)
 }
 
 /// Emit `por dst, src`.
-// local
-fn xa_aead_por(acc: Val, dst: Val, src: Val) -> Val {
+pub fn xa_aead_por(acc: Val, dst: Val, src: Val) -> Val {
     xa_aead_sse2(acc, 235, dst, src)
 }
 
@@ -157,34 +122,10 @@ fn xa_aead_vpshufd(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
     xa_aead_vex256(acc, 1, 0, 112, dst, src, imm)
 }
 
-/// Emit `vpslld dst, src, imm8` (256-bit AVX2).
-// local
-fn xa_aead_vpslld(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
-    xa_aead_vex256(acc, 1, dst, 114, 6, src, imm)
-}
-
-/// Emit `vpsrld dst, src, imm8` (256-bit AVX2).
-// local
-fn xa_aead_vpsrld(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
-    xa_aead_vex256(acc, 1, dst, 114, 2, src, imm)
-}
-
 /// Emit `vpor dst, src1, src2` (256-bit AVX2).
 // local
 fn xa_aead_vpor(acc: Val, dst: Val, src1: Val, src2: Val) -> Val {
     xa_aead_vex256(acc, 1, src1, 235, dst, src2, -1)
-}
-
-/// Emit `vinserti128 dst, src1, xmm_src2, imm8`.
-// local
-fn xa_aead_vinserti128(acc: Val, dst: Val, src1: Val, src2: Val, imm: Val) -> Val {
-    xa_aead_vex256(acc, 3, src1, 56, dst, src2, imm)
-}
-
-/// Emit `vextracti128 xmm_dst, ymm_src, imm8`.
-// local
-fn xa_aead_vextracti128(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
-    xa_aead_vex256(acc, 3, 0, 57, src, dst, imm)
 }
 
 /// Little-endian bytes of the displacement `v` as disp8 (`n` = 1) or disp32 (`n` = 4).
@@ -244,27 +185,14 @@ fn xa_aead_addq_m(acc: Val, r: Val, base: Val, disp: Val) -> Val {
     xa_aead_gm(acc, vec![3], r, base, disp, None)
 }
 
-/// Emit `adc r64, [base + disp]`.
-// local
-fn xa_aead_adcq_m(acc: Val, r: Val, base: Val, disp: Val) -> Val {
-    xa_aead_gm(acc, vec![19], r, base, disp, None)
-}
-
 /// Emit `xor r64, [base + disp]`.
 // local
 fn xa_aead_xorq_m(acc: Val, r: Val, base: Val, disp: Val) -> Val {
     xa_aead_gm(acc, vec![51], r, base, disp, None)
 }
 
-/// Emit `imul r64, [base + disp]` (low 64 bits of the product).
-// local
-fn xa_aead_imulq_m(acc: Val, r: Val, base: Val, disp: Val) -> Val {
-    xa_aead_gm(acc, vec![15, 175], r, base, disp, None)
-}
-
 /// Emit `adc r64, imm8` (sign-extended imm8).
-// local
-fn xa_aead_adc_ri8(acc: Val, r: Val, imm: Val) -> Val {
+pub fn xa_aead_adc_ri8(acc: Val, r: Val, imm: Val) -> Val {
     xa_aead_emit_bytes(acc, vec![(72 + (if (r >= 8) { 1 } else { 0 })), 131, (208 + al_mod(r, 8)), (imm & 255)])
 }
 
@@ -326,8 +254,7 @@ fn xa_aead_ypshufb_m(acc: Val, dst: Val, src: Val, base: Val, disp: Val) -> Val 
 }
 
 /// Emit `vbroadcasti128 ymm, [base + disp]`.
-// local
-fn xa_aead_ybcast_m(acc: Val, y: Val, base: Val, disp: Val) -> Val {
+pub fn xa_aead_ybcast_m(acc: Val, y: Val, base: Val, disp: Val) -> Val {
     xa_aead_vxm(acc, 1, 1, 2, 0, 90, y, base, disp, -1)
 }
 
@@ -437,8 +364,7 @@ fn xa_aead_mulx_m(acc: Val, hi: Val, lo: Val, base: Val, disp: Val) -> Val {
 }
 
 /// Emit `vzeroall` (clears every ymm register, including key and keystream material).
-// local
-fn xa_aead_vzeroall(acc: Val) -> Val {
+pub fn xa_aead_vzeroall(acc: Val) -> Val {
     xa_aead_emit_bytes(acc, vec![197, 252, 119])
 }
 
@@ -546,6 +472,10 @@ fn xa_rt_aead_probe_onto(acc: Val) -> Val {
         xor_rr(1, 1),
         cpuid(),
         mov_rr(9, 1),
+        test_ri(9, 512),
+        jcc("e", ".Laead_probe_chk_aes"),
+        or_ri(8, 32),
+        label(".Laead_probe_chk_aes"),
         mov_rr(10, 9),
         and_ri(10, 33554946),
         cmp_ri(10, 33554946),
@@ -786,7 +716,7 @@ fn xa_aead_ghash_reduce(acc: Val) -> Val {
 fn xa_aead_ghash_fold(acc: Val) -> Val {
     let a4 = xa_asm(acc, pxor_xx(14, 12), pxor_xx(14, 13), movdqa_xx(15, 14));
     let a5 = xa_aead_pslldq(a4, 15, 8);
-    let a6 = xa_aead_psrldq(a5, 14, 8);
+    let a6 = xa_aead_sse_shift(a5, 115, 3, 14, 8);
     xa_aead_ghash_reduce(xa_asm(a6, pxor_xx(12, 15), pxor_xx(13, 14)))
 }
 
@@ -806,10 +736,10 @@ fn xa_aead_ghash_mul(acc: Val) -> Val {
 // local
 fn xa_aead_ghash_init_h(acc: Val) -> Val {
     let a0 = xa_asm(acc, pshufd_xxi(12, 8, 255));
-    let a1 = xa_aead_psrad(a0, 12, 31);
+    let a1 = xa_aead_sse_shift(a0, 114, 4, 12, 31);
     let a2 = xa_asm(a1, movdqa_xx(13, 8), movdqa_xx(14, 8));
-    let a3 = xa_aead_psllq(a2, 13, 1);
-    let a4 = xa_aead_psrlq(a3, 14, 63);
+    let a3 = xa_aead_sse_shift(a2, 115, 6, 13, 1);
+    let a4 = xa_aead_sse_shift(a3, 115, 2, 14, 63);
     let a5 = xa_aead_pslldq(a4, 14, 8);
     let a6 = xa_aead_por(a5, 13, 14);
     let a7 = xa_aead_load_xmm128(a6, 14, 0, 256, vec![1, 0, 0, 3254779904]);
@@ -979,7 +909,7 @@ fn xa_aead_yghash_acc(acc: Val, c: Val, j: Val, first: Val) -> Val {
 /// Fold the two 128-bit lanes of ymm `r` into xmm `r` (VEX.128, temporary xmm15).
 // local
 fn xa_aead_yfold_lanes(acc: Val, r: Val) -> Val {
-    xa_aead_xvpxor(xa_aead_vextracti128(acc, 15, r, 1), r, r, 15)
+    xa_aead_xvpxor(xa_aead_vex256(acc, 3, 0, 57, r, 15, 1), r, r, 15)
 }
 
 /// Emit the aggregated 8-block GHASH of the big-endian block pairs in ymm `c0`..`c3` (memory order) into xmm10:
@@ -1122,7 +1052,7 @@ fn xa_aead_vaes_setup(acc: Val, nr: Val, p: Val) -> Val {
 // local
 fn xa_aead_vaes_ctr(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = xa_asm(
-        xa_aead_vinserti128(xa_asm(
+        xa_aead_vex256(xa_asm(
             acc,
             mov_rm(0, 8, 72),
             and_ri(0, 72),
@@ -1131,7 +1061,7 @@ fn xa_aead_vaes_ctr(acc: Val, nr: Val, p: Val) -> Val {
             cmp_ri(1, 128),
             jcc("b", concat(p, "_bulk4")),
             vzeroupper()
-        ), 11, 11, 11, 1),
+        ), 3, 11, 56, 11, 11, 1),
         cmp_ri(9, 0),
         jcc("ne", concat(p, "_v8o"))
     );
@@ -1183,7 +1113,7 @@ fn xa_aead_zghash_part(acc: Val, nr: Val, q: Val, qk: Val, xin: Val, init: Val, 
         xin
     );
     if al_truthy(&(red)) {
-        xa_aead_xvpxor(xa_aead_vextracti128(xa_aead_vx(xa_aead_ev(xa_aead_zreduce(xa_aead_z3(a0, 3, 1, 37, 14, 8, 9, 150), 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 1, 1, 9, 239, 9, 12, -1), 12, 9, 1), 10, 9, 12)
+        xa_aead_xvpxor(xa_aead_vex256(xa_aead_vx(xa_aead_ev(xa_aead_zreduce(xa_aead_z3(a0, 3, 1, 37, 14, 8, 9, 150), 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 1, 1, 9, 239, 9, 12, -1), 3, 0, 57, 9, 12, 1), 10, 9, 12)
     } else {
         a0
     }
@@ -1224,12 +1154,6 @@ fn xa_aead_zxor_out(acc: Val, ds: Val, i: Val) -> Val {
 fn xa_aead_zstep(acc: Val, nr: Val, g: Val, ds: Val) -> Val {
     let gl = reverse(g);
     xa_aead_zxor_out(xa_aead_ystitch(xa_aead_zctr(acc), 0, nr, gl, al_div((gl.len() + nr), (nr + 1)), true), ds, 0)
-}
-
-/// Load the 4 ciphertext quads at `[rsi]` into zmm4..zmm7.
-// local
-fn xa_aead_zld4(acc: Val) -> Val {
-    xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(acc, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192)
 }
 
 /// Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r).
@@ -1341,15 +1265,15 @@ fn xa_aead_zaes_ctr(acc: Val, nr: Val, p: Val) -> Val {
         cmp_ri(1, 512),
         jcc("b", concat(p, "_zo1"))
     );
-    let a6 = xa_aead_zstep(xa_aead_zld4(a5), nr, xa_aead_zghash_part(None, nr, 1216, 704, true, true, None), vec![0, 1, 2, 3]);
+    let a6 = xa_aead_zstep(xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a5, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192), nr, xa_aead_zghash_part(None, nr, 1216, 704, true, true, None), vec![0, 1, 2, 3]);
     let a7 = xa_asm(
-        xa_aead_zstep(xa_aead_zld4(a6), nr, xa_aead_zghash_part(None, nr, 960, 448, None, None, true), vec![0, 1, 2, 3]),
+        xa_aead_zstep(xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a6, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192), nr, xa_aead_zghash_part(None, nr, 960, 448, None, None, true), vec![0, 1, 2, 3]),
         jmp(concat(p, "_zo")),
         label(concat(p, "_zo1")),
         cmp_ri(1, 256),
         jcc("b", concat(p, "_zx"))
     );
-    let a8 = xa_aead_zstep(xa_aead_zld4(a7), nr, xa_aead_zghash_part(None, nr, 960, 448, true, true, true), vec![0, 1, 2, 3]);
+    let a8 = xa_aead_zstep(xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a7, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192), nr, xa_aead_zghash_part(None, nr, 960, 448, true, true, true), vec![0, 1, 2, 3]);
     xa_asm(
         xa_aead_zexit(xa_aead_gcm_ztail(xa_asm(a8, label(concat(p, "_zx"))), nr, p)),
         label(concat(p, "_z_skip"))
@@ -1667,9 +1591,7 @@ fn xa_aead_gcm_setup_onto(acc: Val, nr: Val, p: Val) -> Val {
     )
 }
 
-/// Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
-/// before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-/// zmm loop wiped zmm16..zmm31).
+/// Zero the 1472-byte GCM frame and xmm0..xmm15 (used on SSE/AVX2 paths).
 // local
 fn xa_aead_gcm_wipe(acc: Val) -> Val {
     xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(acc, pxor_xx(1, 1)), 0, 92), 0)
@@ -1681,11 +1603,14 @@ fn xa_aead_gcm_wipe(acc: Val) -> Val {
 fn xa_aead_gcm_wipe_any(acc: Val, p: Val) -> Val {
     let a0 = xa_asm(acc, mov_rm(9, 8, 72), test_ri(9, 64), jcc("e", concat(p, "_wsse")));
     xa_asm(
-        xa_aead_gcm_wipe(xa_asm(
-            xa_aead_vzeroall(xa_aead_zwipe_frame(xa_aead_zxor(a0, 0, 0, 0), 0, 23)),
-            jmp(concat(p, "_wdone")),
-            label(concat(p, "_wsse"))
-        )),
+        xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(
+            xa_asm(
+                xa_aead_vzeroall(xa_aead_zwipe_frame(xa_aead_zxor(a0, 0, 0, 0), 0, 23)),
+                jmp(concat(p, "_wdone")),
+                label(concat(p, "_wsse"))
+            ),
+            pxor_xx(1, 1)
+        ), 0, 92), 0),
         label(concat(p, "_wdone"))
     )
 }
@@ -1783,7 +1708,7 @@ fn xa_rt_aead_gcm256_onto(acc: Val) -> Val {
 /// else via mul. Leaves d0 = r8:r14 = h0*r0 + h1*s1 and r10:r9 = h0*r1 + h1*r0 (clobbers rax, rdx).
 // local
 fn xa_aead_poly_head(acc: Val, base: Val, disp: Val, bmi2: Val) -> Val {
-    let a0 = xa_aead_adc_ri8(xa_aead_adcq_m(xa_aead_addq_m(acc, 14, base, disp), 3, base, (disp + 8)), 5, 1);
+    let a0 = xa_aead_adc_ri8(xa_aead_gm(xa_aead_addq_m(acc, 14, base, disp), vec![19], 3, base, (disp + 8), None), 5, 1);
     if al_truthy(&(bmi2)) {
         let a1 = xa_aead_mulx_m(xa_aead_mulx(xa_asm(a0, mov_rr(2, 14)), 8, 14, 11), 10, 9, 4, 920);
         let a2 = xa_aead_mulx_m(xa_asm(a1, mov_rr(2, 3)), 3, 0, 4, 928);
@@ -1812,7 +1737,7 @@ fn xa_aead_poly_head(acc: Val, base: Val, disp: Val, bmi2: Val) -> Val {
 // local
 fn xa_aead_poly_blk(acc: Val, base: Val, disp: Val, bmi2: Val) -> Val {
     let a0 = xa_aead_adc_ri8(xa_asm(
-        xa_aead_imulq_m(xa_asm(xa_aead_poly_head(acc, base, disp, bmi2), mov_rr(3, 5)), 3, 4, 928),
+        xa_aead_gm(xa_asm(xa_aead_poly_head(acc, base, disp, bmi2), mov_rr(3, 5)), vec![15, 175], 3, 4, 928, None),
         add_rr(9, 3),
         mov_rr(3, 8)
     ), 10, 0);
@@ -1870,7 +1795,7 @@ fn xa_aead_yrot(acc: Val, b: Val, tmp: Val, n: Val, v512: Val) -> Val {
     if al_truthy(&(v512)) {
         xa_aead_vprold(acc, b, b, n)
     } else {
-        xa_aead_vpor(xa_aead_vpslld(xa_aead_vpsrld(acc, tmp, b, (32 - n)), b, b, n), b, b, tmp)
+        xa_aead_vpor(xa_aead_vex256(xa_aead_vex256(acc, 1, tmp, 114, 2, b, (32 - n)), 1, b, 114, 6, b, n), b, b, tmp)
     }
 }
 
@@ -2034,8 +1959,8 @@ fn xa_aead_cc8_poly_key(acc: Val, off: Val) -> Val {
 fn xa_aead_cc8_setup(acc: Val) -> Val {
     let a0 = xa_aead_stq(xa_asm(acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), sub_ri(4, 2272)), 4, 912, 7);
     let a1 = xa_aead_store_u32s(a0, 0, 0, vec![1634760805, 857760878, 2036477234, 1797285236, 1634760805, 857760878, 2036477234, 1797285236]);
-    let a2 = xa_aead_ybcast_m(xa_aead_ldq(a1, 0, 7, 0), 0, 0, 0);
-    let a3 = xa_aead_yst(xa_aead_ybcast_m(xa_aead_yst(a2, 4, 32, 0), 0, 0, 16), 4, 64, 0);
+    let a2 = xa_aead_vxm(xa_aead_ldq(a1, 0, 7, 0), 1, 1, 2, 0, 90, 0, 0, 0, -1);
+    let a3 = xa_aead_yst(xa_aead_vxm(xa_aead_yst(a2, 4, 32, 0), 1, 1, 2, 0, 90, 0, 0, 16, -1), 4, 64, 0);
     let a4 = xa_asm(
         xa_aead_ldq(a3, 6, 7, 8),
         mov_ri(0, 1),
@@ -2047,7 +1972,7 @@ fn xa_aead_cc8_setup(acc: Val) -> Val {
         mov_rm32(0, 6, 8),
         mov_mr32(4, 908, 0)
     );
-    let a5 = xa_aead_ypaddd_m(xa_aead_store_u32s(xa_aead_ybcast_m(a4, 0, 4, 896), 0, 320, vec![0, 0, 0, 0, 1, 0, 0, 0]), 0, 0, 4, 320);
+    let a5 = xa_aead_ypaddd_m(xa_aead_store_u32s(xa_aead_vxm(a4, 1, 1, 2, 0, 90, 0, 4, 896, -1), 0, 320, vec![0, 0, 0, 0, 1, 0, 0, 0]), 0, 0, 4, 320);
     let a6 = xa_aead_store_u32s(xa_aead_yst(a5, 4, 96, 0), 0, 320, vec![2, 0, 0, 0, 2, 0, 0, 0]);
     let a7 = xa_aead_yst(xa_aead_ypaddd_m(xa_aead_yst(xa_aead_ypaddd_m(a6, 0, 0, 4, 320), 4, 128, 0), 0, 0, 4, 320), 4, 160, 0);
     let a8 = xa_aead_yst(xa_aead_ypaddd_m(a7, 0, 0, 4, 320), 4, 192, 0);
@@ -2068,18 +1993,11 @@ fn xa_aead_cc8_setup(acc: Val) -> Val {
 fn xa_aead_cc8_small(acc: Val) -> Val {
     let a0 = xa_aead_cc8_batch(xa_asm(acc, label(".Lcc_small"), mov_ri(0, 0), mov_mr32(4, 208, 0)), ".Lcc_bs", None, true, None);
     xa_asm(
-        xa_aead_ldq(xa_aead_cc8_aad(xa_aead_cc8_poly_key(a0, 832), ".Lcc_saad"), 0, 4, 952),
+        xa_aead_ldq(xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_cc8_poly_key(a0, 832), 7, 4, 912), 1, 7, 16), 6, 7, 24), ".Lcc_saad")), 0, 4, 952),
         cmp_ri(0, 0),
         jcc("e", ".Lcc_hrest"),
         jmp(".Lcc_tgo")
     )
-}
-
-/// Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
-/// out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
-// local
-fn xa_aead_cc8_aad(acc: Val, p: Val) -> Val {
-    xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
 }
 
 /// Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
@@ -2090,9 +2008,13 @@ fn xa_aead_cc8_io(acc: Val) -> Val {
     xa_aead_stq(xa_asm(a3, test_rr(8, 8), cmovcc("ne", 1, 6)), 4, 968, 1)
 }
 
+/// Hash the AAD, then set rsi = in, rdi = out, rcx = ciphertext base, remaining length at `[rsp + 952]`.
+pub fn xa_aead_cc8_aad(acc: Val, p: Val) -> Val {
+    xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
+}
+
 /// Emit `rsi += 512; rdi += 512; [rsp + 952] -= 512`.
-// local
-fn xa_aead_cc8_advance(acc: Val) -> Val {
+pub fn xa_aead_cc8_advance(acc: Val) -> Val {
     xa_aead_stq(xa_asm(xa_aead_ldq(xa_asm(acc, add_ri(6, 512), add_ri(7, 512)), 0, 4, 952), sub_ri(0, 512)), 4, 952, 0)
 }
 
@@ -2106,7 +2028,10 @@ fn xa_aead_cc8_bulk(acc: Val, p: Val, fast: Val) -> Val {
         jcc("b", ".Lcc_tail")
     );
     xa_asm(
-        xa_aead_cc8_advance(xa_aead_cc8_batch(a2, concat(p, "_b1"), true, None, fast)),
+        xa_aead_stq(xa_asm(
+            xa_aead_ldq(xa_asm(xa_aead_cc8_batch(a2, concat(p, "_b1"), true, None, fast), add_ri(6, 512), add_ri(7, 512)), 0, 4, 952),
+            sub_ri(0, 512)
+        ), 4, 952, 0),
         jmp(concat(p, "_loop"))
     )
 }
@@ -2139,7 +2064,7 @@ fn xa_aead_cc8_tail(acc: Val) -> Val {
 fn xa_aead_cc8_final(acc: Val) -> Val {
     let a0 = xa_aead_adc_ri8(xa_asm(acc, mov_rr(8, 14), add_ri(8, 5), mov_rr(9, 3)), 9, 0);
     let a1 = xa_asm(xa_aead_adc_ri8(a0, 5, 0), shr_ri(5, 2), cmovcc("ne", 14, 8), cmovcc("ne", 3, 9));
-    let a2 = xa_aead_adcq_m(xa_aead_addq_m(a1, 14, 4, 936), 3, 4, 944);
+    let a2 = xa_aead_gm(xa_aead_addq_m(a1, 14, 4, 936), vec![19], 3, 4, 944, None);
     let a3 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(a2, 0, 4, 912), 2, 0, 56), 8, 0, 64);
     let a4 = xa_asm(
         xa_aead_stq(xa_aead_stq(xa_asm(a3, test_rr(8, 8), jcc("ne", ".Lcc_chk")), 2, 0, 14), 2, 8, 3),
@@ -2181,8 +2106,7 @@ fn xa_rt_aead_chacha20_onto(acc: Val) -> Val {
 }
 
 /// Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).
-// local
-fn xa_aead_rorx(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+pub fn xa_aead_rorx(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
     xa_aead_emit_bytes(acc, vec![
         196,
         ((if (dst >= 8) { 0 } else { 128 }) + 64 + (if (src >= 8) { 0 } else { 32 }) + 3),
@@ -2205,28 +2129,16 @@ fn xa_aead_andn(acc: Val, dst: Val, a: Val, b: Val) -> Val {
     ])
 }
 
-/// Emit VEX.128 `vpsrlq` (`ext` 2) or `vpsllq` (`ext` 6) `xmm_dst, xmm_src, imm8`.
-// local
-fn xa_aead_xshq(acc: Val, ext: Val, dst: Val, src: Val, imm: Val) -> Val {
-    xa_aead_vx(acc, 0, 1, 1, dst, 115, ext, src, imm)
-}
-
-/// Emit VEX.128 `vpaddq xmm_dst, xmm_a, xmm_b`.
-// local
-fn xa_aead_xpaddq(acc: Val, dst: Val, a: Val, b: Val) -> Val {
-    xa_aead_vx(acc, 0, 1, 1, a, 212, dst, b, -1)
-}
-
 /// Emit `t ^= rotr(x, r)` on both 64-bit lanes of xmm `x` (temporary `u`).
 // local
 fn xa_aead_xrotr_acc(acc: Val, t: Val, u: Val, x: Val, r: Val) -> Val {
-    xa_aead_xvpxor(xa_aead_xvpxor(xa_aead_xshq(xa_aead_xshq(acc, 2, u, x, r), 6, 12, x, (64 - r)), t, t, u), t, t, 12)
+    xa_aead_xvpxor(xa_aead_xvpxor(xa_aead_vx(xa_aead_vx(acc, 0, 1, 1, u, 115, 2, x, r), 0, 1, 1, 12, 115, 6, x, (64 - r)), t, t, u), t, t, 12)
 }
 
 /// Emit `t = rotr(x, r1) ^ rotr(x, r2) ^ (x >> s)` on both lanes of xmm `x` (temporaries `u`, xmm12): s0 or s1.
 // local
 fn xa_aead_xsigma(acc: Val, t: Val, u: Val, x: Val, r1: Val, r2: Val, s: Val) -> Val {
-    xa_aead_xrotr_acc(xa_aead_xrotr_acc(xa_aead_xshq(acc, 2, t, x, s), t, u, x, r1), t, u, x, r2)
+    xa_aead_xrotr_acc(xa_aead_xrotr_acc(xa_aead_vx(acc, 0, 1, 1, t, 115, 2, x, s), t, u, x, r1), t, u, x, r2)
 }
 
 /// Emit schedule step `s` (0..31) for words 2s + 16 and 2s + 17 into the ring register xmm(s mod 8), then store
@@ -2241,7 +2153,7 @@ fn xa_aead_sha512_xsched(acc: Val, s: Val) -> Val {
     let x7 = al_mod((j + 7), 8);
     let a0 = xa_aead_vx(xa_aead_vx(acc, 0, 1, 3, x1, 15, 8, x0, 8), 0, 1, 3, x5, 15, 9, x4, 8);
     let a1 = xa_aead_xsigma(xa_aead_xsigma(a0, 10, 11, 8, 1, 8, 7), 8, 11, x7, 19, 61, 6);
-    let a2 = xa_aead_xpaddq(xa_aead_xpaddq(xa_aead_xpaddq(a1, x0, x0, 10), x0, x0, 9), x0, x0, 8);
+    let a2 = xa_aead_vx(xa_aead_vx(xa_aead_vx(a1, 0, 1, 1, x0, 212, x0, 10, -1), 0, 1, 1, x0, 212, x0, 9, -1), 0, 1, 1, x0, 212, x0, 8, -1);
     xa_aead_vxm(xa_aead_vxm(a2, 0, 1, 1, x0, 212, 9, 4, (832 + (16 * s)), -1), 0, 2, 1, 0, 127, 9, 4, (128 + (16 * s)), -1)
 }
 
@@ -2936,7 +2848,7 @@ fn xa_pq_vmovq_rax(acc: Val, x: Val) -> Val {
 /// (x + 2^b) >> (b + 1) is zero (OR-accumulated in ymm8, one branch on the aggregate), jump to .Lntt_skip.
 // local
 fn xa_pq_ntt_gate(acc: Val, pfx: Val, b: Val) -> Val {
-    let a0 = xa_aead_vx(xa_pq_vmovq_rax(xa_asm(acc, mov_ri(0, 1), shl_ri(0, b)), 1), 1, 1, 2, 0, 89, 9, 1, -1);
+    let a0 = xa_aead_vx(xa_aead_emit_bytes(xa_asm(acc, mov_ri(0, 1), shl_ri(0, b)), vec![196, 225, 249, 110, (192 + (8 * 1))]), 1, 1, 2, 0, 89, 9, 1, -1);
     let a1 = xa_asm(xa_pq_v3(a0, 1, 239, 8, 8, 8, -1), mov_rr(0, 7), mov_ri(10, 64), label(concat(pfx, "g")));
     let a2 = xa_pq_v3(xa_pq_vsh(xa_pq_v3(xa_aead_yld(a1, 0, 0, 0), 1, 212, 0, 0, 9, -1), 115, 2, 0, 0, (b + 1)), 1, 235, 8, 8, 0, -1);
     xa_asm(
@@ -2982,12 +2894,6 @@ fn xa_pq_gate_loop(acc: Val, pfx: Val, base: Val, n: Val, b: Val) -> Val {
         sub_ri(10, 1),
         jcc("ne", pfx)
     )
-}
-
-/// Set ymm9 = 2^b in every qword and clear the ymm8 accumulator.
-// local
-fn xa_pq_gate_init(acc: Val, b: Val) -> Val {
-    xa_pq_v3(xa_aead_vx(xa_pq_vmovq_rax(xa_asm(acc, mov_ri(0, 1), shl_ri(0, b)), 1), 1, 1, 2, 0, 89, 9, 1, -1), 1, 239, 8, 8, 8, -1)
 }
 
 /// ML-DSA pointwise products over 64 vectors: d = mont(a b), or reduce32(mont(a b) + d) when acc (ymm13..15 hold
@@ -3088,7 +2994,7 @@ fn xa_rt_pqmul_avx2_onto(acc: Val) -> Val {
         cmp_ri(1, 2),
         jcc("ae", ".Lpm_kem")
     );
-    let g0 = xa_pq_gate_loop(xa_pq_gate_loop(xa_pq_gate_init(a0, 29), ".Lpm_ga", 6, 64, 29), ".Lpm_gb", 2, 64, 29);
+    let g0 = xa_pq_gate_loop(xa_pq_gate_loop(xa_pq_v3(xa_aead_vx(xa_pq_vmovq_rax(xa_asm(a0, mov_ri(0, 1), shl_ri(0, 29)), 1), 1, 1, 2, 0, 89, 9, 1, -1), 1, 239, 8, 8, 8, -1), ".Lpm_ga", 6, 64, 29), ".Lpm_gb", 2, 64, 29);
     let g1 = xa_asm(g0, cmp_ri(1, 0), jcc("e", ".Lpm_gd"));
     let g2 = xa_asm(xa_pq_gate_loop(g1, ".Lpm_gc", 7, 64, 29), label(".Lpm_gd"));
     let g3 = xa_asm(xa_aead_vx(g2, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip"));
@@ -3096,7 +3002,7 @@ fn xa_rt_pqmul_avx2_onto(acc: Val) -> Val {
     let d1 = xa_asm(d0, cmp_ri(1, 0), jcc("ne", ".Lpm_dacc"));
     let d2 = xa_asm(xa_pq_mul_dsa(d1, ".Lpm_d0", None), jmp(".Lpm_done"), label(".Lpm_dacc"));
     let d3 = xa_asm(xa_pq_mul_dsa(d2, ".Lpm_d1", true), jmp(".Lpm_done"), label(".Lpm_kem"));
-    let k1 = xa_pq_kem_gate(xa_pq_gate_init(d3, 15));
+    let k1 = xa_pq_kem_gate(xa_pq_v3(xa_aead_vx(xa_pq_vmovq_rax(xa_asm(d3, mov_ri(0, 1), shl_ri(0, 15)), 1), 1, 1, 2, 0, 89, 9, 1, -1), 1, 239, 8, 8, 8, -1));
     let k2 = xa_asm(xa_aead_vx(k1, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip"));
     let k3 = xa_pq_mul_kem(xa_pq_bcast(xa_pq_bcast(k2, 15, 3329), 14, 62209), ".Lpm_k");
     let sk = xa_asm(
@@ -3237,145 +3143,58 @@ fn xa_rt_pqc_probe_onto(acc: Val) -> Val {
     xa_rt_env_cpuid_probe_onto(acc, "rt_pqc_hw_probe", ".Lpqp_", vec![1162431553, 1330536270, 1599555679, 1027821904], 32, 5, 7, 2147549184, 15)
 }
 
-/// True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
-pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
-    if (!((xa_sb_has_p("rt_b_bytes_aes128_ecb_block", rt_names)).is_none())) {
+/// True when any runtime symbol name in `names` is present in `rt-names`.
+pub fn xa_aead_any_rt_p(names: Val, rt_names: Val) -> Val {
+    if names.is_none() {
+        None
+    } else if (!((xa_sb_has_p(head(names), rt_names)).is_none())) {
         true
     } else {
-        if (!((xa_sb_has_p("rt_b_bytes_aes128_gcm_seal", rt_names)).is_none())) {
-            true
-        } else {
-            if (!((xa_sb_has_p("rt_b_bytes_aes128_gcm_open", rt_names)).is_none())) {
-                true
-            } else {
-                if (!((xa_sb_has_p("rt_b_bytes_aes256_gcm_seal", rt_names)).is_none())) {
-                    true
-                } else {
-                    if (!((xa_sb_has_p("rt_b_bytes_aes256_gcm_open", rt_names)).is_none())) {
-                        true
-                    } else {
-                        if (!((xa_sb_has_p("rt_b_bytes_aes128_gcm_seal_iv", rt_names)).is_none())) {
-                            true
-                        } else {
-                            if (!((xa_sb_has_p("rt_b_bytes_aes128_gcm_open_iv", rt_names)).is_none())) {
-                                true
-                            } else {
-                                if (!((xa_sb_has_p("rt_b_bytes_aes256_gcm_seal_iv", rt_names)).is_none())) {
-                                    true
-                                } else {
-                                    if (!((xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", rt_names)).is_none())) {
-                                        true
-                                    } else {
-                                        if (!((xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names)).is_none())) {
-                                            true
-                                        } else {
-                                            if (!((xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)).is_none())) {
-                                                true
-                                            } else {
-                                                if (!((xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_seal", rt_names)).is_none())) {
-                                                    true
-                                                } else {
-                                                    if (!((xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", rt_names)).is_none())) {
-                                                        true
-                                                    } else {
-                                                        if (!((xa_sb_has_p("rt_b_secret_slot_aead_seal", rt_names)).is_none())) {
-                                                            true
-                                                        } else {
-                                                            if (!((xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names)).is_none())) {
-                                                                true
-                                                            } else {
-                                                                if (!((xa_sb_has_p("rt_b_secret_slot_aead_seal_into", rt_names)).is_none())) {
-                                                                    true
-                                                                } else {
-                                                                    if (!((xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", rt_names)).is_none())) {
-                                                                        true
-                                                                    } else {
-                                                                        if (!((xa_sb_has_p("rt_b_secret_slot_aead_open_into", rt_names)).is_none())) {
-                                                                            true
-                                                                        } else {
-                                                                            if (!((xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names)).is_none())) {
-                                                                                true
-                                                                            } else {
-                                                                                if (!((xa_sb_has_p("rt_b_secret_slot_tls13_seal", rt_names)).is_none())) {
-                                                                                    true
-                                                                                } else {
-                                                                                    if (!((xa_sb_has_p("rt_b_secret_slot_tls13_open", rt_names)).is_none())) {
-                                                                                        true
-                                                                                    } else {
-                                                                                        if (!((xa_sb_has_p("rt_b_secret_slot_quic_1rtt_seal_into", rt_names)).is_none())) {
-                                                                                            true
-                                                                                        } else {
-                                                                                            if (!((xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_seal_into", rt_names)).is_none())) {
-                                                                                                true
-                                                                                            } else {
-                                                                                                if (!((xa_sb_has_p("rt_b_secret_slot_quic_1rtt_open_into", rt_names)).is_none())) {
-                                                                                                    true
-                                                                                                } else {
-                                                                                                    if (!((xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_open_into", rt_names)).is_none())) {
-                                                                                                        true
-                                                                                                    } else {
-                                                                                                        if (!((xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)).is_none())) {
-                                                                                                            true
-                                                                                                        } else {
-                                                                                                            if (!((xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)).is_none())) {
-                                                                                                                true
-                                                                                                            } else {
-                                                                                                                if (!((xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)).is_none())) {
-                                                                                                                    true
-                                                                                                                } else {
-                                                                                                                    if (!((xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none())) {
-                                                                                                                        true
-                                                                                                                    } else {
-                                                                                                                        if (!((xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none())) {
-                                                                                                                            true
-                                                                                                                        } else {
-                                                                                                                            if (!((xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names)).is_none())) {
-                                                                                                                                true
-                                                                                                                            } else {
-                                                                                                                                if (!((xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names)).is_none())) {
-                                                                                                                                    true
-                                                                                                                                } else {
-                                                                                                                                    if (!((xa_sb_has_p("rt_w1d_aead_hw_flags", rt_names)).is_none())) {
-                                                                                                                                        true
-                                                                                                                                    } else {
-                                                                                                                                        if (!((xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())) {
-                                                                                                                                            true
-                                                                                                                                        } else {
-                                                                                                                                            xa_rt_aead_simd_needed_p(rt_names)
-                                                                                                                                        }
-                                                                                                                                    }
-                                                                                                                                }
-                                                                                                                            }
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        xa_aead_any_rt_p(tail(names), rt_names)
     }
+}
+
+/// True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
+pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
+    al_or(
+        xa_aead_any_rt_p(vec![
+            "rt_b_bytes_aes128_ecb_block",
+            "rt_b_bytes_aes128_gcm_seal",
+            "rt_b_bytes_aes128_gcm_open",
+            "rt_b_bytes_aes256_gcm_seal",
+            "rt_b_bytes_aes256_gcm_open",
+            "rt_b_bytes_aes128_gcm_seal_iv",
+            "rt_b_bytes_aes128_gcm_open_iv",
+            "rt_b_bytes_aes256_gcm_seal_iv",
+            "rt_b_bytes_aes256_gcm_open_iv",
+            "rt_b_bytes_chacha20_poly1305_seal",
+            "rt_b_bytes_chacha20_poly1305_open",
+            "rt_b_bytes_aes256_gcm_siv_seal",
+            "rt_b_bytes_aes256_gcm_siv_open",
+            "rt_b_secret_slot_aead_seal",
+            "rt_b_secret_slot_aead_open",
+            "rt_b_secret_slot_aead_seal_into",
+            "rt_fbip_secret_slot_aead_seal_into",
+            "rt_b_secret_slot_aead_open_into",
+            "rt_fbip_secret_slot_aead_open_into",
+            "rt_b_secret_slot_tls13_seal",
+            "rt_b_secret_slot_tls13_open",
+            "rt_b_secret_slot_quic_1rtt_seal_into",
+            "rt_fbip_secret_slot_quic_1rtt_seal_into",
+            "rt_b_secret_slot_quic_1rtt_open_into",
+            "rt_fbip_secret_slot_quic_1rtt_open_into",
+            "rt_b_secret_slot_aes128_ecb",
+            "rt_b_secret_slot_hmac_into",
+            "rt_b_secret_slot_hkdf_expand",
+            "rt_b_bytes_sha512",
+            "rt_b_bytes_sha384",
+            "rt_b_i32_vec_argon2_fill_block",
+            "rt_fbip_i32_vec_argon2_fill_block",
+            "rt_w1d_aead_hw_flags",
+            "rt_w1d_pqc_hw_flags"
+        ], rt_names),
+        || xa_rt_aead_simd_needed_p(rt_names)
+    )
 }
 
 /// Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
@@ -3403,8 +3222,7 @@ pub fn xa_rt_aead_x64_ir() -> Val {
 }
 
 /// Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
-// local
-fn xa_ecc_adx(acc: Val, pfx: Val, dst: Val, src: Val) -> Val {
+pub fn xa_ecc_adx(acc: Val, pfx: Val, dst: Val, src: Val) -> Val {
     xa_aead_emit_bytes(acc, vec![
         pfx,
         (72 + (if (dst >= 8) { 4 } else { 0 }) + (if (src >= 8) { 1 } else { 0 })),
@@ -3501,7 +3319,7 @@ fn xa_ecc_red25519(acc: Val) -> Val {
 }
 
 /// One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-/// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3) — zero adc0 tail.
+/// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
 // local
 fn xa_ecc_pstep(acc: Val, i: Val) -> Val {
     let t = (8 + i);
@@ -3529,19 +3347,13 @@ fn xa_ecc_redp256_reg(acc: Val) -> Val {
     xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
 }
 
-/// [rdi] = r8..r15 * 2^-256 mod p, canonical.
-// local
-fn xa_ecc_redp256(acc: Val) -> Val {
-    xa_ecc_store4(xa_ecc_redp256_reg(acc), 12)
-}
-
 /// Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 // local
 fn xa_ecc_red(acc: Val, f: Val) -> Val {
     if (f == 0) {
         xa_ecc_red25519(acc)
     } else {
-        xa_ecc_redp256(acc)
+        xa_ecc_store4(xa_ecc_redp256_reg(acc), 12)
     }
 }
 
@@ -3795,12 +3607,6 @@ fn xa_ecc_cswap4(acc: Val, oa: Val, ob: Val, k: Val) -> Val {
     }
 }
 
-/// Constant-time scalar swap of 32-byte stack slots `[rsp + oa]` and `[rsp + ob]` when `bit-off` low bit is 1.
-// local
-fn xa_ecc_cswap_stk(acc: Val, oa: Val, ob: Val, bit_off: Val) -> Val {
-    xa_ecc_cswap4(xa_asm(acc, mov_rm(0, 4, bit_off), and_ri(0, 1), neg_r(0)), oa, ob, 0)
-}
-
 /// Fused leaf epilogue: wipe `ny` 32-byte stack slots via legacy SSE2 (zero AVX transition penalty), release `fsz`
 /// bytes, zero scratch GPRs and return 1.
 // local
@@ -4001,7 +3807,12 @@ fn xa_rt_ed_add_onto(acc: Val) -> Val {
         mov_mr(4, 336, 2),
         mov_mr(4, 344, 1)
     );
-    let a1 = xa_ecc_cswap_stk(xa_ecc_run_seq(a0, 0, 320, 328, vec![vec![sym("copy"), 256, cons(sym("q"), 0)], vec![sym("copy"), 288, cons(sym("q"), 32)]]), 256, 288, 336);
+    let a1 = xa_ecc_cswap4(xa_asm(
+        xa_ecc_run_seq(a0, 0, 320, 328, vec![vec![sym("copy"), 256, cons(sym("q"), 0)], vec![sym("copy"), 288, cons(sym("q"), 32)]]),
+        mov_rm(0, 4, 336),
+        and_ri(0, 1),
+        neg_r(0)
+    ), 256, 288, 0);
     let a2 = xa_asm(
         xa_ecc_run_seq(a1, 0, 320, 328, vec![
             vec![sym("sub"), 0, cons(sym("p"), 32), cons(sym("p"), 0)],
@@ -4026,12 +3837,17 @@ fn xa_rt_ed_add_onto(acc: Val) -> Val {
         vec![sym("mul"), 64, cons(sym("p"), 96), cons(sym("q"), 96)],
         vec![sym("mul"), 96, cons(sym("p"), 64), cons(sym("q"), 64)]
     ]);
-    let a5 = xa_ecc_cswap_stk(xa_ecc_run_seq(xa_asm(a4, label(".Leda_t")), 0, 320, 328, vec![
-        vec![sym("sub"), 128, 32, 0],
-        vec![sym("add"), 224, 32, 0],
-        vec![sym("sub"), 160, 96, 64],
-        vec![sym("add"), 192, 96, 64]
-    ]), 160, 192, 336);
+    let a5 = xa_ecc_cswap4(xa_asm(
+        xa_ecc_run_seq(xa_asm(a4, label(".Leda_t")), 0, 320, 328, vec![
+            vec![sym("sub"), 128, 32, 0],
+            vec![sym("add"), 224, 32, 0],
+            vec![sym("sub"), 160, 96, 64],
+            vec![sym("add"), 192, 96, 64]
+        ]),
+        mov_rm(0, 4, 336),
+        and_ri(0, 1),
+        neg_r(0)
+    ), 160, 192, 0);
     let a6 = xa_asm(
         xa_ecc_run_seq(a5, 0, 320, 328, vec![
             vec![sym("mul"), cons(sym("p"), 0), 128, 160],
@@ -4104,7 +3920,7 @@ fn xa_rt_ecc_lookup_onto(acc: Val) -> Val {
         cmp_ri(8, 8),
         cmovcc("b", 10, 8)
     );
-    let a1 = xa_aead_vx(xa_aead_vpsrld(xa_aead_vx(xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1), 1, 1, 1, 8, 118, 9, 8, -1), 9, 9, 31), 1, 1, 1, 9, 254, 6, 9, -1);
+    let a1 = xa_aead_vx(xa_aead_vex256(xa_aead_vx(xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1), 1, 1, 1, 8, 118, 9, 8, -1), 1, 9, 114, 2, 9, 31), 1, 1, 1, 9, 254, 6, 9, -1);
     let a2 = xa_asm(
         xa_aead_vzeroall(xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e8(a1, 0)), label(".Llkp_c2"))),
         xor_rr(9, 9),
@@ -4122,13 +3938,6 @@ fn xa_rt_ecc_lookup_onto(acc: Val) -> Val {
     xa_ecc_lkp_exit(xa_asm(xa_aead_yst(a5, 7, 64, 2), label(".Llkp_dn")))
 }
 
-/// Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-/// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-// local
-fn xa_rt_ecc_probe_onto(acc: Val) -> Val {
-    xa_rt_env_cpuid_probe_onto(acc, "rt_ecc_hw_probe", ".Lecp_", vec![1162431553, 1330536270, 1599555679, 1027818309], 524576, 1, 3, 0, 0)
-}
-
 /// True when the field VM is present in the shaken runtime routine set `rt-names`.
 pub fn xa_rt_ecc_needed_p(rt_names: Val) -> Val {
     (!((xa_sb_has_p("rt_w1d_ecc_hw_flags", rt_names)).is_none()))
@@ -4137,7 +3946,7 @@ pub fn xa_rt_ecc_needed_p(rt_names: Val) -> Val {
 /// Emit the ECC probe, eight field arithmetic leaves, four fused point-op leaves, the AVX2 lookup leaf, and the P-384 leaves.
 pub fn xa_rt_ecc_x64_ir() -> Val {
     xa_append_fast(
-        reverse(xa_rt_ecc_lookup_onto(xa_rt_ed_add_onto(xa_rt_ed_dbl_onto(xa_rt_p256_madd_onto(xa_rt_p256_dbl_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_probe_onto(None), "rt_fe25519_mul_hw", 0), "rt_fe25519_sq_hw", 0), "rt_p256_mont_mul_hw", 1), "rt_p256_mont_sq_hw", 1), "rt_fe25519_add_hw", 0, None), "rt_fe25519_sub_hw", 0, true), "rt_p256_add_hw", 1, None), "rt_p256_sub_hw", 1, true))))))),
+        reverse(xa_rt_ecc_lookup_onto(xa_rt_ed_add_onto(xa_rt_ed_dbl_onto(xa_rt_p256_madd_onto(xa_rt_p256_dbl_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_env_cpuid_probe_onto(None, "rt_ecc_hw_probe", ".Lecp_", vec![1162431553, 1330536270, 1599555679, 1027818309], 524576, 1, 3, 0, 0), "rt_fe25519_mul_hw", 0), "rt_fe25519_sq_hw", 0), "rt_p256_mont_mul_hw", 1), "rt_p256_mont_sq_hw", 1), "rt_fe25519_add_hw", 0, None), "rt_fe25519_sub_hw", 0, true), "rt_p256_add_hw", 1, None), "rt_p256_sub_hw", 1, true))))))),
         xa_rt_p384_x64_ir()
     )
 }
@@ -4152,12 +3961,6 @@ fn xa_modexp_adx_m(acc: Val, pfx: Val, dst: Val, base: Val, disp: Val) -> Val {
             cons(15, cons(56, cons(246, xa_aead_memop(dst, base, disp))))
         )
     ))
-}
-
-/// Emit `sbb r64, [base + disp]`.
-// local
-fn xa_modexp_sbbq_m(acc: Val, dst: Val, base: Val, disp: Val) -> Val {
-    xa_aead_gm(acc, vec![27], dst, base, disp, None)
 }
 
 /// Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
@@ -4243,7 +4046,7 @@ fn xa_modexp_sos_reduce(acc: Val, pfx: Val) -> Val {
         label(concat(pfx, "ro")),
         mov_rm(7, 4, 8)
     );
-    let a1 = xa_aead_imulq_m(xa_aead_ldq(a0, 2, 7, 0), 2, 14, 1040);
+    let a1 = xa_aead_gm(xa_aead_ldq(a0, 2, 7, 0), vec![15, 175], 2, 14, 1040, None);
     let a2 = xa_asm(a1, mov_rr(6, 13), mov_rr(1, 15), xor_rr(10, 10));
     let a3 = xa_modexp_madd_loop(a2, concat(pfx, "r8"), concat(pfx, "r4"), concat(pfx, "r1c"), concat(pfx, "r1"), concat(pfx, "rd"));
     let a4 = xa_aead_stq(xa_asm(
@@ -4270,7 +4073,10 @@ fn xa_modexp_sos_reduce(acc: Val, pfx: Val) -> Val {
         xor_rr(9, 9),
         label(concat(pfx, "sb"))
     );
-    let a6 = xa_aead_stq(xa_asm(xa_modexp_sbbq_m(xa_asm(xa_aead_ldq(a5, 0, 6, 0), add_rr(9, 9)), 0, 8, 0), sbb_rr(9, 9)), 7, 0, 0);
+    let a6 = xa_aead_stq(xa_asm(
+        xa_aead_gm(xa_asm(xa_aead_ldq(a5, 0, 6, 0), add_rr(9, 9)), vec![27], 0, 8, 0, None),
+        sbb_rr(9, 9)
+    ), 7, 0, 0);
     let a7 = xa_asm(
         a6,
         add_ri(6, 8),
@@ -4607,7 +4413,10 @@ fn xa_rt_mont_rmodn_hw_onto(acc: Val) -> Val {
         shr_ri(0, 63),
         mov_rr(8, 0)
     );
-    let a4 = xa_aead_stq(xa_asm(xa_modexp_sbbq_m(xa_asm(xa_aead_stq(a3, 7, 0, 10), add_rr(9, 9)), 10, 6, 0), sbb_rr(9, 9)), 3, 0, 10);
+    let a4 = xa_aead_stq(xa_asm(
+        xa_aead_gm(xa_asm(xa_aead_stq(a3, 7, 0, 10), add_rr(9, 9)), vec![27], 10, 6, 0, None),
+        sbb_rr(9, 9)
+    ), 3, 0, 10);
     let a5 = xa_asm(
         a4,
         add_ri(7, 8),
@@ -4657,13 +4466,6 @@ fn xa_rt_mont_rmodn_hw_onto(acc: Val) -> Val {
     )
 }
 
-/// Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-/// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-// local
-fn xa_rt_modexp_probe_onto(acc: Val) -> Val {
-    xa_rt_env_cpuid_probe_onto(acc, "rt_modexp_hw_probe", ".Lmep_", vec![1162431553, 1330536270, 1599555679, 1027886925], 524576, 1, 3, 0, 0)
-}
-
 /// True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
 pub fn xa_rt_modexp_needed_p(rt_names: Val) -> Val {
     (!((xa_sb_has_p("rt_w1d_modexp_hw_flags", rt_names)).is_none()))
@@ -4671,6 +4473,6 @@ pub fn xa_rt_modexp_needed_p(rt_names: Val) -> Val {
 
 /// Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
 pub fn xa_rt_modexp_x64_ir() -> Val {
-    reverse(xa_rt_mont_rmodn_hw_onto(xa_rt_mont_gather_hw_onto(xa_rt_mont_sqr_hw_onto(xa_rt_mont_mul_hw_onto(xa_rt_modexp_probe_onto(None))))))
+    reverse(xa_rt_mont_rmodn_hw_onto(xa_rt_mont_gather_hw_onto(xa_rt_mont_sqr_hw_onto(xa_rt_mont_mul_hw_onto(xa_rt_env_cpuid_probe_onto(None, "rt_modexp_hw_probe", ".Lmep_", vec![1162431553, 1330536270, 1599555679, 1027886925], 524576, 1, 3, 0, 0))))))
 }
 

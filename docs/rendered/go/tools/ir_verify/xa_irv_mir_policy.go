@@ -946,7 +946,10 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_zc_chacha20_poly1305_seal") ||
 				alEqual(lbl, "rt_ffi_zc_chacha20_poly1305_open") ||
 				alEqual(lbl, "rt_ffi_zc_sha256") ||
-				alEqual(lbl, "rt_ffi_zc_hmac_sha256"))
+				alEqual(lbl, "rt_ffi_zc_hmac_sha256") ||
+				alEqual(lbl, "rt_ffi_zc_chacha20_block") ||
+				alEqual(lbl, "rt_ffi_zc_chacha20_hp_mask") ||
+				alEqual(lbl, "rt_ffi_zc_chacha20_xor"))
 		default:
 			return nil
 		}
@@ -1430,6 +1433,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_blake2b") ||
 			alEqual(nm, "rt_b_bytes_aes128_cbc_mac") ||
 			alEqual(nm, "rt_b_bytes_aes128_ctr32be") ||
+			alEqual(nm, "rt_b_bytes_chacha20_block") ||
 			alEqual(nm, "rt_b_bytes_modexp_ct")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
@@ -1446,6 +1450,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open") ||
+			alEqual(nm, "rt_b_bytes_chacha20_xor") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
 			alEqual(nm, "rt_b_bytes_keccak_sponge") ||
@@ -2145,6 +2150,9 @@ func xavAmirRtArityFfi(nm string) int64 {
 			} else if alEqual(nm, "rt_ffi_zc_sha256") {
 				return 4
 			} else if (alEqual(nm, "rt_ffi_zc_hmac_sha256") ||
+				alEqual(nm, "rt_ffi_zc_chacha20_block") ||
+				alEqual(nm, "rt_ffi_zc_chacha20_hp_mask") ||
+				alEqual(nm, "rt_ffi_zc_chacha20_xor") ||
 				alEqual(nm, "rt_ffi_zc_aes128_gcm_seal") ||
 				alEqual(nm, "rt_ffi_zc_aes128_gcm_open") ||
 				alEqual(nm, "rt_ffi_zc_aes256_gcm_seal") ||
@@ -2396,6 +2404,8 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_aead_aes_ecb_hw") ||
 		alEqual(tgt, "rt_aead_aes128_cbcmac_hw") ||
 		alEqual(tgt, "rt_aead_aes128_ctr_hw") ||
+		alEqual(tgt, "rt_aead_chacha20_block_hw") ||
+		alEqual(tgt, "rt_aead_chacha20_xor_hw") ||
 		alEqual(tgt, "rt_aead_aes128_gcm_hw") ||
 		alEqual(tgt, "rt_aead_aes256_gcm_hw") ||
 		alEqual(tgt, "rt_aead_chacha20_avx2")) {

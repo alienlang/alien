@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 3 structs | 72 effectful]
+// [Alien pure view (rust) | 167 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -100,122 +100,6 @@ pub mod acr_tls {
         }
     }
 
-    /// Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
-    // macro
-    pub fn chacha20_unrolled_xor64(key: Val, ctr: Val, nonce: Val, data: Val, off: Val) -> Val {
-        let xsym = (|i| {
-            string_to_symbol(concat("x", i.to_string()))
-        });
-        let rot32 = (|v, l, r| {
-            vec![
-                sym("fxand"),
-                vec![sym("fxor"), vec![sym("fxshl"), v, l], vec![sym("fxshr"), v, r]],
-                4294967295
-            ]
-        });
-        let qr_step = (|a, b, d, l, r, acc| {
-            cons(
-                vec![d, rot32(d, l, r)],
-                cons(
-                    vec![d, vec![sym("fxxor"), d, a]],
-                    cons(vec![a, vec![sym("fxand"), vec![sym("fx+"), a, b], 4294967295]], acc)
-                )
-            )
-        });
-        let qr = (|ia, ib, ic, id, acc| {
-            let a = xsym(ia);
-            let b = xsym(ib);
-            let c = xsym(ic);
-            let d = xsym(id);
-            qr_step(c, d, b, 7, 25, qr_step(a, b, d, 8, 24, qr_step(c, d, b, 12, 20, qr_step(a, b, d, 16, 16, acc))))
-        });
-        let dr = (|acc| {
-            qr(3, 4, 9, 14, qr(2, 7, 8, 13, qr(1, 6, 11, 12, qr(0, 5, 10, 15, qr(3, 7, 11, 15, qr(2, 6, 10, 14, qr(1, 5, 9, 13, qr(0, 4, 8, 12, acc))))))))
-        });
-        let rounds = (|self_, n, acc| {
-            if (n <= 0) {
-                acc
-            } else {
-                self_(self_, (n - 1), dr(acc))
-            }
-        });
-        let init_bnds = vec![
-            vec![sym("k0"), vec![sym("bytes-u32-at"), key, 0]],
-            vec![sym("k1"), vec![sym("bytes-u32-at"), key, 4]],
-            vec![sym("k2"), vec![sym("bytes-u32-at"), key, 8]],
-            vec![sym("k3"), vec![sym("bytes-u32-at"), key, 12]],
-            vec![sym("k4"), vec![sym("bytes-u32-at"), key, 16]],
-            vec![sym("k5"), vec![sym("bytes-u32-at"), key, 20]],
-            vec![sym("k6"), vec![sym("bytes-u32-at"), key, 24]],
-            vec![sym("k7"), vec![sym("bytes-u32-at"), key, 28]],
-            vec![sym("n0"), vec![sym("bytes-u32-at"), nonce, 0]],
-            vec![sym("n1"), vec![sym("bytes-u32-at"), nonce, 4]],
-            vec![sym("n2"), vec![sym("bytes-u32-at"), nonce, 8]],
-            vec![sym("x0"), 1634760805],
-            vec![sym("x1"), 857760878],
-            vec![sym("x2"), 2036477234],
-            vec![sym("x3"), 1797285236],
-            vec![sym("x4"), sym("k0")],
-            vec![sym("x5"), sym("k1")],
-            vec![sym("x6"), sym("k2")],
-            vec![sym("x7"), sym("k3")],
-            vec![sym("x8"), sym("k4")],
-            vec![sym("x9"), sym("k5")],
-            vec![sym("x10"), sym("k6")],
-            vec![sym("x11"), sym("k7")],
-            vec![sym("x12"), ctr],
-            vec![sym("x13"), sym("n0")],
-            vec![sym("x14"), sym("n1")],
-            vec![sym("x15"), sym("n2")]
-        ];
-        let inits = vec![
-            1634760805,
-            857760878,
-            2036477234,
-            1797285236,
-            sym("k0"),
-            sym("k1"),
-            sym("k2"),
-            sym("k3"),
-            sym("k4"),
-            sym("k5"),
-            sym("k6"),
-            sym("k7"),
-            ctr,
-            sym("n0"),
-            sym("n1"),
-            sym("n2")
-        ];
-        let out_words = (|self_, i, ys, acc| {
-            if ys.is_none() {
-                vec![sym("let*"), reverse(acc), vec![sym("strbuf-to-str"), sym("buf")]]
-            } else {
-                let pos = (if (i == 0) { off } else { vec![sym("fx+"), off, (i * 4)] });
-                let word = vec![sym("fxxor"), vec![sym("fx+"), xsym(i), head(ys)], vec![sym("bytes-u32-at"), data, pos]];
-                self_(self_, (i + 1), tail(ys), cons(vec![vec![sym("buf"), sym("!strbuf")], vec![sym("strbuf-push-u32!"), sym("buf"), word]], acc))
-            }
-        });
-        let all_bnds = reverse(rounds(rounds, 10, reverse(init_bnds)));
-        vec![
-            sym("let*"),
-            all_bnds,
-            out_words(out_words, 0, inits, vec![vec![vec![sym("buf"), sym("!strbuf")], vec![sym("strbuf-new"), 64]]])
-        ]
-    }
-
-    /// XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-    /// are unrolled at compile time into flat locals so the state stays in registers/frame.
-    // local
-    fn chacha20_xor64(key: String, ctr: i64, nonce: String, data: String, off: i64) -> String {
-        chacha20_unrolled_xor64(key, ctr, nonce, data, off)
-    }
-
-    /// Produce a block after the caller has checked key, nonce and counter bounds.
-    // local
-    fn chacha20_block_core(key: String, counter: i64, nonce: String) -> String {
-        chacha20_xor64(key, counter, nonce, zero_bytes(64), 0)
-    }
-
     /// Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
     // local
     fn chacha20_inputs_ok(key: String, ctr: i64, nonce: String, n: i64) -> bool {
@@ -228,43 +112,19 @@ pub mod acr_tls {
         )
     }
 
-    /// Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+    /// Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch.
     pub fn chacha20_block(key: String, counter: i64, nonce: String) -> String {
         if al_truthy(&(chacha20_inputs_ok(key, counter, nonce, 64))) {
-            chacha20_block_core(key, counter, nonce)
+            bytes_chacha20_block(key, counter, nonce)
         } else {
             panic!("{}", "Invalid ChaCha20 key, nonce or counter");
         }
     }
 
-    /// Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-    /// Only a final partial block slices its input and keystream.
-    // local
-    fn chacha20_stream(key: String, ctr: i64, nonce: String, data: String, off: i64, end: i64, acc: Vec<String>) -> String {
-        let rem = al_wrap((end - off));
-        if (rem <= 0) {
-            bytes_concat(reverse(acc))
-        } else if (rem >= 64) {
-            chacha20_stream(key, al_wrap((ctr + 1)), nonce, data, al_wrap((off + 64)), end, cons(chacha20_xor64(key, ctr, nonce, data, off), acc))
-        } else {
-            bytes_concat(
-                reverse(
-                    cons(
-                        bytes_xor(
-                            (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            (&(chacha20_block_core(key, ctr, nonce))[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                        ),
-                        acc
-                    )
-                )
-            )
-        }
-    }
-
-    /// Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+    /// Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path).
     pub fn chacha20_encrypt(key: String, counter: i64, nonce: String, plaintext: String) -> String {
         if al_truthy(&(chacha20_inputs_ok(key, counter, nonce, plaintext.len()))) {
-            chacha20_stream(key, counter, nonce, plaintext, 0, plaintext.len(), None)
+            bytes_chacha20_xor(key, counter, nonce, plaintext)
         } else {
             panic!("{}", "Invalid ChaCha20 key, nonce or counter range");
         }
@@ -2785,15 +2645,7 @@ pub mod acr_tls {
             let rr = tls_buf_record(tlsconnection_fd(conn), tlsconnmeta_rbuf(m), tlsconnmeta_roff(m), deadline);
             let rec = (if rr.is_none() { None } else { al_at(rr, 0) });
             let riv = (if al_truthy(&(client)) { tlsconnection_s_iv(conn) } else { tlsconnection_c_iv(conn) });
-            let dec = if rec.is_none() {
-                None
-            } else {
-                if (rslot > 0) {
-                    tls_decrypt_record_slot(rec, tlsconnmeta_cipher(m), rslot, riv, seq)
-                } else {
-                    tls_decrypt_record(rec, rkey, riv, seq)
-                }
-            };
+            let dec = (if rec.is_none() { None } else { (if (rslot > 0) { tls_decrypt_record_slot(rec, tlsconnmeta_cipher(m), rslot, riv, seq) } else { tls_decrypt_record(rec, rkey, riv, seq) }) });
             if dec.is_none() {
                 None
             } else {

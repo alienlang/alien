@@ -2242,6 +2242,8 @@ private fun xavFpKnownStubP(nm: String): Boolean {
         nm == "rt_aead_aes_ecb_hw" ||
         nm == "rt_aead_aes128_cbcmac_hw" ||
         nm == "rt_aead_aes128_ctr_hw" ||
+        nm == "rt_aead_chacha20_block_hw" ||
+        nm == "rt_aead_chacha20_xor_hw" ||
         nm == "rt_aead_aes128_gcm_hw" ||
         nm == "rt_aead_aes256_gcm_hw" ||
         nm == "rt_adler32_hw" ||
@@ -2304,6 +2306,8 @@ private fun xavFpHwAvx2StubP(nm: String): Boolean {
         nm == "rt_aead_aes256_gcm_siv_hw" ||
         nm == "rt_aead_chacha20_avx2" ||
         nm == "rt_aead_chacha20_avx512" ||
+        nm == "rt_aead_chacha20_block_hw" ||
+        nm == "rt_aead_chacha20_xor_hw" ||
         nm == "rt_argon2_fill_block_avx2" ||
         nm == "rt_argon2_fill_block_avx512" ||
         nm == "rt_sha512_blocks_hw" ||

@@ -2192,7 +2192,9 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                         return "int"
                     }
                     ((argc == 4L && hn == "ffi-sha256") ||
-                        (argc == 6L && hn == "ffi-hmac-sha256") ||
+                        (argc == 6L && (xaStrIn(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask")) != null) ||
+                        (argc == 7L && hn == "ffi-chacha20-block") ||
+                        (argc == 9L && hn == "ffi-chacha20-xor") ||
                         (argc == 12L &&
                             (xaStrIn(
                                 hn,

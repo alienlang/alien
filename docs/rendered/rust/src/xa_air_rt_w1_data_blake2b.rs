@@ -1,7 +1,8 @@
-// [Alien pure view (rust) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Serialize a list of (low32 high32) 64-bit word pairs into little-endian bytes for static .rodata.
 // local
@@ -28,14 +29,37 @@ fn xa_air_rt_w1d_b2b_u64_bytes(hs: Val, acc: Val) -> Val {
     }
 }
 
-/// Static BLAKE2b and Argon2 data: 64-byte little-endian IV table and parameter validation error messages.
+/// Scale one SIGMA row of 16 word indices into 16 byte offsets (`8 * idx`), prepending onto `acc`.
+// local
+fn xa_air_rt_w1d_b2b_sigma_row_bytes(row: Val, acc: Val) -> Val {
+    if row.is_none() {
+        acc
+    } else {
+        xa_air_rt_w1d_b2b_sigma_row_bytes(tail(row), cons(al_wrap((head(row) << 3)), acc))
+    }
+}
+
+/// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+// local
+fn xa_air_rt_w1d_b2b_sigma_bytes(rows: Val, acc: Val) -> Val {
+    if rows.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1d_b2b_sigma_bytes(tail(rows), xa_air_rt_w1d_b2b_sigma_row_bytes(head(rows), acc))
+    }
+}
+
+/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
 pub fn xa_air_rt_w1d_blake2b_data() -> Val {
     vec![
         vec![
             sym("data"),
             "rt_d_blake2b_iv",
             "raw",
-            xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_sha512_iv_halves(), None)
+            xa_append_fast(
+                xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_sha512_iv_halves(), None),
+                xa_air_rt_w1d_b2b_sigma_bytes(xa_air_rt_w1d_b2b_sigma(), None)
+            )
         ],
         vec![
             sym("data"),
@@ -71,14 +95,23 @@ fn xa_air_rt_w1d_b2b_sigma() -> Val {
     ]
 }
 
-/// Emit one RFC 7693 G(v, a, b, c, d, m[mx], m[my]) quarter-round; two-step rotates match xa-air-rotl-match.
+/// Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 // local
-fn xa_air_rt_w1d_b2b_g(va: Val, vb: Val, vc: Val, vd: Val, mx: Val, my: Val) -> Val {
+fn xa_air_rt_w1d_b2b_g(va: Val, vb: Val, vc: Val, vd: Val, jx: Val, jy: Val) -> Val {
     vec![
         vec![
             sym("set!"),
             va,
-            vec![sym("+"), vec![sym("+"), va, vb], vec![sym("load"), sym("i64"), sym("bp"), (mx * 8)]]
+            vec![
+                sym("+"),
+                vec![sym("+"), va, vb],
+                vec![
+                    sym("load"),
+                    sym("i64"),
+                    sym("bp"),
+                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("sp"), jx]]
+                ]
+            ]
         ],
         vec![sym("set!"), vd, vec![sym("xor"), vd, va]],
         vec![sym("set!"), vd, vec![sym("or"), vec![sym("shr"), vd, 32], vec![sym("shl"), vd, 32]]],
@@ -88,7 +121,16 @@ fn xa_air_rt_w1d_b2b_g(va: Val, vb: Val, vc: Val, vd: Val, mx: Val, my: Val) -> 
         vec![
             sym("set!"),
             va,
-            vec![sym("+"), vec![sym("+"), va, vb], vec![sym("load"), sym("i64"), sym("bp"), (my * 8)]]
+            vec![
+                sym("+"),
+                vec![sym("+"), va, vb],
+                vec![
+                    sym("load"),
+                    sym("i64"),
+                    sym("bp"),
+                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("sp"), jy]]
+                ]
+            ]
         ],
         vec![sym("set!"), vd, vec![sym("xor"), vd, va]],
         vec![sym("set!"), vd, vec![sym("or"), vec![sym("shr"), vd, 16], vec![sym("shl"), vd, 48]]],
@@ -98,54 +140,23 @@ fn xa_air_rt_w1d_b2b_g(va: Val, vb: Val, vc: Val, vd: Val, mx: Val, my: Val) -> 
     ]
 }
 
-/// Emit all eight G quarter-rounds (four column, four diagonal) for one SIGMA row.
+/// Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`.
 // local
-fn xa_air_rt_w1d_b2b_round(row: Val) -> Val {
-    let __th_1 = xa_air_rt_w1d_b2b_g(sym("v3"), sym("v4"), sym("v9"), sym("v14"), nth(14, row), nth(15, row));
-    let __th_2 = xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v2"), sym("v7"), sym("v8"), sym("v13"), nth(12, row), nth(13, row)),
-        __th_1
-    );
-    let __th_3 = xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v1"), sym("v6"), sym("v11"), sym("v12"), nth(10, row), nth(11, row)),
-        __th_2
-    );
-    let __th_4 = xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v0"), sym("v5"), sym("v10"), sym("v15"), nth(8, row), nth(9, row)),
-        __th_3
-    );
-    let __th_5 = xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v3"), sym("v7"), sym("v11"), sym("v15"), nth(6, row), nth(7, row)),
-        __th_4
-    );
-    let __th_6 = xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v2"), sym("v6"), sym("v10"), sym("v14"), nth(4, row), nth(5, row)),
-        __th_5
-    );
-    let __th_7 = xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v1"), sym("v5"), sym("v9"), sym("v13"), nth(2, row), nth(3, row)),
-        __th_6
-    );
-    xa_append_fast(
-        xa_air_rt_w1d_b2b_g(sym("v0"), sym("v4"), sym("v8"), sym("v12"), nth(0, row), nth(1, row)),
-        __th_7
-    )
+fn xa_air_rt_w1d_b2b_round() -> Val {
+    let __th_1 = xa_air_rt_w1d_b2b_g(sym("v3"), sym("v4"), sym("v9"), sym("v14"), 14, 15);
+    let __th_2 = xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v2"), sym("v7"), sym("v8"), sym("v13"), 12, 13), __th_1);
+    let __th_3 = xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v1"), sym("v6"), sym("v11"), sym("v12"), 10, 11), __th_2);
+    let __th_4 = xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v0"), sym("v5"), sym("v10"), sym("v15"), 8, 9), __th_3);
+    let __th_5 = xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v3"), sym("v7"), sym("v11"), sym("v15"), 6, 7), __th_4);
+    let __th_6 = xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v2"), sym("v6"), sym("v10"), sym("v14"), 4, 5), __th_5);
+    let __th_7 = xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v1"), sym("v5"), sym("v9"), sym("v13"), 2, 3), __th_6);
+    xa_append_fast(xa_air_rt_w1d_b2b_g(sym("v0"), sym("v4"), sym("v8"), sym("v12"), 0, 1), __th_7)
 }
 
-/// Flatten all twelve unrolled BLAKE2b rounds in order with compile-time constant message offsets.
-// local
-fn xa_air_rt_w1d_b2b_rounds(rows: Val, acc: Val) -> Val {
-    if rows.is_none() {
-        acc
-    } else {
-        xa_air_rt_w1d_b2b_rounds(tail(rows), xa_append_fast(acc, xa_air_rt_w1d_b2b_round(head(rows))))
-    }
-}
-
-/// Fully unrolled constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
+/// Compact constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
 // local
 fn xa_air_rt_w1d_blake2b_compress_routine() -> Val {
-    let rounds = xa_air_rt_w1d_b2b_rounds(xa_air_rt_w1d_b2b_sigma(), None);
+    let body = xa_air_rt_w1d_b2b_round();
     vec![
         sym("routine"),
         "rt_w1d_blake2b_compress",
@@ -168,6 +179,8 @@ fn xa_air_rt_w1d_blake2b_compress_routine() -> Val {
                     sym("ptr"),
                     vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_blake2b_iv"]]]
                 ],
+                vec![sym("sp"), sym("ptr"), vec![sym("ptr+"), sym("iv"), 64]],
+                vec![sym("r"), sym("i64"), 0],
                 vec![sym("v0"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 0]],
                 vec![sym("v1"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 8]],
                 vec![sym("v2"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 16]],
@@ -197,7 +210,13 @@ fn xa_air_rt_w1d_blake2b_compress_routine() -> Val {
                 ],
                 vec![sym("v15"), sym("i64"), vec![sym("load"), sym("i64"), sym("iv"), 56]]
             ],
-            cons(sym("progn"), rounds),
+            vec![
+                sym("while"),
+                vec![sym("<"), sym("r"), 12],
+                cons(sym("progn"), body),
+                vec![sym("set!"), sym("sp"), vec![sym("ptr+"), sym("sp"), 16]],
+                vec![sym("set!"), sym("r"), vec![sym("+"), sym("r"), 1]]
+            ],
             vec![
                 sym("store"),
                 sym("i64"),

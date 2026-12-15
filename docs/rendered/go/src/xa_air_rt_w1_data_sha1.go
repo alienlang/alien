@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 11 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -42,143 +42,9 @@ func xaAirRtW1dSha1Data() any {
 	}
 }
 
-// Emit the core state-update pair for one SHA-1 round `rnd` using current schedule word `w`.
-// local
-func xaAirRtW1dSha1Step(rnd any, va any, vb any, vc any, vd any, ve any) any {
-	fexpr := func() any {
-		if (rnd < 20) {
-			return []any{alSym("xor"), vd, []any{alSym("and"), vb, []any{alSym("xor"), vc, vd}}}
-		} else if (rnd < 40) {
-			return []any{alSym("xor"), vb, []any{alSym("xor"), vc, vd}}
-		} else if (rnd < 60) {
-			return []any{
-				alSym("or"),
-				[]any{alSym("and"), vb, vc},
-				[]any{alSym("and"), vd, []any{alSym("or"), vb, vc}},
-			}
-		} else {
-			return []any{alSym("xor"), vb, []any{alSym("xor"), vc, vd}}
-		}
-	}()
-	kconst := func() any {
-		if (rnd < 20) {
-			return 1518500249
-		} else if (rnd < 40) {
-			return 1859775393
-		} else if (rnd < 60) {
-			return -1894007588
-		} else {
-			return -899497514
-		}
-	}()
-	return []any{
-		[]any{
-			alSym("set!"),
-			ve,
-			[]any{
-				alSym("+"),
-				[]any{
-					alSym("+"),
-					[]any{alSym("+"), ve, []any{alSym("rotr32"), va, 27}},
-					[]any{alSym("+"), fexpr, kconst},
-				},
-				alSym("w"),
-			},
-		},
-		[]any{alSym("set!"), vb, []any{alSym("rotr32"), vb, 2}},
-	}
-}
-
-// Emit cyclic 16-word message-schedule expansion and state update for SHA-1 round `rnd` in 16..79.
-// local
-func xaAirRtW1dSha1SchedStep(rnd any, va any, vb any, vc any, vd any, ve any) any {
-	s := (rnd & 15)
-	i2 := ((s + 2) & 15)
-	i8 := ((s + 8) & 15)
-	i13 := ((s + 13) & 15)
-	wload := []any{
-		alSym("set!"),
-		alSym("w"),
-		[]any{
-			alSym("rotr32"),
-			[]any{
-				alSym("xor"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("wp"), (i13 * 4)}},
-					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("wp"), (i8 * 4)}},
-				},
-				[]any{
-					alSym("xor"),
-					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("wp"), (i2 * 4)}},
-					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("wp"), (s * 4)}},
-				},
-			},
-			31,
-		},
-	}
-	step := xaAirRtW1dSha1Step(rnd, va, vb, vc, vd, ve)
-	if (rnd < 77) {
-		return alCons(wload, alCons([]any{
-			alSym("store"),
-			alSym("i32"),
-			alSym("wp"),
-			(s * 4),
-			[]any{alSym("trunc"), alSym("i32"), alSym("w")},
-		}, step))
-	} else {
-		return alCons(wload, step)
-	}
-}
-
-// Flatten all 80 unrolled SHA-1 rounds while rotating the five working variable names each step.
-// local
-func xaAirRtW1dSha1Rounds(rnd any, stvars any, acc any) any {
-	if (rnd >= 80) {
-		return acc
-	} else {
-		va := nth(0, stvars)
-		vb := nth(1, stvars)
-		vc := nth(2, stvars)
-		vd := nth(3, stvars)
-		ve := nth(4, stvars)
-		nst := []any{ve, va, vb, vc, vd}
-		stmts := func() any {
-			if (rnd < 16) {
-				step := xaAirRtW1dSha1Step(rnd, va, vb, vc, vd, ve)
-				if ((rnd & 1) == 0) {
-					return alCons([]any{
-						alSym("set!"),
-						alSym("qw"),
-						[]any{alSym("bswap64"), []any{alSym("load"), alSym("i64"), alSym("bp"), (rnd * 4)}},
-					}, alCons([]any{alSym("set!"), alSym("w"), []any{alSym("shr"), alSym("qw"), 32}}, alCons([]any{
-						alSym("store"),
-						alSym("i32"),
-						alSym("wp"),
-						(rnd * 4),
-						[]any{alSym("trunc"), alSym("i32"), alSym("w")},
-					}, step)))
-				} else {
-					return alCons([]any{alSym("set!"), alSym("w"), alSym("qw")}, alCons([]any{
-						alSym("store"),
-						alSym("i32"),
-						alSym("wp"),
-						(rnd * 4),
-						[]any{alSym("trunc"), alSym("i32"), alSym("w")},
-					}, step))
-				}
-			} else {
-				return xaAirRtW1dSha1SchedStep(rnd, va, vb, vc, vd, ve)
-			}
-		}()
-		return xaAirRtW1dSha1Rounds((rnd + 1), nst, xaAppendFast(acc, stmts))
-	}
-}
-
-// Fully unrolled constant-time 80-round FIPS 180-4 SHA-1 multi-block compressor `rt_w1d_sha1_compress`.
+// Compact constant-time 80-round FIPS 180-4 SHA-1 multi-block SW fallback compressor `rt_w1d_sha1_compress`.
 // local
 func xaAirRtW1dSha1CompressRoutine() any {
-	rounds := xaAirRtW1dSha1Rounds(0, []any{alSym("a"), alSym("b"), alSym("c"), alSym("d"), alSym("e")}, nil)
 	return []any{
 		alSym("routine"),
 		"rt_w1d_sha1_compress",
@@ -196,8 +62,6 @@ func xaAirRtW1dSha1CompressRoutine() any {
 			[]any{
 				[]any{alSym("bp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("blk")}},
 				[]any{alSym("rem"), alSym("i64"), alSym("nblks")},
-				[]any{alSym("qw"), alSym("i64"), 0},
-				[]any{alSym("w"), alSym("i64"), 0},
 			},
 			[]any{
 				alSym("while"),
@@ -230,8 +94,145 @@ func xaAirRtW1dSha1CompressRoutine() any {
 							alSym("i64"),
 							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("st"), 16}},
 						},
+						[]any{alSym("rnd"), alSym("i64"), 0},
 					},
-					alCons(alSym("progn"), rounds),
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("rnd"), 80},
+						[]any{
+							alSym("let*"),
+							[]any{
+								[]any{alSym("s"), alSym("i64"), []any{alSym("and"), alSym("rnd"), 15}},
+								[]any{alSym("s4"), alSym("i64"), []any{alSym("shl"), alSym("s"), 2}},
+								[]any{
+									alSym("w"),
+									alSym("i64"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("<"), alSym("rnd"), 16},
+										[]any{
+											alSym("zext"),
+											alSym("i64"),
+											[]any{alSym("bswap32"), []any{alSym("load"), alSym("i32"), alSym("bp"), alSym("s4")}},
+										},
+										[]any{
+											alSym("rotr32"),
+											[]any{
+												alSym("xor"),
+												[]any{
+													alSym("xor"),
+													[]any{
+														alSym("zext"),
+														alSym("i64"),
+														[]any{
+															alSym("load"),
+															alSym("i32"),
+															alSym("wp"),
+															[]any{alSym("shl"), []any{alSym("and"), []any{alSym("+"), alSym("s"), 13}, 15}, 2},
+														},
+													},
+													[]any{
+														alSym("zext"),
+														alSym("i64"),
+														[]any{
+															alSym("load"),
+															alSym("i32"),
+															alSym("wp"),
+															[]any{alSym("shl"), []any{alSym("and"), []any{alSym("+"), alSym("s"), 8}, 15}, 2},
+														},
+													},
+												},
+												[]any{
+													alSym("xor"),
+													[]any{
+														alSym("zext"),
+														alSym("i64"),
+														[]any{
+															alSym("load"),
+															alSym("i32"),
+															alSym("wp"),
+															[]any{alSym("shl"), []any{alSym("and"), []any{alSym("+"), alSym("s"), 2}, 15}, 2},
+														},
+													},
+													[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("wp"), alSym("s4")}},
+												},
+											},
+											31,
+										},
+									},
+								},
+								[]any{
+									alSym("f"),
+									alSym("i64"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("<"), alSym("rnd"), 20},
+										[]any{
+											alSym("xor"),
+											alSym("d"),
+											[]any{alSym("and"), alSym("b"), []any{alSym("xor"), alSym("c"), alSym("d")}},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("<"), alSym("rnd"), 40},
+											[]any{alSym("xor"), alSym("b"), []any{alSym("xor"), alSym("c"), alSym("d")}},
+											[]any{
+												alSym("if"),
+												[]any{alSym("<"), alSym("rnd"), 60},
+												[]any{
+													alSym("or"),
+													[]any{alSym("and"), alSym("b"), alSym("c")},
+													[]any{alSym("and"), alSym("d"), []any{alSym("or"), alSym("b"), alSym("c")}},
+												},
+												[]any{alSym("xor"), alSym("b"), []any{alSym("xor"), alSym("c"), alSym("d")}},
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("k"),
+									alSym("i64"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("<"), alSym("rnd"), 20},
+										1518500249,
+										[]any{
+											alSym("if"),
+											[]any{alSym("<"), alSym("rnd"), 40},
+											1859775393,
+											[]any{alSym("if"), []any{alSym("<"), alSym("rnd"), 60}, -1894007588, -899497514},
+										},
+									},
+								},
+								[]any{
+									alSym("t0"),
+									alSym("i64"),
+									[]any{
+										alSym("+"),
+										[]any{
+											alSym("+"),
+											[]any{alSym("+"), alSym("e"), []any{alSym("rotr32"), alSym("a"), 27}},
+											[]any{alSym("+"), alSym("f"), alSym("k")},
+										},
+										alSym("w"),
+									},
+								},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i32"),
+								alSym("wp"),
+								alSym("s4"),
+								[]any{alSym("trunc"), alSym("i32"), alSym("w")},
+							},
+							[]any{alSym("set!"), alSym("e"), alSym("d")},
+							[]any{alSym("set!"), alSym("d"), alSym("c")},
+							[]any{alSym("set!"), alSym("c"), []any{alSym("rotr32"), alSym("b"), 2}},
+							[]any{alSym("set!"), alSym("b"), alSym("a")},
+							[]any{alSym("set!"), alSym("a"), alSym("t0")},
+							[]any{alSym("set!"), alSym("rnd"), []any{alSym("+"), alSym("rnd"), 1}},
+						},
+					},
 					[]any{
 						alSym("store"),
 						alSym("i32"),
@@ -2565,7 +2566,7 @@ func xaAirRtW1dEccVmulRoutine() any {
 	}
 }
 
-// Target stubs for the AES ECB/CBC-MAC/CTR leaves (`a64-p` selects `a64-aead-hw` replacement on Linux AArch64).
+// Target stubs for the AES ECB/CBC-MAC/CTR and SIMD ChaCha20 leaves (`a64-p` selects `a64-aead-hw` replacement).
 func xaAirRtW1dAesBlkStubs(a64P any) any {
 	if alTruthy(a64P) {
 		return []any{
@@ -2596,6 +2597,24 @@ func xaAirRtW1dAesBlkStubs(a64P any) any {
 				[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc"), alSym("noinline"), alSym("a64-aead-hw")},
 				[]any{alSym("ret"), 0},
 			},
+			[]any{
+				alSym("routine"),
+				"rt_aead_chacha20_block_hw",
+				[]any{[]any{alSym("ctx"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc"), alSym("noinline"), alSym("a64-aead-hw")},
+				[]any{alSym("ret"), 0},
+			},
+			[]any{
+				alSym("routine"),
+				"rt_aead_chacha20_xor_hw",
+				[]any{[]any{alSym("ctx"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc"), alSym("noinline"), alSym("a64-aead-hw")},
+				[]any{alSym("ret"), 0},
+			},
 		}
 	} else {
 		return []any{
@@ -2620,6 +2639,24 @@ func xaAirRtW1dAesBlkStubs(a64P any) any {
 			[]any{
 				alSym("routine"),
 				"rt_aead_aes128_ctr_hw",
+				[]any{[]any{alSym("ctx"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+				[]any{alSym("ret"), 0},
+			},
+			[]any{
+				alSym("routine"),
+				"rt_aead_chacha20_block_hw",
+				[]any{[]any{alSym("ctx"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+				[]any{alSym("ret"), 0},
+			},
+			[]any{
+				alSym("routine"),
+				"rt_aead_chacha20_xor_hw",
 				[]any{[]any{alSym("ctx"), alSym("i64")}},
 				alSym("->"),
 				[]any{alSym("i64")},

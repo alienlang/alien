@@ -1908,7 +1908,20 @@ private fun xaCompRtLiveW1dSubs(visited: Any?, acc: Any?, em: Any?): Any? {
     val s5 = if (visited.containsKey("rt_d_ecc_hw_flags") || visited.containsKey("rt_d_ecc_bad")) xaCompRtLiveFromForms(xaAirRtW1dEccData(), null, visited, null, s4.first, s4.second) else s4
     val s6 = if (visited.containsKey("rt_d_blake2b_iv") || visited.containsKey("rt_d_blake2b_bad")) xaCompRtLiveFromForms(xaAirRtW1dBlake2bData(), null, visited, null, s5.first, s5.second) else s5
     val s7 = if (visited.containsKey("rt_d_sha1_iv")) xaCompRtLiveFromForms(xaAirRtW1dSha1Data(), null, visited, null, s6.first, s6.second) else s6
-    val s8 = if (visited.containsKey("rt_d_hmac_sha256_bad_st")) xaCompRtLiveFromForms(xaAirRtW1dHmacData(), null, visited, null, s7.first, s7.second) else s7
+    val s8 = run {
+        if (visited.containsKey("rt_d_hmac_sha256_bad_st") ||
+            visited.containsKey("rt_d_sha256_mid_bad_blk") ||
+            visited.containsKey("rt_d_sha256_mid_bad_arg") ||
+            visited.containsKey("rt_d_sha256_slice_bad_arg") ||
+            visited.containsKey("rt_d_cc_bad_key") ||
+            visited.containsKey("rt_d_cc_bad_nonce") ||
+            visited.containsKey("rt_d_cc_bad_ctr") ||
+            visited.containsKey("rt_d_cc_ctr_ovf")) {
+            xaCompRtLiveFromForms(xaAirRtW1dHmacData(), null, visited, null, s7.first, s7.second)
+        } else {
+            s7
+        }
+    }
     val s9 = if (visited.containsKey("rt_d_modexp_hw_flags") || visited.containsKey("rt_d_modexp_bad")) xaCompRtLiveFromForms(xaAirRtW1dModexpData(), null, visited, null, s8.first, s8.second) else s8
     if (visited.containsKey("rt_d_sslot_hdr") || visited.containsKey("rt_d_sslot_bad")) {
         return xaCompRtLiveFromForms(xaAirRtW1dSivData(), null, visited, null, s9.first, s9.second)

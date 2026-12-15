@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2549,17 +2549,9 @@ pub fn xa_be_x64_leaf_clone_u_ex(u_ir: Val, flbl: Val, c_sym: Val, fixr: Val, wi
             HashMap::new()
         )
     };
-    let lm = if (al_eq(lm0, sym("fail")) ||
-            lm0.contains_key(b0) ||
-            (al_truthy(&(ro_err_p)) && lm0.contains_key(tail(bail)))) {
-        sym("fail")
-    } else {
-        if pairp(bail) {
-            map_put(map_put(lm0, head(bail), head(bail)), tail(bail), tail(bail))
-        } else {
-            map_put(lm0, bail, bail)
-        }
-    };
+    let lm = (if (al_eq(lm0, sym("fail")) ||
+        lm0.contains_key(b0) ||
+        (al_truthy(&(ro_err_p)) && lm0.contains_key(tail(bail)))) { sym("fail") } else { (if pairp(bail) { map_put(map_put(lm0, head(bail), head(bail)), tail(bail), tail(bail)) } else { map_put(lm0, bail, bail) }) });
     let tails = if al_eq(lm, sym("fail")) {
         None
     } else {
@@ -3724,6 +3716,9 @@ pub fn xa_be_leaf_zc_rt_target(rtn: Val, n: Val) -> Val {
         vec![
             cons("rt_ffi_zc_sha256", cons(4, "rt_zc_sha256_raw")),
             cons("rt_ffi_zc_hmac_sha256", cons(6, "rt_zc_hmac_sha256_raw")),
+            cons("rt_ffi_zc_chacha20_hp_mask", cons(6, "rt_zc_chacha20_hp_mask_raw")),
+            cons("rt_ffi_zc_chacha20_block", cons(7, "rt_zc_chacha20_block_raw")),
+            cons("rt_ffi_zc_chacha20_xor", cons(9, "rt_zc_chacha20_xor_raw")),
             cons("rt_ffi_zc_aes128_gcm_seal", cons(12, "rt_zc_aes128_gcm_seal_ctx")),
             cons("rt_ffi_zc_aes128_gcm_open", cons(12, "rt_zc_aes128_gcm_open_ctx")),
             cons("rt_ffi_zc_aes256_gcm_seal", cons(12, "rt_zc_aes256_gcm_seal_ctx")),
@@ -3741,15 +3736,49 @@ pub fn xa_be_leaf_zc_rt_target(rtn: Val, n: Val) -> Val {
 
 /// True when `params` is a list of alternating `(c-ptr, i64)` pairs.
 // local
-fn xa_be_leaf_zc_params_ok_p(params: Val) -> Val {
+fn xa_be_leaf_zc_pairs_ok_p(params: Val) -> Val {
     if params.is_none() {
         true
     } else if (pairp(tail(params)) &&
         (xa_be_x64_param_fty(head(params)) == "c-ptr") &&
         (xa_be_x64_param_fty(head(tail(params))) == "i64")) {
-        xa_be_leaf_zc_params_ok_p(tail(tail(params)))
+        xa_be_leaf_zc_pairs_ok_p(tail(tail(params)))
     } else {
         None
+    }
+}
+
+/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+// local
+fn xa_be_leaf_zc_params_ok_p(params: Val, nparams: Val) -> Val {
+    if ((nparams == 7) || (nparams == 9)) {
+        if pairp(params) {
+            if pairp(tail(params)) {
+                if pairp(tail(tail(params))) {
+                    if (xa_be_x64_param_fty(head(params)) == "c-ptr") {
+                        if (xa_be_x64_param_fty(head(tail(params))) == "i64") {
+                            if (xa_be_x64_param_fty(nth(2, params)) == "i64") {
+                                xa_be_leaf_zc_pairs_ok_p(tail(tail(tail(params))))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        xa_be_leaf_zc_pairs_ok_p(params)
     }
 }
 
@@ -4038,9 +4067,9 @@ pub fn xa_be_leaf_zc_crypto_match(d: Val, flbl: Val, idx: Val) -> Val {
     let nparams = xa_list_len(params);
     let ret_ty = xa_ffi_exp_ret(d).to_string();
     if (!(pairp(hit) &&
-        ((nparams == 4) || (nparams == 6) || (nparams == 12)) &&
+        ((nparams == 4) || (nparams == 6) || (nparams == 7) || (nparams == 9) || (nparams == 12)) &&
         ((ret_ty == "i64") || (ret_ty == "int")) &&
-        al_truthy(&(xa_be_leaf_zc_params_ok_p(params))) &&
+        al_truthy(&(xa_be_leaf_zc_params_ok_p(params, nparams))) &&
         (string_downcase(xa_air_fn_name(head(hit)).to_string()) == string_downcase(xa_ffi_exp_alien_fn(d).to_string())))) {
         None
     } else {
@@ -4057,41 +4086,54 @@ pub fn xa_be_leaf_zc_crypto_match(d: Val, flbl: Val, idx: Val) -> Val {
     }
 }
 
-/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR body: 1-insn tail jump (4/6-arg hash) or 96B framed stack packer (12-arg AEAD).
+/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
 // local
 fn xa_be_x64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val {
     if (nparams <= 6) {
         vec![vec![0, xa_be_leaf_fast_lbl(c_sym)], vec![7, rt_zc_sym]]
     } else {
-        let d = xa_be_leaf_mk_desc("x86-64", "sysv", true, None, None, 96, None);
+        let fsz = (if (nparams == 7) { 64 } else { (if (nparams == 9) { 80 } else { 96 }) });
+        let b0 = al_wrap((0 - fsz));
+        let d = xa_be_leaf_mk_desc("x86-64", "sysv", true, None, None, fsz, None);
+        let pack_regs = vec![
+            vec![3, 5, b0, 7],
+            vec![3, 5, al_wrap((b0 + 8)), 6],
+            vec![3, 5, al_wrap((b0 + 16)), 2],
+            vec![3, 5, al_wrap((b0 + 24)), 1],
+            vec![3, 5, al_wrap((b0 + 32)), 8],
+            vec![3, 5, al_wrap((b0 + 40)), 9]
+        ];
+        let pack_stk = (if (nparams == 7) { vec![vec![2, 0, 5, 16], vec![3, 5, -16, 0]] } else { (if (nparams == 9) { vec![
+            vec![2, 0, 5, 16],
+            vec![2, 10, 5, 24],
+            vec![3, 5, -32, 0],
+            vec![3, 5, -24, 10],
+            vec![2, 0, 5, 32],
+            vec![3, 5, -16, 0]
+        ] } else { vec![
+            vec![2, 0, 5, 16],
+            vec![2, 10, 5, 24],
+            vec![3, 5, -48, 0],
+            vec![3, 5, -40, 10],
+            vec![2, 0, 5, 32],
+            vec![2, 10, 5, 40],
+            vec![3, 5, -32, 0],
+            vec![3, 5, -24, 10],
+            vec![2, 0, 5, 48],
+            vec![2, 10, 5, 56],
+            vec![3, 5, -16, 0],
+            vec![3, 5, -8, 10]
+        ] }) });
         cons(
             vec![0, xa_be_leaf_fast_lbl(c_sym)],
             xa_append_fast(
                 xa_be_x64_leaf_prologue(d),
                 xa_append_fast(
-                    vec![
-                        vec![3, 5, -96, 7],
-                        vec![3, 5, -88, 6],
-                        vec![3, 5, -80, 2],
-                        vec![3, 5, -72, 1],
-                        vec![3, 5, -64, 8],
-                        vec![3, 5, -56, 9],
-                        vec![2, 0, 5, 16],
-                        vec![2, 10, 5, 24],
-                        vec![3, 5, -48, 0],
-                        vec![3, 5, -40, 10],
-                        vec![2, 0, 5, 32],
-                        vec![2, 10, 5, 40],
-                        vec![3, 5, -32, 0],
-                        vec![3, 5, -24, 10],
-                        vec![2, 0, 5, 48],
-                        vec![2, 10, 5, 56],
-                        vec![3, 5, -16, 0],
-                        vec![3, 5, -8, 10],
-                        vec![1, 7, 4],
-                        vec![9, rt_zc_sym]
-                    ],
-                    xa_be_x64_leaf_epilogue(d, vec![21])
+                    pack_regs,
+                    xa_append_fast(
+                        pack_stk,
+                        xa_append_fast(vec![vec![1, 7, 4], vec![9, rt_zc_sym]], xa_be_x64_leaf_epilogue(d, vec![21]))
+                    )
                 )
             )
         )

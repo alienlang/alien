@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 18 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_aead_apple_stubs/0, xa_air_rt_w1d_zc_crypto_routines/0, xa_air_rt_w1d_zc_emit_test_obj_cli/0, xa_air_rt_w1d_zc_dump_mir_cli/0]).
 
@@ -792,6 +792,380 @@ xa_air_rt_w1d_zc_kernels() ->
         ]
     ].
 
+%% Build `rt_b_bytes_chacha20_block` (`xor-p = nil`) or `rt_b_bytes_chacha20_xor` (`xor-p = t`) onto header `hdr`.
+% local
+xa_air_rt_w1d_zc_cc_b_one(Hdr, XorP) ->
+    Body = case al_truthy(XorP) of
+        true ->
+            [
+                'let',
+                [[ctr, i64, [sar, wc, 3]], [dlen, i64, [load, i64, ['i64->ptr', ['-', wd, 2]], 8]]],
+                [
+                    'if',
+                    ['or', ['<', ctr, 0], ['>', ctr, 4294967295]],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_cc_bad_ctr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['and', ['>', dlen, 0], ['>', ['+', ctr, ['+', [shr, ['-', dlen, 1], 6], 1]], 4294967296]],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_cc_ctr_ovf"]], [ret, [nil]]]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, dlen, 4]]]],
+                ['if', ['==', dlen, 0], [ret, [call, "rt_str_alloc", 0]]],
+                [
+                    'let*',
+                    [
+                        [out, val, [call, "rt_str_alloc_any", dlen]],
+                        [kp, i64, ['+', ['-', ['val->i64', key], 2], 16]],
+                        [np, i64, ['+', ['-', ['val->i64', nonce], 2], 16]],
+                        [dp, i64, ['+', ['-', ['val->i64', data], 2], 16]],
+                        [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
+                        [fl, i64, [call, "rt_w1d_aead_hw_flags"]]
+                    ],
+                    [
+                        'if',
+                        ['!=', ['and', fl, 102], 0],
+                        [
+                            'let',
+                            [[ctx, ptr, [alloca, 56]]],
+                            [store, i64, ctx, 0, kp],
+                            [store, i64, ctx, 8, np],
+                            [store, i64, ctx, 16, ctr],
+                            [store, i64, ctx, 24, dp],
+                            [store, i64, ctx, 32, dlen],
+                            [store, i64, ctx, 40, op],
+                            [store, i64, ctx, 48, fl],
+                            [call, "rt_aead_chacha20_xor_hw", ['ptr->i64', ctx]]
+                        ],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, ctr, dp, dlen, op],
+                            ['call-void', "rt_w1d_aes_scrub_stack"]
+                        ]
+                    ],
+                    [ret, out]
+                ]
+            ];
+        false ->
+            [
+                'let',
+                [[ctr, i64, [sar, wc, 3]]],
+                [
+                    'if',
+                    ['or', ['<', ctr, 0], ['>', ctr, 4294967295]],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_cc_bad_ctr"]], [ret, [nil]]]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", 4]],
+                [
+                    'let*',
+                    [
+                        [out, val, [call, "rt_str_alloc", 64]],
+                        [kp, i64, ['+', ['-', ['val->i64', key], 2], 16]],
+                        [np, i64, ['+', ['-', ['val->i64', nonce], 2], 16]],
+                        [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
+                        [fl, i64, [call, "rt_w1d_aead_hw_flags"]]
+                    ],
+                    ['call-void', "rt_w1d_chacha20_block_hw", kp, np, ctr, op, fl],
+                    [ret, out]
+                ]
+            ]
+    end,
+    xa_append_fast(
+        Hdr,
+        [
+            case al_truthy(XorP) of
+                true -> [[key, val], [ctrv, val], [nonce, val], [data, val]];
+                false -> [[key, val], [ctrv, val], [nonce, val]]
+            end,
+            '->',
+            [val],
+            [
+                'let',
+                case al_truthy(XorP) of
+                    true ->
+                        [
+                            [wk, i64, ['val->i64', key]],
+                            [wc, i64, ['val->i64', ctrv]],
+                            [wn, i64, ['val->i64', nonce]],
+                            [wd, i64, ['val->i64', data]]
+                        ];
+                    false -> [[wk, i64, ['val->i64', key]], [wc, i64, ['val->i64', ctrv]], [wn, i64, ['val->i64', nonce]]]
+                end,
+                case al_truthy(XorP) of
+                    true ->
+                        [
+                            'if',
+                            ['or', ['!=', ['and', wk, 7], 2], ['or', ['!=', ['and', wn, 7], 2], ['!=', ['and', wd, 7], 2]]],
+                            [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+                        ];
+                    false ->
+                        [
+                            'if',
+                            ['or', ['!=', ['and', wk, 7], 2], ['!=', ['and', wn, 7], 2]],
+                            [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+                        ]
+                end,
+                [
+                    'if',
+                    ['==', ['and', wc, 7], 6],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_cc_bad_ctr"]], [ret, [nil]]]
+                ],
+                ['if', ['!=', ['and', wc, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                [
+                    'if',
+                    ['!=', [load, i64, ['i64->ptr', ['-', wk, 2]], 8], 32],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_cc_bad_key"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['!=', [load, i64, ['i64->ptr', ['-', wn, 2]], 8], 12],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_cc_bad_nonce"]], [ret, [nil]]]
+                ],
+                Body
+            ]
+        ]
+    ).
+
+%% Standalone SIMD ChaCha20 1-block dispatcher and pure `bytes-chacha20-{block,xor}` builtins.
+% local
+xa_air_rt_w1d_zc_cc_builtins() ->
+    [
+        [
+            routine,
+            "rt_w1d_chacha20_block_hw",
+            [[kp, i64], [np, i64], [ctr, i64], [outp, i64], [fl, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'if',
+                ['!=', ['and', fl, 102], 0],
+                [
+                    'let',
+                    [[ctx, ptr, [alloca, 40]]],
+                    [store, i64, ctx, 0, kp],
+                    [store, i64, ctx, 8, np],
+                    [store, i64, ctx, 16, ctr],
+                    [store, i64, ctx, 24, outp],
+                    [store, i64, ctx, 32, fl],
+                    [call, "rt_aead_chacha20_block_hw", ['ptr->i64', ctx]],
+                    [ret]
+                ]
+            ],
+            ['call-void', "rt_w1d_chacha20_block_sw", kp, np, ctr, ['i64->ptr', outp]],
+            ['call-void', "rt_w1d_aes_scrub_stack"]
+        ],
+        xa_air_rt_w1d_zc_cc_b_one([routine, "rt_b_bytes_chacha20_block"], nil),
+        xa_air_rt_w1d_zc_cc_b_one([routine, "rt_b_bytes_chacha20_xor"], true)
+    ].
+
+%% Zero-copy TC-free ChaCha20 block, QUIC HP mask, and multi-block XOR kernels (TBI/56-bit wrap & overlap safe).
+% local
+xa_air_rt_w1d_zc_cc_stream_kernels() ->
+    [
+        [
+            routine,
+            "rt_zc_chacha20_block_raw",
+            [[args, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['==', ['ptr->i64', args], 0], [ret, -1]],
+            [
+                'let*',
+                [
+                    [kp, i64, [load, i64, args, 0]],
+                    [klen, i64, [load, i64, args, 8]],
+                    [ctr, i64, [load, i64, args, 16]],
+                    [np, i64, [load, i64, args, 24]],
+                    [nlen, i64, [load, i64, args, 32]],
+                    [op, i64, [load, i64, args, 40]],
+                    [ocap, i64, [load, i64, args, 48]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', klen, 32],
+                        ['!=', nlen, 12],
+                        ['<', ctr, 0],
+                        ['>', ctr, 4294967295],
+                        ['<', ocap, 64],
+                        ['!=', [call, "rt_zc_span_bad", kp, 32, 32, 1], 0],
+                        ['!=', [call, "rt_zc_span_bad", np, 12, 12, 1], 0],
+                        ['!=', [call, "rt_zc_span_bad", op, ocap, 1073741824, 1], 0],
+                        ['!=', [call, "rt_zc_overlaps", op, 64, kp, 32], 0],
+                        ['!=', [call, "rt_zc_overlaps", op, 64, np, 12], 0]
+                    ],
+                    [ret, -1]
+                ],
+                [
+                    'let',
+                    [[fl, i64, [call, "rt_w1d_aead_hw_flags"]]],
+                    [
+                        'if',
+                        ['!=', ['and', fl, 102], 0],
+                        [
+                            'let',
+                            [[ctx, ptr, [alloca, 40]]],
+                            [store, i64, ctx, 0, kp],
+                            [store, i64, ctx, 8, np],
+                            [store, i64, ctx, 16, ctr],
+                            [store, i64, ctx, 24, op],
+                            [store, i64, ctx, 32, fl],
+                            [call, "rt_aead_chacha20_block_hw", ['ptr->i64', ctx]]
+                        ],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_chacha20_block_sw", kp, np, ctr, ['i64->ptr', op]],
+                            ['call-void', "rt_w1d_aes_scrub_stack"]
+                        ]
+                    ],
+                    [ret, 64]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_zc_chacha20_hp_mask_raw",
+            [[kp, i64], [klen, i64], [sp, i64], [slen, i64], [mp, i64], [mcap, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', klen, 32],
+                    ['!=', slen, 16],
+                    ['<', mcap, 5],
+                    ['!=', [call, "rt_zc_span_bad", kp, 32, 32, 1], 0],
+                    ['!=', [call, "rt_zc_span_bad", sp, 16, 16, 1], 0],
+                    ['!=', [call, "rt_zc_span_bad", mp, mcap, 1073741824, 1], 0],
+                    ['!=', [call, "rt_zc_overlaps", mp, 5, kp, 32], 0],
+                    ['!=', [call, "rt_zc_overlaps", mp, 5, sp, 16], 0]
+                ],
+                [ret, -1]
+            ],
+            [
+                'let*',
+                [
+                    [ctr, i64, [zext, i64, [load, i32, ['i64->ptr', sp], 0]]],
+                    [blk, ptr, [alloca, 64]],
+                    [fl, i64, [call, "rt_w1d_aead_hw_flags"]]
+                ],
+                [
+                    'if',
+                    ['!=', ['and', fl, 102], 0],
+                    [
+                        'let',
+                        [[ctx, ptr, [alloca, 40]]],
+                        [store, i64, ctx, 0, kp],
+                        [store, i64, ctx, 8, ['+', sp, 4]],
+                        [store, i64, ctx, 16, ctr],
+                        [store, i64, ctx, 24, ['ptr->i64', blk]],
+                        [store, i64, ctx, 32, fl],
+                        [call, "rt_aead_chacha20_block_hw", ['ptr->i64', ctx]]
+                    ],
+                    [
+                        progn,
+                        ['call-void', "rt_w1d_chacha20_block_sw", kp, ['+', sp, 4], ctr, blk],
+                        ['call-void', "rt_w1d_aes_scrub_stack"]
+                    ]
+                ],
+                [store, i32, ['i64->ptr', mp], 0, [load, i32, blk, 0]],
+                [store, i8, ['i64->ptr', mp], 4, [load, i8, blk, 4]],
+                ['store-rel', i64, blk, 0, 0],
+                ['store-rel', i64, blk, 8, 0],
+                ['store-rel', i64, blk, 16, 0],
+                ['store-rel', i64, blk, 24, 0],
+                ['store-rel', i64, blk, 32, 0],
+                ['store-rel', i64, blk, 40, 0],
+                ['store-rel', i64, blk, 48, 0],
+                ['store-rel', i64, blk, 56, 0],
+                [fence],
+                [ret, 5]
+            ]
+        ],
+        [
+            routine,
+            "rt_zc_chacha20_xor_raw",
+            [[args, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['==', ['ptr->i64', args], 0], [ret, -1]],
+            [
+                'let*',
+                [
+                    [kp, i64, [load, i64, args, 0]],
+                    [klen, i64, [load, i64, args, 8]],
+                    [ctr, i64, [load, i64, args, 16]],
+                    [np, i64, [load, i64, args, 24]],
+                    [nlen, i64, [load, i64, args, 32]],
+                    [sp, i64, [load, i64, args, 40]],
+                    [slen, i64, [load, i64, args, 48]],
+                    [dp, i64, [load, i64, args, 56]],
+                    [dcap, i64, [load, i64, args, 64]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', klen, 32],
+                        ['!=', nlen, 12],
+                        ['<', ctr, 0],
+                        ['>', ctr, 4294967295],
+                        ['<', dcap, slen],
+                        ['!=', [call, "rt_zc_span_bad", kp, 32, 32, 1], 0],
+                        ['!=', [call, "rt_zc_span_bad", np, 12, 12, 1], 0],
+                        ['!=', [call, "rt_zc_span_bad", sp, slen, 1073741824, 0], 0],
+                        ['!=', [call, "rt_zc_span_bad", dp, dcap, 1073741824, 0], 0]
+                    ],
+                    [ret, -1]
+                ],
+                ['if', ['==', slen, 0], [ret, 0]],
+                ['if', ['>', ['+', ctr, ['+', [shr, ['-', slen, 1], 6], 1]], 4294967296], [ret, -1]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', [call, "rt_zc_partial_overlaps", dp, slen, sp, slen], 0],
+                        ['!=', [call, "rt_zc_overlaps", dp, slen, kp, 32], 0],
+                        ['!=', [call, "rt_zc_overlaps", dp, slen, np, 12], 0]
+                    ],
+                    [ret, -1]
+                ],
+                [
+                    'let',
+                    [[fl, i64, [call, "rt_w1d_aead_hw_flags"]]],
+                    [
+                        'if',
+                        ['!=', ['and', fl, 102], 0],
+                        [
+                            'let',
+                            [[ctx, ptr, [alloca, 56]]],
+                            [store, i64, ctx, 0, kp],
+                            [store, i64, ctx, 8, np],
+                            [store, i64, ctx, 16, ctr],
+                            [store, i64, ctx, 24, sp],
+                            [store, i64, ctx, 32, slen],
+                            [store, i64, ctx, 40, dp],
+                            [store, i64, ctx, 48, fl],
+                            [call, "rt_aead_chacha20_xor_hw", ['ptr->i64', ctx]]
+                        ],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, ctr, sp, slen, dp],
+                            ['call-void', "rt_w1d_aes_scrub_stack"]
+                        ]
+                    ],
+                    [ret, slen]
+                ]
+            ]
+        ]
+    ].
+
 %% Build one boxed `!ffi` 12-arg AEAD fallback wrapper by attaching body for `(ctx-nm, open-p)` onto header `hdr`.
 % local
 xa_air_rt_w1d_zc_ffi_aead_one(Hdr, CtxNm, OpenP) ->
@@ -845,7 +1219,7 @@ xa_air_rt_w1d_zc_ffi_aead_one(Hdr, CtxNm, OpenP) ->
             ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
-                [[args, ptr, [alloca, 96]]],
+                [[args, i64, ['ptr->i64', [alloca, 96]]]],
                 [
                     'if',
                     [
@@ -859,12 +1233,12 @@ xa_air_rt_w1d_zc_ffi_aead_one(Hdr, CtxNm, OpenP) ->
                     ],
                     [ret, ['fix-word', [shl, -1, 3]]]
                 ],
-                ['let', [[rc, i64, [call, CtxNm, args]]], [ret, ['fix-word', [shl, rc, 3]]]]
+                ['let', [[rc, i64, [call, CtxNm, ['i64->ptr', args]]]], [ret, ['fix-word', [shl, rc, 3]]]]
             ]
         ]
     ).
 
-%% Boxed `!ffi` fallback helpers and all 8 zero-copy wrappers (Tier-1 sandbox enforcement + Wasm32 [4096, top] bounds).
+%% Boxed `!ffi` fallback helpers and all 11 zero-copy wrappers (Tier-1 sandbox enforcement + Wasm32 [4096, top] bounds).
 % local
 xa_air_rt_w1d_zc_ffi_wrappers() ->
     xa_append_fast(
@@ -899,15 +1273,15 @@ xa_air_rt_w1d_zc_ffi_wrappers() ->
             [
                 routine,
                 "rt_ffi_zc_pack2",
-                [[args, ptr], [off, i64], [pv, val], [nv, val]],
+                [[args, i64], [off, i64], [pv, val], [nv, val]],
                 '->',
                 [i64],
                 [attrs, noguard],
                 [
                     'let*',
                     [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
-                    [store, i64, args, off, p],
-                    [store, i64, args, ['+', off, 8], n],
+                    [store, i64, ['i64->ptr', args], off, p],
+                    [store, i64, ['i64->ptr', args], ['+', off, 8], n],
                     [tailcall, "rt_ffi_zc_wasm_span_ok", p, n]
                 ]
             ],
@@ -969,9 +1343,101 @@ xa_air_rt_w1d_zc_ffi_wrappers() ->
                     ],
                     [ret, ['fix-word', [shl, [call, "rt_zc_hmac_sha256_raw", k, kn, m, mn, o, on], 3]]]
                 ]
+            ],
+            [
+                routine,
+                "rt_ffi_zc_chacha20_hp_mask",
+                [[kp, val], [kl, val], [sp, val], [sl, val], [mp, val], [mc, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+                [
+                    'let*',
+                    [
+                        [k, i64, [call, "rt_ffi_val_to_u64", kp]],
+                        [kn, i64, [call, "rt_ffi_val_to_i64", kl]],
+                        [s, i64, [call, "rt_ffi_val_to_u64", sp]],
+                        [sn, i64, [call, "rt_ffi_val_to_i64", sl]],
+                        [m, i64, [call, "rt_ffi_val_to_u64", mp]],
+                        [mn, i64, [call, "rt_ffi_val_to_i64", mc]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', [call, "rt_ffi_zc_wasm_span_ok", k, kn], 0],
+                            ['==', [call, "rt_ffi_zc_wasm_span_ok", s, sn], 0],
+                            ['==', [call, "rt_ffi_zc_wasm_span_ok", m, mn], 0]
+                        ],
+                        [ret, ['fix-word', [shl, -1, 3]]]
+                    ],
+                    [ret, ['fix-word', [shl, [call, "rt_zc_chacha20_hp_mask_raw", k, kn, s, sn, m, mn], 3]]]
+                ]
             ]
         ],
         [
+            [
+                routine,
+                "rt_ffi_zc_chacha20_block",
+                [[kp, val], [kl, val], [ctrv, val], [np, val], [nl, val], [op, val], [oc, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+                [
+                    'let*',
+                    [[args, i64, ['ptr->i64', [alloca, 56]]], [ctr, i64, [call, "rt_ffi_val_to_i64", ctrv]]],
+                    [store, i64, ['i64->ptr', args], 16, ctr],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', [call, "rt_ffi_zc_pack2", args, 0, kp, kl], 0],
+                            ['==', [call, "rt_ffi_zc_pack2", args, 24, np, nl], 0],
+                            ['==', [call, "rt_ffi_zc_pack2", args, 40, op, oc], 0]
+                        ],
+                        [ret, ['fix-word', [shl, -1, 3]]]
+                    ],
+                    [ret, ['fix-word', [shl, [call, "rt_zc_chacha20_block_raw", ['i64->ptr', args]], 3]]]
+                ]
+            ],
+            [
+                routine,
+                "rt_ffi_zc_chacha20_xor",
+                [
+                    [kp, val],
+                    [kl, val],
+                    [ctrv, val],
+                    [np, val],
+                    [nl, val],
+                    [sp, val],
+                    [sl, val],
+                    [dp, val],
+                    [dc, val]
+                ],
+                '->',
+                [val],
+                [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+                [
+                    'let*',
+                    [[args, i64, ['ptr->i64', [alloca, 72]]], [ctr, i64, [call, "rt_ffi_val_to_i64", ctrv]]],
+                    [store, i64, ['i64->ptr', args], 16, ctr],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', [call, "rt_ffi_zc_pack2", args, 0, kp, kl], 0],
+                            ['==', [call, "rt_ffi_zc_pack2", args, 24, np, nl], 0],
+                            ['==', [call, "rt_ffi_zc_pack2", args, 40, sp, sl], 0],
+                            ['==', [call, "rt_ffi_zc_pack2", args, 56, dp, dc], 0]
+                        ],
+                        [ret, ['fix-word', [shl, -1, 3]]]
+                    ],
+                    [ret, ['fix-word', [shl, [call, "rt_zc_chacha20_xor_raw", ['i64->ptr', args]], 3]]]
+                ]
+            ],
             xa_air_rt_w1d_zc_ffi_aead_one(
                 [routine, "rt_ffi_zc_aes128_gcm_seal"],
                 "rt_zc_aes128_gcm_seal_ctx",
@@ -1012,6 +1478,8 @@ xa_air_rt_w1d_zc_crypto_routines() ->
             xa_air_rt_w1d_zc_hw_probes(),
             xa_air_rt_w1d_zc_helpers(),
             xa_air_rt_w1d_zc_kernels(),
+            xa_air_rt_w1d_zc_cc_builtins(),
+            xa_air_rt_w1d_zc_cc_stream_kernels(),
             xa_air_rt_w1d_zc_ffi_wrappers()
         ]
     ).
@@ -1028,6 +1496,9 @@ xa_air_rt_w1d_zc_test_roots() ->
         "rt_zc_chacha20_poly1305_open_ctx",
         "rt_zc_sha256_raw",
         "rt_zc_hmac_sha256_raw",
+        "rt_zc_chacha20_block_raw",
+        "rt_zc_chacha20_hp_mask_raw",
+        "rt_zc_chacha20_xor_raw",
         "rt_zc_zero_bytes",
         "rt_w1d_aead_hw_flags",
         "rt_w1d_sha256_hw_flag",
@@ -1053,6 +1524,8 @@ xa_air_rt_w1d_zc_filter_stubs(Fns, Acc) ->
         "rt_aead_aes256_gcm_hw",
         "rt_aead_chacha20_avx2",
         "rt_aead_chacha20_avx512",
+        "rt_aead_chacha20_block_hw",
+        "rt_aead_chacha20_xor_hw",
         "rt_sha256_blocks_shani"
     ]
 )))

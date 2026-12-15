@@ -3055,7 +3055,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto s8 = [&]() -> AlVal {
-    if (al_has(visited, "rt_d_hmac_sha256_bad_st")) {
+    if (al_has(visited, "rt_d_hmac_sha256_bad_st") ||
+      al_has(visited, "rt_d_sha256_mid_bad_blk") ||
+      al_has(visited, "rt_d_sha256_mid_bad_arg") ||
+      al_has(visited, "rt_d_sha256_slice_bad_arg") ||
+      al_has(visited, "rt_d_cc_bad_key") ||
+      al_has(visited, "rt_d_cc_bad_nonce") ||
+      al_has(visited, "rt_d_cc_bad_ctr") ||
+      al_has(visited, "rt_d_cc_ctr_ovf")) {
       return xa_comp_rt_live_from_forms(
         xa_air_rt_w1d_hmac_data(),
         nullptr,

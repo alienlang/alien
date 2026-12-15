@@ -530,7 +530,8 @@ pub fn xca_step_bm(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let n = (if al_truthy(&(xav_str_ends_with_p(s, "0"))) { 0 } else { 1 });
         let mask = xca_bm_av(n, immr, imms);
         let a = xca_rz(st, rn);
-        let r = (if al_truthy(&(xav_str_starts_with_p(s, "and"))) { xct_and(a, mask) } else { (if al_truthy(&(xav_str_starts_with_p(s, "orr"))) { xct_or(a, mask) } else { xct_xor(a, mask) }) });
+        let ut = ((n == 1) && ((immr == 61) && (imms == 60)));
+        let r = (if al_truthy(&(xav_str_starts_with_p(s, "and"))) { xct_and_raw(a, mask, ut) } else { (if al_truthy(&(xav_str_starts_with_p(s, "orr"))) { xct_or(a, mask) } else { xct_xor(a, mask) }) });
         (c, if (d == 31) {
             xcb_set(st, 31, xct_with_rs(r, xct_rs(r), None))
         } else {
@@ -1263,11 +1264,24 @@ pub fn xca_step_pair(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 }
 
 /// Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-/// writes it, with distinct value numbers for the two loaded words: (values c st).
+/// writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 pub fn xca_ld_pair(c: XaiCfgMap, st: Val, idx: i64, k1: i64, k2: i64, b: i64, off: i64, w: i64) -> Val {
     let (c1, st1, x1, y1) = xca_ld(c, st, idx, k1, b, -1, 1, off, w, None, xcb_fresh(idx));
     let (c2, st2, x2, y2) = xca_ld(c1, st, idx, k2, b, -1, 1, al_wrap((off + w)), w, None, concat(xcb_fresh(idx), "p"));
-    (c2, (if (k1 == 31) { st2 } else { xcb_set_vn(st2, k1, xcb_reg(st1, k1), xcb_vn(st1, k1)) }))
+    let so = (if (w == 8) { xct_so(xcb_reg(st, b)) } else { None });
+    let o1 = (if so.is_none() { None } else { xcb_fx_add(so, off) });
+    let sv1 = (if o1.is_none() { None } else { (al_at(st1, 3)).get(concat("sv", o1.to_string())) });
+    let st3 = (if (k1 == 31) { st2 } else { xcb_set_vn(st2, k1, xcb_reg(st1, k1), xcb_vn(st1, k1)) });
+    (c2, if sv1.is_none() {
+        st3
+    } else {
+        vec![
+            al_at(st3, 0),
+            al_at(st3, 1),
+            al_at(st3, 2),
+            map_put(al_at(st3, 3), concat("sv", head(sv1).to_string()), sv1)
+        ]
+    })
 }
 
 /// PC-relative address materialization and literal-pool style global loads/stores.
@@ -1304,11 +1318,7 @@ pub fn xca_step_adr(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         ), st, 3, None)
     } else {
         let code_p = al_or(xav_a64_local_lbl_p(lbl), || (!stringp(lbl)));
-        let p = if al_truthy(&(code_p)) {
-            xct_pub()
-        } else {
-            xct_ptr_av(concat("g:", lbl.to_string()), "obj")
-        };
+        let p = (if al_truthy(&(code_p)) { xct_pub() } else { xcb_gptr_av(lbl) });
         if al_eq(op, sym("adr-lbl")) {
             let st1 = xca_wz(st, r1, p, xcb_fresh(idx));
             (c, if ((!(r1 == 31)) && al_truthy(&(xcb_fn_has_jtbl_p(c, lbl)))) {
@@ -1957,7 +1967,7 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             xcb_vn(st, nth(1, ins))
         };
         let sp = xca_sp(st);
-        let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) } else { (if (al_eq(op, sym("cbz")) && (!rvn.is_none())) { cons(st, xcb_apply_diz(st, rvn)) } else { (if (al_eq(op, sym("cbnz")) && (!rvn.is_none())) { cons(xcb_apply_diz(st, rvn), st) } else { cons(st, st) }) }) }) }) });
+        let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) } else { (if (al_eq(op, sym("cbz")) && (!rvn.is_none())) { cons(st, xcb_apply_diz(st, sp, rvn)) } else { (if (al_eq(op, sym("cbnz")) && (!rvn.is_none())) { cons(xcb_apply_diz(st, sp, rvn), st) } else { cons(st, st) }) }) }) }) });
         xca_cond_out(c1, sts, idx, dec, tgt)
     }
 }

@@ -228,7 +228,9 @@ def xct_const(c):
     if al_truthy(xct_fix_p(c)):
         lo = (c & 65535)
         v = xct_mk(None, (lo ^ 65535), lo, (al_bool((c >= 0)) and al_bool((c < 65536))), True, None, None)
-        if (c >= 0):
+        if ((c >= 65536) and (c <= 2147483648)):
+            return map_put(xct_with_nn(v), 12, al_wrap((c + 1)))
+        elif (c >= 0):
             return xct_with_nn(v)
         else:
             return v
@@ -329,6 +331,12 @@ def xct_uub_ladder(u: int):
         return 1024
     elif (u <= 4096):
         return 4096
+    elif (u <= 65536):
+        return 65536
+    elif (u <= 16777216):
+        return 16777216
+    elif (u <= 2147483649):
+        return 2147483649
     else:
         return None
 
@@ -448,46 +456,21 @@ def xct_ser(v) -> str:
 def xct_same_p(a, b) -> bool:
     return al_equal(xct_ser(a), xct_ser(b))
 
-# Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
-# a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
-# `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
+# Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 def xct_and(a, b):
-    hz = al_or(xct_hz(a), lambda: xct_hz(b))
-    nfx = al_or(
-        (xct_fx(a) if al_truthy(xct_nn(a)) else None),
-        lambda: (xct_fx(b) if al_truthy(xct_nn(b)) else None)
-    )
-    r = xct_mk(al_or(xct_s(a), lambda: xct_s(b)), (xct_kz(a) | xct_kz(b)), (xct_ko(a) & xct_ko(b)), hz, (
-        hz
-        if al_truthy(hz)
-        else (nfx if al_truthy(nfx) else (xct_fx(b) if al_truthy(xct_fx(a)) else None))
-    ), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
-    r1 = (xct_with_nn(r) if (al_truthy(xct_nn(a)) or al_truthy(xct_nn(b))) else r)
-    ua = (
-        xct_uub(a)
-        if (al_truthy(xct_nn(a)) and al_truthy(xct_scalar_p(a)) and al_truthy(xct_scalar_p(b)))
-        else None
-    )
-    ub = (
-        xct_uub(b)
-        if (al_truthy(xct_nn(b)) and al_truthy(xct_scalar_p(a)) and al_truthy(xct_scalar_p(b)))
-        else None
-    )
-    u = ((ua if (ua < ub) else ub) if (numberp(ua) and numberp(ub)) else (ua if numberp(ua) else (ub if numberp(ub) else None)))
-    if (numberp(u) and (not al_truthy(xct_known_p(r1)))):
-        return map_put(r1, 12, u)
-    else:
-        return r1
+    return xct_and_raw(a, b, None)
 
-# Bitwise or.
+# Bitwise or: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 def xct_or(a, b):
-    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
+    rs0 = xct_rs_union(xct_mem_rs(a), xct_mem_rs(b))
+    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), (None if (rs0 is None) else xct_rs_add_unk(rs0)), None)
 
-# Bitwise xor.
+# Bitwise xor: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 def xct_xor(a, b):
     kz = ((xct_kz(a) & xct_kz(b)) | (xct_ko(a) & xct_ko(b)))
     ko = ((xct_kz(a) & xct_ko(b)) | (xct_ko(a) & xct_kz(b)))
-    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), kz, ko, (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
+    rs0 = xct_rs_union(xct_mem_rs(a), xct_mem_rs(b))
+    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), kz, ko, (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), (None if (rs0 is None) else xct_rs_add_unk(rs0)), None)
 
 # True when v carries no pointer provenance (neither heap/global/TCB region set nor stack offset).
 def xct_scalar_p(v) -> bool:
@@ -559,7 +542,10 @@ def xct_lb_sub(a, b, sub_p: bool, r):
         (not al_truthy(xct_known_p(r1)))):
         ma = xct_max_of(a)
         mb = xct_max_of(b)
-        if (numberp(ma) and numberp(mb) and (ma <= 67108864) and (mb <= 67108864)):
+        if (numberp(ma) and
+            numberp(mb) and
+            (al_truthy(xct_hz(a)) or (ma <= 4096)) and
+            (al_truthy(xct_hz(b)) or (mb <= 4096))):
             sm = al_wrap((ma + mb))
             r2 = map_put(xct_with_nn(r1), 4, True)
             r3 = (map_put(r2, 3, True) if (sm < 65536) else r2)
@@ -1682,6 +1668,10 @@ def xct_rt_kind(name: str):
         return "aead-cbcmac"
     elif al_equal(name, "rt_b_bytes_aes128_ctr32be"):
         return "aead-ctr"
+    elif al_equal(name, "rt_b_bytes_chacha20_block"):
+        return "cc-blk"
+    elif al_equal(name, "rt_b_bytes_chacha20_xor"):
+        return "cc-xor"
     elif (al_equal(name, "rt_b_bytes_aes128_gcm_seal") or
         al_equal(name, "rt_b_bytes_aes256_gcm_seal") or
         al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") or
@@ -1753,10 +1743,20 @@ def xct_rt_kind(name: str):
         return "zc-gcm-hw"
     elif (al_equal(name, "rt_aead_chacha20_avx2") or al_equal(name, "rt_aead_chacha20_avx512")):
         return "zc-cc-hw"
+    elif al_equal(name, "rt_aead_chacha20_block_hw"):
+        return "zc-cc-blk-hw"
+    elif al_equal(name, "rt_aead_chacha20_xor_hw"):
+        return "zc-cc-xor-hw"
     elif al_equal(name, "rt_sha256_blocks_shani"):
         return "zc-shani"
-    elif (al_equal(name, "rt_ffi_zc_sha256") or al_equal(name, "rt_ffi_zc_hmac_sha256")):
+    elif (al_equal(name, "rt_ffi_zc_sha256") or
+        al_equal(name, "rt_ffi_zc_hmac_sha256") or
+        al_equal(name, "rt_ffi_zc_chacha20_hp_mask")):
         return "zc-ffi-hash"
+    elif al_equal(name, "rt_ffi_zc_chacha20_block"):
+        return "zc-ffi-cc7"
+    elif al_equal(name, "rt_ffi_zc_chacha20_xor"):
+        return "zc-ffi-cc9"
     elif (al_equal(name, "rt_ffi_zc_aes128_gcm_seal") or
         al_equal(name, "rt_ffi_zc_aes128_gcm_open") or
         al_equal(name, "rt_ffi_zc_aes256_gcm_seal") or
@@ -1920,6 +1920,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         al_equal(kind, "aead-seal") or
         al_equal(kind, "aead-open")):
         return xct_rt_aead(c, kind, name, args, site, where)
+    elif (al_equal(kind, "cc-blk") or al_equal(kind, "cc-xor")):
+        return xct_rt_cc_stream(c, al_equal(kind, "cc-xor"), name, args, site, where)
     elif (al_equal(kind, "sslot-seal-into") or al_equal(kind, "sslot-open-into")):
         return xct_rt_sslot_aead_into(c, al_equal(kind, "sslot-open-into"), name, args, site, where)
     elif (al_equal(kind, "sslot-quic-seal") or al_equal(kind, "sslot-quic-open")):
@@ -2535,13 +2537,22 @@ def xct_rt_apply(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
         else:
             c2, r = xct_rt_zc_aead_hw(c, al_equal(kind, "zc-gcm-hw"), name, args, where)
             return (c2, r, True)
+    elif (al_equal(kind, "zc-cc-blk-hw") or al_equal(kind, "zc-cc-xor-hw")):
+        if (not al_truthy(c.get("rt-mode"))):
+            return (xct_viol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
+        else:
+            c2, r = xct_rt_zc_cc_hw(c, al_equal(kind, "zc-cc-xor-hw"), name, args, where)
+            return (c2, r, True)
     elif al_equal(kind, "zc-shani"):
         if (not al_truthy(c.get("rt-mode"))):
             return (xct_viol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
         else:
             c2, r = xct_rt_zc_shani(c, name, args, where)
             return (c2, r, True)
-    elif (al_equal(kind, "zc-ffi-hash") or al_equal(kind, "zc-ffi-aead")):
+    elif (al_equal(kind, "zc-ffi-hash") or
+        al_equal(kind, "zc-ffi-cc7") or
+        al_equal(kind, "zc-ffi-cc9") or
+        al_equal(kind, "zc-ffi-aead")):
         c2, r = xct_rt_zc_ffi(c, name, args, where)
         return (c2, r, True)
     else:
@@ -2559,7 +2570,7 @@ def xct_parse_spec(spec: str):
         return (None, None, None, None, ("invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec))
     else:
         r = xct_parse_idx_list(al_sub(spec, al_wrap((k + 1)), al_len(spec)), 0, 0, None, None, {})
-        if al_eq(r, sym("bad")):
+        if (al_eq(r, sym("bad")) or (not al_truthy(xct_span_ovr_ok_p(head(r), tail(r))))):
             return (None, None, None, None, ("invalid secret parameter index list in --ct-check spec: " + spec))
         else:
             return (True, al_sub(spec, 0, k), head(r), tail(r), None)
@@ -2591,17 +2602,21 @@ def xct_suffix_kind(b: int):
         return None
 
 # Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-# (indices . overrides) or 'bad.
+# (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
 def xct_parse_idx_list(s: str, i: int, acc: int, have: bool, out: list[Any], ovr: XctAmap):
+    in_out = (lambda k: xav_list_any_p((lambda j: al_bool(al_num_eq(j, k))), out))
     if (i >= al_len(s)):
-        if al_truthy(have):
+        if (al_truthy(have) and al_truthy(xct_span_entry_p(ovr.get(acc))) and al_truthy(in_out(acc))):
+            return sym("bad")
+        elif al_truthy(have):
             return cons(reverse(cons(acc, out)), ovr)
         elif (out is None):
             return cons(None, ovr)
         else:
             return sym("bad")
     elif al_num_eq(al_at(s, i), 44):
-        if al_truthy(have):
+        if (al_truthy(have) and
+            (not (al_truthy(xct_span_entry_p(ovr.get(acc))) and al_truthy(in_out(acc))))):
             return xct_parse_idx_list(s, al_wrap((i + 1)), 0, None, cons(acc, out), ovr)
         else:
             return sym("bad")
@@ -2610,10 +2625,24 @@ def xct_parse_idx_list(s: str, i: int, acc: int, have: bool, out: list[Any], ovr
     elif (al_truthy(have) and
         (not (xct_suffix_kind(al_at(s, i)) is None)) and
         (al_num_eq(al_wrap((i + 1)), al_len(s)) or al_num_eq(al_at(s, al_wrap((i + 1))), 44))):
-        return xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
+        if al_truthy(xct_span_entry_p(ovr.get(acc))):
+            return sym("bad")
+        else:
+            return xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
+    elif (al_truthy(have) and
+        (al_num_eq(al_at(s, i), 112) or al_num_eq(al_at(s, i), 80)) and
+        (al_wrap((i + 1)) < al_len(s)) and
+        al_num_eq(al_at(s, al_wrap((i + 1))), 61)):
+        r = xct_parse_span_cap(s, i, acc)
+        if (pairp(r) and (not (acc in ovr)) and (not al_truthy(in_out(acc)))):
+            return xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
+        else:
+            return sym("bad")
     elif (al_truthy(have) and al_truthy(xct_struct_open_p(s, i))):
         r = xct_parse_struct(s, i)
-        if (pairp(r) and (al_num_eq(tail(r), al_len(s)) or al_num_eq(al_at(s, tail(r)), 44))):
+        if (pairp(r) and
+            (not al_truthy(xct_span_entry_p(ovr.get(acc)))) and
+            (al_num_eq(tail(r), al_len(s)) or al_num_eq(al_at(s, tail(r)), 44))):
             return xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
         else:
             return sym("bad")
@@ -2755,7 +2784,10 @@ def xct_entry_av(c: XaiCfgMap, kind, id: str, secret: bool):
     elif al_equal(kind, "rawbuf-p"):
         return (xct_rg_put(c, id, None, None, None, "rawbuf"), xct_with_po(xct_mk(None, 0, 0, None, None, map_put({}, id, True), None), 0))
     else:
-        return (xct_rg_put(c, id, secret, secret, None, "obj"), xct_mk(secret, 0, 0, None, None, map_put({}, id, True), None))
+        return (xct_rg_put(c, id, secret, secret, None, "obj"), (
+            lambda av:
+                (av if al_truthy(secret) else map_put(av, 13, "val0"))
+        )(xct_mk(secret, 0, 0, None, None, map_put({}, id, True), None)))
 
 # Entry struct region id for spec (list mode fields): mode `'c` builds a raw C-ABI struct (`xct-entry-c-struct`),
 # mode `t` builds a raw Alien struct, and mode `nil` builds a boxed Alien struct.
@@ -3513,8 +3545,9 @@ def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         return xct_def(c, dst, (xct_data([a, b]) if al_truthy(narrow) else xct_mul(a, b)))
     elif al_equal(op, "l.and"):
         if al_truthy(narrow):
-            return xct_def(c, dst, xct_data([a, b]))
+            return xct_def(c, dst, xct_data_unattr([a, b]))
         else:
+            ut = (al_equal(xct_imm(nth(0, args)), -8) or al_equal(xct_imm(nth(1, args)), -8))
             return xct_def((
                 map_put(c, "cdefs", map_put(c.get("cdefs"), ("t7:" + dst), str(nth(0, args))))
                 if (symbolp(nth(0, args)) and
@@ -3522,11 +3555,11 @@ def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
                     al_truthy(xct_known_p(b)) and
                     al_num_eq(xct_ko(b), 7))
                 else c
-            ), dst, xct_and(a, b))
+            ), dst, xct_and_raw(a, b, ut))
     elif al_equal(op, "l.or"):
-        return xct_def(c, dst, (xct_data([a, b]) if al_truthy(narrow) else xct_or(a, b)))
+        return xct_def(c, dst, (xct_data_unattr([a, b]) if al_truthy(narrow) else xct_or(a, b)))
     elif al_equal(op, "l.xor"):
-        return xct_def(c, dst, (xct_data([a, b]) if al_truthy(narrow) else xct_xor(a, b)))
+        return xct_def(c, dst, (xct_data_unattr([a, b]) if al_truthy(narrow) else xct_xor(a, b)))
     elif (al_equal(op, "l.rotr32") and (xct_imm(nth(1, args)) is None) and al_truthy(xct_s(b))):
         return xct_def(xct_viol(c, (xct_where(c) + ": secret variable shift count in " + op)), dst, xct_data([a, b]))
     elif (al_equal(op, "l.sdiv") or
@@ -3613,7 +3646,7 @@ def xct_eval_unop(c: XaiCfgMap, op: str, dst: str, args: list[Any], cls):
             sw = xct_ty_width(al_map_get_or(c.get("tys"), str(src_op), "i64"))
             return xct_def(c, dst, (xct_data([a]) if (al_truthy(narrow) and (sw >= dw)) else xct_zext(a, sw)))
         elif al_equal(op, "l.trunc"):
-            return xct_def(c, dst, xct_data([a]))
+            return xct_def(c, dst, xct_data_unattr([a]))
         elif al_equal(op, "l.not"):
             return xct_def(c, dst, (xct_data([a]) if al_truthy(narrow) else xct_not(a)))
         else:
@@ -3880,9 +3913,9 @@ def xct_binop_p(op: str) -> bool:
 # h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
 # when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
 # public pointers into constant data.
-def xct_eval_hconst(c: XaiCfgMap, dst: str, args: list[Any]):
+def xct_eval_hconst(c: XaiCfgMap, dst: str, args: list[Any], cls):
     x = head(args)
-    return xct_def(c, dst, (xct_hconst_int(nth(1, x)) if (pairp(x) and al_equal(xav_air_id(head(x)), "i")) else (xct_ptr_av("cstr", "str") if (pairp(x) and al_equal(xav_air_id(head(x)), "str")) else xct_ptr_av("const", "obj"))))
+    return xct_def(c, dst, (xct_hconst_int(nth(1, x)) if (pairp(x) and al_equal(xav_air_id(head(x)), "i")) else (xct_ptr_av("cstr", "str") if al_truthy(xct_hconst_str_p(x, cls)) else map_put(xct_ptr_av("const", "obj"), 13, "val0"))))
 
 # Abstract value of the h.const integer literal n (the tagged word 8n of a fixnum, else a BigInt pointer).
 def xct_hconst_int(n):
@@ -3901,7 +3934,7 @@ def xct_eval_inst(c: XaiCfgMap, ins) -> XaiCfgMap:
     dst = ("" if (dsts is None) else head(head(dsts)))
     c_2 = (c if (dsts is None) else map_put(c, "tys", map_put(c.get("tys"), dst, tail(head(dsts)))))
     if al_equal(op, "h.const"):
-        return xct_eval_hconst(c_2, dst, args)
+        return xct_eval_hconst(c_2, dst, args, nth(3, ins))
     elif al_truthy(xct_load_op_p(op)):
         return xct_eval_load(c_2, op, dsts, args)
     elif al_truthy(xct_store_op_p(op)):
@@ -4047,7 +4080,8 @@ def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
             al_equal(op, "tailcall") or
             (al_truthy(c.get("rt-mode")) and (al_equal(op, "call.rt") or al_equal(op, "tailcall.rt")))) and
         (name in c.get("fns"))):
-        return xct_call_fn(c, name, avs, dst)
+        c2, r = xct_call_fn(c, name, avs, dst)
+        return (xct_resolve_diz_au(c2, dst, tail(args)), r)
     elif al_equal(name, "rt_x64_wr_slow"):
         return (xct_viol(c, (where + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xct_top())
     else:
@@ -4227,9 +4261,13 @@ def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
         )
         uf = (lambda strict: (
             lambda u:
-                (both(("u:" + str(u) + ":")) if (numberp(u) and (u > 0) and (u < 65536)) else None)
+                (both(("u:" + str(u) + ":")) if (numberp(u) and (u > 0) and (u <= 2147483649)) else None)
         )(((bmax if al_truthy(strict) else al_wrap((bmax + 1))) if numberp(bmax) else None)))
-        ubs = (lambda strict: append(uf(strict), append(both("ub:"), xct_sh3_ub_facts(c, nm, va))))
+        ubs = (lambda strict: (
+            append(uf(strict), append(both("ub:"), xct_sh3_ub_facts(c, nm, va)))
+            if (al_truthy(xct_known_p(b)) or al_truthy(xct_hz(b)))
+            else uf(strict)
+        ))
         ufx = (lambda strict: (
             lambda base:
                 append(uf(strict), base)
@@ -4265,7 +4303,7 @@ def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
             return cons(None, ufx(True))
         elif al_equal(head(d), "ugt"):
             return cons(None, ufx(None))
-        elif (not ((al_truthy(xct_known_p(b)) or al_truthy(xct_hz(b))) and
+        elif (not ((al_truthy(xct_known_p(b)) or al_truthy(xct_hz(b)) or (numberp(bmax) and (bmax <= 2147483648))) and
             (not al_truthy(xct_s(b))) and
             al_truthy(xct_scalar_p(b)) and
             (not al_truthy(xct_s(a))) and
@@ -4313,7 +4351,7 @@ def xct_add_ret(c: XaiCfgMap, r) -> XaiCfgMap:
         ndi = xct_di_inter(old_di, di)
         may_z = al_bool(al_num_eq(xct_ko(r), 0))
         old_dz = c.get("ret-diz")
-        ndz = (xct_di_inter(old_dz, di) if al_truthy(may_z) else old_dz)
+        ndz = (xct_di_inter(old_dz, xct_ret_diz_facts(c, di)) if al_truthy(may_z) else old_dz)
         chg = (
             al_bool((old is None)) or
             (
@@ -4567,8 +4605,11 @@ def xct_check_air_opts(lmod, want0, idxs: list[Any], ovr: XctAmap, declass: list
             f = fns.get(name)
             kinds = reverse(xav_list_fold((lambda acc, p: cons(xct_param_kind(p), acc)), None, nth(2, f)))
             bad = xav_list_any_p((lambda i: al_bool((i >= xav_list_len(kinds)))), idxs)
+            serr = xct_span_bind_err(name, kinds, idxs, ovr)
             if al_truthy(bad):
                 return (None, (name + ": secret parameter index out of range (arity " + str(xav_list_len(kinds)) + ")"), None, name)
+            elif (not (serr is None)):
+                return (None, serr, None, name)
             else:
                 c0, avs = xct_entry_args_loop(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", {}), "rec-fns", xct_precompute_rec_fns(fns, rt_mode)), kinds, 0, idxs, ovr, None)
                 viols = reverse((xct_rounds(c0, name, avs, 0)).get("viol"))

@@ -1,9 +1,11 @@
-// [Alien pure view (ts) | 334 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 288 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
   for (const ch of s) {
@@ -33,22 +35,12 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 
 // local
-function xaSimdEmit(acc: unknown, bs: unknown): unknown {
-  return xaAsm(acc, ascii(xaMdBytesLoop(bs, null)));
-}
-
-// local
 function xaSimdLeLoop(v: unknown, n: unknown, acc: unknown): unknown {
   if ((n === 0n)) {
     return reverse(acc);
   } else {
     return xaSimdLeLoop((v >> 8n), (n - 1n), cons((v & 255n), acc));
   }
-}
-
-// local
-function xaSimdLe(v: unknown, n: unknown): unknown {
-  return xaSimdLeLoop(v, n, null);
 }
 
 // local
@@ -62,24 +54,14 @@ function xaSimdMemopn(reg: unknown, base: unknown, disp: unknown, sc: unknown): 
   } else if ((((sd * sc) === disp) && (sd >= -128n) && (sd <= 127n))) {
     return cons((64n + (r * 8n) + b), append(sib, [(sd & 255n)]));
   } else {
-    return cons((128n + (r * 8n) + b), append(sib, xaSimdLe(disp, 4n)));
+    return cons((128n + (r * 8n) + b), append(sib, xaSimdLeLoop(disp, 4n, null)));
   }
-}
-
-// local
-function xaSimdMemop(reg: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdMemopn(reg, base, disp, 1n);
-}
-
-// local
-function xaSimdRex(reg: unknown, rm: unknown): unknown {
-  return (64n + ((reg >= 8n) ? 4n : 0n) + ((rm >= 8n) ? 1n : 0n));
 }
 
 // local
 function xaSimdGm(acc: unknown, opcs: unknown, reg: unknown, base: unknown, disp: unknown, tail_2: unknown): unknown {
   const rx = (72n + ((reg >= 8n) ? 4n : 0n) + ((base >= 8n) ? 1n : 0n));
-  return xaSimdEmit(acc, cons(rx, append(opcs, append(xaSimdMemop(reg, base, disp), tail_2))));
+  return xaAeadEmitBytes(acc, cons(rx, append(opcs, append(xaSimdMemopn(reg, base, disp, 1n), tail_2))));
 }
 
 // local
@@ -108,38 +90,25 @@ function xaSimdXorqM(acc: unknown, r: unknown, base: unknown, disp: unknown): un
 }
 
 // local
-function xaSimdImulqM(acc: unknown, r: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdGm(acc, [15n, 175n], r, base, disp, null);
-}
-
-// local
-function xaSimdAdcRi8(acc: unknown, r: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, [(72n + ((r >= 8n) ? 1n : 0n)), 131n, (208n + al_mod(r, 8n)), (imm & 255n)]);
-}
-
-// local
-function xaSimdStoreU32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
-  if ((ws === null)) {
-    return acc;
-  } else {
-    return xaSimdStoreU32s(xaAsm(acc, movRi(tmp, head(ws)), movMr32(4n, off, tmp)), tmp, (off + 4n), tail(ws));
-  }
-}
-
-// local
 function xaSimdEv(acc: unknown, ll: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, append(
-    xaAeadEvp(ll, pp, mm, w, v, reg, rm, null),
-    cons(opc, cons(xaMdModrm(reg, rm), ((imm < 0n) ? null : [imm])))
-  ));
+  return xaAeadEmitBytes(
+    acc,
+    append(
+      xaAeadEvp(ll, pp, mm, w, v, reg, rm, null),
+      cons(opc, cons(xaMdModrm(reg, rm), ((imm < 0n) ? null : [imm])))
+    )
+  );
 }
 
 // local
 function xaSimdEvm(acc: unknown, ll: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, base: unknown, disp: unknown, n: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, append(
-    xaAeadEvp(ll, pp, mm, w, v, reg, base, true),
-    cons(opc, append(xaSimdMemopn(reg, base, disp, n), ((imm < 0n) ? null : [imm])))
-  ));
+  return xaAeadEmitBytes(
+    acc,
+    append(
+      xaAeadEvp(ll, pp, mm, w, v, reg, base, true),
+      cons(opc, append(xaSimdMemopn(reg, base, disp, n), ((imm < 0n) ? null : [imm])))
+    )
+  );
 }
 
 /** ZMM (512-bit) EVEX helpers. */
@@ -174,11 +143,6 @@ function xaSimdZaddd(acc: unknown, dst: unknown, a: unknown, b: unknown): unknow
 }
 
 // local
-function xaSimdZadddm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEvm(acc, 2n, 1n, 1n, 0n, a, 254n, dst, base, disp, 64n, -1n);
-}
-
-// local
 function xaSimdZprold(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
   return xaSimdEv(acc, 2n, 1n, 1n, 0n, dst, 114n, 1n, src, imm);
 }
@@ -191,16 +155,6 @@ function xaSimdZpshufd(acc: unknown, dst: unknown, src: unknown, imm: unknown): 
 // local
 function xaSimdZshuf64(acc: unknown, dst: unknown, a: unknown, b: unknown, imm: unknown): unknown {
   return xaSimdZ3(acc, 3n, 1n, 67n, dst, a, b, imm);
-}
-
-// local
-function xaSimdZpunpckldq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdZ3(acc, 1n, 0n, 98n, dst, a, b, -1n);
-}
-
-// local
-function xaSimdZpunpckhdq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdZ3(acc, 1n, 0n, 106n, dst, a, b, -1n);
 }
 
 // local
@@ -249,16 +203,6 @@ function xaSimdPmadd52h(acc: unknown, ll: unknown, dst: unknown, a: unknown, b: 
 }
 
 // local
-function xaSimdZpmadd52lm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEvm(acc, 2n, 1n, 2n, 1n, a, 180n, dst, base, disp, 64n, -1n);
-}
-
-// local
-function xaSimdZpmadd52hm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEvm(acc, 2n, 1n, 2n, 1n, a, 181n, dst, base, disp, 64n, -1n);
-}
-
-// local
 function xaSimdZclmul(acc: unknown, dst: unknown, a: unknown, b: unknown, imm: unknown): unknown {
   return xaSimdZ3(acc, 3n, 0n, 68n, dst, a, b, imm);
 }
@@ -269,33 +213,8 @@ function xaSimdZtern(acc: unknown, dst: unknown, a: unknown, b: unknown, imm: un
 }
 
 // local
-function xaSimdZslldq(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, 2n, 1n, 1n, 0n, dst, 115n, 7n, src, imm);
-}
-
-// local
-function xaSimdZsrldq(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, 2n, 1n, 1n, 0n, dst, 115n, 3n, src, imm);
-}
-
-// local
-function xaSimdXxor(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, 0n, 1n, 1n, 0n, a, 239n, dst, b, -1n);
-}
-
-// local
 function xaSimdZaesenc(acc: unknown, dst: unknown, a: unknown, b: unknown, last: unknown): unknown {
   return xaSimdZ3(acc, 2n, 0n, (al_truthy(last) ? 221n : 220n), dst, a, b, -1n);
-}
-
-// local
-function xaSimdP5Unpckl(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, 2n, 1n, 1n, 1n, a, 108n, dst, b, -1n);
-}
-
-// local
-function xaSimdP5Unpckh(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, 2n, 1n, 1n, 1n, a, 109n, dst, b, -1n);
 }
 
 // local
@@ -311,11 +230,6 @@ function xaSimdP5Addq(acc: unknown, ll: unknown, dst: unknown, a: unknown, b: un
 // local
 function xaSimdP5Andq(acc: unknown, ll: unknown, dst: unknown, a: unknown, b: unknown): unknown {
   return xaSimdEv(acc, ll, 1n, 1n, 1n, a, 219n, dst, b, -1n);
-}
-
-// local
-function xaSimdP5Orq(acc: unknown, ll: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, ll, 1n, 1n, 1n, a, 235n, dst, b, -1n);
 }
 
 // local
@@ -338,17 +252,6 @@ function xaSimdXst64(acc: unknown, base: unknown, disp: unknown, x: unknown): un
   return xaSimdEvm(acc, 0n, 2n, 1n, 1n, 0n, 127n, x, base, disp, 16n, -1n);
 }
 
-/** YMM/XMM EVEX helpers (for 4-word AVX-512VL SHA-512 and 25-lane AVX-512VL Keccak-f[1600]). */
-// local
-function xaSimdXldq(acc: unknown, x: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEvm(acc, 0n, 2n, 1n, 1n, 0n, 126n, x, base, disp, 8n, -1n);
-}
-
-// local
-function xaSimdXstq(acc: unknown, base: unknown, disp: unknown, x: unknown): unknown {
-  return xaSimdEvm(acc, 0n, 1n, 1n, 1n, 0n, 214n, x, base, disp, 8n, -1n);
-}
-
 // local
 function xaSimdXmov64(acc: unknown, dst: unknown, src: unknown): unknown {
   return xaSimdEv(acc, 0n, 1n, 1n, 1n, 0n, 111n, dst, src, -1n);
@@ -365,43 +268,8 @@ function xaSimdXprolq(acc: unknown, dst: unknown, src: unknown, imm: unknown): u
 }
 
 // local
-function xaSimdYld64(acc: unknown, y: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEvm(acc, 1n, 2n, 1n, 1n, 0n, 111n, y, base, disp, 32n, -1n);
-}
-
-// local
-function xaSimdYst64(acc: unknown, base: unknown, disp: unknown, y: unknown): unknown {
-  return xaSimdEvm(acc, 1n, 2n, 1n, 1n, 0n, 127n, y, base, disp, 32n, -1n);
-}
-
-// local
-function xaSimdYpshufb(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, 1n, 1n, 2n, 0n, a, 0n, dst, b, -1n);
-}
-
-// local
-function xaSimdYpaddq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, 1n, 1n, 1n, 1n, a, 212n, dst, b, -1n);
-}
-
-// local
-function xaSimdYpaddqm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEvm(acc, 1n, 1n, 1n, 1n, a, 212n, dst, base, disp, 32n, -1n);
-}
-
-// local
-function xaSimdXpaddq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdEv(acc, 0n, 1n, 1n, 1n, a, 212n, dst, b, -1n);
-}
-
-// local
 function xaSimdYprorq(acc: unknown, ll: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
   return xaSimdEv(acc, ll, 1n, 1n, 1n, dst, 114n, 0n, src, imm);
-}
-
-// local
-function xaSimdYsrlq(acc: unknown, ll: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, ll, 1n, 1n, 1n, dst, 115n, 2n, src, imm);
 }
 
 // local
@@ -410,147 +278,46 @@ function xaSimdYtern(acc: unknown, ll: unknown, dst: unknown, a: unknown, b: unk
 }
 
 // local
-function xaSimdYalignq(acc: unknown, dst: unknown, a: unknown, b: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, 1n, 1n, 3n, 1n, a, 3n, dst, b, imm);
-}
-
-// local
-function xaSimdYext128(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, 1n, 1n, 3n, 1n, 0n, 57n, src, dst, imm);
-}
-
-// local
-function xaSimdYext32x4(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, 1n, 1n, 3n, 0n, 0n, 57n, src, dst, imm);
-}
-
-// local
-function xaSimdYins128(acc: unknown, dst: unknown, a: unknown, b: unknown, imm: unknown): unknown {
-  return xaSimdEv(acc, 1n, 1n, 3n, 1n, a, 56n, dst, b, imm);
-}
-
-/** Legacy SSE AES-NI / PCLMULQDQ / BMI1 / BMI2 helpers. */
-// local
-function xaSimdSse2(acc: unknown, opc2: unknown, dst: unknown, src: unknown): unknown {
-  const rx = xaSimdRex(dst, src);
-  return xaSimdEmit(acc, append(((rx === 64n) ? [102n, 15n] : [102n, rx, 15n]), [opc2, xaMdModrm(dst, src)]));
-}
-
-// local
-function xaSimdSse38(acc: unknown, opc3: unknown, dst: unknown, src: unknown): unknown {
-  const rx = xaSimdRex(dst, src);
-  return xaSimdEmit(acc, append(((rx === 64n) ? [102n, 15n, 56n] : [102n, rx, 15n, 56n]), [opc3, xaMdModrm(dst, src)]));
-}
-
-// local
-function xaSimdSse3a(acc: unknown, opc3: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  const rx = xaSimdRex(dst, src);
-  return xaSimdEmit(acc, append(((rx === 64n) ? [102n, 15n, 58n] : [102n, rx, 15n, 58n]), [opc3, xaMdModrm(dst, src), imm]));
-}
-
-// local
-function xaSimdAesenc(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse38(acc, 220n, dst, src);
-}
-
-// local
-function xaSimdAesenclast(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse38(acc, 221n, dst, src);
-}
-
-// local
-function xaSimdAesimc(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse38(acc, 219n, dst, src);
-}
-
-// local
-function xaSimdAesdec(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse38(acc, 222n, dst, src);
-}
-
-// local
-function xaSimdAesdeclast(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse38(acc, 223n, dst, src);
-}
-
-// local
-function xaSimdAeskeygen(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdSse3a(acc, 223n, dst, src, imm);
-}
-
-// local
-function xaSimdPclmul(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdSse3a(acc, 68n, dst, src, imm);
-}
-
-// local
-function xaSimdPslldq(acc: unknown, dst: unknown, imm: unknown): unknown {
-  const rx = xaSimdRex(0n, dst);
-  return xaSimdEmit(acc, append(((rx === 64n) ? [102n, 15n] : [102n, rx, 15n]), [115n, xaMdModrm(7n, dst), imm]));
-}
-
-// local
-function xaSimdPand(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse2(acc, 219n, dst, src);
-}
-
-// local
-function xaSimdPor(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse2(acc, 235n, dst, src);
-}
-
-// local
 function xaSimdPunpcklqdq(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse2(acc, 108n, dst, src);
+  return xaAeadSse2(acc, 108n, dst, src);
 }
 
 // local
 function xaSimdPaddd(acc: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdSse2(acc, 254n, dst, src);
-}
-
-// local
-function xaSimdRorx(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, [
-    196n,
-    (((dst >= 8n) ? 0n : 128n) + 64n + ((src >= 8n) ? 0n : 32n) + 3n),
-    251n,
-    240n,
-    xaMdModrm(dst, src),
-    imm
-  ]);
+  return xaAeadSse2(acc, 254n, dst, src);
 }
 
 // local
 function xaSimdMulx(acc: unknown, hi: unknown, lo: unknown, src: unknown): unknown {
-  return xaSimdEmit(acc, [
-    196n,
-    (((hi >= 8n) ? 0n : 128n) + 64n + ((src >= 8n) ? 0n : 32n) + 2n),
-    (128n + ((15n - lo) * 8n) + 3n),
-    246n,
-    xaMdModrm(hi, src)
-  ]);
+  return xaAeadEmitBytes(
+    acc,
+    [
+      196n,
+      (((hi >= 8n) ? 0n : 128n) + 64n + ((src >= 8n) ? 0n : 32n) + 2n),
+      (128n + ((15n - lo) * 8n) + 3n),
+      246n,
+      xaMdModrm(hi, src)
+    ]
+  );
 }
 
 // local
 function xaSimdMulxM(acc: unknown, hi: unknown, lo: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdEmit(acc, cons(
-    196n,
+  return xaAeadEmitBytes(
+    acc,
     cons(
-      (((hi >= 8n) ? 0n : 128n) + 64n + ((base >= 8n) ? 0n : 32n) + 2n),
-      cons((128n + ((15n - lo) * 8n) + 3n), cons(246n, xaSimdMemop(hi, base, disp)))
+      196n,
+      cons(
+        (((hi >= 8n) ? 0n : 128n) + 64n + ((base >= 8n) ? 0n : 32n) + 2n),
+        cons((128n + ((15n - lo) * 8n) + 3n), cons(246n, xaSimdMemopn(hi, base, disp, 1n)))
+      )
     )
-  ));
-}
-
-// local
-function xaSimdVzeroall(acc: unknown): unknown {
-  return xaSimdEmit(acc, [197n, 252n, 119n]);
+  );
 }
 
 // local
 function xaSimdVzeroupper(acc: unknown): unknown {
-  return xaSimdEmit(acc, [197n, 248n, 119n]);
+  return xaAeadEmitBytes(acc, [197n, 248n, 119n]);
 }
 
 // local
@@ -625,12 +392,12 @@ function xaSimdP5Mul(acc: unknown, ll: unknown): unknown {
  */
 // local
 function xaSimdP5Addchunk(acc: unknown): unknown {
-  const a0 = xaSimdP5Unpckh(xaSimdP5Unpckl(xaSimdZld(xaSimdZld(acc, 24n, 1n, 0n), 25n, 1n, 64n), 29n, 24n, 25n), 30n, 24n, 25n);
+  const a0 = xaSimdEv(xaSimdEv(xaSimdZld(xaSimdZld(acc, 24n, 1n, 0n), 25n, 1n, 64n), 2n, 1n, 1n, 1n, 24n, 108n, 29n, 25n, -1n), 2n, 1n, 1n, 1n, 24n, 109n, 30n, 25n, -1n);
   const a1 = xaSimdP5Addq(xaSimdP5Andq(a0, 2n, 24n, 29n, 14n), 2n, 0n, 0n, 24n);
   const a2 = xaSimdP5Addq(xaSimdP5Andq(xaSimdP5Srlq(a1, 2n, 24n, 29n, 26n), 2n, 24n, 24n, 14n), 2n, 1n, 1n, 24n);
-  const a3 = xaSimdP5Addq(xaSimdP5Andq(xaSimdP5Orq(xaSimdP5Sllq(xaSimdP5Srlq(a2, 2n, 24n, 29n, 52n), 2n, 25n, 30n, 12n), 2n, 24n, 24n, 25n), 2n, 24n, 24n, 14n), 2n, 2n, 2n, 24n);
+  const a3 = xaSimdP5Addq(xaSimdP5Andq(xaSimdEv(xaSimdP5Sllq(xaSimdP5Srlq(a2, 2n, 24n, 29n, 52n), 2n, 25n, 30n, 12n), 2n, 1n, 1n, 1n, 24n, 235n, 24n, 25n, -1n), 2n, 24n, 24n, 14n), 2n, 2n, 2n, 24n);
   const a4 = xaSimdP5Addq(xaSimdP5Andq(xaSimdP5Srlq(a3, 2n, 24n, 30n, 14n), 2n, 24n, 24n, 14n), 2n, 3n, 3n, 24n);
-  const a5 = xaSimdP5Addq(xaSimdP5Orq(xaSimdP5Srlq(a4, 2n, 24n, 30n, 40n), 2n, 24n, 24n, 15n), 2n, 4n, 4n, 24n);
+  const a5 = xaSimdP5Addq(xaSimdEv(xaSimdP5Srlq(a4, 2n, 24n, 30n, 40n), 2n, 1n, 1n, 1n, 24n, 235n, 24n, 15n, -1n), 2n, 4n, 4n, 24n);
   return xaAsm(a5, addRi(1n, 128n));
 }
 
@@ -802,11 +569,6 @@ function xaSimdP5LoadState(acc: unknown, roff: unknown, soff: unknown): unknown 
   return xaSimdZbcast(xaSimdZbcast(a2, 14n, 4n, 2688n), 15n, 4n, 2704n);
 }
 
-// local
-function xaSimdP5StoreH(acc: unknown): unknown {
-  return xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(acc, 4n, 1216n, 0n), 4n, 1280n, 1n), 4n, 1344n, 2n), 4n, 1408n, 3n), 4n, 1472n, 4n);
-}
-
 /** Run `cnt` iterations of `H = mul5(H, R8) + chunk` (each chunk = 128 B). */
 // local
 function xaSimdP5Steps(acc: unknown, cnt: unknown): unknown {
@@ -901,7 +663,7 @@ function xaSimdP5Finish(acc: unknown): unknown {
 
 // local
 function xaSimdPolyBlk(acc: unknown, base: unknown, disp: unknown): unknown {
-  const a0 = xaSimdAdcRi8(xaSimdAdcqM(xaSimdAddqM(acc, 14n, base, disp), 3n, base, (disp + 8n)), 5n, 1n);
+  const a0 = xaAeadAdcRi8(xaSimdAdcqM(xaSimdAddqM(acc, 14n, base, disp), 3n, base, (disp + 8n)), 5n, 1n);
   const a1 = xaSimdMulxM(xaSimdMulx(xaAsm(a0, movRr(2n, 14n)), 8n, 14n, 11n), 10n, 9n, 4n, 1064n);
   const a2 = xaSimdMulxM(xaAsm(a1, movRr(2n, 3n)), 3n, 0n, 4n, 1072n);
   const a3 = xaAsm(
@@ -909,20 +671,36 @@ function xaSimdPolyBlk(acc: unknown, base: unknown, disp: unknown): unknown {
     addRr(9n, 0n),
     adcRr(10n, 3n)
   );
-  const a4 = xaSimdAdcRi8(xaAsm(xaSimdImulqM(xaAsm(a3, movRr(3n, 5n)), 3n, 4n, 1072n), addRr(9n, 3n), movRr(3n, 8n)), 10n, 0n);
-  return xaSimdAdcRi8(xaSimdAdcRi8(xaAsm(
-    a4,
-    imulRr(5n, 11n),
-    addRr(3n, 9n),
-    movRi(0n, -4n),
-    adcRr(10n, 5n),
-    andRr(0n, 10n),
-    movRr(5n, 10n),
-    shrRi(10n, 2n),
-    andRi(5n, 3n),
-    addRr(0n, 10n),
-    addRr(14n, 0n)
-  ), 3n, 0n), 5n, 0n);
+  const a4 = xaAeadAdcRi8(
+    xaAsm(
+      xaSimdGm(xaAsm(a3, movRr(3n, 5n)), [15n, 175n], 3n, 4n, 1072n, null),
+      addRr(9n, 3n),
+      movRr(3n, 8n)
+    ),
+    10n,
+    0n
+  );
+  return xaAeadAdcRi8(
+    xaAeadAdcRi8(
+      xaAsm(
+        a4,
+        imulRr(5n, 11n),
+        addRr(3n, 9n),
+        movRi(0n, -4n),
+        adcRr(10n, 5n),
+        andRr(0n, 10n),
+        movRr(5n, 10n),
+        shrRi(10n, 2n),
+        andRi(5n, 3n),
+        addRr(0n, 10n),
+        addRr(14n, 0n)
+      ),
+      3n,
+      0n
+    ),
+    5n,
+    0n
+  );
 }
 
 // local
@@ -1216,40 +994,9 @@ function xaSimdKsYxor(acc: unknown, i: unknown): unknown {
   }
 }
 
-/** VEX ymm ops for the 4-way Poly1305 below (VEX only: the AVX2 leaf also runs on hosts without AVX-512). */
-// local
-function xaSimdVyMulqm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdVxm(acc, 1n, 1n, 1n, 0n, a, 244n, dst, base, disp, -1n);
-}
-
 // local
 function xaSimdVyAnd(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
   return xaSimdVx(acc, 1n, 1n, 1n, 0n, a, 219n, dst, b, -1n);
-}
-
-// local
-function xaSimdVyOr(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdVx(acc, 1n, 1n, 1n, 0n, a, 235n, dst, b, -1n);
-}
-
-// local
-function xaSimdVyOrm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdVxm(acc, 1n, 1n, 1n, 0n, a, 235n, dst, base, disp, -1n);
-}
-
-// local
-function xaSimdVySllq(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdVx(acc, 1n, 1n, 1n, 0n, dst, 115n, 6n, src, imm);
-}
-
-// local
-function xaSimdVyUnpck(acc: unknown, dst: unknown, a: unknown, b: unknown, hi: unknown): unknown {
-  return xaSimdVx(acc, 1n, 1n, 1n, 0n, a, (al_truthy(hi) ? 109n : 108n), dst, b, -1n);
-}
-
-// local
-function xaSimdVyBlendm(acc: unknown, dst: unknown, a: unknown, base: unknown, disp: unknown, imm: unknown): unknown {
-  return xaSimdVxm(acc, 1n, 1n, 3n, 0n, a, 2n, dst, base, disp, imm);
 }
 
 // local
@@ -1258,18 +1005,8 @@ function xaSimdVyBcastq(acc: unknown, y: unknown, base: unknown, disp: unknown):
 }
 
 // local
-function xaSimdVxAddq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdVx(acc, 0n, 1n, 1n, 0n, a, 212n, dst, b, -1n);
-}
-
-// local
 function xaSimdVxMovqXr(acc: unknown, x: unknown, gpr: unknown): unknown {
   return xaSimdVx(acc, 0n, 1n, 1n, 1n, 0n, 110n, x, gpr, -1n);
-}
-
-// local
-function xaSimdVxMovqRx(acc: unknown, gpr: unknown, x: unknown): unknown {
-  return xaSimdVx(acc, 0n, 1n, 1n, 1n, 0n, 126n, x, gpr, -1n);
 }
 
 /** d[k] = sum over i of H[i] * (R[k - i] or 5 R[k - i + 5]) from [rsp + roff] / [rsp + soff]. */
@@ -1282,8 +1019,8 @@ function xaSimdP4Dot(acc: unknown, k: unknown, roff: unknown, soff: unknown, i: 
     const m = ((j < 0n) ? (soff + (32n * (j + 4n))) : (roff + (32n * j)));
     return xaSimdP4Dot((
       (i === 0n)
-        ? xaSimdVyMulqm(acc, (5n + k), 0n, 4n, m)
-        : xaSimdVyAddq(xaSimdVyMulqm(acc, 10n, i, 4n, m), (5n + k), (5n + k), 10n)
+        ? xaSimdVxm(acc, 1n, 1n, 1n, 0n, 0n, 244n, (5n + k), 4n, m, -1n)
+        : xaSimdVyAddq(xaSimdVxm(acc, 1n, 1n, 1n, 0n, i, 244n, 10n, 4n, m, -1n), (5n + k), (5n + k), 10n)
     ), k, roff, soff, (i + 1n));
   }
 }
@@ -1311,20 +1048,23 @@ function xaSimdP4Mul(acc: unknown, roff: unknown, soff: unknown): unknown {
   const a0 = xaSimdP4Dot(xaSimdP4Dot(xaSimdP4Dot(xaSimdP4Dot(xaSimdP4Dot(acc, 0n, roff, soff, 0n), 1n, roff, soff, 0n), 2n, roff, soff, 0n), 3n, roff, soff, 0n), 4n, roff, soff, 0n);
   const a1 = xaSimdP4Carry2(a0, 5n, 0n, 6n, 8n, 3n, 9n);
   const a2 = xaSimdVyAnd(xaSimdVyAnd(xaSimdVySrlq(xaSimdVySrlq(a1, 10n, 6n, 26n), 11n, 9n, 26n), 1n, 6n, 15n), 4n, 9n, 15n);
-  const a3 = xaSimdVyAddq(xaSimdVyAddq(xaSimdVySllq(xaSimdVyAddq(a2, 7n, 7n, 10n), 12n, 11n, 2n), 0n, 0n, 11n), 0n, 0n, 12n);
+  const a3 = xaSimdVyAddq(xaSimdVyAddq(xaSimdVx(xaSimdVyAddq(a2, 7n, 7n, 10n), 1n, 1n, 1n, 0n, 12n, 115n, 6n, 11n, 2n), 0n, 0n, 11n), 0n, 0n, 12n);
   return xaSimdP4Carry2(xaSimdP4Carry2(a3, 7n, 2n, 3n, 0n, 0n, 1n), 3n, 3n, 4n, 3n, 3n, 4n);
 }
 
 /** H += the 4 blocks at [rcx] (each with its 2^128 pad bit), rcx += 64. */
 // local
 function xaSimdP4Add(acc: unknown): unknown {
-  const a0 = xaSimdVyUnpck(xaSimdVyLd(xaSimdVyLd(acc, 10n, 1n, 0n), 11n, 1n, 32n), 12n, 10n, 11n, null);
-  const a1 = xaSimdVyAddq(xaSimdVyAnd(xaSimdVyUnpck(a0, 13n, 10n, 11n, true), 10n, 12n, 15n), 0n, 0n, 10n);
+  const a0 = xaSimdVx(xaSimdVyLd(xaSimdVyLd(acc, 10n, 1n, 0n), 11n, 1n, 32n), 1n, 1n, 1n, 0n, 10n, (al_truthy(null) ? 109n : 108n), 12n, 11n, -1n);
+  const a1 = xaSimdVyAddq(xaSimdVyAnd(xaSimdVx(a0, 1n, 1n, 1n, 0n, 10n, (true ? 109n : 108n), 13n, 11n, -1n), 10n, 12n, 15n), 0n, 0n, 10n);
   const a2 = xaSimdVyAddq(xaSimdVyAnd(xaSimdVySrlq(a1, 10n, 12n, 26n), 10n, 10n, 15n), 1n, 1n, 10n);
-  const a3 = xaSimdVyOr(xaSimdVySllq(xaSimdVySrlq(a2, 10n, 12n, 52n), 11n, 13n, 12n), 10n, 10n, 11n);
+  const a3 = xaSimdVx(xaSimdVx(xaSimdVySrlq(a2, 10n, 12n, 52n), 1n, 1n, 1n, 0n, 11n, 115n, 6n, 13n, 12n), 1n, 1n, 1n, 0n, 10n, 235n, 10n, 11n, -1n);
   const a4 = xaSimdVySrlq(xaSimdVyAddq(xaSimdVyAnd(a3, 10n, 10n, 15n), 2n, 2n, 10n), 10n, 13n, 14n);
   const a5 = xaSimdVySrlq(xaSimdVyAddq(xaSimdVyAnd(a4, 10n, 10n, 15n), 3n, 3n, 10n), 10n, 13n, 40n);
-  return xaAsm(xaSimdVyAddq(xaSimdVyOrm(a5, 10n, 10n, 4n, 1600n), 4n, 4n, 10n), addRi(1n, 64n));
+  return xaAsm(
+    xaSimdVyAddq(xaSimdVxm(a5, 1n, 1n, 1n, 0n, 10n, 235n, 10n, 4n, 1600n, -1n), 4n, 4n, 10n),
+    addRi(1n, 64n)
+  );
 }
 
 /** Store ymm0..4 to [rsp + roff] and, when `s`, 5 * ymm1..4 to [rsp + soff]. */
@@ -1337,7 +1077,7 @@ function xaSimdP4St(acc: unknown, roff: unknown, soff: unknown, s: unknown, i: u
     return xaSimdP4St((
       ((i === 0n) || (!al_truthy(s)))
         ? a0
-        : xaSimdVySt(xaSimdVyAddq(xaSimdVySllq(a0, 10n, i, 2n), 10n, 10n, i), 4n, (soff + (32n * i) + -32n), 10n)
+        : xaSimdVySt(xaSimdVyAddq(xaSimdVx(a0, 1n, 1n, 1n, 0n, 10n, 115n, 6n, i, 2n), 10n, 10n, i), 4n, (soff + (32n * i) + -32n), 10n)
     ), roff, soff, s, (i + 1n));
   }
 }
@@ -1372,8 +1112,8 @@ function xaSimdP4Split(acc: unknown): unknown {
 /** Horizontal sum of the 4 lanes of ymm i into GPR g (vextracti128, vpaddq, vpshufd, vpaddq, vmovq through xmm10). */
 // local
 function xaSimdP4Hsum(acc: unknown, i: unknown, g: unknown): unknown {
-  const a0 = xaSimdVx(xaSimdVxAddq(xaSimdVx(acc, 1n, 1n, 3n, 0n, 0n, 57n, i, 10n, 1n), i, i, 10n), 0n, 1n, 1n, 0n, 0n, 112n, 10n, i, 78n);
-  return xaSimdVxMovqRx(xaSimdVxAddq(a0, i, i, 10n), g, i);
+  const a0 = xaSimdVx(xaSimdVx(xaSimdVx(acc, 1n, 1n, 3n, 0n, 0n, 57n, i, 10n, 1n), 0n, 1n, 1n, 0n, i, 212n, i, 10n, -1n), 0n, 1n, 1n, 0n, 0n, 112n, 10n, i, 78n);
+  return xaSimdVx(xaSimdVx(a0, 0n, 1n, 1n, 0n, i, 212n, i, 10n, -1n), 0n, 1n, 1n, 1n, 0n, 126n, i, g, -1n);
 }
 
 /** RC limb i: r^4 (in ymm i) with lanes 1, 2, 3 blended from r^2, r^3 and r. */
@@ -1383,8 +1123,8 @@ function xaSimdP4Rc(acc: unknown, i: unknown): unknown {
     return acc;
   } else {
     const o = (32n * i);
-    const a0 = xaSimdVyBlendm(xaSimdVyBlendm(acc, i, i, 4n, (1920n + o), 12n), i, i, 4n, (2080n + o), 48n);
-    return xaSimdP4Rc(xaSimdVyBlendm(a0, i, i, 4n, (1632n + o), 192n), (i + 1n));
+    const a0 = xaSimdVxm(xaSimdVxm(acc, 1n, 1n, 3n, 0n, i, 2n, i, 4n, (1920n + o), 12n), 1n, 1n, 3n, 0n, i, 2n, i, 4n, (2080n + o), 48n);
+    return xaSimdP4Rc(xaSimdVxm(a0, 1n, 1n, 3n, 0n, i, 2n, i, 4n, (1632n + o), 192n), (i + 1n));
   }
 }
 
@@ -1616,18 +1356,18 @@ function xaSimdIfmaXmul(acc: unknown): unknown {
 // local
 function xaSimdIfmaMacc(acc: unknown, roff: unknown): unknown {
   const a0 = xaSimdZld(xaSimdZld(acc, 25n, 4n, roff), 26n, 4n, (roff + 256n));
-  const a1 = xaSimdZpmadd52hm(xaSimdZpmadd52lm(xaSimdZpmadd52hm(xaSimdZpmadd52lm(xaSimdPmadd52h(xaSimdPmadd52l(a0, 2n, 19n, 16n, 25n), 2n, 20n, 16n, 25n), 21n, 16n, 4n, (roff + 64n)), 22n, 16n, 4n, (roff + 64n)), 23n, 16n, 4n, (roff + 128n)), 24n, 16n, 4n, (roff + 128n));
-  const a2 = xaSimdZpmadd52hm(xaSimdZpmadd52lm(xaSimdPmadd52h(xaSimdPmadd52l(xaSimdPmadd52h(xaSimdPmadd52l(a1, 2n, 19n, 17n, 26n), 2n, 20n, 17n, 26n), 2n, 21n, 17n, 25n), 2n, 22n, 17n, 25n), 23n, 17n, 4n, (roff + 64n)), 24n, 17n, 4n, (roff + 64n));
-  return xaSimdPmadd52h(xaSimdPmadd52l(xaSimdPmadd52h(xaSimdPmadd52l(xaSimdZpmadd52hm(xaSimdZpmadd52lm(a2, 19n, 18n, 4n, (roff + 192n)), 20n, 18n, 4n, (roff + 192n)), 2n, 21n, 18n, 26n), 2n, 22n, 18n, 26n), 2n, 23n, 18n, 25n), 2n, 24n, 18n, 25n);
+  const a1 = xaSimdEvm(xaSimdEvm(xaSimdEvm(xaSimdEvm(xaSimdPmadd52h(xaSimdPmadd52l(a0, 2n, 19n, 16n, 25n), 2n, 20n, 16n, 25n), 2n, 1n, 2n, 1n, 16n, 180n, 21n, 4n, (roff + 64n), 64n, -1n), 2n, 1n, 2n, 1n, 16n, 181n, 22n, 4n, (roff + 64n), 64n, -1n), 2n, 1n, 2n, 1n, 16n, 180n, 23n, 4n, (roff + 128n), 64n, -1n), 2n, 1n, 2n, 1n, 16n, 181n, 24n, 4n, (roff + 128n), 64n, -1n);
+  const a2 = xaSimdEvm(xaSimdEvm(xaSimdPmadd52h(xaSimdPmadd52l(xaSimdPmadd52h(xaSimdPmadd52l(a1, 2n, 19n, 17n, 26n), 2n, 20n, 17n, 26n), 2n, 21n, 17n, 25n), 2n, 22n, 17n, 25n), 2n, 1n, 2n, 1n, 17n, 180n, 23n, 4n, (roff + 64n), 64n, -1n), 2n, 1n, 2n, 1n, 17n, 181n, 24n, 4n, (roff + 64n), 64n, -1n);
+  return xaSimdPmadd52h(xaSimdPmadd52l(xaSimdPmadd52h(xaSimdPmadd52l(xaSimdEvm(xaSimdEvm(a2, 2n, 1n, 2n, 1n, 18n, 180n, 19n, 4n, (roff + 192n), 64n, -1n), 2n, 1n, 2n, 1n, 18n, 181n, 20n, 4n, (roff + 192n), 64n, -1n), 2n, 21n, 18n, 26n), 2n, 22n, 18n, 26n), 2n, 23n, 18n, 25n), 2n, 24n, 18n, 25n);
 }
 
 /** Unpack 8 x 16-byte ciphertext blocks at [rcx + off] into radix-2^44 (o0, o1, o2) with +2^128 pad bit. */
 // local
 function xaSimdIfmaUnpack(acc: unknown, o0: unknown, o1: unknown, o2: unknown, off: unknown): unknown {
-  const a0 = xaSimdP5Unpckh(xaSimdP5Unpckl(xaSimdZld(xaSimdZld(acc, 25n, 1n, off), 26n, 1n, (off + 64n)), o0, 25n, 26n), o2, 25n, 26n);
+  const a0 = xaSimdEv(xaSimdEv(xaSimdZld(xaSimdZld(acc, 25n, 1n, off), 26n, 1n, (off + 64n)), 2n, 1n, 1n, 1n, 25n, 108n, o0, 26n, -1n), 2n, 1n, 1n, 1n, 25n, 109n, o2, 26n, -1n);
   const a1 = xaSimdZtern(xaSimdP5Sllq(xaSimdP5Srlq(a0, 2n, o1, o0, 44n), 2n, 25n, o2, 20n), o1, 25n, 27n, 168n);
   const a2 = xaSimdP5Andq(a1, 2n, o0, o0, 27n);
-  return xaSimdP5Orq(xaSimdP5Srlq(a2, 2n, o2, o2, 24n), 2n, o2, o2, 29n);
+  return xaSimdEv(xaSimdP5Srlq(a2, 2n, o2, o2, 24n), 2n, 1n, 1n, 1n, o2, 235n, o2, 29n, -1n);
 }
 
 /** Compute XMM `dst = 20 * src` via `((src << 2) + src) << 2` using xmm25 as scratch. */
@@ -1735,19 +1475,67 @@ function xaSimdVccBcastDws(acc: unknown, base: unknown, srcoff: unknown, dstoff:
 /** Initialize vertical ChaCha20 S_INIT[0..11, 13..15] at [rsp+1216..2175], counter zmm30, and step-16 zmm31. */
 // local
 function xaSimdVccInit(acc: unknown): unknown {
-  const a0 = xaSimdVccBcastDws(xaSimdStoreU32s(acc, 0n, 3800n, [1634760805n, 857760878n, 2036477234n, 1797285236n]), 4n, 3800n, 1216n, 4n);
+  const a0 = xaSimdVccBcastDws(xaAeadStoreU32s(acc, 0n, 3800n, [1634760805n, 857760878n, 2036477234n, 1797285236n]), 4n, 3800n, 1216n, 4n);
   const a1 = xaSimdVccBcastDws(xaSimdLdq(xaSimdLdq(a0, 9n, 4n, 1056n), 0n, 9n, 0n), 0n, 0n, 1472n, 8n);
   const a2 = xaSimdVccBcastDws(xaSimdLdq(a1, 0n, 9n, 8n), 0n, 0n, 1984n, 3n);
-  const a3 = xaSimdZld(xaSimdStoreU32s(a2, 0n, 3840n, [1n, 5n, 9n, 13n, 2n, 6n, 10n, 14n, 3n, 7n, 11n, 15n, 4n, 8n, 12n, 16n]), 30n, 4n, 3840n);
-  return xaSimdZbcastd(xaSimdStoreU32s(a3, 0n, 3800n, [16n]), 31n, 4n, 3800n);
+  const a3 = xaSimdZld(xaAeadStoreU32s(
+    a2,
+    0n,
+    3840n,
+    [1n, 5n, 9n, 13n, 2n, 6n, 10n, 14n, 3n, 7n, 11n, 15n, 4n, 8n, 12n, 16n]
+  ), 30n, 4n, 3840n);
+  return xaSimdZbcastd(xaAeadStoreU32s(a3, 0n, 3800n, [16n]), 31n, 4n, 3800n);
 }
 
-/** Emit 2-lane staggered quarter-round half: x += y, z ^= x, z = rol(z, rot) with optional Poly ops after ALU. */
+/** Staggered 2-lane vertical ChaCha20 quarter-round half (`ll` = 0: 4-block XMM, 2: 16-block ZMM). */
 // local
-function xaSimdVccQr2(acc: unknown, x0: unknown, x1: unknown, y0: unknown, y1: unknown, z0: unknown, z1: unknown, rot: unknown): unknown {
-  return xaSimdZprold(xaSimdZprold(xaSimdZxor(xaSimdZxor(xaSimdZaddd(xaSimdZaddd(acc, x0, x0, y0), x1, x1, y1), z0, z0, x0), z1, z1, x1), z0, z0, rot), z1, z1, rot);
+function xaSimdVccQr2Ll(acc: unknown, ll: unknown, x0: unknown, x1: unknown, y0: unknown, y1: unknown, z0: unknown, z1: unknown, rot: unknown): unknown {
+  const a0 = xaSimdEv(xaSimdEv(acc, ll, 1n, 1n, 0n, x0, 254n, x0, y0, -1n), ll, 1n, 1n, 0n, x1, 254n, x1, y1, -1n);
+  const a1 = xaSimdEv(xaSimdEv(a0, ll, 1n, 1n, 0n, z0, 239n, z0, x0, -1n), ll, 1n, 1n, 0n, z1, 239n, z1, x1, -1n);
+  return xaSimdEv(xaSimdEv(a1, ll, 1n, 1n, 0n, z0, 114n, 1n, z0, rot), ll, 1n, 1n, 0n, z1, 114n, 1n, z1, rot);
 }
 
+/** Staggered 16-pair double-round schedule shared by ZMM/XMM unstitched & IFMA-stitched ChaCha20 leaves. */
+// local
+function xaSimdVccQrTbl(): unknown {
+  return [
+    [0n, 1n, 4n, 5n, 12n, 13n, 16n],
+    [8n, 9n, 12n, 13n, 4n, 5n, 12n],
+    [2n, 3n, 6n, 7n, 14n, 15n, 16n],
+    [0n, 1n, 4n, 5n, 12n, 13n, 8n],
+    [10n, 11n, 14n, 15n, 6n, 7n, 12n],
+    [8n, 9n, 12n, 13n, 4n, 5n, 7n],
+    [2n, 3n, 6n, 7n, 14n, 15n, 8n],
+    [10n, 11n, 14n, 15n, 6n, 7n, 7n],
+    [0n, 1n, 5n, 6n, 15n, 12n, 16n],
+    [10n, 11n, 15n, 12n, 5n, 6n, 12n],
+    [2n, 3n, 7n, 4n, 13n, 14n, 16n],
+    [0n, 1n, 5n, 6n, 15n, 12n, 8n],
+    [8n, 9n, 13n, 14n, 7n, 4n, 12n],
+    [10n, 11n, 15n, 12n, 5n, 6n, 7n],
+    [2n, 3n, 7n, 4n, 13n, 14n, 8n],
+    [8n, 9n, 13n, 14n, 7n, 4n, 7n]
+  ];
+}
+
+/** Tail-recursive vertical ChaCha20 double-round loop at width `ll` (`0` XMM, `2` ZMM). */
+// local
+function xaSimdVccDroundLp(acc: unknown, ll: unknown, qs: unknown): unknown {
+  if ((qs === null)) {
+    return acc;
+  } else {
+    const q = head(qs);
+    return xaSimdVccDroundLp(xaSimdVccQr2Ll(acc, ll, nth(0n, q), nth(1n, q), nth(2n, q), nth(3n, q), nth(4n, q), nth(5n, q), nth(6n, q)), ll, tail(qs));
+  }
+}
+
+/** Emit one full staggered vertical ChaCha20 double round at width `ll` (96 ops, hides vprold latency). */
+// local
+function xaSimdVccDroundLl(acc: unknown, ll: unknown): unknown {
+  return xaSimdVccDroundLp(acc, ll, xaSimdVccQrTbl());
+}
+
+/** Emit one 2-lane staggered ZMM quarter-round half smart-stitched with Poly1305 list `pv`. */
 // local
 function xaSimdVccQr2St(acc: unknown, x0: unknown, x1: unknown, y0: unknown, y1: unknown, z0: unknown, z1: unknown, rot: unknown, pv: unknown): unknown {
   const p1 = xaAeadPushN(xaSimdZaddd(xaSimdZaddd(acc, x0, x0, y0), x1, x1, y1), pv, 1n);
@@ -1755,39 +1543,16 @@ function xaSimdVccQr2St(acc: unknown, x0: unknown, x1: unknown, y0: unknown, y1:
   return cons(xaSimdZprold(xaSimdZprold(head(p2), z0, z0, rot), z1, z1, rot), tail(p2));
 }
 
-/** Emit one full staggered 16-block vertical ChaCha20 double round (96 ZMM ops, hides vprold latency). */
+/** Tail-recursive smart-stitched vertical ChaCha20 double-round loop over `qs`. */
 // local
-function xaSimdVccDround(acc: unknown): unknown {
-  const a0 = xaSimdVccQr2(xaSimdVccQr2(acc, 0n, 1n, 4n, 5n, 12n, 13n, 16n), 8n, 9n, 12n, 13n, 4n, 5n, 12n);
-  const a1 = xaSimdVccQr2(xaSimdVccQr2(a0, 2n, 3n, 6n, 7n, 14n, 15n, 16n), 0n, 1n, 4n, 5n, 12n, 13n, 8n);
-  const a2 = xaSimdVccQr2(xaSimdVccQr2(a1, 10n, 11n, 14n, 15n, 6n, 7n, 12n), 8n, 9n, 12n, 13n, 4n, 5n, 7n);
-  const a3 = xaSimdVccQr2(xaSimdVccQr2(a2, 2n, 3n, 6n, 7n, 14n, 15n, 8n), 10n, 11n, 14n, 15n, 6n, 7n, 7n);
-  const a4 = xaSimdVccQr2(xaSimdVccQr2(a3, 0n, 1n, 5n, 6n, 15n, 12n, 16n), 10n, 11n, 15n, 12n, 5n, 6n, 12n);
-  const a5 = xaSimdVccQr2(xaSimdVccQr2(a4, 2n, 3n, 7n, 4n, 13n, 14n, 16n), 0n, 1n, 5n, 6n, 15n, 12n, 8n);
-  const a6 = xaSimdVccQr2(xaSimdVccQr2(a5, 8n, 9n, 13n, 14n, 7n, 4n, 12n), 10n, 11n, 15n, 12n, 5n, 6n, 7n);
-  return xaSimdVccQr2(xaSimdVccQr2(a6, 2n, 3n, 7n, 4n, 13n, 14n, 8n), 8n, 9n, 13n, 14n, 7n, 4n, 7n);
-}
-
-/** Emit one staggered vertical ChaCha20 double round smart-stitched with Poly1305 list `pv`. */
-// local
-function xaSimdVccDroundSt(acc: unknown, pv: unknown): unknown {
-  const p0 = xaSimdVccQr2St(acc, 0n, 1n, 4n, 5n, 12n, 13n, 16n, pv);
-  const p1 = xaSimdVccQr2St(head(p0), 8n, 9n, 12n, 13n, 4n, 5n, 12n, tail(p0));
-  const p2 = xaSimdVccQr2St(head(p1), 2n, 3n, 6n, 7n, 14n, 15n, 16n, tail(p1));
-  const p3 = xaSimdVccQr2St(head(p2), 0n, 1n, 4n, 5n, 12n, 13n, 8n, tail(p2));
-  const p4 = xaSimdVccQr2St(head(p3), 10n, 11n, 14n, 15n, 6n, 7n, 12n, tail(p3));
-  const p5 = xaSimdVccQr2St(head(p4), 8n, 9n, 12n, 13n, 4n, 5n, 7n, tail(p4));
-  const p6 = xaSimdVccQr2St(head(p5), 2n, 3n, 6n, 7n, 14n, 15n, 8n, tail(p5));
-  const p7 = xaSimdVccQr2St(head(p6), 10n, 11n, 14n, 15n, 6n, 7n, 7n, tail(p6));
-  const p8 = xaSimdVccQr2St(head(p7), 0n, 1n, 5n, 6n, 15n, 12n, 16n, tail(p7));
-  const p9 = xaSimdVccQr2St(head(p8), 10n, 11n, 15n, 12n, 5n, 6n, 12n, tail(p8));
-  const p10 = xaSimdVccQr2St(head(p9), 2n, 3n, 7n, 4n, 13n, 14n, 16n, tail(p9));
-  const p11 = xaSimdVccQr2St(head(p10), 0n, 1n, 5n, 6n, 15n, 12n, 8n, tail(p10));
-  const p12 = xaSimdVccQr2St(head(p11), 8n, 9n, 13n, 14n, 7n, 4n, 12n, tail(p11));
-  const p13 = xaSimdVccQr2St(head(p12), 10n, 11n, 15n, 12n, 5n, 6n, 7n, tail(p12));
-  const p14 = xaSimdVccQr2St(head(p13), 2n, 3n, 7n, 4n, 13n, 14n, 8n, tail(p13));
-  const p15 = xaSimdVccQr2St(head(p14), 8n, 9n, 13n, 14n, 7n, 4n, 7n, tail(p14));
-  return head(xaAeadPushN(head(p15), tail(p15), 64n));
+function xaSimdVccDroundStLp(acc: unknown, pv: unknown, qs: unknown): unknown {
+  if ((qs === null)) {
+    return head(xaAeadPushN(acc, pv, 64n));
+  } else {
+    const q = head(qs);
+    const p = xaSimdVccQr2St(acc, nth(0n, q), nth(1n, q), nth(2n, q), nth(3n, q), nth(4n, q), nth(5n, q), nth(6n, q), pv);
+    return xaSimdVccDroundStLp(head(p), tail(p), tail(qs));
+  }
 }
 
 /** Load initial vertical ChaCha20 state zmm0..15 from S_INIT + counter zmm30. */
@@ -1810,13 +1575,13 @@ function xaSimdVccFfLp(acc: unknown, w: unknown): unknown {
   } else if ((w === 12n)) {
     return xaSimdVccFfLp(xaSimdZaddd(acc, 12n, 12n, 30n), 13n);
   } else {
-    return xaSimdVccFfLp(xaSimdZadddm(acc, w, w, 4n, (1216n + (64n * ((w > 12n) ? (w - 1n) : w)))), (w + 1n));
+    return xaSimdVccFfLp(xaSimdEvm(acc, 2n, 1n, 1n, 0n, w, 254n, w, 4n, (1216n + (64n * ((w > 12n) ? (w - 1n) : w))), 64n, -1n), (w + 1n));
   }
 }
 
-/** Stage 1+2 of 16x16 vertical ChaCha20 dword transpose for word group g=0..3 (uses zmm19..22). */
+/** Stage 1+2 of 16x16 vertical ChaCha20 dword transpose for word group g=0..3 using scratch `t0..t0+3`. */
 // local
-function xaSimdVccTr12(acc: unknown, g: unknown): unknown {
+function xaSimdVccTr12(acc: unknown, g: unknown, t0: unknown): unknown {
   if ((g > 3n)) {
     return acc;
   } else {
@@ -1824,15 +1589,18 @@ function xaSimdVccTr12(acc: unknown, g: unknown): unknown {
     const b = (a + 1n);
     const c = (a + 2n);
     const d = (a + 3n);
-    const a0 = xaSimdZpunpckhdq(xaSimdZpunpckldq(xaSimdZpunpckhdq(xaSimdZpunpckldq(acc, 19n, a, b), 20n, a, b), 21n, c, d), 22n, c, d);
-    const a1 = xaSimdP5Unpckh(xaSimdP5Unpckl(xaSimdP5Unpckh(xaSimdP5Unpckl(a0, a, 19n, 21n), b, 19n, 21n), c, 20n, 22n), d, 20n, 22n);
-    return xaSimdVccTr12(a1, (g + 1n));
+    const t1 = (t0 + 1n);
+    const t2 = (t0 + 2n);
+    const t3 = (t0 + 3n);
+    const a0 = xaSimdZ3(xaSimdZ3(xaSimdZ3(xaSimdZ3(acc, 1n, 0n, 98n, t0, a, b, -1n), 1n, 0n, 106n, t1, a, b, -1n), 1n, 0n, 98n, t2, c, d, -1n), 1n, 0n, 106n, t3, c, d, -1n);
+    const a1 = xaSimdEv(xaSimdEv(xaSimdEv(xaSimdEv(a0, 2n, 1n, 1n, 1n, t0, 108n, a, t2, -1n), 2n, 1n, 1n, 1n, t0, 109n, b, t2, -1n), 2n, 1n, 1n, 1n, t1, 108n, c, t3, -1n), 2n, 1n, 1n, 1n, t1, 109n, d, t3, -1n);
+    return xaSimdVccTr12(a1, (g + 1n), t0);
   }
 }
 
-/** Stage 3+4 of 16x16 transpose + XOR/store for residue r=0..3 (uses zmm19..22). */
+/** Stage 3+4 of 16x16 transpose + XOR/store for residue r=0..3 using scratch `t0..t0+3`. */
 // local
-function xaSimdVccTr34(acc: unknown, r: unknown, ks: unknown): unknown {
+function xaSimdVccTr34(acc: unknown, r: unknown, ks: unknown, t0: unknown): unknown {
   if ((r > 3n)) {
     return acc;
   } else {
@@ -1841,8 +1609,11 @@ function xaSimdVccTr34(acc: unknown, r: unknown, ks: unknown): unknown {
     const c = (r + 8n);
     const d = (r + 12n);
     const off = (256n * r);
-    const a0 = xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(acc, 19n, a, b, 68n), 20n, a, b, 238n), 21n, c, d, 68n), 22n, c, d, 238n);
-    const a1 = xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(a0, a, 19n, 21n, 136n), b, 19n, 21n, 221n), c, 20n, 22n, 136n), d, 20n, 22n, 221n);
+    const t1 = (t0 + 1n);
+    const t2 = (t0 + 2n);
+    const t3 = (t0 + 3n);
+    const a0 = xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(acc, t0, a, b, 68n), t1, a, b, 238n), t2, c, d, 68n), t3, c, d, 238n);
+    const a1 = xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(a0, a, t0, t2, 136n), b, t0, t2, 221n), c, t1, t3, 136n), d, t1, t3, 221n);
     const a2 = (
       al_truthy(ks)
         ? xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(a1, 4n, off, a), 4n, (off + 64n), b), 4n, (off + 128n), c), 4n, (off + 192n), d)
@@ -1853,22 +1624,16 @@ function xaSimdVccTr34(acc: unknown, r: unknown, ks: unknown): unknown {
           return xaSimdZst(xaSimdZxorm(x2, d, d, 6n, (off + 192n)), 7n, (off + 192n), d);
         })()
     );
-    return xaSimdVccTr34(a2, (r + 1n), ks);
+    return xaSimdVccTr34(a2, (r + 1n), ks, t0);
   }
-}
-
-/** Feed-forward, transpose 16 blocks, and XOR to [rdi] (or store keystream to [rsp+0..1023] when ks=t). */
-// local
-function xaSimdVccOut(acc: unknown, ks: unknown): unknown {
-  return xaSimdVccTr34(xaSimdVccTr12(xaSimdVccFfLp(acc, 0n), 0n), 0n, ks);
 }
 
 /** Unstitched 16-block vertical ChaCha20 batch using r8 as the 10-round counter. */
 // local
 function xaSimdVccBatch(acc: unknown, p: unknown, ks: unknown): unknown {
   const a0 = xaAsm(xaSimdVccLoadLp(acc, 0n), movRi(8n, 10n), label((p + "_r")));
-  const a1 = xaAsm(xaSimdVccDround(a0), subRi(8n, 1n), jcc("ne", (p + "_r")));
-  return xaSimdVccOut(a1, ks);
+  const a1 = xaAsm(xaSimdVccDroundLl(a0, 2n), subRi(8n, 1n), jcc("ne", (p + "_r")));
+  return xaSimdVccTr34(xaSimdVccTr12(xaSimdVccFfLp(a1, 0n), 0n, 19n), 0n, ks, 19n);
 }
 
 /** Emit IFMA Poly1305 slice `s` (0..9) of one 1,024 B (2 x 512 B) 4-chunk delayed-carry step. */
@@ -1894,7 +1659,7 @@ function xaSimdIfmaStitchedRnds(acc: unknown, r: unknown): unknown {
   if ((r === 10n)) {
     return acc;
   } else {
-    return xaSimdIfmaStitchedRnds(xaSimdVccDroundSt(acc, reverse(xaSimdIfmaSlice(null, r))), (r + 1n));
+    return xaSimdIfmaStitchedRnds(xaSimdVccDroundStLp(acc, reverse(xaSimdIfmaSlice(null, r)), xaSimdVccQrTbl()), (r + 1n));
   }
 }
 
@@ -2022,7 +1787,7 @@ function xaSimdIfmaFinish(acc: unknown): unknown {
 // local
 function xaSimdCc16Hsetup(acc: unknown): unknown {
   const a0 = xaSimdLdq(acc, 9n, 4n, 1056n);
-  const a1 = xaSimdZbcast(xaSimdStoreU32s(a0, 0n, 1104n, [1634760805n, 857760878n, 2036477234n, 1797285236n]), 16n, 4n, 1104n);
+  const a1 = xaSimdZbcast(xaAeadStoreU32s(a0, 0n, 1104n, [1634760805n, 857760878n, 2036477234n, 1797285236n]), 16n, 4n, 1104n);
   const a2 = xaSimdZbcast(xaSimdZbcast(xaSimdLdq(a1, 0n, 9n, 0n), 17n, 0n, 0n), 18n, 0n, 16n);
   const a3 = xaAsm(
     xaSimdLdq(a2, 8n, 9n, 8n),
@@ -2035,10 +1800,15 @@ function xaSimdCc16Hsetup(acc: unknown): unknown {
     movRm32(0n, 8n, 8n),
     movMr32(4n, 1036n, 0n)
   );
-  const a4 = xaSimdZld(xaSimdStoreU32s(xaSimdZbcast(a3, 19n, 4n, 1024n), 0n, 1104n, [0n, 0n, 0n, 0n, 1n, 0n, 0n, 0n, 2n, 0n, 0n, 0n, 3n, 0n, 0n, 0n]), 24n, 4n, 1104n);
-  const a5 = xaSimdZbcast(xaSimdStoreU32s(xaSimdZaddd(a4, 19n, 19n, 24n), 0n, 1104n, [4n, 0n, 0n, 0n]), 24n, 4n, 1104n);
+  const a4 = xaSimdZld(xaAeadStoreU32s(
+    xaSimdZbcast(a3, 19n, 4n, 1024n),
+    0n,
+    1104n,
+    [0n, 0n, 0n, 0n, 1n, 0n, 0n, 0n, 2n, 0n, 0n, 0n, 3n, 0n, 0n, 0n]
+  ), 24n, 4n, 1104n);
+  const a5 = xaSimdZbcast(xaAeadStoreU32s(xaSimdZaddd(a4, 19n, 19n, 24n), 0n, 1104n, [4n, 0n, 0n, 0n]), 24n, 4n, 1104n);
   const a6 = xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(a5, 20n, 19n, 24n), 21n, 20n, 24n), 22n, 21n, 24n);
-  return xaSimdZxor(xaSimdZbcast(xaSimdStoreU32s(a6, 0n, 1104n, [16n, 0n, 0n, 0n]), 23n, 4n, 1104n), 27n, 27n, 27n);
+  return xaSimdZxor(xaSimdZbcast(xaAeadStoreU32s(a6, 0n, 1104n, [16n, 0n, 0n, 0n]), 23n, 4n, 1104n), 27n, 27n, 27n);
 }
 
 /** Prologue + in-leaf block-0 Poly1305 OTK for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx). */
@@ -2073,7 +1843,10 @@ function xaSimdCc16Setup(acc: unknown): unknown {
 // local
 function xaSimdCc16Mid(acc: unknown): unknown {
   const a0 = xaSimdCc16Otk(xaSimdCc16BatchG1(xaSimdCc16Hsetup(acc), ".Lcz16_mb", true), 4n, 1104n);
-  return xaAsm(xaSimdCc16Aadio(a0, ".Lcz16_maad"), jmp(".Lcz16_t8_go"));
+  return xaAsm(
+    xaSimdCc16Io(xaSimdPolyBuf(xaSimdLdq(xaSimdLdq(xaSimdLdq(a0, 0n, 4n, 1056n), 1n, 0n, 16n), 6n, 0n, 24n), ".Lcz16_maad")),
+    jmp(".Lcz16_t8_go")
+  );
 }
 
 /**
@@ -2088,15 +1861,6 @@ function xaSimdCc16Otk(acc: unknown, base: unknown, disp: unknown): unknown {
   const a4 = xaSimdStq(xaAsm(a3, movRr(10n, 9n), shrRi(10n, 2n), addRr(10n, 9n)), 4n, 1072n, 10n);
   const a5 = xaSimdStq(xaSimdLdq(xaSimdStq(xaSimdLdq(a4, 8n, base, (disp + 16n)), 4n, 1040n, 8n), 8n, base, (disp + 24n)), 4n, 1048n, 8n);
   return xaAsm(a5, xorRr(14n, 14n), xorRr(3n, 3n), xorRr(5n, 5n));
-}
-
-/**
- * AAD pass (label prefix `p`) and payload state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for
- * seal), remaining length at [rsp + 1080], ciphertext base at [rsp + 1096]; leaves rax = ctx.
- */
-// local
-function xaSimdCc16Aadio(acc: unknown, p: unknown): unknown {
-  return xaSimdCc16Io(xaSimdPolyBuf(xaSimdLdq(xaSimdLdq(xaSimdLdq(acc, 0n, 4n, 1056n), 1n, 0n, 16n), 6n, 0n, 24n), p));
 }
 
 /** Payload state only (rsi, rdi, rcx, [rsp + 1080], [rsp + 1096] as above); leaves rax = ctx. */
@@ -2118,7 +1882,7 @@ function xaSimdCc16Io(acc: unknown): unknown {
 function xaSimdCc16Small(acc: unknown): unknown {
   const a0 = xaSimdZst(xaSimdCc16Hsetup(xaAsm(acc, label(".Lcz16_small"))), 4n, 1104n, 27n);
   const a1 = xaSimdZxor(xaSimdZld(xaAsm(a0, movRi(0n, 16n), movMr32(4n, 1152n, 0n)), 24n, 4n, 1104n), 22n, 22n, 24n);
-  const a2 = xaSimdCc16Aadio(xaSimdCc16Otk(xaSimdCc16Batch(a1, ".Lcz16_bs", true), 4n, 960n), ".Lcz16_saad");
+  const a2 = xaSimdCc16Io(xaSimdPolyBuf(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdCc16Otk(xaSimdCc16Batch(a1, ".Lcz16_bs", true), 4n, 960n), 0n, 4n, 1056n), 1n, 0n, 16n), 6n, 0n, 24n), ".Lcz16_saad"));
   return xaAsm(xaSimdLdq(a2, 0n, 4n, 1080n), cmpRi(0n, 0n), jcc("e", ".Lcz16_hr"), jmp(".Lcz16_t8_go"));
 }
 
@@ -2138,7 +1902,7 @@ function xaSimdCc16IfmaPath(acc: unknown): unknown {
     jcc("b", ".Lifma_lpend")
   );
   const a4 = xaAsm(
-    xaSimdCc16Adv(xaSimdVccOut(xaSimdIfmaStitchedRnds(xaSimdVccLoadLp(a3, 0n), 0n), null)),
+    xaSimdCc16Adv(xaSimdVccTr34(xaSimdVccTr12(xaSimdVccFfLp(xaSimdIfmaStitchedRnds(xaSimdVccLoadLp(a3, 0n), 0n), 0n), 0n, 19n), 0n, null, 19n)),
     jmp(".Lifma_lp"),
     label(".Lifma_lpend")
   );
@@ -2157,19 +1921,13 @@ function xaSimdCc16IfmaPath(acc: unknown): unknown {
 // local
 function xaSimdCc16IfmaB0(acc: unknown, p: unknown, ks: unknown): unknown {
   const a0 = xaAsm(xaSimdG1Init(xaSimdVccLoadLp(acc, 0n), 1056n, 1104n), label((p + "_r")));
-  const a1 = xaSimdMerge2(a0, reverse(xaSimdG1Dround(null, 1104n)), reverse(xaSimdVccDround(null)));
+  const a1 = xaSimdMerge2(a0, reverse(xaSimdG1Dround(null, 1104n)), reverse(xaSimdVccDroundLl(null, 2n)));
   const a2 = xaSimdG1Fin(xaAsm(xaSimdGm(a1, [131n], 5n, 4n, 1152n, [1n]), jcc("ne", (p + "_r"))), 1056n, 1104n);
   if (al_truthy(ks)) {
-    return xaSimdVccOut(a2, true);
+    return xaSimdVccTr34(xaSimdVccTr12(xaSimdVccFfLp(a2, 0n), 0n, 19n), 0n, true, 19n);
   } else {
-    return xaSimdCc16Adv(xaSimdVccOut(xaAsm(a2, movRm(6n, 7n, 32n), movRm(7n, 7n, 48n)), null));
+    return xaSimdCc16Adv(xaSimdVccTr34(xaSimdVccTr12(xaSimdVccFfLp(xaAsm(a2, movRm(6n, 7n, 32n), movRm(7n, 7n, 48n)), 0n), 0n, 19n), 0n, null, 19n));
   }
-}
-
-/** rsi = in, rdi = out (rax = ctx). */
-// local
-function xaSimdCc16Inout(acc: unknown): unknown {
-  return xaSimdLdq(xaSimdLdq(xaSimdLdq(acc, 0n, 4n, 1056n), 6n, 0n, 32n), 7n, 0n, 48n);
 }
 
 /** Jump to `lbl` while rcx is below the ciphertext base + (in_len & -1024), the end of the whole 1024-byte batches. */
@@ -2198,18 +1956,27 @@ function xaSimdCc16Open(acc: unknown): unknown {
   );
   const a1 = xaSimdCc16OtkAad(xaSimdCc16IfmaB0(xaSimdVccInit(a0), ".Lifma_ok", true), ".Lifma_oaad");
   const a2 = xaAsm(
-    xaSimdStq(xaAsm(xaSimdCc16Inout(xaSimdIfmaPolyInit(a1)), xorRr(0n, 0n)), 4n, 1080n, 0n),
+    xaSimdStq(xaAsm(
+      xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdIfmaPolyInit(a1), 0n, 4n, 1056n), 6n, 0n, 32n), 7n, 0n, 48n),
+      xorRr(0n, 0n)
+    ), 4n, 1080n, 0n),
     jmp(".Lifma_ohash"),
     label(".Lcz16_ovp")
   );
   const a3 = xaSimdCc16OtkAad(xaSimdCc16BatchG1(xaSimdCc16Hsetup(a2), ".Lcz16_og", true), ".Lcz16_oaad");
-  const a4 = xaSimdP5Steps(xaSimdP5Addchunk(xaSimdP5LoadState(xaSimdP5Init(xaSimdCc16Inout(a3)), 2112n, 2432n)), 7n);
+  const a4 = xaSimdP5Steps(xaSimdP5Addchunk(xaSimdP5LoadState(xaSimdP5Init(xaSimdLdq(xaSimdLdq(xaSimdLdq(a3, 0n, 4n, 1056n), 6n, 0n, 32n), 7n, 0n, 48n)), 2112n, 2432n)), 7n);
   const a5 = xaAsm(
-    xaSimdStq(xaAsm(xaSimdP5StoreH(a4), xorRr(0n, 0n)), 4n, 1080n, 0n),
+    xaSimdStq(xaAsm(
+      xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(a4, 4n, 1216n, 0n), 4n, 1280n, 1n), 4n, 1344n, 2n), 4n, 1408n, 3n), 4n, 1472n, 4n),
+      xorRr(0n, 0n)
+    ), 4n, 1080n, 0n),
     jmp(".Lcz16_ohc"),
     label(".Lcz16_ohb")
   );
-  const a6 = xaAsm(xaSimdP5StoreH(xaSimdP5Steps(xaSimdP5LoadState(a5, 2112n, 2432n), 8n)), label(".Lcz16_ohc"));
+  const a6 = xaAsm(
+    xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdP5Steps(xaSimdP5LoadState(a5, 2112n, 2432n), 8n), 4n, 1216n, 0n), 4n, 1280n, 1n), 4n, 1344n, 2n), 4n, 1408n, 3n), 4n, 1472n, 4n),
+    label(".Lcz16_ohc")
+  );
   return xaAsm(xaSimdCc16More(a6, ".Lcz16_ohb"), jmp(".Lcz16_pfin"));
 }
 
@@ -2300,7 +2067,7 @@ function xaSimdCc16Dec(acc: unknown): unknown {
     jcc("e", ".Lcz16_dok")
   );
   const a5 = xaAsm(xaSimdCc16Batch(a4, ".Lcz16_dhk", true), jmp(".Lcz16_dt"), label(".Lcz16_dv"));
-  const a6 = xaSimdZaddd(xaSimdZld(xaSimdZbcastd(xaSimdStoreU32s(a5, 0n, 3800n, [16n]), 31n, 4n, 3800n), 30n, 4n, 3840n), 30n, 30n, 31n);
+  const a6 = xaSimdZaddd(xaSimdZld(xaSimdZbcastd(xaAeadStoreU32s(a5, 0n, 3800n, [16n]), 31n, 4n, 3800n), 30n, 4n, 3840n), 30n, 30n, 31n);
   const a7 = xaAsm(
     xaSimdLdq(xaAsm(a6, label(".Lcz16_dvl")), 0n, 4n, 1080n),
     cmpRi(0n, 1024n),
@@ -2320,14 +2087,14 @@ function xaSimdCc16Dec(acc: unknown): unknown {
 // local
 function xaSimdCc16Body(acc: unknown): unknown {
   const a4 = xaAsm(acc, label(".Lcz16_vg"));
-  const a5 = xaSimdP5StoreH(xaSimdP5Steps(xaSimdP5Addchunk(xaSimdP5LoadState(xaSimdP5Init(xaSimdCc16OtkAad(xaSimdCc16Adv(xaSimdCc16BatchG1(xaSimdCc16Hsetup(xaSimdCc16Io(a4)), ".Lcz16_g1b", null)), ".Lcz16_vaad")), 2112n, 2432n)), 7n));
+  const a5 = xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdP5Steps(xaSimdP5Addchunk(xaSimdP5LoadState(xaSimdP5Init(xaSimdCc16OtkAad(xaSimdCc16Adv(xaSimdCc16BatchG1(xaSimdCc16Hsetup(xaSimdCc16Io(a4)), ".Lcz16_g1b", null)), ".Lcz16_vaad")), 2112n, 2432n)), 7n), 4n, 1216n, 0n), 4n, 1280n, 1n), 4n, 1344n, 2n), 4n, 1408n, 3n), 4n, 1472n, 4n);
   const a6 = xaAsm(
     xaSimdLdq(xaAsm(a5, label(".Lcz16_lp")), 0n, 4n, 1080n),
     cmpRi(0n, 1024n),
     jcc("b", ".Lcz16_pfin")
   );
   const a7 = xaAsm(
-    xaSimdP5StoreH(xaSimdP5Steps(xaSimdP5LoadState(xaSimdCc16Adv(xaSimdCc16Batch(a6, ".Lcz16_b1", null)), 2112n, 2432n), 8n)),
+    xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdZst(xaSimdP5Steps(xaSimdP5LoadState(xaSimdCc16Adv(xaSimdCc16Batch(a6, ".Lcz16_b1", null)), 2112n, 2432n), 8n), 4n, 1216n, 0n), 4n, 1280n, 1n), 4n, 1344n, 2n), 4n, 1408n, 3n), 4n, 1472n, 4n),
     jmp(".Lcz16_lp")
   );
   const a7b = xaAsm(xaSimdP5Finish(xaAsm(a7, label(".Lcz16_pfin"))), jmp(".Lcz16_tail"));
@@ -2355,8 +2122,8 @@ function xaSimdCc16Body(acc: unknown): unknown {
 // local
 function xaRtAeadChacha20Avx512Onto(acc: unknown): unknown {
   const a0 = xaSimdCc16Body(xaSimdCc16Setup(acc));
-  const a1 = xaSimdAdcRi8(xaAsm(a0, movRr(8n, 14n), addRi(8n, 5n), movRr(9n, 3n)), 9n, 0n);
-  const a2 = xaAsm(xaSimdAdcRi8(a1, 5n, 0n), shrRi(5n, 2n), cmovcc("ne", 14n, 8n), cmovcc("ne", 3n, 9n));
+  const a1 = xaAeadAdcRi8(xaAsm(a0, movRr(8n, 14n), addRi(8n, 5n), movRr(9n, 3n)), 9n, 0n);
+  const a2 = xaAsm(xaAeadAdcRi8(a1, 5n, 0n), shrRi(5n, 2n), cmovcc("ne", 14n, 8n), cmovcc("ne", 3n, 9n));
   const a3 = xaSimdAdcqM(xaSimdAddqM(a2, 14n, 4n, 1040n), 3n, 4n, 1048n);
   const a4 = xaSimdLdq(xaSimdLdq(xaSimdLdq(a3, 0n, 4n, 1056n), 2n, 0n, 56n), 8n, 0n, 64n);
   const a5 = xaAsm(
@@ -2372,7 +2139,7 @@ function xaRtAeadChacha20Avx512Onto(acc: unknown): unknown {
     jcc("e", ".Lcz16_dec")
   );
   const a8 = xaSimdWipe64(xaSimdZxor(xaAsm(a6, label(".Lcz16_ex")), 0n, 0n, 0n), 0n, 61n);
-  const a9 = xaSimdZeroHiZmms(xaSimdVzeroall(a8), 16n, 31n);
+  const a9 = xaSimdZeroHiZmms(xaAeadVzeroall(a8), 16n, 31n);
   return xaSimdCc16Dec(xaAsm(
     a9,
     movRr(0n, 8n),
@@ -2399,8 +2166,8 @@ function xaSimdSha512Load(acc: unknown, i: unknown): unknown {
     return acc;
   } else {
     const off = (32n * i);
-    const a0 = xaSimdYpshufb(xaSimdYld64(acc, i, 14n, off), i, i, 15n);
-    const a1 = xaSimdYst64(xaSimdYpaddqm(a0, 4n, i, 15n, off), 4n, off, 4n);
+    const a0 = xaSimdEv(xaSimdEvm(acc, 1n, 2n, 1n, 1n, 0n, 111n, i, 14n, off, 32n, -1n), 1n, 1n, 2n, 0n, i, 0n, i, 15n, -1n);
+    const a1 = xaSimdEvm(xaSimdEvm(a0, 1n, 1n, 1n, 1n, i, 212n, 4n, 15n, off, 32n, -1n), 1n, 2n, 1n, 1n, 0n, 127n, 4n, 4n, off, 32n, -1n);
     return xaSimdSha512Load(a1, (i + 1n));
   }
 }
@@ -2413,14 +2180,14 @@ function xaSimdSha512Sched4(acc: unknown, s: unknown): unknown {
   const y2 = al_mod((s + 2n), 4n);
   const y3 = al_mod((s + 3n), 4n);
   const off = (32n * s);
-  const a0 = xaSimdYalignq(xaSimdYalignq(acc, 4n, y1, y0, 1n), 5n, y3, y2, 1n);
-  const a1 = xaSimdYtern(xaSimdYsrlq(xaSimdYprorq(xaSimdYprorq(a0, 1n, 6n, 4n, 1n), 1n, 7n, 4n, 8n), 1n, 8n, 4n, 7n), 1n, 6n, 7n, 8n, 150n);
-  const a2 = xaSimdYpaddq(xaSimdYpaddq(a1, y0, y0, 5n), y0, y0, 6n);
-  const a3 = xaSimdYext128(a2, 4n, y3, 1n);
-  const a4 = xaSimdXpaddq(xaSimdYtern(xaSimdYsrlq(xaSimdYprorq(xaSimdYprorq(a3, 0n, 6n, 4n, 19n), 0n, 7n, 4n, 61n), 0n, 8n, 4n, 6n), 0n, 6n, 7n, 8n, 150n), 6n, 6n, y0);
-  const a5 = xaSimdYext128(xaSimdYtern(xaSimdYsrlq(xaSimdYprorq(xaSimdYprorq(a4, 0n, 7n, 6n, 19n), 0n, 8n, 6n, 61n), 0n, 9n, 6n, 6n), 0n, 7n, 8n, 9n, 150n), 5n, y0, 1n);
-  const a6 = xaSimdYins128(xaSimdXpaddq(a5, 7n, 7n, 5n), y0, 6n, 7n, 1n);
-  return xaSimdYpaddqm(a6, 4n, y0, 15n, off);
+  const a0 = xaSimdEv(xaSimdEv(acc, 1n, 1n, 3n, 1n, y1, 3n, 4n, y0, 1n), 1n, 1n, 3n, 1n, y3, 3n, 5n, y2, 1n);
+  const a1 = xaSimdYtern(xaSimdEv(xaSimdYprorq(xaSimdYprorq(a0, 1n, 6n, 4n, 1n), 1n, 7n, 4n, 8n), 1n, 1n, 1n, 1n, 8n, 115n, 2n, 4n, 7n), 1n, 6n, 7n, 8n, 150n);
+  const a2 = xaSimdEv(xaSimdEv(a1, 1n, 1n, 1n, 1n, y0, 212n, y0, 5n, -1n), 1n, 1n, 1n, 1n, y0, 212n, y0, 6n, -1n);
+  const a3 = xaSimdEv(a2, 1n, 1n, 3n, 1n, 0n, 57n, y3, 4n, 1n);
+  const a4 = xaSimdEv(xaSimdYtern(xaSimdEv(xaSimdYprorq(xaSimdYprorq(a3, 0n, 6n, 4n, 19n), 0n, 7n, 4n, 61n), 0n, 1n, 1n, 1n, 8n, 115n, 2n, 4n, 6n), 0n, 6n, 7n, 8n, 150n), 0n, 1n, 1n, 1n, 6n, 212n, 6n, y0, -1n);
+  const a5 = xaSimdEv(xaSimdYtern(xaSimdEv(xaSimdYprorq(xaSimdYprorq(a4, 0n, 7n, 6n, 19n), 0n, 8n, 6n, 61n), 0n, 1n, 1n, 1n, 9n, 115n, 2n, 6n, 6n), 0n, 7n, 8n, 9n, 150n), 1n, 1n, 3n, 1n, 0n, 57n, y0, 5n, 1n);
+  const a6 = xaSimdEv(xaSimdEv(a5, 0n, 1n, 1n, 1n, 7n, 212n, 7n, 5n, -1n), 1n, 1n, 3n, 1n, 6n, 56n, y0, 7n, 1n);
+  return xaSimdEvm(a6, 1n, 1n, 1n, 1n, y0, 212n, 4n, 15n, off, 32n, -1n);
 }
 
 /**
@@ -2438,20 +2205,20 @@ function xaSimdSha512Rnd(acc: unknown, t: unknown, sv: unknown, bc: unknown, ab:
   const g = nth(6n, sv);
   const h = nth(7n, sv);
   const a0 = xaAsm(xaSimdAddqM(acc, h, 4n, (8n * t)), movRr(12n, f), xorRr(12n, g));
-  const a1 = xaSimdRorx(xaSimdRorx(a0, 10n, e, 14n), 11n, e, 18n);
+  const a1 = xaAeadRorx(xaAeadRorx(a0, 10n, e, 14n), 11n, e, 18n);
   const a2 = xaAsm(a1, andRr(12n, e), xorRr(10n, 11n));
   const a3 = xaAsm(
-    xaSimdRorx(a2, 11n, e, 41n),
+    xaAeadRorx(a2, 11n, e, 41n),
     xorRr(12n, g),
     xorRr(10n, 11n),
     addRr(h, 12n),
     addRr(h, 10n),
     addRr(d, h)
   );
-  const a4 = xaSimdRorx(xaSimdRorx(a3, 13n, a, 28n), 11n, a, 34n);
+  const a4 = xaAeadRorx(xaAeadRorx(a3, 13n, a, 28n), 11n, a, 34n);
   const a5 = xaAsm(a4, movRr(ab, a), xorRr(ab, b), xorRr(13n, 11n));
   const a6 = xaAsm(
-    xaSimdRorx(a5, 11n, a, 39n),
+    xaAeadRorx(a5, 11n, a, 39n),
     andRr(bc, ab),
     xorRr(13n, 11n),
     xorRr(bc, b),
@@ -2486,7 +2253,7 @@ function xaSimdSha51216(acc: unknown, s: unknown, sv: unknown, bc: unknown, ab: 
     const r = reverse(xaSimdSha512Rnd(xaSimdSha512Rnd(xaSimdSha512Rnd(xaSimdSha512Rnd(null, t0, sv, bc, ab), (t0 + 1n), sv1, ab, bc), (t0 + 2n), sv2, bc, ab), (t0 + 3n), sv3, ab, bc));
     const v = (al_truthy(sched) ? reverse(xaSimdSha512Sched4(null, s)) : null);
     const a1 = xaSimdInterleave(acc, r, v);
-    const a2 = (al_truthy(sched) ? xaSimdYst64(a1, 4n, (32n * s), 4n) : a1);
+    const a2 = (al_truthy(sched) ? xaSimdEvm(a1, 1n, 2n, 1n, 1n, 0n, 127n, 4n, 4n, (32n * s), 32n, -1n) : a1);
     return xaSimdSha51216(a2, (s + 1n), sv4, bc, ab, sched);
   }
 }
@@ -2517,7 +2284,7 @@ function xaSimdWipe32(acc: unknown, off: unknown, n: unknown): unknown {
   if ((n === 0n)) {
     return acc;
   } else {
-    return xaSimdWipe32(xaSimdYst64(acc, 4n, off, 0n), (off + 32n), (n - 1n));
+    return xaSimdWipe32(xaSimdEvm(acc, 1n, 2n, 1n, 1n, 0n, 127n, 0n, 4n, off, 32n, -1n), (off + 32n), (n - 1n));
   }
 }
 
@@ -2543,7 +2310,12 @@ function xaRtSha512Avx512Onto(acc: unknown): unknown {
     addRi(10n, 640n),
     movMr(4n, 184n, 10n)
   );
-  const a2 = xaSimdYld64(xaSimdStoreU32s(a1, 0n, 128n, [67438087n, 66051n, 202182159n, 134810123n, 67438087n, 66051n, 202182159n, 134810123n]), 15n, 4n, 128n);
+  const a2 = xaSimdEvm(xaAeadStoreU32s(
+    a1,
+    0n,
+    128n,
+    [67438087n, 66051n, 202182159n, 134810123n, 67438087n, 66051n, 202182159n, 134810123n]
+  ), 1n, 2n, 1n, 1n, 0n, 111n, 15n, 4n, 128n, 32n, -1n);
   const a3 = xaSimdSha512Loadst(xaAsm(a2, movRm(14n, 4n, 160n)), sv, 0n);
   const a4 = xaAsm(a3, label(".Lsha512z_blk"), movRm(14n, 4n, 168n));
   const a5 = xaAsm(
@@ -2572,7 +2344,7 @@ function xaRtSha512Avx512Onto(acc: unknown): unknown {
     vpxorYyy(0n, 0n, 0n)
   );
   return xaAsm(
-    xaSimdVzeroall(xaSimdWipe32(a8, 0n, 7n)),
+    xaAeadVzeroall(xaSimdWipe32(a8, 0n, 7n)),
     xorRr(10n, 10n),
     xorRr(11n, 11n),
     xorRr(9n, 9n),
@@ -2595,11 +2367,11 @@ function xaRtSha512Avx512Onto(acc: unknown): unknown {
 
 // local
 function xaSimdRkStep(acc: unknown, dst: unknown, src: unknown, rcon: unknown, shuf: unknown, off: unknown): unknown {
-  const a1 = xaSimdAeskeygen(acc, 1n, src, rcon);
+  const a1 = xaAeadAeskeygen(acc, 1n, src, rcon);
   const a2 = xaAsm(a1, pshufdXxi(1n, 1n, shuf), movdqaXx(2n, dst));
-  const a3 = xaAsm(xaSimdPslldq(a2, 2n, 4n), pxorXx(dst, 2n));
-  const a4 = xaAsm(xaSimdPslldq(a3, 2n, 4n), pxorXx(dst, 2n));
-  return xaAsm(xaSimdPslldq(a4, 2n, 4n), pxorXx(dst, 2n), pxorXx(dst, 1n), movdquMx(4n, off, dst));
+  const a3 = xaAsm(xaAeadPslldq(a2, 2n, 4n), pxorXx(dst, 2n));
+  const a4 = xaAsm(xaAeadPslldq(a3, 2n, 4n), pxorXx(dst, 2n));
+  return xaAsm(xaAeadPslldq(a4, 2n, 4n), pxorXx(dst, 2n), pxorXx(dst, 1n), movdquMx(4n, off, dst));
 }
 
 // local
@@ -2627,9 +2399,9 @@ function xaSimdAes256Expand(acc: unknown, base: unknown, disp: unknown): unknown
 // local
 function xaSimdEnc1Lp(acc: unknown, blk: unknown, off: unknown): unknown {
   if ((off === 224n)) {
-    return xaSimdAesenclast(xaAsm(acc, movdquXm(15n, 4n, 224n)), blk, 15n);
+    return xaAeadAesenclast(xaAsm(acc, movdquXm(15n, 4n, 224n)), blk, 15n);
   } else {
-    return xaSimdEnc1Lp(xaSimdAesenc(xaAsm(acc, movdquXm(15n, 4n, off)), blk, 15n), blk, (off + 16n));
+    return xaSimdEnc1Lp(xaAeadAesenc(xaAsm(acc, movdquXm(15n, 4n, off)), blk, 15n), blk, (off + 16n));
   }
 }
 
@@ -2642,25 +2414,13 @@ function xaSimdEnc1(acc: unknown, blk: unknown): unknown {
 function xaSimdEnc4Lp(acc: unknown, off: unknown): unknown {
   if ((off === 224n)) {
     const a0 = xaAsm(acc, movdquXm(15n, 4n, 224n));
-    const a1 = xaSimdAesenclast(xaSimdAesenclast(a0, 0n, 15n), 1n, 15n);
-    return xaSimdAesenclast(xaSimdAesenclast(a1, 2n, 15n), 3n, 15n);
+    const a1 = xaAeadAesenclast(xaAeadAesenclast(a0, 0n, 15n), 1n, 15n);
+    return xaAeadAesenclast(xaAeadAesenclast(a1, 2n, 15n), 3n, 15n);
   } else {
     const a0 = xaAsm(acc, movdquXm(15n, 4n, off));
-    const a1 = xaSimdAesenc(xaSimdAesenc(a0, 0n, 15n), 1n, 15n);
-    return xaSimdEnc4Lp(xaSimdAesenc(xaSimdAesenc(a1, 2n, 15n), 3n, 15n), (off + 16n));
+    const a1 = xaAeadAesenc(xaAeadAesenc(a0, 0n, 15n), 1n, 15n);
+    return xaSimdEnc4Lp(xaAeadAesenc(xaAeadAesenc(a1, 2n, 15n), 3n, 15n), (off + 16n));
   }
-}
-
-// local
-function xaSimdEnc4(acc: unknown): unknown {
-  return xaSimdEnc4Lp(xaAsm(
-    acc,
-    movdquXm(15n, 4n, 0n),
-    pxorXx(0n, 15n),
-    pxorXx(1n, 15n),
-    pxorXx(2n, 15n),
-    pxorXx(3n, 15n)
-  ), 16n);
 }
 
 /**
@@ -2669,30 +2429,40 @@ function xaSimdEnc4(acc: unknown): unknown {
  */
 // local
 function xaSimdPvRed(acc: unknown, dst: unknown, lo: unknown, hi: unknown, t: unknown): unknown {
-  const a0 = xaSimdPclmul(xaAsm(acc, movdqaXx(t, lo)), t, 7n, 0n);
+  const a0 = xaAeadPclmul(xaAsm(acc, movdqaXx(t, lo)), t, 7n, 0n);
   const a1 = xaAsm(a0, pshufdXxi(lo, lo, 78n), pxorXx(lo, t));
-  const a2 = xaSimdPclmul(xaAsm(a1, movdqaXx(t, lo)), t, 7n, 0n);
+  const a2 = xaAeadPclmul(xaAsm(a1, movdqaXx(t, lo)), t, 7n, 0n);
   return xaAsm(a2, pshufdXxi(lo, lo, 78n), pxorXx(hi, lo), pxorXx(hi, t), movdqaXx(dst, hi));
 }
 
 /** Single-block POLYVAL multiply: dst = polyval_mul(a, b) (xmm7 = POLY, clobbers xmm0..xmm4). */
 // local
 function xaSimdPvMul(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  const a0 = xaSimdPclmul(xaAsm(acc, movdqaXx(0n, a)), 0n, b, 0n);
-  const a1 = xaSimdPclmul(xaAsm(a0, movdqaXx(1n, a)), 1n, b, 17n);
-  const a2 = xaSimdPclmul(xaAsm(a1, pshufdXxi(2n, a, 78n), pxorXx(2n, a), pshufdXxi(3n, b, 78n), pxorXx(3n, b)), 2n, 3n, 0n);
+  const a0 = xaAeadPclmul(xaAsm(acc, movdqaXx(0n, a)), 0n, b, 0n);
+  const a1 = xaAeadPclmul(xaAsm(a0, movdqaXx(1n, a)), 1n, b, 17n);
+  const a2 = xaAeadPclmul(
+    xaAsm(a1, pshufdXxi(2n, a, 78n), pxorXx(2n, a), pshufdXxi(3n, b, 78n), pxorXx(3n, b)),
+    2n,
+    3n,
+    0n
+  );
   const a3 = xaAsm(a2, pxorXx(2n, 0n), pxorXx(2n, 1n), movdqaXx(3n, 2n));
-  const a4 = xaAsm(xaSimdPslldq(a3, 3n, 8n), pxorXx(0n, 3n));
-  const a5 = xaAsm(xaSimdEmit(a4, [102n, 15n, 115n, 218n, 8n]), pxorXx(1n, 2n));
+  const a4 = xaAsm(xaAeadPslldq(a3, 3n, 8n), pxorXx(0n, 3n));
+  const a5 = xaAsm(xaAeadEmitBytes(a4, [102n, 15n, 115n, 218n, 8n]), pxorXx(1n, 2n));
   return xaSimdPvRed(a5, dst, 0n, 1n, 4n);
 }
 
 /** Accumulate one Karatsuba term `(blk * [rsp+hoff])` into lo=xmm12, hi=xmm13, mid=xmm14 (`first` initializes). */
 // local
 function xaSimdPvAcc(acc: unknown, blk: unknown, hoff: unknown, moff: unknown, first: unknown): unknown {
-  const a0 = xaSimdPclmul(xaAsm(acc, movdquXm(4n, 4n, hoff), movdqaXx(5n, blk)), 5n, 4n, 0n);
-  const a1 = xaSimdPclmul(xaAsm(a0, movdqaXx(6n, blk)), 6n, 4n, 17n);
-  const a2 = xaSimdPclmul(xaAsm(a1, movdquXm(4n, 4n, moff), pshufdXxi(15n, blk, 78n), pxorXx(15n, blk)), 15n, 4n, 0n);
+  const a0 = xaAeadPclmul(xaAsm(acc, movdquXm(4n, 4n, hoff), movdqaXx(5n, blk)), 5n, 4n, 0n);
+  const a1 = xaAeadPclmul(xaAsm(a0, movdqaXx(6n, blk)), 6n, 4n, 17n);
+  const a2 = xaAeadPclmul(
+    xaAsm(a1, movdquXm(4n, 4n, moff), pshufdXxi(15n, blk, 78n), pxorXx(15n, blk)),
+    15n,
+    4n,
+    0n
+  );
   if (al_truthy(first)) {
     return xaAsm(a2, movdqaXx(12n, 5n), movdqaXx(13n, 6n), movdqaXx(14n, 15n));
   } else {
@@ -2704,8 +2474,8 @@ function xaSimdPvAcc(acc: unknown, blk: unknown, hoff: unknown, moff: unknown, f
 // local
 function xaSimdPvFold4(acc: unknown): unknown {
   const a0 = xaAsm(acc, pxorXx(14n, 12n), pxorXx(14n, 13n), movdqaXx(4n, 14n));
-  const a1 = xaAsm(xaSimdPslldq(a0, 4n, 8n), pxorXx(12n, 4n));
-  const a2 = xaAsm(xaSimdEmit(a1, [102n, 65n, 15n, 115n, 222n, 8n]), pxorXx(13n, 14n));
+  const a1 = xaAsm(xaAeadPslldq(a0, 4n, 8n), pxorXx(12n, 4n));
+  const a2 = xaAsm(xaAeadEmitBytes(a1, [102n, 65n, 15n, 115n, 222n, 8n]), pxorXx(13n, 14n));
   return xaSimdPvRed(a2, 10n, 12n, 13n, 4n);
 }
 
@@ -2727,14 +2497,14 @@ function xaSimdZpvAcc(acc: unknown, src: unknown, qreg: unknown, first: unknown)
 /** Fold zmm14 into zmm8/zmm9, 2-step ZMM Montgomery reduce by zmm26 (POLY), horizontal XOR 4 lanes into xmm10. */
 // local
 function xaSimdZpvFold(acc: unknown): unknown {
-  const a0 = xaSimdZsrldq(xaSimdZslldq(acc, 12n, 14n, 8n), 14n, 14n, 8n);
+  const a0 = xaSimdEv(xaSimdEv(acc, 2n, 1n, 1n, 0n, 12n, 115n, 7n, 14n, 8n), 2n, 1n, 1n, 0n, 14n, 115n, 3n, 14n, 8n);
   const a1 = xaSimdZxor(xaSimdZxor(a0, 8n, 8n, 12n), 9n, 9n, 14n);
   const a2 = xaSimdZxor(xaSimdZpshufd(xaSimdZclmul(a1, 12n, 8n, 26n, 0n), 8n, 8n, 78n), 8n, 8n, 12n);
   const a3 = xaSimdZtern(xaSimdZpshufd(xaSimdZclmul(a2, 12n, 8n, 26n, 0n), 8n, 8n, 78n), 9n, 8n, 12n, 150n);
   const a4 = xaSimdZxor(xaSimdZshuf64(a3, 12n, 9n, 9n, 238n), 9n, 9n, 12n);
   const a5 = xaSimdZxor(xaSimdZshuf64(a4, 12n, 9n, 9n, 85n), 9n, 9n, 12n);
   const a6 = xaSimdZxor(a5, 14n, 14n, 14n);
-  return xaSimdXxor(a6, 10n, 9n, 14n);
+  return xaSimdEv(a6, 0n, 1n, 1n, 0n, 9n, 239n, 10n, 14n, -1n);
 }
 
 /** ZMM lane-wise `dst = a * h` (dst != a, h; h in all lanes, POLY in zmm26; clobbers zmm11, zmm12, zmm14). */
@@ -2742,7 +2512,7 @@ function xaSimdZpvFold(acc: unknown): unknown {
 function xaSimdZpvMul(acc: unknown, dst: unknown, a: unknown, h: unknown): unknown {
   const a0 = xaSimdZclmul(xaSimdZclmul(acc, 11n, a, h, 0n), dst, a, h, 17n);
   const a1 = xaSimdZxor(xaSimdZclmul(xaSimdZclmul(a0, 14n, a, h, 1n), 12n, a, h, 16n), 14n, 14n, 12n);
-  const a2 = xaSimdZxor(xaSimdZxor(xaSimdZsrldq(xaSimdZslldq(a1, 12n, 14n, 8n), 14n, 14n, 8n), 11n, 11n, 12n), dst, dst, 14n);
+  const a2 = xaSimdZxor(xaSimdZxor(xaSimdEv(xaSimdEv(a1, 2n, 1n, 1n, 0n, 12n, 115n, 7n, 14n, 8n), 2n, 1n, 1n, 0n, 14n, 115n, 3n, 14n, 8n), 11n, 11n, 12n), dst, dst, 14n);
   const a3 = xaSimdZxor(xaSimdZpshufd(xaSimdZclmul(a2, 12n, 11n, 26n, 0n), 11n, 11n, 78n), 11n, 11n, 12n);
   return xaSimdZtern(xaSimdZpshufd(xaSimdZclmul(a3, 12n, 11n, 26n, 0n), 11n, 11n, 78n), dst, 11n, 12n, 150n);
 }
@@ -2770,7 +2540,7 @@ function xaSimdPvBuf(acc: unknown, p: unknown): unknown {
   );
   const z1 = xaSimdZld(xaSimdZbcast(xaSimdZbcast(z0, 26n, 4n, 304n), 25n, 4n, 368n), 30n, 4n, 736n);
   const z2 = xaSimdZpvMul(xaSimdZpvMul(xaSimdZpvMul(z1, 29n, 30n, 25n), 28n, 29n, 25n), 27n, 28n, 25n);
-  const z3 = xaSimdXxor(xaSimdZxor(z2, 14n, 14n, 14n), 10n, 10n, 14n);
+  const z3 = xaSimdEv(xaSimdZxor(z2, 14n, 14n, 14n), 0n, 1n, 1n, 0n, 10n, 239n, 10n, 14n, -1n);
   const z4 = xaAsm(z3, label((p + "_z256")), cmpRi(1n, 256n), jcc("b", (p + "_zdn")));
   const z5 = xaSimdZld(xaSimdZld(xaSimdZld(xaSimdZxor(xaSimdZld(z4, 0n, 6n, 0n), 0n, 0n, 10n), 1n, 6n, 64n), 2n, 6n, 128n), 3n, 6n, 192n);
   const z6 = xaSimdZpvFold(xaSimdZpvAcc(xaSimdZpvAcc(xaSimdZpvAcc(xaSimdZpvAcc(z5, 0n, 27n, true), 1n, 28n, null), 2n, 29n, null), 3n, 30n, null));
@@ -2851,11 +2621,6 @@ function xaSimdZEnc16Lp(acc: unknown, r: unknown): unknown {
   }
 }
 
-// local
-function xaSimdZEnc16(acc: unknown): unknown {
-  return xaSimdZEnc16Lp(xaSimdZxor(xaSimdZxor(xaSimdZxor(xaSimdZxor(acc, 0n, 0n, 16n), 1n, 1n, 16n), 2n, 2n, 16n), 3n, 3n, 16n), 1n);
-}
-
 /** Emit CTR-LE pass over `rcx` bytes from `rsi` -> `rdi` using counter in `xmm11` (ZMM 16-block when flags&64, else 4-block AES-NI). */
 // local
 function xaSimdSivCtr(acc: unknown, p: unknown): unknown {
@@ -2868,11 +2633,16 @@ function xaSimdSivCtr(acc: unknown, p: unknown): unknown {
     movdquMx(4n, 288n, 11n)
   );
   const a1 = xaSimdZLoadRks(a0, 0n);
-  const a2 = xaSimdZld(xaSimdStoreU32s(xaSimdZbcast(a1, 13n, 4n, 288n), 0n, 480n, [0n, 0n, 0n, 0n, 1n, 0n, 0n, 0n, 2n, 0n, 0n, 0n, 3n, 0n, 0n, 0n]), 14n, 4n, 480n);
-  const a3 = xaSimdZbcast(xaSimdStoreU32s(xaSimdZaddd(a2, 13n, 13n, 14n), 0n, 480n, [4n, 0n, 0n, 0n]), 15n, 4n, 480n);
+  const a2 = xaSimdZld(xaAeadStoreU32s(
+    xaSimdZbcast(a1, 13n, 4n, 288n),
+    0n,
+    480n,
+    [0n, 0n, 0n, 0n, 1n, 0n, 0n, 0n, 2n, 0n, 0n, 0n, 3n, 0n, 0n, 0n]
+  ), 14n, 4n, 480n);
+  const a3 = xaSimdZbcast(xaAeadStoreU32s(xaSimdZaddd(a2, 13n, 13n, 14n), 0n, 480n, [4n, 0n, 0n, 0n]), 15n, 4n, 480n);
   const a4 = xaAsm(a3, label((p + "_z16")), cmpRi(1n, 256n), jcc("b", (p + "_zdn")));
   const a5 = xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(xaSimdZxor(xaSimdZxor(a4, 14n, 14n, 14n), 0n, 13n, 14n), 1n, 0n, 15n), 2n, 1n, 15n), 3n, 2n, 15n), 13n, 3n, 15n);
-  const a6 = xaSimdZEnc16(a5);
+  const a6 = xaSimdZEnc16Lp(xaSimdZxor(xaSimdZxor(xaSimdZxor(xaSimdZxor(a5, 0n, 0n, 16n), 1n, 1n, 16n), 2n, 2n, 16n), 3n, 3n, 16n), 1n);
   const a7 = xaSimdZst(xaSimdZxorm(xaSimdZst(xaSimdZxorm(xaSimdZst(xaSimdZxorm(xaSimdZst(xaSimdZxorm(a6, 0n, 0n, 6n, 0n), 7n, 0n, 0n), 1n, 1n, 6n, 64n), 7n, 64n, 1n), 2n, 2n, 6n, 128n), 7n, 128n, 2n), 3n, 3n, 6n, 192n), 7n, 192n, 3n);
   const a8 = xaAsm(
     xaSimdVzeroupper(xaSimdZeroHiZmms(xaAsm(a7, addRi(6n, 256n), addRi(7n, 256n), subRi(1n, 256n), jmp((p + "_z16")), label((p + "_zdn"))), 16n, 30n)),
@@ -2892,7 +2662,14 @@ function xaSimdSivCtr(acc: unknown, p: unknown): unknown {
     movdqaXx(3n, 11n)
   ), 11n, 5n);
   const a11 = xaAsm(
-    xaSimdEnc4(a10),
+    xaSimdEnc4Lp(xaAsm(
+      a10,
+      movdquXm(15n, 4n, 0n),
+      pxorXx(0n, 15n),
+      pxorXx(1n, 15n),
+      pxorXx(2n, 15n),
+      pxorXx(3n, 15n)
+    ), 16n),
     movdquXm(4n, 6n, 0n),
     pxorXx(0n, 4n),
     movdquMx(7n, 0n, 0n),
@@ -2967,14 +2744,14 @@ function xaSimdSivSetup(acc: unknown): unknown {
     movMr32(4n, 300n, 0n)
   );
   const a3 = xaAsm(
-    xaSimdStoreU32s(a2, 0n, 448n, [1n, 0n, 0n, 0n]),
+    xaAeadStoreU32s(a2, 0n, 448n, [1n, 0n, 0n, 0n]),
     movdquXm(5n, 4n, 448n),
     movdquXm(0n, 4n, 288n),
     movdqaXx(1n, 0n)
   );
   const a4 = xaSimdPaddd(xaAsm(xaSimdPaddd(xaAsm(xaSimdPaddd(a3, 1n, 5n), movdqaXx(2n, 1n)), 2n, 5n), movdqaXx(3n, 2n)), 3n, 5n);
   const a5 = xaSimdPaddd(xaAsm(xaSimdPaddd(xaAsm(a4, movdqaXx(8n, 3n)), 8n, 5n), movdqaXx(9n, 8n)), 9n, 5n);
-  const a6 = xaSimdEnc1(xaSimdEnc1(xaSimdEnc4(a5), 8n), 9n);
+  const a6 = xaSimdEnc1(xaSimdEnc1(xaSimdEnc4Lp(xaAsm(a5, movdquXm(15n, 4n, 0n), pxorXx(0n, 15n), pxorXx(1n, 15n), pxorXx(2n, 15n), pxorXx(3n, 15n)), 16n), 8n), 9n);
   const a7 = xaAsm(
     xaSimdPunpcklqdq(xaSimdPunpcklqdq(xaSimdPunpcklqdq(a6, 0n, 1n), 2n, 3n), 8n, 9n),
     movdquMx(4n, 240n, 0n),
@@ -2983,7 +2760,7 @@ function xaSimdSivSetup(acc: unknown): unknown {
   );
   const a8 = xaSimdAes256Expand(a7, 4n, 256n);
   const a9 = xaAsm(
-    xaSimdStoreU32s(a8, 0n, 304n, [0n, -1040187392n, 0n, 0n]),
+    xaAeadStoreU32s(a8, 0n, 304n, [0n, -1040187392n, 0n, 0n]),
     movdquXm(7n, 4n, 304n),
     movdquXm(8n, 4n, 240n),
     movdquMx(4n, 320n, 8n),
@@ -3031,7 +2808,11 @@ function xaSimdSivTag(acc: unknown): unknown {
     movdquXm(0n, 4n, 288n),
     pxorXx(10n, 0n)
   );
-  const a5 = xaSimdPand(xaAsm(xaSimdStoreU32s(a4, 0n, 288n, [-1n, -1n, -1n, 2147483647n]), movdquXm(0n, 4n, 288n)), 10n, 0n);
+  const a5 = xaAeadPand(
+    xaAsm(xaAeadStoreU32s(a4, 0n, 288n, [-1n, -1n, -1n, 2147483647n]), movdquXm(0n, 4n, 288n)),
+    10n,
+    0n
+  );
   return xaSimdEnc1(a5, 10n);
 }
 
@@ -3043,18 +2824,26 @@ function xaRtAeadSivOnto(acc: unknown): unknown {
   const a2 = xaSimdPvBuf(xaSimdLdq(xaSimdLdq(xaSimdLdq(a1, 0n, 4n, 464n), 6n, 0n, 16n), 1n, 0n, 24n), ".Lsiv_sa");
   const a3 = xaSimdPvBuf(xaSimdLdq(xaSimdLdq(xaSimdLdq(a2, 0n, 4n, 464n), 6n, 0n, 32n), 1n, 0n, 40n), ".Lsiv_sp");
   const a4 = xaAsm(xaSimdSivTag(a3), movRm(0n, 4n, 464n), movRm(2n, 0n, 56n), movdquMx(2n, 0n, 10n));
-  const a5 = xaSimdPor(xaAsm(
-    xaSimdStoreU32s(a4, 0n, 288n, [0n, 0n, 0n, -2147483648n]),
-    movdqaXx(11n, 10n),
-    movdquXm(0n, 4n, 288n)
-  ), 11n, 0n);
+  const a5 = xaAeadPor(
+    xaAsm(
+      xaAeadStoreU32s(a4, 0n, 288n, [0n, 0n, 0n, -2147483648n]),
+      movdqaXx(11n, 10n),
+      movdquXm(0n, 4n, 288n)
+    ),
+    11n,
+    0n
+  );
   const a6 = xaSimdSivCtr(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(a5, 0n, 4n, 464n), 6n, 0n, 32n), 1n, 0n, 40n), 7n, 0n, 48n), ".Lsiv_sc");
   const a7 = xaAsm(a6, movRi(8n, 1n), jmp(".Lsiv_exit"));
   const a8 = xaAsm(
     xaSimdLdq(xaSimdLdq(xaAsm(a7, label(".Lsiv_open")), 0n, 4n, 464n), 2n, 0n, 56n),
     movdquXm(11n, 2n, 0n)
   );
-  const a9 = xaSimdPor(xaAsm(xaSimdStoreU32s(a8, 0n, 288n, [0n, 0n, 0n, -2147483648n]), movdquXm(0n, 4n, 288n)), 11n, 0n);
+  const a9 = xaAeadPor(
+    xaAsm(xaAeadStoreU32s(a8, 0n, 288n, [0n, 0n, 0n, -2147483648n]), movdquXm(0n, 4n, 288n)),
+    11n,
+    0n
+  );
   const a10 = xaSimdSivCtr(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(a9, 0n, 4n, 464n), 6n, 0n, 32n), 1n, 0n, 40n), 7n, 0n, 48n), ".Lsiv_oc");
   const a11 = xaSimdPvBuf(xaAsm(
     xaSimdLdq(xaSimdLdq(xaSimdLdq(a10, 0n, 4n, 464n), 6n, 0n, 16n), 1n, 0n, 24n),
@@ -3076,7 +2865,7 @@ function xaRtAeadSivOnto(acc: unknown): unknown {
     jcc("e", ".Lsiv_exit")
   );
   const a15 = xaAsm(xaSimdLdq(xaSimdLdq(a14, 1n, 0n, 40n), 7n, 0n, 48n), xorRr(0n, 0n));
-  const a16 = xaAsm(xaSimdEmit(a15, [243n, 170n]), xorRr(8n, 8n), label(".Lsiv_exit"));
+  const a16 = xaAsm(xaAeadEmitBytes(a15, [243n, 170n]), xorRr(8n, 8n), label(".Lsiv_exit"));
   const a17 = xaSimdZeroXmms(xaSimdWipe16(xaAsm(a16, pxorXx(1n, 1n)), 0n, 70n), 0n);
   return xaAsm(
     a17,
@@ -3112,12 +2901,6 @@ function xaSimdZclmulM(acc: unknown, dst: unknown, a: unknown, base: unknown, di
   return xaSimdEvm(acc, 2n, 1n, 3n, 0n, a, 68n, dst, base, disp, 64n, imm);
 }
 
-/** Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`. */
-// local
-function xaSimdZinsM(acc: unknown, dst: unknown, src: unknown, off: unknown, imm: unknown): unknown {
-  return xaSimdEvm(acc, 2n, 1n, 3n, 0n, src, 56n, dst, 4n, off, 16n, imm);
-}
-
 /**
  * Store Q quad `reg` to `[base + qoff]` and its Karatsuba middle `vpshufd(reg, 0x4E) ^ reg` to `[base + qkoff]`
  * (temporary zmm12).
@@ -3130,7 +2913,7 @@ function xaSimdZstQQk(acc: unknown, base: unknown, qoff: unknown, qkoff: unknown
 /** Reduce `[lo, hi, mid]` lane-wise with the reduction constant at `[rsp + 1472]` into `hi` (temporary `t`). */
 // local
 function xaSimdGcmZreduce(acc: unknown, lo: unknown, hi: unknown, mid: unknown, t: unknown): unknown {
-  const a0 = xaSimdZsrldq(xaSimdZslldq(acc, t, mid, 8n), mid, mid, 8n);
+  const a0 = xaSimdEv(xaSimdEv(acc, 2n, 1n, 1n, 0n, t, 115n, 7n, mid, 8n), 2n, 1n, 1n, 0n, mid, 115n, 3n, mid, 8n);
   const a1 = xaSimdZclmulM(xaSimdZxor(xaSimdZxor(a0, lo, lo, t), hi, hi, mid), t, lo, 4n, 1472n, 0n);
   const a2 = xaSimdZclmulM(xaSimdZxor(xaSimdZpshufd(a1, lo, lo, 78n), lo, lo, t), t, lo, 4n, 1472n, 0n);
   return xaSimdZtern(xaSimdZpshufd(a2, lo, lo, 78n), hi, lo, t, 150n);
@@ -3149,7 +2932,7 @@ function xaSimdGcmZmulr(acc: unknown, dst: unknown, a: unknown, h: unknown, lo: 
  * zmm8, zmm4, zmm2, zmm0.
  */
 export function xaAeadGcmZhpowTo(acc: unknown, base: unknown): unknown {
-  const a0 = xaSimdZinsM(xaSimdZinsM(xaSimdZinsM(xaSimdZbcast(acc, 0n, 4n, 368n), 0n, 0n, 352n, 1n), 0n, 0n, 336n, 2n), 0n, 0n, 320n, 3n);
+  const a0 = xaSimdEvm(xaSimdEvm(xaSimdEvm(xaSimdZbcast(acc, 0n, 4n, 368n), 2n, 1n, 3n, 0n, 0n, 56n, 0n, 4n, 352n, 16n, 1n), 2n, 1n, 3n, 0n, 0n, 56n, 0n, 4n, 336n, 16n, 2n), 2n, 1n, 3n, 0n, 0n, 56n, 0n, 4n, 320n, 16n, 3n);
   const a1 = xaSimdGcmZmulr(xaSimdZbcast(a0, 1n, 4n, 368n), 2n, 0n, 1n, 3n, 5n, 6n);
   const a2 = xaSimdGcmZmulr(xaSimdGcmZmulr(xaSimdZshuf64(a1, 3n, 2n, 2n, 0n), 4n, 0n, 3n, 5n, 6n, 7n), 8n, 2n, 3n, 9n, 12n, 14n);
   const a3 = xaSimdGcmZmulr(xaSimdGcmZmulr(xaSimdZshuf64(a2, 15n, 8n, 8n, 0n), 1n, 8n, 15n, 3n, 5n, 6n), 7n, 4n, 15n, 9n, 12n, 14n);
@@ -3252,11 +3035,11 @@ function xaSimdZghashQ(acc: unknown, reg: unknown, qidx: unknown, first: unknown
 // local
 function xaSimdZghashFin(acc: unknown): unknown {
   const a0 = xaSimdZtern(acc, 14n, 8n, 9n, 150n);
-  const a1 = xaSimdZxor(xaSimdZxor(xaSimdZsrldq(xaSimdZslldq(a0, 12n, 14n, 8n), 14n, 14n, 8n), 8n, 8n, 12n), 9n, 9n, 14n);
+  const a1 = xaSimdZxor(xaSimdZxor(xaSimdEv(xaSimdEv(a0, 2n, 1n, 1n, 0n, 12n, 115n, 7n, 14n, 8n), 2n, 1n, 1n, 0n, 14n, 115n, 3n, 14n, 8n), 8n, 8n, 12n), 9n, 9n, 14n);
   const a2 = xaSimdZxor(xaSimdZpshufd(xaSimdEvm(a1, 2n, 1n, 3n, 0n, 8n, 68n, 12n, 4n, 1472n, 64n, 0n), 8n, 8n, 78n), 8n, 8n, 12n);
   const a3 = xaSimdZtern(xaSimdZpshufd(xaSimdEvm(a2, 2n, 1n, 3n, 0n, 8n, 68n, 12n, 4n, 1472n, 64n, 0n), 8n, 8n, 78n), 9n, 8n, 12n, 150n);
   const a4 = xaSimdVpxorq(xaSimdEv(a3, 2n, 1n, 3n, 1n, 0n, 59n, 9n, 12n, 1n), 1n, 9n, 9n, 12n);
-  return xaSimdVpxorq(xaSimdYext32x4(a4, 12n, 9n, 1n), 0n, 10n, 9n, 12n);
+  return xaSimdVpxorq(xaSimdEv(a4, 1n, 1n, 3n, 0n, 0n, 57n, 9n, 12n, 1n), 0n, 10n, 9n, 12n);
 }
 
 /** Emit AES rounds `r..nr` on `zmm0..zmm2` stitched with forward GHASH instruction list `g` (`k` insns/round). */
@@ -3281,7 +3064,7 @@ function xaSimdZrnd3Stitch(acc: unknown, r: unknown, nr: unknown, g: unknown, k:
 // local
 function xaSimdZtail11Core(acc: unknown, nr: unknown, lp: unknown, jp: unknown, preG: unknown): unknown {
   const a1 = xaSimdZ3(acc, 2n, 0n, 0n, 0n, 13n, 31n, -1n);
-  const a2 = xaSimdZaddd(xaSimdZbcast(xaSimdStoreU32s(a1, 0n, 256n, [3n, 0n, 0n, 0n]), 11n, 4n, 256n), 13n, 13n, 11n);
+  const a2 = xaSimdZaddd(xaSimdZbcast(xaAeadStoreU32s(a1, 0n, 256n, [3n, 0n, 0n, 0n]), 11n, 4n, 256n), 13n, 13n, 11n);
   const a3 = xaSimdZaddd(xaSimdZ3(xaSimdZaddd(xaSimdZ3(a2, 2n, 0n, 0n, 1n, 13n, 31n, -1n), 13n, 13n, 15n), 2n, 0n, 0n, 2n, 13n, 31n, -1n), 13n, 13n, 15n);
   const a4 = (
     (preG === null)
@@ -3291,7 +3074,7 @@ function xaSimdZtail11Core(acc: unknown, nr: unknown, lp: unknown, jp: unknown, 
         return xaSimdZrnd3Stitch(a3, 0n, nr, gl, al_div((al_len(gl) + nr), (nr + 1n)));
       })()
   );
-  const a5 = xaSimdYst64(xaSimdVpxorq(xaSimdYld64(a4, 4n, 6n, 0n), 1n, 12n, 0n, 4n), 2n, 0n, 12n);
+  const a5 = xaSimdEvm(xaSimdVpxorq(xaSimdEvm(a4, 1n, 2n, 1n, 1n, 0n, 111n, 4n, 6n, 0n, 32n, -1n), 1n, 12n, 0n, 4n), 1n, 2n, 1n, 1n, 0n, 127n, 12n, 2n, 0n, 32n, -1n);
   const a6 = xaSimdXst64(xaSimdVpxorq(xaSimdXld64(xaSimdEv(a5, 2n, 1n, 3n, 0n, 0n, 57n, 0n, 11n, 2n), 5n, 6n, 32n), 0n, 14n, 11n, 5n), 2n, 32n, 14n);
   const a7 = xaSimdZst(xaSimdZxor(xaSimdZld(a6, 6n, 6n, 48n), 1n, 1n, 6n), 2n, 48n, 1n);
   const a8 = xaAsm(
@@ -3303,7 +3086,7 @@ function xaSimdZtail11Core(acc: unknown, nr: unknown, lp: unknown, jp: unknown, 
     xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(a8, 1n, 4n, 12n), 0n, 5n, 14n), 2n, 6n, 1n), 2n, 7n, 2n),
     label((lp + "_zt11h"))
   );
-  const a10 = xaSimdEv(xaSimdEv(xaSimdYext32x4(xaSimdEv(xaSimdZxor(a9, 12n, 12n, 12n), 2n, 1n, 3n, 0n, 12n, 56n, 12n, 4n, 1n), 11n, 4n, 1n), 2n, 1n, 3n, 0n, 12n, 56n, 12n, 11n, 2n), 2n, 1n, 3n, 0n, 12n, 56n, 5n, 5n, 3n);
+  const a10 = xaSimdEv(xaSimdEv(xaSimdEv(xaSimdEv(xaSimdZxor(a9, 12n, 12n, 12n), 2n, 1n, 3n, 0n, 12n, 56n, 12n, 4n, 1n), 1n, 1n, 3n, 0n, 0n, 57n, 4n, 11n, 1n), 2n, 1n, 3n, 0n, 12n, 56n, 12n, 11n, 2n), 2n, 1n, 3n, 0n, 12n, 56n, 5n, 5n, 3n);
   const a11 = xaSimdZghashFin(xaSimdZghashQ(xaSimdZghashQ(xaSimdZghashQ(a10, 5n, 1n, true, nr, 2n), 6n, 2n, null, nr, 0n), 7n, 3n, null, nr, 0n));
   return xaAsm(a11, addRi(6n, 176n), addRi(2n, 176n), subRi(1n, 176n), jmp((jp + "_zt4")));
 }
@@ -3362,7 +3145,7 @@ function xaSimdKkLoad(acc: unknown, base: unknown, i: unknown): unknown {
   if ((i > 24n)) {
     return acc;
   } else {
-    return xaSimdKkLoad(xaSimdXldq(acc, i, base, (8n * i)), base, (i + 1n));
+    return xaSimdKkLoad(xaSimdEvm(acc, 0n, 2n, 1n, 1n, 0n, 126n, i, base, (8n * i), 8n, -1n), base, (i + 1n));
   }
 }
 
@@ -3372,7 +3155,7 @@ function xaSimdKkStore(acc: unknown, base: unknown, i: unknown): unknown {
   if ((i > 24n)) {
     return acc;
   } else {
-    return xaSimdKkStore(xaSimdXstq(acc, base, (8n * i), i), base, (i + 1n));
+    return xaSimdKkStore(xaSimdEvm(acc, 0n, 1n, 1n, 1n, 0n, 214n, i, base, (8n * i), 8n, -1n), base, (i + 1n));
   }
 }
 
@@ -3414,12 +3197,6 @@ function xaSimdKkThetaD(acc: unknown): unknown {
   return xaSimdXmov64(a4, 29n, 30n);
 }
 
-/** Register holding D[col] after xa-simd-kk-theta-d: D[0]=29, D[1]=25, D[2]=26, D[3]=27, D[4]=28. */
-// local
-function xaSimdKkDreg(lane: unknown): unknown {
-  return nth(al_mod(lane, 5n), [29n, 25n, 26n, 27n, 28n]);
-}
-
 /** Fused Theta-XOR + Rho + Pi: walk the 24-cycle in reverse, interleaving vpxorq(FP0/3) and vprolq(FP1/2). */
 // local
 function xaSimdKkRhopiLp(acc: unknown, cyc: unknown): unknown {
@@ -3428,7 +3205,7 @@ function xaSimdKkRhopiLp(acc: unknown, cyc: unknown): unknown {
   } else {
     const dst = head(cyc);
     const src = head(tail(cyc));
-    const a0 = xaSimdXxorq(acc, 31n, src, xaSimdKkDreg(src));
+    const a0 = xaSimdXxorq(acc, 31n, src, nth(al_mod(src, 5n), [29n, 25n, 26n, 27n, 28n]));
     return xaSimdKkRhopiLp(xaSimdXprolq(a0, dst, 31n, xaPqKkRho(src)), tail(cyc));
   }
 }
@@ -3499,15 +3276,12 @@ function xaSimdKkChi(acc: unknown, y: unknown, rcReg: unknown): unknown {
     const a0 = xaSimdXmov64(xaSimdXmov64(acc, 30n, r0), 31n, r1);
     const a1 = xaSimdYtern(xaSimdYtern(xaSimdYtern(a0, 0n, r0, r1, r2, 210n), 0n, r1, r2, r3, 210n), 0n, r2, r3, r4, 210n);
     const a2 = xaSimdYtern(xaSimdYtern(a1, 0n, r3, r4, 30n, 210n), 0n, r4, 30n, 31n, 210n);
-    const a3 = ((y === 0n) ? xaSimdKkChiSeed(xaAsm(xaSimdXxorq(xaSimdXldq(a2, 30n, rcReg, 0n), 0n, 0n, 30n), addRi(rcReg, 8n)), 0n) : ((y === 2n) ? xaSimdKkChiFold(a2, 0n, 5n, 10n) : ((y === 4n) ? xaSimdKkChiFold(a2, 0n, 15n, 20n) : a2)));
+    const a3 = ((y === 0n) ? xaSimdKkChiSeed(xaAsm(
+      xaSimdXxorq(xaSimdEvm(a2, 0n, 2n, 1n, 1n, 0n, 126n, 30n, rcReg, 0n, 8n, -1n), 0n, 0n, 30n),
+      addRi(rcReg, 8n)
+    ), 0n) : ((y === 2n) ? xaSimdKkChiFold(a2, 0n, 5n, 10n) : ((y === 4n) ? xaSimdKkChiFold(a2, 0n, 15n, 20n) : a2)));
     return xaSimdKkChi(a3, (y + 1n), rcReg);
   }
-}
-
-/** Emit one AVX-512VL Keccak-f[1600] round assuming C[0..4] are already in xmm25..29; leaves next C[0..4] in xmm25..29. */
-// local
-function xaSimdKkRound(acc: unknown, rcReg: unknown): unknown {
-  return xaSimdKkChi(xaSimdKkRhopi(xaSimdKkThetaD(acc)), 0n, rcReg);
 }
 
 /** Emit `rt_keccak1x_avx512(rdi = stp, rsi = rcp) -> rax = 1`: 24-round in-register AVX-512VL Keccak-f[1600]. */
@@ -3518,7 +3292,11 @@ function xaRtKeccak1xAvx512Onto(acc: unknown): unknown {
     movRi(1n, 24n),
     label(".Lkk1z_rnd")
   );
-  const a1 = xaAsm(xaSimdKkRound(a0, 6n), subRi(1n, 1n), jcc("ne", ".Lkk1z_rnd"));
+  const a1 = xaAsm(
+    xaSimdKkChi(xaSimdKkRhopi(xaSimdKkThetaD(a0)), 0n, 6n),
+    subRi(1n, 1n),
+    jcc("ne", ".Lkk1z_rnd")
+  );
   const a2 = xaSimdKkWipe(xaSimdKkStore(a1, 7n, 0n), 0n);
   return xaAsm(a2, movRi(0n, 1n), ret());
 }
@@ -3530,7 +3308,7 @@ function xaSimdKkXorLanes(acc: unknown, hi: unknown, lo: unknown): unknown {
     return acc;
   } else {
     const tmp = (((hi & 1n) === 0n) ? 30n : 31n);
-    return xaSimdKkXorLanes(xaSimdXxorq(xaSimdXldq(acc, tmp, 6n, (8n * hi)), hi, hi, tmp), (hi - 1n), lo);
+    return xaSimdKkXorLanes(xaSimdXxorq(xaSimdEvm(acc, 0n, 2n, 1n, 1n, 0n, 126n, tmp, 6n, (8n * hi), 8n, -1n), hi, hi, tmp), (hi - 1n), lo);
   }
 }
 
@@ -3585,7 +3363,7 @@ function xaRtKeccak1xAbsorbAvx512Onto(acc: unknown): unknown {
     label(".Lkkab_rnd")
   );
   const a7 = xaAsm(
-    xaSimdKkRound(xaSimdKkRound(a6, 9n), 9n),
+    xaSimdKkChi(xaSimdKkRhopi(xaSimdKkThetaD(xaSimdKkChi(xaSimdKkRhopi(xaSimdKkThetaD(a6)), 0n, 9n))), 0n, 9n),
     subRi(10n, 1n),
     jcc("ne", ".Lkkab_rnd"),
     subRi(2n, 1n),
@@ -3711,34 +3489,38 @@ function xaRtArgon2Avx512Onto(acc: unknown): unknown {
   const a5 = xaAsm(xaSimdA2zXpose(a4, 0n), cmpRi(1n, 0n), jcc("ne", ".La2z_xor"));
   const a6 = xaAsm(xaSimdA2zStore(a5, 0n, null), jmp(".La2z_wipe"), label(".La2z_xor"));
   const a7 = xaAsm(xaSimdA2zStore(a6, 0n, true), label(".La2z_wipe"));
-  const a8 = xaSimdZeroHiZmms(xaSimdVzeroall(xaSimdWipe64(xaSimdXxorq(a7, 0n, 0n, 0n), 0n, 16n)), 16n, 19n);
+  const a8 = xaSimdZeroHiZmms(xaAeadVzeroall(xaSimdWipe64(xaSimdXxorq(a7, 0n, 0n, 0n), 0n, 16n)), 16n, 19n);
   return xaAsm(a8, addRi(4n, 1032n), movRi(0n, 1n), ret(), label(".La2z_zero"), xorRr(0n, 0n), ret());
-}
-
-/** Compact 3-byte VEX.128/256 helpers for the non-AVX-512 AVX2 Argon2 fallback leaf (zero EVEX bytes). */
-// local
-function xaSimdVxp(l: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, reg: unknown, rm: unknown): unknown {
-  return [
-    196n,
-    (((reg < 8n) ? 128n : 0n) + 64n + ((rm < 8n) ? 32n : 0n) + mm),
-    ((w * 128n) + ((15n - v) * 8n) + (l * 4n) + pp)
-  ];
 }
 
 // local
 function xaSimdVx(acc: unknown, l: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, append(
-    xaSimdVxp(l, pp, mm, w, v, reg, rm),
-    cons(opc, cons(xaMdModrm(reg, rm), ((imm < 0n) ? null : [imm])))
-  ));
+  return xaAeadEmitBytes(
+    acc,
+    append(
+      [
+        196n,
+        (((reg < 8n) ? 128n : 0n) + 64n + ((rm < 8n) ? 32n : 0n) + mm),
+        ((w * 128n) + ((15n - v) * 8n) + (l * 4n) + pp)
+      ],
+      cons(opc, cons(xaMdModrm(reg, rm), ((imm < 0n) ? null : [imm])))
+    )
+  );
 }
 
 // local
 function xaSimdVxm(acc: unknown, l: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, base: unknown, disp: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, append(
-    xaSimdVxp(l, pp, mm, w, v, reg, base),
-    cons(opc, append(xaSimdMemop(reg, base, disp), ((imm < 0n) ? null : [imm])))
-  ));
+  return xaAeadEmitBytes(
+    acc,
+    append(
+      [
+        196n,
+        (((reg < 8n) ? 128n : 0n) + 64n + ((base < 8n) ? 32n : 0n) + mm),
+        ((w * 128n) + ((15n - v) * 8n) + (l * 4n) + pp)
+      ],
+      cons(opc, append(xaSimdMemopn(reg, base, disp, 1n), ((imm < 0n) ? null : [imm])))
+    )
+  );
 }
 
 // local
@@ -3762,23 +3544,8 @@ function xaSimdVyXorm(acc: unknown, dst: unknown, a: unknown, base: unknown, dis
 }
 
 // local
-function xaSimdVyMulq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdVx(acc, 1n, 1n, 1n, 0n, a, 244n, dst, b, -1n);
-}
-
-// local
 function xaSimdVyAddq(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
   return xaSimdVx(acc, 1n, 1n, 1n, 0n, a, 212n, dst, b, -1n);
-}
-
-// local
-function xaSimdVyShufd(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
-  return xaSimdVx(acc, 1n, 1n, 1n, 0n, 0n, 112n, dst, src, imm);
-}
-
-// local
-function xaSimdVyShufb(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
-  return xaSimdVx(acc, 1n, 1n, 2n, 0n, a, 0n, dst, b, -1n);
 }
 
 // local
@@ -3814,7 +3581,7 @@ function xaSimdVyExt128m(acc: unknown, base: unknown, disp: unknown, src: unknow
 /** Interleaved 2-row/2-col AVX2 GB over (a0..d0) and (a1..d1), temps ymm8/ymm9, masks ymm14 (ROR24) & ymm15 (ROR16). */
 // local
 function xaSimdA2yAdd2(acc: unknown, a0: unknown, b0: unknown, a1: unknown, b1: unknown): unknown {
-  const a = xaSimdVyMulq(xaSimdVyMulq(acc, 8n, a0, b0), 9n, a1, b1);
+  const a = xaSimdVx(xaSimdVx(acc, 1n, 1n, 1n, 0n, a0, 244n, 8n, b0, -1n), 1n, 1n, 1n, 0n, a1, 244n, 9n, b1, -1n);
   const a_2 = xaSimdVyAddq(xaSimdVyAddq(a, a0, a0, b0), a1, a1, b1);
   const a_3 = xaSimdVyAddq(xaSimdVyAddq(a_2, 8n, 8n, 8n), 9n, 9n, 9n);
   return xaSimdVyAddq(xaSimdVyAddq(a_3, a0, a0, 8n), a1, a1, 9n);
@@ -3823,11 +3590,11 @@ function xaSimdA2yAdd2(acc: unknown, a0: unknown, b0: unknown, a1: unknown, b1: 
 // local
 function xaSimdA2yGb2(acc: unknown, a0: unknown, b0: unknown, c0: unknown, d0: unknown, a1: unknown, b1: unknown, c1: unknown, d1: unknown): unknown {
   const a = xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(acc, a0, b0, a1, b1), d0, d0, a0), d1, d1, a1);
-  const a_2 = xaSimdVyShufd(xaSimdVyShufd(a, d0, d0, 177n), d1, d1, 177n);
+  const a_2 = xaSimdVx(xaSimdVx(a, 1n, 1n, 1n, 0n, 0n, 112n, d0, d0, 177n), 1n, 1n, 1n, 0n, 0n, 112n, d1, d1, 177n);
   const a_3 = xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(a_2, c0, d0, c1, d1), b0, b0, c0), b1, b1, c1);
-  const a_4 = xaSimdVyShufb(xaSimdVyShufb(a_3, b0, b0, 14n), b1, b1, 14n);
+  const a_4 = xaSimdVx(xaSimdVx(a_3, 1n, 1n, 2n, 0n, b0, 0n, b0, 14n, -1n), 1n, 1n, 2n, 0n, b1, 0n, b1, 14n, -1n);
   const a_5 = xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(a_4, a0, b0, a1, b1), d0, d0, a0), d1, d1, a1);
-  const a_6 = xaSimdVyShufb(xaSimdVyShufb(a_5, d0, d0, 15n), d1, d1, 15n);
+  const a_6 = xaSimdVx(xaSimdVx(a_5, 1n, 1n, 2n, 0n, d0, 0n, d0, 15n, -1n), 1n, 1n, 2n, 0n, d1, 0n, d1, 15n, -1n);
   const a_7 = xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(a_6, c0, d0, c1, d1), b0, b0, c0), b1, b1, c1);
   const a_8 = xaSimdVySrlq(xaSimdVySrlq(a_7, 8n, b0, 63n), 9n, b1, 63n);
   const a_9 = xaSimdVyAddq(xaSimdVyAddq(a_8, b0, b0, b0), b1, b1, b1);
@@ -3931,13 +3698,23 @@ function xaRtArgon2Avx2Onto(acc: unknown): unknown {
     jcc("e", ".La2y_zero"),
     subRi(4n, 2120n)
   );
-  const a1 = xaSimdVyLd(xaSimdVyLd(xaSimdStoreU32s(xaSimdStoreU32s(a0, 0n, 2048n, [100992003n, 33619975n, 235736075n, 168364047n, 100992003n, 33619975n, 235736075n, 168364047n]), 0n, 2080n, [84148994n, 16779014n, 218893066n, 151523086n, 84148994n, 16779014n, 218893066n, 151523086n]), 14n, 4n, 2048n), 15n, 4n, 2080n);
+  const a1 = xaSimdVyLd(xaSimdVyLd(xaAeadStoreU32s(
+    xaAeadStoreU32s(
+      a0,
+      0n,
+      2048n,
+      [100992003n, 33619975n, 235736075n, 168364047n, 100992003n, 33619975n, 235736075n, 168364047n]
+    ),
+    0n,
+    2080n,
+    [84148994n, 16779014n, 218893066n, 151523086n, 84148994n, 16779014n, 218893066n, 151523086n]
+  ), 14n, 4n, 2048n), 15n, 4n, 2080n);
   const a2 = xaSimdA2yColsLp(xaSimdA2yRowsLp(xaSimdA2yLoadLp(a1, 0n), 0n), 0n);
   const a3 = xaAsm(a2, cmpRi(1n, 0n), jcc("ne", ".La2y_stx"));
   const a4 = xaAsm(xaSimdA2yStoreLp(a3, 0n, null), jmp(".La2y_wipe"), label(".La2y_stx"));
   const a5 = xaAsm(xaSimdA2yStoreLp(a4, 0n, true), label(".La2y_wipe"), vpxorYyy(0n, 0n, 0n));
   return xaAsm(
-    xaSimdVzeroall(xaSimdVyWipe(a5, 0n, 66n)),
+    xaAeadVzeroall(xaSimdVyWipe(a5, 0n, 66n)),
     addRi(4n, 2120n),
     movRi(0n, 1n),
     ret(),
@@ -4016,9 +3793,9 @@ function xaSimdAes128Expand(acc: unknown, base: unknown, disp: unknown): unknown
 // local
 function xaSimdEnc1NrLp(acc: unknown, blk: unknown, off: unknown, last: unknown): unknown {
   if ((off === last)) {
-    return xaSimdAesenclast(xaAsm(acc, movdquXm(15n, 4n, last)), blk, 15n);
+    return xaAeadAesenclast(xaAsm(acc, movdquXm(15n, 4n, last)), blk, 15n);
   } else {
-    return xaSimdEnc1NrLp(xaSimdAesenc(xaAsm(acc, movdquXm(15n, 4n, off)), blk, 15n), blk, (off + 16n), last);
+    return xaSimdEnc1NrLp(xaAeadAesenc(xaAsm(acc, movdquXm(15n, 4n, off)), blk, 15n), blk, (off + 16n), last);
   }
 }
 
@@ -4032,9 +3809,9 @@ function xaSimdEnc1Nr(acc: unknown, blk: unknown, nr: unknown): unknown {
 // local
 function xaSimdDec1NrLp(acc: unknown, blk: unknown, off: unknown): unknown {
   if ((off === 0n)) {
-    return xaSimdAesdeclast(xaAsm(acc, movdquXm(15n, 4n, 0n)), blk, 15n);
+    return xaAeadSse38(xaAsm(acc, movdquXm(15n, 4n, 0n)), 223n, blk, 15n);
   } else {
-    return xaSimdDec1NrLp(xaSimdAesdec(xaSimdAesimc(xaAsm(acc, movdquXm(15n, 4n, off)), 15n, 15n), blk, 15n), blk, (off - 16n));
+    return xaSimdDec1NrLp(xaAeadSse38(xaAeadSse38(xaAsm(acc, movdquXm(15n, 4n, off)), 219n, 15n, 15n), 222n, blk, 15n), blk, (off - 16n));
   }
 }
 
@@ -4050,12 +3827,12 @@ function xaSimdDec1Nr(acc: unknown, blk: unknown, nr: unknown): unknown {
 function xaSimdEnc4NrLp(acc: unknown, off: unknown, last: unknown): unknown {
   if ((off === last)) {
     const a0 = xaAsm(acc, movdquXm(15n, 4n, last));
-    const a1 = xaSimdAesenclast(xaSimdAesenclast(a0, 0n, 15n), 1n, 15n);
-    return xaSimdAesenclast(xaSimdAesenclast(a1, 2n, 15n), 3n, 15n);
+    const a1 = xaAeadAesenclast(xaAeadAesenclast(a0, 0n, 15n), 1n, 15n);
+    return xaAeadAesenclast(xaAeadAesenclast(a1, 2n, 15n), 3n, 15n);
   } else {
     const a0 = xaAsm(acc, movdquXm(15n, 4n, off));
-    const a1 = xaSimdAesenc(xaSimdAesenc(a0, 0n, 15n), 1n, 15n);
-    return xaSimdEnc4NrLp(xaSimdAesenc(xaSimdAesenc(a1, 2n, 15n), 3n, 15n), (off + 16n), last);
+    const a1 = xaAeadAesenc(xaAeadAesenc(a0, 0n, 15n), 1n, 15n);
+    return xaSimdEnc4NrLp(xaAeadAesenc(xaAeadAesenc(a1, 2n, 15n), 3n, 15n), (off + 16n), last);
   }
 }
 
@@ -4146,7 +3923,17 @@ function xaRtAeadAes128CbcmacOnto(acc: unknown): unknown {
 // local
 function xaRtAeadAes128CtrOnto(acc: unknown): unknown {
   const a0 = xaAsm(acc, label("rt_aead_aes128_ctr_hw"), subRi(4n, 248n), movRr(8n, 7n), movRm(6n, 8n, 0n));
-  const a1 = xaSimdStoreU32s(xaSimdStoreU32s(xaSimdAes128Expand(a0, 6n, 0n), 0n, 192n, [202182159n, 134810123n, 67438087n, 66051n]), 0n, 208n, [1n, 0n, 0n, 0n]);
+  const a1 = xaAeadStoreU32s(
+    xaAeadStoreU32s(
+      xaSimdAes128Expand(a0, 6n, 0n),
+      0n,
+      192n,
+      [202182159n, 134810123n, 67438087n, 66051n]
+    ),
+    0n,
+    208n,
+    [1n, 0n, 0n, 0n]
+  );
   const a2 = xaAsm(
     a1,
     movdquXm(6n, 4n, 192n),
@@ -4229,33 +4016,762 @@ function xaRtAeadAes128CtrOnto(acc: unknown): unknown {
   return xaAsm(xaSimdZeroXmms(xaSimdWipe16(a9, 0n, 15n), 0n), addRi(4n, 248n), xorRr(0n, 0n), ret());
 }
 
-/** True when any AES block-mode builtin in `xa_air_rt_w1_data_sha1.aln` is present in `rt-names`. */
+/** True when any AES block-mode or SIMD ChaCha20 builtin is present in `rt-names`. */
 export function xaRtAeadSimdNeededP(rtNames: unknown): unknown {
-  return (
-    al_bool((!(xaSbHasP("rt_b_bytes_aes256_ecb_block", rtNames) === null))) ||
-    (
-      al_bool((!(xaSbHasP("rt_b_bytes_aes128_ecb_decrypt_block", rtNames) === null))) ||
-      (
-        al_bool((!(xaSbHasP("rt_b_bytes_aes256_ecb_decrypt_block", rtNames) === null))) ||
-        (
-          al_bool((!(xaSbHasP("rt_b_bytes_aes128_cbc_mac", rtNames) === null))) ||
-          (
-            al_bool((!(xaSbHasP("rt_b_bytes_aes128_ctr32be", rtNames) === null))) ||
-            (
-              al_bool((!(xaSbHasP("rt_b_secret_slot_quic_1rtt_seal_into", rtNames) === null))) ||
-              (
-                al_bool((!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_seal_into", rtNames) === null))) ||
-                (
-                  al_bool((!(xaSbHasP("rt_b_secret_slot_quic_1rtt_open_into", rtNames) === null))) ||
-                  al_bool((!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_open_into", rtNames) === null)))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaAeadAnyRtP(
+    [
+      "rt_b_bytes_aes256_ecb_block",
+      "rt_b_bytes_aes128_ecb_decrypt_block",
+      "rt_b_bytes_aes256_ecb_decrypt_block",
+      "rt_b_bytes_aes128_cbc_mac",
+      "rt_b_bytes_aes128_ctr32be",
+      "rt_b_bytes_chacha20_block",
+      "rt_b_bytes_chacha20_xor",
+      "rt_zc_chacha20_block_raw",
+      "rt_zc_chacha20_hp_mask_raw",
+      "rt_zc_chacha20_xor_raw",
+      "rt_b_secret_slot_quic_1rtt_seal_into",
+      "rt_fbip_secret_slot_quic_1rtt_seal_into",
+      "rt_b_secret_slot_quic_1rtt_open_into",
+      "rt_fbip_secret_slot_quic_1rtt_open_into"
+    ],
+    rtNames
   );
+}
+
+/** Legacy SSE2 `movq xmm, r64` (`66 REX.W 0F 6E /r`). */
+// local
+function xaSimdSseMovqXr(acc: unknown, x: unknown, gpr: unknown): unknown {
+  return xaAeadEmitBytes(
+    acc,
+    [102n, (72n + ((x >= 8n) ? 4n : 0n) + ((gpr >= 8n) ? 1n : 0n)), 15n, 110n, xaMdModrm(x, gpr)]
+  );
+}
+
+/** Legacy SSE2 `pslld`/`psrld xmm, imm8` (`ext`: 6 left, 2 right). */
+// local
+function xaSimdPshd(acc: unknown, ext: unknown, dst: unknown, imm: unknown): unknown {
+  const rx = (64n + ((0n >= 8n) ? 4n : 0n) + ((dst >= 8n) ? 1n : 0n));
+  return xaAeadEmitBytes(
+    acc,
+    append(((rx === 64n) ? [102n, 15n] : [102n, rx, 15n]), [114n, xaMdModrm(ext, dst), imm])
+  );
+}
+
+/** Materialize four 32-bit constants `(w0 w1 w2 w3)` into `xmm` via `tmp_x` (EVEX.128 when `v512`, else SSE2). */
+// local
+function xaSimdCcConst4(acc: unknown, x: unknown, tmpX: unknown, w0: unknown, w1: unknown, w2: unknown, w3: unknown, v512: unknown): unknown {
+  const a0 = xaAsm(acc, movRi(2n, w1), shlRi(2n, 32n), movRi(0n, w0), orRr(0n, 2n));
+  const a1 = (al_truthy(v512) ? xaSimdVmovqXr(a0, x, 0n) : xaSimdSseMovqXr(a0, x, 0n));
+  const a2 = xaAsm(a1, movRi(2n, w3), shlRi(2n, 32n), movRi(0n, w2), orRr(0n, 2n));
+  const a3 = (al_truthy(v512) ? xaSimdVmovqXr(a2, tmpX, 0n) : xaSimdSseMovqXr(a2, tmpX, 0n));
+  if (al_truthy(v512)) {
+    return xaSimdEv(a3, 0n, 1n, 1n, 1n, x, 108n, x, tmpX, -1n);
+  } else {
+    return xaSimdPunpcklqdq(a3, x, tmpX);
+  }
+}
+
+/**
+ * Build ChaCha20 initial 4x4 state in `xmm4..xmm7` from `ctx` in `rdi` (`key(+0), nonce(+8), ctr(+16)`).
+ * Strictly reads 12 bytes from `nonce` (`[r9+0..11]`). Preserves `rdi`; clobbers `rax, rcx, rdx, r8, r9, xmm0`.
+ */
+// local
+function xaSimdCcInitRows(acc: unknown, v512: unknown): unknown {
+  const a0 = xaSimdCcConst4(acc, 4n, 0n, 1634760805n, 857760878n, 2036477234n, 1797285236n, v512);
+  const a1 = xaAsm(a0, movRm(8n, 7n, 0n), movRm(9n, 7n, 8n));
+  const a2 = (
+    al_truthy(v512)
+      ? xaSimdXld64(xaSimdXld64(a1, 5n, 8n, 0n), 6n, 8n, 16n)
+      : xaAsm(a1, movdquXm(5n, 8n, 0n), movdquXm(6n, 8n, 16n))
+  );
+  const a3 = xaAsm(
+    a2,
+    movRm32(0n, 7n, 16n),
+    movRm32(2n, 9n, 0n),
+    shlRi(2n, 32n),
+    orRr(0n, 2n),
+    movRm(1n, 9n, 4n)
+  );
+  if (al_truthy(v512)) {
+    return xaSimdEv(xaSimdVmovqXr(xaSimdVmovqXr(a3, 7n, 0n), 0n, 1n), 0n, 1n, 1n, 1n, 7n, 108n, 7n, 0n, -1n);
+  } else {
+    return xaSimdPunpcklqdq(xaSimdSseMovqXr(xaSimdSseMovqXr(a3, 7n, 0n), 0n, 1n), 7n, 0n);
+  }
+}
+
+/** EVEX 4-wide ChaCha20 quarter-round row step on regs `0..3` (`ll` = 0: XMM 1-block, 2: ZMM 4-block). */
+// local
+function xaSimdCcQstepLl(acc: unknown, ll: unknown): unknown {
+  const a0 = xaSimdEv(xaSimdEv(xaSimdEv(acc, ll, 1n, 1n, 0n, 0n, 254n, 0n, 1n, -1n), ll, 1n, 1n, 0n, 3n, 239n, 3n, 0n, -1n), ll, 1n, 1n, 0n, 3n, 114n, 1n, 3n, 16n);
+  const a1 = xaSimdEv(xaSimdEv(xaSimdEv(a0, ll, 1n, 1n, 0n, 2n, 254n, 2n, 3n, -1n), ll, 1n, 1n, 0n, 1n, 239n, 1n, 2n, -1n), ll, 1n, 1n, 0n, 1n, 114n, 1n, 1n, 12n);
+  const a2 = xaSimdEv(xaSimdEv(xaSimdEv(a1, ll, 1n, 1n, 0n, 0n, 254n, 0n, 1n, -1n), ll, 1n, 1n, 0n, 3n, 239n, 3n, 0n, -1n), ll, 1n, 1n, 0n, 3n, 114n, 1n, 3n, 8n);
+  return xaSimdEv(xaSimdEv(xaSimdEv(a2, ll, 1n, 1n, 0n, 2n, 254n, 2n, 3n, -1n), ll, 1n, 1n, 0n, 1n, 239n, 1n, 2n, -1n), ll, 1n, 1n, 0n, 1n, 114n, 1n, 1n, 7n);
+}
+
+/** One EVEX horizontal ChaCha20 double-round on regs `0..3` (`ll` = 0 XMM, 2 ZMM). */
+// local
+function xaSimdCcDroundLl(acc: unknown, ll: unknown): unknown {
+  const a0 = xaSimdCcQstepLl(acc, ll);
+  const a1 = xaSimdEv(xaSimdEv(xaSimdEv(a0, ll, 1n, 1n, 0n, 0n, 112n, 1n, 1n, 57n), ll, 1n, 1n, 0n, 0n, 112n, 2n, 2n, 78n), ll, 1n, 1n, 0n, 0n, 112n, 3n, 3n, 147n);
+  const a2 = xaSimdCcQstepLl(a1, ll);
+  return xaSimdEv(xaSimdEv(xaSimdEv(a2, ll, 1n, 1n, 0n, 0n, 112n, 1n, 1n, 147n), ll, 1n, 1n, 0n, 0n, 112n, 2n, 2n, 78n), ll, 1n, 1n, 0n, 0n, 112n, 3n, 3n, 57n);
+}
+
+/** Legacy SSE2 `xmm <<<= n` via temp `xmm10` (`pslld` + `psrld` + `por`). */
+// local
+function xaSimdCc1sRot(acc: unknown, x: unknown, n: unknown): unknown {
+  return xaAeadPor(
+    xaSimdPshd(xaSimdPshd(xaAsm(acc, movdqaXx(10n, x)), 6n, x, n), 2n, 10n, (32n - n)),
+    x,
+    10n
+  );
+}
+
+/**
+ * One legacy SSSE3 (`ssse3-p = t`) or pure SSE2 (`ssse3-p = nil`) 4-wide ChaCha20 quarter-round row step on
+ * `xmm0..xmm3` (`xmm8`=rot16, `xmm9`=rot8 when `ssse3-p`; `xmm10`=tmp).
+ */
+// local
+function xaSimdCc1sQstep(acc: unknown, ssse3P: unknown): unknown {
+  const a0 = (() => {
+    const t0 = xaAsm(xaSimdPaddd(acc, 0n, 1n), pxorXx(3n, 0n));
+    if (al_truthy(ssse3P)) {
+      return xaAsm(t0, pshufbXx(3n, 8n));
+    } else {
+      return xaSimdCc1sRot(t0, 3n, 16n);
+    }
+  })();
+  const a1 = xaSimdCc1sRot(xaAsm(xaSimdPaddd(a0, 2n, 3n), pxorXx(1n, 2n)), 1n, 12n);
+  const a2 = (() => {
+    const t2 = xaAsm(xaSimdPaddd(a1, 0n, 1n), pxorXx(3n, 0n));
+    if (al_truthy(ssse3P)) {
+      return xaAsm(t2, pshufbXx(3n, 9n));
+    } else {
+      return xaSimdCc1sRot(t2, 3n, 8n);
+    }
+  })();
+  return xaSimdCc1sRot(xaAsm(xaSimdPaddd(a2, 2n, 3n), pxorXx(1n, 2n)), 1n, 7n);
+}
+
+/** Zero `xmm(i..end)` via EVEX.128 `vpxord` (`v512`) or legacy SSE2 `pxor`. */
+// local
+function xaSimdZeroCcXmms(acc: unknown, i: unknown, end: unknown, v512: unknown): unknown {
+  if ((i > end)) {
+    return acc;
+  } else {
+    return xaSimdZeroCcXmms((al_truthy(v512) ? xaSimdEv(acc, 0n, 1n, 1n, 0n, i, 239n, i, i, -1n) : xaAsm(acc, pxorXx(i, i))), (i + 1n), end, v512);
+  }
+}
+
+/**
+ * Run 10 double-rounds on `xmm4..7` -> `xmm0..3` (with feed-forward), using `r8` as loop counter (label `lbl`).
+ * `mode` selects EVEX.128 (`'v512`), SSSE3 `pshufb` (`'ssse3`), or pure SSE2 shifts (`'sse2`).
+ */
+// local
+function xaSimdCc1Run(acc: unknown, lbl: unknown, mode: unknown): unknown {
+  if (al_eq(mode, sym("v512"))) {
+    const a0 = xaAsm(
+      xaSimdXmov64(xaSimdXmov64(xaSimdXmov64(xaSimdXmov64(acc, 0n, 4n), 1n, 5n), 2n, 6n), 3n, 7n),
+      movRi(8n, 10n),
+      label(lbl)
+    );
+    const a1 = xaAsm(xaSimdCcDroundLl(a0, 0n), subRi(8n, 1n), jcc("ne", lbl));
+    return xaSimdEv(xaSimdEv(xaSimdEv(xaSimdEv(a1, 0n, 1n, 1n, 0n, 0n, 254n, 0n, 4n, -1n), 0n, 1n, 1n, 0n, 1n, 254n, 1n, 5n, -1n), 0n, 1n, 1n, 0n, 2n, 254n, 2n, 6n, -1n), 0n, 1n, 1n, 0n, 3n, 254n, 3n, 7n, -1n);
+  } else {
+    const ss3 = al_eq(mode, sym("ssse3"));
+    const a0 = xaAsm(
+      acc,
+      movdqaXx(0n, 4n),
+      movdqaXx(1n, 5n),
+      movdqaXx(2n, 6n),
+      movdqaXx(3n, 7n),
+      movRi(8n, 10n),
+      label(lbl)
+    );
+    const a1 = xaAsm(
+      xaSimdCc1sQstep(xaAsm(
+        xaSimdCc1sQstep(a0, ss3),
+        pshufdXxi(1n, 1n, 57n),
+        pshufdXxi(2n, 2n, 78n),
+        pshufdXxi(3n, 3n, 147n)
+      ), ss3),
+      pshufdXxi(1n, 1n, 147n),
+      pshufdXxi(2n, 2n, 78n),
+      pshufdXxi(3n, 3n, 57n),
+      subRi(8n, 1n),
+      jcc("ne", lbl)
+    );
+    return xaSimdPaddd(xaSimdPaddd(xaSimdPaddd(xaSimdPaddd(a1, 0n, 4n), 1n, 5n), 2n, 6n), 3n, 7n);
+  }
+}
+
+/**
+ * Emit `rt_aead_chacha20_block_hw(rdi = ctx {key, nonce, ctr_u32, out64, hw_flags}) -> rax = 1`.
+ * 100% frameless, zero callee-saved pushes, AVX-512VL `vprold`, SSSE3 `pshufb` (bit 5), and pure SSE2 fallback, full scrub.
+ */
+// local
+function xaRtAeadChacha20BlockOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label("rt_aead_chacha20_block_hw"),
+    movRm(10n, 7n, 32n),
+    movRm(11n, 7n, 24n),
+    testRi(10n, 16n),
+    jcc("e", ".Lccb_sse")
+  );
+  const a1 = xaSimdCc1Run(xaSimdCcInitRows(a0, true), ".Lccb_vr", sym("v512"));
+  const a2 = xaSimdZeroCcXmms(xaSimdXst64(xaSimdXst64(xaSimdXst64(xaSimdXst64(a1, 11n, 0n, 0n), 11n, 16n, 1n), 11n, 32n, 2n), 11n, 48n, 3n), 0n, 7n, true);
+  const a3 = xaAsm(
+    xaSimdVzeroupper(xaAsm(
+      a2,
+      xorRr(0n, 0n),
+      xorRr(1n, 1n),
+      xorRr(2n, 2n),
+      movRi(0n, 1n),
+      ret(),
+      label(".Lccb_sse"),
+      testRi(10n, 4n),
+      jcc("e", ".Lccb_sse_go")
+    )),
+    label(".Lccb_sse_go")
+  );
+  const a4 = xaAsm(xaSimdCcInitRows(a3, null), testRi(10n, 32n), jcc("e", ".Lccb_sse2"));
+  const a5 = xaSimdCcConst4(xaSimdCcConst4(a4, 8n, 0n, 16777986n, 84150022n, 151522058n, 218894094n, null), 9n, 0n, 33619971n, 100992007n, 168364043n, 235736079n, null);
+  const a6 = xaAsm(xaSimdCc1Run(a5, ".Lccb_sr", sym("ssse3")), jmp(".Lccb_sst"), label(".Lccb_sse2"));
+  const a7 = xaAsm(
+    xaSimdCc1Run(a6, ".Lccb_s2r", sym("sse2")),
+    label(".Lccb_sst"),
+    movdquMx(11n, 0n, 0n),
+    movdquMx(11n, 16n, 1n),
+    movdquMx(11n, 32n, 2n),
+    movdquMx(11n, 48n, 3n)
+  );
+  return xaAsm(
+    xaSimdZeroCcXmms(a7, 0n, 10n, null),
+    xorRr(0n, 0n),
+    xorRr(1n, 1n),
+    xorRr(2n, 2n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/**
+ * XOR `rcx` (1..max-b-1) tail bytes at `[rsi]` with keystream at `[rsp + ks]` into `[rdi]` (8 then 1 B).
+ * Explicit `cmp r8` upper bounds allow `--ct-leaf` to prove exact in-frame stack reads without widening.
+ */
+// local
+function xaSimdCcTailXor(acc: unknown, p: unknown, ks: unknown, maxB: unknown, done: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    xorRr(8n, 8n),
+    label((p + "_8")),
+    cmpRi(1n, 8n),
+    jcc("b", (p + "_1")),
+    cmpRi(8n, (maxB - 8n)),
+    jcc("a", (p + "_1")),
+    movRr(9n, 4n),
+    addRr(9n, 8n),
+    movRm(10n, 6n, 0n)
+  );
+  return xaAsm(
+    xaSimdXorqM(a0, 10n, 9n, ks),
+    movMr(7n, 0n, 10n),
+    addRi(6n, 8n),
+    addRi(7n, 8n),
+    addRi(8n, 8n),
+    subRi(1n, 8n),
+    jmp((p + "_8")),
+    label((p + "_1")),
+    cmpRi(1n, 0n),
+    jcc("e", done),
+    label((p + "_1l")),
+    cmpRi(8n, (maxB - 1n)),
+    jcc("a", done),
+    movzxRm8(10n, 6n, 0n),
+    movRr(9n, 4n),
+    addRr(9n, 8n),
+    movzxRm8(2n, 9n, ks),
+    xorRr(10n, 2n),
+    movMr8(7n, 0n, 10n),
+    addRi(6n, 1n),
+    addRi(7n, 1n),
+    addRi(8n, 1n),
+    subRi(1n, 1n),
+    jcc("ne", (p + "_1l")),
+    label(done)
+  );
+}
+
+/** Emit 1-block XOR loop (`rsi`=in, `rdi`=out, `rcx`=len) with initial rows `xmm4..7` and step `step-x` (`[1,0,0,0]`). */
+// local
+function xaSimdCc1XorLoop(acc: unknown, p: unknown, ks: unknown, stepX: unknown, mode: unknown, done: unknown): unknown {
+  const v512 = al_eq(mode, sym("v512"));
+  const a0 = xaAsm(acc, label((p + "_64")), cmpRi(1n, 64n), jcc("b", (p + "_rem")));
+  const a1 = xaSimdCc1Run(a0, (p + "_r1"), mode);
+  const a2 = (
+    al_truthy(v512)
+      ? xaSimdEv(xaSimdXst64(xaSimdXst64(xaSimdXst64(xaSimdXst64(xaSimdEvm(xaSimdEvm(xaSimdEvm(xaSimdEvm(a1, 0n, 1n, 1n, 0n, 0n, 239n, 0n, 6n, 0n, 16n, -1n), 0n, 1n, 1n, 0n, 1n, 239n, 1n, 6n, 16n, 16n, -1n), 0n, 1n, 1n, 0n, 2n, 239n, 2n, 6n, 32n, 16n, -1n), 0n, 1n, 1n, 0n, 3n, 239n, 3n, 6n, 48n, 16n, -1n), 7n, 0n, 0n), 7n, 16n, 1n), 7n, 32n, 2n), 7n, 48n, 3n), 0n, 1n, 1n, 0n, 7n, 254n, 7n, stepX, -1n)
+      : xaSimdPaddd(xaAsm(
+        a1,
+        movdquXm(10n, 6n, 0n),
+        pxorXx(0n, 10n),
+        movdquMx(7n, 0n, 0n),
+        movdquXm(10n, 6n, 16n),
+        pxorXx(1n, 10n),
+        movdquMx(7n, 16n, 1n),
+        movdquXm(10n, 6n, 32n),
+        pxorXx(2n, 10n),
+        movdquMx(7n, 32n, 2n),
+        movdquXm(10n, 6n, 48n),
+        pxorXx(3n, 10n),
+        movdquMx(7n, 48n, 3n)
+      ), 7n, stepX)
+  );
+  const a3 = xaAsm(
+    a2,
+    addRi(6n, 64n),
+    addRi(7n, 64n),
+    subRi(1n, 64n),
+    jmp((p + "_64")),
+    label((p + "_rem")),
+    cmpRi(1n, 0n),
+    jcc("e", done)
+  );
+  const a4 = xaSimdCc1Run(a3, (p + "_r2"), mode);
+  const a5 = (
+    al_truthy(v512)
+      ? xaSimdXst64(xaSimdXst64(xaSimdXst64(xaSimdXst64(a4, 4n, ks, 0n), 4n, (ks + 16n), 1n), 4n, (ks + 32n), 2n), 4n, (ks + 48n), 3n)
+      : xaAsm(
+        a4,
+        movdquMx(4n, ks, 0n),
+        movdquMx(4n, (ks + 16n), 1n),
+        movdquMx(4n, (ks + 32n), 2n),
+        movdquMx(4n, (ks + 48n), 3n)
+      )
+  );
+  return xaSimdCcTailXor(a5, (p + "_t"), ks, 64n, done);
+}
+
+/** Broadcast `n` consecutive dwords from `[base + srcoff]` into vector registers `reg..reg+n-1` at width `ll`. */
+// local
+function xaSimdVccBcastRegs(acc: unknown, ll: unknown, reg: unknown, base: unknown, srcoff: unknown, n: unknown): unknown {
+  if ((n === 0n)) {
+    return acc;
+  } else {
+    return xaSimdVccBcastRegs(xaSimdEvm(acc, ll, 1n, 2n, 0n, 0n, 88n, reg, base, srcoff, 4n, -1n), ll, (reg + 1n), base, (srcoff + 4n), (n - 1n));
+  }
+}
+
+/** Load (`ff = nil`) or feed-forward (`ff = t`) vertical working state `0..15` from sigma `[rsp+64*{0..3}]` and regs `20..31`. */
+// local
+function xaSimdVccStateRegs(acc: unknown, ll: unknown, w: unknown, ff: unknown): unknown {
+  if ((w > 15n)) {
+    return acc;
+  } else if ((w < 4n)) {
+    return xaSimdVccStateRegs((
+      al_truthy(ff)
+        ? xaSimdEvm(acc, ll, 1n, 1n, 0n, w, 254n, w, 4n, (w * 64n), ((ll === 2n) ? 64n : 16n), -1n)
+        : xaSimdEvm(acc, ll, 2n, 1n, 1n, 0n, 111n, w, 4n, (w * 64n), ((ll === 2n) ? 64n : 16n), -1n)
+    ), ll, (w + 1n), ff);
+  } else {
+    return xaSimdVccStateRegs((
+      al_truthy(ff)
+        ? xaSimdEv(acc, ll, 1n, 1n, 0n, w, 254n, w, (w + 16n), -1n)
+        : xaSimdVmovq64(acc, ll, w, (w + 16n))
+    ), ll, (w + 1n), ff);
+  }
+}
+
+/** 4x4 XMM vertical transpose + direct XOR `[rsi] -> [rdi]` for word group `g = 0..3` (scratch `xmm16..19`, in==out safe). */
+// local
+function xaSimdVcc4Out(acc: unknown, g: unknown): unknown {
+  if ((g > 3n)) {
+    return acc;
+  } else {
+    const a = (4n * g);
+    const b = (a + 1n);
+    const c = (a + 2n);
+    const d = (a + 3n);
+    const o = (16n * g);
+    const a0 = xaSimdEv(xaSimdEv(xaSimdEv(xaSimdEv(acc, 0n, 1n, 1n, 0n, a, 98n, 16n, b, -1n), 0n, 1n, 1n, 0n, a, 106n, 17n, b, -1n), 0n, 1n, 1n, 0n, c, 98n, 18n, d, -1n), 0n, 1n, 1n, 0n, c, 106n, 19n, d, -1n);
+    const a1 = xaSimdEv(xaSimdEv(xaSimdEv(xaSimdEv(a0, 0n, 1n, 1n, 1n, 16n, 108n, a, 18n, -1n), 0n, 1n, 1n, 1n, 16n, 109n, b, 18n, -1n), 0n, 1n, 1n, 1n, 17n, 108n, c, 19n, -1n), 0n, 1n, 1n, 1n, 17n, 109n, d, 19n, -1n);
+    const a2 = xaSimdXst64(xaSimdEvm(a1, 0n, 1n, 1n, 0n, a, 239n, a, 6n, o, 16n, -1n), 7n, o, a);
+    const a3 = xaSimdXst64(xaSimdEvm(a2, 0n, 1n, 1n, 0n, b, 239n, b, 6n, (o + 64n), 16n, -1n), 7n, (o + 64n), b);
+    const a4 = xaSimdXst64(xaSimdEvm(a3, 0n, 1n, 1n, 0n, c, 239n, c, 6n, (o + 128n), 16n, -1n), 7n, (o + 128n), c);
+    return xaSimdVcc4Out(xaSimdXst64(xaSimdEvm(a4, 0n, 1n, 1n, 0n, d, 239n, d, 6n, (o + 192n), 16n, -1n), 7n, (o + 192n), d), (g + 1n));
+  }
+}
+
+/** Build 1-block EVEX.128 rows `xmm4..7` from saved `ctx` in `r11` and updated counter `r10d` (`xmm8 = [1,0,0,0]`). */
+// local
+function xaSimdCcReloadTail1(acc: unknown): unknown {
+  const a0 = xaSimdCcConst4(acc, 4n, 0n, 1634760805n, 857760878n, 2036477234n, 1797285236n, true);
+  const a1 = xaSimdXld64(xaSimdXld64(xaAsm(a0, movRm(8n, 11n, 0n), movRm(9n, 11n, 8n)), 5n, 8n, 0n), 6n, 8n, 16n);
+  const a2 = xaAsm(a1, movRr32(0n, 10n), movRm32(2n, 9n, 0n), shlRi(2n, 32n), orRr(0n, 2n), movRm(2n, 9n, 4n));
+  const a3 = xaSimdEv(xaSimdVmovqXr(xaSimdVmovqXr(a2, 7n, 0n), 0n, 2n), 0n, 1n, 1n, 1n, 7n, 108n, 7n, 0n, -1n);
+  return xaSimdVmovqXr(xaAsm(a3, movRi(0n, 1n)), 8n, 0n);
+}
+
+/** Emit 4-block horizontal ZMM path (`256 <= len < 1024 B`): only `zmm0..12`, 300 ZMM round ops, zero STLF, 72 B frame. */
+// local
+function xaSimdCcxV512X4(acc: unknown): unknown {
+  const a0 = xaSimdCcInitRows(xaAsm(acc, label(".Lccx_x4"), subRi(4n, 72n)), true);
+  const a1 = xaSimdZbcast(xaSimdXst64(a0, 4n, 0n, 4n), 4n, 4n, 0n);
+  const a2 = xaSimdZbcast(xaSimdZbcast(a1, 5n, 8n, 0n), 6n, 8n, 16n);
+  const a3 = xaSimdZbcast(xaSimdXst64(a2, 4n, 0n, 7n), 7n, 4n, 0n);
+  const a4 = xaSimdEv(xaSimdEv(xaSimdEv(xaSimdVmovqXr(xaAsm(
+    xaSimdVmovqXr(xaAsm(
+      xaSimdVmovqXr(xaAsm(xaSimdEv(a3, 0n, 1n, 1n, 0n, 0n, 239n, 0n, 0n, -1n), movRi(0n, 1n)), 1n, 0n),
+      movRi(0n, 2n)
+    ), 2n, 0n),
+    movRi(0n, 3n)
+  ), 3n, 0n), 2n, 1n, 3n, 0n, 0n, 56n, 0n, 1n, 1n), 2n, 1n, 3n, 0n, 0n, 56n, 0n, 2n, 2n), 2n, 1n, 3n, 0n, 0n, 56n, 0n, 3n, 3n);
+  const a5 = xaSimdZbcast(xaSimdXst64(xaSimdVmovqXr(xaAsm(xaSimdZaddd(a4, 7n, 7n, 0n), movRi(0n, 4n)), 8n, 0n), 4n, 0n, 8n), 8n, 4n, 0n);
+  const a6 = xaAsm(
+    a5,
+    movRm(6n, 7n, 24n),
+    movRm(1n, 7n, 32n),
+    movRm(7n, 7n, 40n),
+    label(".Lccx_x4lp"),
+    cmpRi(1n, 256n),
+    jcc("b", ".Lccx_x4t")
+  );
+  const a7 = xaAsm(
+    xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(a6, 2n, 0n, 4n), 2n, 1n, 5n), 2n, 2n, 6n), 2n, 3n, 7n),
+    movRi(8n, 5n),
+    label(".Lccx_x4r")
+  );
+  const a8 = xaAsm(xaSimdCcDroundLl(xaSimdCcDroundLl(a7, 2n), 2n), subRi(8n, 1n), jcc("ne", ".Lccx_x4r"));
+  const a9 = xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(a8, 0n, 0n, 4n), 1n, 1n, 5n), 2n, 2n, 6n), 3n, 3n, 7n);
+  const a10 = xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(xaSimdZshuf64(a9, 9n, 0n, 1n, 68n), 10n, 0n, 1n, 238n), 11n, 2n, 3n, 68n), 12n, 2n, 3n, 238n), 0n, 9n, 11n, 136n), 1n, 9n, 11n, 221n), 2n, 10n, 12n, 136n), 3n, 10n, 12n, 221n);
+  const a11 = xaSimdZst(xaSimdZxorm(xaSimdZst(xaSimdZxorm(xaSimdZst(xaSimdZxorm(xaSimdZst(xaSimdZxorm(a10, 0n, 0n, 6n, 0n), 7n, 0n, 0n), 1n, 1n, 6n, 64n), 7n, 64n, 1n), 2n, 2n, 6n, 128n), 7n, 128n, 2n), 3n, 3n, 6n, 192n), 7n, 192n, 3n);
+  const a12 = xaAsm(
+    xaSimdZaddd(a11, 7n, 7n, 8n),
+    addRi(6n, 256n),
+    addRi(7n, 256n),
+    subRi(1n, 256n),
+    jmp(".Lccx_x4lp"),
+    label(".Lccx_x4t"),
+    cmpRi(1n, 0n),
+    jcc("e", ".Lccx_x4w")
+  );
+  const a13 = xaSimdVmovqXr(xaAsm(
+    xaSimdXmov64(xaSimdXmov64(xaSimdXmov64(xaSimdXmov64(a12, 4n, 4n), 5n, 5n), 6n, 6n), 7n, 7n),
+    movRi(0n, 1n)
+  ), 8n, 0n);
+  const a14 = xaSimdCc1XorLoop(a13, ".Lccx_x41", 0n, 8n, sym("v512"), ".Lccx_x4w");
+  const a15 = xaSimdVzeroupper(xaSimdZeroCcXmms(a14, 0n, 12n, true));
+  return xaAsm(
+    xaSimdXst64(xaSimdXst64(xaSimdXst64(xaSimdXst64(a15, 4n, 0n, 0n), 4n, 16n, 0n), 4n, 32n, 0n), 4n, 48n, 0n),
+    addRi(4n, 72n),
+    xorRr(0n, 0n),
+    xorRr(1n, 1n),
+    xorRr(2n, 2n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/** Emit 16-block vertical ZMM path (`len >= 1024 B`): 2x-unrolled `vprold`-only vertical ZMM -> 4-block XMM -> 1-block tail. */
+// local
+function xaSimdCcxV512Z(acc: unknown): unknown {
+  const a0 = xaAsm(acc, label(".Lccx_z"), subRi(4n, 328n), movRr(11n, 7n), movRm32(10n, 7n, 16n));
+  const a1 = xaSimdVccBcastDws(xaAeadStoreU32s(a0, 0n, 256n, [1634760805n, 857760878n, 2036477234n, 1797285236n]), 4n, 256n, 0n, 4n);
+  const a2 = xaSimdVccBcastRegs(xaSimdVccBcastRegs(xaAsm(a1, movRm(8n, 7n, 0n), movRm(9n, 7n, 8n)), 2n, 20n, 8n, 0n, 8n), 2n, 29n, 9n, 0n, 3n);
+  const a3 = xaSimdEvm(xaAeadStoreU32s(
+    xaSimdZbcastd(a2, 28n, 7n, 16n),
+    0n,
+    256n,
+    [0n, 4n, 8n, 12n, 1n, 5n, 9n, 13n, 2n, 6n, 10n, 14n, 3n, 7n, 11n, 15n]
+  ), 2n, 1n, 1n, 0n, 28n, 254n, 28n, 4n, 256n, 64n, -1n);
+  const a4 = xaSimdZst(xaSimdZbcastd(xaAeadStoreU32s(a3, 0n, 256n, [16n]), 16n, 4n, 256n), 4n, 256n, 16n);
+  const a5 = xaAsm(
+    a4,
+    movRm(6n, 7n, 24n),
+    movRm(1n, 7n, 32n),
+    movRm(7n, 7n, 40n),
+    label(".Lccx_z16"),
+    cmpRi(1n, 1024n),
+    jcc("b", ".Lccx_z4chk")
+  );
+  const a6 = xaAsm(
+    xaSimdVccDroundLl(xaSimdVccDroundLl(xaAsm(xaSimdVccStateRegs(a5, 2n, 0n, null), movRi(8n, 5n), label(".Lccx_z16r")), 2n), 2n),
+    subRi(8n, 1n),
+    jcc("ne", ".Lccx_z16r")
+  );
+  const a7 = xaAsm(
+    xaSimdEvm(xaSimdVccTr34(xaSimdVccTr12(xaSimdVccStateRegs(a6, 2n, 0n, true), 0n, 16n), 0n, null, 16n), 2n, 1n, 1n, 0n, 28n, 254n, 28n, 4n, 256n, 64n, -1n),
+    addRi(10n, 16n),
+    addRi(6n, 1024n),
+    addRi(7n, 1024n),
+    subRi(1n, 1024n),
+    jmp(".Lccx_z16"),
+    label(".Lccx_z4chk"),
+    cmpRi(1n, 0n),
+    jcc("e", ".Lccx_zwipe"),
+    cmpRi(1n, 256n),
+    jcc("b", ".Lccx_z1"),
+    movMr32(4n, 256n, 10n)
+  );
+  const a8 = xaAeadStoreU32s(
+    xaSimdEvm(xaAeadStoreU32s(
+      xaSimdEvm(a7, 0n, 1n, 2n, 0n, 0n, 88n, 28n, 4n, 256n, 4n, -1n),
+      0n,
+      272n,
+      [0n, 1n, 2n, 3n]
+    ), 0n, 1n, 1n, 0n, 28n, 254n, 28n, 4n, 272n, 16n, -1n),
+    0n,
+    288n,
+    [4n, 4n, 4n, 4n]
+  );
+  const a9 = xaAsm(a8, label(".Lccx_z4"), cmpRi(1n, 256n), jcc("b", ".Lccx_z1"));
+  const a10 = xaAsm(
+    xaSimdVccDroundLl(xaAsm(xaSimdVccStateRegs(a9, 0n, 0n, null), movRi(8n, 10n), label(".Lccx_z4r")), 0n),
+    subRi(8n, 1n),
+    jcc("ne", ".Lccx_z4r")
+  );
+  const a11 = xaAsm(
+    xaSimdEvm(xaSimdVcc4Out(xaSimdVccStateRegs(a10, 0n, 0n, true), 0n), 0n, 1n, 1n, 0n, 28n, 254n, 28n, 4n, 288n, 16n, -1n),
+    addRi(10n, 4n),
+    addRi(6n, 256n),
+    addRi(7n, 256n),
+    subRi(1n, 256n),
+    jmp(".Lccx_z4"),
+    label(".Lccx_z1"),
+    cmpRi(1n, 0n),
+    jcc("e", ".Lccx_zwipe")
+  );
+  const a12 = xaSimdCc1XorLoop(xaSimdCcReloadTail1(a11), ".Lccx_zt", 256n, 8n, sym("v512"), ".Lccx_zwipe");
+  return xaAsm(
+    xaSimdWipe64(xaSimdZeroHiZmms(xaAeadVzeroall(a12), 16n, 31n), 0n, 5n),
+    addRi(4n, 328n),
+    xorRr(0n, 0n),
+    xorRr(2n, 2n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/** Emit AVX2 8-block YMM path (`len >= 256 B`, non-AVX-512) of `rt_aead_chacha20_xor_hw` (904 B frame, full scrub). */
+// local
+function xaSimdCcxAvx2(acc: unknown): unknown {
+  const a0 = xaAeadStoreU32s(
+    xaAsm(acc, label(".Lccx_y"), subRi(4n, 904n)),
+    0n,
+    0n,
+    [
+      1634760805n,
+      857760878n,
+      2036477234n,
+      1797285236n,
+      1634760805n,
+      857760878n,
+      2036477234n,
+      1797285236n
+    ]
+  );
+  const a1 = xaAeadYst(
+    xaAeadYbcastM(
+      xaAeadYst(xaAeadYbcastM(xaAeadLdq(a0, 0n, 7n, 0n), 0n, 0n, 0n), 4n, 32n, 0n),
+      0n,
+      0n,
+      16n
+    ),
+    4n,
+    64n,
+    0n
+  );
+  const a2 = xaAsm(
+    xaAeadLdq(a1, 6n, 7n, 8n),
+    movRm32(0n, 7n, 16n),
+    movMr32(4n, 384n, 0n),
+    movRm32(0n, 6n, 0n),
+    movMr32(4n, 388n, 0n),
+    movRm32(0n, 6n, 4n),
+    movMr32(4n, 392n, 0n),
+    movRm32(0n, 6n, 8n),
+    movMr32(4n, 396n, 0n)
+  );
+  const a3 = xaAeadYpadddM(
+    xaAeadStoreU32s(xaAeadYbcastM(a2, 0n, 4n, 384n), 0n, 320n, [0n, 0n, 0n, 0n, 1n, 0n, 0n, 0n]),
+    0n,
+    0n,
+    4n,
+    320n
+  );
+  const a4 = xaAeadStoreU32s(xaAeadYst(a3, 4n, 96n, 0n), 0n, 320n, [2n, 0n, 0n, 0n, 2n, 0n, 0n, 0n]);
+  const a5 = xaAeadYst(
+    xaAeadYpadddM(
+      xaAeadYst(
+        xaAeadYpadddM(xaAeadYst(xaAeadYpadddM(a4, 0n, 0n, 4n, 320n), 4n, 128n, 0n), 0n, 0n, 4n, 320n),
+        4n,
+        160n,
+        0n
+      ),
+      0n,
+      0n,
+      4n,
+      320n
+    ),
+    4n,
+    192n,
+    0n
+  );
+  const a6 = xaAeadStoreU32s(
+    xaAeadStoreU32s(
+      xaAeadStoreU32s(
+        a5,
+        0n,
+        224n,
+        [16777986n, 84150022n, 151522058n, 218894094n, 16777986n, 84150022n, 151522058n, 218894094n]
+      ),
+      0n,
+      256n,
+      [33619971n, 100992007n, 168364043n, 235736079n, 33619971n, 100992007n, 168364043n, 235736079n]
+    ),
+    0n,
+    288n,
+    [8n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]
+  );
+  const a7 = xaAsm(
+    a6,
+    movRm(6n, 7n, 24n),
+    movRm(1n, 7n, 32n),
+    movRm(7n, 7n, 40n),
+    label(".Lccx_y8"),
+    cmpRi(1n, 512n),
+    jcc("b", ".Lccx_yrem")
+  );
+  const a8 = xaAsm(
+    xaAeadCc8Dround(xaAsm(xaAeadCc8Ld(a7), movRi(8n, 10n), label(".Lccx_y8r")), null, null),
+    subRi(8n, 1n),
+    jcc("ne", ".Lccx_y8r")
+  );
+  const a9 = xaAsm(
+    xaAeadCc8Fin(a8, null),
+    addRi(6n, 512n),
+    addRi(7n, 512n),
+    subRi(1n, 512n),
+    jmp(".Lccx_y8"),
+    label(".Lccx_yrem"),
+    cmpRi(1n, 0n),
+    jcc("e", ".Lccx_ywipe")
+  );
+  const a10 = xaAsm(
+    xaAeadCc8Dround(xaAsm(xaAeadCc8Ld(a9), movRi(8n, 10n), label(".Lccx_ytr")), null, null),
+    subRi(8n, 1n),
+    jcc("ne", ".Lccx_ytr")
+  );
+  const a11 = xaSimdCcTailXor(xaAeadCc8Fin(a10, true), ".Lccx_yt", 384n, 512n, ".Lccx_ywipe");
+  return xaAsm(
+    xaAeadVzeroall(xaSimdVyWipe(xaAsm(a11, vpxorYyy(0n, 0n, 0n)), 0n, 28n)),
+    addRi(4n, 904n),
+    xorRr(0n, 0n),
+    xorRr(2n, 2n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/**
+ * Emit `rt_aead_chacha20_xor_hw(rdi = ctx {key, nonce, ctr_u32, in, len, out, hw_flags}) -> rax = 1`.
+ * Dispatches AVX-512 (16-block ZMM >=1024 B + 4-block XMM rem, 4-block ZMM 256..1023 B, EVEX.128 <256 B; ZMM gated on
+ * bits 6|7 for ALIEN_NO_HW_AEAD=3), AVX2 (8-block YMM >=256 B), SSSE3 (bit 5), and pure SSE2 1-block fallbacks.
+ */
+// local
+function xaRtAeadChacha20XorOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    xaSimdVzeroupper(xaAsm(
+      acc,
+      label("rt_aead_chacha20_xor_hw"),
+      movRm(1n, 7n, 32n),
+      cmpRi(1n, 0n),
+      jcc("e", ".Lccx_ret1"),
+      movRm(10n, 7n, 48n),
+      testRi(10n, 16n),
+      jcc("ne", ".Lccx_v512"),
+      testRi(10n, 4n),
+      jcc("e", ".Lccx_sse"),
+      cmpRi(1n, 256n),
+      jcc("ae", ".Lccx_y")
+    )),
+    label(".Lccx_sse"),
+    subRi(4n, 72n)
+  );
+  const a1 = xaAsm(
+    xaSimdSseMovqXr(xaAsm(xaSimdCcInitRows(a0, null), movRi(0n, 1n)), 11n, 0n),
+    movRm(6n, 7n, 24n),
+    movRm(1n, 7n, 32n),
+    movRm(7n, 7n, 40n),
+    testRi(10n, 32n),
+    jcc("e", ".Lccx_s2")
+  );
+  const a2 = xaSimdCcConst4(xaSimdCcConst4(a1, 8n, 0n, 16777986n, 84150022n, 151522058n, 218894094n, null), 9n, 0n, 33619971n, 100992007n, 168364043n, 235736079n, null);
+  const a3 = xaAsm(
+    xaSimdCc1XorLoop(a2, ".Lccx_s", 0n, 11n, sym("ssse3"), ".Lccx_s1d"),
+    jmp(".Lccx_swipe"),
+    label(".Lccx_s2")
+  );
+  const a4 = xaSimdZeroCcXmms(xaSimdCc1XorLoop(a3, ".Lccx_s2", 0n, 11n, sym("sse2"), ".Lccx_swipe"), 0n, 11n, null);
+  const a5 = xaAsm(
+    a4,
+    movdquMx(4n, 0n, 0n),
+    movdquMx(4n, 16n, 0n),
+    movdquMx(4n, 32n, 0n),
+    movdquMx(4n, 48n, 0n),
+    addRi(4n, 72n),
+    xorRr(0n, 0n),
+    xorRr(2n, 2n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    label(".Lccx_ret1"),
+    movRi(0n, 1n),
+    ret(),
+    label(".Lccx_v512"),
+    testRi(10n, 192n),
+    jcc("e", ".Lccx_v512_nozmm"),
+    cmpRi(1n, 1024n),
+    jcc("ae", ".Lccx_z"),
+    cmpRi(1n, 256n),
+    jcc("ae", ".Lccx_x4"),
+    jmp(".Lccx_v1e"),
+    label(".Lccx_v512_nozmm"),
+    cmpRi(1n, 256n),
+    jcc("ae", ".Lccx_y"),
+    label(".Lccx_v1e"),
+    subRi(4n, 72n)
+  );
+  const a6 = xaAsm(
+    xaSimdVmovqXr(xaAsm(xaSimdCcInitRows(a5, true), movRi(0n, 1n)), 8n, 0n),
+    movRm(6n, 7n, 24n),
+    movRm(1n, 7n, 32n),
+    movRm(7n, 7n, 40n)
+  );
+  const a7 = xaSimdZeroCcXmms(xaSimdCc1XorLoop(a6, ".Lccx_v1", 0n, 8n, sym("v512"), ".Lccx_v1w"), 0n, 8n, true);
+  const a8 = xaAsm(
+    xaSimdXst64(xaSimdXst64(xaSimdXst64(xaSimdXst64(a7, 4n, 0n, 0n), 4n, 16n, 0n), 4n, 32n, 0n), 4n, 48n, 0n),
+    addRi(4n, 72n),
+    xorRr(0n, 0n),
+    xorRr(2n, 2n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    movRi(0n, 1n),
+    ret()
+  );
+  return xaSimdCcxAvx2(xaSimdCcxV512Z(xaSimdCcxV512X4(a8)));
 }
 
 /** Collect the SIMD entrypoints so the linker can retain each leaf only when reachable. */
@@ -4272,28 +4788,20 @@ export function xaRtAeadSimdX64Ir(): unknown {
       const __th_8 = xaRtArgon2Avx2Onto(__th_7);
       const __th_9 = xaRtAeadAesEcbOnto(__th_8);
       const __th_10 = xaRtAeadAes128CbcmacOnto(__th_9);
-      return xaRtAeadAes128CtrOnto(__th_10);
+      const __th_11 = xaRtAeadAes128CtrOnto(__th_10);
+      const __th_12 = xaRtAeadChacha20BlockOnto(__th_11);
+      return xaRtAeadChacha20XorOnto(__th_12);
     })()
   );
-}
-
-/** Emit `adcx` (`pfx` = 102) or `adox` (`pfx` = 243) `r64 dst, r64 src`. */
-// local
-function xaP384Adx(acc: unknown, pfx: unknown, dst: unknown, src: unknown): unknown {
-  return xaSimdEmit(acc, [
-    pfx,
-    (72n + ((dst >= 8n) ? 4n : 0n) + ((src >= 8n) ? 1n : 0n)),
-    15n,
-    56n,
-    246n,
-    xaMdModrm(dst, src)
-  ]);
 }
 
 /** Emit REX.W group-1 `op r64, imm8` (`ext`: 0 add, 2 adc, 3 sbb, 5 sub; sign-extended imm8). */
 // local
 function xaP384Grp1I8(acc: unknown, ext: unknown, r: unknown, imm: unknown): unknown {
-  return xaSimdEmit(acc, [(72n + ((r >= 8n) ? 1n : 0n)), 131n, (192n + (ext * 8n) + al_mod(r, 8n)), (imm & 255n)]);
+  return xaAeadEmitBytes(
+    acc,
+    [(72n + ((r >= 8n) ? 1n : 0n)), 131n, (192n + (ext * 8n) + al_mod(r, 8n)), (imm & 255n)]
+  );
 }
 
 /** Emit BMI2 `mulx hi, lo, src` (`hi:lo = rdx * src`, flags untouched). */
@@ -4306,12 +4814,6 @@ function xaP384Mulx(acc: unknown, hi: unknown, lo: unknown, src: unknown): unkno
 // local
 function xaP384MulxM(acc: unknown, hi: unknown, lo: unknown, base: unknown, disp: unknown): unknown {
   return xaSimdVxm(acc, 0n, 3n, 2n, 1n, lo, 246n, hi, base, disp, -1n);
-}
-
-/** Emit `sub r64, [base + disp]` or `sbb r64, [base + disp]`. */
-// local
-function xaP384SubqM(acc: unknown, r: unknown, base: unknown, disp: unknown): unknown {
-  return xaSimdGm(acc, [43n], r, base, disp, null);
 }
 
 // local
@@ -4404,16 +4906,16 @@ function xaP384Csub(acc: unknown, r0: unknown, r1: unknown, r2: unknown, r3: unk
 // local
 function xaP384MulRow(acc: unknown, off: unknown, t0: unknown, t1: unknown, t2: unknown, t3: unknown, t4: unknown, t5: unknown, t6: unknown, t7: unknown): unknown {
   const a0 = xaAsm(xaSimdLdq(xaSimdLdq(acc, 2n, 4n, 0n), 2n, 2n, off), xorRr(t7, t7));
-  const a1 = xaP384Adx(xaP384Adx(xaP384MulxM(a0, 1n, 0n, 6n, 0n), 102n, t0, 0n), 243n, t1, 1n);
-  const a2 = xaP384Adx(xaP384Adx(xaP384MulxM(a1, 1n, 0n, 6n, 8n), 102n, t1, 0n), 243n, t2, 1n);
-  const a3 = xaP384Adx(xaP384Adx(xaP384MulxM(a2, 1n, 0n, 6n, 16n), 102n, t2, 0n), 243n, t3, 1n);
-  const a4 = xaP384Adx(xaP384Adx(xaP384MulxM(a3, 1n, 0n, 6n, 24n), 102n, t3, 0n), 243n, t4, 1n);
-  const a5 = xaP384Adx(xaP384Adx(xaP384MulxM(a4, 1n, 0n, 6n, 32n), 102n, t4, 0n), 243n, t5, 1n);
+  const a1 = xaEccAdx(xaEccAdx(xaP384MulxM(a0, 1n, 0n, 6n, 0n), 102n, t0, 0n), 243n, t1, 1n);
+  const a2 = xaEccAdx(xaEccAdx(xaP384MulxM(a1, 1n, 0n, 6n, 8n), 102n, t1, 0n), 243n, t2, 1n);
+  const a3 = xaEccAdx(xaEccAdx(xaP384MulxM(a2, 1n, 0n, 6n, 16n), 102n, t2, 0n), 243n, t3, 1n);
+  const a4 = xaEccAdx(xaEccAdx(xaP384MulxM(a3, 1n, 0n, 6n, 24n), 102n, t3, 0n), 243n, t4, 1n);
+  const a5 = xaEccAdx(xaEccAdx(xaP384MulxM(a4, 1n, 0n, 6n, 32n), 102n, t4, 0n), 243n, t5, 1n);
   const a6 = xaAsm(
-    xaP384Adx(xaP384Adx(xaP384MulxM(a5, 1n, 0n, 6n, 40n), 102n, t5, 0n), 243n, t6, 1n),
+    xaEccAdx(xaEccAdx(xaP384MulxM(a5, 1n, 0n, 6n, 40n), 102n, t5, 0n), 243n, t6, 1n),
     movRi(0n, 0n)
   );
-  return xaP384Adx(xaP384Adx(xaP384Adx(a6, 102n, t6, 0n), 243n, t7, 0n), 102n, t7, 0n);
+  return xaEccAdx(xaEccAdx(xaEccAdx(a6, 102n, t6, 0n), 243n, t7, 0n), 102n, t7, 0n);
 }
 
 /**
@@ -4461,26 +4963,41 @@ function xaP384SqCross(acc: unknown): unknown {
   const a3 = xaAsm(xaP384MulxM(a2, 12n, 0n, 6n, 32n), adcRr(11n, 0n));
   const a4 = xaP384Grp1I8(xaAsm(xaP384MulxM(a3, 13n, 0n, 6n, 40n), adcRr(12n, 0n)), 2n, 13n, 0n);
   const a5 = xaAsm(xaSimdLdq(a4, 2n, 6n, 8n), xorRr(14n, 14n));
-  const a6 = xaP384Adx(xaP384Adx(xaP384MulxM(a5, 1n, 0n, 6n, 16n), 102n, 10n, 0n), 243n, 11n, 1n);
-  const a7 = xaP384Adx(xaP384Adx(xaP384MulxM(a6, 1n, 0n, 6n, 24n), 102n, 11n, 0n), 243n, 12n, 1n);
-  const a8 = xaP384Adx(xaP384Adx(xaP384MulxM(a7, 1n, 0n, 6n, 32n), 102n, 12n, 0n), 243n, 13n, 1n);
-  const a9 = xaP384Adx(xaAsm(
-    xaP384Adx(xaP384Adx(xaP384MulxM(a8, 1n, 0n, 6n, 40n), 102n, 13n, 0n), 243n, 14n, 1n),
-    movRi(0n, 0n)
-  ), 102n, 14n, 0n);
+  const a6 = xaEccAdx(xaEccAdx(xaP384MulxM(a5, 1n, 0n, 6n, 16n), 102n, 10n, 0n), 243n, 11n, 1n);
+  const a7 = xaEccAdx(xaEccAdx(xaP384MulxM(a6, 1n, 0n, 6n, 24n), 102n, 11n, 0n), 243n, 12n, 1n);
+  const a8 = xaEccAdx(xaEccAdx(xaP384MulxM(a7, 1n, 0n, 6n, 32n), 102n, 12n, 0n), 243n, 13n, 1n);
+  const a9 = xaEccAdx(
+    xaAsm(
+      xaEccAdx(xaEccAdx(xaP384MulxM(a8, 1n, 0n, 6n, 40n), 102n, 13n, 0n), 243n, 14n, 1n),
+      movRi(0n, 0n)
+    ),
+    102n,
+    14n,
+    0n
+  );
   const a10 = xaAsm(xaSimdLdq(xaSimdStq(xaSimdStq(a9, 4n, 16n, 9n), 4n, 24n, 10n), 2n, 6n, 16n), xorRr(15n, 15n));
-  const a11 = xaP384Adx(xaP384Adx(xaP384MulxM(a10, 1n, 0n, 6n, 24n), 102n, 12n, 0n), 243n, 13n, 1n);
-  const a12 = xaP384Adx(xaP384Adx(xaP384MulxM(a11, 1n, 0n, 6n, 32n), 102n, 13n, 0n), 243n, 14n, 1n);
-  const a13 = xaP384Adx(xaAsm(
-    xaP384Adx(xaP384Adx(xaP384MulxM(a12, 1n, 0n, 6n, 40n), 102n, 14n, 0n), 243n, 15n, 1n),
-    movRi(0n, 0n)
-  ), 102n, 15n, 0n);
+  const a11 = xaEccAdx(xaEccAdx(xaP384MulxM(a10, 1n, 0n, 6n, 24n), 102n, 12n, 0n), 243n, 13n, 1n);
+  const a12 = xaEccAdx(xaEccAdx(xaP384MulxM(a11, 1n, 0n, 6n, 32n), 102n, 13n, 0n), 243n, 14n, 1n);
+  const a13 = xaEccAdx(
+    xaAsm(
+      xaEccAdx(xaEccAdx(xaP384MulxM(a12, 1n, 0n, 6n, 40n), 102n, 14n, 0n), 243n, 15n, 1n),
+      movRi(0n, 0n)
+    ),
+    102n,
+    15n,
+    0n
+  );
   const a14 = xaAsm(xaSimdLdq(xaSimdStq(xaSimdStq(a13, 4n, 32n, 11n), 4n, 40n, 12n), 2n, 6n, 24n), xorRr(8n, 8n));
-  const a15 = xaP384Adx(xaP384Adx(xaP384MulxM(a14, 1n, 0n, 6n, 32n), 102n, 14n, 0n), 243n, 15n, 1n);
-  const a16 = xaP384Adx(xaAsm(
-    xaP384Adx(xaP384Adx(xaP384MulxM(a15, 1n, 0n, 6n, 40n), 102n, 15n, 0n), 243n, 8n, 1n),
-    movRi(0n, 0n)
-  ), 102n, 8n, 0n);
+  const a15 = xaEccAdx(xaEccAdx(xaP384MulxM(a14, 1n, 0n, 6n, 32n), 102n, 14n, 0n), 243n, 15n, 1n);
+  const a16 = xaEccAdx(
+    xaAsm(
+      xaEccAdx(xaEccAdx(xaP384MulxM(a15, 1n, 0n, 6n, 40n), 102n, 15n, 0n), 243n, 8n, 1n),
+      movRi(0n, 0n)
+    ),
+    102n,
+    8n,
+    0n
+  );
   const a17 = xaP384Grp1I8(xaAsm(xaP384MulxM(xaSimdLdq(a16, 2n, 6n, 32n), 9n, 0n, 6n, 40n), addRr(8n, 0n)), 2n, 9n, 0n);
   return xaSimdStq(xaSimdStq(xaSimdStq(xaSimdStq(xaSimdStq(a17, 4n, 48n, 13n), 4n, 56n, 14n), 4n, 64n, 15n), 4n, 72n, 8n), 4n, 80n, 9n);
 }
@@ -4492,10 +5009,35 @@ function xaP384SqDiag(acc: unknown): unknown {
     xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(acc, 9n, 4n, 8n), 10n, 4n, 16n), 11n, 4n, 24n), 12n, 4n, 32n), 13n, 4n, 40n),
     xorRr(5n, 5n)
   );
-  const a1 = xaP384Adx(xaP384Adx(xaP384Mulx(xaSimdLdq(a0, 2n, 6n, 0n), 1n, 8n, 2n), 102n, 9n, 9n), 243n, 9n, 1n);
-  const a2 = xaP384Adx(xaP384Adx(xaP384Adx(xaP384Adx(xaP384Mulx(xaSimdLdq(a1, 2n, 6n, 8n), 1n, 0n, 2n), 102n, 10n, 10n), 243n, 10n, 0n), 102n, 11n, 11n), 243n, 11n, 1n);
-  const a3 = xaP384Adx(xaP384Adx(xaP384Adx(xaP384Adx(xaP384Mulx(xaSimdLdq(a2, 2n, 6n, 16n), 1n, 0n, 2n), 102n, 12n, 12n), 243n, 12n, 0n), 102n, 13n, 13n), 243n, 13n, 1n);
-  const a4 = xaP384Adx(xaP384Adx(xaAsm(a3, movRi(3n, 0n)), 102n, 3n, 3n), 243n, 5n, 5n);
+  const a1 = xaEccAdx(xaEccAdx(xaP384Mulx(xaSimdLdq(a0, 2n, 6n, 0n), 1n, 8n, 2n), 102n, 9n, 9n), 243n, 9n, 1n);
+  const a2 = xaEccAdx(
+    xaEccAdx(
+      xaEccAdx(xaEccAdx(xaP384Mulx(xaSimdLdq(a1, 2n, 6n, 8n), 1n, 0n, 2n), 102n, 10n, 10n), 243n, 10n, 0n),
+      102n,
+      11n,
+      11n
+    ),
+    243n,
+    11n,
+    1n
+  );
+  const a3 = xaEccAdx(
+    xaEccAdx(
+      xaEccAdx(
+        xaEccAdx(xaP384Mulx(xaSimdLdq(a2, 2n, 6n, 16n), 1n, 0n, 2n), 102n, 12n, 12n),
+        243n,
+        12n,
+        0n
+      ),
+      102n,
+      13n,
+      13n
+    ),
+    243n,
+    13n,
+    1n
+  );
+  const a4 = xaEccAdx(xaEccAdx(xaAsm(a3, movRi(3n, 0n)), 102n, 3n, 3n), 243n, 5n, 5n);
   const a5 = xaP384Store6(a4, 4n, 8n, 9n, 10n, 11n, 12n, 13n);
   const a6 = xaAsm(
     xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(a5, 8n, 4n, 48n), 9n, 4n, 56n), 10n, 4n, 64n), 11n, 4n, 72n), 12n, 4n, 80n),
@@ -4580,7 +5122,7 @@ function xaRtP384SubOnto(acc: unknown): unknown {
   const a0 = xaAsm(acc, label("rt_p384_sub_hw"), push(3n), push(5n), push(12n), push(13n), push(14n), push(15n));
   const a1 = xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(a0, 8n, 6n, 0n), 9n, 6n, 8n), 10n, 6n, 16n), 11n, 6n, 24n), 12n, 6n, 32n), 13n, 6n, 40n);
   const a2 = xaAsm(
-    xaP384SbbqM(xaP384SbbqM(xaP384SbbqM(xaP384SbbqM(xaP384SbbqM(xaP384SubqM(a1, 8n, 2n, 0n), 9n, 2n, 8n), 10n, 2n, 16n), 11n, 2n, 24n), 12n, 2n, 32n), 13n, 2n, 40n),
+    xaP384SbbqM(xaP384SbbqM(xaP384SbbqM(xaP384SbbqM(xaP384SbbqM(xaSimdGm(a1, [43n], 8n, 2n, 0n, null), 9n, 2n, 8n), 10n, 2n, 16n), 11n, 2n, 24n), 12n, 2n, 32n), 13n, 2n, 40n),
     sbbRr(0n, 0n),
     movRi(3n, 4294967295n),
     andRr(3n, 0n),
@@ -4605,7 +5147,7 @@ function xaRtP384SubOnto(acc: unknown): unknown {
 // local
 function xaRtP384LookupOnto(acc: unknown): unknown {
   const a0 = xaAsm(
-    xaSimdVzeroall(xaAsm(acc, label("rt_p384_lookup_hw"))),
+    xaAeadVzeroall(xaAsm(acc, label("rt_p384_lookup_hw"))),
     xorRr(9n, 9n),
     cmpRi(1n, 0n),
     jcc("e", ".Lp384lkp_st"),
@@ -4633,7 +5175,7 @@ function xaRtP384LookupOnto(acc: unknown): unknown {
   );
   const a7 = xaSimdVxm(xaSimdVySt(xaSimdVySt(xaSimdVySt(xaSimdVySt(a6, 7n, 0n, 0n), 7n, 32n, 1n), 7n, 64n, 2n), 7n, 96n, 3n), 0n, 2n, 1n, 0n, 0n, 127n, 4n, 7n, 128n, -1n);
   return xaAsm(
-    xaSimdVzeroall(a7),
+    xaAeadVzeroall(a7),
     xorRr(1n, 1n),
     xorRr(2n, 2n),
     xorRr(6n, 6n),

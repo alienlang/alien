@@ -65,27 +65,30 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Table of the 8 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export aead12-p). */
+/** Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs). */
 export function xclShimOps(): unknown {
   return [
-    ["alien_aes128_gcm_seal", "rt_zc_aes128_gcm_seal_ctx", "crypto_cabi/alien-aes128-gcm-seal", true],
-    ["alien_aes128_gcm_open", "rt_zc_aes128_gcm_open_ctx", "crypto_cabi/alien-aes128-gcm-open", true],
-    ["alien_aes256_gcm_seal", "rt_zc_aes256_gcm_seal_ctx", "crypto_cabi/alien-aes256-gcm-seal", true],
-    ["alien_aes256_gcm_open", "rt_zc_aes256_gcm_open_ctx", "crypto_cabi/alien-aes256-gcm-open", true],
+    ["alien_aes128_gcm_seal", "rt_zc_aes128_gcm_seal_ctx", "crypto_cabi/alien-aes128-gcm-seal", 12n],
+    ["alien_aes128_gcm_open", "rt_zc_aes128_gcm_open_ctx", "crypto_cabi/alien-aes128-gcm-open", 12n],
+    ["alien_aes256_gcm_seal", "rt_zc_aes256_gcm_seal_ctx", "crypto_cabi/alien-aes256-gcm-seal", 12n],
+    ["alien_aes256_gcm_open", "rt_zc_aes256_gcm_open_ctx", "crypto_cabi/alien-aes256-gcm-open", 12n],
     [
       "alien_chacha20_poly1305_seal",
       "rt_zc_chacha20_poly1305_seal_ctx",
       "crypto_cabi/alien-chacha20-poly1305-seal",
-      true
+      12n
     ],
     [
       "alien_chacha20_poly1305_open",
       "rt_zc_chacha20_poly1305_open_ctx",
       "crypto_cabi/alien-chacha20-poly1305-open",
-      true
+      12n
     ],
-    ["alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", null],
-    ["alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", null]
+    ["alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", 4n],
+    ["alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", 6n],
+    ["alien_chacha20_block", "rt_zc_chacha20_block_raw", "crypto_cabi/alien-chacha20-block", 7n],
+    ["alien_chacha20_hp_mask", "rt_zc_chacha20_hp_mask_raw", "crypto_cabi/alien-chacha20-hp-mask", 6n],
+    ["alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9n]
   ];
 }
 
@@ -1185,37 +1188,42 @@ function xclShimRelaLoop(relas: unknown, textIdx: bigint, im: unknown, om: unkno
   }
 }
 
-/** True when `pol` describes a 12-argument AEAD fast or slow shim (with caller stack arguments). */
-export function xclShimAead12P(pol: unknown): boolean {
+/** Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0. */
+export function xclShimNargs(pol: unknown): bigint {
   const pk = al_at(pol, 0n);
-  return (
-    ((pk === 5n) || (pk === 6n))
-      ? ((al_len(pol) > 2n) ? ((!(al_at(pol, 2n) === null)) ? nth(3n, al_at(pol, 2n)) : null) : null)
-      : null
-  );
+  if ((((pk === 5n) || (pk === 6n)) && (al_len(pol) > 2n) && (!(al_at(pol, 2n) === null)))) {
+    return nth(3n, al_at(pol, 2n));
+  } else {
+    return 0n;
+  }
 }
 
-/** True when an incoming stack-arg read over `[lo, end)` is inside the exact 12-arg caller window. */
+/** True when an incoming stack-arg read over `[lo, end)` is inside the exact caller stack-arg window for `pol`. */
 export function xclShimStackArgOkP(arch: string, pol: unknown, lo: bigint, end: bigint): boolean {
-  if ((!al_truthy(xclShimAead12P(pol)))) {
-    return null;
-  } else if (al_equal(arch, "aarch64")) {
+  const na = xclShimNargs(pol);
+  if (al_equal(arch, "aarch64")) {
     return (
-      al_bool((lo >= 0n)) &&
+      al_bool((na > 8n)) &&
       (
-        al_bool((end <= 32n)) &&
+        al_bool((lo >= 0n)) &&
         (
-          al_bool(((lo & 7n) === 0n)) &&
-          (al_bool((al_wrap((end - lo)) === 8n)) || al_bool((al_wrap((end - lo)) === 16n)))
+          al_bool((end <= al_wrap((8n * al_wrap((na - 8n)))))) &&
+          (
+            al_bool(((lo & 7n) === 0n)) &&
+            (al_bool((al_wrap((end - lo)) === 8n)) || al_bool((al_wrap((end - lo)) === 16n)))
+          )
         )
       )
     );
   } else {
     return (
-      al_bool((lo >= 8n)) &&
+      al_bool((na > 6n)) &&
       (
-        al_bool((end <= 56n)) &&
-        (al_bool(((lo & 7n) === 0n)) && al_bool((al_wrap((end - lo)) === 8n)))
+        al_bool((lo >= 8n)) &&
+        (
+          al_bool((end <= al_wrap((8n + al_wrap((8n * al_wrap((na - 6n)))))))) &&
+          (al_bool(((lo & 7n) === 0n)) && al_bool((al_wrap((end - lo)) === 8n)))
+        )
       )
     );
   }
@@ -1238,7 +1246,7 @@ export function xclShimExtBranchKind(pol: unknown, op: bigint, tnm: unknown): bi
   } else if (((pk === 5n) &&
     (op === 5n) &&
     (!(row === null)) &&
-    (!(al_truthy(nth(3n, row)))) &&
+    (nth(3n, row) <= 6n) &&
     al_equal(tnm, nth(1n, row)))) {
     return -2n;
   } else if ((((pk === 6n) || (pk === 8n)) && al_equal(tnm, "rt_err_catch_depth"))) {
@@ -1257,7 +1265,7 @@ export function xclShimCallKind(arch: string, pol: unknown, tnm: unknown): unkno
   const row = ((al_len(pol) > 2n) ? al_at(pol, 2n) : null);
   if (((tnm === null) || (!stringp(tnm)))) {
     return null;
-  } else if (((pk === 5n) && (!(row === null)) && al_truthy(nth(3n, row)) && al_equal(tnm, nth(1n, row)))) {
+  } else if (((pk === 5n) && (!(row === null)) && (nth(3n, row) > 6n) && al_equal(tnm, nth(1n, row)))) {
     return sym("rt-zc");
   } else if (((pk === 8n) && al_equal(arch, "aarch64"))) {
     const sub = ((al_len(pol) > 2n) ? al_at(pol, 2n) : null);
@@ -1453,19 +1461,25 @@ function xclShimKillBelowSp(st: unknown, spOk: boolean, spOff: bigint): unknown 
   return [al_at(st, 0n), cm1];
 }
 
-/** Exact argument register keys read by a C-ABI export (`alien_sha256`=4, `alien_hmac_sha256`=6, AEAD=6/8 reg args). */
+/** Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args). */
 // local
 function xclShimExportArgRegs(a64: boolean, pol: unknown): unknown {
-  const base = (((al_len(pol) > 2n) && (!(al_at(pol, 2n) === null))) ? nth(0n, al_at(pol, 2n)) : "");
-  if (al_equal(base, "alien_sha256")) {
+  const na = xclShimNargs(pol);
+  if ((na === 4n)) {
     if (al_truthy(a64)) {
       return [0n, 1n, 2n, 3n];
     } else {
       return [7n, 6n, 2n, 1n];
     }
-  } else if (al_equal(base, "alien_hmac_sha256")) {
+  } else if ((na === 6n)) {
     if (al_truthy(a64)) {
       return [0n, 1n, 2n, 3n, 4n, 5n];
+    } else {
+      return [7n, 6n, 2n, 1n, 8n, 9n];
+    }
+  } else if ((na === 7n)) {
+    if (al_truthy(a64)) {
+      return [0n, 1n, 2n, 3n, 4n, 5n, 6n];
     } else {
       return [7n, 6n, 2n, 1n, 8n, 9n];
     }
@@ -1564,25 +1578,30 @@ export function xclShimStepCall(st: unknown, ins: unknown, cx: unknown): unknown
     const argk = (al_truthy(a64) ? 0n : 7n);
     const av = xclRv(st, argk);
     const lo = ((xclK(av) === 5n) ? xclSplo(av) : 1n);
+    const csz = al_wrap((8n * xclShimNargs(pol)));
     const ctxOk = (
-      (xclK(av) === 5n)
+      (csz > 0n)
         ? (
-          (xclSplo(av) === xclSphi(av))
+          (xclK(av) === 5n)
             ? (
-              al_truthy(spOk)
+              (xclSplo(av) === xclSphi(av))
                 ? (
-                  (lo >= spOff)
+                  al_truthy(spOk)
                     ? (
-                      (al_wrap((lo + 96n)) <= 0n)
+                      (lo >= spOff)
                         ? (
-                          ((lo & 3n) === 0n)
-                            ? (() => {
-                              const cj = xclCjoinRange(stK, xclCkey(lo), xclCkey(al_wrap((lo + 95n))), 1n);
-                              return (
-                                al_bool((!(cj === 2n))) &&
-                                (al_bool((!(cj === 15n))) && al_bool((!al_truthy(xclVerdictP(cj)))))
-                              );
-                            })()
+                          (al_wrap((lo + csz)) <= 0n)
+                            ? (
+                              ((lo & 3n) === 0n)
+                                ? (() => {
+                                  const cj = xclCjoinRange(stK, xclCkey(lo), xclCkey(al_wrap((lo + al_wrap((csz - 1n))))), 1n);
+                                  return (
+                                    al_bool((!(cj === 2n))) &&
+                                    (al_bool((!(cj === 15n))) && al_bool((!al_truthy(xclVerdictP(cj)))))
+                                  );
+                                })()
+                                : null
+                            )
                             : null
                         )
                         : null
@@ -1598,7 +1617,10 @@ export function xclShimStepCall(st: unknown, ins: unknown, cx: unknown): unknown
     const e1 = (
       al_truthy(ctxOk)
         ? e0
-        : cons("untracked, out-of-frame, or uninitialized/secret 96B ctx passed to rt_zc_*", e0)
+        : cons(
+          ("untracked, out-of-frame, or uninitialized/secret " + al_str(csz) + "B ctx passed to rt_zc_*"),
+          e0
+        )
     );
     const rv = (
       ((al_len(pol) > 2n) &&

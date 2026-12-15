@@ -13,7 +13,11 @@
   '((data "rt_d_hmac_sha256_bad_st" "string" "bytes-hmac-sha256-mac: state must be 64 bytes\n")
     (data "rt_d_sha256_mid_bad_blk" "string" "bytes-sha256-midstate: input length must be a positive multiple of 64\n")
     (data "rt_d_sha256_mid_bad_arg" "string" "bytes-sha256-from-midstate: invalid state, prefix, or output length\n")
-    (data "rt_d_sha256_slice_bad_arg" "string" "bytes-sha256-slice: invalid offset, length, or total size\n")))
+    (data "rt_d_sha256_slice_bad_arg" "string" "bytes-sha256-slice: invalid offset, length, or total size\n")
+    (data "rt_d_cc_bad_key" "string" "bytes-chacha20: key must be 32 bytes\n")
+    (data "rt_d_cc_bad_nonce" "string" "bytes-chacha20: nonce must be 12 bytes\n")
+    (data "rt_d_cc_bad_ctr" "string" "bytes-chacha20: counter out of u32 range\n")
+    (data "rt_d_cc_ctr_ovf" "string" "bytes-chacha20: counter overflow\n")))
 
 ;; Precompute 64-byte opaque HMAC-SHA256 midstate `ipad_st[32] || opad_st[32]` into `out_obj + 16`, wiping scratch.
 (def- xa-air-rt-w1d-hmac-init-raw-routine ()
@@ -729,7 +733,7 @@
       ;; Suite 3 (RFC 9001 §5.4.4): counter = le32(sample[0..4)), nonce = sample[4..16), mask = ChaCha20 block[0..4].
       (let* ((ctr i64 (zext i64 (load i32 (i64->ptr samplep) 0)))
              (blk ptr (alloca 64)))
-        (call-void "rt_w1d_chacha20_block_sw" hpp (+ samplep 4) ctr blk)
+        (call-void "rt_w1d_chacha20_block_hw" hpp (+ samplep 4) ctr (ptr->i64 blk) fl)
         (store i64 (i64->ptr maskp) 0 (load i64 blk 0))
         (call-void "rt_w1d_aead_zero_buf" blk 64)))
 

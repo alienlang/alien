@@ -216,7 +216,9 @@ func xctConst(_ c: Any?) -> Any? {
     if xctFixP(c) {
         let lo = c & 65535
         let v = xctMk(nil, lo ^ 65535, lo, (c >= 0 && c < 65536), true, nil, nil)
-        if c >= 0 {
+        if (c >= 65536 && c <= 2147483648) {
+            return xctWithNn(v).merging([12: c + 1]) { _, new in new }
+        } else if c >= 0 {
             return xctWithNn(v)
         } else {
             return v
@@ -337,6 +339,12 @@ private func xctUubLadder(_ u: Int64) -> Any? {
         return 1024
     } else if u <= 4096 {
         return 4096
+    } else if u <= 65536 {
+        return 65536
+    } else if u <= 16777216 {
+        return 16777216
+    } else if u <= 2147483649 {
+        return 2147483649
     } else {
         return nil
     }
@@ -465,70 +473,37 @@ func xctSameP(_ a: Any?, _ b: Any?) -> Bool {
     return xctSer(a) == xctSer(b)
 }
 
-/// Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
-/// a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
-/// `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
+/// Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 func xctAnd(_ a: Any?, _ b: Any?) -> Any? {
-    let hz = (xctHz(a) != nil || xctHz(b) != nil)
-    let nfx = ((xctNn(a) != nil && xctFx(a) != nil) || (xctNn(b) != nil && xctFx(b) != nil))
-    let r = xctMk(
-        (xctS(a) != nil || xctS(b) != nil),
-        xctKz(a) | xctKz(b),
-        xctKo(a) & xctKo(b),
-        hz,
-        (hz != nil || nfx != nil || (xctFx(a) != nil && xctFx(b) != nil)),
-        xctRsUnion(xctMemRs(a), xctMemRs(b)),
-        nil
-    )
-    let r1 = ((xctNn(a) != nil || xctNn(b) != nil) ? xctWithNn(r) : r)
-    let ua = ((xctNn(a) != nil && xctScalarP(a) && xctScalarP(b)) ? xctUub(a) : nil)
-    let ub = ((xctNn(b) != nil && xctScalarP(a) && xctScalarP(b)) ? xctUub(b) : nil)
-    let u = ({
-        if (numberp(ua) && numberp(ub)) {
-            if ua < ub {
-                return ua
-            } else {
-                return ub
-            }
-        } else if numberp(ua) {
-            return ua
-        } else if numberp(ub) {
-            return ub
-        } else {
-            return nil
-        }
-    }())
-    if (numberp(u) && !xctKnownP(r1)) {
-        return r1.merging([12: u]) { _, new in new }
-    } else {
-        return r1
-    }
+    return xctAndRaw(a, b, nil)
 }
 
-/// Bitwise or.
+/// Bitwise or: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 func xctOr(_ a: Any?, _ b: Any?) -> Any? {
+    let rs0 = xctRsUnion(xctMemRs(a), xctMemRs(b))
     return xctMk(
         (xctS(a) != nil || xctS(b) != nil),
         xctKz(a) & xctKz(b),
         xctKo(a) | xctKo(b),
         (xctHz(a) != nil && xctHz(b) != nil),
         (xctFx(a) != nil && xctFx(b) != nil),
-        xctRsUnion(xctMemRs(a), xctMemRs(b)),
+        (rs0 == nil ? nil : xctRsAddUnk(rs0)),
         nil
     )
 }
 
-/// Bitwise xor.
+/// Bitwise xor: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 func xctXor(_ a: Any?, _ b: Any?) -> Any? {
     let kz = (xctKz(a) & xctKz(b)) | (xctKo(a) & xctKo(b))
     let ko = (xctKz(a) & xctKo(b)) | (xctKo(a) & xctKz(b))
+    let rs0 = xctRsUnion(xctMemRs(a), xctMemRs(b))
     return xctMk(
         (xctS(a) != nil || xctS(b) != nil),
         kz,
         ko,
         (xctHz(a) != nil && xctHz(b) != nil),
         (xctFx(a) != nil && xctFx(b) != nil),
-        xctRsUnion(xctMemRs(a), xctMemRs(b)),
+        (rs0 == nil ? nil : xctRsAddUnk(rs0)),
         nil
     )
 }
@@ -617,7 +592,10 @@ func xctLbSub(_ a: Any?, _ b: Any?, _ subP: Bool, _ r: Any?) -> Any? {
     if (!subP && pure != nil && xctNn(a) != nil && xctNn(b) != nil && !xctKnownP(r1)) {
         let ma = xctMaxOf(a)
         let mb = xctMaxOf(b)
-        if (numberp(ma) && numberp(mb) && ma <= 67108864 && mb <= 67108864) {
+        if (numberp(ma) &&
+            numberp(mb) &&
+            (xctHz(a) != nil || ma <= 4096) &&
+            (xctHz(b) != nil || mb <= 4096)) {
             let sm = ma + mb
             let r2 = xctWithNn(r1).merging([4: true]) { _, new in new }
             let r3 = (sm < 65536 ? r2.merging([3: true]) { _, new in new } : r2)
@@ -1644,6 +1622,10 @@ func xctRtKind(_ name: String) -> Any? {
         return "aead-cbcmac"
     } else if name == "rt_b_bytes_aes128_ctr32be" {
         return "aead-ctr"
+    } else if name == "rt_b_bytes_chacha20_block" {
+        return "cc-blk"
+    } else if name == "rt_b_bytes_chacha20_xor" {
+        return "cc-xor"
     } else if (name == "rt_b_bytes_aes128_gcm_seal" ||
         name == "rt_b_bytes_aes256_gcm_seal" ||
         name == "rt_b_bytes_aes128_gcm_seal_iv" ||
@@ -1712,10 +1694,20 @@ func xctRtKind(_ name: String) -> Any? {
         return "zc-gcm-hw"
     } else if (name == "rt_aead_chacha20_avx2" || name == "rt_aead_chacha20_avx512") {
         return "zc-cc-hw"
+    } else if name == "rt_aead_chacha20_block_hw" {
+        return "zc-cc-blk-hw"
+    } else if name == "rt_aead_chacha20_xor_hw" {
+        return "zc-cc-xor-hw"
     } else if name == "rt_sha256_blocks_shani" {
         return "zc-shani"
-    } else if (name == "rt_ffi_zc_sha256" || name == "rt_ffi_zc_hmac_sha256") {
+    } else if (name == "rt_ffi_zc_sha256" ||
+        name == "rt_ffi_zc_hmac_sha256" ||
+        name == "rt_ffi_zc_chacha20_hp_mask") {
         return "zc-ffi-hash"
+    } else if name == "rt_ffi_zc_chacha20_block" {
+        return "zc-ffi-cc7"
+    } else if name == "rt_ffi_zc_chacha20_xor" {
+        return "zc-ffi-cc9"
     } else if (name == "rt_ffi_zc_aes128_gcm_seal" ||
         name == "rt_ffi_zc_aes128_gcm_open" ||
         name == "rt_ffi_zc_aes256_gcm_seal" ||
@@ -1930,6 +1922,8 @@ func xctRtWrite(_ c: XaiCfgMap, _ kind: String, _ name: String, _ args: [Any], _
         kind == "aead-seal" ||
         kind == "aead-open") {
         return xctRtAead(c, kind, name, args, site, `where`)
+    } else if (kind == "cc-blk" || kind == "cc-xor") {
+        return xctRtCcStream(c, kind == "cc-xor", name, args, site, `where`)
     } else if (kind == "sslot-seal-into" || kind == "sslot-open-into") {
         return xctRtSslotAeadInto(c, kind == "sslot-open-into", name, args, site, `where`)
     } else if (kind == "sslot-quic-seal" || kind == "sslot-quic-open") {
@@ -2825,6 +2819,16 @@ func xctRtApply(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _
             let (c2, r) = xctRtZcAeadHw(c, kind == "zc-gcm-hw", name, args, `where`)
             return (c2, r, true)
         }
+    } else if (kind == "zc-cc-blk-hw" || kind == "zc-cc-xor-hw") {
+        if !(c["rt-mode"] != nil) {
+            return (xctViol(
+                c,
+                `where` + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
+            ), xctSec(), nil)
+        } else {
+            let (c2, r) = xctRtZcCcHw(c, kind == "zc-cc-xor-hw", name, args, `where`)
+            return (c2, r, true)
+        }
     } else if kind == "zc-shani" {
         if !(c["rt-mode"] != nil) {
             return (xctViol(
@@ -2835,7 +2839,7 @@ func xctRtApply(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _
             let (c2, r) = xctRtZcShani(c, name, args, `where`)
             return (c2, r, true)
         }
-    } else if (kind == "zc-ffi-hash" || kind == "zc-ffi-aead") {
+    } else if (kind == "zc-ffi-hash" || kind == "zc-ffi-cc7" || kind == "zc-ffi-cc9" || kind == "zc-ffi-aead") {
         let (c2, r) = xctRtZcFfi(c, name, args, `where`)
         return (c2, r, true)
     } else {
@@ -2855,7 +2859,7 @@ func xctParseSpec(_ spec: String) -> Any? {
         return (nil, nil, nil, nil, "invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec)
     } else {
         let r = xctParseIdxList(sub(spec, k + 1, Int64(spec.count)), 0, 0, nil, nil, [:])
-        if r == "bad" {
+        if (r == "bad" || !((xctSpanOvrOkP(r.0, r.1)) != nil)) {
             return (nil, nil, nil, nil, "invalid secret parameter index list in --ct-check spec: " + spec)
         } else {
             return (true, sub(spec, 0, k), r.0, r.1, nil)
@@ -2894,10 +2898,13 @@ func xctSuffixKind(_ b: Int64) -> Any? {
 }
 
 /// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-/// (indices . overrides) or 'bad.
+/// (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
 func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out: [Any], _ ovr: XctAmap) -> Any? {
+    let inOut = { (k: Int64) -> Bool in xavListAnyP({ (j: Int64) -> Bool in j == k }, out) }
     if i >= Int64(s.count) {
-        if have {
+        if (have && xctSpanEntryP(ovr[acc]) != nil && inOut(acc) != nil) {
+            return "bad"
+        } else if have {
             return (reverse((acc, out)), ovr)
         } else if out == nil {
             return (nil, ovr)
@@ -2905,7 +2912,7 @@ func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out:
             return "bad"
         }
     } else if s[Int(i)] == 44 {
-        if have {
+        if (have && !(xctSpanEntryP(ovr[acc]) != nil && inOut(acc) != nil)) {
             return xctParseIdxList(s, i + 1, 0, nil, (acc, out), ovr)
         } else {
             return "bad"
@@ -2913,17 +2920,31 @@ func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out:
     } else if (s[Int(i)] >= 48 && s[Int(i)] <= 57 && acc < 100000) {
         return xctParseIdxList(s, i + 1, (acc * 10) + (s[Int(i)] - 48), true, out, ovr)
     } else if (have && xctSuffixKind(s[Int(i)]) != nil && ((i + 1) == Int64(s.count) || s[Int(i + 1)] == 44)) {
-        return xctParseIdxList(
-            s,
-            i + 1,
-            acc,
-            have,
-            out,
-            ovr.merging([acc: xctSuffixKind(s[Int(i)])]) { _, new in new }
-        )
+        if xctSpanEntryP(ovr[acc]) != nil {
+            return "bad"
+        } else {
+            return xctParseIdxList(
+                s,
+                i + 1,
+                acc,
+                have,
+                out,
+                ovr.merging([acc: xctSuffixKind(s[Int(i)])]) { _, new in new }
+            )
+        }
+    } else if (have &&
+        (s[Int(i)] == 112 || s[Int(i)] == 80) &&
+        (i + 1) < Int64(s.count) &&
+        s[Int(i + 1)] == 61) {
+        let r = xctParseSpanCap(s, i, acc)
+        if (pairp(r) && !(ovr.index(forKey: acc) != nil) && !(inOut(acc) != nil)) {
+            return xctParseIdxList(s, r.1, acc, have, out, ovr.merging([acc: r.0]) { _, new in new })
+        } else {
+            return "bad"
+        }
     } else if (have && xctStructOpenP(s, i)) {
         let r = xctParseStruct(s, i)
-        if (pairp(r) && (r.1 == Int64(s.count) || s[Int(r.1)] == 44)) {
+        if (pairp(r) && !(xctSpanEntryP(ovr[acc]) != nil) && (r.1 == Int64(s.count) || s[Int(r.1)] == 44)) {
             return xctParseIdxList(s, r.1, acc, have, out, ovr.merging([acc: r.0]) { _, new in new })
         } else {
             return "bad"
@@ -3082,7 +3103,14 @@ func xctEntryAv(_ c: XaiCfgMap, _ kind: Any?, _ id: String, _ secret: Bool) -> A
     } else if kind == "rawbuf-p" {
         return (xctRgPut(c, id, nil, nil, nil, "rawbuf"), xctWithPo(xctMk(nil, 0, 0, nil, nil, [:].merging([id: true]) { _, new in new }, nil), 0))
     } else {
-        return (xctRgPut(c, id, secret, secret, nil, "obj"), xctMk(secret, 0, 0, nil, nil, [:].merging([id: true]) { _, new in new }, nil))
+        return (xctRgPut(c, id, secret, secret, nil, "obj"), ({
+            let av = xctMk(secret, 0, 0, nil, nil, [:].merging([id: true]) { _, new in new }, nil)
+            if secret {
+                return av
+            } else {
+                return av.merging([13: "val0"]) { _, new in new }
+            }
+        }()))
     }
 }
 
@@ -3920,18 +3948,19 @@ func xctEvalBinop(_ c: XaiCfgMap, _ op: String, _ dst: String, _ args: [Any]) ->
         return xctDef(c, dst, (narrow != nil ? xctData([a, b]) : xctMul(a, b)))
     } else if op == "l.and" {
         if narrow != nil {
-            return xctDef(c, dst, xctData([a, b]))
+            return xctDef(c, dst, xctDataUnattr([a, b]))
         } else {
+            let ut = (xctImm(nth(0, args)) == -8 || xctImm(nth(1, args)) == -8)
             return xctDef(
                 ((symbolp(nth(0, args)) && (nth(0, args)) != nil && xctKnownP(b) && xctKo(b) == 7) ? c.merging(["cdefs": c["cdefs"].merging(["t7:" + dst: String(nth(0, args))]) { _, new in new }]) { _, new in new } : c),
                 dst,
-                xctAnd(a, b)
+                xctAndRaw(a, b, ut)
             )
         }
     } else if op == "l.or" {
-        return xctDef(c, dst, (narrow != nil ? xctData([a, b]) : xctOr(a, b)))
+        return xctDef(c, dst, (narrow != nil ? xctDataUnattr([a, b]) : xctOr(a, b)))
     } else if op == "l.xor" {
-        return xctDef(c, dst, (narrow != nil ? xctData([a, b]) : xctXor(a, b)))
+        return xctDef(c, dst, (narrow != nil ? xctDataUnattr([a, b]) : xctXor(a, b)))
     } else if (op == "l.rotr32" && (xctImm(nth(1, args))) == nil && xctS(b) != nil) {
         return xctDef(xctViol(c, xctWhere(c) + ": secret variable shift count in " + op), dst, xctData([a, b]))
     } else if (op == "l.sdiv" || op == "l.udiv" || op == "l.srem" || op == "l.urem") {
@@ -4031,7 +4060,7 @@ func xctEvalUnop(_ c: XaiCfgMap, _ op: String, _ dst: String, _ args: [Any], _ c
             let sw = xctTyWidth(c["tys"][String(srcOp), default: "i64"])
             return xctDef(c, dst, ((narrow != nil && sw >= dw) ? xctData([a]) : xctZext(a, sw)))
         } else if op == "l.trunc" {
-            return xctDef(c, dst, xctData([a]))
+            return xctDef(c, dst, xctDataUnattr([a]))
         } else if op == "l.not" {
             return xctDef(c, dst, (narrow != nil ? xctData([a]) : xctNot(a)))
         } else {
@@ -4232,7 +4261,7 @@ func xctBinopP(_ op: String) -> Bool {
 /// h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
 /// when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
 /// public pointers into constant data.
-func xctEvalHconst(_ c: XaiCfgMap, _ dst: String, _ args: [Any]) -> Any? {
+func xctEvalHconst(_ c: XaiCfgMap, _ dst: String, _ args: [Any], _ cls: Any?) -> Any? {
     let x = args.0
     return xctDef(
         c,
@@ -4240,10 +4269,10 @@ func xctEvalHconst(_ c: XaiCfgMap, _ dst: String, _ args: [Any]) -> Any? {
         ({
             if (pairp(x) && xavAirId(x.0) == "i") {
                 return xctHconstInt(nth(1, x))
-            } else if (pairp(x) && xavAirId(x.0) == "str") {
+            } else if (xctHconstStrP(x, cls)) != nil {
                 return xctPtrAv("cstr", "str")
             } else {
-                return xctPtrAv("const", "obj")
+                return (xctPtrAv("const", "obj")).merging([13: "val0"]) { _, new in new }
             }
         }())
     )
@@ -4268,7 +4297,7 @@ func xctEvalInst(_ c: XaiCfgMap, _ ins: Any?) -> XaiCfgMap {
     let dst = (dsts == nil ? "" : dsts.0.0)
     let c_2 = (dsts == nil ? c : c.merging(["tys": c["tys"].merging([dst: dsts.0.1]) { _, new in new }]) { _, new in new })
     if op == "h.const" {
-        return xctEvalHconst(c_2, dst, args)
+        return xctEvalHconst(c_2, dst, args, nth(3, ins))
     } else if xctLoadOpP(op) {
         return xctEvalLoad(c_2, op, dsts, args)
     } else if xctStoreOpP(op) {
@@ -4434,7 +4463,8 @@ func xctDoCall(_ c: XaiCfgMap, _ op: String, _ args: [Any], _ dst: String) -> An
             op == "tailcall" ||
             (c["rt-mode"] != nil && (op == "call.rt" || op == "tailcall.rt"))) &&
         (c["fns"].index(forKey: name) != nil)) {
-        return xctCallFn(c, name, avs, dst)
+        let (c2, r) = xctCallFn(c, name, avs, dst)
+        return (xctResolveDizAu(c2, dst, args.1), r)
     } else if name == "rt_x64_wr_slow" {
         return (xctViol(c, `where` + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)"), xctTop())
     } else {
@@ -4654,14 +4684,18 @@ func xctBrFacts(_ c: XaiCfgMap, _ condX: Any?) -> ([Any], [Any]) {
         let bmax = ((!(xctS(b) != nil) && xctScalarP(b) && xctNn(b) != nil) ? xctMaxOf(b) : nil)
         let uf = { (strict: Bool) -> [Any] in
             let u = (numberp(bmax) ? (strict != nil ? bmax : bmax + 1) : nil)
-            if (numberp(u) && u > 0 && u < 65536) {
+            if (numberp(u) && u > 0 && u <= 2147483649) {
                 return both("u:" + String(u) + ":")
             } else {
                 return nil
             }
         }
         let ubs = { (strict: Bool) -> [Any] in
-            return append(uf(strict), append(both("ub:"), xctSh3UbFacts(c, nm, va)))
+            if (xctKnownP(b) || xctHz(b) != nil) {
+                return append(uf(strict), append(both("ub:"), xctSh3UbFacts(c, nm, va)))
+            } else {
+                return uf(strict)
+            }
         }
         let ufx = { (strict: Bool) -> [Any] in
             let base = ((!(xctS(b) != nil) && xctScalarP(b) && xctFx(b) != nil && !(xctS(a) != nil) && xctScalarP(a)) ? append(both(""), both("fx:")) : both(""))
@@ -4684,7 +4718,7 @@ func xctBrFacts(_ c: XaiCfgMap, _ condX: Any?) -> ([Any], [Any]) {
             return (nil, ufx(true))
         } else if d.0 == "ugt" {
             return (nil, ufx(nil))
-        } else if !((xctKnownP(b) || xctHz(b) != nil) &&
+        } else if !((xctKnownP(b) || xctHz(b) != nil || (numberp(bmax) && bmax <= 2147483648)) &&
             !(xctS(b) != nil) &&
             xctScalarP(b) &&
             !(xctS(a) != nil) &&
@@ -4733,7 +4767,7 @@ func xctAddRet(_ c: XaiCfgMap, _ r: Any?) -> XaiCfgMap {
         let ndi = xctDiInter(oldDi, di)
         let mayZ = xctKo(r) == 0
         let oldDz = c["ret-diz"]
-        let ndz = (mayZ != nil ? xctDiInter(oldDz, di) : oldDz)
+        let ndz = (mayZ != nil ? xctDiInter(oldDz, xctRetDizFacts(c, di)) : oldDz)
         let chg = (old == nil ||
             !(xctSameP(old, nv)) ||
             !(xctDiSer(oldDi) == xctDiSer(ndi)) ||
@@ -5043,8 +5077,11 @@ func xctCheckAirOpts(_ lmod: Any?, _ want0: Any?, _ idxs: [Any], _ ovr: XctAmap,
             let f = fns[name]
             let kinds = reverse(xavListFold({ (acc: [Any], p) -> [Any] in (xctParamKind(p), acc) }, nil, nth(2, f)))
             let bad = xavListAnyP({ (i) -> Bool in i >= xavListLen(kinds) }, idxs)
+            let serr = xctSpanBindErr(name, kinds, idxs, ovr)
             if bad != nil {
                 return (nil, name + ": secret parameter index out of range (arity " + String(xavListLen(kinds)) + ")", nil, name)
+            } else if serr != nil {
+                return (nil, serr, nil, name)
             } else {
                 let (c0, avs) = xctEntryArgsLoop(
                     (((xctNewCtx(declass).merging(["rt-mode": rtMode]) { _, new in new }).merging(["fns": fns]) { _, new in new }).merging(["pfs": [:]]) { _, new in new }).merging(["rec-fns": xctPrecomputeRecFns(fns, rtMode)]) { _, new in new },

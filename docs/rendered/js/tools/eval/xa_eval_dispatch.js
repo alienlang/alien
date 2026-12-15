@@ -325,6 +325,9 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     case sym("ffi-chacha20-poly1305-open"):
     case sym("ffi-sha256"):
     case sym("ffi-hmac-sha256"):
+    case sym("ffi-chacha20-block"):
+    case sym("ffi-chacha20-hp-mask"):
+    case sym("ffi-chacha20-xor"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + al_str(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
@@ -909,6 +912,14 @@ function xaeDispatchPure1(bname, argVals, genv) {
     {
       return xaeBBytesSha256Slice(argVals, genv);
     }
+    case sym("bytes-chacha20-block"):
+    {
+      return xaeBBytesChacha20Block(argVals, genv);
+    }
+    case sym("bytes-chacha20-xor"):
+    {
+      return xaeBBytesChacha20Xor(argVals, genv);
+    }
     case sym("char-code"):
     {
       return xaeBCharCode(argVals, genv);
@@ -1471,6 +1482,8 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     case sym("sha256"):
     case sym("hmac-sha256"):
     case sym("bytes-sha256-slice"):
+    case sym("bytes-chacha20-block"):
+    case sym("bytes-chacha20-xor"):
     {
       if ((xaeGenvTryDepth(genv) > 0n)) {
         return xaeDispatchLeaf(bname, argVals, genv);
@@ -1626,6 +1639,8 @@ function xaeMakeEnvEx(isChild) {
     sym("sha256"),
     sym("hmac-sha256"),
     sym("bytes-sha256-slice"),
+    sym("bytes-chacha20-block"),
+    sym("bytes-chacha20-xor"),
     sym("char-code"),
     sym("string-to-symbol"),
     sym("symbol-to-string"),
@@ -1920,6 +1935,9 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-chacha20-poly1305-open"),
     sym("ffi-sha256"),
     sym("ffi-hmac-sha256"),
+    sym("ffi-chacha20-block"),
+    sym("ffi-chacha20-hp-mask"),
+    sym("ffi-chacha20-xor"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),
@@ -2070,6 +2088,9 @@ function xaeMakePureEnv() {
     sym("ffi-chacha20-poly1305-open"),
     sym("ffi-sha256"),
     sym("ffi-hmac-sha256"),
+    sym("ffi-chacha20-block"),
+    sym("ffi-chacha20-hp-mask"),
+    sym("ffi-chacha20-xor"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),

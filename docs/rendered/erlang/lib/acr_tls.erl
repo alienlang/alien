@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 170 fns, 3 structs | 72 effectful]
+% [Alien pure view (erlang) | 167 fns, 3 structs | 72 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_write_deadline/3, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_dir_slots/1, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -87,78 +87,6 @@ x25519_base(K) ->
         false -> x25519_base_raw(K)
     end.
 
-%% Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
-% @macro
-chacha20_unrolled_xor64(Key, Ctr, Nonce, Data, Off) ->
-    Xsym = fun(I) -> al_sym(("x" ++ al_str(I))) end,
-    Rot32 = fun(V, L, R) -> [fxand, [fxor, [fxshl, V, L], [fxshr, V, R]], 4294967295] end,
-    QrStep = fun(A, B, D, L_1, R_1, Acc) -> [[D, Rot32(D, L_1, R_1)] | [[D, [fxxor, D, A]] | al_cons([A, [fxand, ['fx+', A, B], 4294967295]], Acc)]] end,
-    Qr = fun(Ia, Ib, Ic, Id, Acc_1) -> A_1 = Xsym(Ia),
-        B_1 = Xsym(Ib),
-        C = Xsym(Ic),
-        D_1 = Xsym(Id),
-        QrStep(C, D_1, B_1, 7, 25, QrStep(A_1, B_1, D_1, 8, 24, QrStep(C, D_1, B_1, 12, 20, QrStep(A_1, B_1, D_1, 16, 16, Acc_1)))) end,
-    Dr = fun(Acc_2) -> Qr(3, 4, 9, 14, Qr(2, 7, 8, 13, Qr(1, 6, 11, 12, Qr(0, 5, 10, 15, Qr(3, 7, 11, 15, Qr(2, 6, 10, 14, Qr(1, 5, 9, 13, Qr(0, 4, 8, 12, Acc_2)))))))) end,
-    Rounds = fun(Self, N, Acc_3) -> case (N =< 0) of
-            true -> Acc_3;
-            false -> Self(Self, (N - 1), Dr(Acc_3))
-        end end,
-    InitBnds = [
-        [k0, ['bytes-u32-at', Key, 0]],
-        [k1, ['bytes-u32-at', Key, 4]],
-        [k2, ['bytes-u32-at', Key, 8]],
-        [k3, ['bytes-u32-at', Key, 12]],
-        [k4, ['bytes-u32-at', Key, 16]],
-        [k5, ['bytes-u32-at', Key, 20]],
-        [k6, ['bytes-u32-at', Key, 24]],
-        [k7, ['bytes-u32-at', Key, 28]],
-        [n0, ['bytes-u32-at', Nonce, 0]],
-        [n1, ['bytes-u32-at', Nonce, 4]],
-        [n2, ['bytes-u32-at', Nonce, 8]],
-        [x0, 1634760805],
-        [x1, 857760878],
-        [x2, 2036477234],
-        [x3, 1797285236],
-        [x4, k0],
-        [x5, k1],
-        [x6, k2],
-        [x7, k3],
-        [x8, k4],
-        [x9, k5],
-        [x10, k6],
-        [x11, k7],
-        [x12, Ctr],
-        [x13, n0],
-        [x14, n1],
-        [x15, n2]
-    ],
-    Inits = [1634760805, 857760878, 2036477234, 1797285236, k0, k1, k2, k3, k4, k5, k6, k7, Ctr, n0, n1, n2],
-    OutWords = fun(Self_1, I_1, Ys, Acc_4) -> case (Ys =:= nil orelse Ys =:= []) of
-            true -> ['let*', lists:reverse(Acc_4), ['strbuf-to-str', buf]];
-            false ->
-                Pos = case (I_1 == 0) of
-                    true -> Off;
-                    false -> ['fx+', Off, (I_1 * 4)]
-                end,
-                Word = [fxxor, ['fx+', Xsym(I_1), al_car(Ys)], ['bytes-u32-at', Data, Pos]],
-                Self_1(Self_1, (I_1 + 1), al_cdr(Ys), al_cons([[buf, '!strbuf'], ['strbuf-push-u32!', buf, Word]], Acc_4))
-        end end,
-    AllBnds = lists:reverse(Rounds(Rounds, 10, lists:reverse(InitBnds))),
-    ['let*', AllBnds, OutWords(OutWords, 0, Inits, [[[buf, '!strbuf'], ['strbuf-new', 64]]])].
-
-%% XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-%% are unrolled at compile time into flat locals so the state stays in registers/frame.
-% local
-% -spec chacha20_xor64(string(), integer(), string(), string(), integer()) -> string().
-chacha20_xor64(Key, Ctr, Nonce, Data, Off) ->
-    chacha20_unrolled_xor64(Key, Ctr, Nonce, Data, Off).
-
-%% Produce a block after the caller has checked key, nonce and counter bounds.
-% local
-% -spec chacha20_block_core(string(), integer(), string()) -> string().
-chacha20_block_core(Key, Counter, Nonce) ->
-    chacha20_xor64(Key, Counter, Nonce, zero_bytes(64), 0).
-
 %% Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 % local
 % -spec chacha20_inputs_ok(string(), integer(), string(), integer()) -> boolean().
@@ -169,41 +97,19 @@ chacha20_inputs_ok(Key, Ctr, Nonce, N) ->
         (Ctr =< 4294967295) andalso
         (N =< ((4294967296 - Ctr) * 64))).
 
-%% Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+%% Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch.
 % -spec chacha20_block(string(), integer(), string()) -> string().
 chacha20_block(Key, Counter, Nonce) ->
     case al_truthy(chacha20_inputs_ok(Key, Counter, Nonce, 64)) of
-        true -> chacha20_block_core(Key, Counter, Nonce);
+        true -> bytes_chacha20_block(Key, Counter, Nonce);
         false -> error("Invalid ChaCha20 key, nonce or counter")
     end.
 
-%% Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-%% Only a final partial block slices its input and keystream.
-% local
-% -spec chacha20_stream(string(), integer(), string(), string(), integer(), integer(), list(string())) -> string().
-chacha20_stream(Key, Ctr, Nonce, Data, Off, End, Acc) ->
-    Rem = al_wrap((End - Off)),
-    case (Rem =< 0) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> case (Rem >= 64) of
-            true -> chacha20_stream(
-                Key,
-                al_wrap((Ctr + 1)),
-                Nonce,
-                Data,
-                al_wrap((Off + 64)),
-                End,
-                al_cons(chacha20_xor64(Key, Ctr, Nonce, Data, Off), Acc)
-            );
-            false -> bytes_concat(lists:reverse(al_cons(bytes_xor(al_sub(Data, Off, End), al_sub(chacha20_block_core(Key, Ctr, Nonce), 0, Rem)), Acc)))
-        end
-    end.
-
-%% Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+%% Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path).
 % -spec chacha20_encrypt(string(), integer(), string(), string()) -> string().
 chacha20_encrypt(Key, Counter, Nonce, Plaintext) ->
     case al_truthy(chacha20_inputs_ok(Key, Counter, Nonce, al_len(Plaintext))) of
-        true -> chacha20_stream(Key, Counter, Nonce, Plaintext, 0, al_len(Plaintext), nil);
+        true -> bytes_chacha20_xor(Key, Counter, Nonce, Plaintext);
         false -> error("Invalid ChaCha20 key, nonce or counter range")
     end.
 
@@ -2913,21 +2819,19 @@ tls_seal_tx(C, Ct, Body) ->
     end,
     case (tls_seq_count(Seq) >= tls_record_limit(tls_dir_klen(C, Client), nil)) of
         true -> nil;
-        false ->
-            case (Sl > 0) of
-                true -> tls_seal_slot(tlsconnmeta_cipher(M), Sl, Iv, Seq, Ct, Body);
-                false ->
-                    tls_seal(
-                        case al_truthy(Client) of
-                            true -> tlsconnection_c_key(C);
-                            false -> tlsconnection_s_key(C)
-                        end,
-                        Iv,
-                        Seq,
-                        Ct,
-                        Body
-                    )
-            end
+        false -> case (Sl > 0) of
+            true -> tls_seal_slot(tlsconnmeta_cipher(M), Sl, Iv, Seq, Ct, Body);
+            false -> tls_seal(
+                case al_truthy(Client) of
+                    true -> tlsconnection_c_key(C);
+                    false -> tlsconnection_s_key(C)
+                end,
+                Iv,
+                Seq,
+                Ct,
+                Body
+            )
+        end
     end.
 
 %% True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
@@ -3349,11 +3253,10 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget, Notify) ->
             end,
             Dec = case (Rec =:= nil orelse Rec =:= []) of
                 true -> nil;
-                false ->
-                    case (Rslot > 0) of
-                        true -> tls_decrypt_record_slot(Rec, tlsconnmeta_cipher(M), Rslot, Riv, Seq);
-                        false -> tls_decrypt_record(Rec, Rkey, Riv, Seq)
-                    end
+                false -> case (Rslot > 0) of
+                    true -> tls_decrypt_record_slot(Rec, tlsconnmeta_cipher(M), Rslot, Riv, Seq);
+                    false -> tls_decrypt_record(Rec, Rkey, Riv, Seq)
+                end
             end,
             case (Dec =:= nil orelse Dec =:= []) of
                 true -> nil;
@@ -4214,9 +4117,6 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
-
-al_sym(S) when is_list(S) -> list_to_atom(S);
-al_sym(A) when is_atom(A) -> A.
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 

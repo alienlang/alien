@@ -2188,7 +2188,9 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                     false -> case ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) of
                         true -> "int";
                         false -> case (((Argc =:= 4) andalso (Hn =:= "ffi-sha256")) orelse
-                            ((Argc =:= 6) andalso (Hn =:= "ffi-hmac-sha256")) orelse
+                            ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask"))) orelse
+                            ((Argc =:= 7) andalso (Hn =:= "ffi-chacha20-block")) orelse
+                            ((Argc =:= 9) andalso (Hn =:= "ffi-chacha20-xor")) orelse
                             ((Argc =:= 12) andalso
                                 al_truthy(xa_str_in(
                                     Hn,
