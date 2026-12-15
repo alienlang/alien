@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5377,6 +5377,110 @@ func xaBeLeafRwR15Bound(ref any, c any) any {
 		return []any{xv, alSym("lo"), (k + 1)}
 	} else if (alEqual(sop, "l.lt") && (k > (0 - xaBeLeafIvSmax() - 1))) {
 		return []any{xv, alSym("hi"), (k - 1)}
+	} else {
+		return nil
+	}
+}
+
+// (R16) A tagged word `(= (w i64) (l.val.bits y))` of a fix.word `(l.fix.word x)` becomes x itself when x's low 3
+// bits are structurally zero (`xa-be-leaf-rw-r14-zs-p`): the fix.word's bits are then x on every reading. y may also be
+// the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
+// the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
+func xaBeLeafRwR16(ref any, w any) any {
+	x := xaBeLeafRwR16X(ref, w)
+	if alTruthy(x) {
+		return xaBeLeafRwDirty(
+			xaBeLeafRwLog(
+				xaBeLeafRwDelDef(xaBeLeafRwSubst(ref, w, []any{alSym("var"), x}), w, alSym("r16")),
+				[]any{alSym("r16"), w},
+			),
+		)
+	} else {
+		return alSym("fail")
+	}
+}
+
+// The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter).
+func xaBeLeafRwR16X(ref any, w any) any {
+	i := xaBeLeafRwDop(ref, w, "l.val.bits")
+	wd := xaBeLeafRwDef(ref, w)
+	wbn := func() any { if pairp(wd) { return alHead(wd) }; return nil }()
+	x := func() any {
+		if (alTruthy(i) &&
+			alTruthy(wbn) &&
+			(xaListLen(xaAirInstArgs(i)) == 1) &&
+			alEqual(xaBeLeafRwDty(i), "i64")) {
+			return xaBeLeafRwR16Src(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 0)), wbn)
+		} else {
+			return nil
+		}
+	}()
+	if (alTruthy(x) &&
+		alTruthy(xaBeLeafRwR14ZsP(ref, x)) &&
+		alTruthy(xaBeLeafRwR16RetP(ref, w, wbn, xaBeLeafRwSites(ref, w)))) {
+		return x
+	} else {
+		return nil
+	}
+}
+
+// True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn whose only read is wbn's `ret` (an R6
+// return conversion).
+func xaBeLeafRwR16RetP(ref any, w any, wbn any, ss any) any {
+	s := func() any {
+		if (pairp(ss) &&
+			(alTail(ss) == nil) &&
+			alEq(nth(1, alHead(ss)), alSym("inst")) &&
+			alEqual(nth(0, alHead(ss)), wbn)) {
+			return alHead(ss)
+		} else {
+			return nil
+		}
+	}()
+	t1 := func() any { if alTruthy(s) { return xaBeLeafRwD0(nth(2, s)) }; return nil }()
+	s2 := func() any { if (alTruthy(t1) && alTruthy(xaBeLeafRwSarAUsesP(ss, w, 3, nil))) { return xaBeLeafRwSites(ref, t1) }; return nil }()
+	return (pairp(s2) &&
+		(alTail(s2) == nil) &&
+		alEq(nth(1, alHead(s2)), alSym("term")) &&
+		alEqual(nth(0, alHead(s2)), wbn) &&
+		alEqual(alStr(xaAirTermOp(nth(2, alHead(s2)))), "ret"))
+}
+
+// The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
+// in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
+// edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
+// wbn and its predecessor.
+func xaBeLeafRwR16Src(ref any, y any, wbn any) any {
+	d := func() any { if alTruthy(y) { return xaBeLeafRwDef(ref, y) }; return nil }()
+	rs := func() any { if alEqual(wbn, alHead(alGet(ref, "order"))) { return nil }; return xaBeLeafRwRefsTo(ref, wbn) }()
+	pb := func() any { if (pairp(rs) && (alTail(rs) == nil) && (!(alEqual(nth(0, alHead(rs)), wbn)))) { return nth(0, alHead(rs)) }; return nil }()
+	j := func() any { if (alTruthy(pb) && pairp(d) && alEq(alTail(d), alSym("param")) && alEqual(alHead(d), wbn)) { return xaBeLeafRwPidx(xaBeLeafRbParams(xaBeLeafRwBlk(ref, wbn)), y, 0) }; return nil }()
+	z := func() any {
+		if alTruthy(j) {
+			return xaBeLeafRwVname(nth(j, nth(2, alHead(rs))))
+		} else if (pairp(d) && (!(alEq(alTail(d), alSym("param"))))) {
+			return y
+		} else {
+			return nil
+		}
+	}()
+	zd := func() any { if alTruthy(z) { return xaBeLeafRwDef(ref, z) }; return nil }()
+	if (pairp(zd) &&
+		(xaBeLeafRwNuses(ref, y) == 1) &&
+		(xaBeLeafRwNuses(ref, z) == 1) &&
+		alTruthy(func() any {
+			if alTruthy(j) {
+				return alEqual(alHead(zd), pb)
+			} else {
+				return alOr(
+					alEqual(alHead(zd), wbn),
+					func() any {
+						return alAnd(pb, func() any { return alEqual(alHead(zd), pb) })
+					},
+				)
+			}
+		}())) {
+		return xaBeLeafRwR14Fixw(ref, z)
 	} else {
 		return nil
 	}

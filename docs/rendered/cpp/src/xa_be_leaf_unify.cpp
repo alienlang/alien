@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -529,6 +529,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_ub_finish_ok_p(auto s, auto used_nc);
 [[nodiscard]] AlVal xa_be_leaf_ub_untag(auto s, auto f, auto g);
 [[nodiscard]] AlVal xa_be_leaf_ub_untag_r11p(auto s, auto f);
+[[nodiscard]] AlVal xa_be_leaf_ub_r16_cands(auto ref);
+[[nodiscard]] AlVal xa_be_leaf_ub_r16_keep(auto ref, auto ws, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_ub_untag_rest(auto s1p, auto s, auto f, auto g);
 [[nodiscard]] AlVal xa_be_leaf_ub_try_each_w(auto s, auto rnd, auto rule, auto xs);
 [[nodiscard]] AlVal xa_be_leaf_ub_r14_cands(auto ref, auto ns, auto acc);
@@ -678,6 +680,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return xa_be_leaf_rw_r11_f64(ref0);
   } else if (al_eq(rule, al_sym("r11p"))) {
     return xa_be_leaf_rw_r11_ptr(ref0, a);
+  } else if (al_eq(rule, al_sym("r16"))) {
+    return xa_be_leaf_rw_r16(ref0, a);
   } else if (al_eq(rule, al_sym("r12"))) {
     return xa_be_leaf_rw_r12_opt(ref0, a, nullptr);
   } else if (al_eq(rule, al_sym("r12g"))) {
@@ -1856,7 +1860,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
-/// select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+/// select fusion (R15, on its own attempt counter), the untagging passes (R11p, R16, R12, R13, and the loop-raw R14 / R12g
 /// variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
 /// witnessed `nz`, and dead-code removal.
 [[nodiscard]] AlVal xa_be_leaf_ub_finish(auto s, auto f, auto used_nc) {
@@ -1903,7 +1907,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Final-round completion with the two untagging variants: the base variant (R11p, R12, R13) completed through
+/// Final-round completion with the two untagging variants: the base variant (R11p, R16, R12, R13) completed through
 /// `xa-be-leaf-ub-finish-pick`, and the loop-raw variant (R11p, R14 raw loop carriers, R12g generalized distribution,
 /// R13), carried past R14 only when R14 applied and completed only when its live cost could still win. The loop-raw
 /// completion is kept only when it passes every completion check with no more bailout blocks and a loop-weighted
@@ -1954,12 +1958,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14
+/// True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R16, R12, R13 or R14
 /// candidates), so both variants would complete exactly as the tail on s2 (a search-side shortcut; the replay replays
 /// the recorded steps).
 [[nodiscard]] AlVal xa_be_leaf_ub_untag_idle_p(auto s2, auto s1p) {
   const auto ref = al_nth(int64_t{0}, s1p);
   return (al_eq(al_nth(int64_t{1}, s1p), al_nth(int64_t{1}, s2)) &&
+    al_is_null(xa_be_leaf_ub_r16_cands(ref)) &&
     al_is_null(xa_be_leaf_ub_r12_cands(ref, al_get(ref, "order"), nullptr, nullptr)) &&
     al_is_null(xa_be_leaf_ub_iv8_cands(ref, al_tail(al_get(ref, "order")), nullptr)) &&
     ((!al_truthy(xa_be_leaf_ub_back_edge_p(ref))) ||
@@ -2203,7 +2208,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Final-round tail after the untagging passes: guarded W2 injection (`R9g`) and witnessed `nz` / `u32` stripping
-/// (`R9`) on the final untagged IR, then dead-code and dead-parameter removal.
+/// (`R9`) on the final untagged IR, then dead-code and dead-parameter removal (and dead code once more when a pruned
+/// parameter leaves its edge arguments dead).
 [[nodiscard]] AlVal xa_be_leaf_ub_finish_tail(auto s2, auto f) {
   const auto s2g = xa_be_leaf_ub_try_each(
     xa_be_leaf_ub_warm(s2),
@@ -2231,7 +2237,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     )
   );
   const auto s4 = xa_be_leaf_ub_dce(s3, f, int64_t{128});
-  return xa_be_leaf_ub_try_dps(
+  const auto s5 = xa_be_leaf_ub_try_dps(
     s4,
     f,
     xa_be_leaf_ub_dead_params(
@@ -2240,6 +2246,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr
     )
   );
+  if (al_eq(al_nth(int64_t{1}, s5), al_nth(int64_t{1}, s4))) {
+    return s5;
+  } else {
+    return xa_be_leaf_ub_dce(s5, f, int64_t{128});
+  }
 }
 
 /// True when finished search state s passes the completion checks of `xa-be-leaf-ub-search-data` (budget left, block
@@ -2275,8 +2286,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Untagging passes of the final round f, after R6final and before R9g/R9 so division witnesses are computed on the
-/// untagged IR: R11p raw `c-ptr` carriers, R12 shift-pair cancellation to a fixpoint, R13 scaled induction-variable
-/// descale. They draw on their own attempt counter (the global budget is restored afterwards), and
+/// untagged IR: R11p raw `c-ptr` carriers, R16 return words, R12 shift-pair cancellation to a fixpoint, R13 scaled
+/// induction-variable descale. They draw on their own attempt counter (the global budget is restored afterwards), and
 /// `xa-be-leaf-ub-finish` falls back to the tail without them when the untagged completion fails any check, so they
 /// never turn a qualifying clone into a decline.
 [[nodiscard]] AlVal xa_be_leaf_ub_untag(auto s, auto f, auto g) {
@@ -2299,6 +2310,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// The untagging passes after R11p (state s1p) on the pre-untag state s. The loop-raw variant (g) stops right after
 /// R14 when R14 applied nothing: its caller then discards it.
+/// R16 candidates: `i64` words of a structurally `Z` fix.word, in block order.
+[[nodiscard]] AlVal xa_be_leaf_ub_r16_cands(auto ref) {
+  return xa_be_leaf_ub_r16_keep(
+    ref,
+    xa_be_leaf_ub_insts_where(ref, al_get(ref, "order"), sexp("l.val.bits"), "i64", nullptr),
+    nullptr
+  );
+}
+
+[[nodiscard]] AlVal xa_be_leaf_ub_r16_keep(auto ref, auto ws, auto acc) {
+  if (al_is_null(ws)) {
+    return al_reverse(acc);
+  } else {
+    return xa_be_leaf_ub_r16_keep(
+      ref,
+      al_tail(ws),
+      al_if(al_truthy(xa_be_leaf_rw_r16_x(ref, al_head(ws))), [&]() { return al_cons(al_head(ws), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
 [[nodiscard]] AlVal xa_be_leaf_ub_untag_rest(auto s1p, auto s, auto f, auto g) {
   const auto c14 = [&]() -> AlVal {
     if (al_truthy(g) && al_truthy(xa_be_leaf_ub_back_edge_p(al_nth(int64_t{0}, s1p)))) {
@@ -2321,7 +2353,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_nth(int64_t{3}, s)
     );
   } else {
-    const auto s2 = xa_be_leaf_ub_r12_fix(s1, f, (al_truthy(g) ? int64_t{8} : int64_t{4}), g);
+    const auto s16 = xa_be_leaf_ub_try_each(
+      s1,
+      f,
+      al_sym("r16"),
+      xa_be_leaf_ub_r16_cands(al_nth(int64_t{0}, s1))
+    );
+    const auto s2 = xa_be_leaf_ub_r12_fix(s16, f, (al_truthy(g) ? int64_t{8} : int64_t{4}), g);
     const auto c13 = xa_be_leaf_ub_iv8_cands(
       al_nth(int64_t{0}, s2),
       al_tail(al_get(al_nth(int64_t{0}, s2), "order")),
@@ -4156,7 +4194,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// The unboxer search with the untagging passes enabled only when untag-p: t tries both untagging variants, 'base
-/// only the base variant (R11p, R12, R13, no loop-raw R14 / R12g), nil none.
+/// only the base variant (R11p, R16, R12, R13, no loop-raw R14 / R12g), nil none.
 [[nodiscard]] AlVal xa_be_leaf_ub_search_data_opt(auto fn_pre, auto cps, auto cret, auto mdata, auto untag_p) {
   const auto bs = xa_air_fn_blocks(fn_pre);
   const auto nb0 = xa_air_v_nblks(bs);
@@ -4470,7 +4508,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// The same with the untagging passes enabled only when untag-p: `(lfn tags wits retry)`, retry non-nil when the
-/// replayed script applied an untagging step (R11p, R12, R13), so a backend decline of this clone is retried without
+/// replayed script applied an untagging step (R11p, R16, R12, R13), so a backend decline of this clone is retried without
 /// them (a clone that qualifies is never compiled twice); retry is 'r9g when the script also has a guarded W2 injection
 /// (R9g), the one way untagging can add a bailout and so turn a Tier-1 clone into a Tier-2 one, and 'loopraw when it
 /// has a loop-raw R14 step, so the driver also compiles the base variant and keeps the better machine code.
@@ -4654,7 +4692,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_ub_untag_script_p(auto sc) {
   if (al_is_null(sc)) {
     return nullptr;
-  } else if (al_truthy(al_member(al_nth(int64_t{1}, al_head(sc)), sexp(al_sym("r11p"), al_sym("r12"), al_sym("r12g"), al_sym("r13"), al_sym("r14"))))) {
+  } else if (al_truthy(al_member(al_nth(int64_t{1}, al_head(sc)), sexp(
+    al_sym("r11p"),
+    al_sym("r12"),
+    al_sym("r12g"),
+    al_sym("r13"),
+    al_sym("r14"),
+    al_sym("r16")
+  )))) {
     return true;
   } else {
     return xa_be_leaf_ub_untag_script_p(al_tail(sc));

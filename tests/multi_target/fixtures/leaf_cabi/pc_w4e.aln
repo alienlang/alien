@@ -219,3 +219,36 @@
   (if (fx>= i n) (fx+ (fx* 3 a) b) (w4e-rot2 p (fx+ i 1) n b (fx+ a (ffi-read-u8 p i)))))
 (def w4e-rot-acc ((p int) (n i64)) -> i64 (!ffi) (if (and (> p 0) (fx>= n 0) (fx<= n 4096)) (w4e-rot2 p 0 n 1 0) -1))
 (export-c "w4e_rot_acc" w4e-rot-acc ((p c-ptr) (n i32)) -> i64)
+
+;; 16. Pointer overlap compare returning a byte read from either pointer: each return's word of the read fix.word is
+;; replaced by its raw operand (R16), so R12 cancels the return conversion's shift pair. Tier 1.
+(def w4e-ovl ((dst int) (src int) (n i64)) -> int (!ffi)
+  (if (and (> dst 0) (> src 0) (fx>= n 0) (fx<= n 64))
+    (if (> dst (+ src n)) (ffi-read-u8 src 0) (ffi-read-u8 dst 0))
+    -1))
+(export-c "w4e_ovl" w4e-ovl ((dst c-ptr) (src c-ptr) (n i32)) -> i64)
+
+;; 17-18. R16 no-growth pins (review reproducers): byte reads that are compared and returned on several arms, and eight
+;; bytes kept live across eight write arms, each returning one of them. R16 must leave both unchanged (each word has
+;; other reads, or its fix.word sits in another block), so their fast bodies stay within the qualify size pins.
+(def w4e-r16-a4 ((p int) (n i64)) -> int (!ffi)
+  (if (and (> p 0) (fx>= n 1) (fx<= n 64))
+    (let ((a (ffi-read-u8 p 0)) (b (ffi-read-u8 p 1)) (c (ffi-read-u8 p 2)) (d (ffi-read-u8 p 3)))
+      (cond ((> a n) a) ((> b n) b) ((> c n) (+ c a)) ((> d n) d) (t (+ (+ a b) (+ c d)))))
+    -1))
+(export-c "w4e_r16_a4" w4e-r16-a4 ((p c-ptr) (n i32)) -> i64)
+(def w4e-r16-stretch ((p int) (out int) (n i64)) -> int (!ffi)
+  (if (and (> p 0) (> out 0) (fx>= n 0) (fx<= n 64))
+    (let* ((b0 (ffi-read-u8 p 0)) (b1 (ffi-read-u8 p 1)) (b2 (ffi-read-u8 p 2)) (b3 (ffi-read-u8 p 3))
+           (b4 (ffi-read-u8 p 4)) (b5 (ffi-read-u8 p 5)) (b6 (ffi-read-u8 p 6)) (b7 (ffi-read-u8 p 7)))
+      (cond
+        ((fx= n 1) (progn (ffi-write-i32 out 0 (fx+ b0 b1)) b0))
+        ((fx= n 2) (progn (ffi-write-i32 out 0 (fx+ b2 b3)) b1))
+        ((fx= n 3) (progn (ffi-write-i32 out 0 (fx+ b4 b5)) b2))
+        ((fx= n 4) (progn (ffi-write-i32 out 0 (fx+ b6 b7)) b3))
+        ((fx= n 5) (progn (ffi-write-i32 out 0 (fx+ b0 b4)) b4))
+        ((fx= n 6) (progn (ffi-write-i32 out 0 (fx+ b1 b5)) b5))
+        ((fx= n 7) (progn (ffi-write-i32 out 0 (fx+ b2 b6)) b6))
+        (t (progn (ffi-write-i32 out 0 (fx+ b3 b7)) b7))))
+    -1))
+(export-c "w4e_r16_stretch" w4e-r16-stretch ((p c-ptr) (out c-ptr) (n i32)) -> i64)

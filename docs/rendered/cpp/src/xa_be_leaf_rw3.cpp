@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 196 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -530,6 +530,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_rw_r15_norm(auto is, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_rw_r15_wargs(auto as, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_rw_r15_bound(auto ref, auto c);
+[[nodiscard]] AlVal xa_be_leaf_rw_r16_x(auto ref, auto w);
+[[nodiscard]] AlVal xa_be_leaf_rw_r16_ret_p(auto ref, auto w, auto wbn, auto ss);
+[[nodiscard]] AlVal xa_be_leaf_rw_r16_src(auto ref, auto y, auto wbn);
 
 /// Analysis AV of operand o at the block defining-or-using name bn (via the current ref analysis an).
 [[nodiscard]] AlVal xa_be_leaf_rw_av(auto an, auto bn, auto o) {
@@ -6531,6 +6534,131 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return al_list(xv, al_sym("lo"), (k + int64_t{1}));
   } else if (al_equal(sop, "l.lt") && (k > (int64_t{0} - xa_be_leaf_iv_smax() - int64_t{1}))) {
     return al_list(xv, al_sym("hi"), (k - int64_t{1}));
+  } else {
+    return nullptr;
+  }
+}
+
+/// (R16) A tagged word `(= (w i64) (l.val.bits y))` of a fix.word `(l.fix.word x)` becomes x itself when x's low 3
+/// bits are structurally zero (`xa-be-leaf-rw-r14-zs-p`): the fix.word's bits are then x on every reading. y may also be
+/// the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
+/// the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
+[[nodiscard]] AlVal xa_be_leaf_rw_r16(auto ref, auto w) {
+  const auto x = xa_be_leaf_rw_r16_x(ref, w);
+  if (al_truthy(x)) {
+    return xa_be_leaf_rw_dirty(
+      xa_be_leaf_rw_log(
+        xa_be_leaf_rw_del_def(
+          xa_be_leaf_rw_subst(ref, w, al_list(al_sym("var"), x)),
+          w,
+          al_sym("r16")
+        ),
+        al_list(al_sym("r16"), w)
+      )
+    );
+  } else {
+    return al_sym("fail");
+  }
+}
+
+/// The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter).
+[[nodiscard]] AlVal xa_be_leaf_rw_r16_x(auto ref, auto w) {
+  const auto i = xa_be_leaf_rw_dop(ref, w, "l.val.bits");
+  const auto wd = xa_be_leaf_rw_def(ref, w);
+  const auto wbn = al_if(al_is_pair(wd), [&]() { return al_head(wd); }, [&]() { return nullptr; });
+  const auto x = [&]() -> AlVal {
+    if (al_truthy(i) &&
+      al_truthy(wbn) &&
+      (xa_list_len(xa_air_inst_args(i)) == int64_t{1}) &&
+      al_equal(xa_be_leaf_rw_dty(i), "i64")) {
+      return xa_be_leaf_rw_r16_src(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, int64_t{0})), wbn);
+    } else {
+      return nullptr;
+    }
+  }();
+  if (al_truthy(x) &&
+    al_truthy(xa_be_leaf_rw_r14_zs_p(ref, x)) &&
+    al_truthy(xa_be_leaf_rw_r16_ret_p(ref, w, wbn, xa_be_leaf_rw_sites(ref, w)))) {
+    return x;
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn whose only read is wbn's `ret` (an R6
+/// return conversion).
+[[nodiscard]] AlVal xa_be_leaf_rw_r16_ret_p(auto ref, auto w, auto wbn, auto ss) {
+  const auto s = [&]() -> AlVal {
+    if (al_is_pair(ss) &&
+      al_is_null(al_tail(ss)) &&
+      al_eq(al_nth(int64_t{1}, al_head(ss)), al_sym("inst")) &&
+      al_equal(al_nth(int64_t{0}, al_head(ss)), wbn)) {
+      return al_head(ss);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto t1 = al_if(al_truthy(s), [&]() { return xa_be_leaf_rw_d0(al_nth(int64_t{2}, s)); }, [&]() { return nullptr; });
+  const auto s2 = al_if((al_truthy(t1) && al_truthy(xa_be_leaf_rw_sar_a_uses_p(ss, w, int64_t{3}, nullptr))), [&]() { return xa_be_leaf_rw_sites(ref, t1); }, [&]() { return nullptr; });
+  return (al_is_pair(s2) &&
+    al_is_null(al_tail(s2)) &&
+    al_eq(al_nth(int64_t{1}, al_head(s2)), al_sym("term")) &&
+    al_equal(al_nth(int64_t{0}, al_head(s2)), wbn) &&
+    al_equal(al_str(xa_air_term_op(al_nth(int64_t{2}, al_head(s2)))), "ret"));
+}
+
+/// The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
+/// in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
+/// edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
+/// wbn and its predecessor.
+[[nodiscard]] AlVal xa_be_leaf_rw_r16_src(auto ref, auto y, auto wbn) {
+  const auto d = al_if(al_truthy(y), [&]() { return xa_be_leaf_rw_def(ref, y); }, [&]() { return nullptr; });
+  const auto rs = al_if(al_equal(wbn, al_head(al_get(ref, "order"))), [&]() { return nullptr; }, [&]() { return xa_be_leaf_rw_refs_to(ref, wbn); });
+  const auto pb = [&]() -> AlVal {
+    if (al_is_pair(rs) &&
+      al_is_null(al_tail(rs)) &&
+      (!(al_equal(al_nth(int64_t{0}, al_head(rs)), wbn)))) {
+      return al_nth(int64_t{0}, al_head(rs));
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto j = [&]() -> AlVal {
+    if (al_truthy(pb) &&
+      al_is_pair(d) &&
+      al_eq(al_tail(d), al_sym("param")) &&
+      al_equal(al_head(d), wbn)) {
+      return xa_be_leaf_rw_pidx(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(ref, wbn)), y, int64_t{0});
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto z = [&]() -> AlVal {
+    if (al_truthy(j)) {
+      return xa_be_leaf_rw_vname(al_nth(j, al_nth(int64_t{2}, al_head(rs))));
+    } else if (al_is_pair(d) && (!(al_eq(al_tail(d), al_sym("param"))))) {
+      return y;
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto zd = al_if(al_truthy(z), [&]() { return xa_be_leaf_rw_def(ref, z); }, [&]() { return nullptr; });
+  if (al_is_pair(zd) &&
+    (xa_be_leaf_rw_nuses(ref, y) == int64_t{1}) &&
+    (xa_be_leaf_rw_nuses(ref, z) == int64_t{1}) &&
+    al_truthy([&]() -> AlVal {
+      if (al_truthy(j)) {
+        return al_equal(al_head(zd), pb);
+      } else {
+        return al_or(
+          al_equal(al_head(zd), wbn),
+          [&]() -> AlVal {
+            return al_and(pb, [&]() -> AlVal { return al_equal(al_head(zd), pb); });
+          }
+        );
+      }
+    }())) {
+    return xa_be_leaf_rw_r14_fixw(ref, z);
   } else {
     return nullptr;
   }

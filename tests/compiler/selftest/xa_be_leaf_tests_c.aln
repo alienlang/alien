@@ -2957,6 +2957,193 @@
     (list "w4j-rot4-a-covers-1-4" (xa-be-leaf-stc-w4j-rot-av t "a" 4) t)
     (list "w4j-rot4-c-covers-1-4" (xa-be-leaf-stc-w4j-rot-av t "c" 4) t)))
 
+;; R16 fixture: `x = (l.fix.word h)` passed into j's parameter y, and j returns `(l.sar (l.val.bits y) (i 3))`. Modes
+;; vary one feature: 'add / 'and7 / 'tag0 make h's low bits not structurally zero (`'tag0` also marks the fix.word
+;; `tag0`), 'and8 masks h by a multiple of 8, 'noshr returns the word, 'far routes the edge through a middle block,
+;; 'two and 'sw give j several incoming edges, 'yother / 'zother add a second read of y / of x, 'direct, 'dpred and
+;; 'dfar read x without a parameter (x in j, x in entry jumping to j, or x in entry two blocks away), and 'entry
+;; returns the word of the entry parameter.
+(def xa-be-leaf-stc-w4j-r16-src (mode)
+  (xa-be-leaf-fx-mod
+    (list
+      "  (func r16 ((p val)) -> (val)"
+      "    (attrs (effects read write alloc move hp trap div noreturn))"
+      "    (block entry ((p val))"
+      "      (= (pw i64) (l.val.bits p))"
+      (if (eq mode 'entry) "      (= (wp i64) (l.sar pw (i 3)))" "")
+      "      (= (z i64) (l.and pw (i 255)))"
+      (xa-be-leaf-stc-w4j-r16-h mode)
+      (cond ((eq mode 'tag0) "      (= (x val) (l.fix.word h) (attr tag0 t))") ((eq mode 'direct) "") (t "      (= (x val) (l.fix.word h))"))
+      (if (eq mode 'zother) "      (= (q2 i64) (l.val.bits x))" "")
+      "      (= (c b1) (l.gt z (i 7)))"
+      (xa-be-leaf-stc-w4j-r16-term mode)
+      (cond ((eq mode 'far) "    (block m () (jump j x))") ((eq mode 'dfar) "    (block m () (jump j))") (t ""))
+      (if (or (eq mode 'two) (eq mode 'sw)) "    (block j2 () (jump j x))" "")
+      (if (xa-be-leaf-stc-w4j-r16-noparam-p mode) "    (block j ()" "    (block j ((y val))")
+      (if (eq mode 'direct) "      (= (x val) (l.fix.word h))" "")
+      (if (xa-be-leaf-stc-w4j-r16-noparam-p mode) "      (= (w i64) (l.val.bits x))" "      (= (w i64) (l.val.bits y))")
+      (if (eq mode 'yother) "      (= (q i64) (l.val.bits y))" "")
+      (if (eq mode 'noshr) "      (ret w))" "      (= (r i64) (l.sar w (i 3)))")
+      (if (eq mode 'noshr) "" "      (ret r))")
+      "  )")))
+(def xa-be-leaf-stc-w4j-r16-noparam-p (mode) (or (eq mode 'direct) (eq mode 'dpred) (eq mode 'dfar)))
+(def xa-be-leaf-stc-w4j-r16-h (mode)
+  (cond ((or (eq mode 'add) (eq mode 'tag0)) "      (= (h i64) (l.add z (i 8)))") ((eq mode 'and8) "      (= (h i64) (l.and pw (i 2040)))")
+        ((eq mode 'and7) "      (= (h i64) (l.and pw (i 2044)))") (t "      (= (h i64) (l.shl z (i 3)))")))
+(def xa-be-leaf-stc-w4j-r16-term (mode)
+  (cond ((eq mode 'entry) "      (ret wp))") ((eq mode 'far) "      (jump m))") ((eq mode 'two) "      (br c j2 (j x)))")
+        ((eq mode 'sw) "      (switch z ((i 0) (j x)) ((i 8) (j2)) (default (j x))))") ((eq mode 'dfar) "      (jump m))")
+        ((or (eq mode 'direct) (eq mode 'dpred)) "      (jump j))")
+        (t "      (jump j x))")))
+;; R16 on word w (wp for 'entry) of the fixture in mode: `(operand-of-r's-shift w-deleted)`, or 'fail.
+(def xa-be-leaf-stc-w4j-r16 (mode)
+  (let* ((r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn (xa-be-leaf-stc-w4j-r16-src mode) "") '(("p" . "i64")) "i64"))
+         (r1 (xa-be-leaf-rw-r16 r0 (if (eq mode 'entry) "pw" "w"))))
+    (if (eq r1 'fail) 'fail (list (xa-be-leaf-rw-arg (xa-be-leaf-rw-dop r1 "r" "l.sar") 0) (null (xa-be-leaf-rw-def r1 "w"))))))
+;; `(if (fx> n 10) (ffi-read-u8 p 0) (ffi-read-u8 p 1))` under range guards, exported `((p i64) (n i32)) -> i64` (no
+;; `c-ptr`, so R11p has nothing to do), from the `-O2` dump of its leaf fn-pre.
+(def xa-be-leaf-stc-w4j-idle-src ()
+  (xa-be-leaf-fx-mod
+    (list
+      "  (func idle ((p val) (n val)) -> (val)"
+      "    (attrs (effects read write alloc move hp trap div noreturn) (caps ffi) loop-opt)"
+      "    (block entry ((p val) (n val))"
+      "      (= (l_0 i64) (l.val.bits p))"
+      "      (= (l_1 i64) (l.and l_0 (i 7)))"
+      "      (= (mgk1 b1) (l.eq l_1 (i 0)))"
+      "      (br mgk1 orok_3 orn_1))"
+      "    (block orn_1 ()"
+      "      (= (mgk3 b1) (l.eq l_1 (i 6)))"
+      "      (br mgk3 orok_3 ortr_4))"
+      "    (block ortr_4 ()"
+      "      (attrs cold)"
+      "      (trap (sym type)))"
+      "    (block orok_3 ()"
+      "      (= (l_4 i64) (l.val.bits n))"
+      "      (= (l_5 i64) (l.and l_4 (i 7)))"
+      "      (= (l_6 b1) (l.eq l_5 (i 0)))"
+      "      (br l_6 body_0 lb_1))"
+      "    (block lb_1 ()"
+      "      (attrs cold)"
+      "      (trap (sym i64) n))"
+      "    (block body_0 ()"
+      "      (= (l_9 b1) (l.eq l_1 (i 0)))"
+      "      (br l_9 lb_2 lb_3))"
+      "    (block lb_2 ()"
+      "      (= (l_10 b1) (l.gt l_0 (i 0)))"
+      "      (br l_10 and_7 els_6))"
+      "    (block lb_3 ()"
+      "      (attrs cold)"
+      "      (= (v8 val) (h.const (i 0)) (facts fix))"
+      "      (= (l_11 val) (call.rt (sym rt_b_gt) p v8))"
+      "      (= (l_12 i64) (l.val.bits l_11))"
+      "      (= (l_13 b1) (l.ne l_12 (i 7)))"
+      "      (br l_13 and_7 els_6))"
+      "    (block and_7 ()"
+      "      (= (l_14 i64) (l.val.bits n))"
+      "      (= (_af_0 b1) (l.ule l_14 (i 512)))"
+      "      (br _af_0 thn_5 els_6))"
+      "    (block thn_5 ()"
+      "      (= (c15 b1) (l.gt l_14 (i 80)) (attr k1 \"fix\") (attr k0 \"fix\"))"
+      "      (br c15 thn_9 els_10))"
+      "    (block thn_9 ()"
+      "      (= (sbm17 i64) (l.tc.load (type i64) (sym sandbox)))"
+      "      (= (sbc18 b1) (l.eq sbm17 (i 2)))"
+      "      (br sbc18 ffcl_11 sbo_13))"
+      "    (block sbo_13 ()"
+      "      (= (fpw19 i64) (l.val.bits p))"
+      "      (= (fpt20 i64) (l.and fpw19 (i 7)))"
+      "      (= (fpf21 b1) (l.eq fpt20 (i 0)))"
+      "      (br fpf21 ffp_14 ffcl_11))"
+      "    (block ffp_14 ()"
+      "      (= (fpp22 b1) (l.gt fpw19 (i 0)))"
+      "      (br fpp22 ffo_15 ffcl_11))"
+      "    (block ffo_15 ()"
+      "      (= (ffb28 i64) (l.shr fpw19 (i 3)))"
+      "      (= (ffp29 ptr) (l.i64.to.ptr ffb28) (cap ffi))"
+      "      (= (ffb31 i8) (l.load (type i8) ffp29 (i 0)))"
+      "      (= (ffz32 i64) (l.zext (type i64) ffb31))"
+      "      (= (ffh33 i64) (l.shl ffz32 (i 3)))"
+      "      (= (ffx34 val) (l.fix.word ffh33) (attr tag0 t))"
+      "      (jump ffjn_12 ffx34))"
+      "    (block ffcl_11 ()"
+      "      (attrs cold)"
+      "      (= (v16 val) (h.const (i 0)) (facts fix))"
+      "      (= (ffc35 val) (call.rt (sym rt_ffi_read_u8) p v16) (facts fix) (cap ffi))"
+      "      (jump ffjn_12 ffc35))"
+      "    (block ffjn_12 ((ffr_36 val))"
+      "      (ret ffr_36))"
+      "    (block els_10 ()"
+      "      (= (sbm38 i64) (l.tc.load (type i64) (sym sandbox)))"
+      "      (= (sbc39 b1) (l.eq sbm38 (i 2)))"
+      "      (br sbc39 ffcl_18 sbo_20))"
+      "    (block sbo_20 ()"
+      "      (= (fpw40 i64) (l.val.bits p))"
+      "      (= (fpt41 i64) (l.and fpw40 (i 7)))"
+      "      (= (fpf42 b1) (l.eq fpt41 (i 0)))"
+      "      (br fpf42 ffp_21 ffcl_18))"
+      "    (block ffp_21 ()"
+      "      (= (fpp43 b1) (l.gt fpw40 (i 0)))"
+      "      (br fpp43 ffo_22 ffcl_18))"
+      "    (block ffo_22 ()"
+      "      (= (fsu47 i64) (l.add fpw40 (i 8)))"
+      "      (= (fsk48 b1) (l.gt fsu47 (i 0)))"
+      "      (br fsk48 fff_24 ffcl_18))"
+      "    (block fff_24 ()"
+      "      (= (ffb49 i64) (l.shr fpw40 (i 3)))"
+      "      (= (ffp50 ptr) (l.i64.to.ptr ffb49) (cap ffi))"
+      "      (= (ffb52 i8) (l.load (type i8) ffp50 (i 1)))"
+      "      (= (ffz53 i64) (l.zext (type i64) ffb52))"
+      "      (= (ffh54 i64) (l.shl ffz53 (i 3)))"
+      "      (= (ffx55 val) (l.fix.word ffh54) (attr tag0 t))"
+      "      (jump ffjn_19 ffx55))"
+      "    (block ffcl_18 ()"
+      "      (attrs cold)"
+      "      (= (v37 val) (h.const (i 1)) (facts fix))"
+      "      (= (ffc56 val) (call.rt (sym rt_ffi_read_u8) p v37) (facts fix) (cap ffi))"
+      "      (jump ffjn_19 ffc56))"
+      "    (block ffjn_19 ((ffr_57 val))"
+      "      (ret ffr_57))"
+      "    (block els_6 ()"
+      "      (= (v58 val) (h.const (i -1)) (facts fix))"
+      "      (ret v58)))")))
+;; True when AIR function f holds an instruction with opcode op.
+(def xa-be-leaf-stc-w4j-has-op-p (f op) (fx>= (string-find (xa-air-print-fn f) (cat "(" op " ") 0) 0))
+;; R16 substitutes the structurally `Z` fix.word operand for a word that only feeds a return conversion, and refuses
+;; every other shape. End to end on `idle` (no R11p candidate), R16 runs, R12 cancels both return shift pairs, the
+;; clone validates, and scripts or clones that drop or undo R16 are rejected.
+(def xa-be-leaf-stc-w4j-r16-cases ()
+  (let* ((src (xa-be-leaf-stc-w4j-idle-src)) (cps '(("p" . "i64") ("n" . "i32")))
+         (u (xa-be-leaf-st-unify src cps "i64")) (sc (if (pairp u) (nth 2 u) nil))
+         (k16 (xa-be-leaf-stc-w4g-pos sc 'R16 0))
+         (txt (if (pairp u) (xa-be-leaf-fx-mod (list (xa-air-print-fn (nth 1 u)))) ""))
+         (tam (if (fx>= (string-find txt "(ret ffz32)" 0) 0) (xa-be-leaf-st-fn (xa-be-leaf-st-mut txt "(ret ffz32)" "(ret fpw19)") "") nil)))
+    (list
+      (list "w4j-r16-applies" (xa-be-leaf-stc-w4j-r16 nil) '((var "h") t))
+      (list "w4j-r16-and-mult8-applies" (xa-be-leaf-stc-w4j-r16 'and8) '((var "h") t))
+      (list "w4j-r16-direct-same-block-applies" (xa-be-leaf-stc-w4j-r16 'direct) '((var "h") t))
+      (list "w4j-r16-direct-single-pred-applies" (xa-be-leaf-stc-w4j-r16 'dpred) '((var "h") t))
+      (list "w4j-r16-unstructured-low-bits-fails" (xa-be-leaf-stc-w4j-r16 'add) 'fail)
+      (list "w4j-r16-and-not-mult8-fails" (xa-be-leaf-stc-w4j-r16 'and7) 'fail)
+      (list "w4j-r16-forged-tag0-fails" (xa-be-leaf-stc-w4j-r16 'tag0) 'fail)
+      (list "w4j-r16-word-not-shifted-fails" (xa-be-leaf-stc-w4j-r16 'noshr) 'fail)
+      (list "w4j-r16-fixword-off-edge-source-fails" (xa-be-leaf-stc-w4j-r16 'far) 'fail)
+      (list "w4j-r16-two-preds-fails" (xa-be-leaf-stc-w4j-r16 'two) 'fail)
+      (list "w4j-r16-switch-fan-in-fails" (xa-be-leaf-stc-w4j-r16 'sw) 'fail)
+      (list "w4j-r16-y-read-twice-fails" (xa-be-leaf-stc-w4j-r16 'yother) 'fail)
+      (list "w4j-r16-fixword-read-twice-fails" (xa-be-leaf-stc-w4j-r16 'zother) 'fail)
+      (list "w4j-r16-direct-distant-block-fails" (xa-be-leaf-stc-w4j-r16 'dfar) 'fail)
+      (list "w4j-r16-entry-param-fails" (xa-be-leaf-stc-w4j-r16 'entry) 'fail)
+      (list "w4j-r16-idle-applies-r16" (not (null k16)) t)
+      (list "w4j-r16-idle-no-shift-left" (and (pairp u) (or (xa-be-leaf-stc-w4j-has-op-p (nth 0 u) "l.shl") (xa-be-leaf-stc-w4j-has-op-p (nth 0 u) "l.sar"))) nil)
+      (list "w4j-r16-idle-clone-validates" (and (pairp u) (xa-be-leaf-st-val src cps "i64" (nth 1 u) sc)) t)
+      (list "w4j-r16-idle-forged-no-r16-rejects" (and k16 (xa-be-leaf-st-val src cps "i64" (nth 1 u) (xa-be-leaf-st-drop-nth sc k16))) nil)
+      (list "w4j-r16-idle-forged-extra-r16-rejects"
+        (and (pairp u) (xa-be-leaf-st-val src cps "i64" (nth 1 u) (xa-append-fast sc (list (list (nth 0 (car (reverse sc))) 'R16 "l_9")))))
+        nil)
+      (list "w4j-r16-idle-tampered-clone-found" (not (null tam)) t)
+      (list "w4j-r16-idle-tampered-clone-rejects" (and tam (xa-be-leaf-st-val src cps "i64" tam sc)) nil))))
+
 ;; Part C self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-partc-selftest ()
   (cat "OK " (str (xa-be-leaf-st-loop "xa-be-leaf-partc-selftest"
@@ -2985,5 +3172,5 @@
                                                                 (xa-append-fast (xa-be-leaf-stc-w4e-iv-cases)
                                                                   (xa-append-fast (xa-be-leaf-stc-w4e-rw-cases)
                                                                     (xa-append-fast (xa-be-leaf-stc-w4e-mir-cases)
-                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-be-leaf-stc-w4j-rot-cases))))))))))))))))))))))))))))))))))
+                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-append-fast (xa-be-leaf-stc-w4j-rot-cases) (xa-be-leaf-stc-w4j-r16-cases)))))))))))))))))))))))))))))))))))
                     0))))
