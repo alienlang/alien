@@ -1639,7 +1639,7 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   - Two-accumulator `pair` loop (20M iters): **#1** at **2.22 ms** (`0.054 ms` IQR; **1.54x** GCC `3.40 ms`, **1.09x** Clang `2.42 ms`).
   - `TwangMix64` (100M iters): **#1** at **483.70 ms** (`0.430 ms` IQR; **3.54x** vs pre-`u64`, **1.21x** GCC `587.41 ms`, **1.14x** Clang `552.64 ms`).
   - `128-bit mul-accumulate` (100M iters): **#1** at **69.10 ms** (`0.078 ms` IQR; **26.0x** vs pre-`u64`, **1.19x** GCC `82.24 ms`, **1.03x** Clang `71.46 ms`).
-  - `MurmurHash64A` (64 MiB): **#1** at **11.717 ms** (`0.031 ms` IQR; **17.0x** vs pre-`u64`, beats GCC `11.723 ms` and Clang `11.724 ms`).
+  - `MurmurHash64A` (64 MiB): **#1** by median (statistical near-tie) at **11.717 ms** (`0.031 ms` IQR; **17.0x** vs pre-`u64`, edges GCC `11.723 ms` and Clang `11.724 ms` by `0.05%`).
 
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
