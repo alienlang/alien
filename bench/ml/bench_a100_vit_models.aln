@@ -266,12 +266,20 @@
              (tk a "x") (tk a "h") "0" (get a "M") t)))
 
 ;; Linear y[m, n] = x[m, k] W^T (+ bias, + tanh GELU) for epilogue ep ("none" | "bias" | "gelu") in a
-;; tuned layout: "*-nt" use W [n, k], "*-nn" the pre-transposed W^T [k, n]; lt-* = cuBLASLt heuristic,
-;; vg-* = VIT_GEMM (exhaustively tuned cuBLASLt, workspace ws), xf-* = cuBLAS GemmEx (epilogue-free only).
+;; tuned layout: "*-nt*" use W [n, k], "*-nn*" the pre-transposed W^T [k, n]; lt-* = cuBLASLt heuristic,
+;; vg-* = VIT_GEMM (exhaustively tuned cuBLASLt, workspace ws), xf-* = cuBLAS GemmEx, *+bg = plain GEMM + XFORM.
 (def- linear! ((sess rt/RtSession) (lay str) (ep str) (x i64) (w i64) (y i64) (bias i64) (m i64) (n i64) (k i64)
                (ws i64)) -> any (!io !net !try)
-  (let ((tb (s/ends-with lay "-nt")))
+  (let ((tb (s/contains lay "-nt")))
     (cond
+      ((s/ends-with lay "+bg")
+       (progn
+         (if (s/starts-with lay "vg")
+           (vgemm! sess x w y 0 0 m n k nil tb "none" ws)
+           (must (xf/xf-gemm! sess x w y 1 m n k nil tb -1 -1 -1 -1 -1 -1 1.0 0.0) "gemm-xf-bg"))
+         (if (equal ep "gelu")
+           (must (xf/xf-gelu-fwd! sess y bias y m n t) "gemm-bg")
+           (must (xf/xf-bias-act! sess y bias nil y m n 0) "gemm-b"))))
       ((s/starts-with lay "vg") (vgemm! sess x w y bias 0 m n k nil tb (cond ((equal ep "gelu") "gelu_bias") (t ep)) ws))
       ((equal ep "bias") (must (lt/lt-gemm-bias! sess x w y m n k nil tb bias) "gemm-bias"))
       ((equal ep "gelu") (must (lt/lt-gemm-bias-gelu! sess x w y m n k nil tb bias) "gemm-gelu"))
@@ -286,7 +294,7 @@
 
 ;; Block-l weight of a GEMM kind in the layout its tuned choice reads (W, or the resident W^T copy).
 (def- wlay ((w (map str any)) (a (map str any)) (kind str) (l i64)) -> i64
-  (get w (cat (if (s/ends-with (lay-of a kind) "-nn") "T:" "") (lname l (cat kind "_w")))))
+  (get w (cat (if (s/contains (lay-of a kind) "-nn") "T:" "") (lname l (cat kind "_w")))))
 
 ;; Tuned layout of one GEMM kind ("qkv" | "proj" | "fc1" | "fc2"), lt-nt by default.
 (def- lay-of ((a (map str any)) (kind str)) -> str
@@ -350,10 +358,12 @@
   (if (null lays) acc
     (rank-layouts! sess w a kind (cdr lays) (ins-rank (cons (car lays) (time-layout! sess w a kind (car lays))) acc))))
 
-;; Candidate inference layouts of a kind (cuBLAS GemmEx only for epilogue-free GEMMs).
+;; Candidate inference layouts of a kind (plain GEMM + XFORM GELU also offered for fc1).
 (def- infer-cands ((kind str)) -> (list str)
-  (if (equal (nth 1 (gemm-geom kind)) "none") (list "lt-nt" "lt-nn" "xf-nt" "xf-nn" "vg-nt" "vg-nn")
-    (list "lt-nt" "lt-nn" "vg-nt" "vg-nn")))
+  (cond
+    ((equal (nth 1 (gemm-geom kind)) "none") (list "lt-nt" "lt-nn" "xf-nt" "xf-nn" "vg-nt" "vg-nn"))
+    ((equal kind "fc1") (list "lt-nt" "lt-nn" "vg-nt" "vg-nn" "vg-nt+bg" "vg-nn+bg" "xf-nt+bg" "xf-nn+bg"))
+    (t (list "lt-nt" "lt-nn" "vg-nt" "vg-nn"))))
 
 ;; Whole-forward time (captured graph, 3 windows of infer-iters replays) under the layout map lay.
 (def- time-forward! ((sess rt/RtSession) (w (map str any)) (a0 (map str any)) (img i64) (lay (map str any))) -> f64
@@ -455,7 +465,11 @@
          (_t (refresh-wt! sess (put (map) "W" w) (all-wt-lay) (gemm-kinds) 0))
          (a0 (alloc-infer! sess b dt))
          (img (load-images! sess dir 0 b dt))
-         (_e (emit-forward! sess w a0 img))
+         (_e0 (emit-forward! sess w a0 img))
+         (_e1 (emit-forward! sess w a0 img))
+         (_e2 (emit-forward! sess w a0 img))
+         (_e3 (emit-forward! sess w a0 img))
+         (_es (must (rt/rt-sync sess) "sync-ramp"))
          (tl (tune-infer! sess w a0 img))
          (a (put a0 "lay" (car tl)))
          (lj (lay-json (car tl) (car (cdr tl)) (gemm-kinds) nil))
@@ -605,9 +619,13 @@
 ;; Training forward GEMM of one kind (fc1 saves its GELU pre-activation into aux).
 (def- tr-fwd! ((sess rt/RtSession) (w (map str any)) (bu (map str any)) (kind str) (l i64) (x i64) (y i64) (aux i64))
   -> any (!io !net !try)
-  (let* ((g (gemm-geom kind)) (lay (tlay bu "fwd" kind)) (nn (s/ends-with lay "-nn")) (wh (wsel w kind l nn))
+  (let* ((g (gemm-geom kind)) (lay (tlay bu "fwd" kind)) (nn (s/contains lay "-nn")) (wh (wsel w kind l nn))
          (m (get bu "M")) (n (nth 4 g)) (k (nth 5 g)))
     (cond
+      ((and (equal kind "fc1") (s/ends-with lay "+bg"))
+       (progn
+         (vgemm! sess x wh aux (get w (lname l "fc1_b")) 0 m n k nil (not nn) "bias" (get bu "ws"))
+         (must (xf/xf-gelu-fwd! sess aux nil y m n t) "tr-fc1-bg")))
       ((and (s/starts-with lay "vg") (equal kind "qkv")) (vgemm! sess x wh y (get w (lname l "qkv_b")) 0 m n k nil (not nn)
                                                                  "bias" (get bu "ws")))
       ((and (s/starts-with lay "vg") (equal kind "fc1")) (vgemm! sess x wh y (get w (lname l "fc1_b")) aux m n k nil (not nn)
@@ -690,13 +708,14 @@
 ;; Candidate layouts of (role, kind) for a compute dtype.
 (def- tr-cands ((role str) (kind str) (bf bool)) -> (list str)
   (cond
-    ((and (equal role "fwd") (or (equal kind "qkv") (equal kind "fc1"))) (list "lt-nt" "lt-nn" "vg-nt" "vg-nn"))
+    ((and (equal role "fwd") (equal kind "qkv")) (list "lt-nt" "lt-nn" "vg-nt" "vg-nn"))
+    ((and (equal role "fwd") (equal kind "fc1")) (list "lt-nt" "lt-nn" "vg-nt" "vg-nn" "vg-nt+bg" "vg-nn+bg"))
     ((equal role "fwd") (list "lt-nt" "lt-nn" "xf-nt" "xf-nn" "vg-nt" "vg-nn"))
     ((and (equal role "dg") (equal kind "fc2"))
      (list "lt-dgelu-nn" "lt-dgelu-nt" "vg-dgelu-nn" "vg-dgelu-nt" "lt-nn+g" "lt-nt+g" "xf-nn+g" "xf-nt+g"
            "vg-nn+g" "vg-nt+g"))
     ((equal role "dg") (list "lt-nn" "lt-nt" "xf-nn" "xf-nt" "vg-nn" "vg-nt"))
-    (bf (list "xf"))
+    (bf (list "xf" "vg"))
     (t (list "xf" "lt" "vg"))))
 
 ;; Picks the fastest candidate of (role, kind): (layout . ms).
@@ -727,7 +746,7 @@
 
 ;; True when the tuned layouts read the W^T copy of kind (NN forward or NT input gradient).
 (def- needs-wt ((lay (map str any)) (kind str)) -> bool
-  (or (s/ends-with (map-get-or lay (cat "fwd:" kind) "lt-nt") "-nn")
+  (or (s/contains (map-get-or lay (cat "fwd:" kind) "lt-nt") "-nn")
       (s/contains (map-get-or lay (cat "dg:" kind) "lt-nn") "-nt")))
 
 ;; Refreshes W^T copies (from the GEMM operand of each block weight) for the kinds whose layouts need them.
