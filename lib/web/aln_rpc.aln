@@ -377,6 +377,8 @@
                (mc (read-u16 pl 28)))
           (cond
             ((null sh) (res/Err "alnr: schema_hash outside u60"))
+            ((or (fx< srv-max-dl 0) (and has-dl (fx<= srv-max-dl 0)))
+             (res/Err "alnr: invalid server max deadline"))
             ((and (not has-dl) (not (fx= dl 0))) (res/Err "alnr: HAS_DEADLINE=0 with nonzero deadline"))
             ((and has-dl (fx<= dl 0)) (res/Err "alnr: HAS_DEADLINE=1 with zero deadline"))
             ((or (fx< ic 1) (fx> ic 1024)) (res/Err "alnr: init_s2c_items out of [1..1024]"))
@@ -392,7 +394,7 @@
                     (let ((blen (read-u32 pl boff)))
                       (if (not (fx= (fx+ (fx+ boff 4) blen) n))
                         (res/Err "alnr: REQ_OPEN body_len boundary mismatch")
-                        (let ((dl-clamped (if (fx> dl srv-max-dl) srv-max-dl dl)))
+                        (let ((dl-clamped (if (and has-dl (fx> dl srv-max-dl)) srv-max-dl dl)))
                           (res/Ok (make-alnrreqopen svc-id meth-id sh dl-clamped ic bc
                                     (car mp) (sub pl (fx+ boff 4) n))))))))))))))))
 

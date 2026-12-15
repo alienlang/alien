@@ -82,7 +82,23 @@
     (send parent 'cont-done)
     t))
 
-;; Entry point executing all 6 acr_http bug reproducers.
+;; Verify http-parse-headers bounds/empty-line checks and read-exact-loop-dl negative-want handling.
+(def- check-http-parse-seals ((fails i64)) -> i64 !io
+  (let* ((oob-n (hp/http-parse-headers "Host: a" 0 999))
+         (neg-p (hp/http-parse-headers "Host: a" -1 7))
+         (neg-n (hp/http-parse-headers "Host: a" 0 -1))
+         (smug (hp/http-parse-headers "Host: a\r\n\r\nEvil: 1\r\n" 0 20))
+         (neg-dl (hp/read-exact-loop-dl (hp/DlFd -1) "abcdef" -3 0))
+         (f1 (check-ok "http-parse-headers-bounds-reject"
+               (and (null oob-n) (null neg-p) (null neg-n)) fails))
+         (f2 (check-ok "http-parse-headers-empty-line-reject" (null smug) f1)))
+    (check-ok "read-exact-loop-dl-neg-want-safe"
+      (and (eq (hp/dlres-tag neg-dl) 'ok)
+           (equal (hp/dlres-data neg-dl) "")
+           (equal (hp/dlres-rest neg-dl) "abcdef"))
+      f2)))
+
+;; Entry point executing all acr_http bug reproducers.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
   (let* ((me (self))
          (fails 0)
@@ -198,7 +214,9 @@
                   (and (fx< (string-find smug-wire "\r\nX-Injected:" 0) 0)
                        (fx< (string-find smug-wire "\r\nX-Smuggled:" 0) 0)
                        (fx= (string-find smug-wire "GET /HTTP/1.1X-Smuggled:1GET/admin HTTP/1.1\r\n" 0) 0))
-                  fails)))
+                  fails))
+         ;; 11. http-parse-headers OOB/empty-line smuggling & read-exact-loop-dl negative want safety
+         (fails (check-http-parse-seals fails)))
     (if (fx= fails 0)
       (progn
         (print "PASS t_huntlib_http: cross_stop=ok status_413=ok chunk_413=ok sse_close=ok hdr_close=ok xclose_ka=ok stream_close=ok client_te=ok client_100=ok ctl_san=ok")
