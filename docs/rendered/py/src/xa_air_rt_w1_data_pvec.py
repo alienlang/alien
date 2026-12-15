@@ -6609,6 +6609,20 @@ def xa_air_rt_w1d_pvec_p12():
                         sym("k_lim")
                     ]
                 ]
+            ],
+            [
+                sym("aarch64"),
+                [
+                    sym("tailcall"),
+                    "rt_w1x_i32_filter_write_avx",
+                    sym("vp"),
+                    sym("dst"),
+                    sym("lo"),
+                    sym("hi"),
+                    sym("min_v"),
+                    [sym("+"), sym("min_v"), sym("span")],
+                    sym("k_lim")
+                ]
             ]
         ],
         [
@@ -6859,6 +6873,18 @@ def xa_air_rt_w1d_pvec_p12():
                         sym("min_v"),
                         [sym("+"), sym("min_v"), sym("span")]
                     ]
+                ]
+            ],
+            [
+                sym("aarch64"),
+                [
+                    sym("tailcall"),
+                    "rt_w1x_i32_filter_count_avx",
+                    sym("vp"),
+                    sym("lo"),
+                    sym("hi"),
+                    sym("min_v"),
+                    [sym("+"), sym("min_v"), sym("span")]
                 ]
             ]
         ],

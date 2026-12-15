@@ -1,11 +1,214 @@
-// [Alien pure view (rust) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 32 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
-/// Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
-/// Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
-/// one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
-/// (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
-/// is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
+/// Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
+// local
+fn xa_air_rt_w1d_cmp_bytes_simd(with_avx: Val) -> Val {
+    let body = vec![
+        vec![
+            sym("let"),
+            vec![vec![sym("i"), sym("i64"), 0]],
+            vec![
+                sym("while"),
+                vec![sym("<="), vec![sym("+"), sym("i"), 16], sym("lim")],
+                if al_truthy(&(with_avx)) {
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("m"),
+                                sym("i64"),
+                                vec![
+                                    sym("vmask"),
+                                    vec![
+                                        sym("veq"),
+                                        vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("pa"), sym("i")],
+                                        vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("pb"), sym("i")]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("m"), 65535],
+                            vec![
+                                sym("progn"),
+                                vec![
+                                    sym("set!"),
+                                    sym("i"),
+                                    vec![sym("+"), sym("i"), vec![sym("ctz"), vec![sym("xor"), sym("m"), 65535]]]
+                                ],
+                                vec![sym("break")]
+                            ]
+                        ]
+                    ]
+                } else {
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("vred"),
+                                sym("max"),
+                                vec![
+                                    sym("veq"),
+                                    vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("pa"), sym("i")],
+                                    vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("pb"), sym("i")]
+                                ]
+                            ],
+                            0
+                        ],
+                        vec![sym("break")]
+                    ]
+                },
+                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 16]]
+            ],
+            vec![
+                sym("while"),
+                vec![sym("<="), vec![sym("+"), sym("i"), 8], sym("lim")],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("wa"), sym("i64"), vec![sym("load"), sym("i64"), sym("pa"), sym("i")]],
+                        vec![sym("wb"), sym("i64"), vec![sym("load"), sym("i64"), sym("pb"), sym("i")]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("wa"), sym("wb")],
+                        vec![
+                            sym("progn"),
+                            vec![
+                                sym("set!"),
+                                sym("i"),
+                                vec![
+                                    sym("+"),
+                                    sym("i"),
+                                    vec![sym("shr"), vec![sym("ctz"), vec![sym("xor"), sym("wa"), sym("wb")]], 3]
+                                ]
+                            ],
+                            vec![sym("break")]
+                        ]
+                    ]
+                ],
+                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 8]]
+            ],
+            vec![
+                sym("while"),
+                vec![sym("<"), sym("i"), sym("lim")],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("ca"),
+                            sym("i64"),
+                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("pa"), sym("i")]]
+                        ],
+                        vec![
+                            sym("cb"),
+                            sym("i64"),
+                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("pb"), sym("i")]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("ca"), sym("cb")],
+                        vec![sym("ret"), vec![sym("select"), vec![sym("<"), sym("ca"), sym("cb")], -1, 1]]
+                    ]
+                ],
+                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+            ],
+            vec![sym("ret"), sym("tie")]
+        ]
+    ];
+    vec![
+        vec![
+            sym("let*"),
+            vec![
+                vec![
+                    sym("tie"),
+                    sym("i64"),
+                    vec![
+                        sym("select"),
+                        vec![sym("<"), sym("xa-s-len-a"), sym("xa-s-len-b")],
+                        -1,
+                        vec![sym("select"), vec![sym(">"), sym("xa-s-len-a"), sym("xa-s-len-b")], 1, 0]
+                    ]
+                ],
+                vec![
+                    sym("lim"),
+                    sym("i64"),
+                    vec![
+                        sym("select"),
+                        vec![sym("<"), sym("xa-s-len-a"), sym("xa-s-len-b")],
+                        sym("xa-s-len-a"),
+                        sym("xa-s-len-b")
+                    ]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![sym("=="), sym("lim"), 0],
+                    vec![sym("=="), sym("xa-s-base-a"), sym("xa-s-base-b")]
+                ],
+                vec![sym("ret"), sym("tie")]
+            ],
+            cons(
+                sym("let"),
+                cons(
+                    vec![
+                        vec![sym("pa"), sym("ptr"), vec![sym("i64->ptr"), sym("xa-s-base-a")]],
+                        vec![sym("pb"), sym("ptr"), vec![sym("i64->ptr"), sym("xa-s-base-b")]]
+                    ],
+                    if al_truthy(&(with_avx)) {
+                        cons(
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym(">="), sym("lim"), 32],
+                                    vec![
+                                        sym("!="),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                        0
+                                    ]
+                                ],
+                                vec![sym("tailcall"), "rt_w1x_cmp_bytes_avx", sym("pa"), sym("pb"), sym("lim"), sym("tie")]
+                            ],
+                            body
+                        )
+                    } else {
+                        body
+                    }
+                )
+            )
+        ]
+    ]
+}
+
+/// Unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+/// Uses AVX2/SSE2 on x86-64, NEON 16B on AArch64, and the typed Alien-S 8B word loop on portable targets.
 pub fn xa_air_rt_w1d_cmp_bytes_routine() -> Val {
+    xa_air_rt_w1d_with_arch_arms(xa_air_rt_w1d_cmp_bytes_portable(), xa_air_rt_w1d_cmp_bytes_simd(true), xa_air_rt_w1d_cmp_bytes_simd(None))
+}
+
+/// Typed Alien-S portable body of `rt_w1d_cmp_bytes` (zero SIMD ops, --wasm-no-simd safe).
+// local
+fn xa_air_rt_w1d_cmp_bytes_portable() -> Val {
     xa_air_rt_s_expand(
         vec![
             sym("def"),
@@ -138,11 +341,9 @@ pub fn xa_air_rt_w1d_cmp_bytes_routine() -> Val {
 }
 
 /// Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-/// Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
-/// shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
-/// On x86-64 it tail-calls the 16-byte SSE2 compare rt_w1x_eq_bytes (same result, same read range).
+/// On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
 pub fn xa_air_rt_w1d_eq_bytes_raw_routine() -> Val {
-    xa_air_rt_w1d_with_x64_arm(xa_air_rt_w1d_eq_bytes_raw_portable(), vec![
+    xa_air_rt_w1d_with_arch_arms(xa_air_rt_w1d_eq_bytes_raw_portable(), vec![
         vec![
             sym("tailcall"),
             "rt_w1x_eq_bytes",
@@ -151,20 +352,26 @@ pub fn xa_air_rt_w1d_eq_bytes_raw_routine() -> Val {
             sym("xa-s-base-b"),
             sym("xa-s-len-b")
         ]
-    ])
+    ], None)
 }
 
 /// Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
-/// `(impl ...)` whose x86-64 arm is `x86-stmts`.
-pub fn xa_air_rt_w1d_with_x64_arm(rform: Val, x86_stmts: Val) -> Val {
+/// `(impl ...)` with `x86-64` and optional `aarch64` arms.
+pub fn xa_air_rt_w1d_with_arch_arms(rform: Val, x86_stmts: Val, a64_stmts: Val) -> Val {
+    let rest = tail(tail(tail(tail(tail(tail(rform))))));
     append(
         vec![nth(0, rform), nth(1, rform), nth(2, rform), nth(3, rform), nth(4, rform), nth(5, rform)],
         vec![
-            vec![
-                sym("impl"),
-                cons(sym("x86-64"), x86_stmts),
-                cons(sym("portable"), tail(tail(tail(tail(tail(tail(rform)))))))
-            ]
+            if al_truthy(&(a64_stmts)) {
+                vec![
+                    sym("impl"),
+                    cons(sym("x86-64"), x86_stmts),
+                    cons(sym("aarch64"), a64_stmts),
+                    cons(sym("portable"), rest)
+                ]
+            } else {
+                vec![sym("impl"), cons(sym("x86-64"), x86_stmts), cons(sym("portable"), rest)]
+            }
         ]
     )
 }
