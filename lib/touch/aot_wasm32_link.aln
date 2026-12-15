@@ -10,28 +10,37 @@
     (bodies (list str))
     (exports (list i64)))
 
-  ;; Read an emitter-produced unsigned LEB and return the new cursor.
+  ;; Read an emitter-produced unsigned LEB safely within s and return (value . next-cursor).
   (def- read-u ((s str) (i i64) (shift i64) (acc i64)) -> (pair i64 i64)
-    (let* ((b (byte s i)) (v (fxor acc (fxshl (fxand b 127) shift))))
-      (if (< b 128) (cons v (fx+ i 1)) (read-u s (fx+ i 1) (fx+ shift 7) v))))
+    (if (or (fx< i 0) (fx>= i (len s)) (fx>= shift 56))
+      (cons acc (len s))
+      (let* ((b (byte s i)) (v (fxor acc (fxshl (fxand b 127) shift))))
+        (if (< b 128) (cons v (fx+ i 1)) (read-u s (fx+ i 1) (fx+ shift 7) v)))))
 
-  ;; Skip signed or unsigned LEB immediates without interpreting the payload.
+  ;; Skip signed or unsigned LEB immediates without reading past the end of s.
   (def- skip-leb ((s str) (i i64)) -> i64
-    (if (< (byte s i) 128) (fx+ i 1) (skip-leb s (fx+ i 1))))
+    (cond
+      ((or (fx< i 0) (fx>= i (len s))) (len s))
+      ((< (byte s i) 128) (fx+ i 1))
+      (t (skip-leb s (fx+ i 1)))))
 
-  ;; Skip local declaration groups to reach the first instruction.
+  ;; Skip local declaration groups safely to reach the first instruction.
   (def- skip-locals ((s str) (n i64) (i i64)) -> i64
-    (if (= n 0) i (skip-locals s (fx- n 1) (fx+ 1 (skip-leb s i)))))
+    (let ((slen (len s)))
+      (if (or (<= n 0) (fx>= i slen))
+        (if (fx> i slen) slen i)
+        (let ((j (fx+ 1 (skip-leb s i))))
+          (skip-locals s (fx- n 1) (if (fx> j slen) slen j))))))
 
   ;; Check an inclusive range of opcodes with identical immediate layouts.
   (def- in-range? ((op i64) (lo i64) (hi i64)) -> bool (and (>= op lo) (<= op hi)))
 
-  ;; Find the next opcode in the emitter's subset of Wasm 1.0.
+  ;; Find the next opcode in the emitter's subset of Wasm 1.0 (including unreachable=0 and nop=1).
   (def- next-op ((s str) (op i64) (i i64)) -> i64
     (cond
       ((or (in-range? op 2 4) (= op 12) (= op 13) (= op 16) (in-range? op 32 36) (= op 65) (= op 66)) (skip-leb s i))
       ((in-range? op 40 62) (skip-leb s (skip-leb s i)))
-      ((or (= op 5) (= op 11) (= op 15) (= op 26) (= op 27)
+      ((or (= op 0) (= op 1) (= op 5) (= op 11) (= op 15) (= op 26) (= op 27)
            (in-range? op 69 90) (in-range? op 106 138) (= op 167) (= op 172) (= op 173) (= op 174)) i)
       (t (error (cat "aot_wasm32: linker missing instruction " (str op))))))
 
@@ -76,12 +85,15 @@
 
   ;; Run the instruction-stream peephole on one length-prefixed Wasm function body.
   (def- peephole-one ((s str) (fn-err i64)) -> str
-    (let* ((hdr0 (skip-leb s 0))
-           (decls (read-u s hdr0 0 0))
-           (cstart (skip-locals s (car decls) (cdr decls)))
-           ((sb !strbuf) (strbuf-push-slice! (strbuf-new (len s)) s hdr0 cstart))
-           (out (peephole-code s cstart (len s) fn-err nil sb)))
-      (cat (we/u32-leb (len out)) out)))
+    (if (fx<= (len s) 0)
+      s
+      (let* ((slen (len s))
+             (hdr0 (skip-leb s 0))
+             (decls (read-u s hdr0 0 0))
+             (cstart (skip-locals s (car decls) (cdr decls)))
+             ((sb !strbuf) (strbuf-push-slice! (strbuf-new slen) s hdr0 cstart))
+             (out (peephole-code s cstart slen fn-err nil sb)))
+        (cat (we/u32-leb (len out)) out))))
 
   ;; Apply instruction-stream peepholes to a list of length-prefixed function bodies.
   (def peephole-bodies ((bs (list str)) (fn-err i64)) -> (list str)
@@ -94,7 +106,7 @@
 
   ;; Index direct calls by byte offset so dead code and relocation share one scan.
   (def- scan-calls ((s str) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (= i (len s))
+    (if (fx>= i (len s))
       (reverse acc)
       (let ((op (byte s i)))
         (if (= op (we/OP-CALL))
@@ -106,19 +118,24 @@
   (def- index-bodies ((bs (list str)) (acc (vec (list (pair i64 i64))))) -> (vec (list (pair i64 i64)))
     (if (null bs)
       acc
-      (let* ((s (car bs)) (decls (read-u s (skip-leb s 0) 0 0)))
-        (index-bodies (cdr bs) (vec-push acc (scan-calls s (skip-locals s (car decls) (cdr decls)) nil))))))
+      (let ((s (car bs)))
+        (if (fx<= (len s) 0)
+          (index-bodies (cdr bs) (vec-push acc nil))
+          (let ((decls (read-u s (skip-leb s 0) 0 0)))
+            (index-bodies (cdr bs) (vec-push acc (scan-calls s (skip-locals s (car decls) (cdr decls)) nil))))))))
 
-  ;; Traverse a worklist of direct calls, including recursive cycles only once.
+  ;; Traverse a worklist of direct calls, including recursive cycles only once and skipping out-of-range targets.
   (def- mark-live ((todo (list i64)) (edges (vec (list (pair i64 i64))))
                    (nimp i64) (seen (map i64 bool))) -> (map i64 bool)
     (if (null todo)
       seen
       (let ((i (car todo)))
-        (if (has seen i)
-          (mark-live (cdr todo) edges nimp seen)
-          (mark-live (if (< i nimp) (cdr todo) (add-targets (at edges (fx- i nimp)) (cdr todo)))
-                     edges nimp (put seen i t))))))
+        (cond
+          ((or (fx< i 0) (fx>= i (fx+ nimp (len edges))) (has seen i))
+           (mark-live (cdr todo) edges nimp seen))
+          (t
+           (mark-live (if (< i nimp) (cdr todo) (add-targets (at edges (fx- i nimp)) (cdr todo)))
+                      edges nimp (put seen i t)))))))
 
   ;; Queue the targets of a newly reached function.
   (def- add-targets ((sites (list (pair i64 i64))) (todo (list i64))) -> (list i64)
@@ -133,11 +150,15 @@
 
   ;; Replace each function-index immediate; never rewrite a different immediate.
   (def- relocate ((s str) (sites (list (pair i64 i64))) (i i64) (ids (map i64 i64)) (buf !strbuf)) -> str
-    (if (null sites)
-      (strbuf-to-str (strbuf-push-str! buf (sub s i (len s))))
-      (let* ((off (fx+ 1 (car (car sites))))
-             ((b !strbuf) (strbuf-push-str! buf (sub s i off))))
-        (relocate s (cdr sites) (skip-leb s off) ids (we/sb-u32! b (get ids (cdr (car sites))))))))
+    (let ((slen (len s)))
+      (if (null sites)
+        (strbuf-to-str (if (fx< i slen) (strbuf-push-str! buf (sub s i slen)) buf))
+        (let* ((off0 (fx+ 1 (car (car sites))))
+               (off (if (fx> off0 slen) slen off0))
+               (tgt (cdr (car sites)))
+               (nid (if (has ids tgt) (get ids tgt) tgt))
+               ((b !strbuf) (if (fx< i off) (strbuf-push-str! buf (sub s i off)) buf)))
+          (relocate s (cdr sites) (skip-leb s off) ids (we/sb-u32! b nid))))))
 
   ;; Select and relocate bodies, updating the length LEB after call compaction.
   (def- pick-bodies ((bs (list str)) (i i64) (nimp i64) (edges (vec (list (pair i64 i64))))
@@ -154,9 +175,12 @@
     (if (null xs) (reverse acc)
       (pick-entries (cdr xs) (fx+ i 1) ids (if (has ids i) (cons (car xs) acc) acc))))
 
-  ;; Translate all exported roots to the compact index space.
+  ;; Translate all exported roots to the compact index space (preserving any out-of-range id safely).
   (def- remap-exports ((xs (list i64)) (ids (map i64 i64)) (acc (list i64))) -> (list i64)
-    (if (null xs) (reverse acc) (remap-exports (cdr xs) ids (cons (get ids (car xs)) acc))))
+    (if (null xs)
+      (reverse acc)
+      (let ((k (car xs)))
+        (remap-exports (cdr xs) ids (cons (if (has ids k) (get ids k) k) acc)))))
 
   ;; Strip unused defined and imported functions without changing external ABI.
   (def link-fns ((imps (list str)) (types (list str)) (bodies (list str)) (roots (list i64))) -> WasmLink
