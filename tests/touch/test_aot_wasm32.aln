@@ -269,14 +269,21 @@
       (assert-true (match r-c11-wide ((ac/AotOk s) (fx> (len s) 0)) (_ nil))
                    "o1-stack: 120-operand wide (and ...) compiles cleanly in aot_c11"))))
 
-;; Regression: linker handles OP-NOP/OP-UNREACHABLE, empty/truncated bodies, and out-of-range roots safely.
+;; Regression: linker handles OP-NOP/OP-UNREACHABLE, empty/truncated bodies, overlong skip-locals, and unassigned/2^32 ids safely.
 (def- test-linker-nop-and-bounds () -> bool !io
   (let* ((nop-body (cat (we/u32-leb 4) (bytes-byte 0)
                         (bytes-byte (we/OP-NOP)) (bytes-byte (we/OP-UNREACHABLE)) (bytes-byte (we/OP-END))))
          (opt-nop (wl/peephole-bodies (list nop-body) -1))
          (lnk-nop (wl/link-fns nil (list "t0") (list nop-body) (list 0)))
          (opt-empty (wl/peephole-bodies (list "" (bytes-byte 128)) -1))
-         (lnk-oob (wl/link-fns nil nil nil (list -1 99))))
+         (lnk-oob (wl/link-fns nil nil nil (list -1 99)))
+         (leb-2p32 (bytes-concat (list (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 16))))
+         (call-2p32 (cat (we/u32-leb 8) (bytes-byte 0) (bytes-byte 16) leb-2p32 (bytes-byte (we/OP-END))))
+         (want-dead (cat (we/u32-leb 8) (bytes-byte 0) (bytes-byte 16) (we/u32-leb 4294967295) (bytes-byte (we/OP-END))))
+         (lnk-2p32 (wl/link-fns nil (list "t0") (list call-2p32) (list 0 4294967296)))
+         (overlong-loc (cat (we/u32-leb 3) (we/u32-leb 100000)))
+         (opt-loc (wl/peephole-bodies (list overlong-loc) -1))
+         (lnk-loc (wl/link-fns nil (list "t0") (list overlong-loc) (list 0))))
     (progn
       (assert-true (and (= (len opt-nop) 1) (equal (car opt-nop) nop-body))
                    "linker peephole preserves OP-NOP and OP-UNREACHABLE cleanly")
@@ -287,8 +294,14 @@
       (assert-true (and (= (len opt-empty) 2) (equal (car opt-empty) ""))
                    "linker peephole handles empty and truncated LEB bodies without OOB")
       (assert-true (and (= (len (wl/wasmlink-bodies lnk-oob)) 0)
-                        (= (len (wl/wasmlink-exports lnk-oob)) 2))
-                   "linker link-fns handles out-of-range export roots without OOB"))))
+                        (equal (wl/wasmlink-exports lnk-oob) (list 4294967295 4294967295)))
+                   "linker link-fns maps out-of-range export roots to dead-id without OOB")
+      (assert-true (and (= (len (wl/wasmlink-bodies lnk-2p32)) 1)
+                        (equal (car (wl/wasmlink-bodies lnk-2p32)) want-dead)
+                        (equal (wl/wasmlink-exports lnk-2p32) (list 0 4294967295)))
+                   "linker maps unassigned 2^32 call and export targets to dead-id instead of aliasing live func 0")
+      (assert-true (and (= (len opt-loc) 1) (= (len (wl/wasmlink-bodies lnk-loc)) 1))
+                   "linker skip-locals bounds overlong local group counts without OOB"))))
 
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io

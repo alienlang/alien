@@ -1064,8 +1064,24 @@
         (ck (fx>= (string-find req-msg "aaa" 0) 0) "multibyte required key prefix is preserved")
         (ck (and (fx> (len ref-msg) 0) (jscan/valid-utf8-p ref-msg)) "clipped invalid $ref error stays valid UTF-8")))))
 
+;; Regression: JMESPath raw string literals follow official jmespath.test semantics (only \' unescapes; other backslashes stay literal) and preserve backtick JSON literals.
+(def case-jmes-raw-escapes () -> str
+  (let ((doc (jp/JNull)))
+    (verdict "jmes-raw-escapes"
+      (->> nil
+        (ck (equal (jm/jmes-search "'\\\\'" doc) (res/Ok (jp/JStr "\\\\"))) "raw string double backslash stays literal")
+        (ck (equal (jm/jmes-search "'\\\\\\''" doc) (res/Ok (jp/JStr "\\\\'"))) "raw string backslashes before escaped quote")
+        (ck (equal (jm/jmes-search "'\\\\\\\\'" doc) (res/Ok (jp/JStr "\\\\\\\\"))) "raw string four backslashes stay literal")
+        (ck (equal (jm/jmes-search "'a\\\\b'" doc) (res/Ok (jp/JStr "a\\\\b"))) "raw string interior double backslash stays literal")
+        (ck (equal (jm/jmes-search "'a\\nb'" doc) (res/Ok (jp/JStr "a\\nb"))) "raw string preserves backslash-n")
+        (ck (equal (jm/jmes-search "'\\z'" doc) (res/Ok (jp/JStr "\\z"))) "raw string preserves backslash-z")
+        (ck (equal (jm/jmes-search "'foo\\'bar'" doc) (res/Ok (jp/JStr "foo'bar"))) "raw string unescapes interior escaped quote")
+        (ck (equal (jm/jmes-search "'raw \\' string'" doc) (res/Ok (jp/JStr "raw ' string"))) "raw string unescapes spaced escaped quote")
+        (ck (equal (jm/jmes-search "`\"a\\\\\"`" doc) (res/Ok (jp/JStr "a\\"))) "JSON backtick literal preserves \\\\ for JSON parser")
+        (ck (equal (jm/jmes-search "`\"a\\\\\\`\"`" doc) (res/Ok (jp/JStr "a\\`"))) "JSON backtick literal handles \\\\ + escaped backtick")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112) (case-hardening-fast-paths) (case-canonical-key-jbig) (case-swar-and-disc-fast) (case-fast-review-fixes) (case-disc-bailout-parity) (case-const-enum-unique-step-budget) (case-dfa-forged-bounds) (case-utf8-error-clipping)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112) (case-hardening-fast-paths) (case-canonical-key-jbig) (case-swar-and-disc-fast) (case-fast-review-fixes) (case-disc-bailout-parity) (case-const-enum-unique-step-budget) (case-dfa-forged-bounds) (case-utf8-error-clipping) (case-jmes-raw-escapes)
     "ALL_TESTS_PASSED"))
