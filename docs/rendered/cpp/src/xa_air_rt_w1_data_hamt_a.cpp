@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 32 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -176,6 +176,17 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
   if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
   else return std::vector<E>{E(std::forward<Args>(xs))...};
 }
+template <typename T> inline bool al_is_null(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
+  else if constexpr (std::is_same_v<D, bool>) return !x;
+  else if constexpr (requires { x.is_null(); }) return x.is_null();
+  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);
+  else if constexpr (requires { x.has_value(); }) return !x.has_value();
+  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   using DT = std::decay_t<T>;
   if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {
@@ -228,15 +239,273 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   return a;
 }
 
-[[nodiscard]] AlVal xa_air_rt_w1d_with_x64_arm(auto rform, auto x86_stmts);
+[[nodiscard]] AlVal xa_air_rt_w1d_cmp_bytes_portable();
+[[nodiscard]] AlVal xa_air_rt_w1d_with_arch_arms(auto rform, auto x86_stmts, auto a64_stmts);
 [[nodiscard]] AlVal xa_air_rt_w1d_eq_bytes_raw_portable();
 
-/// Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
-/// Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
-/// one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
-/// (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
-/// is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
+/// Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_cmp_bytes_simd(auto with_avx) {
+  const auto body = al_list(
+    al_list(
+      al_sym("let"),
+      sexp(sexp(al_sym("i"), al_sym("i64"), int64_t{0})),
+      al_list(
+        al_sym("while"),
+        sexp(al_sym("<="), sexp(al_sym("+"), al_sym("i"), int64_t{16}), al_sym("lim")),
+        [&]() -> AlVal {
+          if (al_truthy(with_avx)) {
+            return sexp(
+              al_sym("let"),
+              sexp(
+                sexp(
+                  al_sym("m"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("vmask"),
+                    sexp(
+                      al_sym("veq"),
+                      sexp(
+                        al_sym("vload"),
+                        sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                        al_sym("pa"),
+                        al_sym("i")
+                      ),
+                      sexp(
+                        al_sym("vload"),
+                        sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                        al_sym("pb"),
+                        al_sym("i")
+                      )
+                    )
+                  )
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("!="), al_sym("m"), int64_t{65535}),
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("set!"),
+                    al_sym("i"),
+                    sexp(
+                      al_sym("+"),
+                      al_sym("i"),
+                      sexp(al_sym("ctz"), sexp(al_sym("xor"), al_sym("m"), int64_t{65535}))
+                    )
+                  ),
+                  sexp(al_sym("break"))
+                )
+              )
+            );
+          } else {
+            return sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("=="),
+                sexp(
+                  al_sym("vred"),
+                  al_sym("max"),
+                  sexp(
+                    al_sym("veq"),
+                    sexp(
+                      al_sym("vload"),
+                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                      al_sym("pa"),
+                      al_sym("i")
+                    ),
+                    sexp(
+                      al_sym("vload"),
+                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                      al_sym("pb"),
+                      al_sym("i")
+                    )
+                  )
+                ),
+                int64_t{0}
+              ),
+              sexp(al_sym("break"))
+            );
+          }
+        }(),
+        sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), int64_t{16}))
+      ),
+      sexp(
+        al_sym("while"),
+        sexp(al_sym("<="), sexp(al_sym("+"), al_sym("i"), int64_t{8}), al_sym("lim")),
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(
+              al_sym("wa"),
+              al_sym("i64"),
+              sexp(al_sym("load"), al_sym("i64"), al_sym("pa"), al_sym("i"))
+            ),
+            sexp(
+              al_sym("wb"),
+              al_sym("i64"),
+              sexp(al_sym("load"), al_sym("i64"), al_sym("pb"), al_sym("i"))
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("wa"), al_sym("wb")),
+            sexp(
+              al_sym("progn"),
+              sexp(
+                al_sym("set!"),
+                al_sym("i"),
+                sexp(
+                  al_sym("+"),
+                  al_sym("i"),
+                  sexp(
+                    al_sym("shr"),
+                    sexp(al_sym("ctz"), sexp(al_sym("xor"), al_sym("wa"), al_sym("wb"))),
+                    int64_t{3}
+                  )
+                )
+              ),
+              sexp(al_sym("break"))
+            )
+          )
+        ),
+        sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), int64_t{8}))
+      ),
+      sexp(
+        al_sym("while"),
+        sexp(al_sym("<"), al_sym("i"), al_sym("lim")),
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(
+              al_sym("ca"),
+              al_sym("i64"),
+              sexp(
+                al_sym("zext"),
+                al_sym("i64"),
+                sexp(al_sym("load"), al_sym("i8"), al_sym("pa"), al_sym("i"))
+              )
+            ),
+            sexp(
+              al_sym("cb"),
+              al_sym("i64"),
+              sexp(
+                al_sym("zext"),
+                al_sym("i64"),
+                sexp(al_sym("load"), al_sym("i8"), al_sym("pb"), al_sym("i"))
+              )
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("ca"), al_sym("cb")),
+            sexp(
+              al_sym("ret"),
+              sexp(
+                al_sym("select"),
+                sexp(al_sym("<"), al_sym("ca"), al_sym("cb")),
+                int64_t{-1},
+                int64_t{1}
+              )
+            )
+          )
+        ),
+        sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), int64_t{1}))
+      ),
+      sexp(al_sym("ret"), al_sym("tie"))
+    )
+  );
+  return al_list(
+    al_list(
+      al_sym("let*"),
+      sexp(
+        sexp(
+          al_sym("tie"),
+          al_sym("i64"),
+          sexp(
+            al_sym("select"),
+            sexp(al_sym("<"), al_sym("xa-s-len-a"), al_sym("xa-s-len-b")),
+            int64_t{-1},
+            sexp(
+              al_sym("select"),
+              sexp(al_sym(">"), al_sym("xa-s-len-a"), al_sym("xa-s-len-b")),
+              int64_t{1},
+              int64_t{0}
+            )
+          )
+        ),
+        sexp(
+          al_sym("lim"),
+          al_sym("i64"),
+          sexp(
+            al_sym("select"),
+            sexp(al_sym("<"), al_sym("xa-s-len-a"), al_sym("xa-s-len-b")),
+            al_sym("xa-s-len-a"),
+            al_sym("xa-s-len-b")
+          )
+        )
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("or"),
+          sexp(al_sym("=="), al_sym("lim"), int64_t{0}),
+          sexp(al_sym("=="), al_sym("xa-s-base-a"), al_sym("xa-s-base-b"))
+        ),
+        sexp(al_sym("ret"), al_sym("tie"))
+      ),
+      al_cons(al_sym("let"), al_cons(sexp(
+        sexp(al_sym("pa"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("xa-s-base-a"))),
+        sexp(al_sym("pb"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("xa-s-base-b")))
+      ), [&]() -> AlVal {
+        if (al_truthy(with_avx)) {
+          return al_cons(sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym(">="), al_sym("lim"), int64_t{32}),
+              sexp(
+                al_sym("!="),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                  int64_t{0}
+                ),
+                int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("tailcall"),
+              "rt_w1x_cmp_bytes_avx",
+              al_sym("pa"),
+              al_sym("pb"),
+              al_sym("lim"),
+              al_sym("tie")
+            )
+          ), body);
+        } else {
+          return body;
+        }
+      }()))
+    )
+  );
+}
+
+/// Unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+/// Uses AVX2/SSE2 on x86-64, NEON 16B on AArch64, and the typed Alien-S 8B word loop on portable targets.
 [[nodiscard]] AlVal xa_air_rt_w1d_cmp_bytes_routine() {
+  return xa_air_rt_w1d_with_arch_arms(
+    xa_air_rt_w1d_cmp_bytes_portable(),
+    xa_air_rt_w1d_cmp_bytes_simd(true),
+    xa_air_rt_w1d_cmp_bytes_simd(nullptr)
+  );
+}
+
+/// Typed Alien-S portable body of `rt_w1d_cmp_bytes` (zero SIMD ops, --wasm-no-simd safe).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_cmp_bytes_portable() {
   return xa_air_rt_s_expand(
     sexp(
       al_sym("def"),
@@ -406,11 +675,9 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 }
 
 /// Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-/// Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
-/// shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
-/// On x86-64 it tail-calls the 16-byte SSE2 compare rt_w1x_eq_bytes (same result, same read range).
+/// On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
 [[nodiscard]] AlVal xa_air_rt_w1d_eq_bytes_raw_routine() {
-  return xa_air_rt_w1d_with_x64_arm(
+  return xa_air_rt_w1d_with_arch_arms(
     xa_air_rt_w1d_eq_bytes_raw_portable(),
     sexp(
       sexp(
@@ -421,13 +688,15 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         al_sym("xa-s-base-b"),
         al_sym("xa-s-len-b")
       )
-    )
+    ),
+    nullptr
   );
 }
 
 /// Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
-/// `(impl ...)` whose x86-64 arm is `x86-stmts`.
-[[nodiscard]] AlVal xa_air_rt_w1d_with_x64_arm(auto rform, auto x86_stmts) {
+/// `(impl ...)` with `x86-64` and optional `aarch64` arms.
+[[nodiscard]] AlVal xa_air_rt_w1d_with_arch_arms(auto rform, auto x86_stmts, auto a64_stmts) {
+  const auto rest = al_tail(al_tail(al_tail(al_tail(al_tail(al_tail(rform))))));
   return al_append(al_list(
     al_nth(int64_t{0}, rform),
     al_nth(int64_t{1}, rform),
@@ -436,11 +705,22 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
     al_nth(int64_t{4}, rform),
     al_nth(int64_t{5}, rform)
   ), al_list(
-    al_list(
-      al_sym("impl"),
-      al_cons(al_sym("x86-64"), x86_stmts),
-      al_cons(al_sym("portable"), al_tail(al_tail(al_tail(al_tail(al_tail(al_tail(rform)))))))
-    )
+    [&]() -> AlVal {
+      if (al_truthy(a64_stmts)) {
+        return al_list(
+          al_sym("impl"),
+          al_cons(al_sym("x86-64"), x86_stmts),
+          al_cons(al_sym("aarch64"), a64_stmts),
+          al_cons(al_sym("portable"), rest)
+        );
+      } else {
+        return al_list(
+          al_sym("impl"),
+          al_cons(al_sym("x86-64"), x86_stmts),
+          al_cons(al_sym("portable"), rest)
+        );
+      }
+    }()
   ));
 }
 
