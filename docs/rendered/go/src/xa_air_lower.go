@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3658,6 +3658,18 @@ func xaBiParseInt(s string, i int64, end int64, acc int64, neg int64) int64 {
 	}
 }
 
+// Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1.
+func xaTblFind(tbl string, k string, kl int64, from int64) int64 {
+	pos := stringFind(tbl, k, from)
+	if (pos < 0) {
+		return -1
+	} else if ((pos > 0) && (alAt(tbl, alWrap((pos - 1))) == 32) && (alAt(tbl, alWrap((pos + kl))) == 58)) {
+		return alWrap((pos + alWrap((kl + 1))))
+	} else {
+		return xaTblFind(tbl, k, kl, alWrap((pos + 1)))
+	}
+}
+
 // Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
 // local
 func xaAirLRtBiTbl(hn any, tbl any) any {
@@ -3667,12 +3679,10 @@ func xaAirLRtBiTbl(hn any, tbl any) any {
 		(stringFind(hn, ":", 0) >= 0)) {
 		return nil
 	} else {
-		pat := alCat(" ", alCat(hn, ":"))
-		pos := stringFind(tbl, pat, 0)
-		if (pos < 0) {
+		p0 := xaTblFind(tbl, hn, alLen(hn), 1)
+		if (p0 < 0) {
 			return nil
 		} else {
-			p0 := alWrap((pos + alLen(pat)))
 			sp := stringFind(tbl, " ", p0)
 			c1 := stringFind(tbl, ":", p0)
 			if ((c1 < 0) || (c1 > sp)) {

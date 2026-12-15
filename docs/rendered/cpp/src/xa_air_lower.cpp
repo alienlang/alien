@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4578,6 +4578,20 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   }
 }
 
+/// Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1.
+[[nodiscard]] int64_t xa_tbl_find(std::string tbl, std::string k, int64_t kl, int64_t from) {
+  const auto pos = al_string_find(tbl, k, from);
+  if (pos < int64_t{0}) {
+    return int64_t{-1};
+  } else if ((pos > int64_t{0}) &&
+    (al_at(tbl, al_fx_sub(pos, int64_t{1})) == int64_t{32}) &&
+    (al_at(tbl, al_fx_add(pos, kl)) == int64_t{58})) {
+    return al_fx_add(pos, al_fx_add(kl, int64_t{1}));
+  } else {
+    return xa_tbl_find(tbl, k, kl, al_fx_add(pos, int64_t{1}));
+  }
+}
+
 /// Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
 // local
 [[nodiscard]] AlVal xa_air_l_rt_bi_tbl(auto hn, auto tbl) {
@@ -4587,12 +4601,15 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     (al_string_find(hn, ":", int64_t{0}) >= int64_t{0})) {
     return nullptr;
   } else {
-    const auto pat = al_cat(" ", al_cat(hn, ":"));
-    const auto pos = al_string_find(tbl, pat, int64_t{0});
-    if (pos < int64_t{0}) {
+    const auto p0 = xa_tbl_find(
+      al_narrow<std::string>(tbl),
+      al_narrow<std::string>(hn),
+      al_len(hn),
+      int64_t{1}
+    );
+    if (p0 < int64_t{0}) {
       return nullptr;
     } else {
-      const auto p0 = al_fx_add(pos, al_len(pat));
       const auto sp = al_string_find(tbl, " ", p0);
       const auto c1 = al_string_find(tbl, ":", p0);
       if ((c1 < int64_t{0}) || (c1 > sp)) {

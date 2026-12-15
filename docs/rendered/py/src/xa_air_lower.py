@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 240 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2950,6 +2950,18 @@ def xa_bi_parse_int(s: str, i: int, end: int, acc: int, neg: int) -> int:
     else:
         return xa_bi_parse_int(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), neg)
 
+# Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1.
+def xa_tbl_find(tbl: str, k: str, kl: int, from_: int) -> int:
+    pos = string_find(tbl, k, from_)
+    if (pos < 0):
+        return -1
+    elif ((pos > 0) and
+        al_num_eq(al_at(tbl, al_wrap((pos - 1))), 32) and
+        al_num_eq(al_at(tbl, al_wrap((pos + kl))), 58)):
+        return al_wrap((pos + al_wrap((kl + 1))))
+    else:
+        return xa_tbl_find(tbl, k, kl, al_wrap((pos + 1)))
+
 # Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
 # local
 def xa_air_l_rt_bi_tbl(hn, tbl):
@@ -2959,12 +2971,10 @@ def xa_air_l_rt_bi_tbl(hn, tbl):
         (string_find(hn, ":", 0) >= 0)):
         return None
     else:
-        pat = (" " + (hn + ":"))
-        pos = string_find(tbl, pat, 0)
-        if (pos < 0):
+        p0 = xa_tbl_find(tbl, hn, al_len(hn), 1)
+        if (p0 < 0):
             return None
         else:
-            p0 = al_wrap((pos + al_len(pat)))
             sp = string_find(tbl, " ", p0)
             c1 = string_find(tbl, ":", p0)
             if ((c1 < 0) or (c1 > sp)):
