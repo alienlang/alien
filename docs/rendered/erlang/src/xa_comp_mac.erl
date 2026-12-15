@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 192 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_opt_size_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_parse_tparams_ord_loop/5, xa_hdr_effparams_only/2, xa_decl_name_bad_p/1, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_hdr_kw_class/1, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_mac_assoc_arity/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_tparam_shadowed_p/3, xa_all_tparams_type_p/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_validate_app/9, xa_norm_type_validate_rec/9, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_own_tparam_p/2, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2]).
 -export_type([xa_comp_ana_str_list/0, xa_comp_ana_str_pair/0, xa_comp_ana_pair_list/2]).
@@ -792,451 +792,112 @@ xa_fixnum_fits(N) ->
     ((not is_float(N)) andalso (N >= -1152921504606846976) andalso (N =< 1152921504606846975)).
 
 %% Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
-xa_builtin_info_a(Name) ->
-    case (Name =:= "at") of
-        true -> [2, "rt_b_at", "rt_clo_at"];
-        false -> case (Name =:= "append") of
-            true -> [-1, "rt_b_append", "rt_clo_append"];
-            false -> case (Name =:= "append-file") of
-                true -> [2, "rt_b_append_file", "rt_clo_append_file"];
-                false -> case (Name =:= "assoc") of
-                    true -> [2, "rt_b_assoc", "rt_clo_assoc"];
-                    false -> case (Name =:= "apply") of
-                        true -> [-1, "rt_b_apply", "rt_clo_apply"];
-                        false -> case (Name =:= "adler32-update") of
-                            true -> [4, "rt_b_adler32_update", "rt_clo_adler32_update"];
-                            false -> case (Name =:= "adler32-combine") of
-                                true -> [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
-                                false -> xa_word_builtin_info(Name)
+%% Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
+% local
+xa_bi_tbl(Name, Tbl) ->
+    case ((not is_list(Name)) orelse
+        (al_len(Name) =:= 0) orelse
+        (string_find(Name, " ", 0) >= 0) orelse
+        (string_find(Name, ":", 0) >= 0)) of
+        true -> nil;
+        false ->
+            Pat = (" " ++ (Name ++ ":")),
+            Pos = string_find(Tbl, Pat, 0),
+            case (Pos < 0) of
+                true -> nil;
+                false ->
+                    P0 = al_wrap((Pos + al_len(Pat))),
+                    Sp = string_find(Tbl, " ", P0),
+                    C1 = string_find(Tbl, ":", P0),
+                    case ((C1 < 0) orelse (C1 > Sp)) of
+                        true ->
+                            Ar = xa_bi_parse_int(Tbl, P0, Sp, 0, 0),
+                            St = xa_bi_stem_u(Name, 0, al_len(Name), nil),
+                            [Ar, ("rt_b_" ++ St), ("rt_clo_" ++ St)];
+                        false ->
+                            Ar_1 = xa_bi_parse_int(Tbl, P0, C1, 0, 0),
+                            P1 = al_wrap((C1 + 1)),
+                            C2 = string_find(Tbl, ":", P1),
+                            case ((C2 < 0) orelse (C2 > Sp)) of
+                                true ->
+                                    St_1 = al_sub(Tbl, P1, Sp),
+                                    [Ar_1, ("rt_b_" ++ St_1), ("rt_clo_" ++ St_1)];
+                                false -> [Ar_1, al_sub(Tbl, P1, C2), al_sub(Tbl, al_wrap((C2 + 1)), Sp)]
                             end
-                        end
                     end
-                end
             end
-        end
+    end.
+
+xa_builtin_info_a(Name) ->
+    case xa_bi_tbl(
+        Name,
+        " at:2 append:-1 append-file:2 assoc:2 apply:-1 adler32-update:4 adler32-combine:3 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 xa_builtin_info_b(Name) ->
-    case (Name =:= "byte") of
-        true -> [2, "rt_b_char_code_at", "rt_clo_char_code_at"];
-        false -> case (Name =:= "bytes-byte") of
-            true -> [1, "rt_b_bytes_byte", "rt_clo_bytes_byte"];
-            false -> case (Name =:= "bytes-u32") of
-                true -> [1, "rt_b_bytes_u32", "rt_clo_bytes_u32"];
-                false -> case (Name =:= "bytes-u64") of
-                    true -> [1, "rt_b_bytes_u64", "rt_clo_bytes_u64"];
-                    false -> case (Name =:= "bytes-concat") of
-                        true -> [1, "rt_b_bytes_concat", "rt_clo_bytes_concat"];
-                        false -> case (Name =:= "bytes-patch-u32") of
-                            true -> [3, "rt_b_bytes_patch_u32", "rt_clo_bytes_patch_u32"];
-                            false -> case (Name =:= "bytes-write-file") of
-                                true -> [3, "rt_b_bytes_write_file", "rt_clo_bytes_write_file"];
-                                false -> case (Name =:= "bytes-u32-at") of
-                                    true -> [2, "rt_b_bytes_u32_at", "rt_clo_bytes_u32_at"];
-                                    false -> case (Name =:= "bytes-u64-at") of
-                                        true -> [2, "rt_b_bytes_u64_at", "rt_clo_bytes_u64_at"];
-                                        false -> case (Name =:= "bytes-skip-ws") of
-                                            true -> [2, "rt_b_bytes_skip_ws", "rt_clo_bytes_skip_ws"];
-                                            false -> case (Name =:= "bytes-scan-atom") of
-                                                true -> [2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"];
-                                                false -> case (Name =:= "bytes-find-byte") of
-                                                    true -> [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
-                                                    false -> case (Name =:= "bytes-find-non-ascii") of
-                                                        true -> [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
-                                                        false -> case (Name =:= "bytes-find-html-special") of
-                                                            true -> [2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"];
-                                                            false -> case (Name =:= "bytes-find-byte-in") of
-                                                                true -> [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
-                                                                false -> case (Name =:= "bytes-find-json-special") of
-                                                                    true -> [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
-                                                                    false -> case (Name =:= "bytes-skip-json-ws") of
-                                                                        true -> [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
-                                                                        false -> case (Name =:= "bytes-span-eq") of
-                                                                            true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                            false -> case (Name =:= "bytes-crc32c") of
-                                                                                true -> [3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"];
-                                                                                false -> case (Name =:= "bytes-to-i64-vec") of
-                                                                                    true -> [3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"];
-                                                                                    false -> case (Name =:= "bytes-to-f64-vec") of
-                                                                                        true -> [3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"];
-                                                                                        false -> case (Name =:= "bytes-to-i32-vec") of
-                                                                                            true -> [3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"];
-                                                                                            false -> case (Name =:= "bytes-to-f32-vec") of
-                                                                                                true -> [3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"];
-                                                                                                false -> case (Name =:= "bytes-from-tvec") of
-                                                                                                    true -> [3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"];
-                                                                                                    false -> case (Name =:= "bytes-i64-at") of
-                                                                                                        true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
-                                                                                                        false -> xa_word_builtin_info(Name)
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " byte:2:char_code_at bytes-byte:1 bytes-u32:1 bytes-u64:1 bytes-concat:1 bytes-patch-u32:3 bytes-write-file:3 bytes-u32-at:2 bytes-u64-at:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-byte:3 bytes-find-non-ascii:2 bytes-find-html-special:2 bytes-find-byte-in:4 bytes-find-json-special:3 bytes-skip-json-ws:3 bytes-span-eq:3:string_eq_at bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 bytes-i64-at:2 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 xa_builtin_info_c(Name) ->
-    case (Name =:= "cat") of
-        true -> [-1, "rt_b_string_append", "rt_clo_string_append"];
-        false -> case (Name =:= "cons") of
-            true -> [2, "rt_b_cons", "rt_clo_cons"];
-            false -> case (Name =:= "car") of
-                true -> [1, "rt_b_car", "rt_clo_car"];
-                false -> case (Name =:= "cdr") of
-                    true -> [1, "rt_b_cdr", "rt_clo_cdr"];
-                    false -> case (Name =:= "cadr") of
-                        true -> [1, "rt_b_cadr", "rt_clo_cadr"];
-                        false -> case (Name =:= "cddr") of
-                            true -> [1, "rt_b_cddr", "rt_clo_cddr"];
-                            false -> case (Name =:= "caar") of
-                                true -> [1, "rt_b_caar", "rt_clo_caar"];
-                                false -> case (Name =:= "cdar") of
-                                    true -> [1, "rt_b_cdar", "rt_clo_cdar"];
-                                    false -> case (Name =:= "char-code") of
-                                        true -> [1, "rt_b_char_code", "rt_clo_char_code"];
-                                        false -> case (Name =:= "char-code-at") of
-                                            true -> [2, "rt_b_char_code_at", "rt_clo_char_code_at"];
-                                            false -> case (Name =:= "cli-args") of
-                                                true -> [0, "rt_b_cli_args", "rt_clo_cli_args"];
-                                                false -> case (Name =:= "crc32c-u8-vec") of
-                                                    true -> [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"];
-                                                    false -> case (Name =:= "crc32c-str") of
-                                                        true -> [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"];
-                                                        false -> case (Name =:= "crc32-ieee-u8-vec") of
-                                                            true -> [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
-                                                            false -> case (Name =:= "crc32-ieee-str") of
-                                                                true -> [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
-                                                                false -> xa_word_builtin_info(Name)
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " cat:-1:string_append cons:2 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 char-code:1 char-code-at:2 cli-args:0 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 xa_builtin_info_e(Name) ->
-    case (Name =:= "eq") of
-        true -> [2, "rt_b_eq", "rt_clo_eq"];
-        false -> case (Name =:= "equal") of
-            true -> [2, "rt_b_equal", "rt_clo_equal"];
-            false -> case (Name =:= "elt") of
-                true -> [2, "rt_b_elt", "rt_clo_elt"];
-                false -> case (Name =:= "error") of
-                    true -> [-1, "rt_b_error", "rt_clo_error"];
-                    false -> case (Name =:= "ext-bytes-p") of
-                        true -> [1, "rt_ext_bytes_p", "rt_clo_ext_bytes_p"];
-                        false -> case (Name =:= "ext-bytes-from-str") of
-                            true -> [1, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str"];
-                            false -> case (Name =:= "ext-bytes-len") of
-                                true -> [1, "rt_ext_bytes_len", "rt_clo_ext_bytes_len"];
-                                false -> case (Name =:= "ext-bytes-u8-at") of
-                                    true -> [2, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at"];
-                                    false -> case (Name =:= "ext-bytes-u16-at") of
-                                        true -> [2, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at"];
-                                        false -> case (Name =:= "ext-bytes-u32-at") of
-                                            true -> [2, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at"];
-                                            false -> case (Name =:= "ext-bytes-i64-at") of
-                                                true -> [2, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at"];
-                                                false -> case (Name =:= "ext-bytes-u64-at") of
-                                                    true -> [2, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at"];
-                                                    false -> case (Name =:= "ext-bytes-slice") of
-                                                        true -> [3, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice"];
-                                                        false -> case (Name =:= "ext-bytes-to-str") of
-                                                            true -> [3, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str"];
-                                                            false -> case (Name =:= "ext-bytes-crc32c") of
-                                                                true -> [4, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c"];
-                                                                false -> case (Name =:= "ext-bytes-eq") of
-                                                                    true -> [2, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq"];
-                                                                    false -> case (Name =:= "ext-bytes-eq-str-at") of
-                                                                        true -> [3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"];
-                                                                        false -> case (Name =:= "ext-bytes-cmp-str-range") of
-                                                                            true -> [4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"];
-                                                                            false -> case (Name =:= "ext-bytes-f32-dot-at") of
-                                                                                true -> [4, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"];
-                                                                                false -> case (Name =:= "ext-bytes-f32-l2-at") of
-                                                                                    true -> [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"];
-                                                                                    false -> case (Name =:= "ext-bytes-f32-dot-batch") of
-                                                                                        true -> [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"];
-                                                                                        false -> case (Name =:= "ext-bytes-f32-certify-slab") of
-                                                                                            true -> [5, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"];
-                                                                                            false -> case (Name =:= "ext-bytes-f32-beam-search") of
-                                                                                                true -> [4, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"];
-                                                                                                false -> nil
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " eq:2 equal:2 elt:2 error:-1 ext-bytes-p:1:rt_ext_bytes_p:rt_clo_ext_bytes_p ext-bytes-from-str:1:rt_ext_bytes_from_str:rt_clo_ext_bytes_from_str ext-bytes-len:1:rt_ext_bytes_len:rt_clo_ext_bytes_len ext-bytes-u8-at:2:rt_ext_bytes_u8_at:rt_clo_ext_bytes_u8_at ext-bytes-u16-at:2:rt_ext_bytes_u16_at:rt_clo_ext_bytes_u16_at ext-bytes-u32-at:2:rt_ext_bytes_u32_at:rt_clo_ext_bytes_u32_at ext-bytes-i64-at:2:rt_ext_bytes_i64_at:rt_clo_ext_bytes_i64_at ext-bytes-u64-at:2:rt_ext_bytes_u64_at:rt_clo_ext_bytes_u64_at ext-bytes-slice:3:rt_ext_bytes_slice:rt_clo_ext_bytes_slice ext-bytes-to-str:3:rt_ext_bytes_to_str:rt_clo_ext_bytes_to_str ext-bytes-crc32c:4:rt_ext_bytes_crc32c:rt_clo_ext_bytes_crc32c ext-bytes-eq:2:rt_ext_bytes_eq:rt_clo_ext_bytes_eq ext-bytes-eq-str-at:3:rt_ext_bytes_eq_str_at:rt_clo_ext_bytes_eq_str_at ext-bytes-cmp-str-range:4:rt_ext_bytes_cmp_str_range:rt_clo_ext_bytes_cmp_str_range ext-bytes-f32-dot-at:4:rt_ext_bytes_f32_dot_at:rt_clo_ext_bytes_f32_dot_at ext-bytes-f32-l2-at:4:rt_ext_bytes_f32_l2_at:rt_clo_ext_bytes_f32_l2_at ext-bytes-f32-dot-batch:9 ext-bytes-f32-certify-slab:5 ext-bytes-f32-beam-search:4 "
+    ).
 
 %% Builtin table partition (`fx*`): tagged fixnum arithmetic, comparisons, and bitwise ops.
 xa_builtin_info_fx(Name) ->
-    case (Name =:= "fx+") of
-        true -> [2, "rt_b_fx_add", "rt_clo_fx_add"];
-        false -> case (Name =:= "fx-") of
-            true -> [-1, "rt_b_fx_sub_v", "rt_clo_fx_sub"];
-            false -> case (Name =:= "fx*") of
-                true -> [2, "rt_b_fx_mul", "rt_clo_fx_mul"];
-                false -> case (Name =:= "fx/") of
-                    true -> [2, "rt_b_fx_div", "rt_clo_fx_div"];
-                    false -> case (Name =:= "fxmod") of
-                        true -> [2, "rt_b_fx_mod", "rt_clo_fx_mod"];
-                        false -> case (Name =:= "fx<") of
-                            true -> [2, "rt_b_fx_lt", "rt_clo_fx_lt"];
-                            false -> case (Name =:= "fx>") of
-                                true -> [2, "rt_b_fx_gt", "rt_clo_fx_gt"];
-                                false -> case (Name =:= "fx<=") of
-                                    true -> [2, "rt_b_fx_le", "rt_clo_fx_le"];
-                                    false -> case (Name =:= "fx>=") of
-                                        true -> [2, "rt_b_fx_ge", "rt_clo_fx_ge"];
-                                        false -> case (Name =:= "fx=") of
-                                            true -> [2, "rt_b_fx_eq", "rt_clo_fx_eq"];
-                                            false -> case (Name =:= "fxand") of
-                                                true -> [2, "rt_b_fxand", "rt_clo_fxand"];
-                                                false -> case (Name =:= "fxor") of
-                                                    true -> [2, "rt_b_fxor", "rt_clo_fxor"];
-                                                    false -> case (Name =:= "fxxor") of
-                                                        true -> [2, "rt_b_fxxor", "rt_clo_fxxor"];
-                                                        false -> case (Name =:= "fxshl") of
-                                                            true -> [2, "rt_b_fxshl", "rt_clo_fxshl"];
-                                                            false -> case (Name =:= "fxshr") of
-                                                                true -> [2, "rt_b_fxshr", "rt_clo_fxshr"];
-                                                                false -> xa_word_builtin_info(Name)
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " fx+:2:fx_add fx-:-1:rt_b_fx_sub_v:rt_clo_fx_sub fx*:2:fx_mul fx/:2:fx_div fxmod:2:fx_mod fx<:2:fx_lt fx>:2:fx_gt fx<=:2:fx_le fx>=:2:fx_ge fx=:2:fx_eq fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 xa_builtin_info_f64(Name) ->
-    case (Name =:= "f64-vec-from-list") of
-        true -> [1, "rt_b_f64_vec_from_list", "rt_clo_f64_vec_from_list"];
-        false -> case (Name =:= "f64-vec-len") of
-            true -> [1, "rt_b_f64_vec_len", "rt_clo_f64_vec_len"];
-            false -> case (Name =:= "f64-vec-ref") of
-                true -> [2, "rt_b_f64_vec_ref", "rt_clo_f64_vec_ref"];
-                false -> case (Name =:= "f64-vec-dot") of
-                    true -> [2, "rt_b_f64_vec_dot", "rt_clo_f64_vec_dot"];
-                    false -> case (Name =:= "f64-vec-add") of
-                        true -> [2, "rt_b_f64_vec_add", "rt_clo_f64_vec_add"];
-                        false -> case (Name =:= "f64-vec-mul") of
-                            true -> [2, "rt_b_f64_vec_mul", "rt_clo_f64_vec_mul"];
-                            false -> case (Name =:= "f64-vec-scale") of
-                                true -> [2, "rt_b_f64_vec_scale", "rt_clo_f64_vec_scale"];
-                                false -> case (Name =:= "f64-vec-sum") of
-                                    true -> [1, "rt_b_f64_vec_sum", "rt_clo_f64_vec_sum"];
-                                    false -> case (Name =:= "f64") of
-                                        true -> [1, "rt_b_f64", "rt_clo_f64"];
-                                        false -> case (Name =:= "f64->int") of
-                                            true -> [1, "rt_b_f64_to_int", "rt_clo_f64_to_int"];
-                                            false -> case (Name =:= "f64->str") of
-                                                true -> [1, "rt_b_f64_to_str", "rt_clo_f64_to_str"];
-                                                false -> case (Name =:= "f64p") of
-                                                    true -> [1, "rt_b_f64p", "rt_clo_f64p"];
-                                                    false -> case (Name =:= "f64+") of
-                                                        true -> [2, "rt_b_f64_add", "rt_clo_f64_add"];
-                                                        false -> case (Name =:= "f64-") of
-                                                            true -> [2, "rt_b_f64_sub", "rt_clo_f64_sub"];
-                                                            false -> case (Name =:= "f64*") of
-                                                                true -> [2, "rt_b_f64_mul", "rt_clo_f64_mul"];
-                                                                false -> case (Name =:= "f64/") of
-                                                                    true -> [2, "rt_b_f64_div", "rt_clo_f64_div"];
-                                                                    false -> case (Name =:= "f64sqrt") of
-                                                                        true -> [1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"];
-                                                                        false -> case (Name =:= "f64-floor") of
-                                                                            true -> [1, "rt_b_f64_floor", "rt_clo_f64_floor"];
-                                                                            false -> case (Name =:= "f64-ceil") of
-                                                                                true -> [1, "rt_b_f64_ceil", "rt_clo_f64_ceil"];
-                                                                                false -> case (Name =:= "f64-trunc") of
-                                                                                    true -> [1, "rt_b_f64_trunc", "rt_clo_f64_trunc"];
-                                                                                    false -> case (Name =:= "f64-fma") of
-                                                                                        true -> [3, "rt_b_f64_fma", "rt_clo_f64_fma"];
-                                                                                        false -> case (Name =:= "f64<") of
-                                                                                            true -> [2, "rt_b_f64_lt", "rt_clo_f64_lt"];
-                                                                                            false -> case (Name =:= "f64>") of
-                                                                                                true -> [2, "rt_b_f64_gt", "rt_clo_f64_gt"];
-                                                                                                false -> case (Name =:= "f64=") of
-                                                                                                    true -> [2, "rt_b_f64_eq", "rt_clo_f64_eq"];
-                                                                                                    false -> case (Name =:= "f64-vec-axpy") of
-                                                                                                        true -> [3, "rt_b_f64_vec_axpy", "rt_clo_f64_vec_axpy"];
-                                                                                                        false -> case (Name =:= "f64-vec-set") of
-                                                                                                            true -> [3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"];
-                                                                                                            false -> case (Name =:= "f64-vecp") of
-                                                                                                                true -> [1, "rt_b_f64_vecp", "rt_clo_f64_vecp"];
-                                                                                                                false -> case (Name =:= "f64-vec-filter-sel") of
-                                                                                                                    true -> [5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"];
-                                                                                                                    false -> case (Name =:= "f64-vec-scatter-add") of
-                                                                                                                        true -> [5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"];
-                                                                                                                        false -> case (Name =:= "f64-vec-mul-add1") of
-                                                                                                                            true -> [3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"];
-                                                                                                                            false -> case (Name =:= "f64-vec-scatter-add2") of
-                                                                                                                                true -> [6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"];
-                                                                                                                                false -> case (Name =:= "f64-vec-dot-sel") of
-                                                                                                                                    true -> [3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"];
-                                                                                                                                    false -> case (Name =:= "f64-vec-mask-filter") of
-                                                                                                                                        true -> [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
-                                                                                                                                        false -> case (Name =:= "f64-vec-mask-dot") of
-                                                                                                                                            true -> [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
-                                                                                                                                            false -> case (Name =:= "f64-beam-reset") of
-                                                                                                                                                true -> [4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"];
-                                                                                                                                                false -> case (Name =:= "f64-beam-merge") of
-                                                                                                                                                    true -> [7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"];
-                                                                                                                                                    false -> case (Name =:= "f64-beam-pop") of
-                                                                                                                                                        true -> [2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"];
-                                                                                                                                                        false -> case (Name =:= "f64-beam-sort") of
-                                                                                                                                                            true -> [3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"];
-                                                                                                                                                            false -> xa_word_builtin_info(Name)
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " f64-vec-from-list:1 f64-vec-len:1 f64-vec-ref:2 f64-vec-dot:2 f64-vec-add:2 f64-vec-mul:2 f64-vec-scale:2 f64-vec-sum:1 f64:1 f64->int:1 f64->str:1 f64p:1 f64+:2:f64_add f64-:2:f64_sub f64*:2:f64_mul f64/:2:f64_div f64sqrt:1:f64_sqrt f64-floor:1 f64-ceil:1 f64-trunc:1 f64-fma:3 f64<:2:f64_lt f64>:2:f64_gt f64=:2:f64_eq f64-vec-axpy:3 f64-vec-set:3 f64-vecp:1 f64-vec-filter-sel:5 f64-vec-scatter-add:5 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 f64-vec-dot-sel:3 f64-vec-mask-filter:6 f64-vec-mask-dot:4 f64-beam-reset:4 f64-beam-merge:7 f64-beam-pop:2 f64-beam-sort:3 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 xa_builtin_info_f32(Name) ->
-    case (Name =:= "f32-fma") of
-        true -> [3, "rt_b_f32_fma", "rt_clo_f32_fma"];
-        false -> case (Name =:= "f32-vec-make") of
-            true -> [2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"];
-            false -> case (Name =:= "f32-vec-from-list") of
-                true -> [1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"];
-                false -> case (Name =:= "f32-vecp") of
-                    true -> [1, "rt_b_f32_vecp", "rt_clo_f32_vecp"];
-                    false -> case (Name =:= "f32-vec-len") of
-                        true -> [1, "rt_b_f32_vec_len", "rt_clo_f32_vec_len"];
-                        false -> case (Name =:= "f32-vec-ref") of
-                            true -> [2, "rt_b_f32_vec_ref", "rt_clo_f32_vec_ref"];
-                            false -> case (Name =:= "f32-vec-set") of
-                                true -> [3, "rt_b_f32_vec_set", "rt_clo_f32_vec_set"];
-                                false -> case (Name =:= "f32-vec-dot") of
-                                    true -> [2, "rt_b_f32_vec_dot", "rt_clo_f32_vec_dot"];
-                                    false -> case (Name =:= "f32-vec-add") of
-                                        true -> [2, "rt_b_f32_vec_add", "rt_clo_f32_vec_add"];
-                                        false -> case (Name =:= "f32-vec-scale") of
-                                            true -> [2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"];
-                                            false -> case (Name =:= "f32-vec-sum") of
-                                                true -> [1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"];
-                                                false -> case (Name =:= "f32-vec-dot-batch") of
-                                                    true -> [8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"];
-                                                    false -> case (Name =:= "f32-vec-dot-rows") of
-                                                        true -> [7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"];
-                                                        false -> case (Name =:= "f32-vec-dot-at") of
-                                                            true -> [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
-                                                            false -> case (Name =:= "f32-beam-step") of
-                                                                true -> [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
-                                                                false -> case (Name =:= "f32-beam-search") of
-                                                                    true -> [10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"];
-                                                                    false -> case (Name =:= "f32-vec-rng-select") of
-                                                                        true -> [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
-                                                                        false -> xa_word_builtin_info(Name)
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " f32-fma:3 f32-vec-make:2 f32-vec-from-list:1 f32-vecp:1 f32-vec-len:1 f32-vec-ref:2 f32-vec-set:3 f32-vec-dot:2 f32-vec-add:2 f32-vec-scale:2 f32-vec-sum:1 f32-vec-dot-batch:8 f32-vec-dot-rows:7 f32-vec-dot-at:5 f32-beam-step:10 f32-beam-search:10 f32-vec-rng-select:10 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
@@ -1302,428 +963,57 @@ xa_builtin_info_f(Name) ->
 
 %% Builtin table partition for `fd-*` file descriptor I/O builtins.
 xa_builtin_info_fd(Name) ->
-    case (Name =:= "fd-open") of
-        true -> [3, "rt_b_fd_open", "rt_clo_fd_open"];
-        false -> case (Name =:= "fd-close") of
-            true -> [1, "rt_b_fd_close", "rt_clo_fd_close"];
-            false -> case (Name =:= "fd-size") of
-                true -> [1, "rt_b_fd_size", "rt_clo_fd_size"];
-                false -> case (Name =:= "fd-pread") of
-                    true -> [3, "rt_b_fd_pread", "rt_clo_fd_pread"];
-                    false -> case (Name =:= "fd-pwrite") of
-                        true -> [3, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"];
-                        false -> case (Name =:= "fd-write-append") of
-                            true -> [2, "rt_b_fd_write_append", "rt_clo_fd_write_append"];
-                            false -> case (Name =:= "fd-pread-u8") of
-                                true -> [3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"];
-                                false -> case (Name =:= "fd-pwrite-u8") of
-                                    true -> [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"];
-                                    false -> case (Name =:= "fd-pwrite-u8-slice") of
-                                        true -> [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8_slice"];
-                                        false -> case (Name =:= "fd-fdatasync") of
-                                            true -> [1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"];
-                                            false -> case (Name =:= "fd-ftruncate") of
-                                                true -> [2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"];
-                                                false -> case (Name =:= "fd-fallocate") of
-                                                    true -> [3, "rt_b_fd_fallocate", "rt_clo_fd_fallocate"];
-                                                    false -> case (Name =:= "fd-fallocate-keep-size") of
-                                                        true -> [3, "rt_b_fd_fallocate_keep_size", "rt_clo_fd_fallocate_keep_size"];
-                                                        false -> case (Name =:= "fd-fsync-dir") of
-                                                            true -> [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
-                                                            false -> case (Name =:= "fd-flock") of
-                                                                true -> [2, "rt_b_fd_flock", "rt_clo_fd_flock"];
-                                                                false -> case (Name =:= "fd-mmap-ro") of
-                                                                    true -> [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"];
-                                                                    false -> case (Name =:= "fd-munmap") of
-                                                                        true -> [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"];
-                                                                        false -> case (Name =:= "fd-mmap-len") of
-                                                                            true -> [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"];
-                                                                            false -> case (Name =:= "fd-mmap-read-u8") of
-                                                                                true -> [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"];
-                                                                                false -> case (Name =:= "fd-mmap-read-i64") of
-                                                                                    true -> [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"];
-                                                                                    false -> case (Name =:= "fd-mmap-read-i64-vec") of
-                                                                                        true -> [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
-                                                                                        false -> case (Name =:= "fd-mmap-read-f64-vec") of
-                                                                                            true -> [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
-                                                                                            false -> case (Name =:= "fd-mmap-read-i32-vec") of
-                                                                                                true -> [3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"];
-                                                                                                false -> case (Name =:= "fd-mmap-read-f32-vec") of
-                                                                                                    true -> [3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"];
-                                                                                                    false -> nil
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " fd-open:3 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 "
+    ).
 
 %% Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
 xa_builtin_info_m(Name) ->
-    case (Name =:= "mod") of
-        true -> [2, "rt_mod2", "rt_clo_mod"];
-        false -> case (Name =:= "member") of
-            true -> [2, "rt_b_member", "rt_clo_member"];
-            false -> case (Name =:= "make-map") of
-                true -> [0, "rt_b_make_map", "rt_clo_make_map"];
-                false -> case (Name =:= "map") of
-                    true -> [-1, "rt_b_map_new", "rt_clo_map"];
-                    false -> case (Name =:= "make-pid") of
-                        true -> [2, "rt_b_make_pid", "rt_clo_make_pid"];
-                        false -> case (Name =:= "map-get") of
-                            true -> [2, "rt_b_map_get", "rt_clo_map_get"];
-                            false -> case (Name =:= "map-put") of
-                                true -> [3, "rt_b_map_put", "rt_clo_map_put"];
-                                false -> case (Name =:= "map-has") of
-                                    true -> [2, "rt_b_map_has", "rt_clo_map_has"];
-                                    false -> case (Name =:= "map-del") of
-                                        true -> [2, "rt_b_map_del", "rt_clo_map_del"];
-                                        false -> case (Name =:= "map-len") of
-                                            true -> [1, "rt_b_map_len", "rt_clo_map_len"];
-                                            false -> case (Name =:= "mut-bytes-p") of
-                                                true -> [1, "rt_mut_bytes_p", "rt_clo_mut_bytes_p"];
-                                                false -> case (Name =:= "mut-bytes-len") of
-                                                    true -> [1, "rt_mut_bytes_len", "rt_clo_mut_bytes_len"];
-                                                    false -> case (Name =:= "mut-bytes-u8-at") of
-                                                        true -> [2, "rt_mut_bytes_u8_at", "rt_clo_mut_bytes_u8_at"];
-                                                        false -> case (Name =:= "mut-bytes-u16-at") of
-                                                            true -> [2, "rt_mut_bytes_u16_at", "rt_clo_mut_bytes_u16_at"];
-                                                            false -> case (Name =:= "mut-bytes-u32-at") of
-                                                                true -> [2, "rt_mut_bytes_u32_at", "rt_clo_mut_bytes_u32_at"];
-                                                                false -> case (Name =:= "mut-bytes-i64-at") of
-                                                                    true -> [2, "rt_mut_bytes_i64_at", "rt_clo_mut_bytes_i64_at"];
-                                                                    false -> case (Name =:= "mut-bytes-set-u8!") of
-                                                                        true -> [3, "rt_mut_bytes_set_u8", "rt_clo_mut_bytes_set_u8"];
-                                                                        false -> case (Name =:= "mut-bytes-set-u16!") of
-                                                                            true -> [3, "rt_mut_bytes_set_u16", "rt_clo_mut_bytes_set_u16"];
-                                                                            false -> case (Name =:= "mut-bytes-set-u32!") of
-                                                                                true -> [3, "rt_mut_bytes_set_u32", "rt_clo_mut_bytes_set_u32"];
-                                                                                false -> case (Name =:= "mut-bytes-set-i64!") of
-                                                                                    true -> [3, "rt_mut_bytes_set_i64", "rt_clo_mut_bytes_set_i64"];
-                                                                                    false -> case (Name =:= "mut-bytes-fill!") of
-                                                                                        true -> [4, "rt_mut_bytes_fill", "rt_clo_mut_bytes_fill"];
-                                                                                        false -> case (Name =:= "mut-bytes-copy-from!") of
-                                                                                            true -> [5, "rt_mut_bytes_copy_from", "rt_clo_mut_bytes_copy_from"];
-                                                                                            false -> case (Name =:= "mut-bytes-swizzle4!") of
-                                                                                                true -> [6, "rt_mut_bytes_swizzle4", "rt_clo_mut_bytes_swizzle4"];
-                                                                                                false -> case (Name =:= "mut-bytes-color-conv!") of
-                                                                                                    true -> [9, "rt_mut_bytes_color_conv", "rt_clo_mut_bytes_color_conv"];
-                                                                                                    false -> case (Name =:= "mut-bytes-png-unfilter-row!") of
-                                                                                                        true -> [9, "rt_mut_bytes_png_unfilter", "rt_clo_mut_bytes_png_unfilter"];
-                                                                                                        false -> case (Name =:= "mut-bytes-yuv420-to-rgba!") of
-                                                                                                            true -> [9, "rt_mut_bytes_yuv420_to_rgba", "rt_clo_mut_bytes_yuv420_to_rgba"];
-                                                                                                            false -> case (Name =:= "map-keys") of
-                                                                                                                true -> [1, "rt_b_map_keys", "rt_clo_map_keys"];
-                                                                                                                false -> case (Name =:= "mapp") of
-                                                                                                                    true -> [1, "rt_b_mapp", "rt_clo_mapp"];
-                                                                                                                    false -> case (Name =:= "map-from-pairs") of
-                                                                                                                        true -> [1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"];
-                                                                                                                        false -> case (Name =:= "map-merge") of
-                                                                                                                            true -> [2, "rt_b_map_merge", "rt_clo_map_merge"];
-                                                                                                                            false -> case (Name =:= "map-fold") of
-                                                                                                                                true -> [3, "rt_b_map_fold", "rt_clo_map_fold"];
-                                                                                                                                false -> case (Name =:= "monitor") of
-                                                                                                                                    true -> [1, "rt_b_monitor", "rt_clo_monitor"];
-                                                                                                                                    false -> case (Name =:= "mmap-file") of
-                                                                                                                                        true -> [1, "rt_b_mmap_file", "rt_clo_mmap_file"];
-                                                                                                                                        false -> nil
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " mod:2:rt_mod2:rt_clo_mod member:2 make-map:0 map:-1:rt_b_map_new:rt_clo_map make-pid:2 map-get:2 map-put:3 map-has:2 map-del:2 map-len:1 mut-bytes-p:1:rt_mut_bytes_p:rt_clo_mut_bytes_p mut-bytes-len:1:rt_mut_bytes_len:rt_clo_mut_bytes_len mut-bytes-u8-at:2:rt_mut_bytes_u8_at:rt_clo_mut_bytes_u8_at mut-bytes-u16-at:2:rt_mut_bytes_u16_at:rt_clo_mut_bytes_u16_at mut-bytes-u32-at:2:rt_mut_bytes_u32_at:rt_clo_mut_bytes_u32_at mut-bytes-i64-at:2:rt_mut_bytes_i64_at:rt_clo_mut_bytes_i64_at mut-bytes-set-u8!:3:rt_mut_bytes_set_u8:rt_clo_mut_bytes_set_u8 mut-bytes-set-u16!:3:rt_mut_bytes_set_u16:rt_clo_mut_bytes_set_u16 mut-bytes-set-u32!:3:rt_mut_bytes_set_u32:rt_clo_mut_bytes_set_u32 mut-bytes-set-i64!:3:rt_mut_bytes_set_i64:rt_clo_mut_bytes_set_i64 mut-bytes-fill!:4:rt_mut_bytes_fill:rt_clo_mut_bytes_fill mut-bytes-copy-from!:5:rt_mut_bytes_copy_from:rt_clo_mut_bytes_copy_from mut-bytes-swizzle4!:6:rt_mut_bytes_swizzle4:rt_clo_mut_bytes_swizzle4 mut-bytes-color-conv!:9:rt_mut_bytes_color_conv:rt_clo_mut_bytes_color_conv mut-bytes-png-unfilter-row!:9:rt_mut_bytes_png_unfilter:rt_clo_mut_bytes_png_unfilter mut-bytes-yuv420-to-rgba!:9:rt_mut_bytes_yuv420_to_rgba:rt_clo_mut_bytes_yuv420_to_rgba map-keys:1 mapp:1 map-from-pairs:1 map-merge:2 map-fold:3 monitor:1 mmap-file:1 "
+    ).
 
 %% Builtin table partition (`n*`): null/not/number predicates, nth, and distributed node ops.
 xa_builtin_info_n(Name) ->
-    case (Name =:= "null") of
-        true -> [1, "rt_b_null", "rt_clo_null"];
-        false -> case (Name =:= "not") of
-            true -> [1, "rt_b_not", "rt_clo_not"];
-            false -> case (Name =:= "numberp") of
-                true -> [1, "rt_b_numberp", "rt_clo_numberp"];
-                false -> case (Name =:= "nth") of
-                    true -> [2, "rt_b_nth", "rt_clo_nth"];
-                    false -> case (Name =:= "number-to-string") of
-                        true -> [1, "rt_b_number_to_string", "rt_clo_number_to_string"];
-                        false -> case (Name =:= "node-listen") of
-                            true -> [2, "rt_b_node_listen", "rt_clo_node_listen"];
-                            false -> case (Name =:= "node-connect") of
-                                true -> [3, "rt_b_node_connect", "rt_clo_node_connect"];
-                                false -> nil
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(Name, " null:1 not:1 numberp:1 nth:2 number-to-string:1 node-listen:2 node-connect:3 ").
 
 %% Builtin table partition (`p*`): pair/pid predicates, I/O print, parallel map/fold, and Lisp parser.
 xa_builtin_info_p(Name) ->
-    case (Name =:= "put") of
-        true -> [3, "rt_b_put", "rt_clo_put"];
-        false -> case (Name =:= "pairp") of
-            true -> [1, "rt_b_pairp", "rt_clo_pairp"];
-            false -> case (Name =:= "print") of
-                true -> [-1, "rt_b_print", "rt_clo_print"];
-                false -> case (Name =:= "print-err") of
-                    true -> [-1, "rt_b_print_err", "rt_clo_print_err"];
-                    false -> case (Name =:= "pidp") of
-                        true -> [1, "rt_b_pidp", "rt_clo_pidp"];
-                        false -> case (Name =:= "pmap") of
-                            true -> [2, "rt_b_pmap", "rt_clo_pmap"];
-                            false -> case (Name =:= "pmap-vec") of
-                                true -> [2, "rt_b_pmap_vec", "rt_clo_pmap_vec"];
-                                false -> case (Name =:= "pfold") of
-                                    true -> [4, "rt_b_pfold", "rt_clo_pfold"];
-                                    false -> case (Name =:= "parse-lisp") of
-                                        true -> [1, "rt_b_parse_lisp", "rt_clo_parse_lisp"];
-                                        false -> case (Name =:= "proc-spawn") of
-                                            true -> [1, "rt_b_proc_spawn", "rt_clo_proc_spawn"];
-                                            false -> case (Name =:= "proc-write") of
-                                                true -> [2, "rt_b_proc_write", "rt_clo_proc_write"];
-                                                false -> case (Name =:= "proc-read-line") of
-                                                    true -> [1, "rt_b_proc_read_line", "rt_clo_proc_read_line"];
-                                                    false -> case (Name =:= "proc-wait") of
-                                                        true -> [1, "rt_b_proc_wait", "rt_clo_proc_wait"];
-                                                        false -> nil
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " put:3 pairp:1 print:-1 print-err:-1 pidp:1 pmap:2 pmap-vec:2 pfold:4 parse-lisp:1 proc-spawn:1 proc-write:2 proc-read-line:1 proc-wait:1 "
+    ).
 
 %% Builtin table partition (`r*`): list reverse, file/stdin reads, and actor mailbox recv.
 xa_builtin_info_r(Name) ->
-    case (Name =:= "reverse") of
-        true -> [1, "rt_b_reverse", "rt_clo_reverse"];
-        false -> case (Name =:= "read-file") of
-            true -> [1, "rt_b_read_file", "rt_clo_read_file"];
-            false -> case (Name =:= "read-line") of
-                true -> [0, "rt_b_read_line", "rt_clo_read_line"];
-                false -> case (Name =:= "recv") of
-                    true -> [0, "rt_b_recv", "rt_clo_recv"];
-                    false -> case (Name =:= "recv-timeout") of
-                        true -> [1, "rt_b_recv_timeout", "rt_clo_recv_timeout"];
-                        false -> nil
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(Name, " reverse:1 read-file:1 read-line:0 recv:0 recv-timeout:1 ").
 
 %% Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 xa_builtin_info_st(Name) ->
-    case (Name =:= "strbuf-new") of
-        true -> [1, "rt_b_strbuf_new", "rt_clo_strbuf_new"];
-        false -> case (Name =:= "strbufp") of
-            true -> [1, "rt_b_strbufp", "rt_clo_strbufp"];
-            false -> case (Name =:= "strbuf-len") of
-                true -> [1, "rt_b_strbuf_len", "rt_clo_strbuf_len"];
-                false -> case (Name =:= "strbuf-push-byte!") of
-                    true -> [2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"];
-                    false -> case (Name =:= "strbuf-push-str!") of
-                        true -> [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
-                        false -> case (Name =:= "strbuf-push-slice!") of
-                            true -> [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
-                            false -> case (Name =:= "strbuf-push-backref!") of
-                                true -> [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"];
-                                false -> case (Name =:= "strbuf-push-i64!") of
-                                    true -> [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
-                                    false -> case (Name =:= "strbuf-to-str") of
-                                        true -> [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
-                                        false -> case (Name =:= "strbuf-clear!") of
-                                            true -> [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
-                                            false -> case (Name =:= "str") of
-                                                true -> [1, "rt_b_str", "rt_clo_str"];
-                                                false -> case (Name =:= "stringp") of
-                                                    true -> [1, "rt_b_stringp", "rt_clo_stringp"];
-                                                    false -> case (Name =:= "string-length") of
-                                                        true -> [1, "rt_b_string_length", "rt_clo_string_length"];
-                                                        false -> case (Name =:= "string-ref") of
-                                                            true -> [2, "rt_b_string_ref", "rt_clo_string_ref"];
-                                                            false -> case (Name =:= "string-append") of
-                                                                true -> [-1, "rt_b_string_append", "rt_clo_string_append"];
-                                                                false -> case (Name =:= "string-downcase") of
-                                                                    true -> [1, "rt_b_string_downcase", "rt_clo_string_downcase"];
-                                                                    false -> case (Name =:= "string-to-symbol") of
-                                                                        true -> [1, "rt_b_string_to_symbol", "rt_clo_string_to_symbol"];
-                                                                        false -> case (Name =:= "string-to-number") of
-                                                                            true -> [1, "rt_b_string_to_number", "rt_clo_string_to_number"];
-                                                                            false -> case (Name =:= "string-eq-at") of
-                                                                                true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                                false -> case (Name =:= "string-find") of
-                                                                                    true -> [3, "rt_b_string_find", "rt_clo_string_find"];
-                                                                                    false -> case (Name =:= "string-join") of
-                                                                                        true -> [2, "rt_b_string_join", "rt_clo_string_join"];
-                                                                                        false -> xa_word_builtin_info(Name)
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " strbuf-new:1 strbufp:1 strbuf-len:1 strbuf-push-byte!:2 strbuf-push-str!:2 strbuf-push-slice!:4 strbuf-push-backref!:3 strbuf-push-i64!:2 strbuf-to-str:1 strbuf-clear!:1 str:1 stringp:1 string-length:1 string-ref:2 string-append:-1 string-downcase:1 string-to-symbol:1 string-to-number:1 string-eq-at:3 string-find:3 string-join:2 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 xa_builtin_info_sy(Name) ->
-    case (Name =:= "sym") of
-        true -> [1, "rt_b_sym", "rt_clo_sym"];
-        false -> case (Name =:= "symbolp") of
-            true -> [1, "rt_b_symbolp", "rt_clo_symbolp"];
-            false -> case (Name =:= "symbol-to-string") of
-                true -> [1, "rt_b_symbol_to_string", "rt_clo_symbol_to_string"];
-                false -> case (Name =:= "sys-argv") of
-                    true -> [0, "rt_b_sys_argv", "rt_clo_sys_argv"];
-                    false -> case (Name =:= "sys-stat") of
-                        true -> [1, "rt_b_sys_stat", "rt_clo_sys_stat"];
-                        false -> case (Name =:= "sys-random-bytes") of
-                            true -> [1, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"];
-                            false -> case (Name =:= "sys-lstat") of
-                                true -> [1, "rt_b_sys_lstat", "rt_clo_sys_lstat"];
-                                false -> case (Name =:= "sys-readlink") of
-                                    true -> [1, "rt_b_sys_readlink", "rt_clo_sys_readlink"];
-                                    false -> case (Name =:= "sys-getcwd") of
-                                        true -> [0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"];
-                                        false -> case (Name =:= "sys-mkdir") of
-                                            true -> [1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"];
-                                            false -> case (Name =:= "sys-rename") of
-                                                true -> [2, "rt_b_sys_rename", "rt_clo_sys_rename"];
-                                                false -> case (Name =:= "sys-unlink") of
-                                                    true -> [1, "rt_b_sys_unlink", "rt_clo_sys_unlink"];
-                                                    false -> case (Name =:= "sys-time-ns") of
-                                                        true -> [0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"];
-                                                        false -> case (Name =:= "sys-wall-seconds") of
-                                                            true -> [0, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"];
-                                                            false -> case (Name =:= "sys-readdir") of
-                                                                true -> [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
-                                                                false -> case (Name =:= "sys-exec") of
-                                                                    true -> [2, "rt_b_sys_exec", "rt_clo_sys_exec"];
-                                                                    false -> case (Name =:= "sys-fd-read-ptr") of
-                                                                        true -> [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
-                                                                        false -> case (Name =:= "sys-fd-read-exact-ptr") of
-                                                                            true -> [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
-                                                                            false -> case (Name =:= "sys-fd-write-ptr") of
-                                                                                true -> [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
-                                                                                false -> case (Name =:= "sys-fd-read-bytes") of
-                                                                                    true -> [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
-                                                                                    false -> case (Name =:= "sys-fd-write-bytes") of
-                                                                                        true -> [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
-                                                                                        false -> nil
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-readlink:1 sys-getcwd:0 sys-mkdir:1 sys-rename:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 "
+    ).
 
 %% Builtin table partition (`sl*`): zero-copy string slice primitives.
 xa_builtin_info_sl(Name) ->
-    case (Name =:= "slice") of
-        true -> [3, "rt_b_slice", "rt_clo_slice"];
-        false -> case (Name =:= "slicep") of
-            true -> [1, "rt_b_slicep", "rt_clo_slicep"];
-            false -> case (Name =:= "slice-len") of
-                true -> [1, "rt_b_slice_len", "rt_clo_slice_len"];
-                false -> case (Name =:= "slice-ref") of
-                    true -> [2, "rt_b_slice_ref", "rt_clo_slice_ref"];
-                    false -> case (Name =:= "slice-to-string") of
-                        true -> [1, "rt_b_slice_to_string", "rt_clo_slice_to_string"];
-                        false -> case (Name =:= "slice-to-symbol") of
-                            true -> [1, "rt_b_slice_to_symbol", "rt_clo_slice_to_symbol"];
-                            false -> case (Name =:= "slice-eq") of
-                                true -> [2, "rt_b_slice_eq", "rt_clo_slice_eq"];
-                                false -> nil
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " slice:3 slicep:1 slice-len:1 slice-ref:2 slice-to-string:1 slice-to-symbol:1 slice-eq:2 "
+    ).
 
 %% Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
 xa_builtin_info_s(Name) ->
@@ -1768,334 +1058,62 @@ xa_builtin_info_s(Name) ->
 
 %% Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
 xa_builtin_info_v(Name) ->
-    case (Name =:= "vec") of
-        true -> [-1, "rt_b_vec", "rt_clo_vec"];
-        false -> case (Name =:= "vec-ref") of
-            true -> [2, "rt_b_vec_ref", "rt_clo_vec_ref"];
-            false -> case (Name =:= "vec-set") of
-                true -> [3, "rt_b_vec_set", "rt_clo_vec_set"];
-                false -> case (Name =:= "vec-len") of
-                    true -> [1, "rt_b_vec_len", "rt_clo_vec_len"];
-                    false -> case (Name =:= "vecp") of
-                        true -> [1, "rt_b_vecp", "rt_clo_vecp"];
-                        false -> case (Name =:= "vec-append") of
-                            true -> [2, "rt_b_vecx_append", "rt_clo_vecx_append"];
-                            false -> case (Name =:= "vec-push") of
-                                true -> [2, "rt_b_vecx_push", "rt_clo_vecx_push"];
-                                false -> case (Name =:= "vec-sub") of
-                                    true -> [3, "rt_b_vecx_sub", "rt_clo_vecx_sub"];
-                                    false -> case (Name =:= "vec-take") of
-                                        true -> [2, "rt_b_vecx_take", "rt_clo_vecx_take"];
-                                        false -> case (Name =:= "vec-drop") of
-                                            true -> [2, "rt_b_vecx_drop", "rt_clo_vecx_drop"];
-                                            false -> case (Name =:= "vec-tail") of
-                                                true -> [1, "rt_b_vecx_tail", "rt_clo_vecx_tail"];
-                                                false -> xa_word_builtin_info(Name)
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " vec:-1 vec-ref:2 vec-set:3 vec-len:1 vecp:1 vec-append:2:vecx_append vec-push:2:vecx_push vec-sub:3:vecx_sub vec-take:2:vecx_take vec-drop:2:vecx_drop vec-tail:1:vecx_tail "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
 xa_builtin_info_i32(Name) ->
-    case (Name =:= "i32-vec-make") of
-        true -> [2, "rt_b_i32_vec_make", "rt_clo_i32_vec_make"];
-        false -> case (Name =:= "i32-vec-from-list") of
-            true -> [1, "rt_b_i32_vec_from_list", "rt_clo_i32_vec_from_list"];
-            false -> case (Name =:= "i32-vecp") of
-                true -> [1, "rt_b_i32_vecp", "rt_clo_i32_vecp"];
-                false -> case (Name =:= "i32-vec-len") of
-                    true -> [1, "rt_b_i32_vec_len", "rt_clo_i32_vec_len"];
-                    false -> case (Name =:= "i32-vec-ref") of
-                        true -> [2, "rt_b_i32_vec_ref", "rt_clo_i32_vec_ref"];
-                        false -> case (Name =:= "i32-vec-set") of
-                            true -> [3, "rt_b_i32_vec_set", "rt_clo_i32_vec_set"];
-                            false -> case (Name =:= "i32-vec-add") of
-                                true -> [2, "rt_b_i32_vec_add", "rt_clo_i32_vec_add"];
-                                false -> case (Name =:= "i32-vec-dot") of
-                                    true -> [2, "rt_b_i32_vec_dot", "rt_clo_i32_vec_dot"];
-                                    false -> case (Name =:= "i32-vec-sum") of
-                                        true -> [1, "rt_b_i32_vec_sum", "rt_clo_i32_vec_sum"];
-                                        false -> case (Name =:= "i32-vec-filter-range") of
-                                            true -> [5, "rt_b_i32_vec_filter_range", "rt_clo_i32_vec_filter_range"];
-                                            false -> case (Name =:= "i32-vec-hist") of
-                                                true -> [4, "rt_b_i32_vec_hist", "rt_clo_i32_vec_hist"];
-                                                false -> case (Name =:= "i32-vec-pack-cond") of
-                                                    true -> [7, "rt_b_i32_vec_pack_cond", "rt_clo_i32_vec_pack_cond"];
-                                                    false -> case (Name =:= "i32-vec-filter-sel") of
-                                                        true -> [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"];
-                                                        false -> case (Name =:= "i32-vec-mask-range") of
-                                                            true -> [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"];
-                                                            false -> case (Name =:= "i32-vec-argon2-fill-block") of
-                                                                true -> [7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"];
-                                                                false -> case (Name =:= "i32-vec-vp8l-xform") of
-                                                                    true -> [6, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform"];
-                                                                    false -> case (Name =:= "i32-vec-jpeg-idct8x8") of
-                                                                        true -> [5, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8"];
-                                                                        false -> nil
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " i32-vec-make:2 i32-vec-from-list:1 i32-vecp:1 i32-vec-len:1 i32-vec-ref:2 i32-vec-set:3 i32-vec-add:2 i32-vec-dot:2 i32-vec-sum:1 i32-vec-filter-range:5 i32-vec-hist:4 i32-vec-pack-cond:7 i32-vec-filter-sel:4 i32-vec-mask-range:5 i32-vec-argon2-fill-block:7 i32-vec-vp8l-xform:6 i32-vec-jpeg-idct8x8:5 "
+    ).
 
 %% Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
 xa_builtin_info_i(Name) ->
-    case (Name =:= "int") of
-        true -> [1, "rt_b_int", "rt_clo_int"];
-        false -> case (Name =:= "integerp") of
-            true -> [1, "rt_b_numberp", "rt_clo_numberp"];
-            false -> case (Name =:= "i64-vec-make") of
-                true -> [2, "rt_b_i64_vec_make", "rt_clo_i64_vec_make"];
-                false -> case (Name =:= "i64-vec-from-list") of
-                    true -> [1, "rt_b_i64_vec_from_list", "rt_clo_i64_vec_from_list"];
-                    false -> case (Name =:= "i64-vec-len") of
-                        true -> [1, "rt_b_i64_vec_len", "rt_clo_i64_vec_len"];
-                        false -> case (Name =:= "i64-vec-ref") of
-                            true -> [2, "rt_b_i64_vec_ref", "rt_clo_i64_vec_ref"];
-                            false -> case (Name =:= "i64-vec-set") of
-                                true -> [3, "rt_b_i64_vec_set", "rt_clo_i64_vec_set"];
-                                false -> case (Name =:= "i64-vec-sum") of
-                                    true -> [1, "rt_b_i64_vec_sum", "rt_clo_i64_vec_sum"];
-                                    false -> case (Name =:= "i64-vecp") of
-                                        true -> [1, "rt_b_i64_vecp", "rt_clo_i64_vecp"];
-                                        false -> case (Name =:= "i64-vec-radix-part8") of
-                                            true -> [4, "rt_b_i64_vec_radix_part8", "rt_clo_i64_vec_radix_part8"];
-                                            false -> case (Name =:= "i64-vec-count-distinct-sel") of
-                                                true -> [2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"];
-                                                false -> case (Name =:= "i64-vec-hash-sum") of
-                                                    true -> [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"];
-                                                    false -> case (Name =:= "i64-vec-ntt") of
-                                                        true -> [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
-                                                        false -> case (Name =:= "i64-vec-pqmul") of
-                                                            true -> [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
-                                                            false -> case (Name =:= "i64-vec-ecc") of
-                                                                true -> [4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"];
-                                                                false -> case (Name =:= "i64-vec-jpeg-fdct8x8") of
-                                                                    true -> [7, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8"];
-                                                                    false -> case (Name =:= "i64-popcnt") of
-                                                                        true -> [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
-                                                                        false -> case (Name =:= "i64-ctz") of
-                                                                            true -> [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
-                                                                            false -> case (Name =:= "i64-clz") of
-                                                                                true -> [1, "rt_b_i64_clz", "rt_clo_i64_clz"];
-                                                                                false -> xa_builtin_info_i32(Name)
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " int:1 integerp:1:numberp i64-vec-make:2 i64-vec-from-list:1 i64-vec-len:1 i64-vec-ref:2 i64-vec-set:3 i64-vec-sum:1 i64-vecp:1 i64-vec-radix-part8:4 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 i64-vec-ntt:4 i64-vec-pqmul:4 i64-vec-ecc:4 i64-vec-jpeg-fdct8x8:7 i64-popcnt:1 i64-ctz:1 i64-clz:1 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_builtin_info_i32(Name)
     end.
 
 %% Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
 %% copies, find, sum, and the compact-code row scans.
 xa_builtin_info_u8(Name) ->
-    case (Name =:= "u8-vec-make") of
-        true -> [2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"];
-        false -> case (Name =:= "u8-vec-from-list") of
-            true -> [1, "rt_b_u8_vec_from_list", "rt_clo_u8_vec_from_list"];
-            false -> case (Name =:= "u8-vecp") of
-                true -> [1, "rt_b_u8_vecp", "rt_clo_u8_vecp"];
-                false -> case (Name =:= "u8-vec-len") of
-                    true -> [1, "rt_b_u8_vec_len", "rt_clo_u8_vec_len"];
-                    false -> case (Name =:= "u8-vec-ref") of
-                        true -> [2, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"];
-                        false -> case (Name =:= "u8-vec-set") of
-                            true -> [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"];
-                            false -> case (Name =:= "u8-vec-copy-str") of
-                                true -> [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"];
-                                false -> case (Name =:= "u8-vec-copy-str-2d") of
-                                    true -> [5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"];
-                                    false -> case (Name =:= "u8-vec-blit-2d") of
-                                        true -> [8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"];
-                                        false -> case (Name =:= "u8-vec-u16-at") of
-                                            true -> [2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"];
-                                            false -> case (Name =:= "u8-vec-u32-at") of
-                                                true -> [2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"];
-                                                false -> case (Name =:= "u8-vec-u56-at") of
-                                                    true -> [2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"];
-                                                    false -> case (Name =:= "u8-vec-set-u16") of
-                                                        true -> [3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"];
-                                                        false -> case (Name =:= "u8-vec-set-u32") of
-                                                            true -> [3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"];
-                                                            false -> case (Name =:= "u8-vec-set-u56") of
-                                                                true -> [3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"];
-                                                                false -> case (Name =:= "u8-vec-copy") of
-                                                                    true -> [5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"];
-                                                                    false -> case (Name =:= "u8-vec-fill") of
-                                                                        true -> [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"];
-                                                                        false -> case (Name =:= "u8-vec-eq-range") of
-                                                                            true -> [5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"];
-                                                                            false -> case (Name =:= "u8-vec-byte-op") of
-                                                                                true -> [8, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op"];
-                                                                                false -> case (Name =:= "u8-vec-lut256") of
-                                                                                    true -> [6, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256"];
-                                                                                    false -> case (Name =:= "u8-vec-swizzle4") of
-                                                                                        true -> [6, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4"];
-                                                                                        false -> case (Name =:= "u8-vec-deinterleave") of
-                                                                                            true -> [7, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave"];
-                                                                                            false -> case (Name =:= "u8-vec-interleave") of
-                                                                                                true -> [7, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave"];
-                                                                                                false -> case (Name =:= "u8-vec-macc-u8") of
-                                                                                                    true -> [8, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8"];
-                                                                                                    false -> case (Name =:= "u8-vec-resample-h") of
-                                                                                                        true -> [8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"];
-                                                                                                        false -> case (Name =:= "u8-vec-resample-v16") of
-                                                                                                            true -> [8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"];
-                                                                                                            false -> case (Name =:= "u8-vec-png-unfilter-row") of
-                                                                                                                true -> [9, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row"];
-                                                                                                                false -> case (Name =:= "u8-vec-vp8-lpf") of
-                                                                                                                    true -> [6, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf"];
-                                                                                                                    false -> case (Name =:= "u8-vec-find") of
-                                                                                                                        true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
-                                                                                                                        false -> case (Name =:= "u8-vec-sum") of
-                                                                                                                            true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
-                                                                                                                            false -> case (Name =:= "u8-vec-hamming-rows") of
-                                                                                                                                true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
-                                                                                                                                false -> case (Name =:= "u8-vec-adc-rows") of
-                                                                                                                                    true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
-                                                                                                                                    false -> xa_word_builtin_info(Name)
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " u8-vec-make:2 u8-vec-from-list:1 u8-vecp:1 u8-vec-len:1 u8-vec-ref:2 u8-vec-set:3 u8-vec-copy-str:3 u8-vec-copy-str-2d:5 u8-vec-blit-2d:8 u8-vec-u16-at:2 u8-vec-u32-at:2 u8-vec-u56-at:2 u8-vec-set-u16:3 u8-vec-set-u32:3 u8-vec-set-u56:3 u8-vec-copy:5 u8-vec-fill:4 u8-vec-eq-range:5 u8-vec-byte-op:8 u8-vec-lut256:6 u8-vec-swizzle4:6 u8-vec-deinterleave:7 u8-vec-interleave:7 u8-vec-macc-u8:8 u8-vec-resample-h:8 u8-vec-resample-v16:8 u8-vec-png-unfilter-row:9 u8-vec-vp8-lpf:6 u8-vec-find:3 u8-vec-sum:1 u8-vec-hamming-rows:6 u8-vec-adc-rows:6 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_word_builtin_info(Name)
     end.
 
 %% Builtin table partition (`u*`): Unix-domain socket I/O primitives with fallback to `u8-vec*`.
 xa_builtin_info_u(Name) ->
-    case (Name =:= "unix-listen") of
-        true -> [1, "rt_b_unix_listen", "rt_clo_unix_listen"];
-        false -> case (Name =:= "unix-accept") of
-            true -> [1, "rt_b_unix_accept", "rt_clo_unix_accept"];
-            false -> case (Name =:= "unix-connect") of
-                true -> [1, "rt_b_unix_connect", "rt_clo_unix_connect"];
-                false -> case (Name =:= "unix-read-line") of
-                    true -> [1, "rt_b_unix_read_line", "rt_clo_unix_read_line"];
-                    false -> case (Name =:= "unix-read-line-bounded") of
-                        true -> [3, "rt_b_unix_read_line_bounded", "rt_clo_unix_read_line_bounded"];
-                        false -> case (Name =:= "unix-write") of
-                            true -> [2, "rt_b_unix_write", "rt_clo_unix_write"];
-                            false -> case (Name =:= "unix-write-bounded") of
-                                true -> [3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"];
-                                false -> case (Name =:= "unix-close") of
-                                    true -> [1, "rt_b_unix_close", "rt_clo_unix_close"];
-                                    false -> case (Name =:= "uring-probe") of
-                                        true -> [0, "rt_b_uring_probe", "rt_clo_uring_probe"];
-                                        false -> case (Name =:= "uring-batch-pwrite-sync") of
-                                            true -> [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
-                                            false -> case (Name =:= "uring-batch-pread-u8") of
-                                                true -> [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
-                                                false -> case (Name =:= "uring-open") of
-                                                    true -> [1, "rt_b_uring_open", "rt_clo_uring_open"];
-                                                    false -> case (Name =:= "uring-close") of
-                                                        true -> [1, "rt_b_uring_close", "rt_clo_uring_close"];
-                                                        false -> case (Name =:= "uring-ring-pwrite-sync") of
-                                                            true -> [5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"];
-                                                            false -> case (Name =:= "uring-ring-pread-u8") of
-                                                                true -> [4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"];
-                                                                false -> xa_builtin_info_u8(Name)
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_bi_tbl(
+        Name,
+        " unix-listen:1 unix-accept:1 unix-connect:1 unix-read-line:1 unix-read-line-bounded:3 unix-write:2 unix-write-bounded:3 unix-close:1 uring-probe:0 uring-batch-pwrite-sync:4 uring-batch-pread-u8:3 uring-open:1 uring-close:1 uring-ring-pwrite-sync:5 uring-ring-pread-u8:4 "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_builtin_info_u8(Name)
     end.
 
 %% Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.
 xa_builtin_info_under(Name) ->
-    case (Name =:= "__xa_recv_stash_take") of
-        true -> [0, "rt_b_recv_stash_take", "rt_clo_recv_stash_take"];
-        false -> case (Name =:= "__xa_recv_stash_put") of
-            true -> [1, "rt_b_recv_stash_put", "rt_clo_recv_stash_put"];
-            false -> case (Name =:= "__xa_recv_deadline") of
-                true -> [1, "rt_b_recv_deadline", "rt_clo_recv_deadline"];
-                false -> case (Name =:= "__xa_recv_mbox_raw") of
-                    true -> [1, "rt_b_recv_mbox_raw", "rt_clo_recv_mbox_raw"];
-                    false -> case (Name =:= "__xa_par_run") of
-                        true -> [1, "rt_b_par_run", "rt_clo_par_run"];
-                        false -> case (Name =:= "__xa_par_vec") of
-                            true -> [-1, "rt_b_vec", "rt_clo_vec"];
-                            false -> case (Name =:= "__xa_par_ref") of
-                                true -> [2, "rt_b_vec_ref", "rt_clo_vec_ref"];
-                                false -> case (Name =:= "__xa_future") of
-                                    true -> [1, "rt_b_future", "rt_clo_future"];
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_bi_tbl(
+        Name,
+        " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future "
+    ).
 
 %% First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 xa_builtin_info(Name) ->

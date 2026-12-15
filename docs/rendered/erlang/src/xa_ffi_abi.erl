@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 196 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 199 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_mk_export_err/5, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_exp_on_error/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_internal_sym_prefix/2, xa_ffi_check_c_symbol_namespace/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_type_tok/1, xa_ffi_atomic_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_c_fn_params/1, xa_ffi_c_fn_ret/1, xa_ffi_raw_c_fn_form_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_c_fn_type/2, xa_ffi_parse_params_loop_opts/6, xa_ffi_special_form_name_p/1, xa_ffi_parse_extern/1, xa_ffi_on_error_ret_valid_p/1, xa_ffi_on_error_in_range_p/2, xa_ffi_parse_export_on_error/3, xa_ffi_parse_export/1, xa_ffi_parse_callback/1, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names_core/1, xa_ffi_eb_rt_roots/0, xa_ffi_tgt_has_eb_host_p/1, xa_ffi_lifecycle_names/1, xa_ffi_lifecycle_names_for_tgt/2, xa_ffi_norm_sym/2, xa_ffi_type_eq_p/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_cli_obj_val_flag_p/1, xa_ffi_cli_strict_c_abi_after_dd_p/2, xa_ffi_cli_strict_c_abi_p/0, xa_ffi_strict_i64_narrow_p/3, xa_ffi_strict_i64_err/4, xa_ffi_check_exp_params_loop_opts/7, xa_ffi_optional_param_p/1, xa_ffi_fixed_target_p/3, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_param_types_key_loop/2, xa_ffi_sig_type_key/2, xa_ffi_cb_sig_key/3, xa_ffi_cb_sanitize_fn/1, xa_ffi_head_is_p/2, xa_ffi_cb_names_loop/3, xa_ffi_cb_encode/1, xa_ffi_cb_canon_p/1, xa_ffi_split_loop/6, xa_ffi_split/2, xa_ffi_cb_zip_loop/3, xa_ffi_cb_decode/1, xa_ffi_push_any/2, xa_ffi_cb_has_p/1, xa_ffi_cb_rw_expr/2, xa_ffi_cb_rw_bnds/3, xa_ffi_cb_rw_clauses/4, xa_ffi_cb_rw_list/3, xa_ffi_append_tail/2, xa_ffi_cb_rewrite_body/1, xa_ffi_collect_cbs_loop/4, xa_ffi_push_any_ltr/2, xa_ffi_cmod_all_exprs_loop/3, xa_ffi_collect_callbacks_full/1, xa_ffi_cmod_cb_used_p/1, xa_ffi_collect_callbacks_forms/1, xa_ffi_collect_callback_map/1, xa_ffi_cb_params_2list/2, xa_ffi_cb_descs_frozen/2, xa_ffi_check_cb_params_loop_opts/6, xa_ffi_validate_callbacks_loop/7, xa_ffi_has_c_fn_param_p/1, xa_ffi_extern_params_map_loop/2, xa_ffi_first_class_extern_err/2, xa_ffi_cb_mismatch_err/5, xa_ffi_cb_cond_results/3, xa_ffi_cb_prove_loop/3, xa_ffi_check_ext_call_args/5, xa_ffi_cb_env_bind_loop/5, xa_ffi_cb_env_unbind_params/2, xa_ffi_push_env_exprs/3, xa_ffi_check_cb_target_local/2, xa_ffi_check_cb_calls_loop/2, xa_ffi_push_case_bodies/3, xa_ffi_list_len_ok_p/1, xa_ffi_cmod_env_items_loop/3, xa_ffi_cb_body_env/1, xa_ffi_check_callback_call_sites/3, xa_ffi_last_elem/1, xa_ffi_check_callbacks_early/1, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_c_stdint_name_p/1, xa_ffi_c_header_reserved_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_type_to_c99_with_cb/2, xa_ffi_c99_params_loop_cb/5, xa_ffi_next_cb_typedef/3, xa_ffi_collect_cb_typedefs_params/6, xa_ffi_collect_cb_typedefs_decls/6, xa_ffi_emit_exports_loop_cb_pfx/4, xa_ffi_join_strs/2, xa_ffi_header_export_names/2, xa_ffi_emit_header_for_tgt_opts/5, xa_ffi_emit_header_for_tgt/4, xa_ffi_emit_header_ext/3, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_param_ty_of/1, xa_ffi_type_size/1, xa_ffi_align_up/2, xa_ffi_classify_win64_at/4, xa_ffi_classify_win64_loop/3, xa_ffi_classify_indep8_loop/7, xa_ffi_classify_apple_a64_loop/7, xa_ffi_classify_args/3, xa_ffi_modulemap_path_safe_p/3, xa_ffi_modulemap_name_valid_p/1, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1, xa_ffi_cstr_rt_map/1, xa_ffi_cstr_rt_fix_p/1, xa_ffi_cstr_rt_bail_p/1, xa_ffi_cstr_op_var/1, xa_ffi_cstr_uc_lbls/2, xa_ffi_cstr_air_closure_ok/5]).
 
@@ -3181,7 +3181,7 @@ xa_ffi_emit_modulemap(ModName, HdrFile) ->
 xa_ffi_collect_callbacks(Cmod) ->
     xa_ffi_cb_descs_frozen(al_car(xa_ffi_collect_callbacks_full(Cmod)), nil).
 
-%% Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil.
+%% Map a whitelisted read-only string or shallow borrowed-pointer FFI runtime builtin to its `no-tc` helper, or nil.
 xa_ffi_cstr_rt_map(Nm) ->
     case (Nm =:= "rt_b_string_find") of
         true -> "rt_lib_cstr_find";
@@ -3197,7 +3197,22 @@ xa_ffi_cstr_rt_map(Nm) ->
                             true -> "rt_lib_cstr_find_json_special";
                             false -> case (Nm =:= "rt_b_bytes_find_html_special") of
                                 true -> "rt_lib_cstr_find_html_special";
-                                false -> nil
+                                false -> case (Nm =:= "rt_ffi_find_byte") of
+                                    true -> "rt_lib_ffi_find_byte";
+                                    false -> case (Nm =:= "rt_ffi_crc32c") of
+                                        true -> "rt_lib_ffi_crc32c";
+                                        false -> case (Nm =:= "rt_ffi_memeq") of
+                                            true -> "rt_lib_ffi_memeq";
+                                            false -> case (Nm =:= "rt_ffi_memcpy") of
+                                                true -> "rt_lib_ffi_memcpy";
+                                                false -> case (Nm =:= "rt_ffi_memset") of
+                                                    true -> "rt_lib_ffi_memset";
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -3206,7 +3221,12 @@ xa_ffi_cstr_rt_map(Nm) ->
         end
     end.
 
-%% Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean).
+%% Report whether runtime routine `nm` mutates foreign memory (admitted only when no bailout can follow it).
+% local
+xa_ffi_cstr_rt_mut_p(Nm) ->
+    ((Nm =:= "rt_ffi_memcpy") orelse (Nm =:= "rt_ffi_memset")).
+
+%% Report whether a whitelisted `rt_*` builtin always returns a tagged fixnum (not a boolean).
 xa_ffi_cstr_rt_fix_p(Nm) ->
     xa_be_x64_leaf_in_p(
         Nm,
@@ -3216,7 +3236,11 @@ xa_ffi_cstr_rt_fix_p(Nm) ->
             "rt_b_bytes_find_byte_in",
             "rt_b_bytes_skip_ws",
             "rt_b_bytes_find_json_special",
-            "rt_b_bytes_find_html_special"
+            "rt_b_bytes_find_html_special",
+            "rt_ffi_find_byte",
+            "rt_ffi_crc32c",
+            "rt_ffi_memcpy",
+            "rt_ffi_memset"
         ]
     ).
 
@@ -3240,6 +3264,8 @@ xa_ffi_cstr_rt_bail_p(Nm) ->
                                     "rt_sb_stack_err",
                                     "rt_b_char_code_at",
                                     "rt_b_string_length",
+                                    "rt_ffi_read_u8",
+                                    "rt_ffi_sb_cap_val",
                                     "rt_add2",
                                     "rt_sub2",
                                     "rt_mul2",
@@ -3303,9 +3329,9 @@ xa_ffi_cstr_air_op_ok_p(Op) ->
             xa_be_x64_leaf_in_p(Op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"])
     end.
 
-%% Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
+%% Classify a string or raw borrowed-pointer `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil.
 % local
-xa_ffi_cstr_load_check(Op, Args) ->
+xa_ffi_cstr_load_check(Op, Args, RawOkP) ->
     HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
     Mty = case al_truthy(HasTy) of
         true -> al_str(xa_air_v_op_arg1(al_car(Args)));
@@ -3329,7 +3355,13 @@ xa_ffi_cstr_load_check(Op, Args) ->
                 (D >= 14) andalso
                 (not al_null(xa_ffi_cstr_op_var(B)))) of
                 true -> al_cons(byte, B);
-                false -> nil
+                false -> case (al_truthy(RawOkP) andalso
+                    (Mty =:= "i8") andalso
+                    (D =:= 0) andalso
+                    (not al_null(xa_ffi_cstr_op_var(B)))) of
+                    true -> ['raw-byte'];
+                    false -> nil
+                end
             end
         end;
         false -> case (((Op =:= "l.loadx") orelse (Op =:= "l.loadx.zext")) andalso (Nrem =:= 4)) of
@@ -3342,16 +3374,32 @@ xa_ffi_cstr_load_check(Op, Args) ->
                 (D_1 >= 14) andalso
                 (not al_null(xa_ffi_cstr_op_var(B_1)))) of
                 true -> al_cons(bytex, B_1);
-                false -> nil
+                false -> case (al_truthy(RawOkP) andalso
+                    (Mty =:= "i8") andalso
+                    (Sc =:= 1) andalso
+                    (D_1 =:= 0) andalso
+                    (not al_null(xa_ffi_cstr_op_var(B_1)))) of
+                    true -> ['raw-bytex'];
+                    false -> nil
+                end
             end;
             false -> nil
         end
     end.
 
-%% Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
-%% `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
+%% Report whether `op` is a pure non-bailing, non-overflow, non-memory scalar op safe after a mutating FFI helper.
 % local
-xa_ffi_cstr_add_inst_rules(Op, Args, Facts, D0, FnLblMap, Idx, St) ->
+xa_ffi_cstr_post_mut_op_p(Op) ->
+    case al_truthy(xa_be_x64_leaf_air_op_ok_p(Op)) of
+        true ->
+            (not al_truthy(xa_be_x64_leaf_in_p(Op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"])));
+        false -> nil
+    end.
+
+%% Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
+%% `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail saw-mut)`.
+% local
+xa_ffi_cstr_add_inst_rules(Op, Args, Facts, D0, FnLblMap, Idx, RawOkP, MutOkP, St) ->
     Defs = al_nth(0, St),
     Fr = al_nth(1, St),
     Sr = al_nth(2, St),
@@ -3360,95 +3408,136 @@ xa_ffi_cstr_add_inst_rules(Op, Args, Facts, D0, FnLblMap, Idx, St) ->
     Lbs = al_nth(5, St),
     Ucs = al_nth(6, St),
     Hb = al_nth(7, St),
+    Smut = al_nth(8, St),
     A0 = case (is_list(Args) andalso Args =/= []) of
         true -> al_car(Args);
         false -> nil
     end,
-    case (Op =:= "h.const") of
-        true -> case ((is_list(A0) andalso A0 =/= []) andalso
-            ((al_car(A0) =:= 'imm-i') orelse (al_car(A0) =:= 'imm-nil') orelse (al_car(A0) =:= 'imm-t'))) of
-            true -> [Defs, xa_be_x64_leaf_inst_rule(Op, Args, D0, Fr), Sr, Br, Lit, Lbs, Ucs, Hb];
-            false -> case ((is_list(A0) andalso A0 =/= []) andalso
-                (al_car(A0) =:= 'imm-data') andalso
-                al_truthy(xa_ffi_cstr_facts_str_p(Facts)) andalso
-                (not (D0 =:= nil orelse D0 =:= []))) of
-                true -> [Defs, Fr, al_cons([D0], Sr), Br, true, Lbs, Ucs, Hb];
-                false -> fail
-            end
-        end;
-        false -> case al_truthy(xa_ffi_cstr_air_op_ok_p(Op)) of
-            true -> Fr1 = xa_be_x64_leaf_inst_rule(Op, Args, D0, Fr),
-            Sr1 = case (D0 =:= nil orelse D0 =:= []) of
-                true -> Sr;
-                false -> case ((Op =:= "h.refine") andalso (is_list(A0) andalso A0 =/= [])) of
-                    true -> al_cons([D0 | [A0]], Sr);
-                    false -> case ((Op =:= "l.select") andalso (xa_list_len(Args) =:= 3)) of
-                        true -> al_cons(al_cons(D0, al_cdr(Args)), Sr);
-                        false -> Sr
-                    end
+    case (al_truthy(Smut) andalso
+        (not ((Op =:= "h.const") orelse al_truthy(xa_ffi_cstr_post_mut_op_p(Op))))) of
+        true -> fail;
+        false -> case (Op =:= "h.const") of
+            true -> case ((is_list(A0) andalso A0 =/= []) andalso
+                ((al_car(A0) =:= 'imm-i') orelse (al_car(A0) =:= 'imm-nil') orelse (al_car(A0) =:= 'imm-t'))) of
+                true -> [Defs, xa_be_x64_leaf_inst_rule(Op, Args, D0, Fr), Sr, Br, Lit, Lbs, Ucs, Hb, Smut];
+                false -> case ((is_list(A0) andalso A0 =/= []) andalso
+                    (al_car(A0) =:= 'imm-data') andalso
+                    al_truthy(xa_ffi_cstr_facts_str_p(Facts)) andalso
+                    (not (D0 =:= nil orelse D0 =:= []))) of
+                    true -> [Defs, Fr, al_cons([D0], Sr), Br, true, Lbs, Ucs, Hb, Smut];
+                    false -> fail
                 end
-            end,
-            Br1 = case (D0 =:= nil orelse D0 =:= []) of
-                true -> Br;
-                false -> case ((Op =:= "h.refine") andalso (is_list(A0) andalso A0 =/= [])) of
-                    true -> al_cons([D0 | [A0]], Br);
-                    false -> case ((Op =:= "l.select") andalso (xa_list_len(Args) =:= 3)) of
-                        true -> al_cons(al_cons(D0, al_cdr(Args)), Br);
-                        false -> Br
-                    end
-                end
-            end,
-            [Defs, Fr1, Sr1, Br1, Lit, Lbs, Ucs, Hb];
-            false -> case ((Op =:= "l.load") orelse
-                (Op =:= "l.load.zext") orelse
-                (Op =:= "l.loadx") orelse
-                (Op =:= "l.loadx.zext")) of
-                true -> Lc = xa_ffi_cstr_load_check(Op, Args),
-                case (Lc =:= nil orelse Lc =:= []) of
-                    true -> fail;
-                    false -> [Defs, Fr, Sr, Br, Lit, al_cons(al_cdr(Lc), Lbs), Ucs, Hb]
-                end;
-                false -> case (Op =:= "call.rt") of
-                    true -> Rt = xa_ffi_cstr_op_sym(A0),
-                    case (Rt =:= nil orelse Rt =:= []) of
-                        true -> fail;
-                        false -> case (not al_null(xa_ffi_cstr_rt_map(Rt))) of
-                            true -> Fr1_1 = case ((not (D0 =:= nil orelse D0 =:= [])) andalso al_truthy(xa_ffi_cstr_rt_fix_p(Rt))) of
-                                true -> al_cons([D0], Fr);
-                                false -> Fr
-                            end,
-                            [Defs, Fr1_1, Sr, Br, Lit, Lbs, Ucs, Hb];
-                            false -> case al_truthy(xa_ffi_cstr_rt_bail_p(Rt)) of
-                                true -> [Defs, Fr, Sr, Br, Lit, Lbs, Ucs, true];
+            end;
+            false -> case ((Op =:= "l.tc.load") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                al_pairp(al_cdr(Args)) andalso
+                (xa_ffi_cstr_op_sym(al_nth(1, Args)) =:= "sandbox")) of
+                true -> [Defs, Fr, Sr, Br, Lit, Lbs, Ucs, Hb, Smut];
+                false -> case (al_truthy(xa_ffi_cstr_air_op_ok_p(Op)) orelse
+                    (al_truthy(RawOkP) andalso (Op =:= "l.i64.to.ptr"))) of
+                    true -> Fr1 = xa_be_x64_leaf_inst_rule(Op, Args, D0, Fr),
+                    Sr1 = case (D0 =:= nil orelse D0 =:= []) of
+                        true -> Sr;
+                        false -> case ((Op =:= "h.refine") andalso (is_list(A0) andalso A0 =/= [])) of
+                            true -> al_cons([D0 | [A0]], Sr);
+                            false -> case ((Op =:= "l.select") andalso (xa_list_len(Args) =:= 3)) of
+                                true -> al_cons(al_cons(D0, al_cdr(Args)), Sr);
+                                false -> Sr
+                            end
+                        end
+                    end,
+                    Br1 = case (D0 =:= nil orelse D0 =:= []) of
+                        true -> Br;
+                        false -> case ((Op =:= "h.refine") andalso (is_list(A0) andalso A0 =/= [])) of
+                            true -> al_cons([D0 | [A0]], Br);
+                            false -> case ((Op =:= "l.select") andalso (xa_list_len(Args) =:= 3)) of
+                                true -> al_cons(al_cons(D0, al_cdr(Args)), Br);
+                                false -> Br
+                            end
+                        end
+                    end,
+                    [Defs, Fr1, Sr1, Br1, Lit, Lbs, Ucs, Hb, Smut];
+                    false -> case ((Op =:= "l.load") orelse
+                        (Op =:= "l.load.zext") orelse
+                        (Op =:= "l.loadx") orelse
+                        (Op =:= "l.loadx.zext")) of
+                        true -> Lc = xa_ffi_cstr_load_check(Op, Args, RawOkP),
+                        case (Lc =:= nil orelse Lc =:= []) of
+                            true -> fail;
+                            false ->
+                                [
+                                    Defs,
+                                    Fr,
+                                    Sr,
+                                    Br,
+                                    Lit,
+                                    case al_null(al_cdr(Lc)) of
+                                        true -> Lbs;
+                                        false -> al_cons(al_cdr(Lc), Lbs)
+                                    end,
+                                    Ucs,
+                                    Hb,
+                                    Smut
+                                ]
+                        end;
+                        false -> case (Op =:= "call.rt") of
+                            true -> Rt = xa_ffi_cstr_op_sym(A0),
+                            case (Rt =:= nil orelse Rt =:= []) of
+                                true -> fail;
+                                false -> case (not al_null(xa_ffi_cstr_rt_map(Rt))) of
+                                    true -> IsMut = xa_ffi_cstr_rt_mut_p(Rt),
+                                    case (al_truthy(IsMut) andalso ((not al_truthy(MutOkP)) orelse al_truthy(Smut))) of
+                                        true -> fail;
+                                        false ->
+                                            Fr1_1 = case ((not (D0 =:= nil orelse D0 =:= [])) andalso al_truthy(xa_ffi_cstr_rt_fix_p(Rt))) of
+                                                true -> al_cons([D0], Fr);
+                                                false -> Fr
+                                            end,
+                                            [
+                                                Defs,
+                                                Fr1_1,
+                                                Sr,
+                                                Br,
+                                                Lit,
+                                                Lbs,
+                                                Ucs,
+                                                Hb,
+                                                case Smut of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsMut end
+                                            ]
+                                    end;
+                                    false -> case al_truthy(xa_ffi_cstr_rt_bail_p(Rt)) of
+                                        true -> [Defs, Fr, Sr, Br, Lit, Lbs, Ucs, true, Smut];
+                                        false -> fail
+                                    end
+                                end
+                            end;
+                            false -> case (Op =:= "call") of
+                                true -> Cnm = xa_ffi_cstr_op_sym(A0),
+                                Clbl = case (Cnm =:= nil orelse Cnm =:= []) of
+                                    true -> nil;
+                                    false -> xa_obj_resolve_fn_lbl(Cnm, FnLblMap)
+                                end,
+                                Hit = case (Clbl =:= nil orelse Clbl =:= []) of
+                                    true -> nil;
+                                    false -> maps:get(Clbl, Idx, nil)
+                                end,
+                                Cargs = case (is_list(Args) andalso Args =/= []) of
+                                    true -> al_cdr(Args);
+                                    false -> nil
+                                end,
+                                case ((Hit =:= nil orelse Hit =:= []) orelse
+                                    (not (xa_list_len(Cargs) =:= xa_list_len(xa_air_fn_params(al_car(Hit)))))) of
+                                    true -> fail;
+                                    false ->
+                                        Fr1_2 = case (D0 =:= nil orelse D0 =:= []) of
+                                            true -> Fr;
+                                            false -> al_cons([D0 | [['fn-ret', Clbl]]], Fr)
+                                        end,
+                                        [Defs, Fr1_2, Sr, Br, Lit, Lbs, al_cons([Clbl, Cargs, D0, nil], Ucs), Hb, Smut]
+                                end;
                                 false -> fail
                             end
                         end
-                    end;
-                    false -> case (Op =:= "call") of
-                        true -> Cnm = xa_ffi_cstr_op_sym(A0),
-                        Clbl = case (Cnm =:= nil orelse Cnm =:= []) of
-                            true -> nil;
-                            false -> xa_obj_resolve_fn_lbl(Cnm, FnLblMap)
-                        end,
-                        Hit = case (Clbl =:= nil orelse Clbl =:= []) of
-                            true -> nil;
-                            false -> maps:get(Clbl, Idx, nil)
-                        end,
-                        Cargs = case (is_list(Args) andalso Args =/= []) of
-                            true -> al_cdr(Args);
-                            false -> nil
-                        end,
-                        case ((Hit =:= nil orelse Hit =:= []) orelse
-                            (not (xa_list_len(Cargs) =:= xa_list_len(xa_air_fn_params(al_car(Hit)))))) of
-                            true -> fail;
-                            false ->
-                                Fr1_2 = case (D0 =:= nil orelse D0 =:= []) of
-                                    true -> Fr;
-                                    false -> al_cons([D0 | [['fn-ret', Clbl]]], Fr)
-                                end,
-                                [Defs, Fr1_2, Sr, Br, Lit, Lbs, al_cons([Clbl, Cargs, D0, nil], Ucs), Hb]
-                        end;
-                        false -> fail
                     end
                 end
             end
@@ -3457,7 +3546,7 @@ xa_ffi_cstr_add_inst_rules(Op, Args, Facts, D0, FnLblMap, Idx, St) ->
 
 %% Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`.
 % local
-xa_ffi_cstr_scan_insts(Insts, I, N, FnLblMap, Idx, St) ->
+xa_ffi_cstr_scan_insts(Insts, I, N, FnLblMap, Idx, RawOkP, MutOkP, St) ->
     case (I >= N) of
         true -> St;
         false ->
@@ -3482,20 +3571,21 @@ xa_ffi_cstr_scan_insts(Insts, I, N, FnLblMap, Idx, St) ->
                         al_nth(4, St),
                         al_nth(5, St),
                         al_nth(6, St),
-                        al_nth(7, St)
+                        al_nth(7, St),
+                        al_nth(8, St)
                     ],
-                    St2 = xa_ffi_cstr_add_inst_rules(Op, Args, Facts, D0, FnLblMap, Idx, St1),
+                    St2 = xa_ffi_cstr_add_inst_rules(Op, Args, Facts, D0, FnLblMap, Idx, RawOkP, MutOkP, St1),
                     case (St2 =:= fail) of
                         true -> fail;
-                        false -> xa_ffi_cstr_scan_insts(Insts, al_wrap((I + 1)), N, FnLblMap, Idx, St2)
+                        false -> xa_ffi_cstr_scan_insts(Insts, al_wrap((I + 1)), N, FnLblMap, Idx, RawOkP, MutOkP, St2)
                     end
             end
     end.
 
 %% Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
-%% `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
+%% `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks has-mut)`.
 % local
-xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
+xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, RawOkP, MutOkP, Acc) ->
     case (B >= Nb) of
         true -> Acc;
         false ->
@@ -3519,7 +3609,9 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                         xa_air_v_ninsts(Insts),
                         FnLblMap,
                         Idx,
-                        [Defs1, al_nth(1, Acc), al_nth(2, Acc), al_nth(3, Acc), al_nth(4, Acc), nil, nil, nil]
+                        RawOkP,
+                        MutOkP,
+                        [Defs1, al_nth(1, Acc), al_nth(2, Acc), al_nth(3, Acc), al_nth(4, Acc), nil, nil, nil, nil]
                     )
             end,
             Tm = xa_air_blk_term(Blk),
@@ -3529,8 +3621,10 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                 true -> fail;
                 false ->
                     Hb = al_nth(7, Bst),
+                    Smut = al_nth(8, Bst),
+                    Hmut = case al_nth(12, Acc) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Smut end,
                     IsTrap = ((Top =:= "trap") orelse (Top =:= "unreachable")),
-                    IsBail = case Hb of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsTrap end,
+                    IsBail = case Hb of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsTrap end,
                     Bpm = case (B =:= 0) of
                         true -> Bpm0;
                         false -> al_put(Bpm0, Bname, Bnames)
@@ -3549,30 +3643,9 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                     Rets = al_nth(8, Acc),
                     case ((B =:= 0) andalso al_truthy(IsBail)) of
                         true -> fail;
-                        false -> case al_truthy(IsBail) of
-                            true -> xa_ffi_cstr_scan_blks(
-                                Blks,
-                                al_wrap((B + 1)),
-                                Nb,
-                                Entry,
-                                FnLblMap,
-                                Idx,
-                                [
-                                    al_nth(0, Bst),
-                                    al_nth(1, Bst),
-                                    al_nth(2, Bst),
-                                    al_nth(3, Bst),
-                                    al_nth(4, Bst),
-                                    Lbs,
-                                    Ucs,
-                                    Edges,
-                                    Rets,
-                                    Bpm,
-                                    Pns,
-                                    Bblks
-                                ]
-                            );
-                            false -> case ((Top =:= "ret") andalso (xa_list_len(Targs) =:= 1)) of
+                        false -> case (al_truthy(Smut) andalso (al_truthy(IsBail) orelse (not (Top =:= "ret")))) of
+                            true -> fail;
+                            false -> case al_truthy(IsBail) of
                                 true -> xa_ffi_cstr_scan_blks(
                                     Blks,
                                     al_wrap((B + 1)),
@@ -3580,6 +3653,8 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                     Entry,
                                     FnLblMap,
                                     Idx,
+                                    RawOkP,
+                                    MutOkP,
                                     [
                                         al_nth(0, Bst),
                                         al_nth(1, Bst),
@@ -3589,16 +3664,14 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                         Lbs,
                                         Ucs,
                                         Edges,
-                                        al_cons(al_car(Targs), Rets),
+                                        Rets,
                                         Bpm,
                                         Pns,
-                                        Bblks
+                                        Bblks,
+                                        Hmut
                                     ]
                                 );
-                                false -> case ((Top =:= "jump") andalso
-                                    (xa_list_len(Targs) =:= 1) andalso
-                                    al_truthy(xa_be_x64_leaf_bref_p(al_car(Targs))) andalso
-                                    (not (al_nth(1, al_car(Targs)) =:= Entry))) of
+                                false -> case ((Top =:= "ret") andalso (xa_list_len(Targs) =:= 1)) of
                                     true -> xa_ffi_cstr_scan_blks(
                                         Blks,
                                         al_wrap((B + 1)),
@@ -3606,6 +3679,8 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                         Entry,
                                         FnLblMap,
                                         Idx,
+                                        RawOkP,
+                                        MutOkP,
                                         [
                                             al_nth(0, Bst),
                                             al_nth(1, Bst),
@@ -3614,19 +3689,18 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                             al_nth(4, Bst),
                                             Lbs,
                                             Ucs,
-                                            al_cons(al_cons(al_nth(1, al_car(Targs)), al_nth(2, al_car(Targs))), Edges),
-                                            Rets,
+                                            Edges,
+                                            al_cons(al_car(Targs), Rets),
                                             Bpm,
                                             Pns,
-                                            Bblks
+                                            Bblks,
+                                            Hmut
                                         ]
                                     );
-                                    false -> case ((Top =:= "br") andalso
-                                        (xa_list_len(Targs) =:= 3) andalso
-                                        al_truthy(xa_be_x64_leaf_bref_p(al_nth(1, Targs))) andalso
-                                        al_truthy(xa_be_x64_leaf_bref_p(al_nth(2, Targs))) andalso
-                                        (not (al_nth(1, al_nth(1, Targs)) =:= Entry)) andalso
-                                        (not (al_nth(1, al_nth(2, Targs)) =:= Entry))) of
+                                    false -> case ((Top =:= "jump") andalso
+                                        (xa_list_len(Targs) =:= 1) andalso
+                                        al_truthy(xa_be_x64_leaf_bref_p(al_car(Targs))) andalso
+                                        (not (al_nth(1, al_car(Targs)) =:= Entry))) of
                                         true -> xa_ffi_cstr_scan_blks(
                                             Blks,
                                             al_wrap((B + 1)),
@@ -3634,6 +3708,8 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                             Entry,
                                             FnLblMap,
                                             Idx,
+                                            RawOkP,
+                                            MutOkP,
                                             [
                                                 al_nth(0, Bst),
                                                 al_nth(1, Bst),
@@ -3642,48 +3718,58 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                                 al_nth(4, Bst),
                                                 Lbs,
                                                 Ucs,
-                                                [al_cons(al_nth(1, al_nth(1, Targs)), al_nth(2, al_nth(1, Targs))) | al_cons(al_cons(al_nth(1, al_nth(2, Targs)), al_nth(2, al_nth(2, Targs))), Edges)],
+                                                al_cons(al_cons(al_nth(1, al_car(Targs)), al_nth(2, al_car(Targs))), Edges),
                                                 Rets,
                                                 Bpm,
                                                 Pns,
-                                                Bblks
+                                                Bblks,
+                                                Hmut
                                             ]
                                         );
-                                        false -> case ((Top =:= "tailcall.rt") andalso (is_list(Targs) andalso Targs =/= [])) of
-                                            true -> Rt = xa_ffi_cstr_op_sym(al_car(Targs)),
-                                            case (Rt =:= nil orelse Rt =:= []) of
-                                                true -> fail;
-                                                false -> case (not al_null(xa_ffi_cstr_rt_map(Rt))) of
-                                                    true -> Rets1 = case al_truthy(xa_ffi_cstr_rt_fix_p(Rt)) of
-                                                        true -> Rets;
-                                                        false -> al_cons(['non-fix'], Rets)
-                                                    end,
-                                                    xa_ffi_cstr_scan_blks(
-                                                        Blks,
-                                                        al_wrap((B + 1)),
-                                                        Nb,
-                                                        Entry,
-                                                        FnLblMap,
-                                                        Idx,
-                                                        [
-                                                            al_nth(0, Bst),
-                                                            al_nth(1, Bst),
-                                                            al_nth(2, Bst),
-                                                            al_nth(3, Bst),
-                                                            al_nth(4, Bst),
-                                                            Lbs,
-                                                            Ucs,
-                                                            Edges,
-                                                            Rets1,
-                                                            Bpm,
-                                                            Pns,
-                                                            Bblks
-                                                        ]
-                                                    );
-                                                    false -> case al_truthy(xa_ffi_cstr_rt_bail_p(Rt)) of
-                                                        true -> case (B =:= 0) of
+                                        false -> case ((Top =:= "br") andalso
+                                            (xa_list_len(Targs) =:= 3) andalso
+                                            al_truthy(xa_be_x64_leaf_bref_p(al_nth(1, Targs))) andalso
+                                            al_truthy(xa_be_x64_leaf_bref_p(al_nth(2, Targs))) andalso
+                                            (not (al_nth(1, al_nth(1, Targs)) =:= Entry)) andalso
+                                            (not (al_nth(1, al_nth(2, Targs)) =:= Entry))) of
+                                            true -> xa_ffi_cstr_scan_blks(
+                                                Blks,
+                                                al_wrap((B + 1)),
+                                                Nb,
+                                                Entry,
+                                                FnLblMap,
+                                                Idx,
+                                                RawOkP,
+                                                MutOkP,
+                                                [
+                                                    al_nth(0, Bst),
+                                                    al_nth(1, Bst),
+                                                    al_nth(2, Bst),
+                                                    al_nth(3, Bst),
+                                                    al_nth(4, Bst),
+                                                    Lbs,
+                                                    Ucs,
+                                                    [al_cons(al_nth(1, al_nth(1, Targs)), al_nth(2, al_nth(1, Targs))) | al_cons(al_cons(al_nth(1, al_nth(2, Targs)), al_nth(2, al_nth(2, Targs))), Edges)],
+                                                    Rets,
+                                                    Bpm,
+                                                    Pns,
+                                                    Bblks,
+                                                    Hmut
+                                                ]
+                                            );
+                                            false -> case ((Top =:= "tailcall.rt") andalso (is_list(Targs) andalso Targs =/= [])) of
+                                                true -> Rt = xa_ffi_cstr_op_sym(al_car(Targs)),
+                                                case (Rt =:= nil orelse Rt =:= []) of
+                                                    true -> fail;
+                                                    false -> case (not al_null(xa_ffi_cstr_rt_map(Rt))) of
+                                                        true -> IsMut = xa_ffi_cstr_rt_mut_p(Rt),
+                                                        case (al_truthy(IsMut) andalso (not al_truthy(MutOkP))) of
                                                             true -> fail;
                                                             false ->
+                                                                Rets1 = case al_truthy(xa_ffi_cstr_rt_fix_p(Rt)) of
+                                                                    true -> Rets;
+                                                                    false -> al_cons(['non-fix'], Rets)
+                                                                end,
                                                                 xa_ffi_cstr_scan_blks(
                                                                     Blks,
                                                                     al_wrap((B + 1)),
@@ -3691,65 +3777,102 @@ xa_ffi_cstr_scan_blks(Blks, B, Nb, Entry, FnLblMap, Idx, Acc) ->
                                                                     Entry,
                                                                     FnLblMap,
                                                                     Idx,
+                                                                    RawOkP,
+                                                                    MutOkP,
                                                                     [
                                                                         al_nth(0, Bst),
                                                                         al_nth(1, Bst),
                                                                         al_nth(2, Bst),
                                                                         al_nth(3, Bst),
                                                                         al_nth(4, Bst),
-                                                                        al_nth(5, Acc),
+                                                                        Lbs,
                                                                         Ucs,
                                                                         Edges,
-                                                                        Rets,
+                                                                        Rets1,
                                                                         Bpm,
                                                                         Pns,
-                                                                        al_put(al_nth(11, Acc), Bname, true)
+                                                                        Bblks,
+                                                                        case Hmut of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> IsMut end
                                                                     ]
                                                                 )
                                                         end;
-                                                        false -> fail
+                                                        false -> case al_truthy(xa_ffi_cstr_rt_bail_p(Rt)) of
+                                                            true -> case (B =:= 0) of
+                                                                true -> fail;
+                                                                false ->
+                                                                    xa_ffi_cstr_scan_blks(
+                                                                        Blks,
+                                                                        al_wrap((B + 1)),
+                                                                        Nb,
+                                                                        Entry,
+                                                                        FnLblMap,
+                                                                        Idx,
+                                                                        RawOkP,
+                                                                        MutOkP,
+                                                                        [
+                                                                            al_nth(0, Bst),
+                                                                            al_nth(1, Bst),
+                                                                            al_nth(2, Bst),
+                                                                            al_nth(3, Bst),
+                                                                            al_nth(4, Bst),
+                                                                            al_nth(5, Acc),
+                                                                            Ucs,
+                                                                            Edges,
+                                                                            Rets,
+                                                                            Bpm,
+                                                                            Pns,
+                                                                            al_put(al_nth(11, Acc), Bname, true),
+                                                                            Hmut
+                                                                        ]
+                                                                    )
+                                                            end;
+                                                            false -> fail
+                                                        end
                                                     end
-                                                end
-                                            end;
-                                            false -> case ((Top =:= "tailcall") andalso (is_list(Targs) andalso Targs =/= [])) of
-                                                true -> Cnm = xa_ffi_cstr_op_sym(al_car(Targs)),
-                                                Clbl = case (Cnm =:= nil orelse Cnm =:= []) of
-                                                    true -> nil;
-                                                    false -> xa_obj_resolve_fn_lbl(Cnm, FnLblMap)
-                                                end,
-                                                Hit = case (Clbl =:= nil orelse Clbl =:= []) of
-                                                    true -> nil;
-                                                    false -> maps:get(Clbl, Idx, nil)
-                                                end,
-                                                Cargs = al_cdr(Targs),
-                                                case ((Hit =:= nil orelse Hit =:= []) orelse
-                                                    (not (xa_list_len(Cargs) =:= xa_list_len(xa_air_fn_params(al_car(Hit)))))) of
-                                                    true -> fail;
-                                                    false ->
-                                                        xa_ffi_cstr_scan_blks(
-                                                            Blks,
-                                                            al_wrap((B + 1)),
-                                                            Nb,
-                                                            Entry,
-                                                            FnLblMap,
-                                                            Idx,
-                                                            [
-                                                                al_nth(0, Bst),
-                                                                al_nth(1, Bst),
-                                                                al_nth(2, Bst),
-                                                                al_nth(3, Bst),
-                                                                al_nth(4, Bst),
-                                                                Lbs,
-                                                                al_cons([Clbl, Cargs, nil, true], Ucs),
-                                                                Edges,
-                                                                al_cons(['fn-ret', Clbl], Rets),
-                                                                Bpm,
-                                                                Pns,
-                                                                Bblks
-                                                            ]
-                                                        )
                                                 end;
-                                                false -> fail
+                                                false -> case ((Top =:= "tailcall") andalso (is_list(Targs) andalso Targs =/= [])) of
+                                                    true -> Cnm = xa_ffi_cstr_op_sym(al_car(Targs)),
+                                                    Clbl = case (Cnm =:= nil orelse Cnm =:= []) of
+                                                        true -> nil;
+                                                        false -> xa_obj_resolve_fn_lbl(Cnm, FnLblMap)
+                                                    end,
+                                                    Hit = case (Clbl =:= nil orelse Clbl =:= []) of
+                                                        true -> nil;
+                                                        false -> maps:get(Clbl, Idx, nil)
+                                                    end,
+                                                    Cargs = al_cdr(Targs),
+                                                    case ((Hit =:= nil orelse Hit =:= []) orelse
+                                                        (not (xa_list_len(Cargs) =:= xa_list_len(xa_air_fn_params(al_car(Hit)))))) of
+                                                        true -> fail;
+                                                        false ->
+                                                            xa_ffi_cstr_scan_blks(
+                                                                Blks,
+                                                                al_wrap((B + 1)),
+                                                                Nb,
+                                                                Entry,
+                                                                FnLblMap,
+                                                                Idx,
+                                                                RawOkP,
+                                                                MutOkP,
+                                                                [
+                                                                    al_nth(0, Bst),
+                                                                    al_nth(1, Bst),
+                                                                    al_nth(2, Bst),
+                                                                    al_nth(3, Bst),
+                                                                    al_nth(4, Bst),
+                                                                    Lbs,
+                                                                    al_cons([Clbl, Cargs, nil, true], Ucs),
+                                                                    Edges,
+                                                                    al_cons(['fn-ret', Clbl], Rets),
+                                                                    Bpm,
+                                                                    Pns,
+                                                                    Bblks,
+                                                                    Hmut
+                                                                ]
+                                                            )
+                                                    end;
+                                                    false -> fail
+                                                end
                                             end
                                         end
                                     end
@@ -4035,7 +4158,7 @@ xa_ffi_cstr_args_mask(Args, M, Acc) ->
             )
     end.
 
-%% Build initial `(list bs-mask str-mask fix-mask)` for root export `params`.
+%% Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed).
 % local
 xa_ffi_cstr_root_masks(Params, Bacc, Facc) ->
     case (Params =:= nil orelse Params =:= []) of
@@ -4046,7 +4169,7 @@ xa_ffi_cstr_root_masks(Params, Bacc, Facc) ->
             Fty = xa_be_x64_param_fty(al_car(Params)),
             xa_ffi_cstr_root_masks(
                 al_cdr(Params),
-                al_cons((Fty =:= "c-str"), Bacc),
+                al_cons(((Fty =:= "c-str") orelse (Fty =:= "c-bytes")), Bacc),
                 al_cons(xa_be_x64_leaf_int_fty_p(Fty), Facc)
             )
     end.
@@ -4068,9 +4191,9 @@ xa_ffi_cstr_merge_mask(A, B, OrP, Acc) ->
             )
     end.
 
-%% Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`.
+%% Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc has-mut)` or `'fail`.
 % local
-xa_ffi_cstr_verify_one(Fn, BsMask, StrMask, FixMask, FnLblMap, Idx) ->
+xa_ffi_cstr_verify_one(Fn, BsMask, StrMask, FixMask, FnLblMap, Idx, RawOkP, MutOkP) ->
     Fps = xa_air_fn_params(Fn),
     Rets = xa_air_fn_rets(Fn),
     Blks = xa_air_fn_blocks(Fn),
@@ -4097,6 +4220,8 @@ xa_ffi_cstr_verify_one(Fn, BsMask, StrMask, FixMask, FnLblMap, Idx) ->
                 xa_air_blk_name(B0),
                 FnLblMap,
                 Idx,
+                RawOkP,
+                MutOkP,
                 [
                     Defs0,
                     xa_ffi_cstr_mask_rules(Fps, FixMask, nil),
@@ -4109,7 +4234,8 @@ xa_ffi_cstr_verify_one(Fn, BsMask, StrMask, FixMask, FnLblMap, Idx) ->
                     nil,
                     #{},
                     nil,
-                    #{}
+                    #{},
+                    nil
                 ]
             )
     end,
@@ -4152,7 +4278,7 @@ xa_ffi_cstr_verify_one(Fn, BsMask, StrMask, FixMask, FnLblMap, Idx) ->
             P2 = xa_ffi_cstr_blks_bs_bits(Blks, 0, Nb, Bblks, Bsm, al_car(P1), al_cdr(P1)),
             case (not al_truthy(xa_ffi_cstr_check_blks_uses(Blks, 0, Nb, Bblks, Bsm, al_car(P2), al_cdr(P2)))) of
                 true -> fail;
-                false -> [Fr, al_nth(8, St), al_nth(4, St), al_nth(6, St), Bsm, Sm, FmLocal]
+                false -> [Fr, al_nth(8, St), al_nth(4, St), al_nth(6, St), Bsm, Sm, FmLocal, al_nth(12, St)]
             end
     end.
 
@@ -4330,11 +4456,11 @@ xa_ffi_cstr_cg_acyclic_p(Order, Cg) ->
         end
     end.
 
-%% Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil.
+%% Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg has-mut)` or nil.
 % local
-xa_ffi_cstr_verify_closure_wl(Wl, FnLblMap, Idx, Masks, Summaries, Order, HasLit, Cg, Fuel) ->
+xa_ffi_cstr_verify_closure_wl(Wl, FnLblMap, Idx, Masks, Summaries, Order, HasLit, Cg, RawOkP, MutOkP, HasMut, Fuel) ->
     case (Wl =:= nil orelse Wl =:= []) of
-        true -> [lists:reverse(Order), Summaries, HasLit, Cg];
+        true -> [lists:reverse(Order), Summaries, HasLit, Cg, HasMut];
         false -> case ((Fuel =< 0) orelse (xa_list_len(Order) > 16)) of
             true -> nil;
             false -> Lbl = al_car(Wl),
@@ -4342,7 +4468,17 @@ xa_ffi_cstr_verify_closure_wl(Wl, FnLblMap, Idx, Masks, Summaries, Order, HasLit
             Ms = maps:get(Lbl, Masks, nil),
             Res = case (Hit =:= nil orelse Hit =:= []) of
                 true -> fail;
-                false -> xa_ffi_cstr_verify_one(al_car(Hit), al_nth(0, Ms), al_nth(1, Ms), al_nth(2, Ms), FnLblMap, Idx)
+                false ->
+                    xa_ffi_cstr_verify_one(
+                        al_car(Hit),
+                        al_nth(0, Ms),
+                        al_nth(1, Ms),
+                        al_nth(2, Ms),
+                        FnLblMap,
+                        Idx,
+                        RawOkP,
+                        MutOkP
+                    )
             end,
             case (Res =:= fail) of
                 true -> nil;
@@ -4357,6 +4493,7 @@ xa_ffi_cstr_verify_closure_wl(Wl, FnLblMap, Idx, Masks, Summaries, Order, HasLit
                         Order
                     ),
                     Lit1 = case HasLit of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(2, Res) end,
+                    Mut1 = case HasMut of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_nth(7, Res) end,
                     xa_ffi_cstr_verify_closure_wl(
                         al_nth(1, Enq),
                         FnLblMap,
@@ -4366,15 +4503,26 @@ xa_ffi_cstr_verify_closure_wl(Wl, FnLblMap, Idx, Masks, Summaries, Order, HasLit
                         al_nth(2, Enq),
                         Lit1,
                         al_put(Cg, Lbl, al_nth(3, Res)),
+                        RawOkP,
+                        nil,
+                        Mut1,
                         al_wrap((Fuel - 1))
                     )
             end
         end
     end.
 
+%% Report whether `ret-ty` never bails on return conversion (required for mutating FFI helpers like `ffi-memcpy`).
+% local
+xa_ffi_cstr_ret_nobail_p(RetTy) ->
+    ((RetTy =:= "void") orelse (RetTy =:= "i64") orelse (RetTy =:= "int") orelse (RetTy =:= "bool")).
+
 %% Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil.
 xa_ffi_cstr_air_closure_ok(Flbl, Params, RetTy, FnLblMap, Idx) ->
     Rm = xa_ffi_cstr_root_masks(Params, nil, nil),
+    HasBor = xa_be_x64_leaf_in_p(true, al_nth(0, Rm)),
+    RawOkP = (not al_truthy(HasBor)),
+    MutOkP = case al_truthy(RawOkP) of true -> xa_ffi_cstr_ret_nobail_p(RetTy); false -> nil end,
     R = xa_ffi_cstr_verify_closure_wl(
         [Flbl],
         FnLblMap,
@@ -4384,6 +4532,9 @@ xa_ffi_cstr_air_closure_ok(Flbl, Params, RetTy, FnLblMap, Idx) ->
         [Flbl],
         nil,
         #{},
+        RawOkP,
+        MutOkP,
+        nil,
         64
     ),
     case (R =:= nil orelse R =:= []) of
@@ -4393,20 +4544,24 @@ xa_ffi_cstr_air_closure_ok(Flbl, Params, RetTy, FnLblMap, Idx) ->
             Sums = al_nth(1, R),
             HasLit = al_nth(2, R),
             Cg = al_nth(3, R),
+            HasMut = al_nth(4, R),
             Rcalled = xa_ffi_cstr_cg_reaches_p(xa_ffi_cstr_uc_lbls(maps:get(Flbl, Cg, nil), nil), Flbl, Cg, #{}),
-            case (not al_truthy(xa_ffi_cstr_cg_acyclic_p(Order, Cg))) of
+            case (al_truthy(HasMut) andalso ((not (xa_list_len(Order) =:= 1)) orelse al_truthy(Rcalled))) of
                 true -> nil;
-                false -> case (not al_truthy(xa_ffi_cstr_ret_fix_p(RetTy))) of
-                    true -> [Order, HasLit, Rcalled];
-                    false -> FnFm = xa_ffi_cstr_fn_fix_all(
-                        Order,
-                        Sums,
-                        xa_obj_x64_str_set(Order, #{}),
-                        al_wrap((xa_list_len(Order) + 2))
-                    ),
-                    case al_truthy(maps:get(Flbl, FnFm, nil)) of
+                false -> case (not al_truthy(xa_ffi_cstr_cg_acyclic_p(Order, Cg))) of
+                    true -> nil;
+                    false -> case (not al_truthy(xa_ffi_cstr_ret_fix_p(RetTy))) of
                         true -> [Order, HasLit, Rcalled];
-                        false -> nil
+                        false -> FnFm = xa_ffi_cstr_fn_fix_all(
+                            Order,
+                            Sums,
+                            xa_obj_x64_str_set(Order, #{}),
+                            al_wrap((xa_list_len(Order) + 2))
+                        ),
+                        case al_truthy(maps:get(Flbl, FnFm, nil)) of
+                            true -> [Order, HasLit, Rcalled];
+                            false -> nil
+                        end
                     end
                 end
             end

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -758,319 +758,81 @@ def xa_fixnum_fits(n):
     )
 
 # Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
-def xa_builtin_info_a(name):
-    if al_equal(name, "at"):
-        return [2, "rt_b_at", "rt_clo_at"]
-    elif al_equal(name, "append"):
-        return [-1, "rt_b_append", "rt_clo_append"]
-    elif al_equal(name, "append-file"):
-        return [2, "rt_b_append_file", "rt_clo_append_file"]
-    elif al_equal(name, "assoc"):
-        return [2, "rt_b_assoc", "rt_clo_assoc"]
-    elif al_equal(name, "apply"):
-        return [-1, "rt_b_apply", "rt_clo_apply"]
-    elif al_equal(name, "adler32-update"):
-        return [4, "rt_b_adler32_update", "rt_clo_adler32_update"]
-    elif al_equal(name, "adler32-combine"):
-        return [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
+# Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
+# local
+def xa_bi_tbl(name, tbl):
+    if ((not stringp(name)) or
+        al_num_eq(al_len(name), 0) or
+        (string_find(name, " ", 0) >= 0) or
+        (string_find(name, ":", 0) >= 0)):
+        return None
     else:
-        return xa_word_builtin_info(name)
+        pat = (" " + (name + ":"))
+        pos = string_find(tbl, pat, 0)
+        if (pos < 0):
+            return None
+        else:
+            p0 = al_wrap((pos + al_len(pat)))
+            sp = string_find(tbl, " ", p0)
+            c1 = string_find(tbl, ":", p0)
+            if ((c1 < 0) or (c1 > sp)):
+                ar = xa_bi_parse_int(tbl, p0, sp, 0, 0)
+                st = xa_bi_stem_u(name, 0, al_len(name), None)
+                return [ar, ("rt_b_" + st), ("rt_clo_" + st)]
+            else:
+                ar = xa_bi_parse_int(tbl, p0, c1, 0, 0)
+                p1 = al_wrap((c1 + 1))
+                c2 = string_find(tbl, ":", p1)
+                if ((c2 < 0) or (c2 > sp)):
+                    st = al_sub(tbl, p1, sp)
+                    return [ar, ("rt_b_" + st), ("rt_clo_" + st)]
+                else:
+                    return [ar, al_sub(tbl, p1, c2), al_sub(tbl, al_wrap((c2 + 1)), sp)]
+
+def xa_builtin_info_a(name):
+    return al_or(
+        xa_bi_tbl(name, " at:2 append:-1 append-file:2 assoc:2 apply:-1 adler32-update:4 adler32-combine:3 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 def xa_builtin_info_b(name):
-    if al_equal(name, "byte"):
-        return [2, "rt_b_char_code_at", "rt_clo_char_code_at"]
-    elif al_equal(name, "bytes-byte"):
-        return [1, "rt_b_bytes_byte", "rt_clo_bytes_byte"]
-    elif al_equal(name, "bytes-u32"):
-        return [1, "rt_b_bytes_u32", "rt_clo_bytes_u32"]
-    elif al_equal(name, "bytes-u64"):
-        return [1, "rt_b_bytes_u64", "rt_clo_bytes_u64"]
-    elif al_equal(name, "bytes-concat"):
-        return [1, "rt_b_bytes_concat", "rt_clo_bytes_concat"]
-    elif al_equal(name, "bytes-patch-u32"):
-        return [3, "rt_b_bytes_patch_u32", "rt_clo_bytes_patch_u32"]
-    elif al_equal(name, "bytes-write-file"):
-        return [3, "rt_b_bytes_write_file", "rt_clo_bytes_write_file"]
-    elif al_equal(name, "bytes-u32-at"):
-        return [2, "rt_b_bytes_u32_at", "rt_clo_bytes_u32_at"]
-    elif al_equal(name, "bytes-u64-at"):
-        return [2, "rt_b_bytes_u64_at", "rt_clo_bytes_u64_at"]
-    elif al_equal(name, "bytes-skip-ws"):
-        return [2, "rt_b_bytes_skip_ws", "rt_clo_bytes_skip_ws"]
-    elif al_equal(name, "bytes-scan-atom"):
-        return [2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"]
-    elif al_equal(name, "bytes-find-byte"):
-        return [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
-    elif al_equal(name, "bytes-find-non-ascii"):
-        return [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
-    elif al_equal(name, "bytes-find-html-special"):
-        return [2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"]
-    elif al_equal(name, "bytes-find-byte-in"):
-        return [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
-    elif al_equal(name, "bytes-find-json-special"):
-        return [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"]
-    elif al_equal(name, "bytes-skip-json-ws"):
-        return [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"]
-    elif al_equal(name, "bytes-span-eq"):
-        return [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
-    elif al_equal(name, "bytes-crc32c"):
-        return [3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"]
-    elif al_equal(name, "bytes-to-i64-vec"):
-        return [3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"]
-    elif al_equal(name, "bytes-to-f64-vec"):
-        return [3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"]
-    elif al_equal(name, "bytes-to-i32-vec"):
-        return [3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"]
-    elif al_equal(name, "bytes-to-f32-vec"):
-        return [3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"]
-    elif al_equal(name, "bytes-from-tvec"):
-        return [3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"]
-    elif al_equal(name, "bytes-i64-at"):
-        return [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " byte:2:char_code_at bytes-byte:1 bytes-u32:1 bytes-u64:1 bytes-concat:1 bytes-patch-u32:3 bytes-write-file:3 bytes-u32-at:2 bytes-u64-at:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-byte:3 bytes-find-non-ascii:2 bytes-find-html-special:2 bytes-find-byte-in:4 bytes-find-json-special:3 bytes-skip-json-ws:3 bytes-span-eq:3:string_eq_at bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 bytes-i64-at:2 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 def xa_builtin_info_c(name):
-    if al_equal(name, "cat"):
-        return [-1, "rt_b_string_append", "rt_clo_string_append"]
-    elif al_equal(name, "cons"):
-        return [2, "rt_b_cons", "rt_clo_cons"]
-    elif al_equal(name, "car"):
-        return [1, "rt_b_car", "rt_clo_car"]
-    elif al_equal(name, "cdr"):
-        return [1, "rt_b_cdr", "rt_clo_cdr"]
-    elif al_equal(name, "cadr"):
-        return [1, "rt_b_cadr", "rt_clo_cadr"]
-    elif al_equal(name, "cddr"):
-        return [1, "rt_b_cddr", "rt_clo_cddr"]
-    elif al_equal(name, "caar"):
-        return [1, "rt_b_caar", "rt_clo_caar"]
-    elif al_equal(name, "cdar"):
-        return [1, "rt_b_cdar", "rt_clo_cdar"]
-    elif al_equal(name, "char-code"):
-        return [1, "rt_b_char_code", "rt_clo_char_code"]
-    elif al_equal(name, "char-code-at"):
-        return [2, "rt_b_char_code_at", "rt_clo_char_code_at"]
-    elif al_equal(name, "cli-args"):
-        return [0, "rt_b_cli_args", "rt_clo_cli_args"]
-    elif al_equal(name, "crc32c-u8-vec"):
-        return [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
-    elif al_equal(name, "crc32c-str"):
-        return [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
-    elif al_equal(name, "crc32-ieee-u8-vec"):
-        return [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
-    elif al_equal(name, "crc32-ieee-str"):
-        return [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " cat:-1:string_append cons:2 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 char-code:1 char-code-at:2 cli-args:0 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 def xa_builtin_info_e(name):
-    if al_equal(name, "eq"):
-        return [2, "rt_b_eq", "rt_clo_eq"]
-    elif al_equal(name, "equal"):
-        return [2, "rt_b_equal", "rt_clo_equal"]
-    elif al_equal(name, "elt"):
-        return [2, "rt_b_elt", "rt_clo_elt"]
-    elif al_equal(name, "error"):
-        return [-1, "rt_b_error", "rt_clo_error"]
-    elif al_equal(name, "ext-bytes-p"):
-        return [1, "rt_ext_bytes_p", "rt_clo_ext_bytes_p"]
-    elif al_equal(name, "ext-bytes-from-str"):
-        return [1, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str"]
-    elif al_equal(name, "ext-bytes-len"):
-        return [1, "rt_ext_bytes_len", "rt_clo_ext_bytes_len"]
-    elif al_equal(name, "ext-bytes-u8-at"):
-        return [2, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at"]
-    elif al_equal(name, "ext-bytes-u16-at"):
-        return [2, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at"]
-    elif al_equal(name, "ext-bytes-u32-at"):
-        return [2, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at"]
-    elif al_equal(name, "ext-bytes-i64-at"):
-        return [2, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at"]
-    elif al_equal(name, "ext-bytes-u64-at"):
-        return [2, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at"]
-    elif al_equal(name, "ext-bytes-slice"):
-        return [3, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice"]
-    elif al_equal(name, "ext-bytes-to-str"):
-        return [3, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str"]
-    elif al_equal(name, "ext-bytes-crc32c"):
-        return [4, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c"]
-    elif al_equal(name, "ext-bytes-eq"):
-        return [2, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq"]
-    elif al_equal(name, "ext-bytes-eq-str-at"):
-        return [3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"]
-    elif al_equal(name, "ext-bytes-cmp-str-range"):
-        return [4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"]
-    elif al_equal(name, "ext-bytes-f32-dot-at"):
-        return [4, "rt_ext_bytes_f32_dot_at", "rt_clo_ext_bytes_f32_dot_at"]
-    elif al_equal(name, "ext-bytes-f32-l2-at"):
-        return [4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"]
-    elif al_equal(name, "ext-bytes-f32-dot-batch"):
-        return [9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"]
-    elif al_equal(name, "ext-bytes-f32-certify-slab"):
-        return [5, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"]
-    elif al_equal(name, "ext-bytes-f32-beam-search"):
-        return [4, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"]
-    else:
-        return None
+    return xa_bi_tbl(name, " eq:2 equal:2 elt:2 error:-1 ext-bytes-p:1:rt_ext_bytes_p:rt_clo_ext_bytes_p ext-bytes-from-str:1:rt_ext_bytes_from_str:rt_clo_ext_bytes_from_str ext-bytes-len:1:rt_ext_bytes_len:rt_clo_ext_bytes_len ext-bytes-u8-at:2:rt_ext_bytes_u8_at:rt_clo_ext_bytes_u8_at ext-bytes-u16-at:2:rt_ext_bytes_u16_at:rt_clo_ext_bytes_u16_at ext-bytes-u32-at:2:rt_ext_bytes_u32_at:rt_clo_ext_bytes_u32_at ext-bytes-i64-at:2:rt_ext_bytes_i64_at:rt_clo_ext_bytes_i64_at ext-bytes-u64-at:2:rt_ext_bytes_u64_at:rt_clo_ext_bytes_u64_at ext-bytes-slice:3:rt_ext_bytes_slice:rt_clo_ext_bytes_slice ext-bytes-to-str:3:rt_ext_bytes_to_str:rt_clo_ext_bytes_to_str ext-bytes-crc32c:4:rt_ext_bytes_crc32c:rt_clo_ext_bytes_crc32c ext-bytes-eq:2:rt_ext_bytes_eq:rt_clo_ext_bytes_eq ext-bytes-eq-str-at:3:rt_ext_bytes_eq_str_at:rt_clo_ext_bytes_eq_str_at ext-bytes-cmp-str-range:4:rt_ext_bytes_cmp_str_range:rt_clo_ext_bytes_cmp_str_range ext-bytes-f32-dot-at:4:rt_ext_bytes_f32_dot_at:rt_clo_ext_bytes_f32_dot_at ext-bytes-f32-l2-at:4:rt_ext_bytes_f32_l2_at:rt_clo_ext_bytes_f32_l2_at ext-bytes-f32-dot-batch:9 ext-bytes-f32-certify-slab:5 ext-bytes-f32-beam-search:4 ")
 
 # Builtin table partition (`fx*`): tagged fixnum arithmetic, comparisons, and bitwise ops.
 def xa_builtin_info_fx(name):
-    if al_equal(name, "fx+"):
-        return [2, "rt_b_fx_add", "rt_clo_fx_add"]
-    elif al_equal(name, "fx-"):
-        return [-1, "rt_b_fx_sub_v", "rt_clo_fx_sub"]
-    elif al_equal(name, "fx*"):
-        return [2, "rt_b_fx_mul", "rt_clo_fx_mul"]
-    elif al_equal(name, "fx/"):
-        return [2, "rt_b_fx_div", "rt_clo_fx_div"]
-    elif al_equal(name, "fxmod"):
-        return [2, "rt_b_fx_mod", "rt_clo_fx_mod"]
-    elif al_equal(name, "fx<"):
-        return [2, "rt_b_fx_lt", "rt_clo_fx_lt"]
-    elif al_equal(name, "fx>"):
-        return [2, "rt_b_fx_gt", "rt_clo_fx_gt"]
-    elif al_equal(name, "fx<="):
-        return [2, "rt_b_fx_le", "rt_clo_fx_le"]
-    elif al_equal(name, "fx>="):
-        return [2, "rt_b_fx_ge", "rt_clo_fx_ge"]
-    elif al_equal(name, "fx="):
-        return [2, "rt_b_fx_eq", "rt_clo_fx_eq"]
-    elif al_equal(name, "fxand"):
-        return [2, "rt_b_fxand", "rt_clo_fxand"]
-    elif al_equal(name, "fxor"):
-        return [2, "rt_b_fxor", "rt_clo_fxor"]
-    elif al_equal(name, "fxxor"):
-        return [2, "rt_b_fxxor", "rt_clo_fxxor"]
-    elif al_equal(name, "fxshl"):
-        return [2, "rt_b_fxshl", "rt_clo_fxshl"]
-    elif al_equal(name, "fxshr"):
-        return [2, "rt_b_fxshr", "rt_clo_fxshr"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " fx+:2:fx_add fx-:-1:rt_b_fx_sub_v:rt_clo_fx_sub fx*:2:fx_mul fx/:2:fx_div fxmod:2:fx_mod fx<:2:fx_lt fx>:2:fx_gt fx<=:2:fx_le fx>=:2:fx_ge fx=:2:fx_eq fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 def xa_builtin_info_f64(name):
-    if al_equal(name, "f64-vec-from-list"):
-        return [1, "rt_b_f64_vec_from_list", "rt_clo_f64_vec_from_list"]
-    elif al_equal(name, "f64-vec-len"):
-        return [1, "rt_b_f64_vec_len", "rt_clo_f64_vec_len"]
-    elif al_equal(name, "f64-vec-ref"):
-        return [2, "rt_b_f64_vec_ref", "rt_clo_f64_vec_ref"]
-    elif al_equal(name, "f64-vec-dot"):
-        return [2, "rt_b_f64_vec_dot", "rt_clo_f64_vec_dot"]
-    elif al_equal(name, "f64-vec-add"):
-        return [2, "rt_b_f64_vec_add", "rt_clo_f64_vec_add"]
-    elif al_equal(name, "f64-vec-mul"):
-        return [2, "rt_b_f64_vec_mul", "rt_clo_f64_vec_mul"]
-    elif al_equal(name, "f64-vec-scale"):
-        return [2, "rt_b_f64_vec_scale", "rt_clo_f64_vec_scale"]
-    elif al_equal(name, "f64-vec-sum"):
-        return [1, "rt_b_f64_vec_sum", "rt_clo_f64_vec_sum"]
-    elif al_equal(name, "f64"):
-        return [1, "rt_b_f64", "rt_clo_f64"]
-    elif al_equal(name, "f64->int"):
-        return [1, "rt_b_f64_to_int", "rt_clo_f64_to_int"]
-    elif al_equal(name, "f64->str"):
-        return [1, "rt_b_f64_to_str", "rt_clo_f64_to_str"]
-    elif al_equal(name, "f64p"):
-        return [1, "rt_b_f64p", "rt_clo_f64p"]
-    elif al_equal(name, "f64+"):
-        return [2, "rt_b_f64_add", "rt_clo_f64_add"]
-    elif al_equal(name, "f64-"):
-        return [2, "rt_b_f64_sub", "rt_clo_f64_sub"]
-    elif al_equal(name, "f64*"):
-        return [2, "rt_b_f64_mul", "rt_clo_f64_mul"]
-    elif al_equal(name, "f64/"):
-        return [2, "rt_b_f64_div", "rt_clo_f64_div"]
-    elif al_equal(name, "f64sqrt"):
-        return [1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"]
-    elif al_equal(name, "f64-floor"):
-        return [1, "rt_b_f64_floor", "rt_clo_f64_floor"]
-    elif al_equal(name, "f64-ceil"):
-        return [1, "rt_b_f64_ceil", "rt_clo_f64_ceil"]
-    elif al_equal(name, "f64-trunc"):
-        return [1, "rt_b_f64_trunc", "rt_clo_f64_trunc"]
-    elif al_equal(name, "f64-fma"):
-        return [3, "rt_b_f64_fma", "rt_clo_f64_fma"]
-    elif al_equal(name, "f64<"):
-        return [2, "rt_b_f64_lt", "rt_clo_f64_lt"]
-    elif al_equal(name, "f64>"):
-        return [2, "rt_b_f64_gt", "rt_clo_f64_gt"]
-    elif al_equal(name, "f64="):
-        return [2, "rt_b_f64_eq", "rt_clo_f64_eq"]
-    elif al_equal(name, "f64-vec-axpy"):
-        return [3, "rt_b_f64_vec_axpy", "rt_clo_f64_vec_axpy"]
-    elif al_equal(name, "f64-vec-set"):
-        return [3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"]
-    elif al_equal(name, "f64-vecp"):
-        return [1, "rt_b_f64_vecp", "rt_clo_f64_vecp"]
-    elif al_equal(name, "f64-vec-filter-sel"):
-        return [5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"]
-    elif al_equal(name, "f64-vec-scatter-add"):
-        return [5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"]
-    elif al_equal(name, "f64-vec-mul-add1"):
-        return [3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"]
-    elif al_equal(name, "f64-vec-scatter-add2"):
-        return [6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"]
-    elif al_equal(name, "f64-vec-dot-sel"):
-        return [3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"]
-    elif al_equal(name, "f64-vec-mask-filter"):
-        return [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"]
-    elif al_equal(name, "f64-vec-mask-dot"):
-        return [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
-    elif al_equal(name, "f64-beam-reset"):
-        return [4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"]
-    elif al_equal(name, "f64-beam-merge"):
-        return [7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"]
-    elif al_equal(name, "f64-beam-pop"):
-        return [2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"]
-    elif al_equal(name, "f64-beam-sort"):
-        return [3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " f64-vec-from-list:1 f64-vec-len:1 f64-vec-ref:2 f64-vec-dot:2 f64-vec-add:2 f64-vec-mul:2 f64-vec-scale:2 f64-vec-sum:1 f64:1 f64->int:1 f64->str:1 f64p:1 f64+:2:f64_add f64-:2:f64_sub f64*:2:f64_mul f64/:2:f64_div f64sqrt:1:f64_sqrt f64-floor:1 f64-ceil:1 f64-trunc:1 f64-fma:3 f64<:2:f64_lt f64>:2:f64_gt f64=:2:f64_eq f64-vec-axpy:3 f64-vec-set:3 f64-vecp:1 f64-vec-filter-sel:5 f64-vec-scatter-add:5 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 f64-vec-dot-sel:3 f64-vec-mask-filter:6 f64-vec-mask-dot:4 f64-beam-reset:4 f64-beam-merge:7 f64-beam-pop:2 f64-beam-sort:3 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 def xa_builtin_info_f32(name):
-    if al_equal(name, "f32-fma"):
-        return [3, "rt_b_f32_fma", "rt_clo_f32_fma"]
-    elif al_equal(name, "f32-vec-make"):
-        return [2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"]
-    elif al_equal(name, "f32-vec-from-list"):
-        return [1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"]
-    elif al_equal(name, "f32-vecp"):
-        return [1, "rt_b_f32_vecp", "rt_clo_f32_vecp"]
-    elif al_equal(name, "f32-vec-len"):
-        return [1, "rt_b_f32_vec_len", "rt_clo_f32_vec_len"]
-    elif al_equal(name, "f32-vec-ref"):
-        return [2, "rt_b_f32_vec_ref", "rt_clo_f32_vec_ref"]
-    elif al_equal(name, "f32-vec-set"):
-        return [3, "rt_b_f32_vec_set", "rt_clo_f32_vec_set"]
-    elif al_equal(name, "f32-vec-dot"):
-        return [2, "rt_b_f32_vec_dot", "rt_clo_f32_vec_dot"]
-    elif al_equal(name, "f32-vec-add"):
-        return [2, "rt_b_f32_vec_add", "rt_clo_f32_vec_add"]
-    elif al_equal(name, "f32-vec-scale"):
-        return [2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"]
-    elif al_equal(name, "f32-vec-sum"):
-        return [1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"]
-    elif al_equal(name, "f32-vec-dot-batch"):
-        return [8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"]
-    elif al_equal(name, "f32-vec-dot-rows"):
-        return [7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"]
-    elif al_equal(name, "f32-vec-dot-at"):
-        return [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"]
-    elif al_equal(name, "f32-beam-step"):
-        return [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"]
-    elif al_equal(name, "f32-beam-search"):
-        return [10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"]
-    elif al_equal(name, "f32-vec-rng-select"):
-        return [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " f32-fma:3 f32-vec-make:2 f32-vec-from-list:1 f32-vecp:1 f32-vec-len:1 f32-vec-ref:2 f32-vec-set:3 f32-vec-dot:2 f32-vec-add:2 f32-vec-scale:2 f32-vec-sum:1 f32-vec-dot-batch:8 f32-vec-dot-rows:7 f32-vec-dot-at:5 f32-beam-step:10 f32-beam-search:10 f32-vec-rng-select:10 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 def xa_builtin_info_ffi(name):
@@ -1137,305 +899,38 @@ def xa_builtin_info_f(name):
 
 # Builtin table partition for `fd-*` file descriptor I/O builtins.
 def xa_builtin_info_fd(name):
-    if al_equal(name, "fd-open"):
-        return [3, "rt_b_fd_open", "rt_clo_fd_open"]
-    elif al_equal(name, "fd-close"):
-        return [1, "rt_b_fd_close", "rt_clo_fd_close"]
-    elif al_equal(name, "fd-size"):
-        return [1, "rt_b_fd_size", "rt_clo_fd_size"]
-    elif al_equal(name, "fd-pread"):
-        return [3, "rt_b_fd_pread", "rt_clo_fd_pread"]
-    elif al_equal(name, "fd-pwrite"):
-        return [3, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"]
-    elif al_equal(name, "fd-write-append"):
-        return [2, "rt_b_fd_write_append", "rt_clo_fd_write_append"]
-    elif al_equal(name, "fd-pread-u8"):
-        return [3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"]
-    elif al_equal(name, "fd-pwrite-u8"):
-        return [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"]
-    elif al_equal(name, "fd-pwrite-u8-slice"):
-        return [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8_slice"]
-    elif al_equal(name, "fd-fdatasync"):
-        return [1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"]
-    elif al_equal(name, "fd-ftruncate"):
-        return [2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"]
-    elif al_equal(name, "fd-fallocate"):
-        return [3, "rt_b_fd_fallocate", "rt_clo_fd_fallocate"]
-    elif al_equal(name, "fd-fallocate-keep-size"):
-        return [3, "rt_b_fd_fallocate_keep_size", "rt_clo_fd_fallocate_keep_size"]
-    elif al_equal(name, "fd-fsync-dir"):
-        return [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
-    elif al_equal(name, "fd-flock"):
-        return [2, "rt_b_fd_flock", "rt_clo_fd_flock"]
-    elif al_equal(name, "fd-mmap-ro"):
-        return [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"]
-    elif al_equal(name, "fd-munmap"):
-        return [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"]
-    elif al_equal(name, "fd-mmap-len"):
-        return [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"]
-    elif al_equal(name, "fd-mmap-read-u8"):
-        return [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"]
-    elif al_equal(name, "fd-mmap-read-i64"):
-        return [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"]
-    elif al_equal(name, "fd-mmap-read-i64-vec"):
-        return [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
-    elif al_equal(name, "fd-mmap-read-f64-vec"):
-        return [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
-    elif al_equal(name, "fd-mmap-read-i32-vec"):
-        return [3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"]
-    elif al_equal(name, "fd-mmap-read-f32-vec"):
-        return [3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"]
-    else:
-        return None
+    return xa_bi_tbl(name, " fd-open:3 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 ")
 
 # Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
 def xa_builtin_info_m(name):
-    if al_equal(name, "mod"):
-        return [2, "rt_mod2", "rt_clo_mod"]
-    elif al_equal(name, "member"):
-        return [2, "rt_b_member", "rt_clo_member"]
-    elif al_equal(name, "make-map"):
-        return [0, "rt_b_make_map", "rt_clo_make_map"]
-    elif al_equal(name, "map"):
-        return [-1, "rt_b_map_new", "rt_clo_map"]
-    elif al_equal(name, "make-pid"):
-        return [2, "rt_b_make_pid", "rt_clo_make_pid"]
-    elif al_equal(name, "map-get"):
-        return [2, "rt_b_map_get", "rt_clo_map_get"]
-    elif al_equal(name, "map-put"):
-        return [3, "rt_b_map_put", "rt_clo_map_put"]
-    elif al_equal(name, "map-has"):
-        return [2, "rt_b_map_has", "rt_clo_map_has"]
-    elif al_equal(name, "map-del"):
-        return [2, "rt_b_map_del", "rt_clo_map_del"]
-    elif al_equal(name, "map-len"):
-        return [1, "rt_b_map_len", "rt_clo_map_len"]
-    elif al_equal(name, "mut-bytes-p"):
-        return [1, "rt_mut_bytes_p", "rt_clo_mut_bytes_p"]
-    elif al_equal(name, "mut-bytes-len"):
-        return [1, "rt_mut_bytes_len", "rt_clo_mut_bytes_len"]
-    elif al_equal(name, "mut-bytes-u8-at"):
-        return [2, "rt_mut_bytes_u8_at", "rt_clo_mut_bytes_u8_at"]
-    elif al_equal(name, "mut-bytes-u16-at"):
-        return [2, "rt_mut_bytes_u16_at", "rt_clo_mut_bytes_u16_at"]
-    elif al_equal(name, "mut-bytes-u32-at"):
-        return [2, "rt_mut_bytes_u32_at", "rt_clo_mut_bytes_u32_at"]
-    elif al_equal(name, "mut-bytes-i64-at"):
-        return [2, "rt_mut_bytes_i64_at", "rt_clo_mut_bytes_i64_at"]
-    elif al_equal(name, "mut-bytes-set-u8!"):
-        return [3, "rt_mut_bytes_set_u8", "rt_clo_mut_bytes_set_u8"]
-    elif al_equal(name, "mut-bytes-set-u16!"):
-        return [3, "rt_mut_bytes_set_u16", "rt_clo_mut_bytes_set_u16"]
-    elif al_equal(name, "mut-bytes-set-u32!"):
-        return [3, "rt_mut_bytes_set_u32", "rt_clo_mut_bytes_set_u32"]
-    elif al_equal(name, "mut-bytes-set-i64!"):
-        return [3, "rt_mut_bytes_set_i64", "rt_clo_mut_bytes_set_i64"]
-    elif al_equal(name, "mut-bytes-fill!"):
-        return [4, "rt_mut_bytes_fill", "rt_clo_mut_bytes_fill"]
-    elif al_equal(name, "mut-bytes-copy-from!"):
-        return [5, "rt_mut_bytes_copy_from", "rt_clo_mut_bytes_copy_from"]
-    elif al_equal(name, "mut-bytes-swizzle4!"):
-        return [6, "rt_mut_bytes_swizzle4", "rt_clo_mut_bytes_swizzle4"]
-    elif al_equal(name, "mut-bytes-color-conv!"):
-        return [9, "rt_mut_bytes_color_conv", "rt_clo_mut_bytes_color_conv"]
-    elif al_equal(name, "mut-bytes-png-unfilter-row!"):
-        return [9, "rt_mut_bytes_png_unfilter", "rt_clo_mut_bytes_png_unfilter"]
-    elif al_equal(name, "mut-bytes-yuv420-to-rgba!"):
-        return [9, "rt_mut_bytes_yuv420_to_rgba", "rt_clo_mut_bytes_yuv420_to_rgba"]
-    elif al_equal(name, "map-keys"):
-        return [1, "rt_b_map_keys", "rt_clo_map_keys"]
-    elif al_equal(name, "mapp"):
-        return [1, "rt_b_mapp", "rt_clo_mapp"]
-    elif al_equal(name, "map-from-pairs"):
-        return [1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"]
-    elif al_equal(name, "map-merge"):
-        return [2, "rt_b_map_merge", "rt_clo_map_merge"]
-    elif al_equal(name, "map-fold"):
-        return [3, "rt_b_map_fold", "rt_clo_map_fold"]
-    elif al_equal(name, "monitor"):
-        return [1, "rt_b_monitor", "rt_clo_monitor"]
-    elif al_equal(name, "mmap-file"):
-        return [1, "rt_b_mmap_file", "rt_clo_mmap_file"]
-    else:
-        return None
+    return xa_bi_tbl(name, " mod:2:rt_mod2:rt_clo_mod member:2 make-map:0 map:-1:rt_b_map_new:rt_clo_map make-pid:2 map-get:2 map-put:3 map-has:2 map-del:2 map-len:1 mut-bytes-p:1:rt_mut_bytes_p:rt_clo_mut_bytes_p mut-bytes-len:1:rt_mut_bytes_len:rt_clo_mut_bytes_len mut-bytes-u8-at:2:rt_mut_bytes_u8_at:rt_clo_mut_bytes_u8_at mut-bytes-u16-at:2:rt_mut_bytes_u16_at:rt_clo_mut_bytes_u16_at mut-bytes-u32-at:2:rt_mut_bytes_u32_at:rt_clo_mut_bytes_u32_at mut-bytes-i64-at:2:rt_mut_bytes_i64_at:rt_clo_mut_bytes_i64_at mut-bytes-set-u8!:3:rt_mut_bytes_set_u8:rt_clo_mut_bytes_set_u8 mut-bytes-set-u16!:3:rt_mut_bytes_set_u16:rt_clo_mut_bytes_set_u16 mut-bytes-set-u32!:3:rt_mut_bytes_set_u32:rt_clo_mut_bytes_set_u32 mut-bytes-set-i64!:3:rt_mut_bytes_set_i64:rt_clo_mut_bytes_set_i64 mut-bytes-fill!:4:rt_mut_bytes_fill:rt_clo_mut_bytes_fill mut-bytes-copy-from!:5:rt_mut_bytes_copy_from:rt_clo_mut_bytes_copy_from mut-bytes-swizzle4!:6:rt_mut_bytes_swizzle4:rt_clo_mut_bytes_swizzle4 mut-bytes-color-conv!:9:rt_mut_bytes_color_conv:rt_clo_mut_bytes_color_conv mut-bytes-png-unfilter-row!:9:rt_mut_bytes_png_unfilter:rt_clo_mut_bytes_png_unfilter mut-bytes-yuv420-to-rgba!:9:rt_mut_bytes_yuv420_to_rgba:rt_clo_mut_bytes_yuv420_to_rgba map-keys:1 mapp:1 map-from-pairs:1 map-merge:2 map-fold:3 monitor:1 mmap-file:1 ")
 
 # Builtin table partition (`n*`): null/not/number predicates, nth, and distributed node ops.
 def xa_builtin_info_n(name):
-    if al_equal(name, "null"):
-        return [1, "rt_b_null", "rt_clo_null"]
-    elif al_equal(name, "not"):
-        return [1, "rt_b_not", "rt_clo_not"]
-    elif al_equal(name, "numberp"):
-        return [1, "rt_b_numberp", "rt_clo_numberp"]
-    elif al_equal(name, "nth"):
-        return [2, "rt_b_nth", "rt_clo_nth"]
-    elif al_equal(name, "number-to-string"):
-        return [1, "rt_b_number_to_string", "rt_clo_number_to_string"]
-    elif al_equal(name, "node-listen"):
-        return [2, "rt_b_node_listen", "rt_clo_node_listen"]
-    elif al_equal(name, "node-connect"):
-        return [3, "rt_b_node_connect", "rt_clo_node_connect"]
-    else:
-        return None
+    return xa_bi_tbl(name, " null:1 not:1 numberp:1 nth:2 number-to-string:1 node-listen:2 node-connect:3 ")
 
 # Builtin table partition (`p*`): pair/pid predicates, I/O print, parallel map/fold, and Lisp parser.
 def xa_builtin_info_p(name):
-    if al_equal(name, "put"):
-        return [3, "rt_b_put", "rt_clo_put"]
-    elif al_equal(name, "pairp"):
-        return [1, "rt_b_pairp", "rt_clo_pairp"]
-    elif al_equal(name, "print"):
-        return [-1, "rt_b_print", "rt_clo_print"]
-    elif al_equal(name, "print-err"):
-        return [-1, "rt_b_print_err", "rt_clo_print_err"]
-    elif al_equal(name, "pidp"):
-        return [1, "rt_b_pidp", "rt_clo_pidp"]
-    elif al_equal(name, "pmap"):
-        return [2, "rt_b_pmap", "rt_clo_pmap"]
-    elif al_equal(name, "pmap-vec"):
-        return [2, "rt_b_pmap_vec", "rt_clo_pmap_vec"]
-    elif al_equal(name, "pfold"):
-        return [4, "rt_b_pfold", "rt_clo_pfold"]
-    elif al_equal(name, "parse-lisp"):
-        return [1, "rt_b_parse_lisp", "rt_clo_parse_lisp"]
-    elif al_equal(name, "proc-spawn"):
-        return [1, "rt_b_proc_spawn", "rt_clo_proc_spawn"]
-    elif al_equal(name, "proc-write"):
-        return [2, "rt_b_proc_write", "rt_clo_proc_write"]
-    elif al_equal(name, "proc-read-line"):
-        return [1, "rt_b_proc_read_line", "rt_clo_proc_read_line"]
-    elif al_equal(name, "proc-wait"):
-        return [1, "rt_b_proc_wait", "rt_clo_proc_wait"]
-    else:
-        return None
+    return xa_bi_tbl(name, " put:3 pairp:1 print:-1 print-err:-1 pidp:1 pmap:2 pmap-vec:2 pfold:4 parse-lisp:1 proc-spawn:1 proc-write:2 proc-read-line:1 proc-wait:1 ")
 
 # Builtin table partition (`r*`): list reverse, file/stdin reads, and actor mailbox recv.
 def xa_builtin_info_r(name):
-    if al_equal(name, "reverse"):
-        return [1, "rt_b_reverse", "rt_clo_reverse"]
-    elif al_equal(name, "read-file"):
-        return [1, "rt_b_read_file", "rt_clo_read_file"]
-    elif al_equal(name, "read-line"):
-        return [0, "rt_b_read_line", "rt_clo_read_line"]
-    elif al_equal(name, "recv"):
-        return [0, "rt_b_recv", "rt_clo_recv"]
-    elif al_equal(name, "recv-timeout"):
-        return [1, "rt_b_recv_timeout", "rt_clo_recv_timeout"]
-    else:
-        return None
+    return xa_bi_tbl(name, " reverse:1 read-file:1 read-line:0 recv:0 recv-timeout:1 ")
 
 # Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 def xa_builtin_info_st(name):
-    if al_equal(name, "strbuf-new"):
-        return [1, "rt_b_strbuf_new", "rt_clo_strbuf_new"]
-    elif al_equal(name, "strbufp"):
-        return [1, "rt_b_strbufp", "rt_clo_strbufp"]
-    elif al_equal(name, "strbuf-len"):
-        return [1, "rt_b_strbuf_len", "rt_clo_strbuf_len"]
-    elif al_equal(name, "strbuf-push-byte!"):
-        return [2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"]
-    elif al_equal(name, "strbuf-push-str!"):
-        return [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
-    elif al_equal(name, "strbuf-push-slice!"):
-        return [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
-    elif al_equal(name, "strbuf-push-backref!"):
-        return [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"]
-    elif al_equal(name, "strbuf-push-i64!"):
-        return [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
-    elif al_equal(name, "strbuf-to-str"):
-        return [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"]
-    elif al_equal(name, "strbuf-clear!"):
-        return [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"]
-    elif al_equal(name, "str"):
-        return [1, "rt_b_str", "rt_clo_str"]
-    elif al_equal(name, "stringp"):
-        return [1, "rt_b_stringp", "rt_clo_stringp"]
-    elif al_equal(name, "string-length"):
-        return [1, "rt_b_string_length", "rt_clo_string_length"]
-    elif al_equal(name, "string-ref"):
-        return [2, "rt_b_string_ref", "rt_clo_string_ref"]
-    elif al_equal(name, "string-append"):
-        return [-1, "rt_b_string_append", "rt_clo_string_append"]
-    elif al_equal(name, "string-downcase"):
-        return [1, "rt_b_string_downcase", "rt_clo_string_downcase"]
-    elif al_equal(name, "string-to-symbol"):
-        return [1, "rt_b_string_to_symbol", "rt_clo_string_to_symbol"]
-    elif al_equal(name, "string-to-number"):
-        return [1, "rt_b_string_to_number", "rt_clo_string_to_number"]
-    elif al_equal(name, "string-eq-at"):
-        return [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
-    elif al_equal(name, "string-find"):
-        return [3, "rt_b_string_find", "rt_clo_string_find"]
-    elif al_equal(name, "string-join"):
-        return [2, "rt_b_string_join", "rt_clo_string_join"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " strbuf-new:1 strbufp:1 strbuf-len:1 strbuf-push-byte!:2 strbuf-push-str!:2 strbuf-push-slice!:4 strbuf-push-backref!:3 strbuf-push-i64!:2 strbuf-to-str:1 strbuf-clear!:1 str:1 stringp:1 string-length:1 string-ref:2 string-append:-1 string-downcase:1 string-to-symbol:1 string-to-number:1 string-eq-at:3 string-find:3 string-join:2 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 def xa_builtin_info_sy(name):
-    if al_equal(name, "sym"):
-        return [1, "rt_b_sym", "rt_clo_sym"]
-    elif al_equal(name, "symbolp"):
-        return [1, "rt_b_symbolp", "rt_clo_symbolp"]
-    elif al_equal(name, "symbol-to-string"):
-        return [1, "rt_b_symbol_to_string", "rt_clo_symbol_to_string"]
-    elif al_equal(name, "sys-argv"):
-        return [0, "rt_b_sys_argv", "rt_clo_sys_argv"]
-    elif al_equal(name, "sys-stat"):
-        return [1, "rt_b_sys_stat", "rt_clo_sys_stat"]
-    elif al_equal(name, "sys-random-bytes"):
-        return [1, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"]
-    elif al_equal(name, "sys-lstat"):
-        return [1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
-    elif al_equal(name, "sys-readlink"):
-        return [1, "rt_b_sys_readlink", "rt_clo_sys_readlink"]
-    elif al_equal(name, "sys-getcwd"):
-        return [0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"]
-    elif al_equal(name, "sys-mkdir"):
-        return [1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"]
-    elif al_equal(name, "sys-rename"):
-        return [2, "rt_b_sys_rename", "rt_clo_sys_rename"]
-    elif al_equal(name, "sys-unlink"):
-        return [1, "rt_b_sys_unlink", "rt_clo_sys_unlink"]
-    elif al_equal(name, "sys-time-ns"):
-        return [0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"]
-    elif al_equal(name, "sys-wall-seconds"):
-        return [0, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"]
-    elif al_equal(name, "sys-readdir"):
-        return [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
-    elif al_equal(name, "sys-exec"):
-        return [2, "rt_b_sys_exec", "rt_clo_sys_exec"]
-    elif al_equal(name, "sys-fd-read-ptr"):
-        return [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"]
-    elif al_equal(name, "sys-fd-read-exact-ptr"):
-        return [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"]
-    elif al_equal(name, "sys-fd-write-ptr"):
-        return [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"]
-    elif al_equal(name, "sys-fd-read-bytes"):
-        return [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"]
-    elif al_equal(name, "sys-fd-write-bytes"):
-        return [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"]
-    else:
-        return None
+    return xa_bi_tbl(name, " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-readlink:1 sys-getcwd:0 sys-mkdir:1 sys-rename:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 ")
 
 # Builtin table partition (`sl*`): zero-copy string slice primitives.
 def xa_builtin_info_sl(name):
-    if al_equal(name, "slice"):
-        return [3, "rt_b_slice", "rt_clo_slice"]
-    elif al_equal(name, "slicep"):
-        return [1, "rt_b_slicep", "rt_clo_slicep"]
-    elif al_equal(name, "slice-len"):
-        return [1, "rt_b_slice_len", "rt_clo_slice_len"]
-    elif al_equal(name, "slice-ref"):
-        return [2, "rt_b_slice_ref", "rt_clo_slice_ref"]
-    elif al_equal(name, "slice-to-string"):
-        return [1, "rt_b_slice_to_string", "rt_clo_slice_to_string"]
-    elif al_equal(name, "slice-to-symbol"):
-        return [1, "rt_b_slice_to_symbol", "rt_clo_slice_to_symbol"]
-    elif al_equal(name, "slice-eq"):
-        return [2, "rt_b_slice_eq", "rt_clo_slice_eq"]
-    else:
-        return None
+    return xa_bi_tbl(name, " slice:3 slicep:1 slice-len:1 slice-ref:2 slice-to-string:1 slice-to-symbol:1 slice-eq:2 ")
 
 # Second-char dispatcher for `s*` builtins (`st*`, `sy*`, `sl*`, `sha256`, `shm-ring-*`, `sub`, `spawn`, `self`, `send`).
 def xa_builtin_info_s(name):
@@ -1482,238 +977,40 @@ def xa_builtin_info_s(name):
 
 # Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
 def xa_builtin_info_v(name):
-    if al_equal(name, "vec"):
-        return [-1, "rt_b_vec", "rt_clo_vec"]
-    elif al_equal(name, "vec-ref"):
-        return [2, "rt_b_vec_ref", "rt_clo_vec_ref"]
-    elif al_equal(name, "vec-set"):
-        return [3, "rt_b_vec_set", "rt_clo_vec_set"]
-    elif al_equal(name, "vec-len"):
-        return [1, "rt_b_vec_len", "rt_clo_vec_len"]
-    elif al_equal(name, "vecp"):
-        return [1, "rt_b_vecp", "rt_clo_vecp"]
-    elif al_equal(name, "vec-append"):
-        return [2, "rt_b_vecx_append", "rt_clo_vecx_append"]
-    elif al_equal(name, "vec-push"):
-        return [2, "rt_b_vecx_push", "rt_clo_vecx_push"]
-    elif al_equal(name, "vec-sub"):
-        return [3, "rt_b_vecx_sub", "rt_clo_vecx_sub"]
-    elif al_equal(name, "vec-take"):
-        return [2, "rt_b_vecx_take", "rt_clo_vecx_take"]
-    elif al_equal(name, "vec-drop"):
-        return [2, "rt_b_vecx_drop", "rt_clo_vecx_drop"]
-    elif al_equal(name, "vec-tail"):
-        return [1, "rt_b_vecx_tail", "rt_clo_vecx_tail"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " vec:-1 vec-ref:2 vec-set:3 vec-len:1 vecp:1 vec-append:2:vecx_append vec-push:2:vecx_push vec-sub:3:vecx_sub vec-take:2:vecx_take vec-drop:2:vecx_drop vec-tail:1:vecx_tail "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
 def xa_builtin_info_i32(name):
-    if al_equal(name, "i32-vec-make"):
-        return [2, "rt_b_i32_vec_make", "rt_clo_i32_vec_make"]
-    elif al_equal(name, "i32-vec-from-list"):
-        return [1, "rt_b_i32_vec_from_list", "rt_clo_i32_vec_from_list"]
-    elif al_equal(name, "i32-vecp"):
-        return [1, "rt_b_i32_vecp", "rt_clo_i32_vecp"]
-    elif al_equal(name, "i32-vec-len"):
-        return [1, "rt_b_i32_vec_len", "rt_clo_i32_vec_len"]
-    elif al_equal(name, "i32-vec-ref"):
-        return [2, "rt_b_i32_vec_ref", "rt_clo_i32_vec_ref"]
-    elif al_equal(name, "i32-vec-set"):
-        return [3, "rt_b_i32_vec_set", "rt_clo_i32_vec_set"]
-    elif al_equal(name, "i32-vec-add"):
-        return [2, "rt_b_i32_vec_add", "rt_clo_i32_vec_add"]
-    elif al_equal(name, "i32-vec-dot"):
-        return [2, "rt_b_i32_vec_dot", "rt_clo_i32_vec_dot"]
-    elif al_equal(name, "i32-vec-sum"):
-        return [1, "rt_b_i32_vec_sum", "rt_clo_i32_vec_sum"]
-    elif al_equal(name, "i32-vec-filter-range"):
-        return [5, "rt_b_i32_vec_filter_range", "rt_clo_i32_vec_filter_range"]
-    elif al_equal(name, "i32-vec-hist"):
-        return [4, "rt_b_i32_vec_hist", "rt_clo_i32_vec_hist"]
-    elif al_equal(name, "i32-vec-pack-cond"):
-        return [7, "rt_b_i32_vec_pack_cond", "rt_clo_i32_vec_pack_cond"]
-    elif al_equal(name, "i32-vec-filter-sel"):
-        return [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"]
-    elif al_equal(name, "i32-vec-mask-range"):
-        return [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
-    elif al_equal(name, "i32-vec-argon2-fill-block"):
-        return [7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"]
-    elif al_equal(name, "i32-vec-vp8l-xform"):
-        return [6, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform"]
-    elif al_equal(name, "i32-vec-jpeg-idct8x8"):
-        return [5, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8"]
-    else:
-        return None
+    return xa_bi_tbl(name, " i32-vec-make:2 i32-vec-from-list:1 i32-vecp:1 i32-vec-len:1 i32-vec-ref:2 i32-vec-set:3 i32-vec-add:2 i32-vec-dot:2 i32-vec-sum:1 i32-vec-filter-range:5 i32-vec-hist:4 i32-vec-pack-cond:7 i32-vec-filter-sel:4 i32-vec-mask-range:5 i32-vec-argon2-fill-block:7 i32-vec-vp8l-xform:6 i32-vec-jpeg-idct8x8:5 ")
 
 # Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
 def xa_builtin_info_i(name):
-    if al_equal(name, "int"):
-        return [1, "rt_b_int", "rt_clo_int"]
-    elif al_equal(name, "integerp"):
-        return [1, "rt_b_numberp", "rt_clo_numberp"]
-    elif al_equal(name, "i64-vec-make"):
-        return [2, "rt_b_i64_vec_make", "rt_clo_i64_vec_make"]
-    elif al_equal(name, "i64-vec-from-list"):
-        return [1, "rt_b_i64_vec_from_list", "rt_clo_i64_vec_from_list"]
-    elif al_equal(name, "i64-vec-len"):
-        return [1, "rt_b_i64_vec_len", "rt_clo_i64_vec_len"]
-    elif al_equal(name, "i64-vec-ref"):
-        return [2, "rt_b_i64_vec_ref", "rt_clo_i64_vec_ref"]
-    elif al_equal(name, "i64-vec-set"):
-        return [3, "rt_b_i64_vec_set", "rt_clo_i64_vec_set"]
-    elif al_equal(name, "i64-vec-sum"):
-        return [1, "rt_b_i64_vec_sum", "rt_clo_i64_vec_sum"]
-    elif al_equal(name, "i64-vecp"):
-        return [1, "rt_b_i64_vecp", "rt_clo_i64_vecp"]
-    elif al_equal(name, "i64-vec-radix-part8"):
-        return [4, "rt_b_i64_vec_radix_part8", "rt_clo_i64_vec_radix_part8"]
-    elif al_equal(name, "i64-vec-count-distinct-sel"):
-        return [2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"]
-    elif al_equal(name, "i64-vec-hash-sum"):
-        return [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"]
-    elif al_equal(name, "i64-vec-ntt"):
-        return [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"]
-    elif al_equal(name, "i64-vec-pqmul"):
-        return [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"]
-    elif al_equal(name, "i64-vec-ecc"):
-        return [4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"]
-    elif al_equal(name, "i64-vec-jpeg-fdct8x8"):
-        return [7, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8"]
-    elif al_equal(name, "i64-popcnt"):
-        return [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
-    elif al_equal(name, "i64-ctz"):
-        return [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"]
-    elif al_equal(name, "i64-clz"):
-        return [1, "rt_b_i64_clz", "rt_clo_i64_clz"]
-    else:
-        return xa_builtin_info_i32(name)
+    return al_or(
+        xa_bi_tbl(name, " int:1 integerp:1:numberp i64-vec-make:2 i64-vec-from-list:1 i64-vec-len:1 i64-vec-ref:2 i64-vec-set:3 i64-vec-sum:1 i64-vecp:1 i64-vec-radix-part8:4 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 i64-vec-ntt:4 i64-vec-pqmul:4 i64-vec-ecc:4 i64-vec-jpeg-fdct8x8:7 i64-popcnt:1 i64-ctz:1 i64-clz:1 "),
+        lambda: xa_builtin_info_i32(name)
+    )
 
 # Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
 # copies, find, sum, and the compact-code row scans.
 def xa_builtin_info_u8(name):
-    if al_equal(name, "u8-vec-make"):
-        return [2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"]
-    elif al_equal(name, "u8-vec-from-list"):
-        return [1, "rt_b_u8_vec_from_list", "rt_clo_u8_vec_from_list"]
-    elif al_equal(name, "u8-vecp"):
-        return [1, "rt_b_u8_vecp", "rt_clo_u8_vecp"]
-    elif al_equal(name, "u8-vec-len"):
-        return [1, "rt_b_u8_vec_len", "rt_clo_u8_vec_len"]
-    elif al_equal(name, "u8-vec-ref"):
-        return [2, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"]
-    elif al_equal(name, "u8-vec-set"):
-        return [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
-    elif al_equal(name, "u8-vec-copy-str"):
-        return [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
-    elif al_equal(name, "u8-vec-copy-str-2d"):
-        return [5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"]
-    elif al_equal(name, "u8-vec-blit-2d"):
-        return [8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"]
-    elif al_equal(name, "u8-vec-u16-at"):
-        return [2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"]
-    elif al_equal(name, "u8-vec-u32-at"):
-        return [2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"]
-    elif al_equal(name, "u8-vec-u56-at"):
-        return [2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"]
-    elif al_equal(name, "u8-vec-set-u16"):
-        return [3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"]
-    elif al_equal(name, "u8-vec-set-u32"):
-        return [3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"]
-    elif al_equal(name, "u8-vec-set-u56"):
-        return [3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"]
-    elif al_equal(name, "u8-vec-copy"):
-        return [5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"]
-    elif al_equal(name, "u8-vec-fill"):
-        return [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
-    elif al_equal(name, "u8-vec-eq-range"):
-        return [5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"]
-    elif al_equal(name, "u8-vec-byte-op"):
-        return [8, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op"]
-    elif al_equal(name, "u8-vec-lut256"):
-        return [6, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256"]
-    elif al_equal(name, "u8-vec-swizzle4"):
-        return [6, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4"]
-    elif al_equal(name, "u8-vec-deinterleave"):
-        return [7, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave"]
-    elif al_equal(name, "u8-vec-interleave"):
-        return [7, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave"]
-    elif al_equal(name, "u8-vec-macc-u8"):
-        return [8, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8"]
-    elif al_equal(name, "u8-vec-resample-h"):
-        return [8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"]
-    elif al_equal(name, "u8-vec-resample-v16"):
-        return [8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"]
-    elif al_equal(name, "u8-vec-png-unfilter-row"):
-        return [9, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row"]
-    elif al_equal(name, "u8-vec-vp8-lpf"):
-        return [6, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf"]
-    elif al_equal(name, "u8-vec-find"):
-        return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
-    elif al_equal(name, "u8-vec-sum"):
-        return [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"]
-    elif al_equal(name, "u8-vec-hamming-rows"):
-        return [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"]
-    elif al_equal(name, "u8-vec-adc-rows"):
-        return [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"]
-    else:
-        return xa_word_builtin_info(name)
+    return al_or(
+        xa_bi_tbl(name, " u8-vec-make:2 u8-vec-from-list:1 u8-vecp:1 u8-vec-len:1 u8-vec-ref:2 u8-vec-set:3 u8-vec-copy-str:3 u8-vec-copy-str-2d:5 u8-vec-blit-2d:8 u8-vec-u16-at:2 u8-vec-u32-at:2 u8-vec-u56-at:2 u8-vec-set-u16:3 u8-vec-set-u32:3 u8-vec-set-u56:3 u8-vec-copy:5 u8-vec-fill:4 u8-vec-eq-range:5 u8-vec-byte-op:8 u8-vec-lut256:6 u8-vec-swizzle4:6 u8-vec-deinterleave:7 u8-vec-interleave:7 u8-vec-macc-u8:8 u8-vec-resample-h:8 u8-vec-resample-v16:8 u8-vec-png-unfilter-row:9 u8-vec-vp8-lpf:6 u8-vec-find:3 u8-vec-sum:1 u8-vec-hamming-rows:6 u8-vec-adc-rows:6 "),
+        lambda: xa_word_builtin_info(name)
+    )
 
 # Builtin table partition (`u*`): Unix-domain socket I/O primitives with fallback to `u8-vec*`.
 def xa_builtin_info_u(name):
-    if al_equal(name, "unix-listen"):
-        return [1, "rt_b_unix_listen", "rt_clo_unix_listen"]
-    elif al_equal(name, "unix-accept"):
-        return [1, "rt_b_unix_accept", "rt_clo_unix_accept"]
-    elif al_equal(name, "unix-connect"):
-        return [1, "rt_b_unix_connect", "rt_clo_unix_connect"]
-    elif al_equal(name, "unix-read-line"):
-        return [1, "rt_b_unix_read_line", "rt_clo_unix_read_line"]
-    elif al_equal(name, "unix-read-line-bounded"):
-        return [3, "rt_b_unix_read_line_bounded", "rt_clo_unix_read_line_bounded"]
-    elif al_equal(name, "unix-write"):
-        return [2, "rt_b_unix_write", "rt_clo_unix_write"]
-    elif al_equal(name, "unix-write-bounded"):
-        return [3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"]
-    elif al_equal(name, "unix-close"):
-        return [1, "rt_b_unix_close", "rt_clo_unix_close"]
-    elif al_equal(name, "uring-probe"):
-        return [0, "rt_b_uring_probe", "rt_clo_uring_probe"]
-    elif al_equal(name, "uring-batch-pwrite-sync"):
-        return [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
-    elif al_equal(name, "uring-batch-pread-u8"):
-        return [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
-    elif al_equal(name, "uring-open"):
-        return [1, "rt_b_uring_open", "rt_clo_uring_open"]
-    elif al_equal(name, "uring-close"):
-        return [1, "rt_b_uring_close", "rt_clo_uring_close"]
-    elif al_equal(name, "uring-ring-pwrite-sync"):
-        return [5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"]
-    elif al_equal(name, "uring-ring-pread-u8"):
-        return [4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"]
-    else:
-        return xa_builtin_info_u8(name)
+    return al_or(
+        xa_bi_tbl(name, " unix-listen:1 unix-accept:1 unix-connect:1 unix-read-line:1 unix-read-line-bounded:3 unix-write:2 unix-write-bounded:3 unix-close:1 uring-probe:0 uring-batch-pwrite-sync:4 uring-batch-pread-u8:3 uring-open:1 uring-close:1 uring-ring-pwrite-sync:5 uring-ring-pread-u8:4 "),
+        lambda: xa_builtin_info_u8(name)
+    )
 
 # Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.
 def xa_builtin_info_under(name):
-    if al_equal(name, "__xa_recv_stash_take"):
-        return [0, "rt_b_recv_stash_take", "rt_clo_recv_stash_take"]
-    elif al_equal(name, "__xa_recv_stash_put"):
-        return [1, "rt_b_recv_stash_put", "rt_clo_recv_stash_put"]
-    elif al_equal(name, "__xa_recv_deadline"):
-        return [1, "rt_b_recv_deadline", "rt_clo_recv_deadline"]
-    elif al_equal(name, "__xa_recv_mbox_raw"):
-        return [1, "rt_b_recv_mbox_raw", "rt_clo_recv_mbox_raw"]
-    elif al_equal(name, "__xa_par_run"):
-        return [1, "rt_b_par_run", "rt_clo_par_run"]
-    elif al_equal(name, "__xa_par_vec"):
-        return [-1, "rt_b_vec", "rt_clo_vec"]
-    elif al_equal(name, "__xa_par_ref"):
-        return [2, "rt_b_vec_ref", "rt_clo_vec_ref"]
-    elif al_equal(name, "__xa_future"):
-        return [1, "rt_b_future", "rt_clo_future"]
-    else:
-        return None
+    return xa_bi_tbl(name, " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future ")
 
 # First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 def xa_builtin_info(name):

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2289,15 +2289,59 @@ fn xa_ffi_cstr_mir_reach(wl: Val, bm: Val, nxt: Val, lm: Val, cl_map: Val, bail_
     }
 }
 
-/// Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+/// Check whether a non-entry MIR block unconditionally jumps to a label already marked in `bm` (after optional cold stack-chk/frame setup).
 // local
-fn xa_ffi_cstr_mark_bail_blks(blks: Val, entry: Val, bm: Val) -> Val {
+fn xa_ffi_cstr_mir_jmp_bail_p(xs: Val, bm: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&(xa_be_x64_leaf_stack_chk_p(xs))) {
+        xa_ffi_cstr_mir_jmp_bail_p(tail(tail(tail(xs))), bm)
+    } else if (!pairp(head(xs))) {
+        None
+    } else {
+        let op = head(head(xs));
+        if ((op == 7) || (op == 8)) {
+            (!((bm.get(nth(1, head(xs)))).is_none()))
+        } else if ((op == 5) || (op == 6) || (op == 9) || (op == 21)) {
+            None
+        } else {
+            xa_ffi_cstr_mir_jmp_bail_p(tail(xs), bm)
+        }
+    }
+}
+
+/// Mark every non-entry MIR block that unconditionally executes or jumps to a cold bailout block (2-pass).
+// local
+fn xa_ffi_cstr_mark_bail_blks_pass2(blks: Val, entry: Val, bm: Val) -> Val {
     if blks.is_none() {
         bm
     } else {
         let b = head(blks);
         let lbl = head(b);
-        xa_ffi_cstr_mark_bail_blks(tail(blks), entry, if ((!(lbl == entry)) && al_truthy(&(xa_ffi_cstr_mir_bail_blk_p(tail(b))))) {
+        xa_ffi_cstr_mark_bail_blks_pass2(tail(blks), entry, if ((!(lbl == entry)) &&
+                (!al_truthy(&(bm.get(lbl)))) &&
+                al_truthy(&(xa_ffi_cstr_mir_jmp_bail_p(tail(b), bm)))) {
+            map_put(bm, lbl, true)
+        } else {
+            bm
+        })
+    }
+}
+
+/// Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+// local
+fn xa_ffi_cstr_mark_bail_blks(blks: Val, entry: Val, bm: Val) -> Val {
+    xa_ffi_cstr_mark_bail_blks_pass2(blks, entry, xa_ffi_cstr_mark_bail_blks_p1(blks, entry, bm))
+}
+
+// local
+fn xa_ffi_cstr_mark_bail_blks_p1(blks: Val, entry: Val, bm: Val) -> Val {
+    if blks.is_none() {
+        bm
+    } else {
+        let b = head(blks);
+        let lbl = head(b);
+        xa_ffi_cstr_mark_bail_blks_p1(tail(blks), entry, if ((!(lbl == entry)) && al_truthy(&(xa_ffi_cstr_mir_bail_blk_p(tail(b))))) {
             map_put(bm, lbl, true)
         } else {
             bm
@@ -2321,7 +2365,7 @@ fn xa_ffi_cstr_emit_byte_ld(dst: Val, base: Val, idx: Val, disp: Val, only_bor: 
         };
         if (!al_truthy(&(r11_ok))) {
             sym("fail")
-        } else if al_truthy(&(only_bor)) {
+        } else if al_eq(only_bor, true) {
             cons(al_wrap((cnt + 1)), cons(ld, cons(vec![2, 11, base, 14], acc)))
         } else if (!(al_truthy(&(xa_ffi_cstr_flags_dead_p(rest, xa_be_x64_leaf_all_flags(), tails, HashMap::new()))))) {
             sym("fail")
@@ -2467,11 +2511,20 @@ fn xa_ffi_cstr_emit_insts(xs: Val, fall: Val, cfg: Val, cnt: Val, ub: Val, dead:
             } else {
                 sym("fail")
             }
+        } else if ((op == 70) && (nth(2, ins) == 320) && al_truthy(&(xa_ffi_cstr_reg_ok_p(nth(1, ins), allowed)))) {
+            xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(vec![4, nth(1, ins), 3], acc))
         } else if (op == 38) {
             let d = nth(1, ins);
             let b = nth(2, ins);
             let disp = nth(3, ins);
-            if (al_truthy(&(xa_ffi_cstr_reg_ok_p(d, allowed))) &&
+            if (al_eq(only_bor, sym("raw")) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(d, allowed))) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(b, allowed))) &&
+                numberp(disp) &&
+                ((disp == 0) || (disp >= 14))) {
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
+            } else if ((!(al_eq(only_bor, sym("raw")))) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(d, allowed))) &&
                 al_truthy(&(xa_ffi_cstr_reg_ok_p(b, allowed))) &&
                 (!(b == 11)) &&
                 numberp(disp) &&
@@ -2490,7 +2543,15 @@ fn xa_ffi_cstr_emit_insts(xs: Val, fall: Val, cfg: Val, cnt: Val, ub: Val, dead:
             let b = nth(2, ins);
             let ix = nth(3, ins);
             let disp = (if pairp(tail(tail(tail(tail(ins))))) { nth(4, ins) } else { 0 });
-            if (al_truthy(&(xa_ffi_cstr_reg_ok_p(d, allowed))) &&
+            if (al_eq(only_bor, sym("raw")) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(d, allowed))) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(b, allowed))) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(ix, allowed))) &&
+                numberp(disp) &&
+                ((disp == 0) || (disp >= 14))) {
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
+            } else if ((!(al_eq(only_bor, sym("raw")))) &&
+                al_truthy(&(xa_ffi_cstr_reg_ok_p(d, allowed))) &&
                 al_truthy(&(xa_ffi_cstr_reg_ok_p(b, allowed))) &&
                 al_truthy(&(xa_ffi_cstr_reg_ok_p(ix, allowed))) &&
                 (!(b == 11)) &&
@@ -2623,7 +2684,7 @@ pub fn xa_ffi_cstr_clone_one(hlbl: Val, u_ir: Val, cl_map: Val, only_bor: Val, c
             None
         };
         let pro_ir = (if al_truthy(&(drop_fr)) { None } else { pro_ir0 });
-        let hoist = if (al_truthy(&(only_bor)) && (!(al_eq(seen, sym("fail"))))) {
+        let hoist = if (al_eq(only_bor, true) && (!(al_eq(seen, sym("fail"))))) {
             xa_ffi_cstr_find_hoist(vec![7, 6, 2, 1, 8, 9], tail(head(blks0)), blks0, seen, bail_bm, hlbl, lm)
         } else {
             None

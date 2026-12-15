@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2422,7 +2422,67 @@ fn xat_irvp_first_missing(ks: Val, have: Val) -> Val {
     }
 }
 
-/// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+/// Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+// local
+fn xat_irvp_bi_stem(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        string_join(reverse(acc), "")
+    } else {
+        let c = al_at(s, i);
+        if ((c == 45) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 62)) {
+            xat_irvp_bi_stem(s, al_wrap((i + 2)), n, cons("_to_", acc))
+        } else if (c == 45) {
+            xat_irvp_bi_stem(s, al_wrap((i + 1)), n, cons("_", acc))
+        } else if (c == 33) {
+            xat_irvp_bi_stem(s, al_wrap((i + 1)), n, acc)
+        } else if (c == 63) {
+            xat_irvp_bi_stem(s, al_wrap((i + 1)), n, cons("_p", acc))
+        } else {
+            xat_irvp_bi_stem(s, al_wrap((i + 1)), n, cons((&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        }
+    }
+}
+
+/// Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+// local
+fn xat_irvp_bi_tbl_pairs(tbl: Val, pos: Val, acc: Val) -> Val {
+    let n = tbl.len();
+    let sp = string_find(tbl, " ", pos);
+    if (pos >= n) {
+        acc
+    } else if (sp == pos) {
+        xat_irvp_bi_tbl_pairs(tbl, al_wrap((pos + 1)), acc)
+    } else {
+        let end = (if (sp < 0) { n } else { sp });
+        let c1 = string_find(tbl, ":", pos);
+        if ((c1 < 0) || (c1 >= end)) {
+            xat_irvp_bi_tbl_pairs(tbl, al_wrap((end + 1)), acc)
+        } else {
+            let nm = (&tbl[pos..c1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let c2 = string_find(tbl, ":", al_wrap((c1 + 1)));
+            let clo = if ((c2 < 0) || (c2 >= end)) {
+                concat("rt_clo_", xat_irvp_bi_stem(nm, 0, nm.len(), None))
+            } else {
+                {
+                    let c3 = string_find(tbl, ":", al_wrap((c2 + 1)));
+                    if ((c3 < 0) || (c3 >= end)) {
+                        concat("rt_clo_", (&tbl[al_wrap((c2 + 1))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                    } else {
+                        (&tbl[al_wrap((c3 + 1))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    }
+                }
+            };
+            xat_irvp_bi_tbl_pairs(tbl, al_wrap((end + 1)), if ((clo.len() > 7) &&
+                    ((&clo[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")) {
+                cons(cons(nm, clo), acc)
+            } else {
+                acc
+            })
+        }
+    }
+}
+
+/// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`.
 // local
 fn xat_irvp_bi_pairs(todo: Val, acc: Val) -> Val {
     if todo.is_none() {
@@ -2432,6 +2492,8 @@ fn xat_irvp_bi_pairs(todo: Val, acc: Val) -> Val {
         let r = tail(todo);
         if (!pairp(x)) {
             xat_irvp_bi_pairs(r, acc)
+        } else if (al_eq(head(x), sym("xa-bi-tbl")) && (xat_list_len(x) == 3) && stringp(nth(2, x))) {
+            xat_irvp_bi_pairs(r, xat_irvp_bi_tbl_pairs(nth(2, x), 0, acc))
         } else {
             let hit = if pairp(head(x)) {
                 if pairp(tail(x)) {

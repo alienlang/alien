@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 199 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2841,7 +2841,7 @@ pub fn xa_ffi_collect_callbacks(cmod: Val) -> Val {
     xa_ffi_cb_descs_frozen(head(xa_ffi_collect_callbacks_full(cmod)), None)
 }
 
-/// Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil.
+/// Map a whitelisted read-only string or shallow borrowed-pointer FFI runtime builtin to its `no-tc` helper, or nil.
 pub fn xa_ffi_cstr_rt_map(nm: Val) -> Val {
     if (nm == "rt_b_string_find") {
         "rt_lib_cstr_find"
@@ -2857,12 +2857,28 @@ pub fn xa_ffi_cstr_rt_map(nm: Val) -> Val {
         "rt_lib_cstr_find_json_special"
     } else if (nm == "rt_b_bytes_find_html_special") {
         "rt_lib_cstr_find_html_special"
+    } else if (nm == "rt_ffi_find_byte") {
+        "rt_lib_ffi_find_byte"
+    } else if (nm == "rt_ffi_crc32c") {
+        "rt_lib_ffi_crc32c"
+    } else if (nm == "rt_ffi_memeq") {
+        "rt_lib_ffi_memeq"
+    } else if (nm == "rt_ffi_memcpy") {
+        "rt_lib_ffi_memcpy"
+    } else if (nm == "rt_ffi_memset") {
+        "rt_lib_ffi_memset"
     } else {
         None
     }
 }
 
-/// Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean).
+/// Report whether runtime routine `nm` mutates foreign memory (admitted only when no bailout can follow it).
+// local
+fn xa_ffi_cstr_rt_mut_p(nm: Val) -> Val {
+    ((nm == "rt_ffi_memcpy") || (nm == "rt_ffi_memset"))
+}
+
+/// Report whether a whitelisted `rt_*` builtin always returns a tagged fixnum (not a boolean).
 pub fn xa_ffi_cstr_rt_fix_p(nm: Val) -> Val {
     xa_be_x64_leaf_in_p(
         nm,
@@ -2872,7 +2888,11 @@ pub fn xa_ffi_cstr_rt_fix_p(nm: Val) -> Val {
             "rt_b_bytes_find_byte_in",
             "rt_b_bytes_skip_ws",
             "rt_b_bytes_find_json_special",
-            "rt_b_bytes_find_html_special"
+            "rt_b_bytes_find_html_special",
+            "rt_ffi_find_byte",
+            "rt_ffi_crc32c",
+            "rt_ffi_memcpy",
+            "rt_ffi_memset"
         ]
     )
 }
@@ -2894,6 +2914,8 @@ pub fn xa_ffi_cstr_rt_bail_p(nm: Val) -> Val {
                         "rt_sb_stack_err",
                         "rt_b_char_code_at",
                         "rt_b_string_length",
+                        "rt_ffi_read_u8",
+                        "rt_ffi_sb_cap_val",
                         "rt_add2",
                         "rt_sub2",
                         "rt_mul2",
@@ -2966,9 +2988,9 @@ fn xa_ffi_cstr_air_op_ok_p(op: Val) -> Val {
     )
 }
 
-/// Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
+/// Classify a string or raw borrowed-pointer `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil.
 // local
-fn xa_ffi_cstr_load_check(op: Val, args: Val) -> Val {
+fn xa_ffi_cstr_load_check(op: Val, args: Val, raw_ok_p: Val) -> Val {
     let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
     let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)).to_string() } else { "" });
     let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
@@ -2980,6 +3002,8 @@ fn xa_ffi_cstr_load_check(op: Val, args: Val) -> Val {
             cons(sym("len"), b)
         } else if ((mty == "i8") && numberp(d) && (d >= 14) && (!xa_ffi_cstr_op_var(b).is_none())) {
             cons(sym("byte"), b)
+        } else if (al_truthy(&(raw_ok_p)) && (mty == "i8") && (d == 0) && (!xa_ffi_cstr_op_var(b).is_none())) {
+            cons(sym("raw-byte"), None)
         } else {
             None
         }
@@ -2989,6 +3013,12 @@ fn xa_ffi_cstr_load_check(op: Val, args: Val) -> Val {
         let d = xa_ffi_cstr_op_immi(nth(3, rem));
         if ((mty == "i8") && (sc == 1) && numberp(d) && (d >= 14) && (!xa_ffi_cstr_op_var(b).is_none())) {
             cons(sym("bytex"), b)
+        } else if (al_truthy(&(raw_ok_p)) &&
+            (mty == "i8") &&
+            (sc == 1) &&
+            (d == 0) &&
+            (!xa_ffi_cstr_op_var(b).is_none())) {
+            cons(sym("raw-bytex"), None)
         } else {
             None
         }
@@ -2997,10 +3027,20 @@ fn xa_ffi_cstr_load_check(op: Val, args: Val) -> Val {
     }
 }
 
-/// Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
-/// `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
+/// Report whether `op` is a pure non-bailing, non-overflow, non-memory scalar op safe after a mutating FFI helper.
 // local
-fn xa_ffi_cstr_add_inst_rules(op: Val, args: Val, facts: Val, d0: Val, fn_lbl_map: Val, idx: Val, st: Val) -> Val {
+fn xa_ffi_cstr_post_mut_op_p(op: Val) -> Val {
+    if al_truthy(&(xa_be_x64_leaf_air_op_ok_p(op))) {
+        (!(al_truthy(&(xa_be_x64_leaf_in_p(op, vec!["l.add.ovf", "l.sub.ovf", "l.mul.ovf"])))))
+    } else {
+        None
+    }
+}
+
+/// Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
+/// `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail saw-mut)`.
+// local
+fn xa_ffi_cstr_add_inst_rules(op: Val, args: Val, facts: Val, d0: Val, fn_lbl_map: Val, idx: Val, raw_ok_p: Val, mut_ok_p: Val, st: Val) -> Val {
     let defs = nth(0, st);
     let fr = nth(1, st);
     let sr = nth(2, st);
@@ -3009,46 +3049,70 @@ fn xa_ffi_cstr_add_inst_rules(op: Val, args: Val, facts: Val, d0: Val, fn_lbl_ma
     let lbs = nth(5, st);
     let ucs = nth(6, st);
     let hb = nth(7, st);
+    let smut = nth(8, st);
     let a0 = (if pairp(args) { head(args) } else { None });
-    if (op == "h.const") {
+    if (al_truthy(&(smut)) && (!((op == "h.const") || al_truthy(&(xa_ffi_cstr_post_mut_op_p(op)))))) {
+        sym("fail")
+    } else if (op == "h.const") {
         if (pairp(a0) &&
             (al_eq(head(a0), sym("imm-i")) ||
                 al_eq(head(a0), sym("imm-nil")) ||
                 al_eq(head(a0), sym("imm-t")))) {
-            vec![defs, xa_be_x64_leaf_inst_rule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb]
+            vec![defs, xa_be_x64_leaf_inst_rule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb, smut]
         } else if (pairp(a0) &&
             al_eq(head(a0), sym("imm-data")) &&
             al_truthy(&(xa_ffi_cstr_facts_str_p(facts))) &&
             (!d0.is_none())) {
-            vec![defs, fr, cons(cons(d0, None), sr), br, true, lbs, ucs, hb]
+            vec![defs, fr, cons(cons(d0, None), sr), br, true, lbs, ucs, hb, smut]
         } else {
             sym("fail")
         }
-    } else if al_truthy(&(xa_ffi_cstr_air_op_ok_p(op))) {
+    } else if ((op == "l.tc.load") &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        (xa_ffi_cstr_op_sym(nth(1, args)) == "sandbox")) {
+        vec![defs, fr, sr, br, lit, lbs, ucs, hb, smut]
+    } else if (al_truthy(&(xa_ffi_cstr_air_op_ok_p(op))) ||
+        (al_truthy(&(raw_ok_p)) && (op == "l.i64.to.ptr"))) {
         let fr1 = xa_be_x64_leaf_inst_rule(op, args, d0, fr);
         let sr1 = (if d0.is_none() { sr } else { (if ((op == "h.refine") && pairp(a0)) { cons(cons(d0, vec![a0]), sr) } else { (if ((op == "l.select") && (xa_list_len(args) == 3)) { cons(cons(d0, tail(args)), sr) } else { sr }) }) });
         let br1 = (if d0.is_none() { br } else { (if ((op == "h.refine") && pairp(a0)) { cons(cons(d0, vec![a0]), br) } else { (if ((op == "l.select") && (xa_list_len(args) == 3)) { cons(cons(d0, tail(args)), br) } else { br }) }) });
-        vec![defs, fr1, sr1, br1, lit, lbs, ucs, hb]
+        vec![defs, fr1, sr1, br1, lit, lbs, ucs, hb, smut]
     } else if ((op == "l.load") || (op == "l.load.zext") || (op == "l.loadx") || (op == "l.loadx.zext")) {
-        let lc = xa_ffi_cstr_load_check(op, args);
+        let lc = xa_ffi_cstr_load_check(op, args, raw_ok_p);
         if lc.is_none() {
             sym("fail")
         } else {
-            vec![defs, fr, sr, br, lit, cons(tail(lc), lbs), ucs, hb]
+            vec![
+                defs,
+                fr,
+                sr,
+                br,
+                lit,
+                (if tail(lc).is_none() { lbs } else { cons(tail(lc), lbs) }),
+                ucs,
+                hb,
+                smut
+            ]
         }
     } else if (op == "call.rt") {
         let rt = xa_ffi_cstr_op_sym(a0);
         if rt.is_none() {
             sym("fail")
         } else if (!xa_ffi_cstr_rt_map(rt).is_none()) {
-            let fr1 = if ((!d0.is_none()) && al_truthy(&(xa_ffi_cstr_rt_fix_p(rt)))) {
-                cons(cons(d0, None), fr)
+            let is_mut = xa_ffi_cstr_rt_mut_p(rt);
+            if (al_truthy(&(is_mut)) && ((!al_truthy(&(mut_ok_p))) || al_truthy(&(smut)))) {
+                sym("fail")
             } else {
-                fr
-            };
-            vec![defs, fr1, sr, br, lit, lbs, ucs, hb]
+                let fr1 = if ((!d0.is_none()) && al_truthy(&(xa_ffi_cstr_rt_fix_p(rt)))) {
+                    cons(cons(d0, None), fr)
+                } else {
+                    fr
+                };
+                vec![defs, fr1, sr, br, lit, lbs, ucs, hb, (if al_truthy(&(smut)) { smut } else { is_mut })]
+            }
         } else if al_truthy(&(xa_ffi_cstr_rt_bail_p(rt))) {
-            vec![defs, fr, sr, br, lit, lbs, ucs, true]
+            vec![defs, fr, sr, br, lit, lbs, ucs, true, smut]
         } else {
             sym("fail")
         }
@@ -3061,7 +3125,7 @@ fn xa_ffi_cstr_add_inst_rules(op: Val, args: Val, facts: Val, d0: Val, fn_lbl_ma
             sym("fail")
         } else {
             let fr1 = (if d0.is_none() { fr } else { cons(cons(d0, vec![vec![sym("fn-ret"), clbl]]), fr) });
-            vec![defs, fr1, sr, br, lit, lbs, cons(vec![clbl, cargs, d0, None], ucs), hb]
+            vec![defs, fr1, sr, br, lit, lbs, cons(vec![clbl, cargs, d0, None], ucs), hb, smut]
         }
     } else {
         sym("fail")
@@ -3070,7 +3134,7 @@ fn xa_ffi_cstr_add_inst_rules(op: Val, args: Val, facts: Val, d0: Val, fn_lbl_ma
 
 /// Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`.
 // local
-fn xa_ffi_cstr_scan_insts(insts: Val, i: Val, n: Val, fn_lbl_map: Val, idx: Val, st: Val) -> Val {
+fn xa_ffi_cstr_scan_insts(insts: Val, i: Val, n: Val, fn_lbl_map: Val, idx: Val, raw_ok_p: Val, mut_ok_p: Val, st: Val) -> Val {
     if (i >= n) {
         st
     } else {
@@ -3084,21 +3148,31 @@ fn xa_ffi_cstr_scan_insts(insts: Val, i: Val, n: Val, fn_lbl_map: Val, idx: Val,
             sym("fail")
         } else {
             let d0 = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
-            let st1 = vec![ndefs, nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st)];
-            let st2 = xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, st1);
+            let st1 = vec![
+                ndefs,
+                nth(1, st),
+                nth(2, st),
+                nth(3, st),
+                nth(4, st),
+                nth(5, st),
+                nth(6, st),
+                nth(7, st),
+                nth(8, st)
+            ];
+            let st2 = xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, raw_ok_p, mut_ok_p, st1);
             if al_eq(st2, sym("fail")) {
                 sym("fail")
             } else {
-                xa_ffi_cstr_scan_insts(insts, al_wrap((i + 1)), n, fn_lbl_map, idx, st2)
+                xa_ffi_cstr_scan_insts(insts, al_wrap((i + 1)), n, fn_lbl_map, idx, raw_ok_p, mut_ok_p, st2)
             }
         }
     }
 }
 
 /// Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
-/// `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
+/// `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks has-mut)`.
 // local
-fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val, idx: Val, acc: Val) -> Val {
+fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val, idx: Val, raw_ok_p: Val, mut_ok_p: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -3113,7 +3187,7 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
         let bst = if (al_truthy(&(dup)) || al_eq(defs1, sym("fail"))) {
             sym("fail")
         } else {
-            xa_ffi_cstr_scan_insts(insts, 0, xa_air_v_ninsts(insts), fn_lbl_map, idx, vec![defs1, nth(1, acc), nth(2, acc), nth(3, acc), nth(4, acc), None, None, None])
+            xa_ffi_cstr_scan_insts(insts, 0, xa_air_v_ninsts(insts), fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![defs1, nth(1, acc), nth(2, acc), nth(3, acc), nth(4, acc), None, None, None, None])
         };
         let tm = xa_air_blk_term(blk);
         let top = xa_air_term_op(tm);
@@ -3122,6 +3196,8 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
             sym("fail")
         } else {
             let hb = nth(7, bst);
+            let smut = nth(8, bst);
+            let hmut = al_or(nth(12, acc), || smut);
             let is_trap = ((top == "trap") || (top == "unreachable"));
             let is_bail = (if al_truthy(&(hb)) { hb } else { is_trap });
             let bpm = (if (b == 0) { bpm0 } else { map_put(bpm0, bname, bnames) });
@@ -3133,8 +3209,10 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
             let rets = nth(8, acc);
             if ((b == 0) && al_truthy(&(is_bail))) {
                 sym("fail")
+            } else if (al_truthy(&(smut)) && (al_truthy(&(is_bail)) || (!(top == "ret")))) {
+                sym("fail")
             } else if al_truthy(&(is_bail)) {
-                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
+                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -3146,10 +3224,11 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                     rets,
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             } else if ((top == "ret") && (xa_list_len(targs) == 1)) {
-                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
+                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -3161,13 +3240,14 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                     cons(head(targs), rets),
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             } else if ((top == "jump") &&
                 (xa_list_len(targs) == 1) &&
                 al_truthy(&(xa_be_x64_leaf_bref_p(head(targs)))) &&
                 (!(nth(1, head(targs)) == entry))) {
-                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
+                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -3179,7 +3259,8 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                     rets,
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             } else if ((top == "br") &&
                 (xa_list_len(targs) == 3) &&
@@ -3187,7 +3268,7 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                 al_truthy(&(xa_be_x64_leaf_bref_p(nth(2, targs)))) &&
                 (!(nth(1, nth(1, targs)) == entry)) &&
                 (!(nth(1, nth(2, targs)) == entry))) {
-                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
+                xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -3202,33 +3283,40 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                     rets,
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             } else if ((top == "tailcall.rt") && pairp(targs)) {
                 let rt = xa_ffi_cstr_op_sym(head(targs));
                 if rt.is_none() {
                     sym("fail")
                 } else if (!xa_ffi_cstr_rt_map(rt).is_none()) {
-                    let rets1 = (if al_truthy(&(xa_ffi_cstr_rt_fix_p(rt))) { rets } else { cons(vec![sym("non-fix")], rets) });
-                    xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
-                        nth(0, bst),
-                        nth(1, bst),
-                        nth(2, bst),
-                        nth(3, bst),
-                        nth(4, bst),
-                        lbs,
-                        ucs,
-                        edges,
-                        rets1,
-                        bpm,
-                        pns,
-                        bblks
-                    ])
+                    let is_mut = xa_ffi_cstr_rt_mut_p(rt);
+                    if (al_truthy(&(is_mut)) && (!al_truthy(&(mut_ok_p)))) {
+                        sym("fail")
+                    } else {
+                        let rets1 = (if al_truthy(&(xa_ffi_cstr_rt_fix_p(rt))) { rets } else { cons(vec![sym("non-fix")], rets) });
+                        xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
+                            nth(0, bst),
+                            nth(1, bst),
+                            nth(2, bst),
+                            nth(3, bst),
+                            nth(4, bst),
+                            lbs,
+                            ucs,
+                            edges,
+                            rets1,
+                            bpm,
+                            pns,
+                            bblks,
+                            (if al_truthy(&(hmut)) { hmut } else { is_mut })
+                        ])
+                    }
                 } else if al_truthy(&(xa_ffi_cstr_rt_bail_p(rt))) {
                     if (b == 0) {
                         sym("fail")
                     } else {
-                        xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
+                        xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
                             nth(0, bst),
                             nth(1, bst),
                             nth(2, bst),
@@ -3240,7 +3328,8 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                             rets,
                             bpm,
                             pns,
-                            map_put(nth(11, acc), bname, true)
+                            map_put(nth(11, acc), bname, true),
+                            hmut
                         ])
                     }
                 } else {
@@ -3254,7 +3343,7 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                 if (hit.is_none() || (!(xa_list_len(cargs) == xa_list_len(xa_air_fn_params(head(hit)))))) {
                     sym("fail")
                 } else {
-                    xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, vec![
+                    xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
                         nth(0, bst),
                         nth(1, bst),
                         nth(2, bst),
@@ -3266,7 +3355,8 @@ fn xa_ffi_cstr_scan_blks(blks: Val, b: Val, nb: Val, entry: Val, fn_lbl_map: Val
                         cons(vec![sym("fn-ret"), clbl], rets),
                         bpm,
                         pns,
-                        bblks
+                        bblks,
+                        hmut
                     ])
                 }
             } else {
@@ -3523,7 +3613,7 @@ fn xa_ffi_cstr_args_mask(args: Val, m: Val, acc: Val) -> Val {
     }
 }
 
-/// Build initial `(list bs-mask str-mask fix-mask)` for root export `params`.
+/// Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed).
 // local
 fn xa_ffi_cstr_root_masks(params: Val, bacc: Val, facc: Val) -> Val {
     if params.is_none() {
@@ -3531,7 +3621,7 @@ fn xa_ffi_cstr_root_masks(params: Val, bacc: Val, facc: Val) -> Val {
         vec![bm, bm, reverse(facc)]
     } else {
         let fty = xa_be_x64_param_fty(head(params));
-        xa_ffi_cstr_root_masks(tail(params), cons((fty == "c-str"), bacc), cons(xa_be_x64_leaf_int_fty_p(fty), facc))
+        xa_ffi_cstr_root_masks(tail(params), cons(((fty == "c-str") || (fty == "c-bytes")), bacc), cons(xa_be_x64_leaf_int_fty_p(fty), facc))
     }
 }
 
@@ -3552,9 +3642,9 @@ fn xa_ffi_cstr_merge_mask(a: Val, b: Val, or_p: Val, acc: Val) -> Val {
     }
 }
 
-/// Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`.
+/// Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc has-mut)` or `'fail`.
 // local
-fn xa_ffi_cstr_verify_one(fn_: Val, bs_mask: Val, str_mask: Val, fix_mask: Val, fn_lbl_map: Val, idx: Val) -> Val {
+fn xa_ffi_cstr_verify_one(fn_: Val, bs_mask: Val, str_mask: Val, fix_mask: Val, fn_lbl_map: Val, idx: Val, raw_ok_p: Val, mut_ok_p: Val) -> Val {
     let fps = xa_air_fn_params(fn_);
     let rets = xa_air_fn_rets(fn_);
     let blks = xa_air_fn_blocks(fn_);
@@ -3569,7 +3659,7 @@ fn xa_ffi_cstr_verify_one(fn_: Val, bs_mask: Val, str_mask: Val, fix_mask: Val, 
             (!(xa_be_x64_leaf_names(xa_air_blk_params(b0), None) == xa_be_x64_leaf_names(fps, None)))) {
         sym("fail")
     } else {
-        xa_ffi_cstr_scan_blks(blks, 0, nb, xa_air_blk_name(b0), fn_lbl_map, idx, vec![
+        xa_ffi_cstr_scan_blks(blks, 0, nb, xa_air_blk_name(b0), fn_lbl_map, idx, raw_ok_p, mut_ok_p, vec![
             defs0,
             xa_ffi_cstr_mask_rules(fps, fix_mask, None),
             xa_ffi_cstr_mask_rules(fps, str_mask, None),
@@ -3581,7 +3671,8 @@ fn xa_ffi_cstr_verify_one(fn_: Val, bs_mask: Val, str_mask: Val, fix_mask: Val, 
             None,
             HashMap::new(),
             None,
-            HashMap::new()
+            HashMap::new(),
+            None
         ])
     };
     let srcs = if al_eq(st, sym("fail")) {
@@ -3639,7 +3730,7 @@ fn xa_ffi_cstr_verify_one(fn_: Val, bs_mask: Val, str_mask: Val, fix_mask: Val, 
         if (!(al_truthy(&(xa_ffi_cstr_check_blks_uses(blks, 0, nb, bblks, bsm, head(p2), tail(p2)))))) {
             sym("fail")
         } else {
-            vec![fr, nth(8, st), nth(4, st), nth(6, st), bsm, sm, fm_local]
+            vec![fr, nth(8, st), nth(4, st), nth(6, st), bsm, sm, fm_local, nth(12, st)]
         }
     }
 }
@@ -3810,11 +3901,11 @@ fn xa_ffi_cstr_cg_acyclic_p(order: Val, cg: Val) -> Val {
     }
 }
 
-/// Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil.
+/// Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg has-mut)` or nil.
 // local
-fn xa_ffi_cstr_verify_closure_wl(wl: Val, fn_lbl_map: Val, idx: Val, masks: Val, summaries: Val, order: Val, has_lit: Val, cg: Val, fuel: Val) -> Val {
+fn xa_ffi_cstr_verify_closure_wl(wl: Val, fn_lbl_map: Val, idx: Val, masks: Val, summaries: Val, order: Val, has_lit: Val, cg: Val, raw_ok_p: Val, mut_ok_p: Val, has_mut: Val, fuel: Val) -> Val {
     if wl.is_none() {
-        vec![reverse(order), summaries, has_lit, cg]
+        vec![reverse(order), summaries, has_lit, cg, has_mut]
     } else if ((fuel <= 0) || (xa_list_len(order) > 16)) {
         None
     } else {
@@ -3824,22 +3915,32 @@ fn xa_ffi_cstr_verify_closure_wl(wl: Val, fn_lbl_map: Val, idx: Val, masks: Val,
         let res = if hit.is_none() {
             sym("fail")
         } else {
-            xa_ffi_cstr_verify_one(head(hit), nth(0, ms), nth(1, ms), nth(2, ms), fn_lbl_map, idx)
+            xa_ffi_cstr_verify_one(head(hit), nth(0, ms), nth(1, ms), nth(2, ms), fn_lbl_map, idx, raw_ok_p, mut_ok_p)
         };
         if al_eq(res, sym("fail")) {
             None
         } else {
             let enq = xa_ffi_cstr_enq_calls(nth(3, res), nth(4, res), nth(5, res), nth(6, res), masks, tail(wl), order);
             let lit1 = (if al_truthy(&(has_lit)) { has_lit } else { nth(2, res) });
-            xa_ffi_cstr_verify_closure_wl(nth(1, enq), fn_lbl_map, idx, nth(0, enq), map_put(summaries, lbl, vec![nth(0, res), nth(1, res)]), nth(2, enq), lit1, map_put(cg, lbl, nth(3, res)), al_wrap((fuel - 1)))
+            let mut1 = (if al_truthy(&(has_mut)) { has_mut } else { nth(7, res) });
+            xa_ffi_cstr_verify_closure_wl(nth(1, enq), fn_lbl_map, idx, nth(0, enq), map_put(summaries, lbl, vec![nth(0, res), nth(1, res)]), nth(2, enq), lit1, map_put(cg, lbl, nth(3, res)), raw_ok_p, None, mut1, al_wrap((fuel - 1)))
         }
     }
+}
+
+/// Report whether `ret-ty` never bails on return conversion (required for mutating FFI helpers like `ffi-memcpy`).
+// local
+fn xa_ffi_cstr_ret_nobail_p(ret_ty: Val) -> Val {
+    ((ret_ty == "void") || ((ret_ty == "i64") || ((ret_ty == "int") || (ret_ty == "bool"))))
 }
 
 /// Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil.
 pub fn xa_ffi_cstr_air_closure_ok(flbl: Val, params: Val, ret_ty: Val, fn_lbl_map: Val, idx: Val) -> Val {
     let rm = xa_ffi_cstr_root_masks(params, None, None);
-    let r = xa_ffi_cstr_verify_closure_wl(vec![flbl], fn_lbl_map, idx, map_put(HashMap::new(), flbl, rm), HashMap::new(), vec![flbl], None, HashMap::new(), 64);
+    let has_bor = xa_be_x64_leaf_in_p(true, nth(0, rm));
+    let raw_ok_p = (!al_truthy(&(has_bor)));
+    let mut_ok_p = (if al_truthy(&(raw_ok_p)) { xa_ffi_cstr_ret_nobail_p(ret_ty) } else { None });
+    let r = xa_ffi_cstr_verify_closure_wl(vec![flbl], fn_lbl_map, idx, map_put(HashMap::new(), flbl, rm), HashMap::new(), vec![flbl], None, HashMap::new(), raw_ok_p, mut_ok_p, None, 64);
     if r.is_none() {
         None
     } else {
@@ -3847,8 +3948,11 @@ pub fn xa_ffi_cstr_air_closure_ok(flbl: Val, params: Val, ret_ty: Val, fn_lbl_ma
         let sums = nth(1, r);
         let has_lit = nth(2, r);
         let cg = nth(3, r);
+        let has_mut = nth(4, r);
         let rcalled = xa_ffi_cstr_cg_reaches_p(xa_ffi_cstr_uc_lbls(cg.get(flbl), None), flbl, cg, HashMap::new());
-        if (!(al_truthy(&(xa_ffi_cstr_cg_acyclic_p(order, cg))))) {
+        if (al_truthy(&(has_mut)) && ((!(xa_list_len(order) == 1)) || al_truthy(&(rcalled)))) {
+            None
+        } else if (!(al_truthy(&(xa_ffi_cstr_cg_acyclic_p(order, cg))))) {
             None
         } else if (!al_truthy(&(xa_ffi_cstr_ret_fix_p(ret_ty)))) {
             vec![order, has_lit, rcalled]

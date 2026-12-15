@@ -735,6 +735,8 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 272L)), 0L, "non_main"),
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 320L)), 0L, 3L),
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 504L)), 0L, "slim"),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73808L)), 0L, "slim"),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70136L)), 0L, 1L),
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70016L)), 0L, "nur"),
                     listOf(
                         "store",
