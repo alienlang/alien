@@ -294,8 +294,20 @@
   (def- forbidden-env-hdr-p ((lk str)) -> bool
     (or (strip-envelope-hdr-p lk) (equal lk "set-cookie") (equal lk "set-cookie2")))
 
+  ;; Lowercase every token nominated in Connection header values (RFC 9110 section 7.6.1).
+  (def- lower-tokens-loop ((ts (list str)) (acc (list str))) -> (list str)
+    (if (null ts)
+      acc
+      (lower-tokens-loop (cdr ts) (cons (wt/ascii-lower (car ts)) acc))))
+
+  ;; Collect lowercased header names nominated as hop-by-hop by Connection headers.
+  (def- conn-nominated-hdrs ((hs (list (pair str str)))) -> (list str)
+    (let ((vals (hc/header-values hs "connection")))
+      (if (null vals) nil (lower-tokens-loop (hc/comma-tokens vals) nil))))
+
   ;; Filter and validate headers for AWC1 storage using the exact decode rules (<= 64 headers, <= 8192 bytes).
-  (def- collect-env-hdrs ((hs (list (pair str str))) (cnt i64) (nb i64) (acc (list (pair str str))))
+  ;; Rejects Set-Cookie/Set-Cookie2 even when listed in Connection, and strips both static and Connection-nominated hop-by-hop headers.
+  (def- collect-env-hdrs ((hs (list (pair str str))) (conn-nom (list str)) (cnt i64) (nb i64) (acc (list (pair str str))))
       -> (? (list (pair str str)))
     (if (null hs)
       (reverse acc)
@@ -305,14 +317,15 @@
              (lk (wt/ascii-lower k)))
         (cond
           ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v))) nil)
-          ((strip-envelope-hdr-p lk) (collect-env-hdrs (cdr hs) cnt nb acc))
           ((or (equal lk "set-cookie") (equal lk "set-cookie2")) nil)
+          ((or (strip-envelope-hdr-p lk) (not (null (member lk conn-nom))))
+           (collect-env-hdrs (cdr hs) conn-nom cnt nb acc))
           (t
            (let ((ncnt (fx+ cnt 1))
                  (nnb (fx+ nb (fx+ (len k) (len v)))))
              (if (or (fx> ncnt 64) (fx> nnb 8192))
                nil
-               (collect-env-hdrs (cdr hs) ncnt nnb (cons h acc)))))))))
+               (collect-env-hdrs (cdr hs) conn-nom ncnt nnb (cons h acc)))))))))
 
   ;; Push unsigned 16-bit big-endian integer onto sb.
   (def- push-u16-be! ((sb !strbuf) (v i64)) -> !strbuf
@@ -358,8 +371,11 @@
                       (_ nil))))
       (if (or (not (wt/resp-status-final-p status)) (null pair-bf) (res/err-p (wt/validate-resp-headers resp)))
         nil
-        (let ((hdrs (collect-env-hdrs (wt/webresp-headers resp) 0 0 nil)))
-          (if (null hdrs)
+        (let* ((raw-hdrs (wt/webresp-headers resp))
+               (conn-nom (conn-nominated-hdrs raw-hdrs))
+               (hdrs (collect-env-hdrs raw-hdrs conn-nom 0 0 nil)))
+          (if (or (null hdrs)
+                  (res/err-p (wt/validate-resp-headers (wt/make-webresp status hdrs nil b (wt/webresp-raw-html-unsafe resp)))))
             nil
             (let* ((body (car pair-bf))
                    (total (fx+ 13 (fx+ (env-hdrs-wire-bytes hdrs 0) (len body)))))
@@ -459,24 +475,104 @@
           -1
           (parse-cc-secs s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
 
-  ;; Inspect Cache-Control tokens: returns (refused . eff-max-age-secs) where -1 means no max-age directive.
-  (def- scan-cc-tokens ((ts (list str)) (shared bool) (ma i64) (sma i64)) -> (pair bool i64)
-    (if (null ts)
-      (cons nil (if (and shared (fx>= sma 0)) sma ma))
-      (let* ((tok (car ts))
-             (eqp (bytes-find-byte tok 0 61))
-             (name (wt/ascii-lower (wt/trim-ows (if (fx< eqp 0) tok (sub tok 0 eqp)))))
-             (val (if (fx< eqp 0) "" (wt/trim-ows (sub tok (fx+ eqp 1) (len tok))))))
+  ;; True iff b is HTTP optional whitespace (SP or HTAB).
+  (def- cc-ows-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Advance past leading HTTP OWS in s[i..n).
+  (def- cc-skip-ows ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (cc-ows-p (byte s i))) (cc-skip-ows s (fx+ i 1) n) i))
+
+  ;; Scan an RFC 9110 quoted-string starting right after the opening '"' at s[i..n);
+  ;; returns (ok . (unescaped-val . next-pos-after-comma-or-end)), failing closed on bad escapes, EOF, or trailing junk.
+  (def- cc-read-quoted ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool (pair str i64))
+    (if (fx>= i n)
+      (cons nil (cons "" n))
+      (let ((b (byte s i)))
         (cond
-          ((or (equal name "no-store") (equal name "no-cache")) (cons t -1))
-          ((and shared (equal name "private")) (cons t -1))
-          ((equal name "max-age")
-           (let ((s (parse-cc-secs val 0 (len val) 0)))
-             (if (fx<= s 0) (cons t -1) (scan-cc-tokens (cdr ts) shared (if (or (fx< ma 0) (fx< s ma)) s ma) sma))))
-          ((and shared (equal name "s-maxage"))
-           (let ((s (parse-cc-secs val 0 (len val) 0)))
-             (if (fx<= s 0) (cons t -1) (scan-cc-tokens (cdr ts) shared ma (if (or (fx< sma 0) (fx< s sma)) s sma)))))
-          (t (scan-cc-tokens (cdr ts) shared ma sma))))))
+          ((fx= b 34)
+           (let ((j (cc-skip-ows s (fx+ i 1) n)))
+             (cond
+               ((fx>= j n) (cons t (cons (strbuf-to-str sb) n)))
+               ((fx= (byte s j) 44) (cons t (cons (strbuf-to-str sb) (fx+ j 1))))
+               (t (cons nil (cons "" n))))))
+          ((fx= b 92)
+           (if (fx>= (fx+ i 1) n)
+             (cons nil (cons "" n))
+             (let ((c (byte s (fx+ i 1))))
+               (if (or (fx= c 9) (and (fx>= c 32) (not (fx= c 127))))
+                 (cc-read-quoted s (fx+ i 2) n (strbuf-push-byte! sb c))
+                 (cons nil (cons "" n))))))
+          ((or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
+           (cc-read-quoted s (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t (cons nil (cons "" n)))))))
+
+  ;; Scan an unquoted Cache-Control directive token or value until ',' (44) or end; rejects stray '"'.
+  (def- cc-scan-unquoted ((s str) (i i64) (n i64) (stop-eq bool)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) -1)
+          ((fx= b 44) i)
+          ((and stop-eq (fx= b 61)) i)
+          (t (cc-scan-unquoted s (fx+ i 1) n stop-eq))))))
+
+  ;; Apply one parsed Cache-Control (name, val) directive to (shared, ma, sma); returns (refused . (ma . sma)).
+  (def- cc-apply-directive ((name str) (val str) (shared bool) (ma i64) (sma i64)) -> (pair bool (pair i64 i64))
+    (cond
+      ((or (equal name "no-store") (equal name "no-cache")) (cons t (cons -1 -1)))
+      ((and shared (equal name "private")) (cons t (cons -1 -1)))
+      ((equal name "max-age")
+       (let ((s (parse-cc-secs val 0 (len val) 0)))
+         (if (fx<= s 0) (cons t (cons -1 -1)) (cons nil (cons (if (or (fx< ma 0) (fx< s ma)) s ma) sma)))))
+      ((and shared (equal name "s-maxage"))
+       (let ((s (parse-cc-secs val 0 (len val) 0)))
+         (if (fx<= s 0) (cons t (cons -1 -1)) (cons nil (cons ma (if (or (fx< sma 0) (fx< s sma)) s sma))))))
+      (t (cons nil (cons ma sma)))))
+
+  ;; Parse and inspect one Cache-Control header line with quote-aware RFC 9111 section 5.2 splitting.
+  (def- scan-cc-line ((s str) (i i64) (n i64) (shared bool) (ma i64) (sma i64)) -> (pair bool (pair i64 i64))
+    (let ((p (cc-skip-ows s i n)))
+      (cond
+        ((fx>= p n) (cons nil (cons ma sma)))
+        ((fx= (byte s p) 44) (scan-cc-line s (fx+ p 1) n shared ma sma))
+        (t
+         (let ((k-end (cc-scan-unquoted s p n t)))
+           (if (fx< k-end 0)
+             (cons t (cons -1 -1))
+             (let ((name (wt/ascii-lower (wt/trim-ows (sub s p k-end)))))
+               (cond
+                 ((fx= (len name) 0) (cons t (cons -1 -1)))
+                 ((or (fx>= k-end n) (fx= (byte s k-end) 44))
+                  (let* ((st (cc-apply-directive name "" shared ma sma))
+                         (nxt (if (fx< k-end n) (fx+ k-end 1) n)))
+                    (if (car st) st (scan-cc-line s nxt n shared (car (cdr st)) (cdr (cdr st))))))
+                 (t
+                  (let ((vp (cc-skip-ows s (fx+ k-end 1) n)))
+                    (if (and (fx< vp n) (fx= (byte s vp) 34))
+                      (let ((qr (cc-read-quoted s (fx+ vp 1) n (strbuf-new 16))))
+                        (if (not (car qr))
+                          (cons t (cons -1 -1))
+                          (let ((st (cc-apply-directive name (car (cdr qr)) shared ma sma)))
+                            (if (car st) st (scan-cc-line s (cdr (cdr qr)) n shared (car (cdr st)) (cdr (cdr st)))))))
+                      (let ((v-end (cc-scan-unquoted s vp n nil)))
+                        (if (fx< v-end 0)
+                          (cons t (cons -1 -1))
+                          (let* ((val (wt/trim-ows (sub s vp v-end)))
+                                 (st (cc-apply-directive name val shared ma sma))
+                                 (nxt (if (fx< v-end n) (fx+ v-end 1) n)))
+                            (if (car st) st (scan-cc-line s nxt n shared (car (cdr st)) (cdr (cdr st))))))))))))))))))
+
+  ;; Inspect all Cache-Control header and trailer lines: returns (refused . eff-max-age-secs) where -1 means no max-age.
+  (def- scan-cc-lines ((ls (list str)) (shared bool) (ma i64) (sma i64)) -> (pair bool i64)
+    (if (null ls)
+      (cons nil (if (and shared (fx>= sma 0)) sma ma))
+      (let* ((line (car ls))
+             (st (scan-cc-line line 0 (len line) shared ma sma)))
+        (if (car st)
+          (cons t -1)
+          (scan-cc-lines (cdr ls) shared (car (cdr st)) (cdr (cdr st)))))))
 
   ;; Decide whether resp is admissible for plan and req; returns (envelope-bytes . ttl-ms) or nil.
   (def response-cache-admit ((plan ResponseCachePlan) (req wt/WebReq) (resp wt/WebResp)) -> (? (pair str i64))
@@ -485,9 +581,12 @@
            (trl (wt/webresp-trailers resp))
            (shared (match (responsecachecfg-scope cfg) ((CacheShared) t) (_ nil)))
            (cc-lines (append (hc/header-values hdrs "cache-control") (hc/header-values trl "cache-control")))
-           (cc-res (scan-cc-tokens (hc/comma-tokens cc-lines) shared -1 -1))
+           (cc-res (scan-cc-lines cc-lines shared -1 -1))
            (csp-lines (append (hc/header-values hdrs "content-security-policy")
-                        (hc/header-values hdrs "content-security-policy-report-only"))))
+                        (append (hc/header-values hdrs "content-security-policy-report-only")
+                          (append (hc/header-values trl "content-security-policy")
+                            (hc/header-values trl "content-security-policy-report-only")))))
+           (allowed-vary (responsecacheplan-vary-headers plan)))
       (cond
         ((not (equal (wt/webreq-method req) "GET")) nil)
         ((req-has-body-p req) nil)
@@ -499,7 +598,8 @@
         ((or (not (null (hc/header-values hdrs "content-encoding"))) (not (null (hc/header-values trl "content-encoding")))) nil)
         ((cmpc/compress-secret-signal-p resp) nil)
         ((or (csp-nonce-hdr-p csp-lines) (body-nonce-p (wt/webresp-body resp))) nil)
-        ((not (vary-admissible-p (hc/vary-tokens hdrs) (responsecacheplan-vary-headers plan))) nil)
+        ((or (not (vary-admissible-p (hc/vary-tokens hdrs) allowed-vary))
+             (not (vary-admissible-p (hc/vary-tokens trl) allowed-vary))) nil)
         ((car cc-res) nil)
         (t
          (let ((env-bytes (resp-envelope-encode resp)))
