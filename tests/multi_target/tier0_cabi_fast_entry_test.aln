@@ -110,6 +110,29 @@
     "    return 77;\n"
     "  }\n"
     "  return 0;\n"
+    "}\n"
+    "__attribute__((noinline))\n"
+    "static int64_t call_crc32_with_r15(const void *p, int64_t n, void *r15_val) {\n"
+    "  int64_t ret;\n"
+    "  __asm__ volatile(\n"
+    "    \"pushq %%r15\\n\\tmovq %3, %%r15\\n\\tcall t0_crc32\\n\\tpopq %%r15\\n\\t\"\n"
+    "    : \"=a\"(ret) : \"D\"(p), \"S\"(n), \"r\"(r15_val)\n"
+    "    : \"rcx\", \"rdx\", \"r8\", \"r9\", \"r10\", \"r11\", \"memory\", \"cc\");\n"
+    "  return ret;\n"
+    "}\n"
+    "static int check_crc32_no_tc(void) {\n"
+    "  uint64_t gsbuf[64], r15buf[64];\n"
+    "  for (int i = 0; i < 64; i++) { gsbuf[i] = 0xfeedfacecafebeefULL; r15buf[i] = 0xdeadbeefcafebabeULL; }\n"
+    "  set_gs_base(0);\n"
+    "  if (t0_crc32(\"123456789\", 9) != 0xe3069283LL) return 90;\n"
+    "  set_gs_base((uint64_t)(uintptr_t)gsbuf);\n"
+    "  int64_t c1 = t0_crc32(\"123456789\", 9);\n"
+    "  set_gs_base(0);\n"
+    "  if (c1 != 0xe3069283LL || gsbuf[0xe0 / 8] != 0xfeedfacecafebeefULL) return 91;\n"
+    "  if (call_crc32_with_r15(\"123456789\", 9, r15buf) != 0xe3069283LL) return 92;\n"
+    "  if (r15buf[0xe0 / 8] != 0xdeadbeefcafebabeULL) return 93;\n"
+    "  if (call_crc32_with_r15(\"123456789\", 9, NULL) != 0xe3069283LL) return 94;\n"
+    "  return 0;\n"
     "}\n"))
 
 ;; Return part 2 of the C host harness (functional suite, 8-thread stress with detach/re-attach, and main).
@@ -177,6 +200,8 @@
     "}\n"
     "int main(void) {\n"
     "  if (alien_lib_init() != 0) return 1;\n"
+    "  int cno = check_crc32_no_tc();\n"
+    "  if (cno != 0) { fprintf(stderr, \"crc32_no_tc fail=%d\\n\", cno); return cno; }\n"
     "  /* Page-boundary guard: unreadable guard page directly before & after a 5-byte foreign span. */\n"
     "  long pgsz = sysconf(_SC_PAGESIZE);\n"
     "  uint8_t *pg = (uint8_t *)mmap(NULL, (size_t)(3 * pgsz), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
@@ -309,6 +334,15 @@
                            (s/contains (dis-section d-r15 "t0_cstr_len") "<xa_cz_t0_cstr_len_0>")
                            (s/contains (dis-section d-r15 "t0_lit_byte") "<xa_cz_t0_lit_byte_0>"))
                    "--lib-tc=r15 selects TC-free shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
+                   "")
+                 (chk (let ((sw-gs (dis-section d-gs "rt_crc32c_sw"))
+                            (raw-gs (dis-section d-gs "rt_crc32c_raw"))
+                            (sw-r15 (dis-section d-r15 "rt_crc32c_sw"))
+                            (raw-r15 (dis-section d-r15 "rt_crc32c_raw")))
+                        (and (fx> (len sw-gs) 0) (fx> (len raw-gs) 0) (fx> (len sw-r15) 0) (fx> (len raw-r15) 0)
+                             (not (s/contains sw-gs "%gs")) (not (s/contains raw-gs "%gs"))
+                             (not (s/contains sw-r15 "%r15")) (not (s/contains raw-r15 "%r15"))))
+                   "rt_crc32c_raw and rt_crc32c_sw are strictly TC-free (0 %gs in default mode, 0 %r15 in --lib-tc=r15)"
                    ""))))))
          (fail
           (cond
@@ -319,14 +353,22 @@
              (let* ((l-gs (sh/exec-cmd (list cc "-O2" host-c gs-o "-lpthread" "-o" bin-gs) ""))
                     (l-r15 (sh/exec-cmd (list cc "-O2" host-c r15-o "-lpthread" "-o" bin-r15) ""))
                     (r-gs (if (fx= (at l-gs 0) 0) (sh/exec-cmd (list bin-gs) "") (vec 1 "" (at l-gs 2))))
-                    (r-r15 (if (fx= (at l-r15 0) 0) (sh/exec-cmd (list bin-r15) "") (vec 1 "" (at l-r15 2)))))
+                    (r-r15 (if (fx= (at l-r15 0) 0) (sh/exec-cmd (list bin-r15) "") (vec 1 "" (at l-r15 2))))
+                    (r-gs-sw (if (fx= (at l-gs 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_SSE42=1" bin-gs) "") (vec 1 "" (at l-gs 2))))
+                    (r-r15-sw (if (fx= (at l-r15 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_SSE42=1" bin-r15) "") (vec 1 "" (at l-r15 2)))))
                (->> f1
                  (chk (and (fx= (at l-gs 0) 0) (fx= (at r-gs 0) 0) (s/contains (at r-gs 1) "T0_FAST_ENTRY_8THR_OK"))
                    "live 8-thread default %gs stress (page guards, lit-byte, gs==0/!=0, detach/reattach, reentrancy, stack-limit, traps, shutdown)"
                    (cat (at l-gs 2) (at r-gs 1) (at r-gs 2)))
                  (chk (and (fx= (at l-r15 0) 0) (fx= (at r-r15 0) 0) (s/contains (at r-r15 1) "T0_FAST_ENTRY_8THR_OK"))
                    "live 8-thread --lib-tc=r15 stress (page guards, lit-byte, gs==0/!=0, detach/reattach, reentrancy, stack-limit, traps, shutdown)"
-                   (cat (at l-r15 2) (at r-r15 1) (at r-r15 2))))))))
+                   (cat (at l-r15 2) (at r-r15 1) (at r-r15 2)))
+                 (chk (and (fx= (at l-gs 0) 0) (fx= (at r-gs-sw 0) 0) (s/contains (at r-gs-sw 1) "T0_FAST_ENTRY_8THR_OK"))
+                   "live ALIEN_NO_SSE42=1 default %gs SW CRC32C fallback (gs==0/!=0 sentinel intact)"
+                   (cat (at l-gs 2) (at r-gs-sw 1) (at r-gs-sw 2)))
+                 (chk (and (fx= (at l-r15 0) 0) (fx= (at r-r15-sw 0) 0) (s/contains (at r-r15-sw 1) "T0_FAST_ENTRY_8THR_OK"))
+                   "live ALIEN_NO_SSE42=1 --lib-tc=r15 SW CRC32C fallback (r15==0/&buf sentinel intact)"
+                   (cat (at l-r15 2) (at r-r15-sw 1) (at r-r15-sw 2))))))))
          (skips (fx+ (if (stringp od) 0 1) (if (stringp cc) 0 1)))
          (_rm (sh/rm-rf wd)))
     (cond
