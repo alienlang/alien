@@ -2,38 +2,53 @@
   "benchmark": "m40_cuda_moe_gate_dispatch",
   "gpu": "NVIDIA A100-SXM4-80GB",
   "cuda": "12.8.1",
-  "pytorch_baseline": "2.8.0+cu128 (eager, stable argsort + bincount + softmax + topk)",
-  "alien_mode": "pure-alien --caps none, cgraph=1, 1-warp/token register Top-K softmax + 256-thread S=64 0-atomic match.any.sync histogram/prefix/slot_map + 1-CTA/token 1-read-K-write v4.u32 permute",
+  "pytorch_baseline": "2.8.0+cu128 (eager, stable argsort + bincount + softmax + topk, measured in the same quiet GPU 0 session)",
+  "alien_mode": "pure-alien --caps none, cgraph=1, 1-warp/token register Top-K softmax + 256-thread S=64 0-atomic match.any.sync histogram/prefix/slot_map (with explicit WAR bar.sync 0) + 1-CTA/token 1-read-K-write v4.u32 permute",
   "dtype": "bf16",
   "certification": {
     "ptxas": "48/48 PASS (sm_80/86/90/100, 0 errors, 0 warnings, 0 stack, 0 spills)",
-    "live_a100": "M40_CUDA_MOE_GATE_DISPATCH_PASS",
+    "live_a100": "M40_CUDA_MOE_GATE_DISPATCH_PASS (exact FP64 CPU-ref parity incl. E=37 K=8, ties/-Inf/NaN, renorm=0/1, multi-pass aux_s3 N*K>16384)",
     "compute_sanitizer": "memcheck=0, racecheck=0, synccheck=0"
   },
   "shapes": [
     {
       "name": "Mixtral_N4096_D4096_E8_K2",
-      "N": 4096, "D": 4096, "E": 8, "K": 2,
-      "alien_us": 248.9,
-      "alien_gpu_only_us": 96.6,
-      "pytorch_us": 487.0,
-      "speedup_vs_pytorch": 1.96
+      "N": 4096,
+      "D": 4096,
+      "E": 8,
+      "K": 2,
+      "alien_us": 248.2,
+      "alien_gpu_only_us": 101.2,
+      "pytorch_us": 572.6,
+      "speedup_vs_pytorch": 2.31,
+      "pytorch_gpu_only_us": 572.0,
+      "gpu_only_speedup_vs_pytorch": 5.65
     },
     {
       "name": "RecSys_N4096_D1024_E16_K2",
-      "N": 4096, "D": 1024, "E": 16, "K": 2,
-      "alien_us": 121.9,
-      "alien_gpu_only_us": 52.2,
-      "pytorch_us": 468.2,
-      "speedup_vs_pytorch": 3.84
+      "N": 4096,
+      "D": 1024,
+      "E": 16,
+      "K": 2,
+      "alien_us": 115.7,
+      "alien_gpu_only_us": 47.3,
+      "pytorch_us": 519.7,
+      "speedup_vs_pytorch": 4.49,
+      "pytorch_gpu_only_us": 519.1,
+      "gpu_only_speedup_vs_pytorch": 10.97
     },
     {
       "name": "QwenMoE_N4096_D2048_E64_K4",
-      "N": 4096, "D": 2048, "E": 64, "K": 4,
-      "alien_us": 251.1,
-      "alien_gpu_only_us": 102.1,
-      "pytorch_us": 486.1,
-      "speedup_vs_pytorch": 1.94
+      "N": 4096,
+      "D": 2048,
+      "E": 64,
+      "K": 4,
+      "alien_us": 237.0,
+      "alien_gpu_only_us": 96.4,
+      "pytorch_us": 590.9,
+      "speedup_vs_pytorch": 2.49,
+      "pytorch_gpu_only_us": 590.2,
+      "gpu_only_speedup_vs_pytorch": 6.12
     }
   ]
 }
