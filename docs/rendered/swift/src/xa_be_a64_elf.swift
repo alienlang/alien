@@ -1031,7 +1031,7 @@ func xaBeA64PeepBwdFuseCsetCmp(_ ins: Any?, _ out: Any?, _ lout: Any?, _ flagM: 
             let tgt = nth(2, o1)
             if ((liveAft & rbit) == 0 &&
                 (xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16)) != nil &&
-                (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM.index(forKey: tgt) != nil))) {
+                (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM != nil && (flagM.index(forKey: tgt) != nil)))) {
                 let effCc = (nth(1, o1) == "ne" ? cc : xaBeA64InvertCc(cc))
                 return [["bcond", effCc, tgt], tailOut, tailLout]
             } else {
@@ -1175,7 +1175,7 @@ func xaBeA64PeepBwdFuse3(_ ins: Any?, _ out: Any?, _ lout: Any?, _ flagM: Any?, 
                 b < 31 &&
                 (lout.0 & xaBeA64PeepGbit(d)) == 0 &&
                 (tailOut == nil ? ftFdead : xaBeA64PeepFlagsDeadBlkP(tailOut, flagM, 16)) != nil &&
-                (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM.index(forKey: tgt) != nil))) {
+                (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM != nil && (flagM.index(forKey: tgt) != nil)))) {
                 let cop = ({
                     switch sk.0 {
                     case "lsl":
@@ -1288,7 +1288,7 @@ func xaBeA64PeepBwdFuse3(_ ins: Any?, _ out: Any?, _ lout: Any?, _ flagM: Any?, 
                             let afterO3 = tailOut.1.1
                             let tgt = nth(2, o3)
                             return ((afterO3 == nil ? ftFdead : xaBeA64PeepFlagsDeadBlkP(afterO3, flagM, 16)) != nil &&
-                                (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM.index(forKey: tgt) != nil)))
+                                (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM != nil && (flagM.index(forKey: tgt) != nil))))
                         }()) != nil)
                 }()) != nil) {
                 let dst = nth(1, o1)
@@ -1322,7 +1322,7 @@ func xaBeA64PeepBwdFuse3(_ ins: Any?, _ out: Any?, _ lout: Any?, _ flagM: Any?, 
                     ({
                         let tgt = nth(2, o1)
                         return ((xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16)) != nil &&
-                            (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM.index(forKey: tgt) != nil)))
+                            (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM != nil && (flagM.index(forKey: tgt) != nil))))
                     }()) != nil) {
                     let effCc = (nth(1, o1) == "ne" ? cc : xaBeA64InvertCc(cc))
                     return ["cset2", ins, ["bcond", effCc, nth(2, o1)], tailOut, tailLout, laft]

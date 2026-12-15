@@ -486,10 +486,10 @@ fun xaBeA64PeepFlagSinkP(op: Any?): Any? {
     }
 }
 
-// Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+// Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 fun xaBeA64PeepFlagReaderP(op: Any?): Any? {
     when (op) {
-        "bcond", "bcond-far", "cset", "csel", "csinc", "csinv", "csneg", "ccmp-i", "fcsel-d", "mrs-sysreg", "hvc", "smc" -> {
+        "bcond", "bcond-far", "cset", "csel", "csinc", "csinv", "csneg", "ccmp-i", "fcsel-d", "adc", "adcs", "mrs-sysreg", "hvc", "smc", "raw-u32" -> {
             return true
         }
         else -> {
@@ -670,7 +670,7 @@ private fun xaBeA64PeepFlagJmpResolve(fjmps: Any?, flagM: Any?, iters: Any?): An
 // Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 fun xaBeA64PeepFlagsDeadBothP(rest: Any?, tgt: Any?, flagM: Any?): Any? {
     return ((xaBeA64PeepFlagsDeadNextP(rest, flagM, 16L)) != null &&
-        (!(xaBeX64PeepLocalLblP(tgt) != null) || flagM.containsKey(tgt)))
+        (!(xaBeX64PeepLocalLblP(tgt) != null) || (flagM != null && flagM.containsKey(tgt))))
 }
 
 // Return true when a straight-line label body reaches single-GPR `ret` (`str-x 31 28 224` + epilogue + `ret`)
@@ -3340,7 +3340,7 @@ private fun xaBeA64PeepRetblkTake(xs: Any?, acc: Any?, n: Any?): Any? {
             }
             (run {
                 when (op) {
-                    "lbl", "b", "b-far", "bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "bl", "blr", "br", "brk", "svc", "nop", "dmb-ish", "dmb-ishld", "dmb-osh", "dmb-oshld", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "align8", "align16", "align32", "bytes", "zeros", "u32", "u64", "u64-lbl", "addr", "air-mark" -> {
+                    "lbl", "b", "b-far", "bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "bl", "blr", "br", "brk", "svc", "hvc", "smc", "nop", "dmb-ish", "dmb-ishld", "dmb-osh", "dmb-oshld", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "align8", "align16", "align32", "bytes", "zeros", "u32", "u64", "u64-lbl", "addr", "air-mark", "raw-u32" -> {
                         true
                     }
                     else -> {

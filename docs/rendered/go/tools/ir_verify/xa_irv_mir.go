@@ -2139,10 +2139,14 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, st XaiAmirSt, wmask i
 			alTruthy(xavAmirFxHasP(aux, xavI1(ins))) &&
 			alTruthy(xavAmirFxHasP(aux, xavI2(ins)))) {
 			return (fx0 | xavBitm(xavI1(ins)))
-		} else if (((op == 11) || (op == 12)) &&
+		} else if (((op == 11) || (op == 12) || (op == 32) || (op == 33)) &&
 			((xavI2(ins) & 7) == 0) &&
 			alTruthy(xavAmirFxHasP(aux, xavI1(ins)))) {
 			return (fx0 | xavBitm(xavI1(ins)))
+		} else if ((op == 76) &&
+			alTruthy(xavAmirFxHasP(aux, xavI2(ins))) &&
+			alTruthy(xavAmirFxHasP(aux, xavI3(ins)))) {
+			return (fx0 | xavBitm(xavI2(ins)))
 		} else if ((op == 14) && ((xavI3(ins) & 7) == 0) && alTruthy(xavAmirFxHasP(aux, xavI2(ins)))) {
 			return (fx0 | xavBitm(xavI1(ins)))
 		} else if ((op == 148) &&

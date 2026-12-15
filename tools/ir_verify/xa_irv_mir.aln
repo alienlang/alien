@@ -1097,9 +1097,12 @@
                       (xav-amir-fx-has-p aux (xav-i1 ins))
                       (xav-amir-fx-has-p aux (xav-i2 ins)))
                  (fxor fx0 (xav-bitm (xav-i1 ins))))
-                ;; add-ri/sub-ri (11/12 r imm) and lea (14 d base disp) keep a proven fixnum when imm/disp is a multiple of 8.
-                ((and (or (fx= op 11) (fx= op 12)) (fx= (fxand (xav-i2 ins) 7) 0) (xav-amir-fx-has-p aux (xav-i1 ins)))
+                ;; add-ri/sub-ri/or-ri/xor-ri (11/12/32/33 r imm) and lea (14 d base disp) keep a proven fixnum when imm/disp is a multiple of 8.
+                ((and (or (fx= op 11) (fx= op 12) (fx= op 32) (fx= op 33)) (fx= (fxand (xav-i2 ins) 7) 0) (xav-amir-fx-has-p aux (xav-i1 ins)))
                  (fxor fx0 (xav-bitm (xav-i1 ins))))
+                ;; cmovcc (76 cc dst src) keeps a proven fixnum when both dst and src are proven fixnums.
+                ((and (fx= op 76) (xav-amir-fx-has-p aux (xav-i2 ins)) (xav-amir-fx-has-p aux (xav-i3 ins)))
+                 (fxor fx0 (xav-bitm (xav-i2 ins))))
                 ((and (fx= op 14) (fx= (fxand (xav-i3 ins) 7) 0) (xav-amir-fx-has-p aux (xav-i2 ins)))
                  (fxor fx0 (xav-bitm (xav-i1 ins))))
                 ;; lea-sib (148 d base idx scale disp) keeps a proven fixnum when base is proven fx, disp%8==0, and scale==3 or idx is proven fx.
