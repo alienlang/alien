@@ -488,7 +488,17 @@ private func xaAirRtW1sAcrReturnArenaForm() -> Any? {
 /// nursery under budget pressure), drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and
 /// lazily initialize the 2-gen old-gen on the first GC.
 private func xaAirRtW1sRtGcRunPreambleStmts(_ acrPoolP: Any?) -> Any? {
-    return append(
+    return ([
+        "impl",
+        [
+            "apple",
+            [
+                "if",
+                ["!=", ["call", "rt_pal_darwin_reuse_all"], 0],
+                ["progn", ["call-void", "rt_gc_oom"], ["ret"]]
+            ]
+        ]
+    ], append(
         ({
             if acrPoolP != nil {
                 return [
@@ -690,7 +700,7 @@ private func xaAirRtW1sRtGcRunPreambleStmts(_ acrPoolP: Any?) -> Any? {
             ["tc-store", "gc-bytes-alloc", ["+", ["tc-load", "gc-bytes-alloc"], "used_n"]]
         ],
         [xaAirRtW1sRtGcRunInitOldStmt(acrPoolP)]
-    )
+    ))
 }
 
 /// Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -3989,6 +3999,17 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
+            [
+                "impl",
+                [
+                    "apple",
+                    [
+                        "if",
+                        ["!=", ["call", "rt_pal_darwin_reuse_all"], 0],
+                        ["progn", ["call-void", "rt_gc_oom"], ["ret"]]
+                    ]
+                ]
+            ],
             [
                 "let*",
                 [

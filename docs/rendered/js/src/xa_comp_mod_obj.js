@@ -253,6 +253,8 @@ function xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls) {
         "rt_lib_init",
         "rt_lib_attach_tc",
         "rt_lib_thread_detach",
+        "rt_lib_thread_trim",
+        "rt_lib_exit_maybe_trim",
         "rt_lib_shutdown",
         "rt_lib_last_error",
         "rt_lib_init_globals_on_tc",
@@ -680,8 +682,8 @@ function xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, id
       return xaAppendFast(base, xaBeA64TrampSharedHelpersOs(libP, tgtDesc, lseP));
     } else if ((al_truthy(outP) &&
       (!(al_eq(outP, sym("size")))) &&
-      al_truthy(xaObjA64IrUsesBlP(base, "__xa_a64_tramp_tc_save")))) {
-      return xaAppendFast(base, xaBeA64TrampSharedHelpers());
+      al_truthy(xaObjA64IrUsesBlP(base, "__xa_a64_tramp_entry")))) {
+      return xaAppendFast(base, xaBeA64TrampSharedHelpersO2(libP, tgtDesc, lseP));
     } else {
       return base;
     }
@@ -693,14 +695,18 @@ function xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, id
   }
 }
 
-/** Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers. */
+/**
+ * Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+ * Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
+ */
 function xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, acc) {
-  return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, pairp(exps), acc);
+  const outP = (pairp(exps) && al_bool((!al_truthy(xaObjLeafShortCatchP(tgtDesc)))));
+  return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc);
 }
 
 /** Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`. */
 function xaObjA64EmitTrampsIndexedSize(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, sizeP, acc) {
-  const outP = ((!pairp(exps)) ? null : (al_truthy(sizeP) ? sym("size") : true));
+  const outP = (((!pairp(exps)) || al_truthy(xaObjLeafShortCatchP(tgtDesc))) ? null : (al_truthy(sizeP) ? sym("size") : true));
   return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc);
 }
 

@@ -2306,6 +2306,17 @@ func xaAirRtCoreGcPart1() any {
 				[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), 0}},
 			},
 			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_nur"}, 0},
+						[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), 0}},
+					},
+				},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{
@@ -2795,6 +2806,16 @@ func xaAirRtCoreGcPart1() any {
 // local
 func xaAirRtCoreGcPart2() any {
 	return []any{[]any{alSym("routine"), "rt_gc_run", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{
+		alSym("impl"),
+		[]any{
+			alSym("apple"),
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_all"}, 0},
+				[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+			},
+		},
+	}, []any{
 		alSym("let*"),
 		[]any{
 			[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
@@ -3158,6 +3179,17 @@ func xaAirRtCoreGcPart2() any {
 		alSym("->"),
 		nil,
 		[]any{alSym("attrs"), alSym("noguard")},
+		[]any{
+			alSym("impl"),
+			[]any{
+				alSym("apple"),
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_all"}, 0},
+					[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+				},
+			},
+		},
 		[]any{
 			alSym("let*"),
 			[]any{

@@ -2037,6 +2037,33 @@ function xaAirRtW2pPoolPart08() {
       [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768n]], 0n]
     ],
     [
+      sym("impl"),
+      [
+        sym("apple"),
+        [
+          sym("store"),
+          sym("i64"),
+          sym("sb"),
+          2912n,
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73776n]], 0n]
+        ],
+        [
+          sym("store"),
+          sym("i64"),
+          sym("sb"),
+          2920n,
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73784n]], 0n]
+        ],
+        [
+          sym("store"),
+          sym("i64"),
+          sym("sb"),
+          2928n,
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73792n]], 0n]
+        ]
+      ]
+    ],
+    [
       sym("let"),
       [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
       [
@@ -2100,6 +2127,15 @@ function xaAirRtW2pPoolPart08() {
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69784n]], 0n, 0n],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69792n]], 0n, 0n],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768n]], 0n, 0n],
+      [
+        sym("impl"),
+        [
+          sym("apple"),
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73776n]], 0n, 0n],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73784n]], 0n, 0n],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73792n]], 0n, 0n]
+        ]
+      ],
       [sym("tc-store"), sym("catch-top"), 0n],
       [sym("tc-store"), sym("mv-count"), 0n],
       [sym("tc-store"), sym("mv-marker"), 0n],
@@ -2115,270 +2151,293 @@ function xaAirRtW2pPoolPart08() {
 /** Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines). */
 // local
 function xaAirRtW2pPoolPart09() {
-  return [
+  return [[
+    sym("routine"),
+    "rt_w2p_pool_exit_steal",
+    [[sym("save_buf"), sym("i64")]],
+    sym("->"),
+    null,
+    [sym("attrs"), sym("noguard")],
     [
-      sym("routine"),
-      "rt_w2p_pool_exit_steal",
-      [[sym("save_buf"), sym("i64")]],
-      sym("->"),
-      null,
-      [sym("attrs"), sym("noguard")],
+      sym("let*"),
       [
-        sym("let*"),
+        [sym("sb"), sym("ptr"), [sym("i64->ptr"), sym("save_buf")]],
+        [sym("sc"), sym("i64"), [sym("load"), sym("i64"), sym("sb"), 200n]],
+        [sym("scp"), sym("ptr"), [sym("i64->ptr"), sym("sc")]],
+        [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n], 0n],
+        [sym("call-void"), "rt_w2p_sbin_release_all", 1n],
         [
-          [sym("sb"), sym("ptr"), [sym("i64->ptr"), sym("save_buf")]],
-          [sym("sc"), sym("i64"), [sym("load"), sym("i64"), sym("sb"), 200n]],
-          [sym("scp"), sym("ptr"), [sym("i64->ptr"), sym("sc")]],
-          [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]
+          sym("progn"),
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n, 0n],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n, 0n]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69720n]], 0n], 0n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_w1s_fut_weak_release_all", sym("tc"), 0n],
+          [sym("call-void"), "rt_w2p_fut_drain_dead", sym("tc")],
+          [sym("call-void"), "rt_w1s_fut_weak_unmap_tab", sym("tc")]
+        ]
+      ],
+      [sym("store"), sym("i64"), sym("scp"), 0n, [sym("tc-load"), sym("nursery-start")]],
+      [sym("store"), sym("i64"), sym("scp"), 8n, [sym("tc-load"), sym("nursery-end")]],
+      [sym("store"), sym("i64"), sym("scp"), 16n, [sym("tc-load"), sym("nursery-size")]],
+      [sym("store"), sym("i64"), sym("scp"), 24n, [sym("tc-load"), sym("old-start")]],
+      [sym("store"), sym("i64"), sym("scp"), 32n, [sym("tc-load"), sym("old-end")]],
+      [sym("store"), sym("i64"), sym("scp"), 40n, [sym("tc-load"), sym("old-start")]],
+      [sym("store"), sym("i64"), sym("scp"), 48n, [sym("tc-load"), sym("remset-buf")]],
+      [sym("store"), sym("i64"), sym("scp"), 56n, [sym("tc-load"), sym("remset-cap")]],
+      [sym("store"), sym("i64"), sym("scp"), 64n, [sym("tc-load"), sym("semi-size")]],
+      [
+        sym("let"),
+        [
+          [sym("sa"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]],
+          [sym("se"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]
         ],
         [
           sym("if"),
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n], 0n],
-          [sym("call-void"), "rt_w2p_sbin_release_all", 1n],
           [
-            sym("progn"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n, 0n]
-          ]
-        ],
-        [
-          sym("if"),
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69720n]], 0n], 0n],
-          [
-            sym("progn"),
-            [sym("call-void"), "rt_w1s_fut_weak_release_all", sym("tc"), 0n],
-            [sym("call-void"), "rt_w2p_fut_drain_dead", sym("tc")],
-            [sym("call-void"), "rt_w1s_fut_weak_unmap_tab", sym("tc")]
-          ]
-        ],
-        [sym("store"), sym("i64"), sym("scp"), 0n, [sym("tc-load"), sym("nursery-start")]],
-        [sym("store"), sym("i64"), sym("scp"), 8n, [sym("tc-load"), sym("nursery-end")]],
-        [sym("store"), sym("i64"), sym("scp"), 16n, [sym("tc-load"), sym("nursery-size")]],
-        [sym("store"), sym("i64"), sym("scp"), 24n, [sym("tc-load"), sym("old-start")]],
-        [sym("store"), sym("i64"), sym("scp"), 32n, [sym("tc-load"), sym("old-end")]],
-        [sym("store"), sym("i64"), sym("scp"), 40n, [sym("tc-load"), sym("old-start")]],
-        [sym("store"), sym("i64"), sym("scp"), 48n, [sym("tc-load"), sym("remset-buf")]],
-        [sym("store"), sym("i64"), sym("scp"), 56n, [sym("tc-load"), sym("remset-cap")]],
-        [sym("store"), sym("i64"), sym("scp"), 64n, [sym("tc-load"), sym("semi-size")]],
-        [
-          sym("let"),
-          [
-            [sym("sa"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]],
-            [sym("se"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]
+            sym("and"),
+            [sym("!="), sym("sa"), 0n],
+            [sym("u>"), sym("se"), sym("sa")],
+            [sym("!="), sym("sa"), [sym("tc-load"), sym("nursery-start")]],
+            [sym("!="), sym("sa"), [sym("tc-load"), sym("old-start")]]
           ],
-          [
-            sym("if"),
-            [
-              sym("and"),
-              [sym("!="), sym("sa"), 0n],
-              [sym("u>"), sym("se"), sym("sa")],
-              [sym("!="), sym("sa"), [sym("tc-load"), sym("nursery-start")]],
-              [sym("!="), sym("sa"), [sym("tc-load"), sym("old-start")]]
-            ],
-            [sym("sys-void"), sym("munmap"), sym("sa"), [sym("-"), sym("se"), sym("sa")]]
-          ]
-        ],
-        [sym("hp-set"), [sym("load"), sym("i64"), sym("sb"), 0n]],
-        [sym("hl-set"), [sym("load"), sym("i64"), sym("sb"), 8n]],
-        [sym("tc-store"), sym("nursery-start"), [sym("load"), sym("i64"), sym("sb"), 16n]],
-        [sym("tc-store"), sym("nursery-end"), [sym("load"), sym("i64"), sym("sb"), 24n]],
-        [sym("tc-store"), sym("nursery-size"), [sym("load"), sym("i64"), sym("sb"), 32n]],
-        [sym("tc-store"), sym("old-start"), [sym("load"), sym("i64"), sym("sb"), 40n]],
-        [sym("tc-store"), sym("old-end"), [sym("load"), sym("i64"), sym("sb"), 48n]],
-        [sym("tc-store"), sym("old-bump"), [sym("load"), sym("i64"), sym("sb"), 56n]],
-        [sym("tc-store"), sym("old-alt-start"), [sym("load"), sym("i64"), sym("sb"), 64n]],
-        [sym("tc-store"), sym("old-alt-end"), [sym("load"), sym("i64"), sym("sb"), 72n]],
-        [sym("tc-store"), sym("semi-size"), [sym("load"), sym("i64"), sym("sb"), 80n]],
-        [sym("tc-store"), sym("remset-buf"), [sym("load"), sym("i64"), sym("sb"), 88n]],
-        [sym("tc-store"), sym("remset-count"), [sym("load"), sym("i64"), sym("sb"), 96n]],
-        [sym("tc-store"), sym("remset-cap"), [sym("load"), sym("i64"), sym("sb"), 104n]],
-        [sym("tc-store"), sym("arena-base"), [sym("load"), sym("i64"), sym("sb"), 112n]],
-        [sym("tc-store"), sym("arena-epoch"), [sym("load"), sym("i64"), sym("sb"), 2384n]],
+          [sym("sys-void"), sym("munmap"), sym("sa"), [sym("-"), sym("se"), sym("sa")]]
+        ]
+      ],
+      [sym("hp-set"), [sym("load"), sym("i64"), sym("sb"), 0n]],
+      [sym("hl-set"), [sym("load"), sym("i64"), sym("sb"), 8n]],
+      [sym("tc-store"), sym("nursery-start"), [sym("load"), sym("i64"), sym("sb"), 16n]],
+      [sym("tc-store"), sym("nursery-end"), [sym("load"), sym("i64"), sym("sb"), 24n]],
+      [sym("tc-store"), sym("nursery-size"), [sym("load"), sym("i64"), sym("sb"), 32n]],
+      [sym("tc-store"), sym("old-start"), [sym("load"), sym("i64"), sym("sb"), 40n]],
+      [sym("tc-store"), sym("old-end"), [sym("load"), sym("i64"), sym("sb"), 48n]],
+      [sym("tc-store"), sym("old-bump"), [sym("load"), sym("i64"), sym("sb"), 56n]],
+      [sym("tc-store"), sym("old-alt-start"), [sym("load"), sym("i64"), sym("sb"), 64n]],
+      [sym("tc-store"), sym("old-alt-end"), [sym("load"), sym("i64"), sym("sb"), 72n]],
+      [sym("tc-store"), sym("semi-size"), [sym("load"), sym("i64"), sym("sb"), 80n]],
+      [sym("tc-store"), sym("remset-buf"), [sym("load"), sym("i64"), sym("sb"), 88n]],
+      [sym("tc-store"), sym("remset-count"), [sym("load"), sym("i64"), sym("sb"), 96n]],
+      [sym("tc-store"), sym("remset-cap"), [sym("load"), sym("i64"), sym("sb"), 104n]],
+      [sym("tc-store"), sym("arena-base"), [sym("load"), sym("i64"), sym("sb"), 112n]],
+      [sym("tc-store"), sym("arena-epoch"), [sym("load"), sym("i64"), sym("sb"), 2384n]],
+      [
+        sym("let"),
+        [[sym("ad"), sym("i64"), [sym("load"), sym("i64"), sym("sb"), 120n]]],
+        [sym("tc-store"), sym("arena-depth"), sym("ad")],
         [
-          sym("let"),
-          [[sym("ad"), sym("i64"), [sym("load"), sym("i64"), sym("sb"), 120n]]],
-          [sym("tc-store"), sym("arena-depth"), sym("ad")],
+          sym("if"),
+          [sym(">"), sym("ad"), 0n],
           [
-            sym("if"),
-            [sym(">"), sym("ad"), 0n],
+            sym("let"),
+            [[sym("cad"), sym("i64"), [sym("if"), [sym(">"), sym("ad"), 64n], 64n, sym("ad")]]],
             [
-              sym("let"),
-              [[sym("cad"), sym("i64"), [sym("if"), [sym(">"), sym("ad"), 64n], 64n, sym("ad")]]],
+              sym("memcpy"),
+              [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
+              [sym("i64->ptr"), [sym("+"), sym("save_buf"), 256n]],
+              [sym("shl"), sym("cad"), 5n]
+            ],
+            [
+              sym("if"),
+              [sym(">"), sym("cad"), 1n],
               [
                 sym("memcpy"),
-                [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
-                [sym("i64->ptr"), [sym("+"), sym("save_buf"), 256n]],
-                [sym("shl"), sym("cad"), 5n]
-              ],
-              [
-                sym("if"),
-                [sym(">"), sym("cad"), 1n],
-                [
-                  sym("memcpy"),
-                  [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
-                  [sym("i64->ptr"), [sym("+"), sym("save_buf"), 2392n]],
-                  [sym("shl"), sym("cad"), 3n]
-                ]
+                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+                [sym("i64->ptr"), [sym("+"), sym("save_buf"), 2392n]],
+                [sym("shl"), sym("cad"), 3n]
               ]
             ]
           ]
-        ],
-        [sym("tc-store"), sym("non-main"), [sym("load"), sym("i64"), sym("sb"), 128n]],
-        [sym("tc-store"), sym("mv-roots"), 0n, [sym("load"), sym("val"), sym("sb"), 136n]],
-        [sym("tc-store"), sym("mv-roots"), 1n, [sym("load"), sym("val"), sym("sb"), 144n]],
-        [sym("tc-store"), sym("mv-roots"), 2n, [sym("load"), sym("val"), sym("sb"), 152n]],
-        [sym("tc-store"), sym("mv-roots"), 3n, [sym("load"), sym("val"), sym("sb"), 160n]],
-        [sym("tc-store"), sym("root-stash"), [sym("load"), sym("val"), sym("sb"), 168n]],
-        [sym("tc-store"), sym("catch-top"), [sym("load"), sym("i64"), sym("sb"), 176n]],
-        [sym("tc-store"), sym("mv-count"), [sym("load"), sym("i64"), sym("sb"), 184n]],
-        [sym("tc-store"), sym("mv-marker"), [sym("load"), sym("i64"), sym("sb"), 192n]],
-        [sym("tc-store"), sym("sandbox"), [sym("load"), sym("i64"), sym("sb"), 208n]],
-        [sym("tc-store"), sym("sb-stack-limit"), [sym("load"), sym("i64"), sym("sb"), 216n]],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69632n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 224n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 432n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 232n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 240n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69696n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 248n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2304n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2312n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69720n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2320n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69752n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2328n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69760n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2336n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69768n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2344n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69776n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2352n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69784n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2360n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69792n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2368n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 73768n]],
-          0n,
-          [sym("load"), sym("i64"), sym("sb"), 2904n]
         ]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_w2p_pool_enc_out",
-      [[sym("v"), sym("val")]],
-      sym("->"),
-      [sym("i64")],
+      ],
+      [sym("tc-store"), sym("non-main"), [sym("load"), sym("i64"), sym("sb"), 128n]],
+      [sym("tc-store"), sym("mv-roots"), 0n, [sym("load"), sym("val"), sym("sb"), 136n]],
+      [sym("tc-store"), sym("mv-roots"), 1n, [sym("load"), sym("val"), sym("sb"), 144n]],
+      [sym("tc-store"), sym("mv-roots"), 2n, [sym("load"), sym("val"), sym("sb"), 152n]],
+      [sym("tc-store"), sym("mv-roots"), 3n, [sym("load"), sym("val"), sym("sb"), 160n]],
+      [sym("tc-store"), sym("root-stash"), [sym("load"), sym("val"), sym("sb"), 168n]],
+      [sym("tc-store"), sym("catch-top"), [sym("load"), sym("i64"), sym("sb"), 176n]],
+      [sym("tc-store"), sym("mv-count"), [sym("load"), sym("i64"), sym("sb"), 184n]],
+      [sym("tc-store"), sym("mv-marker"), [sym("load"), sym("i64"), sym("sb"), 192n]],
+      [sym("tc-store"), sym("sandbox"), [sym("load"), sym("i64"), sym("sb"), 208n]],
+      [sym("tc-store"), sym("sb-stack-limit"), [sym("load"), sym("i64"), sym("sb"), 216n]],
       [
-        sym("let"),
-        [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
-        [
-          sym("if"),
-          [sym("or"), [sym("=="), [sym("and"), sym("w"), 7n], 0n], [sym("=="), sym("w"), 7n]],
-          [sym("ret"), sym("w")]
-        ],
-        [
-          sym("let-mv"),
-          [[sym("m"), sym("i64")], [sym("st"), sym("i64")]],
-          [sym("call"), "rt_w2p_xfer_pack", sym("v")],
-          [sym("if"), [sym("=="), sym("m"), 0n], [sym("call-void"), "rt_w2p_xfer_raise", sym("st")]],
-          [sym("ret"), [sym("or"), sym("m"), 1n]]
-        ]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_w2p_pool_dec_out",
-      [[sym("enc"), sym("i64")], [sym("keep"), sym("i64")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("if"),
-        [sym("or"), [sym("=="), [sym("and"), sym("enc"), 7n], 0n], [sym("=="), sym("enc"), 7n]],
-        [sym("ret"), [sym("i64->val"), sym("enc")]]
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69632n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 224n]
       ],
       [
-        sym("let*"),
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 432n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 232n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 240n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69696n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 248n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2304n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2312n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69720n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2320n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69752n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2328n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69760n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2336n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69768n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2344n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69776n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2352n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69784n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2360n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 69792n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2368n]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), sym("tc"), 73768n]],
+        0n,
+        [sym("load"), sym("i64"), sym("sb"), 2904n]
+      ],
+      [
+        sym("impl"),
         [
-          [sym("msg"), sym("i64"), [sym("and"), sym("enc"), -8n]],
-          [sym("v"), sym("val"), [sym("call"), "rt_w2p_xfer_unpack", sym("msg")]]
-        ],
-        [sym("if"), [sym("=="), sym("keep"), 0n], [sym("call-void"), "rt_w2p_msg_free", sym("msg")]],
-        [sym("ret"), sym("v")]
+          sym("apple"),
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("+"), sym("tc"), 73776n]],
+            0n,
+            [sym("load"), sym("i64"), sym("sb"), 2912n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("+"), sym("tc"), 73784n]],
+            0n,
+            [sym("load"), sym("i64"), sym("sb"), 2920n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("+"), sym("tc"), 73792n]],
+            0n,
+            [sym("load"), sym("i64"), sym("sb"), 2928n]
+          ]
+        ]
       ]
     ]
-  ];
+  ], [
+    sym("routine"),
+    "rt_w2p_pool_enc_out",
+    [[sym("v"), sym("val")]],
+    sym("->"),
+    [sym("i64")],
+    [
+      sym("let"),
+      [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
+      [
+        sym("if"),
+        [sym("or"), [sym("=="), [sym("and"), sym("w"), 7n], 0n], [sym("=="), sym("w"), 7n]],
+        [sym("ret"), sym("w")]
+      ],
+      [
+        sym("let-mv"),
+        [[sym("m"), sym("i64")], [sym("st"), sym("i64")]],
+        [sym("call"), "rt_w2p_xfer_pack", sym("v")],
+        [sym("if"), [sym("=="), sym("m"), 0n], [sym("call-void"), "rt_w2p_xfer_raise", sym("st")]],
+        [sym("ret"), [sym("or"), sym("m"), 1n]]
+      ]
+    ]
+  ], [
+    sym("routine"),
+    "rt_w2p_pool_dec_out",
+    [[sym("enc"), sym("i64")], [sym("keep"), sym("i64")]],
+    sym("->"),
+    [sym("val")],
+    [
+      sym("if"),
+      [sym("or"), [sym("=="), [sym("and"), sym("enc"), 7n], 0n], [sym("=="), sym("enc"), 7n]],
+      [sym("ret"), [sym("i64->val"), sym("enc")]]
+    ],
+    [
+      sym("let*"),
+      [
+        [sym("msg"), sym("i64"), [sym("and"), sym("enc"), -8n]],
+        [sym("v"), sym("val"), [sym("call"), "rt_w2p_xfer_unpack", sym("msg")]]
+      ],
+      [sym("if"), [sym("=="), sym("keep"), 0n], [sym("call-void"), "rt_w2p_msg_free", sym("msg")]],
+      [sym("ret"), sym("v")]
+    ]
+  ]];
 }
 
 /** Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines). */

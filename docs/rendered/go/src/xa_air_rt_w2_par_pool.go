@@ -2933,6 +2933,48 @@ func xaAirRtW2pPoolPart08() any {
 			},
 		},
 		[]any{
+			alSym("impl"),
+			[]any{
+				alSym("apple"),
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					alSym("sb"),
+					2912,
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73776}},
+						0,
+					},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					alSym("sb"),
+					2920,
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73784}},
+						0,
+					},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					alSym("sb"),
+					2928,
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73792}},
+						0,
+					},
+				},
+			},
+		},
+		[]any{
 			alSym("let"),
 			[]any{[]any{alSym("ad"), alSym("i64"), []any{alSym("tc-load"), alSym("arena-depth")}}},
 			[]any{
@@ -3117,6 +3159,33 @@ func xaAirRtW2pPoolPart08() any {
 				[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73768}},
 				0,
 				0,
+			},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73776}},
+						0,
+						0,
+					},
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73784}},
+						0,
+						0,
+					},
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73792}},
+						0,
+						0,
+					},
+				},
 			},
 			[]any{alSym("tc-store"), alSym("catch-top"), 0},
 			[]any{alSym("tc-store"), alSym("mv-count"), 0},
@@ -3522,6 +3591,33 @@ func xaAirRtW2pPoolPart09() any {
 			[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73768}},
 			0,
 			[]any{alSym("load"), alSym("i64"), alSym("sb"), 2904},
+		},
+		[]any{
+			alSym("impl"),
+			[]any{
+				alSym("apple"),
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73776}},
+					0,
+					[]any{alSym("load"), alSym("i64"), alSym("sb"), 2912},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73784}},
+					0,
+					[]any{alSym("load"), alSym("i64"), alSym("sb"), 2920},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73792}},
+					0,
+					[]any{alSym("load"), alSym("i64"), alSym("sb"), 2928},
+				},
+			},
 		},
 	}}, []any{
 		alSym("routine"),

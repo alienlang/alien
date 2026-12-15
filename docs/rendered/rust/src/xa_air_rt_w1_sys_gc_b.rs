@@ -664,7 +664,17 @@ fn xa_air_rt_w1s_acr_return_arena_form() -> Val {
 /// lazily initialize the 2-gen old-gen on the first GC.
 // local
 fn xa_air_rt_w1s_rt_gc_run_preamble_stmts(acr_pool_p: Val) -> Val {
-    append(
+    cons(vec![
+        sym("impl"),
+        vec![
+            sym("apple"),
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_all"], 0],
+                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+            ]
+        ]
+    ], append(
         if al_truthy(&(acr_pool_p)) {
             vec![vec![sym("if"), vec![sym("!="), sym("want_sz"), 0], vec![sym("progn"), vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 123000]], 0, 0], vec![sym("if"), vec![sym("=="), sym("want_sz"), -1], vec![sym("progn"), vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0, vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0], 1048575]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("maj_req"), 0], vec![sym("=="), sym("used_n"), 0], vec![sym("=="), vec![sym("tc-load"), sym("remset-count")], 0]], vec![sym("progn"), xa_air_rt_w1s_acr_return_arena_form(), vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")], vec![sym("ret")]]]]], vec![sym("if"), vec![sym("and"), vec![sym(">"), sym("want_sz"), 0], vec![sym("!="), sym("ns"), 0], vec![sym("=="), sym("maj_req"), 0], vec![sym("=="), sym("used_n"), 0], vec![sym("=="), vec![sym("tc-load"), sym("remset-count")], 0], vec![sym("=="), sym("alt_s"), 0], vec![sym("u>="), sym("nsz"), 16384], vec![sym("u>="), sym("want_sz"), vec![sym("shr"), sym("nsz"), 1]], vec![sym("u<="), sym("want_sz"), 131072]], vec![sym("let*"), vec![vec![sym("gw"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym(">"), vec![sym("tc-load"), sym("arena-depth")], 0], vec![sym("u>="), sym("want_sz"), 16384]], vec![sym("if"), vec![sym("u<="), sym("want_sz"), 49152], 24576, vec![sym("if"), vec![sym("u<="), sym("want_sz"), 98304], 49152, sym("want_sz")]], sym("want_sz")]], vec![sym("tgt"), sym("i64"), vec![sym("if"), vec![sym("u<="), sym("want_sz"), 49152], 65536, vec![sym("if"), vec![sym("u<="), sym("want_sz"), 98304], 131072, 262144]]], vec![sym("storm"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym(">"), vec![sym("tc-load"), sym("arena-depth")], 0], vec![sym(">"), vec![sym("*"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_live_actors"]], 0], sym("tgt")], vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nur_budget"]], 0]]], 1, 0]], vec![sym("next"), sym("i64"), vec![sym("if"), vec![sym("!="), sym("storm"), 0], 0, vec![sym("call"), "rt_acr_nursery_grow", sym("ns"), sym("nsz"), sym("gw"), 0]]]], vec![sym("if"), vec![sym("!="), sym("next"), 0], vec![sym("let"), vec![vec![sym("nne"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]]], vec![sym("tc-store"), sym("gc-minor-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]], vec![sym("hp-set"), sym("next")], vec![sym("hl-set"), sym("nne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("next")], vec![sym("ret")]], vec![sym("progn"), xa_air_rt_w1s_acr_borrow_arena_form(sym("want_sz")), vec![sym("if"), vec![sym("!="), sym("ns"), vec![sym("tc-load"), sym("nursery-start")]], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0, sym("nsz")], vec![sym("if"), vec![sym("u>"), vec![sym("tc-load"), sym("nursery-size")], sym("nsz")], vec![sym("progn"), vec![sym("tc-store"), sym("gc-minor-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]], vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0, sym("nsz")]]], vec![sym("ret")]]]]]]]]
         } else {
@@ -791,7 +801,7 @@ fn xa_air_rt_w1s_rt_gc_run_preamble_stmts(acr_pool_p: Val) -> Val {
             ]
         ],
         vec![xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p)]
-    )
+    ))
 }
 
 /// Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -5163,6 +5173,17 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_09() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("apple"),
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_all"], 0],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                    ]
+                ]
+            ],
             vec![
                 sym("let*"),
                 vec![

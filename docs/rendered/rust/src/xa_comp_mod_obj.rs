@@ -229,6 +229,8 @@ pub fn xa_obj_rt_extra_roots_opts(lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, 
             "rt_lib_init",
             "rt_lib_attach_tc",
             "rt_lib_thread_detach",
+            "rt_lib_thread_trim",
+            "rt_lib_exit_maybe_trim",
             "rt_lib_shutdown",
             "rt_lib_last_error",
             "rt_lib_init_globals_on_tc",
@@ -675,8 +677,8 @@ pub fn xa_obj_a64_emit_tramps_indexed_loop(exps: Val, lib_pfx: Val, tgt_desc: Va
             xa_append_fast(base, xa_be_a64_tramp_shared_helpers_os(lib_p, tgt_desc, lse_p))
         } else if (al_truthy(&(out_p)) &&
             (!(al_eq(out_p, sym("size")))) &&
-            al_truthy(&(xa_obj_a64_ir_uses_bl_p(base, "__xa_a64_tramp_tc_save")))) {
-            xa_append_fast(base, xa_be_a64_tramp_shared_helpers())
+            al_truthy(&(xa_obj_a64_ir_uses_bl_p(base, "__xa_a64_tramp_entry")))) {
+            xa_append_fast(base, xa_be_a64_tramp_shared_helpers_o2(lib_p, tgt_desc, lse_p))
         } else {
             base
         }
@@ -689,13 +691,15 @@ pub fn xa_obj_a64_emit_tramps_indexed_loop(exps: Val, lib_pfx: Val, tgt_desc: Va
 }
 
 /// Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+/// Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 pub fn xa_obj_a64_emit_tramps_indexed(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, acc: Val) -> Val {
-    xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, pairp(exps), acc)
+    let out_p = (pairp(exps) && (!al_truthy(&(xa_obj_leaf_short_catch_p(tgt_desc)))));
+    xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
 }
 
 /// Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 pub fn xa_obj_a64_emit_tramps_indexed_size(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, size_p: Val, acc: Val) -> Val {
-    let out_p = (if (!pairp(exps)) { None } else { (if al_truthy(&(size_p)) { sym("size") } else { true }) });
+    let out_p = (if ((!pairp(exps)) || al_truthy(&(xa_obj_leaf_short_catch_p(tgt_desc)))) { None } else { (if al_truthy(&(size_p)) { sym("size") } else { true }) });
     xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
 }
 

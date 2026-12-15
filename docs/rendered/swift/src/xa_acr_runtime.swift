@@ -4250,6 +4250,7 @@ private func xaAcrRtAbiMoveOldSpace() -> Any? {
                     [
                         "let*",
                         [["alt_s", "i64", ["tc-load", "old-alt-start"]], ["alt_e", "i64", ["tc-load", "old-alt-end"]]],
+                        ["impl", ["apple", ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73792]], 0, 0]]],
                         [
                             "if",
                             ["!=", ["and", "alt_s", 1], 0],
@@ -4363,6 +4364,7 @@ private func xaAcrRtAbiMoveOldSpace() -> Any? {
                             ["if", ["or", ["==", ["tc-load", "old-start"], 0], ["u>", ["+", "ob", "sz"], "oe"]], ["ret", 0]]
                         ]
                     ],
+                    ["impl", ["apple", ["if", ["!=", ["call", "rt_pal_darwin_reuse_old"], 0], ["ret", 0]]]],
                     ["tc-store", "old-bump", ["+", "ob", "sz"]],
                     ["tc-store", "gc-bytes-alloc", ["+", ["tc-load", "gc-bytes-alloc"], "sz"]],
                     ["ret", "ob"]

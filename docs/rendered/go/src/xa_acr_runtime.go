@@ -6311,6 +6311,19 @@ func xaAcrRtAbiMoveOldSpace() any {
 					[]any{alSym("alt_e"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}},
 				},
 				[]any{
+					alSym("impl"),
+					[]any{
+						alSym("apple"),
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 73792}},
+							0,
+							0,
+						},
+					},
+				},
+				[]any{
 					alSym("if"),
 					[]any{alSym("!="), []any{alSym("and"), alSym("alt_s"), 1}, 0},
 					[]any{alSym("call-void"), "rt_w1s_ring_leave", 0, 0},
@@ -6611,6 +6624,17 @@ func xaAcrRtAbiMoveOldSpace() any {
 							[]any{alSym("=="), []any{alSym("tc-load"), alSym("old-start")}, 0},
 							[]any{alSym("u>"), []any{alSym("+"), alSym("ob"), alSym("sz")}, alSym("oe")},
 						},
+						[]any{alSym("ret"), 0},
+					},
+				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_old"}, 0},
 						[]any{alSym("ret"), 0},
 					},
 				},

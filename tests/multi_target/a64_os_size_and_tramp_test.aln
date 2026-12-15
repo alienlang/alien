@@ -208,8 +208,14 @@
                (s/contains ss "__xa_a64_tramp_catch_os")
                (s/contains ss "__xa_a64_tramp_tc_rest")
                (not (s/contains ss "__xa_a64_tramp_tc_save"))))
-        (os-chk (cat "AArch64 -Os shrinks per-export trampoline >= 500 B (O2=" (str sz-o2) " -> Os=" (str sz-os) ")")
-          (and (fx> sz-o2 800) (fx> sz-os 0) (fx<= (fx+ sz-os 500) sz-o2)))
+        (os-chk "AArch64 -O2 emits shared __xa_a64_tramp_{entry,exit,catch_f,catch_r} & tc_rest helpers"
+          (and (s/contains s2 "__xa_a64_tramp_entry")
+               (s/contains s2 "__xa_a64_tramp_exit")
+               (s/contains s2 "__xa_a64_tramp_catch_f")
+               (s/contains s2 "__xa_a64_tramp_catch_r")
+               (s/contains s2 "__xa_a64_tramp_tc_rest")))
+        (os-chk (cat "AArch64 outlined trampolines stay compact (O2=" (str sz-o2) " B <= 384, Os=" (str sz-os) " B < O2)")
+          (and (fx> sz-o2 0) (fx<= sz-o2 384) (fx> sz-os 0) (fx< sz-os sz-o2)))
         (os-chk "AArch64 rt_slab_pool resides in .bss (b), not .data"
           (and (s/contains ss " b rt_slab_pool") (not (s/contains ss " d rt_slab_pool")))))
       t)

@@ -1996,6 +1996,20 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       sexp(al_sym("call-void"), "rt_prim_oob"),
       sexp(al_sym("ret"), int64_t{0})
     )
+  ), sexp(
+    al_sym("impl"),
+    sexp(
+      al_sym("apple"),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_nur"), int64_t{0}),
+        sexp(
+          al_sym("progn"),
+          sexp(al_sym("call-void"), "rt_gc_oom"),
+          sexp(al_sym("ret"), int64_t{0})
+        )
+      )
+    )
   ), sexp(al_sym("let*"), sexp(
     sexp(
       al_sym("sz"),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5944,25 +5944,9 @@ function xaBeA64TrampRestTcX9(specs, acc) {
   }
 }
 
-/** Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`). */
-function xaBeA64TrampSharedHelpers() {
-  const specs = xaBeA64TrampTcSpecs();
-  const __th_1 = cons([sym("ret")], xaBeA64TrampSaveTcX9Body(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]]));
-  const __th_2 = cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1);
-  const __th_3 = xaBeA64TrampRestTcX9(specs, __th_2);
-  return reverse(__th_3);
-}
-
-/** Emit inline or outlined AArch64 15-slot TC save onto `acc`. */
+/** Emit inline AArch64 15-slot TC save onto `acc` (non-outlined `out-p=nil` callback/inline paths). */
 function xaBeA64TrampSaveTcOpt(tcSpecs, base, outP, acc) {
-  if (al_truthy(outP)) {
-    return cons(
-      [sym("bl"), "__xa_a64_tramp_tc_save"],
-      xaBeA64EmitAddOffOnto(9n, 31n, al_wrap((base + 288n)), 17n, acc)
-    );
-  } else {
-    return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc);
-  }
+  return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc);
 }
 
 /** Emit inline or outlined AArch64 15-slot TC restore onto `acc`. */
