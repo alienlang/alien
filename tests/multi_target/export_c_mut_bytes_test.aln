@@ -274,8 +274,13 @@
     "  pthread_t th[8];\n"
     "  for (int i = 0; i < 8; i++) if (pthread_create(&th[i], NULL, thr_fn, (void*)(intptr_t)i) != 0) return 34;\n"
     "  for (int i = 0; i < 8; i++) { void *ret = NULL; pthread_join(th[i], &ret); if (ret != NULL) return 35; }\n"
-    "  /* 14. Direct whole-frame strided I420 -> RGBA32 (mode 0) & RGB24 (mode 1) parity + 720p timing */\n"
-    "  const int IW = 96, IH = 34, ICW = (IW + 1) / 2, ICH = (IH + 1) / 2;\n"
+    "  /* 14. Direct whole-frame strided I420 -> RGBA32 (mode 0), RGB24 (mode 1), & nearest RGBA32 (mode 2) parity */\n"
+    (mb-c-host-yuv-src)))
+
+;; Emits C host verification for mut-bytes-yuv420-to-rgba! (modes 0/1/2, even + odd 95x35, OOB/bad-mode traps, 720p bench).
+(def- mb-c-host-yuv-src () -> str
+  (cat
+    "  const int IW = 95, IH = 35, ICW = (IW + 1) / 2, ICH = (IH + 1) / 2;\n"
     "  const int IYS = IW + 16, IUVS = ICW + 8, IDST4 = IW * 4 + 32, IDST3 = IW * 3 + 12;\n"
     "  uint8_t *iy = malloc((size_t)(7 + IH * IYS));\n"
     "  uint8_t *iu = malloc((size_t)(5 + ICH * IUVS));\n"
