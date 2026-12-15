@@ -509,7 +509,7 @@
   (or (xa-air-opt-l-sbpos-rt-gated-p rtn)
       (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
       (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_html_special")
-      (equal rtn "rt_b_bytes_u32_at") (equal rtn "rt_b_string_eq_at")
+      (equal rtn "rt_b_bytes_u32_at") (equal rtn "rt_b_string_eq_at") (equal rtn "rt_b_str_eq")
       (equal rtn "rt_b_char_code_at")
       (equal rtn "rt_add2") (equal rtn "rt_sub2") (equal rtn "rt_mul2")
       (equal rtn "rt_add2_fold") (equal rtn "rt_sub2_fold") (equal rtn "rt_mul2_fold")
@@ -2679,7 +2679,7 @@
       "rt_b_member" "rt_b_assoc" "rt_b_vec" "rt_b_vec_len" "rt_b_vec_set" "rt_fbip_vec_set"
       "rt_b_list_to_vec" "rt_b_put" "rt_b_make_map" "rt_b_map_has" "rt_b_map_del" "rt_b_map_keys"
       "rt_b_map_len" "rt_fbip_map_put" "rt_b_string_length" "rt_b_string_append" "rt_b_string_join"
-      "rt_b_string_ref" "rt_b_char_code" "rt_b_char_code_at" "rt_b_string_downcase" "rt_b_string_eq_at"
+      "rt_b_string_ref" "rt_b_char_code" "rt_b_char_code_at" "rt_b_string_downcase" "rt_b_string_eq_at" "rt_b_str_eq"
       "rt_b_string_find" "rt_b_symbol_to_string" "rt_b_string_to_symbol" "rt_b_number_to_string"
       "rt_b_string_to_number" "rt_b_int" "rt_b_str" "rt_b_sym" "rt_b_f64" "rt_b_format_sexp"
       "rt_b_format_program" "rt_b_parse_lisp" "rt_b_print" "rt_b_print_str" "rt_b_print_err"
