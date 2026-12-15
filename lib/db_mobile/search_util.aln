@@ -594,6 +594,15 @@
            (topk-loop-gen (cdr xs) cmp k (fx+ n 1) (topk-wf-ins x best cmp nil)))
           (t (topk-loop-gen (cdr xs) cmp k n (topk-wf-ins x (cdr best) cmp nil)))))))
 
-  ;; Select top k items under cmp (worst-first top-k for k <= 64, else full merge sort).
+  ;; Take at most k leading items from xs (100% tail-recursive).
+  (def- (take-gen a) ((xs (list a)) (k i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-gen (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Select top k items under cmp (worst-first top-k for 1 <= k <= 64, else full merge sort truncated to k).
   (def (select-topk-by a) ((xs (list a)) (cmp (fn (a a) i64)) (k i64)) -> (list a)
-    (if (fx<= k 64) (topk-loop-gen xs cmp k 0 nil) (merge-sort-by xs cmp))))
+    (cond
+      ((fx<= k 0) nil)
+      ((fx<= k 64) (topk-loop-gen xs cmp k 0 nil))
+      (t (take-gen (merge-sort-by xs cmp) k nil)))))

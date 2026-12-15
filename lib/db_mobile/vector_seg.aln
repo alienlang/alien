@@ -247,28 +247,36 @@
         (fill-tok-vec pks toks (fx+ i 1) n (vec-set out i tk)))))
 
   ;; Wrap an existing heap `VecShard` into an `AdmvIndex` by reading real topology metadata directly from `HnswIndex`.
-  ;; Rejects `ShardMapped` and out-of-range `tid` or `col-id` outside `0..ADMV-MAX-U32` with `VecBadArg`.
+  ;; Rejects `ShardMapped`, out-of-range `tid`/`col-id`, and mismatched `dim` or PK/slot counts fail-closed.
   (def admv-index-from-shard ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64)
                               (sh vc/VecShard) (toks (map i64 vc/VecToken))) -> (res/Result AdmvIndex vc/VecErr)
-    (if (or (vc/vec-shard-mapped-p sh)
-            (fx< tid 0) (fx> tid (ADMV-MAX-U32)) (fx< col-id 0) (fx> col-id (ADMV-MAX-U32)))
-      (res/Err (vc/VecBadArg))
-      (let* ((h (vc/vec-shard-hnsw sh))
-             (pks (vc/vec-shard-pks sh))
-             (n (vec-len pks))
-             (m (dv/hnswindex-m-param h))
-             (ef (dv/hnswindex-ef-con h))
-             (ml (dv/hnswindex-max-level h))
-             (ep (dv/hnswindex-entry-point h))
-             (lvls (dv/hnswindex-levels h))
-             (utot (dv/hnswindex-utot h))
-             (cap (dv/hnswindex-cap h))
-             (prng (dv/hnswindex-prng-state h))
-             (tomb (vc/vec-shard-deleted sh))
-             (tv (fill-tok-vec pks toks 0 n (vec-make n (vc/make-vectoken 0 0))))
-             (p2o (build-pk-ord-map pks tomb 0 n (map))))
-        (res/Ok (make-admvindex tid col-id metric dim m ef ml ep lvls utot cap prng
-                                h pks tv p2o tomb (vc/vec-shard-live-count sh) (empty-delta))))))
+    (cond
+      ((or (vc/vec-shard-mapped-p sh)
+           (fx< tid 0) (fx> tid (ADMV-MAX-U32)) (fx< col-id 0) (fx> col-id (ADMV-MAX-U32)))
+       (res/Err (vc/VecBadArg)))
+      ((or (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM)))
+       (res/Err (vc/VecBadDim)))
+      (t
+       (let* ((h (vc/vec-shard-hnsw sh))
+              (pks (vc/vec-shard-pks sh))
+              (n (vec-len pks)))
+         (cond
+           ((not (fx= (dv/hnsw-dim h) dim)) (res/Err (vc/VecBadDim)))
+           ((not (fx= (dv/hnsw-slot-count h) n)) (res/Err (vc/VecBadArg)))
+           (t
+            (let* ((m (dv/hnswindex-m-param h))
+                   (ef (dv/hnswindex-ef-con h))
+                   (ml (dv/hnswindex-max-level h))
+                   (ep (dv/hnswindex-entry-point h))
+                   (lvls (dv/hnswindex-levels h))
+                   (utot (dv/hnswindex-utot h))
+                   (cap (dv/hnswindex-cap h))
+                   (prng (dv/hnswindex-prng-state h))
+                   (tomb (vc/vec-shard-deleted sh))
+                   (tv (fill-tok-vec pks toks 0 n (vec-make n (vc/make-vectoken 0 0))))
+                   (p2o (build-pk-ord-map pks tomb 0 n (map))))
+              (res/Ok (make-admvindex tid col-id metric dim m ef ml ep lvls utot cap prng
+                                      h pks tv p2o tomb (vc/vec-shard-live-count sh) (empty-delta))))))))))
 
   ;; Validate and canonicalize raw vectors `i..n-1` into affine `!vec f32-vec` (tail-rec).
   (def- canon-raw-vecs ((metric vc/VecMetric) (dim i64) (raws (vec (vec f64))) (i i64) (n i64)
@@ -837,18 +845,21 @@
   ;; Compact any incremental delta + tombstones and encode as a clean `ADMH` v1 snapshot.
   (def admv-compact-encode ((idx AdmvIndex)) -> str (admv-encode-impl (admv-compact idx) (ADMV-FLAG-F32)))
 
-  ;; Populate `(pks, toks, fvs, p2o)` from canonical entries list `es` (tail-rec).
-  (def- fill-canon-entries ((es (list (pair i64 (pair vc/VecToken f32-vec)))) (i i64)
-                            (pks (!vec i64)) (toks (!vec vc/VecToken)) (fvs (!vec f32-vec))
+  ;; Populate `(pks, toks, fvs, p2o)` from canonical entries list `es`, validating uniqueness and canonical lanes (tail-rec).
+  (def- fill-canon-entries ((es (list (pair i64 (pair vc/VecToken f32-vec)))) (metric vc/VecMetric) (dim i64)
+                            (i i64) (pks (!vec i64)) (toks (!vec vc/VecToken)) (fvs (!vec f32-vec))
                             (p2o (map i64 i64)))
-      -> (values bool (vec i64) (vec vc/VecToken) (vec f32-vec) (map i64 i64))
+      -> (values (? vc/VecErr) (vec i64) (vec vc/VecToken) (vec f32-vec) (map i64 i64))
     (if (null es)
-      (values t pks toks fvs p2o)
+      (values nil pks toks fvs p2o)
       (let* ((e (car es)) (pk (car e)) (tk (car (cdr e))) (fv (cdr (cdr e))))
         (if (has p2o pk)
-          (values nil pks toks fvs p2o)
-          (fill-canon-entries (cdr es) (fx+ i 1) (vec-set pks i pk) (vec-set toks i tk)
-                              (vec-set fvs i fv) (put p2o pk i))))))
+          (values (vc/VecBadArg) pks toks fvs p2o)
+          (match (vc/vec-validate-canon-f32 metric dim fv)
+            ((res/Err err) (values err pks toks fvs p2o))
+            ((res/Ok _)
+             (fill-canon-entries (cdr es) metric dim (fx+ i 1) (vec-set pks i pk) (vec-set toks i tk)
+                                 (vec-set fvs i fv) (put p2o pk i))))))))
 
   ;; Preflight padded HNSW slab lanes, base graph lanes, and minimum encoded `ADMH v1` byte length BEFORE
   ;; collecting rows or building an HNSW graph (prevents oversized export OOM/traps, Sol #5).
@@ -891,19 +902,21 @@
            ((res/Err e) (res/Err e))
            ((res/Ok ix) (res/Ok (admv-encode-impl ix (ADMV-FLAG-F32))))))
         (t
-         (bind (ok pks toks fvs p2o)
-               (fill-canon-entries entries 0 (vec-make n 0)
+         (bind (err pks toks fvs p2o)
+               (fill-canon-entries entries metric dim 0 (vec-make n 0)
                                    (vec-make n (vc/make-vectoken 0 0))
                                    (vec-make n (f32-vec-make dim 0.0)) (map))
-           (if (not ok)
-             (res/Err (vc/VecBadArg))
+           (if (not (null err))
+             (res/Err err)
              (let* ((h (dv/hnsw-build-batch (metric->dv metric) dim
-                                            (vc/VEC-DEFAULT-M) (vc/VEC-DEFAULT-EF-CON) fvs))
-                    (ix (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
-                                        (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
-                                        (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
-                                        (dv/hnswindex-prng-state h) h pks toks p2o (map) n (empty-delta))))
-               (res/Ok (admv-encode-impl ix (ADMV-FLAG-F32))))))))))
+                                            (vc/VEC-DEFAULT-M) (vc/VEC-DEFAULT-EF-CON) fvs)))
+               (if (not (fx= (dv/hnsw-slot-count h) n))
+                 (res/Err (vc/VecBadArg))
+                 (let ((ix (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
+                                           (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
+                                           (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
+                                           (dv/hnswindex-prng-state h) h pks toks p2o (map) n (empty-delta))))
+                   (res/Ok (admv-encode-impl ix (ADMV-FLAG-F32))))))))))))
 
   ;; Encode a single `VecShard` + token map directly as an `ADMH` v1 snapshot (rejects `tid`/`col-id` outside u32).
   (def admv-encode-shard ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64)
