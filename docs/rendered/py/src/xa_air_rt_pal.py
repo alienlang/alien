@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 41 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 42 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7888,7 +7888,71 @@ def xa_air_rt_pal_lib_trim_routines():
         ],
         [
             sym("routine"),
-            "rt_lib_exit_maybe_trim",
+            "rt_lib_thread_trim",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("impl"),
+                [sym("static"), [sym("ret"), 0]],
+                [sym("win64"), [sym("ret"), 0]],
+                [sym("wasm32"), [sym("ret"), 0]],
+                [
+                    sym("portable"),
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0],
+                            1
+                        ],
+                        [sym("ret"), -1]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [
+                                sym("key"),
+                                sym("i64"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0]
+                            ],
+                            [sym("tc"), sym("i64"), [sym("call-ext-raw"), "pthread_getspecific", 0, sym("key")]]
+                        ],
+                        [sym("if"), [sym("=="), sym("tc"), 0], [sym("ret"), 0]],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040]], 0], 0],
+                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70072]], 0], 0]
+                            ],
+                            [sym("ret"), -1]
+                        ],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("hp"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70016]], 0]
+                                ]
+                            ],
+                            [sym("ret"), [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
+# local
+def xa_air_rt_pal_lib_exit_trim_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_lib_exit_maybe_trim_slow",
             None,
             sym("->"),
             None,
@@ -8049,7 +8113,11 @@ def xa_air_rt_pal_lib_trim_routines():
                         [
                             sym("if"),
                             [sym("and"), [sym("not"), sym("need_gc")], [sym("not"), sym("need_trim")]],
-                            [sym("ret")]
+                            [
+                                sym("progn"),
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70136]], 0, sym("ep")],
+                                [sym("ret")]
+                            ]
                         ],
                         [
                             sym("if"),
@@ -8079,58 +8147,51 @@ def xa_air_rt_pal_lib_trim_routines():
         ],
         [
             sym("routine"),
-            "rt_lib_thread_trim",
+            "rt_lib_exit_maybe_trim",
             None,
             sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            None,
+            [sym("attrs"), sym("noguard")],
             [
                 sym("impl"),
-                [sym("static"), [sym("ret"), 0]],
-                [sym("win64"), [sym("ret"), 0]],
-                [sym("wasm32"), [sym("ret"), 0]],
+                [sym("static"), [sym("ret")]],
+                [sym("win64"), [sym("ret")]],
+                [sym("wasm32"), [sym("ret")]],
                 [
                     sym("portable"),
                     [
-                        sym("if"),
-                        [
-                            sym("!="),
-                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0],
-                            1
-                        ],
-                        [sym("ret"), -1]
-                    ],
-                    [
                         sym("let*"),
                         [
+                            [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
                             [
-                                sym("key"),
+                                sym("ep"),
                                 sym("i64"),
-                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0]
-                            ],
-                            [sym("tc"), sym("i64"), [sym("call-ext-raw"), "pthread_getspecific", 0, sym("key")]]
+                                [
+                                    sym("+"),
+                                    [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]],
+                                    1
+                                ]
+                            ]
                         ],
-                        [sym("if"), [sym("=="), sym("tc"), 0], [sym("ret"), 0]],
                         [
                             sym("if"),
                             [
-                                sym("or"),
-                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040]], 0], 0],
-                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70072]], 0], 0]
-                            ],
-                            [sym("ret"), -1]
-                        ],
-                        [
-                            sym("let"),
-                            [
+                                sym("and"),
                                 [
-                                    sym("hp"),
-                                    sym("i64"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70016]], 0]
+                                    sym("=="),
+                                    sym("ep"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70136]], 0]
+                                ],
+                                [sym("u<="), [sym("-"), [sym("hp-get")], [sym("tc-load"), sym("nursery-start")]], 4194304],
+                                [
+                                    sym("u<="),
+                                    [sym("-"), [sym("tc-load"), sym("old-bump")], [sym("tc-load"), sym("old-start")]],
+                                    4194304
                                 ]
                             ],
-                            [sym("ret"), [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576]]
-                        ]
+                            [sym("ret")]
+                        ],
+                        [sym("tailcall"), "rt_lib_exit_maybe_trim_slow"]
                     ]
                 ]
             ]
@@ -8151,6 +8212,7 @@ def xa_air_rt_pal_routines():
         xa_air_rt_pal_mut_bytes_core(),
         xa_air_rt_pal_mut_bytes_write(),
         xa_air_rt_pal_lib_trim_routines(),
+        xa_air_rt_pal_lib_exit_trim_routines(),
         xa_air_rt_pal_lib_routines()
     ])
 
