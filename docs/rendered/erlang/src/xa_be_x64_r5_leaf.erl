@@ -8804,7 +8804,7 @@ xa_r5x_jdec_blk_huff(Acc) ->
     ),
     A9.
 
-%% Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray).
+%% Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray), 7..9 (4:4:4 1/2..1/8).
 % local
 xa_r5x_jdec_blk_addr(Acc) ->
     xa_asm(
@@ -8850,16 +8850,23 @@ xa_r5x_jdec_blk_addr(Acc) ->
         mov_mr(4, 560, 2),
         jmp("Lr5j_db_go"),
         label("Lr5j_db_ext"),
-        mov_ri(2, 8),
-        mov_mr(4, 368, 2),
+        mov_ri(1, 3),
         cmp_ri(9, 5),
         jcc("e", "Lr5j_db_m5"),
-        shl_ri(0, 3),
+        cmp_ri(9, 7),
+        jcc("b", "Lr5j_db_m4"),
+        mov_ri(1, 9),
+        sub_rr(1, 9),
+        label("Lr5j_db_m4"),
+        mov_ri(2, 1),
+        shl_rcl(2),
+        mov_mr(4, 368, 2),
+        shl_rcl(0),
         add_rr(6, 0),
         cmp_ri(7, 0),
         jcc("e", "Lr5j_db_y0"),
         mov_rr(2, 11),
-        shl_ri(2, 3),
+        shl_rcl(2),
         add_rr(6, 2),
         cmp_ri(7, 1),
         jcc("e", "Lr5j_db_m41"),
@@ -8869,6 +8876,8 @@ xa_r5x_jdec_blk_addr(Acc) ->
         add_ri(7, 3),
         jmp("Lr5j_db_c2"),
         label("Lr5j_db_m5"),
+        mov_ri(2, 8),
+        mov_mr(4, 368, 2),
         cmp_ri(7, 2),
         jcc("ae", "Lr5j_db_m5c"),
         shl_ri(0, 4),
@@ -8943,7 +8952,7 @@ xa_r5x_jdec_blk_addr(Acc) ->
         label("Lr5j_db_go")
     ).
 
-%% Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray).
+%% Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled).
 % local
 xa_r5x_jpeg_dec_row_onto(Acc) ->
     A0 = xa_r5x_st32s(

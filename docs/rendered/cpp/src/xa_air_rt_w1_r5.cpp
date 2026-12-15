@@ -7928,8 +7928,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Checked fused Baseline JPEG Huffman + AVX2/NEON IDCT MCU-row decoder (flt 16).
-/// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4, 5 = 4:2:2, 6 = Gray. Writes mode-dependent Y/Cb/Cr planes into
-/// dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
+/// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4 (1/1), 5 = 4:2:2, 6 = Gray, 7..9 = 4:4:4 (1/2..1/8). Writes mode-dependent
+/// Y/Cb/Cr planes into dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
 /// (+0 pos, +8 bb, +16 bc, +24..+40 dc0..dc2, +48 completed MCU count, +56 status; send passed in +56 temporarily).
 /// On markers, EOF, invalid codes, or dequantized AC (or full-IDCT DC) outside [-1024, 1023] (1x1 skips AC; DC-only clamps),
 /// HW rolls back entropy/DC state to the failing MCU boundary and reports progress in +48 (partial pixel stores for
@@ -8017,7 +8017,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     sexp(
       al_sym("if"),
-      sexp(al_sym("u>"), al_sym("mode"), int64_t{6}),
+      sexp(al_sym("u>"), al_sym("mode"), int64_t{9}),
       sexp(al_sym("tailcall"), "rt_prim_oob_val")
     ),
     sexp(
@@ -8032,9 +8032,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("-"), int64_t{4}, al_sym("mode")),
             sexp(
               al_sym("if"),
-              sexp(al_sym("=="), al_sym("mode"), int64_t{5}),
-              int64_t{4},
-              int64_t{3}
+              sexp(al_sym(">="), al_sym("mode"), int64_t{7}),
+              sexp(al_sym("-"), int64_t{9}, al_sym("mode")),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("mode"), int64_t{5}),
+                int64_t{4},
+                int64_t{3}
+              )
             )
           )
         ),
@@ -8048,18 +8053,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("*"), al_sym("pw"), int64_t{24}),
             sexp(
               al_sym("if"),
-              sexp(al_sym("u<="), al_sym("mode"), int64_t{3}),
-              sexp(al_sym("*"), al_sym("pw"), sexp(al_sym("*"), int64_t{3}, al_sym("ms"))),
+              sexp(al_sym("=="), al_sym("mode"), int64_t{5}),
+              sexp(al_sym("*"), al_sym("pw"), int64_t{16}),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("=="), al_sym("mode"), int64_t{4}),
-                sexp(al_sym("*"), al_sym("pw"), int64_t{24}),
-                sexp(
-                  al_sym("if"),
-                  sexp(al_sym("=="), al_sym("mode"), int64_t{5}),
-                  sexp(al_sym("*"), al_sym("pw"), int64_t{16}),
-                  sexp(al_sym("*"), al_sym("pw"), int64_t{8})
-                )
+                sexp(al_sym("=="), al_sym("mode"), int64_t{6}),
+                sexp(al_sym("*"), al_sym("pw"), int64_t{8}),
+                sexp(al_sym("*"), al_sym("pw"), sexp(al_sym("*"), int64_t{3}, al_sym("ms")))
               )
             )
           )
