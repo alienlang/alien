@@ -1402,6 +1402,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
             ],
             sym("->"),
             vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
                 vec![vec![sym("bw"), sym("i64"), vec![sym("val->i64"), sym("buf_v")]]],
@@ -1422,7 +1423,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
                         vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
                         vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
                     ],
-                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                    vec![sym("tailcall"), "rt_err_not_num_val"]
                 ],
                 vec![
                     sym("let"),
@@ -1452,7 +1453,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
                                 vec![sym("<"), sym("blen"), 0],
                                 vec![sym("u>"), vec![sym("+"), sym("off"), sym("blen")], sym("vlen")]
                             ],
-                            vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
+                            vec![sym("tailcall"), "rt_prim_oob_val"]
                         ],
                         vec![
                             sym("let"),
@@ -1492,13 +1493,14 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
             ],
             sym("->"),
             vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
                 vec![vec![sym("sw"), sym("i64"), vec![sym("val->i64"), sym("s_v")]]],
                 vec![
                     sym("if"),
                     vec![sym("!="), vec![sym("and"), sym("sw"), 7], 2],
-                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_str"], vec![sym("ret"), vec![None]]]
+                    vec![sym("tailcall"), "rt_err_not_str_val"]
                 ],
                 vec![
                     sym("if"),
@@ -1508,7 +1510,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
                         vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
                         vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
                     ],
-                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                    vec![sym("tailcall"), "rt_err_not_num_val"]
                 ],
                 vec![
                     sym("let*"),
@@ -1527,7 +1529,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
                             vec![sym("<"), sym("blen"), 0],
                             vec![sym("u>"), vec![sym("+"), sym("off"), sym("blen")], sym("slen")]
                         ],
-                        vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
+                        vec![sym("tailcall"), "rt_prim_oob_val"]
                     ],
                     vec![
                         sym("let"),

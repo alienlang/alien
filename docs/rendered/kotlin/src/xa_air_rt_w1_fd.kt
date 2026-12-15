@@ -1255,6 +1255,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
             ),
             "->",
             listOf("val"),
+            listOf("attrs", "noguard"),
             listOf(
                 "let",
                 listOf(listOf("bw", "i64", listOf("val->i64", "buf_v"))),
@@ -1275,7 +1276,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
                         listOf("!=", listOf("and", listOf("val->i64", "off_v"), 7L), 0L),
                         listOf("!=", listOf("and", listOf("val->i64", "len_v"), 7L), 0L)
                     ),
-                    listOf("progn", listOf("call-void", "rt_err_not_num"), listOf("ret", listOf(null)))
+                    listOf("tailcall", "rt_err_not_num_val")
                 ),
                 listOf(
                     "let",
@@ -1305,7 +1306,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
                                 listOf("<", "blen", 0L),
                                 listOf("u>", listOf("+", "off", "blen"), "vlen")
                             ),
-                            listOf("progn", listOf("call-void", "rt_prim_oob"), listOf("ret", listOf(null)))
+                            listOf("tailcall", "rt_prim_oob_val")
                         ),
                         listOf(
                             "let",
@@ -1336,13 +1337,14 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
             ),
             "->",
             listOf("val"),
+            listOf("attrs", "noguard"),
             listOf(
                 "let",
                 listOf(listOf("sw", "i64", listOf("val->i64", "s_v"))),
                 listOf(
                     "if",
                     listOf("!=", listOf("and", "sw", 7L), 2L),
-                    listOf("progn", listOf("call-void", "rt_err_not_str"), listOf("ret", listOf(null)))
+                    listOf("tailcall", "rt_err_not_str_val")
                 ),
                 listOf(
                     "if",
@@ -1352,7 +1354,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
                         listOf("!=", listOf("and", listOf("val->i64", "off_v"), 7L), 0L),
                         listOf("!=", listOf("and", listOf("val->i64", "len_v"), 7L), 0L)
                     ),
-                    listOf("progn", listOf("call-void", "rt_err_not_num"), listOf("ret", listOf(null)))
+                    listOf("tailcall", "rt_err_not_num_val")
                 ),
                 listOf(
                     "let*",
@@ -1371,7 +1373,7 @@ private fun xaAirRtW1fCrc32cRoutines(): Any? {
                             listOf("<", "blen", 0L),
                             listOf("u>", listOf("+", "off", "blen"), "slen")
                         ),
-                        listOf("progn", listOf("call-void", "rt_prim_oob"), listOf("ret", listOf(null)))
+                        listOf("tailcall", "rt_prim_oob_val")
                     ),
                     listOf(
                         "let",
