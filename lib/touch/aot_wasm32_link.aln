@@ -148,6 +148,9 @@
       ((has live i) (assign-ids (fx+ i 1) end (fx+ next 1) live (put ids i next)))
       (t (assign-ids (fx+ i 1) end next live ids))))
 
+  ;; Unassigned u32 sentinel so out-of-range ids never truncate modulo 2^32 onto live function 0.
+  (def- dead-id () -> i64 4294967295)
+
   ;; Replace each function-index immediate; never rewrite a different immediate.
   (def- relocate ((s str) (sites (list (pair i64 i64))) (i i64) (ids (map i64 i64)) (buf !strbuf)) -> str
     (let ((slen (len s)))
@@ -156,7 +159,7 @@
         (let* ((off0 (fx+ 1 (car (car sites))))
                (off (if (fx> off0 slen) slen off0))
                (tgt (cdr (car sites)))
-               (nid (if (has ids tgt) (get ids tgt) tgt))
+               (nid (if (has ids tgt) (get ids tgt) (dead-id)))
                ((b !strbuf) (if (fx< i off) (strbuf-push-str! buf (sub s i off)) buf)))
           (relocate s (cdr sites) (skip-leb s off) ids (we/sb-u32! b nid))))))
 
@@ -175,12 +178,12 @@
     (if (null xs) (reverse acc)
       (pick-entries (cdr xs) (fx+ i 1) ids (if (has ids i) (cons (car xs) acc) acc))))
 
-  ;; Translate all exported roots to the compact index space (preserving any out-of-range id safely).
+  ;; Translate all exported roots to the compact index space, mapping unassigned ids to dead-id.
   (def- remap-exports ((xs (list i64)) (ids (map i64 i64)) (acc (list i64))) -> (list i64)
     (if (null xs)
       (reverse acc)
       (let ((k (car xs)))
-        (remap-exports (cdr xs) ids (cons (if (has ids k) (get ids k) k) acc)))))
+        (remap-exports (cdr xs) ids (cons (if (has ids k) (get ids k) (dead-id)) acc)))))
 
   ;; Strip unused defined and imported functions without changing external ABI.
   (def link-fns ((imps (list str)) (types (list str)) (bodies (list str)) (roots (list i64))) -> WasmLink

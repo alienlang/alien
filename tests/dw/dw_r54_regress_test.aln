@@ -668,7 +668,34 @@
                           (equal (csv/dw-csv-emit-table dt2 t 300) "a,b\n")
                           (equal (csv/dw-csv-emit-table dt2 t -1) "a,b\n")))
          (stray-q (res/err-p (csv/dw-csv-parse-line "ab\"cd,ef" 44)))
+         (short-hdr (match (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 "a\n1,2\n" t 44)
+                      ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))
+         (ok-hdr (res/ok-p (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 "a,b\n1,2\n" t 44)))
          (comma-flood (res/err-p (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc2 (rep-byte 44 5000 (strbuf-new 5000)) nil 44)))
+         (row0 (pvec-empty))
+         (ev1 (lambda ((nm str) (v s/DwVal)) -> (res/Result s/DwVal s/DwErr)
+                (es/dw-eval-expr-row (p/ExprFunc nm (pvec-push (pvec-empty) (p/ExprLit v))) row0)))
+         ;; Pre-0000-03-01 proleptic Gregorian dates: -719469 = 0000-02-29, -719470 = 0000-02-28, -719471 = 0000-02-27.
+         (pre0-ok (and (match (funcall ev1 "extract_year" (s/DwValI32 -719469)) ((res/Ok (s/DwValI64 y)) (fx= y 0)) (_ nil))
+                       (match (funcall ev1 "extract_month" (s/DwValI32 -719469)) ((res/Ok (s/DwValI64 m)) (fx= m 2)) (_ nil))
+                       (match (funcall ev1 "extract_day" (s/DwValI32 -719469)) ((res/Ok (s/DwValI64 d)) (fx= d 29)) (_ nil))
+                       (match (funcall ev1 "extract_year" (s/DwValI32 -719470)) ((res/Ok (s/DwValI64 y)) (fx= y 0)) (_ nil))
+                       (match (funcall ev1 "extract_month" (s/DwValI32 -719470)) ((res/Ok (s/DwValI64 m)) (fx= m 2)) (_ nil))
+                       (match (funcall ev1 "extract_day" (s/DwValI32 -719470)) ((res/Ok (s/DwValI64 d)) (fx= d 28)) (_ nil))
+                       (match (funcall ev1 "extract_day" (s/DwValI32 -719471)) ((res/Ok (s/DwValI64 d)) (fx= d 27)) (_ nil))
+                       (match (funcall ev1 "extract_year" (s/DwValI32 -719528)) ((res/Ok (s/DwValI64 y)) (fx= y 0)) (_ nil))
+                       (match (funcall ev1 "extract_month" (s/DwValI32 -719528)) ((res/Ok (s/DwValI64 m)) (fx= m 1)) (_ nil))
+                       (match (funcall ev1 "extract_day" (s/DwValI32 -719528)) ((res/Ok (s/DwValI64 d)) (fx= d 1)) (_ nil))
+                       (match (funcall ev1 "extract_year" (s/DwValI32 -719529)) ((res/Ok (s/DwValI64 y)) (fx= y -1)) (_ nil))
+                       (match (funcall ev1 "extract_month" (s/DwValI32 -719529)) ((res/Ok (s/DwValI64 m)) (fx= m 12)) (_ nil))
+                       (match (funcall ev1 "extract_day" (s/DwValI32 -719529)) ((res/Ok (s/DwValI64 d)) (fx= d 31)) (_ nil))))
+         ;; IEEE-754 half-ULP ROUND boundaries: 0.5 - 1 ULP must round to 0.0, not 1.0 (and -0.5 + 1 ULP to 0.0).
+         (rnd-ok (and (match (funcall ev1 "round" (s/DwValF64 0.49999999999999994)) ((res/Ok (s/DwValF64 v)) (f64= v 0.0)) (_ nil))
+                      (match (funcall ev1 "round" (s/DwValF64 -0.49999999999999994)) ((res/Ok (s/DwValF64 v)) (f64= v 0.0)) (_ nil))
+                      (match (funcall ev1 "round" (s/DwValF64 0.5)) ((res/Ok (s/DwValF64 v)) (f64= v 1.0)) (_ nil))
+                      (match (funcall ev1 "round" (s/DwValF64 -0.5)) ((res/Ok (s/DwValF64 v)) (f64= v -1.0)) (_ nil))
+                      (match (funcall ev1 "round" (s/DwValF64 2251799813685247.5)) ((res/Ok (s/DwValF64 v)) (f64= v 2251799813685248.0)) (_ nil))
+                      (match (funcall ev1 "round" (s/DwValF64 4503599627370495.0)) ((res/Ok (s/DwValF64 v)) (f64= v 4503599627370495.0)) (_ nil))))
          ;; Iceberg metadata with large ignored string field (exercises O(1)-heap skip-jstr) + escaped strings.
          (pad-s (rep-byte 97 4096 (strbuf-new 4096)))
          (ice-j (cat "{\"format-version\":2,\"ignored\":\"" pad-s "\\\"\\n\\u0041\","
@@ -684,7 +711,7 @@
                       (fx= (s/dw-u56-from-le8 "abcdefg" -1) -1)
                       (fx= (s/dw-u56-from-le8 (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
                                                    (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)) 0) 1))))
-    (and bad-delims stray-q comma-flood ice-ok u56-ok)))
+    (and bad-delims stray-q short-hdr ok-hdr comma-flood pre0-ok rnd-ok ice-ok u56-ok)))
 
 (def main () -> str
   (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
