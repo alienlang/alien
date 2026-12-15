@@ -1106,6 +1106,7 @@
       ((not (nonempty-file-p path)) (add-err st (cat id " exited 0 without writing " (at eo 0))))
       ((not (equal head (magic-bytes (at eo 2)))) (add-err st (cat id ": " (at eo 0) " does not start with its format magic")))
       ((not (emit-valid-p id (read-file-or-empty path))) (add-err st (cat id ": " (at eo 0) " is truncated or malformed")))
+      ((and (fx> rep 1) (not (nonempty-file-p p1))) (add-err st (cat id ": repetition 1 wrote no output")))
       ((and (fx> rep 1) (not (fx= (sh/file-size path) (sh/file-size p1))))
        (add-err st (cat id ": repetition " (str rep) " output size differs from repetition 1")))
       (t (let ((st1 (absorb-perf cfg st tid mb r)))
@@ -1312,7 +1313,7 @@
                       (add-err st (cat "size." (car ids) ".gz9: gzip failed")))
                     (cdr ids))))))
 
-;; Loop of segment metrics over x86-64 ELF outputs.
+;; Loop of text/data/bss metrics over the ELF outputs (executables and relocatable objects).
 (def- absorb-seg-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try)
   (if (null ids) st (absorb-seg-loop cfg (absorb-segments st (car ids) (out1 cfg (car ids))) (cdr ids))))
 
