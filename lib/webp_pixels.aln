@@ -413,14 +413,14 @@
         (leaf-exit-match out tbase p i s0 nb)
         (leaf-exit-plain (i32-vec-set out i v) tbase (fx+ p nb) (fx+ i 1)))))
 
-  ;; Ultra-tight 7-param fused-G+R literal loop (cache-bits == 0, kind == 1, len(out) == tbase + 3).
+  ;; Ultra-tight 8-param fused-G+R literal loop (cache-bits == 0, kind == 1).
   ;; grb[0..2047]: fused G+R (>=2^24) / G-only (>0) / match (<0) / sec (0); [2048..3071]: R; [3072..4095]: B+A.
-  ;; Drops fg and tbase from the hot loop to eliminate callee-saved register spills; cold sec/match exits return
-  ;; via the 3-slot trailer at len(out)-3 (tag=536870912 for secondary Huffman, >=1073741824 for LZ77 match).
-  (def- fast-lit-nc-grb ((s str) (safe-end i64) (grb i32-vec)
+  ;; Drops fg from the hot loop to minimize register spills; cold sec/match exits return via the 3-slot trailer at tb
+  ;; (tag=536870912 for secondary Huffman, >=1073741824 for LZ77 match).
+  (def- fast-lit-nc-grb ((s str) (safe-end i64) (grb i32-vec) (tb i64)
                          (p i64) (i i64) (i-end i64) (out !i32-vec)) -> !i32-vec
     (if (or (fx>= i i-end) (fx> p safe-end))
-      (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-plain out tb p i))
+      (leaf-exit-plain out tb p i)
       (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
              (ge (i32-vec-ref grb (fxand w0 2047))))
         (cond
@@ -444,13 +444,13 @@
                                   (be2 (i32-vec-ref grb (fxor 3072 (fxand wb 1023)))))
                              (if (not (fx= be2 0))
                                (let ((v2 (fxor (fxand be2 -16776961) (fxand ge2 16776960))))
-                                 (fast-lit-nc-grb s safe-end grb (fx+ p (fx+ u1 (fxand (fxshr be2 8) 15)))
+                                 (fast-lit-nc-grb s safe-end grb tb (fx+ p (fx+ u1 (fxand (fxshr be2 8) 15)))
                                                   (fx+ i1 1) i-end (i32-vec-set o1 i1 v2)))
-                               (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-                           (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-                       (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-                   (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-               (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i)))))
+                               (fast-lit-nc-grb s safe-end grb tb p1 i1 i-end o1)))
+                           (fast-lit-nc-grb s safe-end grb tb p1 i1 i-end o1)))
+                       (fast-lit-nc-grb s safe-end grb tb p1 i1 i-end o1)))
+                   (fast-lit-nc-grb s safe-end grb tb p1 i1 i-end o1)))
+               (leaf-exit-sec out tb p i))))
           ((fx> ge 0)
            (let* ((gn (fxand ge 15))
                   (w1 (fxshr w0 gn))
@@ -462,14 +462,14 @@
                  (if (not (fx= be 0))
                    (let* ((bn (fxand (fxshr be 8) 15))
                           (v1 (fxor (fxand be -16776961) (fxor (fxand re 16711680) (fxand ge 65280)))))
-                     (fast-lit-nc-grb s safe-end grb (fx+ p (fx+ gn (fx+ rn bn)))
+                     (fast-lit-nc-grb s safe-end grb tb (fx+ p (fx+ gn (fx+ rn bn)))
                                       (fx+ i 1) i-end (i32-vec-set out i v1)))
-                   (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i))))
-               (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i)))))
+                   (leaf-exit-sec out tb p i)))
+               (leaf-exit-sec out tb p i))))
           ((fx< ge 0)
-           (let ((tb (fx- (i32-vec-len out) 3)))
-             (leaf-exit-match out tb p i (fxand (fxshr ge 4) 511) (fxand ge 15))))
-          (t (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i)))))))
+           (let ((s0 (fxand (fxshr ge 4) 511)))
+             (leaf-exit-match out tb p i s0 (fxand ge 15))))
+          (t (leaf-exit-sec out tb p i))))))
 
   ;; Stores trailer state (p, i, sec-sentinel=536870912) for cold secondary Huffman fallback.
   (def- leaf-exit-sec ((out !i32-vec) (tb i64) (p i64) (i i64)) -> !i32-vec
@@ -811,8 +811,8 @@
             (cond
               ((and (fx= kind 1) (fx= cb 0))
                (let ((grb (flatgroup-grb-tab fg)))
-                 (if (and (fx> (i32-vec-len grb) 0) (fx= (i32-vec-len out) (fx+ tb 3)))
-                   (fast-lit-nc-grb s safe-end grb p i i-end out)
+                 (if (fx> (i32-vec-len grb) 0)
+                   (fast-lit-nc-grb s safe-end grb tb p i i-end out)
                    (fast-lit-nc-ca s safe-end (flatgroup-g-tab fg)
                                    (flatgroup-r-tab fg) (flatgroup-b-tab fg)
                                    (flatgroup-masks-rgb fg) (flatgroup-const-px fg)
@@ -870,9 +870,9 @@
         (t
          (let* ((w (model-width m))
                 (shift (model-shift m))
-                (tex (if (fx= shift 0) w
-                       (let ((te (fxshl (fx+ (fxshr x shift) 1) shift))) (if (fx< te w) te w))))
-                (i-end (fx+ i (fx- tex x)))
+                (i-end (if (fx= shift 0) n
+                         (let ((te (fxshl (fx+ (fxshr x shift) 1) shift)))
+                           (fx+ i (fx- (if (fx< te w) te w) x)))))
                 (fg (group-at-xy m x y))
                 ((o1 !i32-vec) (resume-after-leaf m fg p i i-end out))
                 (tag (i32-vec-ref o1 (fx+ tb 2))))
@@ -881,12 +881,12 @@
              (let* ((p1 (i32-vec-ref o1 tb))
                     (i1 (i32-vec-ref o1 (fx+ tb 1)))
                     (x1 (fx+ x (fx- i1 i))))
-               (if (fx< x1 w)
-                 (dispatch-tile m p1 i1 x1 y o1)
-                 (let* ((dy (fx/ x1 w))
-                        (nx (fx- x1 (fx* dy w)))
-                        (ny (fx+ y dy)))
-                   (dispatch-tile m p1 i1 nx ny o1))))))))))
+               (cond
+                 ((fx< x1 w) (dispatch-tile m p1 i1 x1 y o1))
+                 ((fx< x1 (fxshl w 1)) (dispatch-tile m p1 i1 (fx- x1 w) (fx+ y 1) o1))
+                 (t (let* ((dy (fx/ x1 w))
+                           (nx (fx- x1 (fx* dy w))))
+                      (dispatch-tile m p1 i1 nx (fx+ y dy) o1)))))))))))
 
   ;; Checked symbol read for tail-loop using FlatGroup fields (exact truncation down to the final bit).
   (def- tail-read-sym ((in h/BitInput) (p i64) (one i64) (mask i64) (tab i32-vec)) -> i64
@@ -967,10 +967,10 @@
   (def- trim-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
     (if (fx>= i n) dst (trim-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
 
-  ;; Reads an image without transforms under explicit max-pixels (<= 16,777,216), returning exact-length Pixels.
+  ;; Reads an image without transforms under explicit max-pixels (<= 33,554,432), returning exact-length Pixels.
   (def decode-pixels-lim ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
                           (limit i64) (max-pixels i64)) -> (res/Result Pixels str)
-    (let* ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels)))
+    (let* ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels)))
            (out (decode-pixels-owned in p w height main limit cap 8388608))
            (blen (i32-vec-len out))
            (st (i32-vec-ref out (fx- blen 3)))
@@ -1149,7 +1149,7 @@
       (cond
         ((fx< rem-lut 0) (err-trailer-core budgeted -6 0 rem-work))
         ((and budgeted (fx< rem-work 0)) (err-trailer-core t -22 rem-lut 0))
-        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 16777216)
+        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 33554432)
              (fx> w (fx/ max-pixels height)) (fx> end 2147483647) (fx< p 0) (fx> p end)
              (fx> rem-lut 8388608))
          (err-trailer-core budgeted -1 rem-lut rem-work))
@@ -1480,7 +1480,7 @@
            (n (fx* w height)))
       (if (or (fx< n 16384) (fx< send 32) (fx> send 134217728)
               (fx< rem-lut 0) (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0)
-              (fx> max-pixels 16777216) (fx> w (fx/ max-pixels height))
+              (fx> max-pixels 33554432) (fx> n 16777216) (fx> w (fx/ max-pixels height))
               (fx> end 2147483647) (fx< p 0) (fx> p end) (fx> rem-lut 8388608))
         (err-u8-sentinel 0)
         (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))

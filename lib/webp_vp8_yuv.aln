@@ -232,7 +232,7 @@
   (def- yuv-to-rgba-r4 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
                        (w i64) (h i64) (y-st i64) (uv-st i64) (fancy bool)) -> u8-vec
     (let ((cw (fxshr (fx+ w 1) 1)) (ch (fxshr (fx+ h 1) 1)) (alen (u8-vec-len alpha)))
-      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16383) (fx> h 16383) (fx> (fx* w h) 16777216)
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16383) (fx> h 16383) (fx> (fx* w h) 33554432)
               (fx< y-st w) (fx< uv-st cw)
               (fx> y-st (fx/ (u8-vec-len y-pl) h))
               (fx> uv-st (fx/ (u8-vec-len u-pl) ch))
