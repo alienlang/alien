@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 8 structs | 32 effectful]
+# [Alien pure view (python) | 91 fns, 8 structs | 32 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -748,6 +748,36 @@ def acr_swim__expire_relays(st: AcrSwim__SwimState, now: int) -> AcrSwim__SwimSt
     else:
         return acr_swim__with_relays(st, acr_swim__live_relays(acr_swim__swimstate_relays(st), now, None))
 
+# Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1).
+# local
+def acr_swim__ns_add(a: int, b: int) -> int:
+    mx = acr_swim__swim_incarnation_max()
+    if (b <= 0):
+        return a
+    elif (a >= al_wrap((mx - b))):
+        return mx
+    else:
+        return al_wrap((a + b))
+
+# Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now).
+# local
+def acr_swim__ns_rem(deadline: int, now: int) -> int:
+    if (deadline <= now):
+        return 0
+    elif ((deadline >= 0) and (now < 0)):
+        mx = acr_swim__swim_incarnation_max()
+        neg_now = (
+            acr_swim__swim_incarnation_max()
+            if al_num_eq(now, -1152921504606846976)
+            else al_wrap((0 - now))
+        )
+        if (deadline >= al_wrap((mx - neg_now))):
+            return mx
+        else:
+            return al_wrap((deadline + neg_now))
+    else:
+        return al_wrap((deadline - now))
+
 # Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
 # target at once when no helper (or no target pid) is available.
 # local
@@ -774,7 +804,7 @@ def acr_swim__escalate_direct_probe(st: AcrSwim__SwimState, pr: AcrSwim__SwimPro
             acr_swim__swimprobe_seq(pr),
             tid,
             tpid,
-            al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_indirect_timeout_ms(cfg))))
+            acr_swim__ns_add(now, acr_swim__ms_to_ns(acr_swim__swimconfig_indirect_timeout_ms(cfg)))
         )), tail(picked))
 
 # Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
@@ -848,7 +878,7 @@ def acr_swim__maybe_start_probe(st: AcrSwim__SwimState, now: int) -> AcrSwim__Sw
         (now < acr_swim__swimstate_next_probe_ns(st))):
         return st
     else:
-        next_p = al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_period_ms(cfg))))
+        next_p = acr_swim__ns_add(now, acr_swim__ms_to_ns(acr_swim__swimconfig_period_ms(cfg)))
         members = acr_swim__swimstate_members(st)
         peers = acr_swim__collect_peers_loop(map_keys(members), members, acr_swim__swimstate_id(st), "", None, None)
         if (peers is None):
@@ -868,7 +898,7 @@ def acr_swim__maybe_start_probe(st: AcrSwim__SwimState, now: int) -> AcrSwim__Sw
                 seq,
                 tid,
                 tpid,
-                al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_ack_timeout_ms(cfg))))
+                acr_swim__ns_add(now, acr_swim__ms_to_ns(acr_swim__swimconfig_ack_timeout_ms(cfg)))
             ), (1 if (seq >= acr_swim__swim_incarnation_max()) else al_wrap((seq + 1))), next_p, acr_swim__swimstate_rng(st))
             rng2 = acr_swim__gossip_to_peers(st1, rumors, wire, acr_swim__swimconfig_gossip_fanout(cfg))
             return acr_swim__with_rng(st1, rng2)
@@ -878,12 +908,12 @@ def acr_swim__maybe_start_probe(st: AcrSwim__SwimState, now: int) -> AcrSwim__Sw
 def acr_swim__next_wait_ms(st: AcrSwim__SwimState, now: int) -> int:
     cfg = acr_swim__swimstate_cfg(st)
     cap = acr_swim__swimconfig_period_ms(cfg)
-    d_probe = al_wrap((acr_swim__swimstate_next_probe_ns(st) - now))
+    d_probe = acr_swim__ns_rem(acr_swim__swimstate_next_probe_ns(st), now)
     pr = acr_swim__swimstate_probe(st)
     d_ns = (
         d_probe
         if al_eq(acr_swim__swimprobe_phase(pr), sym("idle"))
-        else acr_swim__fx_min(d_probe, al_wrap((acr_swim__swimprobe_deadline_ns(pr) - now)))
+        else acr_swim__fx_min(d_probe, acr_swim__ns_rem(acr_swim__swimprobe_deadline_ns(pr), now))
     )
     ms = al_wrap((d_ns // 1000000))
     if (ms <= 5):
@@ -902,16 +932,20 @@ def acr_swim__swim_state_tick(st: AcrSwim__SwimState, now: int) -> AcrSwim__Swim
     st3 = acr_swim__expire_relays(st2, now)
     st4 = acr_swim__check_probe_timeout(st3, now)
     st5 = acr_swim__maybe_start_probe(st4, now)
-    return acr_swim__with_next_tick(st5, al_wrap((now + acr_swim__ms_to_ns(acr_swim__next_wait_ms(st5, now)))))
+    return acr_swim__with_next_tick(st5, acr_swim__ns_add(now, acr_swim__ms_to_ns(acr_swim__next_wait_ms(st5, now))))
 
 # Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns.
 # local
 def acr_swim__wait_until_ms(deadline_ns: int, now: int) -> int:
-    d = al_wrap((deadline_ns - now))
+    d = acr_swim__ns_rem(deadline_ns, now)
     if (d <= 0):
         return 0
     else:
-        return al_wrap((al_wrap((d + 999999)) // 1000000))
+        q = al_wrap((d // 1000000))
+        if al_num_eq((d % 1000000), 0):
+            return q
+        else:
+            return al_wrap((q + 1))
 
 # Handle a direct SwimPing: merge piggybacked state and reply with an ACK carrying our snapshot.
 # local
@@ -956,7 +990,7 @@ def acr_swim__on_ping_req(st: AcrSwim__SwimState, seq: int, target_id: str, targ
     if (al_len(acr_swim__swimstate_relays(st1)) >= acr_swim__swim_relay_cap()):
         return st1
     else:
-        dl = al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_indirect_timeout_ms(acr_swim__swimstate_cfg(st1)))))
+        dl = acr_swim__ns_add(now, acr_swim__ms_to_ns(acr_swim__swimconfig_indirect_timeout_ms(acr_swim__swimstate_cfg(st1))))
         send(target_pid, AcrSwim__SwimIndirectPing(seq, acr_swim__swimstate_me(st1), requester))
         return acr_swim__with_relays(st1, cons(
             acr_swim__make_swimrelay(seq, target_id, target_pid, requester, dl),
@@ -1055,7 +1089,7 @@ def acr_swim__swim_state_handle(st: AcrSwim__SwimState, msg: AcrSwim__SwimMsg, n
 
 # Create a fresh single-member SwimState for node id with handle me at monotonic time now.
 def acr_swim__swim_state_new(id: str, me: AcrSwim__SwimPid, cfg: AcrSwim__SwimConfig, now: int) -> AcrSwim__SwimState:
-    p = al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_period_ms(cfg))))
+    p = acr_swim__ns_add(now, acr_swim__ms_to_ns(acr_swim__swimconfig_period_ms(cfg)))
     return acr_swim__make_swimstate(
         id,
         me,

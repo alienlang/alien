@@ -12,6 +12,7 @@
 (import acr_h2 :as h2)
 (import acr_h2_conn :as h2c)
 (import acr_h2_hpack :as h2p)
+(import acr_grpc_codec :as gc)
 
 ;; Abort with a diagnostic message if ok is nil.
 (def- check ((label str) (ok bool)) -> bool
@@ -53,6 +54,35 @@
 ;; 1. HPACK Unit Tests (RFC 7541 Appendix C Vectors, Huffman, Eviction, Overflow)
 ;; -----------------------------------------------------------------------------
 
+;; Verify RFC 7541 Appendix B/C Huffman vectors, all-256 round-trip, and invalid padding/EOS rejection.
+(def- test-hpack-huffman () -> bool
+  (check "huff C.4.1 www.example.com enc"
+    (equal (h2/acr-h2-huffman-encode "www.example.com") (hex-bytes "f1e3c2e5f23a6ba0ab90f4ff")))
+  (check "huff C.4.1 www.example.com dec"
+    (equal (h2/acr-h2-huffman-decode (hex-bytes "f1e3c2e5f23a6ba0ab90f4ff")) "www.example.com"))
+  (check "huff C.4.2 no-cache enc"
+    (equal (h2/acr-h2-huffman-encode "no-cache") (hex-bytes "a8eb10649cbf")))
+  (check "huff C.4.2 no-cache dec"
+    (equal (h2/acr-h2-huffman-decode (hex-bytes "a8eb10649cbf")) "no-cache"))
+  (check "huff C.4.3 custom-key enc"
+    (equal (h2/acr-h2-huffman-encode "custom-key") (hex-bytes "25a849e95ba97d7f")))
+  (check "huff C.4.3 custom-value enc"
+    (equal (h2/acr-h2-huffman-encode "custom-value") (hex-bytes "25a849e95bb8e8b4bf")))
+  (check "huff C.6.1 https://www.example.com enc"
+    (equal (h2/acr-h2-huffman-encode "https://www.example.com")
+           (hex-bytes "9d29ad171863c78f0b97c8e9ae82ae43d3")))
+  (check "huff C.6.1 https://www.example.com dec"
+    (equal (h2/acr-h2-huffman-decode (hex-bytes "9d29ad171863c78f0b97c8e9ae82ae43d3"))
+           "https://www.example.com"))
+  (let* ((all256 (all-256-bytes-loop 0 nil))
+         (enc256 (h2/acr-h2-huffman-encode all256))
+         (dec256 (h2/acr-h2-huffman-decode enc256)))
+    (check "huff all 256 bytes roundtrip" (equal dec256 all256)))
+  (check "huff bad zero padding rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "f1e3c2e5f23a6ba0ab90f4fe"))))
+  (check "huff >7 bit padding rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "ff"))))
+  (check "huff EOS symbol rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "ffffffff"))))
+  t)
+
 ;; Test RFC 7541 integer coding, Huffman codec, static/dynamic table, and eviction.
 (def- test-hpack () -> bool
   ;; C.1.1: 10 with 5-bit prefix -> 0x0a
@@ -84,36 +114,8 @@
     ((h2/HpackIntErr _) (check "hpack int truncated rejected" t))
     (_ (check "hpack int truncated rejected" nil)))
 
-  ;; RFC 7541 Appendix B/C Huffman vectors (encode & decode)
-  (check "huff C.4.1 www.example.com enc"
-    (equal (h2/acr-h2-huffman-encode "www.example.com") (hex-bytes "f1e3c2e5f23a6ba0ab90f4ff")))
-  (check "huff C.4.1 www.example.com dec"
-    (equal (h2/acr-h2-huffman-decode (hex-bytes "f1e3c2e5f23a6ba0ab90f4ff")) "www.example.com"))
-  (check "huff C.4.2 no-cache enc"
-    (equal (h2/acr-h2-huffman-encode "no-cache") (hex-bytes "a8eb10649cbf")))
-  (check "huff C.4.2 no-cache dec"
-    (equal (h2/acr-h2-huffman-decode (hex-bytes "a8eb10649cbf")) "no-cache"))
-  (check "huff C.4.3 custom-key enc"
-    (equal (h2/acr-h2-huffman-encode "custom-key") (hex-bytes "25a849e95ba97d7f")))
-  (check "huff C.4.3 custom-value enc"
-    (equal (h2/acr-h2-huffman-encode "custom-value") (hex-bytes "25a849e95bb8e8b4bf")))
-  (check "huff C.6.1 https://www.example.com enc"
-    (equal (h2/acr-h2-huffman-encode "https://www.example.com")
-           (hex-bytes "9d29ad171863c78f0b97c8e9ae82ae43d3")))
-  (check "huff C.6.1 https://www.example.com dec"
-    (equal (h2/acr-h2-huffman-decode (hex-bytes "9d29ad171863c78f0b97c8e9ae82ae43d3"))
-           "https://www.example.com"))
-
-  ;; All 256 byte values round-trip through Huffman encode/decode
-  (let* ((all256 (all-256-bytes-loop 0 nil))
-         (enc256 (h2/acr-h2-huffman-encode all256))
-         (dec256 (h2/acr-h2-huffman-decode enc256)))
-    (check "huff all 256 bytes roundtrip" (equal dec256 all256)))
-
-  ;; Invalid Huffman padding & EOS rejection
-  (check "huff bad zero padding rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "f1e3c2e5f23a6ba0ab90f4fe"))))
-  (check "huff >7 bit padding rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "ff"))))
-  (check "huff EOS symbol rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "ffffffff"))))
+  ;; RFC 7541 Appendix B/C Huffman vectors (encode, decode, 256-byte roundtrip, padding/EOS)
+  (test-hpack-huffman)
 
   ;; Negative HPACK table sizes and prefix integer clamping regressions
   (let* ((ctx-neg (h2/acr-h2-hpack-new -10))
@@ -1821,11 +1823,51 @@
            (fx= (byte pf 14) 0) (fx= (byte pf 15) 0) (fx= (byte pf 16) 0)))
     t))
 
+;; Regression: acr_h2_conn rejects response te: trailers (RFC 9113 8.2.2), ignores missing map keys, and keeps outbuf-data-limit >= 1.
+(def- test-h2c-conn-bounds-and-te () -> bool
+  (let* ((resp-te (h2c/parse-header-block (list (cons ":status" "200") (cons "te" "trailers")) 1))
+         (req-te (h2c/parse-header-block (list (cons ":method" "GET") (cons ":scheme" "https")
+                                               (cons ":path" "/") (cons "te" "trailers")) 0))
+         (pairs (h2c/map-to-header-pairs (map "x-ok" "1") (list "x-miss" "x-ok") nil))
+         (wins (h2c/adjust-stream-wins (map 1 100) (list 99 1) 50)))
+    (check "h2c: response te:trailers rejected" (fx> (len (h2c/h2parsedheaders-err resp-te)) 0))
+    (check "h2c: request te:trailers still accepted" (fx= (len (h2c/h2parsedheaders-err req-te)) 0))
+    (check "h2c: map-to-header-pairs skips missing keys" (fx= (len pairs) 1))
+    (check "h2c: adjust-stream-wins skips missing keys" (fx= (get wins 1) 150))
+    (check "h2c: stream-wins-overflow-p skips missing keys"
+      (not (h2c/stream-wins-overflow-p (map 1 100) (list 99 1))))
+    (check "h2c: outbuf-data-limit floors >= 1 when cap <= 9"
+      (fx>= (h2c/outbuf-data-limit (h2c/outbuf-new) 4 100) 1))
+    t))
+
+;; Regression: acr_grpc_codec bounds guards for non-6B SETTINGS, OOB offsets, missing md keys, and 24-bit frame ceiling.
+(def- test-grpc-codec-bounds () -> bool
+  (let* ((s5 (gc/grpc-parse-settings "abcde" 65535 65535 16384 100 nil))
+         (s7 (gc/grpc-parse-settings "abcdefg" 65535 65535 16384 100 t))
+         (hp-neg (gc/gs-hpack-decode (h2/acr-h2-hpack-new 4096) "x" -1 0 0 0 nil))
+         (hp-hi (gc/gs-hpack-decode (h2/acr-h2-hpack-new 4096) "x" 5 0 0 0 nil)))
+    (check "grpc-parse-settings 5B returns FRAME_SIZE_ERROR (6)" (fx= (gc/grpcsettings-err s5) 6))
+    (check "grpc-parse-settings 7B returns FRAME_SIZE_ERROR (6)" (fx= (gc/grpcsettings-err s7) 6))
+    (check "grpc-settings-has-iws-p short 1B returns nil" (not (gc/grpc-settings-has-iws-p "a" 0 1)))
+    (check "grpc-settings-has-iws-p neg off returns nil" (not (gc/grpc-settings-has-iws-p "abcdef" -6 6)))
+    (check "rd-u16 short returns 0" (fx= (gc/rd-u16 "a" 0) 0))
+    (check "rd-u32 short returns 0" (fx= (gc/rd-u32 "abc" 0) 0))
+    (check "parse-digits OOB end returns -1" (fx= (gc/parse-digits "12" 0 10 0) -1))
+    (check "parse-digits neg start returns -1" (fx= (gc/parse-digits "12" -1 2 0) -1))
+    (check "md-to-wire skips missing keys cleanly" (null (gc/md-to-wire (map) (list "x-missing") nil)))
+    (check "gs-hpack-decode neg pos returns HpackErr"
+      (match hp-neg ((h2/HpackErr _) t) (_ nil)))
+    (check "gs-hpack-decode pos>len returns HpackErr"
+      (match hp-hi ((h2/HpackErr _) t) (_ nil)))
+    t))
+
 ;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
 (def xa-cli-main () -> i64 (!io !actors !dyn !try)
   (test-hpack)
   (test-framing)
   (test-h2-header-smuggling-hardening)
+  (test-h2c-conn-bounds-and-te)
+  (test-grpc-codec-bounds)
   (test-multiplexed-e2e)
   (test-h2-dead-client-fast-fail)
   (test-h2-self-dep-and-settings-regress)
