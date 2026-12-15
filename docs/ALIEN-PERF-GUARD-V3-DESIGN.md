@@ -7,7 +7,7 @@ Alien Perf-Guard v3.0 (`tools/scripts/check_perf_guard.aln` plus modular sub-lib
 Design principles:
 - **Zero silent creep and zero silent weakening:** Budgets tighten deterministically via compare-and-swap ratcheting (`--ratchet`), never widen silently, and are checked against a baseline commit via `--check-budget-diff <base-ref>` and a two-gate verdict (`--baseline <report.json>`).
 - **Real runtime residency, not just GC counters:** Measure actual Linux process residency (`VmHWM`, `VmRSS`, `smaps_rollup` `Rss` and `Private_Dirty`) across streaming arenas, 12MP JPEG decode+resize pipelines, `--lib` C-FFI exit/slab-pool trimming, and multi-worker ACR actor churn.
-- **Close the `rep movs` and microarchitectural blind spots:** Collect `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in a single unmultiplexed `perf stat` pass; enforce quiet-core cycles, branch, and `+25%` wall-time backstops; and run a deterministic `valgrind --tool=cachegrind --cache-sim=yes` lane (`Ir` and `D1 misses`) on copy/hot kernels so `rep movsb` copy explosions fail loudly.
+- **Close the `rep movs` and microarchitectural blind spots:** Collect `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in a single unmultiplexed `perf stat` pass; gate deterministically on `instructions:u` and `branches:u` while keeping noisy `cycles:u`, `branch-misses:u`, and `wall` advisory (`WARN`-only) when `perf` instruction counts are active (v3.0.1 decision to prevent 32-way parallel self-load false reds, reserving quiet-core 3-rep `wall` FAIL for non-`perf` fallback hosts); and run a deterministic `valgrind --tool=cachegrind --cache-sim=yes` lane (`Ir` and `D1 misses`) on copy/hot kernels so `rep movsb` copy explosions fail loudly.
 - **Complete cross-target, single-codec, and multi-pillar coverage:** Validate and budget ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), Wasm32 (`.code`, `.data`, `.custom`, `gz9`), and AMBC outputs; enforce 5 isolated single-codec `--lib -Os` tree-shaking builds with zero forbidden cross-codec symbol leaks; and cover every major Alien pillar plus developer-loop latency.
 - **Fast parallel execution:** Replace the coarse 16-job wave barrier with a dynamic up-to-32-core per-CPU pinned actor work queue that launches `stage2_self` at `t = 0` on core 1 while cores 2..32 backfill every other compile in parallel, targeting `<= 30 s` for `--quick` and `<= 3.5 min` for `--full --heavy`.
 
@@ -33,13 +33,14 @@ Top-level keys (unknown keys rejected in v3):
 - `tolerance_bp`: integer tolerances per category, hard-capped in code:
   - `compile_insns`: `<= 500` (default `500`, two-gate cumulative cap tighter when `--baseline` is active)
   - `runtime_insns`: `<= 300` (default `300`)
-  - `cycles`: `<= 800` (default `800`, quiet-core median)
+  - `cycles`: `<= 800` (default `800`, WARN-only when `perf` instruction counts are active; quiet-core 3-rep median ratchet)
   - `branches`: `<= 500` (default `500`)
-  - `branch_misses`: `<= 1500` (default `1500`, with 50,000-miss absolute floor)
+  - `branch_misses`: `<= 1500` (default `1500`, 50,000-miss floor; WARN-only when `perf` instruction counts are active; quiet-core 3-rep median ratchet)
   - `cachegrind`: `<= 300` (default `300`, exact `Ir` and `D1` miss simulation)
   - `size`: `<= 200` (default `200`, with tight absolute byte overrides for isolated single-codec libs)
-  - `mem`: `<= 1000` (default `500` for runtime RSS/GC, `1000` for compiler peak RSS)
-  - `wall`: `<= 2500` (default `1000` without perf; `+2500` backstop with perf on quiet-core 3-rep medians)
+  - `mem`: `<= 1000` (default `500` for runtime RSS/GC)
+  - `rss`: `<= 1000` (default `1000` tolerance and `1000` ratchet floor for compiler peak RSS `mem.*.max_rss_kb`; requires `n >= 3` samples to FAIL, report IMPROVED, or ratchet)
+  - `wall`: `<= 2500` (default `1000`; FAILs only on quiet-core 3-rep medians when `perf` is unavailable, WARN-only when `perf` instruction counts are active)
   - `invariant`: strictly `0`
 - `ratchet_floor_bp`: minimum win in basis points before `--ratchet` lowers a budget (`25` for instructions/cachegrind, `0` for sizes/invariants, `300` for runtime mem, `1000` for compiler RSS/wall).
 - `abs_limit_bytes`: optional map of exact maximum byte growth overrides for tiny/tree-shaken targets (for example, each single-codec `--lib -Os` target caps growth at `+4096 B`, catching any `+8.1 KB` cross-codec leak regardless of percentage).
@@ -56,9 +57,9 @@ Top-level keys (unknown keys rejected in v3):
   - `make check-perf-guard` and `make check-perf-guard-quick` pass `--strict-profile` (which enables `--strict-new`, requires matching host profile, forbids skipped measurements, and fails on any unbudgeted non-`[INFO]` metric).
   - Deleting a budget, emptying a host profile, widening `tolerance_bp`, or removing a workload exits non-zero.
   - `check-orphans` ALWAYS validates `sizes` in unfiltered `--full` runs, even when `perf` is unavailable.
-  - Single-sample `once-wall-p` metrics (`stage2_self`, `full1` compiles) are classified as `[INFO]` instead of `[NEW]`, eliminating alert fatigue.
+  - `once-wall-p` wall rows (`stage2_self`, `full1`, and `deltablue_o2_x64_{par,warm}` compiles) are classified as `[INFO]` by workload ID instead of `[NEW]`, eliminating alert fatigue.
 - **Two-gate verdict (`--baseline <report.json>`):**
-  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+0.2%` size or `abs_limit_bytes`, `+5%` RSS). Any jump exceeding Gate 1 fails even if cumulative budget headroom remains.
+  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+0.2%` size or `abs_limit_bytes`, `+1%` Cachegrind/branches, `+5%` runtime RSS/GC, `+10%` compiler peak RSS when both baseline and head have `n >= 3` samples, warning if either side has `n < 3`). Any jump exceeding Gate 1 fails even if cumulative budget headroom remains. Noisy `wall`/`cycles`/`branch_misses` do not hard-fail Gate 1 when `perf` instruction counts are active.
   - Gate 2 (cumulative budget): compares against `budgets.json` (plus `debts` tracking for acknowledged temporary overages).
 - **`--check-budget-diff <base-ref>` (`make check-perf-guard-diff`):**
   - Reads `<base-ref>:bench/perf_guard/budgets.json` via `git show` and compares against the working tree's `bench/perf_guard/budgets.json`.
