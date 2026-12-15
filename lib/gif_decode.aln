@@ -348,10 +348,9 @@
                   (skip-init (or full-opaque (and fast-t full-tile)))
                   ((out !u8-vec) (if skip-init (u8-vec-make bytes 0) (fresh-bg bytes clr)))
                   (after (paint-rows raw out pal eff-ptab eff-trans interlace tile stride))
-                  (before (match base
-                            ((res/None) (res/None))
-                            ((res/Some _)
-                             (if (fx= (control-disposal ctl) 3) (res/Some (freeze-u8 (fresh-bg bytes clr))) base)))))
+                  (before (if (and (fx= (control-disposal ctl) 3) (not (fx= keep 1)))
+                            (res/Some (freeze-u8 (fresh-bg bytes clr)))
+                            base)))
              (accept-frame h q rem-budget ctl count loop-count before after tile keep acc fold)))
           ((res/None)
            (match base
