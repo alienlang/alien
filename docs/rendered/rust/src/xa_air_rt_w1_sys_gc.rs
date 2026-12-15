@@ -1538,9 +1538,14 @@ fn xa_air_rt_w1s_gc_arena_routines_part_03() -> Val {
                 vec![sym("ret"), 0]
             ],
             vec![
-                sym("let"),
+                sym("let*"),
                 vec![
                     vec![sym("tcb"), sym("i64"), vec![sym("tc-load"), sym("base")]],
+                    vec![
+                        sym("hwm"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tcb"), 73760]], 0]
+                    ],
                     vec![sym("cur"), sym("i64"), vec![sym("-"), sym("ne"), sym("ns")]],
                     vec![sym("nne"), sym("i64"), sym("ne")]
                 ],
@@ -1563,8 +1568,33 @@ fn xa_air_rt_w1s_gc_arena_routines_part_03() -> Val {
                     sym("if"),
                     vec![sym("and"), vec![sym("u<"), sym("cur"), sym("step")], vec![sym(">"), sym("cur"), 0]],
                     vec![
-                        sym("let"),
-                        vec![vec![sym("tgt"), sym("i64"), sym("cur")]],
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("warm"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("and"), vec![sym("u>"), sym("hwm"), sym("ne")], vec![sym("u<="), sym("hwm"), sym("re")]],
+                                    vec![sym("-"), sym("hwm"), sym("ns")],
+                                    sym("cur")
+                                ]
+                            ],
+                            vec![
+                                sym("tgt"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("u>="), sym("cur"), 8388608],
+                                        vec![sym("u>"), vec![sym("-"), sym("need"), sym("ns")], 8388608]
+                                    ],
+                                    sym("step"),
+                                    sym("warm")
+                                ]
+                            ]
+                        ],
                         vec![
                             sym("while"),
                             vec![
@@ -1621,11 +1651,6 @@ fn xa_air_rt_w1s_gc_arena_routines_part_03() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![
-                                sym("hwm"),
-                                sym("i64"),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tcb"), 73760]], 0]
-                            ],
                             vec![sym("pf_lo0"), sym("i64"), vec![sym("+"), sym("need"), 262144]],
                             vec![
                                 sym("pf_lo"),
@@ -1847,11 +1872,10 @@ fn xa_air_rt_w1s_gc_arena_routines_part_03() -> Val {
                     vec![sym("store-rel"), sym("i64"), sym("rbp_a"), 0, 0],
                     vec![sym("store-rel"), sym("i64"), sym("rep_a"), 0, 0],
                     vec![
-                        sym("store"),
-                        sym("i64"),
-                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 73768]],
-                        0,
-                        0
+                        sym("let"),
+                        vec![vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]]],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73760]], 0, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73768]], 0, 0]
                     ],
                     vec![sym("sys-void"), sym("munmap"), sym("rb"), vec![sym("-"), sym("re"), sym("rb")]]
                 ],

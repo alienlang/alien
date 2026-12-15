@@ -1347,9 +1347,14 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
                     [sym("ret"), 0]
                 ],
                 [
-                    sym("let"),
+                    sym("let*"),
                     [
                         [sym("tcb"), sym("i64"), [sym("tc-load"), sym("base")]],
+                        [
+                            sym("hwm"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcb"), 73760]], 0]
+                        ],
                         [sym("cur"), sym("i64"), [sym("-"), sym("ne"), sym("ns")]],
                         [sym("nne"), sym("i64"), sym("ne")]
                     ],
@@ -1362,8 +1367,33 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
                         sym("if"),
                         [sym("and"), [sym("u<"), sym("cur"), sym("step")], [sym(">"), sym("cur"), 0]],
                         [
-                            sym("let"),
-                            [[sym("tgt"), sym("i64"), sym("cur")]],
+                            sym("let*"),
+                            [
+                                [
+                                    sym("warm"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("and"), [sym("u>"), sym("hwm"), sym("ne")], [sym("u<="), sym("hwm"), sym("re")]],
+                                        [sym("-"), sym("hwm"), sym("ns")],
+                                        sym("cur")
+                                    ]
+                                ],
+                                [
+                                    sym("tgt"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("or"),
+                                            [sym("u>="), sym("cur"), 8388608],
+                                            [sym("u>"), [sym("-"), sym("need"), sym("ns")], 8388608]
+                                        ],
+                                        sym("step"),
+                                        sym("warm")
+                                    ]
+                                ]
+                            ],
                             [
                                 sym("while"),
                                 [
@@ -1404,11 +1434,6 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
                         [
                             sym("let*"),
                             [
-                                [
-                                    sym("hwm"),
-                                    sym("i64"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcb"), 73760]], 0]
-                                ],
                                 [sym("pf_lo0"), sym("i64"), [sym("+"), sym("need"), 262144]],
                                 [
                                     sym("pf_lo"),
@@ -1600,11 +1625,10 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
                         [sym("store-rel"), sym("i64"), sym("rbp_a"), 0, 0],
                         [sym("store-rel"), sym("i64"), sym("rep_a"), 0, 0],
                         [
-                            sym("store"),
-                            sym("i64"),
-                            [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73768]],
-                            0,
-                            0
+                            sym("let"),
+                            [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73760]], 0, 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768]], 0, 0]
                         ],
                         [sym("sys-void"), sym("munmap"), sym("rb"), [sym("-"), sym("re"), sym("rb")]]
                     ],
