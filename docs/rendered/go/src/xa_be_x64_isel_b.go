@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2911,6 +2911,8 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 		} else if alEqual(opstr, "v.sub") {
 			if alEqual(ety, "f64") {
 				return 212
+			} else if alEqual(ety, "i32") {
+				return 273
 			} else {
 				return nil
 			}
@@ -2950,6 +2952,8 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 			}
 		} else if alEqual(opstr, "v.or") {
 			return 174
+		} else if alEqual(opstr, "v.and") {
+			return 250
 		} else if alEqual(opstr, "v.xor") {
 			if alTruthy(xaBeX64VFloatP(ety)) {
 				return nil
@@ -3110,7 +3114,7 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 			return nil
 		} else {
 			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
+			__th_2 := xaBeX64Emit([]any{259, dx, sg}, __th_1)
 			return xaBeX64Emit([]any{133, dx, dx}, __th_2)
 		}
 	} else if ((tb == 32) && (alEqual(ety, "i32") || alEqual(ety, "i64"))) {
@@ -3118,12 +3122,12 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 		bop := func() any { if alEqual(ety, "i32") { return 166 }; return 165 }()
 		if (sg >= 0) {
 			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
+			__th_2 := xaBeX64Emit([]any{259, dx, sg}, __th_1)
 			return xaBeX64Emit([]any{bop, dx, dx}, __th_2)
 		} else if (alEq(tag, alSym("var")) || alEq(tag, alSym("imm-i"))) {
 			__th_1 := st
 			__th_2 := xaBeX64LoadOpGpr(srcOp, 11, locMap, vmap, fr, nil, nil, __th_1)
-			__th_3 := xaBeX64Emit([]any{79, dx, 11}, __th_2)
+			__th_3 := xaBeX64Emit([]any{259, dx, 11}, __th_2)
 			return xaBeX64Emit([]any{bop, dx, dx}, __th_3)
 		} else {
 			return nil
@@ -3215,6 +3219,8 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 		return xaBeX64VFastSqrt(alHead(rem), d0Xloc, d0Ty, locMap, vmap, fr, st)
 	} else if alEqual(opstr, "v.fma") {
 		return xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st)
+	} else if (alEqual(opstr, "v.umulhs") || alEqual(opstr, "v.shr") || alEqual(opstr, "v.shl")) {
+		return xaBeX64VFastI32Ext(opstr, args, d0Xloc, d0Ty, locMap, vmap, fr, st)
 	} else if alEqual(opstr, "v.broadcast") {
 		return xaBeX64VFastBroadcast(alHead(rem), d0Xloc, d0Ty, locMap, vmap, fr, st)
 	} else if alEqual(opstr, "v.movemask") {
@@ -3453,6 +3459,153 @@ func xaBeX64EmitVWidenLanes(k any, lanes any, flP any, tmp0 any, tmp1 any, tx an
 				}
 			}(),
 		)
+	}
+}
+
+// Register-resident 32-byte AVX2 lowering for `v.umulhs` (u32*u32 >> (32+s)), `v.shr` (`vpsrld`), and `v.shl` (`vpslld`).
+// Uses native AVX2 ops (`251`/`255`/`274`/`275`/`276`), scratch `t0` (spilled only if live), and a saved `t1` when `ax != bx` and `dx` aliases `ax`/`bx`.
+func xaBeX64VFastI32Ext(opstr any, args any, d0Xloc any, d0Ty any, locMap any, vmap any, fr any, st any) any {
+	vi := xaBeX64VecInfo(d0Ty)
+	ety := nth(0, vi)
+	tb := nth(3, vi)
+	umP := alEqual(opstr, "v.umulhs")
+	dx := xaBeX64OpXmmId(d0Xloc)
+	ax := xaBeX64VOpXid(nth(0, args), locMap, vmap, fr)
+	bx := func() any { if alTruthy(umP) { return xaBeX64VOpXid(nth(1, args), locMap, vmap, fr) }; return 0 }()
+	k := xaAirVOpArg1(nth(func() any { if alTruthy(umP) { return 2 }; return 1 }(), args))
+	if ((!(tb == 32)) ||
+		(!(alEqual(ety, "i32"))) ||
+		(dx < 0) ||
+		(ax < 0) ||
+		(alTruthy(umP) && (bx < 0))) {
+		return nil
+	} else if ((!alTruthy(umP)) && (k == 0)) {
+		if (dx == ax) {
+			return st
+		} else {
+			return xaBeX64Emit([]any{164, dx, ax}, st)
+		}
+	} else if (!alTruthy(umP)) {
+		return xaBeX64Emit(
+			[]any{func() any { if alEqual(opstr, "v.shr") { return 274 }; return 275 }(), dx, ax, k},
+			st,
+		)
+	} else {
+		sameAb := (ax == bx)
+		reuseDx := ((!(dx == ax)) && (!(dx == bx)))
+		needT1 := ((!alTruthy(sameAb)) && (!alTruthy(reuseDx)))
+		t0 := xaBeX64PickXmmTemp(fr, []any{dx, ax, bx})
+		t1 := func() any { if alTruthy(needT1) { return xaBeX64PickXmmTemp(fr, []any{dx, ax, bx, t0}) }; return dx }()
+		f0 := xaBeX64XmmFreeP(fr, t0)
+		f1 := alOr((!alTruthy(needT1)), func() any { return xaBeX64XmmFreeP(fr, t1) })
+		tmp3 := xaBeX64FrTmp3(fr)
+		tmp1 := xaBeX64FrTmp1(fr)
+		s0 := func() any { if alTruthy(f0) { return st }; return xaBeX64Emit([]any{128, 5, tmp3, t0}, st) }()
+		s1 := func() any { if alTruthy(f1) { return s0 }; return xaBeX64Emit([]any{128, 5, tmp1, t1}, s0) }()
+		s2 := func() any {
+			if alTruthy(sameAb) {
+				__th_1 := s1
+				__th_2 := xaBeX64Emit([]any{255, t0, ax, 245}, __th_1)
+				return xaBeX64Emit([]any{251, t0, t0, t0}, __th_2)
+			} else {
+				__th_1 := s1
+				__th_2 := xaBeX64Emit([]any{255, t0, ax, 245}, __th_1)
+				__th_3 := xaBeX64Emit([]any{255, t1, bx, 245}, __th_2)
+				return xaBeX64Emit([]any{251, t0, t0, t1}, __th_3)
+			}
+		}()
+		s3 := func() any {
+			__th_1 := s2
+			__th_2 := xaBeX64Emit([]any{251, dx, ax, bx}, __th_1)
+			__th_3 := xaBeX64Emit([]any{255, dx, dx, 245}, __th_2)
+			return xaBeX64Emit([]any{276, dx, dx, t0, 170}, __th_3)
+		}()
+		s4 := func() any { if (k > 0) { return xaBeX64Emit([]any{274, dx, dx, k}, s3) }; return s3 }()
+		s5 := func() any { if alTruthy(f1) { return s4 }; return xaBeX64Emit([]any{127, t1, 5, tmp1}, s4) }()
+		if alTruthy(f0) {
+			return s5
+		} else {
+			return xaBeX64Emit([]any{127, t0, 5, tmp3}, s5)
+		}
+	}
+}
+
+// Lane loop for 128-bit staged fallback of `v.umulhs`, `v.shr`, and `v.shl` over `i32` lanes.
+func xaBeX64VI32ExtLoop(opstr any, k any, idx any, lanes any, tmp0 any, tmp1 any, st any) any {
+	if (idx >= lanes) {
+		return st
+	} else {
+		dA := alWrap((tmp0 + alWrap((idx * 4))))
+		s1 := xaBeX64Emit([]any{135, 0, 5, dA}, st)
+		s2 := func() any {
+			if alEqual(opstr, "v.umulhs") {
+				__th_1 := s1
+				__th_2 := xaBeX64Emit([]any{135, 11, 5, alWrap((tmp1 + alWrap((idx * 4))))}, __th_1)
+				__th_3 := xaBeX64Emit([]any{37, 0, 11}, __th_2)
+				return xaBeX64Emit([]any{35, 0, alWrap((32 + k))}, __th_3)
+			} else if (alEqual(opstr, "v.shr") && (k > 0)) {
+				return xaBeX64Emit([]any{35, 0, k}, s1)
+			} else if (alEqual(opstr, "v.shl") && (k > 0)) {
+				return xaBeX64Emit([]any{34, 0, k}, s1)
+			} else {
+				return s1
+			}
+		}()
+		return xaBeX64VI32ExtLoop(
+			opstr,
+			k,
+			alWrap((idx + 1)),
+			lanes,
+			tmp0,
+			tmp1,
+			xaBeX64Emit([]any{136, 5, dA, 0}, s2),
+		)
+	}
+}
+
+// 128-bit staged scalar fallback for `v.umulhs`, `v.shr`, and `v.shl` on `(vec i32 4)` (baseline SSE2, zero SSE4.1).
+func xaBeX64EmitVI32Ext(opstr any, d0Xloc any, d0Ty any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	umP := alEqual(opstr, "v.umulhs")
+	lanes := nth(1, xaBeX64VecInfo(d0Ty))
+	opA := nth(0, args)
+	opB := func() any { if alTruthy(umP) { return nth(1, args) }; return nil }()
+	k := xaAirVOpArg1(nth(func() any { if alTruthy(umP) { return 2 }; return 1 }(), args))
+	tmp0 := xaBeX64FrTmp0(fr)
+	tmp1 := xaBeX64FrTmp1(fr)
+	tmp2 := xaBeX64FrTmp2(fr)
+	ax := xaBeX64VOpXid(opA, locMap, vmap, fr)
+	bx := func() any { if alTruthy(umP) { return xaBeX64VOpXid(opB, locMap, vmap, fr) }; return -1 }()
+	tx := xaBeX64PickXmmTemp(fr, []any{ax, bx})
+	s0 := func() any {
+		__th_1 := st
+		__th_2 := xaBeX64EmitXmmTmpSave(fr, 5, tmp2, tx, __th_1)
+		return xaBeX64Emit([]any{18, 0}, __th_2)
+	}()
+	s1 := func() any {
+		__th_1 := s0
+		__th_2 := xaBeX64LoadOpXmm(opA, tx, locMap, vmap, fr, dataMap, __th_1)
+		return xaBeX64Emit([]any{98, 5, tmp0, tx}, __th_2)
+	}()
+	s2 := func() any {
+		if (!alTruthy(umP)) {
+			return s1
+		} else {
+			__th_1 := s1
+			__th_2 := xaBeX64LoadOpXmm(opB, tx, locMap, vmap, fr, dataMap, __th_1)
+			return xaBeX64Emit([]any{98, 5, tmp1, tx}, __th_2)
+		}
+	}()
+	s3 := func() any {
+		__th_1 := s2
+		__th_2 := xaBeX64VI32ExtLoop(opstr, k, 0, lanes, tmp0, tmp1, __th_1)
+		__th_3 := xaBeX64Emit([]any{19, 0}, __th_2)
+		return xaBeX64EmitXmmTmpRest(fr, tx, 5, tmp2, __th_3)
+	}()
+	dx := xaBeX64OpXmmId(d0Xloc)
+	if (dx >= 0) {
+		return xaBeX64Emit([]any{97, dx, 5, tmp0}, s3)
+	} else {
+		return xaBeX64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s3)
 	}
 }
 

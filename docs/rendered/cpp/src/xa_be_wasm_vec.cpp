@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -748,12 +748,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return al_cons(xa_obj_wasm_simd(int64_t{186}, xa_obj_wasm_simd(extend, al_head(rb))), al_tail(rb));
 }
 
-/// True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
+/// True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 // local
 [[nodiscard]] AlVal xa_be_wasm_insts_has_sdot_p(auto insts, auto i, auto n) {
   if (i >= n) {
     return nullptr;
-  } else if (al_equal(al_str(xa_air_inst_op(xa_air_v_inst_at(insts, i))), "v.sdot")) {
+  } else if (al_truthy([&]() -> AlVal {
+    const auto op = al_str(xa_air_inst_op(xa_air_v_inst_at(insts, i)));
+    return (al_equal(op, "v.sdot") || al_equal(op, "v.umulhs"));
+  }())) {
     return true;
   } else {
     return xa_be_wasm_insts_has_sdot_p(insts, al_fx_add(i, int64_t{1}), n);
@@ -867,6 +870,63 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       fx,
       xa_obj_wasm_simd(int64_t{174}, xa_obj_wasm_simd(int64_t{174}, od))
     ), al_tail(r0));
+  }
+}
+
+/// Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+[[nodiscard]] AlVal xa_be_wasm_emit_vi32ext(auto ins, auto op, auto fx, auto mc, auto acc) {
+  const auto args = xa_air_inst_args(ins);
+  const auto d0 = xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins)));
+  if (al_equal(op, "v.umulhs")) {
+    const auto a = al_nth(int64_t{0}, args);
+    const auto b = al_nth(int64_t{1}, args);
+    const auto sh = al_fx_add(int64_t{32}, xa_air_v_op_arg1(al_nth(int64_t{2}, args)));
+    const auto tv0 = al_get(fx, "tv0");
+    const auto tv1 = al_get(fx, "tv1");
+    const auto r0 = xa_be_wasm_vpush2(a, b, int64_t{222}, fx, mc, acc);
+    const auto c0 = xa_obj_wasm_local_set(
+      tv0,
+      xa_obj_wasm_simd(int64_t{205}, xa_obj_wasm_i32_const(sh, al_head(r0)))
+    );
+    const auto r1 = xa_be_wasm_vpush2(a, b, int64_t{223}, fx, al_tail(r0), c0);
+    const auto c1 = xa_obj_wasm_local_set(
+      tv1,
+      xa_obj_wasm_simd(int64_t{205}, xa_obj_wasm_i32_const(sh, al_head(r1)))
+    );
+    const auto shuf = xa_be_wasm_sdot_shuf_locals(
+      tv0,
+      tv1,
+      sexp(
+        int64_t{0},
+        int64_t{1},
+        int64_t{2},
+        int64_t{3},
+        int64_t{8},
+        int64_t{9},
+        int64_t{10},
+        int64_t{11},
+        int64_t{16},
+        int64_t{17},
+        int64_t{18},
+        int64_t{19},
+        int64_t{24},
+        int64_t{25},
+        int64_t{26},
+        int64_t{27}
+      ),
+      c1
+    );
+    return al_cons(xa_be_wasm_set(d0, int64_t{123}, fx, shuf), al_tail(r1));
+  } else {
+    const auto r = xa_be_wasm_op(al_nth(int64_t{0}, args), int64_t{123}, nullptr, fx, mc, acc);
+    const auto k = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
+    const auto code = (al_equal(op, "v.shr") ? int64_t{173} : int64_t{171});
+    return al_cons(xa_be_wasm_set(
+      d0,
+      int64_t{123},
+      fx,
+      xa_obj_wasm_simd(code, xa_obj_wasm_i32_const(k, al_head(r)))
+    ), al_tail(r));
   }
 }
 

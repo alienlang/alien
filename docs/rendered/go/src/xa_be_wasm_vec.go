@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -330,12 +330,15 @@ func xaBeWasmSdotByteHalf(a any, b any, extend any, fx any, mc any, acc any) any
 	return alCons(xaObjWasmSimd(186, xaObjWasmSimd(extend, alHead(rb))), alTail(rb))
 }
 
-// True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
+// True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 // local
 func xaBeWasmInstsHasSdotP(insts any, i any, n any) any {
 	if (i >= n) {
 		return nil
-	} else if alEqual(alStr(xaAirInstOp(xaAirVInstAt(insts, i))), "v.sdot") {
+	} else if alTruthy(func() any {
+		op := alStr(xaAirInstOp(xaAirVInstAt(insts, i)))
+		return (alEqual(op, "v.sdot") || alEqual(op, "v.umulhs"))
+	}()) {
 		return true
 	} else {
 		return xaBeWasmInstsHasSdotP(insts, alWrap((i + 1)), n)
@@ -392,6 +395,35 @@ func xaBeWasmEmitVsdot(ins any, fx any, mc any, acc any) any {
 			ev,
 		)
 		return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(174, xaObjWasmSimd(174, od))), alTail(r0))
+	}
+}
+
+// Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+func xaBeWasmEmitVi32ext(ins any, op any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
+	if alEqual(op, "v.umulhs") {
+		a := nth(0, args)
+		b := nth(1, args)
+		sh := alWrap((32 + xaAirVOpArg1(nth(2, args))))
+		tv0 := alGet(fx, "tv0")
+		tv1 := alGet(fx, "tv1")
+		r0 := xaBeWasmVpush2(a, b, 222, fx, mc, acc)
+		c0 := xaObjWasmLocalSet(tv0, xaObjWasmSimd(205, xaObjWasmI32Const(sh, alHead(r0))))
+		r1 := xaBeWasmVpush2(a, b, 223, fx, alTail(r0), c0)
+		c1 := xaObjWasmLocalSet(tv1, xaObjWasmSimd(205, xaObjWasmI32Const(sh, alHead(r1))))
+		shuf := xaBeWasmSdotShufLocals(
+			tv0,
+			tv1,
+			[]any{0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27},
+			c1,
+		)
+		return alCons(xaBeWasmSet(d0, 123, fx, shuf), alTail(r1))
+	} else {
+		r := xaBeWasmOp(nth(0, args), 123, nil, fx, mc, acc)
+		k := xaAirVOpArg1(nth(1, args))
+		code := func() any { if alEqual(op, "v.shr") { return 173 }; return 171 }()
+		return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(code, xaObjWasmI32Const(k, alHead(r)))), alTail(r))
 	}
 }
 

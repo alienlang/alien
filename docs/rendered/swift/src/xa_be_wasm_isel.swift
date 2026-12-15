@@ -2440,6 +2440,7 @@ func xaBeWasmLowerInst(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
         "v.f16.widen"(xaBeWasmEmitVf16(ins, true, fx, mc, acc)),
         "v.f16.narrow"(xaBeWasmEmitVf16(ins, nil, fx, mc, acc)),
         "v.sdot"(xaBeWasmEmitVsdot(ins, fx, mc, acc)),
+        ("v.umulhs"("v.shr", "v.shl"))(xaBeWasmEmitVi32ext(ins, op, fx, mc, acc)),
         "v.pack"("v.packh")(xaBeWasmEmitVpack(ins, fx, mc, acc)),
         "v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
         "v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),

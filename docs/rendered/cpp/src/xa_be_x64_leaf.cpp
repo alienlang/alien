@@ -2797,11 +2797,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.xor") ||
-    al_equal(opstr, "v.or")) {
+    al_equal(opstr, "v.or") ||
+    al_equal(opstr, "v.and")) {
     return ((!al_is_pair(al_tail(args))) ||
       (xa_be_x64_ra_op_xmm(al_nth(int64_t{0}, args), vmap, loc_map) < int64_t{0}) ||
       (xa_be_x64_ra_op_xmm(al_nth(int64_t{1}, args), vmap, loc_map) < int64_t{0}) ||
       al_is_null(xa_be_x64_v_binop_opc(opstr, al_nth(int64_t{0}, xa_be_x64_vec_info(d0_ty)), int64_t{32})));
+  } else if (al_equal(opstr, "v.umulhs")) {
+    return ((!(xa_list_len(args) == int64_t{3})) ||
+      (xa_be_x64_ra_op_xmm(al_nth(int64_t{0}, args), vmap, loc_map) < int64_t{0}) ||
+      (xa_be_x64_ra_op_xmm(al_nth(int64_t{1}, args), vmap, loc_map) < int64_t{0}) ||
+      (!(al_equal(al_nth(int64_t{0}, xa_be_x64_vec_info(d0_ty)), "i32"))));
+  } else if (al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")) {
+    return ((!(xa_list_len(args) == int64_t{2})) ||
+      (xa_be_x64_ra_op_xmm(al_nth(int64_t{0}, args), vmap, loc_map) < int64_t{0}) ||
+      (!(al_equal(al_nth(int64_t{0}, xa_be_x64_vec_info(d0_ty)), "i32"))));
   } else if (al_equal(opstr, "v.fma")) {
     return ((!al_is_pair(al_tail(al_tail(args)))) ||
       (xa_be_x64_ra_op_xmm(al_nth(int64_t{0}, args), vmap, loc_map) < int64_t{0}) ||

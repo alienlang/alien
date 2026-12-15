@@ -2276,6 +2276,11 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
   const auto m_cln = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_length c)) (ret r))))";
   const auto m_crv = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_reverse c)) (ret r))))";
   const auto m_cnt = "(air-module m (func main () -> (val) (block entry () (= k (h.const 999999)) (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_nth k c)) (ret r))))";
+  const auto m_um = "(air-module m (func main () -> (i64 i64) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1000))) (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 1374389535))) (= (c (v i32 4)) (v.umulhs a b (i 5))) (= (d (v i32 4)) (v.shr c (i 1))) (= (e (v i32 4)) (v.shl d (i 1))) (= (r0 i32) (v.extract (type i32) c (i 0))) (= (r1 i32) (v.extract (type i32) e (i 0))) (= (w0 i64) (l.sext i64 r0)) (= (w1 i64) (l.sext i64 r1)) (ret w0 w1))))";
+  const auto m_ub1 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 32))) (ret r))))";
+  const auto m_ub2 = "(air-module m (func main () -> ((v f64 2)) (block entry () (= (a (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.0))) (= (r (v f64 2)) (v.shl a (i 1))) (ret r))))";
+  const auto m_ub3 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 18446744073709551647))) (ret r))))";
+  const auto m_ub4 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i -18446744073709551615))) (ret r))))";
   [[maybe_unused]] const auto _x_th_1 = acc;
   [[maybe_unused]] const auto _x_th_2 = xaire_st_check(
     "70a.reify_cdr_cycle",
@@ -2387,7 +2392,7 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
     "fuel",
     _x_th_10
   );
-  return xaire_st_check(
+  [[maybe_unused]] const auto _x_th_12 = xaire_st_check(
     "70k.cyclic_nth_trap",
     m_cnt,
     "main",
@@ -2397,6 +2402,61 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
     al_sym("trap"),
     "fuel",
     _x_th_11
+  );
+  [[maybe_unused]] const auto _x_th_13 = xaire_st_check(
+    "70l.simd_umulhs_shr_shl",
+    m_um,
+    "main",
+    nullptr,
+    int64_t{500},
+    false,
+    al_sym("done"),
+    "(values 10 10)",
+    _x_th_12
+  );
+  [[maybe_unused]] const auto _x_th_14 = xaire_st_check(
+    "70m.simd_shr_oob_trap",
+    m_ub1,
+    "main",
+    nullptr,
+    int64_t{500},
+    false,
+    al_sym("trap"),
+    "type",
+    _x_th_13
+  );
+  [[maybe_unused]] const auto _x_th_15 = xaire_st_check(
+    "70n.simd_shl_f64_trap",
+    m_ub2,
+    "main",
+    nullptr,
+    int64_t{500},
+    false,
+    al_sym("trap"),
+    "type",
+    _x_th_14
+  );
+  [[maybe_unused]] const auto _x_th_16 = xaire_st_check(
+    "70o.simd_shr_bigpos_trap",
+    m_ub3,
+    "main",
+    nullptr,
+    int64_t{500},
+    false,
+    al_sym("trap"),
+    "type",
+    _x_th_15
+  );
+  return xaire_st_check(
+    "70p.simd_shr_bigneg_trap",
+    m_ub4,
+    "main",
+    nullptr,
+    int64_t{500},
+    false,
+    al_sym("trap"),
+    "type",
+    _x_th_16
   );
 }
 

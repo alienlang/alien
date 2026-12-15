@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -186,12 +186,15 @@ def xa_be_wasm_sdot_byte_half(a, b, extend, fx, mc, acc):
     rb = xa_be_wasm_op(b, 123, None, fx, tail(ra), xa_obj_wasm_simd(extend, head(ra)))
     return cons(xa_obj_wasm_simd(186, xa_obj_wasm_simd(extend, head(rb))), tail(rb))
 
-# True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
+# True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 # local
 def xa_be_wasm_insts_has_sdot_p(insts, i, n):
     if (i >= n):
         return None
-    elif al_equal(str(xa_air_inst_op(xa_air_v_inst_at(insts, i))), "v.sdot"):
+    elif al_truthy((
+        lambda op:
+            (al_equal(op, "v.sdot") or al_equal(op, "v.umulhs"))
+    )(str(xa_air_inst_op(xa_air_v_inst_at(insts, i))))):
         return True
     else:
         return xa_be_wasm_insts_has_sdot_p(insts, al_wrap((i + 1)), n)
@@ -232,6 +235,31 @@ def xa_be_wasm_emit_vsdot(ins, fx, mc, acc):
         ev = xa_be_wasm_sdot_shuf_locals(tv0, tv1, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], head(r0))
         od = xa_be_wasm_sdot_shuf_locals(tv0, tv1, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31], ev)
         return cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(174, xa_obj_wasm_simd(174, od))), tail(r0))
+
+# Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+def xa_be_wasm_emit_vi32ext(ins, op, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
+    if al_equal(op, "v.umulhs"):
+        a = nth(0, args)
+        b = nth(1, args)
+        sh = al_wrap((32 + xa_air_v_op_arg1(nth(2, args))))
+        tv0 = fx.get("tv0")
+        tv1 = fx.get("tv1")
+        r0 = xa_be_wasm_vpush2(a, b, 222, fx, mc, acc)
+        c0 = xa_obj_wasm_local_set(tv0, xa_obj_wasm_simd(205, xa_obj_wasm_i32_const(sh, head(r0))))
+        r1 = xa_be_wasm_vpush2(a, b, 223, fx, tail(r0), c0)
+        c1 = xa_obj_wasm_local_set(tv1, xa_obj_wasm_simd(205, xa_obj_wasm_i32_const(sh, head(r1))))
+        shuf = xa_be_wasm_sdot_shuf_locals(tv0, tv1, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], c1)
+        return cons(xa_be_wasm_set(d0, 123, fx, shuf), tail(r1))
+    else:
+        r = xa_be_wasm_op(nth(0, args), 123, None, fx, mc, acc)
+        k = xa_air_v_op_arg1(nth(1, args))
+        code = (173 if al_equal(op, "v.shr") else 171)
+        return cons(
+            xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(code, xa_obj_wasm_i32_const(k, head(r)))),
+            tail(r)
+        )
 
 # Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
 # The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory

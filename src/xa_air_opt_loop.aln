@@ -2939,3 +2939,54 @@
         ((not (null dm)) (xa-air-opt-lv-mmt-i32-dm dm d lp iv fx))
         ((not (null hit)) nil)
         (t (xa-air-opt-lv-map-leaf b "i32" "i32-vec" 4 t lp iv fx))))))
+
+;; Preload all `i32` input vectors in `lnames` and build the combined per-chunk range-guard mask for `[-B, B - 1]`.
+;; Uses `u_all = OR_i (x_i + B)` and (when `B < 2^30`) `u_all | (u_all > 2*B - 1)`: sign bit is 0 iff all `x_i in [-B, B-1]`.
+(def xa-air-opt-lv-i32-guard-loads (lnames b cx env lds vty ms bad)
+  (let ((fx (vec-ref cx 1)))
+    (if (null lnames)
+      (if (or (null bad) (= b 1073741824)) (list bad ms)
+        (let* ((ch (xa-air-opt-lv-sv-ic (- (* 2 b) 1) vty ms fx))
+               (gt (xa-air-opt-loop-emit (cdr ch) "lv_g1" vty "v.cmpgt" (list bad (car ch)) fx))
+               (fn (xa-air-opt-loop-emit (cdr gt) "lv_gf" vty "v.or" (list bad (car gt)) fx)))
+          (list (car fn) (cdr fn))))
+      (let* ((lnm (car lnames)) (args (xa-air-inst-args (cdr (get lds lnm))))
+             (bo (xa-air-opt-lv-sv-boff (nth 2 args) (xa-air-opt-loop-imm (nth 3 args))
+                   (xa-air-opt-loop-imm (nth 4 args)) env (vec-ref cx 3) ms fx))
+             (vb (xa-air-opt-subst-op (xa-air-opt-lv-u-res (nth 1 args) (vec-ref cx 3) 0) env))
+             (ld (xa-air-opt-loop-emit (cdr bo) "lv_vl" vty "v.load" (list (list 'imm-type vty) vb (car bo)) fx))
+             (ms1 (vec (vec-ref (cdr ld) 0) (vec-ref (cdr ld) 1) (put (vec-ref (cdr ld) 2) lnm (car ld))))
+             (cb (xa-air-opt-lv-sv-ic b vty ms1 fx))
+             (bd (xa-air-opt-loop-emit (cdr cb) "lv_gb" vty "v.add" (list (car ld) (car cb)) fx))
+             (cb2 (if (null bad) bd
+                    (xa-air-opt-loop-emit (cdr bd) "lv_go" vty "v.or" (list bad (car bd)) fx))))
+        (xa-air-opt-lv-i32-guard-loads (cdr lnames) b cx env lds vty (cdr cb2) (car cb2))))))
+
+;; True when `v` matches a stored untagged `i32` value of `plan` (so its `'r32-lo`/`'r32-hi`/`'r32-eq` check is proven by `plan[7]`).
+(def xa-air-opt-lv-i32-st-val-p (v gs cx)
+  (if (null gs) nil
+    (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3))
+           (e (get (vec-ref (car gs) 1) 0))
+           (sv (xa-air-opt-lv-u-res (nth 8 e) pb 0))
+           (tr (if (and (xa-air-opt-licm-var-p sv) (equal (xa-air-opt-loop-def-op sv fx) "l.trunc"))
+                 (xa-air-opt-lv-u-res (nth 1 (xa-air-opt-loop-def-args sv fx)) pb 0) nil)))
+      (if (and (not (null tr)) (equal v tr)) t
+        (xa-air-opt-lv-i32-st-val-p v (cdr gs) cx)))))
+
+;; Exact power `2^n` (BigInt-safe for `n >= 0`).
+(def xa-air-opt-lv-pow2 ((n i64) acc)
+  (if (fx<= n 0) acc (xa-air-opt-lv-pow2 (fx- n 1) (* acc 2))))
+
+;; Exact integer value (including full 64-bit magic immediates) of `op` or hoisted `(l.add (imm-i C) (imm-i 0))`.
+(def xa-air-opt-lv-i64-const (op cx)
+  (let* ((r (xa-air-opt-lv-u-res op (vec-ref cx 3) 0))
+         (c (if (and (pairp r) (eq (car r) 'imm-i) (pairp (cdr r)) (numberp (nth 1 r)) (not (f64p (nth 1 r)))) (nth 1 r) nil)))
+    (cond
+      ((numberp c) c)
+      ((and (xa-air-opt-licm-var-p r) (equal (xa-air-opt-loop-def-op r (vec-ref cx 1)) "l.add"))
+       (let* ((as (xa-air-opt-loop-def-args r (vec-ref cx 1)))
+              (a0 (if (fx= (xa-list-len as) 2) (nth 0 as) nil)) (a1 (if (fx= (xa-list-len as) 2) (nth 1 as) nil))
+              (c0 (if (and (pairp a0) (eq (car a0) 'imm-i) (numberp (nth 1 a0)) (not (f64p (nth 1 a0)))) (nth 1 a0) nil))
+              (c1 (if (and (pairp a1) (eq (car a1) 'imm-i) (numberp (nth 1 a1)) (not (f64p (nth 1 a1)))) (nth 1 a1) nil)))
+         (if (and (numberp c0) (numberp c1)) (+ c0 c1) nil)))
+      (t nil))))

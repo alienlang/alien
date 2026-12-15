@@ -617,3 +617,160 @@
                (xa-air-r1-ult-dom-p s1 b (vec-ref ctx 5) (vec-ref ctx 4) (vec-ref ctx 6)))
         (list 'bin "l.add" (list 'var s1) (list 'imm dk))
         (xa-air-r1-dom-s3a-list (cdr es) k b idx self-dn ctx)))))
+;; Coefficient `k` when `op` is a linear constant multiple `qv * k` (`l.mul`, `l.shl`, or `l.add`/`l.sub`).
+(def xa-air-opt-lv-lin-mul (op qv cx (d i64))
+  (let ((r (xa-air-opt-lv-u-res op (vec-ref cx 3) 0)) (fx (vec-ref cx 1)))
+    (cond ((fx> d 4) nil) ((equal r qv) 1) ((not (xa-air-opt-licm-var-p r)) nil)
+          (t (xa-air-opt-lv-lin-mul-op (xa-air-opt-loop-def-op r fx) (xa-air-opt-loop-def-args r fx) qv cx d)))))
+;; Mutual helper for `xa-air-opt-lv-lin-mul` over binary arithmetic/shift ops.
+(def- xa-air-opt-lv-lin-mul-op (iop as qv cx (d i64))
+  (if (not (fx= (xa-list-len as) 2)) nil
+    (let ((a0 (xa-air-opt-lv-u-res (nth 0 as) (vec-ref cx 3) 0)) (a1 (xa-air-opt-lv-u-res (nth 1 as) (vec-ref cx 3) 0))
+          (c0 (xa-air-opt-lv-i64-const (nth 0 as) cx)) (c1 (xa-air-opt-lv-i64-const (nth 1 as) cx)))
+      (cond ((equal iop "l.mul") (cond ((and (equal a0 qv) (numberp c1)) c1) ((and (equal a1 qv) (numberp c0)) c0) (t nil)))
+            ((equal iop "l.shl") (if (and (equal a0 qv) (numberp c1) (fx>= c1 0) (fx<= c1 30)) (fxshl 1 c1) nil))
+            ((or (equal iop "l.add") (equal iop "l.sub"))
+             (let ((k0 (xa-air-opt-lv-lin-mul (nth 0 as) qv cx (fx+ d 1))) (k1 (xa-air-opt-lv-lin-mul (nth 1 as) qv cx (fx+ d 1))))
+               (if (and (numberp k0) (numberp k1)) (if (equal iop "l.add") (+ k0 k1) (- k0 k1)) nil)))
+            (t nil)))))
+;; Candidate variable leaf inside a `lin-mul` expression `pr`.
+(def xa-air-opt-lv-lin-mul-root (pr cx (d i64))
+  (let ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)))
+    (if (or (fx> d 4) (not (xa-air-opt-licm-var-p pr))) nil
+      (let ((iop (xa-air-opt-loop-def-op pr fx)) (as (xa-air-opt-loop-def-args pr fx)))
+        (cond ((and (equal iop "l.mul") (fx= (xa-list-len as) 2)) (xa-air-opt-lv-u-res (nth (if (numberp (xa-air-opt-lv-i64-const (nth 1 as) cx)) 0 1) as) pb 0))
+              ((and (equal iop "l.shl") (fx= (xa-list-len as) 2)) (xa-air-opt-lv-u-res (nth 0 as) pb 0))
+              ((and (or (equal iop "l.add") (equal iop "l.sub")) (fx= (xa-list-len as) 2)) (xa-air-opt-lv-lin-mul-root (xa-air-opt-lv-u-res (nth 0 as) pb 0) cx (fx+ d 1)))
+              (t pr))))))
+;; Match 64-bit `trunc_sdiv(x, d)` (`l.sdiv`, `l.mulh` magic multiply, or pow2 shift): returns `(x . d)` or nil.
+(def xa-air-opt-lv-match-sdiv (r cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)) (iop (if (xa-air-opt-licm-var-p r) (xa-air-opt-loop-def-op r fx) ""))
+         (as (if (xa-air-opt-licm-var-p r) (xa-air-opt-loop-def-args r fx) nil)))
+    (cond
+      ((and (equal iop "l.sdiv") (fx= (xa-list-len as) 2))
+       (let ((d (xa-air-opt-lv-i64-const (nth 1 as) cx))) (if (and (numberp d) (>= d 2) (<= d 2147483647)) (cons (xa-air-opt-lv-u-res (nth 0 as) pb 0) d) nil)))
+      ((and (equal iop "l.add") (fx= (xa-list-len as) 2))
+       (let* ((a0 (xa-air-opt-lv-u-res (nth 0 as) pb 0)) (a1 (xa-air-opt-lv-u-res (nth 1 as) pb 0))
+              (s0 (and (xa-air-opt-licm-var-p a0) (equal (xa-air-opt-loop-def-op a0 fx) "l.shr") (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args a0 fx)) cx) 63)))
+              (s1 (and (xa-air-opt-licm-var-p a1) (equal (xa-air-opt-loop-def-op a1 fx) "l.shr") (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args a1 fx)) cx) 63))))
+         (cond (s1 (xa-air-opt-lv-match-sdiv-mulh a0 (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args a1 fx)) pb 0) cx))
+               (s0 (xa-air-opt-lv-match-sdiv-mulh a1 (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args a0 fx)) pb 0) cx)) (t nil))))
+      ((and (equal iop "l.sar") (fx= (xa-list-len as) 2))
+       (let ((k (xa-air-opt-lv-i64-const (nth 1 as) cx)) (sum (xa-air-opt-lv-u-res (nth 0 as) pb 0)))
+         (if (and (numberp k) (fx>= k 1) (fx<= k 30) (xa-air-opt-licm-var-p sum) (equal (xa-air-opt-loop-def-op sum fx) "l.add")) (xa-air-opt-lv-match-sdiv-p2 (xa-air-opt-loop-def-args sum fx) k cx) nil)))
+      (t nil))))
+;; Recover and verify constant divisor `d` from the `l.mulh` + opt `l.add x` + opt `l.sar s` half of `trunc_sdiv(x, d)`.
+(def- xa-air-opt-lv-match-sdiv-mulh (sh x cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)) (sop (if (xa-air-opt-licm-var-p sh) (xa-air-opt-loop-def-op sh fx) ""))
+         (sas (if (xa-air-opt-licm-var-p sh) (xa-air-opt-loop-def-args sh fx) nil))
+         (has-s (and (equal sop "l.sar") (fx= (xa-list-len sas) 2) (numberp (xa-air-opt-lv-i64-const (nth 1 sas) cx))))
+         (s (if has-s (xa-air-opt-lv-i64-const (nth 1 sas) cx) 0)) (mid (if has-s (xa-air-opt-lv-u-res (nth 0 sas) pb 0) sh))
+         (mas (if (and (xa-air-opt-licm-var-p mid) (equal (xa-air-opt-loop-def-op mid fx) "l.add")) (xa-air-opt-loop-def-args mid fx) nil))
+         (add-x (and (fx= (xa-list-len mas) 2) (or (equal (xa-air-opt-lv-u-res (nth 0 mas) pb 0) x) (equal (xa-air-opt-lv-u-res (nth 1 mas) pb 0) x))))
+         (mh (cond ((not add-x) mid) ((equal (xa-air-opt-lv-u-res (nth 0 mas) pb 0) x) (xa-air-opt-lv-u-res (nth 1 mas) pb 0)) (t (xa-air-opt-lv-u-res (nth 0 mas) pb 0)))))
+    (if (not (and (fx>= s 0) (fx<= s 62) (xa-air-opt-licm-var-p mh) (equal (xa-air-opt-loop-def-op mh fx) "l.mulh"))) nil
+      (let* ((ha (xa-air-opt-loop-def-args mh fx)) (h0 (xa-air-opt-lv-u-res (nth 0 ha) pb 0)) (h1 (xa-air-opt-lv-u-res (nth 1 ha) pb 0))
+             (ms (cond ((equal h0 x) (xa-air-opt-lv-i64-const h1 cx)) ((equal h1 x) (xa-air-opt-lv-i64-const h0 cx)) (t nil))))
+        (if (or (not (numberp ms)) (not (eq (< ms 0) add-x))) nil
+          (let* ((mu (if (< ms 0) (+ ms 18446744073709551616) ms)) (d (if (> mu 0) (/ (+ (xa-air-opt-lv-pow2 (fx+ 64 s) 1) (- mu 1)) mu) 0))
+                 (mg (if (and (>= d 3) (<= d 2147483647)) (xa-air-opt-sdiv-magic d) nil)))
+            (if (and (pairp mg) (fx= (car mg) s) (= (xa-air-opt-i64-wrap (cdr mg)) ms)) (cons x d) nil)))))))
+;; Match power-of-2 `trunc_sdiv(x, 2^k)` sign-rounding addend.
+(def- xa-air-opt-lv-match-sdiv-p2 (as (k i64) cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)) (a0 (xa-air-opt-lv-u-res (nth 0 as) pb 0)) (a1 (xa-air-opt-lv-u-res (nth 1 as) pb 0)))
+    (cond ((xa-air-opt-lv-sdiv-p2-adj a1 a0 k fx pb cx) (cons a0 (fxshl 1 k))) ((xa-air-opt-lv-sdiv-p2-adj a0 a1 k fx pb cx) (cons a1 (fxshl 1 k))) (t nil))))
+;; True when `adj` is the sign-rounding bias of `trunc_sdiv(x, 2^k)`.
+(def- xa-air-opt-lv-sdiv-p2-adj (adj x (k i64) fx pb cx)
+  (if (not (and (xa-air-opt-licm-var-p adj) (equal (xa-air-opt-loop-def-op adj fx) "l.shr"))) nil
+    (let* ((as (xa-air-opt-loop-def-args adj fx)) (sh (xa-air-opt-lv-i64-const (nth 1 as) cx)) (in (xa-air-opt-lv-u-res (nth 0 as) pb 0)))
+      (or (and (fx= k 1) (equal sh 63) (equal in x))
+          (and (fx>= k 2) (equal sh (fx- 64 k)) (xa-air-opt-licm-var-p in) (equal (xa-air-opt-loop-def-op in fx) "l.sar")
+               (equal (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args in fx)) pb 0) x) (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args in fx)) cx) 63))))))
+
+;; Match untagged `floor_div(x, d)` = `q_t + ((x - q_t * d) >>s 63)`: returns `(x . d)` or nil.
+(def xa-air-opt-lv-match-fdiv (r cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)))
+    (if (not (and (xa-air-opt-licm-var-p r) (equal (xa-air-opt-loop-def-op r fx) "l.add"))) nil
+      (let* ((as (xa-air-opt-loop-def-args r fx))
+             (a0 (xa-air-opt-lv-u-res (nth 0 as) pb 0)) (a1 (xa-air-opt-lv-u-res (nth 1 as) pb 0))
+             (r1 (xa-air-opt-lv-match-fdiv-pair a0 a1 cx)))
+        (if r1 r1 (xa-air-opt-lv-match-fdiv-pair a1 a0 cx))))))
+
+;; Helper for `xa-air-opt-lv-match-fdiv` testing `(q_t, adj)` in one order.
+(def- xa-air-opt-lv-match-fdiv-pair (qt adj cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)))
+    (if (not (and (xa-air-opt-licm-var-p adj) (equal (xa-air-opt-loop-def-op adj fx) "l.sar")
+                  (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args adj fx)) cx) 63))) nil
+      (let ((sr (xa-air-opt-lv-match-srem (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args adj fx)) pb 0) cx)))
+        (if (and (pairp sr) (equal (nth 2 sr) qt)) (cons (nth 0 sr) (nth 1 sr)) nil)))))
+
+;; Match `floor_mod(x, d)` = `rem + ((rem >>s 63) & d)` or `x - fdiv(x, d) * d`: returns `(x . d)` or nil.
+(def xa-air-opt-lv-match-fmod (r tag-p cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3))
+         (iop (if (xa-air-opt-licm-var-p r) (xa-air-opt-loop-def-op r fx) ""))
+         (as (if (xa-air-opt-licm-var-p r) (xa-air-opt-loop-def-args r fx) nil)))
+    (cond
+      ((and (not tag-p) (equal iop "l.add") (fx= (xa-list-len as) 2))
+       (let* ((a0 (xa-air-opt-lv-u-res (nth 0 as) pb 0)) (a1 (xa-air-opt-lv-u-res (nth 1 as) pb 0))
+              (m1 (xa-air-opt-lv-match-fmod-pair a0 a1 cx)))
+         (if m1 m1 (xa-air-opt-lv-match-fmod-pair a1 a0 cx))))
+      ((and (equal iop "l.sub") (fx= (xa-list-len as) 2))
+       (let* ((x (xa-air-opt-lv-u-res (nth 0 as) pb 0)) (pr (xa-air-opt-lv-u-res (nth 1 as) pb 0))
+              (qv0 (xa-air-opt-lv-lin-mul-root pr cx 0))
+              (sh3 (and tag-p (xa-air-opt-licm-var-p qv0) (equal (xa-air-opt-loop-def-op qv0 fx) "l.shl")
+                        (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args qv0 fx)) cx) 3)))
+              (qv (if sh3 (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args qv0 fx)) pb 0) qv0))
+              (fd (if (null qv) nil (xa-air-opt-lv-match-fdiv qv cx)))
+              (xm (and (pairp fd)
+                       (if (not tag-p) (equal (car fd) x)
+                         (or (and (xa-air-opt-licm-var-p (car fd)) (equal (xa-air-opt-loop-def-op (car fd) fx) "l.sar")
+                                  (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args (car fd) fx)) cx) 3)
+                                  (equal (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args (car fd) fx)) pb 0) x))
+                             (and (xa-air-opt-licm-var-p x) (equal (xa-air-opt-loop-def-op x fx) "l.shl")
+                                  (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args x fx)) cx) 3)
+                                  (equal (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args x fx)) pb 0) (car fd)))))))
+              (want (if (pairp fd) (if (and tag-p (not sh3)) (* 8 (cdr fd)) (cdr fd)) nil)))
+         (if (and xm (equal (xa-air-opt-lv-lin-mul pr qv0 cx 0) want)) (cons x (cdr fd)) nil)))
+      (t nil))))
+
+;; Helper for `xa-air-opt-lv-match-fmod` testing `(rem, (rem >>s 63) & d)` in one order.
+(def- xa-air-opt-lv-match-fmod-pair (rem adj cx)
+  (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)))
+    (if (not (and (xa-air-opt-licm-var-p adj) (equal (xa-air-opt-loop-def-op adj fx) "l.and"))) nil
+      (let* ((aa (xa-air-opt-loop-def-args adj fx)) (sr (xa-air-opt-lv-match-srem rem cx))
+             (d (if (pairp sr) (nth 1 sr) nil))
+             (a0 (xa-air-opt-lv-u-res (nth 0 aa) pb 0)) (a1 (xa-air-opt-lv-u-res (nth 1 aa) pb 0))
+             (sgn (cond ((and (numberp d) (equal (xa-air-opt-lv-i64-const a1 cx) d)) a0)
+                        ((and (numberp d) (equal (xa-air-opt-lv-i64-const a0 cx) d)) a1) (t nil))))
+        (if (and (not (null sgn)) (xa-air-opt-licm-var-p sgn) (equal (xa-air-opt-loop-def-op sgn fx) "l.sar")
+                 (equal (xa-air-opt-lv-u-res (nth 0 (xa-air-opt-loop-def-args sgn fx)) pb 0) rem)
+                 (equal (xa-air-opt-lv-i64-const (nth 1 (xa-air-opt-loop-def-args sgn fx)) cx) 63))
+          (cons (nth 0 sr) d) nil)))))
+
+;; Unwrap any nested `'idg` wrappers to get the inner node.
+(def xa-air-opt-lv-i32-unwrap (nd) (if (and (pairp nd) (eq (car nd) 'idg)) (xa-air-opt-lv-i32-unwrap (nth 2 nd)) nd))
+
+;; Interval `(lo . hi)` of `nd` from `ivmap` (falling back to `[-2^31, 2^31-1]`).
+(def xa-air-opt-lv-i32-get-iv (nd ivmap)
+  (cond
+    ((and (pairp nd) (eq (car nd) 'ic)) (cons (nth 1 nd) (nth 1 nd)))
+    ((and (pairp nd) (eq (car nd) 'idg) (not (null ivmap)) (has ivmap (nth 1 nd))) (get ivmap (nth 1 nd)))
+    ((and (not (null ivmap)) (has ivmap (cat "iv:" (str nd)))) (get ivmap (cat "iv:" (str nd))))
+    (t (cons -2147483648 2147483647))))
+
+;; Deduplicated trace load names in order from load leaves `ls`.
+(def xa-air-opt-lv-i32-lnames (ls acc seen)
+  (cond
+    ((null ls) (reverse acc))
+    ((has seen (nth 8 (car ls))) (xa-air-opt-lv-i32-lnames (cdr ls) acc seen))
+    (t (xa-air-opt-lv-i32-lnames (cdr ls) (cons (nth 8 (car ls)) acc) (put seen (nth 8 (car ls)) t)))))
+
+;; Emit small-range unsigned `floor(x / d)` via `(x * M) >>> k` when exact for `[0, hi]`, else nil.
+(def xa-air-opt-lv-sv-small-div (vx hi d ks vty ms fx)
+  (if (null ks) nil
+    (let* ((k (car ks)) (p2 (fxshl 1 k)) (m (/ (+ p2 (- d 1)) d)) (rem (- (* m d) p2)))
+      (if (and (< (* hi m) 4294967296) (< (* hi rem) p2))
+        (let* ((cm (xa-air-opt-lv-sv-ic m vty ms fx))
+               (pr (xa-air-opt-loop-emit (cdr cm) "lv_dm" vty "v.mul" (list vx (car cm)) fx)))
+          (xa-air-opt-loop-emit (cdr pr) "lv_ds" vty "v.shr" (list (car pr) (list 'imm-i k)) fx))
+        (xa-air-opt-lv-sv-small-div vx hi d (cdr ks) vty ms fx)))))

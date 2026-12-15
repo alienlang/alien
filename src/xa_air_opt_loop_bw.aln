@@ -2720,3 +2720,215 @@
                        (npv (xa-air-opt-licm-vec-append pv 0 (vec-len pv) pins nil)))
                   (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and
                     (put bm1 pre npv) entry-ins (nth 2 pr) t))))))))))
+
+;;; ============================================================================
+;;; 6. Generalized i32 DAG Intervals & Adaptive Constant-Broadcast Hoisting
+;;; ============================================================================
+
+;; Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+(def- xa-air-opt-lv-bc-key (ins)
+  (let ((as (xa-air-inst-args ins)))
+    (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "v.broadcast") (fx= (xa-list-len as) 2)
+             (pairp (nth 1 as)) (eq (car (nth 1 as)) 'imm-i) (pairp (xa-air-inst-dsts ins))) (str (nth 1 as)) nil)))
+
+;; Scan `insts[i..n)` collecting constant `v.broadcast` counts in `cnt`, first instruction in `fst`, and order `ord`.
+(def- xa-air-opt-lv-bc-scan (insts (i i64) (n i64) cnt fst ord)
+  (if (fx>= i n) (list cnt fst ord)
+    (let* ((ins (vec-ref insts i)) (k (xa-air-opt-lv-bc-key ins)))
+      (if (null k) (xa-air-opt-lv-bc-scan insts (fx+ i 1) n cnt fst ord)
+        (xa-air-opt-lv-bc-scan insts (fx+ i 1) n (put cnt k (fx+ (if (has cnt k) (get cnt k) 0) 1))
+          (if (has fst k) fst (put fst k ins)) (if (has fst k) ord (cons k ord)))))))
+
+;; Pick up to `cap` keys from `ks` not already in `sub` (all if `all-p`, else `count >= 2` or `(imm-i 0)`).
+;; Returns `(list hlist sub bm rem-cap)`.
+(def- xa-air-opt-lv-bc-pick (ks cnt fst (cap i64) all-p hlist sub bm)
+  (if (or (null ks) (fx<= cap 0)) (list hlist sub bm cap)
+    (let* ((k (car ks)) (ins (get fst k)) (nm (nth 0 (car (xa-air-inst-dsts ins)))))
+      (if (and (not (has sub k)) (or all-p (fx>= (get cnt k) 2) (equal k "(imm-i 0)")))
+        (xa-air-opt-lv-bc-pick (cdr ks) cnt fst (fx- cap 1) all-p (cons ins hlist) (put sub k (list 'var nm)) (put bm (cat "bc:" nm) t))
+        (xa-air-opt-lv-bc-pick (cdr ks) cnt fst cap all-p hlist sub bm)))))
+
+;; Rewrite block `blk` dropping hoisted constant `v.broadcast`s (`sub`: key -> var) threading rename map `env`: `(blk . env)`.
+(def- xa-air-opt-lv-bc-rw (blk sub env)
+  (let* ((insts (xa-air-blk-insts blk)) (r (xa-air-opt-lv-bc-rw-go insts 0 (vec-len insts) sub env nil)))
+    (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+            (xa-air-list-to-vec (reverse (car r))) (xa-air-opt-subst-term (xa-air-blk-term blk) (cdr r)) (xa-air-blk-attrs blk)) (cdr r))))
+
+;; Instruction loop for `xa-air-opt-lv-bc-rw`.
+(def- xa-air-opt-lv-bc-rw-go (insts (i i64) (n i64) sub env acc)
+  (if (fx>= i n) (cons acc env)
+    (let* ((ins (vec-ref insts i)) (k (xa-air-opt-lv-bc-key ins)))
+      (if (and (not (null k)) (has sub k))
+        (xa-air-opt-lv-bc-rw-go insts (fx+ i 1) n sub (put env (nth 0 (car (xa-air-inst-dsts ins))) (get sub k)) acc)
+        (xa-air-opt-lv-bc-rw-go insts (fx+ i 1) n sub env (cons (xa-air-opt-subst-inst ins env) acc))))))
+
+;; Hoist up to `cap` constant `v.broadcast` instructions from `vb` (and optional `vbst`) into preheader list `pre-rev`.
+;; Repeated and zero constants are hoisted first; remaining capacity fills with single-use constants.
+(def xa-air-opt-lv-hoist-bc (pre-rev vb vbst (cap i64) bm)
+  (if (fx<= cap 0) (list pre-rev vb vbst bm)
+    (let* ((s1 (xa-air-opt-lv-bc-scan (xa-air-blk-insts vb) 0 (vec-len (xa-air-blk-insts vb)) (map) (map) nil))
+           (s2 (if (null vbst) s1 (xa-air-opt-lv-bc-scan (xa-air-blk-insts vbst) 0 (vec-len (xa-air-blk-insts vbst)) (nth 0 s1) (nth 1 s1) (nth 2 s1))))
+           (ord (reverse (nth 2 s2))))
+      (if (null ord) (list pre-rev vb vbst bm)
+        (let* ((p1 (xa-air-opt-lv-bc-pick ord (nth 0 s2) (nth 1 s2) cap nil nil (map) bm))
+               (pk (xa-air-opt-lv-bc-pick ord (nth 0 s2) (nth 1 s2) (nth 3 p1) t (nth 0 p1) (nth 1 p1) (nth 2 p1))))
+          (if (null (nth 0 pk)) (list pre-rev vb vbst bm)
+            (let* ((r1 (xa-air-opt-lv-bc-rw vb (nth 1 pk) (map)))
+                   (r2 (if (null vbst) nil (xa-air-opt-lv-bc-rw vbst (nth 1 pk) (cdr r1)))))
+              (list (append (nth 0 pk) pre-rev) (car r1) (if (null r2) nil (car r2)) (nth 2 pk)))))))))
+
+;; Try descending broadcast hoist capacities `caps` and return the first `(list pre-rev vb vbst bm)` that passes
+;; `xa-air-opt-lv-press-ok-p`, or nil if none fits the register budget.
+(def xa-air-opt-lv-hoist-fit (pre-rev vb vbst vh bm fx wide-p multi caps)
+  (if (null caps) nil
+    (let* ((hb (xa-air-opt-lv-hoist-bc pre-rev vb vbst (car caps) bm))
+           (vb1 (nth 1 hb)) (vst1 (nth 2 hb)) (bm1 (nth 3 hb)))
+      (if (xa-air-opt-lv-press-ok-p (if (null vst1) vb1 vst1) vh bm1 fx (or wide-p (has bm1 "cm")) multi (if (null vst1) nil vb1))
+        hb
+        (xa-air-opt-lv-hoist-fit pre-rev vb vbst vh bm fx wide-p multi (cdr caps))))))
+
+;; Exact BigInt-safe interval `[lo . hi]` evaluator for an `i32` DAG node under load/invariant bound `B` (`[-B, B-1]`).
+(def- xa-air-opt-lv-i32-iv (nd b ivm)
+  (let ((tag (car nd)))
+    (cond
+      ((or (eq tag 'l) (eq tag 'ii32)) (cons (cons (- 0 b) (- b 1)) ivm))
+      ((eq tag 'ic) (cons (cons (nth 1 nd) (nth 1 nd)) ivm))
+      (t (xa-air-opt-lv-i32-iv-op nd b ivm)))))
+
+;; Tightened interval for `v.sub` of non-negative `x` minus `fdiv(x, d)` (or `(x - fdiv(x, d1)) - fdiv(x, d2)`).
+(def- xa-air-opt-lv-i32-sub-iv (nx ny a0 a1 b0 b1 ivm)
+  (let ((uy (xa-air-opt-lv-i32-unwrap ny)) (ux (xa-air-opt-lv-i32-unwrap nx)))
+    (cond
+      ((and (>= a0 0) (eq (car uy) 'idv) (eq (nth 1 uy) 'fdiv) (>= (nth 3 uy) 2)
+            (xa-air-opt-lv-vt-eq (list (cons nx (nth 2 uy))) 0 4))
+       (cons (- a0 (/ a0 (nth 3 uy))) (- a1 (/ a1 (nth 3 uy)))))
+      ((and (>= a0 0) (eq (car uy) 'idv) (eq (nth 1 uy) 'fdiv) (>= (nth 3 uy) 2)
+            (eq (car ux) 'o) (equal (nth 1 ux) "v.sub")
+            (let ((uxy (xa-air-opt-lv-i32-unwrap (nth 3 ux))))
+              (and (eq (car uxy) 'idv) (eq (nth 1 uxy) 'fdiv) (>= (nth 3 uxy) 2)
+                   (>= (car (xa-air-opt-lv-i32-get-iv (nth 2 ux) ivm)) 0)
+                   (xa-air-opt-lv-vt-eq (list (cons (nth 2 ux) (nth 2 uy))) 0 4)
+                   (xa-air-opt-lv-vt-eq (list (cons (nth 2 ux) (nth 2 uxy))) 0 4))))
+       (cons 0 a1))
+      (t (cons (- a0 b1) (- a1 b0))))))
+
+;; Mutual helper evaluating interval bounds of `'idg`, `'o`, `'ish`, `'idv`, `'isl` nodes.
+(def- xa-air-opt-lv-i32-iv-op (nd b ivm)
+  (let ((tag (car nd)))
+    (cond
+      ((eq tag 'idg)
+       (if (has ivm (nth 1 nd)) (cons (get ivm (nth 1 nd)) ivm)
+         (let ((r (xa-air-opt-lv-i32-iv (nth 2 nd) b ivm)))
+           (if r (cons (car r) (put (cdr r) (nth 1 nd) (car r))) nil))))
+      ((eq tag 'idv)
+       (let ((rx (xa-air-opt-lv-i32-iv (nth 2 nd) b ivm)) (d (nth 3 nd)) (k (nth 1 nd)))
+         (if (null rx) nil
+           (let* ((lo (car (car rx))) (hi (cdr (car rx)))
+                  (iv (cond ((eq k 'fmod) (cons 0 (- d 1))) ((eq k 'fdiv) (cons (/ lo d) (/ hi d)))
+                            (t (cons (if (< lo 0) (- 0 (/ (- 0 lo) d)) (/ lo d)) (if (< hi 0) (- 0 (/ (- 0 hi) d)) (/ hi d)))))))
+             (cons iv (put (cdr rx) (cat "iv:" (str nd)) iv))))))
+      ((eq tag 'ish)
+       (let ((rx (xa-air-opt-lv-i32-iv (nth 2 nd) b ivm)) (sop (nth 1 nd)) (k (nth 3 nd)))
+         (if (null rx) nil
+           (let* ((lo (car (car rx))) (hi (cdr (car rx))) (p (fxshl 1 k))
+                  (iv (cond ((equal sop "v.shl") (cons (* lo p) (* hi p))) ((equal sop "v.sar") (cons (/ lo p) (/ hi p)))
+                            ((equal sop "v.shr63") (cons 0 1)) ((>= lo 0) (cons (/ lo p) (/ hi p))) (t nil))))
+             (if (and (pairp iv) (>= (car iv) -2147483648) (<= (cdr iv) 2147483647))
+               (cons iv (put (cdr rx) (cat "iv:" (str nd)) iv)) nil)))))
+      ((eq tag 'isl)
+       (let* ((ra (xa-air-opt-lv-i32-iv (nth 2 nd) b ivm)) (rb (if ra (xa-air-opt-lv-i32-iv (nth 3 nd) b (cdr ra)) nil))
+              (rt (if rb (xa-air-opt-lv-i32-iv (nth 4 nd) b (cdr rb)) nil)) (rf (if rt (xa-air-opt-lv-i32-iv (nth 5 nd) b (cdr rt)) nil)))
+         (if (null rf) nil
+           (cons (cons (if (< (car (car rt)) (car (car rf))) (car (car rt)) (car (car rf)))
+                       (if (> (cdr (car rt)) (cdr (car rf))) (cdr (car rt)) (cdr (car rf)))) (cdr rf)))))
+      ((eq tag 'o)
+       (let* ((rx (xa-air-opt-lv-i32-iv (nth 2 nd) b ivm)) (ry (if rx (xa-air-opt-lv-i32-iv (nth 3 nd) b (cdr rx)) nil)) (vop (nth 1 nd)))
+         (if (null ry) nil
+           (let* ((a0 (car (car rx))) (a1 (cdr (car rx))) (b0 (car (car ry))) (b1 (cdr (car ry)))
+                  (iv (cond
+                        ((equal vop "v.add") (cons (+ a0 b0) (+ a1 b1)))
+                        ((equal vop "v.sub") (xa-air-opt-lv-i32-sub-iv (nth 2 nd) (nth 3 nd) a0 a1 b0 b1 (cdr ry)))
+                        ((equal vop "v.mul")
+                         (let* ((p0 (* a0 b0)) (p1 (* a0 b1)) (p2 (* a1 b0)) (p3 (* a1 b1))
+                                (lo0 (if (< p0 p1) p0 p1)) (lo1 (if (< p2 p3) p2 p3))
+                                (hi0 (if (> p0 p1) p0 p1)) (hi1 (if (> p2 p3) p2 p3)))
+                           (cons (if (< lo0 lo1) lo0 lo1) (if (> hi0 hi1) hi0 hi1))))
+                        ((and (equal vop "v.and") (eq (car (nth 3 nd)) 'ic) (>= (nth 1 (nth 3 nd)) 0)) (cons 0 (nth 1 (nth 3 nd))))
+                        ((and (equal vop "v.and") (eq (car (nth 2 nd)) 'ic) (>= (nth 1 (nth 2 nd)) 0)) (cons 0 (nth 1 (nth 2 nd))))
+                        (t (cons -2147483648 2147483647)))))
+             (if (and (>= (car iv) -2147483648) (<= (cdr iv) 2147483647)) (cons iv (cdr ry)) nil)))))
+      (t nil))))
+
+;; Evaluate intervals of all trees `ts` under bound `b`: returns `ivm` if all fit in `i32`, else nil.
+(def- xa-air-opt-lv-i32-iv-all (ts b ivm)
+  (if (null ts) ivm
+    (let ((r (xa-air-opt-lv-i32-iv (car ts) b ivm)))
+      (if (null r) nil (xa-air-opt-lv-i32-iv-all (cdr ts) b (cdr r))))))
+
+;; Pick the largest safe symmetric input bound `B` from `(2^31, 2^30, 2^22, 2^15, 2^10)` where all trees `ts` never
+;; overflow signed `i32`: returns `(list B ivm load-names)` or nil.
+(def xa-air-opt-lv-i32-meta (ts bs lds-list)
+  (if (null bs) nil
+    (let ((ivm (xa-air-opt-lv-i32-iv-all ts (car bs) (map))))
+      (if (not (null ivm)) (list (car bs) ivm (xa-air-opt-lv-i32-lnames lds-list nil (map)))
+        (xa-air-opt-lv-i32-meta ts (cdr bs) lds-list)))))
+
+;; Strip trailing power-of-2 factors from `d`: returns `(tz . d_odd)`.
+(def- xa-air-opt-lv-ctz-div (d (tz i64))
+  (if (or (< d 2) (not (= (mod d 2) 0))) (cons tz d) (xa-air-opt-lv-ctz-div (/ d 2) (fx+ tz 1))))
+
+;; Check whether `(x * M) >>> k` is exact for all `x in [0, hi]` and divisor `d` over shifts `ks`: returns `(k . m)` or nil.
+(def- xa-air-opt-lv-find-sdiv (hi d ks)
+  (if (null ks) nil
+    (let* ((k (car ks)) (p2 (fxshl 1 k)) (m (/ (+ p2 (- d 1)) d)) (rem (- (* m d) p2)))
+      (if (and (< (* hi m) 4294967296) (< (* hi rem) p2)) (cons k m)
+        (xa-air-opt-lv-find-sdiv hi d (cdr ks))))))
+
+;; Emit unsigned `floor(x / d)` via `(x * M) >>> k` (or `((x >>> tz) * M) >>> k` for even `d`) when exact on `[0, hi]`.
+(def xa-air-opt-lv-sv-small-div-any (vx hi d vty ms fx)
+  (let ((sm (xa-air-opt-lv-sv-small-div vx hi d '(12 16 20 24) vty ms fx)))
+    (if (not (null sm)) sm
+      (let* ((cd (xa-air-opt-lv-ctz-div d 0)) (tz (car cd)) (do (cdr cd))
+             (hi2 (if (fx>= tz 1) (/ hi (fxshl 1 tz)) 0))
+             (km (if (and (fx>= tz 1) (>= do 3)) (xa-air-opt-lv-find-sdiv hi2 do '(12 16 20 24)) nil)))
+        (if (null km) nil
+          (let* ((sh (xa-air-opt-loop-emit ms "lv_dt" vty "v.shr" (list vx (list 'imm-i tz)) fx))
+                 (cm (xa-air-opt-lv-sv-ic (cdr km) vty (cdr sh) fx))
+                 (pr (xa-air-opt-loop-emit (cdr cm) "lv_dm" vty "v.mul" (list (car sh) (car cm)) fx)))
+            (xa-air-opt-loop-emit (cdr pr) "lv_ds" vty "v.shr" (list (car pr) (list 'imm-i (car km))) fx)))))))
+
+;; Extract `(base . c)` when `nd` unwraps to `(v.add base (ic c))` or `(v.add (ic c) base)`, else nil.
+(def- xa-air-opt-lv-i32-split-c (nd)
+  (let ((u (xa-air-opt-lv-i32-unwrap nd)))
+    (if (not (and (pairp u) (eq (car u) 'o) (equal (nth 1 u) "v.add"))) nil
+      (let ((u2 (xa-air-opt-lv-i32-unwrap (nth 2 u))) (u3 (xa-air-opt-lv-i32-unwrap (nth 3 u))))
+        (cond ((eq (car u3) 'ic) (cons (nth 2 u) (nth 1 u3)))
+              ((eq (car u2) 'ic) (cons (nth 3 u) (nth 1 u2)))
+              (t nil))))))
+
+;; Combine `base + c` (dropping `+ 0` and folding nested constant addends within signed `i32`).
+(def- xa-air-opt-lv-i32-add-c (base c)
+  (let ((sp (xa-air-opt-lv-i32-split-c base)))
+    (cond
+      ((= c 0) base)
+      ((and (pairp sp) (>= (+ (cdr sp) c) -2147483648) (<= (+ (cdr sp) c) 2147483647))
+       (let ((s (+ (cdr sp) c))) (if (= s 0) (car sp) (list 'o "v.add" (car sp) (list 'ic s)))))
+      (t (list 'o "v.add" base (list 'ic c))))))
+
+;; Normalize `v.sub x (ic c)` to `v.add x (ic -c)` and float/combine constant addends in `i32` add chains.
+(def xa-air-opt-lv-i32-fold-add (vop nx ny)
+  (let ((ux (xa-air-opt-lv-i32-unwrap nx)) (uy (xa-air-opt-lv-i32-unwrap ny)))
+    (cond
+      ((and (equal vop "v.sub") (eq (car uy) 'ic) (> (nth 1 uy) -2147483648))
+       (xa-air-opt-lv-i32-add-c nx (- 0 (nth 1 uy))))
+      ((not (equal vop "v.add")) (list 'o vop nx ny))
+      ((eq (car uy) 'ic) (xa-air-opt-lv-i32-add-c nx (nth 1 uy)))
+      ((eq (car ux) 'ic) (xa-air-opt-lv-i32-add-c ny (nth 1 ux)))
+      (t
+       (let ((sx (xa-air-opt-lv-i32-split-c nx)) (sy (xa-air-opt-lv-i32-split-c ny)))
+         (cond
+           ((and (pairp sx) (pairp sy) (>= (+ (cdr sx) (cdr sy)) -2147483648) (<= (+ (cdr sx) (cdr sy)) 2147483647))
+            (xa-air-opt-lv-i32-add-c (list 'o "v.add" (car sx) (car sy)) (+ (cdr sx) (cdr sy))))
+           ((pairp sx) (xa-air-opt-lv-i32-add-c (list 'o "v.add" (car sx) ny) (cdr sx)))
+           ((pairp sy) (xa-air-opt-lv-i32-add-c (list 'o "v.add" nx (car sy)) (cdr sy)))
+           (t (list 'o vop nx ny))))))))

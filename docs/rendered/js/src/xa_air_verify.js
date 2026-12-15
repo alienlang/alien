@@ -2944,7 +2944,16 @@ function xaAirVTypingVecAOpP(opstr) {
                                 al_equal(opstr, "v.pack") ||
                                 (
                                   al_equal(opstr, "v.packh") ||
-                                  (al_equal(opstr, "v.widen") || (al_equal(opstr, "v.div") || al_equal(opstr, "v.sqrt")))
+                                  (
+                                    al_equal(opstr, "v.widen") ||
+                                    (
+                                      al_equal(opstr, "v.div") ||
+                                      (
+                                        al_equal(opstr, "v.sqrt") ||
+                                        (al_equal(opstr, "v.umulhs") || (al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")))
+                                      )
+                                    )
+                                  )
                                 )
                               )
                             )
@@ -3077,6 +3086,82 @@ function xaAirVCheckInstTypingVecA(inst, valtbl, blocks, dataMap, fnMap, privP, 
       return e1;
     } else {
       return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type");
+    }
+  } else if (al_equal(opstr, "v.umulhs")) {
+    const k = ((xaListLen(args) === 3n) ? nth(2n, args) : null);
+    const kv = (al_eq(xaAirVOpTag(k), sym("imm-i")) ? xaAirVOpArg1(k) : null);
+    const ok = (
+      (ndsts === 1n)
+        ? (
+          al_truthy(xaAirVVecTypeP(d0ty))
+            ? (
+              al_equal(al_str(nth(1n, d0ty)), "i32")
+                ? (
+                  (al_equal(nth(2n, d0ty), 4n) || al_equal(nth(2n, d0ty), 8n))
+                    ? (
+                      (xaListLen(args) === 3n)
+                        ? (
+                          al_truthy(xaAirTypeEqP(xaAirVOpType(nth(0n, args), valtbl), d0ty))
+                            ? (
+                              al_truthy(xaAirTypeEqP(xaAirVOpType(nth(1n, args), valtbl), d0ty))
+                                ? (numberp(kv) && (al_bool((!f64p(kv))) && (al_bool((kv >= 0n)) && al_bool((kv <= 31n)))))
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if (al_truthy(ok)) {
+      return errs;
+    } else {
+      return xaAirVPushErr(
+        errs,
+        fnName,
+        blkName,
+        src,
+        "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"
+      );
+    }
+  } else if ((al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl"))) {
+    const k = ((xaListLen(args) === 2n) ? nth(1n, args) : null);
+    const kv = (al_eq(xaAirVOpTag(k), sym("imm-i")) ? xaAirVOpArg1(k) : null);
+    const ok = (
+      (ndsts === 1n)
+        ? (
+          al_truthy(xaAirVVecTypeP(d0ty))
+            ? (
+              al_equal(al_str(nth(1n, d0ty)), "i32")
+                ? (
+                  (al_equal(nth(2n, d0ty), 4n) || al_equal(nth(2n, d0ty), 8n))
+                    ? (
+                      (xaListLen(args) === 2n)
+                        ? (
+                          al_truthy(xaAirTypeEqP(xaAirVOpType(nth(0n, args), valtbl), d0ty))
+                            ? (numberp(kv) && (al_bool((!f64p(kv))) && (al_bool((kv >= 0n)) && al_bool((kv <= 31n)))))
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if (al_truthy(ok)) {
+      return errs;
+    } else {
+      return xaAirVPushErr(errs, fnName, blkName, src, (opstr + " expects (vec i32 4|8), imm 0..31"));
     }
   } else if (al_equal(opstr, "v.widen")) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));

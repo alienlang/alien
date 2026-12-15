@@ -4400,6 +4400,9 @@ function xaireExecInst(inst, st) {
     case sym("v.widen"):
     case sym("v.extract"):
     case sym("v.zeroupper"):
+    case sym("v.umulhs"):
+    case sym("v.shr"):
+    case sym("v.shl"):
     {
       return xaireEvalSimd(inst, st);
     }

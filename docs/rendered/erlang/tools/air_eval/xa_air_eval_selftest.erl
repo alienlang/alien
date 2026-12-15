@@ -1308,6 +1308,11 @@ xaire_tests_25_harden(Acc) ->
     MCln = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_length c)) (ret r))))",
     MCrv = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_reverse c)) (ret r))))",
     MCnt = "(air-module m (func main () -> (val) (block entry () (= k (h.const 999999)) (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_nth k c)) (ret r))))",
+    MUm = "(air-module m (func main () -> (i64 i64) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1000))) (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 1374389535))) (= (c (v i32 4)) (v.umulhs a b (i 5))) (= (d (v i32 4)) (v.shr c (i 1))) (= (e (v i32 4)) (v.shl d (i 1))) (= (r0 i32) (v.extract (type i32) c (i 0))) (= (r1 i32) (v.extract (type i32) e (i 0))) (= (w0 i64) (l.sext i64 r0)) (= (w1 i64) (l.sext i64 r1)) (ret w0 w1))))",
+    MUb1 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 32))) (ret r))))",
+    MUb2 = "(air-module m (func main () -> ((v f64 2)) (block entry () (= (a (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.0))) (= (r (v f64 2)) (v.shl a (i 1))) (ret r))))",
+    MUb3 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 18446744073709551647))) (ret r))))",
+    MUb4 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i -18446744073709551615))) (ret r))))",
     _Th1 = Acc,
     _Th2 = xaire_st_check(
         "70a.reify_cdr_cycle",
@@ -1369,7 +1374,12 @@ xaire_tests_25_harden(Acc) ->
     _Th9 = xaire_st_check("70h.cyclic_equal_trap", MCeq, "main", nil, 500, nil, trap, "fuel", _Th8),
     _Th10 = xaire_st_check("70i.cyclic_length_trap", MCln, "main", nil, 500, nil, trap, "fuel", _Th9),
     _Th11 = xaire_st_check("70j.cyclic_reverse_trap", MCrv, "main", nil, 500, nil, trap, "fuel", _Th10),
-    xaire_st_check("70k.cyclic_nth_trap", MCnt, "main", nil, 500, nil, trap, "fuel", _Th11).
+    _Th12 = xaire_st_check("70k.cyclic_nth_trap", MCnt, "main", nil, 500, nil, trap, "fuel", _Th11),
+    _Th13 = xaire_st_check("70l.simd_umulhs_shr_shl", MUm, "main", nil, 500, nil, done, "(values 10 10)", _Th12),
+    _Th14 = xaire_st_check("70m.simd_shr_oob_trap", MUb1, "main", nil, 500, nil, trap, "type", _Th13),
+    _Th15 = xaire_st_check("70n.simd_shl_f64_trap", MUb2, "main", nil, 500, nil, trap, "type", _Th14),
+    _Th16 = xaire_st_check("70o.simd_shr_bigpos_trap", MUb3, "main", nil, 500, nil, trap, "type", _Th15),
+    xaire_st_check("70p.simd_shr_bigneg_trap", MUb4, "main", nil, 500, nil, trap, "type", _Th16).
 
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 %% fact-check, and privileged-op regression suite.

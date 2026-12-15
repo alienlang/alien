@@ -2110,6 +2110,9 @@ fun xaBeX64LowerInstOpV(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?,
         opstr == "v.fma" -> {
             return xaBeX64EmitVFma(ins, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
         }
+        (opstr == "v.umulhs" || opstr == "v.shr" || opstr == "v.shl") -> {
+            return xaBeX64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st)
+        }
         opstr == "v.movemask" -> {
             val hasTy = (pairp(args) && xaAirVOpTag(args.first) == "imm-type")
             val srcOp = if (hasTy != null) nth(1L, args) else args.first

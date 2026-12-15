@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -38,6 +38,20 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -512,7 +526,7 @@ export function xaAirOptLvAvx2Sel(selNm: unknown, tNm: unknown, fNm: unknown, ta
 
 /**
  * Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
- * header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+ * header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
  * any edge copies run after the upper halves are clean.
  */
 export function xaAirOptLvAvx2Vz(vzNm: unknown, hrefNm: unknown, hvars: unknown): unknown {
@@ -5195,7 +5209,7 @@ export function xaAirOptLvTryHdrs(hdrs: unknown, fn: unknown, fx: unknown, done:
         )
       )
     );
-    const lp = (al_truthy(skip) ? null : xaAirOptLoopRec(h, fx));
+    const lp = (al_truthy(skip) ? null : xaAirOptLoopRecN(h, fx, 48n));
     const iv = ((lp === null) ? null : xaAirOptLoopIv(lp, fx));
     if (al_truthy(skip)) {
       return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, mapPut(done, key, true));
@@ -5749,6 +5763,63 @@ export function xaAirOptLvFrMatchB(accs: unknown, hps: unknown, lp: unknown, iv:
     const t0 = ((al_truthy(af) && (!al_truthy(bs))) ? xaAirOptLvFrTree(nth(1n, as), 0n, lp, iv, fx, 0n) : ((al_truthy(bs) && (!al_truthy(af))) ? xaAirOptLvFrTree(nth(0n, as), 0n, lp, iv, fx, 0n) : null));
     if ((al_truthy(t0) && al_truthy(nth(2n, xaAirOptLvFrScan([t0], null, null, null, 0n))))) {
       return xaAirOptLvFrMatchB(tail(accs), hps, lp, iv, fx, cons([k, op, af, t0], out));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization. */
+export function xaAirOptLvI32Wrap(x: unknown): unknown {
+  const u = al_mod(x, 4294967296n);
+  if ((u >= 2147483648n)) {
+    return (u - 4294967296n);
+  } else {
+    return u;
+  }
+}
+
+/** Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1. */
+export function xaAirOptLvI32P2(d: unknown, k: bigint): unknown {
+  if (((d < 2n) || (k > 30n))) {
+    return -1n;
+  } else if ((d === 2n)) {
+    return al_wrap((k + 1n));
+  } else if ((!(al_mod(d, 2n) === 0n))) {
+    return -1n;
+  } else {
+    return xaAirOptLvI32P2(al_div(d, 2n), al_wrap((k + 1n)));
+  }
+}
+
+/** Integer floor of `log2(d)` for `d >= 2`. */
+export function xaAirOptLvIlog2(d: unknown, k: bigint): unknown {
+  if ((d < 2n)) {
+    return k;
+  } else {
+    return xaAirOptLvIlog2(al_div(d, 2n), al_wrap((k + 1n)));
+  }
+}
+
+/** Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil. */
+// local
+function xaAirOptLvMatchSrem(rem: unknown, cx: unknown): unknown {
+  const fx = al_vec_ref(cx, 1n);
+  const pb = al_vec_ref(cx, 3n);
+  const as = (
+    (al_truthy(xaAirOptLicmVarP(rem)) && al_equal(xaAirOptLoopDefOp(rem, fx), "l.sub"))
+      ? xaAirOptLoopDefArgs(rem, fx)
+      : null
+  );
+  if ((!(xaListLen(as) === 2n))) {
+    return null;
+  } else {
+    const x = xaAirOptLvURes(nth(0n, as), pb, 0n);
+    const pr = xaAirOptLvURes(nth(1n, as), pb, 0n);
+    const qv = xaAirOptLvLinMulRoot(pr, cx, 0n);
+    const sd = ((qv === null) ? null : xaAirOptLvMatchSdiv(qv, cx));
+    if ((pairp(sd) && al_equal(head(sd), x) && al_equal(xaAirOptLvLinMul(pr, qv, cx, 0n), tail(sd)))) {
+      return [x, tail(sd), qv];
     } else {
       return null;
     }

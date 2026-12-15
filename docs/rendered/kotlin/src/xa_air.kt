@@ -2366,6 +2366,15 @@ fun xaAirOpInfoV(op: Any?): Any? {
         op == "v.fma" -> {
             return listOf("l", "op", 3L, 3L, 0L, 0L)
         }
+        op == "v.umulhs" -> {
+            return listOf("l", "op", 3L, 3L, 0L, 0L)
+        }
+        op == "v.shr" -> {
+            return listOf("l", "op", 2L, 2L, 0L, 0L)
+        }
+        op == "v.shl" -> {
+            return listOf("l", "op", 2L, 2L, 0L, 0L)
+        }
         op == "v.sdot" -> {
             return listOf("l", "op", 3L, 3L, 0L, 0L)
         }

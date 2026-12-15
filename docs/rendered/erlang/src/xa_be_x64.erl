@@ -1684,6 +1684,9 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "v.div") orelse
         (Op =:= "v.sqrt") orelse
         (Op =:= "v.fma") orelse
+        (Op =:= "v.umulhs") orelse
+        (Op =:= "v.shr") orelse
+        (Op =:= "v.shl") orelse
         (Op =:= "v.cmpeq") orelse
         (Op =:= "v.cmpgt") orelse
         (Op =:= "v.movemask") orelse

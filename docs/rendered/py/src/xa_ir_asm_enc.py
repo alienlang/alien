@@ -231,7 +231,7 @@ def xa_inst_size(ins, pos):
         return al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
     elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
         return 5
-    elif al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255) or al_equal(__xar_case_k, 257) or al_equal(__xar_case_k, 258) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 270):
+    elif al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255) or al_equal(__xar_case_k, 257) or al_equal(__xar_case_k, 258) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 270) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275) or al_equal(__xar_case_k, 276):
         return 6
     elif al_equal(__xar_case_k, 265):
         return 7
@@ -270,7 +270,7 @@ def xa_inst_size(ins, pos):
             return 9
         else:
             return 8
-    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 256) or al_equal(__xar_case_k, 259) or al_equal(__xar_case_k, 260) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272):
+    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 256) or al_equal(__xar_case_k, 259) or al_equal(__xar_case_k, 260) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272) or al_equal(__xar_case_k, 273):
         return 5
     elif al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 198) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 202):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
@@ -864,7 +864,7 @@ def xa_enc_inst_raw(ins, vaddr, lbls, acc):
     elif (((op >= 249) and (op <= 260)) or
         al_num_eq(op, 264) or
         al_num_eq(op, 265) or
-        ((op >= 268) and (op <= 272))):
+        ((op >= 268) and (op <= 276))):
         return xa_enc_avx2_int_raw(op, ins, acc)
     else:
         return xa_enc_inst_raw_high(ins, vaddr, lbls, acc)
@@ -877,40 +877,64 @@ def xa_chk_u1(n, what):
     else:
         raise RuntimeError(("Invalid 0..1 lane immediate in " + what + ": " + str(n)))
 
-# Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272.
+# Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276.
 def xa_enc_avx2_int_raw(op, ins, acc):
     d = xa_chk_reg16(nth(1, ins), "avx2-int")
     s = xa_chk_reg16(nth(2, ins), "avx2-int")
     __xar_case_k = op
-    if al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269):
-        return xa_enc_vex_yyy_pp_raw(1, 1, 0, (lambda __xar_k: (251 if al_equal(__xar_k, 249) else (219 if al_equal(__xar_k, 250) else (244 if al_equal(__xar_k, 251) else (100 if al_equal(__xar_k, 268) else (102 if al_equal(__xar_k, 269) else 108))))))(op), d, s, xa_chk_reg16(nth(3, ins), "avx2-int"), acc)
-    elif al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254):
-        b1 = xa_vex_b1(0, xa_reg_hi(s), 1)
-        b2 = xa_vex_b2_pp(0, d, 1, 1)
-        mrm = xa_modrm(3, (2 if al_num_eq(op, 253) else 6), xa_reg_lo(s))
-        ib = xa_chk_u8(nth(3, ins), "vpsrlq/vpsllq")
-        return cons(xa_pk6(196, b1, b2, 115, mrm, ib), acc)
+    if al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 273):
+        return xa_enc_vex_yyy_pp_raw(1, 1, 0, (lambda __xar_k: (251 if al_equal(__xar_k, 249) else (219 if al_equal(__xar_k, 250) else (244 if al_equal(__xar_k, 251) else (100 if al_equal(__xar_k, 268) else (102 if al_equal(__xar_k, 269) else (250 if al_equal(__xar_k, 273) else 108)))))))(op), d, s, xa_chk_reg16(nth(3, ins), "avx2-int"), acc)
+    elif al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275):
+        return cons(
+            xa_pk6(
+                196,
+                xa_vex_b1(0, xa_reg_hi(s), 1),
+                xa_vex_b2_pp(0, d, 1, 1),
+                (115 if (al_num_eq(op, 253) or al_num_eq(op, 254)) else 114),
+                xa_modrm(3, (2 if (al_num_eq(op, 253) or al_num_eq(op, 274)) else 6), xa_reg_lo(s)),
+                xa_chk_u8(nth(3, ins), "vpsrld/vpslld/vpsrlq/vpsllq")
+            ),
+            acc
+        )
     elif al_equal(__xar_case_k, 255):
-        b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s), 1)
-        b2 = xa_vex_b2_pp(0, 0, 1, 1)
-        mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
-        ib = xa_chk_u8(nth(3, ins), "vpshufd")
-        return cons(xa_pk6(196, b1, b2, 112, mrm, ib), acc)
+        return cons(
+            xa_pk6(
+                196,
+                xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s), 1),
+                xa_vex_b2_pp(0, 0, 1, 1),
+                112,
+                xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s)),
+                xa_chk_u8(nth(3, ins), "vpshufd")
+            ),
+            acc
+        )
     elif al_equal(__xar_case_k, 256):
         return xa_enc_vex_yy_pp_raw(2, 1, 89, d, s, acc)
     elif al_equal(__xar_case_k, 257):
         s2 = xa_chk_reg16(nth(3, ins), "vinserti128")
-        ib = xa_chk_u1(nth(4, ins), "vinserti128")
-        b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), 3)
-        b2 = xa_vex_b2_pp(0, s, 1, 1)
-        mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s2))
-        return cons(xa_pk6(196, b1, b2, 56, mrm, ib), acc)
+        return cons(
+            xa_pk6(
+                196,
+                xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), 3),
+                xa_vex_b2_pp(0, s, 1, 1),
+                56,
+                xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s2)),
+                xa_chk_u1(nth(4, ins), "vinserti128")
+            ),
+            acc
+        )
     elif al_equal(__xar_case_k, 258):
-        ib = xa_chk_u1(nth(3, ins), "vextracti128")
-        b1 = xa_vex_b1(xa_reg_hi(s), xa_reg_hi(d), 3)
-        b2 = xa_vex_b2_pp(0, 0, 1, 1)
-        mrm = xa_modrm(3, xa_reg_lo(s), xa_reg_lo(d))
-        return cons(xa_pk6(196, b1, b2, 57, mrm, ib), acc)
+        return cons(
+            xa_pk6(
+                196,
+                xa_vex_b1(xa_reg_hi(s), xa_reg_hi(d), 3),
+                xa_vex_b2_pp(0, 0, 1, 1),
+                57,
+                xa_modrm(3, xa_reg_lo(s), xa_reg_lo(d)),
+                xa_chk_u1(nth(3, ins), "vextracti128")
+            ),
+            acc
+        )
     elif al_equal(__xar_case_k, 259):
         return xa_enc_vex_rrr_pp_raw(1, 1, 1, 0, 110, d, 0, s, acc)
     elif al_equal(__xar_case_k, 260):
@@ -958,24 +982,38 @@ def xa_enc_avx2_int_raw(op, ins, acc):
             raise RuntimeError(("vcmppd: predicate imm8 out of range 0..31: " + str(ib)))
     elif al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272):
         return xa_enc_vex_yy_pp_raw(1, (0 if al_num_eq(op, 271) else 1), 80, d, s, acc)
+    elif al_equal(__xar_case_k, 276):
+        s2 = xa_chk_reg16(nth(3, ins), "vpblendd")
+        ib = xa_chk_u8(nth(4, ins), "vpblendd")
+        return cons(
+            xa_pk6(
+                196,
+                xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), 3),
+                xa_vex_b2_pp(0, s, 1, 1),
+                2,
+                xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s2)),
+                ib
+            ),
+            acc
+        )
     else:
         return xa_x64_mir_unknown_err(op)
 
-# Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272 in Intel-syntax GAS.
+# Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS.
 def xa_gas_avx2_int(op, ins):
     d = xa_chk_reg16(nth(1, ins), "avx2-int")
     s = xa_chk_reg16(nth(2, ins), "avx2-int")
     __xar_case_k = op
-    if al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269):
+    if al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 273):
         return xa_gas_yyy(
-            (lambda __xar_k: ("  vpsubq " if al_equal(__xar_k, 249) else ("  vpand " if al_equal(__xar_k, 250) else ("  vpmuludq " if al_equal(__xar_k, 251) else ("  vpmullq " if al_equal(__xar_k, 264) else ("  vpcmpgtb " if al_equal(__xar_k, 268) else ("  vpcmpgtd " if al_equal(__xar_k, 269) else "  vpunpcklqdq ")))))))(op),
+            (lambda __xar_k: ("  vpsubq " if al_equal(__xar_k, 249) else ("  vpand " if al_equal(__xar_k, 250) else ("  vpmuludq " if al_equal(__xar_k, 251) else ("  vpmullq " if al_equal(__xar_k, 264) else ("  vpcmpgtb " if al_equal(__xar_k, 268) else ("  vpcmpgtd " if al_equal(__xar_k, 269) else ("  vpsubd " if al_equal(__xar_k, 273) else "  vpunpcklqdq "))))))))(op),
             d,
             s,
             xa_chk_reg16(nth(3, ins), "avx2-int")
         )
-    elif al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255) or al_equal(__xar_case_k, 265):
+    elif al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255) or al_equal(__xar_case_k, 265) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275):
         return xa_cat5(
-            (lambda __xar_k: ("  vpsrlq " if al_equal(__xar_k, 253) else ("  vpsllq " if al_equal(__xar_k, 254) else ("  vprolq " if al_equal(__xar_k, 265) else "  vpshufd "))))(op),
+            (lambda __xar_k: ("  vpsrlq " if al_equal(__xar_k, 253) else ("  vpsllq " if al_equal(__xar_k, 254) else ("  vprolq " if al_equal(__xar_k, 265) else ("  vpsrld " if al_equal(__xar_k, 274) else ("  vpslld " if al_equal(__xar_k, 275) else "  vpshufd "))))))(op),
             xa_ymm_name(d),
             ", ",
             xa_ymm_name(s),
@@ -1028,6 +1066,20 @@ def xa_gas_avx2_int(op, ins):
             ", ",
             xa_ymm_name(s),
             "\n"
+        )
+    elif al_equal(__xar_case_k, 276):
+        return xa_cat5(
+            "  vpblendd ",
+            xa_ymm_name(d),
+            ", ",
+            xa_ymm_name(s),
+            xa_cat5(
+                ", ",
+                xa_ymm_name(xa_chk_reg16(nth(3, ins), "vpblendd")),
+                ", ",
+                str(xa_chk_u8(nth(4, ins), "vpblendd")),
+                "\n"
+            )
         )
     else:
         return xa_x64_mir_unknown_err(op)

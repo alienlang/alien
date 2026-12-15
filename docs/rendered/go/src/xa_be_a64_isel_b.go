@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1732,6 +1732,101 @@ func xaBeA64SimdLaneLoop(opstr any, idx any, lanes any, tmp0 any, tmp1 any, tmp2
 	}
 }
 
+// Unroll 8-byte paired-lane emulation for `v.umulhs` and `v.shl` (`k > 0`) across `i32` lanes `idx..lanes-1`.
+// local
+func xaBeA64VI32ExtLoop(umP any, k any, idx any, lanes any, tmp0 any, tmp1 any, t0 any, t1 any, st any) any {
+	if (idx >= lanes) {
+		return st
+	} else {
+		off := alWrap((idx * 4))
+		dA := alWrap((tmp0 + off))
+		s1 := func() any {
+			if alTruthy(umP) {
+				__th_1 := st
+				__th_2 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, dA, 17, __th_1)
+				__th_3 := xaBeA64EmitLoadOff(alSym("x"), t1, 29, alWrap((tmp1 + off)), 17, __th_2)
+				__th_4 := xaBeA64Emit([]any{alSym("ubfm"), 16, t0, 0, 31}, __th_3)
+				__th_5 := xaBeA64Emit([]any{alSym("ubfm"), 17, t1, 0, 31}, __th_4)
+				__th_6 := xaBeA64Emit([]any{alSym("mul"), 16, 16, 17}, __th_5)
+				__th_7 := xaBeA64Emit([]any{alSym("ubfm"), 16, 16, alWrap((32 + k)), 63}, __th_6)
+				__th_8 := xaBeA64Emit([]any{alSym("ubfm"), t0, t0, 32, 63}, __th_7)
+				__th_9 := xaBeA64Emit([]any{alSym("ubfm"), t1, t1, 32, 63}, __th_8)
+				__th_10 := xaBeA64Emit([]any{alSym("mul"), t0, t0, t1}, __th_9)
+				__th_11 := xaBeA64Emit([]any{alSym("ubfm"), t0, t0, alWrap((32 + k)), 63}, __th_10)
+				return xaBeA64Emit([]any{alSym("orr-r-lsl"), 16, 16, t0, 32}, __th_11)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, dA, 17, __th_1)
+				__th_3 := xaBeA64Emit([]any{alSym("ubfm"), t0, 16, 32, 63}, __th_2)
+				__th_4 := xaBeA64Emit([]any{alSym("ubfm"), t0, t0, alWrap((64 - k)), alWrap((63 - k))}, __th_3)
+				__th_5 := xaBeA64Emit([]any{alSym("ubfm"), 16, 16, alWrap((64 - k)), alWrap((31 - k))}, __th_4)
+				return xaBeA64Emit([]any{alSym("orr-r-lsl"), 16, 16, t0, 32}, __th_5)
+			}
+		}()
+		return xaBeA64VI32ExtLoop(
+			umP,
+			k,
+			alWrap((idx + 2)),
+			lanes,
+			tmp0,
+			tmp1,
+			t0,
+			t1,
+			xaBeA64EmitStoreOff(alSym("x"), 16, 29, dA, 17, s1),
+		)
+	}
+}
+
+// Lower `v.shr` (native NEON `ushr.4s`), `v.shl`, and `v.umulhs` on `(vec i32 4)`.
+// local
+func xaBeA64EmitVI32Ext(opstr any, d0Xloc any, d0Ty any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	umP := alEqual(opstr, "v.umulhs")
+	opA := nth(0, args)
+	k := xaAirVOpArg1(nth(func() any { if alTruthy(umP) { return 2 }; return 1 }(), args))
+	if (alEqual(opstr, "v.shr") || (alEqual(opstr, "v.shl") && (k == 0))) {
+		rd := xaBeA64VDstReg(d0Xloc, 30)
+		pa := xaBeA64VSrc(opA, 30, locMap, vmap, fr, dataMap, st)
+		s1 := func() any { if (k == 0) { return func() any { if (rd == alHead(pa)) { return alTail(pa) }; return xaBeA64Emit([]any{alSym("v-mov"), rd, alHead(pa)}, alTail(pa)) }() }; return xaBeA64Emit([]any{alSym("v-ushr"), xaBeA64VArrOf(d0Ty), rd, alHead(pa), k}, alTail(pa)) }()
+		return xaBeA64VPut(d0Xloc, rd, fr, s1)
+	} else {
+		lanes := nth(1, xaBeX64VecInfo(d0Ty))
+		tmp0 := xaBeA64FrTmp0(fr)
+		tmp1 := xaBeA64FrTmp1(fr)
+		tmp2 := xaBeA64FrTmp2(fr)
+		tmp3 := xaBeA64FrTmp3(fr)
+		t0 := xaBeA64PickGprTemp(nil)
+		t1 := xaBeA64PickGprTemp([]any{t0})
+		s0 := func() any {
+			__th_1 := st
+			__th_2 := xaBeA64LoadOpFpr(opA, 30, locMap, vmap, fr, dataMap, __th_1)
+			return xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
+		}()
+		s1 := func() any {
+			if (!alTruthy(umP)) {
+				return s0
+			} else {
+				__th_1 := s0
+				__th_2 := xaBeA64LoadOpFpr(nth(1, args), 30, locMap, vmap, fr, dataMap, __th_1)
+				__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp1, 17, __th_2)
+				return xaBeA64EmitStoreOff(alSym("x"), t1, 29, tmp2, 17, __th_3)
+			}
+		}()
+		s2 := func() any {
+			__th_1 := s1
+			__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, __th_1)
+			__th_3 := xaBeA64VI32ExtLoop(umP, k, 0, lanes, tmp0, tmp1, t0, t1, __th_2)
+			return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, __th_3)
+		}()
+		s3 := func() any { if (!alTruthy(umP)) { return s2 }; return xaBeA64EmitLoadOff(alSym("x"), t1, 29, tmp2, 17, s2) }()
+		dx := xaBeA64OpFprId(d0Xloc)
+		if (dx >= 0) {
+			return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s3)
+		} else {
+			return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s3)
+		}
+	}
+}
+
 // Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
 // keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 func xaBeA64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
@@ -3422,6 +3517,8 @@ func xaBeA64LowerInstPortable(ins any, ipos any, airFn any, ctx any, st any, ops
 			)
 		} else if alEqual(opstr, "v.sdot") {
 			return xaBeA64EmitVsdot(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+		} else if (alEqual(opstr, "v.umulhs") || alEqual(opstr, "v.shr") || alEqual(opstr, "v.shl")) {
+			return xaBeA64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "v.f16.widen") {
 			return xaBeA64EmitVf16Widen(d0Xloc, args, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "v.f16.narrow") {

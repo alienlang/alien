@@ -2419,6 +2419,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{256}:
       case int64_t{258}:
       case int64_t{265}:
+      case int64_t{274}:
+      case int64_t{275}:
       {
         return std::make_tuple(int64_t{0}, int64_t{0}, xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)));
       }
@@ -2465,6 +2467,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{268}:
       case int64_t{269}:
       case int64_t{270}:
+      case int64_t{273}:
+      case int64_t{276}:
       {
         return std::make_tuple(int64_t{0}, int64_t{0}, (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)));
       }
@@ -3907,6 +3911,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{268}:
       case int64_t{269}:
       case int64_t{270}:
+      case int64_t{273}:
+      case int64_t{274}:
+      case int64_t{275}:
+      case int64_t{276}:
       {
         return int64_t{0};
       }
@@ -4339,6 +4347,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     case int64_t{270}:
     case int64_t{271}:
     case int64_t{272}:
+    case int64_t{273}:
+    case int64_t{274}:
+    case int64_t{275}:
+    case int64_t{276}:
     {
       return true;
     }
