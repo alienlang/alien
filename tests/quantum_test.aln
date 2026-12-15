@@ -671,6 +671,41 @@
          (check (f64< (must (dm/qdm-purity d1) "u3 pu") 1.00000000000001) "U3 large-angle dm purity <= 1"))))
 
 ;; Runs all quantum oracles and computes one deterministic SHA-256 parity digest over all outputs.
+;; Bench-shaped dense H/S/CNOT circuit (ng gates) followed by n Z-measurements (Wasm32 stack regression input).
+(def- build-dense-stab ((i i64) (ng i64) (n i64) (rng i64) (out (!vec st/QCliffordOp))) -> (vec st/QCliffordOp)
+  (cond
+    ((fx< i ng)
+     (let* ((r1 (sv/q-prng-step rng)) (m1 (sv/q-mix32 r1))
+            (r2 (sv/q-prng-step r1)) (m2 (sv/q-mix32 r2))
+            (r3 (sv/q-prng-step r2)) (m3 (sv/q-mix32 r3))
+            (k (fxmod m1 3)) (q0 (fxmod m2 n))
+            (q10 (fxmod m3 (fx- n 1))) (q1 (if (fx>= q10 q0) (fx+ q10 1) q10))
+            (op (cond ((fx= k 0) (st/qstab-op-h q0)) ((fx= k 1) (st/qstab-op-s q0)) (t (st/qstab-op-cnot q0 q1)))))
+       (build-dense-stab (fx+ i 1) ng n r3 (vec-set out i op))))
+    ((fx< i (fx+ ng n)) (build-dense-stab (fx+ i 1) ng n rng (vec-set out i (st/qstab-op-meas-z (fx- i ng)))))
+    (t out)))
+
+;; Folds measurement outcomes into "ones:fnv32" for pinned dense-circuit signatures.
+(def- outcome-sig ((v i64-vec) (i i64) (h i64) (ones i64)) -> str
+  (if (fx>= i (i64-vec-len v))
+    (cat (str ones) ":" (str h))
+    (let ((b (i64-vec-ref v i)))
+      (outcome-sig v (fx+ i 1) (fxand (fx* (fxxor h b) 16777619) 4294967295) (fx+ ones b)))))
+
+;; Runs one dense circuit of n qubits and ng gates and returns its outcome signature.
+(def- dense-stab-sig ((n i64) (ng i64) (seed i64) (lim sv/QuantumLimits)) -> str
+  (let ((ops (build-dense-stab 0 ng n seed (vec-make (fx+ ng n) (st/qstab-op-h 0)))))
+    (outcome-sig (st/qstabcircuitresult-outcomes
+                   (must (st/qstab-run-circuit (must (st/qstab-zero n lim) "dense z") ops 1234567) "dense run"))
+                 0 2166136261 0)))
+
+;; Dense random measurements at n = 256 (rw 8), 512 (rw 16) and 1024 (rw 32) keep every rowsum phase chain inside the
+;; 192 KiB --wasm-no-tail-call --wasm-compact shadow stack (unbounded chains overflowed it); pins the outcome signatures.
+(def- test-stab-dense-stack ((lim sv/QuantumLimits)) -> bool
+  (and (check (equal (dense-stab-sig 256 3000 3 lim) "134:2561311467") "dense stab n=256 outcomes")
+       (check (equal (dense-stab-sig 512 5000 20261206 lim) "266:1142921199") "dense stab n=512 outcomes")
+       (check (equal (dense-stab-sig 1024 12000 29 lim) "517:4119040796") "dense stab n=1024 outcomes")))
+
 (def run-digest () -> str
   (let* ((lim (sv/quantum-default-limits))
          (_u3 (test-u3-large-angles lim))
@@ -686,6 +721,7 @@
          (dmo (test-dm-open-system lim))
          (st-bits (test-stab-vs-sv 0 lim (i64-vec-make 20 0)))
          (_steane (test-steane-qec lim))
+         (_dense (test-stab-dense-stack lim))
          (g512 (test-stab-ghz512 lim))
          (rev (test-review-regressions lim))
          ((sb0 !strbuf) (strbuf-new 65536))
