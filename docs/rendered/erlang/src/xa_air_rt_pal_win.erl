@@ -2892,7 +2892,7 @@ xa_air_rt_pal_lib_trim_routines() ->
         [
             routine,
             "rt_lib_trim_tc_unused",
-            [[tc, i64], [hp, i64], [keep_floor, i64]],
+            [[tc, i64], [hp, i64], [old_floor, i64], [nur_floor, i64]],
             '->',
             [i64],
             [attrs, noguard, 'no-tc'],
@@ -2925,7 +2925,7 @@ xa_air_rt_pal_lib_trim_routines() ->
                     [
                         'let*',
                         [
-                            [ofl, i64, ['+', os, keep_floor]],
+                            [ofl, i64, ['+', os, old_floor]],
                             [olo, i64, ['if', ['and', ['u>=', ofl, os], ['u>', ofl, ob]], ofl, ob]]
                         ],
                         ['if', ['u>', oe, olo], ['set!', tot, ['+', tot, [call, "rt_pal_trim_region", tc, 73784, olo, oe]]]]
@@ -2937,7 +2937,7 @@ xa_air_rt_pal_lib_trim_routines() ->
                     [
                         'let*',
                         [
-                            [nfl, i64, ['+', ns, keep_floor]],
+                            [nfl, i64, ['+', ns, nur_floor]],
                             [nlo, i64, ['if', ['and', ['u>=', nfl, ns], ['u>', nfl, hp]], nfl, hp]],
                             [nslot, i64, ['if', ['==', adep, 0], 73776, 0]]
                         ],
@@ -2982,7 +2982,7 @@ xa_air_rt_pal_lib_trim_routines() ->
                             'let*',
                             [
                                 [hp, i64, [load, i64, ['i64->ptr', ['+', tc, 70016]], 0]],
-                                [advised, i64, [call, "rt_lib_trim_tc_unused", tc, hp, 1048576]]
+                                [advised, i64, [call, "rt_lib_trim_tc_unused", tc, hp, 1048576, 1048576]]
                             ],
                             [
                                 impl,
