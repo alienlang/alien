@@ -920,22 +920,68 @@
           (print-err (cat "[FAIL] lean: unwired Lean proof '" rel "'"))
           (check-lean-paths (cdr paths) mk rv crypto-r os-f os-e (fx+ fails 1)))))))
 
-;; Audit all Lean proof files recursively across bench/verify/** and lib/**.
-(def- check-all-lean-wiring ((root str) (mk str) (fails i64)) -> i64 (!io !fs-ro)
-  (let* ((os-f (cat (read-file (sh/path-join root "tests/run_os_formal_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_capstone_verify_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_net_wl_access_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_net_wl_v4_access_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_boot_sm_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_boot_m5_sm_test.aln"))))
-         (os-e (cat (read-file (sh/path-join root "tests/run_os_extract_lean_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_unified_extract_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
-         (rv (read-file (sh/path-join root "bench/verify/run_verify.aln")))
-         (crypto-r (read-file (sh/path-join root "tests/crypto/run_verify_crypto.aln")))
+;; Strip '#' comments from one Makefile line (respecting quotes only inside TAB recipe lines and preserving escapes).
+(def- strip-mk-line-loop ((ln str) (i i64) (n i64) (q i64) (rcp bool)) -> str
+  (if (fx>= i n)
+    ln
+    (let ((b (byte ln i)))
+      (cond
+        ((fx= q 39) (strip-mk-line-loop ln (fx+ i 1) n (if (fx= b 39) 0 39) rcp))
+        ((fx= q 34)
+         (cond
+           ((fx= b 92) (strip-mk-line-loop ln (fx+ i 2) n 34 rcp))
+           ((fx= b 34) (strip-mk-line-loop ln (fx+ i 1) n 0 rcp))
+           (t (strip-mk-line-loop ln (fx+ i 1) n 34 rcp))))
+        ((fx= b 92) (strip-mk-line-loop ln (fx+ i 2) n 0 rcp))
+        ((and rcp (or (fx= b 39) (fx= b 34))) (strip-mk-line-loop ln (fx+ i 1) n b rcp))
+        ((fx= b 35) (sub ln 0 i))
+        (t (strip-mk-line-loop ln (fx+ i 1) n 0 rcp))))))
+
+;; Return true iff ln[0..i] ends in an odd run of trailing backslashes (GNU Make line continuation).
+(def- mk-cont-tail-p ((ln str) (i i64) (k i64)) -> bool
+  (if (and (fx>= i 0) (fx= (byte ln i) 92))
+    (mk-cont-tail-p ln (fx- i 1) (fx+ k 1))
+    (fx= (fxand k 1) 1)))
+
+;; Strip '#' comments and backslash-continued comment lines across all Makefile lines.
+(def- strip-mk-comments-loop ((lines (list str)) (cmt bool) (acc (list str))) -> str
+  (if (null lines)
+    (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (n (len ln)))
+      (if cmt
+        (strip-mk-comments-loop (cdr lines) (mk-cont-tail-p ln (fx- n 1) 0) (cons "" acc))
+        (let* ((rcp (and (fx> n 0) (fx= (byte ln 0) 9)))
+               (sl (strip-mk-line-loop ln 0 n 0 rcp))
+               (next-cmt (and (mk-cont-tail-p ln (fx- n 1) 0) (not rcp) (fx< (len sl) n))))
+          (strip-mk-comments-loop (cdr lines) next-cmt (cons sl acc)))))))
+
+;; Strip '#' comments from Makefile text.
+(def- strip-mk-comments ((mk str)) -> str
+  (strip-mk-comments-loop (s/split-lines mk) nil nil))
+
+;; Read an Alien runner file with ';' line comments stripped (preserving string literals and |...| symbols).
+(def- read-aln-code ((path str)) -> str !fs-ro
+  (let ((raw (read-file path)))
+    (mlm-strip raw 0 (len raw) nil nil 0)))
+
+;; Audit all Lean proof files recursively across bench/verify/** and lib/** using comment-stripped runners and Makefile.
+(def- check-all-lean-wiring ((root str) (mk-code str) (fails i64)) -> i64 (!io !fs-ro)
+  (let* ((os-f (cat (read-aln-code (sh/path-join root "tests/run_os_formal_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_capstone_verify_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_net_freestanding_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_net_wl_access_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_net_wl_v4_access_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_net_wl_v4_composition_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_boot_sm_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_boot_m5_sm_test.aln"))))
+         (os-e (cat (read-aln-code (sh/path-join root "tests/run_os_extract_lean_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_unified_extract_test.aln")) "\n"
+                    (read-aln-code (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
+         (rv (read-aln-code (sh/path-join root "bench/verify/run_verify.aln")))
+         (crypto-r (read-aln-code (sh/path-join root "tests/crypto/run_verify_crypto.aln")))
          (all-leans (append (walk-lean-files root "bench/verify") (walk-lean-files root "lib"))))
-    (check-lean-paths all-leans mk rv crypto-r os-f os-e fails)))
+    (check-lean-paths all-leans mk-code rv crypto-r os-f os-e fails)))
 
 ;; Run all v2 test & formal-verification hygiene gates (or, with --only-ml-mobile, just the ml_mobile manifest
 ;; audit) and exit 0 iff zero violations, failing closed with exit 2 on unknown arguments.
@@ -959,16 +1005,17 @@
     (if (null root)
       (progn (print-err "[FAIL] check-test-hygiene: run from Alien repo root") 1)
       (let* ((mk (read-file (sh/path-join root "Makefile")))
-             (xrt (read-file (sh/path-join root "tools/xa_run_tests.aln")))
-             (web-r (cat (read-file (sh/path-join root "tests/web/run_web_tests.aln")) mk))
-             (br-r (read-file (sh/path-join root "tests/browser/run_browser_tests.aln")))
-             (touch-r (read-file (sh/path-join root "tests/touch/run_touch_tests.aln")))
-             (mvc-r (read-file (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
-             (art-r (read-file (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
-             (media-r (read-file (sh/path-join root "tests/media/run_media_tests.aln")))
-             (mt-r (cat (read-file (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
-                        (cat (read-file (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
-                             (read-file (sh/path-join root "tests/multi_target/embedded_perf_lib_test.aln")))))
+             (mk-code (strip-mk-comments mk))
+             (xrt (read-aln-code (sh/path-join root "tools/xa_run_tests.aln")))
+             (web-r (cat (read-aln-code (sh/path-join root "tests/web/run_web_tests.aln")) mk-code))
+             (br-r (read-aln-code (sh/path-join root "tests/browser/run_browser_tests.aln")))
+             (touch-r (read-aln-code (sh/path-join root "tests/touch/run_touch_tests.aln")))
+             (mvc-r (read-aln-code (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
+             (art-r (read-aln-code (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
+             (media-r (read-aln-code (sh/path-join root "tests/media/run_media_tests.aln")))
+             (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
+                        (cat (read-aln-code (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
+                             (read-aln-code (sh/path-join root "tests/multi_target/embedded_perf_lib_test.aln")))))
              (f1 (check-wired-list "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt 0))
              (f2 (check-wired-list "tests/web" (dir-matching (sh/path-join root "tests/web") "_test.aln") web-r f1))
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
@@ -978,7 +1025,7 @@
              (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
-             (f7 (check-all-lean-wiring root mk f6))
+             (f7 (check-all-lean-wiring root mk-code f6))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
                               (fx+ (check-audio-rt-recipe (s/split-lines mk))
                                    (check-ml-mobile-recipe (s/split-lines mk)))))))
