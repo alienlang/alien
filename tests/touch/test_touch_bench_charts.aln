@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import json :as j)
 
+;; Parse a non-negative decimal font size scaled by 10 (e.g. "14.5" -> 145).
 (def- parse-dec10 ((txt str) (i i64) (n i64) (acc i64) (seen-dot bool)) -> i64
   (if (>= i n)
     (if seen-dot acc (* acc 10))
@@ -18,6 +19,7 @@
            (parse-dec10 txt (+ i 1) n (+ (* acc 10) (- b 48)) nil)))
         (t (if seen-dot acc (* acc 10)))))))
 
+;; Return the first byte offset of needle in hay at or after i, or -1 if absent.
 (def- find-from ((hay str) (needle str) (i i64)) -> i64
   (let ((nh (len hay)) (nn (len needle)))
     (cond
@@ -40,6 +42,7 @@
           -1
           (check-fonts-loop svg (+ vend 1) (+ count 1)))))))
 
+;; Verify every SVG uses a 386-wide viewBox and meets the >=12.0px iPhone 13 font floor.
 (def- check-svg-list ((paths (list str))) -> bool !fs-ro
   (if (null paths)
     t
@@ -59,11 +62,13 @@
              (fv (get root "formal_verification_lean4")))
         (= (j/get-int fv "theorems_verified" -1) 475)))))
 
+;; Run all Touch benchmark chart, schema, and clean-AOT parser regression checks.
 (def main () -> i64 (!fs-ro !io !exec)
   (let* ((svgs (list "docs/assets/bench/touch-1-light.svg" "docs/assets/bench/touch-1-dark.svg"
                      "docs/assets/bench/touch-2-light.svg" "docs/assets/bench/touch-2-dark.svg"
                      "docs/assets/bench/touch-3-light.svg" "docs/assets/bench/touch-3-dark.svg"
-                     "docs/assets/bench/touch-4-light.svg" "docs/assets/bench/touch-4-dark.svg"))
+                     "docs/assets/bench/touch-4-light.svg" "docs/assets/bench/touch-4-dark.svg"
+                     "docs/assets/bench/touch-clean-aot-light.svg" "docs/assets/bench/touch-clean-aot-dark.svg"))
          (ok-svgs (check-svg-list svgs))
          (rep (read-file "bench/touch/head_to_head_report.json"))
          (ok-no-stale (< (find-from rep "\"verified_theorems\"" 0) 0))
@@ -72,9 +77,14 @@
          (ok-fp (not (report-theorems-475?
                        "{\"formal_verification_lean4\":{\"theorems_verified\":450},\"other\":{\"theorems_verified\":475}}")))
          (chk-r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib"
-                                   "bench/touch/gen_bench_charts.aln" "--check") "")))
-    (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0))
-      (progn (print "[PASS] test_touch_bench_charts: 8/8 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475)") 0)
+                                   "bench/touch/gen_bench_charts.aln" "--check") ""))
+         (clean-r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                     "bench/touch/gen_clean_aot_chart.aln" "--check") ""))
+         (fixtures (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                      "bench/touch/bench_clean_aot_compile.aln" "--self-check") "")))
+    (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0) (= (at fixtures 0) 0))
+      (progn (print "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475)") 0)
       (progn (print-err (cat "[FAIL] test_touch_bench_charts: svgs=" (str ok-svgs)
                              " no_stale=" (str ok-no-stale) " th475=" (str ok-th) " fp=" (str ok-fp)
-                             " check_rc=" (str (at chk-r 0)))) 1))))
+                             " check_rc=" (str (at chk-r 0)) " clean_aot_check_rc=" (str (at clean-r 0))
+                             " parser_fixtures_rc=" (str (at fixtures 0)))) 1))))
