@@ -51,6 +51,8 @@
   (java-bin str)
   (gradle-bin str)
   (gradle-home str)
+  (probe-home str)
+  (probe-xdg str)
   (kt-stdlib str)
   (sdk-dir str)
   (dexdump-bin str)
@@ -271,9 +273,10 @@
   (if (null tools) 0
     (progn (require-host-tool (car tools)) (require-host-tools (cdr tools)))))
 
-;; Prepare an isolated GRADLE_USER_HOME sharing the offline dependency cache via symlink.
+;; Prepare an isolated GRADLE_USER_HOME sharing the offline dependency cache via an absolute symlink.
 (def- setup-gradle-home ((work-dir str) (home str)) -> str (!exec !fs-ro !io)
-  (let* ((base-gh (sh/getenv-or "GRADLE_USER_HOME" (cat home "/.gradle")))
+  (let* ((raw-gh (sh/getenv-or "GRADLE_USER_HOME" (cat home "/.gradle")))
+         (base-gh (sh/abs-path raw-gh))
          (gh (cat work-dir "/gradle_user_home"))
          (src-caches (cat base-gh "/caches"))
          (dst-caches (cat gh "/caches")))
@@ -283,9 +286,11 @@
       "")
     gh))
 
-;; Stop Gradle and Kotlin compiler daemons belonging solely to this probe's GRADLE_USER_HOME.
+;; Stop Gradle and Kotlin compiler daemons belonging solely to this probe's isolated homes.
 (def- stop-gradle-daemons ((te ToolEnv)) -> i64 (!exec !io)
   (run-exec-to 30 (list "env"
+                        (cat "HOME=" (toolenv-probe-home te))
+                        (cat "XDG_DATA_HOME=" (toolenv-probe-xdg te))
                         (cat "JAVA_HOME=" (toolenv-java-home te))
                         (cat "GRADLE_USER_HOME=" (toolenv-gradle-home te))
                         (toolenv-gradle-bin te) "--stop"))
@@ -305,7 +310,11 @@
          (kt-stdlib (sh/getenv-or "KT_STDLIB" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
          (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
          (dd-path (cat sdk-dir "/build-tools/35.0.0/dexdump"))
-         (dexdump (if (and (sh/file-p dd-path) (sh/exec-p dd-path)) dd-path ""))
+         (dexdump (if (and (sh/file-p dd-path) (sh/exec-p dd-path))
+                    dd-path
+                    (progn
+                      (print-err (cat "[SKIP] dexdump not found at " dd-path "; using pure-Alien DEX validator only"))
+                      "")))
          (clang (sh/getenv-or "CLANG" "clang"))
          (perf (if (sh/exists-p "/usr/bin/perf") "/usr/bin/perf" ""))
          (_ (require-host-tools (list clang "timeout" "find" "unzip" "awk" "diff" "date" "sleep" "mktemp" "env" "rm" "mkdir" "ln")))
@@ -318,6 +327,9 @@
               (require-host-tools (list (cat bin-dir "/emit_arm64") (cat bin-dir "/emit_kotlin")))
               0))
          (gh (setup-gradle-home work-dir home))
+         (p-home (cat work-dir "/probe_home"))
+         (p-xdg (cat work-dir "/probe_xdg"))
+         (_ (must-exec-to 15 (list "mkdir" "-p" p-home p-xdg) "mkdir probe home/xdg"))
          (bdir (if (not (equal bin-dir ""))
                  bin-dir
                  (let ((d (cat work-dir "/bins")))
@@ -329,8 +341,8 @@
                                           "--file" "examples/touch/emit_kotlin.aln" "--bin" (cat d "/emit_kotlin"))
                                  "build emit_kotlin")
                    d))))
-    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle gh kt-stdlib sdk-dir
-                  dexdump clang perf (cat bdir "/emit_arm64") (cat bdir "/emit_kotlin"))))
+    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle gh p-home p-xdg
+                  kt-stdlib sdk-dir dexdump clang perf (cat bdir "/emit_arm64") (cat bdir "/emit_kotlin"))))
 
 ;; Split newline-separated string into non-empty lines.
 (def- split-lines ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
@@ -631,10 +643,12 @@
          "    } finally { sess.close(); }\n"
          "  }\n}\n")))
 
-;; Run one Gradle command with JDK 21 JAVA_HOME, isolated GRADLE_USER_HOME, and offline mode.
+;; Run one Gradle command with isolated HOME/XDG/GRADLE_USER_HOME, JDK 21, and offline mode.
 (def- run-gradle ((te ToolEnv) (proj str) (secs i64) (extra (list str)) (log-p str) (label str)) -> i64 (!exec !fs !io)
   (let* ((t0 (sys-time-ns))
          (argv (append (list "env"
+                             (cat "HOME=" (toolenv-probe-home te))
+                             (cat "XDG_DATA_HOME=" (toolenv-probe-xdg te))
                              (cat "JAVA_HOME=" (toolenv-java-home te))
                              (cat "GRADLE_USER_HOME=" (toolenv-gradle-home te))
                              (toolenv-gradle-bin te) "-p" proj "--offline"
@@ -682,9 +696,49 @@
     (if (null (cdr files)) (car files)
       (error (cat label ": more than one report for this trial")))))
 
+;; Check whether s is a non-empty ASCII decimal number (digits with optional .digits).
+(def- valid-decimal-loop ((s str) (i i64) (n i64) (saw-dot bool) (d-before i64) (d-after i64)) -> bool
+  (if (>= i n)
+    (and (> d-before 0) (or (not saw-dot) (> d-after 0)))
+    (let ((b (byte s i)))
+      (cond
+        ((and (>= b 48) (<= b 57))
+         (valid-decimal-loop s (+ i 1) n saw-dot
+                             (if saw-dot d-before (+ d-before 1))
+                             (if saw-dot (+ d-after 1) d-after)))
+        ((and (= b 46) (not saw-dot) (> d-before 0))
+         (valid-decimal-loop s (+ i 1) n t d-before d-after))
+        (t nil)))))
+
+;; Check whether s is a Kotlin daemon duration string like "0.25 s" or "14 ms" (never "false").
+(def- valid-daemon-duration? ((s str)) -> bool
+  (let* ((ts (trim-ws s))
+         (sp (string-find ts " " 0)))
+    (if (<= sp 0)
+      nil
+      (let ((num (sub ts 0 sp))
+            (unit (trim-ws (sub ts (+ sp 1) (len ts)))))
+        (and (valid-decimal-loop num 0 (len num) nil 0 0)
+             (or (equal unit "s") (equal unit "ms")))))))
+
+;; Require a valid numeric duration on every "Incremental compilation in daemon:" line in lines.
+(def- check-daemon-ic-lines ((lines (list str)) (found bool)) -> bool
+  (if (null lines)
+    found
+    (let* ((ln (car lines))
+           (key "Incremental compilation in daemon:")
+           (idx (string-find ln key 0)))
+      (if (< idx 0)
+        (check-daemon-ic-lines (cdr lines) found)
+        (let ((val (sub ln (+ idx (len key)) (len ln))))
+          (if (valid-daemon-duration? val)
+            (check-daemon-ic-lines (cdr lines) t)
+            nil))))))
+
 ;; Purely verify a Kotlin FILE build report proves true 1-file incremental compilation without fallback.
 (def- verify-kotlin-report-text ((txt str) (kt-path str) (label str) (rep-path str)) -> i64
   (let* ((low (ascii-lower txt))
+         (lines (split-lines txt 0 (len txt) 0 nil))
          (need-src (cat "Source changes: Known(modified=[" kt-path "], removed=[], forDependencies=false)")))
     (if (str-has-any low (list "not incremental" "non-incremental" "non incremental"
                                "incremental compilation is not enabled"
@@ -702,8 +756,8 @@
     (if (not (str-has (cat txt "\n") "Total compiler iteration: 1\n"))
       (error (cat "bench_clean_aot_edit: " label " report missing single compiler iteration: " rep-path))
       0)
-    (if (not (str-has txt "Incremental compilation in daemon:"))
-      (error (cat "bench_clean_aot_edit: " label " report missing Incremental compilation in daemon: " rep-path))
+    (if (not (check-daemon-ic-lines lines nil))
+      (error (cat "bench_clean_aot_edit: " label " report missing valid numeric Incremental compilation in daemon duration: " rep-path))
       0)))
 
 ;; Check the current trial's Kotlin FILE report for one-file incremental compilation proof.
@@ -713,16 +767,28 @@
     (verify-kotlin-report-text txt kt-path label newest)
     newest))
 
-;; Verify one assembleDebug --info trial log ran incremental dexBuilder with expected task counts.
+;; Require at least one Gradle actionable-tasks summary line and exact 35/4/31 counts on every one.
+(def- check-actionable-task-lines ((lines (list str)) (found bool)) -> bool
+  (if (null lines)
+    found
+    (let ((ln (trim-ws (car lines))))
+      (if (str-has ln "actionable tasks:")
+        (if (equal ln "35 actionable tasks: 4 executed, 31 up-to-date")
+          (check-actionable-task-lines (cdr lines) t)
+          nil)
+        (check-actionable-task-lines (cdr lines) found)))))
+
+;; Verify one assembleDebug --info trial log ran incremental dexBuilder with exact task counts.
 (def- verify-assemble-log-text ((log-txt str) (label str)) -> i64
-  (let ((low (ascii-lower log-txt)))
+  (let ((low (ascii-lower log-txt))
+        (lines (split-lines log-txt 0 (len log-txt) 0 nil)))
     (if (str-has-any low (list "dex builder is incremental : false" "not incremental" "non-incremental"))
       (error (cat "bench_clean_aot_edit: " label " log reports non-incremental build/dex"))
       0)
     (if (not (str-has log-txt "Dex builder is incremental : true"))
       (error (cat "bench_clean_aot_edit: " label " did not run incremental dexBuilder"))
       0)
-    (if (not (str-has log-txt "35 actionable tasks: 4 executed, 31 up-to-date"))
+    (if (not (check-actionable-task-lines lines nil))
       (error (cat "bench_clean_aot_edit: " label " unexpected assembleDebug task count"))
       0)))
 
@@ -747,6 +813,10 @@
            (bias (if (or (= (len text) 0) (= (byte text (- (len text) 1)) 10)) 1 0)))
       (source-line-count (cdr files) (+ acc (- (len parts) bias))))))
 
+;; Read a 16-bit little-endian integer from bytes s at offset off.
+(def- load-u16le ((s str) (off i64)) -> i64
+  (+ (byte s off) (* 256 (byte s (+ off 1)))))
+
 ;; Read a 32-bit little-endian integer from bytes s at offset off.
 (def- load-u32le ((s str) (off i64)) -> i64
   (+ (byte s off) (* 256 (byte s (+ off 1)))
@@ -760,22 +830,93 @@
            (b1 (mod (+ b a1) 65521)))
       (adler32-loop s (+ i 1) n a1 b1))))
 
-;; Check whether byte b is an ASCII decimal digit.
-(def- digit-byte? ((b i64)) -> bool
-  (and (>= b 48) (<= b 57)))
+;; Check whether a 3-byte DEX version string is an official Android DEX format version.
+(def- valid-dex-version? ((v str)) -> bool
+  (or (equal v "035") (equal v "037") (equal v "038")
+      (equal v "039") (equal v "040") (equal v "041")))
+
+;; Check whether a 16-bit map item type code is defined by the Android DEX specification.
+(def- valid-dex-map-type? ((tp i64)) -> bool
+  (or (and (>= tp 0) (<= tp 8))
+      (and (>= tp 4096) (<= tp 4099))
+      (and (>= tp 8192) (<= tp 8198))
+      (= tp 61440)))
+
+;; Validate every DEX map_list entry for known type, zero padding, bounds, uniqueness, and required items.
+(def- validate-dex-map-loop ((dex str) (base i64) (i i64) (cnt i64) (n i64) (map-off i64)
+                             (seen (map i64 bool)) (saw-hdr bool) (saw-map bool)) -> bool
+  (if (>= i cnt)
+    (and saw-hdr saw-map)
+    (let* ((p (+ base (* i 12)))
+           (tp (load-u16le dex p))
+           (unused (load-u16le dex (+ p 2)))
+           (sz (load-u32le dex (+ p 4)))
+           (ioff (load-u32le dex (+ p 8))))
+      (if (and (valid-dex-map-type? tp)
+               (= unused 0)
+               (> sz 0)
+               (>= ioff 0)
+               (< ioff n)
+               (not (has seen tp))
+               (if (= tp 0) (and (= sz 1) (= ioff 0)) t)
+               (if (= tp 4096) (and (= sz 1) (= ioff map-off)) t))
+        (validate-dex-map-loop dex base (+ i 1) cnt n map-off
+                               (put seen tp t) (or saw-hdr (= tp 0)) (or saw-map (= tp 4096)))
+        nil))))
+
+;; Decode an unsigned LEB128 integer within [p, lim), returning (next-pos . value) or (-1 . 0).
+(def- decode-uleb128 ((dex str) (p i64) (lim i64) (shift i64) (steps i64) (acc i64)) -> (pair i64 i64)
+  (if (or (>= p lim) (>= steps 5))
+    (cons -1 0)
+    (let ((b (byte dex p)))
+      (if (and (= steps 4) (>= b 16))
+        (cons -1 0)
+        (let ((val (+ acc (* (mod b 128) shift))))
+          (if (< b 128)
+            (cons (+ p 1) val)
+            (decode-uleb128 dex (+ p 1) lim (* shift 128) (+ steps 1) val)))))))
+
+;; Verify NUL-terminated MUTF-8 string bytes in [p, lim) have exactly want UTF-16 code units.
+(def- validate-mutf8-len ((dex str) (p i64) (lim i64) (units i64) (want i64)) -> bool
+  (if (>= p lim)
+    nil
+    (let ((b (byte dex p)))
+      (cond
+        ((= b 0) (= units want))
+        ((< b 128) (validate-mutf8-len dex (+ p 1) lim (+ units 1) want))
+        ((and (>= b 192) (< b 224))
+         (if (and (< (+ p 1) lim) (= (/ (byte dex (+ p 1)) 64) 2))
+           (validate-mutf8-len dex (+ p 2) lim (+ units 1) want)
+           nil))
+        ((and (>= b 224) (< b 240))
+         (if (and (< (+ p 2) lim) (= (/ (byte dex (+ p 1)) 64) 2) (= (/ (byte dex (+ p 2)) 64) 2))
+           (validate-mutf8-len dex (+ p 3) lim (+ units 1) want)
+           nil))
+        (t nil)))))
+
+;; Validate every DEX string_ids entry lies within data and matches its declared MUTF-8 length.
+(def- validate-dex-strings-loop ((dex str) (str-off i64) (i i64) (cnt i64)
+                                 (data-off i64) (data-end i64)) -> bool
+  (if (>= i cnt)
+    t
+    (let ((sdoff (load-u32le dex (+ str-off (* i 4)))))
+      (if (or (< sdoff data-off) (>= sdoff data-end))
+        nil
+        (let ((u (decode-uleb128 dex sdoff data-end 1 0 0)))
+          (if (and (>= (car u) 0) (validate-mutf8-len dex (car u) data-end 0 (cdr u)))
+            (validate-dex-strings-loop dex str-off (+ i 1) cnt data-off data-end)
+            nil))))))
 
 ;; Verify a required non-empty 4-byte-aligned DEX table lies within [112, n].
 (def- dex-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
   (and (> cnt 0) (>= off 112) (= (mod off 4) 0) (<= (+ off (* cnt elem-bytes)) n)))
 
-;; Validate DEX magic, version digits, header invariants, Adler-32, and section tables.
+;; Validate DEX magic, supported version, header invariants, Adler-32, map, and string tables.
 (def- validate-dex-bytes ((dex str) (label str)) -> i64
   (let ((n (len dex)))
     (if (and (>= n 112)
              (equal (sub dex 0 4) "dex\n")
-             (digit-byte? (byte dex 4))
-             (digit-byte? (byte dex 5))
-             (digit-byte? (byte dex 6))
+             (valid-dex-version? (sub dex 4 7))
              (= (byte dex 7) 0)
              (= (load-u32le dex 32) n)
              (= (load-u32le dex 36) 112)
@@ -784,50 +925,51 @@
       (let* ((map-off (load-u32le dex 52))
              (map-ok (and (>= map-off 112) (= (mod map-off 4) 0) (<= (+ map-off 4) n)
                           (let ((msz (load-u32le dex map-off)))
-                            (and (> msz 0) (<= (+ map-off 4 (* msz 12)) n)))))
-             (str-ok (dex-table-ok? (load-u32le dex 56) (load-u32le dex 60) 4 n))
+                            (and (> msz 0) (<= msz 64) (<= (+ map-off 4 (* msz 12)) n)
+                                 (validate-dex-map-loop dex (+ map-off 4) 0 msz n map-off (map) nil nil)))))
+             (str-cnt (load-u32le dex 56))
+             (str-off (load-u32le dex 60))
+             (str-ok (dex-table-ok? str-cnt str-off 4 n))
              (typ-ok (dex-table-ok? (load-u32le dex 64) (load-u32le dex 68) 4 n))
              (cls-ok (dex-table-ok? (load-u32le dex 96) (load-u32le dex 100) 32 n))
              (data-sz (load-u32le dex 104))
              (data-off (load-u32le dex 108))
              (data-ok (and (> data-sz 0) (>= data-off 112) (<= (+ data-off data-sz) n))))
-        (if (and map-ok str-ok typ-ok cls-ok data-ok)
+        (if (and map-ok str-ok typ-ok cls-ok data-ok
+                 (validate-dex-strings-loop dex str-off 0 str-cnt data-off (+ data-off data-sz)))
           0
-          (error (cat label ": invalid DEX section/map table layout"))))
-      (error (cat label ": invalid DEX magic, header, or Adler-32 checksum")))))
+          (error (cat label ": invalid DEX section, map, or string table layout"))))
+      (error (cat label ": invalid DEX magic, version, header, or Adler-32 checksum")))))
 
-;; Skip a ULEB128 length prefix (up to 5 bytes) in a DEX string_data_item, or return -1.
-(def- skip-uleb128 ((dex str) (p i64) (n i64) (steps i64)) -> i64
-  (cond
-    ((or (>= p n) (>= steps 5)) -1)
-    ((< (byte dex p) 128) (+ p 1))
-    (t (skip-uleb128 dex (+ p 1) n (+ steps 1)))))
-
-;; Scan validated DEX string_ids entries for exact MUTF-8 match against needle.
-(def- dex-string-ids-loop ((dex str) (off i64) (cnt i64) (i i64) (n i64)
-                           (needle str) (nl i64) (b0 i64)) -> bool
+;; Scan all DEX string_ids entries (checking bounds and declared length on every entry) for needle.
+(def- dex-string-ids-loop ((dex str) (off i64) (cnt i64) (i i64) (data-off i64) (data-end i64)
+                           (needle str) (nl i64) (b0 i64) (found bool)) -> bool
   (if (>= i cnt)
-    nil
+    found
     (let ((sdoff (load-u32le dex (+ off (* i 4)))))
-      (if (or (< sdoff 112) (>= sdoff n))
+      (if (or (< sdoff data-off) (>= sdoff data-end))
         (error "bench_clean_aot_edit: out-of-bounds DEX string_data_off")
-        (let ((p (skip-uleb128 dex sdoff n 0)))
-          (cond
-            ((< p 0)
-             (error "bench_clean_aot_edit: invalid DEX string_data ULEB128"))
-            ((and (< (+ p nl) n)
-                  (= (byte dex (+ p nl)) 0)
-                  (or (= nl 0) (= (byte dex p) b0))
-                  (equal (sub dex p (+ p nl)) needle))
-             t)
-            (t (dex-string-ids-loop dex off cnt (+ i 1) n needle nl b0))))))))
+        (let* ((u (decode-uleb128 dex sdoff data-end 1 0 0))
+               (p (car u))
+               (decl-len (cdr u)))
+          (if (or (< p 0) (not (validate-mutf8-len dex p data-end 0 decl-len)))
+            (error "bench_clean_aot_edit: invalid DEX string_data ULEB128 or MUTF-8 length")
+            (let ((hit (and (= decl-len nl)
+                            (< (+ p nl) data-end)
+                            (= (byte dex (+ p nl)) 0)
+                            (or (= nl 0) (= (byte dex p) b0))
+                            (equal (sub dex p (+ p nl)) needle))))
+              (dex-string-ids-loop dex off cnt (+ i 1) data-off data-end needle nl b0 (or found hit)))))))))
 
-;; Return true if a validated DEX payload contains needle in its string_ids table.
+;; Return true if a DEX payload contains needle in its string_ids table after validating all entries.
 (def- dex-has-string? ((dex str) (needle str)) -> bool
-  (let ((cnt (load-u32le dex 56))
-        (off (load-u32le dex 60))
-        (nl (len needle)))
-    (dex-string-ids-loop dex off cnt 0 (len dex) needle nl (if (> nl 0) (byte needle 0) 0))))
+  (let* ((cnt (load-u32le dex 56))
+         (off (load-u32le dex 60))
+         (data-sz (load-u32le dex 104))
+         (data-off (load-u32le dex 108))
+         (nl (len needle)))
+    (dex-string-ids-loop dex off cnt 0 data-off (+ data-off data-sz) needle nl
+                         (if (> nl 0) (byte needle 0) 0) nil)))
 
 ;; Return true if a list of APK entry names includes primary classes.dex.
 (def- list-has-str? ((xs (list str)) (target str)) -> bool
@@ -1064,24 +1206,25 @@
 (def- push-ascii-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
   (if (>= i n) sb (push-ascii-loop (strbuf-push-byte! sb (byte s i)) s (+ i 1) n)))
 
-;; Build a minimal valid 192-byte DEX fixture containing one string_ids entry for payload.
-(def- make-edit-dex-fixture ((payload str)) -> str
+;; Build a 208-byte DEX fixture with explicit version, map item type, string count/second-offset, and declared length.
+(def- make-edit-dex-fixture ((ver str) (map-tp0 i64) (str-cnt i64) (str1-off i64)
+                             (payload str) (decl-len i64)) -> str
   (let* ((pl (len payload))
-         (pad (- 32 (+ 2 pl)))
-         (fields (list 192 112 305419896 0 0 176 1 112 1 112 0 0 0 0 0 0 1 112 80 112
-                       144 0 0 0 0 0 0 0))
+         (pad (- 36 (+ 2 pl)))
+         (fields (list 208 112 305419896 0 0 180 str-cnt 112 1 112 0 0 0 0 0 0 1 112 96 112
+                       144 str1-off 0 0 0 0 0 0))
          (tail (strbuf-to-str
                  (push-u32le-list
                    (push-zeros
                      (strbuf-push-byte!
                        (push-ascii-loop
                          (strbuf-push-byte!
-                           (push-u32le-list (push-zeros (strbuf-new 192) 20) fields)
-                           pl)
+                           (push-u32le-list (push-zeros (strbuf-new 208) 20) fields)
+                           decl-len)
                          payload 0 pl)
                        0)
                      pad)
-                   (list 1 0 0 0))))
+                   (list 2 map-tp0 1 0 4096 1 180))))
          (ck (adler32-loop tail 0 (len tail) 1 0))
          (hdr (strbuf-to-str
                 (push-u32le
@@ -1092,7 +1235,8 @@
                           (strbuf-push-byte!
                             (strbuf-push-byte!
                               (strbuf-push-byte!
-                                (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10) 48) 51) 53) 0)
+                                (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10)
+                            (byte ver 0)) (byte ver 1)) (byte ver 2)) 0)
                   ck))))
     (cat hdr tail)))
 
@@ -1104,22 +1248,40 @@
                         "Total compiler iteration: 1\n"
                         "Incremental compilation in daemon: 0.25 s\n"))
          (bad-rep (cat "Not incremental compilation\n" good-rep))
+         (bad-rep-false (cat "Source changes: Known(modified=[" kt "], removed=[], forDependencies=false)\n"
+                             "Classpath changes info passed from Gradle task: NoChanges\n"
+                             "Total compiler iteration: 1\n"
+                             "Incremental compilation in daemon: false\n"))
          (good-log "Dex builder is incremental : true\n35 actionable tasks: 4 executed, 31 up-to-date\n")
          (bad-log "Dex builder is incremental : false\n35 actionable tasks: 4 executed, 31 up-to-date\n")
-         (dex (make-edit-dex-fixture "50756c736545646974"))
-         (bad-dex (cat "dex\nBAD!" (sub dex 8 (len dex))))
-         (bad-ck (cat (sub dex 0 191) "X"))
+         (bad-log-135 "Dex builder is incremental : true\n135 actionable tasks: 4 executed, 31 up-to-date\n")
+         (tok "50756c736545646974")
+         (dex (make-edit-dex-fixture "035" 0 1 0 tok (len tok)))
+         (bad-ver999 (make-edit-dex-fixture "999" 0 1 0 tok (len tok)))
+         (bad-maptp (make-edit-dex-fixture "035" 39321 1 0 tok (len tok)))
+         (bad-len1 (make-edit-dex-fixture "035" 0 1 0 tok 1))
+         (bad-oob2 (make-edit-dex-fixture "035" 0 2 99999 tok (len tok)))
+         (bad-ck (cat (sub dex 0 207) "X"))
          (r-bad-rep (xa-try (lambda () (verify-kotlin-report-text bad-rep kt "fx" "fx.txt"))))
+         (r-bad-false (xa-try (lambda () (verify-kotlin-report-text bad-rep-false kt "fx" "fx.txt"))))
          (r-bad-log (xa-try (lambda () (verify-assemble-log-text bad-log "fx"))))
-         (r-bad-dex (xa-try (lambda () (validate-dex-bytes bad-dex "fx"))))
+         (r-bad-135 (xa-try (lambda () (verify-assemble-log-text bad-log-135 "fx"))))
+         (r-bad-ver (xa-try (lambda () (validate-dex-bytes bad-ver999 "fx"))))
+         (r-bad-map (xa-try (lambda () (validate-dex-bytes bad-maptp "fx"))))
+         (r-bad-len (xa-try (lambda () (validate-dex-bytes bad-len1 "fx"))))
+         (r-bad-str-len (xa-try (lambda () (dex-has-string? bad-len1 tok))))
+         (r-bad-str-oob (xa-try (lambda () (dex-has-string? bad-oob2 tok))))
          (r-bad-ck (xa-try (lambda () (validate-dex-bytes bad-ck "fx")))))
     (if (and (= (verify-kotlin-report-text good-rep kt "fx" "fx.txt") 0)
              (= (verify-assemble-log-text good-log "fx") 0)
              (= (validate-dex-bytes dex "fx") 0)
-             (dex-has-string? dex "50756c736545646974")
+             (dex-has-string? dex tok)
              (not (dex-has-string? dex "50756c736520"))
-             (eq (at r-bad-rep 0) 'err) (eq (at r-bad-log 0) 'err)
-             (eq (at r-bad-dex 0) 'err) (eq (at r-bad-ck 0) 'err))
+             (eq (at r-bad-rep 0) 'err) (eq (at r-bad-false 0) 'err)
+             (eq (at r-bad-log 0) 'err) (eq (at r-bad-135 0) 'err)
+             (eq (at r-bad-ver 0) 'err) (eq (at r-bad-map 0) 'err)
+             (eq (at r-bad-len 0) 'err) (eq (at r-bad-str-len 0) 'err)
+             (eq (at r-bad-str-oob 0) 'err) (eq (at r-bad-ck 0) 'err))
       (progn (print "[PASS] bench_clean_aot_edit self-check fixtures") 0)
       (error "bench_clean_aot_edit: self-check fixture accepted invalid input"))))
 
@@ -1152,6 +1314,7 @@
                          (json (cat "{\n"
                                     "  \"schema\": \"alientouch.edit_rebuild_probe.v1\",\n"
                                     "  \"platform\": \"linux-x86_64\",\n"
+                                    "  \"dexdump_available\": " (if (equal (toolenv-dexdump-bin te) "") "false" "true") ",\n"
                                     "  \"host_loadavg_start\": " (json-str load-start) ",\n"
                                     "  \"host_loadavg_end\": " (json-str load-end) ",\n"
                                     "  \"wall_time_caveat\": \"Treat wall samples under high shared loadavg as smoke measurements; rely on perf stat instructions:u (where single-process) and Kotlin build-report analyzed line counts for load-invariant work comparisons.\",\n"
