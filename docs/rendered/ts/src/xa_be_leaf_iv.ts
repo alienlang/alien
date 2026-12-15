@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 259 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4117,9 +4117,10 @@ export function xaBeLeafIvEfDrop(ef: unknown, ks: unknown): unknown {
 /**
  * Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
  * of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
- * `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
- * state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
- * parameter it feeds, leaving the stored state short of a fixpoint.
+ * `l.val.bits`/`h.refine` aliases), and the blocks into which some edge forwards such a key defined outside the edge's
+ * source (`ktgts`): that source (a latch forwarding rotated header parameters, `(jump h b a)`, a preheader forwarding an
+ * outer parameter) has no state of its own that changes, so it would otherwise never re-queue the target, leaving the
+ * stored state short of a fixpoint.
  */
 export function xaBeLeafIvDependentsCk(st: unknown, b: unknown, ck: unknown): unknown {
   const cfg = (st.get("cfg") ?? null);
@@ -4129,43 +4130,80 @@ export function xaBeLeafIvDependentsCk(st: unknown, b: unknown, ck: unknown): un
   return xaAppendFast((kids.has(b) ? (kids.get(b) ?? null) : null), s2);
 }
 
-/** acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index). */
+/**
+ * acc plus every block indexed (`ktgts`) under a key of ck (changed keys are canonical: parameters by name, facts by
+ * their destination, and alias instructions record no facts).
+ */
 export function xaBeLeafIvArgTgts(st: unknown, ck: unknown, acc: unknown): unknown {
+  const kt = (st.get("ktgts") ?? null);
+  if ((al_len(kt) === 0n)) {
+    return acc;
+  } else {
+    return xaBeLeafIvArgTgtsK(kt, ck, acc);
+  }
+}
+
+export function xaBeLeafIvArgTgtsK(kt: unknown, ck: unknown, acc: unknown): unknown {
   if ((ck === null)) {
     return acc;
   } else {
-    const k = xaBeLeafIvCkey((st.get("cfg") ?? null), head(ck));
-    const kt = (st.get("ktgts") ?? null);
-    return xaBeLeafIvArgTgts(st, tail(ck), (kt.has(k) ? xaAppendFast((kt.get(k) ?? null), acc) : acc));
+    return xaBeLeafIvArgTgtsK(kt, tail(ck), (kt.has(head(ck)) ? xaAppendFast((kt.get(head(ck)) ?? null), acc) : acc));
   }
 }
 
-/** Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1). */
-export function xaBeLeafIvKtgts(cfg: unknown, b: unknown, nb: unknown, acc: unknown): unknown {
-  if ((b >= nb)) {
+/**
+ * Nonlocal edge-forwarding index: for every reachable block t with parameters (in RPO rpo, positions pos) and every
+ * reachable incoming edge (src slot args), each `var` argument whose congruence key k (`xa-be-leaf-iv-ckey`, so
+ * `h.refine` / `l.val.bits` aliases share their source's key) is defined outside src maps k to t. A value defined in
+ * src changes only with src's own facts, whose change re-queues src's successors; a nonlocal value (a dominator's,
+ * an outer loop header's parameter, a body value forwarded by a separate latch, a rotated header parameter) can grow
+ * while src's own state stays unchanged, so t must be re-queued directly. A back edge passing a parameter straight
+ * back into its own slot adds nothing and is skipped.
+ */
+export function xaBeLeafIvKtgts(cfg: unknown, pos: unknown, rpo: unknown, acc: unknown): unknown {
+  if ((rpo === null)) {
     return acc;
   } else {
-    return xaBeLeafIvKtgts(cfg, al_wrap((b + 1n)), nb, xaBeLeafIvKtgtsRs(cfg, xaBeLeafIvSuccs(cfg, b), acc));
+    const tb = head(rpo);
+    const ps = xaAirBlkParams(xaAirVBlkAt((cfg.get("blks") ?? null), tb));
+    return xaBeLeafIvKtgts(cfg, pos, tail(rpo), ((ps === null) ? acc : xaBeLeafIvKtgtsRs(cfg, pos, tb, ps, xaBeLeafIvPreds(cfg, tb), acc)));
   }
 }
 
-export function xaBeLeafIvKtgtsRs(cfg: unknown, rs: unknown, acc: unknown): unknown {
+export function xaBeLeafIvKtgtsRs(cfg: unknown, pos: unknown, tb: unknown, ps: unknown, rs: unknown, acc: unknown): unknown {
   if ((rs === null)) {
     return acc;
+  } else if (pos.has(nth(0n, head(rs)))) {
+    return xaBeLeafIvKtgtsRs(cfg, pos, tb, ps, tail(rs), xaBeLeafIvKtgtsAs(cfg, nth(0n, head(rs)), tb, nth(2n, head(rs)), ps, acc));
   } else {
-    return xaBeLeafIvKtgtsRs(cfg, tail(rs), xaBeLeafIvKtgtsAs(cfg, nth(2n, head(rs)), nth(1n, head(rs)), acc));
+    return xaBeLeafIvKtgtsRs(cfg, pos, tb, ps, tail(rs), acc);
   }
 }
 
-export function xaBeLeafIvKtgtsAs(cfg: unknown, as: unknown, tgt: unknown, acc: unknown): unknown {
-  if ((as === null)) {
+export function xaBeLeafIvKtgtsAs(cfg: unknown, src: unknown, tb: unknown, as: unknown, ps: unknown, acc: unknown): unknown {
+  if (((as === null) || (ps === null))) {
     return acc;
-  } else if ((pairp(head(as)) && al_eq(head(head(as)), sym("var")) && stringp(nth(1n, head(as))))) {
-    const k = xaBeLeafIvCkey(cfg, nth(1n, head(as)));
-    const cur = (acc.has(k) ? (acc.get(k) ?? null) : null);
-    return xaBeLeafIvKtgtsAs(cfg, tail(as), tgt, (al_truthy(member(tgt, cur)) ? acc : mapPut(acc, k, cons(tgt, cur))));
   } else {
-    return xaBeLeafIvKtgtsAs(cfg, tail(as), tgt, acc);
+    const o = head(as);
+    const k = (
+      (pairp(o) && al_eq(head(o), sym("var")) && stringp(nth(1n, o)))
+        ? xaBeLeafIvCkey(cfg, nth(1n, o))
+        : null
+    );
+    const d = (al_truthy(k) ? xaBeLeafIvDefBlk(cfg, k) : src);
+    const cur = ((al_truthy(k) && acc.has(k)) ? (acc.get(k) ?? null) : null);
+    const add = (
+      al_truthy(k)
+        ? (
+          al_bool((!(d === src))) &&
+          (
+            al_bool((!((d === tb) && al_equal(k, xaAirVParamName(head(ps)))))) &&
+            al_bool((!(pairp(cur) && (head(cur) === tb))))
+          )
+        )
+        : null
+    );
+    return xaBeLeafIvKtgtsAs(cfg, src, tb, tail(as), tail(ps), (al_truthy(add) ? mapPut(acc, k, cons(tb, cur)) : acc));
   }
 }
 
@@ -4507,6 +4545,7 @@ export function xaBeLeafIvAnalyze(fn: unknown, seeds: unknown): unknown {
       const cap = al_wrap((nb * al_wrap((al_wrap((7n * xaBeLeafIvNparams((cfg.get("blks") ?? null), 0n, nb, 0n))) + 1n))));
       const ips = xaBeLeafIvImpSeedPs(cfg, seeds);
       const ins = xaBeLeafIvImpSeedNs(cfg, ips);
+      const lps = xaBeLeafIvLoops(cfg, rpo, idom, new Map());
       const st0 = xaBeLeafIvPuts(new Map(), [
         "cfg",
         cfg,
@@ -4519,13 +4558,13 @@ export function xaBeLeafIvAnalyze(fn: unknown, seeds: unknown): unknown {
         "seeds",
         seeds,
         "loops",
-        xaBeLeafIvLoops(cfg, rpo, idom, new Map()),
+        lps,
         "um",
         new Map(),
         "kuses",
         xaBeLeafIvKuses(cfg, mapKeys((cfg.get("uses") ?? null)), (cfg.get("uses") ?? null), new Map()),
         "ktgts",
-        xaBeLeafIvKtgts(cfg, 0n, nb, new Map()),
+        xaBeLeafIvKtgts(cfg, pos, rpo, new Map()),
         "kids",
         xaBeLeafIvKids(rpo, idom, new Map()),
         "imp-ps",

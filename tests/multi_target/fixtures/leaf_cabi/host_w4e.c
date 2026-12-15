@@ -60,6 +60,8 @@ D2(i64, w4e_rot_acc, void *, i32)
 D3(i64, w4e_ovl, void *, void *, i32)
 D2(i64, w4e_r16_a4, void *, i32)
 D3(i64, w4e_r16_stretch, void *, void *, i32)
+D2(i64, w4e_nest_sum, void *, i32)
+D1(i64, w4e_scan, void *)
 static i64 ref_rot_loop(const u8 *p, i64 n) {
   i64 a = 1, b = 2, c = 3, acc = 0;
   for (i64 i = 0; i < n; i++) { i64 t = a; a = b; b = c; c = t; acc += p[i]; }
@@ -264,6 +266,20 @@ int main(void) {
       CHECK(r1 == r2 && o32 == o32b && r1 == rb4[n >= 1 && n <= 7 ? n - 1 : 7]);
     }
     CHECK(w4e_r16_a4(rb4, 0) == -1 && w4e_r16_stretch(rb4, (void *)0, 1) == -1);
+  }
+
+  /* 19-20. Nonlocal forwarding: nested accumulation and a scan ending at a zero first byte. */
+  {
+    static u8 nb[64];
+    for (int i = 0; i < 64; i++) nb[i] = (u8)(i * 7 + 3);
+    for (i32 m = 0; m <= 64; m += 9) {
+      i64 r = 0;
+      for (i32 j = 0; j < m; j++) r += nb[j];
+      PAR_FAST(w4e_nest_sum, nb, m); CHECK(w4e_nest_sum(nb, m) == r * m);
+    }
+    CHECK(w4e_nest_sum(nb, 65) == -1 && w4e_nest_sum((void *)0, 3) == -1);
+    u8 z[2] = {0, 5};
+    PAR_FAST(w4e_scan, z); CHECK(w4e_scan(z) == 0 && w4e_scan((void *)0) == -1);
   }
 
   say("W4E_OK\n", 7);
