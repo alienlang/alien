@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 252 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3138,7 +3138,7 @@ def xa_be_leaf_iv_closed_f(lp, eh, bv):
     coff0 = lp.get("coff")
     coff = (coff0 if numberp(coff0) else 0)
     zs = xa_be_leaf_iv_steps_z8_p(steps)
-    zx = (zs if al_truthy(xa_be_leaf_iv_z(eh)) else None)
+    zx = ((zs if al_truthy(xa_be_leaf_iv_z(eh)) else None) if (not al_truthy(shl3)) else None)
     zb = xa_be_leaf_iv_z(bv)
     ilo = xa_be_leaf_iv_lo(eh)
     ihi = xa_be_leaf_iv_hi(eh)
@@ -3282,13 +3282,54 @@ def xa_be_leaf_iv_params_eval(st, b, frs, env):
                 (
                     sym("bot")
                     if al_truthy(nth(2, fr))
-                    else xa_be_leaf_iv_gfacts(cfg, gs, map_put({}, lp.get("xk"), nth(1, fr)))
+                    else xa_be_leaf_iv_gfacts(cfg, gs, xa_be_leaf_iv_shl3_facts(cfg, b, lp, nth(1, fr), map_put({}, lp.get("xk"), nth(1, fr))))
                 )
             )
             if al_truthy(fr)
             else None
         )
     ]
+
+# Propagate exact 8x continuation-edge bounds onto any header-defined `i64` `(l.shl xk (i 3))` when rule (f)
+# proved `shl3` overflow-free (`smin <= 8 * cont-lo <= 8 * cont-hi <= smax`).
+# local
+def xa_be_leaf_iv_shl3_facts(cfg, b, lp, cont, m):
+    if (not (al_truthy(lp.get("shl3")) and vecp(cont))):
+        return m
+    else:
+        lo8 = (8 * xa_be_leaf_iv_lo(cont))
+        hi8 = (8 * xa_be_leaf_iv_hi(cont))
+        if ((lo8 < xa_be_leaf_iv_smin()) or (hi8 > xa_be_leaf_iv_smax())):
+            return m
+        else:
+            insts = xa_air_blk_insts(xa_air_v_blk_at(cfg.get("blks"), b))
+            av8 = xa_be_leaf_iv_sv(True, lo8, hi8, True)
+            return xa_be_leaf_iv_shl3_insts(cfg, insts, 0, xa_air_v_ninsts(insts), lp.get("xk"), av8, m)
+
+# Scan header instructions `insts[i..n)` for `(l.shl xk (i 3))` definitions to refine on the continuation edge.
+# local
+def xa_be_leaf_iv_shl3_insts(cfg, insts, i, n, xk, av8, m):
+    if (i >= n):
+        return m
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        m1 = (
+            map_put(m, xa_be_leaf_iv_ckey(cfg, xa_air_v_dst_name(head(ds))), av8)
+            if (al_equal(str(xa_air_inst_op(ins)), "l.shl") and
+                pairp(ds) and
+                (tail(ds) is None) and
+                al_equal(str(xa_air_v_param_type(head(ds))), "i64") and
+                pairp(as_) and
+                pairp(tail(as_)) and
+                pairp(head(as_)) and
+                al_eq(head(head(as_)), sym("var")) and
+                al_equal(xa_be_leaf_iv_ckey(cfg, nth(1, head(as_))), xk) and
+                al_equal(xa_be_leaf_iv_shcnt(nth(1, as_)), 3))
+            else m
+        )
+        return xa_be_leaf_iv_shl3_insts(cfg, insts, al_wrap((i + 1)), n, xk, av8, m1)
 
 # Contributions at parameter j of block b from refs rs, plus the synthetic entry edge when b is the entry block.
 def xa_be_leaf_iv_pcontribs(st, b, rs, j, ps):

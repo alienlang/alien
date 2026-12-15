@@ -2567,7 +2567,7 @@ def xav_a64_blk_reg_src(imap: list[Any], i: int, r: int, rem: int, want_lbl: boo
             al_eq(op, sym("movz")) and
             al_truthy(fixnump(xav_i2(ins))) and
             al_truthy(fixnump(xav_i3(ins)))):
-            return al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))
+            return xav_a64_movw_k48(sym("movz"), xav_i2(ins), xav_i3(ins))
         else:
             return None
 

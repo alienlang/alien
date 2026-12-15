@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 150 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4, xav_t2_phi_base_p/1, xav_t2_phi_has_p/2, xav_t2_phi_meet/2, xav_t2_val_key_p/1, xav_t2_phi_can_mint_p/3, xav_t2_drop_tok_sub/3, xav_t2_drop_hclean/1, xav_t2_us_meet/2, xav_t2_air_us_fix/3, xav_t2_us_key_p/1, xav_t2_tmap_meet_us2/4, xav_t2_air_pc_fix/6]).
+-export([xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4, xav_t2_phi_base_p/1, xav_t2_phi_has_p/2, xav_t2_phi_meet/2, xav_t2_val_key_p/1, xav_t2_phi_can_mint_p/3, xav_t2_drop_tok_sub/3, xav_t2_drop_hclean/1, xav_t2_us_meet/2, xav_t2_air_us_fix/3, xav_t2_us_key_p/1, xav_t2_tmap_meet_us2/4, xav_t2_air_pc_fix/6, xav_a64_csp_entry_fix_ptw/3]).
 
 %% Leader flags of v[i, n): index 0, every label and every instruction after a branch, return or trap.
 % local
@@ -2882,7 +2882,9 @@ xav_a64_csp_lsel_arm_specs(Arg, Eqv, Consts) ->
                 end;
                 false -> case ((is_list(Arg) andalso Arg =/= []) andalso
                     (xav_a64_csp_head(Arg) =:= "i") andalso
-                    al_truthy(fixnump(al_nth(1, Arg)))) of
+                    al_truthy(fixnump(al_nth(1, Arg))) andalso
+                    (al_nth(1, Arg) >= -35184372088832) andalso
+                    (al_nth(1, Arg) =< 35184372088831)) of
                     true -> [al_cons(k, al_wrap((al_nth(1, Arg) bsl 3)))];
                     false -> skip
                 end
@@ -2956,9 +2958,56 @@ xav_a64_csp_refine_tag0_pair_wr(St, V, Ps, Idx, R, Wr, Gcs) ->
         false -> S1
     end.
 
+%% Refine unmodified register copies of `src` created before an in-place `(and-bm src src 0 2)` at `idx` (`k` down to `ps`).
+% local
+% -spec xav_a64_csp_refine_inplace_copies(list(), list(), integer(), integer(), integer(), integer(), map()) -> list().
+xav_a64_csp_refine_inplace_copies(St, V, Ps, K, Src, Wr, Gcs) ->
+    case (K < Ps) of
+        true -> St;
+        false ->
+            Ins = al_at(V, K),
+            Op = al_car(Ins),
+            Wm = xav_a64_gpr_write_mask(Ins),
+            case al_truthy(member(Op, [bl, blr, hvc, smc, svc])) of
+                true -> St;
+                false -> case ((Op =:= 'mov-rr') andalso
+                    (xav_i2(Ins) =:= Src) andalso
+                    al_truthy(fixnump(xav_i1(Ins))) andalso
+                    (xav_i1(Ins) >= 0) andalso
+                    (xav_i1(Ins) < 31) andalso
+                    (not (xav_i1(Ins) =:= Src))) of
+                    true -> D = xav_i1(Ins),
+                    S1 = case ((Wr band xav_bit(D)) =:= 0) of
+                        true -> xav_a64_csp_refine_tag0(St, D, Gcs);
+                        false -> St
+                    end,
+                    xav_a64_csp_refine_inplace_copies(S1, V, Ps, al_wrap((K - 1)), Src, (Wr bor Wm), Gcs);
+                    false -> case ((Op =:= 'mov-rr') andalso
+                        (xav_i1(Ins) =:= Src) andalso
+                        al_truthy(fixnump(xav_i2(Ins))) andalso
+                        (xav_i2(Ins) >= 0) andalso
+                        (xav_i2(Ins) < 31) andalso
+                        (not (xav_i2(Ins) =:= Src))) of
+                        true -> S = xav_i2(Ins),
+                        case ((Wr band xav_bit(S)) =:= 0) of
+                            true -> xav_a64_csp_refine_tag0(St, S, Gcs);
+                            false -> St
+                        end;
+                        false -> case ((Op =:= 'mov-rr') andalso (xav_i1(Ins) =:= Src) andalso (xav_i2(Ins) =:= Src)) of
+                            true -> xav_a64_csp_refine_inplace_copies(St, V, Ps, al_wrap((K - 1)), Src, Wr, Gcs);
+                            false -> case (not ((Wm band xav_bit(Src)) =:= 0)) of
+                                true -> St;
+                                false -> xav_a64_csp_refine_inplace_copies(St, V, Ps, al_wrap((K - 1)), Src, (Wr bor Wm), Gcs)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Scan backward in basic block `v[ps, idx]` for `(and-bm r src 0 2)` defining `r` before a zero-branch on `r`,
 %% tracking GPRs written after the candidate in `wr` (stopping on calls or any other write to `r`); if found and
-%% `src` was not overwritten in `(idx, branch)`, refine `src` (and unmodified `orr-r` inputs) to `tag0`.
+%% `src` was not overwritten in `(idx, branch)`, refine `src` (and unmodified `orr-r` inputs or pre-clobber copies) to `tag0`.
 % local
 % -spec xav_a64_csp_refine_and_bm_zero(list(), list(), integer(), integer(), integer(), integer(), map()) -> list().
 xav_a64_csp_refine_and_bm_zero(St, V, Ps, Idx, R, Wr, Gcs) ->
@@ -2976,7 +3025,12 @@ xav_a64_csp_refine_and_bm_zero(St, V, Ps, Idx, R, Wr, Gcs) ->
                     (xav_i4(Ins) =:= 2)) of
                     true -> Src = xav_i2(Ins),
                     case ((Src >= 0) andalso (Src < 31) andalso ((Wr band xav_bit(Src)) =:= 0)) of
-                        true -> xav_a64_csp_refine_tag0_pair_wr(St, V, Ps, Idx, Src, Wr, Gcs);
+                        true ->
+                            S1 = xav_a64_csp_refine_tag0_pair_wr(St, V, Ps, Idx, Src, Wr, Gcs),
+                            case (Src =:= R) of
+                                true -> xav_a64_csp_refine_inplace_copies(S1, V, Ps, al_wrap((Idx - 1)), Src, Wr, Gcs);
+                                false -> S1
+                            end;
                         false -> St
                     end;
                     false -> Wm = xav_a64_gpr_write_mask(Ins),
@@ -3890,6 +3944,209 @@ xav_t2_air_pc_succs(Succs, OutPc, Seeds, InM, Wl) ->
                         true -> xav_t2_air_pc_succs(al_cdr(Succs), OutPc, Seeds, al_put(InM, S, Nv_1), al_cons(S, Wl));
                         false -> xav_t2_air_pc_succs(al_cdr(Succs), OutPc, Seeds, InM, Wl)
                     end
+            end
+    end.
+
+%% True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots.
+% local
+% -spec xav_a64_csp_ptw_blk_scan(list(), map(), list(), map()) -> {boolean(), map()}.
+xav_a64_csp_ptw_blk_scan(Insts, Eqv, Nogc, Used) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> {values, true, Used};
+        false ->
+            Pi = al_car(Insts),
+            Op = al_nth(1, Pi),
+            Ok = case al_truthy(xav_air_clauses_has_attr_p(al_nth(3, Pi), "safepoint")) of
+                true -> nil;
+                false -> case al_truthy(member(
+                    Op,
+                    [
+                        "call",
+                        "call.u",
+                        "call.clo",
+                        "h.mv.call",
+                        "call.ext",
+                        "l.alloc",
+                        "l.alloc.fill",
+                        "h.alloc",
+                        "h.catch.enter",
+                        "l.catch.enter",
+                        "h.catch.exit",
+                        "h.arena.exit"
+                    ]
+                )) of
+                    true -> nil;
+                    false -> case (Op =:= "call.rt") of
+                        true -> (not al_null(member(xav_a64_csp_callee(al_nth(2, Pi)), Nogc)));
+                        false -> case al_truthy(xav_air_op_always_sp_p(Op)) of
+                            true -> nil;
+                            false -> true
+                        end
+                    end
+                end
+            end,
+            case (not al_truthy(Ok)) of
+                true -> {values, nil, Used};
+                false ->
+                    U1 = xav_list_fold(
+                        fun(Acc, Nm) -> al_put(Acc, xav_a64_csp_root(Eqv, Nm, 16), true) end,
+                        Used,
+                        xav_a64_csp_uses(Pi, nil)
+                    ),
+                    xav_a64_csp_ptw_blk_scan(al_cdr(Insts), Eqv, Nogc, U1)
+            end
+    end.
+
+%% True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists).
+% local
+% -spec xav_a64_csp_preds_in_set_p(list(), integer(), map()) -> boolean().
+xav_a64_csp_preds_in_set_p(Af, Target, Allowed) ->
+    Ps = xav_a64_csp_air_preds(al_at(Af, 7), Target, 0, al_at(Af, 6), nil),
+    case (is_list(Ps) andalso Ps =/= []) of
+        true ->
+            xav_list_fold(
+                fun(Ok, P) -> case al_truthy(Ok) of true -> maps:is_key(P, Allowed); false -> nil end end,
+                true,
+                Ps
+            );
+        false -> nil
+    end.
+
+%% Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`.
+% local
+% -spec xav_a64_csp_ptw_walk(list(), map(), list(), integer(), integer(), map(), map(), integer()) -> {integer(), map(), map()}.
+xav_a64_csp_ptw_walk(Af, Eqv, Nogc, Bid, Fb, Vis, Used, Fuel) ->
+    case ((Fuel =< 0) orelse (Bid < 0) orelse (Bid >= al_at(Af, 6)) orelse maps:is_key(Bid, Vis)) of
+        true -> {values, -1, Used, Vis};
+        false ->
+            B = al_at(al_at(Af, 10), Bid),
+            Term = al_at(B, 4),
+            Top = case (is_list(Term) andalso Term =/= []) of
+                true -> al_nth(1, Term);
+                false -> ""
+            end,
+            Es = al_at(al_at(Af, 7), Bid),
+            Vis1 = al_put(Vis, Bid, true),
+            {values, Ok, U1} = xav_a64_csp_ptw_blk_scan(al_at(B, 3), Eqv, Nogc, Used),
+            case (not al_truthy(Ok)) of
+                true -> {values, -1, U1, Vis1};
+                false -> case (al_truthy(member(Top, ["tailcall", "tailcall.u"])) andalso
+                    al_null(al_at(B, 3)) andalso
+                    (Fb >= 0)) of
+                    true -> case al_truthy(xav_a64_csp_preds_in_set_p(Af, Fb, Vis1)) of
+                        true -> {values, Fb, U1, Vis1};
+                        false -> {values, -1, U1, Vis1}
+                    end;
+                    false -> case ((Top =:= "br") andalso (xav_list_len(Es) =:= 2)) of
+                        true -> T0 = al_car(al_nth(0, Es)),
+                        T1 = al_car(al_nth(1, Es)),
+                        case (T0 =:= T1) of
+                            true -> {values, -1, U1, Vis1};
+                            false -> case (Fb >= 0) of
+                                true -> case ((T1 =:= Fb) andalso al_truthy(xav_a64_csp_preds_in_set_p(Af, T0, al_put(#{}, Bid, true)))) of
+                                    true -> xav_a64_csp_ptw_walk(Af, Eqv, Nogc, T0, Fb, Vis1, U1, al_wrap((Fuel - 1)));
+                                    false -> case ((T0 =:= Fb) andalso al_truthy(xav_a64_csp_preds_in_set_p(Af, T1, al_put(#{}, Bid, true)))) of
+                                        true -> xav_a64_csp_ptw_walk(Af, Eqv, Nogc, T1, Fb, Vis1, U1, al_wrap((Fuel - 1)));
+                                        false -> {values, -1, U1, Vis1}
+                                    end
+                                end;
+                                false -> {values, R0, U0, V0} = case al_truthy(xav_a64_csp_preds_in_set_p(Af, T0, al_put(#{}, Bid, true))) of
+                                    true -> xav_a64_csp_ptw_walk(Af, Eqv, Nogc, T0, T1, Vis1, U1, al_wrap((Fuel - 1)));
+                                    false -> {values, -1, U1, Vis1}
+                                end,
+                                case (R0 >= 0) of
+                                    true -> {values, R0, U0, V0};
+                                    false -> case al_truthy(xav_a64_csp_preds_in_set_p(Af, T1, al_put(#{}, Bid, true))) of
+                                        true -> xav_a64_csp_ptw_walk(Af, Eqv, Nogc, T1, T0, Vis1, U1, al_wrap((Fuel - 1)));
+                                        false -> {values, -1, U1, Vis1}
+                                    end
+                                end
+                            end
+                        end;
+                        false -> {values, -1, U1, Vis1}
+                    end
+                end
+            end
+    end.
+
+%% Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`.
+% -spec xav_a64_csp_entry_fix_ptw(list(), map(), map()) -> map().
+xav_a64_csp_entry_fix_ptw(Af, Eqv, M) ->
+    case (al_truthy(al_at(Af, 9)) orelse (al_at(Af, 6) =< 1)) of
+        true -> M;
+        false ->
+            {values, Fb, Used, _Vis} = xav_a64_csp_ptw_walk(Af, Eqv, xav_a64_csp_rt_nogc_names(), 0, -1, #{}, #{}, 12),
+            case (Fb < 0) of
+                true -> M;
+                false -> xav_a64_csp_entry_fix_filt(Af, Eqv, Fb, 16, Used, M)
+            end
+    end.
+
+%% Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`.
+% local
+% -spec xav_a64_csp_entry_fix_filt(list(), map(), integer(), integer(), map(), map()) -> map().
+xav_a64_csp_entry_fix_filt(Af, Eqv, Bid, Fuel, Skip, M) ->
+    case ((Fuel =< 0) orelse (Bid < 0) orelse (Bid >= al_at(Af, 6))) of
+        true -> M;
+        false ->
+            B = al_at(al_at(Af, 10), Bid),
+            Term = al_at(B, 4),
+            Es = al_at(al_at(Af, 7), Bid),
+            case ((is_list(Term) andalso Term =/= []) andalso
+                (al_nth(1, Term) =:= "br") andalso
+                (xav_list_len(Es) =:= 2) andalso
+                al_pairp(al_nth(2, Term)) andalso
+                is_atom(al_nth(0, al_nth(2, Term))) andalso
+                al_truthy(begin
+                    {values, Ok, _U} = xav_a64_csp_ptw_blk_scan(al_at(B, 3), Eqv, xav_a64_csp_rt_nogc_names(), #{}),
+                    Ok
+                end)) of
+                true ->
+                    T0 = al_car(al_nth(0, Es)),
+                    T1 = al_car(al_nth(1, Es)),
+                    Cn = al_str(al_nth(0, al_nth(2, Term))),
+                    case (al_truthy(xav_a64_csp_trap_blk_p(Af, T1)) andalso
+                        (not al_truthy(xav_a64_csp_trap_blk_p(Af, T0))) andalso
+                        al_truthy(xav_a64_csp_preds_in_set_p(Af, T0, al_put(#{}, Bid, true)))) of
+                        true -> V = xav_a64_csp_fix_guard_var(B, Cn, "l.eq"),
+                        Rt = case is_list(V) of
+                            true -> xav_a64_csp_root(Eqv, V, 16);
+                            false -> ""
+                        end,
+                        xav_a64_csp_entry_fix_filt(
+                            Af,
+                            Eqv,
+                            T0,
+                            al_wrap((Fuel - 1)),
+                            Skip,
+                            case (is_list(V) andalso (not maps:is_key(Rt, Skip))) of
+                                true -> al_put(M, Rt, tag0);
+                                false -> M
+                            end
+                        );
+                        false -> case (al_truthy(xav_a64_csp_trap_blk_p(Af, T0)) andalso
+                            (not al_truthy(xav_a64_csp_trap_blk_p(Af, T1))) andalso
+                            al_truthy(xav_a64_csp_preds_in_set_p(Af, T1, al_put(#{}, Bid, true)))) of
+                            true -> V_1 = xav_a64_csp_fix_guard_var(B, Cn, "l.ne"),
+                            Rt_1 = case is_list(V_1) of
+                                true -> xav_a64_csp_root(Eqv, V_1, 16);
+                                false -> ""
+                            end,
+                            xav_a64_csp_entry_fix_filt(
+                                Af,
+                                Eqv,
+                                T1,
+                                al_wrap((Fuel - 1)),
+                                Skip,
+                                case (is_list(V_1) andalso (not maps:is_key(Rt_1, Skip))) of
+                                    true -> al_put(M, Rt_1, tag0);
+                                    false -> M
+                                end
+                            );
+                            false -> M
+                        end
+                    end;
+                false -> M
             end
     end.
 

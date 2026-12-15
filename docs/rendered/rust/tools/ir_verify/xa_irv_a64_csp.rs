@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -437,7 +437,28 @@ fn xav_a64_csp_const(v: Vec<Val>, i: i64, k: i64, r: i64, acc: i64) -> i64 {
         acc
     } else {
         let ins = al_at(v, i);
-        xav_a64_csp_const(v, al_wrap((i + 1)), k, r, (if (al_eq(head(ins), sym("movz")) && (xav_i1(ins) == r)) { al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63))) } else { (if (al_eq(head(ins), sym("movk")) && (xav_i1(ins) == r) && (acc >= 0)) { (al_wrap((acc - (acc & al_wrap((65535 << (al_wrap((16 * xav_i3(ins))) & 63)))))) | al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))) } else { (if (!((xav_a64_gpr_write_mask(ins) & xav_bit(r)) == 0)) { -1 } else { acc }) }) }))
+        xav_a64_csp_const(v, al_wrap((i + 1)), k, r, (if (al_eq(head(ins), sym("movz")) &&
+            (xav_i1(ins) == r) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            al_truthy(&(fixnump(xav_i3(ins))))) { {
+            let nv = xav_a64_movw_k48(sym("movz"), xav_i2(ins), xav_i3(ins));
+            if (al_truthy(&(fixnump(nv))) && (nv >= 0)) {
+                nv
+            } else {
+                -1
+            }
+        } } else { (if (al_eq(head(ins), sym("movk")) &&
+            (xav_i1(ins) == r) &&
+            (acc >= 0) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            al_truthy(&(fixnump(xav_i3(ins))))) { {
+            let nv = xav_a64_movk_k48(acc, xav_i2(ins), xav_i3(ins));
+            if (al_truthy(&(fixnump(nv))) && (nv >= 0)) {
+                nv
+            } else {
+                -1
+            }
+        } } else { (if (!((xav_a64_gpr_write_mask(ins) & xav_bit(r)) == 0)) { -1 } else { acc }) }) }))
     }
 }
 
@@ -609,17 +630,26 @@ fn xav_a64_csp_kb_step(ins: Vec<Val>, kb: Val) -> Val {
     let wm = xav_a64_gpr_write_mask(ins);
     let old = (if al_truthy(&(fixnump(d))) { xav_a64_csp_alist(d, kb) } else { None });
     let kb1 = xav_a64_csp_xb_drop_mask(kb, wm);
-    if al_eq(op, sym("movz")) {
-        cons(cons(d, al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))), kb1)
-    } else if (al_eq(op, sym("movk")) && pairp(old)) {
-        let acc = tail(old);
-        cons(
-            cons(
-                d,
-                (al_wrap((acc - (acc & al_wrap((65535 << (al_wrap((16 * xav_i3(ins))) & 63)))))) | al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63))))
-            ),
+    if (al_eq(op, sym("movz")) &&
+        al_truthy(&(fixnump(xav_i2(ins)))) &&
+        al_truthy(&(fixnump(xav_i3(ins))))) {
+        let nv = xav_a64_movw_k48(sym("movz"), xav_i2(ins), xav_i3(ins));
+        if al_truthy(&(fixnump(nv))) {
+            cons(cons(d, nv), kb1)
+        } else {
             kb1
-        )
+        }
+    } else if (al_eq(op, sym("movk")) &&
+        pairp(old) &&
+        al_truthy(&(fixnump(tail(old)))) &&
+        al_truthy(&(fixnump(xav_i2(ins)))) &&
+        al_truthy(&(fixnump(xav_i3(ins))))) {
+        let nv = xav_a64_movk_k48(tail(old), xav_i2(ins), xav_i3(ins));
+        if al_truthy(&(fixnump(nv))) {
+            cons(cons(d, nv), kb1)
+        } else {
+            kb1
+        }
     } else {
         kb1
     }
@@ -2967,6 +2997,58 @@ fn xav_a64_csp_step_csop(op: Symbol, st: Vec<Val>, ins: Vec<Val>, d: Val, j: i64
     }
 }
 
+/// Token after `movz`/`movn` (`op`, 16-bit `imm`, halfword `hw`): exact signed 48-bit `(k . v)`, `tag0` for a wider
+/// fixnum (low 3 bits clear), else fresh `fr`.
+// local
+fn xav_a64_csp_movw_tok(op: Val, imm: Val, hw: Val, fr: Val) -> Val {
+    if (!(al_truthy(&(fixnump(imm))) && al_truthy(&(fixnump(hw))) && (hw >= 0) && (hw <= 3))) {
+        fr
+    } else {
+        let nv = xav_a64_movw_k48(op, imm, hw);
+        if al_truthy(&(fixnump(nv))) {
+            cons(sym("k"), nv)
+        } else if al_truthy(&(if al_eq(op, sym("movz")) {
+            ((hw > 0) || ((imm & 7) == 0))
+        } else {
+            ((hw == 0) && ((imm & 7) == 7))
+        })) {
+            sym("tag0")
+        } else {
+            fr
+        }
+    }
+}
+
+/// Token after `movk` (`imm`, halfword `hw`) on prior token `c`: updates exact signed 48-bit `(k . v)`, keeps `tag0`
+/// when upper halfwords (`hw > 0`) preserve low-3-bit zero provenance, keeps frame/TC/pointer taint, else `fr`.
+// local
+fn xav_a64_csp_movk_tok(c: Val, imm: Val, hw: Val, cx: Vec<Val>, fr: Val) -> Val {
+    if (pairp(c) &&
+        al_eq(head(c), sym("k")) &&
+        al_truthy(&(fixnump(tail(c)))) &&
+        al_truthy(&(fixnump(imm))) &&
+        al_truthy(&(fixnump(hw)))) {
+        let nv = xav_a64_movk_k48(tail(c), imm, hw);
+        if al_truthy(&(fixnump(nv))) {
+            cons(sym("k"), nv)
+        } else if ((hw > 0) && (hw <= 3) && ((tail(c) & 7) == 0)) {
+            sym("tag0")
+        } else {
+            fr
+        }
+    } else if (al_eq(c, sym("tag0")) && al_truthy(&(fixnump(hw))) && (hw > 0) && (hw <= 3)) {
+        sym("tag0")
+    } else if al_truthy(&(xav_a64_csp_frame_tok_p(c))) {
+        sym("fpu")
+    } else if al_truthy(&(xav_a64_csp_tc_tok_p(c))) {
+        sym("tcu")
+    } else if al_truthy(&(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6)))) {
+        cons(sym("dp"), tail(fr))
+    } else {
+        fr
+    }
+}
+
 /// State after instruction `ins` at `j` (`cx` = `(vec defs calls vt nn names raw)`: def anchors `j -> ((name . slot)
 /// ...)`, call facts `j -> (g f sp-p)`, fresh-word names of xav-a64-csp-move-names, the raw roots of each safepoint call,
 /// xav-a64-csp-raw-roots), before its def anchors are applied (xav-a64-csp-step).
@@ -3055,10 +3137,8 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
         } else {
             xav_a64_csp_step_mem(st, ins, j, cx)
         }
-    } else if __xar_case_k == sym("movz") {
-        xav_a64_csp_gset(st, d, cons(sym("k"), al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))))
-    } else if __xar_case_k == sym("movn") {
-        xav_a64_csp_gset(st, d, cons(sym("k"), al_wrap((-1 - al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))))))
+    } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") {
+        xav_a64_csp_gset(st, d, xav_a64_csp_movw_tok(op, xav_i2(ins), xav_i3(ins), fr))
     } else if __xar_case_k == sym("ubfm") {
         let c = xav_a64_csp_gtok(st, xav_i2(ins), None);
         if ((!al_truthy(&(xav_a64_csp_frame_tok_p(c)))) &&
@@ -3193,11 +3273,7 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
             s1
         }
     } else if __xar_case_k == sym("movk") {
-        let c = xav_a64_csp_gtok(st, d, None);
-        xav_a64_csp_gset(st, d, (if (pairp(c) && al_eq(head(c), sym("k"))) { cons(
-            sym("k"),
-            (al_wrap((tail(c) - (tail(c) & al_wrap((65535 << (al_wrap((16 * xav_i3(ins))) & 63)))))) | al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63))))
-        ) } else { (if al_truthy(&(xav_a64_csp_frame_tok_p(c))) { sym("fpu") } else { (if al_truthy(&(xav_a64_csp_tc_tok_p(c))) { sym("tcu") } else { (if al_truthy(&(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6)))) { cons(sym("dp"), tail(fr)) } else { fr }) }) }) }))
+        xav_a64_csp_gset(st, d, xav_a64_csp_movk_tok(xav_a64_csp_gtok(st, d, None), xav_i2(ins), xav_i3(ins), cx, fr))
     } else if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("v-mov") {
         map_put(st, al_wrap((32 + d)), al_at(st, al_wrap((32 + xav_i2(ins)))))
     } else if __xar_case_k == sym("fmov-xd") {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2409,7 +2409,25 @@ func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i an
 				} else if (alTruthy(longP) && (xaBeA64OwnNthOp(alHead(ins), iv, dv, 0, 0) < 0)) {
 					return nil
 				} else {
-					return alAt(ov, xaBeA64OwnSource(ins, iv, dv, xaBeA64OwnOpCount(xv, j0, j, alHead(ins), 0)))
+					nth := xaBeA64OwnOpCount(xv, j0, j, alHead(ins), 0)
+					o1 := alAt(ov, xaBeA64OwnSource(
+						ins,
+						iv,
+						dv,
+						nth,
+						xaBeA64OwnTailCount(xv, j0, j, ins, 0),
+						xaBeA64OwnImmCount(xv, j0, j, ins, 0),
+					))
+					if (vecp(o1) &&
+						vecp(po) &&
+						(!(alTruthy(alAt(po, 2)))) &&
+						(!(alTruthy(alAt(o1, 2)))) &&
+						(alAt(o1, 0) == alAt(po, 0)) &&
+						(alAt(o1, 1) < alAt(po, 1))) {
+						return alAt(ov, xaBeA64OwnSource(ins, iv, dv, nth, -1, -1))
+					} else {
+						return o1
+					}
 				}
 			}(), acc),
 			longP,
@@ -2502,6 +2520,32 @@ func xaBeA64OwnOpCount(xv any, j any, e any, op any, k any) any {
 	}
 }
 
+// Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+func xaBeA64OwnTailCount(xv any, j any, e any, ins any, k any) any {
+	if (j >= e) {
+		return k
+	} else if (alEq(alHead(alAt(xv, j)), alHead(ins)) &&
+		pairp(alTail(alTail(alAt(xv, j)))) &&
+		alEqual(alTail(alTail(alAt(xv, j))), alTail(alTail(ins)))) {
+		return xaBeA64OwnTailCount(xv, alWrap((j + 1)), e, ins, alWrap((k + 1)))
+	} else {
+		return xaBeA64OwnTailCount(xv, alWrap((j + 1)), e, ins, k)
+	}
+}
+
+// Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+func xaBeA64OwnImmCount(xv any, j any, e any, ins any, k any) any {
+	if (j >= e) {
+		return k
+	} else if (alEq(alHead(alAt(xv, j)), alHead(ins)) &&
+		pairp(alTail(alTail(alTail(alAt(xv, j))))) &&
+		alEqual(alTail(alTail(alTail(alAt(xv, j)))), alTail(alTail(alTail(ins))))) {
+		return xaBeA64OwnImmCount(xv, alWrap((j + 1)), e, ins, alWrap((k + 1)))
+	} else {
+		return xaBeA64OwnImmCount(xv, alWrap((j + 1)), e, ins, k)
+	}
+}
+
 // Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
 func xaBeA64OwnUnused(i any, lo any, used any, acc any) any {
 	if (i <= lo) {
@@ -2514,18 +2558,23 @@ func xaBeA64OwnUnused(i any, lo any, used any, acc any) any {
 }
 
 // Input index among the non-empty `dv` of the instruction a new instruction `ins` was rewritten from: for a register
-// move, the last writing its destination (a move a pass adds restores a register whose value the replaced code
-// computed, such as a shrink-wrap restore of a renamed prefix temporary); else the last of the same opcode writing the
-// same register (a forwarded reload); else the `nth`
-// instruction of the same opcode (`nth`: the earlier new instructions of that opcode in the run; several fused
-// computations keep their order), else the last of the same opcode (a fused computation keeps the opcode of the
-// instruction computing its value; the moves around it are glue), else the last writing `ins`'s first destination
-// register (a pair load of two loads, a fused move), else the first.
-func xaBeA64OwnSource(ins any, iv any, dv any, nth any) any {
+// move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
+// tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
+// tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+func xaBeA64OwnSource(ins any, iv any, dv any, nth any, nt any, ni any) any {
 	ds := xaBeA64EvDstRegs(ins)
 	kw := func() any { if (ds == nil) { return -1 }; return xaBeA64OwnLastWrites(alHead(ds), iv, dv, alLen(dv)) }()
 	kwn := func() any { if ((ds == nil) || alTruthy(member(alHead(ins), []any{alSym("mov-rr"), alSym("fmov-dd")}))) { return -1 }; return xaBeA64OwnLastNonmovWrites(alHead(ds), iv, dv, alLen(dv)) }()
-	km0 := func() any { if pairp(alTail(alTail(ins))) { return xaBeA64OwnSameTail(ins, iv, dv, alLen(dv)) }; return -1 }()
+	km0a := func() any { if pairp(alTail(alTail(ins))) { return xaBeA64OwnNthSameTail(ins, iv, dv, 0, nt) }; return -1 }()
+	km0 := func() any {
+		if (km0a >= 0) {
+			return km0a
+		} else if pairp(alTail(alTail(ins))) {
+			return xaBeA64OwnSameTail(ins, iv, dv, alLen(dv))
+		} else {
+			return -1
+		}
+	}()
 	km := func() any {
 		if (km0 >= 0) {
 			return km0
@@ -2553,7 +2602,12 @@ func xaBeA64OwnSource(ins any, iv any, dv any, nth any) any {
 					alSym("tst-bm"),
 				},
 			))) {
-			return xaBeA64OwnSameImm(ins, iv, dv, alLen(dv))
+			kia := xaBeA64OwnNthSameImm(ins, iv, dv, 0, ni)
+			if (kia >= 0) {
+				return kia
+			} else {
+				return xaBeA64OwnSameImm(ins, iv, dv, alLen(dv))
+			}
 		} else {
 			return -1
 		}
@@ -2581,6 +2635,22 @@ func xaBeA64OwnSource(ins any, iv any, dv any, nth any) any {
 	}
 }
 
+// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+func xaBeA64OwnNthSameTail(ins any, iv any, dv any, i any, k any) any {
+	if ((k < 0) || (i >= alLen(dv))) {
+		return -1
+	} else {
+		prev := alAt(iv, alAt(dv, i))
+		if (!(alEq(alHead(prev), alHead(ins)) && alEqual(alTail(alTail(prev)), alTail(alTail(ins))))) {
+			return xaBeA64OwnNthSameTail(ins, iv, dv, alWrap((i + 1)), k)
+		} else if (k == 0) {
+			return alAt(dv, i)
+		} else {
+			return xaBeA64OwnNthSameTail(ins, iv, dv, alWrap((i + 1)), alWrap((k - 1)))
+		}
+	}
+}
+
 // Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
 func xaBeA64OwnSameTail(ins any, iv any, dv any, e any) any {
 	if (e <= 0) {
@@ -2591,6 +2661,24 @@ func xaBeA64OwnSameTail(ins any, iv any, dv any, e any) any {
 			return alAt(dv, alWrap((e - 1)))
 		} else {
 			return xaBeA64OwnSameTail(ins, iv, dv, alWrap((e - 1)))
+		}
+	}
+}
+
+// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+func xaBeA64OwnNthSameImm(ins any, iv any, dv any, i any, k any) any {
+	if ((k < 0) || (i >= alLen(dv))) {
+		return -1
+	} else {
+		prev := alAt(iv, alAt(dv, i))
+		if (!(alEq(alHead(prev), alHead(ins)) &&
+			pairp(alTail(alTail(alTail(prev)))) &&
+			alEqual(alTail(alTail(alTail(prev))), alTail(alTail(alTail(ins)))))) {
+			return xaBeA64OwnNthSameImm(ins, iv, dv, alWrap((i + 1)), k)
+		} else if (k == 0) {
+			return alAt(dv, i)
+		} else {
+			return xaBeA64OwnNthSameImm(ins, iv, dv, alWrap((i + 1)), alWrap((k - 1)))
 		}
 	}
 }

@@ -4845,21 +4845,14 @@ pub fn xa_air_m4b_opt_l_fn_pre(fn0: Val) -> Val {
             f1
         };
         if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size"))) {
-            xa_air_opt_l_o2_post_pre(
-                xa_air_opt_l_cse_imm64_fn(
-                    if al_truthy(&(cyc)) {
-                        xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(f2))
-                    } else {
-                        xa_air_opt_l_o2_pre(f2)
-                    }
-                )
-            )
+            let f4 = xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(f2));
+            xa_air_opt_l_cse_imm64_fn((if al_truthy(&(cyc)) { xa_air_opt_l_hoist_imm64_fn(f4) } else { f4 }))
         } else if al_truthy(&(cyc)) {
-            xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
+            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
         } else {
             let f2p = (if (al_eq(f2, f00) && ((pm & 40) == 0)) { f2 } else { xa_air_opt_l_o2_pre(f2) });
             let f2b = (if (al_eq(f2p, f00) && ((pm & 8) == 0)) { f2p } else { xa_air_opt_bw_fn(f2p) });
-            xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(f2b))
+            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_o2_post_pre(f2b))
         }
     }
 }

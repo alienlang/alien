@@ -2853,7 +2853,7 @@ pub fn xav_a64_blk_reg_src(imap: Vec<Val>, i: i64, r: i64, rem: i64, want_lbl: b
             al_eq(op, sym("movz")) &&
             al_truthy(&(fixnump(xav_i2(ins)))) &&
             al_truthy(&(fixnump(xav_i3(ins))))) {
-            al_wrap((xav_i2(ins) << (al_wrap((16 * xav_i3(ins))) & 63)))
+            xav_a64_movw_k48(sym("movz"), xav_i2(ins), xav_i3(ins))
         } else {
             None
         }

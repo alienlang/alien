@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -647,7 +647,28 @@ function xavA64CspConst(v, i, k, r, acc) {
     return acc;
   } else {
     const ins = al_at(v, i);
-    return xavA64CspConst(v, al_wrap((i + 1n)), k, r, ((al_eq(head(ins), sym("movz")) && al_equal(xavI1(ins), r)) ? al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n))) : ((al_eq(head(ins), sym("movk")) && al_equal(xavI1(ins), r) && (acc >= 0n)) ? (al_wrap((acc - (acc & al_wrap((65535n << (al_wrap((16n * xavI3(ins))) & 63n)))))) | al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n)))) : ((!((xavA64GprWriteMask(ins) & xavBit(r)) === 0n)) ? -1n : acc))));
+    return xavA64CspConst(v, al_wrap((i + 1n)), k, r, ((al_eq(head(ins), sym("movz")) &&
+      al_equal(xavI1(ins), r) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      al_truthy(fixnump(xavI3(ins)))) ? (() => {
+      const nv = xavA64MovwK48(sym("movz"), xavI2(ins), xavI3(ins));
+      if ((al_truthy(fixnump(nv)) && (nv >= 0n))) {
+        return nv;
+      } else {
+        return -1n;
+      }
+    })() : ((al_eq(head(ins), sym("movk")) &&
+      al_equal(xavI1(ins), r) &&
+      (acc >= 0n) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      al_truthy(fixnump(xavI3(ins)))) ? (() => {
+      const nv = xavA64MovkK48(acc, xavI2(ins), xavI3(ins));
+      if ((al_truthy(fixnump(nv)) && (nv >= 0n))) {
+        return nv;
+      } else {
+        return -1n;
+      }
+    })() : ((!((xavA64GprWriteMask(ins) & xavBit(r)) === 0n)) ? -1n : acc))));
   }
 }
 
@@ -843,17 +864,24 @@ function xavA64CspKbStep(ins, kb) {
   const wm = xavA64GprWriteMask(ins);
   const old = (al_truthy(fixnump(d)) ? xavA64CspAlist(d, kb) : null);
   const kb1 = xavA64CspXbDropMask(kb, wm);
-  if (al_eq(op, sym("movz"))) {
-    return cons(cons(d, al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n)))), kb1);
-  } else if ((al_eq(op, sym("movk")) && pairp(old))) {
-    const acc = tail(old);
-    return cons(
-      cons(
-        d,
-        (al_wrap((acc - (acc & al_wrap((65535n << (al_wrap((16n * xavI3(ins))) & 63n)))))) | al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n))))
-      ),
-      kb1
-    );
+  if ((al_eq(op, sym("movz")) && al_truthy(fixnump(xavI2(ins))) && al_truthy(fixnump(xavI3(ins))))) {
+    const nv = xavA64MovwK48(sym("movz"), xavI2(ins), xavI3(ins));
+    if (al_truthy(fixnump(nv))) {
+      return cons(cons(d, nv), kb1);
+    } else {
+      return kb1;
+    }
+  } else if ((al_eq(op, sym("movk")) &&
+    pairp(old) &&
+    al_truthy(fixnump(tail(old))) &&
+    al_truthy(fixnump(xavI2(ins))) &&
+    al_truthy(fixnump(xavI3(ins))))) {
+    const nv = xavA64MovkK48(tail(old), xavI2(ins), xavI3(ins));
+    if (al_truthy(fixnump(nv))) {
+      return cons(cons(d, nv), kb1);
+    } else {
+      return kb1;
+    }
   } else {
     return kb1;
   }
@@ -3406,6 +3434,63 @@ function xavA64CspStepCsop(op, st, ins, d, j, cx) {
 }
 
 /**
+ * Token after `movz`/`movn` (`op`, 16-bit `imm`, halfword `hw`): exact signed 48-bit `(k . v)`, `tag0` for a wider
+ * fixnum (low 3 bits clear), else fresh `fr`.
+ */
+// local
+function xavA64CspMovwTok(op, imm, hw, fr) {
+  if ((!(al_truthy(fixnump(imm)) && al_truthy(fixnump(hw)) && (hw >= 0n) && (hw <= 3n)))) {
+    return fr;
+  } else {
+    const nv = xavA64MovwK48(op, imm, hw);
+    if (al_truthy(fixnump(nv))) {
+      return cons(sym("k"), nv);
+    } else if (al_truthy((
+      al_eq(op, sym("movz"))
+        ? (al_bool((hw > 0n)) || al_bool(((imm & 7n) === 0n)))
+        : (al_bool((hw === 0n)) && al_bool(((imm & 7n) === 7n)))
+    ))) {
+      return sym("tag0");
+    } else {
+      return fr;
+    }
+  }
+}
+
+/**
+ * Token after `movk` (`imm`, halfword `hw`) on prior token `c`: updates exact signed 48-bit `(k . v)`, keeps `tag0`
+ * when upper halfwords (`hw > 0`) preserve low-3-bit zero provenance, keeps frame/TC/pointer taint, else `fr`.
+ */
+// local
+/** @param {readonly unknown[]} cx */
+function xavA64CspMovkTok(c, imm, hw, cx, fr) {
+  if ((pairp(c) &&
+    al_eq(head(c), sym("k")) &&
+    al_truthy(fixnump(tail(c))) &&
+    al_truthy(fixnump(imm)) &&
+    al_truthy(fixnump(hw)))) {
+    const nv = xavA64MovkK48(tail(c), imm, hw);
+    if (al_truthy(fixnump(nv))) {
+      return cons(sym("k"), nv);
+    } else if (((hw > 0n) && (hw <= 3n) && ((tail(c) & 7n) === 0n))) {
+      return sym("tag0");
+    } else {
+      return fr;
+    }
+  } else if ((al_eq(c, sym("tag0")) && al_truthy(fixnump(hw)) && (hw > 0n) && (hw <= 3n))) {
+    return sym("tag0");
+  } else if (al_truthy(xavA64CspFrameTokP(c))) {
+    return sym("fpu");
+  } else if (al_truthy(xavA64CspTcTokP(c))) {
+    return sym("tcu");
+  } else if (al_truthy(xavA64CspPtrSrcP(c, al_at(cx, 2n), al_at(cx, 6n)))) {
+    return cons(sym("dp"), tail(fr));
+  } else {
+    return fr;
+  }
+}
+
+/**
  * State after instruction `ins` at `j` (`cx` = `(vec defs calls vt nn names raw)`: def anchors `j -> ((name . slot)
  * ...)`, call facts `j -> (g f sp-p)`, fresh-word names of xav-a64-csp-move-names, the raw roots of each safepoint call,
  * xav-a64-csp-raw-roots), before its def anchors are applied (xav-a64-csp-step).
@@ -3514,12 +3599,9 @@ function xavA64CspStepRaw(st, ins, j, cx) {
       }
     }
     case sym("movz"):
-    {
-      return xavA64CspGset(st, d, cons(sym("k"), al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n)))));
-    }
     case sym("movn"):
     {
-      return xavA64CspGset(st, d, cons(sym("k"), al_wrap((-1n - al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n)))))));
+      return xavA64CspGset(st, d, xavA64CspMovwTok(op, xavI2(ins), xavI3(ins), fr));
     }
     case sym("ubfm"):
     {
@@ -3696,11 +3778,7 @@ function xavA64CspStepRaw(st, ins, j, cx) {
     }
     case sym("movk"):
     {
-      const c = xavA64CspGtok(st, d, null);
-      return xavA64CspGset(st, d, ((pairp(c) && al_eq(head(c), sym("k"))) ? cons(
-        sym("k"),
-        (al_wrap((tail(c) - (tail(c) & al_wrap((65535n << (al_wrap((16n * xavI3(ins))) & 63n)))))) | al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n))))
-      ) : (al_truthy(xavA64CspFrameTokP(c)) ? sym("fpu") : (al_truthy(xavA64CspTcTokP(c)) ? sym("tcu") : (al_truthy(xavA64CspPtrSrcP(c, al_at(cx, 2n), al_at(cx, 6n))) ? cons(sym("dp"), tail(fr)) : fr)))));
+      return xavA64CspGset(st, d, xavA64CspMovkTok(xavA64CspGtok(st, d, null), xavI2(ins), xavI3(ins), cx, fr));
     }
     case sym("fmov-dd"):
     case sym("v-mov"):

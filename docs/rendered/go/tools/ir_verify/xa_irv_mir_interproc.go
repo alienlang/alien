@@ -3330,7 +3330,7 @@ func xavA64BlkRegSrc(imap []any, i int64, r int64, rem int64, wantLbl bool) any 
 			alEq(op, alSym("movz")) &&
 			alTruthy(fixnump(xavI2(ins))) &&
 			alTruthy(fixnump(xavI3(ins)))) {
-			return alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))
+			return xavA64MovwK48(alSym("movz"), xavI2(ins), xavI3(ins))
 		} else {
 			return nil
 		}

@@ -5097,15 +5097,16 @@ fun xaAirM4bOptLFnPre(fn0: Any?): Any? {
         }
         when {
             (xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != null -> {
-                return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(if (cyc != null) xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2)) else xaAirOptLO2Pre(f2)))
+                val f4 = xaAirOptLO2PostPre(xaAirOptLO2Pre(f2))
+                return xaAirOptLCseImm64Fn(if (cyc != null) xaAirOptLHoistImm64Fn(f4) else f4)
             }
             cyc != null -> {
-                return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+                return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
             }
             else -> {
                 val f2p = if (f2 == f00 && (pm and 40L) == 0L) f2 else xaAirOptLO2Pre(f2)
                 val f2b = if (f2p == f00 && (pm and 8L) == 0L) f2p else xaAirOptBwFn(f2p)
-                return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(f2b))
+                return xaAirOptLCseImm64Fn(xaAirOptLO2PostPre(f2b))
             }
         }
     }

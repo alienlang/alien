@@ -3578,7 +3578,7 @@ xav_a64_blk_reg_src(Imap, I, R, Rem, WantLbl) ->
                                 (Op =:= movz) andalso
                                 al_truthy(fixnump(xav_i2(Ins))) andalso
                                 al_truthy(fixnump(xav_i3(Ins)))) of
-                                true -> al_wrap((xav_i2(Ins) bsl (al_wrap((16 * xav_i3(Ins))) band 63)));
+                                true -> xav_a64_movw_k48(movz, xav_i2(Ins), xav_i3(Ins));
                                 false -> nil
                             end
                         end

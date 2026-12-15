@@ -4986,9 +4986,16 @@ def xa_air_r2_s3f_cinsts(insts: list[Any], i: int, n: int, b: int, is_lh, def_m,
                 al_num_eq(xa_list_len(das), 2))
             else None
         )
-        cv = (
+        cv0 = (
             xa_air_r2_s3f_cmp_var(op, as_, def_m, sw_m, m8_m)
             if ((bv is None) and (bv2 is None))
+            else None
+        )
+        cv = (
+            cv0
+            if ((not (cv0 is None)) and
+                ((not al_truthy(is_lh)) or
+                    al_truthy((lambda cdp: (pairp(cdp) and al_bool((not al_num_eq(head(cdp), b)))))(defb_m.get(cv0)))))
             else None
         )
         tv = (bv if (not (bv is None)) else (bv2 if (not (bv2 is None)) else cv))

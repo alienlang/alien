@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -479,6 +479,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] bool xav_a64_dead_spill_p(std::vector<AlVal> ins, std::vector<AlVal> st);
 [[nodiscard]] std::string xav_a64_unwind_deliver_err(auto tgt, std::vector<AlVal> st);
 [[nodiscard]] int64_t xav_a64_catch_unwind_len(std::vector<AlVal> imap, int64_t s, int64_t e);
+[[nodiscard]] XaiStrIntMap xav_a64_gc_inc_refs(std::vector<AlVal> refs, XaiStrIntMap pc);
 
 /// True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 /// `crec-m`).
@@ -2950,6 +2951,53 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// Exact signed 48-bit constant (`[-2^48, 2^48 - 1]`) written by `movz`/`movn` (`imm` in 0..65535, `hw` in 0..3),
+/// or nil when bits 48..63 are neither all-0 nor all-1 (preventing 61-bit `fxshl` wrap on `hw = 3`).
+[[nodiscard]] std::optional<int64_t> xav_a64_movw_k48(auto op, int64_t imm, int64_t hw) {
+  if (!((imm >= int64_t{0}) && (imm <= int64_t{65535}) && (hw >= int64_t{0}) && (hw <= int64_t{3}))) {
+    return std::nullopt;
+  } else {
+    const auto lo = xav_a64_movw_lo(op, imm, hw);
+    const auto hi = xav_a64_movw_hi(op, imm, hw);
+    if (hi == int64_t{0}) {
+      return lo;
+    } else if (hi == int64_t{65535}) {
+      return al_fx_sub(lo, int64_t{281474976710656LL});
+    } else {
+      return std::nullopt;
+    }
+  }
+}
+
+/// Exact signed 48-bit constant after `movk` (`imm` in 0..65535, `hw` in 0..3) onto prior `k48` value `old`, or nil
+/// when the resulting 64-bit word leaves `[-2^48, 2^48 - 1]` (preventing 61-bit `fxshl` wrap on `hw = 3`).
+[[nodiscard]] std::optional<int64_t> xav_a64_movk_k48(int64_t old, int64_t imm, int64_t hw) {
+  if (!(xav_a64_k48_p(old) &&
+    (imm >= int64_t{0}) &&
+    (imm <= int64_t{65535}) &&
+    (hw >= int64_t{0}) &&
+    (hw <= int64_t{3}))) {
+    return std::nullopt;
+  } else {
+    const auto lo0 = (old & int64_t{281474976710655LL});
+    if (hw <= int64_t{2}) {
+      const auto sh = al_fx_mul(hw, int64_t{16});
+      const auto lo = ((lo0 & (al_shl(int64_t{65535}, sh) ^ int64_t{281474976710655LL})) | al_shl(imm, sh));
+      if (old < int64_t{0}) {
+        return al_fx_sub(lo, int64_t{281474976710656LL});
+      } else {
+        return lo;
+      }
+    } else if (imm == int64_t{0}) {
+      return lo0;
+    } else if (imm == int64_t{65535}) {
+      return al_fx_sub(lo0, int64_t{281474976710656LL});
+    } else {
+      return std::nullopt;
+    }
+  }
+}
+
 /// True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
 /// tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
 // local
@@ -3098,6 +3146,339 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return "";
   } else {
     return al_cat(fn_name, "@", al_str(idx), ": raw-mv function tail-transfers to target ", al_str(tgt), " that does not return all required GPR lanes");
+  }
+}
+
+/// True when AIR-L operand `a` is a proven tagged fixnum for `l.select` (`(i 0)` or an SSA var already in `acc`).
+// local
+[[nodiscard]] bool xav_a64_gc_lsel_arm_fix_p(auto a, XaiStrSet acc) {
+  return ((al_is_pair(a) &&
+      al_equal(xav_air_id(al_head(a)), "i") &&
+      al_is_pair(al_tail(a)) &&
+      al_equal(al_nth(int64_t{1}, a), int64_t{0})) ||
+    al_truthy([&]() -> AlVal {
+      const auto sn = xav_air_id(a);
+      return (al_is_str(sn) && al_has(acc, sn));
+    }()));
+}
+
+/// True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums.
+[[nodiscard]] bool xav_a64_gc_lsel_fix_p(auto dst, auto rhs, XaiStrSet acc) {
+  return (al_is_pair(dst) &&
+    al_is_pair(al_tail(dst)) &&
+    al_equal(xav_air_id(al_nth(int64_t{1}, dst)), "val") &&
+    al_is_pair(rhs) &&
+    al_equal(xav_air_id(al_head(rhs)), "l.select") &&
+    (xav_list_len(rhs) == int64_t{4}) &&
+    xav_a64_gc_lsel_arm_fix_p(al_nth(int64_t{2}, rhs), acc) &&
+    xav_a64_gc_lsel_arm_fix_p(al_nth(int64_t{3}, rhs), acc));
+}
+
+/// True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause.
+// local
+[[nodiscard]] bool xav_a64_gc_any_handler_p(auto blks) {
+  if (!al_is_pair(blks)) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto b = al_head(blks);
+    const auto body = [&]() -> AlVal {
+      if (al_is_pair(b) &&
+        al_equal(xav_air_id(al_head(b)), "block") &&
+        (xav_list_len(b) >= int64_t{4})) {
+        return al_tail(al_tail(al_tail(b)));
+      } else {
+        return nullptr;
+      }
+    }();
+    return al_and(
+      al_is_pair(body),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_pair(al_head(body)),
+          [&]() -> AlVal {
+            return al_and(
+              al_equal(xav_air_id(al_head(al_head(body))), "attrs"),
+              [&]() -> AlVal {
+                return xav_a64_gc_attrs_has_p(al_tail(al_head(body)), "handler");
+              }
+            );
+          }
+        );
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xav_a64_gc_any_handler_p(al_tail(blks));
+  }
+}
+
+/// Build `(values entry-name bmap pred-cnt)` across AIR-L `blks` (counting incoming terminator/operand edges per block).
+// local
+[[nodiscard]] std::tuple<AlVal, AlMap, XaiStrIntMap> xav_a64_gc_entry_cfg(auto blks, auto entry, AlMap bm, XaiStrIntMap pc) {
+  if (!al_is_pair(blks)) {
+    return std::make_tuple(entry, bm, pc);
+  } else {
+    const auto b = al_head(blks);
+    if (al_is_pair(b) &&
+      al_equal(xav_air_id(al_head(b)), "block") &&
+      (xav_list_len(b) >= int64_t{4})) {
+      const auto bn = xav_air_id(al_nth(int64_t{1}, b));
+      const auto body = al_tail(al_tail(al_tail(b)));
+      const auto tm = xav_a64_gc_last_elem(body);
+      const auto pc1 = xav_a64_gc_inc_refs(xav_a64_gc_bparam_term_edges(tm), pc);
+      return xav_a64_gc_entry_cfg(
+        al_tail(blks),
+        al_if(al_is_null(entry), [&]() { return bn; }, [&]() { return entry; }),
+        al_if(al_is_str(bn), [&]() { return al_put(bm, bn, b); }, [&]() { return bm; }),
+        pc1
+      );
+    } else {
+      return xav_a64_gc_entry_cfg(al_tail(blks), entry, bm, pc);
+    }
+  }
+}
+
+/// Increment incoming-edge counts in `pc` for each `(bname . args)` edge in `refs`.
+// local
+[[nodiscard]] XaiStrIntMap xav_a64_gc_inc_refs(std::vector<AlVal> refs, XaiStrIntMap pc) {
+  if (al_list_empty(refs)) {
+    return pc;
+  } else {
+    const auto bn = al_head(al_head(refs));
+    return xav_a64_gc_inc_refs(
+      al_tail(refs),
+      al_if(al_is_str(bn), [&]() { return al_put(pc, bn, al_fx_add(al_map_get_or(pc, bn, int64_t{0}), int64_t{1})); }, [&]() { return pc; })
+    );
+  }
+}
+
+/// True when block `bn` in `bm` is a pure trap block with zero instructions before `(trap ...)`.
+// local
+[[nodiscard]] bool xav_a64_gc_pure_trap_p(AlMap bm, std::string bn) {
+  const auto b = al_map_get_or(bm, bn, nullptr);
+  if (!(al_is_pair(b) && (xav_list_len(b) >= int64_t{4}))) {
+    return false;
+  } else {
+    const auto body0 = al_tail(al_tail(al_tail(b)));
+    const auto body = [&]() -> AlVal {
+      if (al_is_pair(body0) &&
+        al_is_pair(al_head(body0)) &&
+        al_equal(xav_air_id(al_head(al_head(body0))), "attrs")) {
+        return al_tail(body0);
+      } else {
+        return body0;
+      }
+    }();
+    return (al_is_pair(body) &&
+      al_is_null(al_tail(body)) &&
+      al_is_pair(al_head(body)) &&
+      al_equal(xav_air_id(al_head(al_head(body))), "trap"));
+  }
+}
+
+/// True when block body `insts` (excluding its terminator) contains no calls or catch-enter ops.
+// local
+[[nodiscard]] bool xav_a64_gc_guard_body_pure_p(auto insts) {
+  if ((!al_is_pair(insts)) || al_is_null(al_tail(insts))) {
+    return true;
+  } else {
+    const auto it = al_head(insts);
+    const auto rhs = [&]() -> AlVal {
+      if (al_is_pair(it) &&
+        al_equal(xav_air_id(al_head(it)), "=") &&
+        (xav_list_len(it) >= int64_t{3})) {
+        return al_nth(int64_t{2}, it);
+      } else {
+        return it;
+      }
+    }();
+    const auto op = al_if(al_is_pair(rhs), [&]() { return xav_air_id(al_head(rhs)); }, [&]() { return ""; });
+    if (al_equal(op, "call") ||
+      al_equal(op, "call.u") ||
+      al_equal(op, "call.clo") ||
+      al_equal(op, "call.rt") ||
+      al_equal(op, "h.catch.enter") ||
+      al_equal(op, "l.catch.enter")) {
+      return false;
+    } else {
+      return xav_a64_gc_guard_body_pure_p(al_tail(insts));
+    }
+  }
+}
+
+/// Extract the plain block name of a zero-argument `br` target `ref` (`bname` or `(bname)`), else nil.
+// local
+[[nodiscard]] AlVal xav_a64_gc_plain_bref(auto ref) {
+  if (al_is_pair(ref)) {
+    if (al_is_null(al_tail(ref))) {
+      return xav_air_id(al_head(ref));
+    } else {
+      return nullptr;
+    }
+  } else {
+    return xav_air_id(ref);
+  }
+}
+
+/// Match `(= (cond-nm b1) (want-op (l.and (l.val.bits V) (i 7)) (i 0)))` in `defs`, returning SSA var `V` or nil.
+// local
+[[nodiscard]] AlVal xav_a64_gc_match_fix_guard(AlMap defs, std::string cond_nm, std::string want_op) {
+  const auto p1 = al_map_get_or(defs, cond_nm, nullptr);
+  if (!(al_is_pair(p1) &&
+    al_equal(xav_air_id(al_head(p1)), want_op) &&
+    (xav_list_len(p1) == int64_t{3}))) {
+    return nullptr;
+  } else {
+    const auto a1 = al_nth(int64_t{1}, p1);
+    const auto a2 = al_nth(int64_t{2}, p1);
+    const auto mnm = [&]() -> AlVal {
+      if (al_is_pair(a2) &&
+        al_equal(xav_air_id(al_head(a2)), "i") &&
+        al_equal(al_nth(int64_t{1}, a2), int64_t{0})) {
+        return xav_air_id(a1);
+      } else if (al_is_pair(a1) &&
+        al_equal(xav_air_id(al_head(a1)), "i") &&
+        al_equal(al_nth(int64_t{1}, a1), int64_t{0})) {
+        return xav_air_id(a2);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto p2 = al_if(al_is_str(mnm), [&]() { return al_map_get_or(defs, mnm, nullptr); }, [&]() { return nullptr; });
+    if (!(al_is_pair(p2) &&
+      al_equal(xav_air_id(al_head(p2)), "l.and") &&
+      (xav_list_len(p2) == int64_t{3}))) {
+      return nullptr;
+    } else {
+      const auto b1 = al_nth(int64_t{1}, p2);
+      const auto b2 = al_nth(int64_t{2}, p2);
+      const auto bnm = [&]() -> AlVal {
+        if (al_is_pair(b2) &&
+          al_equal(xav_air_id(al_head(b2)), "i") &&
+          al_equal(al_nth(int64_t{1}, b2), int64_t{7})) {
+          return xav_air_id(b1);
+        } else if (al_is_pair(b1) &&
+          al_equal(xav_air_id(al_head(b1)), "i") &&
+          al_equal(al_nth(int64_t{1}, b1), int64_t{7})) {
+          return xav_air_id(b2);
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto p3 = al_if(al_is_str(bnm), [&]() { return al_map_get_or(defs, bnm, nullptr); }, [&]() { return nullptr; });
+      if (al_is_pair(p3) &&
+        al_equal(xav_air_id(al_head(p3)), "l.val.bits") &&
+        (xav_list_len(p3) == int64_t{2})) {
+        return xav_air_id(al_nth(int64_t{1}, p3));
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
+/// Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`.
+// local
+[[nodiscard]] AlMap xav_a64_gc_blk_defs(auto insts, AlMap m) {
+  if ((!al_is_pair(insts)) || al_is_null(al_tail(insts))) {
+    return m;
+  } else {
+    const auto it = al_head(insts);
+    const auto m1 = [&]() -> AlVal {
+      if (al_is_pair(it) &&
+        al_equal(xav_air_id(al_head(it)), "=") &&
+        (xav_list_len(it) >= int64_t{3}) &&
+        al_is_pair(al_nth(int64_t{1}, it)) &&
+        (!(al_is_pair(al_head(al_nth(int64_t{1}, it)))))) {
+        const auto dnm = xav_air_id(al_head(al_nth(int64_t{1}, it)));
+        if (al_is_str(dnm)) {
+          return al_put(m, dnm, al_nth(int64_t{2}, it));
+        } else {
+          return m;
+        }
+      } else {
+        return m;
+      }
+    }();
+    return xav_a64_gc_blk_defs(al_tail(insts), m1);
+  }
+}
+
+/// Walk the straight-line single-predecessor entry trap-guard chain from `bn`, adding guarded fixnum vars to `acc`.
+// local
+[[nodiscard]] XaiStrSet xav_a64_gc_entry_guards_loop(AlMap bm, XaiStrIntMap pc, auto bn, XaiStrSet vis, int64_t fuel, XaiStrSet acc) {
+  if ((fuel <= int64_t{0}) || (!al_is_str(bn)) || al_has(vis, bn) || (!(al_has(bm, bn)))) {
+    return acc;
+  } else {
+    const auto b = al_get(bm, bn);
+    const auto body0 = al_tail(al_tail(al_tail(b)));
+    const auto body = [&]() -> AlVal {
+      if (al_is_pair(body0) &&
+        al_is_pair(al_head(body0)) &&
+        al_equal(xav_air_id(al_head(al_head(body0))), "attrs")) {
+        return al_tail(body0);
+      } else {
+        return body0;
+      }
+    }();
+    const auto tm = xav_a64_gc_last_elem(body);
+    if (!(xav_a64_gc_guard_body_pure_p(body) &&
+      al_is_pair(tm) &&
+      al_equal(xav_air_id(al_head(tm)), "br") &&
+      (xav_list_len(tm) == int64_t{4}))) {
+      return acc;
+    } else {
+      const auto cn = xav_air_id(al_nth(int64_t{1}, tm));
+      const auto t0 = xav_a64_gc_plain_bref(al_nth(int64_t{2}, tm));
+      const auto t1 = xav_a64_gc_plain_bref(al_nth(int64_t{3}, tm));
+      const auto tr0 = (al_is_str(t0) && xav_a64_gc_pure_trap_p(bm, t0));
+      const auto tr1 = (al_is_str(t1) && xav_a64_gc_pure_trap_p(bm, t1));
+      const auto defs = al_if((al_is_str(cn) && (al_truthy(tr0) || al_truthy(tr1))), [&]() { return xav_a64_gc_blk_defs(body, {}); }, [&]() { return AlMap{}; });
+      if (al_truthy(tr1) &&
+        (!al_truthy(tr0)) &&
+        al_is_str(t0) &&
+        (al_map_get_or(pc, t0, int64_t{0}) == int64_t{1})) {
+        const auto v = al_if(al_is_str(cn), [&]() { return xav_a64_gc_match_fix_guard(defs, cn, "l.eq"); }, [&]() { return nullptr; });
+        return xav_a64_gc_entry_guards_loop(
+          bm,
+          pc,
+          t0,
+          al_put(vis, bn, true),
+          al_fx_sub(fuel, int64_t{1}),
+          al_if(al_is_str(v), [&]() { return al_put(acc, v, true); }, [&]() { return acc; })
+        );
+      } else if (al_truthy(tr0) &&
+        (!al_truthy(tr1)) &&
+        al_is_str(t1) &&
+        (al_map_get_or(pc, t1, int64_t{0}) == int64_t{1})) {
+        const auto v = al_if(al_is_str(cn), [&]() { return xav_a64_gc_match_fix_guard(defs, cn, "l.ne"); }, [&]() { return nullptr; });
+        return xav_a64_gc_entry_guards_loop(
+          bm,
+          pc,
+          t1,
+          al_put(vis, bn, true),
+          al_fx_sub(fuel, int64_t{1}),
+          al_if(al_is_str(v), [&]() { return al_put(acc, v, true); }, [&]() { return acc; })
+        );
+      } else {
+        return acc;
+      }
+    }
+  }
+}
+
+/// Add entry-dominating fixnum trap-guard variables of AIR-L `blks` into `acc` (skipped when any `handler` block exists).
+[[nodiscard]] XaiStrSet xav_a64_gc_entry_fix_guards(auto blks, XaiStrSet acc) {
+  if ((!al_is_pair(blks)) || xav_a64_gc_any_handler_p(blks)) {
+    return acc;
+  } else {
+    const auto [entry, bm, pc] = xav_a64_gc_entry_cfg(blks, nullptr, {}, AlMap{});
+    if (al_is_str(entry) && (al_map_get_or(pc, entry, int64_t{0}) == int64_t{0})) {
+      return xav_a64_gc_entry_guards_loop(bm, pc, entry, AlMap{}, int64_t{16}, acc);
+    } else {
+      return acc;
+    }
   }
 }
 
