@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 189 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4331,9 +4331,226 @@ function xaAirOptLAfTryShl3(ins: unknown, op: unknown, d0: unknown, fdef: unknow
   }
 }
 
+/** Extract `(list var 'lo|'hi bound)` from a single-sided signed `i64` comparison against an imm32, else nil. */
+// local
+function xaAirOptLAfSbnd(cn: unknown, fdef: unknown, valtbl: unknown): unknown {
+  const di = (fdef.get(cn) ?? null);
+  const as = ((di === null) ? null : xaAirInstArgs(di));
+  if ((!(xaListLen(as) === 2n))) {
+    return null;
+  } else {
+    const op = al_str(xaAirInstOp(di));
+    const a0 = nth(0n, as);
+    const a1 = nth(1n, as);
+    const v0 = al_eq(xaAirVOpTag(a0), sym("var"));
+    const i1 = al_eq(xaAirVOpTag(a1), sym("imm-i"));
+    const i0 = al_eq(xaAirVOpTag(a0), sym("imm-i"));
+    const v1 = al_eq(xaAirVOpTag(a1), sym("var"));
+    const x = ((al_truthy(v0) && al_truthy(i1)) ? xaAirVOpArg1(a0) : ((al_truthy(i0) && al_truthy(v1)) ? xaAirVOpArg1(a1) : null));
+    const k = ((al_truthy(v0) && al_truthy(i1)) ? xaAirVOpArg1(a1) : ((al_truthy(i0) && al_truthy(v1)) ? xaAirVOpArg1(a0) : null));
+    const nop = (
+      al_truthy(v0)
+        ? op
+        : (al_equal(op, "l.ge") ? "l.le" : (al_equal(op, "l.gt") ? "l.lt" : (al_equal(op, "l.le") ? "l.ge" : (al_equal(op, "l.lt") ? "l.gt" : ""))))
+    );
+    if (((x === null) ||
+      (!numberp(k)) ||
+      f64p(k) ||
+      (!al_truthy(xaAirOptKbImm32P(k))) ||
+      (!(al_equal(al_str(xaAirVOpType([sym("var"), x], valtbl)), "i64"))))) {
+      return null;
+    } else {
+      if (al_equal(nop, "l.ge")) {
+        return [x, sym("lo"), k];
+      } else if ((al_equal(nop, "l.gt") && (k < 2147483647n))) {
+        return [x, sym("lo"), (k + 1n)];
+      } else if (al_equal(nop, "l.le")) {
+        return [x, sym("hi"), k];
+      } else if ((al_equal(nop, "l.lt") && (k > -2147483648n))) {
+        return [x, sym("hi"), (k - 1n)];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when `op` is a `var` defined as `(h.const nil)` (or `'sym` `"t"` when `want-t` is true). */
+// local
+function xaAirOptLAfHconstP(op: unknown, fdef: unknown, wantT: unknown): unknown {
+  const di = (al_eq(xaAirVOpTag(op), sym("var")) ? (fdef.get(xaAirVOpArg1(op)) ?? null) : null);
+  const as = (((!(di === null)) && al_equal(al_str(xaAirInstOp(di)), "h.const")) ? xaAirInstArgs(di) : null);
+  return (
+    (xaListLen(as) === 1n)
+      ? (
+        al_truthy(wantT)
+          ? (al_eq(xaAirVOpTag(head(as)), sym("imm-sym")) && al_equal(al_str(xaAirVOpArg1(head(as))), "t"))
+          : al_eq(xaAirVOpTag(head(as)), sym("imm-nil"))
+      )
+      : null
+  );
+}
+
+/** Fold `(l.eq|l.ne (l.val.bits (l.select (l.ule d w) (h.const t) (h.const nil))) (i 7))` -> `(l.ugt|l.ule d w)`. */
+// local
+function xaAirOptLAfTryNilSel(ins: unknown, op: unknown, d0: unknown, fdef: unknown, k: unknown, used: unknown): unknown {
+  const as = xaAirInstArgs(ins);
+  if ((!(al_equal(al_str(xaAirVParamType(d0)), "b1") &&
+    (xaListLen(as) === 2n) &&
+    al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+    al_equal(nth(1n, as), [sym("imm-i"), 7n])))) {
+    return null;
+  } else {
+    const bi = (fdef.get(xaAirVOpArg1(nth(0n, as))) ?? null);
+    const bas = (
+      ((!(bi === null)) && al_equal(al_str(xaAirInstOp(bi)), "l.val.bits"))
+        ? xaAirInstArgs(bi)
+        : null
+    );
+    const si = (
+      ((xaListLen(bas) === 1n) && al_eq(xaAirVOpTag(head(bas)), sym("var")))
+        ? (fdef.get(xaAirVOpArg1(head(bas))) ?? null)
+        : null
+    );
+    const sas = (((!(si === null)) && al_equal(al_str(xaAirInstOp(si)), "l.select")) ? xaAirInstArgs(si) : null);
+    const ci = (
+      ((xaListLen(sas) === 3n) &&
+        al_eq(xaAirVOpTag(nth(0n, sas)), sym("var")) &&
+        al_truthy(xaAirOptLAfHconstP(nth(1n, sas), fdef, true)) &&
+        al_truthy(xaAirOptLAfHconstP(nth(2n, sas), fdef, null)))
+        ? (fdef.get(xaAirVOpArg1(nth(0n, sas))) ?? null)
+        : null
+    );
+    if (((!(ci === null)) &&
+      al_equal(al_str(xaAirInstOp(ci)), "l.ule") &&
+      (xaListLen(xaAirInstArgs(ci)) === 2n))) {
+      return [
+        [
+          xaAirMkInst(
+            [d0],
+            (al_equal(op, "l.eq") ? "l.ugt" : "l.ule"),
+            xaAirInstArgs(ci),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          )
+        ],
+        k,
+        used
+      ];
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Fold nested signed-range select `(l.select c1 (l.select c2 t f) f)` where `c1`/`c2` bound the same `i64` var
+ * to `[lo, hi]` (`0 <= hi - lo <= 2^31 - 1`) into `(l.select (l.ule (l.sub x lo) (- hi lo)) t f)`.
+ */
+// local
+function xaAirOptLAfTryRngSel(ins: unknown, d0: unknown, bdef: unknown, fdef: unknown, valtbl: unknown, k: unknown, used: unknown): unknown {
+  const as = xaAirInstArgs(ins);
+  const si = (
+    ((xaListLen(as) === 3n) &&
+      al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(1n, as)), sym("var")))
+      ? (bdef.get(xaAirVOpArg1(nth(1n, as))) ?? null)
+      : null
+  );
+  const sas = (((!(si === null)) && al_equal(al_str(xaAirInstOp(si)), "l.select")) ? xaAirInstArgs(si) : null);
+  if ((!((xaListLen(sas) === 3n) &&
+    al_eq(xaAirVOpTag(nth(0n, sas)), sym("var")) &&
+    (al_equal(nth(2n, sas), nth(2n, as)) ||
+      (al_truthy(xaAirOptLAfHconstP(nth(2n, sas), fdef, null)) &&
+        al_truthy(xaAirOptLAfHconstP(nth(2n, as), fdef, null))))))) {
+    return null;
+  } else {
+    const b1 = xaAirOptLAfSbnd(xaAirVOpArg1(nth(0n, as)), fdef, valtbl);
+    const b2 = xaAirOptLAfSbnd(xaAirVOpArg1(nth(0n, sas)), fdef, valtbl);
+    if (((b1 === null) ||
+      (b2 === null) ||
+      (!(al_equal(nth(0n, b1), nth(0n, b2)))) ||
+      al_eq(nth(1n, b1), nth(1n, b2)))) {
+      return null;
+    } else {
+      const x = nth(0n, b1);
+      const lo = (al_eq(nth(1n, b1), sym("lo")) ? nth(2n, b1) : nth(2n, b2));
+      const hi = (al_eq(nth(1n, b1), sym("hi")) ? nth(2n, b1) : nth(2n, b2));
+      const w = (hi - lo);
+      if (((w < 0n) || (w > 2147483647n))) {
+        return null;
+      } else {
+        const xi = (fdef.get(x) ?? null);
+        const xas = (((!(xi === null)) && al_equal(al_str(xaAirInstOp(xi)), "l.shl")) ? xaAirInstArgs(xi) : null);
+        const unwU = (
+          ((xaListLen(xas) === 2n) &&
+            al_eq(xaAirVOpTag(nth(0n, xas)), sym("var")) &&
+            al_equal(nth(1n, xas), [sym("imm-i"), 3n]) &&
+            (al_mod(lo, 8n) === 0n) &&
+            (al_mod(hi, 8n) === 0n))
+            ? (() => {
+              const un = xaAirVOpArg1(nth(0n, xas));
+              const ui = (fdef.get(un) ?? null);
+              const uop = ((ui === null) ? "" : al_str(xaAirInstOp(ui)));
+              const uas = ((ui === null) ? null : xaAirInstArgs(ui));
+              if (((al_equal(uop, "l.zext") || al_equal(uop, "l.sext")) &&
+                (xaListLen(uas) === 2n) &&
+                al_equal(al_str(xaAirVValType(un, valtbl)), "i64") &&
+                (xaAirOptKbWidth(xaAirVOpType(nth(1n, uas), valtbl)) > 0n))) {
+                return un;
+              } else {
+                return null;
+              }
+            })()
+            : null
+        );
+        const ux = ((unwU === null) ? x : unwU);
+        const ulo = ((unwU === null) ? lo : al_div(lo, 8n));
+        const uw = ((unwU === null) ? w : al_div(w, 8n));
+        const src = xaAirInstSrc(ins);
+        const rsub = (
+          (ulo === 0n)
+            ? [ux, k, used, null]
+            : (() => {
+              const f0 = xaAirOptLAfFresh("_af_", k, valtbl, used);
+              const isub = xaAirMkInst(
+                [[nth(0n, f0), "i64"]],
+                "l.sub",
+                [[sym("var"), ux], [sym("imm-i"), ulo]],
+                null,
+                src,
+                null
+              );
+              return [nth(0n, f0), nth(1n, f0), nth(2n, f0), [isub]];
+            })()
+        );
+        const fc = xaAirOptLAfFresh("_af_", nth(1n, rsub), valtbl, nth(2n, rsub));
+        const ic = xaAirMkInst(
+          [[nth(0n, fc), "b1"]],
+          "l.ule",
+          [[sym("var"), nth(0n, rsub)], [sym("imm-i"), uw]],
+          null,
+          src,
+          null
+        );
+        const isel = xaAirMkInst(
+          [d0],
+          "l.select",
+          [[sym("var"), nth(0n, fc)], nth(1n, sas), nth(2n, as)],
+          xaAirInstFacts(ins),
+          src,
+          xaAirInstAttrs(ins)
+        );
+        return [cons(isel, cons(ic, nth(3n, rsub))), nth(1n, fc), nth(2n, fc)];
+      }
+    }
+  }
+}
+
 /**
  * Rewrite instructions `i..n-1` of one block with 4A.1 (OR-mask), 4A.2 (shifted bit cmp), 4A.4 (bool select),
- * B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
+ * signed-range select fusion, B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
  */
 // local
 function xaAirOptLAfRwInsts(insts: unknown, i: unknown, n: unknown, bdef: unknown, fdef: unknown, inner: unknown, valtbl: unknown, k: unknown, used: unknown, acc: unknown, chg: unknown): unknown {
@@ -4348,10 +4565,16 @@ function xaAirOptLAfRwInsts(insts: unknown, i: unknown, n: unknown, bdef: unknow
     const op = (stringp(op0) ? op0 : al_str(op0));
     const rw = ((!al_truthy(one)) ? xaAirOptLAfTryConstOvf(ins, op, dsts, k, used) : (al_equal(op, "l.or") ? xaAirOptLAfTryOrMask(ins, d0, fdef, valtbl, k, used) : ((al_equal(op, "l.eq") || al_equal(op, "l.ne")) ? al_or(
       xaAirOptLAfTryShbit(ins, op, d0, fdef, valtbl, k, used),
-      () => xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+      () => al_or(
+        xaAirOptLAfTryNilSel(ins, op, d0, fdef, k, used),
+        () => xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+      )
     ) : (al_equal(op, "l.select") ? al_or(
       xaAirOptLAfTryBoolSel(ins, d0, bdef, fdef, inner, valtbl, k, used),
-      () => xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+      () => al_or(
+        xaAirOptLAfTryRngSel(ins, d0, bdef, fdef, valtbl, k, used),
+        () => xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+      )
     ) : ((al_equal(op, "l.add") ||
       al_equal(op, "l.sub") ||
       al_equal(op, "l.sar") ||

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 211 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6395,6 +6395,246 @@ pub fn xa_air_opt_lv_match_beq_sel(lp: Val, iv: Val, fx: Val, tblk: Val, tterm: 
         } else {
             None
         }
+    }
+}
+
+/// True when `op` is a `var` with destination type `"i64"`.
+// local
+fn xa_air_opt_lv_i64_p(op: Val, fx: Val) -> Val {
+    if al_truthy(&(xa_air_opt_licm_var_p(op))) {
+        ((xa_air_opt_licm_type_of(nth(1, op), fx[2])).to_string() == "i64")
+    } else {
+        None
+    }
+}
+
+/// Match unit-stride `(l.zext i64 (l.loadx i8 base i 1 11))` (or `i64` tagged `shl 3`), returning `'self` if `base == dstop` or `base`.
+// local
+fn xa_air_opt_lv_u8_sel_base(a: Val, tag_p: Val, dstop: Val, lp: Val, iv: Val, fx: Val) -> Val {
+    let z = (if (!al_truthy(&(tag_p))) { a } else { (if (al_truthy(&(xa_air_opt_lv_i64_p(a, fx))) &&
+        (xa_air_opt_loop_def_op(a, fx) == "l.shl") &&
+        (xa_air_opt_loop_imm(nth(1, xa_air_opt_loop_def_args(a, fx))) == 3)) { nth(0, xa_air_opt_loop_def_args(a, fx)) } else { None }) });
+    let za = if (al_truthy(&(xa_air_opt_lv_i64_p(z, fx))) && (xa_air_opt_loop_def_op(z, fx) == "l.zext")) {
+        xa_air_opt_loop_def_args(z, fx)
+    } else {
+        None
+    };
+    let ld = (if (pairp(za) && (xa_list_len(za) == 2)) { nth(1, za) } else { None });
+    let la = if ((!ld.is_none()) && (xa_air_opt_loop_def_op(ld, fx) == "l.loadx")) {
+        xa_air_opt_loop_def_args(ld, fx)
+    } else {
+        None
+    };
+    if ((xa_list_len(la) == 5) &&
+        pairp(nth(0, la)) &&
+        al_eq(head(nth(0, la)), sym("imm-type")) &&
+        ((nth(1, nth(0, la))).to_string() == "i8") &&
+        (xa_air_opt_loop_imm(nth(4, la)) == 11) &&
+        al_truthy(&(xa_air_opt_lv_idx_ok_p(nth(2, la), xa_air_opt_loop_imm(nth(3, la)), 1, iv, fx))) &&
+        al_truthy(&(xa_air_opt_licm_var_p(nth(1, la)))) &&
+        al_truthy(&(xa_air_opt_loop_kind_p(xa_air_opt_licm_facts_of(nth(1, nth(1, la)), fx[2]), "u8-vec")))) {
+        if (nth(1, la) == dstop) {
+            sym("self")
+        } else if al_truthy(&(xa_air_opt_loop_inv_p(nth(1, la), lp, fx))) {
+            nth(1, la)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Extract signed constant offset `d` when `i64` `op` is `(l.add c (i d))`, `(l.add (i d) c)` or `(l.sub c (i -d))`, else nil.
+// local
+fn xa_air_opt_lv_u8_addk(op: Val, c: Val, tag_p: Val, fx: Val) -> Val {
+    let dop = (if al_truthy(&(xa_air_opt_lv_i64_p(op, fx))) { xa_air_opt_loop_def_op(op, fx) } else { "" });
+    let das = xa_air_opt_loop_def_args(op, fx);
+    if (!(xa_list_len(das) == 2)) {
+        None
+    } else {
+        let d0 = (if ((dop == "l.add") && (nth(0, das) == c)) { xa_air_opt_loop_imm(nth(1, das)) } else { (if ((dop == "l.add") && (nth(1, das) == c)) { xa_air_opt_loop_imm(nth(0, das)) } else { (if ((dop == "l.sub") && (nth(0, das) == c) && numberp(xa_air_opt_loop_imm(nth(1, das)))) { (0 - xa_air_opt_loop_imm(nth(1, das))) } else { None }) }) });
+        if (d0.is_none() || (!numberp(d0))) {
+            None
+        } else if (!al_truthy(&(tag_p))) {
+            d0
+        } else if (al_mod(d0, 8) == 0) {
+            al_div(d0, 8)
+        } else {
+            None
+        }
+    }
+}
+
+/// Matches `u8-vec` saturating add `min(c + k, 255)` (`('u8-sat src k)`) or shifted-range add `(A <= c <= B) ? c + D : c`
+/// (`('u8-rng src bias lim delta)`), supporting both `src != dst` and in-place `src == dst` (`'self`).
+pub fn xa_air_opt_lv_match_u8_sel(val: Val, dstop: Val, lp: Val, iv: Val, fx: Val) -> Val {
+    let v1 = xa_air_opt_lv_follow_1pred(val, lp, fx);
+    let tr_p = (xa_air_opt_loop_def_op(v1, fx) == "l.trunc");
+    let ta = (if al_truthy(&(tr_p)) { nth(1, xa_air_opt_loop_def_args(v1, fx)) } else { None });
+    let tag_p = if al_truthy(&(tr_p)) {
+        if al_truthy(&(xa_air_opt_lv_i64_p(ta, fx))) {
+            (
+                (xa_air_opt_loop_def_op(ta, fx) == "l.sar") &&
+                (nth(1, xa_air_opt_loop_def_args(ta, fx)) == vec![sym("imm-i"), 3])
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let v0 = (if (!al_truthy(&(tr_p))) { None } else { (if al_truthy(&(tag_p)) { nth(0, xa_air_opt_loop_def_args(ta, fx)) } else { ta }) });
+    let sa = if (al_truthy(&(xa_air_opt_lv_i64_p(v0, fx))) && (xa_air_opt_loop_def_op(v0, fx) == "l.select")) {
+        xa_air_opt_loop_def_args(v0, fx)
+    } else {
+        None
+    };
+    if (!(xa_list_len(sa) == 3)) {
+        None
+    } else {
+        let cop = xa_air_opt_loop_def_op(nth(0, sa), fx);
+        let cas = xa_air_opt_loop_def_args(nth(0, sa), fx);
+        let top = nth(1, sa);
+        let fop = nth(2, sa);
+        let k255 = (if al_truthy(&(tag_p)) { 2040 } else { 255 });
+        if (!(xa_list_len(cas) == 2)) {
+            None
+        } else {
+            let a0 = nth(0, cas);
+            let a1 = nth(1, cas);
+            let i1 = xa_air_opt_loop_imm(a1);
+            let i0 = xa_air_opt_loop_imm(a0);
+            let cx = (if numberp(i1) { a0 } else { (if numberp(i0) { a1 } else { None }) });
+            let ck0 = (if numberp(i1) { i1 } else { (if numberp(i0) { i0 } else { None }) });
+            let ncop = if numberp(i1) {
+                cop
+            } else {
+                (if (cop == "l.lt") { "l.gt" } else { (if (cop == "l.gt") { "l.lt" } else { (if (cop == "l.le") { "l.ge" } else { (if (cop == "l.ge") { "l.le" } else { "" }) }) }) })
+            };
+            let ck = if (ck0.is_none() || (!al_truthy(&(tag_p)))) {
+                ck0
+            } else {
+                (if (al_mod(ck0, 8) == 0) { al_div(ck0, 8) } else { None })
+            };
+            if ((!cx.is_none()) &&
+                numberp(ck) &&
+                ((((ncop == "l.lt") || (ncop == "l.le")) && (xa_air_opt_loop_imm(fop) == k255)) ||
+                    (((ncop == "l.ge") || (ncop == "l.gt")) && (xa_air_opt_loop_imm(top) == k255)))) {
+                let dk = xa_air_opt_lv_u8_addk((if ((ncop == "l.lt") || (ncop == "l.le")) { top } else { fop }), cx, tag_p, fx);
+                let thr = (if ((ncop == "l.lt") || (ncop == "l.ge")) { ck } else { (ck + 1) });
+                let base = if (numberp(dk) && (dk >= 1) && (dk <= 254) && (thr == (256 - dk))) {
+                    xa_air_opt_lv_u8_sel_base(cx, tag_p, dstop, lp, iv, fx)
+                } else {
+                    None
+                };
+                if base.is_none() {
+                    None
+                } else {
+                    vec![sym("u8-sat"), base, dk]
+                }
+            } else if ((!al_truthy(&(tag_p))) &&
+                numberp(i1) &&
+                ((cop == "l.ule") || (cop == "l.ult")) &&
+                al_truthy(&(xa_air_opt_lv_i64_p(a0, fx))) &&
+                (xa_air_opt_loop_def_op(a0, fx) == "l.sub")) {
+                let das = xa_air_opt_loop_def_args(a0, fx);
+                let bx = (if (xa_list_len(das) == 2) { nth(0, das) } else { None });
+                let lo = (if (xa_list_len(das) == 2) { xa_air_opt_loop_imm(nth(1, das)) } else { None });
+                let w = (if (cop == "l.ule") { i1 } else { (i1 - 1) });
+                let dk = if ((!bx.is_none()) && numberp(lo) && (fop == bx)) {
+                    xa_air_opt_lv_u8_addk(top, bx, None, fx)
+                } else {
+                    None
+                };
+                let base = if (numberp(dk) &&
+                        (lo >= 0) &&
+                        (lo <= 255) &&
+                        (w >= 0) &&
+                        (w <= 127) &&
+                        ((lo + w) <= 255) &&
+                        ((lo + dk) >= 0) &&
+                        ((lo + dk) <= 255) &&
+                        (((lo + w) + dk) >= 0) &&
+                        (((lo + w) + dk) <= 255)) {
+                    xa_air_opt_lv_u8_sel_base(bx, None, dstop, lp, iv, fx)
+                } else {
+                    None
+                };
+                if base.is_none() {
+                    None
+                } else {
+                    vec![sym("u8-rng"), base, (al_wrap((128 - lo)) & 255), (al_wrap((w - 127)) & 255), (dk & 255)]
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Materialize and broadcast a list of byte constants `ks` at `(vec i8 16)` in the preheader: `(list vscs conds ms)`.
+pub fn xa_air_opt_lv_u8_bcast_ks(ks: Val, vty: Val, conds: Val, ms: Val, fx: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        vec![reverse(acc), conds, ms]
+    } else {
+        let kv = xa_air_opt_loop_emit(
+            ms,
+            "lv_uk",
+            "i64",
+            "l.add",
+            vec![vec![sym("imm-i"), head(ks)], vec![sym("imm-i"), 0]],
+            fx
+        );
+        let vb = xa_air_opt_loop_emit(
+            tail(kv),
+            "lv_uv",
+            vty,
+            "v.broadcast",
+            vec![vec![sym("imm-type"), vty], head(kv)],
+            fx
+        );
+        xa_air_opt_lv_u8_bcast_ks(tail(ks), vty, conds, tail(vb), fx, cons(head(vb), acc))
+    }
+}
+
+/// Preheader broadcasts for `'u8-sat` and `'u8-rng` map expressions.
+pub fn xa_air_opt_lv_u8_sel_prep(expr: Val, vty: Val, conds: Val, ms: Val, fx: Val) -> Val {
+    xa_air_opt_lv_u8_bcast_ks(if al_eq(head(expr), sym("u8-sat")) {
+        {
+            let k = nth(2, expr);
+            if (k == 1) {
+                vec![1, 255]
+            } else {
+                vec![k, 128, (al_wrap((126 - k)) & 255)]
+            }
+        }
+    } else {
+        vec![nth(2, expr), nth(3, expr), nth(4, expr)]
+    }, vty, conds, ms, fx, None)
+}
+
+/// Emit 16-byte SIMD body computation for `'u8-sat` or `'u8-rng`, returning `(list res-var nil nil ms)`.
+pub fn xa_air_opt_lv_u8_sel_body(expr: Val, mdst: Val, msrcs: Val, vsc: Val, off: Val, vty: Val, ms: Val, fx: Val) -> Val {
+    let lbase = (if al_eq(nth(1, expr), sym("self")) { mdst } else { nth(0, msrcs) });
+    let ld = xa_air_opt_loop_emit(ms, "lv_la", vty, "v.load", vec![vec![sym("imm-type"), vty], lbase, off], fx);
+    if (al_eq(head(expr), sym("u8-sat")) && (nth(2, expr) == 1)) {
+        let eq = xa_air_opt_loop_emit(tail(ld), "lv_eq", vty, "v.cmpeq", vec![head(ld), nth(1, vsc)], fx);
+        let inc = xa_air_opt_loop_emit(tail(eq), "lv_in", vty, "v.add", vec![head(ld), nth(0, vsc)], fx);
+        let res = xa_air_opt_loop_emit(tail(inc), "lv_vr", vty, "v.or", vec![head(inc), head(eq)], fx);
+        vec![head(res), None, None, tail(res)]
+    } else if al_eq(head(expr), sym("u8-sat")) {
+        let sh = xa_air_opt_loop_emit(tail(ld), "lv_sh", vty, "v.add", vec![head(ld), nth(1, vsc)], fx);
+        let gt = xa_air_opt_loop_emit(tail(sh), "lv_gt", vty, "v.cmpgt", vec![head(sh), nth(2, vsc)], fx);
+        let inc = xa_air_opt_loop_emit(tail(gt), "lv_in", vty, "v.add", vec![head(ld), nth(0, vsc)], fx);
+        let res = xa_air_opt_loop_emit(tail(inc), "lv_vr", vty, "v.or", vec![head(inc), head(gt)], fx);
+        vec![head(res), None, None, tail(res)]
+    } else {
+        let sh = xa_air_opt_loop_emit(tail(ld), "lv_sh", vty, "v.add", vec![head(ld), nth(0, vsc)], fx);
+        let gt = xa_air_opt_loop_emit(tail(sh), "lv_gt", vty, "v.cmpgt", vec![nth(1, vsc), head(sh)], fx);
+        let an = xa_air_opt_loop_emit(tail(gt), "lv_an", vty, "v.and", vec![head(gt), nth(2, vsc)], fx);
+        let res = xa_air_opt_loop_emit(tail(an), "lv_vr", vty, "v.add", vec![head(ld), head(an)], fx);
+        vec![head(res), None, None, tail(res)]
     }
 }
 

@@ -4446,7 +4446,17 @@ def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
             q15 = xa_air_opt_r1_sink_br_fn(q14)
             q16 = (q15 if (al_eq(q15, q6) and al_num_eq((qm & 16), 0)) else xa_air_opt_r1_load2_win_fn(q15))
             q17 = (q16 if (al_eq(q15, q14) and al_eq(q16, q15)) else xa_air_opt_r1_sink_br_fn(q16))
-            q18 = xa_air_opt_r1_sink_cold_fn(q17)
+            q17b = (
+                lambda fa:
+                    (
+                        q17
+                        if ((not al_truthy(cyc)) or
+                            al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) or
+                            al_truthy(xa_air_v_has_attr_p(fa, "opt-size")))
+                        else xa_air_opt_l_hoist_imm64_fn(q17)
+                    )
+            )(xa_air_fn_attrs(q17))
+            q18 = xa_air_opt_r1_sink_cold_fn(q17b)
             if (xa_air_wproof_calls_of(q18) is None):
                 return q18
             else:

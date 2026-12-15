@@ -4166,13 +4166,16 @@ def xa_be_x64_pp_raw_loop(xs, lt_m, align32_p, single_ret_p, acc):
             al_truthy((
                 lambda pop:
                     (
-                        al_bool(al_num_eq(pop, 7)) or
-                        (al_bool(al_num_eq(pop, 8)) or (al_bool(al_num_eq(pop, 21)) or al_bool(al_num_eq(pop, 75))))
+                        al_bool(al_num_eq(pop, 5)) or
+                        (
+                            al_bool(al_num_eq(pop, 7)) or
+                            (al_bool(al_num_eq(pop, 8)) or (al_bool(al_num_eq(pop, 21)) or al_bool(al_num_eq(pop, 75))))
+                        )
                     )
             )(head(head(acc)))) and
             pairp(r1) and
             al_num_eq(head(head(r1)), 0) and
-            al_truthy(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 42))):
+            al_truthy(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 48))):
             return xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons([191], acc))
         elif (al_num_eq(op, 3) and
             al_num_eq(nth(1, ins), 5) and

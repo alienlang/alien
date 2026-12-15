@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3796,8 +3796,238 @@ def xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used):
     else:
         return None
 
+# Extract `(list var 'lo|'hi bound)` from a single-sided signed `i64` comparison against an imm32, else nil.
+# local
+def xa_air_opt_l_af_sbnd(cn, fdef, valtbl):
+    di = fdef.get(cn)
+    as_ = (None if (di is None) else xa_air_inst_args(di))
+    if (not al_num_eq(xa_list_len(as_), 2)):
+        return None
+    else:
+        op = str(xa_air_inst_op(di))
+        a0 = nth(0, as_)
+        a1 = nth(1, as_)
+        v0 = al_eq(xa_air_v_op_tag(a0), sym("var"))
+        i1 = al_eq(xa_air_v_op_tag(a1), sym("imm-i"))
+        i0 = al_eq(xa_air_v_op_tag(a0), sym("imm-i"))
+        v1 = al_eq(xa_air_v_op_tag(a1), sym("var"))
+        x = (xa_air_v_op_arg1(a0) if (al_truthy(v0) and al_truthy(i1)) else (xa_air_v_op_arg1(a1) if (al_truthy(i0) and al_truthy(v1)) else None))
+        k = (xa_air_v_op_arg1(a1) if (al_truthy(v0) and al_truthy(i1)) else (xa_air_v_op_arg1(a0) if (al_truthy(i0) and al_truthy(v1)) else None))
+        nop = (
+            op
+            if al_truthy(v0)
+            else ("l.le" if al_equal(op, "l.ge") else ("l.lt" if al_equal(op, "l.gt") else ("l.ge" if al_equal(op, "l.le") else ("l.gt" if al_equal(op, "l.lt") else ""))))
+        )
+        if ((x is None) or
+            (not numberp(k)) or
+            f64p(k) or
+            (not al_truthy(xa_air_opt_kb_imm32_p(k))) or
+            (not al_equal(str(xa_air_v_op_type([sym("var"), x], valtbl)), "i64"))):
+            return None
+        else:
+            if al_equal(nop, "l.ge"):
+                return [x, sym("lo"), k]
+            elif (al_equal(nop, "l.gt") and (k < 2147483647)):
+                return [x, sym("lo"), (k + 1)]
+            elif al_equal(nop, "l.le"):
+                return [x, sym("hi"), k]
+            elif (al_equal(nop, "l.lt") and (k > -2147483648)):
+                return [x, sym("hi"), (k - 1)]
+            else:
+                return None
+
+# True when `op` is a `var` defined as `(h.const nil)` (or `'sym` `"t"` when `want-t` is true).
+# local
+def xa_air_opt_l_af_hconst_p(op, fdef, want_t):
+    di = (fdef.get(xa_air_v_op_arg1(op)) if al_eq(xa_air_v_op_tag(op), sym("var")) else None)
+    as_ = (
+        xa_air_inst_args(di)
+        if ((not (di is None)) and al_equal(str(xa_air_inst_op(di)), "h.const"))
+        else None
+    )
+    return (
+        (
+            (
+                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) and
+                al_equal(str(xa_air_v_op_arg1(head(as_))), "t")
+            )
+            if al_truthy(want_t)
+            else al_eq(xa_air_v_op_tag(head(as_)), sym("imm-nil"))
+        )
+        if al_num_eq(xa_list_len(as_), 1)
+        else None
+    )
+
+# Fold `(l.eq|l.ne (l.val.bits (l.select (l.ule d w) (h.const t) (h.const nil))) (i 7))` -> `(l.ugt|l.ule d w)`.
+# local
+def xa_air_opt_l_af_try_nil_sel(ins, op, d0, fdef, k, used):
+    as_ = xa_air_inst_args(ins)
+    if (not (al_equal(str(xa_air_v_param_type(d0)), "b1") and
+        al_num_eq(xa_list_len(as_), 2) and
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+        al_equal(nth(1, as_), [sym("imm-i"), 7]))):
+        return None
+    else:
+        bi = fdef.get(xa_air_v_op_arg1(nth(0, as_)))
+        bas = (
+            xa_air_inst_args(bi)
+            if ((not (bi is None)) and al_equal(str(xa_air_inst_op(bi)), "l.val.bits"))
+            else None
+        )
+        si = (
+            fdef.get(xa_air_v_op_arg1(head(bas)))
+            if (al_num_eq(xa_list_len(bas), 1) and al_eq(xa_air_v_op_tag(head(bas)), sym("var")))
+            else None
+        )
+        sas = (
+            xa_air_inst_args(si)
+            if ((not (si is None)) and al_equal(str(xa_air_inst_op(si)), "l.select"))
+            else None
+        )
+        ci = (
+            fdef.get(xa_air_v_op_arg1(nth(0, sas)))
+            if (al_num_eq(xa_list_len(sas), 3) and
+                al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) and
+                al_truthy(xa_air_opt_l_af_hconst_p(nth(1, sas), fdef, True)) and
+                al_truthy(xa_air_opt_l_af_hconst_p(nth(2, sas), fdef, None)))
+            else None
+        )
+        if ((not (ci is None)) and
+            al_equal(str(xa_air_inst_op(ci)), "l.ule") and
+            al_num_eq(xa_list_len(xa_air_inst_args(ci)), 2)):
+            return [
+                [
+                    xa_air_mk_inst(
+                        [d0],
+                        ("l.ugt" if al_equal(op, "l.eq") else "l.ule"),
+                        xa_air_inst_args(ci),
+                        xa_air_inst_facts(ins),
+                        xa_air_inst_src(ins),
+                        xa_air_inst_attrs(ins)
+                    )
+                ],
+                k,
+                used
+            ]
+        else:
+            return None
+
+# Fold nested signed-range select `(l.select c1 (l.select c2 t f) f)` where `c1`/`c2` bound the same `i64` var
+# to `[lo, hi]` (`0 <= hi - lo <= 2^31 - 1`) into `(l.select (l.ule (l.sub x lo) (- hi lo)) t f)`.
+# local
+def xa_air_opt_l_af_try_rng_sel(ins, d0, bdef, fdef, valtbl, k, used):
+    as_ = xa_air_inst_args(ins)
+    si = (
+        bdef.get(xa_air_v_op_arg1(nth(1, as_)))
+        if (al_num_eq(xa_list_len(as_), 3) and
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")))
+        else None
+    )
+    sas = (
+        xa_air_inst_args(si)
+        if ((not (si is None)) and al_equal(str(xa_air_inst_op(si)), "l.select"))
+        else None
+    )
+    if (not (al_num_eq(xa_list_len(sas), 3) and
+        al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) and
+        (al_equal(nth(2, sas), nth(2, as_)) or
+            (al_truthy(xa_air_opt_l_af_hconst_p(nth(2, sas), fdef, None)) and
+                al_truthy(xa_air_opt_l_af_hconst_p(nth(2, as_), fdef, None)))))):
+        return None
+    else:
+        b1 = xa_air_opt_l_af_sbnd(xa_air_v_op_arg1(nth(0, as_)), fdef, valtbl)
+        b2 = xa_air_opt_l_af_sbnd(xa_air_v_op_arg1(nth(0, sas)), fdef, valtbl)
+        if ((b1 is None) or
+            (b2 is None) or
+            (not al_equal(nth(0, b1), nth(0, b2))) or
+            al_eq(nth(1, b1), nth(1, b2))):
+            return None
+        else:
+            x = nth(0, b1)
+            lo = (nth(2, b1) if al_eq(nth(1, b1), sym("lo")) else nth(2, b2))
+            hi = (nth(2, b1) if al_eq(nth(1, b1), sym("hi")) else nth(2, b2))
+            w = (hi - lo)
+            if ((w < 0) or (w > 2147483647)):
+                return None
+            else:
+                xi = fdef.get(x)
+                xas = (
+                    xa_air_inst_args(xi)
+                    if ((not (xi is None)) and al_equal(str(xa_air_inst_op(xi)), "l.shl"))
+                    else None
+                )
+                unw_u = (
+                    (
+                        lambda un:
+                            (
+                                lambda ui:
+                                    (
+                                        lambda uop:
+                                            (
+                                                lambda uas:
+                                                    (
+                                                        un
+                                                        if ((al_equal(uop, "l.zext") or al_equal(uop, "l.sext")) and
+                                                            al_num_eq(xa_list_len(uas), 2) and
+                                                            al_equal(str(xa_air_v_val_type(un, valtbl)), "i64") and
+                                                            (xa_air_opt_kb_width(xa_air_v_op_type(nth(1, uas), valtbl)) > 0))
+                                                        else None
+                                                    )
+                                            )((None if (ui is None) else xa_air_inst_args(ui)))
+                                    )(("" if (ui is None) else str(xa_air_inst_op(ui))))
+                            )(fdef.get(un))
+                    )(xa_air_v_op_arg1(nth(0, xas)))
+                    if (al_num_eq(xa_list_len(xas), 2) and
+                        al_eq(xa_air_v_op_tag(nth(0, xas)), sym("var")) and
+                        al_equal(nth(1, xas), [sym("imm-i"), 3]) and
+                        al_num_eq((lo % 8), 0) and
+                        al_num_eq((hi % 8), 0))
+                    else None
+                )
+                ux = (x if (unw_u is None) else unw_u)
+                ulo = (lo if (unw_u is None) else al_div(lo, 8))
+                uw = (w if (unw_u is None) else al_div(w, 8))
+                src = xa_air_inst_src(ins)
+                rsub = (
+                    [ux, k, used, None]
+                    if al_num_eq(ulo, 0)
+                    else (
+                        lambda f0:
+                            (
+                                lambda isub:
+                                    [nth(0, f0), nth(1, f0), nth(2, f0), [isub]]
+                            )(xa_air_mk_inst(
+                                    [[nth(0, f0), "i64"]],
+                                    "l.sub",
+                                    [[sym("var"), ux], [sym("imm-i"), ulo]],
+                                    None,
+                                    src,
+                                    None
+                                ))
+                    )(xa_air_opt_l_af_fresh("_af_", k, valtbl, used))
+                )
+                fc = xa_air_opt_l_af_fresh("_af_", nth(1, rsub), valtbl, nth(2, rsub))
+                ic = xa_air_mk_inst(
+                    [[nth(0, fc), "b1"]],
+                    "l.ule",
+                    [[sym("var"), nth(0, rsub)], [sym("imm-i"), uw]],
+                    None,
+                    src,
+                    None
+                )
+                isel = xa_air_mk_inst(
+                    [d0],
+                    "l.select",
+                    [[sym("var"), nth(0, fc)], nth(1, sas), nth(2, as_)],
+                    xa_air_inst_facts(ins),
+                    src,
+                    xa_air_inst_attrs(ins)
+                )
+                return [cons(isel, cons(ic, nth(3, rsub))), nth(1, fc), nth(2, fc)]
+
 # Rewrite instructions `i..n-1` of one block with 4A.1 (OR-mask), 4A.2 (shifted bit cmp), 4A.4 (bool select),
-# B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
+# signed-range select fusion, B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
 # local
 def xa_air_opt_l_af_rw_insts(insts, i, n, bdef, fdef, inner, valtbl, k, used, acc, chg):
     if (i >= n):
@@ -3811,10 +4041,16 @@ def xa_air_opt_l_af_rw_insts(insts, i, n, bdef, fdef, inner, valtbl, k, used, ac
         op = (op0 if stringp(op0) else str(op0))
         rw = (xa_air_opt_l_af_try_const_ovf(ins, op, dsts, k, used) if (not al_truthy(one)) else (xa_air_opt_l_af_try_or_mask(ins, d0, fdef, valtbl, k, used) if al_equal(op, "l.or") else (al_or(
             xa_air_opt_l_af_try_shbit(ins, op, d0, fdef, valtbl, k, used),
-            lambda: xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            lambda: al_or(
+                xa_air_opt_l_af_try_nil_sel(ins, op, d0, fdef, k, used),
+                lambda: xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            )
         ) if (al_equal(op, "l.eq") or al_equal(op, "l.ne")) else (al_or(
             xa_air_opt_l_af_try_bool_sel(ins, d0, bdef, fdef, inner, valtbl, k, used),
-            lambda: xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            lambda: al_or(
+                xa_air_opt_l_af_try_rng_sel(ins, d0, bdef, fdef, valtbl, k, used),
+                lambda: xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            )
         ) if al_equal(op, "l.select") else (xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used) if (al_equal(op, "l.add") or
             al_equal(op, "l.sub") or
             al_equal(op, "l.sar") or

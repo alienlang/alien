@@ -5462,7 +5462,7 @@ xa_air_opt_l_sr_mul_k(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
     end.
 
 %% Call-free natural-loop non-imm32 constant hoisting (`xa-air-opt-l-hoist-imm64-fn`):
-%% Hoists up to 2 repeated or multi-insn non-imm32 `imm-i` constants (`> 32-bit`) out of call-free loops into the
+%% Hoists up to 4 repeated or multi-insn non-imm32 `imm-i` constants (`> 32-bit`) out of call-free loops into the
 %% loop preheader (never crossing a GC safepoint).
 % local
 % -spec xa_air_opt_lh_blk_safe_p(list(), integer(), integer()) -> any().
@@ -5487,20 +5487,40 @@ xa_air_opt_lh_loop_safe_p(Bids, Bm) ->
         end
     end.
 
-%% Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
-%% 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
+%% Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
+%% (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
 % local
-xa_air_opt_lh_op_ok_p(Op) ->
-    ((Op =:= "l.umulh") orelse
-        (Op =:= "l.mulh") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.xor")).
+xa_air_opt_lh_op_ok_p(Op, AllowAnd) ->
+    case (Op =:= "l.umulh") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Op =:= "l.mulh") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Op =:= "l.mul") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Op =:= "l.add") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Op =:= "l.sub") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Op =:= "l.xor") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case al_truthy(AllowAnd) of true -> (Op =:= "l.and"); false -> nil end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
 
+%% Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > ALU > `l.and`).
 % local
-% -spec xa_air_opt_lh_count_insts(list(), integer(), integer(), any(), any()) -> any().
-xa_air_opt_lh_count_insts(Insts, I, N, CntM, Ks) ->
+% -spec xa_air_opt_lh_count_insts(list(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lh_count_insts(Insts, I, N, AllowAnd, CntM, Ks) ->
     case (I >= N) of
         true -> al_cons(CntM, Ks);
         false ->
@@ -5508,7 +5528,7 @@ xa_air_opt_lh_count_insts(Insts, I, N, CntM, Ks) ->
             Op = al_str(xa_air_inst_op(Ins)),
             Dsts = xa_air_inst_dsts(Ins),
             Args = xa_air_inst_args(Ins),
-            case (al_truthy(xa_air_opt_lh_op_ok_p(Op)) andalso
+            case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
                 (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") andalso
                 (is_list(Args) andalso Args =/= []) andalso
@@ -5520,8 +5540,11 @@ xa_air_opt_lh_count_insts(Insts, I, N, CntM, Ks) ->
                     case (is_number(C) andalso (not is_float(C)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C)))) of
                         true ->
                             W = case ((Op =:= "l.umulh") orelse (Op =:= "l.mulh") orelse (Op =:= "l.mul")) of
-                                true -> 6;
-                                false -> 2
+                                true -> 12;
+                                false -> case (Op =:= "l.and") of
+                                    true -> 1;
+                                    false -> 4
+                                end
                             end,
                             Prev = case maps:is_key(C, CntM) of
                                 true -> maps:get(C, CntM, nil);
@@ -5531,21 +5554,29 @@ xa_air_opt_lh_count_insts(Insts, I, N, CntM, Ks) ->
                                 true -> al_cons(C, Ks);
                                 false -> Ks
                             end,
-                            xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, al_put(CntM, C, al_wrap((Prev + W))), Nks);
-                        false -> xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, CntM, Ks)
+                            xa_air_opt_lh_count_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                AllowAnd,
+                                al_put(CntM, C, al_wrap((Prev + W))),
+                                Nks
+                            );
+                        false -> xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, AllowAnd, CntM, Ks)
                     end;
-                false -> xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, CntM, Ks)
+                false -> xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, AllowAnd, CntM, Ks)
             end
     end.
 
+%% Accumulate non-imm32 hoist weights across all blocks `bids` of a call-free natural loop.
 % local
-xa_air_opt_lh_count_blks(Bids, Bm, CntM, Ks) ->
+xa_air_opt_lh_count_blks(Bids, Bm, AllowAnd, CntM, Ks) ->
     case (Bids =:= nil orelse Bids =:= []) of
         true -> al_cons(CntM, Ks);
         false ->
             Iv = maps:get(al_car(Bids), Bm, nil),
-            R = xa_air_opt_lh_count_insts(Iv, 0, al_len(Iv), CntM, Ks),
-            xa_air_opt_lh_count_blks(al_cdr(Bids), Bm, al_car(R), al_cdr(R))
+            R = xa_air_opt_lh_count_insts(Iv, 0, al_len(Iv), AllowAnd, CntM, Ks),
+            xa_air_opt_lh_count_blks(al_cdr(Bids), Bm, AllowAnd, al_car(R), al_cdr(R))
     end.
 
 % -spec xa_air_opt_lh_pick_best(any(), any(), any(), any(), integer()) -> any().
@@ -5567,7 +5598,7 @@ xa_air_opt_lh_pick_n(Ks, CntM, Valtbl, Rem, Id, Km, InsAcc) ->
     case (Rem =< 0) of
         true -> [Km, lists:reverse(InsAcc), Id];
         false ->
-            Bk = xa_air_opt_lh_pick_best(Ks, CntM, Km, nil, 1),
+            Bk = xa_air_opt_lh_pick_best(Ks, CntM, Km, nil, 2),
             case (Bk =:= nil orelse Bk =:= []) of
                 true -> [Km, lists:reverse(InsAcc), Id];
                 false ->
@@ -5586,9 +5617,10 @@ xa_air_opt_lh_pick_n(Ks, CntM, Valtbl, Rem, Id, Km, InsAcc) ->
             end
     end.
 
+%% Replace hoisted non-imm32 immediates in `insts[i..n)` with their preheader `i64` variables from `km`.
 % local
-% -spec xa_air_opt_lh_rw_insts(list(), integer(), integer(), any(), any(), any()) -> any().
-xa_air_opt_lh_rw_insts(Insts, I, N, Km, Acc, Chg) ->
+% -spec xa_air_opt_lh_rw_insts(list(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_lh_rw_insts(Insts, I, N, AllowAnd, Km, Acc, Chg) ->
     case (I >= N) of
         true ->
             case al_truthy(Chg) of
@@ -5600,7 +5632,7 @@ xa_air_opt_lh_rw_insts(Insts, I, N, Km, Acc, Chg) ->
             Op = al_str(xa_air_inst_op(Ins)),
             Dsts = xa_air_inst_dsts(Ins),
             Args = xa_air_inst_args(Ins),
-            Hit = case al_truthy(xa_air_opt_lh_op_ok_p(Op)) of
+            Hit = case al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) of
                 true ->
                     ((is_list(Dsts) andalso Dsts =/= []) andalso
                         (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") andalso
@@ -5623,33 +5655,35 @@ xa_air_opt_lh_rw_insts(Insts, I, N, Km, Acc, Chg) ->
                         xa_air_inst_src(Ins),
                         xa_air_inst_attrs(Ins)
                     ),
-                    xa_air_opt_lh_rw_insts(Insts, al_wrap((I + 1)), N, Km, al_cons(Nins, Acc), true);
-                false -> xa_air_opt_lh_rw_insts(Insts, al_wrap((I + 1)), N, Km, al_cons(Ins, Acc), Chg)
+                    xa_air_opt_lh_rw_insts(Insts, al_wrap((I + 1)), N, AllowAnd, Km, al_cons(Nins, Acc), true);
+                false -> xa_air_opt_lh_rw_insts(Insts, al_wrap((I + 1)), N, AllowAnd, Km, al_cons(Ins, Acc), Chg)
             end
     end.
 
+%% Apply preheader-hoisted constant substitutions from `km` across all blocks `bids` of a loop.
 % local
-xa_air_opt_lh_rw_blks(Bids, Bm, Km) ->
+xa_air_opt_lh_rw_blks(Bids, Bm, AllowAnd, Km) ->
     case (Bids =:= nil orelse Bids =:= []) of
         true -> Bm;
         false ->
             B = al_car(Bids),
             Iv = maps:get(B, Bm, nil),
-            Nv = xa_air_opt_lh_rw_insts(Iv, 0, al_len(Iv), Km, nil, nil),
+            Nv = xa_air_opt_lh_rw_insts(Iv, 0, al_len(Iv), AllowAnd, Km, nil, nil),
             xa_air_opt_lh_rw_blks(
                 al_cdr(Bids),
                 case (Nv =:= nil orelse Nv =:= []) of
                     true -> Bm;
                     false -> al_put(Bm, B, Nv)
                 end,
+                AllowAnd,
                 Km
             )
     end.
 
-%% Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+%% Zero-alloc pre-check: true when `insts` contains an eligible op with a non-imm32 `imm-i` operand.
 % local
-% -spec xa_air_opt_lh_insts_cand_p(list(), integer(), integer()) -> boolean().
-xa_air_opt_lh_insts_cand_p(Insts, I, N) ->
+% -spec xa_air_opt_lh_insts_cand_p(list(), integer(), integer(), any()) -> boolean().
+xa_air_opt_lh_insts_cand_p(Insts, I, N, AllowAnd) ->
     case (I >= N) of
         true -> nil;
         false ->
@@ -5659,7 +5693,7 @@ xa_air_opt_lh_insts_cand_p(Insts, I, N) ->
                 true -> Op0;
                 false -> al_str(Op0)
             end,
-            case (al_truthy(xa_air_opt_lh_op_ok_p(Op)) andalso
+            case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
                 al_truthy(begin
                     Args = xa_air_inst_args(Ins),
                     case (is_list(Args) andalso Args =/= []) of
@@ -5680,26 +5714,26 @@ xa_air_opt_lh_insts_cand_p(Insts, I, N) ->
                     end
                 end)) of
                 true -> true;
-                false -> xa_air_opt_lh_insts_cand_p(Insts, al_wrap((I + 1)), N)
+                false -> xa_air_opt_lh_insts_cand_p(Insts, al_wrap((I + 1)), N, AllowAnd)
             end
     end.
 
 %% Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
 % local
-% -spec xa_air_opt_lh_has_cand_p(list(), integer(), integer()) -> boolean().
-xa_air_opt_lh_has_cand_p(Blocks, B, Nb) ->
+% -spec xa_air_opt_lh_has_cand_p(list(), integer(), integer(), any()) -> boolean().
+xa_air_opt_lh_has_cand_p(Blocks, B, Nb, AllowAnd) ->
     case (B >= Nb) of
         true -> nil;
         false -> case al_truthy(begin
             Is = xa_air_blk_insts(al_at(Blocks, B)),
-            xa_air_opt_lh_insts_cand_p(Is, 0, al_len(Is))
+            xa_air_opt_lh_insts_cand_p(Is, 0, al_len(Is), AllowAnd)
         end) of
             true -> true;
-            false -> xa_air_opt_lh_has_cand_p(Blocks, al_wrap((B + 1)), Nb)
+            false -> xa_air_opt_lh_has_cand_p(Blocks, al_wrap((B + 1)), Nb, AllowAnd)
         end
     end.
 
-%% Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
+%% Hoist up to 4 non-imm32 constants from call-free natural loops into loop preheaders.
 xa_air_opt_l_hoist_imm64_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
@@ -5707,9 +5741,12 @@ xa_air_opt_l_hoist_imm64_fn(Fn) ->
         false -> 0
     end,
     Blkidx = xa_air_fn_blkidx(Fn),
+    Attrs = xa_air_fn_attrs(Fn),
+    AllowAnd = ((not al_truthy(xa_air_v_has_attr_p(Attrs, "tgt-a64"))) andalso
+        (not al_truthy(xa_air_v_has_attr_p(Attrs, "tgt-wasm")))),
     case ((Nb =< 1) orelse
         (Blkidx =:= nil orelse Blkidx =:= []) orelse
-        (not al_truthy(xa_air_opt_lh_has_cand_p(Blocks, 0, Nb))) orelse
+        (not al_truthy(xa_air_opt_lh_has_cand_p(Blocks, 0, Nb, AllowAnd))) orelse
         (not al_truthy(xa_air_opt_licm_has_retreat_p(Blocks, 0, Nb, Blkidx))) orelse
         al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb)) orelse
         al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, Nb, nil), Blocks))) of
@@ -5727,7 +5764,7 @@ xa_air_opt_l_hoist_imm64_fn(Fn) ->
                     Rn = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
                     Bm0 = xa_air_opt_licm_bm_init(Blocks, 0, Nb, #{}),
                     Hdrs = xa_air_opt_licm_headers(Rpo, Hm, nil),
-                    Res = xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm0, nil, 0, nil),
+                    Res = xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd, Bm0, nil, 0, nil),
                     case (not al_truthy(al_nth(3, Res))) of
                         true -> Fn;
                         false ->
@@ -5741,9 +5778,10 @@ xa_air_opt_l_hoist_imm64_fn(Fn) ->
             end
     end.
 
+%% Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader.
 % local
-% -spec xa_air_opt_lh_loops(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
-xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, EntryIns, Id, Chg) ->
+% -spec xa_air_opt_lh_loops(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
+xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd, Bm, EntryIns, Id, Chg) ->
     case (Hdrs =:= nil orelse Hdrs =:= []) of
         true -> [Bm, EntryIns, Id, Chg];
         false ->
@@ -5764,13 +5802,14 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, Entry
                         Blocks,
                         Blkidx,
                         Valtbl,
+                        AllowAnd,
                         Bm,
                         EntryIns,
                         Id,
                         Chg
                     );
                 false ->
-                    Cr = xa_air_opt_lh_count_blks(Bids, Bm, #{}, nil),
+                    Cr = xa_air_opt_lh_count_blks(Bids, Bm, AllowAnd, #{}, nil),
                     Pr = xa_air_opt_lh_pick_n(al_cdr(Cr), al_car(Cr), Valtbl, 4, Id, #{}, nil),
                     Km = al_nth(0, Pr),
                     Pins = al_nth(1, Pr),
@@ -5785,13 +5824,14 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, Entry
                                 Blocks,
                                 Blkidx,
                                 Valtbl,
+                                AllowAnd,
                                 Bm,
                                 EntryIns,
                                 al_nth(2, Pr),
                                 Chg
                             );
                         false ->
-                            Bm1 = xa_air_opt_lh_rw_blks(Bids, Bm, Km),
+                            Bm1 = xa_air_opt_lh_rw_blks(Bids, Bm, AllowAnd, Km),
                             case (Pre =:= entry) of
                                 true ->
                                     xa_air_opt_lh_loops(
@@ -5803,6 +5843,7 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, Entry
                                         Blocks,
                                         Blkidx,
                                         Valtbl,
+                                        AllowAnd,
                                         Bm1,
                                         xa_append_fast(EntryIns, Pins),
                                         al_nth(2, Pr),
@@ -5820,6 +5861,7 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, Entry
                                         Blocks,
                                         Blkidx,
                                         Valtbl,
+                                        AllowAnd,
                                         al_put(Bm1, Pre, Npv),
                                         EntryIns,
                                         al_nth(2, Pr),

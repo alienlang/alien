@@ -4874,7 +4874,17 @@ export function xaAirM4bOptLFnPostRo(fn: unknown, roFns: unknown): unknown {
       const q15 = xaAirOptR1SinkBrFn(q14);
       const q16 = ((al_eq(q15, q6) && ((qm & 16n) === 0n)) ? q15 : xaAirOptR1Load2WinFn(q15));
       const q17 = ((al_eq(q15, q14) && al_eq(q16, q15)) ? q16 : xaAirOptR1SinkBrFn(q16));
-      const q18 = xaAirOptR1SinkColdFn(q17);
+      const q17b = (() => {
+        const fa = xaAirFnAttrs(q17);
+        if (((!al_truthy(cyc)) ||
+          al_truthy(xaAirVHasAttrP(fa, "tgt-wasm")) ||
+          al_truthy(xaAirVHasAttrP(fa, "opt-size")))) {
+          return q17;
+        } else {
+          return xaAirOptLHoistImm64Fn(q17);
+        }
+      })();
+      const q18 = xaAirOptR1SinkColdFn(q17b);
       if ((xaAirWproofCallsOf(q18) === null)) {
         return q18;
       } else {

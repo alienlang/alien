@@ -5989,7 +5989,16 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
                         true -> Q16;
                         false -> xa_air_opt_r1_sink_br_fn(Q16)
                     end,
-                    Q18 = xa_air_opt_r1_sink_cold_fn(Q17),
+                    Q17b = begin
+                        Fa = xa_air_fn_attrs(Q17),
+                        case ((not al_truthy(Cyc)) orelse
+                            al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")) orelse
+                            al_truthy(xa_air_v_has_attr_p(Fa, "opt-size"))) of
+                            true -> Q17;
+                            false -> xa_air_opt_l_hoist_imm64_fn(Q17)
+                        end
+                    end,
+                    Q18 = xa_air_opt_r1_sink_cold_fn(Q17b),
                     case al_null(xa_air_wproof_calls_of(Q18)) of
                         true -> Q18;
                         false -> xa_air_wproof_l_check(Q18)

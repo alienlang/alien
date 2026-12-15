@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 204 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5720,4 +5720,213 @@ def xa_air_opt_lv_match_beq_sel(lp, iv, fx, tblk, tterm):
             ]
         else:
             return None
+
+# True when `op` is a `var` with destination type `"i64"`.
+# local
+def xa_air_opt_lv_i64_p(op, fx):
+    return (
+        al_equal(str(xa_air_opt_licm_type_of(nth(1, op), fx[2])), "i64")
+        if al_truthy(xa_air_opt_licm_var_p(op))
+        else None
+    )
+
+# Match unit-stride `(l.zext i64 (l.loadx i8 base i 1 11))` (or `i64` tagged `shl 3`), returning `'self` if `base == dstop` or `base`.
+# local
+def xa_air_opt_lv_u8_sel_base(a, tag_p, dstop, lp, iv, fx):
+    z = (a if (not al_truthy(tag_p)) else (nth(0, xa_air_opt_loop_def_args(a, fx)) if (al_truthy(xa_air_opt_lv_i64_p(a, fx)) and
+        al_equal(xa_air_opt_loop_def_op(a, fx), "l.shl") and
+        al_equal(xa_air_opt_loop_imm(nth(1, xa_air_opt_loop_def_args(a, fx))), 3)) else None))
+    za = (
+        xa_air_opt_loop_def_args(z, fx)
+        if (al_truthy(xa_air_opt_lv_i64_p(z, fx)) and al_equal(xa_air_opt_loop_def_op(z, fx), "l.zext"))
+        else None
+    )
+    ld = (nth(1, za) if (pairp(za) and al_num_eq(xa_list_len(za), 2)) else None)
+    la = (
+        xa_air_opt_loop_def_args(ld, fx)
+        if ((not (ld is None)) and al_equal(xa_air_opt_loop_def_op(ld, fx), "l.loadx"))
+        else None
+    )
+    if (al_num_eq(xa_list_len(la), 5) and
+        pairp(nth(0, la)) and
+        al_eq(head(nth(0, la)), sym("imm-type")) and
+        al_equal(str(nth(1, nth(0, la))), "i8") and
+        al_equal(xa_air_opt_loop_imm(nth(4, la)), 11) and
+        al_truthy(xa_air_opt_lv_idx_ok_p(nth(2, la), xa_air_opt_loop_imm(nth(3, la)), 1, iv, fx)) and
+        al_truthy(xa_air_opt_licm_var_p(nth(1, la))) and
+        al_truthy(xa_air_opt_loop_kind_p(xa_air_opt_licm_facts_of(nth(1, nth(1, la)), fx[2]), "u8-vec"))):
+        if al_equal(nth(1, la), dstop):
+            return sym("self")
+        elif al_truthy(xa_air_opt_loop_inv_p(nth(1, la), lp, fx)):
+            return nth(1, la)
+        else:
+            return None
+    else:
+        return None
+
+# Extract signed constant offset `d` when `i64` `op` is `(l.add c (i d))`, `(l.add (i d) c)` or `(l.sub c (i -d))`, else nil.
+# local
+def xa_air_opt_lv_u8_addk(op, c, tag_p, fx):
+    dop = (xa_air_opt_loop_def_op(op, fx) if al_truthy(xa_air_opt_lv_i64_p(op, fx)) else "")
+    das = xa_air_opt_loop_def_args(op, fx)
+    if (not al_num_eq(xa_list_len(das), 2)):
+        return None
+    else:
+        d0 = (xa_air_opt_loop_imm(nth(1, das)) if (al_equal(dop, "l.add") and al_equal(nth(0, das), c)) else (xa_air_opt_loop_imm(nth(0, das)) if (al_equal(dop, "l.add") and al_equal(nth(1, das), c)) else ((0 - xa_air_opt_loop_imm(nth(1, das))) if (al_equal(dop, "l.sub") and
+            al_equal(nth(0, das), c) and
+            numberp(xa_air_opt_loop_imm(nth(1, das)))) else None)))
+        if ((d0 is None) or (not numberp(d0))):
+            return None
+        elif (not al_truthy(tag_p)):
+            return d0
+        elif al_num_eq((d0 % 8), 0):
+            return al_div(d0, 8)
+        else:
+            return None
+
+# Matches `u8-vec` saturating add `min(c + k, 255)` (`('u8-sat src k)`) or shifted-range add `(A <= c <= B) ? c + D : c`
+# (`('u8-rng src bias lim delta)`), supporting both `src != dst` and in-place `src == dst` (`'self`).
+def xa_air_opt_lv_match_u8_sel(val, dstop, lp, iv, fx):
+    v1 = xa_air_opt_lv_follow_1pred(val, lp, fx)
+    tr_p = al_equal(xa_air_opt_loop_def_op(v1, fx), "l.trunc")
+    ta = (nth(1, xa_air_opt_loop_def_args(v1, fx)) if al_truthy(tr_p) else None)
+    tag_p = (
+        (
+            (
+                al_equal(xa_air_opt_loop_def_op(ta, fx), "l.sar") and
+                al_equal(nth(1, xa_air_opt_loop_def_args(ta, fx)), [sym("imm-i"), 3])
+            )
+            if al_truthy(xa_air_opt_lv_i64_p(ta, fx))
+            else None
+        )
+        if al_truthy(tr_p)
+        else None
+    )
+    v0 = (None if (not al_truthy(tr_p)) else (nth(0, xa_air_opt_loop_def_args(ta, fx)) if al_truthy(tag_p) else ta))
+    sa = (
+        xa_air_opt_loop_def_args(v0, fx)
+        if (al_truthy(xa_air_opt_lv_i64_p(v0, fx)) and
+            al_equal(xa_air_opt_loop_def_op(v0, fx), "l.select"))
+        else None
+    )
+    if (not al_num_eq(xa_list_len(sa), 3)):
+        return None
+    else:
+        cop = xa_air_opt_loop_def_op(nth(0, sa), fx)
+        cas = xa_air_opt_loop_def_args(nth(0, sa), fx)
+        top = nth(1, sa)
+        fop = nth(2, sa)
+        k255 = (2040 if al_truthy(tag_p) else 255)
+        if (not al_num_eq(xa_list_len(cas), 2)):
+            return None
+        else:
+            a0 = nth(0, cas)
+            a1 = nth(1, cas)
+            i1 = xa_air_opt_loop_imm(a1)
+            i0 = xa_air_opt_loop_imm(a0)
+            cx = (a0 if numberp(i1) else (a1 if numberp(i0) else None))
+            ck0 = (i1 if numberp(i1) else (i0 if numberp(i0) else None))
+            ncop = (
+                cop
+                if numberp(i1)
+                else ("l.gt" if al_equal(cop, "l.lt") else ("l.lt" if al_equal(cop, "l.gt") else ("l.ge" if al_equal(cop, "l.le") else ("l.le" if al_equal(cop, "l.ge") else ""))))
+            )
+            ck = (
+                ck0
+                if ((ck0 is None) or (not al_truthy(tag_p)))
+                else (al_div(ck0, 8) if al_num_eq((ck0 % 8), 0) else None)
+            )
+            if ((not (cx is None)) and
+                numberp(ck) and
+                (((al_equal(ncop, "l.lt") or al_equal(ncop, "l.le")) and
+                        al_equal(xa_air_opt_loop_imm(fop), k255)) or
+                    ((al_equal(ncop, "l.ge") or al_equal(ncop, "l.gt")) and
+                        al_equal(xa_air_opt_loop_imm(top), k255)))):
+                dk = xa_air_opt_lv_u8_addk((top if (al_equal(ncop, "l.lt") or al_equal(ncop, "l.le")) else fop), cx, tag_p, fx)
+                thr = (ck if (al_equal(ncop, "l.lt") or al_equal(ncop, "l.ge")) else (ck + 1))
+                base = (
+                    xa_air_opt_lv_u8_sel_base(cx, tag_p, dstop, lp, iv, fx)
+                    if (numberp(dk) and (dk >= 1) and (dk <= 254) and al_num_eq(thr, (256 - dk)))
+                    else None
+                )
+                if (base is None):
+                    return None
+                else:
+                    return [sym("u8-sat"), base, dk]
+            elif ((not al_truthy(tag_p)) and
+                numberp(i1) and
+                (al_equal(cop, "l.ule") or al_equal(cop, "l.ult")) and
+                al_truthy(xa_air_opt_lv_i64_p(a0, fx)) and
+                al_equal(xa_air_opt_loop_def_op(a0, fx), "l.sub")):
+                das = xa_air_opt_loop_def_args(a0, fx)
+                bx = (nth(0, das) if al_num_eq(xa_list_len(das), 2) else None)
+                lo = (xa_air_opt_loop_imm(nth(1, das)) if al_num_eq(xa_list_len(das), 2) else None)
+                w = (i1 if al_equal(cop, "l.ule") else (i1 - 1))
+                dk = (
+                    xa_air_opt_lv_u8_addk(top, bx, None, fx)
+                    if ((not (bx is None)) and numberp(lo) and al_equal(fop, bx))
+                    else None
+                )
+                base = (
+                    xa_air_opt_lv_u8_sel_base(bx, None, dstop, lp, iv, fx)
+                    if (numberp(dk) and
+                        (lo >= 0) and
+                        (lo <= 255) and
+                        (w >= 0) and
+                        (w <= 127) and
+                        ((lo + w) <= 255) and
+                        ((lo + dk) >= 0) and
+                        ((lo + dk) <= 255) and
+                        (((lo + w) + dk) >= 0) and
+                        (((lo + w) + dk) <= 255))
+                    else None
+                )
+                if (base is None):
+                    return None
+                else:
+                    return [sym("u8-rng"), base, (al_wrap((128 - lo)) & 255), (al_wrap((w - 127)) & 255), (dk & 255)]
+            else:
+                return None
+
+# Materialize and broadcast a list of byte constants `ks` at `(vec i8 16)` in the preheader: `(list vscs conds ms)`.
+def xa_air_opt_lv_u8_bcast_ks(ks, vty, conds, ms, fx, acc):
+    if (ks is None):
+        return [reverse(acc), conds, ms]
+    else:
+        kv = xa_air_opt_loop_emit(ms, "lv_uk", "i64", "l.add", [[sym("imm-i"), head(ks)], [sym("imm-i"), 0]], fx)
+        vb = xa_air_opt_loop_emit(tail(kv), "lv_uv", vty, "v.broadcast", [[sym("imm-type"), vty], head(kv)], fx)
+        return xa_air_opt_lv_u8_bcast_ks(tail(ks), vty, conds, tail(vb), fx, cons(head(vb), acc))
+
+# Preheader broadcasts for `'u8-sat` and `'u8-rng` map expressions.
+def xa_air_opt_lv_u8_sel_prep(expr, vty, conds, ms, fx):
+    return xa_air_opt_lv_u8_bcast_ks((
+        (
+            lambda k:
+                ([1, 255] if al_num_eq(k, 1) else [k, 128, (al_wrap((126 - k)) & 255)])
+        )(nth(2, expr))
+        if al_eq(head(expr), sym("u8-sat"))
+        else [nth(2, expr), nth(3, expr), nth(4, expr)]
+    ), vty, conds, ms, fx, None)
+
+# Emit 16-byte SIMD body computation for `'u8-sat` or `'u8-rng`, returning `(list res-var nil nil ms)`.
+def xa_air_opt_lv_u8_sel_body(expr, mdst, msrcs, vsc, off, vty, ms, fx):
+    lbase = (mdst if al_eq(nth(1, expr), sym("self")) else nth(0, msrcs))
+    ld = xa_air_opt_loop_emit(ms, "lv_la", vty, "v.load", [[sym("imm-type"), vty], lbase, off], fx)
+    if (al_eq(head(expr), sym("u8-sat")) and al_num_eq(nth(2, expr), 1)):
+        eq = xa_air_opt_loop_emit(tail(ld), "lv_eq", vty, "v.cmpeq", [head(ld), nth(1, vsc)], fx)
+        inc = xa_air_opt_loop_emit(tail(eq), "lv_in", vty, "v.add", [head(ld), nth(0, vsc)], fx)
+        res = xa_air_opt_loop_emit(tail(inc), "lv_vr", vty, "v.or", [head(inc), head(eq)], fx)
+        return [head(res), None, None, tail(res)]
+    elif al_eq(head(expr), sym("u8-sat")):
+        sh = xa_air_opt_loop_emit(tail(ld), "lv_sh", vty, "v.add", [head(ld), nth(1, vsc)], fx)
+        gt = xa_air_opt_loop_emit(tail(sh), "lv_gt", vty, "v.cmpgt", [head(sh), nth(2, vsc)], fx)
+        inc = xa_air_opt_loop_emit(tail(gt), "lv_in", vty, "v.add", [head(ld), nth(0, vsc)], fx)
+        res = xa_air_opt_loop_emit(tail(inc), "lv_vr", vty, "v.or", [head(inc), head(gt)], fx)
+        return [head(res), None, None, tail(res)]
+    else:
+        sh = xa_air_opt_loop_emit(tail(ld), "lv_sh", vty, "v.add", [head(ld), nth(0, vsc)], fx)
+        gt = xa_air_opt_loop_emit(tail(sh), "lv_gt", vty, "v.cmpgt", [nth(1, vsc), head(sh)], fx)
+        an = xa_air_opt_loop_emit(tail(gt), "lv_an", vty, "v.and", [head(gt), nth(2, vsc)], fx)
+        res = xa_air_opt_loop_emit(tail(an), "lv_vr", vty, "v.add", [head(ld), head(an)], fx)
+        return [head(res), None, None, tail(res)]
 

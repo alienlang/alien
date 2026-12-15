@@ -5600,11 +5600,11 @@ xa_be_x64_pp_raw_loop(Xs, LtM, Align32P, SingleRetP, Acc) ->
                                                 (is_list(Acc) andalso Acc =/= []) andalso
                                                 al_truthy(begin
                                                     Pop = al_car(al_car(Acc)),
-                                                    ((Pop =:= 7) orelse (Pop =:= 8) orelse (Pop =:= 21) orelse (Pop =:= 75))
+                                                    ((Pop =:= 5) orelse (Pop =:= 7) orelse (Pop =:= 8) orelse (Pop =:= 21) orelse (Pop =:= 75))
                                                 end) andalso
                                                 (is_list(R1) andalso R1 =/= []) andalso
                                                 (al_car(al_car(R1)) =:= 0) andalso
-                                                al_truthy(xa_be_x64_pp_tight_loop_p(al_nth(1, al_car(R1)), al_cdr(R1), 42))) of
+                                                al_truthy(xa_be_x64_pp_tight_loop_p(al_nth(1, al_car(R1)), al_cdr(R1), 48))) of
                                                 true -> xa_be_x64_pp_raw_loop(R1, LtM, Align32P, SingleRetP, al_cons([191], Acc));
                                                 false -> case ((Op =:= 3) andalso
                                                     (al_nth(1, Ins) =:= 5) andalso

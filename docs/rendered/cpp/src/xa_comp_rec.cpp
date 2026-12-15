@@ -6590,7 +6590,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
     const auto f5 = xa_air_opt_r1_load2_win_fn(f4);
     const auto f6 = al_if(al_eq(f5, f4), [&]() { return f5; }, [&]() { return xa_air_opt_r1_sink_br_fn(f5); });
-    return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f6));
+    const auto f7 = [&]() -> AlVal {
+      const auto fa = xa_air_fn_attrs(f6);
+      if (al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) ||
+        al_truthy(xa_air_v_has_attr_p(fa, "opt-size"))) {
+        return f6;
+      } else {
+        return xa_air_opt_l_hoist_imm64_fn(f6);
+      }
+    }();
+    return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7));
   }
 }
 

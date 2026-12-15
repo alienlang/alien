@@ -3228,22 +3228,23 @@ xa_air_opt_l_sr_binop(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                 xa_air_opt_l_sr_acc(Insts, I, Nins_1, Acc, Chg, true),
                 true
             );
-            false -> case ((((Opstr =:= "l.add") orelse
-                        (Opstr =:= "l.sub") orelse
-                        (Opstr =:= "l.or") orelse
-                        (Opstr =:= "l.xor")) andalso
-                    (not (Cb =:= nil orelse Cb =:= [])) andalso
-                    (al_cdr(Cb) == 0)) orelse
-                (((Opstr =:= "l.shl") orelse (Opstr =:= "l.sar") orelse (Opstr =:= "l.shr")) andalso
-                    (not (Cb =:= nil orelse Cb =:= [])) andalso
-                    al_truthy(xa_air_l_fixnum_fits(al_cdr(Cb))) andalso
-                    ((al_cdr(Cb) band 63) =:= 0)) orelse
-                ((Opstr =:= "l.mul") andalso (not (Cb =:= nil orelse Cb =:= [])) andalso (al_cdr(Cb) == 1)) orelse
-                ((Opstr =:= "l.and") andalso (not (Cb =:= nil orelse Cb =:= [])) andalso (al_cdr(Cb) == -1)) orelse
-                (((Opstr =:= "l.and") orelse (Opstr =:= "l.or")) andalso
-                    (xa_air_v_op_tag(A0) =:= var) andalso
-                    (xa_air_v_op_tag(A1) =:= var) andalso
-                    (xa_air_v_op_arg1(A0) =:= xa_air_v_op_arg1(A1)))) of
+            false -> case ((not al_truthy(xa_air_opt_r2_hoisted_var_p(D0))) andalso
+                ((((Opstr =:= "l.add") orelse
+                            (Opstr =:= "l.sub") orelse
+                            (Opstr =:= "l.or") orelse
+                            (Opstr =:= "l.xor")) andalso
+                        (not (Cb =:= nil orelse Cb =:= [])) andalso
+                        (al_cdr(Cb) == 0)) orelse
+                    (((Opstr =:= "l.shl") orelse (Opstr =:= "l.sar") orelse (Opstr =:= "l.shr")) andalso
+                        (not (Cb =:= nil orelse Cb =:= [])) andalso
+                        al_truthy(xa_air_l_fixnum_fits(al_cdr(Cb))) andalso
+                        ((al_cdr(Cb) band 63) =:= 0)) orelse
+                    ((Opstr =:= "l.mul") andalso (not (Cb =:= nil orelse Cb =:= [])) andalso (al_cdr(Cb) == 1)) orelse
+                    ((Opstr =:= "l.and") andalso (not (Cb =:= nil orelse Cb =:= [])) andalso (al_cdr(Cb) == -1)) orelse
+                    (((Opstr =:= "l.and") orelse (Opstr =:= "l.or")) andalso
+                        (xa_air_v_op_tag(A0) =:= var) andalso
+                        (xa_air_v_op_tag(A1) =:= var) andalso
+                        (xa_air_v_op_arg1(A0) =:= xa_air_v_op_arg1(A1))))) of
                 true -> Cr = xa_air_opt_l_copy_to_op(D0, A0, "i64", Valtbl, Tag0M, Ci64M, DefM, Fit61M, Subst),
                 xa_air_opt_l_sr_insts(
                     Insts,

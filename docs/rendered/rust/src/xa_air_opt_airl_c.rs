@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4391,8 +4391,239 @@ fn xa_air_opt_l_af_try_shl3(ins: Val, op: Val, d0: Val, fdef: Val, valtbl: Val, 
     }
 }
 
+/// Extract `(list var 'lo|'hi bound)` from a single-sided signed `i64` comparison against an imm32, else nil.
+// local
+fn xa_air_opt_l_af_sbnd(cn: Val, fdef: Val, valtbl: Val) -> Val {
+    let di = fdef.get(cn);
+    let as_ = (if di.is_none() { None } else { xa_air_inst_args(di) });
+    if (!(xa_list_len(as_) == 2)) {
+        None
+    } else {
+        let op = xa_air_inst_op(di).to_string();
+        let a0 = nth(0, as_);
+        let a1 = nth(1, as_);
+        let v0 = al_eq(xa_air_v_op_tag(a0), sym("var"));
+        let i1 = al_eq(xa_air_v_op_tag(a1), sym("imm-i"));
+        let i0 = al_eq(xa_air_v_op_tag(a0), sym("imm-i"));
+        let v1 = al_eq(xa_air_v_op_tag(a1), sym("var"));
+        let x = (if (al_truthy(&(v0)) && al_truthy(&(i1))) { xa_air_v_op_arg1(a0) } else { (if (al_truthy(&(i0)) && al_truthy(&(v1))) { xa_air_v_op_arg1(a1) } else { None }) });
+        let k = (if (al_truthy(&(v0)) && al_truthy(&(i1))) { xa_air_v_op_arg1(a1) } else { (if (al_truthy(&(i0)) && al_truthy(&(v1))) { xa_air_v_op_arg1(a0) } else { None }) });
+        let nop = if al_truthy(&(v0)) {
+            op
+        } else {
+            (if (op == "l.ge") { "l.le" } else { (if (op == "l.gt") { "l.lt" } else { (if (op == "l.le") { "l.ge" } else { (if (op == "l.lt") { "l.gt" } else { "" }) }) }) })
+        };
+        if (x.is_none() ||
+            (!numberp(k)) ||
+            f64p(k) ||
+            (!al_truthy(&(xa_air_opt_kb_imm32_p(k)))) ||
+            (!((xa_air_v_op_type(vec![sym("var"), x], valtbl)).to_string() == "i64"))) {
+            None
+        } else {
+            if (nop == "l.ge") {
+                vec![x, sym("lo"), k]
+            } else if ((nop == "l.gt") && (k < 2147483647)) {
+                vec![x, sym("lo"), (k + 1)]
+            } else if (nop == "l.le") {
+                vec![x, sym("hi"), k]
+            } else if ((nop == "l.lt") && (k > -2147483648)) {
+                vec![x, sym("hi"), (k - 1)]
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True when `op` is a `var` defined as `(h.const nil)` (or `'sym` `"t"` when `want-t` is true).
+// local
+fn xa_air_opt_l_af_hconst_p(op: Val, fdef: Val, want_t: Val) -> Val {
+    let di = (if al_eq(xa_air_v_op_tag(op), sym("var")) { fdef.get(xa_air_v_op_arg1(op)) } else { None });
+    let as_ = if ((!di.is_none()) && (xa_air_inst_op(di).to_string() == "h.const")) {
+        xa_air_inst_args(di)
+    } else {
+        None
+    };
+    if (xa_list_len(as_) == 1) {
+        if al_truthy(&(want_t)) {
+            (
+                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) &&
+                (xa_air_v_op_arg1(head(as_)).to_string() == "t")
+            )
+        } else {
+            al_eq(xa_air_v_op_tag(head(as_)), sym("imm-nil"))
+        }
+    } else {
+        None
+    }
+}
+
+/// Fold `(l.eq|l.ne (l.val.bits (l.select (l.ule d w) (h.const t) (h.const nil))) (i 7))` -> `(l.ugt|l.ule d w)`.
+// local
+fn xa_air_opt_l_af_try_nil_sel(ins: Val, op: Val, d0: Val, fdef: Val, k: Val, used: Val) -> Val {
+    let as_ = xa_air_inst_args(ins);
+    if (!((xa_air_v_param_type(d0).to_string() == "b1") &&
+        (xa_list_len(as_) == 2) &&
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
+        (nth(1, as_) == vec![sym("imm-i"), 7]))) {
+        None
+    } else {
+        let bi = fdef.get(xa_air_v_op_arg1(nth(0, as_)));
+        let bas = if ((!bi.is_none()) && (xa_air_inst_op(bi).to_string() == "l.val.bits")) {
+            xa_air_inst_args(bi)
+        } else {
+            None
+        };
+        let si = if ((xa_list_len(bas) == 1) && al_eq(xa_air_v_op_tag(head(bas)), sym("var"))) {
+            fdef.get(xa_air_v_op_arg1(head(bas)))
+        } else {
+            None
+        };
+        let sas = if ((!si.is_none()) && (xa_air_inst_op(si).to_string() == "l.select")) {
+            xa_air_inst_args(si)
+        } else {
+            None
+        };
+        let ci = if ((xa_list_len(sas) == 3) &&
+                al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) &&
+                al_truthy(&(xa_air_opt_l_af_hconst_p(nth(1, sas), fdef, true))) &&
+                al_truthy(&(xa_air_opt_l_af_hconst_p(nth(2, sas), fdef, None)))) {
+            fdef.get(xa_air_v_op_arg1(nth(0, sas)))
+        } else {
+            None
+        };
+        if ((!ci.is_none()) &&
+            (xa_air_inst_op(ci).to_string() == "l.ule") &&
+            (xa_list_len(xa_air_inst_args(ci)) == 2)) {
+            vec![
+                vec![
+                    xa_air_mk_inst(
+                        vec![d0],
+                        (if (op == "l.eq") { "l.ugt" } else { "l.ule" }),
+                        xa_air_inst_args(ci),
+                        xa_air_inst_facts(ins),
+                        xa_air_inst_src(ins),
+                        xa_air_inst_attrs(ins)
+                    )
+                ],
+                k,
+                used
+            ]
+        } else {
+            None
+        }
+    }
+}
+
+/// Fold nested signed-range select `(l.select c1 (l.select c2 t f) f)` where `c1`/`c2` bound the same `i64` var
+/// to `[lo, hi]` (`0 <= hi - lo <= 2^31 - 1`) into `(l.select (l.ule (l.sub x lo) (- hi lo)) t f)`.
+// local
+fn xa_air_opt_l_af_try_rng_sel(ins: Val, d0: Val, bdef: Val, fdef: Val, valtbl: Val, k: Val, used: Val) -> Val {
+    let as_ = xa_air_inst_args(ins);
+    let si = if ((xa_list_len(as_) == 3) &&
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))) {
+        bdef.get(xa_air_v_op_arg1(nth(1, as_)))
+    } else {
+        None
+    };
+    let sas = if ((!si.is_none()) && (xa_air_inst_op(si).to_string() == "l.select")) {
+        xa_air_inst_args(si)
+    } else {
+        None
+    };
+    if (!((xa_list_len(sas) == 3) &&
+        al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) &&
+        ((nth(2, sas) == nth(2, as_)) ||
+            (al_truthy(&(xa_air_opt_l_af_hconst_p(nth(2, sas), fdef, None))) &&
+                al_truthy(&(xa_air_opt_l_af_hconst_p(nth(2, as_), fdef, None))))))) {
+        None
+    } else {
+        let b1 = xa_air_opt_l_af_sbnd(xa_air_v_op_arg1(nth(0, as_)), fdef, valtbl);
+        let b2 = xa_air_opt_l_af_sbnd(xa_air_v_op_arg1(nth(0, sas)), fdef, valtbl);
+        if (b1.is_none() || b2.is_none() || (!(nth(0, b1) == nth(0, b2))) || al_eq(nth(1, b1), nth(1, b2))) {
+            None
+        } else {
+            let x = nth(0, b1);
+            let lo = (if al_eq(nth(1, b1), sym("lo")) { nth(2, b1) } else { nth(2, b2) });
+            let hi = (if al_eq(nth(1, b1), sym("hi")) { nth(2, b1) } else { nth(2, b2) });
+            let w = (hi - lo);
+            if ((w < 0) || (w > 2147483647)) {
+                None
+            } else {
+                let xi = fdef.get(x);
+                let xas = if ((!xi.is_none()) && (xa_air_inst_op(xi).to_string() == "l.shl")) {
+                    xa_air_inst_args(xi)
+                } else {
+                    None
+                };
+                let unw_u = if ((xa_list_len(xas) == 2) &&
+                        al_eq(xa_air_v_op_tag(nth(0, xas)), sym("var")) &&
+                        (nth(1, xas) == vec![sym("imm-i"), 3]) &&
+                        (al_mod(lo, 8) == 0) &&
+                        (al_mod(hi, 8) == 0)) {
+                    {
+                        let un = xa_air_v_op_arg1(nth(0, xas));
+                        let ui = fdef.get(un);
+                        let uop = (if ui.is_none() { "" } else { xa_air_inst_op(ui).to_string() });
+                        let uas = (if ui.is_none() { None } else { xa_air_inst_args(ui) });
+                        if (((uop == "l.zext") || (uop == "l.sext")) &&
+                            (xa_list_len(uas) == 2) &&
+                            ((xa_air_v_val_type(un, valtbl)).to_string() == "i64") &&
+                            (xa_air_opt_kb_width(xa_air_v_op_type(nth(1, uas), valtbl)) > 0)) {
+                            un
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let ux = (if unw_u.is_none() { x } else { unw_u });
+                let ulo = (if unw_u.is_none() { lo } else { al_div(lo, 8) });
+                let uw = (if unw_u.is_none() { w } else { al_div(w, 8) });
+                let src = xa_air_inst_src(ins);
+                let rsub = if (ulo == 0) {
+                    vec![ux, k, used, None]
+                } else {
+                    {
+                        let f0 = xa_air_opt_l_af_fresh("_af_", k, valtbl, used);
+                        let isub = xa_air_mk_inst(
+                            vec![vec![nth(0, f0), "i64"]],
+                            "l.sub",
+                            vec![vec![sym("var"), ux], vec![sym("imm-i"), ulo]],
+                            None,
+                            src,
+                            None
+                        );
+                        vec![nth(0, f0), nth(1, f0), nth(2, f0), vec![isub]]
+                    }
+                };
+                let fc = xa_air_opt_l_af_fresh("_af_", nth(1, rsub), valtbl, nth(2, rsub));
+                let ic = xa_air_mk_inst(
+                    vec![vec![nth(0, fc), "b1"]],
+                    "l.ule",
+                    vec![vec![sym("var"), nth(0, rsub)], vec![sym("imm-i"), uw]],
+                    None,
+                    src,
+                    None
+                );
+                let isel = xa_air_mk_inst(
+                    vec![d0],
+                    "l.select",
+                    vec![vec![sym("var"), nth(0, fc)], nth(1, sas), nth(2, as_)],
+                    xa_air_inst_facts(ins),
+                    src,
+                    xa_air_inst_attrs(ins)
+                );
+                vec![cons(isel, cons(ic, nth(3, rsub))), nth(1, fc), nth(2, fc)]
+            }
+        }
+    }
+}
+
 /// Rewrite instructions `i..n-1` of one block with 4A.1 (OR-mask), 4A.2 (shifted bit cmp), 4A.4 (bool select),
-/// B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
+/// signed-range select fusion, B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
 // local
 fn xa_air_opt_l_af_rw_insts(insts: Val, i: Val, n: Val, bdef: Val, fdef: Val, inner: Val, valtbl: Val, k: Val, used: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
@@ -4406,10 +4637,16 @@ fn xa_air_opt_l_af_rw_insts(insts: Val, i: Val, n: Val, bdef: Val, fdef: Val, in
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
         let rw = (if (!al_truthy(&(one))) { xa_air_opt_l_af_try_const_ovf(ins, op, dsts, k, used) } else { (if (op == "l.or") { xa_air_opt_l_af_try_or_mask(ins, d0, fdef, valtbl, k, used) } else { (if ((op == "l.eq") || (op == "l.ne")) { al_or(
             xa_air_opt_l_af_try_shbit(ins, op, d0, fdef, valtbl, k, used),
-            || xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            || al_or(
+                xa_air_opt_l_af_try_nil_sel(ins, op, d0, fdef, k, used),
+                || xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            )
         ) } else { (if (op == "l.select") { al_or(
             xa_air_opt_l_af_try_bool_sel(ins, d0, bdef, fdef, inner, valtbl, k, used),
-            || xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            || al_or(
+                xa_air_opt_l_af_try_rng_sel(ins, d0, bdef, fdef, valtbl, k, used),
+                || xa_air_opt_l_af_try_shl3(ins, op, d0, fdef, valtbl, k, used)
+            )
         ) } else { (if ((op == "l.add") ||
             (op == "l.sub") ||
             (op == "l.sar") ||

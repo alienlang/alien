@@ -2024,7 +2024,17 @@ fun xaAirOptLvMatchMap(lp: Any?, iv: Any?, fx: Any?): Any? {
                 didx >= 0L &&
                 (xaAirOptLvPwfStoreOkP(st.first, nth(1L, dstop), didx, dead, lp, fx)) != null)
             val oinv = (each != null && (xaAirOptLvOtherInvP(hps, 0L, iv[0], okIdxs, lp, fx)) != null)
-            val e3 = if (oinv != null && (pwfOk != null || (invOk != null && xaListLen(bids) == 2L))) xaAirOptLvMapExpr(nth(5L, sargs), ety, kind, sc, lp, iv, fx) else null
+            val e3a = if (oinv != null && (pwfOk != null || (invOk != null && xaListLen(bids) == 2L))) xaAirOptLvMapExpr(nth(5L, sargs), ety, kind, sc, lp, iv, fx) else null
+            val e3 = run {
+                if (e3a == null &&
+                    ety == "i8" &&
+                    oinv != null &&
+                    (pwfOk != null || (invOk != null && xaListLen(bids) == 2L))) {
+                    xaAirOptLvMatchU8Sel(nth(5L, sargs), dstop, lp, iv, fx)
+                } else {
+                    e3a
+                }
+            }
             val expr = if (e3 == null && oinv != null && (pwfOk != null || (invOk != null && st.first == lp[3]))) xaAirOptLvMmtExpr(nth(5L, sargs), ety, kind, sc, lp, iv, fx) else e3
             if (expr == null || (xaAirOptListHasEqP(xaAirOptLvExprVecs(expr), dstop)) != null) {
                 return null
@@ -2338,6 +2348,13 @@ fun xaAirOptLvExprVecs(expr: Any?): Any? {
         }
         expr.first == "mmt" -> {
             return xaAirIpaFwdNames(xaAirOptLvMmtLeaves(nth(1L, expr), "vec", null), null)
+        }
+        (expr.first == "u8-sat" || expr.first == "u8-rng") -> {
+            if (nth(1L, expr) == "self") {
+                return null
+            } else {
+                return listOf(nth(1L, expr))
+            }
         }
         else -> {
             val l0 = nth(2L, expr)
@@ -2957,7 +2974,19 @@ fun xaAirOptLvEmitMapW2(fn: Any?, fx: Any?, lp: Any?, iv: Any?, spec: Any?, dk: 
     val vty = listOf("vec", ety, lanes)
     val expr = spec[7]
     val ovfK = xaAirOptLvMapOvfKind(ety, expr)
-    val scp = if (expr.first == "fused") xaAirOptLvFusedBroadcasts(nth(2L, expr), vty, lp, fx, dk[2], conds, ms, null) else xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, dk[2], conds, ms)
+    val scp = run {
+        when {
+            expr.first == "fused" -> {
+                xaAirOptLvFusedBroadcasts(nth(2L, expr), vty, lp, fx, dk[2], conds, ms, null)
+            }
+            (expr.first == "u8-sat" || expr.first == "u8-rng") -> {
+                xaAirOptLvU8SelPrep(expr, vty, conds, ms, fx)
+            }
+            else -> {
+                xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, dk[2], conds, ms)
+            }
+        }
+    }
     if (scp == null) {
         return null
     } else {
@@ -3198,6 +3227,9 @@ fun xaAirOptLvMapBody(vbNm: Any?, vhNm: Any?, hvars: Any?, evars: Any?, xv: Any?
         when {
             expr.first == "fused" -> {
                 null
+            }
+            (expr.first == "u8-sat" || expr.first == "u8-rng") -> {
+                xaAirOptLvU8SelBody(expr, mdst, msrcs, vsc, off.first, vty, off.second, fx)
             }
             expr.first == "axpy" -> {
                 val la = xaAirOptLoopEmit(

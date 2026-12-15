@@ -2719,19 +2719,20 @@ private fun xaAirOptLSrBinop(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, 
                 true
             )
         }
-        (((opstr == "l.add" || opstr == "l.sub" || opstr == "l.or" || opstr == "l.xor") &&
-                cb != null &&
-                cb.second == 0L) ||
-            ((opstr == "l.shl" || opstr == "l.sar" || opstr == "l.shr") &&
-                cb != null &&
-                xaAirLFixnumFits(cb.second) != null &&
-                (cb.second and 63L) == 0L) ||
-            (opstr == "l.mul" && cb != null && cb.second == 1L) ||
-            (opstr == "l.and" && cb != null && cb.second == -1L) ||
-            ((opstr == "l.and" || opstr == "l.or") &&
-                xaAirVOpTag(a0) == "var" &&
-                xaAirVOpTag(a1) == "var" &&
-                xaAirVOpArg1(a0) == xaAirVOpArg1(a1))) -> {
+        (!(xaAirOptR2HoistedVarP(d0) != null) &&
+            (((opstr == "l.add" || opstr == "l.sub" || opstr == "l.or" || opstr == "l.xor") &&
+                    cb != null &&
+                    cb.second == 0L) ||
+                ((opstr == "l.shl" || opstr == "l.sar" || opstr == "l.shr") &&
+                    cb != null &&
+                    xaAirLFixnumFits(cb.second) != null &&
+                    (cb.second and 63L) == 0L) ||
+                (opstr == "l.mul" && cb != null && cb.second == 1L) ||
+                (opstr == "l.and" && cb != null && cb.second == -1L) ||
+                ((opstr == "l.and" || opstr == "l.or") &&
+                    xaAirVOpTag(a0) == "var" &&
+                    xaAirVOpTag(a1) == "var" &&
+                    xaAirVOpArg1(a0) == xaAirVOpArg1(a1)))) -> {
             val cr = xaAirOptLCopyToOp(d0, a0, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst)
             return xaAirOptLSrInsts(
                 insts,

@@ -5101,7 +5101,7 @@ fun xaAirOptLSrMulK(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: A
 }
 
 // Call-free natural-loop non-imm32 constant hoisting (`xa-air-opt-l-hoist-imm64-fn`):
-// Hoists up to 2 repeated or multi-insn non-imm32 `imm-i` constants (`> 32-bit`) out of call-free loops into the
+// Hoists up to 4 repeated or multi-insn non-imm32 `imm-i` constants (`> 32-bit`) out of call-free loops into the
 // loop preheader (never crossing a GC safepoint).
 private fun xaAirOptLhBlkSafeP(insts: List<Any?>, i: Long, n: Long): Any? {
     when {
@@ -5134,18 +5134,20 @@ fun xaAirOptLhLoopSafeP(bids: Any?, bm: Any?): Any? {
     }
 }
 
-// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
-// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
-private fun xaAirOptLhOpOkP(op: Any?): Any? {
+// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
+// (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+private fun xaAirOptLhOpOkP(op: Any?, allowAnd: Any?): Any? {
     return (op == "l.umulh" ||
         op == "l.mulh" ||
         op == "l.mul" ||
         op == "l.add" ||
         op == "l.sub" ||
-        op == "l.xor")
+        op == "l.xor" ||
+        (allowAnd != null && op == "l.and"))
 }
 
-private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, cntM: Any?, ks: Any?): Any? {
+// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > ALU > `l.and`).
+private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, allowAnd: Any?, cntM: Any?, ks: Any?): Any? {
     if (i >= n) {
         return Pair(cntM, ks)
     } else {
@@ -5153,7 +5155,7 @@ private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, cntM: Any?
         val op = xaAirInstOp(ins).toString()
         val dsts = xaAirInstDsts(ins)
         val args = xaAirInstArgs(ins)
-        if (xaAirOptLhOpOkP(op) != null &&
+        if ((xaAirOptLhOpOkP(op, allowAnd)) != null &&
             pairp(dsts) &&
             xaAirVParamType(dsts.first).toString() == "i64" &&
             pairp(args) &&
@@ -5162,26 +5164,39 @@ private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, cntM: Any?
             xaAirVOpTag(nth(1L, args)) == "imm-i") {
             val c = xaAirVOpArg1(nth(1L, args))
             if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != null)) {
-                val w = if (op == "l.umulh" || op == "l.mulh" || op == "l.mul") 6L else 2L
+                val w = run {
+                    when {
+                        (op == "l.umulh" || op == "l.mulh" || op == "l.mul") -> {
+                            12L
+                        }
+                        op == "l.and" -> {
+                            1L
+                        }
+                        else -> {
+                            4L
+                        }
+                    }
+                }
                 val prev = if (cntM.containsKey(c)) cntM[c] else 0L
                 val nks = if (prev == 0L) Pair(c, ks) else ks
-                return xaAirOptLhCountInsts(insts, i + 1L, n, (cntM + (c to prev + w)), nks)
+                return xaAirOptLhCountInsts(insts, i + 1L, n, allowAnd, (cntM + (c to prev + w)), nks)
             } else {
-                return xaAirOptLhCountInsts(insts, i + 1L, n, cntM, ks)
+                return xaAirOptLhCountInsts(insts, i + 1L, n, allowAnd, cntM, ks)
             }
         } else {
-            return xaAirOptLhCountInsts(insts, i + 1L, n, cntM, ks)
+            return xaAirOptLhCountInsts(insts, i + 1L, n, allowAnd, cntM, ks)
         }
     }
 }
 
-private fun xaAirOptLhCountBlks(bids: Any?, bm: Any?, cntM: Any?, ks: Any?): Any? {
+// Accumulate non-imm32 hoist weights across all blocks `bids` of a call-free natural loop.
+private fun xaAirOptLhCountBlks(bids: Any?, bm: Any?, allowAnd: Any?, cntM: Any?, ks: Any?): Any? {
     if (bids == null) {
         return Pair(cntM, ks)
     } else {
         val iv = bm[bids.first]
-        val r = xaAirOptLhCountInsts(iv, 0L, iv.size, cntM, ks)
-        return xaAirOptLhCountBlks(bids.second, bm, r.first, r.second)
+        val r = xaAirOptLhCountInsts(iv, 0L, iv.size, allowAnd, cntM, ks)
+        return xaAirOptLhCountBlks(bids.second, bm, allowAnd, r.first, r.second)
     }
 }
 
@@ -5203,7 +5218,7 @@ private fun xaAirOptLhPickN(ks: Any?, cntM: Any?, valtbl: Any?, rem: Long, id: L
     if (rem <= 0L) {
         return listOf(km, reverse(insAcc), id)
     } else {
-        val bk = xaAirOptLhPickBest(ks, cntM, km, null, 1L)
+        val bk = xaAirOptLhPickBest(ks, cntM, km, null, 2L)
         if (bk == null) {
             return listOf(km, reverse(insAcc), id)
         } else {
@@ -5222,7 +5237,8 @@ private fun xaAirOptLhPickN(ks: Any?, cntM: Any?, valtbl: Any?, rem: Long, id: L
     }
 }
 
-private fun xaAirOptLhRwInsts(insts: List<Any?>, i: Long, n: Long, km: Any?, acc: Any?, chg: Any?): Any? {
+// Replace hoisted non-imm32 immediates in `insts[i..n)` with their preheader `i64` variables from `km`.
+private fun xaAirOptLhRwInsts(insts: List<Any?>, i: Long, n: Long, allowAnd: Any?, km: Any?, acc: Any?, chg: Any?): Any? {
     if (i >= n) {
         if (chg != null) {
             return xaAirListToVec(reverse(acc))
@@ -5234,7 +5250,7 @@ private fun xaAirOptLhRwInsts(insts: List<Any?>, i: Long, n: Long, km: Any?, acc
         val op = xaAirInstOp(ins).toString()
         val dsts = xaAirInstDsts(ins)
         val args = xaAirInstArgs(ins)
-        val hit = (xaAirOptLhOpOkP(op) != null &&
+        val hit = ((xaAirOptLhOpOkP(op, allowAnd)) != null &&
             pairp(dsts) &&
             xaAirVParamType(dsts.first).toString() == "i64" &&
             pairp(args) &&
@@ -5253,33 +5269,34 @@ private fun xaAirOptLhRwInsts(insts: List<Any?>, i: Long, n: Long, km: Any?, acc
                 xaAirInstSrc(ins),
                 xaAirInstAttrs(ins)
             )
-            return xaAirOptLhRwInsts(insts, i + 1L, n, km, Pair(nins, acc), true)
+            return xaAirOptLhRwInsts(insts, i + 1L, n, allowAnd, km, Pair(nins, acc), true)
         } else {
-            return xaAirOptLhRwInsts(insts, i + 1L, n, km, Pair(ins, acc), chg)
+            return xaAirOptLhRwInsts(insts, i + 1L, n, allowAnd, km, Pair(ins, acc), chg)
         }
     }
 }
 
-private fun xaAirOptLhRwBlks(bids: Any?, bm: Any?, km: Any?): Any? {
+// Apply preheader-hoisted constant substitutions from `km` across all blocks `bids` of a loop.
+private fun xaAirOptLhRwBlks(bids: Any?, bm: Any?, allowAnd: Any?, km: Any?): Any? {
     if (bids == null) {
         return bm
     } else {
         val b = bids.first
         val iv = bm[b]
-        val nv = xaAirOptLhRwInsts(iv, 0L, iv.size, km, null, null)
-        return xaAirOptLhRwBlks(bids.second, if (nv == null) bm else (bm + (b to nv)), km)
+        val nv = xaAirOptLhRwInsts(iv, 0L, iv.size, allowAnd, km, null, null)
+        return xaAirOptLhRwBlks(bids.second, if (nv == null) bm else (bm + (b to nv)), allowAnd, km)
     }
 }
 
-// Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
-private fun xaAirOptLhInstsCandP(insts: List<Any?>, i: Long, n: Long): Boolean {
+// Zero-alloc pre-check: true when `insts` contains an eligible op with a non-imm32 `imm-i` operand.
+private fun xaAirOptLhInstsCandP(insts: List<Any?>, i: Long, n: Long, allowAnd: Any?): Boolean {
     if (i >= n) {
         return null
     } else {
         val ins = insts[i.toInt()]
         val op0 = xaAirInstOp(ins)
         val op = if (stringp(op0)) op0 else op0.toString()
-        if (xaAirOptLhOpOkP(op) != null &&
+        if ((xaAirOptLhOpOkP(op, allowAnd)) != null &&
             (run {
                 val args = xaAirInstArgs(ins)
                 (pairp(args) &&
@@ -5292,37 +5309,40 @@ private fun xaAirOptLhInstsCandP(insts: List<Any?>, i: Long, n: Long): Boolean {
             }) != null) {
             return true
         } else {
-            return xaAirOptLhInstsCandP(insts, i + 1L, n)
+            return xaAirOptLhInstsCandP(insts, i + 1L, n, allowAnd)
         }
     }
 }
 
 // Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
-private fun xaAirOptLhHasCandP(blocks: List<Any?>, b: Long, nb: Long): Boolean {
+private fun xaAirOptLhHasCandP(blocks: List<Any?>, b: Long, nb: Long, allowAnd: Any?): Boolean {
     when {
         b >= nb -> {
             return null
         }
         run {
             val `is` = xaAirBlkInsts(blocks[b.toInt()])
-            xaAirOptLhInstsCandP(`is`, 0L, `is`.size)
+            xaAirOptLhInstsCandP(`is`, 0L, `is`.size, allowAnd)
         } -> {
             return true
         }
         else -> {
-            return xaAirOptLhHasCandP(blocks, b + 1L, nb)
+            return xaAirOptLhHasCandP(blocks, b + 1L, nb, allowAnd)
         }
     }
 }
 
-// Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
+// Hoist up to 4 non-imm32 constants from call-free natural loops into loop preheaders.
 fun xaAirOptLHoistImm64Fn(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = if (vecp(blocks)) blocks.size else 0L
     val blkidx = xaAirFnBlkidx(fn)
+    val attrs = xaAirFnAttrs(fn)
+    val allowAnd = (!((xaAirVHasAttrP(attrs, "tgt-a64")) != null) &&
+        !((xaAirVHasAttrP(attrs, "tgt-wasm")) != null))
     if (nb <= 1L ||
         blkidx == null ||
-        !(xaAirOptLhHasCandP(blocks, 0L, nb)) ||
+        !(xaAirOptLhHasCandP(blocks, 0L, nb, allowAnd)) ||
         !((xaAirOptLicmHasRetreatP(blocks, 0L, nb, blkidx)) != null) ||
         (xaAirOptHasHandlerP(blocks, 0L, nb)) != null ||
         (xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0L, nb, null), blocks)) != null) {
@@ -5340,7 +5360,10 @@ fun xaAirOptLHoistImm64Fn(fn: Any?): Any? {
             val rn = xaAirOptBuildRpoNum(rpo, 0L, emptyMap())
             val bm0 = xaAirOptLicmBmInit(blocks, 0L, nb, emptyMap())
             val hdrs = xaAirOptLicmHeaders(rpo, hm, null)
-            val res = xaAirOptLhLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm0, null, 0L, null)
+            val res = xaAirOptLhLoops(
+                hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, allowAnd, bm0, null, 0L,
+                null
+            )
             if (!((nth(3L, res)) != null)) {
                 return fn
             } else {
@@ -5352,7 +5375,8 @@ fun xaAirOptLHoistImm64Fn(fn: Any?): Any? {
     }
 }
 
-private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?, bm: Any?, entryIns: Any?, id: Long, chg: Any?): Any? {
+// Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader.
+private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?, allowAnd: Any?, bm: Any?, entryIns: Any?, id: Long, chg: Any?): Any? {
     if (hdrs == null) {
         return listOf(bm, entryIns, id, chg)
     } else {
@@ -5363,9 +5387,12 @@ private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: A
         if (pre == null ||
             (numberp(pre) && hm.containsKey(pre)) ||
             !((xaAirOptLhLoopSafeP(bids, bm)) != null)) {
-            return xaAirOptLhLoops(hdrs.second, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, chg)
+            return xaAirOptLhLoops(
+                hdrs.second, hm, predsM, rn, rpo, blocks, blkidx, valtbl, allowAnd, bm,
+                entryIns, id, chg
+            )
         } else {
-            val cr = xaAirOptLhCountBlks(bids, bm, emptyMap(), null)
+            val cr = xaAirOptLhCountBlks(bids, bm, allowAnd, emptyMap(), null)
             val pr = xaAirOptLhPickN(cr.second, cr.first, valtbl, 4L, id, emptyMap(), null)
             val km = nth(0L, pr)
             val pins = nth(1L, pr)
@@ -5379,13 +5406,14 @@ private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: A
                     blocks,
                     blkidx,
                     valtbl,
+                    allowAnd,
                     bm,
                     entryIns,
                     nth(2L, pr),
                     chg
                 )
             } else {
-                val bm1 = xaAirOptLhRwBlks(bids, bm, km)
+                val bm1 = xaAirOptLhRwBlks(bids, bm, allowAnd, km)
                 if (pre == "entry") {
                     return xaAirOptLhLoops(
                         hdrs.second,
@@ -5396,6 +5424,7 @@ private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: A
                         blocks,
                         blkidx,
                         valtbl,
+                        allowAnd,
                         bm1,
                         xaAppendFast(entryIns, pins),
                         nth(2L, pr),
@@ -5413,6 +5442,7 @@ private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: A
                         blocks,
                         blkidx,
                         valtbl,
+                        allowAnd,
                         (bm1 + (pre to npv)),
                         entryIns,
                         nth(2L, pr),
