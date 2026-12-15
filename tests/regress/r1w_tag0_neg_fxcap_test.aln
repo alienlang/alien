@@ -1,0 +1,38 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for tag0 propagation across l.sub (0 - x -> neg-r op 61 on x86-64 / neg-r on AArch64)
+;; and large (>64 tag0 defs) unrolled chains in xa-air-l-r1w-fx-step (cap 512).
+
+(def- neg-mix-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((nh (fx- 0 h))
+           (h1 (fx* nh 16777619))
+           (h2 (fx- 0 (fxand h1 1073741823)))
+           (h3 (fx* h2 2246822519))
+           (h4 (fxand h3 1073741823)))
+      (neg-mix-go (fx+ i 1) n h4 (fxand (fx+ acc (fxand h4 255)) 1073741823)))))
+
+;; >64 proven tag0 temporaries in one loop body (with no 0 - x negation) using small immediate masks so every step
+;; stays proven tag0; overflows the old 64-entry fx cap before the tail multiply, while cap 512 keeps s14 proven.
+(def- cap-step ((x i64) (k i64)) -> i64
+  (let* ((a (fxand (fx+ x k) 1048575))
+         (b (fxxor a 65537))
+         (c (fxor b 128))
+         (d (fxand (fx+ c (fxshl (fxand a 255) 4)) 1048575)))
+    (fxand (fx* d 16777619) 1048575)))
+
+(def- cap-loop-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((s1 (cap-step h 11)) (s2 (cap-step s1 23)) (s3 (cap-step s2 37)) (s4 (cap-step s3 53))
+           (s5 (cap-step s4 71)) (s6 (cap-step s5 89)) (s7 (cap-step s6 107)) (s8 (cap-step s7 127))
+           (s9 (cap-step s8 149)) (s10 (cap-step s9 173)) (s11 (cap-step s10 197)) (s12 (cap-step s11 223))
+           (s13 (cap-step s12 241)) (s14 (cap-step s13 257))
+           (fin (fxand (fx* s14 2654435761) 1048575)))
+      (cap-loop-go (fx+ i 1) n fin (fxand (fx+ acc (fxand fin 255)) 1048575)))))
+
+(def neg-mix-const () -> i64 (neg-mix-go 0 2000 2166136261 0))
+(def cap-loop-const () -> i64 (cap-loop-go 0 500 1234567 0))
+
+(def main ()
+  (list (neg-mix-const) (cap-loop-const)))

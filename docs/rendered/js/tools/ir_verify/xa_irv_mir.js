@@ -2795,7 +2795,7 @@ function xavAmirStepAux(ins, prevIns, prevAux, st, wmask) {
     ((xavI2(ins) & 7n) === 0n) &&
     al_truthy(xavAmirFxHasP(aux, xavI1(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 76n) &&
     al_truthy(xavAmirFxHasP(aux, xavI2(ins))) &&
-    al_truthy(xavAmirFxHasP(aux, xavI3(ins)))) ? (fx0 | xavBitm(xavI2(ins))) : (((op === 14n) && ((xavI3(ins) & 7n) === 0n) && al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 148n) &&
+    al_truthy(xavAmirFxHasP(aux, xavI3(ins)))) ? (fx0 | xavBitm(xavI2(ins))) : (((op === 61n) && al_truthy(xavAmirFxHasP(aux, xavI1(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 14n) && ((xavI3(ins) & 7n) === 0n) && al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 148n) &&
     ((xavI5(ins) & 7n) === 0n) &&
     al_truthy(xavAmirFxHasP(aux, xavI2(ins))) &&
     (((xavI4(ins) === 3n) && (!(al_truthy(xavAmirAdrRegP(xavI3(ins), amask, aux, fpm, cd))))) ||
@@ -2811,7 +2811,7 @@ function xavAmirStepAux(ins, prevIns, prevAux, st, wmask) {
     (head(prevIns) === 35n) &&
     (xavI1(prevIns) === xavI2(ins)) &&
     (xavI2(prevIns) === 8n) &&
-    al_truthy(xavAmirHdrHasP(prevAux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : fx0)))))))))))))));
+    al_truthy(xavAmirHdrHasP(prevAux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : fx0))))))))))))))));
   return (xavAmirPackAux(h1, fx1, u1) | al_wrap((xavAmirStepDec(ins, aux, vk, nfx, notw) << 48n)));
 }
 
