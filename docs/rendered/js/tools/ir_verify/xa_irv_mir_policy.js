@@ -2104,6 +2104,7 @@ function xavAmirRtArityBHi(nm, c5) {
         al_equal(nm, "rt_b_sys_fd_read_bytes") ||
         al_equal(nm, "rt_b_slice_ref") ||
         al_equal(nm, "rt_b_slice_eq") ||
+        al_equal(nm, "rt_b_str_eq") ||
         al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
         al_equal(nm, "rt_b_secret_slot_ct_eq") ||
         al_equal(nm, "rt_b_secret_slot_concat") ||
@@ -3160,7 +3161,8 @@ function xavAmirRtValArgN(tgt) {
         } else if ((al_equal(tgt, "rt_b_string_ref") ||
           al_equal(tgt, "rt_b_string_join") ||
           al_equal(tgt, "rt_b_slice_ref") ||
-          al_equal(tgt, "rt_b_slice_eq"))) {
+          al_equal(tgt, "rt_b_slice_eq") ||
+          al_equal(tgt, "rt_b_str_eq"))) {
           return 2n;
         } else if ((al_equal(tgt, "rt_b_substring") ||
           al_equal(tgt, "rt_b_string_eq_at") ||

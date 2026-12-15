@@ -1467,7 +1467,8 @@ function xavAirMirPositiveTests() {
       xavAirMirPosGroup08(),
       xavAirMirPosGroup09(),
       xavAirMirPosGroup10(),
-      xavAirMirPosNilm()
+      xavAirMirPosNilm(),
+      xavAirMirPosStrEq()
     ],
     null
   );
@@ -5455,7 +5456,8 @@ function xavAirNegExpected() {
       xavAirNegExpectedGroup18(),
       xavAirNegExpectedSoundness(),
       xavAirNegExpectedLeaf(),
-      xavAirNegNilmExpected()
+      xavAirNegNilmExpected(),
+      xavAirNegStrEqExpected()
     ],
     null
   );
@@ -5789,7 +5791,7 @@ function xavStV2DumpErr(rtTbls) {
 // local
 /** @returns {bigint} */
 function xavAirMirPosCount() {
-  return 127n;
+  return 128n;
 }
 
 /** First string of `xs` already in `seen` (a repeated fixture name), or nil. */

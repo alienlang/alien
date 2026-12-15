@@ -1666,6 +1666,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                     (Nm =:= "rt_b_sys_fd_read_bytes") orelse
                                     (Nm =:= "rt_b_slice_ref") orelse
                                     (Nm =:= "rt_b_slice_eq") orelse
+                                    (Nm =:= "rt_b_str_eq") orelse
                                     (Nm =:= "rt_b_secret_slot_aes128_ecb") orelse
                                     (Nm =:= "rt_b_secret_slot_ct_eq") orelse
                                     (Nm =:= "rt_b_secret_slot_concat") orelse
@@ -2631,7 +2632,8 @@ xav_amir_rt_val_arg_n(Tgt) ->
                             false -> case ((Tgt =:= "rt_b_string_ref") orelse
                                 (Tgt =:= "rt_b_string_join") orelse
                                 (Tgt =:= "rt_b_slice_ref") orelse
-                                (Tgt =:= "rt_b_slice_eq")) of
+                                (Tgt =:= "rt_b_slice_eq") orelse
+                                (Tgt =:= "rt_b_str_eq")) of
                                 true -> 2;
                                 false -> case ((Tgt =:= "rt_b_substring") orelse
                                     (Tgt =:= "rt_b_string_eq_at") orelse

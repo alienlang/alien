@@ -2276,6 +2276,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_b_slicep",
       "rt_b_spawn",
       "rt_b_str",
+      "rt_b_str_eq",
       "rt_b_strbuf_clear",
       "rt_b_strbuf_len",
       "rt_b_strbuf_new",

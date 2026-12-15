@@ -1782,6 +1782,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_sys_fd_read_bytes") ||
 			alEqual(nm, "rt_b_slice_ref") ||
 			alEqual(nm, "rt_b_slice_eq") ||
+			alEqual(nm, "rt_b_str_eq") ||
 			alEqual(nm, "rt_b_secret_slot_aes128_ecb") ||
 			alEqual(nm, "rt_b_secret_slot_ct_eq") ||
 			alEqual(nm, "rt_b_secret_slot_concat") ||
@@ -2728,7 +2729,8 @@ func xavAmirRtValArgN(tgt string) int64 {
 			} else if (alEqual(tgt, "rt_b_string_ref") ||
 				alEqual(tgt, "rt_b_string_join") ||
 				alEqual(tgt, "rt_b_slice_ref") ||
-				alEqual(tgt, "rt_b_slice_eq")) {
+				alEqual(tgt, "rt_b_slice_eq") ||
+				alEqual(tgt, "rt_b_str_eq")) {
 				return 2
 			} else if (alEqual(tgt, "rt_b_substring") ||
 				alEqual(tgt, "rt_b_string_eq_at") ||

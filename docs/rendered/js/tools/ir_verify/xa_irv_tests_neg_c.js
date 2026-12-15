@@ -6491,7 +6491,8 @@ function xavAirNegativeTests() {
       xavAirNegVpackCases(),
       xavAirNegCloFpxCases(),
       xavAirNegLeafCases(),
-      xavAirNegNilmCases()
+      xavAirNegNilmCases(),
+      xavAirNegStrEqCases()
     ],
     null
   );
