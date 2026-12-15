@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 21 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 7 effectful]
 % effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 -module(alien_mod).
 -export([xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1]).
@@ -61,7 +61,7 @@ xae_dispatch_pure_tail(Bname, ArgVals, Genv) ->
         0;
         'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
         (P == 0);
-        AlCase_2 when AlCase_2 =:= 'ffi-ptr-add'; AlCase_2 =:= 'ffi-read-bytes'; AlCase_2 =:= 'ffi-write-bytes'; AlCase_2 =:= 'ffi-read-str'; AlCase_2 =:= 'ffi-read-cstr'; AlCase_2 =:= 'ffi-read-i64'; AlCase_2 =:= 'ffi-read-i64-fx'; AlCase_2 =:= 'ffi-write-i64'; AlCase_2 =:= 'ffi-read-i32'; AlCase_2 =:= 'ffi-read-u32'; AlCase_2 =:= 'ffi-write-i32'; AlCase_2 =:= 'ffi-read-f64'; AlCase_2 =:= 'ffi-write-f64'; AlCase_2 =:= 'ffi-read-f32'; AlCase_2 =:= 'ffi-write-f32'; AlCase_2 =:= 'ffi-read-u32-be'; AlCase_2 =:= 'ffi-write-u32-be'; AlCase_2 =:= 'ffi-read-u64-be'; AlCase_2 =:= 'ffi-write-u64-be'; AlCase_2 =:= 'ffi-find-json-special'; AlCase_2 =:= 'ffi-skip-json-ws'; AlCase_2 =:= 'ffi-read-u8'; AlCase_2 =:= 'ffi-write-u8'; AlCase_2 =:= 'ffi-memcpy'; AlCase_2 =:= 'ffi-memset'; AlCase_2 =:= 'ffi-span-eq'; AlCase_2 =:= 'ffi-memeq'; AlCase_2 =:= 'ffi-copy-at'; AlCase_2 =:= 'ffi-scan-copy-json-str'; AlCase_2 =:= 'ffi-parse-i64-to'; AlCase_2 =:= 'ffi-parse-f64-to'; AlCase_2 =:= 'ffi-read-leb128-to'; AlCase_2 =:= 'ffi-read-zigzag-to'; AlCase_2 =:= 'ffi-read-zigzag-array'; AlCase_2 =:= 'ffi-write-leb128'; AlCase_2 =:= 'ffi-write-zigzag'; AlCase_2 =:= 'ffi-write-zigzag-from'; AlCase_2 =:= 'ffi-write-zigzag-array'; AlCase_2 =:= 'ffi-write-i64-dec'; AlCase_2 =:= 'ffi-read-f64-vec'; AlCase_2 =:= 'ffi-read-f64-vec-into!'; AlCase_2 =:= 'ffi-write-f64-vec'; AlCase_2 =:= 'ffi-read-i64-vec'; AlCase_2 =:= 'ffi-write-i64-vec'; AlCase_2 =:= 'ffi-read-i32-vec'; AlCase_2 =:= 'ffi-read-i32-vec-into!'; AlCase_2 =:= 'ffi-write-i32-vec'; AlCase_2 =:= 'ffi-read-bytes-into!'; AlCase_2 =:= 'ffi-crc32c'; AlCase_2 =:= 'ffi-xxh64'; AlCase_2 =:= 'ffi-find-byte'; AlCase_2 =:= 'ffi-f64-dot-ptr'; AlCase_2 =:= 'ffi-f64-dot-norm-ptr'; AlCase_2 =:= 'ffi-alloc-buf'; AlCase_2 =:= 'ffi-free-buf'; AlCase_2 =:= 'ffi-state-get'; AlCase_2 =:= 'ffi-state-set'; AlCase_2 =:= 'ffi-secret-alloc'; AlCase_2 =:= 'ffi-zeroize!'; AlCase_2 =:= 'secret-slot-from-ffi' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
+        AlCase_2 when AlCase_2 =:= 'ffi-ptr-add'; AlCase_2 =:= 'ffi-read-bytes'; AlCase_2 =:= 'ffi-write-bytes'; AlCase_2 =:= 'ffi-read-str'; AlCase_2 =:= 'ffi-read-cstr'; AlCase_2 =:= 'ffi-read-i64'; AlCase_2 =:= 'ffi-read-i64-fx'; AlCase_2 =:= 'ffi-write-i64'; AlCase_2 =:= 'ffi-read-i32'; AlCase_2 =:= 'ffi-read-u32'; AlCase_2 =:= 'ffi-write-i32'; AlCase_2 =:= 'ffi-read-f64'; AlCase_2 =:= 'ffi-write-f64'; AlCase_2 =:= 'ffi-read-f32'; AlCase_2 =:= 'ffi-write-f32'; AlCase_2 =:= 'ffi-read-u32-be'; AlCase_2 =:= 'ffi-write-u32-be'; AlCase_2 =:= 'ffi-read-u64-be'; AlCase_2 =:= 'ffi-write-u64-be'; AlCase_2 =:= 'ffi-find-json-special'; AlCase_2 =:= 'ffi-skip-json-ws'; AlCase_2 =:= 'ffi-read-u8'; AlCase_2 =:= 'ffi-write-u8'; AlCase_2 =:= 'ffi-memcpy'; AlCase_2 =:= 'ffi-memset'; AlCase_2 =:= 'ffi-span-eq'; AlCase_2 =:= 'ffi-memeq'; AlCase_2 =:= 'ffi-copy-at'; AlCase_2 =:= 'ffi-scan-copy-json-str'; AlCase_2 =:= 'ffi-parse-i64-to'; AlCase_2 =:= 'ffi-parse-f64-to'; AlCase_2 =:= 'ffi-read-leb128-to'; AlCase_2 =:= 'ffi-read-zigzag-to'; AlCase_2 =:= 'ffi-read-zigzag-array'; AlCase_2 =:= 'ffi-write-leb128'; AlCase_2 =:= 'ffi-write-zigzag'; AlCase_2 =:= 'ffi-write-zigzag-from'; AlCase_2 =:= 'ffi-write-zigzag-array'; AlCase_2 =:= 'ffi-write-i64-dec'; AlCase_2 =:= 'ffi-read-f64-vec'; AlCase_2 =:= 'ffi-read-f64-vec-into!'; AlCase_2 =:= 'ffi-write-f64-vec'; AlCase_2 =:= 'ffi-read-i64-vec'; AlCase_2 =:= 'ffi-write-i64-vec'; AlCase_2 =:= 'ffi-read-i32-vec'; AlCase_2 =:= 'ffi-read-i32-vec-into!'; AlCase_2 =:= 'ffi-write-i32-vec'; AlCase_2 =:= 'ffi-read-bytes-into!'; AlCase_2 =:= 'ffi-crc32c'; AlCase_2 =:= 'ffi-xxh64'; AlCase_2 =:= 'ffi-find-byte'; AlCase_2 =:= 'ffi-f64-dot-ptr'; AlCase_2 =:= 'ffi-f64-dot-norm-ptr'; AlCase_2 =:= 'ffi-alloc-buf'; AlCase_2 =:= 'ffi-free-buf'; AlCase_2 =:= 'ffi-state-get'; AlCase_2 =:= 'ffi-state-set'; AlCase_2 =:= 'ffi-secret-alloc'; AlCase_2 =:= 'ffi-zeroize!'; AlCase_2 =:= 'secret-slot-from-ffi'; AlCase_2 =:= 'ffi-aes128-gcm-seal'; AlCase_2 =:= 'ffi-aes128-gcm-open'; AlCase_2 =:= 'ffi-aes256-gcm-seal'; AlCase_2 =:= 'ffi-aes256-gcm-open'; AlCase_2 =:= 'ffi-chacha20-poly1305-seal'; AlCase_2 =:= 'ffi-chacha20-poly1305-open'; AlCase_2 =:= 'ffi-sha256'; AlCase_2 =:= 'ffi-hmac-sha256' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         AlCase_3 when AlCase_3 =:= 'sys-fd-read-ptr'; AlCase_3 =:= 'sys-fd-read-exact-ptr'; AlCase_3 =:= 'sys-fd-write-ptr'; AlCase_3 =:= 'sys-fd-read-bytes'; AlCase_3 =:= 'sys-fd-write-bytes' -> xae_raise(("IO error: cannot execute raw-fd I/O builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_dispatch_word(Bname, ArgVals, Genv)
     end.
@@ -394,6 +394,18 @@ end};
         _ -> {values, xae_dispatch_pure_1(Bname, ArgVals, Genv), Genv}
     end.
 
+%% Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
+% local
+% !unique: M: (!map sym any), -> (!map sym any)
+% -spec xae_reg_builtins_bang(#{atom() => any()}, xae_sym_list()) -> #{atom() => any()}.
+xae_reg_builtins_bang(M, Specs) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> M;
+        false ->
+            Sym = al_car(Specs),
+            xae_reg_builtins_bang(al_put(M, Sym, xae_make_builtin(Sym)), al_cdr(Specs))
+    end.
+
 %% Registers a list of builtin symbol names as descriptor closures in the global binding map.
 % -spec xae_reg_builtins(xae_sym_map(), xae_sym_list()) -> xae_sym_map().
 xae_reg_builtins(M, Specs) ->
@@ -404,9 +416,9 @@ xae_reg_builtins(M, Specs) ->
             xae_reg_builtins(al_put(M, Sym, xae_make_builtin(Sym)), al_cdr(Specs))
     end.
 
-%% Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
-%% Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+%% Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector.
 % local
+% !unique: M: (!map sym i64), -> (!map sym i64)
 % -spec xae_put_sym_codes(list(), integer(), integer(), #{atom() => integer()}) -> #{atom() => integer()}.
 xae_put_sym_codes(V, I, N, M) ->
     case (I >= N) of
@@ -459,13 +471,14 @@ xae_make_special_map() ->
         fxshr,
         65
     ]}]},
-    xae_put_sym_codes(V, 0, al_len(V), #{}).
+    M0 = #{},
+    xae_put_sym_codes(V, 0, al_len(V), M0).
 
 %% Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 % -spec xae_make_env_ex(boolean()) -> list().
 xae_make_env_ex(IsChild) ->
     M0 = #{},
-    M1 = xae_reg_builtins(
+    M1 = xae_reg_builtins_bang(
         M0,
         [
             cons,
@@ -534,7 +547,7 @@ xae_make_env_ex(IsChild) ->
             error
         ]
     ),
-    M2 = xae_reg_builtins(
+    M2 = xae_reg_builtins_bang(
         M1,
         [
             vec,
@@ -801,6 +814,14 @@ xae_make_env_ex(IsChild) ->
             'ffi-secret-alloc',
             'ffi-zeroize!',
             'secret-slot-from-ffi',
+            'ffi-aes128-gcm-seal',
+            'ffi-aes128-gcm-open',
+            'ffi-aes256-gcm-seal',
+            'ffi-aes256-gcm-open',
+            'ffi-chacha20-poly1305-seal',
+            'ffi-chacha20-poly1305-open',
+            'ffi-sha256',
+            'ffi-hmac-sha256',
             'sys-fd-read-ptr',
             'sys-fd-read-exact-ptr',
             'sys-fd-write-ptr',
@@ -943,6 +964,14 @@ xae_make_pure_env() ->
             'ffi-secret-alloc',
             'ffi-zeroize!',
             'secret-slot-from-ffi',
+            'ffi-aes128-gcm-seal',
+            'ffi-aes128-gcm-open',
+            'ffi-aes256-gcm-seal',
+            'ffi-aes256-gcm-open',
+            'ffi-chacha20-poly1305-seal',
+            'ffi-chacha20-poly1305-open',
+            'ffi-sha256',
+            'ffi-hmac-sha256',
             'sys-fd-read-ptr',
             'sys-fd-read-exact-ptr',
             'sys-fd-write-ptr',

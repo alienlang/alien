@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 21 fns, 0 structs | 7 effectful]
+// [Alien pure view (cpp) | 22 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 
 #include <any>
@@ -546,7 +546,7 @@ using AlInt = int64_t;
   } else if (al_equal(xar_case_k, al_sym("ffi-ptr-null?"))) {
     const auto p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
     return (p == int64_t{0});
-  } else if (al_equal(xar_case_k, al_sym("ffi-ptr-add")) || al_equal(xar_case_k, al_sym("ffi-read-bytes")) || al_equal(xar_case_k, al_sym("ffi-write-bytes")) || al_equal(xar_case_k, al_sym("ffi-read-str")) || al_equal(xar_case_k, al_sym("ffi-read-cstr")) || al_equal(xar_case_k, al_sym("ffi-read-i64")) || al_equal(xar_case_k, al_sym("ffi-read-i64-fx")) || al_equal(xar_case_k, al_sym("ffi-write-i64")) || al_equal(xar_case_k, al_sym("ffi-read-i32")) || al_equal(xar_case_k, al_sym("ffi-read-u32")) || al_equal(xar_case_k, al_sym("ffi-write-i32")) || al_equal(xar_case_k, al_sym("ffi-read-f64")) || al_equal(xar_case_k, al_sym("ffi-write-f64")) || al_equal(xar_case_k, al_sym("ffi-read-f32")) || al_equal(xar_case_k, al_sym("ffi-write-f32")) || al_equal(xar_case_k, al_sym("ffi-read-u32-be")) || al_equal(xar_case_k, al_sym("ffi-write-u32-be")) || al_equal(xar_case_k, al_sym("ffi-read-u64-be")) || al_equal(xar_case_k, al_sym("ffi-write-u64-be")) || al_equal(xar_case_k, al_sym("ffi-find-json-special")) || al_equal(xar_case_k, al_sym("ffi-skip-json-ws")) || al_equal(xar_case_k, al_sym("ffi-read-u8")) || al_equal(xar_case_k, al_sym("ffi-write-u8")) || al_equal(xar_case_k, al_sym("ffi-memcpy")) || al_equal(xar_case_k, al_sym("ffi-memset")) || al_equal(xar_case_k, al_sym("ffi-span-eq")) || al_equal(xar_case_k, al_sym("ffi-memeq")) || al_equal(xar_case_k, al_sym("ffi-copy-at")) || al_equal(xar_case_k, al_sym("ffi-scan-copy-json-str")) || al_equal(xar_case_k, al_sym("ffi-parse-i64-to")) || al_equal(xar_case_k, al_sym("ffi-parse-f64-to")) || al_equal(xar_case_k, al_sym("ffi-read-leb128-to")) || al_equal(xar_case_k, al_sym("ffi-read-zigzag-to")) || al_equal(xar_case_k, al_sym("ffi-read-zigzag-array")) || al_equal(xar_case_k, al_sym("ffi-write-leb128")) || al_equal(xar_case_k, al_sym("ffi-write-zigzag")) || al_equal(xar_case_k, al_sym("ffi-write-zigzag-from")) || al_equal(xar_case_k, al_sym("ffi-write-zigzag-array")) || al_equal(xar_case_k, al_sym("ffi-write-i64-dec")) || al_equal(xar_case_k, al_sym("ffi-read-f64-vec")) || al_equal(xar_case_k, al_sym("ffi-read-f64-vec-into!")) || al_equal(xar_case_k, al_sym("ffi-write-f64-vec")) || al_equal(xar_case_k, al_sym("ffi-read-i64-vec")) || al_equal(xar_case_k, al_sym("ffi-write-i64-vec")) || al_equal(xar_case_k, al_sym("ffi-read-i32-vec")) || al_equal(xar_case_k, al_sym("ffi-read-i32-vec-into!")) || al_equal(xar_case_k, al_sym("ffi-write-i32-vec")) || al_equal(xar_case_k, al_sym("ffi-read-bytes-into!")) || al_equal(xar_case_k, al_sym("ffi-crc32c")) || al_equal(xar_case_k, al_sym("ffi-xxh64")) || al_equal(xar_case_k, al_sym("ffi-find-byte")) || al_equal(xar_case_k, al_sym("ffi-f64-dot-ptr")) || al_equal(xar_case_k, al_sym("ffi-f64-dot-norm-ptr")) || al_equal(xar_case_k, al_sym("ffi-alloc-buf")) || al_equal(xar_case_k, al_sym("ffi-free-buf")) || al_equal(xar_case_k, al_sym("ffi-state-get")) || al_equal(xar_case_k, al_sym("ffi-state-set")) || al_equal(xar_case_k, al_sym("ffi-secret-alloc")) || al_equal(xar_case_k, al_sym("ffi-zeroize!")) || al_equal(xar_case_k, al_sym("secret-slot-from-ffi"))) {
+  } else if (al_equal(xar_case_k, al_sym("ffi-ptr-add")) || al_equal(xar_case_k, al_sym("ffi-read-bytes")) || al_equal(xar_case_k, al_sym("ffi-write-bytes")) || al_equal(xar_case_k, al_sym("ffi-read-str")) || al_equal(xar_case_k, al_sym("ffi-read-cstr")) || al_equal(xar_case_k, al_sym("ffi-read-i64")) || al_equal(xar_case_k, al_sym("ffi-read-i64-fx")) || al_equal(xar_case_k, al_sym("ffi-write-i64")) || al_equal(xar_case_k, al_sym("ffi-read-i32")) || al_equal(xar_case_k, al_sym("ffi-read-u32")) || al_equal(xar_case_k, al_sym("ffi-write-i32")) || al_equal(xar_case_k, al_sym("ffi-read-f64")) || al_equal(xar_case_k, al_sym("ffi-write-f64")) || al_equal(xar_case_k, al_sym("ffi-read-f32")) || al_equal(xar_case_k, al_sym("ffi-write-f32")) || al_equal(xar_case_k, al_sym("ffi-read-u32-be")) || al_equal(xar_case_k, al_sym("ffi-write-u32-be")) || al_equal(xar_case_k, al_sym("ffi-read-u64-be")) || al_equal(xar_case_k, al_sym("ffi-write-u64-be")) || al_equal(xar_case_k, al_sym("ffi-find-json-special")) || al_equal(xar_case_k, al_sym("ffi-skip-json-ws")) || al_equal(xar_case_k, al_sym("ffi-read-u8")) || al_equal(xar_case_k, al_sym("ffi-write-u8")) || al_equal(xar_case_k, al_sym("ffi-memcpy")) || al_equal(xar_case_k, al_sym("ffi-memset")) || al_equal(xar_case_k, al_sym("ffi-span-eq")) || al_equal(xar_case_k, al_sym("ffi-memeq")) || al_equal(xar_case_k, al_sym("ffi-copy-at")) || al_equal(xar_case_k, al_sym("ffi-scan-copy-json-str")) || al_equal(xar_case_k, al_sym("ffi-parse-i64-to")) || al_equal(xar_case_k, al_sym("ffi-parse-f64-to")) || al_equal(xar_case_k, al_sym("ffi-read-leb128-to")) || al_equal(xar_case_k, al_sym("ffi-read-zigzag-to")) || al_equal(xar_case_k, al_sym("ffi-read-zigzag-array")) || al_equal(xar_case_k, al_sym("ffi-write-leb128")) || al_equal(xar_case_k, al_sym("ffi-write-zigzag")) || al_equal(xar_case_k, al_sym("ffi-write-zigzag-from")) || al_equal(xar_case_k, al_sym("ffi-write-zigzag-array")) || al_equal(xar_case_k, al_sym("ffi-write-i64-dec")) || al_equal(xar_case_k, al_sym("ffi-read-f64-vec")) || al_equal(xar_case_k, al_sym("ffi-read-f64-vec-into!")) || al_equal(xar_case_k, al_sym("ffi-write-f64-vec")) || al_equal(xar_case_k, al_sym("ffi-read-i64-vec")) || al_equal(xar_case_k, al_sym("ffi-write-i64-vec")) || al_equal(xar_case_k, al_sym("ffi-read-i32-vec")) || al_equal(xar_case_k, al_sym("ffi-read-i32-vec-into!")) || al_equal(xar_case_k, al_sym("ffi-write-i32-vec")) || al_equal(xar_case_k, al_sym("ffi-read-bytes-into!")) || al_equal(xar_case_k, al_sym("ffi-crc32c")) || al_equal(xar_case_k, al_sym("ffi-xxh64")) || al_equal(xar_case_k, al_sym("ffi-find-byte")) || al_equal(xar_case_k, al_sym("ffi-f64-dot-ptr")) || al_equal(xar_case_k, al_sym("ffi-f64-dot-norm-ptr")) || al_equal(xar_case_k, al_sym("ffi-alloc-buf")) || al_equal(xar_case_k, al_sym("ffi-free-buf")) || al_equal(xar_case_k, al_sym("ffi-state-get")) || al_equal(xar_case_k, al_sym("ffi-state-set")) || al_equal(xar_case_k, al_sym("ffi-secret-alloc")) || al_equal(xar_case_k, al_sym("ffi-zeroize!")) || al_equal(xar_case_k, al_sym("secret-slot-from-ffi")) || al_equal(xar_case_k, al_sym("ffi-aes128-gcm-seal")) || al_equal(xar_case_k, al_sym("ffi-aes128-gcm-open")) || al_equal(xar_case_k, al_sym("ffi-aes256-gcm-seal")) || al_equal(xar_case_k, al_sym("ffi-aes256-gcm-open")) || al_equal(xar_case_k, al_sym("ffi-chacha20-poly1305-seal")) || al_equal(xar_case_k, al_sym("ffi-chacha20-poly1305-open")) || al_equal(xar_case_k, al_sym("ffi-sha256")) || al_equal(xar_case_k, al_sym("ffi-hmac-sha256"))) {
     return xae_raise(al_cat("FFI error: cannot execute foreign memory builtin '", al_str(bname), "' in alien-eval interpreter (compile with --out-obj)"));
   } else if (al_equal(xar_case_k, al_sym("sys-fd-read-ptr")) || al_equal(xar_case_k, al_sym("sys-fd-read-exact-ptr")) || al_equal(xar_case_k, al_sym("sys-fd-write-ptr")) || al_equal(xar_case_k, al_sym("sys-fd-read-bytes")) || al_equal(xar_case_k, al_sym("sys-fd-write-bytes"))) {
     return xae_raise(al_cat("IO error: cannot execute raw-fd I/O builtin '", al_str(bname), "' in alien-eval interpreter (compile with --out-obj)"));
@@ -1119,6 +1119,18 @@ using AlInt = int64_t;
   }
 }
 
+/// Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
+// local
+// !unique: m: (!map sym any), -> (!map sym any)
+[[nodiscard]] std::unordered_map<AlSym, AlVal> xae_reg_builtins_bang(std::unordered_map<AlSym, AlVal> m, XaeSymList specs) {
+  if (al_is_null(specs)) {
+    return m;
+  } else {
+    const auto sym = al_head(specs);
+    return xae_reg_builtins_bang(al_put(m, sym, xae_make_builtin(sym)), al_tail(specs));
+  }
+}
+
 /// Registers a list of builtin symbol names as descriptor closures in the global binding map.
 [[nodiscard]] XaeSymMap xae_reg_builtins(XaeSymMap m, XaeSymList specs) {
   if (al_is_null(specs)) {
@@ -1129,9 +1141,9 @@ using AlInt = int64_t;
   }
 }
 
-/// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
-/// Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+/// Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector.
 // local
+// !unique: m: (!map sym i64), -> (!map sym i64)
 [[nodiscard]] std::unordered_map<AlSym, int64_t> xae_put_sym_codes(std::vector<AlVal> v, int64_t i, int64_t n, std::unordered_map<AlSym, int64_t> m) {
   if (i >= n) {
     return m;
@@ -1189,13 +1201,14 @@ using AlInt = int64_t;
     al_sym("fxshr"),
     int64_t{65}
   )))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
-  return xae_put_sym_codes(v, int64_t{0}, al_len(v), {});
+  const std::unordered_map<AlSym, int64_t> m0 = {}; // !unique
+  return xae_put_sym_codes(v, int64_t{0}, al_len(v), m0);
 }
 
 /// Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 [[nodiscard]] std::vector<AlVal> xae_make_env_ex(bool is_child) {
-  const auto m0 = AlMap{};
-  const auto m1 = xae_reg_builtins(
+  const std::unordered_map<AlSym, AlVal> m0 = {}; // !unique
+  const std::unordered_map<AlSym, AlVal> m1 = xae_reg_builtins_bang(
     m0,
     sexp(
       al_sym("cons"),
@@ -1263,8 +1276,8 @@ using AlInt = int64_t;
       al_sym("print-err"),
       al_sym("error")
     )
-  );
-  const auto m2 = xae_reg_builtins(
+  ); // !unique
+  const std::unordered_map<AlSym, AlVal> m2 = xae_reg_builtins_bang(
     m1,
     sexp(
       al_sym("vec"),
@@ -1531,13 +1544,21 @@ using AlInt = int64_t;
       al_sym("ffi-secret-alloc"),
       al_sym("ffi-zeroize!"),
       al_sym("secret-slot-from-ffi"),
+      al_sym("ffi-aes128-gcm-seal"),
+      al_sym("ffi-aes128-gcm-open"),
+      al_sym("ffi-aes256-gcm-seal"),
+      al_sym("ffi-aes256-gcm-open"),
+      al_sym("ffi-chacha20-poly1305-seal"),
+      al_sym("ffi-chacha20-poly1305-open"),
+      al_sym("ffi-sha256"),
+      al_sym("ffi-hmac-sha256"),
       al_sym("sys-fd-read-ptr"),
       al_sym("sys-fd-read-exact-ptr"),
       al_sym("sys-fd-write-ptr"),
       al_sym("sys-fd-read-bytes"),
       al_sym("sys-fd-write-bytes")
     )
-  );
+  ); // !unique
   return std::vector<AlVal>{
     xae_t21_reg_builtins(xae_word_reg_builtins(m2)),
     int64_t{0},
@@ -1675,6 +1696,14 @@ template <typename K = AlVal, typename V = AlVal>
       al_sym("ffi-secret-alloc"),
       al_sym("ffi-zeroize!"),
       al_sym("secret-slot-from-ffi"),
+      al_sym("ffi-aes128-gcm-seal"),
+      al_sym("ffi-aes128-gcm-open"),
+      al_sym("ffi-aes256-gcm-seal"),
+      al_sym("ffi-aes256-gcm-open"),
+      al_sym("ffi-chacha20-poly1305-seal"),
+      al_sym("ffi-chacha20-poly1305-open"),
+      al_sym("ffi-sha256"),
+      al_sym("ffi-hmac-sha256"),
       al_sym("sys-fd-read-ptr"),
       al_sym("sys-fd-read-exact-ptr"),
       al_sym("sys-fd-write-ptr"),
