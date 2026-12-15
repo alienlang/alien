@@ -134,8 +134,10 @@
    },
    {
     "date_utc": "2026-12-15T11:02:41Z",
-    "base_commit": "42c797efc2cfc87128489976c1aa677d62010387",
-    "code_commit": "9af368bc908b47d2701a1514ac122ca8c2c5804f",
+    "base_commit": "87a8d82f91ff892ea6bc3bbe340b1d5e2d22139a",
+    "capture_commit": "bedc6bb5e9ab5690a6e8c325bba1ed49d6edc8ec",
+    "validation_commit": "29339d497de2eb171e638d119a5bbb35354a3cfb",
+    "capture_equivalence_note": "ext/ml/*, lib/ml/*, and bench/ml/bench_a100_vit_models.{aln,py} are byte-identical between capture_commit and validation_commit; both build from clean git archive to identical packed alien-ml-rt SHA-256 b42197e473ae6a829a105f584c057eb42c17c0d822e02f27cc52f79d31a99a77.",
     "compiler": "clang 21.1.0 (-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror, ML_RT_PACK_PTX=1)",
     "packed_images": 110,
     "cells": [
@@ -164,7 +166,7 @@
      "tests/ml/m14_vit_parity_test.aln": "e0164d930fbf6c5e29213d0edad9e2bd6629d041f03d5673e787863dd6636fb3",
      "tests/ml/m14_vit_bf16_splitk_guard_test.c": "c3bb2c1a69bc5d94814c20bb770beda11b8f46ca59aa4e64b19aeb2615f034b7"
     },
-    "ext_ml_manifest_sha256": "e14d9c5a36edc37ba43024be8c1cb4ab511405cf59f577264201bcd7b2a85bb8",
+    "ext_ml_manifest_sha256": "44bf70efddf1d73f979b399ec22efb040fe1a87fa09fd3bf7fc12e89e43489e3",
     "alien_ml_rt_sha256": "b42197e473ae6a829a105f584c057eb42c17c0d822e02f27cc52f79d31a99a77",
     "trials": {
      "infer": [
@@ -200,7 +202,7 @@
      0,
      0
     ],
-    "ext_ml_manifest_cmd": "LC_ALL=C sha256sum ext/ml/*.c ext/ml/*.h | sha256sum"
+    "ext_ml_manifest_cmd": "find ext/ml -maxdepth 1 \\( -name '*.c' -o -name '*.h' \\) -print | LC_ALL=C sort | xargs sha256sum | sha256sum"
    }
   ]
  },
