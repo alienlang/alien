@@ -69329,7 +69329,9 @@
              (os i64 (tc-load old-start)) (oe i64 (tc-load old-end))
              (in_old b1 (and (!= os 0) (u< (- obj os) (- oe os)))))
         (if (or (!= (and hdr 4) 0) (and in_old (u>= (shr hdr 8) 65536)))
-          (progn (store i64 (i64->ptr (+ tc 73800)) 0 0) (ret)))
+          (progn
+            (store i64 (i64->ptr (+ tc 73800)) 0 0)
+            (store i64 (i64->ptr (+ tc 70136)) 0 0) (ret)))
         (if in_old
           (let* ((vtg i64 (and v 7)) (vo i64 (if (u< (- vtg 1) 6) (- v vtg) 0))
                  (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)))
@@ -69337,10 +69339,14 @@
                     (and (or (== ns 0) (u>= (- vo ns) (- ne ns)))
                          (or (== os 0) (u>= (- vo os) (- oe os)))
                          (== (and (load i64 (i64->ptr vo) 0) 4) 0)))
-              (store i64 (i64->ptr (+ tc 73800)) 0 0))))))
+              (progn
+                (store i64 (i64->ptr (+ tc 73800)) 0 0)
+                (store i64 (i64->ptr (+ tc 70136)) 0 0)))))))
 
     ;; Cold slow path of `rt_lib_exit_maybe_trim`: tracks `TC+73800` (`idle_live` across old-gen + LOS, clamped
-    ;; downward), drains `rt_slab_pool` independently of local epoch, and runs major GC + trim past `max(4 MiB, 2*idle_live)`.
+    ;; downward), drains `rt_slab_pool` independently of local epoch, and runs major GC + trim past `max(base_thr, 2*idle_live)`.
+    ;; `TC+70136` tracks `gc-major-cnt + 1` on normal nurseries (`<= 8 MiB` Linux, `<= 4 MiB` Apple) so steady-state
+    ;; minor GCs never `MADV_DONTNEED` the active nursery; oversized nurseries tag bit 62 with `minor + major + 1`.
     (routine "rt_lib_exit_maybe_trim_slow" () -> ()
       (attrs noguard)
       (impl
@@ -69357,19 +69363,23 @@
                  (f_nur i64 (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0))
                  (f_old i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0))
                  (f_alt i64 (if (and (!= as 0) (u> ae as)) (- ae as) 0))
+                 (nsz_cur i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
+                 (base_thr i64 (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608) 8388608 nsz_cur)))
                  (idle0 i64 (load i64 (i64->ptr (+ tc 73800)) 0))
                  (idle_live i64 (if (u< u_ten idle0) u_ten idle0))
                  (thr0 i64 (if (u> idle_live 4611686018427387903) 4611686018427387903 (shl idle_live 1)))
-                 (thr i64 (if (u> thr0 4194304) thr0 4194304))
+                 (thr i64 (if (u> thr0 base_thr) thr0 base_thr))
                  (delta_ten i64 (if (u> u_ten idle_live) (- u_ten idle_live) 0))
-                 (delta_tot i64 (if (u> u_nur (- 9223372036854775807 delta_ten)) 9223372036854775807 (+ u_nur delta_ten)))
-                 (need_gc b1 (and (== (tc-load arena-depth) 0) (u> delta_tot thr)))
-                 (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1))
-                 (pool_b i64 0))
+                 (need_gc b1 (and (== (tc-load arena-depth) 0) (or (u> u_nur thr) (u> delta_ten thr))))
+                 (pool_b i64 0) (nf i64 8388608) (nf_loc i64 8388608))
             (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 u_ten))
             (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
-            (let ((loc_trim b1 (and (!= ep (load i64 (i64->ptr (+ tc 70136)) 0))
-                                    (or (u> f_nur 4194304) (u> f_old 4194304) (u> f_alt 4194304)))))
+            (impl (apple (progn (set! nf 2097152) (set! nf_loc 4194304))))
+            (let* ((ep i64 (if (u> nsz_cur nf_loc)
+                             (or (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) 4611686018427387904)
+                             (+ (tc-load gc-major-cnt) 1)))
+                   (loc_trim b1 (and (!= ep (load i64 (i64->ptr (+ tc 70136)) 0))
+                                     (or (u> f_old 4194304) (u> f_alt 4194304) (u> f_nur nf_loc)))))
               (if (and (not need_gc) (not loc_trim))
                 (progn
                   (if (u> pool_b 0) (impl (linux-kernel (call "rt_w1s_slab_pool_op" 2 0 0))))
@@ -69380,8 +69390,12 @@
                 (let* ((l1 i64 (tc-load gc-bytes-live)) (l2 i64 (call "rt_lib_tc_los_bytes" tc)))
                   (store i64 (i64->ptr (+ tc 73800)) 0
                     (if (u> l1 (- 9223372036854775807 l2)) 9223372036854775807 (+ l1 l2))))))
-            (let ((_n i64 (call "rt_lib_trim_tc_unused" tc (hp-get) 2097152))
-                  (ep2 i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
+            (let* ((_n i64 (call "rt_lib_trim_tc_unused" tc (hp-get) 2097152 nf))
+                   (ns2 i64 (tc-load nursery-start)) (ne2 i64 (tc-load nursery-end))
+                   (nsz2 i64 (if (and (!= ns2 0) (u> ne2 ns2)) (- ne2 ns2) 0))
+                   (ep2 i64 (if (u> nsz2 nf_loc)
+                              (or (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) 4611686018427387904)
+                              (+ (tc-load gc-major-cnt) 1))))
               (impl (apple (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
                              (if (and (!= rlo 0) (u>= rlo (hp-get)) (u< rlo (hl-get))) (hl-set rlo)))))
               (store i64 (i64->ptr (+ tc 70136)) 0 ep2) (ret))))))
@@ -69392,12 +69406,16 @@
       (impl
         (static (ret)) (windows (ret)) (wasm32 (ret))
         (portable
-          (let* ((tc i64 (tc-load base)) (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)) (pool_b i64 0))
+          (let* ((tc i64 (tc-load base)) (ep i64 (+ (tc-load gc-major-cnt) 1)) (pool_b i64 0)
+                 (ns i64 (tc-load nursery-start)) (nsz i64 (- (tc-load nursery-end) ns))
+                 (u_nur i64 (- (hp-get) ns))
+                 (u_old i64 (- (tc-load old-bump) (tc-load old-start)))
+                 (nf_loc i64 8388608))
             (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
+            (impl (apple (set! nf_loc 4194304)))
             (if (and (== ep (load i64 (i64->ptr (+ tc 70136)) 0))
                      (== (load i64 (i64->ptr (+ tc 69704)) 0) 0) (== pool_b 0)
-                     (u<= (- (hp-get) (tc-load nursery-start)) 2097152)
-                     (u<= (- (tc-load old-bump) (tc-load old-start)) 2097152))
+                     (u<= nsz nf_loc) (u<= u_nur 4194304) (u<= u_old 4194304))
               (ret))
             (tailcall "rt_lib_exit_maybe_trim_slow")))))
    ))
@@ -77008,9 +77026,9 @@
             (set! i (+ i 1))))
         (ret tot)))
 
-    ;; Trim unallocated `--lib` TC pages past `keep_floor` in active nursery & old-gen plus all of inactive `old-alt`,
-    ;; and drain idle cached large leaf slabs from `rt_slab_pool` on Linux/Android.
-    (routine "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (keep_floor i64)) -> (i64)
+    ;; Trim unallocated `--lib` TC pages past `old_floor` in old-gen & `nur_floor` in active nursery plus all of
+    ;; inactive `old-alt`, and drain idle cached large leaf slabs from `rt_slab_pool` on Linux/Android.
+    (routine "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (old_floor i64) (nur_floor i64)) -> (i64)
       (attrs noguard no-tc)
       (if (== tc 0) (ret 0))
       (let ((tot i64 0)
@@ -77022,10 +77040,10 @@
           (if (and (!= as 0) (u> ae as))
             (set! tot (+ tot (call "rt_pal_trim_region" tc 73792 as ae)))))
         (if (and (!= os 0) (u>= ob os) (u<= ob oe))
-          (let* ((ofl i64 (+ os keep_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob)))
+          (let* ((ofl i64 (+ os old_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob)))
             (if (u> oe olo) (set! tot (+ tot (call "rt_pal_trim_region" tc 73784 olo oe))))))
         (if (and (!= ns 0) (u>= hp ns) (u<= hp ne))
-          (let* ((nfl i64 (+ ns keep_floor)) (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp))
+          (let* ((nfl i64 (+ ns nur_floor)) (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp))
                  (nslot i64 (if (== adep 0) 73776 0)))
             (if (u> ne nlo) (set! tot (+ tot (call "rt_pal_trim_region" tc nslot nlo ne))))))
         (let ((_dr i64 (call "rt_w1s_slab_pool_op" 2 0 0))) (ret tot))))
@@ -77042,7 +77060,7 @@
             (if (== tc 0) (ret 0))
             (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)) (ret -1))
             (let* ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0))
-                   (advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576)))
+                   (advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576 1048576)))
               (impl
                 (apple
                   (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))
@@ -140564,9 +140582,9 @@ gG U2 ^ !gG0 #EA
 hG U2 ^ !hG0 #EA
 iG U2 ^ !iG0 #EA
 jG A14 ^ !jG0 IV4/0lASLeIEQEAArLQMAjUhAT3NItISIg0gADRMSHj9rHiZu8wHECAAAAAAP8BAItIPwj0gn7PdGg0i/gUA6j0gGHAS54MfnvuADPMSJC9w
-kG U36 ^eGlG !kG0 IV4/PQYlBAAAVhUilrGAIFI7YCAAAgUi9BPSJWH6IlYVgj0iHBESLeFSMt4XowUidhNTL+FMMlYXQz0ifhDTJ2FyMt4XQwUidBMTL+FGMlYX4y0ifi9/AAATJ2FsIloxINo5+TXBIlj83pASHXEqAAAAAsOFIlY0Ilo8+CEIBAA6 @eG IlYRoy0idhdTFu9DEOHAAAASJWEkItYRIzUOYj0iFBpcih0iFhMTL2F0MlD2ItYRQanAr/ESLWH2MtYXgzUAez0idhNT54tcJw0idhMT549dEg0i1hMTL2F0Jlz83ZASLWEqrvBSL2H8Ilo8MlY2+iDIBAA6 @eG MtYXoyUAYjUiFhKTL2FwNV42PQYcAAAAItYRozUOY/ggkBAAAw0idhLT5gtdCseWItYVAz0idBOTBoNTL2FwMlj2ylATL2F6Mlj23RASLWF6MtYXw2UhbTHBxY/6F4LMgEAAMtYX4mUOTfnBItYRou+EItYfwzUiZjO @eG MtYXoyUAYjUiFh6vCAAAAEj9xIN6 @lG ItYRoiUis31wxA8w
+kG U36 ^eGlG !kG0 IV4/PQYmBAAAVhUilrGAIFI7YCAAAgUi9BPSJWH6IlYVgjUiNhNSLeEQIt4VIx0ifhCTJ2F0Mt4XwwUidhMTL+FOMlYXAz0ifBBTJ2FuMt4XYwUidBLTL+J2/DAAMlYXoiUiGj0gm7PdFgUOyfnCIdcRgCAAAAw6UgUiRjUiy7LQgEAAoD @eG IlYRgy0idBdTFu9DEOHAAAASJWEkItYRAzUOYj0iFBpcih0iFBMTL2FyMlD2ItYRQanAr/ESLWH0MtYXgzUAez0idBNT54tcJw0idBMT549dEg0i1BMTL2FyJlz83ZASLWEorvBSL2H8Ilo8MlY2+iDIBAA6 @eG MtYXgyUAYjUiFBKTL2FuNV42PQYcAAAAItYRozUOY/ggkBAAAw0idBLT5gtdCseWItYV4y0idhNTBoNTL2FuMlj2ylATL2F6Mlj23RASLWF6MtYXo2UhbTHBxY/6F4LMgEAAMtYXwmUOTfnBItYRgu+EItYfwzUiZjO @eG MtYXgyUAYjUiFB6vCAAAAEj9xIN6 @lG ItYRgiUis31wxA8w
 mG U2 ^ !mG0 xA8w
-WE U32 ^ !WE0 Ilj1PQoDBAAAIt4hIBSAAgUhA/Ah+DAAAgUiwj0ggfASDieAINI+G8wgpDAAAgUiwj0ggfASpYcdEEDwrPASLaQZItIDlgCAAAQZMtIBlADAAAASFm8DEyRAAAASp4cTJGcSpkMT54MQPIpxA9gt2jKBPUYgAAAAp3KAAAASJCNSDC+BI1Ic/j0g+bgcEEj0rPASpIcZItIBlABAAAQZItINlgBAAAASFKNdvgUhATnDJlY0JlSwIlixJlT8ydCSFmMdOgUiQjUKInUKIzUOALHFItoAoSAdCs+CId8hIBSAAAAAAAAuHAAAAUGSHTQJgDAAAAAAAAwwId8hIBSAAAAAAAAuHAAAAUGSHTQJgDAAAAAAAAww #MA IVo90hCSBjOCI1DAAEAAz5LSFa/DFmz///P #MA IVo911JSFa/DFix///PuHAAAAUGSHTQJgDAAAAAAAAwwxYf6x7///D
+WE U32 ^ !WE0 Ilj1PQIJBAAAIt4hIBSAAgUhA/AhUEAAAgUiwj0ggfASDieAINI+G8wg/DAAAgUiwj0ggfASpYcdEEDwrPASLaQZItIDlgCAAAQZMtIBlADAAAASFm8DEKTAAAASp4cTJGcSpkMT54MQPIpxA9gt2jKBPUIjAAAApPMAAAASJCNSDC+BI1Ic/j0g+bgcEEj0rPASpIcZItIBlABAAAQZItINlgBAAAASFKNdvgUhATnDJlY0JlSwIlixJlT8yJDSFmMdOgUiQjUKInUKIzUOAL3HItoAoSAdCsuFId8hIBSAAAAAAAASHfI+REAAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAMMSHfISgEAAAAAAAg0xHifEBAAAAAAA4eAAAAQZIdMBlAOAAAAAAAAADD #MA IVo90hCSBjOCI1DAAEAAzNLSFa/DFOy///PuHAAAAUGSHTQJgDAAAAAAAAwwIVo91JJSFa/DFKw///PuHAAAAUGSHTQJgDAAAAAAAAwwxYf6b7///D
 nG U2 ^ !nG0 #MA
 oG U2 ^ !oG0 #MA
 pG A37 ^ !pG0 IlI+IlA8JlI0JlAyMlAwoewDFKVAAAASF+/DOmUAAAASFa/DICUAAAAS5I/DMeTAAAQQ7CAAAAIT5o9DHiSAAAASBmP+HAAAPc4GBAAAIF87DgUwuPASBr+AIFc6DgUiQjUKwjUPAQAAA8wjzDAAAgUjGBBS5A9DPGMAAAQSJucSBO+/AAAANl22BEQABYWSP42wm9AcADw6uY2DfQEAAM/DvxwNm9AdIP/DvR1NQY2D0BtZP8W2m9w6ab2DXPMSFCcdPg0gGDCSNaEIIlD0+9866Y2DXHMSFCcdhg0gGDhZPctwBtLQAAAAI9AvAn0DENMSBYMSBb+AIlI8DD #NC I1oRQgUOQ/HKz/wbMcjZPQHym9w1BjUhAX3KINoxQsOEmBJSPYLB3gUOITXEINoxBgUOWzX7IdMw4////PM #OC #NC #PC #PC
@@ -235495,7 +235513,7 @@ fI U2 ^ !fI0 xA8w
                (cons '(0 "__xa_x64_tramp_sysv_exit"))
                (xa-be-x64-tramp-emit-const "18 7;2 10 7 -120;2 11 10 136;28 11 11;5 ne .Ltramp_sh_rex;70 11 70064;28 11 11;5 e .Ltramp_sh_clnf;163 7 7;9 rt_ffi_cleanup_unwind;0 .Ltramp_sh_clnf")
                (xa-be-x64-tramp-clear-err-onto ".Ltramp_sh_cexf")
-               (xa-be-x64-tramp-emit-const "70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 144;70 11 152;23 0 11;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;1 0 12;70 11 16;24 0 11;10 0 2097152;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 2097152;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;142 5 -8 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120")))
+               (xa-be-x64-tramp-emit-const "70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 152;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;70 11 16;70 0 24;24 0 11;10 0 8388608;5 a .Ltramp_sh_trm;1 0 12;24 0 11;10 0 4194304;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 4194304;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;142 5 -8 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120")))
          (a1 (if tc-r15-p
                (cons '(21) a0)
                (xa-be-x64-tramp-emit-gs-restore-ret ".Ltramp_sh_ex_gsp" ".Ltramp_sh_ex_gsd"

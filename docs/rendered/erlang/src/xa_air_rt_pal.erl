@@ -4774,7 +4774,12 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                 [
                     'if',
                     ['or', ['!=', ['and', hdr, 4], 0], ['and', in_old, ['u>=', [shr, hdr, 8], 65536]]],
-                    [progn, [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, 0], [ret]]
+                    [
+                        progn,
+                        [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, 0],
+                        [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, 0],
+                        [ret]
+                    ]
                 ],
                 [
                     'if',
@@ -4799,7 +4804,11 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                     ['==', ['and', [load, i64, ['i64->ptr', vo], 0], 4], 0]
                                 ]
                             ],
-                            [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, 0]
+                            [
+                                progn,
+                                [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, 0],
+                                [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, 0]
+                            ]
                         ]
                     ]
                 ]
@@ -4842,6 +4851,12 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                             [f_nur, i64, ['if', ['and', ['!=', ns, 0], ['u>=', hp, ns], ['u<=', hp, ne]], ['-', ne, hp], 0]],
                             [f_old, i64, ['if', ['and', ['!=', os, 0], ['u>=', ob, os], ['u<=', ob, oe]], ['-', oe, ob], 0]],
                             [f_alt, i64, ['if', ['and', ['!=', as, 0], ['u>', ae, as]], ['-', ae, as], 0]],
+                            [nsz_cur, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
+                            [
+                                base_thr,
+                                i64,
+                                ['if', ['u<=', nsz_cur, 4194304], 4194304, ['if', ['u>', nsz_cur, 8388608], 8388608, nsz_cur]]
+                            ],
                             [idle0, i64, [load, i64, ['i64->ptr', ['+', tc, 73800]], 0]],
                             [idle_live, i64, ['if', ['u<', u_ten, idle0], u_ten, idle0]],
                             [
@@ -4849,21 +4864,16 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 i64,
                                 ['if', ['u>', idle_live, 4611686018427387903], 4611686018427387903, [shl, idle_live, 1]]
                             ],
-                            [thr, i64, ['if', ['u>', thr0, 4194304], thr0, 4194304]],
+                            [thr, i64, ['if', ['u>', thr0, base_thr], thr0, base_thr]],
                             [delta_ten, i64, ['if', ['u>', u_ten, idle_live], ['-', u_ten, idle_live], 0]],
                             [
-                                delta_tot,
-                                i64,
-                                [
-                                    'if',
-                                    ['u>', u_nur, ['-', 9223372036854775807, delta_ten]],
-                                    9223372036854775807,
-                                    ['+', u_nur, delta_ten]
-                                ]
+                                need_gc,
+                                b1,
+                                ['and', ['==', ['tc-load', 'arena-depth'], 0], ['or', ['u>', u_nur, thr], ['u>', delta_ten, thr]]]
                             ],
-                            [need_gc, b1, ['and', ['==', ['tc-load', 'arena-depth'], 0], ['u>', delta_tot, thr]]],
-                            [ep, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]],
-                            [pool_b, i64, 0]
+                            [pool_b, i64, 0],
+                            [nf, i64, 8388608],
+                            [nf_loc, i64, 8388608]
                         ],
                         ['if', ['u<', u_ten, idle0], [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, u_ten]],
                         [
@@ -4873,16 +4883,31 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 ['set!', pool_b, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_slab_pool"]], 16]]
                             ]
                         ],
+                        [impl, [apple, [progn, ['set!', nf, 2097152], ['set!', nf_loc, 4194304]]]],
                         [
-                            'let',
+                            'let*',
                             [
+                                [
+                                    ep,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['u>', nsz_cur, nf_loc],
+                                        [
+                                            'or',
+                                            ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1],
+                                            4611686018427387904
+                                        ],
+                                        ['+', ['tc-load', 'gc-major-cnt'], 1]
+                                    ]
+                                ],
                                 [
                                     loc_trim,
                                     b1,
                                     [
                                         'and',
                                         ['!=', ep, [load, i64, ['i64->ptr', ['+', tc, 70136]], 0]],
-                                        ['or', ['u>', f_nur, 4194304], ['u>', f_old, 4194304], ['u>', f_alt, 4194304]]
+                                        ['or', ['u>', f_old, 4194304], ['u>', f_alt, 4194304], ['u>', f_nur, nf_loc]]
                                     ]
                                 ]
                             ],
@@ -4918,10 +4943,26 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                             ]
                         ],
                         [
-                            'let',
+                            'let*',
                             [
-                                ['_n', i64, [call, "rt_lib_trim_tc_unused", tc, ['hp-get'], 2097152]],
-                                [ep2, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]]
+                                ['_n', i64, [call, "rt_lib_trim_tc_unused", tc, ['hp-get'], 2097152, nf]],
+                                [ns2, i64, ['tc-load', 'nursery-start']],
+                                [ne2, i64, ['tc-load', 'nursery-end']],
+                                [nsz2, i64, ['if', ['and', ['!=', ns2, 0], ['u>', ne2, ns2]], ['-', ne2, ns2], 0]],
+                                [
+                                    ep2,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['u>', nsz2, nf_loc],
+                                        [
+                                            'or',
+                                            ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1],
+                                            4611686018427387904
+                                        ],
+                                        ['+', ['tc-load', 'gc-major-cnt'], 1]
+                                    ]
+                                ]
                             ],
                             [
                                 impl,
@@ -4959,8 +5000,13 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                         'let*',
                         [
                             [tc, i64, ['tc-load', base]],
-                            [ep, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]],
-                            [pool_b, i64, 0]
+                            [ep, i64, ['+', ['tc-load', 'gc-major-cnt'], 1]],
+                            [pool_b, i64, 0],
+                            [ns, i64, ['tc-load', 'nursery-start']],
+                            [nsz, i64, ['-', ['tc-load', 'nursery-end'], ns]],
+                            [u_nur, i64, ['-', ['hp-get'], ns]],
+                            [u_old, i64, ['-', ['tc-load', 'old-bump'], ['tc-load', 'old-start']]],
+                            [nf_loc, i64, 8388608]
                         ],
                         [
                             impl,
@@ -4969,6 +5015,7 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 ['set!', pool_b, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_slab_pool"]], 16]]
                             ]
                         ],
+                        [impl, [apple, ['set!', nf_loc, 4194304]]],
                         [
                             'if',
                             [
@@ -4976,8 +5023,9 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 ['==', ep, [load, i64, ['i64->ptr', ['+', tc, 70136]], 0]],
                                 ['==', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], 0],
                                 ['==', pool_b, 0],
-                                ['u<=', ['-', ['hp-get'], ['tc-load', 'nursery-start']], 2097152],
-                                ['u<=', ['-', ['tc-load', 'old-bump'], ['tc-load', 'old-start']], 2097152]
+                                ['u<=', nsz, nf_loc],
+                                ['u<=', u_nur, 4194304],
+                                ['u<=', u_old, 4194304]
                             ],
                             [ret]
                         ],

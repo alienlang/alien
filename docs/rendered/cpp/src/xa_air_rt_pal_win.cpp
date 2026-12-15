@@ -7019,7 +7019,8 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       sexp(
         sexp(al_sym("tc"), al_sym("i64")),
         sexp(al_sym("hp"), al_sym("i64")),
-        sexp(al_sym("keep_floor"), al_sym("i64"))
+        sexp(al_sym("old_floor"), al_sym("i64")),
+        sexp(al_sym("nur_floor"), al_sym("i64"))
       ),
       al_sym("->"),
       sexp(al_sym("i64")),
@@ -7153,11 +7154,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           sexp(
             al_sym("let*"),
             sexp(
-              sexp(
-                al_sym("ofl"),
-                al_sym("i64"),
-                sexp(al_sym("+"), al_sym("os"), al_sym("keep_floor"))
-              ),
+              sexp(al_sym("ofl"), al_sym("i64"), sexp(al_sym("+"), al_sym("os"), al_sym("old_floor"))),
               sexp(
                 al_sym("olo"),
                 al_sym("i64"),
@@ -7206,11 +7203,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           sexp(
             al_sym("let*"),
             sexp(
-              sexp(
-                al_sym("nfl"),
-                al_sym("i64"),
-                sexp(al_sym("+"), al_sym("ns"), al_sym("keep_floor"))
-              ),
+              sexp(al_sym("nfl"), al_sym("i64"), sexp(al_sym("+"), al_sym("ns"), al_sym("nur_floor"))),
               sexp(
                 al_sym("nlo"),
                 al_sym("i64"),
@@ -7371,6 +7364,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                     "rt_lib_trim_tc_unused",
                     al_sym("tc"),
                     al_sym("hp"),
+                    int64_t{1048576},
                     int64_t{1048576}
                   )
                 )
