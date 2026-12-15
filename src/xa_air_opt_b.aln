@@ -110,7 +110,7 @@
 
 ;; Sweep one block backwards, retaining a unique mark set across both instructions and block boundaries.
 ;; In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
-(def- xa-air-opt-dce-live-sweep (blocks todo (live !map) edits b insts i acc changed dst-tail)
+(def- xa-air-opt-dce-live-sweep ((blocks vec) todo (live !map) edits (b i64) insts (i i64) acc changed dst-tail)
   (if (fx>= i 0) (let* ((ins (vec-ref insts i)) (first (eq dst-tail 'start))
            (dsts (if first (xa-air-inst-dsts ins) dst-tail))
            (unused (and (pairp dsts) (not (has live (car (car dsts))))))) (cond
