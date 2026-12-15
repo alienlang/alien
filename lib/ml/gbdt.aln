@@ -373,6 +373,17 @@
   (def- leaf-score-pos ((g f64) (h f64) (l2 f64)) -> f64
     (f64* g (f64/ g (f64+ h l2))))
 
+  ;; Finite Newton split gain (gL^2/(hL+l2) + gR^2/(hR+l2) - base-s), rescaling tiny denominators on +Inf/NaN.
+  (def- split-gain ((gl f64) (hl f64) (gr f64) (hr f64) (l2 f64) (base-s f64)) -> f64
+    (let ((dg (f64- (f64+ (leaf-score-pos gl hl l2) (leaf-score-pos gr hr l2)) base-s)))
+      (if (f64-finite-p dg)
+        dg
+        (let* ((sc 1e150)
+               (dgs (f64- (f64+ (leaf-score-pos gl (f64* hl sc) (f64* l2 sc))
+                                (leaf-score-pos gr (f64* hr sc) (f64* l2 sc)))
+                          (leaf-score (f64+ gl gr) (f64* (f64+ hl hr) sc) (f64* l2 sc)))))
+          (if (f64-finite-p dgs) dgs 0.0)))))
+
   (def- scan-bins-for-leaf ((hg f64-vec) (hh f64-vec) (lg f64) (lh f64) (base-s f64)
                             (gains !f64-vec) (slot-base i64) (nb i64)
                             (l2 f64) (min-h f64) (b i64) (gl f64) (hl f64)) -> !f64-vec
@@ -383,7 +394,7 @@
              (gr1 (f64- lg gl1))
              (hr1 (f64- lh hl1))
              (dg (if (and (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
-                   (f64- (f64+ (leaf-score-pos gl1 hl1 l2) (leaf-score-pos gr1 hr1 l2)) base-s)
+                   (split-gain gl1 hl1 gr1 hr1 l2 base-s)
                    0.0)))
         (scan-bins-for-leaf hg hh lg lh base-s
           (f64-vec-set gains b (f64+ (f64-vec-ref gains b) dg))
@@ -452,7 +463,10 @@
       (let* ((hi (f64-vec-ref lh lf))
              (den (f64+ hi l2))
              (val (if (and (f64> hi 0.0) (not (f64< hi min-h)) (f64> den 0.0))
-                    (let* ((step (f64* (f64* (f64- 0.0 lr) (f64/ (f64-vec-ref lg lf) den)) g-scale))
+                    (let* ((lgi (f64-vec-ref lg lf))
+                           (s0 (f64* (f64* (f64- 0.0 lr) (f64/ lgi den)) g-scale))
+                           (s1 (if (f64-finite-p s0) s0 (f64* (f64- 0.0 lr) (f64/ (f64* lgi g-scale) den))))
+                           (step (if (f64-finite-p s1) s1 (f64/ (f64* (f64- 0.0 lr) (f64* lgi g-scale)) den)))
                            (v (if (f64= g-pre 1.0) step (f64* step g-pre))))
                       (if (f64-finite-p v) v (error "gbdt-fit: leaf update overflowed finite f64 range")))
                     0.0)))
@@ -734,7 +748,7 @@
              (gr1 (f64- gtot gl1))
              (hr1 (f64- htot hl1))
              (dg (if (and (not (f64< hl1 min-h)) (not (f64< hr1 min-h)))
-                   (f64- (f64+ (leaf-score-pos gl1 hl1 l2) (leaf-score-pos gr1 hr1 l2)) base-s)
+                   (split-gain gl1 hl1 gr1 hr1 l2 base-s)
                    0.0)))
         (if (f64> dg best-g)
           (lw-scan-bins hg hh gtot htot base-s nb l2 min-h (fx+ b 1) gl1 hl1 b dg)
@@ -780,7 +794,9 @@
        (let* ((gt (f64-vec-ref ng nd))
               (ht (f64-vec-ref nh nd))
               (bs (leaf-score gt ht l2))
-              (min-gain (f64* 1e-12 bs))
+              (min-gain (if (f64-finite-p bs)
+                          (f64* 1e-12 bs)
+                          (f64* 1e-12 (leaf-score gt (f64* ht 1e150) (f64* l2 1e150)))))
               (sp (lw-best-split-for-node qmat node-id g h nd gt ht bs min-gain
                     n d nb l2 min-h col-sub rng 0 -1 -1 min-gain))
               (cf (at sp 0))
