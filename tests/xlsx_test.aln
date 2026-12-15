@@ -245,6 +245,26 @@
       (assert-fval wb "Data" "=SQRT(-1)" (xt/XErr "#NUM!"))
       (assert-fnum wb "Data" "=POWER(2, 0.5)" 1.4142135623730951 1e-12)
       (assert-fnum wb "Data" "=POWER(9, 1.5)" 27.0 1e-10)
+      (assert-fval wb "Data" "=2^-1024" (xt/XNum (f64 "5.562684646268003e-309")))
+      (assert-fval wb "Data" "=2^-1074" (xt/XNum (f64 "4.9406564584124654e-324")))
+      (assert-fval wb "Data" "=(-2)^-1025" (xt/XNum (f64 "-2.7813423231340017e-309")))
+      (assert-fval wb "Data" "=10^-310" (xt/XNum (f64 "1.0e-310")))
+      (assert-fnum wb "Data" "=(-1)^2000000000" 1.0 1e-12)
+      (assert-fnum wb "Data" "=(-1)^2000000001" -1.0 1e-12)
+      (assert-fnum wb "Data" "=(-1)^9007199254740991" -1.0 1e-12)
+      (assert-fnum wb "Data" "=(-1)^9007199254740992" 1.0 1e-12)
+      (assert-fnum wb "Data" "=(-2)^-2000000000" 0.0 1e-12)
+      (assert-fval wb "Data" "=(-2)^2000000000.5" (xt/XErr "#NUM!"))
+      (chk "pow-neg-underflow-odd-bits"
+           (equal (f64->bits (xt/xlsx-f64-pow -0.5 2000000001.0)) 9223372036854775808))
+      (chk "pow-neg-underflow-maxodd-bits"
+           (equal (f64->bits (xt/xlsx-f64-pow -2.0 -9007199254740991.0)) 9223372036854775808))
+      (chk "pow-neg-underflow-fast-odd-bits"
+           (and (equal (f64->bits (xt/xlsx-f64-pow -0.5 1075.0)) 9223372036854775808)
+                (equal (f64->bits (xt/xlsx-f64-pow -2.0 -1075.0)) 9223372036854775808)))
+      (chk "pow-neg-underflow-even-bits"
+           (and (equal (f64->bits (xt/xlsx-f64-pow -0.5 2000000000.0)) 0)
+                (equal (f64->bits (xt/xlsx-f64-pow -2.0 -9007199254740992.0)) 0)))
       (assert-fnum wb "Data" "=MOD(-7, 3)" 2.0 1e-12)
       (assert-fval wb "Data" "=MOD(5, 0)" (xt/XErr "#DIV/0!"))
       (assert-fnum wb "Data" "=LEN(\"café🚀\")" 5.0 1e-12)

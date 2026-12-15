@@ -246,12 +246,16 @@
                            (t (a85-loop s (fx+ i 1) n 0 0 (a85-emit sb v 4) max-out)))))
         (t (a85-loop s (fx+ i 1) n (fx+ (fx* acc 85) (fx- c 33)) (fx+ k 1) sb max-out)))))
 
+  ;; Skips PDF whitespace bytes without treating '%' (ASCII85 digit 4) as a PDF comment.
+  (def- skip-plain-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (po/ws? (byte s i))) (skip-plain-ws s (fx+ i 1) n) i))
+
   ;; Decodes ASCII85Decode data (an optional "<~" prefix and the "~>" end marker are accepted; a missing end
   ;; marker ends at the input's end, as pypdf tolerates).
   (def ascii85-decode ((s str) (max-out i64)) -> (r/Result str str)
     (let ((cap (clamp-cap max-out)))
       (if (fx< cap 0) (r/Err (too-big))
-        (let* ((p (po/skip-ws s 0 (len s))) (start (if (string-eq-at s p "<~") (fx+ p 2) p)))
+        (let* ((p (skip-plain-ws s 0 (len s))) (start (if (string-eq-at s p "<~") (fx+ p 2) p)))
           (a85-loop s start (len s) 0 0 (strbuf-new (cap-len (fx+ (len s) 4) cap)) cap)))))
 
   ;; One encoded ASCII85 group of k+1 digits for a 32-bit value (k = 4 for a full group).
