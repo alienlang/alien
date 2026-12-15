@@ -5230,6 +5230,19 @@ private fun xaAcrRtAbiMoveOldSpace(): Any? {
                     listOf("alt_e", "i64", listOf("tc-load", "old-alt-end"))
                 ),
                 listOf(
+                    "impl",
+                    listOf(
+                        "apple",
+                        listOf(
+                            "store",
+                            "i64",
+                            listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73792L)),
+                            0L,
+                            0L
+                        )
+                    )
+                ),
+                listOf(
                     "if",
                     listOf("!=", listOf("and", "alt_s", 1L), 0L),
                     listOf("call-void", "rt_w1s_ring_leave", 0L, 0L),
@@ -5388,6 +5401,13 @@ private fun xaAcrRtAbiMoveOldSpace(): Any? {
                         ),
                         listOf("ret", 0L)
                     )
+                )
+            ),
+            listOf(
+                "impl",
+                listOf(
+                    "apple",
+                    listOf("if", listOf("!=", listOf("call", "rt_pal_darwin_reuse_old"), 0L), listOf("ret", 0L))
                 )
             ),
             listOf("tc-store", "old-bump", listOf("+", "ob", "sz")),

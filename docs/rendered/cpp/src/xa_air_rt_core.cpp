@@ -2751,6 +2751,21 @@ inline AlVal al_unquote(AlVal x) { return x; }
         )
       ),
       sexp(
+        al_sym("impl"),
+        sexp(
+          al_sym("apple"),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_nur"), int64_t{0}),
+            sexp(
+              al_sym("progn"),
+              sexp(al_sym("call-void"), "rt_gc_oom"),
+              sexp(al_sym("ret"), int64_t{0})
+            )
+          )
+        )
+      ),
+      sexp(
         al_sym("let*"),
         sexp(
           sexp(
@@ -3304,7 +3319,17 @@ inline AlVal al_unquote(AlVal x) { return x; }
 /// Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 // local
 [[nodiscard]] AlVal xa_air_rt_core_gc_part_2() {
-  return sexp(sexp(al_sym("routine"), "rt_gc_run", nullptr, al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("let*"), sexp(
+  return sexp(sexp(al_sym("routine"), "rt_gc_run", nullptr, al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+    al_sym("impl"),
+    sexp(
+      al_sym("apple"),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_all"), int64_t{0}),
+        sexp(al_sym("progn"), sexp(al_sym("call-void"), "rt_gc_oom"), sexp(al_sym("ret")))
+      )
+    )
+  ), sexp(al_sym("let*"), sexp(
     sexp(al_sym("tc"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base"))),
     sexp(al_sym("from_s"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("nursery-start"))),
     sexp(al_sym("from_e"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("nursery-end"))),
@@ -3713,6 +3738,17 @@ inline AlVal al_unquote(AlVal x) { return x; }
     al_sym("->"),
     nullptr,
     sexp(al_sym("attrs"), al_sym("noguard")),
+    sexp(
+      al_sym("impl"),
+      sexp(
+        al_sym("apple"),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_all"), int64_t{0}),
+          sexp(al_sym("progn"), sexp(al_sym("call-void"), "rt_gc_oom"), sexp(al_sym("ret")))
+        )
+      )
+    ),
     sexp(
       al_sym("let*"),
       sexp(

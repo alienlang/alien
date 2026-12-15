@@ -1820,14 +1820,27 @@ fn xa_air_rt_w1s_gc_arena_routines_part_03() -> Val {
                 vec![
                     sym("and"),
                     vec![sym("u<"), sym("se"), sym("ne")],
-                    vec![sym("u<="), vec![sym("hp-get")], sym("se")],
-                    vec![sym("=="), vec![sym("hl-get")], sym("ne")]
+                    vec![sym("u<="), vec![sym("hp-get")], sym("se")]
                 ],
                 vec![
                     sym("progn"),
-                    vec![sym("tc-store"), sym("nursery-end"), sym("se")],
-                    vec![sym("hl-set"), sym("se")],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73768]], 0, 0]
+                    vec![
+                        sym("impl"),
+                        vec![
+                            sym("apple"),
+                            vec![sym("if"), vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_nur"], 0], vec![sym("ret")]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), vec![sym("hl-get")], sym("ne")],
+                        vec![
+                            sym("progn"),
+                            vec![sym("tc-store"), sym("nursery-end"), sym("se")],
+                            vec![sym("hl-set"), sym("se")],
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73768]], 0, 0]
+                        ]
+                    ]
                 ],
                 vec![
                     sym("if"),
@@ -2092,6 +2105,19 @@ fn xa_air_rt_w1s_gc_arena_routines_part_04() -> Val {
                     vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]]
                 ],
                 vec![
+                    sym("impl"),
+                    vec![
+                        sym("apple"),
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 73792]],
+                            0,
+                            0
+                        ]
+                    ]
+                ],
+                vec![
                     sym("if"),
                     vec![sym("!="), vec![sym("and"), sym("alt_s"), 1], 0],
                     vec![sym("call-void"), "rt_w1s_ring_leave", 0, 0],
@@ -2257,6 +2283,17 @@ fn xa_air_rt_w1s_gc_arena_routines_part_04() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("u>"), vec![sym("+"), sym("ob"), sym("sz")], sym("oe")],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), 0]]
+                    ]
+                ]
+            ],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("apple"),
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_old"], 0],
                         vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), 0]]
                     ]
                 ]
@@ -2440,7 +2477,17 @@ fn xa_air_rt_w1s_gc_arena_routines_part_04() -> Val {
 /// Part 5 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 2 routines.
 // local
 fn xa_air_rt_w1s_gc_arena_routines_part_05() -> Val {
-    vec![vec![sym("routine"), "rt_w1s_arena_evac_val", vec![vec![sym("v_i"), sym("i64")], vec![sym("a_s"), sym("i64")], vec![sym("a_e"), sym("i64")]], sym("->"), vec![sym("i64")], vec![sym("attrs"), sym("noguard")], vec![sym("let*"), vec![
+    vec![vec![sym("routine"), "rt_w1s_arena_evac_val", vec![vec![sym("v_i"), sym("i64")], vec![sym("a_s"), sym("i64")], vec![sym("a_e"), sym("i64")]], sym("->"), vec![sym("i64")], vec![sym("attrs"), sym("noguard")], vec![
+        sym("impl"),
+        vec![
+            sym("apple"),
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_old"], 0],
+                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), sym("v_i")]]
+            ]
+        ]
+    ], vec![sym("let*"), vec![
         vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
         vec![sym("ob0"), sym("i64"), vec![sym("tc-load"), sym("old-bump")]],
         vec![
@@ -3152,6 +3199,13 @@ fn xa_air_rt_w1s_gc_arena_routines_part_07() -> Val {
                 vec![
                     vec![sym("alt_s"), sym("i64"), vec![sym("tc-load"), sym("old-alt-start")]],
                     vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]]
+                ],
+                vec![
+                    sym("impl"),
+                    vec![
+                        sym("apple"),
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73792]], 0, 0]
+                    ]
                 ],
                 vec![
                     sym("if"),
@@ -6662,20 +6716,37 @@ pub fn xa_air_rt_w1s_nursery_routines() -> Val {
                         vec![sym("!="), sym("rb"), 0],
                         vec![sym("=="), sym("ns"), sym("rb")],
                         vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
-                        vec![sym("=="), vec![sym("hl-get")], sym("ne")],
                         vec![sym("u<"), sym("ne"), sym("full")]
                     ],
                     vec![
                         sym("progn"),
                         vec![
-                            sym("store"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 73768]],
-                            0,
-                            0
+                            sym("impl"),
+                            vec![
+                                sym("apple"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_nur"], 0],
+                                    vec![sym("ret"), vec![sym("hl-get")]]
+                                ]
+                            ]
                         ],
-                        vec![sym("tc-store"), sym("nursery-end"), sym("full")],
-                        vec![sym("hl-set"), sym("full")]
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("hl-get")], sym("ne")],
+                            vec![
+                                sym("progn"),
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 73768]],
+                                    0,
+                                    0
+                                ],
+                                vec![sym("tc-store"), sym("nursery-end"), sym("full")],
+                                vec![sym("hl-set"), sym("full")]
+                            ]
+                        ]
                     ]
                 ],
                 vec![sym("ret"), vec![sym("hl-get")]]

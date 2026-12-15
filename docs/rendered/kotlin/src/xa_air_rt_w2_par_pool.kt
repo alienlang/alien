@@ -1921,6 +1921,33 @@ private fun xaAirRtW2pPoolPart08(): Any? {
             listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L)
         ),
         listOf(
+            "impl",
+            listOf(
+                "apple",
+                listOf(
+                    "store",
+                    "i64",
+                    "sb",
+                    2912L,
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73776L)), 0L)
+                ),
+                listOf(
+                    "store",
+                    "i64",
+                    "sb",
+                    2920L,
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73784L)), 0L)
+                ),
+                listOf(
+                    "store",
+                    "i64",
+                    "sb",
+                    2928L,
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73792L)), 0L)
+                )
+            )
+        ),
+        listOf(
             "let",
             listOf(listOf("ad", "i64", listOf("tc-load", "arena-depth"))),
             listOf(
@@ -1984,6 +2011,15 @@ private fun xaAirRtW2pPoolPart08(): Any? {
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69784L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69792L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L, 0L),
+            listOf(
+                "impl",
+                listOf(
+                    "apple",
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73776L)), 0L, 0L),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73784L)), 0L, 0L),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73792L)), 0L, 0L)
+                )
+            ),
             listOf("tc-store", "catch-top", 0L),
             listOf("tc-store", "mv-count", 0L),
             listOf("tc-store", "mv-marker", 0L),
@@ -1998,224 +2034,243 @@ private fun xaAirRtW2pPoolPart08(): Any? {
 
 // Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 private fun xaAirRtW2pPoolPart09(): Any? {
-    return listOf(listOf(
-        "routine",
-        "rt_w2p_pool_exit_steal",
-        listOf(listOf("save_buf", "i64")),
-        "->",
-        null,
-        listOf("attrs", "noguard"),
+    return listOf(listOf("routine", "rt_w2p_pool_exit_steal", listOf(listOf("save_buf", "i64")), "->", null, listOf("attrs", "noguard"), listOf(
+        "let*",
         listOf(
-            "let*",
+            listOf("sb", "ptr", listOf("i64->ptr", "save_buf")),
+            listOf("sc", "i64", listOf("load", "i64", "sb", 200L)),
+            listOf("scp", "ptr", listOf("i64->ptr", "sc")),
+            listOf("tc", "i64", listOf("tc-load", "base"))
+        ),
+        listOf(
+            "if",
+            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L), 0L),
+            listOf("call-void", "rt_w2p_sbin_release_all", 1L),
             listOf(
-                listOf("sb", "ptr", listOf("i64->ptr", "save_buf")),
-                listOf("sc", "i64", listOf("load", "i64", "sb", 200L)),
-                listOf("scp", "ptr", listOf("i64->ptr", "sc")),
-                listOf("tc", "i64", listOf("tc-load", "base"))
+                "progn",
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L)
+            )
+        ),
+        listOf(
+            "if",
+            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L), 0L),
+            listOf(
+                "progn",
+                listOf("call-void", "rt_w1s_fut_weak_release_all", "tc", 0L),
+                listOf("call-void", "rt_w2p_fut_drain_dead", "tc"),
+                listOf("call-void", "rt_w1s_fut_weak_unmap_tab", "tc")
+            )
+        ),
+        listOf("store", "i64", "scp", 0L, listOf("tc-load", "nursery-start")),
+        listOf("store", "i64", "scp", 8L, listOf("tc-load", "nursery-end")),
+        listOf("store", "i64", "scp", 16L, listOf("tc-load", "nursery-size")),
+        listOf("store", "i64", "scp", 24L, listOf("tc-load", "old-start")),
+        listOf("store", "i64", "scp", 32L, listOf("tc-load", "old-end")),
+        listOf("store", "i64", "scp", 40L, listOf("tc-load", "old-start")),
+        listOf("store", "i64", "scp", 48L, listOf("tc-load", "remset-buf")),
+        listOf("store", "i64", "scp", 56L, listOf("tc-load", "remset-cap")),
+        listOf("store", "i64", "scp", 64L, listOf("tc-load", "semi-size")),
+        listOf(
+            "let",
+            listOf(
+                listOf("sa", "i64", listOf("tc-load", "old-alt-start")),
+                listOf("se", "i64", listOf("tc-load", "old-alt-end"))
             ),
             listOf(
                 "if",
-                listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L), 0L),
-                listOf("call-void", "rt_w2p_sbin_release_all", 1L),
                 listOf(
-                    "progn",
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L)
-                )
-            ),
-            listOf(
-                "if",
-                listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L), 0L),
-                listOf(
-                    "progn",
-                    listOf("call-void", "rt_w1s_fut_weak_release_all", "tc", 0L),
-                    listOf("call-void", "rt_w2p_fut_drain_dead", "tc"),
-                    listOf("call-void", "rt_w1s_fut_weak_unmap_tab", "tc")
-                )
-            ),
-            listOf("store", "i64", "scp", 0L, listOf("tc-load", "nursery-start")),
-            listOf("store", "i64", "scp", 8L, listOf("tc-load", "nursery-end")),
-            listOf("store", "i64", "scp", 16L, listOf("tc-load", "nursery-size")),
-            listOf("store", "i64", "scp", 24L, listOf("tc-load", "old-start")),
-            listOf("store", "i64", "scp", 32L, listOf("tc-load", "old-end")),
-            listOf("store", "i64", "scp", 40L, listOf("tc-load", "old-start")),
-            listOf("store", "i64", "scp", 48L, listOf("tc-load", "remset-buf")),
-            listOf("store", "i64", "scp", 56L, listOf("tc-load", "remset-cap")),
-            listOf("store", "i64", "scp", 64L, listOf("tc-load", "semi-size")),
-            listOf(
-                "let",
-                listOf(
-                    listOf("sa", "i64", listOf("tc-load", "old-alt-start")),
-                    listOf("se", "i64", listOf("tc-load", "old-alt-end"))
+                    "and",
+                    listOf("!=", "sa", 0L),
+                    listOf("u>", "se", "sa"),
+                    listOf("!=", "sa", listOf("tc-load", "nursery-start")),
+                    listOf("!=", "sa", listOf("tc-load", "old-start"))
                 ),
-                listOf(
-                    "if",
-                    listOf(
-                        "and",
-                        listOf("!=", "sa", 0L),
-                        listOf("u>", "se", "sa"),
-                        listOf("!=", "sa", listOf("tc-load", "nursery-start")),
-                        listOf("!=", "sa", listOf("tc-load", "old-start"))
-                    ),
-                    listOf("sys-void", "munmap", "sa", listOf("-", "se", "sa"))
-                )
-            ),
-            listOf("hp-set", listOf("load", "i64", "sb", 0L)),
-            listOf("hl-set", listOf("load", "i64", "sb", 8L)),
-            listOf("tc-store", "nursery-start", listOf("load", "i64", "sb", 16L)),
-            listOf("tc-store", "nursery-end", listOf("load", "i64", "sb", 24L)),
-            listOf("tc-store", "nursery-size", listOf("load", "i64", "sb", 32L)),
-            listOf("tc-store", "old-start", listOf("load", "i64", "sb", 40L)),
-            listOf("tc-store", "old-end", listOf("load", "i64", "sb", 48L)),
-            listOf("tc-store", "old-bump", listOf("load", "i64", "sb", 56L)),
-            listOf("tc-store", "old-alt-start", listOf("load", "i64", "sb", 64L)),
-            listOf("tc-store", "old-alt-end", listOf("load", "i64", "sb", 72L)),
-            listOf("tc-store", "semi-size", listOf("load", "i64", "sb", 80L)),
-            listOf("tc-store", "remset-buf", listOf("load", "i64", "sb", 88L)),
-            listOf("tc-store", "remset-count", listOf("load", "i64", "sb", 96L)),
-            listOf("tc-store", "remset-cap", listOf("load", "i64", "sb", 104L)),
-            listOf("tc-store", "arena-base", listOf("load", "i64", "sb", 112L)),
-            listOf("tc-store", "arena-epoch", listOf("load", "i64", "sb", 2384L)),
+                listOf("sys-void", "munmap", "sa", listOf("-", "se", "sa"))
+            )
+        ),
+        listOf("hp-set", listOf("load", "i64", "sb", 0L)),
+        listOf("hl-set", listOf("load", "i64", "sb", 8L)),
+        listOf("tc-store", "nursery-start", listOf("load", "i64", "sb", 16L)),
+        listOf("tc-store", "nursery-end", listOf("load", "i64", "sb", 24L)),
+        listOf("tc-store", "nursery-size", listOf("load", "i64", "sb", 32L)),
+        listOf("tc-store", "old-start", listOf("load", "i64", "sb", 40L)),
+        listOf("tc-store", "old-end", listOf("load", "i64", "sb", 48L)),
+        listOf("tc-store", "old-bump", listOf("load", "i64", "sb", 56L)),
+        listOf("tc-store", "old-alt-start", listOf("load", "i64", "sb", 64L)),
+        listOf("tc-store", "old-alt-end", listOf("load", "i64", "sb", 72L)),
+        listOf("tc-store", "semi-size", listOf("load", "i64", "sb", 80L)),
+        listOf("tc-store", "remset-buf", listOf("load", "i64", "sb", 88L)),
+        listOf("tc-store", "remset-count", listOf("load", "i64", "sb", 96L)),
+        listOf("tc-store", "remset-cap", listOf("load", "i64", "sb", 104L)),
+        listOf("tc-store", "arena-base", listOf("load", "i64", "sb", 112L)),
+        listOf("tc-store", "arena-epoch", listOf("load", "i64", "sb", 2384L)),
+        listOf(
+            "let",
+            listOf(listOf("ad", "i64", listOf("load", "i64", "sb", 120L))),
+            listOf("tc-store", "arena-depth", "ad"),
             listOf(
-                "let",
-                listOf(listOf("ad", "i64", listOf("load", "i64", "sb", 120L))),
-                listOf("tc-store", "arena-depth", "ad"),
+                "if",
+                listOf(">", "ad", 0L),
                 listOf(
-                    "if",
-                    listOf(">", "ad", 0L),
+                    "let",
+                    listOf(listOf("cad", "i64", listOf("if", listOf(">", "ad", 64L), 64L, "ad"))),
                     listOf(
-                        "let",
-                        listOf(listOf("cad", "i64", listOf("if", listOf(">", "ad", 64L), 64L, "ad"))),
+                        "memcpy",
+                        listOf("i64->ptr", listOf("+", "tc", 63424L)),
+                        listOf("i64->ptr", listOf("+", "save_buf", 256L)),
+                        listOf("shl", "cad", 5L)
+                    ),
+                    listOf(
+                        "if",
+                        listOf(">", "cad", 1L),
                         listOf(
                             "memcpy",
-                            listOf("i64->ptr", listOf("+", "tc", 63424L)),
-                            listOf("i64->ptr", listOf("+", "save_buf", 256L)),
-                            listOf("shl", "cad", 5L)
-                        ),
-                        listOf(
-                            "if",
-                            listOf(">", "cad", 1L),
-                            listOf(
-                                "memcpy",
-                                listOf("i64->ptr", listOf("+", "tc", 72192L)),
-                                listOf("i64->ptr", listOf("+", "save_buf", 2392L)),
-                                listOf("shl", "cad", 3L)
-                            )
+                            listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                            listOf("i64->ptr", listOf("+", "save_buf", 2392L)),
+                            listOf("shl", "cad", 3L)
                         )
                     )
                 )
-            ),
-            listOf("tc-store", "non-main", listOf("load", "i64", "sb", 128L)),
-            listOf("tc-store", "mv-roots", 0L, listOf("load", "val", "sb", 136L)),
-            listOf("tc-store", "mv-roots", 1L, listOf("load", "val", "sb", 144L)),
-            listOf("tc-store", "mv-roots", 2L, listOf("load", "val", "sb", 152L)),
-            listOf("tc-store", "mv-roots", 3L, listOf("load", "val", "sb", 160L)),
-            listOf("tc-store", "root-stash", listOf("load", "val", "sb", 168L)),
-            listOf("tc-store", "catch-top", listOf("load", "i64", "sb", 176L)),
-            listOf("tc-store", "mv-count", listOf("load", "i64", "sb", 184L)),
-            listOf("tc-store", "mv-marker", listOf("load", "i64", "sb", 192L)),
-            listOf("tc-store", "sandbox", listOf("load", "i64", "sb", 208L)),
-            listOf("tc-store", "sb-stack-limit", listOf("load", "i64", "sb", 216L)),
+            )
+        ),
+        listOf("tc-store", "non-main", listOf("load", "i64", "sb", 128L)),
+        listOf("tc-store", "mv-roots", 0L, listOf("load", "val", "sb", 136L)),
+        listOf("tc-store", "mv-roots", 1L, listOf("load", "val", "sb", 144L)),
+        listOf("tc-store", "mv-roots", 2L, listOf("load", "val", "sb", 152L)),
+        listOf("tc-store", "mv-roots", 3L, listOf("load", "val", "sb", 160L)),
+        listOf("tc-store", "root-stash", listOf("load", "val", "sb", 168L)),
+        listOf("tc-store", "catch-top", listOf("load", "i64", "sb", 176L)),
+        listOf("tc-store", "mv-count", listOf("load", "i64", "sb", 184L)),
+        listOf("tc-store", "mv-marker", listOf("load", "i64", "sb", 192L)),
+        listOf("tc-store", "sandbox", listOf("load", "i64", "sb", 208L)),
+        listOf("tc-store", "sb-stack-limit", listOf("load", "i64", "sb", 216L)),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69632L)),
+            0L,
+            listOf("load", "i64", "sb", 224L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 432L)),
+            0L,
+            listOf("load", "i64", "sb", 232L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69648L)),
+            0L,
+            listOf("load", "i64", "sb", 240L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69696L)),
+            0L,
+            listOf("load", "i64", "sb", 248L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69704L)),
+            0L,
+            listOf("load", "i64", "sb", 2304L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69712L)),
+            0L,
+            listOf("load", "i64", "sb", 2312L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69720L)),
+            0L,
+            listOf("load", "i64", "sb", 2320L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69752L)),
+            0L,
+            listOf("load", "i64", "sb", 2328L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69760L)),
+            0L,
+            listOf("load", "i64", "sb", 2336L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69768L)),
+            0L,
+            listOf("load", "i64", "sb", 2344L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69776L)),
+            0L,
+            listOf("load", "i64", "sb", 2352L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69784L)),
+            0L,
+            listOf("load", "i64", "sb", 2360L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 69792L)),
+            0L,
+            listOf("load", "i64", "sb", 2368L)
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("+", "tc", 73768L)),
+            0L,
+            listOf("load", "i64", "sb", 2904L)
+        ),
+        listOf(
+            "impl",
             listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69632L)),
-                0L,
-                listOf("load", "i64", "sb", 224L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 432L)),
-                0L,
-                listOf("load", "i64", "sb", 232L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69648L)),
-                0L,
-                listOf("load", "i64", "sb", 240L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69696L)),
-                0L,
-                listOf("load", "i64", "sb", 248L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69704L)),
-                0L,
-                listOf("load", "i64", "sb", 2304L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69712L)),
-                0L,
-                listOf("load", "i64", "sb", 2312L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69720L)),
-                0L,
-                listOf("load", "i64", "sb", 2320L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69752L)),
-                0L,
-                listOf("load", "i64", "sb", 2328L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69760L)),
-                0L,
-                listOf("load", "i64", "sb", 2336L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69768L)),
-                0L,
-                listOf("load", "i64", "sb", 2344L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69776L)),
-                0L,
-                listOf("load", "i64", "sb", 2352L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69784L)),
-                0L,
-                listOf("load", "i64", "sb", 2360L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69792L)),
-                0L,
-                listOf("load", "i64", "sb", 2368L)
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 73768L)),
-                0L,
-                listOf("load", "i64", "sb", 2904L)
+                "apple",
+                listOf(
+                    "store",
+                    "i64",
+                    listOf("i64->ptr", listOf("+", "tc", 73776L)),
+                    0L,
+                    listOf("load", "i64", "sb", 2912L)
+                ),
+                listOf(
+                    "store",
+                    "i64",
+                    listOf("i64->ptr", listOf("+", "tc", 73784L)),
+                    0L,
+                    listOf("load", "i64", "sb", 2920L)
+                ),
+                listOf(
+                    "store",
+                    "i64",
+                    listOf("i64->ptr", listOf("+", "tc", 73792L)),
+                    0L,
+                    listOf("load", "i64", "sb", 2928L)
+                )
             )
         )
-    ), listOf(
+    )), listOf(
         "routine",
         "rt_w2p_pool_enc_out",
         listOf(listOf("v", "val")),

@@ -1169,6 +1169,16 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
         sym("if"),
         vec![sym("u>"), sym("nbytes"), 536870912],
         vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), 0]]
+    ], vec![
+        sym("impl"),
+        vec![
+            sym("apple"),
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_nur"], 0],
+                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), 0]]
+            ]
+        ]
     ], vec![sym("let*"), vec![
         vec![
             sym("sz"),

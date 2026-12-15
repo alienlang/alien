@@ -1347,172 +1347,182 @@ private func xaAirRtW2pPoolPart07() -> Any? {
 
 /// Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 private func xaAirRtW2pPoolPart08() -> Any? {
-    return [[
-        "routine",
-        "rt_w2p_pool_enter_steal",
-        [["save_buf", "i64"], ["is_nest", "i64"]],
-        "->",
-        nil,
-        ["attrs", "noguard"],
+    return [["routine", "rt_w2p_pool_enter_steal", [["save_buf", "i64"], ["is_nest", "i64"]], "->", nil, ["attrs", "noguard"], [
+        "let",
+        [["sc", "i64", 0], ["tc", "i64", ["tc-load", "base"]]],
+        [
+            "if",
+            ["==", "is_nest", 0],
+            [
+                "let",
+                [["sc0", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_l0_scratch"]], 0]]],
+                ["set!", "sc", "sc0"],
+                [
+                    "if",
+                    ["==", "sc", 0],
+                    [
+                        "progn",
+                        ["set!", "sc", ["call", "rt_w2p_pool_alloc_scratch"]],
+                        ["if", ["==", "sc", 0], ["call-void", "rt_fatal_str", ["data", "rt_d_w2p_msg_clone_err"]]],
+                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_pool_l0_scratch"]], 0, "sc"]
+                    ]
+                ]
+            ],
+            [
+                "progn",
+                ["set!", "sc", ["load", "i64", ["i64->ptr", ["+", "tc", 69640]], 0]],
+                [
+                    "if",
+                    ["==", "sc", 0],
+                    [
+                        "progn",
+                        ["set!", "sc", ["call", "rt_w2p_pool_alloc_scratch"]],
+                        ["if", ["==", "sc", 0], ["call-void", "rt_fatal_str", ["data", "rt_d_w2p_msg_clone_err"]]],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69640]], 0, "sc"]
+                    ]
+                ]
+            ]
+        ],
         [
             "let",
-            [["sc", "i64", 0], ["tc", "i64", ["tc-load", "base"]]],
+            [["sb", "ptr", ["i64->ptr", "save_buf"]]],
+            ["store", "i64", "sb", 0, ["hp-get"]],
+            ["store", "i64", "sb", 8, ["hl-get"]],
+            ["store", "i64", "sb", 16, ["tc-load", "nursery-start"]],
+            ["store", "i64", "sb", 24, ["tc-load", "nursery-end"]],
+            ["store", "i64", "sb", 32, ["tc-load", "nursery-size"]],
+            ["store", "i64", "sb", 40, ["tc-load", "old-start"]],
+            ["store", "i64", "sb", 48, ["tc-load", "old-end"]],
+            ["store", "i64", "sb", 56, ["tc-load", "old-bump"]],
+            ["store", "i64", "sb", 64, ["tc-load", "old-alt-start"]],
+            ["store", "i64", "sb", 72, ["tc-load", "old-alt-end"]],
+            ["store", "i64", "sb", 80, ["tc-load", "semi-size"]],
+            ["store", "i64", "sb", 88, ["tc-load", "remset-buf"]],
+            ["store", "i64", "sb", 96, ["tc-load", "remset-count"]],
+            ["store", "i64", "sb", 104, ["tc-load", "remset-cap"]],
+            ["store", "i64", "sb", 112, ["tc-load", "arena-base"]],
+            ["store", "i64", "sb", 120, ["tc-load", "arena-depth"]],
+            ["store", "i64", "sb", 128, ["tc-load", "non-main"]],
+            ["store", "val", "sb", 136, ["tc-load", "mv-roots", 0]],
+            ["store", "val", "sb", 144, ["tc-load", "mv-roots", 1]],
+            ["store", "val", "sb", 152, ["tc-load", "mv-roots", 2]],
+            ["store", "val", "sb", 160, ["tc-load", "mv-roots", 3]],
+            ["store", "val", "sb", 168, ["tc-load", "root-stash"]],
+            ["store", "i64", "sb", 176, ["tc-load", "catch-top"]],
+            ["store", "i64", "sb", 184, ["tc-load", "mv-count"]],
+            ["store", "i64", "sb", 192, ["tc-load", "mv-marker"]],
+            ["store", "i64", "sb", 200, "sc"],
+            ["store", "i64", "sb", 208, ["tc-load", "sandbox"]],
+            ["store", "i64", "sb", 216, ["tc-load", "sb-stack-limit"]],
+            ["store", "i64", "sb", 224, ["load", "i64", ["i64->ptr", ["+", "tc", 69632]], 0]],
+            ["store", "i64", "sb", 232, ["load", "i64", ["i64->ptr", ["+", "tc", 432]], 0]],
+            ["store", "i64", "sb", 240, ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0]],
+            ["store", "i64", "sb", 248, ["load", "i64", ["i64->ptr", ["+", "tc", 69696]], 0]],
+            ["store", "i64", "sb", 2304, ["load", "i64", ["i64->ptr", ["+", "tc", 69704]], 0]],
+            ["store", "i64", "sb", 2312, ["load", "i64", ["i64->ptr", ["+", "tc", 69712]], 0]],
+            ["store", "i64", "sb", 2320, ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0]],
+            ["store", "i64", "sb", 2328, ["load", "i64", ["i64->ptr", ["+", "tc", 69752]], 0]],
+            ["store", "i64", "sb", 2336, ["load", "i64", ["i64->ptr", ["+", "tc", 69760]], 0]],
+            ["store", "i64", "sb", 2344, ["load", "i64", ["i64->ptr", ["+", "tc", 69768]], 0]],
+            ["store", "i64", "sb", 2352, ["load", "i64", ["i64->ptr", ["+", "tc", 69776]], 0]],
+            ["store", "i64", "sb", 2360, ["load", "i64", ["i64->ptr", ["+", "tc", 69784]], 0]],
+            ["store", "i64", "sb", 2368, ["load", "i64", ["i64->ptr", ["+", "tc", 69792]], 0]],
+            ["store", "i64", "sb", 2376, "is_nest"],
+            ["store", "i64", "sb", 2384, ["tc-load", "arena-epoch"]],
+            ["store", "i64", "sb", 2904, ["load", "i64", ["i64->ptr", ["+", "tc", 73768]], 0]],
             [
-                "if",
-                ["==", "is_nest", 0],
+                "impl",
                 [
-                    "let",
-                    [["sc0", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_l0_scratch"]], 0]]],
-                    ["set!", "sc", "sc0"],
-                    [
-                        "if",
-                        ["==", "sc", 0],
-                        [
-                            "progn",
-                            ["set!", "sc", ["call", "rt_w2p_pool_alloc_scratch"]],
-                            ["if", ["==", "sc", 0], ["call-void", "rt_fatal_str", ["data", "rt_d_w2p_msg_clone_err"]]],
-                            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_pool_l0_scratch"]], 0, "sc"]
-                        ]
-                    ]
-                ],
+                    "apple",
+                    ["store", "i64", "sb", 2912, ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0]],
+                    ["store", "i64", "sb", 2920, ["load", "i64", ["i64->ptr", ["+", "tc", 73784]], 0]],
+                    ["store", "i64", "sb", 2928, ["load", "i64", ["i64->ptr", ["+", "tc", 73792]], 0]]
+                ]
+            ],
+            [
+                "let",
+                [["ad", "i64", ["tc-load", "arena-depth"]]],
                 [
-                    "progn",
-                    ["set!", "sc", ["load", "i64", ["i64->ptr", ["+", "tc", 69640]], 0]],
+                    "if",
+                    [">", "ad", 0],
                     [
-                        "if",
-                        ["==", "sc", 0],
+                        "let",
+                        [["cad", "i64", ["if", [">", "ad", 64], 64, "ad"]]],
                         [
-                            "progn",
-                            ["set!", "sc", ["call", "rt_w2p_pool_alloc_scratch"]],
-                            ["if", ["==", "sc", 0], ["call-void", "rt_fatal_str", ["data", "rt_d_w2p_msg_clone_err"]]],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 69640]], 0, "sc"]
+                            "memcpy",
+                            ["i64->ptr", ["+", "save_buf", 256]],
+                            ["i64->ptr", ["+", "tc", 63424]],
+                            ["shl", "cad", 5]
+                        ],
+                        [
+                            "if",
+                            [">", "cad", 1],
+                            [
+                                "memcpy",
+                                ["i64->ptr", ["+", "save_buf", 2392]],
+                                ["i64->ptr", ["+", "tc", 72192]],
+                                ["shl", "cad", 3]
+                            ]
                         ]
                     ]
                 ]
             ],
             [
                 "let",
-                [["sb", "ptr", ["i64->ptr", "save_buf"]]],
-                ["store", "i64", "sb", 0, ["hp-get"]],
-                ["store", "i64", "sb", 8, ["hl-get"]],
-                ["store", "i64", "sb", 16, ["tc-load", "nursery-start"]],
-                ["store", "i64", "sb", 24, ["tc-load", "nursery-end"]],
-                ["store", "i64", "sb", 32, ["tc-load", "nursery-size"]],
-                ["store", "i64", "sb", 40, ["tc-load", "old-start"]],
-                ["store", "i64", "sb", 48, ["tc-load", "old-end"]],
-                ["store", "i64", "sb", 56, ["tc-load", "old-bump"]],
-                ["store", "i64", "sb", 64, ["tc-load", "old-alt-start"]],
-                ["store", "i64", "sb", 72, ["tc-load", "old-alt-end"]],
-                ["store", "i64", "sb", 80, ["tc-load", "semi-size"]],
-                ["store", "i64", "sb", 88, ["tc-load", "remset-buf"]],
-                ["store", "i64", "sb", 96, ["tc-load", "remset-count"]],
-                ["store", "i64", "sb", 104, ["tc-load", "remset-cap"]],
-                ["store", "i64", "sb", 112, ["tc-load", "arena-base"]],
-                ["store", "i64", "sb", 120, ["tc-load", "arena-depth"]],
-                ["store", "i64", "sb", 128, ["tc-load", "non-main"]],
-                ["store", "val", "sb", 136, ["tc-load", "mv-roots", 0]],
-                ["store", "val", "sb", 144, ["tc-load", "mv-roots", 1]],
-                ["store", "val", "sb", 152, ["tc-load", "mv-roots", 2]],
-                ["store", "val", "sb", 160, ["tc-load", "mv-roots", 3]],
-                ["store", "val", "sb", 168, ["tc-load", "root-stash"]],
-                ["store", "i64", "sb", 176, ["tc-load", "catch-top"]],
-                ["store", "i64", "sb", 184, ["tc-load", "mv-count"]],
-                ["store", "i64", "sb", 192, ["tc-load", "mv-marker"]],
-                ["store", "i64", "sb", 200, "sc"],
-                ["store", "i64", "sb", 208, ["tc-load", "sandbox"]],
-                ["store", "i64", "sb", 216, ["tc-load", "sb-stack-limit"]],
-                ["store", "i64", "sb", 224, ["load", "i64", ["i64->ptr", ["+", "tc", 69632]], 0]],
-                ["store", "i64", "sb", 232, ["load", "i64", ["i64->ptr", ["+", "tc", 432]], 0]],
-                ["store", "i64", "sb", 240, ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0]],
-                ["store", "i64", "sb", 248, ["load", "i64", ["i64->ptr", ["+", "tc", 69696]], 0]],
-                ["store", "i64", "sb", 2304, ["load", "i64", ["i64->ptr", ["+", "tc", 69704]], 0]],
-                ["store", "i64", "sb", 2312, ["load", "i64", ["i64->ptr", ["+", "tc", 69712]], 0]],
-                ["store", "i64", "sb", 2320, ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0]],
-                ["store", "i64", "sb", 2328, ["load", "i64", ["i64->ptr", ["+", "tc", 69752]], 0]],
-                ["store", "i64", "sb", 2336, ["load", "i64", ["i64->ptr", ["+", "tc", 69760]], 0]],
-                ["store", "i64", "sb", 2344, ["load", "i64", ["i64->ptr", ["+", "tc", 69768]], 0]],
-                ["store", "i64", "sb", 2352, ["load", "i64", ["i64->ptr", ["+", "tc", 69776]], 0]],
-                ["store", "i64", "sb", 2360, ["load", "i64", ["i64->ptr", ["+", "tc", 69784]], 0]],
-                ["store", "i64", "sb", 2368, ["load", "i64", ["i64->ptr", ["+", "tc", 69792]], 0]],
-                ["store", "i64", "sb", 2376, "is_nest"],
-                ["store", "i64", "sb", 2384, ["tc-load", "arena-epoch"]],
-                ["store", "i64", "sb", 2904, ["load", "i64", ["i64->ptr", ["+", "tc", 73768]], 0]],
+                [["scp", "ptr", ["i64->ptr", "sc"]]],
+                ["hp-set", ["load", "i64", "scp", 0]],
+                ["hl-set", ["load", "i64", "scp", 8]],
+                ["tc-store", "nursery-start", ["load", "i64", "scp", 0]],
+                ["tc-store", "nursery-end", ["load", "i64", "scp", 8]],
+                ["tc-store", "nursery-size", ["load", "i64", "scp", 16]],
+                ["tc-store", "old-start", ["load", "i64", "scp", 24]],
+                ["tc-store", "old-end", ["load", "i64", "scp", 32]],
+                ["tc-store", "old-bump", ["load", "i64", "scp", 40]],
+                ["tc-store", "old-alt-start", 0],
+                ["tc-store", "old-alt-end", 0],
+                ["tc-store", "remset-buf", ["load", "i64", "scp", 48]],
+                ["tc-store", "remset-count", 0],
+                ["tc-store", "remset-cap", ["load", "i64", "scp", 56]],
+                ["tc-store", "semi-size", ["load", "i64", "scp", 64]],
+                ["tc-store", "arena-base", 0],
+                ["tc-store", "arena-depth", 0],
+                ["tc-store", "arena-epoch", 0],
+                ["tc-store", "non-main", 2],
+                ["tc-store", "sandbox", 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69632]], 0, "save_buf"],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 432]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69648]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69696]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69704]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69720]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69752]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69760]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69768]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69776]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69784]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 69792]], 0, 0],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0],
                 [
-                    "let",
-                    [["ad", "i64", ["tc-load", "arena-depth"]]],
+                    "impl",
                     [
-                        "if",
-                        [">", "ad", 0],
-                        [
-                            "let",
-                            [["cad", "i64", ["if", [">", "ad", 64], 64, "ad"]]],
-                            [
-                                "memcpy",
-                                ["i64->ptr", ["+", "save_buf", 256]],
-                                ["i64->ptr", ["+", "tc", 63424]],
-                                ["shl", "cad", 5]
-                            ],
-                            [
-                                "if",
-                                [">", "cad", 1],
-                                [
-                                    "memcpy",
-                                    ["i64->ptr", ["+", "save_buf", 2392]],
-                                    ["i64->ptr", ["+", "tc", 72192]],
-                                    ["shl", "cad", 3]
-                                ]
-                            ]
-                        ]
+                        "apple",
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73776]], 0, 0],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73784]], 0, 0],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73792]], 0, 0]
                     ]
                 ],
-                [
-                    "let",
-                    [["scp", "ptr", ["i64->ptr", "sc"]]],
-                    ["hp-set", ["load", "i64", "scp", 0]],
-                    ["hl-set", ["load", "i64", "scp", 8]],
-                    ["tc-store", "nursery-start", ["load", "i64", "scp", 0]],
-                    ["tc-store", "nursery-end", ["load", "i64", "scp", 8]],
-                    ["tc-store", "nursery-size", ["load", "i64", "scp", 16]],
-                    ["tc-store", "old-start", ["load", "i64", "scp", 24]],
-                    ["tc-store", "old-end", ["load", "i64", "scp", 32]],
-                    ["tc-store", "old-bump", ["load", "i64", "scp", 40]],
-                    ["tc-store", "old-alt-start", 0],
-                    ["tc-store", "old-alt-end", 0],
-                    ["tc-store", "remset-buf", ["load", "i64", "scp", 48]],
-                    ["tc-store", "remset-count", 0],
-                    ["tc-store", "remset-cap", ["load", "i64", "scp", 56]],
-                    ["tc-store", "semi-size", ["load", "i64", "scp", 64]],
-                    ["tc-store", "arena-base", 0],
-                    ["tc-store", "arena-depth", 0],
-                    ["tc-store", "arena-epoch", 0],
-                    ["tc-store", "non-main", 2],
-                    ["tc-store", "sandbox", 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69632]], 0, "save_buf"],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 432]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69648]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69696]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69704]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69720]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69752]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69760]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69768]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69776]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69784]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 69792]], 0, 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0],
-                    ["tc-store", "catch-top", 0],
-                    ["tc-store", "mv-count", 0],
-                    ["tc-store", "mv-marker", 0],
-                    ["tc-store", "mv-roots", 0, [nil]],
-                    ["tc-store", "mv-roots", 1, [nil]],
-                    ["tc-store", "mv-roots", 2, [nil]],
-                    ["tc-store", "mv-roots", 3, [nil]],
-                    ["tc-store", "root-stash", [nil]]
-                ]
+                ["tc-store", "catch-top", 0],
+                ["tc-store", "mv-count", 0],
+                ["tc-store", "mv-marker", 0],
+                ["tc-store", "mv-roots", 0, [nil]],
+                ["tc-store", "mv-roots", 1, [nil]],
+                ["tc-store", "mv-roots", 2, [nil]],
+                ["tc-store", "mv-roots", 3, [nil]],
+                ["tc-store", "root-stash", [nil]]
             ]
         ]
-    ]]
+    ]]]
 }
 
 /// Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
@@ -1646,7 +1656,16 @@ private func xaAirRtW2pPoolPart09() -> Any? {
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69776]], 0, ["load", "i64", "sb", 2352]],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69784]], 0, ["load", "i64", "sb", 2360]],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69792]], 0, ["load", "i64", "sb", 2368]],
-                ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, ["load", "i64", "sb", 2904]]
+                ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, ["load", "i64", "sb", 2904]],
+                [
+                    "impl",
+                    [
+                        "apple",
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73776]], 0, ["load", "i64", "sb", 2912]],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73784]], 0, ["load", "i64", "sb", 2920]],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73792]], 0, ["load", "i64", "sb", 2928]]
+                    ]
+                ]
             ]
         ],
         [

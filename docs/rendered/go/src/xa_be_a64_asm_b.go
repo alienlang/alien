@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7421,22 +7421,9 @@ func xaBeA64TrampRestTcX9(specs any, acc any) any {
 	}
 }
 
-// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
-func xaBeA64TrampSharedHelpers() any {
-	specs := xaBeA64TrampTcSpecs()
-	__th_1 := alCons([]any{alSym("ret")}, xaBeA64TrampSaveTcX9Body(specs, []any{[]any{alSym("lbl"), "__xa_a64_tramp_tc_save"}}))
-	__th_2 := alCons([]any{alSym("lbl"), "__xa_a64_tramp_tc_rest"}, __th_1)
-	__th_3 := xaBeA64TrampRestTcX9(specs, __th_2)
-	return reverse(__th_3)
-}
-
-// Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+// Emit inline AArch64 15-slot TC save onto `acc` (non-outlined `out-p=nil` callback/inline paths).
 func xaBeA64TrampSaveTcOpt(tcSpecs any, base any, outP any, acc any) any {
-	if alTruthy(outP) {
-		return alCons([]any{alSym("bl"), "__xa_a64_tramp_tc_save"}, xaBeA64EmitAddOffOnto(9, 31, alWrap((base + 288)), 17, acc))
-	} else {
-		return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc)
-	}
+	return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc)
 }
 
 // Emit inline or outlined AArch64 15-slot TC restore onto `acc`.

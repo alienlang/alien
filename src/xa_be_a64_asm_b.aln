@@ -2837,19 +2837,9 @@
         (xa-be-a64-emit-store-off-onto 'x 16 28 tc-off 17)
         (xa-be-a64-tramp-rest-tc-x9 (cdr specs))))))
 
-;; Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
-(def xa-be-a64-tramp-shared-helpers ()
-  (let ((specs (xa-be-a64-tramp-tc-specs)))
-    (->> (cons '(ret) (xa-be-a64-tramp-save-tc-x9-body specs '((lbl "__xa_a64_tramp_tc_save"))))
-      (cons '(lbl "__xa_a64_tramp_tc_rest"))
-      (xa-be-a64-tramp-rest-tc-x9 specs)
-      reverse)))
-
-;; Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+;; Emit inline AArch64 15-slot TC save onto `acc` (non-outlined `out-p=nil` callback/inline paths).
 (def xa-be-a64-tramp-save-tc-opt (tc-specs base out-p acc)
-  (if out-p
-    (cons '(bl "__xa_a64_tramp_tc_save") (xa-be-a64-emit-add-off-onto 9 31 (fx+ base 288) 17 acc))
-    (xa-be-a64-tramp-save-tc-loop tc-specs base acc)))
+  (xa-be-a64-tramp-save-tc-loop tc-specs base acc))
 
 ;; Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
 (def xa-be-a64-tramp-rest-tc-opt (tc-specs base out-p acc)
