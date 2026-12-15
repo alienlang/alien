@@ -968,6 +968,7 @@
          (q-mn (lb/make-loopbackconnqueue 9 1 2 1 2 1 1 0 mn (list ev1) nil "1:2:80:80"))
          (enq-mx (lb/loopback-enqueue (lb/make-loopbackregistry nil (put (map) 9 q-mx) (map)) 9 ev1))
          (enq-neg (lb/loopback-enqueue (lb/make-loopbackregistry nil (put (map) 9 q-neg) (map)) 9 ev-big))
+         (enq-neg-1 (lb/loopback-enqueue (lb/make-loopbackregistry nil (put (map) 9 q-neg) (map)) 9 ev1))
          (pub-mn (lb/loopback-publish-event st1 (lb/make-loopbackregistry nil (put (map) 9 q-mn) (map))
                    9 1000 0 0 0 0 t t))
          (qb-after (lb/loopbackconnqueue-queued-bytes
@@ -976,7 +977,7 @@
               (eq (at cold-mx 0) 'err) (eq (at cold-ok 0) 'ok)
               (eq (at pack-mx 0) 'err) (eq (at pack-ok 0) 'ok)
               (eq (at fast-mx 0) 'err) (eq (at fast-ok 0) 'ok)
-              (res/err-p enq-mx) (res/err-p enq-neg)
+              (res/err-p enq-mx) (res/err-p enq-neg) (res/err-p enq-neg-1)
               (lb/loopbackpubresult-ok pub-mn) (fx= qb-after 0))
          "loopback 61-bit guards: ring admit/cold/packed/fast, enqueue wrap, and publish INT61_MIN underflow sealed"
          ok)))
