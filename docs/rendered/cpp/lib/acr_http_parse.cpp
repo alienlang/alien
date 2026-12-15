@@ -1462,7 +1462,7 @@ struct DlRes;
         (!(al_at(raw, al_fx_add(eol, int64_t{1})) == int64_t{10})))) {
       return std::nullopt;
     } else if (eol == pos) {
-      return parse_headers_loop(raw, next_pos, n, acc, dups, reject_dup_host);
+      return std::nullopt;
     } else {
       const auto colon = al_bytes_find_byte(raw, pos, int64_t{58});
       const auto k = al_if(((colon > pos) && (colon < eol)), [&]() { return parse_header_name(raw, pos, colon); }, [&]() { return nullptr; });
@@ -2833,10 +2833,12 @@ struct DlRes;
   }
 }
 
-/// Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+/// Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
 // effects: !io
 [[nodiscard]] DlRes read_exact_loop_dl(DlSrc s, std::string buf, int64_t want, int64_t dl) {
-  if (al_len(buf) >= want) {
+  if (want <= int64_t{0}) {
+    return make_dlres(al_sym("ok"), "", buf, s);
+  } else if (al_len(buf) >= want) {
     return make_dlres(
       al_sym("ok"),
       al_sub(buf, int64_t{0}, want),
@@ -3189,9 +3191,14 @@ template <typename K = AlVal, typename U = AlVal>
   return head_framing_ok_p(blk);
 }
 
-/// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+/// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
 [[nodiscard]] std::optional<HttpHeaders> http_parse_headers(std::string raw, int64_t pos, int64_t n) {
-  return parse_headers_loop(raw, pos, n, {}, std::nullopt, false);
+  const auto rlen = al_len(raw);
+  if ((pos < int64_t{0}) || (n < int64_t{0}) || (n > rlen)) {
+    return std::nullopt;
+  } else {
+    return parse_headers_loop(raw, pos, n, {}, std::nullopt, false);
+  }
 }
 
 /// Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
@@ -3941,11 +3948,11 @@ template <typename U = AlVal>
     return format_simple_response(
       status_line,
       [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp535 = canonical_content_type_line(ct);
-        if (al_is_null(_x_xar_t18_tmp535)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp536 = canonical_content_type_line(ct);
+        if (al_is_null(_x_xar_t18_tmp536)) {
           return al_cat("content-type: ", sanitize_hdr_str(al_str(ct)), "\r\n");
         } else {
-          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp535);
+          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp536);
           return line;
         }
       }(),

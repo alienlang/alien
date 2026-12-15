@@ -711,7 +711,7 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, RejectDupHost) ->
                 ((al_wrap((Eol + 1)) >= N) orelse (not (al_at(Raw, al_wrap((Eol + 1))) =:= 10)))) of
                 true -> nil;
                 false -> case (Eol =:= Pos) of
-                    true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, RejectDupHost);
+                    true -> nil;
                     false -> Colon = bytes_find_byte(Raw, Pos, 58),
                     K = case ((Colon > Pos) andalso (Colon < Eol)) of
                         true -> parse_header_name(Raw, Pos, Colon);
@@ -2158,13 +2158,16 @@ delim_dl_loop(S, Parts, Total, Tail, Delim, Cap, Dl) ->
         end
     end.
 
-%% Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+%% Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
 % !caps: !io
 % -spec read_exact_loop_dl(dlsrc(), string(), integer(), integer()) -> dlres().
 read_exact_loop_dl(S, Buf, Want, Dl) ->
-    case (al_len(Buf) >= Want) of
-        true -> make_dlres(ok, al_sub(Buf, 0, Want), al_sub(Buf, Want, al_len(Buf)), S);
-        false -> exact_dl_loop(S, [Buf], al_len(Buf), Want, Dl)
+    case (Want =< 0) of
+        true -> make_dlres(ok, "", Buf, S);
+        false -> case (al_len(Buf) >= Want) of
+            true -> make_dlres(ok, al_sub(Buf, 0, Want), al_sub(Buf, Want, al_len(Buf)), S);
+            false -> exact_dl_loop(S, [Buf], al_len(Buf), Want, Dl)
+        end
     end.
 
 %% Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
@@ -2513,10 +2516,14 @@ http_should_keep_alive_p(Version, Headers) ->
 http_head_framing_ok_p(Blk) ->
     head_framing_ok_p(Blk).
 
-%% Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+%% Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
 % -spec http_parse_headers(string(), integer(), integer()) -> httpheaders() | nil.
 http_parse_headers(Raw, Pos, N) ->
-    parse_headers_loop(Raw, Pos, N, #{}, nil, nil).
+    Rlen = al_len(Raw),
+    case ((Pos < 0) orelse (N < 0) orelse (N > Rlen)) of
+        true -> nil;
+        false -> parse_headers_loop(Raw, Pos, N, #{}, nil, nil)
+    end.
 
 %% Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
 % !caps: !io
@@ -3253,11 +3260,11 @@ format_http_response_parts(Status0, Hdrs, Body0, KeepAlive, HeadP) ->
             format_simple_response(
                 StatusLine,
                 begin
-                    _XarT18Tmp535 = canonical_content_type_line(Ct),
-                    case (_XarT18Tmp535 =:= nil orelse _XarT18Tmp535 =:= false) of
+                    _XarT18Tmp536 = canonical_content_type_line(Ct),
+                    case (_XarT18Tmp536 =:= nil orelse _XarT18Tmp536 =:= false) of
                         true -> ("content-type: " ++ sanitize_hdr_str(al_str(Ct)) ++ "\r\n");
                         false ->
-                            Line = _XarT18Tmp535,
+                            Line = _XarT18Tmp536,
                             Line
                     end
                 end,

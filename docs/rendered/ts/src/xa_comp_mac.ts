@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 194 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -891,8 +891,25 @@ export function xaFixnumFits(n: unknown): unknown {
 
 /**
  * Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
- * Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
+ * Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
  */
+export function xaKvCode(k: unknown, tbl: unknown): bigint {
+  if (((!stringp(k)) ||
+    (al_len(k) === 0n) ||
+    (stringFind(k, " ", 0n) >= 0n) ||
+    (stringFind(k, ":", 0n) >= 0n))) {
+    return 0n;
+  } else {
+    const p0 = xaTblFind(tbl, k, al_len(k), 1n);
+    if ((p0 < 0n)) {
+      return 0n;
+    } else {
+      return al_at(tbl, p0);
+    }
+  }
+}
+
+/** Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`. */
 // local
 function xaBiTbl(name: unknown, tbl: unknown): unknown {
   if (((!stringp(name)) ||
@@ -901,12 +918,10 @@ function xaBiTbl(name: unknown, tbl: unknown): unknown {
     (stringFind(name, ":", 0n) >= 0n))) {
     return null;
   } else {
-    const pat = (" " + (name + ":"));
-    const pos = stringFind(tbl, pat, 0n);
-    if ((pos < 0n)) {
+    const p0 = xaTblFind(tbl, name, al_len(name), 1n);
+    if ((p0 < 0n)) {
       return null;
     } else {
-      const p0 = al_wrap((pos + al_len(pat)));
       const sp = stringFind(tbl, " ", p0);
       const c1 = stringFind(tbl, ":", p0);
       if (((c1 < 0n) || (c1 > sp))) {

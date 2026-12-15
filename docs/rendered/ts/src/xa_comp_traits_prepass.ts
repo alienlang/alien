@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2121,7 +2121,66 @@ export function xaStrInListP(s: string, xs: XaCompAnaStrList): boolean {
 /**
  * Maps a builtin (or `__xa_b_` alias) to its required static capability (`io`, `fs-ro`, `fs-rw`, `net`,
  * `exec`, `actors`, `jit`, `try`).
+ * Decode 1-byte capability code from `xa-kv-code` to its static capability string, or nil.
  */
+// local
+function xaCapDecode(c: bigint): unknown {
+  switch (c) {
+    case 97n:
+    {
+      return "actors";
+    }
+    case 101n:
+    {
+      return "exec";
+    }
+    case 102n:
+    {
+      return "ffi";
+    }
+    case 114n:
+    {
+      return "fs-ro";
+    }
+    case 119n:
+    {
+      return "fs-rw";
+    }
+    case 105n:
+    {
+      return "io";
+    }
+    case 70n:
+    {
+      return "io+ffi";
+    }
+    case 82n:
+    {
+      return "io+fs-ro";
+    }
+    case 87n:
+    {
+      return "io+fs-rw";
+    }
+    case 106n:
+    {
+      return "jit";
+    }
+    case 110n:
+    {
+      return "net";
+    }
+    case 116n:
+    {
+      return "try";
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
 export function xaOpRequiredCap(hname0: unknown): unknown {
   const nm = xaBiName(hname0);
   const n = al_len(nm);
@@ -2131,16 +2190,10 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
     switch (al_at(nm, 0n)) {
       case 95n:
       {
-        if ((al_equal(nm, "__xa_recv_stash_take") ||
-          al_equal(nm, "__xa_recv_stash_put") ||
-          al_equal(nm, "__xa_recv_deadline") ||
-          al_equal(nm, "__xa_recv_mbox_raw"))) {
-          return "actors";
-        } else if (al_equal(nm, "__xa_ffi_cb")) {
-          return "ffi";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(
+          nm,
+          " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f "
+        ));
       }
       case 97n:
       {
@@ -2168,235 +2221,67 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
       }
       case 102n:
       {
-        if ((al_equal(nm, "ffi-ptr-add") ||
-          al_equal(nm, "ffi-read-bytes") ||
-          al_equal(nm, "ffi-write-bytes") ||
-          al_equal(nm, "ffi-read-str") ||
-          al_equal(nm, "ffi-read-cstr") ||
-          al_equal(nm, "ffi-read-i64") ||
-          al_equal(nm, "ffi-read-i64-fx") ||
-          al_equal(nm, "ffi-write-i64") ||
-          al_equal(nm, "ffi-read-i32") ||
-          al_equal(nm, "ffi-read-u32") ||
-          al_equal(nm, "ffi-write-i32") ||
-          al_equal(nm, "ffi-read-f64") ||
-          al_equal(nm, "ffi-write-f64") ||
-          al_equal(nm, "ffi-read-f32") ||
-          al_equal(nm, "ffi-write-f32") ||
-          al_equal(nm, "ffi-read-u32-be") ||
-          al_equal(nm, "ffi-write-u32-be") ||
-          al_equal(nm, "ffi-read-u64-be") ||
-          al_equal(nm, "ffi-write-u64-be") ||
-          al_equal(nm, "ffi-alloc-buf") ||
-          al_equal(nm, "ffi-free-buf") ||
-          al_equal(nm, "ffi-read-u8") ||
-          al_equal(nm, "ffi-state-get") ||
-          al_equal(nm, "ffi-state-set") ||
-          al_equal(nm, "ffi-handle-new") ||
-          al_equal(nm, "ffi-handle-get") ||
-          al_equal(nm, "ffi-handle-set") ||
-          al_equal(nm, "ffi-handle-take") ||
-          al_equal(nm, "ffi-handle-put") ||
-          al_equal(nm, "ffi-handle-poison") ||
-          al_equal(nm, "ffi-handle-free") ||
-          al_equal(nm, "ffi-handle-valid-p") ||
-          al_equal(nm, "ffi-ext-bytes-wrap") ||
-          al_equal(nm, "ffi-secret-alloc") ||
-          al_equal(nm, "ffi-zeroize!") ||
-          al_equal(nm, "ffi-write-u8") ||
-          al_equal(nm, "ffi-memcpy") ||
-          al_equal(nm, "ffi-copy-at") ||
-          al_equal(nm, "ffi-memset") ||
-          al_equal(nm, "ffi-find-json-special") ||
-          al_equal(nm, "ffi-skip-json-ws") ||
-          al_equal(nm, "ffi-span-eq") ||
-          al_equal(nm, "ffi-memeq") ||
-          al_equal(nm, "ffi-scan-copy-json-str") ||
-          al_equal(nm, "ffi-parse-i64-to") ||
-          al_equal(nm, "ffi-parse-f64-to") ||
-          al_equal(nm, "ffi-read-leb128-to") ||
-          al_equal(nm, "ffi-read-zigzag-to") ||
-          al_equal(nm, "ffi-read-zigzag-array") ||
-          al_equal(nm, "ffi-write-leb128") ||
-          al_equal(nm, "ffi-write-zigzag") ||
-          al_equal(nm, "ffi-write-zigzag-from") ||
-          al_equal(nm, "ffi-write-zigzag-array") ||
-          al_equal(nm, "ffi-write-i64-dec") ||
-          al_equal(nm, "ffi-read-f64-vec") ||
-          al_equal(nm, "ffi-read-f64-vec-into!") ||
-          al_equal(nm, "ffi-write-f64-vec") ||
-          al_equal(nm, "ffi-read-i64-vec") ||
-          al_equal(nm, "ffi-write-i64-vec") ||
-          al_equal(nm, "ffi-read-i32-vec") ||
-          al_equal(nm, "ffi-read-i32-vec-into!") ||
-          al_equal(nm, "ffi-write-i32-vec") ||
-          al_equal(nm, "ffi-read-bytes-into!") ||
-          al_equal(nm, "ffi-crc32c") ||
-          al_equal(nm, "ffi-xxh64") ||
-          al_equal(nm, "ffi-find-byte") ||
-          al_equal(nm, "ffi-f64-dot-ptr") ||
-          al_equal(nm, "ffi-f64-dot-norm-ptr"))) {
-          return "ffi";
-        } else if ((al_equal(nm, "fd-pread") ||
-          al_equal(nm, "fd-pread-u8") ||
-          al_equal(nm, "fd-size") ||
-          al_equal(nm, "fd-mmap-ro") ||
-          al_equal(nm, "fd-munmap") ||
-          al_equal(nm, "fd-mmap-len") ||
-          al_equal(nm, "fd-mmap-read-u8") ||
-          al_equal(nm, "fd-mmap-read-i64") ||
-          al_equal(nm, "fd-mmap-read-i64-vec") ||
-          al_equal(nm, "fd-mmap-read-f64-vec") ||
-          al_equal(nm, "fd-mmap-read-i32-vec") ||
-          al_equal(nm, "fd-mmap-read-f32-vec"))) {
-          return "fs-ro";
-        } else if ((al_equal(nm, "fd-open") ||
-          al_equal(nm, "fd-close") ||
-          al_equal(nm, "fd-pwrite") ||
-          al_equal(nm, "fd-write-append") ||
-          al_equal(nm, "fd-pwrite-u8") ||
-          al_equal(nm, "fd-pwrite-u8-slice") ||
-          al_equal(nm, "fd-fdatasync") ||
-          al_equal(nm, "fd-ftruncate") ||
-          al_equal(nm, "fd-fallocate") ||
-          al_equal(nm, "fd-fallocate-keep-size") ||
-          al_equal(nm, "fd-fsync-dir") ||
-          al_equal(nm, "fd-flock"))) {
-          return "fs-rw";
-        } else {
-          return null;
+        switch (al_at(nm, 1n)) {
+          case 102n:
+          {
+            return xaCapDecode(xaKvCode(
+              nm,
+              " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f "
+            ));
+          }
+          case 100n:
+          {
+            return xaCapDecode(xaKvCode(
+              nm,
+              " fd-pread:r fd-pread-u8:r fd-size:r fd-mmap-ro:r fd-munmap:r fd-mmap-len:r fd-mmap-read-u8:r fd-mmap-read-i64:r fd-mmap-read-i64-vec:r fd-mmap-read-f64-vec:r fd-mmap-read-i32-vec:r fd-mmap-read-f32-vec:r fd-open:w fd-close:w fd-pwrite:w fd-write-append:w fd-pwrite-u8:w fd-pwrite-u8-slice:w fd-fdatasync:w fd-ftruncate:w fd-fallocate:w fd-fallocate-keep-size:w fd-fsync-dir:w fd-flock:w "
+            ));
+          }
+          default:
+          {
+            return null;
+          }
         }
       }
       case 109n:
       {
-        if (al_equal(nm, "mmap-file")) {
-          return "fs-ro";
-        } else if (al_equal(nm, "make-pid")) {
-          return "net";
-        } else if (al_equal(nm, "monitor")) {
-          return "actors";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(nm, " mmap-file:r make-pid:n monitor:a "));
       }
       case 110n:
       {
-        if ((al_equal(nm, "node-listen") || al_equal(nm, "node-connect"))) {
-          return "net";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(nm, " node-listen:n node-connect:n "));
       }
       case 112n:
       {
-        if ((al_equal(nm, "print") || al_equal(nm, "print-err"))) {
-          return "io";
-        } else if (al_equal(nm, "pmap")) {
-          return "actors";
-        } else if ((al_equal(nm, "proc-spawn") ||
-          al_equal(nm, "proc-write") ||
-          al_equal(nm, "proc-read-line") ||
-          al_equal(nm, "proc-wait"))) {
-          return "exec";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(nm, " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e "));
       }
       case 114n:
       {
-        if (al_equal(nm, "read-line")) {
-          return "io";
-        } else if (al_equal(nm, "read-file")) {
-          return "fs-ro";
-        } else if ((al_equal(nm, "recv") || al_equal(nm, "recv-timeout"))) {
-          return "actors";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(nm, " read-line:i read-file:r recv:a recv-timeout:a "));
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns") || al_equal(nm, "sys-wall-seconds"))) {
-          return "io";
-        } else if (al_equal(nm, "sys-fd-read-bytes")) {
-          return "io+fs-ro";
-        } else if (al_equal(nm, "sys-fd-write-bytes")) {
-          return "io+fs-rw";
-        } else if ((al_equal(nm, "sys-fd-read-ptr") ||
-          al_equal(nm, "sys-fd-read-exact-ptr") ||
-          al_equal(nm, "sys-fd-write-ptr"))) {
-          return "io+ffi";
-        } else if ((al_equal(nm, "sys-stat") ||
-          al_equal(nm, "sys-readdir") ||
-          al_equal(nm, "sys-lstat") ||
-          al_equal(nm, "sys-readlink") ||
-          al_equal(nm, "sys-getcwd") ||
-          al_equal(nm, "sys-random-bytes") ||
-          al_equal(nm, "secret-slot-random"))) {
-          return "fs-ro";
-        } else if (al_equal(nm, "secret-slot-from-ffi")) {
-          return "ffi";
-        } else if ((al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink"))) {
-          return "fs-rw";
-        } else if (al_equal(nm, "sys-exec")) {
-          return "exec";
-        } else if ((al_equal(nm, "spawn") || al_equal(nm, "self") || al_equal(nm, "send"))) {
-          return "actors";
-        } else if ((al_equal(nm, "shm-ring-attach") ||
-          al_equal(nm, "shm-ring-call") ||
-          al_equal(nm, "shm-ring-close"))) {
-          return "net";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(
+          nm,
+          " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n "
+        ));
       }
       case 117n:
       {
-        if ((al_equal(nm, "unix-listen") ||
-          al_equal(nm, "unix-accept") ||
-          al_equal(nm, "unix-connect") ||
-          al_equal(nm, "unix-read-line") ||
-          al_equal(nm, "unix-read-line-bounded") ||
-          al_equal(nm, "unix-write") ||
-          al_equal(nm, "unix-write-bounded") ||
-          al_equal(nm, "unix-close"))) {
-          return "net";
-        } else if ((al_equal(nm, "uring-probe") ||
-          al_equal(nm, "uring-batch-pread-u8") ||
-          al_equal(nm, "uring-open") ||
-          al_equal(nm, "uring-close") ||
-          al_equal(nm, "uring-ring-pread-u8"))) {
-          return "fs-ro";
-        } else if ((al_equal(nm, "uring-batch-pwrite-sync") || al_equal(nm, "uring-ring-pwrite-sync"))) {
-          return "fs-rw";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(
+          nm,
+          " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w "
+        ));
       }
       case 119n:
       {
-        if (al_equal(nm, "write-file")) {
-          return "fs-rw";
-        } else if (al_equal(nm, "write-stdout")) {
-          return "io";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(nm, " write-file:w write-stdout:i "));
       }
       case 120n:
       {
-        if (al_equal(nm, "xa-try")) {
-          return "try";
-        } else if (al_equal(nm, "xa-write-elf-raw")) {
-          return "fs-rw";
-        } else if ((al_equal(nm, "xa-jit-call") ||
-          al_equal(nm, "xa-jit-sandbox") ||
-          al_equal(nm, "xa-jit-sandbox-stats") ||
-          al_equal(nm, "xa-jit-sandbox-isolated"))) {
-          return "jit";
-        } else {
-          return null;
-        }
+        return xaCapDecode(xaKvCode(
+          nm,
+          " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j "
+        ));
       }
       default:
       {
