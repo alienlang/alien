@@ -2644,23 +2644,29 @@ private func xaBeA64PeepHasMvStoreP(_ xs: Any?) -> Any? {
     }
 }
 
-/// Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-/// Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+/// Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+/// Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+/// prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 private func xaBeA64PeepEpiMvPref(_ rem: Any?) -> Any? {
     let s0 = rem.0
     let r = nth(1, s0)
     let r1 = rem.1
     let hasLdr = (r == 16 && pairp(r1) && (r1.0 == ["ldr-x", 16, 29, 0] || r1.0 == ["ldur-x", 16, 29, 0]))
     let r2 = (hasLdr != nil ? r1.1 : r1)
-    let hasCnt = (pairp(r2) && (r2.0 == ["str-x", 16, 28, 216] || r2.0 == ["stur-x", 16, 28, 216]))
-    let r3 = (hasCnt != nil ? r2.1 : r2)
-    let hasMov = (hasCnt != nil && pairp(r3) && r3.0.0 == "movz" && nth(1, r3.0) == 16 && nth(3, r3.0) == 0)
-    let p0 = [s0]
-    let p1 = (hasLdr != nil ? (r1.0, p0) : p0)
-    let p2 = (hasCnt != nil ? (r2.0, p1) : p1)
-    let p3 = (hasMov != nil ? (r3.0, p2) : p2)
-    let n = 1 + (((hasLdr != nil ? 1 : 0)) + (((hasCnt != nil ? 1 : 0)) + ((hasMov != nil ? 1 : 0))))
-    return (n, p3)
+    let hasCnt0 = (pairp(r2) && (r2.0 == ["str-x", 16, 28, 216] || r2.0 == ["stur-x", 16, 28, 216]))
+    let r3 = (hasCnt0 != nil ? r2.1 : r2)
+    let hasMov = (hasCnt0 != nil && pairp(r3) && r3.0.0 == "movz" && nth(1, r3.0) == 16 && nth(3, r3.0) == 0)
+    let hasCnt = hasMov
+    if ((r == 16 || r == 17) && !(hasLdr != nil)) {
+        return nil
+    } else {
+        let p0 = [s0]
+        let p1 = (hasLdr != nil ? (r1.0, p0) : p0)
+        let p2 = (hasCnt != nil ? (r2.0, p1) : p1)
+        let p3 = (hasMov != nil ? (r3.0, p2) : p2)
+        let n = 1 + (((hasLdr != nil ? 1 : 0)) + (((hasCnt != nil ? 1 : 0)) + ((hasMov != nil ? 1 : 0))))
+        return (n, p3)
+    }
 }
 
 /// Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
@@ -2683,7 +2689,11 @@ private func xaBeA64PeepEpiMatch(_ term: Any?, _ revPref: Any?, _ hasMv: Any?) -
             return nil
         } else if isMvPub != nil {
             let mv = xaBeA64PeepEpiMvPref(rem)
-            return [n + mv.0, nil, (term, xaAppendFast(mv.1, core))]
+            if mv == nil {
+                return [n, nil, (term, core)]
+            } else {
+                return [n + mv.0, nil, (term, xaAppendFast(mv.1, core))]
+            }
         } else {
             return [n, hasClr, (term, core)]
         }

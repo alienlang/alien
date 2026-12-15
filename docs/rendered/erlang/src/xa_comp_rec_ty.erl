@@ -6482,8 +6482,17 @@ xa_air_r2_s3f_cinsts(Insts, I, N, B, IsLh, DefM, SwM, M8M, S3eM, DefbM, PostP, C
                     end;
                 false -> nil
             end,
-            Cv = case ((Bv =:= nil orelse Bv =:= []) andalso (Bv2 =:= nil orelse Bv2 =:= [])) of
+            Cv0 = case ((Bv =:= nil orelse Bv =:= []) andalso (Bv2 =:= nil orelse Bv2 =:= [])) of
                 true -> xa_air_r2_s3f_cmp_var(Op, As, DefM, SwM, M8M);
+                false -> nil
+            end,
+            Cv = case ((not (Cv0 =:= nil orelse Cv0 =:= [])) andalso
+                ((not al_truthy(IsLh)) orelse
+                    al_truthy(begin
+                        Cdp = maps:get(Cv0, DefbM, nil),
+                        ((is_list(Cdp) andalso Cdp =/= []) andalso (not (al_car(Cdp) =:= B)))
+                    end))) of
+                true -> Cv0;
                 false -> nil
             end,
             Tv = case (not (Bv =:= nil orelse Bv =:= [])) of

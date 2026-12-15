@@ -2814,8 +2814,9 @@ xa_be_a64_peep_has_mv_store_p(Xs) ->
         end
     end.
 
-%% Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-%% Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+%% Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+%% Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+%% prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 % local
 xa_be_a64_peep_epi_mv_pref(Rem) ->
     S0 = al_car(Rem),
@@ -2828,13 +2829,13 @@ xa_be_a64_peep_epi_mv_pref(Rem) ->
         true -> al_cdr(R1);
         false -> R1
     end,
-    HasCnt = ((is_list(R2) andalso R2 =/= []) andalso
+    HasCnt0 = ((is_list(R2) andalso R2 =/= []) andalso
         ((al_car(R2) =:= ['str-x', 16, 28, 216]) orelse (al_car(R2) =:= ['stur-x', 16, 28, 216]))),
-    R3 = case al_truthy(HasCnt) of
+    R3 = case al_truthy(HasCnt0) of
         true -> al_cdr(R2);
         false -> R2
     end,
-    HasMov = case al_truthy(HasCnt) of
+    HasMov = case al_truthy(HasCnt0) of
         true ->
             ((is_list(R3) andalso R3 =/= []) andalso
                 (al_car(al_car(R3)) =:= movz) andalso
@@ -2842,20 +2843,24 @@ xa_be_a64_peep_epi_mv_pref(Rem) ->
                 (al_nth(3, al_car(R3)) =:= 0));
         false -> nil
     end,
-    P0 = [S0],
-    P1 = case al_truthy(HasLdr) of
-        true -> al_cons(al_car(R1), P0);
-        false -> P0
-    end,
-    P2 = case al_truthy(HasCnt) of
-        true -> al_cons(al_car(R2), P1);
-        false -> P1
-    end,
-    P3 = case al_truthy(HasMov) of
-        true -> al_cons(al_car(R3), P2);
-        false -> P2
-    end,
-    N = al_wrap((1 + al_wrap((case al_truthy(HasLdr) of
+    HasCnt = HasMov,
+    case (((R =:= 16) orelse (R =:= 17)) andalso (not al_truthy(HasLdr))) of
+        true -> nil;
+        false ->
+            P0 = [S0],
+            P1 = case al_truthy(HasLdr) of
+                true -> al_cons(al_car(R1), P0);
+                false -> P0
+            end,
+            P2 = case al_truthy(HasCnt) of
+                true -> al_cons(al_car(R2), P1);
+                false -> P1
+            end,
+            P3 = case al_truthy(HasMov) of
+                true -> al_cons(al_car(R3), P2);
+                false -> P2
+            end,
+            N = al_wrap((1 + al_wrap((case al_truthy(HasLdr) of
     true -> 1;
     false -> 0
 end + al_wrap((case al_truthy(HasCnt) of
@@ -2865,7 +2870,8 @@ end + case al_truthy(HasMov) of
     true -> 1;
     false -> 0
 end)))))),
-    al_cons(N, P3).
+            al_cons(N, P3)
+    end.
 
 %% Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 %% returns `(list n has-clr key)` where `key` is `(cons term core-seq)`. Multi-value publish epilogues include
@@ -2892,7 +2898,10 @@ xa_be_a64_peep_epi_match(Term, RevPref, HasMv) ->
             true -> nil;
             false -> case al_truthy(IsMvPub) of
                 true -> Mv = xa_be_a64_peep_epi_mv_pref(Rem),
-                [al_wrap((N + al_car(Mv))), nil, al_cons(Term, xa_append_fast(al_cdr(Mv), Core))];
+                case (Mv =:= nil orelse Mv =:= []) of
+                    true -> [N, nil, al_cons(Term, Core)];
+                    false -> [al_wrap((N + al_car(Mv))), nil, al_cons(Term, xa_append_fast(al_cdr(Mv), Core))]
+                end;
                 false -> [N, HasClr, al_cons(Term, Core)]
             end
         end;

@@ -3307,7 +3307,7 @@ function xavA64BlkRegSrc(imap, i, r, rem, wantLbl) {
       al_eq(op, sym("movz")) &&
       al_truthy(fixnump(xavI2(ins))) &&
       al_truthy(fixnump(xavI3(ins))))) {
-      return al_wrap((xavI2(ins) << (al_wrap((16n * xavI3(ins))) & 63n)));
+      return xavA64MovwK48(sym("movz"), xavI2(ins), xavI3(ins));
     } else {
       return null;
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4191,7 +4191,7 @@ func xaBeLeafIvClosedF(lp any, eh any, bv any) any {
 	coff0 := alGet(lp, "coff")
 	coff := func() any { if numberp(coff0) { return coff0 }; return 0 }()
 	zs := xaBeLeafIvStepsZ8P(steps)
-	zx := alAnd(xaBeLeafIvZ(eh), func() any { return zs })
+	zx := alAnd((!alTruthy(shl3)), func() any { return alAnd(xaBeLeafIvZ(eh), func() any { return zs }) })
 	zb := xaBeLeafIvZ(bv)
 	ilo := xaBeLeafIvLo(eh)
 	ihi := xaBeLeafIvHi(eh)
@@ -4375,7 +4375,71 @@ func xaBeLeafIvParamsEval(st any, b any, frs any, env any) any {
 	gs := func() any { if alTruthy(fr) { return xaBeLeafIvGvals(st, b, ents, env, ps, lp, fr, alGet(lp, "g"), nil) }; return nil }()
 	return []any{
 		xaBeLeafIvPlist(st, b, frs, ents, ps, ps, 0, lp, fr, gs, nil),
-		func() any { if alTruthy(fr) { return alCons(alGet(lp, "slot"), func() any { if alTruthy(nth(2, fr)) { return alSym("bot") }; return xaBeLeafIvGfacts(cfg, gs, alPut(map[any]any{}, alGet(lp, "xk"), nth(1, fr))) }()) }; return nil }(),
+		func() any {
+			if alTruthy(fr) {
+				return alCons(alGet(lp, "slot"), func() any {
+					if alTruthy(nth(2, fr)) {
+						return alSym("bot")
+					} else {
+						return xaBeLeafIvGfacts(
+							cfg,
+							gs,
+							xaBeLeafIvShl3Facts(cfg, b, lp, nth(1, fr), alPut(map[any]any{}, alGet(lp, "xk"), nth(1, fr))),
+						)
+					}
+				}())
+			} else {
+				return nil
+			}
+		}(),
+	}
+}
+
+// Propagate exact 8x continuation-edge bounds onto any header-defined `i64` `(l.shl xk (i 3))` when rule (f)
+// proved `shl3` overflow-free (`smin <= 8 * cont-lo <= 8 * cont-hi <= smax`).
+// local
+func xaBeLeafIvShl3Facts(cfg any, b any, lp any, cont any, m any) any {
+	if (!(alTruthy(alGet(lp, "shl3")) && vecp(cont))) {
+		return m
+	} else {
+		lo8 := (8 * xaBeLeafIvLo(cont))
+		hi8 := (8 * xaBeLeafIvHi(cont))
+		if ((lo8 < xaBeLeafIvSmin()) || (hi8 > xaBeLeafIvSmax())) {
+			return m
+		} else {
+			insts := xaAirBlkInsts(xaAirVBlkAt(alGet(cfg, "blks"), b))
+			av8 := xaBeLeafIvSv(true, lo8, hi8, true)
+			return xaBeLeafIvShl3Insts(cfg, insts, 0, xaAirVNinsts(insts), alGet(lp, "xk"), av8, m)
+		}
+	}
+}
+
+// Scan header instructions `insts[i..n)` for `(l.shl xk (i 3))` definitions to refine on the continuation edge.
+// local
+func xaBeLeafIvShl3Insts(cfg any, insts any, i any, n any, xk any, av8 any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		m1 := func() any {
+			if (alEqual(alStr(xaAirInstOp(ins)), "l.shl") &&
+				pairp(ds) &&
+				(alTail(ds) == nil) &&
+				alEqual(alStr(xaAirVParamType(alHead(ds))), "i64") &&
+				pairp(as) &&
+				pairp(alTail(as)) &&
+				pairp(alHead(as)) &&
+				alEq(alHead(alHead(as)), alSym("var")) &&
+				alEqual(xaBeLeafIvCkey(cfg, nth(1, alHead(as))), xk) &&
+				alEqual(xaBeLeafIvShcnt(nth(1, as)), 3)) {
+				return alPut(m, xaBeLeafIvCkey(cfg, xaAirVDstName(alHead(ds))), av8)
+			} else {
+				return m
+			}
+		}()
+		return xaBeLeafIvShl3Insts(cfg, insts, alWrap((i + 1)), n, xk, av8, m1)
 	}
 }
 

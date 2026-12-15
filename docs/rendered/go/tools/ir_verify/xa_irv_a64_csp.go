@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -608,10 +608,27 @@ func xavA64CspConst(v []any, i int64, k int64, r int64, acc int64) int64 {
 			k,
 			r,
 			func() any {
-				if (alEq(alHead(ins), alSym("movz")) && alEqual(xavI1(ins), r)) {
-					return alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))
-				} else if (alEq(alHead(ins), alSym("movk")) && alEqual(xavI1(ins), r) && (acc >= 0)) {
-					return (alWrap((acc - (acc & alWrap(alShl(65535, alWrap((16 * xavI3(ins)))))))) | alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins))))))
+				if (alEq(alHead(ins), alSym("movz")) &&
+					alEqual(xavI1(ins), r) &&
+					alTruthy(fixnump(xavI2(ins))) &&
+					alTruthy(fixnump(xavI3(ins)))) {
+					nv := xavA64MovwK48(alSym("movz"), xavI2(ins), xavI3(ins))
+					if (alTruthy(fixnump(nv)) && (nv >= 0)) {
+						return nv
+					} else {
+						return -1
+					}
+				} else if (alEq(alHead(ins), alSym("movk")) &&
+					alEqual(xavI1(ins), r) &&
+					(acc >= 0) &&
+					alTruthy(fixnump(xavI2(ins))) &&
+					alTruthy(fixnump(xavI3(ins)))) {
+					nv := xavA64MovkK48(acc, xavI2(ins), xavI3(ins))
+					if (alTruthy(fixnump(nv)) && (nv >= 0)) {
+						return nv
+					} else {
+						return -1
+					}
 				} else if (!((xavA64GprWriteMask(ins) & xavBit(r)) == 0)) {
 					return -1
 				} else {
@@ -784,11 +801,24 @@ func xavA64CspKbStep(ins []any, kb any) any {
 	wm := xavA64GprWriteMask(ins)
 	old := func() any { if alTruthy(fixnump(d)) { return xavA64CspAlist(d, kb) }; return nil }()
 	kb1 := xavA64CspXbDropMask(kb, wm)
-	if alEq(op, alSym("movz")) {
-		return alCons(alCons(d, alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))), kb1)
-	} else if (alEq(op, alSym("movk")) && pairp(old)) {
-		acc := alTail(old)
-		return alCons(alCons(d, (alWrap((acc - (acc & alWrap(alShl(65535, alWrap((16 * xavI3(ins)))))))) | alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins))))))), kb1)
+	if (alEq(op, alSym("movz")) && alTruthy(fixnump(xavI2(ins))) && alTruthy(fixnump(xavI3(ins)))) {
+		nv := xavA64MovwK48(alSym("movz"), xavI2(ins), xavI3(ins))
+		if alTruthy(fixnump(nv)) {
+			return alCons(alCons(d, nv), kb1)
+		} else {
+			return kb1
+		}
+	} else if (alEq(op, alSym("movk")) &&
+		pairp(old) &&
+		alTruthy(fixnump(alTail(old))) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		alTruthy(fixnump(xavI3(ins)))) {
+		nv := xavA64MovkK48(alTail(old), xavI2(ins), xavI3(ins))
+		if alTruthy(fixnump(nv)) {
+			return alCons(alCons(d, nv), kb1)
+		} else {
+			return kb1
+		}
 	} else {
 		return kb1
 	}
@@ -3135,6 +3165,54 @@ func xavA64CspStepCsop(op AlSym, st []any, ins []any, d any, j int64, cx []any) 
 	}
 }
 
+// Token after `movz`/`movn` (`op`, 16-bit `imm`, halfword `hw`): exact signed 48-bit `(k . v)`, `tag0` for a wider
+// fixnum (low 3 bits clear), else fresh `fr`.
+// local
+func xavA64CspMovwTok(op any, imm any, hw any, fr any) any {
+	if (!(alTruthy(fixnump(imm)) && alTruthy(fixnump(hw)) && (hw >= 0) && (hw <= 3))) {
+		return fr
+	} else {
+		nv := xavA64MovwK48(op, imm, hw)
+		if alTruthy(fixnump(nv)) {
+			return alCons(alSym("k"), nv)
+		} else if alTruthy(func() any { if alEq(op, alSym("movz")) { return ((hw > 0) || ((imm & 7) == 0)) }; return ((hw == 0) && ((imm & 7) == 7)) }()) {
+			return alSym("tag0")
+		} else {
+			return fr
+		}
+	}
+}
+
+// Token after `movk` (`imm`, halfword `hw`) on prior token `c`: updates exact signed 48-bit `(k . v)`, keeps `tag0`
+// when upper halfwords (`hw > 0`) preserve low-3-bit zero provenance, keeps frame/TC/pointer taint, else `fr`.
+// local
+func xavA64CspMovkTok(c any, imm any, hw any, cx []any, fr any) any {
+	if (pairp(c) &&
+		alEq(alHead(c), alSym("k")) &&
+		alTruthy(fixnump(alTail(c))) &&
+		alTruthy(fixnump(imm)) &&
+		alTruthy(fixnump(hw))) {
+		nv := xavA64MovkK48(alTail(c), imm, hw)
+		if alTruthy(fixnump(nv)) {
+			return alCons(alSym("k"), nv)
+		} else if ((hw > 0) && (hw <= 3) && ((alTail(c) & 7) == 0)) {
+			return alSym("tag0")
+		} else {
+			return fr
+		}
+	} else if (alEq(c, alSym("tag0")) && alTruthy(fixnump(hw)) && (hw > 0) && (hw <= 3)) {
+		return alSym("tag0")
+	} else if alTruthy(xavA64CspFrameTokP(c)) {
+		return alSym("fpu")
+	} else if alTruthy(xavA64CspTcTokP(c)) {
+		return alSym("tcu")
+	} else if alTruthy(xavA64CspPtrSrcP(c, alAt(cx, 2), alAt(cx, 6))) {
+		return alCons(alSym("dp"), alTail(fr))
+	} else {
+		return fr
+	}
+}
+
 // State after instruction `ins` at `j` (`cx` = `(vec defs calls vt nn names raw)`: def anchors `j -> ((name . slot)
 // ...)`, call facts `j -> (g f sp-p)`, fresh-word names of xav-a64-csp-move-names, the raw roots of each safepoint call,
 // xav-a64-csp-raw-roots), before its def anchors are applied (xav-a64-csp-step).
@@ -3229,14 +3307,8 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 		} else {
 			return xavA64CspStepMem(st, ins, j, cx)
 		}
-	case alSym("movz"):
-		return xavA64CspGset(st, d, alCons(alSym("k"), alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))))
-	case alSym("movn"):
-		return xavA64CspGset(
-			st,
-			d,
-			alCons(alSym("k"), alWrap((-1 - alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))))),
-		)
+	case alSym("movz"), alSym("movn"):
+		return xavA64CspGset(st, d, xavA64CspMovwTok(op, xavI2(ins), xavI3(ins), fr))
 	case alSym("ubfm"):
 		c := xavA64CspGtok(st, xavI2(ins), nil)
 		if ((!alTruthy(xavA64CspFrameTokP(c))) &&
@@ -3373,23 +3445,10 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			return s1
 		}
 	case alSym("movk"):
-		c := xavA64CspGtok(st, d, nil)
 		return xavA64CspGset(
 			st,
 			d,
-			func() any {
-				if (pairp(c) && alEq(alHead(c), alSym("k"))) {
-					return alCons(alSym("k"), (alWrap((alTail(c) - (alTail(c) & alWrap(alShl(65535, alWrap((16 * xavI3(ins)))))))) | alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))))
-				} else if alTruthy(xavA64CspFrameTokP(c)) {
-					return alSym("fpu")
-				} else if alTruthy(xavA64CspTcTokP(c)) {
-					return alSym("tcu")
-				} else if alTruthy(xavA64CspPtrSrcP(c, alAt(cx, 2), alAt(cx, 6))) {
-					return alCons(alSym("dp"), alTail(fr))
-				} else {
-					return fr
-				}
-			}(),
+			xavA64CspMovkTok(xavA64CspGtok(st, d, nil), xavI2(ins), xavI3(ins), cx, fr),
 		)
 	case alSym("fmov-dd"), alSym("v-mov"):
 		return alNarrow[[]any](alPut(st, alWrap((32 + d)), alAt(st, alWrap((32 + xavI2(ins))))))

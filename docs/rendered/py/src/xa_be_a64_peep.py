@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1695,7 +1695,22 @@ def xa_be_a64_own_new_run(xv, j0, j, e, iv, ov, dv, i, one, acc, long_p):
                 al_truthy(xa_be_a64_own_all_lbls_p(iv, dv, 0)) and
                 vecp(po) and
                 (not al_truthy(al_at(po, 2))) and
-                (al_at(po, 0) >= 0)) else (al_at(ov, al_at(dv, i)) if ((i >= 0) and al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) else (one if (not (one is None)) else (None if al_num_eq(al_len(dv), 0) else (None if (al_truthy(long_p) and (xa_be_a64_own_nth_op(head(ins), iv, dv, 0, 0) < 0)) else al_at(ov, xa_be_a64_own_source(ins, iv, dv, xa_be_a64_own_op_count(xv, j0, j, head(ins), 0))))))))))),
+                (al_at(po, 0) >= 0)) else (al_at(ov, al_at(dv, i)) if ((i >= 0) and al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) else (one if (not (one is None)) else (None if al_num_eq(al_len(dv), 0) else (None if (al_truthy(long_p) and (xa_be_a64_own_nth_op(head(ins), iv, dv, 0, 0) < 0)) else (
+                lambda nth:
+                    (
+                        lambda o1:
+                            (
+                                al_at(ov, xa_be_a64_own_source(ins, iv, dv, nth, -1, -1))
+                                if (vecp(o1) and
+                                    vecp(po) and
+                                    (not al_truthy(al_at(po, 2))) and
+                                    (not al_truthy(al_at(o1, 2))) and
+                                    al_num_eq(al_at(o1, 0), al_at(po, 0)) and
+                                    (al_at(o1, 1) < al_at(po, 1)))
+                                else o1
+                            )
+                    )(al_at(ov, xa_be_a64_own_source(ins, iv, dv, nth, xa_be_a64_own_tail_count(xv, j0, j, ins, 0), xa_be_a64_own_imm_count(xv, j0, j, ins, 0))))
+            )(xa_be_a64_own_op_count(xv, j0, j, head(ins), 0)))))))))),
             acc
         ), long_p)
 
@@ -1769,6 +1784,28 @@ def xa_be_a64_own_op_count(xv, j, e, op, k):
     else:
         return xa_be_a64_own_op_count(xv, al_wrap((j + 1)), e, op, k)
 
+# Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+def xa_be_a64_own_tail_count(xv, j, e, ins, k):
+    if (j >= e):
+        return k
+    elif (al_eq(head(al_at(xv, j)), head(ins)) and
+        pairp(tail(tail(al_at(xv, j)))) and
+        al_equal(tail(tail(al_at(xv, j))), tail(tail(ins)))):
+        return xa_be_a64_own_tail_count(xv, al_wrap((j + 1)), e, ins, al_wrap((k + 1)))
+    else:
+        return xa_be_a64_own_tail_count(xv, al_wrap((j + 1)), e, ins, k)
+
+# Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+def xa_be_a64_own_imm_count(xv, j, e, ins, k):
+    if (j >= e):
+        return k
+    elif (al_eq(head(al_at(xv, j)), head(ins)) and
+        pairp(tail(tail(tail(al_at(xv, j))))) and
+        al_equal(tail(tail(tail(al_at(xv, j)))), tail(tail(tail(ins))))):
+        return xa_be_a64_own_imm_count(xv, al_wrap((j + 1)), e, ins, al_wrap((k + 1)))
+    else:
+        return xa_be_a64_own_imm_count(xv, al_wrap((j + 1)), e, ins, k)
+
 # Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
 def xa_be_a64_own_unused(i, lo, used, acc):
     if (i <= lo):
@@ -1779,14 +1816,10 @@ def xa_be_a64_own_unused(i, lo, used, acc):
         return xa_be_a64_own_unused(al_wrap((i - 1)), lo, used, cons(i, acc))
 
 # Input index among the non-empty `dv` of the instruction a new instruction `ins` was rewritten from: for a register
-# move, the last writing its destination (a move a pass adds restores a register whose value the replaced code
-# computed, such as a shrink-wrap restore of a renamed prefix temporary); else the last of the same opcode writing the
-# same register (a forwarded reload); else the `nth`
-# instruction of the same opcode (`nth`: the earlier new instructions of that opcode in the run; several fused
-# computations keep their order), else the last of the same opcode (a fused computation keeps the opcode of the
-# instruction computing its value; the moves around it are glue), else the last writing `ins`'s first destination
-# register (a pair load of two loads, a fused move), else the first.
-def xa_be_a64_own_source(ins, iv, dv, nth):
+# move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
+# tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
+# tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+def xa_be_a64_own_source(ins, iv, dv, nth, nt, ni):
     ds = xa_be_a64_ev_dst_regs(ins)
     kw = (-1 if (ds is None) else xa_be_a64_own_last_writes(head(ds), iv, dv, al_len(dv)))
     kwn = (
@@ -1794,8 +1827,12 @@ def xa_be_a64_own_source(ins, iv, dv, nth):
         if ((ds is None) or al_truthy(member(head(ins), [sym("mov-rr"), sym("fmov-dd")])))
         else xa_be_a64_own_last_nonmov_writes(head(ds), iv, dv, al_len(dv))
     )
-    km0 = (xa_be_a64_own_same_tail(ins, iv, dv, al_len(dv)) if pairp(tail(tail(ins))) else -1)
-    km = (km0 if (km0 >= 0) else (xa_be_a64_own_same_imm(ins, iv, dv, al_len(dv)) if (pairp(tail(tail(tail(ins)))) and
+    km0a = (xa_be_a64_own_nth_same_tail(ins, iv, dv, 0, nt) if pairp(tail(tail(ins))) else -1)
+    km0 = (km0a if (km0a >= 0) else (xa_be_a64_own_same_tail(ins, iv, dv, al_len(dv)) if pairp(tail(tail(ins))) else -1))
+    km = (km0 if (km0 >= 0) else ((
+        lambda kia:
+            (kia if (kia >= 0) else xa_be_a64_own_same_imm(ins, iv, dv, al_len(dv)))
+    )(xa_be_a64_own_nth_same_imm(ins, iv, dv, 0, ni)) if (pairp(tail(tail(tail(ins)))) and
         al_truthy(member(
             head(ins),
             [
@@ -1840,6 +1877,19 @@ def xa_be_a64_own_source(ins, iv, dv, nth):
     else:
         return al_at(dv, 0)
 
+# Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+def xa_be_a64_own_nth_same_tail(ins, iv, dv, i, k):
+    if ((k < 0) or (i >= al_len(dv))):
+        return -1
+    else:
+        prev = al_at(iv, al_at(dv, i))
+        if (not (al_eq(head(prev), head(ins)) and al_equal(tail(tail(prev)), tail(tail(ins))))):
+            return xa_be_a64_own_nth_same_tail(ins, iv, dv, al_wrap((i + 1)), k)
+        elif al_num_eq(k, 0):
+            return al_at(dv, i)
+        else:
+            return xa_be_a64_own_nth_same_tail(ins, iv, dv, al_wrap((i + 1)), al_wrap((k - 1)))
+
 # Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
 def xa_be_a64_own_same_tail(ins, iv, dv, e):
     if (e <= 0):
@@ -1850,6 +1900,21 @@ def xa_be_a64_own_same_tail(ins, iv, dv, e):
             return al_at(dv, al_wrap((e - 1)))
         else:
             return xa_be_a64_own_same_tail(ins, iv, dv, al_wrap((e - 1)))
+
+# Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+def xa_be_a64_own_nth_same_imm(ins, iv, dv, i, k):
+    if ((k < 0) or (i >= al_len(dv))):
+        return -1
+    else:
+        prev = al_at(iv, al_at(dv, i))
+        if (not (al_eq(head(prev), head(ins)) and
+            pairp(tail(tail(tail(prev)))) and
+            al_equal(tail(tail(tail(prev))), tail(tail(tail(ins)))))):
+            return xa_be_a64_own_nth_same_imm(ins, iv, dv, al_wrap((i + 1)), k)
+        elif al_num_eq(k, 0):
+            return al_at(dv, i)
+        else:
+            return xa_be_a64_own_nth_same_imm(ins, iv, dv, al_wrap((i + 1)), al_wrap((k - 1)))
 
 # Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
 def xa_be_a64_own_same_imm(ins, iv, dv, e):

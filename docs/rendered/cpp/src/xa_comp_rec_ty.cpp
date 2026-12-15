@@ -7798,7 +7798,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return nullptr;
       }
     }();
-    const auto cv = al_if((al_is_null(bv) && al_is_null(bv2)), [&]() { return xa_air_r2_s3f_cmp_var(op, as, def_m, sw_m, m8_m); }, [&]() { return nullptr; });
+    const auto cv0 = al_if((al_is_null(bv) && al_is_null(bv2)), [&]() { return xa_air_r2_s3f_cmp_var(op, as, def_m, sw_m, m8_m); }, [&]() { return nullptr; });
+    const auto cv = [&]() -> AlVal {
+      if ((!al_is_null(cv0)) &&
+        ((!al_truthy(is_lh)) ||
+          al_truthy([&]() -> AlVal {
+            const auto cdp = al_get(defb_m, cv0);
+            return (al_is_pair(cdp) && (!(al_head(cdp) == b)));
+          }()))) {
+        return cv0;
+      } else {
+        return nullptr;
+      }
+    }();
     const auto tv = [&]() -> AlVal {
       if (!al_is_null(bv)) {
         return bv;

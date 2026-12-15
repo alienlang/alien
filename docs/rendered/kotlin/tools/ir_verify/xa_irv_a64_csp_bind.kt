@@ -2107,7 +2107,11 @@ private fun xavA64CspEntryFixNames(af: List<Any?>, eqv: Map<Any?, Any?>, bid: Lo
                     )
                 }
                 else -> {
-                    return m
+                    if (bid == 0L) {
+                        return xavA64CspEntryFixPtw(af, eqv, m)
+                    } else {
+                        return m
+                    }
                 }
             }
         } else {
@@ -2997,7 +3001,11 @@ private fun xavA64CspConstWord(pi: List<Any?>): Any? {
     if (nth(1L, pi) == "h.const" && pairp(nth(2L, pi))) {
         val arg = nth(0L, nth(2L, pi))
         when {
-            (pairp(arg) && xavA64CspHead(arg) == "i" && (fixnump(nth(1L, arg))) != null) -> {
+            (pairp(arg) &&
+                xavA64CspHead(arg) == "i" &&
+                (fixnump(nth(1L, arg))) != null &&
+                nth(1L, arg) >= -35184372088832L &&
+                nth(1L, arg) <= 35184372088831L) -> {
                 return nth(1L, arg) shl 3L
             }
             arg == null -> {

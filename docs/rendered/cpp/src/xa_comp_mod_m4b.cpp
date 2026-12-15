@@ -6724,13 +6724,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }();
     if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size"))) {
-      return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(al_if(al_truthy(cyc), [&]() { return xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(f2)); }, [&]() { return xa_air_opt_l_o2_pre(f2); })));
+      const auto f4 = xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(f2));
+      return xa_air_opt_l_cse_imm64_fn(al_if(al_truthy(cyc), [&]() { return xa_air_opt_l_hoist_imm64_fn(f4); }, [&]() { return f4; }));
     } else if (al_truthy(cyc)) {
-      return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))));
+      return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))));
     } else {
       const auto f2p = al_if((al_eq(f2, f00) && ((pm & int64_t{40}) == int64_t{0})), [&]() { return f2; }, [&]() { return xa_air_opt_l_o2_pre(f2); });
       const auto f2b = al_if((al_eq(f2p, f00) && ((pm & int64_t{8}) == int64_t{0})), [&]() { return f2p; }, [&]() { return xa_air_opt_bw_fn(f2p); });
-      return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(f2b));
+      return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_o2_post_pre(f2b));
     }
   }
 }

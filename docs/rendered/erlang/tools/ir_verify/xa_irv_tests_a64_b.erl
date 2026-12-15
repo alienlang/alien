@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 53 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 63 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xav_run_fs_irv_tests/2, xav_run_a64_selftest/4]).
+-export([xav_run_fs_irv_tests/2, xav_a64_pos_gfp_guard_cases/0, xav_a64_neg_gfp_guard_cases/0, xav_run_a64_selftest/4]).
 
 %% Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
 %% current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
@@ -5995,6 +5995,1057 @@ xav_run_fs_irv_tests(RtA, RtB) ->
             end
     end.
 
+%% Build a 2-fn AIR+MIR dump testing `l.select` GFP fixnum-return propagation in A64-MIR-GC (`mode`: `'pos`, `'neg-param`, `'neg-nil`).
+% local
+% -spec xav_a64_gfp_gc_lsel_dump(string(), atom()) -> list().
+xav_a64_gfp_gc_lsel_dump(Fname, Mode) ->
+    Cnm = (Fname ++ "_cal"),
+    Cins = [
+        [lbl, Cnm],
+        [movz, 2, 8, 0],
+        case (Mode =:= 'neg-nil') of
+            true -> [movz, 3, 7, 0];
+            false -> [movz, 3, 16, 0]
+        end,
+        ['cmp-i', 1, 0],
+        case (Mode =:= 'neg-param') of
+            true -> [csel, 0, 2, 0, "ne"];
+            false -> [csel, 0, 2, 3, "ne"]
+        end,
+        [ret]
+    ],
+    Minss = [
+        [lbl, Fname],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 32],
+        [movz, 16, 3, 0],
+        ['stp-off', 19, 16, 29, -2],
+        ['stp-off', 21, 20, 29, -4],
+        ['mov-rr', 19, 0],
+        [bl, Cnm],
+        ['mov-rr', 21, 0],
+        ['add-i', 21, 21, 8],
+        ['mov-rr', 0, 19],
+        ['mov-rr', 1, 21],
+        [bl, "rt_b_cons"],
+        ['ldp-off', 20, 19, 29, -3],
+        ['ldur-x', 21, 29, -32],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    SelIns = case (Mode =:= 'neg-param') of
+        true -> ['=', [r, val], ['l.select', c, a, p]];
+        false -> case (Mode =:= 'neg-nil') of
+            true -> ['=', [r, val], ['l.select', c, nv, a]];
+            false -> ['=', [r, val], ['l.select', c, a, b]]
+        end
+    end,
+    [
+        'xa-air-a64-mir-dump',
+        "a64-gfp-lsel",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Cnm),
+                [[p, val], [c, b1]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[p, val], [c, b1]],
+                    ['=', [a, val], ['h.const', [i, 1]], [facts, fix]],
+                    ['=', [b, val], ['h.const', [i, 2]], [facts, fix]],
+                    ['=', [nv, val], ['h.const', nil], [facts, [tag, 7]]],
+                    SelIns,
+                    [ret, r]
+                ]
+            ],
+            [
+                func,
+                al_sym(Fname),
+                [[x, val], [c, b1]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[x, val], [c, b1]],
+                    ['=', [r0, val], [call, [sym, al_sym(Cnm)], x, c]],
+                    ['=', [k, val], ['call.rt', [sym, rt_b_cons], x, r0]],
+                    [ret, k]
+                ]
+            ]
+        ],
+        [[Cnm, 0, 16, true, Cins], [Fname, 3, 48, true, Minss]]
+    ].
+
+%% Build a 2-fn AIR+MIR dump testing entry-dominator fixnum trap-guard GFP propagation in A64-MIR-GC (`mode`: `'pos`, `'neg-notrap`, `'neg-hdl`, `'neg-pol`, `'neg-k2`, `'neg-m3`).
+% local
+% -spec xav_a64_gfp_gc_guard_dump(string(), atom()) -> list().
+xav_a64_gfp_gc_guard_dump(Fname, Mode) ->
+    Cnm = (Fname ++ "_cal"),
+    Cins = [
+        [lbl, Cnm],
+        ['and-bm', 2, 0, 0, 2],
+        ['cmp-i', 2, 2],
+        [bcond, "ne", ".Lt1"],
+        ['and-bm', 2, 1, 0, 2],
+        [cbnz, 2, ".Lt2"],
+        ['mov-rr', 0, 1],
+        [ret],
+        [lbl, ".Lt1"],
+        [bl, "rt_err_type"],
+        [brk, 0],
+        [lbl, ".Lt2"],
+        [bl, "rt_err_type"],
+        [brk, 0]
+    ],
+    Minss = [
+        [lbl, Fname],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 32],
+        [movz, 16, 3, 0],
+        ['stp-off', 19, 16, 29, -2],
+        ['stp-off', 21, 20, 29, -4],
+        ['mov-rr', 19, 0],
+        [bl, Cnm],
+        ['mov-rr', 21, 0],
+        ['add-i', 21, 21, 8],
+        ['mov-rr', 0, 19],
+        ['mov-rr', 1, 21],
+        [bl, "rt_b_cons"],
+        ['ldp-off', 20, 19, 29, -3],
+        ['ldur-x', 21, 29, -32],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CmpOp = case (Mode =:= 'neg-pol') of
+        true -> 'l.ne';
+        false -> 'l.eq'
+    end,
+    MaskK = case (Mode =:= 'neg-m3') of
+        true -> [i, 3];
+        false -> [i, 7]
+    end,
+    CmpK = case (Mode =:= 'neg-k2') of
+        true -> [i, 2];
+        false -> [i, 0]
+    end,
+    T2Blk = case (Mode =:= 'neg-notrap') of
+        true -> [block, t2, nil, [ret, p]];
+        false -> [block, t2, nil, [attrs, cold], [trap, [sym, i64], p]]
+    end,
+    HdlBlks = case (Mode =:= 'neg-hdl') of
+        true -> [[block, hdl, [[ev, val]], [attrs, handler], [ret, ev]]];
+        false -> nil
+    end,
+    [
+        'xa-air-a64-mir-dump',
+        "a64-gfp-grd",
+        nil,
+        [
+            'air-module',
+            m,
+            ([
+                func,
+                al_sym(Cnm),
+                [[s, val], [p, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[s, val], [p, val]],
+                    ['=', [b0, i64], ['l.val.bits', s]],
+                    ['=', [t0, i64], ['l.and', b0, [i, 7]]],
+                    ['=', [c0, b1], ['l.eq', t0, [i, 2]]],
+                    [br, c0, lb0, t1]
+                ],
+                [block, t1, nil, [attrs, cold], [trap, [sym, type]]],
+                [
+                    block,
+                    lb0,
+                    nil,
+                    ['=', [b1, i64], ['l.val.bits', p]],
+                    ['=', [m1, i64], ['l.and', b1, MaskK]],
+                    ['=', [c1, b1], [CmpOp, m1, CmpK]],
+                    [br, c1, ok, t2]
+                ],
+                T2Blk,
+                [block, ok, nil, [ret, p]]
+            ] ++ HdlBlks),
+            [
+                func,
+                al_sym(Fname),
+                [[s, val], [p, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[s, val], [p, val]],
+                    ['=', [r0, val], [call, [sym, al_sym(Cnm)], s, p]],
+                    ['=', [k, val], ['call.rt', [sym, rt_b_cons], s, r0]],
+                    [ret, k]
+                ]
+            ]
+        ],
+        [[Cnm, 0, 16, true, Cins], [Fname, 3, 48, true, Minss]]
+    ].
+
+%% Build an AIR-bound `-v2` dump testing PWF tailcall wrapper chain fixnum guard propagation into A-CSP (non-vacuous:
+%% `.Lent` checks `p` via in-place `and-bm` on a raw-slot reload, so only PTW proves `x23` is `tag0`).
+% local
+% -spec xav_a64_gfp_csp_ptw_dump(string(), atom()) -> list().
+xav_a64_gfp_csp_ptw_dump(Fname, Mode) ->
+    Wnm = (Fname ++ "_pwf"),
+    Wins = [[lbl, Wnm], ['mov-rr', 0, 1], [ret]],
+    GcWrap = (Mode =:= 'neg-gc-wrap'),
+    SpAttr = (Mode =:= 'neg-nogc-sp-attr'),
+    SpPre = (Mode =:= 'neg-sp-before-guard'),
+    Sd = case al_truthy(SpPre) of
+        true -> 3;
+        false -> 0
+    end,
+    Minss = append(
+        [
+            [lbl, Fname],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 48],
+            [movz, 16, 2, 0],
+            ['stp-off', 19, 16, 29, -2],
+            [movz, 16, 7, 0],
+            ['stur-x', 16, 29, -24],
+            ['stur-x', 23, 29, -40],
+            ['mov-rr', 19, 0],
+            ['mov-rr', 23, 1],
+            ['stur-x', 1, 29, -32],
+            ['ldr-x', 2, 28, 320],
+            ['cmp-i', 2, 2],
+            [bcond, "eq", ".Lent"],
+            ['mov-rr', 0, 19],
+            case al_truthy(GcWrap) of
+                true -> [bl, "rt_b_cons"];
+                false -> [bl, "rt_w1d_vec_writable"]
+            end,
+            [cbz, 0, ".Lent"],
+            ['mov-rr', 0, 19],
+            ['mov-rr', 1, 23],
+            ['ldur-x', 19, 29, -16],
+            ['ldur-x', 23, 29, -40],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [b, Wnm],
+            [lbl, ".Lent"]
+        ],
+        case al_truthy(SpPre) of
+            true -> [['mov-rr', 0, 19], ['mov-rr', 1, 19], [bl, "rt_b_cons"]];
+            false -> nil
+        end,
+        [
+            ['ldur-x', 2, 29, -32],
+            ['and-bm', 2, 2, 0, 2],
+            case (Mode =:= 'neg-pol') of
+                true -> [cbz, 2, ".Ltr"];
+                false -> [cbnz, 2, ".Ltr"]
+            end,
+            ['mov-rr', 0, 19],
+            ['mov-rr', 1, 19],
+            [bl, "rt_b_cons"],
+            ['add-i', 0, 23, 8],
+            ['ldur-x', 19, 29, -16],
+            ['ldur-x', 23, 29, -40],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret],
+            [lbl, ".Ltr"],
+            [bl, "rt_err_type"],
+            [brk, 0]
+        ]
+    ),
+    OwBlk = case al_truthy(GcWrap) of
+        true -> [
+            block,
+            ptw_ow,
+            nil,
+            ['=', [w, val], ['call.rt', [sym, rt_b_cons], a, a]],
+            ['=', [wb, i64], ['l.val.bits', w]],
+            ['=', [c1, b1], ['l.ne', wb, [i, 0]]],
+            [br, c1, ptw_go, entry]
+        ];
+        false -> case al_truthy(SpAttr) of
+            true -> [
+                block,
+                ptw_ow,
+                nil,
+                ['=', [w, i64], ['call.rt', [sym, rt_w1d_vec_writable], a], [attrs, safepoint]],
+                ['=', [c1, b1], ['l.ne', w, [i, 0]]],
+                [br, c1, ptw_go, entry]
+            ];
+            false -> [
+                block,
+                ptw_ow,
+                nil,
+                ['=', [w, i64], ['call.rt', [sym, rt_w1d_vec_writable], a]],
+                ['=', [c1, b1], ['l.ne', w, [i, 0]]],
+                [br, c1, ptw_go, entry]
+            ]
+        end
+    end,
+    EntBody = (case al_truthy(SpPre) of
+    true -> [['=', [k0, val], ['call.rt', [sym, rt_b_cons], a, a]]];
+    false -> nil
+end ++ [
+    ['=', [pb, i64], ['l.val.bits', p]],
+    [
+        '=',
+        [pt, i64],
+        [
+            'l.and',
+            pb,
+            case (Mode =:= 'neg-m3') of
+                true -> [i, 3];
+                false -> [i, 7]
+            end
+        ]
+    ],
+    [
+        '=',
+        [c2, b1],
+        [
+            case (Mode =:= 'neg-pol') of
+                true -> 'l.ne';
+                false -> 'l.eq'
+            end,
+            pt,
+            case (Mode =:= 'neg-k2') of
+                true -> [i, 2];
+                false -> [i, 0]
+            end
+        ]
+    ],
+    [br, c2, ok, tr]
+]),
+    EntImap = case al_truthy(SpPre) of
+        true ->
+            [
+                [3, 0, main, 25, 29],
+                [3, 1, main, 29, 29],
+                [3, 2, main, 29, 31],
+                [3, 3, main, 31, 31],
+                [3, 4, main, 31, 32]
+            ];
+        false -> [[3, 0, main, 25, 26], [3, 1, main, 26, 28], [3, 2, main, 28, 28], [3, 3, main, 28, 29]]
+    end,
+    CallsLs = append(
+        [
+            calls,
+            [
+                16,
+                [air, 1, 0, main],
+                case (al_truthy(GcWrap) orelse al_truthy(SpAttr)) of
+                    true -> 1;
+                    false -> 0
+                end
+            ]
+        ],
+        case al_truthy(SpPre) of
+            true -> [[28, [air, 3, 0, main], 1]];
+            false -> nil
+        end,
+        [[al_wrap((31 + Sd)), [air, 4, 0, main], 1], [al_wrap((39 + Sd)), [rt, trap], 0]]
+    ),
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-gfp-ptw",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Wnm),
+                [[a, val], [p, val]],
+                '->',
+                [val],
+                [attrs],
+                [block, entry, [[a, val], [p, val]], [ret, p]]
+            ],
+            [
+                func,
+                al_sym(Fname),
+                [[a, val], [p, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    ptw_sb,
+                    [[a, val], [p, val]],
+                    ['=', [sb, i64], ['l.tc.load', [type, i64], [sym, sandbox]]],
+                    ['=', [c0, b1], ['l.ne', sb, [i, 2]]],
+                    [br, c0, ptw_ow, entry]
+                ],
+                OwBlk,
+                [block, ptw_go, nil, [tailcall, [sym, al_sym(Wnm)], a, p]],
+                [block | [entry | al_cons(nil, EntBody)]],
+                [
+                    block,
+                    ok,
+                    nil,
+                    ['=', [k, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                    ['=', [pb2, i64], ['l.val.bits', p]],
+                    ['=', [b2, i64], ['l.add', pb2, [i, 8]]],
+                    ['=', [v, val], ['l.fix.word', b2], [attr, tag0, true]],
+                    [ret, v]
+                ],
+                [block, tr, nil, [attrs, cold], [trap, [sym, i64], p]]
+            ]
+        ],
+        [
+            [
+                Wnm,
+                0,
+                16,
+                true,
+                Wins,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        0,
+                        -1,
+                        [imap, [fn, Wnm], [0, 0, main, 1, 3]],
+                        [def, ["a", [[main, -2, 0]], "x0"], ["p", [[main, -2, 0]], "x1"]],
+                        [use],
+                        [calls]
+                    ],
+                    ['air-fn', Wnm],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ],
+            [
+                Fname,
+                2,
+                64,
+                true,
+                Minss,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        7,
+                        ([imap, [fn, Fname], [0, 0, main, 12, 13], [0, 1, main, 13, 13], [0, 2, main, 13, 15]] ++ (case al_truthy(GcWrap) of
+                            true -> [[1, 0, main, 15, 17], [1, 1, main, 17, 17], [1, 2, main, 17, 17], [1, 3, main, 17, 18]];
+                            false -> [[1, 0, main, 15, 17], [1, 1, main, 17, 17], [1, 2, main, 17, 18]]
+                        end ++ ([[2, 0, main, 18, 25]] ++ (EntImap ++ [
+                            [4, 0, main, al_wrap((29 + Sd)), al_wrap((32 + Sd))],
+                            [4, 1, main, al_wrap((32 + Sd)), al_wrap((32 + Sd))],
+                            [4, 2, main, al_wrap((32 + Sd)), al_wrap((33 + Sd))],
+                            [4, 3, main, al_wrap((33 + Sd)), al_wrap((33 + Sd))],
+                            [4, 4, main, al_wrap((33 + Sd)), al_wrap((38 + Sd))],
+                            [5, 0, main, al_wrap((38 + Sd)), al_wrap((41 + Sd))]
+                        ])))),
+                        ([
+                            def,
+                            ["a", [[main, -2, 0]], "x19"],
+                            ["p", [[main, -2, 0]], "x23"],
+                            ["pb", [[main, -1, 0]], "=p"],
+                            ["pb2", [[main, -1, 0]], "=p"]
+                        ] ++ case al_truthy(SpAttr) of
+                            true -> [["w", [[main, 16, 0]], "x0"]];
+                            false -> nil
+                        end),
+                        [use],
+                        CallsLs
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build an AIR-bound `-v2` dump testing in-place `(and-bm 0 0 0 2)` copy refinement in A-CSP (`mode`: `'pos`, `'neg-clob`, `'neg-pol`).
+% local
+% -spec xav_a64_gfp_csp_inplace_dump(string(), atom()) -> list().
+xav_a64_gfp_csp_inplace_dump(Fname, Mode) ->
+    ClobP = (Mode =:= 'neg-clob'),
+    PolP = (Mode =:= 'neg-pol'),
+    D = case al_truthy(ClobP) of
+        true -> 1;
+        false -> 0
+    end,
+    Minss = append(
+        [
+            [lbl, Fname],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 48],
+            [movz, 16, 2, 0],
+            ['stp-off', 19, 16, 29, -2],
+            ['stp-off', 23, 20, 29, -4],
+            ['mov-rr', 19, 0],
+            ['mov-rr', 20, 1],
+            ['mov-rr', 23, 0]
+        ],
+        case al_truthy(ClobP) of
+            true -> [['mov-rr', 23, 1]];
+            false -> nil
+        end,
+        [
+            ['and-bm', 0, 0, 0, 2],
+            case al_truthy(PolP) of
+                true -> [cbz, 0, ".Lno"];
+                false -> [cbnz, 0, ".Lno"]
+            end,
+            ['mov-rr', 0, 20],
+            ['mov-rr', 1, 20],
+            [bl, "rt_b_cons"],
+            ['add-i', 0, 23, 8],
+            ['ldp-off', 20, 19, 29, -3],
+            ['ldur-x', 23, 29, -32],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret],
+            [lbl, ".Lno"],
+            [movz, 0, 7, 0],
+            ['ldp-off', 20, 19, 29, -3],
+            ['ldur-x', 23, 29, -32],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ]
+    ),
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-gfp-inpl",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[n, val], [a, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[n, val], [a, val]],
+                    ['=', [b0, i64], ['l.val.bits', n]],
+                    ['=', [t0, i64], ['l.and', b0, [i, 7]]],
+                    [
+                        '=',
+                        [c0, b1],
+                        [
+                            case al_truthy(PolP) of
+                                true -> 'l.ne';
+                                false -> 'l.eq'
+                            end,
+                            t0,
+                            [i, 0]
+                        ]
+                    ],
+                    [br, c0, ok, no]
+                ],
+                [
+                    block,
+                    ok,
+                    nil,
+                    ['=', [k, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                    ['=', [b1, i64], ['l.val.bits', n]],
+                    ['=', [b2, i64], ['l.add', b1, [i, 8]]],
+                    ['=', [v, val], ['l.fix.word', b2], [attr, tag0, true]],
+                    [ret, v]
+                ],
+                [block, no, nil, ['=', [z, val], ['h.const', nil]], [ret, z]]
+            ]
+        ],
+        [
+            [
+                Fname,
+                2,
+                64,
+                true,
+                Minss,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        6,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 9, al_wrap((10 + D))],
+                            [0, 1, main, al_wrap((10 + D)), al_wrap((11 + D))],
+                            [0, 2, main, al_wrap((11 + D)), al_wrap((11 + D))],
+                            [0, 3, main, al_wrap((11 + D)), al_wrap((12 + D))],
+                            [1, 0, main, al_wrap((12 + D)), al_wrap((15 + D))],
+                            [1, 1, main, al_wrap((15 + D)), al_wrap((15 + D))],
+                            [1, 2, main, al_wrap((15 + D)), al_wrap((16 + D))],
+                            [1, 3, main, al_wrap((16 + D)), al_wrap((16 + D))],
+                            [1, 4, main, al_wrap((16 + D)), al_wrap((21 + D))],
+                            [2, 0, main, al_wrap((21 + D)), al_wrap((23 + D))],
+                            [2, 1, main, al_wrap((23 + D)), al_wrap((28 + D))]
+                        ],
+                        [
+                            def,
+                            ["n", [[main, -2, 0]], "x19"],
+                            ["a", [[main, -2, 0]], "x20"],
+                            ["b0", [[main, 9, 0]], "x23"],
+                            ["b1", [[main, -1, 0]], "=n"]
+                        ],
+                        [use],
+                        [calls, [al_wrap((14 + D)), [air, 1, 0, main], 1]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build an AIR-bound `-v2` dump testing `orr-r 0 23 24` before in-place `(and-bm 0 0 0 2)` refines both `x23` and `x24`.
+% local
+% -spec xav_a64_gfp_csp_inplace_orr_dump(string()) -> list().
+xav_a64_gfp_csp_inplace_orr_dump(Fname) ->
+    Minss = [
+        [lbl, Fname],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 64],
+        [movz, 16, 3, 0],
+        ['stp-off', 19, 16, 29, -2],
+        ['stp-off', 21, 20, 29, -4],
+        ['stp-off', 24, 23, 29, -6],
+        ['mov-rr', 19, 0],
+        ['mov-rr', 20, 1],
+        ['mov-rr', 21, 2],
+        ['mov-rr', 23, 0],
+        ['mov-rr', 24, 1],
+        ['orr-r', 0, 23, 24],
+        ['and-bm', 0, 0, 0, 2],
+        [cbnz, 0, ".Lno"],
+        ['mov-rr', 0, 21],
+        ['mov-rr', 1, 21],
+        [bl, "rt_b_cons"],
+        ['add-r', 0, 23, 24],
+        ['ldp-off', 20, 19, 29, -3],
+        ['ldur-x', 21, 29, -32],
+        ['ldp-off', 24, 23, 29, -6],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret],
+        [lbl, ".Lno"],
+        [movz, 0, 7, 0],
+        ['ldp-off', 20, 19, 29, -3],
+        ['ldur-x', 21, 29, -32],
+        ['ldp-off', 24, 23, 29, -6],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-gfp-iorr",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[n, val], [m, val], [a, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[n, val], [m, val], [a, val]],
+                    ['=', [b0, i64], ['l.val.bits', n]],
+                    ['=', [b1, i64], ['l.val.bits', m]],
+                    ['=', [o0, i64], ['l.or', b0, b1]],
+                    ['=', [t0, i64], ['l.and', o0, [i, 7]]],
+                    ['=', [c0, b1], ['l.eq', t0, [i, 0]]],
+                    [br, c0, ok, no]
+                ],
+                [
+                    block,
+                    ok,
+                    nil,
+                    ['=', [k, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                    ['=', [nb, i64], ['l.val.bits', n]],
+                    ['=', [mb, i64], ['l.val.bits', m]],
+                    ['=', [s0, i64], ['l.add', nb, mb]],
+                    ['=', [v, val], ['l.fix.word', s0], [attr, tag0, true]],
+                    [ret, v]
+                ],
+                [block, no, nil, ['=', [z, val], ['h.const', nil]], [ret, z]]
+            ]
+        ],
+        [
+            [
+                Fname,
+                3,
+                80,
+                true,
+                Minss,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        3,
+                        6,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 11, 12],
+                            [0, 1, main, 12, 13],
+                            [0, 2, main, 13, 14],
+                            [0, 3, main, 14, 15],
+                            [0, 4, main, 15, 15],
+                            [0, 5, main, 15, 16],
+                            [1, 0, main, 16, 19],
+                            [1, 1, main, 19, 19],
+                            [1, 2, main, 19, 19],
+                            [1, 3, main, 19, 20],
+                            [1, 4, main, 20, 20],
+                            [1, 5, main, 20, 26],
+                            [2, 0, main, 26, 28],
+                            [2, 1, main, 28, 34]
+                        ],
+                        [
+                            def,
+                            ["n", [[main, -2, 0]], "x19"],
+                            ["m", [[main, -2, 0]], "x20"],
+                            ["a", [[main, -2, 0]], "x21"],
+                            ["b0", [[main, 11, 0]], "x23"],
+                            ["b1", [[main, 12, 0]], "x24"],
+                            ["nb", [[main, -1, 0]], "=n"],
+                            ["mb", [[main, -1, 0]], "=m"]
+                        ],
+                        [use],
+                        [calls, [18, [air, 1, 0, main], 1]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1], [2, val, gpr, 2]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Positive AArch64 fixtures for `l.select` + entry-guard GFP fixnum returns, PWF wrapper & in-place `and-bm` A-CSP.
+% -spec xav_a64_pos_gfp_guard_cases() -> list().
+xav_a64_pos_gfp_guard_cases() ->
+    [
+        ["a64-pos-gc-lsel-fixret", nil, xav_a64_gfp_gc_lsel_dump("xfn_gfp_ls_p", pos)],
+        ["a64-pos-gc-entry-guard-fixret", nil, xav_a64_gfp_gc_guard_dump("xfn_gfp_gr_p", pos)],
+        ["a64-pos-csp-ptw-guard", nil, xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_p", pos)],
+        ["a64-pos-csp-inplace-andbm", nil, xav_a64_gfp_csp_inplace_dump("xfn_gfp_in_p", pos)],
+        ["a64-pos-csp-inplace-orr", nil, xav_a64_gfp_csp_inplace_orr_dump("xfn_gfp_io_p")]
+    ].
+
+%% Negative AArch64 fixtures for non-fixnum `l.select` arms, non-trap/handler/wrong-polarity/mask/const guards,
+%% GC/safepoint-attr in PWF wrapper, safepoint before PTW guard, clobbered/inverted in-place `and-bm`, and `x16` live across `.Ltm_*`.
+% -spec xav_a64_neg_gfp_guard_cases() -> list().
+xav_a64_neg_gfp_guard_cases() ->
+    [
+        [
+            "a64-neg-gc-lsel-param-arm",
+            nil,
+            xav_a64_gfp_gc_lsel_dump("xfn_gfp_ls_n1", 'neg-param'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-gc-lsel-nil-arm",
+            nil,
+            xav_a64_gfp_gc_lsel_dump("xfn_gfp_ls_n2", 'neg-nil'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-gc-guard-notrap",
+            nil,
+            xav_a64_gfp_gc_guard_dump("xfn_gfp_gr_n1", 'neg-notrap'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-gc-guard-handler",
+            nil,
+            xav_a64_gfp_gc_guard_dump("xfn_gfp_gr_n2", 'neg-hdl'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-gc-guard-polarity",
+            nil,
+            xav_a64_gfp_gc_guard_dump("xfn_gfp_gr_n3", 'neg-pol'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-gc-guard-const2",
+            nil,
+            xav_a64_gfp_gc_guard_dump("xfn_gfp_gr_n4", 'neg-k2'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-gc-guard-mask3",
+            nil,
+            xav_a64_gfp_gc_guard_dump("xfn_gfp_gr_n5", 'neg-m3'),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x21"
+        ],
+        [
+            "a64-neg-csp-ptw-gc-wrap",
+            nil,
+            xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_n1", 'neg-gc-wrap'),
+            "val p live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-neg-csp-ptw-nogc-sp-attr",
+            nil,
+            xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_n2", 'neg-nogc-sp-attr'),
+            "val p live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-neg-csp-ptw-sp-before-guard",
+            nil,
+            xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_n3", 'neg-sp-before-guard'),
+            "val p live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-neg-csp-ptw-const2",
+            nil,
+            xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_n4", 'neg-k2'),
+            "val p live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-neg-csp-ptw-mask3",
+            nil,
+            xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_n5", 'neg-m3'),
+            "val p live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-neg-csp-ptw-polarity",
+            nil,
+            xav_a64_gfp_csp_ptw_dump("xfn_gfp_ptw_n6", 'neg-pol'),
+            "val p live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-neg-csp-inplace-clob",
+            nil,
+            xav_a64_gfp_csp_inplace_dump("xfn_gfp_in_n1", 'neg-clob'),
+            "x23 read after a safepoint left it stale"
+        ],
+        [
+            "a64-neg-csp-inplace-pol",
+            nil,
+            xav_a64_gfp_csp_inplace_dump("xfn_gfp_in_n2", 'neg-pol'),
+            "x23 read after a safepoint left it stale"
+        ],
+        [
+            "a64-neg-mv-epi-x16-lbl",
+            nil,
+            begin
+                Ins = [
+                    [lbl, "xfn_gfp_mv16"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    [movz, 16, 1, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 2, 0],
+                    [cbz, 0, ".Ltm_bad"],
+                    [movz, 0, 8, 0],
+                    [lbl, ".Ltm_bad"],
+                    ['str-x', 16, 28, 216],
+                    ['ldr-x', 16, 29, 0],
+                    ['str-x', 16, 28, 224],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [
+                    'xa-air-a64-mir-dump-v2',
+                    "a64-gfp-mv16",
+                    nil,
+                    [
+                        'air-module',
+                        m,
+                        [
+                            func,
+                            xfn_gfp_mv16,
+                            [[x, val], [y, val]],
+                            '->',
+                            [val, val],
+                            [attrs],
+                            [
+                                block,
+                                entry,
+                                [[x, val], [y, val]],
+                                ['=', [b0, i64], ['l.val.bits', x]],
+                                ['=', [c0, b1], ['l.eq', b0, [i, 0]]],
+                                [br, c0, b1, b2]
+                            ],
+                            [block, b2, nil, ['=', [k, val], ['h.const', [i, 1]], [facts, fix]], [ret, k, y]],
+                            [block, b1, nil, [ret, x, y]]
+                        ]
+                    ],
+                    [
+                        [
+                            "xfn_gfp_mv16",
+                            1,
+                            32,
+                            true,
+                            Ins,
+                            nil,
+                            [
+                                ev,
+                                1,
+                                [
+                                    'csp-v1',
+                                    1,
+                                    5,
+                                    [
+                                        imap,
+                                        [fn, "xfn_gfp_mv16"],
+                                        [0, 0, main, 6, 7],
+                                        [0, 1, main, 7, 7],
+                                        [0, 2, main, 7, 8],
+                                        [1, 0, main, 8, 9],
+                                        [1, 1, main, 9, 9],
+                                        [2, 0, main, 9, 17]
+                                    ],
+                                    [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
+                                    [use],
+                                    [calls]
+                                ],
+                                ['air-fn', "xfn_gfp_mv16"],
+                                [
+                                    'tier2-v1',
+                                    [sig, [params, val, val], [rets, val, val], legacy],
+                                    [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                                    0,
+                                    0,
+                                    ['entry-copy', 0, 0],
+                                    [calls]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            end,
+            "x16 read after a call clobbered it"
+        ]
+    ].
+
+%% Real-compile AArch64 `-v2` backend regression kernels: 7-value MV tail-merge `x16` discipline (`src/xa_be_a64_asm_a.aln`),
+%% `mat-mul-t-loop` same-imm `own-source`, and `os-ui-derive-shape-ok-p` `csel` cascade monotonicity (`src/xa_be_a64_peep.aln`).
+% local
+% -spec xav_a64_gfp_real_src() -> string().
+xav_a64_gfp_real_src() ->
+    ("(def mv7-cal ((x i64)) -> (values i64 i64 i64 i64 i64 i64 i64)\n" ++ "  (values x (fx+ x 1) (fx+ x 2) (fx+ x 3) (fx+ x 4) (fx+ x 5) (fx+ x 6)))\n" ++ "(def mv7-wrap ((f i64) (x i64)) -> (values i64 i64 i64 i64 i64 i64 i64)\n" ++ "  (if (fx= f 0)\n" ++ "    (bind (a b c d e g h) (mv7-cal x)\n" ++ "      (if (fx= a 0) (values -1 b c d e g h) (values a b c d e g h)))\n" ++ "    (bind (a b c d e g h) (mv7-cal (fx+ x 1))\n" ++ "      (if (fx= a 0) (values -1 b c d e g h) (values a b c d e g h)))))\n" ++ "(def- tile4 ((a f64-vec) (b f64-vec) (out !f64-vec) (ia i64) (ib i64) (st i64) (idx i64) (rem i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec\n" ++ "  (if (fx<= rem 0)\n" ++ "    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx s0) (fx+ idx 1) s1) (fx+ idx 2) s2) (fx+ idx 3) s3)\n" ++ "    (tile4 a b out (fx+ ia 1) (fx+ ib 1) st idx (fx- rem 1) (f64+ s0 (f64-vec-ref a ia)) (f64+ s1 (f64-vec-ref b ib)) s2 s3)))\n" ++ "(def- dot1 ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (rem i64) (s f64)) -> f64\n" ++ "  (if (fx<= rem 0) s (dot1 a b (fx+ ia 1) (fx+ ib 1) (fx- rem 1) (f64+ s (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))))\n" ++ "(def- mul-t-lp ((a f64-vec) (b f64-vec) (out !f64-vec) (rows i64) (inner i64) (cols i64) (r i64) (roff i64) (c i64) (coff i64) (idx i64)) -> f64-vec\n" ++ "  (cond\n" ++ "    ((fx>= r rows) out)\n" ++ "    ((fx>= c cols) (mul-t-lp a b out rows inner cols (fx+ r 1) (fx+ roff inner) 0 0 idx))\n" ++ "    ((fx<= (fx+ c 4) cols)\n" ++ "     (mul-t-lp a b (tile4 a b out roff coff inner idx inner 0.0 0.0 0.0 0.0) rows inner cols r roff (fx+ c 4) (fx+ coff (fxshl inner 2)) (fx+ idx 4)))\n" ++ "    (t (let ((d (dot1 a b roff coff inner 0.0)))\n" ++ "         (mul-t-lp a b (f64-vec-set out idx d) rows inner cols r roff (fx+ c 1) (fx+ coff inner) (fx+ idx 1))))))\n" ++ "(def- flg-p ((x i64)) -> bool (or (fx= x 0) (fx= x 1)))\n" ++ "(def- in-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))\n" ++ "(def- ts-p ((ts i64)) -> bool (and (fx>= ts 0) (fx<= ts 4503599627370495)))\n" ++ "(def- derive-shape-ok ((p-cap-kind i64) (p-kind i64) (p-rights i64) (p-in-mask i64) (p-depth i64) (p-flags i64) (p-lease i64)\n" ++ "                       (c-rights i64) (c-in-mask i64) (c-depth i64) (c-flags i64) (c-lease i64) (tgt-holder i64)\n" ++ "                       (tgt-untrusted i64) (tgt-live i64) (tgt-allowed i64) (dom-slots i64) (quarantined i64)) -> bool\n" ++ "  (and (in-p p-cap-kind 0 5) (in-p p-kind 0 5) (in-p p-rights 0 15) (in-p c-rights 0 15)\n" ++ "       (in-p p-in-mask 0 31) (in-p c-in-mask 0 31) (in-p p-depth 0 2) (in-p c-depth 0 2)\n" ++ "       (in-p p-flags 0 7) (in-p c-flags 0 7) (ts-p p-lease) (ts-p c-lease)\n" ++ "       (in-p tgt-holder 0 4) (flg-p tgt-untrusted) (flg-p tgt-live) (flg-p tgt-allowed) (ts-p dom-slots) (flg-p quarantined)\n" ++ "       (fx= p-cap-kind 1) (or (fx= p-kind 0) (fx= p-kind 1)) (fx= (fxand p-rights 2) 2) (fx= p-flags 0)\n" ++ "       (fx= (fxand c-rights p-rights) c-rights) (fx= (fxand c-in-mask p-in-mask) c-in-mask)\n" ++ "       (fx<= p-depth 1) (fx= c-depth (fx+ p-depth 1))\n" ++ "       (or (fx= p-lease 0) (and (fx>= c-lease 1) (fx<= c-lease p-lease)))\n" ++ "       (or (fx= tgt-holder 3) (fx= tgt-holder 4))\n" ++ "       (if (fx= tgt-untrusted 1) (fx= tgt-holder 4) (not (fx= tgt-holder 4)))\n" ++ "       (fx= tgt-live 1) (fx= tgt-allowed 1) (fx< dom-slots 128) (fx= quarantined 0) (fx= (fxand c-flags 3) 0)\n" ++ "       (if (fx= tgt-untrusted 1) (and (fx= (fxand c-rights 14) 0) (fx= c-in-mask 0) (fx= (fxand c-flags 4) 4)) (fx= c-flags 0))))\n" ++ "(def derive-wrap ((f i64) (p-cap-kind i64) (p-kind i64) (p-rights i64) (p-in-mask i64) (p-depth i64) (p-flags i64) (p-lease i64)\n" ++ "                  (c-rights i64) (c-in-mask i64) (c-depth i64) (c-flags i64) (c-lease i64) (tgt-holder i64)\n" ++ "                  (tgt-untrusted i64) (tgt-live i64) (tgt-allowed i64) (dom-slots i64) (quarantined i64)) -> bool\n" ++ "  (if (fx= f 0)\n" ++ "    (derive-shape-ok p-cap-kind p-kind p-rights p-in-mask p-depth p-flags p-lease c-rights c-in-mask c-depth c-flags c-lease tgt-holder tgt-untrusted tgt-live tgt-allowed dom-slots quarantined)\n" ++ "    (derive-shape-ok p-cap-kind p-kind p-rights p-in-mask p-depth p-flags p-lease c-rights c-in-mask c-depth c-flags c-lease tgt-holder tgt-untrusted tgt-live tgt-allowed dom-slots 0)))\n" ++ "(def main ((r i64) (k i64) (c i64)) -> i64\n" ++ "  (bind (a _b _c _d _e _g _h) (mv7-wrap 0 5)\n" ++ "    (let* ((ma (f64-vec-make 16 1.0)) (mb (f64-vec-make 16 1.0))\n" ++ "           (v (mul-t-lp ma mb (f64-vec-make 16 0.0) r k c 0 0 0 0 0))\n" ++ "           (ok (if (derive-wrap 0 1 0 3 1 0 0 0 1 1 1 0 0 3 0 1 1 0 0) 1 0)))\n" ++ "      (fx+ a (fx+ ok (f64-vec-len v))))))\n" ++ "(main 4 4 4)\n").
+
+%% Real-compile AArch64 `-v2` A-CSP regression kernels reduced from `regex_test` `xfn_923` (PTW guard) and `control_test` `xfn_273` (in-place `and-bm`).
+% local
+% -spec xav_a64_gfp_real_src_b() -> string().
+xav_a64_gfp_real_src_b() ->
+    ("(def- copy-leaves ((mem !i32-vec) (i i64) (end i64) (st2 i64) (g2 i64) (nw i64) (nn i64)) -> !i32-vec\n" ++ "  (if (fx>= i end) (put mem 31 nn)\n" ++ "    (let* ((q (at mem i)) (si (fx+ st2 q)))\n" ++ "      (if (fx= (at mem si) g2)\n" ++ "        (copy-leaves mem (fx+ i 1) end st2 g2 nw nn)\n" ++ "        (copy-leaves (put (put mem si g2) (fx+ nw nn) q) (fx+ i 1) end st2 g2 nw (fx+ nn 1))))))\n" ++ "(def run-leaves ((v !i32-vec) (st2 i64) (f i64)) -> i64\n" ++ "  (let* ((nw (at v 25)) (nn (at v 31))\n" ++ "         (ko0 (fx+ (i32-vec-ref v 28) (i32-vec-ref v 27)))\n" ++ "         (kn0 (i32-vec-ref v 29)) (g2 (i32-vec-ref v 30))\n" ++ "         ((v2 !i32-vec) (if (fx= f 0)\n" ++ "                          (copy-leaves v (fx+ ko0 1) (fx- (fx+ ko0 kn0) 1) st2 g2 nw nn)\n" ++ "                          (copy-leaves v (fx+ ko0 2) (fx+ ko0 kn0) st2 g2 nw nn))))\n" ++ "    (i32-vec-ref v2 31)))\n" ++ "(def bounded-int? ((x int) (lo int) (hi int)) -> bool (and (fixnump x) (>= x lo) (<= x hi)))\n" ++ "(def lane-i ((x int)) -> i64 (if (fixnump x) x -1))\n" ++ "(def- eye-lp ((out !f64-vec) (i i64) (n i64) (step i64)) -> f64-vec\n" ++ "  (if (fx>= i n) out (eye-lp (f64-vec-set out (fx* i step) 1.0) (fx+ i 1) n step)))\n" ++ "(def mat-eye-k ((n int)) -> f64-vec\n" ++ "  (if (not (bounded-int? n 1 5792)) (f64-vec-make 0 0.0)\n" ++ "    (let ((ni (lane-i n))) (eye-lp (f64-vec-make (fx* ni ni) 0.0) 0 ni (fx+ ni 1)))))\n" ++ "(def main () -> i64 (fx+ (run-leaves (i32-vec-make 64 0) 8 0) (f64-vec-len (mat-eye-k 4))))\n" ++ "(main)\n").
+
+%% Compile and verify the MV-epilogue, `own-source`, `os_*` `csel`, PTW, and in-place `and-bm` real-dump kernels at `-O1` and `-O2` under `--strict-binding`.
+% local
+% !caps: (!fs !exec !try)
+% -spec xav_a64_gfp_run_real(string(), string(), list()) -> any().
+xav_a64_gfp_run_real(Comp, Td, RtA) ->
+    D1 = xav_a64_csp_real_dump(Comp, Td, "a64_gfp_real_o1", xav_a64_gfp_real_src(), nil),
+    D2 = xav_a64_csp_real_dump(Comp, Td, "a64_gfp_real_o2", xav_a64_gfp_real_src(), true),
+    D3 = xav_a64_csp_real_dump(Comp, Td, "a64_gfp_realb_o1", xav_a64_gfp_real_src_b(), nil),
+    D4 = xav_a64_csp_real_dump(Comp, Td, "a64_gfp_realb_o2", xav_a64_gfp_real_src_b(), true),
+    case is_list(D1) of
+        true -> D1;
+        false -> case is_list(D2) of
+            true -> D2;
+            false -> case is_list(D3) of
+                true -> D3;
+                false -> case is_list(D4) of
+                    true -> D4;
+                    false -> {values, Okp, Np, Errp} = xav_a64_run_pos_loop(
+                        [
+                            ["a64-gfp-real-o1", nil, D1],
+                            ["a64-gfp-real-o2", nil, D2],
+                            ["a64-gfp-realb-o1", nil, D3],
+                            ["a64-gfp-realb-o2", nil, D4]
+                        ],
+                        xav_a64_csp_strict_tbls(RtA),
+                        RtA,
+                        0
+                    ),
+                    case (Okp =:= nil orelse Okp =:= []) of
+                        true -> Errp;
+                        false -> Np
+                    end
+                end
+            end
+        end
+    end.
+
 %% Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 %% Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 % !caps: (!fs !exec !try)
@@ -6003,11 +7054,11 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ (xav_a64_w2_d4a_neg_cases() ++ (xav_a64_neg_r191_staged_cases() ++ (xav_a64_neg_r191_unwritten_cases() ++ (xav_a64_neg_r191b_cd_cases() ++ (xav_a64_neg_r191c_cases_a() ++ (xav_a64_neg_r191c_cases_b() ++ (xav_a64_neg_r191d_cases_a() ++ (xav_a64_neg_r191d_cases_b() ++ (xav_a64_neg_r191e_cases_a() ++ (xav_a64_neg_r191e_cases_b() ++ (xav_a64_neg_r191f_cases_a() ++ (xav_a64_neg_r191f_cases_b() ++ (xav_a64_neg_r191g_cases_a() ++ (xav_a64_neg_r191g_cases_b() ++ (xav_a64_neg_r191h_cases_a() ++ (xav_a64_neg_r191h_cases_b() ++ (xav_a64_neg_r191h_cases_c() ++ (xav_a64_neg_r191i_cases() ++ (xav_a64_neg_m8_interproc_cases() ++ (xav_a64_neg_r1074_cases() ++ xav_a64_neg_csp_cases()))))))))))))))))))))))))))))))))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ (xav_a64_w2_d4a_neg_cases() ++ (xav_a64_neg_r191_staged_cases() ++ (xav_a64_neg_r191_unwritten_cases() ++ (xav_a64_neg_r191b_cd_cases() ++ (xav_a64_neg_r191c_cases_a() ++ (xav_a64_neg_r191c_cases_b() ++ (xav_a64_neg_r191d_cases_a() ++ (xav_a64_neg_r191d_cases_b() ++ (xav_a64_neg_r191e_cases_a() ++ (xav_a64_neg_r191e_cases_b() ++ (xav_a64_neg_r191f_cases_a() ++ (xav_a64_neg_r191f_cases_b() ++ (xav_a64_neg_r191g_cases_a() ++ (xav_a64_neg_r191g_cases_b() ++ (xav_a64_neg_r191h_cases_a() ++ (xav_a64_neg_r191h_cases_b() ++ (xav_a64_neg_r191h_cases_c() ++ (xav_a64_neg_r191i_cases() ++ (xav_a64_neg_m8_interproc_cases() ++ (xav_a64_neg_r1074_cases() ++ (xav_a64_neg_gfp_guard_cases() ++ xav_a64_neg_csp_cases())))))))))))))))))))))))))))))))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ (xav_a64_w2_d4a_pos_cases() ++ (xav_a64_r191_pos_cases() ++ (xav_a64_r191d_pos_cases() ++ (xav_a64_r191e_pos_cases() ++ (xav_a64_r191f_pos_cases() ++ (xav_a64_r191g_pos_cases() ++ (xav_a64_r191h_pos_cases() ++ (xav_a64_pos_r1074_cases() ++ xav_a64_csp_pos_cases())))))))))))))))))))))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ (xav_a64_w2_d4a_pos_cases() ++ (xav_a64_r191_pos_cases() ++ (xav_a64_r191d_pos_cases() ++ (xav_a64_r191e_pos_cases() ++ (xav_a64_r191f_pos_cases() ++ (xav_a64_r191g_pos_cases() ++ (xav_a64_r191h_pos_cases() ++ (xav_a64_pos_r1074_cases() ++ (xav_a64_pos_gfp_guard_cases() ++ xav_a64_csp_pos_cases()))))))))))))))))))))))))
     ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, xav_a64_csp_legacy_tbls(RtA), xav_a64_csp_legacy_tbls(RtB), 0),
     case (Okp =:= nil orelse Okp =:= []) of
@@ -6025,21 +7076,26 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
                             case is_list(Rc) of
                                 true -> al_vec([nil, Nn, Np, nil, Rc]);
                                 false ->
-                                    {values, Okct, Nct, Errct} = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), RtA, 0),
-                                    case (Okct =:= nil orelse Okct =:= []) of
-                                        true -> al_vec([nil, Nn, Np, nil, Errct]);
+                                    Rc2 = xav_a64_gfp_run_real(Comp, Td, RtA),
+                                    case is_list(Rc2) of
+                                        true -> al_vec([nil, Nn, Np, nil, Rc2]);
                                         false ->
-                                            {values, Okr, Rf, Ri, Logs, Errr} = xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose),
-                                            case (Okr =:= nil orelse Okr =:= []) of
-                                                true -> al_vec([nil, Nn, Np, Logs, Errr]);
+                                            {values, Okct, Nct, Errct} = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), RtA, 0),
+                                            case (Okct =:= nil orelse Okct =:= []) of
+                                                true -> al_vec([nil, Nn, Np, nil, Errct]);
                                                 false ->
-                                                    al_vec([
-                                                        true,
-                                                        al_wrap((al_wrap((Nn + Nct)) + Rc)),
-                                                        Np,
-                                                        Logs,
-                                                        ("a64_fns=" ++ al_str(Rf) ++ " a64_insts=" ++ al_str(Ri))
-                                                    ])
+                                                    {values, Okr, Rf, Ri, Logs, Errr} = xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose),
+                                                    case (Okr =:= nil orelse Okr =:= []) of
+                                                        true -> al_vec([nil, Nn, Np, Logs, Errr]);
+                                                        false ->
+                                                            al_vec([
+                                                                true,
+                                                                al_wrap((al_wrap((Nn + Nct)) + al_wrap((Rc + Rc2)))),
+                                                                Np,
+                                                                Logs,
+                                                                ("a64_fns=" ++ al_str(Rf) ++ " a64_insts=" ++ al_str(Ri))
+                                                            ])
+                                                    end
                                             end
                                     end
                             end
@@ -6079,6 +7135,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

@@ -5568,12 +5568,11 @@ xa_air_opt_l_fn_pre(Fn0) ->
         true -> xa_air_opt_l_o2_pre(F2);
         false -> xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2))))
     end,
-    xa_air_opt_l_o2_post_pre(
-        case al_truthy(WasmP) of
-            true -> F3;
-            false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F3))
-        end
-    ).
+    F4 = xa_air_opt_l_o2_post_pre(F3),
+    case al_truthy(WasmP) of
+        true -> F4;
+        false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F4))
+    end.
 
 xa_air_opt_l_fn(Fn0) ->
     xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(Fn0)).
