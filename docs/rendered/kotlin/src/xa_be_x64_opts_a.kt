@@ -2260,7 +2260,7 @@ private fun xaBeX64LvRwOp(ins: Any?, op: Any?, rem: Any?, live: Any?, o0: Any?, 
 // live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 // `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 // `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
-fun xaBeX64LvRewriteBlk(revInsts: Any?, live: Any?, out: Any?, outLives: Any?, lblToBid: Any?, liveInM: Any?, callArityM: Any?, retMask: Any?, safeSlotMin: Any?, nzR: Any?, localSlotM: Any?): Any? {
+fun xaBeX64LvRewriteBlk(revInsts: Any?, live: Long, out: Any?, outLives: Any?, lblToBid: Any?, liveInM: Any?, callArityM: Any?, retMask: Long, safeSlotMin: Any?, nzR: Any?, localSlotM: Any?): Any? {
     if (revInsts == null) {
         return xaBeX64LvFinishBlk(nzR, out, outLives)
     } else {

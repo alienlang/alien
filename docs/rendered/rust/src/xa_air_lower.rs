@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 239 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3498,315 +3498,83 @@ fn xa_air_l_rt_builtin_eb(hn: Val) -> Val {
 }
 
 /// Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
-pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
-    if (hn == "len") {
-        vec![1, 1, "rt_b_len", None]
-    } else if (hn == "length") {
-        vec![1, 1, "rt_b_length", None]
-    } else if (hn == "at") {
-        vec![2, 2, "rt_b_at", None]
-    } else if (hn == "elt") {
-        vec![2, 2, "rt_b_elt", None]
-    } else if (hn == "append") {
-        vec![0, -1, "rt_b_append", None]
-    } else if (hn == "assoc") {
-        vec![2, 2, "rt_b_assoc", None]
-    } else if (hn == "del") {
-        vec![2, 2, "rt_b_map_del", None]
-    } else if (hn == "has") {
-        vec![2, 2, "rt_b_map_has", None]
-    } else if (hn == "apply") {
-        vec![2, -1, "rt_b_apply", "dyn"]
-    } else if (hn == "funcall") {
-        vec![1, -1, "rt_b_funcall", "dyn"]
-    } else if (hn == "char-code") {
-        vec![1, 1, "rt_b_char_code", None]
-    } else if (hn == "int") {
-        vec![1, 1, "rt_b_int", None]
-    } else if (hn == "f64") {
-        vec![1, 1, "rt_b_f64", None]
-    } else if (hn == "f64->int") {
-        vec![1, 1, "rt_b_f64_to_int", None]
-    } else if (hn == "f64->str") {
-        vec![1, 1, "rt_b_f64_to_str", None]
-    } else if (hn == "f64+") {
-        vec![2, 2, "rt_b_f64_add", None]
-    } else if (hn == "f64-") {
-        vec![2, 2, "rt_b_f64_sub", None]
-    } else if (hn == "f64*") {
-        vec![2, 2, "rt_b_f64_mul", None]
-    } else if (hn == "f64/") {
-        vec![2, 2, "rt_b_f64_div", None]
-    } else if (hn == "f64sqrt") {
-        vec![1, 1, "rt_b_f64_sqrt", None]
-    } else if (hn == "f64-floor") {
-        vec![1, 1, "rt_b_f64_floor", None]
-    } else if (hn == "f64-ceil") {
-        vec![1, 1, "rt_b_f64_ceil", None]
-    } else if (hn == "f64-trunc") {
-        vec![1, 1, "rt_b_f64_trunc", None]
-    } else if (hn == "f64<") {
-        vec![2, 2, "rt_b_f64_lt", None]
-    } else if (hn == "f64>") {
-        vec![2, 2, "rt_b_f64_gt", None]
-    } else if (hn == "f64=") {
-        vec![2, 2, "rt_b_f64_eq", None]
-    } else if (hn == "format-sexp") {
-        vec![1, 1, "rt_b_format_sexp", None]
-    } else if (hn == "ffi-ptr-add") {
-        vec![2, 2, "rt_ffi_ptr_add", "ffi"]
-    } else if (hn == "ffi-read-bytes") {
-        vec![2, 2, "rt_ffi_read_bytes", "ffi"]
-    } else if (hn == "ffi-write-bytes") {
-        vec![3, 3, "rt_ffi_write_bytes", "ffi"]
-    } else if (hn == "ffi-read-str") {
-        vec![2, 2, "rt_ffi_read_str", "ffi"]
-    } else if (hn == "ffi-read-cstr") {
-        vec![2, 2, "rt_ffi_read_cstr", "ffi"]
-    } else if (hn == "ffi-read-i64") {
-        vec![2, 2, "rt_ffi_read_i64", "ffi"]
-    } else if (hn == "ffi-read-i64-fx") {
-        vec![2, 2, "rt_ffi_read_i64_fx", "ffi"]
-    } else if (hn == "ffi-write-i64") {
-        vec![3, 3, "rt_ffi_write_i64", "ffi"]
-    } else if (hn == "ffi-read-i32") {
-        vec![2, 2, "rt_ffi_read_i32", "ffi"]
-    } else if (hn == "ffi-read-u32") {
-        vec![2, 2, "rt_ffi_read_u32", "ffi"]
-    } else if (hn == "ffi-write-i32") {
-        vec![3, 3, "rt_ffi_write_i32", "ffi"]
-    } else if (hn == "ffi-read-f64") {
-        vec![2, 2, "rt_ffi_read_f64", "ffi"]
-    } else if (hn == "ffi-write-f64") {
-        vec![3, 3, "rt_ffi_write_f64", "ffi"]
-    } else if (hn == "ffi-read-f32") {
-        vec![2, 2, "rt_ffi_read_f32", "ffi"]
-    } else if (hn == "ffi-write-f32") {
-        vec![3, 3, "rt_ffi_write_f32", "ffi"]
-    } else if (hn == "ffi-read-u32-be") {
-        vec![2, 2, "rt_ffi_read_u32_be", "ffi"]
-    } else if (hn == "ffi-write-u32-be") {
-        vec![3, 3, "rt_ffi_write_u32_be", "ffi"]
-    } else if (hn == "ffi-read-u64-be") {
-        vec![2, 2, "rt_ffi_read_u64_be", "ffi"]
-    } else if (hn == "ffi-write-u64-be") {
-        vec![3, 3, "rt_ffi_write_u64_be", "ffi"]
-    } else if (hn == "ffi-alloc-buf") {
-        vec![1, 1, "rt_ffi_alloc_buf", "ffi"]
-    } else if (hn == "ffi-free-buf") {
-        vec![2, 2, "rt_ffi_free_buf", "ffi"]
-    } else if (hn == "ffi-state-get") {
-        vec![0, 0, "rt_ffi_state_get", "ffi"]
-    } else if (hn == "ffi-state-set") {
-        vec![1, 1, "rt_ffi_state_set", "ffi"]
-    } else if (hn == "ffi-handle-new") {
-        vec![1, 1, "rt_ffi_handle_new", "ffi"]
-    } else if (hn == "ffi-handle-get") {
-        vec![1, 1, "rt_ffi_handle_get", "ffi"]
-    } else if (hn == "ffi-handle-set") {
-        vec![2, 2, "rt_ffi_handle_set", "ffi"]
-    } else if (hn == "ffi-handle-take") {
-        vec![1, 1, "rt_ffi_handle_take", "ffi"]
-    } else if (hn == "ffi-handle-put") {
-        vec![2, 2, "rt_ffi_handle_put", "ffi"]
-    } else if (hn == "ffi-handle-poison") {
-        vec![1, 1, "rt_ffi_handle_poison", "ffi"]
-    } else if (hn == "ffi-handle-free") {
-        vec![1, 1, "rt_ffi_handle_free", "ffi"]
-    } else if (hn == "ffi-handle-valid-p") {
-        vec![1, 1, "rt_ffi_handle_valid_p", "ffi"]
-    } else if (hn == "ffi-secret-alloc") {
-        vec![1, 1, "rt_ffi_secret_alloc", "ffi"]
-    } else if (hn == "ffi-zeroize!") {
-        vec![2, 2, "rt_ffi_zeroize", "ffi"]
-    } else if (hn == "ffi-read-u8") {
-        vec![2, 2, "rt_ffi_read_u8", "ffi"]
-    } else if (hn == "ffi-write-u8") {
-        vec![3, 3, "rt_ffi_write_u8", "ffi"]
-    } else if (hn == "ffi-memcpy") {
-        vec![3, 3, "rt_ffi_memcpy", "ffi"]
-    } else if (hn == "ffi-memset") {
-        vec![3, 3, "rt_ffi_memset", "ffi"]
-    } else if (hn == "ffi-find-json-special") {
-        vec![3, 3, "rt_ffi_find_json_special", "ffi"]
-    } else if (hn == "ffi-skip-json-ws") {
-        vec![3, 3, "rt_ffi_skip_json_ws", "ffi"]
-    } else if (hn == "ffi-span-eq") {
-        vec![3, 3, "rt_ffi_span_eq", "ffi"]
-    } else if (hn == "ffi-copy-at") {
-        vec![5, 5, "rt_ffi_copy_at", "ffi"]
-    } else if (hn == "ffi-scan-copy-json-str") {
-        vec![6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
-    } else if (hn == "ffi-parse-i64-to") {
-        vec![5, 5, "rt_ffi_parse_i64_to", "ffi"]
-    } else if (hn == "ffi-parse-f64-to") {
-        vec![5, 5, "rt_ffi_parse_f64_to", "ffi"]
-    } else if (hn == "ffi-memeq") {
-        vec![5, 5, "rt_ffi_memeq", "ffi"]
-    } else if (hn == "ffi-read-leb128-to") {
-        vec![5, 5, "rt_ffi_read_leb128_to", "ffi"]
-    } else if (hn == "ffi-read-zigzag-to") {
-        vec![5, 5, "rt_ffi_read_zigzag_to", "ffi"]
-    } else if (hn == "ffi-read-zigzag-array") {
-        vec![5, 5, "rt_ffi_read_zigzag_array", "ffi"]
-    } else if (hn == "ffi-write-leb128") {
-        vec![4, 4, "rt_ffi_write_leb128", "ffi"]
-    } else if (hn == "ffi-write-zigzag") {
-        vec![4, 4, "rt_ffi_write_zigzag", "ffi"]
-    } else if (hn == "ffi-write-i64-dec") {
-        vec![4, 4, "rt_ffi_write_i64_dec", "ffi"]
-    } else if (hn == "ffi-write-zigzag-from") {
-        vec![5, 5, "rt_ffi_write_zigzag_from", "ffi"]
-    } else if (hn == "ffi-write-zigzag-array") {
-        vec![5, 5, "rt_ffi_write_zigzag_array", "ffi"]
-    } else if (hn == "ffi-f64-dot-ptr") {
-        vec![3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
-    } else if (hn == "ffi-f64-dot-norm-ptr") {
-        vec![3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
-    } else if (hn == "ffi-read-f64-vec") {
-        vec![2, 2, "rt_ffi_read_f64_vec", "ffi"]
-    } else if (hn == "ffi-read-f64-vec-into!") {
-        vec![3, 3, "rt_ffi_read_f64_vec_into", "ffi"]
-    } else if (hn == "ffi-write-f64-vec") {
-        vec![3, 3, "rt_ffi_write_f64_vec", "ffi"]
-    } else if (hn == "ffi-read-i64-vec") {
-        vec![2, 2, "rt_ffi_read_i64_vec", "ffi"]
-    } else if (hn == "ffi-write-i64-vec") {
-        vec![3, 3, "rt_ffi_write_i64_vec", "ffi"]
-    } else if (hn == "ffi-read-i32-vec") {
-        vec![2, 2, "rt_ffi_read_i32_vec", "ffi"]
-    } else if (hn == "ffi-read-i32-vec-into!") {
-        vec![3, 3, "rt_ffi_read_i32_vec_into", "ffi"]
-    } else if (hn == "ffi-write-i32-vec") {
-        vec![3, 3, "rt_ffi_write_i32_vec", "ffi"]
-    } else if (hn == "ffi-read-bytes-into!") {
-        vec![3, 3, "rt_ffi_read_bytes_into", "ffi"]
-    } else if (hn == "ffi-crc32c") {
-        vec![2, 2, "rt_ffi_crc32c", "ffi"]
-    } else if (hn == "ffi-xxh64") {
-        vec![3, 3, "rt_ffi_xxh64", "ffi"]
-    } else if (hn == "ffi-find-byte") {
-        vec![4, 4, "rt_ffi_find_byte", "ffi"]
-    } else if (hn == "cli-args") {
-        vec![0, 0, "rt_b_cli_args", "io"]
-    } else if (hn == "append-file") {
-        vec![2, 2, "rt_b_append_file", "fs-rw"]
-    } else if (hn == "fd-open") {
-        vec![3, 3, "rt_b_fd_open", "fs-rw"]
-    } else if (hn == "fd-close") {
-        vec![1, 1, "rt_b_fd_close", "fs-rw"]
-    } else if (hn == "fd-size") {
-        vec![1, 1, "rt_b_fd_size", "fs-ro"]
-    } else if (hn == "fd-pread") {
-        vec![3, 3, "rt_b_fd_pread", "fs-ro"]
-    } else if (hn == "fd-pwrite") {
-        vec![3, 3, "rt_b_fd_pwrite", "fs-rw"]
-    } else if (hn == "fd-write-append") {
-        vec![2, 2, "rt_b_fd_write_append", "fs-rw"]
-    } else if (hn == "fd-pread-u8") {
-        vec![3, 3, "rt_b_fd_pread_u8", "fs-ro"]
-    } else if (hn == "fd-pwrite-u8") {
-        vec![5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
-    } else if (hn == "fd-pwrite-u8-slice") {
-        vec![5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
-    } else if (hn == "crc32c-u8-vec") {
-        vec![4, 4, "rt_b_crc32c_u8_vec", None]
-    } else if (hn == "crc32c-str") {
-        vec![4, 4, "rt_b_crc32c_str", None]
-    } else if (hn == "crc32-ieee-u8-vec") {
-        vec![4, 4, "rt_b_crc32_ieee_u8_vec", None]
-    } else if (hn == "crc32-ieee-str") {
-        vec![4, 4, "rt_b_crc32_ieee_str", None]
-    } else if (hn == "adler32-update") {
-        vec![4, 4, "rt_b_adler32_update", None]
-    } else if (hn == "adler32-combine") {
-        vec![3, 3, "rt_b_adler32_combine", None]
-    } else if (hn == "fd-fdatasync") {
-        vec![1, 1, "rt_b_fd_fdatasync", "fs-rw"]
-    } else if (hn == "fd-ftruncate") {
-        vec![2, 2, "rt_b_fd_ftruncate", "fs-rw"]
-    } else if (hn == "fd-fallocate") {
-        vec![3, 3, "rt_b_fd_fallocate", "fs-rw"]
-    } else if (hn == "fd-fallocate-keep-size") {
-        vec![3, 3, "rt_b_fd_fallocate_keep_size", "fs-rw"]
-    } else if (hn == "fd-fsync-dir") {
-        vec![1, 1, "rt_b_fd_fsync_dir", "fs-rw"]
-    } else if (hn == "fd-flock") {
-        vec![2, 2, "rt_b_fd_flock", "fs-rw"]
-    } else if (hn == "fd-mmap-ro") {
-        vec![3, 3, "rt_b_fd_mmap_ro", "fs-ro"]
-    } else if (hn == "fd-munmap") {
-        vec![1, 1, "rt_b_fd_munmap", "fs-ro"]
-    } else if (hn == "fd-mmap-len") {
-        vec![1, 1, "rt_b_fd_mmap_len", "fs-ro"]
-    } else if (hn == "fd-mmap-read-u8") {
-        vec![3, 3, "rt_b_fd_mmap_read_u8", "fs-ro"]
-    } else if (hn == "fd-mmap-read-i64") {
-        vec![2, 2, "rt_b_fd_mmap_read_i64", "fs-ro"]
-    } else if (hn == "fd-mmap-read-i64-vec") {
-        vec![3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"]
-    } else if (hn == "fd-mmap-read-f64-vec") {
-        vec![3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"]
-    } else if (hn == "fd-mmap-read-i32-vec") {
-        vec![3, 3, "rt_b_fd_mmap_read_i32_vec", "fs-ro"]
-    } else if (hn == "fd-mmap-read-f32-vec") {
-        vec![3, 3, "rt_b_fd_mmap_read_f32_vec", "fs-ro"]
-    } else if (hn == "bytes-crc32c") {
-        vec![3, 3, "rt_b_bytes_crc32c", None]
-    } else if (hn == "bytes-to-i64-vec") {
-        vec![3, 3, "rt_b_bytes_to_i64_vec", None]
-    } else if (hn == "bytes-to-f64-vec") {
-        vec![3, 3, "rt_b_bytes_to_f64_vec", None]
-    } else if (hn == "bytes-to-i32-vec") {
-        vec![3, 3, "rt_b_bytes_to_i32_vec", None]
-    } else if (hn == "bytes-to-f32-vec") {
-        vec![3, 3, "rt_b_bytes_to_f32_vec", None]
-    } else if (hn == "bytes-from-tvec") {
-        vec![3, 3, "rt_b_bytes_from_tvec", None]
-    } else if (hn == "i32-vec-filter-range") {
-        vec![5, 5, "rt_b_i32_vec_filter_range", None]
-    } else if (hn == "f64-vec-filter-sel") {
-        vec![5, 5, "rt_b_f64_vec_filter_sel", None]
-    } else if (hn == "i32-vec-hist") {
-        vec![4, 4, "rt_b_i32_vec_hist", None]
-    } else if (hn == "f64-vec-scatter-add") {
-        vec![5, 5, "rt_b_f64_vec_scatter_add", None]
-    } else if (hn == "i64-vec-radix-part8") {
-        vec![4, 4, "rt_b_i64_vec_radix_part8", None]
-    } else if (hn == "i32-vec-pack-cond") {
-        vec![7, 7, "rt_b_i32_vec_pack_cond", None]
-    } else if (hn == "i64-vec-count-distinct-sel") {
-        vec![2, 2, "rt_b_i64_vec_count_distinct_sel", None]
-    } else if (hn == "i64-vec-hash-sum") {
-        vec![4, 4, "rt_b_i64_vec_hash_sum", None]
-    } else if (hn == "f64-vec-mul-add1") {
-        vec![3, 3, "rt_b_f64_vec_mul_add1", None]
-    } else if (hn == "f64-vec-scatter-add2") {
-        vec![6, 6, "rt_b_f64_vec_scatter_add2", None]
-    } else if (hn == "i32-vec-filter-sel") {
-        vec![4, 4, "rt_b_i32_vec_filter_sel", None]
-    } else if (hn == "f64-vec-dot-sel") {
-        vec![3, 3, "rt_b_f64_vec_dot_sel", None]
-    } else if (hn == "i32-vec-mask-range") {
-        vec![5, 5, "rt_b_i32_vec_mask_range", None]
-    } else if (hn == "f64-vec-mask-filter") {
-        vec![6, 6, "rt_b_f64_vec_mask_filter", None]
-    } else if (hn == "f64-vec-mask-dot") {
-        vec![4, 4, "rt_b_f64_vec_mask_dot", None]
-    } else if (hn == "__xa_b_f64") {
-        vec![1, 1, "rt_b_f64", None]
-    } else if (hn == "__xa_slice_chk") {
-        vec![3, 3, "rt_slice_chk", None]
-    } else if (hn == "__xa_str_range_to_str") {
-        vec![3, 3, "rt_str_range_to_str", None]
-    } else if (hn == "__xa_str_range_to_sym") {
-        vec![3, 3, "rt_str_range_to_sym", None]
-    } else if (hn == "__xa_map_get_str_range") {
-        vec![4, 4, "rt_map_get_str_range", None]
-    } else if (hn == "__xa_str_range_eq") {
-        vec![4, 4, "rt_str_range_eq", None]
+pub fn xa_bi_stem_u(s: String, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        string_join(reverse(acc), "")
     } else {
+        let c = al_at(s, i);
+        if ((c == 45) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 62)) {
+            xa_bi_stem_u(s, al_wrap((i + 2)), n, cons("_to_", acc))
+        } else if (c == 45) {
+            xa_bi_stem_u(s, al_wrap((i + 1)), n, cons("_", acc))
+        } else if (c == 33) {
+            xa_bi_stem_u(s, al_wrap((i + 1)), n, acc)
+        } else if (c == 63) {
+            xa_bi_stem_u(s, al_wrap((i + 1)), n, cons("_p", acc))
+        } else {
+            xa_bi_stem_u(s, al_wrap((i + 1)), n, cons((&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        }
+    }
+}
+
+pub fn xa_bi_parse_int(s: String, i: i64, end: i64, acc: i64, neg: i64) -> i64 {
+    if (i >= end) {
+        if (neg == 1) {
+            al_wrap((0 - acc))
+        } else {
+            acc
+        }
+    } else if (al_at(s, i) == 45) {
+        xa_bi_parse_int(s, al_wrap((i + 1)), end, acc, 1)
+    } else {
+        xa_bi_parse_int(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), neg)
+    }
+}
+
+/// Table-driven AIR-L runtime builtin lookup (includes "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="
+/// "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr" "ffi-handle-new" "ffi-handle-get" "ffi-handle-set"
+/// "ffi-handle-take" "ffi-handle-put" "ffi-handle-poison" "ffi-handle-free" "ffi-handle-valid-p").
+pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
+    if ((!stringp(hn)) ||
+        (hn.len() == 0) ||
+        (string_find(hn, " ", 0) >= 0) ||
+        (string_find(hn, ":", 0) >= 0)) {
         al_or(xa_air_l_rt_builtin_eb(hn), || xa_air_l_w13_fp_builtin(hn))
+    } else {
+        let tbl = " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: ";
+        let pat = concat(" ", concat(hn, ":"));
+        let pos = string_find(tbl, pat, 0);
+        if (pos < 0) {
+            al_or(xa_air_l_rt_builtin_eb(hn), || xa_air_l_w13_fp_builtin(hn))
+        } else {
+            let p0 = al_wrap((pos + pat.len()));
+            let sp = string_find(tbl, " ", p0);
+            let c1 = string_find(tbl, ":", p0);
+            if ((c1 < 0) || (c1 > sp)) {
+                let ar = xa_bi_parse_int(tbl, p0, sp, 0, 0);
+                vec![ar, ar, concat("rt_b_", xa_bi_stem_u(hn, 0, hn.len(), None)), None]
+            } else {
+                let lo = xa_bi_parse_int(tbl, p0, c1, 0, 0);
+                let p1 = al_wrap((c1 + 1));
+                let c2 = string_find(tbl, ":", p1);
+                if ((c2 < 0) || (c2 > sp)) {
+                    vec![lo, lo, concat("rt_ffi_", xa_bi_stem_u(hn, 4, hn.len(), None)), "ffi"]
+                } else {
+                    let hi = xa_bi_parse_int(tbl, p1, c2, 0, 0);
+                    let p2 = al_wrap((c2 + 1));
+                    let c3 = string_find(tbl, ":", p2);
+                    let rt0 = (&tbl[p2..c3] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    let tg0 = (&tbl[al_wrap((c3 + 1))..sp] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    let is_ffi = if (tg0 == "ffi") {
+                        (if (hn.len() >= 4) { string_eq_at(hn, 0, "ffi-") } else { None })
+                    } else {
+                        None
+                    };
+                    let rt = (if (rt0.len() > 0) { rt0 } else { (if al_truthy(&(is_ffi)) { concat("rt_ffi_", xa_bi_stem_u(hn, 4, hn.len(), None)) } else { concat("rt_b_", xa_bi_stem_u(hn, 0, hn.len(), None)) }) });
+                    vec![lo, hi, rt, (if (tg0.len() == 0) { None } else { tg0 })]
+                }
+            }
+        }
     }
 }
 
