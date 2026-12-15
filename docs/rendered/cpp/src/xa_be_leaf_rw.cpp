@@ -2797,20 +2797,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto pbn = al_nth(int64_t{0}, al_head(rs));
     const auto as = al_nth(int64_t{2}, al_head(rs));
     const auto r1 = xa_be_leaf_rw_r10s_subst(ref, ps, as);
-    const auto r2 = xa_be_leaf_rw_r10s_drop(r1, pbn, bn, al_fx_sub(xa_list_len(ps), int64_t{1}));
-    return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, al_list(al_sym("r10s"), bn)));
+    const auto r2 = al_if(al_eq(r1, al_sym("fail")), [&]() { return al_sym("fail"); }, [&]() { return xa_be_leaf_rw_r10s_drop(r1, pbn, bn, al_fx_sub(xa_list_len(ps), int64_t{1})); });
+    if (al_eq(r2, al_sym("fail"))) {
+      return al_sym("fail");
+    } else {
+      return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, al_list(al_sym("r10s"), bn)));
+    }
   }
 }
 
+/// Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+/// as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+/// a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+/// different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+/// `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 [[nodiscard]] AlVal xa_be_leaf_rw_r10s_subst(auto ref, auto ps, auto as) {
   if (al_is_null(ps) || al_is_null(as)) {
     return ref;
   } else {
-    return xa_be_leaf_rw_r10s_subst(
-      xa_be_leaf_rw_subst(ref, xa_air_v_param_name(al_head(ps)), al_head(as)),
-      al_tail(ps),
-      al_tail(as)
-    );
+    const auto pn = xa_air_v_param_name(al_head(ps));
+    const auto an = xa_be_leaf_rw_vname(al_head(as));
+    const auto rp = al_if(al_is_map(al_get(ref, "rp")), [&]() { return al_get(ref, "rp"); }, [&]() { return AlMap{}; });
+    const auto vb = al_if(al_is_null(al_get(ref, "vb")), [&]() { return AlMap{}; }, [&]() { return al_get(ref, "vb"); });
+    const auto prp = al_if(al_has(rp, pn), [&]() { return al_get(rp, pn); }, [&]() { return nullptr; });
+    const auto arp = al_if((al_truthy(an) && al_has(rp, an)), [&]() { return al_get(rp, an); }, [&]() { return nullptr; });
+    if ((al_truthy(prp) && al_is_null(an)) ||
+      (al_truthy(prp) && al_truthy(arp) && (!(al_eq(prp, arp))))) {
+      return al_sym("fail");
+    } else {
+      const auto r1 = xa_be_leaf_rw_subst(ref, pn, al_head(as));
+      const auto m1 = al_if(al_truthy(prp), [&]() { return al_del(al_if(al_is_null(arp), [&]() { return al_put(rp, an, prp); }, [&]() { return rp; }), pn); }, [&]() { return rp; });
+      const auto r2 = al_put(r1, "rp", m1);
+      const auto r3 = al_if((al_truthy(an) && al_has(vb, pn)), [&]() { return al_put(r2, "vb", al_put(vb, an, true)); }, [&]() { return r2; });
+      return xa_be_leaf_rw_r10s_subst(r3, al_tail(ps), al_tail(as));
+    }
   }
 }
 
@@ -3054,7 +3074,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_sym("fail");
     } else {
       const auto r1 = xa_be_leaf_rw_subst(ref, pnm, al_head(jargs));
-      const auto r2 = al_if((al_truthy(prp) && al_is_null(arp)), [&]() { return al_put(r1, "rp", al_put(al_get(r1, "rp"), anm, prp)); }, [&]() { return r1; });
+      const auto r2 = al_if(al_truthy(prp), [&]() { return al_put(r1, "rp", al_del(al_put(al_get(r1, "rp"), anm, prp), pnm)); }, [&]() { return r1; });
       const auto r3 = al_if(al_has(vb, pnm), [&]() { return al_put(r2, "vb", al_put(vb, anm, true)); }, [&]() { return r2; });
       return xa_be_leaf_rw_r10m_subst(r3, al_tail(tps), al_tail(jargs));
     }

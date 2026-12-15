@@ -186,3 +186,22 @@
          (res (if a a b)))
     (if res 1 0)))
 (export-c "w4e_r7b_sib_false" w4e-r7b-sib-false ((x int)) -> i64 :on-error -77)
+
+;; 11. R3 under C `-> u64`: each arm returns the low 64 bits (`u64`) of a parameter or of a signed 8-byte read, so the
+;; read needs no range check after the load and the export is Tier 1 (the R4 join keeps its own unsigned provenance).
+(def w4e-u64-rd-phi ((p int) (k int)) -> int (!ffi) (if (= p 0) (u64 k) (u64 (ffi-read-i64 p 0))))
+(export-c "w4e_u64_rd_phi" w4e-u64-rd-phi ((p c-ptr) (k u64)) -> u64)
+
+;; 12. The low 64 bits of a signed read returned directly as C `u64`: Tier 2 (only the null-pointer check bails).
+(def w4e-u64-rd ((p int)) -> int (!ffi) (u64 (ffi-read-i64 p 0)))
+(export-c "w4e_u64_rd" w4e-u64-rd ((p c-ptr)) -> u64)
+
+;; 13. Negative pin: the signed read itself returned as C `u64` errors on a negative value, which needs a range check
+;; after the load; a load is NON_PRE, so the bailout is illegal there and the export stays Tier 0.
+(def w4e-u64-rd-neg ((p int) (k int)) -> int (!ffi) (if (> p 0) (ffi-read-i64 p 0) k))
+(export-c "w4e_u64_rd_neg" w4e-u64-rd-neg ((p c-ptr) (k u64)) -> u64)
+
+;; 13b. Negative pin: `u64->i64` turns the low 64 bits back into the signed value (an `rt_w1d_i64_to_val` box), so the
+;; C `u64` return again errors on a negative read and the export stays Tier 0.
+(def w4e-u64-rd-s ((p int)) -> int (!ffi) (if (= p 0) 0 (u64->i64 (u64 (ffi-read-i64 p 0)))))
+(export-c "w4e_u64_rd_s" w4e-u64-rd-s ((p c-ptr)) -> u64)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1060,7 +1060,9 @@ func xaBeLeafRwR3(ref any, jn any) any {
 			w := nth(4, m)
 			r0 := xaBeLeafRwR3eqApplyAll(ref1, nth(3, cl), w)
 			r1 := xaBeLeafRwFoldGuards(r0, nth(0, cl))
-			r2 := xaBeLeafRwCollapseQ(r1, r, xaBeLeafRwDiamondHeads(r1, r, alGet(r1, "order"), nil, nil))
+			kp := xaBeLeafRwR3KeepP(nth(3, m), alGet(r1, "cret"))
+			r2k := func() any { if alTruthy(kp) { return xaBeLeafRwCollapseQKeep(r1, r, xaBeLeafRwDiamondHeads(r1, r, alGet(r1, "order"), nil, nil), nil) }; return alCons(xaBeLeafRwCollapseQ(r1, r, xaBeLeafRwDiamondHeads(r1, r, alGet(r1, "order"), nil, nil)), nil) }()
+			r2 := alHead(r2k)
 			sw := xaAppendFast(xaBeLeafRwTagEqs(ref1, nth(2, cl), nil), xaAppendFast(nth(2, cl), nth(1, cl)))
 			r3 := func() any { if alEq(r2, alSym("fail")) { return alSym("fail") }; return xaBeLeafRwSweep(xaBeLeafRwR3Apply(r2, jn, m, r, w), sw) }()
 			if (alEq(r3, alSym("fail")) ||
@@ -1070,14 +1072,56 @@ func xaBeLeafRwR3(ref any, jn any) any {
 				return xaBeLeafRwDirty(
 					xaBeLeafRwLog(
 						alPut(xaBeLeafRwRetypeAll(r3, xaBeLeafRwListRm(pset, r), "i64"), "rp", xaBeLeafRwRpAll(
-							alGet(r3, "rp"),
-							alCons(w, xaBeLeafRwListRm(pset, r)),
-							func() any { if alTruthy(signedP) { return alSym("signed") }; return alSym("unsigned") }(),
+							xaBeLeafRwRpAll(
+								alGet(r3, "rp"),
+								alCons(w, xaBeLeafRwListRm(pset, r)),
+								func() any { if alTruthy(signedP) { return alSym("signed") }; return alSym("unsigned") }(),
+							),
+							alTail(r2k),
+							alSym("unsigned"),
 						)),
 						[]any{alSym("r3"), jn, nth(3, m)},
 					),
 				)
 			}
+		}
+	}
+}
+
+// True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
+func xaBeLeafRwR3KeepP(rsym any, cret any) any {
+	return (alEqual(rsym, "rt_ffi_read_i64") && alEqual(cret, "u64"))
+}
+
+// R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+// the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+// result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+// `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+// `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+func xaBeLeafRwCollapseQKeep(ref any, q any, heads any, acc any) any {
+	if (heads == nil) {
+		return alCons(ref, acc)
+	} else {
+		m := xaBeLeafRwR4Match(ref, alHead(heads), q)
+		if ((m == nil) || alEqual(nth(2, m), alHead(alGet(ref, "order")))) {
+			return alCons(alSym("fail"), nil)
+		} else {
+			hn := alHead(heads)
+			jn := nth(2, m)
+			pn := alHead(alHead(xaBeLeafRbParams(xaBeLeafRwBlk(ref, jn))))
+			r1 := xaBeLeafRwRetypeParam(ref, pn, "i64")
+			r2 := xaBeLeafRwSetTerm(
+				r1,
+				hn,
+				xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), jn, []any{[]any{alSym("var"), q}}}}, nil, nil),
+			)
+			r3 := xaBeLeafRwRmBlks(r2, []any{nth(0, m), nth(1, m)})
+			return xaBeLeafRwCollapseQKeep(
+				xaBeLeafRwLog(r3, []any{alSym("r4k"), hn, jn}),
+				q,
+				alTail(heads),
+				alCons(pn, acc),
+			)
 		}
 	}
 }

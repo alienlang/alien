@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -440,6 +440,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_rw_r3eq_all_ns(auto ref, auto ns, auto r, auto w, auto signed_p, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_rw_r3eq_at_anyw_p(auto ref, auto hn, auto r, auto cbn, auto signed_p);
 [[nodiscard]] AlVal xa_be_leaf_rw_r3eq_tags(auto eqs, auto acc);
+[[nodiscard]] AlVal xa_be_leaf_rw_r3_keep_p(auto rsym, auto cret);
+[[nodiscard]] AlVal xa_be_leaf_rw_collapse_q_keep(auto ref, auto q, auto heads, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_rw_rp_all(auto m, auto ns, auto v);
 [[nodiscard]] AlVal xa_be_leaf_rw_fold_guards(auto ref, auto gs);
 [[nodiscard]] AlVal xa_be_leaf_rw_r3_apply(auto ref, auto jn, auto m, auto r, auto w);
@@ -1595,11 +1597,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto w = al_nth(int64_t{4}, m);
       const auto r0 = xa_be_leaf_rw_r3eq_apply_all(ref1, al_nth(int64_t{3}, cl), w);
       const auto r1 = xa_be_leaf_rw_fold_guards(r0, al_nth(int64_t{0}, cl));
-      const auto r2 = xa_be_leaf_rw_collapse_q(
-        r1,
-        r,
-        xa_be_leaf_rw_diamond_heads(r1, r, al_get(r1, "order"), nullptr, nullptr)
-      );
+      const auto kp = xa_be_leaf_rw_r3_keep_p(al_nth(int64_t{3}, m), al_get(r1, "cret"));
+      const auto r2k = [&]() -> AlVal {
+        if (al_truthy(kp)) {
+          return xa_be_leaf_rw_collapse_q_keep(
+            r1,
+            r,
+            xa_be_leaf_rw_diamond_heads(r1, r, al_get(r1, "order"), nullptr, nullptr),
+            nullptr
+          );
+        } else {
+          return al_cons(xa_be_leaf_rw_collapse_q(
+            r1,
+            r,
+            xa_be_leaf_rw_diamond_heads(r1, r, al_get(r1, "order"), nullptr, nullptr)
+          ), nullptr);
+        }
+      }();
+      const auto r2 = al_head(r2k);
       const auto sw = xa_append_fast(
         xa_be_leaf_rw_tag_eqs(ref1, al_nth(int64_t{2}, cl), nullptr),
         xa_append_fast(al_nth(int64_t{2}, cl), al_nth(int64_t{1}, cl))
@@ -1612,14 +1627,61 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return xa_be_leaf_rw_dirty(
           xa_be_leaf_rw_log(
             al_put(xa_be_leaf_rw_retype_all(r3, xa_be_leaf_rw_list_rm(pset, r), "i64"), "rp", xa_be_leaf_rw_rp_all(
-              al_get(r3, "rp"),
-              al_cons(w, xa_be_leaf_rw_list_rm(pset, r)),
-              (al_truthy(signed_p) ? al_sym("signed") : al_sym("unsigned"))
+              xa_be_leaf_rw_rp_all(
+                al_get(r3, "rp"),
+                al_cons(w, xa_be_leaf_rw_list_rm(pset, r)),
+                (al_truthy(signed_p) ? al_sym("signed") : al_sym("unsigned"))
+              ),
+              al_tail(r2k),
+              al_sym("unsigned")
             )),
             al_list(al_sym("r3"), jn, al_nth(int64_t{3}, m))
           )
         );
       }
+    }
+  }
+}
+
+/// True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
+[[nodiscard]] AlVal xa_be_leaf_rw_r3_keep_p(auto rsym, auto cret) {
+  return (al_equal(rsym, "rt_ffi_read_i64") && al_equal(cret, "u64"));
+}
+
+/// R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+/// the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+/// result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+/// `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+/// `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+[[nodiscard]] AlVal xa_be_leaf_rw_collapse_q_keep(auto ref, auto q, auto heads, auto acc) {
+  if (al_is_null(heads)) {
+    return al_cons(ref, acc);
+  } else {
+    const auto m = xa_be_leaf_rw_r4_match(ref, al_head(heads), q);
+    if (al_is_null(m) || al_equal(al_nth(int64_t{2}, m), al_head(al_get(ref, "order")))) {
+      return al_cons(al_sym("fail"), nullptr);
+    } else {
+      const auto hn = al_head(heads);
+      const auto jn = al_nth(int64_t{2}, m);
+      const auto pn = al_head(al_head(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(ref, jn))));
+      const auto r1 = xa_be_leaf_rw_retype_param(ref, pn, "i64");
+      const auto r2 = xa_be_leaf_rw_set_term(
+        r1,
+        hn,
+        xa_air_mk_term(
+          "jump",
+          al_list(al_list(al_sym("blk-ref"), jn, al_list(al_list(al_sym("var"), q)))),
+          nullptr,
+          nullptr
+        )
+      );
+      const auto r3 = xa_be_leaf_rw_rm_blks(r2, al_list(al_nth(int64_t{0}, m), al_nth(int64_t{1}, m)));
+      return xa_be_leaf_rw_collapse_q_keep(
+        xa_be_leaf_rw_log(r3, al_list(al_sym("r4k"), hn, jn)),
+        q,
+        al_tail(heads),
+        al_cons(pn, acc)
+      );
     }
   }
 }

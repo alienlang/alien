@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -931,7 +931,16 @@ pub fn xa_be_leaf_rw_r3(ref_: Val, jn: Val) -> Val {
             let w = nth(4, m);
             let r0 = xa_be_leaf_rw_r3eq_apply_all(ref1, nth(3, cl), w);
             let r1 = xa_be_leaf_rw_fold_guards(r0, nth(0, cl));
-            let r2 = xa_be_leaf_rw_collapse_q(r1, r, xa_be_leaf_rw_diamond_heads(r1, r, r1.get("order"), None, None));
+            let kp = xa_be_leaf_rw_r3_keep_p(nth(3, m), r1.get("cret"));
+            let r2k = if al_truthy(&(kp)) {
+                xa_be_leaf_rw_collapse_q_keep(r1, r, xa_be_leaf_rw_diamond_heads(r1, r, r1.get("order"), None, None), None)
+            } else {
+                cons(
+                    xa_be_leaf_rw_collapse_q(r1, r, xa_be_leaf_rw_diamond_heads(r1, r, r1.get("order"), None, None)),
+                    None
+                )
+            };
+            let r2 = head(r2k);
             let sw = xa_append_fast(
                 xa_be_leaf_rw_tag_eqs(ref1, nth(2, cl), None),
                 xa_append_fast(nth(2, cl), nth(1, cl))
@@ -947,11 +956,44 @@ pub fn xa_be_leaf_rw_r3(ref_: Val, jn: Val) -> Val {
             } else {
                 xa_be_leaf_rw_dirty(
                     xa_be_leaf_rw_log(
-                        map_put(xa_be_leaf_rw_retype_all(r3, xa_be_leaf_rw_list_rm(pset, r), "i64"), "rp", xa_be_leaf_rw_rp_all(r3.get("rp"), cons(w, xa_be_leaf_rw_list_rm(pset, r)), (if al_truthy(&(signed_p)) { sym("signed") } else { sym("unsigned") }))),
+                        map_put(xa_be_leaf_rw_retype_all(r3, xa_be_leaf_rw_list_rm(pset, r), "i64"), "rp", xa_be_leaf_rw_rp_all(xa_be_leaf_rw_rp_all(r3.get("rp"), cons(w, xa_be_leaf_rw_list_rm(pset, r)), (if al_truthy(&(signed_p)) { sym("signed") } else { sym("unsigned") })), tail(r2k), sym("unsigned"))),
                         vec![sym("r3"), jn, nth(3, m)]
                     )
                 )
             }
+        }
+    }
+}
+
+/// True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
+pub fn xa_be_leaf_rw_r3_keep_p(rsym: Val, cret: Val) -> Val {
+    ((rsym == "rt_ffi_read_i64") && (cret == "u64"))
+}
+
+/// R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+/// the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+/// result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+/// `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+/// `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+pub fn xa_be_leaf_rw_collapse_q_keep(ref_: Val, q: Val, heads: Val, acc: Val) -> Val {
+    if heads.is_none() {
+        cons(ref_, acc)
+    } else {
+        let m = xa_be_leaf_rw_r4_match(ref_, head(heads), q);
+        if (m.is_none() || (nth(2, m) == head(ref_.get("order")))) {
+            cons(sym("fail"), None)
+        } else {
+            let hn = head(heads);
+            let jn = nth(2, m);
+            let pn = head(head(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(ref_, jn))));
+            let r1 = xa_be_leaf_rw_retype_param(ref_, pn, "i64");
+            let r2 = xa_be_leaf_rw_set_term(
+                r1,
+                hn,
+                xa_air_mk_term("jump", vec![vec![sym("blk-ref"), jn, vec![vec![sym("var"), q]]]], None, None)
+            );
+            let r3 = xa_be_leaf_rw_rm_blks(r2, vec![nth(0, m), nth(1, m)]);
+            xa_be_leaf_rw_collapse_q_keep(xa_be_leaf_rw_log(r3, vec![sym("r4k"), hn, jn]), q, tail(heads), cons(pn, acc))
         }
     }
 }
