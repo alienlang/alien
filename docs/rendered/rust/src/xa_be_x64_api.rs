@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3719,19 +3719,46 @@ pub fn xa_be_x64_pp_hoist_bt_mask_ex(ir: Val, no_mv_ret_p: Val, reloc_ok_p: Val)
         }
     };
     let ir_dm0 = xa_be_x64_pp_demote_movsxd_rx32_ex(head(hbm), no_mv_ret_p, tail(hbm));
-    let sld_r = if al_eq(reloc_ok_p, sym("o2")) {
-        xa_be_x64_pp_sink_ld32_cmp_ex(ir_dm0, no_mv_ret_p, tail(hbm))
+    let es32_r = if al_eq(reloc_ok_p, sym("o2")) {
+        xa_be_x64_pp_elim_sext32(
+            ir_dm0,
+            no_mv_ret_p,
+            (if al_eq(ir_dm0, head(hbm)) { tail(hbm) } else { None })
+        )
     } else {
         cons(ir_dm0, tail(hbm))
     };
+    let ir_es = head(es32_r);
+    let sld_r = if al_eq(reloc_ok_p, sym("o2")) {
+        xa_be_x64_pp_sink_ld32_cmp_ex(
+            ir_es,
+            no_mv_ret_p,
+            (if al_eq(ir_es, ir_dm0) { tail(es32_r) } else { None })
+        )
+    } else {
+        cons(ir_es, tail(es32_r))
+    };
     let ir_sld = head(sld_r);
-    let ir_lc = if al_eq(reloc_ok_p, sym("o2")) {
-        xa_be_x64_pp_lc_stlf(ir_sld, no_mv_ret_p, (if al_eq(ir_sld, ir_dm0) { tail(sld_r) } else { None }))
+    let ir_lf = if al_eq(reloc_ok_p, sym("o2")) {
+        xa_be_x64_pp_lc_fma(ir_sld, no_mv_ret_p, (if al_eq(ir_sld, ir_es) { tail(sld_r) } else { None }))
     } else {
         ir_sld
     };
+    let ir_lc = if al_eq(reloc_ok_p, sym("o2")) {
+        xa_be_x64_pp_lc_stlf(
+            ir_lf,
+            no_mv_ret_p,
+            (if (al_eq(ir_lf, ir_sld) && al_eq(ir_sld, ir_es)) { tail(sld_r) } else { None })
+        )
+    } else {
+        ir_lf
+    };
     let ir_dm1 = if al_truthy(&(reloc_ok_p)) {
-        xa_be_x64_pp_cmov_stlf_fwd(ir_lc, no_mv_ret_p, (if (al_eq(ir_lc, ir_sld) && al_eq(ir_sld, ir_dm0)) { tail(hbm) } else { None }))
+        xa_be_x64_pp_cmov_stlf_fwd(ir_lc, no_mv_ret_p, if (al_eq(ir_lc, ir_lf) && al_eq(ir_lf, ir_sld) && al_eq(ir_sld, ir_es) && al_eq(ir_es, head(hbm))) {
+            tail(hbm)
+        } else {
+            None
+        })
     } else {
         ir_lc
     };
@@ -5858,5 +5885,217 @@ pub fn xa_be_x64_pp_align_back_loops_ex(ir: Val, align64_p: Val) -> Val {
 
 pub fn xa_be_x64_pp_align_back_loops(ir: Val) -> Val {
     xa_be_x64_pp_align_back_loops_ex(ir, None)
+}
+
+/// Build one fast-loop lane (`step = 0` or `1`) using cached `(ki1 kv1 ki2 kv2)` and scratch `(breg rsrc rdst rv)`.
+/// When `hmw-p` is true, copies `rdst -> rv` before shifting so `rdst` stays unshifted and bit-identical to original.
+// local
+fn xa_be_x64_lcf_lane(step: i64, hmw_p: bool, pfx0_f: Val, p1_hd: Val, p1_tl: Val, pfx2: Val, a: i64, breg: i64, off1: i64, off2: i64, lim: i64, shk: i64, disp: i64, rsrc: i64, rdst: i64, rv: i64, ki1: i64, kv1: i64, ki2: i64, kv2: i64, bail: Val) -> Val {
+    let s0 = xa_be_x64_lcf_rw_pfx(pfx0_f, true, step, bail, None);
+    let s1 = xa_be_x64_lcf_rw_pfx(p1_hd, None, 0, bail, None);
+    let chk = vec![
+        vec![120, rsrc, a, breg, off1],
+        vec![22, rsrc, ki1],
+        vec![5, "ne", bail],
+        vec![120, rsrc, a, breg, off2],
+        vec![22, rsrc, ki2],
+        vec![5, "ne", bail]
+    ];
+    let s2 = xa_be_x64_lcf_rw_pfx(pfx2, None, 0, bail, None);
+    let __th_1 = if al_truthy(&(hmw_p)) {
+        vec![vec![1, rv, rdst], vec![34, rv, shk], vec![43, a, rv, rsrc, disp]]
+    } else {
+        vec![vec![34, rdst, shk], vec![43, a, rdst, rsrc, disp]]
+    };
+    let __th_2 = xa_append_fast(
+        vec![
+            vec![22, rsrc, lim],
+            vec![5, "ae", bail],
+            vec![22, rdst, lim],
+            vec![5, "ae", bail],
+            vec![22, rdst, ki1],
+            vec![5, "e", bail],
+            vec![22, rdst, ki2],
+            vec![5, "e", bail],
+            vec![34, rsrc, shk],
+            vec![120, rv, a, rsrc, disp],
+            vec![37, rv, kv1],
+            vec![23, rv, kv2],
+            vec![145, 32, rsrc, rv],
+            vec![22, rsrc, rv],
+            vec![5, "ne", bail]
+        ],
+        __th_1
+    );
+    let __th_3 = xa_append_fast(s2, __th_2);
+    let __th_4 = xa_append_fast(p1_tl, __th_3);
+    let __th_5 = xa_append_fast(chk, __th_4);
+    let __th_6 = xa_append_fast(s1, __th_5);
+    xa_append_fast(s0, __th_6)
+}
+
+/// Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
+pub fn xa_be_x64_lcf_rw_fn(xs: Val, tail_inc: Val, thr_p: bool, iv: i64, end: i64, cc: String, ex_l: Val, seed_l: Val, acc: Val, stubs: Val) -> Val {
+    if xs.is_none() {
+        xa_rev_prepend(acc, stubs)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_eq(xs, tail_inc) {
+            let inc = nth(0, xs);
+            let rest = (if al_truthy(&(thr_p)) { tail(tail(xs)) } else { tail(tail(tail(tail(xs)))) });
+            xa_be_x64_lcf_rw_fn(rest, None, thr_p, iv, end, cc, ex_l, seed_l, cons(vec![7, ex_l], cons(vec![5, cc, seed_l], cons(vec![22, iv, end], cons(inc, acc)))), stubs)
+        } else if (op == 6) {
+            xa_be_x64_lcf_rw_fn(tail(xs), tail_inc, thr_p, iv, end, cc, ex_l, seed_l, cons(vec![5, nth(1, ins), nth(2, ins)], acc), stubs)
+        } else if (op == 8) {
+            xa_be_x64_lcf_rw_fn(tail(xs), tail_inc, thr_p, iv, end, cc, ex_l, seed_l, cons(vec![7, nth(1, ins)], acc), stubs)
+        } else {
+            xa_be_x64_lcf_rw_fn(tail(xs), tail_inc, thr_p, iv, end, cc, ex_l, seed_l, cons(ins, acc), stubs)
+        }
+    }
+}
+
+/// Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root).
+pub fn xa_be_x64_lcf_build_stubs(hit: Val, lp: String) -> Val {
+    let hdr = nth(0, hit);
+    let pfx0 = nth(1, hit);
+    let cc0 = nth(2, hit);
+    let p1_hd = nth(3, hit);
+    let p1_tl = nth(4, hit);
+    let pfx2 = nth(5, hit);
+    let a = nth(6, hit);
+    let breg = nth(7, hit);
+    let off1 = nth(8, hit);
+    let off2 = nth(9, hit);
+    let lim = nth(10, hit);
+    let shk = nth(11, hit);
+    let disp = nth(12, hit);
+    let rsrc = nth(13, hit);
+    let rdst = nth(14, hit);
+    let rv = nth(15, hit);
+    let iv = nth(16, hit);
+    let end = nth(17, hit);
+    let cc = nth(18, hit);
+    let ex_l = nth(19, hit);
+    let ks = nth(21, hit);
+    let ki1 = nth(0, ks);
+    let kv1 = nth(1, ks);
+    let ki2 = nth(2, ks);
+    let kv2 = nth(3, ks);
+    let zm = nth(23, hit);
+    let zgc = {
+        let z0 = (if (!((zm & 32768) == 0)) { vec![vec![27, 15, 15]] } else { None });
+        let z1 = (if (!((zm & 16384) == 0)) { cons(vec![27, 14, 14], z0) } else { z0 });
+        if (!((zm & 8) == 0)) {
+            cons(vec![27, 3, 3], z1)
+        } else {
+            z1
+        }
+    };
+    let hmw_p = nth(24, hit);
+    let seed_l = concat(lp, "seed");
+    let lp_l = concat(lp, "lp");
+    let rem_l = concat(lp, "rem");
+    let ovf_l = concat(lp, "ovf");
+    let b0_l = concat(lp, "b0");
+    let b1_l = concat(lp, "b1");
+    let bs_l = concat(lp, "bs");
+    let inv_cc = (if (cc == "l") { "ge" } else { "ae" });
+    let rev0 = reverse(pfx0);
+    let p0_last = head(rev0);
+    let drop_c1 = (
+        (cc0 == "ne") &&
+        (
+            (head(p0_last) == 10) &&
+            (
+                pairp(p1_hd) &&
+                (
+                    pairp(tail(p1_hd)) &&
+                    (
+                        (head(head(p1_hd)) == 10) &&
+                        (
+                            (nth(1, head(p1_hd)) == nth(1, p0_last)) &&
+                            (
+                                (!(nth(2, head(p1_hd)) == nth(2, p0_last))) &&
+                                (
+                                    ((head(head(tail(p1_hd))) == 5) || (head(head(tail(p1_hd))) == 6)) &&
+                                    (nth(1, head(tail(p1_hd))) == "ne")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    let pfx0_f = if al_truthy(&(drop_c1)) {
+        reverse(tail(rev0))
+    } else {
+        xa_append_fast(pfx0, vec![vec![5, xa_be_x64_lcf_inv_cc(cc0), bs_l]])
+    };
+    let seed_seq = xa_append_fast(
+        vec![vec![0, seed_l]],
+        xa_append_fast(
+            xa_be_x64_lcf_rw_pfx(pfx0_f, true, 0, bs_l, None),
+            xa_append_fast(
+                xa_be_x64_lcf_rw_pfx(p1_hd, None, 0, bs_l, None),
+                vec![
+                    vec![120, ki1, a, breg, off1],
+                    vec![22, ki1, lim],
+                    vec![5, "ae", bs_l],
+                    vec![1, rsrc, ki1],
+                    vec![34, rsrc, shk],
+                    vec![120, kv1, a, rsrc, disp],
+                    vec![14, rsrc, kv1, 268435456],
+                    vec![10, rsrc, 536870912],
+                    vec![5, "ae", bs_l],
+                    vec![120, ki2, a, breg, off2],
+                    vec![22, ki2, lim],
+                    vec![5, "ae", bs_l],
+                    vec![1, rsrc, ki2],
+                    vec![34, rsrc, shk],
+                    vec![120, kv2, a, rsrc, disp],
+                    vec![11, end, -1],
+                    vec![5, "o", ovf_l],
+                    vec![22, iv, end],
+                    vec![5, inv_cc, rem_l]
+                ]
+            )
+        )
+    );
+    let lane0 = xa_be_x64_lcf_lane(0, hmw_p, pfx0_f, p1_hd, p1_tl, pfx2, a, breg, off1, off2, lim, shk, disp, rsrc, rdst, rv, ki1, kv1, ki2, kv2, b0_l);
+    let lane1 = xa_be_x64_lcf_lane(1, hmw_p, pfx0_f, p1_hd, p1_tl, pfx2, a, breg, off1, off2, lim, shk, disp, rsrc, rdst, rv, ki1, kv1, ki2, kv2, b1_l);
+    let tail_seq = xa_append_fast(
+        vec![vec![11, iv, 2], vec![22, iv, end], vec![5, cc, lp_l], vec![0, rem_l], vec![11, end, 1]],
+        xa_append_fast(
+            zgc,
+            xa_append_fast(
+                vec![
+                    vec![22, iv, end],
+                    vec![5, inv_cc, ex_l],
+                    vec![7, hdr],
+                    vec![0, ovf_l],
+                    vec![11, end, 1],
+                    vec![7, bs_l],
+                    vec![0, b0_l],
+                    vec![11, end, 1],
+                    vec![7, bs_l],
+                    vec![0, b1_l],
+                    vec![11, end, 1],
+                    vec![11, iv, 1],
+                    vec![7, bs_l],
+                    vec![0, bs_l]
+                ],
+                xa_append_fast(zgc, vec![vec![7, hdr]])
+            )
+        )
+    );
+    xa_append_fast(
+        seed_seq,
+        xa_append_fast(
+            vec![vec![51], vec![0, lp_l]],
+            xa_append_fast(lane0, xa_append_fast(lane1, tail_seq))
+        )
+    )
 }
 
