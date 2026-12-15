@@ -282,9 +282,12 @@
            (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))) (y (fx+ yoe (fx* era 400))))
       (fx+ (fx* (if (fx<= m 2) (fx+ y 1) y) 512) (fx+ (fx* m 32) d))))
 
+  ;; Maximum supported UTC Unix second whose millisecond timestamp (s * 1000) fits in signed 61-bit i64.
+  (def- CRON-MAX-UNIX-S () -> i64 1152921504606846)
+
   ;; True iff unix-s (at second == 0) matches CronExpr c in UTC.
   (def cron-matches-p ((c CronExpr) (unix-s i64)) -> bool
-    (if (or (fx< unix-s 0) (not (fx= (fxmod unix-s 60) 0)))
+    (if (or (fx< unix-s 0) (fx> unix-s (CRON-MAX-UNIX-S)) (not (fx= (fxmod unix-s 60) 0)))
       nil
       (let* ((days (fx/ unix-s 86400)) (sod (fxmod unix-s 86400))
              (hr (fx/ sod 3600)) (mn (fx/ (fxmod sod 3600) 60))
@@ -299,7 +302,7 @@
   ;; Step cursor by day/hour/minute in direction dir (+1 or -1) within bounded budget.
   (def- cron-scan-loop ((c CronExpr) (cur i64) (dir i64) (budget i64)) -> (res/Result i64 str)
     (cond
-      ((or (fx< cur 0) (fx<= budget 0)) (res/Err "cron: no occurrence in search window"))
+      ((or (fx< cur 0) (fx> cur (CRON-MAX-UNIX-S)) (fx<= budget 0)) (res/Err "cron: no occurrence in search window"))
       ((cron-matches-p c cur) (res/Ok cur))
       (t
        (let* ((days (fx/ cur 86400)) (sod (fxmod cur 86400))
@@ -320,14 +323,14 @@
 
   ;; Earliest fire time strictly after after-unix (UTC Unix seconds).
   (def cron-next ((c CronExpr) (after-unix i64)) -> (res/Result i64 str)
-    (if (fx< after-unix 0)
+    (if (or (fx< after-unix 0) (fx> after-unix (fx- (CRON-MAX-UNIX-S) 60)))
       (res/Err "cron: time out of range")
       (let* ((start (fx* (fx+ (fx/ after-unix 60) 1) 60)))
         (cron-scan-loop c start 1 200000))))
 
   ;; Latest fire time strictly before before-unix (UTC Unix seconds).
   (def cron-prev ((c CronExpr) (before-unix i64)) -> (res/Result i64 str)
-    (if (fx<= before-unix 0)
+    (if (or (fx<= before-unix 0) (fx> before-unix (fx+ (CRON-MAX-UNIX-S) 1)))
       (res/Err "cron: time out of range")
       (let* ((start (fx* (fx/ (fx- before-unix 1) 60) 60)))
         (cron-scan-loop c start -1 200000))))
@@ -351,33 +354,35 @@
   ;; _mvc_cron_state in the SAME MvcRepo txn as job enqueue. Returns Ok(t) if enqueued, Ok(nil) if not due.
   (def cron-tick-schedule! ((repo mdl/MvcRepo) (sched CronSchedule) (now-unix i64))
       -> (res/Result bool core/RepoErr) (!io !actors)
-    (res/result-and-then
-      (mdl/repo-index-eq repo (mig/MVC-TBL-CRON-STATE) "_mvc_cron_state_name"
-        (dbt/DbText (cronschedule-name sched)) 1)
-      (lambda ((hits (list dbt/DbRow))) -> (res/Result bool core/RepoErr)
-        (let* ((has-last (not (null hits)))
-               (last-ts (if has-last (vi64 (at (dbt/dbrow-vals (car hits)) 1)) -1))
-               (due-r (if has-last
-                        (match (cron-next (cronschedule-parsed sched) last-ts)
-                          ((res/Err m) (res/Err (core/RepoErrValidation m)))
-                          ((res/Ok nf) (res/Ok (fx<= nf now-unix))))
-                        (res/Ok t))))
-          (res/result-and-then due-r
-            (lambda ((is-due bool)) -> (res/Result bool core/RepoErr)
-              (if (not is-due)
-                (res/Ok nil)
-                (match (cron-prev (cronschedule-parsed sched) (fx+ now-unix 1))
-                  ((res/Err m) (res/Err (core/RepoErrValidation m)))
-                  ((res/Ok fire-unix)
-                   (if (and has-last (fx<= fire-unix last-ts))
-                     (res/Ok nil)
-                     (let* ((idem (cat "cron:" (cronschedule-name sched) ":" (str fire-unix)))
-                            (ji (mdl/make-jobinsert (cronschedule-queue sched) (cronschedule-job-name sched)
-                                  (cronschedule-payload sched) idem (cronschedule-max-attempts sched)
-                                  (fx* fire-unix 1000))))
-                       (res/result-map
-                         (mdl/repo-write-batch repo nil (list (mdl/OpCronTick (cronschedule-name sched) fire-unix ji)))
-                         (lambda ((w mdl/WriteBatchResult)) -> bool (fx> (mdl/writebatchresult-affected w) 0))))))))))))))
+    (if (or (fx< now-unix 0) (fx> now-unix (CRON-MAX-UNIX-S)))
+      (res/Err (core/RepoErrValidation "cron: time out of range"))
+      (res/result-and-then
+        (mdl/repo-index-eq repo (mig/MVC-TBL-CRON-STATE) "_mvc_cron_state_name"
+          (dbt/DbText (cronschedule-name sched)) 1)
+        (lambda ((hits (list dbt/DbRow))) -> (res/Result bool core/RepoErr)
+          (let* ((has-last (not (null hits)))
+                 (last-ts (if has-last (vi64 (at (dbt/dbrow-vals (car hits)) 1)) -1))
+                 (due-r (if has-last
+                          (match (cron-next (cronschedule-parsed sched) last-ts)
+                            ((res/Err m) (res/Err (core/RepoErrValidation m)))
+                            ((res/Ok nf) (res/Ok (fx<= nf now-unix))))
+                          (res/Ok t))))
+            (res/result-and-then due-r
+              (lambda ((is-due bool)) -> (res/Result bool core/RepoErr)
+                (if (not is-due)
+                  (res/Ok nil)
+                  (match (cron-prev (cronschedule-parsed sched) (fx+ now-unix 1))
+                    ((res/Err m) (res/Err (core/RepoErrValidation m)))
+                    ((res/Ok fire-unix)
+                     (if (and has-last (fx<= fire-unix last-ts))
+                       (res/Ok nil)
+                       (let* ((idem (cat "cron:" (cronschedule-name sched) ":" (str fire-unix)))
+                              (ji (mdl/make-jobinsert (cronschedule-queue sched) (cronschedule-job-name sched)
+                                    (cronschedule-payload sched) idem (cronschedule-max-attempts sched)
+                                    (fx* fire-unix 1000))))
+                         (res/result-map
+                           (mdl/repo-write-batch repo nil (list (mdl/OpCronTick (cronschedule-name sched) fire-unix ji)))
+                           (lambda ((w mdl/WriteBatchResult)) -> bool (fx> (mdl/writebatchresult-affected w) 0)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Supervised Worker Pool (linked workers + xa-try + heartbeat)

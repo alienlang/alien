@@ -24,6 +24,7 @@
     sync-broker-info sync-broker-stop)
 
   (import result :as res)
+  (import acr_ref :as ref)
   (import mvc.sync :as sy)
 
   ;; ---------------------------------------------------------------------------
@@ -165,8 +166,23 @@
     (or (fx< ep (get-or (syncbrkst-led-ep st) uid 0))
         (has (syncbrkst-led-pk st) pkey)))
 
+  ;; Non-inlinable liveness hook rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; Allocate a process-unique positive correlation ref without 61-bit wraparound or !io.
+  (def- sb-fresh-ref ((fallback i64)) -> i64 !actors
+    (let ((r (ref/acr-make-ref)))
+      (if (null r) (fx+ 1 (fxand fallback 1152921504606846974)) r)))
+
   (def- safe-send ((p (pid SyncSubEvent)) (ev SyncSubEvent)) -> bool (!actors !try)
     (let ((r (xa-try (lambda () -> bool (progn (send p ev) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Send one broker reply inside xa-try so a dead or full caller mailbox never crashes the broker.
+  (def- safe-reply ((p (pid SyncBrokerReply)) (rep SyncBrokerReply)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send p rep) t)))))
       (and (vecp r) (eq (at r 0) 'ok))))
 
   (def- remove-sub ((st SyncBrkSt) (id i64)) -> SyncBrkSt
@@ -348,19 +364,23 @@
                 (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
            (remove-subs-loop st1 (cdr fo)))))))
 
-  ;; Generation-first lost-publish watermark sweep (db-gen < broker-gen fails closed; clears stale ring on jump).
+  ;; Generation-first lost-publish watermark sweep (rejects invalid channel/bounds and db-gen < broker-gen fail-closed; clears stale ring on jump).
   (def- handle-sweep ((st SyncBrkSt) (ch str) (dg i64) (ds i64))
       -> (pair SyncBrkSt (res/Result bool str)) (!actors !try)
-    (let* ((c (chan-get st ch)) (bg (syncchanst-gen c)) (bs (syncchanst-seq c)))
-      (cond
-        ((fx< dg bg) (cons st (res/Err "sync-sweep: db-gen regression refused fail-closed")))
-        ((or (fx> dg bg) (and (fx= dg bg) (fx> ds bs)))
-         (let* ((c1 (make-syncchanst dg ds (map) 1 0 (syncchanst-subs c)))
-                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1)
-                      ch dg ds (fx> dg bg) nil))
-                (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
-           (cons (remove-subs-loop st1 (cdr fo)) (res/Ok t))))
-        (t (cons st (res/Ok nil))))))
+    (if (or (not (sy/sync-channel-valid-p ch))
+            (fx< dg 1) (fx> dg (sy/SYNC-MAX-SEQ))
+            (fx< ds 0) (fx> ds (sy/SYNC-MAX-SEQ)))
+      (cons st (res/Err "sync-sweep: invalid channel, generation, or sequence"))
+      (let* ((c (chan-get st ch)) (bg (syncchanst-gen c)) (bs (syncchanst-seq c)))
+        (cond
+          ((fx< dg bg) (cons st (res/Err "sync-sweep: db-gen regression refused fail-closed")))
+          ((or (fx> dg bg) (and (fx= dg bg) (fx> ds bs)))
+           (let* ((c1 (make-syncchanst dg ds (map) 1 0 (syncchanst-subs c)))
+                  (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1)
+                        ch dg ds (fx> dg bg) nil))
+                  (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
+             (cons (remove-subs-loop st1 (cdr fo)) (res/Ok t))))
+          (t (cons st (res/Ok nil)))))))
 
   ;; Disconnect matching subscribers across all channels during synchronous revocation or expiry sweep.
   (def- collect-revoked-chan ((ids (list i64)) (subs (map i64 SyncSub)) (uid i64) (min-ep i64)
@@ -439,17 +459,17 @@
                          (fx< now (syncattachgrant-auth-exp-unix g))
                          (fx<= now (syncattachgrant-grant-exp-unix g))))
                 (st1 (if ok (syncbrkst-with-grants st0 (put gs0 gid g)) st0)))
-           (send reply (SBRepBool ref ok))
+           (safe-reply reply (SBRepBool ref ok))
            (broker-loop st1)))
         ((SBAttach ref req spid reply)
          (let ((ar (handle-attach st req spid)))
-           (send reply (SBRepAttach ref (cdr ar)))
+           (safe-reply reply (SBRepAttach ref (cdr ar)))
            (broker-loop (car ar))))
         ((SBDetach sub-id) (broker-loop (remove-sub st sub-id)))
         ((SBPublish d now) (broker-loop (handle-publish st d now)))
         ((SBSweep ref ch dg ds reply)
          (let ((sr (handle-sweep st ch dg ds)))
-           (send reply (SBRepSweep ref (cdr sr)))
+           (safe-reply reply (SBRepSweep ref (cdr sr)))
            (broker-loop (car sr))))
         ((SBRevoke ref uid min-ep rev-pk abs-exp reply)
          (let* ((ep0 (get-or (syncbrkst-led-ep st) uid 0))
@@ -460,7 +480,7 @@
                        (syncbrkst-with-led-pk st1 (put (syncbrkst-led-pk st1) rev-pk abs-exp))))
                 (dead (collect-revoked-all (map-keys (syncbrkst-chans st2)) st2 uid min-ep rev-pk 0 "revoked" nil))
                 (st3 (remove-subs-loop st2 dead)))
-           (send reply (SBRevokeAck ref))
+           (safe-reply reply (SBRevokeAck ref))
            (broker-loop st3)))
         ((SBExpire now)
          (let* ((gs1 (prune-grants-loop (map-keys (syncbrkst-grants st)) (syncbrkst-grants st) now))
@@ -470,7 +490,7 @@
            (broker-loop (remove-subs-loop st0 dead))))
         ((SBQuery ref ch reply)
          (let ((c (chan-get st ch)))
-           (send reply (SBRepInfo ref
+           (safe-reply reply (SBRepInfo ref
                          (make-syncbrokerinfo (syncchanst-gen c) (syncchanst-seq c)
                            (syncchanst-oldest c) (syncchanst-newest c)
                            (len (map-keys (syncchanst-subs c))) (syncbrkst-total st)
@@ -488,17 +508,23 @@
     (spawn broker-main (list (if (fx> max-global 0) max-global 256))))
 
   (def sync-grant-mint ((b SyncBroker) (g SyncAttachGrant) (now-unix i64)) -> bool !actors
-    (let ((ref (fx+ (fx* now-unix 1009) (len (syncattachgrant-id g)))))
-      (send b (SBGrant ref g now-unix (self)))
-      (recv-match
-        ((SBRepBool r ok) :when (fx= r ref) ok))))
+    (if (not (__acr_rt_pid_alive b))
+      nil
+      (let ((ref (sb-fresh-ref (fx+ (fxand now-unix 1073741823) (len (syncattachgrant-id g))))))
+        (send b (SBGrant ref g now-unix (self)))
+        (recv-match
+          ((SBRepBool r ok) :when (fx= r ref) ok)
+          ((:after 5000) nil)))))
 
   (def sync-attach ((b SyncBroker) (req SyncAttachReq) (spid (pid SyncSubEvent)))
       -> (res/Result i64 str) !actors
-    (let ((ref (fx+ (fx* (syncattachreq-now-unix req) 1013) (len (syncattachreq-grant-id req)))))
-      (send b (SBAttach ref req spid (self)))
-      (recv-match
-        ((SBRepAttach r v) :when (fx= r ref) v))))
+    (if (not (__acr_rt_pid_alive b))
+      (res/Err "sync-attach: broker unavailable")
+      (let ((ref (sb-fresh-ref (fx+ (fxand (syncattachreq-now-unix req) 1073741823) (len (syncattachreq-grant-id req))))))
+        (send b (SBAttach ref req spid (self)))
+        (recv-match
+          ((SBRepAttach r v) :when (fx= r ref) v)
+          ((:after 5000) (res/Err "sync-attach: broker timeout"))))))
 
   (def sync-detach ((b SyncBroker) (sub-id i64)) -> bool !actors
     (send b (SBDetach sub-id))
@@ -510,27 +536,36 @@
 
   (def sync-broker-sweep-watermark ((b SyncBroker) (channel str) (db-gen i64) (db-seq i64))
       -> (res/Result bool str) !actors
-    (let ((ref (fx+ (fx* db-gen 1019) db-seq)))
-      (send b (SBSweep ref channel db-gen db-seq (self)))
-      (recv-match
-        ((SBRepSweep r v) :when (fx= r ref) v))))
+    (if (not (__acr_rt_pid_alive b))
+      (res/Err "sync-sweep: broker unavailable")
+      (let ((ref (sb-fresh-ref (fx+ (fxand db-gen 1073741823) (fxand db-seq 1073741823)))))
+        (send b (SBSweep ref channel db-gen db-seq (self)))
+        (recv-match
+          ((SBRepSweep r v) :when (fx= r ref) v)
+          ((:after 5000) (res/Err "sync-sweep: broker timeout"))))))
 
   (def sync-broker-revoke ((b SyncBroker) (uid i64) (min-epoch i64) (rev-pkey (? str)) (abs-exp i64))
       -> bool !actors
-    (let ((ref (fx+ (fx* (fx+ uid 1) 1021) min-epoch)))
-      (send b (SBRevoke ref uid min-epoch rev-pkey abs-exp (self)))
-      (recv-match
-        ((SBRevokeAck r) :when (fx= r ref) t))))
+    (if (not (__acr_rt_pid_alive b))
+      nil
+      (let ((ref (sb-fresh-ref (fx+ (fxand uid 1073741823) (fxand min-epoch 1073741823)))))
+        (send b (SBRevoke ref uid min-epoch rev-pkey abs-exp (self)))
+        (recv-match
+          ((SBRevokeAck r) :when (fx= r ref) t)
+          ((:after 5000) nil)))))
 
   (def sync-broker-expire-subs ((b SyncBroker) (now-unix i64)) -> bool !actors
     (send b (SBExpire now-unix))
     t)
 
   (def sync-broker-info ((b SyncBroker) (channel str)) -> SyncBrokerInfo !actors
-    (let ((ref (fx+ 7919 (len channel))))
-      (send b (SBQuery ref channel (self)))
-      (recv-match
-        ((SBRepInfo r info) :when (fx= r ref) info))))
+    (if (not (__acr_rt_pid_alive b))
+      (make-syncbrokerinfo 0 0 1 0 0 0 0)
+      (let ((ref (sb-fresh-ref (fx+ 7919 (len channel)))))
+        (send b (SBQuery ref channel (self)))
+        (recv-match
+          ((SBRepInfo r info) :when (fx= r ref) info)
+          ((:after 5000) (make-syncbrokerinfo 0 0 1 0 0 0 0))))))
 
   (def sync-broker-stop ((b SyncBroker)) -> bool !actors
     (send b (SBStop))
