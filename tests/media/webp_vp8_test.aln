@@ -15,6 +15,9 @@
 (import webp_vp8_decode :as vd)
 (import webp_vp8_yuv :as vy)
 (import webp_lossless :as wl)
+(import webp_huffman :as wh)
+(import webp_transform :as wtr)
+(import webp_pixels :as wpx)
 
 ;; ---------------------------------------------------------------------------
 ;; Minimal pure-Alien RFC 6386 Boolean encoder & RIFF/VP8X/ALPH/ANMF builders
@@ -1931,6 +1934,159 @@
                       "m2e 47x32 (<4096 px) VP8L pre-gated fallback matches webp-lossless-decode")))
     (fx+ f-a256 (fx+ f-odd (fx+ f-a64 (fx+ f-p0u (fx+ f-dn0 f-sm)))))))
 
+;; Minimal LSB-first bit writer for constructing targeted VP8L/ALPH regression bitstreams.
+(struct LsbBW (bytes (list i64)) (cur i64) (nb i64))
+
+;; Creates an empty LSB-first bit writer.
+(def- lsb-new () -> LsbBW
+  (make-lsbbw nil 0 0))
+
+;; Appends k LSB-first bits of v into bit writer b.
+(def- lsb-put ((b LsbBW) (v i64) (k i64)) -> LsbBW
+  (if (fx<= k 0)
+    b
+    (let* ((c1 (fxor (lsbbw-cur b) (fxshl (fxand v 1) (lsbbw-nb b))))
+           (n1 (fx+ (lsbbw-nb b) 1)))
+      (if (fx= n1 8)
+        (lsb-put (make-lsbbw (cons c1 (lsbbw-bytes b)) 0 0) (fxshr v 1) (fx- k 1))
+        (lsb-put (make-lsbbw (lsbbw-bytes b) c1 n1) (fxshr v 1) (fx- k 1))))))
+
+;; Flushes LSB-first bit writer b to a byte string.
+(def- lsb-finish ((b LsbBW)) -> str
+  (let ((bs (reverse (if (fx> (lsbbw-nb b) 0) (cons (lsbbw-cur b) (lsbbw-bytes b)) (lsbbw-bytes b)))))
+    (c/u8-string (u8-vec-from-list bs))))
+
+;; Writes a 1-symbol simple VP8L prefix tree for symbol sym (0..255).
+(def- lsb-simple1 ((b LsbBW) (sym i64)) -> LsbBW
+  (if (fx<= sym 1)
+    (lsb-put (lsb-put (lsb-put (lsb-put b 1 1) 0 1) 0 1) sym 1)
+    (lsb-put (lsb-put (lsb-put (lsb-put b 1 1) 0 1) 1 1) sym 8)))
+
+;; Writes a 2-symbol simple VP8L prefix tree for symbols s0 (code 0) and s1 (code 1).
+(def- lsb-simple2 ((b LsbBW) (s0 i64) (s1 i64)) -> LsbBW
+  (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put b 1 1) 1 1) 1 1) s0 8) s1 8))
+
+;; Writes a 5-tree single-color VP8L group emitting solid ARGB with 0 bits per pixel.
+(def- lsb-solid-grp ((b LsbBW) (r i64) (g i64) (bl i64) (a i64)) -> LsbBW
+  (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 b g) r) bl) a) 0))
+
+;; Builds a headerless VP8L bitstream with a 2-color palette transform (shift=3, shrinking 64x64 to 8x64 < 4,096 px).
+(def- mk-m2e-pal2-body () -> str
+  (let* ((b0 (lsb-put (lsb-put (lsb-put (lsb-new) 1 1) 3 2) 1 8))
+         (b1 (lsb-put b0 0 1))
+         (b2 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple2 b1 17 200) 50) 90) 255) 0))
+         (b3 (lsb-put (lsb-put b2 0 1) 1 1))
+         (b4 (lsb-put b3 0 1))
+         (b5 (lsb-solid-grp (lsb-put (lsb-put b4 0 1) 0 1) 0 170 0 255)))
+    (lsb-finish (lsb-put b5 0 256))))
+
+;; Writes a 5-symbol normal Huffman tree for green symbols 0..4 (code lengths 2, 2, 2, 3, 3).
+(def- lsb-normal-g5 ((b LsbBW)) -> LsbBW
+  (let* ((b1 (lsb-put (lsb-put b 0 1) 2 4))
+         (b2 (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put b1 0 3) 0 3) 0 3) 0 3) 1 3) 1 3))
+         (b3 (lsb-put (lsb-put (lsb-put b2 1 1) 0 3) 3 2)))
+    (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put b3 0 1) 0 1) 0 1) 1 1) 1 1)))
+
+;; Encodes n meta-image pixels cycling green symbols 0..4 under canonical lengths [2, 2, 2, 3, 3].
+(def- lsb-meta5-px ((b LsbBW) (i i64) (n i64)) -> LsbBW
+  (if (fx>= i n)
+    b
+    (let ((sym (fxmod i 5)))
+      (cond
+        ((fx= sym 0) (lsb-meta5-px (lsb-put b 0 2) (fx+ i 1) n))
+        ((fx= sym 1) (lsb-meta5-px (lsb-put b 2 2) (fx+ i 1) n))
+        ((fx= sym 2) (lsb-meta5-px (lsb-put b 1 2) (fx+ i 1) n))
+        ((fx= sym 3) (lsb-meta5-px (lsb-put b 3 3) (fx+ i 1) n))
+        (t (lsb-meta5-px (lsb-put b 7 3) (fx+ i 1) n))))))
+
+;; Appends n solid groups to bit writer b for multi-group entropy meta-image testing.
+(def- lsb-n-solid-grps ((b LsbBW) (k i64) (n i64)) -> LsbBW
+  (if (fx>= k n)
+    b
+    (lsb-n-solid-grps (lsb-solid-grp b (fxand (fx* k 31) 255) (fxand (fx* k 47) 255) (fxand (fx* k 17) 255) 255)
+                      (fx+ k 1) n)))
+
+;; Builds a 64x64 VP8L chunk with mflag=1 entropy meta-image declaring 5 groups (> 4 R5 floor for n < 16,384).
+(def- mk-m2e-meta5-vp8l ((w i64) (h i64)) -> str
+  (let* ((hd (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))))
+         (b0 (lsb-put (lsb-put (lsb-put (lsb-put (lsb-new) 0 1) 0 1) 1 1) 0 3))
+         (ew (wpx/ceil-shift w 2)) (eh (wpx/ceil-shift h 2))
+         (b1 (lsb-put b0 0 1))
+         (b2 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-normal-g5 b1) 0) 0) 0) 0))
+         (b3 (lsb-meta5-px b2 0 (fx* ew eh)))
+         (b4 (lsb-n-solid-grps b3 0 5)))
+    (cat (bytes-u8 47) (cat (bytes-u32 hd) (lsb-finish (lsb-put b4 0 256))))))
+
+;; Verifies decode-transforms-u8-budget matches decode-transforms-for-rgba-budget on exact (rem-lut, rem-work) and pixels.
+(def- check-r5-budget-parity ((chunk str) (w i64) (h i64) (rl0 i64) (rw0 i64)) -> bool
+  (let* ((bi (wh/make-bitinput chunk (fxshl (len chunk) 3)))
+         (npx (fx* w h))
+         (r-ref (wtr/decode-transforms-for-rgba-budget bi 40 w h 1024 1048576 rl0 rw0))
+         (r-u8 (wtr/decode-transforms-u8-budget bi 40 w h 1024 1048576 rl0 rw0)))
+    (match r-ref
+      ((res/Err e1)
+       (match r-u8 ((res/Err e2) (equal e1 e2)) ((res/Ok _) nil)))
+      ((res/Ok ok1)
+       (match r-u8
+         ((res/Err _) nil)
+         ((res/Ok ok2)
+          (let* ((b1 (cdr ok1)) (b2 (cdr ok2))
+                 (px1 (wtr/vp8l-pack-rgba (car ok1) npx))
+                 (px2 (match (car ok2)
+                        ((wtr/RgbaU8 u) (wtr/vp8l-pack-rgba-u8 u npx))
+                        ((wtr/RgbaI32 r) (wtr/vp8l-pack-rgba r npx)))))
+            (and (fx= (car b1) (car b2))
+                 (fx= (cdr b1) (cdr b2))
+                 (u8-vec-eq-range px1 0 px2 0 (fxshl npx 2))))))))))
+
+;; Regressions for single-pass R5->i32 fallback: never re-decodes or double-charges transforms or entropy meta-images.
+(def- test-m2e-r5-fallback-single-charge () -> i64 (!io)
+  (let* ((hd64 (fxor 63 (fxor (fxshl 63 14) (fxshl 1 28))))
+         (pal2-body (mk-m2e-pal2-body))
+         (pal2-vp8l (cat (bytes-u8 47) (cat (bytes-u32 hd64) pal2-body)))
+         (meta5-vp8l (mk-m2e-meta5-vp8l 64 64))
+         (anim-pal2 (riff-webp (cat (mk-vp8x 18 64 64)
+                                    (cat (mk-anim 0 0) (mk-anmf 0 0 64 64 10 0 0 (riff-chunk "VP8L" pal2-vp8l))))))
+         (anim-meta5 (riff-webp (cat (mk-vp8x 18 64 64)
+                                     (cat (mk-anim 0 0) (mk-anmf 0 0 64 64 10 0 0 (riff-chunk "VP8L" meta5-vp8l))))))
+         (vp8-64 (mk-vp8-skip-frame 64 64))
+         (anim-ap2 (riff-webp (cat (mk-vp8x 18 64 64)
+                                   (cat (mk-anim 0 0)
+                                        (mk-anmf 0 0 64 64 10 0 0
+                                                 (cat (riff-chunk "ALPH" (cat (bytes-u8 1) pal2-body))
+                                                      (riff-chunk "VP8 " vp8-64)))))))
+         ;; Exact single-charge work limits (buggy double-charge required +47,622 / +47,640 more work!).
+         (lim-p-ok (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 242774))
+         (lim-p-no (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 242773))
+         (lim-m-ok (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 433256))
+         (lim-m-no (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 433255))
+         (lim-a-ok (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 341094))
+         (lim-a-no (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 341093))
+         (f-pal2 (check (and (match (webp/webp-decode-anim anim-pal2 lim-p-ok) ((res/Ok _) t) ((res/Err _) nil))
+                             (match (webp/webp-decode-anim anim-pal2 lim-p-no)
+                               ((res/Err e) (equal e "webp: animation work limit exceeded"))
+                               ((res/Ok _) nil))
+                             (check-r5-budget-parity pal2-vp8l 64 64 8388608 1000000)
+                             (check-r5-budget-parity pal2-vp8l 64 64 2 1000000)
+                             (check-r5-budget-parity pal2-vp8l 64 64 1 1000000))
+                        "m2e 64x64 VP8L pal2 R5->i32 fallback single-charge (rem-lut, rem-work) parity"))
+         (f-meta5 (check (and (match (webp/webp-decode-anim anim-meta5 lim-m-ok) ((res/Ok _) t) ((res/Err _) nil))
+                              (match (webp/webp-decode-anim anim-meta5 lim-m-no)
+                                ((res/Err e) (equal e "webp: animation work limit exceeded"))
+                                ((res/Ok _) nil))
+                              (check-r5-budget-parity meta5-vp8l 64 64 8388608 1000000)
+                              (check-r5-budget-parity meta5-vp8l 64 64 8 1000000)
+                              (check-r5-budget-parity meta5-vp8l 64 64 7 1000000))
+                         "m2e 64x64 VP8L meta5 R5->i32 fallback single-charge (rem-lut, rem-work) parity"))
+         (solid64-r5 (cat (mk-solid-vp8l-raw 64 64 11 22 33 255) "00000000000000000000000000000000"))
+         (f-ap2 (check (and (match (webp/webp-decode-anim anim-ap2 lim-a-ok) ((res/Ok _) t) ((res/Err _) nil))
+                            (match (webp/webp-decode-anim anim-ap2 lim-a-no)
+                              ((res/Err e) (equal e "webp: animation work limit exceeded"))
+                              ((res/Ok _) nil))
+                            (check-r5-budget-parity solid64-r5 64 64 8388608 1000000))
+                       "m2e 64x64 lossless ALPH pal2 R5->i32 fallback + R5 fast-path single-charge work parity")))
+    (fx+ f-pal2 (fx+ f-meta5 f-ap2))))
+
 ;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
 (def- run-suite ((n-mut i64)) -> str (!io !fs-ro)
   (let ((fails (fx+ (test-bool-and-geom)
@@ -1951,7 +2107,8 @@
                                                                                           (fx+ (test-libwebp-alph-goldens)
                                                                                                (fx+ (test-m5b-32mp-and-alpha-blend)
                                                                                                     (fx+ (test-m2d-vp8-neon-corners)
-                                                                                                         (test-m2e-anim-alpha-and-vp8-opts)))))))))))))))))))))
+                                                                                                         (fx+ (test-m2e-anim-alpha-and-vp8-opts)
+                                                                                                              (test-m2e-r5-fallback-single-charge))))))))))))))))))))))
     (if (fx= fails 0)
       (cat "MEDIA_WEBP_VP8_OK n=" (str n-mut) " transcript=" (run-mutants n-mut))
       (error (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))))))
