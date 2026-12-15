@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 259 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -569,8 +569,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_iv_ef_drop(auto ef, auto ks);
 [[nodiscard]] AlVal xa_be_leaf_iv_dependents_ck(auto st, auto b, auto ck);
 [[nodiscard]] AlVal xa_be_leaf_iv_arg_tgts(auto st, auto ck, auto acc);
-[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_rs(auto cfg, auto rs, auto acc);
-[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_as(auto cfg, auto as, auto tgt, auto acc);
+[[nodiscard]] AlVal xa_be_leaf_iv_arg_tgts_k(auto kt, auto ck, auto acc);
+[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_rs(auto cfg, auto pos, auto tb, auto ps, auto rs, auto acc);
+[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_as(auto cfg, auto src, auto tb, auto as, auto ps, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_iv_ref_tgts(auto rs, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_iv_readers(auto st, auto nms, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_iv_imp_readers(auto imp, auto bs, auto k, auto acc);
@@ -5803,9 +5804,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
 /// of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
-/// `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
-/// state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
-/// parameter it feeds, leaving the stored state short of a fixpoint.
+/// `l.val.bits`/`h.refine` aliases), and the blocks into which some edge forwards such a key defined outside the edge's
+/// source (`ktgts`): that source (a latch forwarding rotated header parameters, `(jump h b a)`, a preheader forwarding an
+/// outer parameter) has no state of its own that changes, so it would otherwise never re-queue the target, leaving the
+/// stored state short of a fixpoint.
 [[nodiscard]] AlVal xa_be_leaf_iv_dependents_ck(auto st, auto b, auto ck) {
   const auto cfg = al_get(st, "cfg");
   const auto s1 = xa_be_leaf_iv_ref_tgts(xa_be_leaf_iv_succs(cfg, b), nullptr);
@@ -5817,68 +5819,99 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+/// acc plus every block indexed (`ktgts`) under a key of ck (changed keys are canonical: parameters by name, facts by
+/// their destination, and alias instructions record no facts).
 [[nodiscard]] AlVal xa_be_leaf_iv_arg_tgts(auto st, auto ck, auto acc) {
+  const auto kt = al_get(st, "ktgts");
+  if (al_len(kt) == int64_t{0}) {
+    return acc;
+  } else {
+    return xa_be_leaf_iv_arg_tgts_k(kt, ck, acc);
+  }
+}
+
+[[nodiscard]] AlVal xa_be_leaf_iv_arg_tgts_k(auto kt, auto ck, auto acc) {
   if (al_is_null(ck)) {
     return acc;
   } else {
-    const auto k = xa_be_leaf_iv_ckey(al_get(st, "cfg"), al_head(ck));
-    const auto kt = al_get(st, "ktgts");
-    return xa_be_leaf_iv_arg_tgts(
-      st,
+    return xa_be_leaf_iv_arg_tgts_k(
+      kt,
       al_tail(ck),
-      al_if(al_has(kt, k), [&]() { return xa_append_fast(al_get(kt, k), acc); }, [&]() { return acc; })
+      al_if(al_has(kt, al_head(ck)), [&]() { return xa_append_fast(al_get(kt, al_head(ck)), acc); }, [&]() { return acc; })
     );
   }
 }
 
-/// Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
-[[nodiscard]] AlVal xa_be_leaf_iv_ktgts(auto cfg, auto b, auto nb, auto acc) {
-  if (b >= nb) {
+/// Nonlocal edge-forwarding index: for every reachable block t with parameters (in RPO rpo, positions pos) and every
+/// reachable incoming edge (src slot args), each `var` argument whose congruence key k (`xa-be-leaf-iv-ckey`, so
+/// `h.refine` / `l.val.bits` aliases share their source's key) is defined outside src maps k to t. A value defined in
+/// src changes only with src's own facts, whose change re-queues src's successors; a nonlocal value (a dominator's,
+/// an outer loop header's parameter, a body value forwarded by a separate latch, a rotated header parameter) can grow
+/// while src's own state stays unchanged, so t must be re-queued directly. A back edge passing a parameter straight
+/// back into its own slot adds nothing and is skipped.
+[[nodiscard]] AlVal xa_be_leaf_iv_ktgts(auto cfg, auto pos, auto rpo, auto acc) {
+  if (al_is_null(rpo)) {
     return acc;
   } else {
+    const auto tb = al_head(rpo);
+    const auto ps = xa_air_blk_params(xa_air_v_blk_at(al_get(cfg, "blks"), tb));
     return xa_be_leaf_iv_ktgts(
       cfg,
-      al_fx_add(b, int64_t{1}),
-      nb,
-      xa_be_leaf_iv_ktgts_rs(cfg, xa_be_leaf_iv_succs(cfg, b), acc)
+      pos,
+      al_tail(rpo),
+      al_if(al_is_null(ps), [&]() { return acc; }, [&]() { return xa_be_leaf_iv_ktgts_rs(cfg, pos, tb, ps, xa_be_leaf_iv_preds(cfg, tb), acc); })
     );
   }
 }
 
-[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_rs(auto cfg, auto rs, auto acc) {
+[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_rs(auto cfg, auto pos, auto tb, auto ps, auto rs, auto acc) {
   if (al_is_null(rs)) {
     return acc;
-  } else {
+  } else if (al_has(pos, al_nth(int64_t{0}, al_head(rs)))) {
     return xa_be_leaf_iv_ktgts_rs(
       cfg,
+      pos,
+      tb,
+      ps,
       al_tail(rs),
       xa_be_leaf_iv_ktgts_as(
         cfg,
+        al_nth(int64_t{0}, al_head(rs)),
+        tb,
         al_nth(int64_t{2}, al_head(rs)),
-        al_nth(int64_t{1}, al_head(rs)),
+        ps,
         acc
       )
     );
+  } else {
+    return xa_be_leaf_iv_ktgts_rs(cfg, pos, tb, ps, al_tail(rs), acc);
   }
 }
 
-[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_as(auto cfg, auto as, auto tgt, auto acc) {
-  if (al_is_null(as)) {
+[[nodiscard]] AlVal xa_be_leaf_iv_ktgts_as(auto cfg, auto src, auto tb, auto as, auto ps, auto acc) {
+  if (al_is_null(as) || al_is_null(ps)) {
     return acc;
-  } else if (al_is_pair(al_head(as)) &&
-    al_eq(al_head(al_head(as)), al_sym("var")) &&
-    al_is_str(al_nth(int64_t{1}, al_head(as)))) {
-    const auto k = xa_be_leaf_iv_ckey(cfg, al_nth(int64_t{1}, al_head(as)));
-    const auto cur = al_if(al_has(acc, k), [&]() { return al_get(acc, k); }, [&]() { return nullptr; });
+  } else {
+    const auto o = al_head(as);
+    const auto k = al_if((al_is_pair(o) && al_eq(al_head(o), al_sym("var")) && al_is_str(al_nth(int64_t{1}, o))), [&]() { return xa_be_leaf_iv_ckey(cfg, al_nth(int64_t{1}, o)); }, [&]() { return nullptr; });
+    const auto d = al_if(al_truthy(k), [&]() { return xa_be_leaf_iv_def_blk(cfg, k); }, [&]() { return src; });
+    const auto cur = al_if((al_truthy(k) && al_has(acc, k)), [&]() { return al_get(acc, k); }, [&]() { return nullptr; });
+    const auto add = al_and(
+      k,
+      [&]() -> AlVal {
+        return ((!(d == src)) &&
+          (!((d == tb) && al_equal(k, xa_air_v_param_name(al_head(ps))))) &&
+          (!(al_is_pair(cur) && (al_head(cur) == tb))));
+      }
+    );
     return xa_be_leaf_iv_ktgts_as(
       cfg,
+      src,
+      tb,
       al_tail(as),
-      tgt,
-      al_if(al_truthy(al_member(tgt, cur)), [&]() { return acc; }, [&]() { return al_put(acc, k, al_cons(tgt, cur)); })
+      al_tail(ps),
+      al_if(al_truthy(add), [&]() { return al_put(acc, k, al_cons(tb, cur)); }, [&]() { return acc; })
     );
-  } else {
-    return xa_be_leaf_iv_ktgts_as(cfg, al_tail(as), tgt, acc);
   }
 }
 
@@ -6264,6 +6297,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto cap = al_fx_mul(nb, al_fx_add(al_fx_mul(int64_t{7}, xa_be_leaf_iv_nparams(al_get(cfg, "blks"), int64_t{0}, nb, int64_t{0})), int64_t{1}));
       const auto ips = xa_be_leaf_iv_imp_seed_ps(cfg, seeds);
       const auto ins = xa_be_leaf_iv_imp_seed_ns(cfg, ips);
+      const auto lps = xa_be_leaf_iv_loops(cfg, rpo, idom, AlMap{});
       const auto st0 = xa_be_leaf_iv_puts(
         AlMap{},
         al_list(
@@ -6278,13 +6312,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
           "seeds",
           seeds,
           "loops",
-          xa_be_leaf_iv_loops(cfg, rpo, idom, AlMap{}),
+          lps,
           "um",
           AlMap{},
           "kuses",
           xa_be_leaf_iv_kuses(cfg, al_map_keys(al_get(cfg, "uses")), al_get(cfg, "uses"), AlMap{}),
           "ktgts",
-          xa_be_leaf_iv_ktgts(cfg, int64_t{0}, nb, AlMap{}),
+          xa_be_leaf_iv_ktgts(cfg, pos, rpo, AlMap{}),
           "kids",
           xa_be_leaf_iv_kids(rpo, idom, AlMap{}),
           "imp-ps",

@@ -3144,6 +3144,102 @@
       (list "w4j-r16-idle-tampered-clone-found" (not (null tam)) t)
       (list "w4j-r16-idle-tampered-clone-rejects" (and tam (xa-be-leaf-st-val src cps "i64" tam sc)) nil))))
 
+;; Interval-analysis review reproducers for the nonlocal forwarding wake-up `(name air-text seed-names)`: forwarded
+;; through a separate latch or preheader, from an outer loop, through `h.refine` / `l.val.bits` aliases, or rotated;
+;; every one must reach the checked post-fixpoint.
+(def xa-be-leaf-stc-w4j-fwd-probes ()
+  (list
+    (list "opus-v4-forward-latch"
+      "(func f ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) (block "
+      "entry ((n val)) (= (nw i64) (l.val.bits n)) (jump h (i 0))) (block h ((acc i64)) (attrs "
+      "loop-header) (= (k b1) (l.lt nw (i 0))) (br k x body)) (block body () (= (x2 i64) (l.add acc (i "
+      "1))) (jump l1)) (block l1 () (jump h x2)) (block x () (ret acc))) "
+      '("n"))
+    (list "opus-v11-refine-rotation"
+      "(func f ((n val) (m val) (q val)) -> (i64) (attrs (effects read write alloc move hp trap div "
+      "noreturn)) (block entry ((n val) (m val) (q val)) (jump h (i 0) n m q)) (block h ((i i64) (a "
+      "val) (b val) (c val)) (attrs loop-header) (= (k b1) (l.ge i (i 100))) (br k x body)) (block body "
+      "() (= (i2 i64) (l.add i (i 1))) (= (ya val) (h.refine a (fact (tag 5)))) (= (yb val) (h.refine b "
+      "(fact (tag 5)))) (= (yc val) (h.refine c (fact (tag 5)))) (jump h i2 yb yc ya)) (block x () (= "
+      "(wa i64) (l.val.bits a)) (= (wb i64) (l.val.bits b)) (= (s i64) (l.add wa wb)) (ret s))) "
+      '("n" "m" "q"))
+    (list "opus-v12-nested-preheader"
+      "(func f ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) (block "
+      "entry ((n val)) (= (nw i64) (l.val.bits n)) (jump h1 (i 0))) (block h1 ((acc i64)) (attrs "
+      "loop-header) (= (k b1) (l.lt nw (i 0))) (br k x p)) (block p () (jump h2 (i 0) acc)) (block h2 "
+      "((j i64) (s i64)) (attrs loop-header) (= (k2 b1) (l.ge j (i 10))) (br k2 o b2)) (block b2 () (= "
+      "(j2 i64) (l.add j (i 1))) (= (s2 i64) (l.add s (i 1))) (jump h2 j2 s2)) (block o () (= (a2 i64) "
+      "(l.add s (i 0))) (jump h1 a2)) (block x () (ret acc))) "
+      '("n"))
+    (list "neon-b-ref4-hrefine"
+      "(func rotref4 ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) "
+      "(block entry ((n val)) (= (c1 val) (h.const (i 1))) (= (c2 val) (h.const (i 2))) (= (c3 val) "
+      "(h.const (i 3))) (= (c4 val) (h.const (i 4))) (jump h (i 0) c1 c2 c3 c4)) (block h ((i i64) (a "
+      "val) (b val) (c val) (d val)) (attrs loop-header) (= (k b1) (l.ge i (i 100))) (br k x body)) "
+      "(block body () (= (a1 val) (h.refine a)) (= (b1 val) (h.refine b)) (= (c1r val) (h.refine c)) (= "
+      "(d1 val) (h.refine d)) (= (i2 i64) (l.add i (i 1))) (jump h i2 b1 c1r d1 a1)) (block x () (= (aw "
+      "i64) (l.val.bits a)) (ret aw))) "
+      '("n"))
+    (list "neon-valbits-1latch"
+      "(func vb1l ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) "
+      "(block entry ((n val)) (= (c1 val) (h.const (i 1))) (jump h (i 0) c1 (i 8))) (block h ((i i64) "
+      "(a val) (w i64)) (attrs loop-header) (= (k b1) (l.ge i (i 10))) (br k x body)) (block body () (= "
+      "(aw i64) (l.val.bits a)) (= (a2w i64) (l.mul aw (i -2))) (= (a2 val) (l.fix.word a2w)) (= (i2 "
+      "i64) (l.add i (i 1))) (jump h i2 a2 aw)) (block x () (ret w))) "
+      '("n"))
+    (list "neon-e-mul-nested-back"
+      "(func nested2m ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) "
+      "(block entry ((n val)) (jump outer (i 0) (i 1))) (block outer ((i i64) (a i64)) (attrs "
+      "loop-header) (= (k1 b1) (l.ge i (i 10))) (br k1 exit pre)) (block pre () (jump inner (i 0) (i "
+      "0))) (block inner ((j i64) (x i64)) (attrs loop-header) (= (k2 b1) (l.ge j (i 10))) (br k2 "
+      "olatch ibody)) (block ibody () (= (j2 i64) (l.add j (i 1))) (jump inner j2 a)) (block olatch () "
+      "(= (i2 i64) (l.add i (i 1))) (= (a2 i64) (l.mul a (i 2))) (jump outer i2 a2)) (block exit () "
+      "(ret a))) "
+      '("n"))
+    (list "neon-c1-mul-nested-pre"
+      "(func nested1m ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) "
+      "(block entry ((n val)) (jump outer (i 0) (i 1))) (block outer ((i i64) (a i64)) (attrs "
+      "loop-header) (= (k1 b1) (l.ge i (i 10))) (br k1 exit pre)) (block pre () (jump inner (i 0) a)) "
+      "(block inner ((j i64) (x i64)) (attrs loop-header) (= (k2 b1) (l.ge j (i 10))) (br k2 olatch "
+      "ibody)) (block ibody () (= (j2 i64) (l.add j (i 1))) (jump inner j2 x)) (block olatch () (= (i2 "
+      "i64) (l.add i (i 1))) (= (a2 i64) (l.mul a (i 2))) (jump outer i2 a2)) (block exit () (ret a))) "
+      '("n"))
+    (list "neon-c2a-mul-early-exit"
+      "(func earlym ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) "
+      "(block entry ((n val)) (= (nw i64) (l.val.bits n)) (jump h (i 0) (i 1))) (block h ((i i64) (a "
+      "i64)) (attrs loop-header) (= (k b1) (l.ge i (i 10))) (br k x body)) (block body () (= (v i64) "
+      "(l.mul a (i 2))) (= (cc b1) (l.eq nw (i 0))) (br cc x latch)) (block latch () (= (i2 i64) (l.add "
+      "i (i 1))) (jump h i2 v)) (block x () (ret a))) "
+      '("n"))
+    (list "neon-exit-merge"
+      "(func exitm ((n val)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) "
+      "(block entry ((n val)) (= (nw i64) (l.val.bits n)) (jump h (i 0) (i 1))) (block h ((i i64) (a "
+      "i64)) (attrs loop-header) (= (k b1) (l.ge i (i 10))) (br k x1 body)) (block x1 () (jump x a)) "
+      "(block body () (= (i2 i64) (l.add i (i 1))) (= (a2 i64) (l.mul a (i 2))) (= (cc b1) (l.eq nw (i "
+      "0))) (br cc x2 latch)) (block x2 () (jump x a2)) (block latch () (jump h i2 a2)) (block x ((res "
+      "i64)) (ret res))) "
+      '("n"))
+    (list "sol-nested-outer-forward"
+      "(func rot () -> (i64) (attrs (effects read write alloc move hp trap div noreturn)) (block entry "
+      "() (jump h (i 0) (i 1) (i 2) (i 3))) (block h ((i i64) (a i64) (b i64) (c i64)) (attrs "
+      "loop-header) (= (k b1) (l.ge i (i 100))) (br k x body)) (block body () (jump ih (i 0) a)) (block "
+      "ih ((j i64) (v i64)) (attrs loop-header) (= (kc b1) (l.ge j (i 2))) (br kc latch ib)) (block ib "
+      "() (= (j2 i64) (l.add j (i 1))) (jump ih j2 a)) (block latch () (= (i2 i64) (l.add i (i 1))) "
+      "(jump h i2 b c a))(block x () (= (s i64) (l.add a b)) (= (s2 i64) (l.add s c)) (ret s2))) "
+      '())))
+;; Seeds alist giving each name of ns the `tagged-61-signed` representation.
+(def xa-be-leaf-stc-w4j-fwd-seeds (ns acc) (if (null ns) acc (xa-be-leaf-stc-w4j-fwd-seeds (cdr ns) (cons (cons (car ns) "tagged-61-signed") acc))))
+;; One case per probe: the analysis of its module text succeeds.
+(def xa-be-leaf-stc-w4j-fwd-cases-p (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (src (cat "(air-module m " (xa-be-leaf-fx-join (xa-be-leaf-stc-w4j-fwd-mid (cdr p) nil) "") ")"))
+           (r (xa-be-leaf-st-an src (xa-be-leaf-stc-w4j-fwd-seeds (car (reverse p)) nil))))
+      (xa-be-leaf-stc-w4j-fwd-cases-p (cdr ps) (cons (list (cat "w4j-fwd-" (car p)) (not (eq r 'fail)) t) acc)))))
+;; The text lines of a probe entry (everything but its trailing seed list).
+(def xa-be-leaf-stc-w4j-fwd-mid (xs acc) (if (null (cdr xs)) (reverse acc) (xa-be-leaf-stc-w4j-fwd-mid (cdr xs) (cons (car xs) acc))))
+(def xa-be-leaf-stc-w4j-fwd-cases () (xa-be-leaf-stc-w4j-fwd-cases-p (xa-be-leaf-stc-w4j-fwd-probes) nil))
+
 ;; Part C self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-partc-selftest ()
   (cat "OK " (str (xa-be-leaf-st-loop "xa-be-leaf-partc-selftest"
@@ -3172,5 +3268,5 @@
                                                                 (xa-append-fast (xa-be-leaf-stc-w4e-iv-cases)
                                                                   (xa-append-fast (xa-be-leaf-stc-w4e-rw-cases)
                                                                     (xa-append-fast (xa-be-leaf-stc-w4e-mir-cases)
-                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-append-fast (xa-be-leaf-stc-w4j-rot-cases) (xa-be-leaf-stc-w4j-r16-cases)))))))))))))))))))))))))))))))))))
+                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-append-fast (xa-be-leaf-stc-w4j-rot-cases) (xa-append-fast (xa-be-leaf-stc-w4j-r16-cases) (xa-be-leaf-stc-w4j-fwd-cases))))))))))))))))))))))))))))))))))))
                     0))))
