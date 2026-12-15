@@ -2415,6 +2415,12 @@
     (run-modes repo-dir alien "sketch --strict-types --caps none" "tests/sketch_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "sketch" "tests/sketch_test.aln")
+    (run-marker-check repo-dir "simd_batch compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/simd_batch.aln"
+        "--bin" (sh/path-join tmp-dir "simd_batch_core")) nil nil)
+    (run-modes repo-dir alien "simd_batch --strict-types --caps none" "tests/simd_batch_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED 50" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "simd_batch" "tests/simd_batch_test.aln")
     (run-modes repo-dir alien "sketch >= 5M adds/s and < 1 ms size rejections" "tests/sketch_scale_test.aln"
       (list "--strict-types" "--caps" "io") "SKETCH_SCALE_OK" (list 'o2))))
 
