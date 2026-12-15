@@ -589,6 +589,206 @@
          (_22 (check-simplex-kkt-loop vb1488 wb1488 0 1488 tb1488 t 0.0 "budget-start-exhaust k=1488")))
     0))
 
+;; Test 16: Regression checks for large-weight loss/Hessian overflow, simplex/sibling
+;; non-finite backtracking guards, group-Platt/residual-corr scaling, and huge n-folds CV DoS.
+(def test-scale-overflow-and-cv-dos () -> i64 !try
+  (let* ((m0 (mk-f64 (list 10.0 -10.0 -10.0 10.0)))
+         (m1 (mk-f64 (list -10.0 10.0 10.0 -10.0)))
+         (y  (mk-f64 (list 1.0  0.0  1.0  0.0)))
+         (bm0 (mk-f64 (list 20.0 -20.0 20.0 -20.0)))
+         (bm1 (mk-f64 (list 10.0 -10.0 -10.0 10.0)))
+         (by  (mk-f64 (list  0.0   0.0  1.0   0.0)))
+         (w-big (mk-f64 (list 2.0e307 2.0e307 2.0e307 2.0e307)))
+         (w-one (mk-f64 (list 1.0 1.0 1.0 1.0)))
+         (rid (mk-i64 (list 1 1 2 2)))
+         ;; Greedy ensemble must not overflow candidate loss on valid large finite weights.
+         (gf-big (ens/fit-greedy-logit-ensemble (vec m0 m1) y w-big 10))
+         (gf-one (ens/fit-greedy-logit-ensemble (vec m0 m1) y w-one 10))
+         (_1 (assert-near (ens/blendfit-post-ne gf-big) (ens/blendfit-post-ne gf-one) 1e-12
+               "greedy large-w matches unit-w post-ne"))
+         ;; Nonneg blend objective must normalize weights per row like blend-gh-rows.
+         (bf-big (ens/fit-nonneg-logit-blend (vec bm0 bm1) by w-big 1e-4 40))
+         (bf-one (ens/fit-nonneg-logit-blend (vec bm0 bm1) by w-one 1e-4 40))
+         (_2 (assert-true (fx= (ens/blendfit-iters bf-big) (ens/blendfit-iters bf-one))
+               "nonneg blend large-w matches unit-w iters"))
+         (_3 (assert-near (ens/blendfit-post-ne bf-big) (ens/blendfit-post-ne bf-one) 1e-12
+               "nonneg blend large-w matches unit-w post-ne"))
+         ;; Simplex blend must match unit weights at w=2e307 and stay finite on extreme finite labels.
+         (sf-big (ens/fit-simplex-logit-blend (vec bm0 bm1) by w-big 1e-3 t 40))
+         (sf-one (ens/fit-simplex-logit-blend (vec bm0 bm1) by w-one 1e-3 t 40))
+         (_4 (assert-near (ens/blendfit-bias sf-big) (ens/blendfit-bias sf-one) 1e-10
+               "simplex large-w matches unit-w bias"))
+         (_5 (assert-near (ens/blendfit-post-ne sf-big) (ens/blendfit-post-ne sf-one) 1e-10
+               "simplex large-w matches unit-w post-ne"))
+         (sf-ly (ens/fit-simplex-logit-blend (vec bm0 bm1) (mk-f64 (list 1.0e308 0.0 1.0 0.0)) w-one 1e-3 t 20))
+         (ws-ly (ens/blendfit-weights sf-ly))
+         (_6 (assert-near (f64+ (f64-vec-ref ws-ly 0) (f64-vec-ref ws-ly 1)) 1.0 1e-12
+               "simplex extreme labels keep valid unit-sum finite weights"))
+         ;; Sibling calibrator must normalize weights in sib-loss and reject non-finite steps.
+         (sz8 (mk-f64 (list 10.0 10.0 -10.0 -10.0 10.0 10.0 -10.0 -10.0)))
+         (sy8 (mk-f64 (list 0.0  1.0   1.0   0.0  1.0  1.0   0.0   0.0)))
+         (sw8-big (mk-f64 (list 2.0e307 2.0e307 2.0e307 2.0e307 2.0e307 2.0e307 2.0e307 2.0e307)))
+         (sw8-one (mk-f64 (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (sr8 (mk-i64 (list 1 1 2 2 3 3 4 4)))
+         (sc-big (ens/fit-group-sibling-calibrator sz8 sy8 sw8-big sr8 1e-3 25))
+         (sc-one (ens/fit-group-sibling-calibrator sz8 sy8 sw8-one sr8 1e-3 25))
+         (_7 (assert-near (ens/siblingcal-coef sc-big) (ens/siblingcal-coef sc-one) 1e-10
+               "sibling large-w matches unit-w coef"))
+         (_8 (assert-near (ens/siblingcal-post-ne sc-big) (ens/siblingcal-post-ne sc-one) 1e-10
+               "sibling large-w matches unit-w post-ne"))
+         (sc-hy (ens/fit-group-sibling-calibrator (mk-f64 (list 0.8 0.9 -0.8 -0.9))
+                  (mk-f64 (list 1.0e307 1.0 0.0 0.0)) w-one rid 1e-3 25))
+         (_9 (assert-true (and (num/f64-finite-p (ens/siblingcal-coef sc-hy))
+                               (num/f64-finite-p (ens/siblingcal-bias sc-hy)))
+               "sibling huge-y keeps finite coef and bias"))
+         ;; Group Platt must rescale Hessian/gradient for w=1e160 instead of overflowing 2x2 det to NaN.
+         (gz8 (mk-f64 (list 0.2 -0.3 0.5 -0.1 0.2 -0.3 0.5 -0.1)))
+         (gy8 (mk-f64 (list 1.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0)))
+         (gw8-160 (mk-f64 (list 1.0e160 1.0e160 1.0e160 1.0e160 1.0e160 1.0e160 1.0e160 1.0e160)))
+         (gr8 (mk-i64 (list 0 0 0 0 1 1 1 1)))
+         (gp160 (ens/fit-group-platt-calibration gz8 gy8 gw8-160 gr8 2 1.0 40))
+         (_10 (assert-true (f64> (f64-vec-ref (ens/groupplatt-biases gp160) 0) 5.0)
+                "group-platt w=1e160 calibrates positive group 0"))
+         (_11 (assert-true (f64< (f64-vec-ref (ens/groupplatt-biases gp160) 1) -5.0)
+                "group-platt w=1e160 calibrates negative group 1"))
+         (_12 (assert-true (f64< (ens/groupplatt-post-ne gp160) 0.01)
+                "group-platt w=1e160 achieves low post-ne"))
+         ;; Group residual correlation must normalize weights before multiplying by residuals/squares.
+         (dg-big (ens/group-residual-correlation (mk-f64 (list 1.0 1.0 -1.0 -1.0))
+                   (mk-f64 (list 100.0 100.0 -100.0 -100.0))
+                   (mk-f64 (list 4.0e306 4.0e306 4.0e306 4.0e306))
+                   (mk-i64 (list 10 20 10 20))))
+         (_13 (assert-near (ens/residualdiag-corr-other-p dg-big) -1.0 1e-12
+                "resid-corr large-w y=100 corr_other_p=-1.0"))
+         (_14 (assert-near (ens/residualdiag-corr-other-res dg-big) -1.0 1e-12
+                "resid-corr large-w y=100 corr_other_res=-1.0"))
+         ;; Huge n-folds=1e12 on small n must iterate only populated folds (no O(n * n-folds) DoS).
+         (oof-b (ens/cv-oof-nonneg-blend (vec bm0 bm1) by w-one rid 1000000000000 1e-2 42))
+         (oof-g (ens/cv-oof-group-platt bm0 by w-one (mk-i64 (list 0 0 1 1)) 2 rid 1000000000000 1.0 42))
+         (oof-gr (ens/cv-oof-greedy-ensemble (vec bm0 bm1) by w-one rid 1000000000000 5 42))
+         (oof-s (ens/cv-oof-simplex-blend (vec bm0 bm1) by w-one rid 1000000000000 1e-2 t 20 42))
+         (oof-sb (ens/cv-oof-group-sibling-calibrator bm0 by w-one rid 1000000000000 1e-2 10 42))
+         ;; Boundary n-folds == n (dense path, n=3, nf=3) and n-folds = n+1 (sort path, n=4, nf=5) both complete cleanly.
+         (oof-eq (ens/cv-oof-nonneg-blend (vec (mk-f64 (list 20.0 -20.0 20.0)) (mk-f64 (list 10.0 -10.0 -10.0)))
+                   (mk-f64 (list 0.0 0.0 1.0)) (mk-f64 (list 1.0 1.0 1.0)) (mk-i64 (list 1 2 2)) 3 1e-2 42))
+         (oof-gt (ens/cv-oof-nonneg-blend (vec bm0 bm1) by w-one rid 5 1e-2 42))
+         ;; Large shrink-l2=1e160 with unit weights still engages Platt rescaling and shrinks to global fit.
+         (gp-sh (ens/fit-group-platt-calibration gz8 gy8 (mk-f64 (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)) gr8 2 1.0e160 40))
+         (_15 (assert-true (and (fx= (f64-vec-len oof-b) 4) (fx= (f64-vec-len oof-g) 4)
+                                (fx= (f64-vec-len oof-gr) 4) (fx= (f64-vec-len oof-s) 4)
+                                (fx= (f64-vec-len oof-sb) 4) (fx= (f64-vec-len oof-eq) 3)
+                                (fx= (f64-vec-len oof-gt) 4))
+                "cv-oof-* with n-folds=1e12 and boundary n-folds completes immediately"))
+         (_16 (assert-near (f64-vec-ref (ens/groupplatt-biases gp-sh) 0) (ens/groupplatt-global-bias gp-sh) 1e-10
+                "group-platt shrink=1e160 shrinks cleanly without overflow")))
+    0))
+
+;; Test 17: group-residual-correlation excludes singleton weights from normalization
+;; (singleton at 1e300 beside used rows at 1e-30 must not underflow) and preserves
+;; exact power-of-two scale invariance across trailing, leading, and middle singletons.
+(def test-grc-singleton-scale () -> i64
+  (let* ((z   (mk-f64 (list 1.2 0.4 -0.9 -1.5 0.0)))
+         (y   (mk-f64 (list 1.0 0.0  0.0  1.0 1.0)))
+         (rid (mk-i64 (list 10  20   10   20  99)))
+         (rid-lead (mk-i64 (list 10 20 10 20 5)))
+         (rid-mid  (mk-i64 (list 10 20 10 20 15)))
+         (w-ref (mk-f64 (list 1.0 2.0 3.0 4.0 5.0)))
+         (w-mix (mk-f64 (list 1.0e-30 2.0e-30 3.0e-30 4.0e-30 1.0e300)))
+         (p2-dn (f64/ 1.0 1267650600228229401496703205376.0))
+         (p2-up 1267650600228229401496703205376.0)
+         (w-p2dn (mk-f64 (list (f64* 1.0 p2-dn) (f64* 2.0 p2-dn) (f64* 3.0 p2-dn) (f64* 4.0 p2-dn) 1.0e300)))
+         (w-p2up (mk-f64 (list (f64* 1.0 p2-up) (f64* 2.0 p2-up) (f64* 3.0 p2-up) (f64* 4.0 p2-up) 1.0e-30)))
+         (d-ref (ens/group-residual-correlation z y w-ref rid))
+         (d-mix (ens/group-residual-correlation z y w-mix rid))
+         (d-p2dn (ens/group-residual-correlation z y w-p2dn rid))
+         (d-p2up (ens/group-residual-correlation z y w-p2up rid))
+         (d-lead (ens/group-residual-correlation z y w-p2dn rid-lead))
+         (d-mid  (ens/group-residual-correlation z y w-p2dn rid-mid))
+         (ref-op (ens/residualdiag-corr-other-p d-ref))
+         (ref-or (ens/residualdiag-corr-other-res d-ref))
+         (_1 (assert-true (and (f64> (abs-f64 ref-op) 0.1) (f64> (abs-f64 ref-or) 0.1))
+               "grc reference correlations are non-zero"))
+         (_2 (assert-true (fx= (ens/residualdiag-n-used d-mix) 4) "grc mixed-scale n_used=4"))
+         (_3 (assert-near (ens/residualdiag-weight-used d-mix) 1.0e-29 1e-41 "grc mixed-scale weight_used excludes singleton"))
+         (_4 (assert-near (ens/residualdiag-corr-other-p d-mix) ref-op 1e-12
+               "grc singleton 1e300 + used 1e-30 matches unscaled corr_other_p"))
+         (_5 (assert-near (ens/residualdiag-corr-other-res d-mix) ref-or 1e-12
+               "grc singleton 1e300 + used 1e-30 matches unscaled corr_other_res"))
+         (_6 (assert-near (ens/residualdiag-corr-other-p d-p2dn) ref-op 0.0
+               "grc 2^-100 power-of-two scale invariance corr_other_p"))
+         (_7 (assert-near (ens/residualdiag-corr-other-res d-p2dn) ref-or 0.0
+               "grc 2^-100 power-of-two scale invariance corr_other_res"))
+         (_8 (assert-near (ens/residualdiag-corr-other-p d-p2up) ref-op 0.0
+               "grc 2^100 power-of-two scale invariance corr_other_p"))
+         (_9 (assert-near (ens/residualdiag-corr-other-res d-p2up) ref-or 0.0
+               "grc 2^100 power-of-two scale invariance corr_other_res"))
+         (_10 (assert-true (fx= (ens/residualdiag-n-used d-lead) 4) "grc leading singleton n_used=4"))
+         (_11 (assert-near (ens/residualdiag-corr-other-p d-lead) ref-op 0.0
+                "grc leading singleton rid=5 matches ref corr_other_p"))
+         (_12 (assert-near (ens/residualdiag-corr-other-res d-lead) ref-or 0.0
+                "grc leading singleton rid=5 matches ref corr_other_res"))
+         (_13 (assert-true (fx= (ens/residualdiag-n-used d-mid) 4) "grc middle singleton n_used=4"))
+         (_14 (assert-near (ens/residualdiag-corr-other-p d-mid) ref-op 0.0
+                "grc middle singleton rid=15 matches ref corr_other_p"))
+         (_15 (assert-near (ens/residualdiag-corr-other-res d-mid) ref-or 0.0
+                "grc middle singleton rid=15 matches ref corr_other_res")))
+    0))
+
+;; Test 19: Backtrack exhaustion keeps the last finite candidate (matching origin/main bit-for-bit)
+;; in both sib-backtrack and spg-armijo; pins both single-line exhaustion arms with 23-row goldens.
+(def test-backtrack-exhaustion-parity () -> i64
+  (let* (;; 23-row fixture hitting sib-backtrack exhaustion (bt >= 15) with finite f1 > f0.
+         (sz (mk-f64 (list -21.410980224609375 -0.622100830078125 42.754669189453125 -26.641845703125
+                           -22.39013671875 36.0296630859375 -25.665435791015625 -29.035491943359375
+                           -13.47747802734375 -42.177886962890625 17.80609130859375 -31.070709228515625
+                           -5.016632080078125 -12.5244140625 -28.02886962890625 26.363067626953125
+                           -7.613525390625 29.282684326171875 41.0723876953125 28.090667724609375
+                           -2.6092529296875 -36.984100341796875 -24.429473876953125)))
+         (sy (mk-f64 (list 1.0 1.0 0.0 1.0 1.0 0.0 1.0 0.0 1.0 1.0 1.0 0.0
+                           0.0 0.0 1.0 1.0 0.0 1.0 1.0 1.0 0.0 0.0 1.0)))
+         (sw (mk-f64 (list 2.9643524169921873 2.1390045166015623 2.6806915283203123 3.0499542236328123
+                           4.454220581054687 2.2436798095703123 0.1811492919921875 0.68201904296875
+                           4.3767822265625 3.2138336181640623 0.056103515625 3.782452392578125
+                           0.182293701171875 2.996624755859375 4.836453247070312 0.0957000732421875
+                           0.5173004150390625 2.5908172607421873 4.22572021484375 3.1131256103515623
+                           1.240338134765625 4.25013427734375 1.7412078857421875)))
+         (sr (mk-i64 (list 1 2 3 4 2 2 1 3 1 1 1 1 2 2 3 2 1 1 2 3 3 2 2)))
+         (sfit (ens/fit-group-sibling-calibrator sz sy sw sr 0.0 25))
+         (_1 (assert-near (ens/siblingcal-coef sfit) 0.3708507349746185 1e-9
+               "sib-backtrack exhaustion golden coef matches origin/main"))
+         (_2 (assert-near (ens/siblingcal-bias sfit) 28.158562278802474 1e-9
+               "sib-backtrack exhaustion golden bias matches origin/main"))
+         ;; 23-row fixture hitting spg-armijo exhaustion (bt >= 20 / alpha < 1e-10) with finite f1 > f0.
+         (xm0 (mk-f64 (list 11.1346435546875 -0.9869384765625 36.51123046875 28.11767578125
+                            18.2281494140625 -6.9927978515625 -20.9014892578125 -22.05322265625
+                            54.0673828125 51.0919189453125 -30.05126953125 -48.8067626953125
+                            -17.48291015625 -40.2410888671875 -55.2996826171875 37.452392578125
+                            49.59228515625 -26.568603515625 -17.9150390625 -33.5614013671875
+                            -37.1722412109375 6.3336181640625 -1.710205078125)))
+         (xm1 (mk-f64 (list 54.8583984375 40.6585693359375 54.371337890625 -48.6602783203125
+                            23.287353515625 -8.206787109375 47.0050048828125 -44.5294189453125
+                            3.03955078125 4.5904541015625 -30.875244140625 -54.4940185546875
+                            13.048095703125 -53.5711669921875 12.92724609375 -28.773193359375
+                            -53.26171875 33.087158203125 39.78515625 41.751708984375
+                            -51.0955810546875 -31.88232421875 32.127685546875)))
+         (xy (mk-f64 (list 0.0 0.0 1.0 1.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0 1.0
+                           1.0 0.0 0.0 1.0 0.0 0.0 1.0 1.0 1.0 0.0 1.0)))
+         (xw (mk-f64 (list 2.4855316162109373 1.433209228515625 3.07093505859375 4.02735595703125
+                           4.240750122070312 0.563916015625 0.399273681640625 1.7952239990234375
+                           1.77760009765625 1.565045166015625 4.260128784179687 3.3044708251953123
+                           2.590283203125 0.4548919677734375 4.6111572265625 0.3472412109375
+                           0.447491455078125 2.319439697265625 1.7857635498046875 2.103680419921875
+                           2.6578033447265623 0.7647216796875 4.384335327148437)))
+         (xfit (ens/fit-simplex-logit-blend (vec xm0 xm1) xy xw 0.0 t 60))
+         (xws (ens/blendfit-weights xfit))
+         (_3 (assert-true (fx= (ens/blendfit-iters xfit) 60)
+               "spg-armijo exhaustion golden iters matches origin/main"))
+         (_4 (assert-near (f64-vec-ref xws 0) 0.7669006084484182 1e-9
+               "spg-armijo exhaustion golden w0 matches origin/main"))
+         (_5 (assert-near (ens/blendfit-bias xfit) 12.036681659750183 1e-9
+               "spg-armijo exhaustion golden bias matches origin/main")))
+    0))
+
 (def main () -> str !try
   (let* ((_1 (test-nonneg-blend))
          (_2 (test-group-platt))
@@ -611,5 +811,8 @@
                                (mk-f64 '(0.0 1.0)) (mk-f64 '(1.0 1.0))
                                (mk-i64 '(0 0)) 33554433 1.0 5))
                   "fit-group-platt-calibration:")
-                "group-platt-ceiling")))
+                "group-platt-ceiling"))
+         (_17 (test-scale-overflow-and-cv-dos))
+         (_18 (test-grc-singleton-scale))
+         (_19 (test-backtrack-exhaustion-parity)))
     "M20_ENSEMBLE_RECSYS_OK"))

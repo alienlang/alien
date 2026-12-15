@@ -89,28 +89,21 @@
   (def- history-set ((hist (list i64)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null hist) acc (history-set (cdr hist) (put acc (car hist) t))))
 
-  ;; Check whether token `id` is eligible under optional `mask` (nil means all eligible).
-  (def- eligible-p ((id i64) (mask (? (list bool)))) -> bool
-    (if (null mask) t (nth-bool mask id)))
-
-  ;; Indexing into bool list.
-  (def- nth-bool ((bs (list bool)) (i i64)) -> bool
-    (cond ((null bs) nil) ((fx= i 0) (car bs)) (t (nth-bool (cdr bs) (fx- i 1)))))
-
   ;; True iff f64 x is finite (neither NaN nor +/-Inf).
   (def- finite-f64-p ((x f64)) -> bool
     (and (f64= x x) (f64= (f64- x x) 0.0)))
 
-  ;; Build penalized eligible candidates from f64 logits (each converted from binary32).
+  ;; Build penalized eligible candidates from f64 logits (each converted from binary32) in O(V) time.
   ;; Returns (ok-p . cands); ok-p is nil when any eligible logit is non-finite (matches ampk_sample.c AMPK_ERR_NONFINITE).
   (def- build-cands ((logits (list f64)) (mask (? (list bool))) (hset (map i64 bool)) (rp f64)
                      (id i64) (acc (list Cand))) -> (pair bool (list Cand))
     (if (null logits)
       (cons t (reverse acc))
-      (let* ((el (eligible-p id mask))
+      (let* ((el (if (null mask) t (car mask)))
+             (next-mask (if (null mask) nil (cdr mask)))
              (l0 (car logits)))
         (cond
-          ((not el) (build-cands (cdr logits) mask hset rp (fx+ id 1) acc))
+          ((not el) (build-cands (cdr logits) next-mask hset rp (fx+ id 1) acc))
           ((not (finite-f64-p l0)) (cons nil nil))
           (t
            (let ((l1 (if (has hset id)
@@ -118,7 +111,7 @@
                        l0)))
              (if (not (finite-f64-p l1))
                (cons nil nil)
-               (build-cands (cdr logits) mask hset rp (fx+ id 1) (cons (make-cand id l1) acc)))))))))
+               (build-cands (cdr logits) next-mask hset rp (fx+ id 1) (cons (make-cand id l1) acc)))))))))
 
   ;; Candidate comparator: descending val, lowest id first among ties.
   (def- cand-before ((a Cand) (b Cand)) -> bool
@@ -224,6 +217,7 @@
     (let ((vocab (len logits)))
       (cond
         ((or (fx<= vocab 0)
+             (and (not (null mask)) (not (fx= (len mask) vocab)))
              (not (or (f64= temp 0.0) (and (f64-ge temp 0.001) (f64-le temp 100.0))))
              (fx< top-k 0) (fx> top-k vocab)
              (not (and (f64> top-p 0.0) (f64-le top-p 1.0)))
