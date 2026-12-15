@@ -2283,12 +2283,12 @@ def xav_a64_csp_fp_mask_ptr_p(st: list[Any], m: int, r: int, vt, gcs: dict[Any, 
     else:
         return xav_a64_csp_fp_mask_ptr_p(st, m, al_wrap((r + 1)), vt, gcs)
 
-# Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-# derived pointers `(dp . N)`, else fresh.
+# Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+# stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 # local
 def xav_a64_csp_qtok(q, fr, vt, gcs: dict[Any, Any]) -> Any:
-    if (pairp(q) and al_eq(head(q), sym("k"))):
-        return q
+    if (pairp(q) and al_eq(head(q), sym("qk"))):
+        return cons(sym("k"), tail(q))
     elif al_eq(q, sym("stale")):
         return sym("stale")
     elif al_truthy(xav_a64_csp_ptr_src_p(q, vt, gcs)):
@@ -2986,13 +2986,13 @@ def xav_a64_csp_step_tc_store(st: list[Any], ins: list[Any], lo: int, hi: int) -
     fm = al_at(st, 64)
     k = xav_a64_csp_tc_key(lo)
     k2 = xav_a64_csp_tc_key(al_wrap((lo + 8)))
-    return map_put(st, 64, (map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None)) if (al_truthy(member(op, [sym("str-x"), sym("stur-x")])) and (k >= 0)) else (map_put(fm, k, al_at(st, al_wrap((32 + xav_i1(ins))))) if (al_truthy(member(op, [sym("str-d"), sym("stur-d")])) and (k >= 0)) else ((
+    return map_put(st, 64, (map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None)) if (al_truthy(member(op, [sym("str-x"), sym("stur-x")])) and (k >= 0)) else (map_put(fm, k, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins)))))) if (al_truthy(member(op, [sym("str-d"), sym("stur-d")])) and (k >= 0)) else ((
         lambda m1:
             (map_put(m1, k2, xav_a64_csp_gtok(st, xav_i2(ins), None)) if (k2 >= 0) else m1)
     )(map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None))) if (al_eq(op, sym("stp-off")) and (k >= 0)) else ((
         lambda m1:
-            (map_put(m1, k2, al_at(st, al_wrap((32 + xav_i2(ins))))) if (k2 >= 0) else m1)
-    )(map_put(fm, k, al_at(st, al_wrap((32 + xav_i1(ins)))))) if (al_eq(op, sym("stp-d-off")) and (k >= 0)) else xav_a64_csp_tc_drop_ov(fm, lo, hi))))))
+            (map_put(m1, k2, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins)))))) if (k2 >= 0) else m1)
+    )(map_put(fm, k, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins))))))) if (al_eq(op, sym("stp-d-off")) and (k >= 0)) else xav_a64_csp_tc_drop_ov(fm, lo, hi))))))
 
 # State after a load `ins` at `j` through an unknown-offset TC base `tcu`: propagates `clob`/`stale` if the post-call
 # TC default or any tracked TC word (`>= 1000000`) holds it, else fresh.
