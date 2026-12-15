@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3899,6 +3899,182 @@ export function xavAmirTgClobErr(st: XaiAmirSt, imap: XaiInstVec, rtTbls: unknow
   }
 }
 
+/** True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`. */
+export function xavAmirIsrEpiTailP(imap: XaiInstVec, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if ((al_equal(ins, [1n, 4n, 5n]) &&
+      (al_wrap((i + 2n)) < n) &&
+      al_equal(al_at(imap, al_wrap((i + 1n))), [19n, 5n]) &&
+      al_equal(al_at(imap, al_wrap((i + 2n))), [21n]))) {
+      return true;
+    } else if (((op === 2n) && al_equal(xavI2(ins), 5n))) {
+      return xavAmirIsrEpiTailP(imap, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to slots <= -16 distinct from `slot`. */
+export function xavAmirCsProSavesP(imap: XaiInstVec, i: bigint, saveIdx: bigint, slot: bigint): boolean {
+  if ((i >= saveIdx)) {
+    return true;
+  } else {
+    const ins = al_at(imap, i);
+    return (
+      (head(ins) === 3n)
+        ? (
+          al_equal(xavI1(ins), 5n)
+            ? (
+              al_truthy(fixnump(xavI2(ins)))
+                ? (
+                  (xavI2(ins) <= -16n)
+                    ? ((!(xavI2(ins) === slot)) ? xavAmirCsProSavesP(imap, al_wrap((i + 1n)), saveIdx, slot) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Verify `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` at `i` covering `[rbp + slot]` followed by contiguous
+ * prologue saves up to `save-idx`, returning `(cons hdr-idx hdr)` on match or nil.
+ */
+// local
+function xavAmirCsProHdrBody(imap: XaiInstVec, i: bigint, saveIdx: bigint, slot: bigint): unknown {
+  if ((al_wrap((saveIdx - i)) < 4n)) {
+    return null;
+  } else {
+    const i0 = al_at(imap, i);
+    const i1 = al_at(imap, al_wrap((i + 1n)));
+    const i2 = al_at(imap, al_wrap((i + 2n)));
+    const i3 = al_at(imap, al_wrap((i + 3n)));
+    if ((al_equal(i0, [18n, 5n]) &&
+      al_equal(i1, [1n, 5n, 4n]) &&
+      (head(i2) === 20n) &&
+      al_truthy(fixnump(xavI1(i2))) &&
+      (head(i3) === 12n) &&
+      al_equal(xavI1(i3), 4n) &&
+      al_truthy(fixnump(xavI2(i3))) &&
+      (xavI2(i3) >= al_wrap((al_wrap((0n - slot)) - 8n))) &&
+      al_truthy(xavAmirCsProSavesP(imap, al_wrap((i + 4n)), saveIdx, slot)))) {
+      return cons(al_wrap((i + 2n)), xavI1(i2));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Return `(cons hdr-idx hdr)` for a callee-saved prologue before `save-idx` (leading labels, optional standard stack
+ * guard, then `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` and contiguous saves), or nil.
+ */
+export function xavAmirCsProHdr(imap: XaiInstVec, i: bigint, saveIdx: bigint, slot: bigint): unknown {
+  if (((slot > -16n) || (!((slot & 7n) === 0n)))) {
+    return null;
+  } else if (((i < saveIdx) && (head(al_at(imap, i)) === 0n))) {
+    return xavAmirCsProHdr(imap, al_wrap((i + 1n)), saveIdx, slot);
+  } else if (((i > 0n) &&
+    (al_wrap((i + 3n)) <= saveIdx) &&
+    al_equal(al_at(imap, i), [70n, 11n, 504n]) &&
+    al_equal(al_at(imap, al_wrap((i + 1n))), [22n, 4n, 11n]) &&
+    al_equal(al_at(imap, al_wrap((i + 2n))), [5n, "be", "rt_sb_stack_err"]))) {
+    return xavAmirCsProHdrBody(imap, al_wrap((i + 3n)), saveIdx, slot);
+  } else if ((i > 0n)) {
+    return xavAmirCsProHdrBody(imap, i, saveIdx, slot);
+  } else {
+    return null;
+  }
+}
+
+/** True when no instruction in `imap[i..n)` other than `hdr-idx` is a `push-i` or a frame store overlapping `[-8, 0)`. */
+export function xavAmirCsNoOtherHdrP(imap: XaiInstVec, i: bigint, n: bigint, hdrIdx: bigint): boolean {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if ((i === hdrIdx)) {
+      return xavAmirCsNoOtherHdrP(imap, al_wrap((i + 1n)), n, hdrIdx);
+    } else if ((op === 20n)) {
+      return null;
+    } else {
+      const [mk, b, d, w] = xavAmirMemInfo(ins);
+      if ((((mk === 3n) || (mk === 4n) || (mk === 5n)) &&
+        al_equal(b, 5n) &&
+        ((!al_truthy(fixnump(d))) || (!al_truthy(fixnump(w))) || ((d < 0n) && (al_wrap((d + w)) > -8n))))) {
+        return null;
+      } else {
+        return xavAmirCsNoOtherHdrP(imap, al_wrap((i + 1n)), n, hdrIdx);
+      }
+    }
+  }
+}
+
+/**
+ * True when `[rbp + off, rbp + off + 8)` is disjoint from a non-atomic, non-escaping `rbp`-based load/store `ins`
+ * (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
+ */
+export function xavAmirCsRbpDisjointP(ins: readonly unknown[], off: bigint): boolean {
+  const op = head(ins);
+  return (
+    (!((op === 3n) || (op === 72n) || (op === 73n) || (op === 74n)))
+      ? (
+        al_truthy((
+          (!((op === 39n) || (op === 136n) || (op === 144n)))
+            ? true
+            : (
+              al_truthy(fixnump(xavI3(ins)))
+                ? (al_bool((!(xavI3(ins) === 4n))) && al_bool((!(xavI3(ins) === 5n))))
+                : null
+            )
+        ))
+          ? (() => {
+            const [mk, b, d, w] = xavAmirMemInfo(ins);
+            return (
+              (mk >= 1n)
+                ? (
+                  (mk <= 5n)
+                    ? (
+                      al_equal(b, 5n)
+                        ? (
+                          al_truthy(fixnump(d))
+                            ? (
+                              al_truthy(fixnump(w))
+                                ? (
+                                  ((d >= al_wrap((off + 8n))) || (al_wrap((d + w)) <= off))
+                                    ? (() => {
+                                      const [rm, wm, _xr, _xw] = xavAmirRwMasks(ins);
+                                      return (al_bool(((rm & 16n) === 0n)) && al_bool(((wm & 48n) === 0n)));
+                                    })()
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
 /**
  * Reject R2-03 address-derived or raw allocation pointers (`amask`, `aux.untag`, `cd.adr`) across interprocedural
  * transfers (`ret`, direct user calls/tail-jumps, indirect `call-r`/`jmp-r`, and closure/tail-guard dispatchers).
@@ -3912,7 +4088,7 @@ export function xavAmirTransferAdrErr(ins: readonly unknown[], op: bigint, st: X
     return "";
   } else {
     const adrM = xavAmirTransferAdrMask(st);
-    if (((adrM & 4095n) === 0n)) {
+    if (((adrM & 53199n) === 0n)) {
       return "";
     } else if ((op === 21n)) {
       const mvk = (xavCdMv(al_at(st, 13n)) & 7n);

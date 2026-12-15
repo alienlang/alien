@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 38 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3763,7 +3763,10 @@ function xavPolNegT2RmvCases(): readonly unknown[] {
         xavPolNegT2WrsZgrdCases(),
         append(
           xavT2NegR1074LoopPhiCases(),
-          append(xavPolNegBsxNzPrespillCases(), append(xavPolNegFxFlagSlotCases(), xavPolNegFxretAdrCases()))
+          append(
+            xavPolNegBsxNzPrespillCases(),
+            append(xavPolNegFxFlagSlotCases(), append(xavPolNegFxretAdrCases(), xavPolNegCsJtblNilmCases()))
+          )
         )
       )
     )
@@ -5124,7 +5127,10 @@ function xavPolPosS1NhrFphdrCases(): readonly unknown[] {
         xavPolPosT2WrsZgrdCases(),
         append(
           xavT2PosR1074LoopPhiCases(),
-          append(xavPolPosBsxNzPrespillCases(), append(xavPolPosFxFlagSlotCases(), xavPolPosFxretAdrCases()))
+          append(
+            xavPolPosBsxNzPrespillCases(),
+            append(xavPolPosFxFlagSlotCases(), append(xavPolPosFxretAdrCases(), xavPolPosCsJtblNilmCases()))
+          )
         )
       )
     )
@@ -7012,6 +7018,803 @@ function xavPolNegFxretAdrCases(): readonly unknown[] {
         ]
       ),
       "xfn_adrn4_drv@6: address-derived or raw allocation pointer in rdi passed to xfn_adrn4_sink"
+    ]
+  ];
+}
+
+/**
+ * Positive MIR fixtures for SysV callee-saved prologue saves (`rbx`/`r14`/`r15`) in un-scanned slots, `rax` temporary
+ * saves across verified jump tables (`op 60`), and `nilsm` preservation across non-frame heap SIB stores (`mkind 7`).
+ */
+// local
+function xavPolPosCsJtblNilmCases(): readonly unknown[] {
+  return [
+    [
+      "r203-pos-nhr-cs-r15-save-disjoint-simd-pushpop",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csp1_cal",
+            0n,
+            128n,
+            null,
+            [
+              [0n, "xfn_csp1_cal"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 120n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [168n, 0n, 0n],
+              [98n, 5n, -80n, 0n],
+              [18n, 0n],
+              [135n, 0n, 5n, -80n],
+              [136n, 5n, -80n, 0n],
+              [19n, 0n],
+              [97n, 0n, 5n, -80n],
+              [4n, 15n, 0n],
+              [4n, 0n, 8n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csp1_drv",
+            0n,
+            128n,
+            true,
+            [
+              [0n, "xfn_csp1_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [14n, 15n, 7n, -1n],
+              [24n, 15n, 6n],
+              [14n, 10n, 7n, -1n],
+              [9n, "xfn_csp1_cal"],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      )
+    ],
+    [
+      "r203-pos-nonnhr-cs-r15-below-gc",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csp2_cal",
+            0n,
+            64n,
+            true,
+            [
+              [0n, "xfn_csp2_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 40n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 15n],
+              [4n, 15n, 0n],
+              [4n, 0n, 8n],
+              [2n, 3n, 5n, -16n],
+              [2n, 15n, 5n, -24n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csp2_drv",
+            0n,
+            64n,
+            true,
+            [
+              [0n, "xfn_csp2_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 24n],
+              [3n, 5n, -16n, 15n],
+              [14n, 15n, 7n, -1n],
+              [24n, 15n, 6n],
+              [14n, 10n, 7n, -1n],
+              [9n, "xfn_csp2_cal"],
+              [2n, 15n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      )
+    ],
+    [
+      "r203-pos-tsv-rax-dead-jtbl",
+      null,
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_tj1_cal",
+            0n,
+            64n,
+            true,
+            [
+              [0n, "xfn_tj1_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 40n],
+              [3n, 5n, -32n, 0n],
+              [1n, 0n, 7n],
+              [36n, 0n, 3n],
+              [10n, 0n, 2n],
+              [5n, "ae", 9801n],
+              [15n, 11n, "xjtbl_tj1"],
+              [44n, 11n, 11n, 0n],
+              [2n, 0n, 5n, -32n],
+              [60n, 11n],
+              [0n, 9801n],
+              [0n, "xjta_tj1_0"],
+              [163n, 0n, 0n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, "xjta_tj1_1"],
+              [4n, 0n, 8n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            [["xjtbl_tj1", "xjta_tj1_0", "xjta_tj1_1"]]
+          ],
+          [
+            "xfn_tj1_drv",
+            0n,
+            64n,
+            true,
+            [
+              [0n, "xfn_tj1_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [14n, 0n, 7n, -2n],
+              [9n, "xfn_tj1_cal"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      "r203-pos-nilm-sib-store-preserves-nilsm",
+      null,
+      xavPolDump(
+        "xfn_ns1",
+        0n,
+        [
+          [0n, "xfn_ns1"],
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 96n],
+          [142n, 5n, -96n, 7n],
+          [43n, 7n, 6n, 1n, 11n],
+          [2n, 0n, 5n, -96n],
+          [12n, 0n, 1n],
+          [34n, 0n, 3n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]
+      )
+    ]
+  ];
+}
+
+/**
+ * Negative MIR fixtures pinning the `53199` transfer-adr check (`r14`/`r15`), every guard of `xav-amir-cs-pro-save-p`
+ * (body read, GC-scanned slot, mid-body reload, tail-call reload, overlapping 32-bit load, transitive callee read,
+ * unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
+ */
+// local
+function xavPolNegCsJtblNilmCases(): readonly unknown[] {
+  return [
+    [
+      "r203-neg-call-passes-r12-in-r15-clean-low12",
+      null,
+      xavPolFnsDump(
+        [
+          ["xfn_adrn5_sink", 0n, 32n, true, [[0n, "xfn_adrn5_sink"], [1n, 0n, 15n], [21n]]],
+          [
+            "xfn_adrn5_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_adrn5_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [3n, 5n, -16n, 15n],
+              [1n, 15n, 12n],
+              [9n, "xfn_adrn5_sink"],
+              [2n, 15n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_adrn5_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_adrn5_sink"
+    ],
+    [
+      "r203-neg-call-passes-r12-in-r14-clean-low12",
+      null,
+      xavPolFnsDump(
+        [
+          ["xfn_adrn6_sink", 0n, 32n, true, [[0n, "xfn_adrn6_sink"], [1n, 0n, 14n], [21n]]],
+          [
+            "xfn_adrn6_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_adrn6_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [3n, 5n, -16n, 14n],
+              [1n, 14n, 12n],
+              [9n, "xfn_adrn6_sink"],
+              [2n, 14n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_adrn6_drv@7: address-derived or raw allocation pointer in r14 passed to xfn_adrn6_sink"
+    ],
+    [
+      "r203-neg-cs-pro-r15-read-in-body",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csn1_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn1_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [1n, 0n, 15n],
+              [4n, 15n, 0n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csn1_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn1_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [14n, 15n, 7n, -1n],
+              [9n, "xfn_csn1_cal"],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn1_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn1_cal"
+    ],
+    [
+      "r203-neg-cs-pro-r15-gc-scanned-slot",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csn2_cal",
+            3n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn2_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 40n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [4n, 15n, 0n],
+              [4n, 0n, 8n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csn2_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn2_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 24n],
+              [3n, 5n, -16n, 15n],
+              [1n, 15n, 12n],
+              [9n, "xfn_csn2_cal"],
+              [2n, 15n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn2_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_csn2_cal"
+    ],
+    [
+      "r203-neg-cs-pro-r15-midbody-reload",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csn3_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn3_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [4n, 15n, 0n],
+              [2n, 15n, 5n, -32n],
+              [1n, 0n, 15n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csn3_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn3_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [14n, 15n, 7n, -1n],
+              [9n, "xfn_csn3_cal"],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn3_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn3_cal"
+    ],
+    [
+      "r203-neg-cs-pro-r15-tailcall-reload",
+      null,
+      xavPolFnsDump(
+        [
+          ["xfn_csn4_sink", 0n, 32n, true, [[0n, "xfn_csn4_sink"], [1n, 0n, 15n], [21n]]],
+          [
+            "xfn_csn4_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn4_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 40n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [4n, 15n, 0n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [7n, "xfn_csn4_sink"]
+            ]
+          ],
+          [
+            "xfn_csn4_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn4_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 24n],
+              [3n, 5n, -16n, 15n],
+              [1n, 15n, 12n],
+              [9n, "xfn_csn4_cal"],
+              [2n, 15n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn4_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_csn4_cal"
+    ],
+    [
+      "r203-neg-cs-pro-r15-overlap-load32",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csn5_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn5_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [4n, 15n, 0n],
+              [135n, 0n, 5n, -32n],
+              [34n, 0n, 3n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csn5_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn5_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [14n, 15n, 7n, -1n],
+              [9n, "xfn_csn5_cal"],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn5_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn5_cal"
+    ],
+    [
+      "r203-neg-cs-pro-r15-transitive-callee",
+      null,
+      xavPolFnsDump(
+        [
+          ["xfn_csn6_leaf", 0n, 32n, true, [[0n, "xfn_csn6_leaf"], [1n, 0n, 15n], [21n]]],
+          [
+            "xfn_csn6_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn6_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [9n, "xfn_csn6_leaf"],
+              [4n, 15n, 0n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csn6_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn6_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [14n, 15n, 7n, -1n],
+              [9n, "xfn_csn6_cal"],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn6_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn6_cal"
+    ],
+    [
+      "r203-neg-tsv-rax-jtbl-arm-returns-rax",
+      null,
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_tjn1_cal",
+            0n,
+            64n,
+            true,
+            [
+              [0n, "xfn_tjn1_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 40n],
+              [3n, 5n, -32n, 0n],
+              [1n, 0n, 7n],
+              [36n, 0n, 3n],
+              [10n, 0n, 2n],
+              [5n, "ae", 9802n],
+              [15n, 11n, "xjtbl_tjn1"],
+              [44n, 11n, 11n, 0n],
+              [2n, 0n, 5n, -32n],
+              [60n, 11n],
+              [0n, 9802n],
+              [0n, "xjta_tjn1_0"],
+              [163n, 0n, 0n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, "xjta_tjn1_1"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            [["xjtbl_tjn1", "xjta_tjn1_0", "xjta_tjn1_1"]]
+          ],
+          [
+            "xfn_tjn1_drv",
+            0n,
+            64n,
+            true,
+            [
+              [0n, "xfn_tjn1_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [14n, 0n, 7n, -2n],
+              [9n, "xfn_tjn1_cal"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ],
+      "xfn_tjn1_drv@6: address-derived or raw allocation pointer in rax passed to xfn_tjn1_cal"
+    ],
+    [
+      "r203-neg-cs-pro-r15-unpaired-pop",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_csn7_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn7_cal"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [18n, 0n],
+              [0n, 9803n],
+              [19n, 0n],
+              [4n, 15n, 0n],
+              [4n, 0n, 8n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_csn7_drv",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_csn7_drv"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870806n],
+              [12n, 4n, 56n],
+              [3n, 5n, -16n, 3n],
+              [3n, 5n, -24n, 14n],
+              [3n, 5n, -32n, 15n],
+              [3n, 5n, -40n, 12n],
+              [3n, 5n, -48n, 13n],
+              [14n, 15n, 7n, -1n],
+              [9n, "xfn_csn7_cal"],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [2n, 12n, 5n, -40n],
+              [2n, 13n, 5n, -48n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"
     ]
   ];
 }

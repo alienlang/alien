@@ -257,7 +257,12 @@ pub fn xav_amir_step_nilm(ins: Vec<Val>, st: XaiAmirSt, wmask: i64, nfx0: i64) -
             _ => {
                 let (mkind, mb, md, mw) = xav_amir_mem_info(ins);
                 if (mkind == 7) {
-                    (base & 4294967295)
+                    if ((xav_fp_base_ea(mb, rsp, framed, fpm)).is_none() &&
+                        (xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none()) {
+                        base
+                    } else {
+                        (base & 4294967295)
+                    }
                 } else if ((mkind == 4) || (mkind == 5)) {
                     let be = xav_fp_base_ea(mb, rsp, framed, fpm);
                     if (al_eq(be, sym("raw")) || ((!al_truthy(&(framed))) && (!be.is_none()))) {

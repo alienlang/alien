@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3919,7 +3919,10 @@ fn xav_pol_neg_t2_rmv_cases() -> Vec<Val> {
                 xav_t2_neg_r1074_loop_phi_cases(),
                 append(
                     xav_pol_neg_bsx_nz_prespill_cases(),
-                    append(xav_pol_neg_fx_flag_slot_cases(), xav_pol_neg_fxret_adr_cases())
+                    append(
+                        xav_pol_neg_fx_flag_slot_cases(),
+                        append(xav_pol_neg_fxret_adr_cases(), xav_pol_neg_cs_jtbl_nilm_cases())
+                    )
                 )
             )
         )
@@ -5330,7 +5333,10 @@ fn xav_pol_pos_s1_nhr_fphdr_cases() -> Vec<Val> {
                     xav_t2_pos_r1074_loop_phi_cases(),
                     append(
                         xav_pol_pos_bsx_nz_prespill_cases(),
-                        append(xav_pol_pos_fx_flag_slot_cases(), xav_pol_pos_fxret_adr_cases())
+                        append(
+                            xav_pol_pos_fx_flag_slot_cases(),
+                            append(xav_pol_pos_fxret_adr_cases(), xav_pol_pos_cs_jtbl_nilm_cases())
+                        )
                     )
                 )
             )
@@ -7252,6 +7258,799 @@ fn xav_pol_neg_fxret_adr_cases() -> Vec<Val> {
                 ]
             ),
             "xfn_adrn4_drv@6: address-derived or raw allocation pointer in rdi passed to xfn_adrn4_sink"
+        ]
+    ]
+}
+
+/// Positive MIR fixtures for SysV callee-saved prologue saves (`rbx`/`r14`/`r15`) in un-scanned slots, `rax` temporary
+/// saves across verified jump tables (`op 60`), and `nilsm` preservation across non-frame heap SIB stores (`mkind 7`).
+// local
+fn xav_pol_pos_cs_jtbl_nilm_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "r203-pos-nhr-cs-r15-save-disjoint-simd-pushpop",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csp1_cal",
+                        0,
+                        128,
+                        None,
+                        vec![
+                            vec![0, "xfn_csp1_cal"],
+                            vec![70, 11, 504],
+                            vec![22, 4, 11],
+                            vec![5, "be", "rt_sb_stack_err"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 120],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![168, 0, 0],
+                            vec![98, 5, -80, 0],
+                            vec![18, 0],
+                            vec![135, 0, 5, -80],
+                            vec![136, 5, -80, 0],
+                            vec![19, 0],
+                            vec![97, 0, 5, -80],
+                            vec![4, 15, 0],
+                            vec![4, 0, 8],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csp1_drv",
+                        0,
+                        128,
+                        true,
+                        vec![
+                            vec![0, "xfn_csp1_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![14, 15, 7, -1],
+                            vec![24, 15, 6],
+                            vec![14, 10, 7, -1],
+                            vec![9, "xfn_csp1_cal"],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            )
+        ],
+        vec![
+            "r203-pos-nonnhr-cs-r15-below-gc",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csp2_cal",
+                        0,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_csp2_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 40],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 15],
+                            vec![4, 15, 0],
+                            vec![4, 0, 8],
+                            vec![2, 3, 5, -16],
+                            vec![2, 15, 5, -24],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csp2_drv",
+                        0,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_csp2_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 24],
+                            vec![3, 5, -16, 15],
+                            vec![14, 15, 7, -1],
+                            vec![24, 15, 6],
+                            vec![14, 10, 7, -1],
+                            vec![9, "xfn_csp2_cal"],
+                            vec![2, 15, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            )
+        ],
+        vec![
+            "r203-pos-tsv-rax-dead-jtbl",
+            None,
+            vec![
+                sym("xa-air-mir-dump"),
+                "pos",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_tj1_cal",
+                        0,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_tj1_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 40],
+                            vec![3, 5, -32, 0],
+                            vec![1, 0, 7],
+                            vec![36, 0, 3],
+                            vec![10, 0, 2],
+                            vec![5, "ae", 9801],
+                            vec![15, 11, "xjtbl_tj1"],
+                            vec![44, 11, 11, 0],
+                            vec![2, 0, 5, -32],
+                            vec![60, 11],
+                            vec![0, 9801],
+                            vec![0, "xjta_tj1_0"],
+                            vec![163, 0, 0],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21],
+                            vec![0, "xjta_tj1_1"],
+                            vec![4, 0, 8],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ],
+                        vec![vec!["xjtbl_tj1", "xjta_tj1_0", "xjta_tj1_1"]]
+                    ],
+                    vec![
+                        "xfn_tj1_drv",
+                        0,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_tj1_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![14, 0, 7, -2],
+                            vec![9, "xfn_tj1_cal"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            "r203-pos-nilm-sib-store-preserves-nilsm",
+            None,
+            xav_pol_dump(
+                "xfn_ns1",
+                0,
+                vec![
+                    vec![0, "xfn_ns1"],
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 96],
+                    vec![142, 5, -96, 7],
+                    vec![43, 7, 6, 1, 11],
+                    vec![2, 0, 5, -96],
+                    vec![12, 0, 1],
+                    vec![34, 0, 3],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]
+            )
+        ]
+    ]
+}
+
+/// Negative MIR fixtures pinning the `53199` transfer-adr check (`r14`/`r15`), every guard of `xav-amir-cs-pro-save-p`
+/// (body read, GC-scanned slot, mid-body reload, tail-call reload, overlapping 32-bit load, transitive callee read,
+/// unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
+// local
+fn xav_pol_neg_cs_jtbl_nilm_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "r203-neg-call-passes-r12-in-r15-clean-low12",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec!["xfn_adrn5_sink", 0, 32, true, vec![vec![0, "xfn_adrn5_sink"], vec![1, 0, 15], vec![21]]],
+                    vec![
+                        "xfn_adrn5_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_adrn5_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 16],
+                            vec![3, 5, -16, 15],
+                            vec![1, 15, 12],
+                            vec![9, "xfn_adrn5_sink"],
+                            vec![2, 15, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_adrn5_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_adrn5_sink"
+        ],
+        vec![
+            "r203-neg-call-passes-r12-in-r14-clean-low12",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec!["xfn_adrn6_sink", 0, 32, true, vec![vec![0, "xfn_adrn6_sink"], vec![1, 0, 14], vec![21]]],
+                    vec![
+                        "xfn_adrn6_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_adrn6_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 16],
+                            vec![3, 5, -16, 14],
+                            vec![1, 14, 12],
+                            vec![9, "xfn_adrn6_sink"],
+                            vec![2, 14, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_adrn6_drv@7: address-derived or raw allocation pointer in r14 passed to xfn_adrn6_sink"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-read-in-body",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csn1_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn1_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![1, 0, 15],
+                            vec![4, 15, 0],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn1_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn1_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![14, 15, 7, -1],
+                            vec![9, "xfn_csn1_cal"],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn1_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn1_cal"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-gc-scanned-slot",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csn2_cal",
+                        3,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn2_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 40],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![4, 15, 0],
+                            vec![4, 0, 8],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn2_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn2_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 24],
+                            vec![3, 5, -16, 15],
+                            vec![1, 15, 12],
+                            vec![9, "xfn_csn2_cal"],
+                            vec![2, 15, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn2_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_csn2_cal"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-midbody-reload",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csn3_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn3_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![4, 15, 0],
+                            vec![2, 15, 5, -32],
+                            vec![1, 0, 15],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn3_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn3_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![14, 15, 7, -1],
+                            vec![9, "xfn_csn3_cal"],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn3_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn3_cal"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-tailcall-reload",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec!["xfn_csn4_sink", 0, 32, true, vec![vec![0, "xfn_csn4_sink"], vec![1, 0, 15], vec![21]]],
+                    vec![
+                        "xfn_csn4_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn4_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 40],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![4, 15, 0],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![7, "xfn_csn4_sink"]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn4_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn4_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 24],
+                            vec![3, 5, -16, 15],
+                            vec![1, 15, 12],
+                            vec![9, "xfn_csn4_cal"],
+                            vec![2, 15, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn4_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_csn4_cal"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-overlap-load32",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csn5_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn5_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![4, 15, 0],
+                            vec![135, 0, 5, -32],
+                            vec![34, 0, 3],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn5_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn5_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![14, 15, 7, -1],
+                            vec![9, "xfn_csn5_cal"],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn5_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn5_cal"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-transitive-callee",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec!["xfn_csn6_leaf", 0, 32, true, vec![vec![0, "xfn_csn6_leaf"], vec![1, 0, 15], vec![21]]],
+                    vec![
+                        "xfn_csn6_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn6_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![9, "xfn_csn6_leaf"],
+                            vec![4, 15, 0],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn6_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn6_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![14, 15, 7, -1],
+                            vec![9, "xfn_csn6_cal"],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn6_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn6_cal"
+        ],
+        vec![
+            "r203-neg-tsv-rax-jtbl-arm-returns-rax",
+            None,
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_tjn1_cal",
+                        0,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_tjn1_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 40],
+                            vec![3, 5, -32, 0],
+                            vec![1, 0, 7],
+                            vec![36, 0, 3],
+                            vec![10, 0, 2],
+                            vec![5, "ae", 9802],
+                            vec![15, 11, "xjtbl_tjn1"],
+                            vec![44, 11, 11, 0],
+                            vec![2, 0, 5, -32],
+                            vec![60, 11],
+                            vec![0, 9802],
+                            vec![0, "xjta_tjn1_0"],
+                            vec![163, 0, 0],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21],
+                            vec![0, "xjta_tjn1_1"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ],
+                        vec![vec!["xjtbl_tjn1", "xjta_tjn1_0", "xjta_tjn1_1"]]
+                    ],
+                    vec![
+                        "xfn_tjn1_drv",
+                        0,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_tjn1_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![14, 0, 7, -2],
+                            vec![9, "xfn_tjn1_cal"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_tjn1_drv@6: address-derived or raw allocation pointer in rax passed to xfn_tjn1_cal"
+        ],
+        vec![
+            "r203-neg-cs-pro-r15-unpaired-pop",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_csn7_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn7_cal"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![18, 0],
+                            vec![0, 9803],
+                            vec![19, 0],
+                            vec![4, 15, 0],
+                            vec![4, 0, 8],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_csn7_drv",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_csn7_drv"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870806],
+                            vec![12, 4, 56],
+                            vec![3, 5, -16, 3],
+                            vec![3, 5, -24, 14],
+                            vec![3, 5, -32, 15],
+                            vec![3, 5, -40, 12],
+                            vec![3, 5, -48, 13],
+                            vec![14, 15, 7, -1],
+                            vec![9, "xfn_csn7_cal"],
+                            vec![2, 3, 5, -16],
+                            vec![2, 14, 5, -24],
+                            vec![2, 15, 5, -32],
+                            vec![2, 12, 5, -40],
+                            vec![2, 13, 5, -48],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"
         ]
     ]
 }

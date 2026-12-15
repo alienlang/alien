@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 146 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -4516,6 +4517,162 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+[[nodiscard]] bool xav_amir_isr_epi_tail_p(XaiInstVec imap, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else {
+    const auto ins = al_at(imap, i);
+    const auto op = al_head(ins);
+    if (al_equal(ins, sexp(int64_t{1}, int64_t{4}, int64_t{5})) &&
+      (al_fx_add(i, int64_t{2}) < n) &&
+      al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(int64_t{19}, int64_t{5})) &&
+      al_equal(al_at(imap, al_fx_add(i, int64_t{2})), sexp(int64_t{21}))) {
+      return true;
+    } else if ((op == int64_t{2}) && al_equal(xav_i2(ins), int64_t{5})) {
+      return xav_amir_isr_epi_tail_p(imap, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return false;
+    }
+  }
+}
+
+/// True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to slots <= -16 distinct from `slot`.
+[[nodiscard]] bool xav_amir_cs_pro_saves_p(XaiInstVec imap, int64_t i, int64_t save_idx, int64_t slot) {
+  if (i >= save_idx) {
+    return true;
+  } else {
+    const auto ins = al_at(imap, i);
+    return ((al_head(ins) == int64_t{3}) &&
+      al_equal(xav_i1(ins), int64_t{5}) &&
+      al_truthy(fixnump(xav_i2(ins))) &&
+      (xav_i2(ins) <= int64_t{-16}) &&
+      (!(xav_i2(ins) == slot)) &&
+      xav_amir_cs_pro_saves_p(imap, al_fx_add(i, int64_t{1}), save_idx, slot));
+  }
+}
+
+/// Verify `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` at `i` covering `[rbp + slot]` followed by contiguous
+/// prologue saves up to `save-idx`, returning `(cons hdr-idx hdr)` on match or nil.
+// local
+[[nodiscard]] AlVal xav_amir_cs_pro_hdr_body(XaiInstVec imap, int64_t i, int64_t save_idx, int64_t slot) {
+  if (al_fx_sub(save_idx, i) < int64_t{4}) {
+    return nullptr;
+  } else {
+    const auto i0 = al_at(imap, i);
+    const auto i1 = al_at(imap, al_fx_add(i, int64_t{1}));
+    const auto i2 = al_at(imap, al_fx_add(i, int64_t{2}));
+    const auto i3 = al_at(imap, al_fx_add(i, int64_t{3}));
+    if (al_equal(i0, sexp(int64_t{18}, int64_t{5})) &&
+      al_equal(i1, sexp(int64_t{1}, int64_t{5}, int64_t{4})) &&
+      (al_head(i2) == int64_t{20}) &&
+      al_truthy(fixnump(xav_i1(i2))) &&
+      (al_head(i3) == int64_t{12}) &&
+      al_equal(xav_i1(i3), int64_t{4}) &&
+      al_truthy(fixnump(xav_i2(i3))) &&
+      (xav_i2(i3) >= al_fx_sub(al_fx_sub(int64_t{0}, slot), int64_t{8})) &&
+      xav_amir_cs_pro_saves_p(imap, al_fx_add(i, int64_t{4}), save_idx, slot)) {
+      return al_cons(al_fx_add(i, int64_t{2}), xav_i1(i2));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Return `(cons hdr-idx hdr)` for a callee-saved prologue before `save-idx` (leading labels, optional standard stack
+/// guard, then `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` and contiguous saves), or nil.
+[[nodiscard]] AlVal xav_amir_cs_pro_hdr(XaiInstVec imap, int64_t i, int64_t save_idx, int64_t slot) {
+  if ((slot > int64_t{-16}) || (!((slot & int64_t{7}) == int64_t{0}))) {
+    return nullptr;
+  } else if ((i < save_idx) && (al_head(al_at(imap, i)) == int64_t{0})) {
+    return xav_amir_cs_pro_hdr(imap, al_fx_add(i, int64_t{1}), save_idx, slot);
+  } else if ((i > int64_t{0}) &&
+    (al_fx_add(i, int64_t{3}) <= save_idx) &&
+    al_equal(al_at(imap, i), sexp(int64_t{70}, int64_t{11}, int64_t{504})) &&
+    al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(int64_t{22}, int64_t{4}, int64_t{11})) &&
+    al_equal(al_at(imap, al_fx_add(i, int64_t{2})), sexp(int64_t{5}, "be", "rt_sb_stack_err"))) {
+    return xav_amir_cs_pro_hdr_body(imap, al_fx_add(i, int64_t{3}), save_idx, slot);
+  } else if (i > int64_t{0}) {
+    return xav_amir_cs_pro_hdr_body(imap, i, save_idx, slot);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when no instruction in `imap[i..n)` other than `hdr-idx` is a `push-i` or a frame store overlapping `[-8, 0)`.
+[[nodiscard]] bool xav_amir_cs_no_other_hdr_p(XaiInstVec imap, int64_t i, int64_t n, int64_t hdr_idx) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto ins = al_at(imap, i);
+    const auto op = al_head(ins);
+    if (i == hdr_idx) {
+      return xav_amir_cs_no_other_hdr_p(imap, al_fx_add(i, int64_t{1}), n, hdr_idx);
+    } else if (op == int64_t{20}) {
+      return false;
+    } else {
+      const auto [mk, b, d, w] = xav_amir_mem_info(ins);
+      if (((mk == int64_t{3}) || (mk == int64_t{4}) || (mk == int64_t{5})) &&
+        al_equal(b, int64_t{5}) &&
+        ((!al_truthy(fixnump(d))) ||
+          (!al_truthy(fixnump(w))) ||
+          ((d < int64_t{0}) && (al_fx_add(d, w) > int64_t{-8})))) {
+        return false;
+      } else {
+        return xav_amir_cs_no_other_hdr_p(imap, al_fx_add(i, int64_t{1}), n, hdr_idx);
+      }
+    }
+  }
+}
+
+/// True when `[rbp + off, rbp + off + 8)` is disjoint from a non-atomic, non-escaping `rbp`-based load/store `ins`
+/// (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
+[[nodiscard]] bool xav_amir_cs_rbp_disjoint_p(std::vector<AlVal> ins, int64_t off) {
+  const auto op = al_head(ins);
+  return ((!((op == int64_t{3}) || (op == int64_t{72}) || (op == int64_t{73}) || (op == int64_t{74}))) &&
+    ((!((op == int64_t{39}) || (op == int64_t{136}) || (op == int64_t{144}))) ||
+      (al_truthy(fixnump(xav_i3(ins))) &&
+        (!(xav_i3(ins) == int64_t{4})) &&
+        (!(xav_i3(ins) == int64_t{5})))) &&
+    al_truthy([&]() -> AlVal {
+      const auto [mk, b, d, w] = xav_amir_mem_info(ins);
+      return al_and(
+        (mk >= int64_t{1}),
+        [&]() -> AlVal {
+          return al_and(
+            (mk <= int64_t{5}),
+            [&]() -> AlVal {
+              return al_and(
+                al_equal(b, int64_t{5}),
+                [&]() -> AlVal {
+                  return al_and(
+                    fixnump(d),
+                    [&]() -> AlVal {
+                      return al_and(
+                        fixnump(w),
+                        [&]() -> AlVal {
+                          return al_and(
+                            ((d >= al_fx_add(off, int64_t{8})) || (al_fx_add(d, w) <= off)),
+                            [&]() -> AlVal {
+                              return [&]() -> AlVal {
+                                const auto [rm, wm, _xr, _xw] = xav_amir_rw_masks(ins);
+                                return (((rm & int64_t{16}) == int64_t{0}) && ((wm & int64_t{48}) == int64_t{0}));
+                              }();
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }()));
+}
+
 /// Reject R2-03 address-derived or raw allocation pointers (`amask`, `aux.untag`, `cd.adr`) across interprocedural
 /// transfers (`ret`, direct user calls/tail-jumps, indirect `call-r`/`jmp-r`, and closure/tail-guard dispatchers).
 [[nodiscard]] std::string xav_amir_transfer_adr_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, bool jtl, AlVal rt_tbls, std::string fn_name, int64_t idx) {
@@ -4527,7 +4684,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "";
   } else {
     const auto adr_m = xav_amir_transfer_adr_mask(st);
-    if ((adr_m & int64_t{4095}) == int64_t{0}) {
+    if ((adr_m & int64_t{53199}) == int64_t{0}) {
       return "";
     } else if (op == int64_t{21}) {
       const auto mvk = (xav_cd_mv(al_at_c<13>(st)) & int64_t{7});
