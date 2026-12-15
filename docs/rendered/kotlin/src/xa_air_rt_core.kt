@@ -3155,10 +3155,11 @@ private fun xaAirRtCoreListPart1(): Any? {
             listOf(listOf("col", "val"), listOf("idx", "val")),
             "->",
             listOf("val"),
+            listOf("attrs", "noguard"),
             listOf(
                 "if",
                 listOf("!=", listOf("and", listOf("val->i64", "idx"), 7L), 0L),
-                listOf("progn", listOf("call-void", "rt_err_not_num"), listOf("ret", listOf(null)))
+                listOf("tailcall", "rt_err_not_num_val")
             ),
             listOf(
                 "let*",
