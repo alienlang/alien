@@ -587,15 +587,17 @@
       (t -1)))
 
   ;; Evaluates Gate 2 verdict for one metric given its limit, floor, host quietness and wall flags.
-  ;; Deterministic contract: when perf instruction counts are available (perf-ok), noisy categories
-  ;; (wall, cycles, branch_misses) only WARN (never FAIL), since 32-way parallel guard runs induce
-  ;; cross-core interference; wall FAILs only when perf is unavailable on quiet cores with n >= 3.
-  ;; Compiler peak RSS (category "rss") requires n >= 3 to FAIL or report IMPROVED (independent of quiet-ok).
+  ;; Fails closed (FAIL) on negative values or zero samples. Deterministic contract: when perf instruction
+  ;; counts are available (perf-ok), noisy categories (wall, cycles, branch_misses) only WARN (never FAIL),
+  ;; since 32-way parallel guard runs induce cross-core interference; wall FAILs only when perf is unavailable
+  ;; on quiet cores with n >= 3. Compiler peak RSS (category "rss") requires n >= 3 to FAIL or report IMPROVED
+  ;; (independent of quiet-ok).
   (def verdict-at ((c str) (val i64) (bud i64) (lim i64) (floor-bp i64)
                    (perf-ok bool) (quiet-ok bool) (warn-wall bool) (n i64)) -> str
     (let ((noisy-cpu (or (equal c "wall") (equal c "cycles") (equal c "branch_misses")))
           (noisy-rss (equal c "rss")))
       (cond
+        ((or (fx< val 0) (fx<= n 0)) "FAIL")
         ((fx> val lim)
          (cond
            ((or (equal c "cycles") (equal c "branch_misses")) "WARN")
@@ -642,6 +644,8 @@
            (bud0 (budget-of b prof id))
            (bud (if (equal c "invariant") 0 bud0)))
       (cond
+        ((or (fx<= n 0) (fx< v 0))
+         (vec id c v (if (fixnump bud) bud -1) -1 "FAIL" 0 n))
         ((or (equal c "info") (member-str id once-ids))
          (vec id c v -1 -1 "INFO" 0 n))
         ((fixnump bud)
@@ -693,13 +697,16 @@
                  ((not (equal (js/jget-str (cdr d) "status" "") "PASS"))
                   (map "error" (cat path ": baseline report status must be PASS (got "
                                     (js/jget-str (cdr d) "status" "<missing>") ")")))
+                 ((and (has (cdr d) "errors")
+                       (or (not (vecp (get (cdr d) "errors"))) (fx> (len (get (cdr d) "errors")) 0)))
+                  (map "error" (cat path ": baseline report has non-empty or malformed errors")))
                  ((not (vecp (get (cdr d) "rows")))
                   (map "error" (cat path ": baseline report missing rows array")))
                  ((fx= (len (get (cdr d) "rows")) 0)
                   (map "error" (cat path ": baseline report has zero rows")))
                  (t (rows-to-val-map path (vec-to-list (get (cdr d) "rows")) (make-map))))))))))
 
-  ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, negative, or duplicate rows.
+  ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, negative, failing, or duplicate rows.
   ;; Missing "samples" in legacy v1 reports defaults fail-closed to 1.
   (def- rows-to-val-map ((path str) (rs (list any)) (acc any)) -> any
     (if (null rs)
@@ -710,6 +717,8 @@
            (map "error" (cat path ": malformed or negative row value in baseline report")))
           ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
            (map "error" (cat path ": malformed samples count in baseline report")))
+          ((or (equal (js/jget-str r "verdict" "") "FAIL") (equal (js/jget-str r "verdict" "") "ERROR"))
+           (map "error" (cat path ": baseline report contains failing row " (get r "id"))))
           ((has acc (get r "id"))
            (map "error" (cat path ": duplicate baseline row id " (get r "id"))))
           (t (rows-to-val-map path (cdr rs)
@@ -1092,9 +1101,10 @@
   ;; Ratcheting and concurrent flock + SHA-256 CAS writer
   ;; ===========================================================================
 
-  ;; Computes next budget under --ratchet: tightens beaten budgets or seeds missing ones; never loosens.
+  ;; Computes next budget under --ratchet: tightens beaten budgets or seeds missing ones; never loosens or stores < 0.
   (def ratchet-value ((old any) (value i64) (floor-bp i64)) -> i64
     (cond
+      ((fx< value 0) (if (fixnump old) old -1))
       ((not (fixnump old)) value)
       ((fx< value (tighten-below old floor-bp)) value)
       (t old)))
@@ -1125,7 +1135,9 @@
                 (skip (or (and (equal c "wall") (or (fx< n 3) (not quiet-ok)))
                           (and (equal c "rss") (fx< n 3))
                           (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok)))))
-                (nv (cond ((equal c "invariant") 0) (skip old) (t (ratchet-value old (at r 2) (row-floor b id c)))))
+                (nv (cond ((equal c "invariant") 0)
+                          ((or (fx< (at r 2) 0) (fx<= n 0) (equal (at r 5) "FAIL") skip) old)
+                          (t (ratchet-value old (at r 2) (row-floor b id c)))))
                 (note (cond ((not (fixnump nv)) "")
                             ((not (fixnump old)) (cat "add " id " = " (str nv)))
                             ((fx< nv old) (cat "tighten " id ": " (str old) " -> " (str nv)))
