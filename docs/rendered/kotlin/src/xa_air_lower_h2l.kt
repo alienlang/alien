@@ -870,26 +870,9 @@ fun xaAirLR1wFn(fn: Any?): Any? {
     } else {
         val fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
         val smBs = if ((mask and 4L) == 0L) null else xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn))
-        val bs1 = if (smBs == null) blocks else smBs
-        val fn1 = run {
-            if (smBs == null) {
-                fn
-            } else {
-                xaAirMkFn(
-                    xaAirFnName(fn),
-                    xaAirFnParams(fn),
-                    xaAirFnRets(fn),
-                    xaAirFnEffects(fn),
-                    xaAirFnCaps(fn),
-                    bs1,
-                    xaAirFnValtbl(fn),
-                    xaAirFnValord(fn),
-                    xaAirFnBlkidx(fn),
-                    xaAirFnAttrs(fn)
-                )
-            }
-        }
-        val fxIn1 = if (smBs == null || !((mask and 3L) == 3L)) fxIn else xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn))
+        val fn1 = if (smBs == null) fn else xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn))
+        val bs1 = xaAirFnBlocks(fn1)
+        val fxIn1 = if (smBs == null || !((mask and 3L) == 3L)) fxIn else xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1))
         val tm = run {
             if (!((mask and 3L) == 3L)) {
                 emptyMap()
@@ -900,22 +883,27 @@ fun xaAirLR1wFn(fn: Any?): Any? {
             }
         }
         val tb = if (tm.size == 0L) null else xaAirLR1wBlks(bs1, 0L, nb, tm, null, null)
-        val nbs = if (tb == null) smBs else tb
-        if (nbs == null) {
-            return fn
-        } else {
-            return xaAirMkFn(
-                xaAirFnName(fn),
-                xaAirFnParams(fn),
-                xaAirFnRets(fn),
-                xaAirFnEffects(fn),
-                xaAirFnCaps(fn),
-                nbs,
-                xaAirFnValtbl(fn),
-                xaAirFnValord(fn),
-                xaAirFnBlkidx(fn),
-                xaAirFnAttrs(fn)
-            )
+        when {
+            tb != null -> {
+                return xaAirMkFn(
+                    xaAirFnName(fn1),
+                    xaAirFnParams(fn1),
+                    xaAirFnRets(fn1),
+                    xaAirFnEffects(fn1),
+                    xaAirFnCaps(fn1),
+                    tb,
+                    xaAirFnValtbl(fn1),
+                    xaAirFnValord(fn1),
+                    xaAirFnBlkidx(fn1),
+                    xaAirFnAttrs(fn1)
+                )
+            }
+            smBs != null -> {
+                return fn1
+            }
+            else -> {
+                return fn
+            }
         }
     }
 }

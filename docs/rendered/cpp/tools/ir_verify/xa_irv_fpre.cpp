@@ -6616,11 +6616,179 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       "UNGUARDED"
     ),
     al_list(
+      "avx2-vpsubd-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{65}, int64_t{61}, int64_t{250}, int64_t{252}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpsrld-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(
+          int64_t{196},
+          int64_t{193},
+          int64_t{5},
+          int64_t{114},
+          int64_t{208},
+          int64_t{7},
+          int64_t{195}
+        ),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpslld-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(
+          int64_t{196},
+          int64_t{193},
+          int64_t{125},
+          int64_t{114},
+          int64_t{247},
+          int64_t{5},
+          int64_t{195}
+        ),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpblendd-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(
+          int64_t{196},
+          int64_t{67},
+          int64_t{61},
+          int64_t{2},
+          int64_t{252},
+          int64_t{170},
+          int64_t{195}
+        ),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpblendd-guarded",
+      "xfn_u",
+      al_sym("user"),
+      al_cat(xav_fp_u_bytes(sexp(int64_t{76}, int64_t{139}, int64_t{29}), {}), xav_fp_u_rel32(al_fx_add(st, int64_t{7}), g_fma), xav_fp_u_bytes(
+        sexp(
+          int64_t{77},
+          int64_t{133},
+          int64_t{219},
+          int64_t{117},
+          int64_t{1},
+          int64_t{195},
+          int64_t{196},
+          int64_t{67},
+          int64_t{61},
+          int64_t{2},
+          int64_t{252},
+          int64_t{170},
+          int64_t{195}
+        ),
+        {}
+      )),
+      "GUARDED"
+    ),
+    al_list(
       "avx-vmovq-unguarded",
       "xfn_u",
       al_sym("user"),
       xav_fp_u_bytes(
         sexp(int64_t{196}, int64_t{225}, int64_t{249}, int64_t{110}, int64_t{192}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpaddd-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{117}, int64_t{254}, int64_t{194}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpmulld-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{117}, int64_t{64}, int64_t{194}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpmovmskb-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{125}, int64_t{215}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpbroadcastb-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{125}, int64_t{120}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vbroadcastss-reg-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{125}, int64_t{24}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vbroadcastsd-reg-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{125}, int64_t{25}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpmovsxdq-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{125}, int64_t{37}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx-vbroadcastss-mem-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{125}, int64_t{24}, int64_t{0}, int64_t{195}),
         {}
       ),
       "UNGUARDED"

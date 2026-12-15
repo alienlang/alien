@@ -4044,9 +4044,16 @@ function xaBeX64OvfSlotSafeP(op: unknown, ins: unknown): unknown {
     (op === 262n) ||
     (op === 264n) ||
     (op === 265n) ||
-    ((op >= 268n) && (op <= 270n)))) {
+    ((op >= 268n) && (op <= 270n)) ||
+    ((op >= 273n) && (op <= 276n)))) {
     return true;
-  } else if (((op === 79n) || (op === 81n) || (op === 92n) || (op === 95n) || (op === 97n) || (op === 114n))) {
+  } else if (((op === 79n) ||
+    (op === 81n) ||
+    (op === 92n) ||
+    (op === 95n) ||
+    (op === 97n) ||
+    (op === 114n) ||
+    (op === 259n))) {
     return al_bool((!(nth(2n, ins) === 5n)));
   } else if (((op === 57n) ||
     (op === 58n) ||
@@ -4241,7 +4248,8 @@ function xaBeX64TcOvfBadRbpOpP(op: unknown, ins: unknown): unknown {
     (op === 262n) ||
     (op === 264n) ||
     (op === 265n) ||
-    ((op >= 268n) && (op <= 270n))) ? true : (((op === 18n) ||
+    ((op >= 268n) && (op <= 270n)) ||
+    ((op >= 273n) && (op <= 276n))) ? true : (((op === 18n) ||
     (op === 19n) ||
     (op === 57n) ||
     (op === 58n) ||
@@ -4269,7 +4277,8 @@ function xaBeX64TcOvfBadRbpOpP(op: unknown, ins: unknown): unknown {
     (op === 92n) ||
     (op === 95n) ||
     (op === 97n) ||
-    (op === 114n)) ? al_bool((!(nth(2n, ins) === 5n))) : (((op === 29n) || (op === 30n) || (op === 69n) || (op === 78n) || (op === 139n) || (op === 189n)) ? (al_bool((!(nth(1n, ins) === 5n))) && al_bool((!(nth(2n, ins) === 5n)))) : null)))))))))))));
+    (op === 114n) ||
+    (op === 259n)) ? al_bool((!(nth(2n, ins) === 5n))) : (((op === 29n) || (op === 30n) || (op === 69n) || (op === 78n) || (op === 139n) || (op === 189n)) ? (al_bool((!(nth(1n, ins) === 5n))) && al_bool((!(nth(2n, ins) === 5n)))) : null)))))))))))));
 }
 
 /** Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok). */

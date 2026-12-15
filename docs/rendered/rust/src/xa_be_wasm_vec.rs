@@ -2381,14 +2381,17 @@ fn xa_be_wasm_tree_multieval_p(op: Val, dty: Val) -> Val {
                 (
                     (op == "v.sdot") ||
                     (
-                        (op == "v.reduce") ||
+                        (op == "v.umulhs") ||
                         (
-                            (op == "l.fmin") ||
+                            (op == "v.reduce") ||
                             (
-                                (op == "l.fmax") ||
+                                (op == "l.fmin") ||
                                 (
-                                    ((op == "v.mul") && (pairp(dty) && ((nth(1, dty)).to_string() == "i8"))) ||
-                                    (((op == "v.min") || (op == "v.max")) && (pairp(dty) && ((nth(1, dty)).to_string() == "i64")))
+                                    (op == "l.fmax") ||
+                                    (
+                                        ((op == "v.mul") && (pairp(dty) && ((nth(1, dty)).to_string() == "i8"))) ||
+                                        (((op == "v.min") || (op == "v.max")) && (pairp(dty) && ((nth(1, dty)).to_string() == "i64")))
+                                    )
                                 )
                             )
                         )

@@ -1853,6 +1853,7 @@ xav_a64_rt_mv_clr_p(Lbl) ->
                                                     (Lbl =:= "rt_b_at") orelse
                                                     (Lbl =:= "rt_b_cons") orelse
                                                     (Lbl =:= "rt_b_equal") orelse
+                                                    (Lbl =:= "rt_b_str_eq") orelse
                                                     (Lbl =:= "rt_b_bytes_skip_ws") orelse
                                                     (Lbl =:= "rt_b_bytes_find_html_special") orelse
                                                     (Lbl =:= "rt_b_bytes_scan_atom") orelse

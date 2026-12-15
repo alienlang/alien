@@ -5243,7 +5243,10 @@ function xaBeX64OvfDeadP(r: unknown, xs: unknown, ltM: unknown, callArityM: unkn
           return xaBeX64OvfDeadP(r, tail(xs), ltM, callArityM, retMask, al_wrap((fuel - 1n)));
         }
       } else {
-        return al_bool(((xaBeX64LvCallUseMask(nth(1n, ins), callArityM) & rb) === 0n));
+        return (
+          al_bool((!(al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins)))))) &&
+          al_bool(((xaBeX64LvCallUseMask(nth(1n, ins), callArityM) & rb) === 0n))
+        );
       }
     } else if ((((op === 7n) || (op === 8n)) && ltM.has(nth(1n, ins)))) {
       return xaBeX64OvfDeadP(r, (ltM.get(nth(1n, ins)) ?? null), ltM, callArityM, retMask, al_wrap((fuel - 1n)));
@@ -5447,7 +5450,7 @@ export function xaBeX64OvfUndo(ir: unknown, callArityM: unknown, mvRetP: unknown
     (!al_truthy(xaBeX64OvfHasJoP(ir))))) {
     return ir;
   } else {
-    const rm = ((al_truthy(mvRetP) || al_truthy(xaBeX64OvfHasMvP(ir))) ? 61759n : 61497n);
+    const rm = (al_truthy(xaBeX64LvHasLcallP(ir, null, null)) ? 131071n : ((al_truthy(mvRetP) || al_truthy(xaBeX64OvfHasMvP(ir))) ? 61759n : 61497n));
     return xaBeX64OvfWalk(ir, xaBeX64PpLblTails(ir, new Map()), callArityM, rm, (".Lovf_" + nth(1n, head(ir)) + "_"), 0n, null, null);
   }
 }

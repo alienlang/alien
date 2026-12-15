@@ -4736,7 +4736,7 @@ fn xa_air_opt_lh_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, bloc
     }
 }
 
-/// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+/// Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 // local
 fn xa_air_opt_lv_bc_key(ins: Val) -> Val {
     let as_ = xa_air_inst_args(ins);
@@ -4745,7 +4745,7 @@ fn xa_air_opt_lv_bc_key(ins: Val) -> Val {
         pairp(nth(1, as_)) &&
         al_eq(head(nth(1, as_)), sym("imm-i")) &&
         pairp(xa_air_inst_dsts(ins))) {
-        (nth(1, as_)).to_string()
+        as_.to_string()
     } else {
         None
     }
@@ -4777,7 +4777,10 @@ fn xa_air_opt_lv_bc_pick(ks: Val, cnt: Val, fst: Val, cap: i64, all_p: Val, hlis
         let k = head(ks);
         let ins = fst.get(k);
         let nm = nth(0, head(xa_air_inst_dsts(ins)));
-        if ((!sub.contains_key(k)) && (al_truthy(&(all_p)) || (cnt.get(k) >= 2) || (k == "(imm-i 0)"))) {
+        if ((!sub.contains_key(k)) &&
+            (al_truthy(&(all_p)) ||
+                (cnt.get(k) >= 2) ||
+                (nth(1, xa_air_inst_args(ins)) == vec![sym("imm-i"), 0]))) {
             xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, al_wrap((cap - 1)), all_p, cons(ins, hlist), map_put(sub, k, vec![sym("var"), nm]), map_put(bm, concat("bc:", nm), true))
         } else {
             xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, cap, all_p, hlist, sub, bm)

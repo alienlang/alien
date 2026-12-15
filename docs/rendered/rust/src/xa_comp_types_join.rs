@@ -2618,7 +2618,8 @@ fn xa_gtyp_put_inferred_slot(t0: Val, m0: Val, dyn_: Val, strict_p: Val) -> Val 
         cons("__het__", dyn_)
     } else if (al_truthy(&(xa_gtyp_open_uv_p(dm))) &&
         (al_truthy(&(xa_gtyp_ja_p(t0))) || al_truthy(&(xa_gtyp_ea_p(t0))))) {
-        cons(t0, cons(xa_avl_put(xa_gtyp_uv_key(nth(1, dm)), t0, subst), tail(dyn_)))
+        let s1 = xa_gtyp_bind_ja_safe(nth(1, dm), t0, subst);
+        cons(xa_gtyp_deref_raw(dm, s1), cons(s1, tail(dyn_)))
     } else if al_truthy(&(xa_gtyp_ja_wash_p(t0, m0, subst))) {
         let jr = xa_gtyp_join2_strict(t0, m0, dyn_, true);
         if (head(jr).is_none() || al_truthy(&(xa_gtyp_ja_p(head(jr))))) {

@@ -2720,6 +2720,7 @@ func xaBeWasmTreeMultievalP(op any, dty any) any {
 		alEqual(op, "v.f16.widen") ||
 		alEqual(op, "v.f16.narrow") ||
 		alEqual(op, "v.sdot") ||
+		alEqual(op, "v.umulhs") ||
 		alEqual(op, "v.reduce") ||
 		alEqual(op, "l.fmin") ||
 		alEqual(op, "l.fmax") ||

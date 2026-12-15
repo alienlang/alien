@@ -530,6 +530,22 @@ function xaireCallRtNumStr(rname: string, vals: XaaeAnyList, st: XaaeState): unk
           )
         );
       }
+      case "rt_b_str_eq":
+      {
+        return xaireReqArity(
+          2n,
+          "rt_b_str_eq",
+          vals,
+          xaireOkStar(
+            (a(xaireDerefMem(nth(0n, vals), dgen, mem)))(b(xaireDerefMem(nth(1n, vals), dgen, mem))),
+            (
+              (stringp(a) && stringp(b))
+                ? [true, [(al_equal(a, b) ? true : null)]]
+                : [null, [sym("trap"), "type", "Expected string\n"]]
+            )
+          )
+        );
+      }
       case "rt_b_numberp":
       {
         return xaireReqArity(

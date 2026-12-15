@@ -612,7 +612,12 @@ function xaAirRtW1sRtGcRunPreambleStmts(acrPoolP: unknown): unknown {
         [
           sym("if"),
           [sym("!="), [sym("call"), "rt_pal_darwin_reuse_all"], 0n],
-          [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+          [
+            sym("progn"),
+            [sym("tc-store"), sym("is-major"), 0n],
+            [sym("call-void"), "rt_gc_oom"],
+            [sym("ret")]
+          ]
         ]
       ]
     ],
@@ -4770,6 +4775,19 @@ function xaAirRtW1sGcArenaRoutinesBPart09(): unknown {
           [sym("rr"), sym("i64"), [sym("-"), [sym("tc-load"), sym("old-alt-end")], sym("sb")]]
         ],
         [sym("if"), [sym("=="), [sym("and"), sym("rs"), 1n], 0n], [sym("ret")]],
+        [
+          sym("impl"),
+          [
+            sym("apple"),
+            [
+              sym("store"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73792n]],
+              0n,
+              0n
+            ]
+          ]
+        ],
         [sym("tc-store"), sym("old-alt-start"), 0n],
         [sym("tc-store"), sym("old-alt-end"), 0n],
         [sym("sys-void"), sym("munmap"), sym("sb"), sym("rr")],

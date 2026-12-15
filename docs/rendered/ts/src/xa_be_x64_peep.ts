@@ -1516,26 +1516,29 @@ export function xaBeX64PeepRtSvP(lbl: unknown): unknown {
                                   (
                                     al_equal(lbl, "rt_b_equal") ||
                                     (
-                                      al_equal(lbl, "rt_b_bytes_skip_ws") ||
+                                      al_equal(lbl, "rt_b_str_eq") ||
                                       (
-                                        al_equal(lbl, "rt_b_bytes_find_html_special") ||
+                                        al_equal(lbl, "rt_b_bytes_skip_ws") ||
                                         (
-                                          al_equal(lbl, "rt_b_bytes_scan_atom") ||
+                                          al_equal(lbl, "rt_b_bytes_find_html_special") ||
                                           (
-                                            al_equal(lbl, "rt_b_bytes_find_byte") ||
+                                            al_equal(lbl, "rt_b_bytes_scan_atom") ||
                                             (
-                                              al_equal(lbl, "rt_b_map_get") ||
+                                              al_equal(lbl, "rt_b_bytes_find_byte") ||
                                               (
-                                                al_equal(lbl, "rt_b_map_put") ||
+                                                al_equal(lbl, "rt_b_map_get") ||
                                                 (
-                                                  al_equal(lbl, "rt_b_map_get_id_sub") ||
+                                                  al_equal(lbl, "rt_b_map_put") ||
                                                   (
-                                                    al_equal(lbl, "rt_b_map_get_sym_raw") ||
+                                                    al_equal(lbl, "rt_b_map_get_id_sub") ||
                                                     (
-                                                      al_equal(lbl, "rt_b_map_has_sym_raw") ||
+                                                      al_equal(lbl, "rt_b_map_get_sym_raw") ||
                                                       (
-                                                        al_equal(lbl, "rt_b_map_get_str_sub") ||
-                                                        (al_equal(lbl, "rt_b_reverse") || al_equal(lbl, "rt_b_substring"))
+                                                        al_equal(lbl, "rt_b_map_has_sym_raw") ||
+                                                        (
+                                                          al_equal(lbl, "rt_b_map_get_str_sub") ||
+                                                          (al_equal(lbl, "rt_b_reverse") || al_equal(lbl, "rt_b_substring"))
+                                                        )
                                                       )
                                                     )
                                                   )
@@ -5715,7 +5718,7 @@ export function xaBeX64LvFoldBtMask(ins: unknown, rem: unknown, out: unknown, ou
 }
 
 export function xaBeX64PpR2PassEx4(ir: unknown, noMvRetP: unknown, unrefOkP: unknown, hbLblOkP: unknown): unknown {
-  if ((ir === null)) {
+  if (((ir === null) || al_truthy(xaBeX64LvHasLcallP(ir, null, null)))) {
     return ir;
   } else {
     const lt1 = xaBeX64PpLblTails(ir, new Map());

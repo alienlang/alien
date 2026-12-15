@@ -2534,6 +2534,7 @@ private fun xaBeWasmTreeMultievalP(op: Any?, dty: Any?): Any? {
         op == "v.f16.widen" ||
         op == "v.f16.narrow" ||
         op == "v.sdot" ||
+        op == "v.umulhs" ||
         op == "v.reduce" ||
         op == "l.fmin" ||
         op == "l.fmax" ||

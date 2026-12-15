@@ -888,26 +888,29 @@ def xa_air_opt_l_sbpos_rt_pure_p(rtn):
                                 (
                                     al_equal(rtn, "rt_b_string_eq_at") or
                                     (
-                                        al_equal(rtn, "rt_b_char_code_at") or
+                                        al_equal(rtn, "rt_b_str_eq") or
                                         (
-                                            al_equal(rtn, "rt_add2") or
+                                            al_equal(rtn, "rt_b_char_code_at") or
                                             (
-                                                al_equal(rtn, "rt_sub2") or
+                                                al_equal(rtn, "rt_add2") or
                                                 (
-                                                    al_equal(rtn, "rt_mul2") or
+                                                    al_equal(rtn, "rt_sub2") or
                                                     (
-                                                        al_equal(rtn, "rt_add2_fold") or
+                                                        al_equal(rtn, "rt_mul2") or
                                                         (
-                                                            al_equal(rtn, "rt_sub2_fold") or
+                                                            al_equal(rtn, "rt_add2_fold") or
                                                             (
-                                                                al_equal(rtn, "rt_mul2_fold") or
+                                                                al_equal(rtn, "rt_sub2_fold") or
                                                                 (
-                                                                    al_equal(rtn, "rt_b_lt") or
+                                                                    al_equal(rtn, "rt_mul2_fold") or
                                                                     (
-                                                                        al_equal(rtn, "rt_b_le") or
+                                                                        al_equal(rtn, "rt_b_lt") or
                                                                         (
-                                                                            al_equal(rtn, "rt_b_gt") or
-                                                                            (al_equal(rtn, "rt_b_ge") or (al_equal(rtn, "rt_b_eq") or al_equal(rtn, "rt_f64_unbox")))
+                                                                            al_equal(rtn, "rt_b_le") or
+                                                                            (
+                                                                                al_equal(rtn, "rt_b_gt") or
+                                                                                (al_equal(rtn, "rt_b_ge") or (al_equal(rtn, "rt_b_eq") or al_equal(rtn, "rt_f64_unbox")))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -4649,6 +4652,7 @@ def xa_air_ipa_svnm_x64_rt_map():
         "rt_b_char_code_at",
         "rt_b_string_downcase",
         "rt_b_string_eq_at",
+        "rt_b_str_eq",
         "rt_b_string_find",
         "rt_b_symbol_to_string",
         "rt_b_string_to_symbol",

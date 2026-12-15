@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 86 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1452,6 +1452,11 @@ func xavA64PosR703Cases() []any {
 			),
 		},
 		[]any{"a64-csp-pos-andbm-gap-raw-spill", nil, xavA64CspAndbmGapDump("xfn_abgap_p1", nil)},
+		[]any{
+			"a64-csp-pos-nhr-char-code-at",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_ok", "rt_b_char_code_at"),
+		},
 	}
 }
 
@@ -3130,7 +3135,7 @@ func xavA64NegL2Cases() []any {
 // Pin fixtures for AArch64 x27 bump bounds/alignment/merge, raw-mv TC with call, and non-x28 TC copy stores.
 // local
 func xavA64NegX27PinCases() []any {
-	return []any{
+	return append(xavA64NegNhrExclCases(), []any{
 		[]any{
 			"a64-neg-x27-cmp-r-signed-gt",
 			nil,
@@ -3702,6 +3707,269 @@ func xavA64NegX27PinCases() []any {
 				},
 			},
 			"xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]",
+		},
+	})
+}
+
+// Build a 2-fn AIR-bound `-v2` dump where callee invokes `(call.rt (sym RT) a b)` and caller claims `sp=0` (NHR demotion).
+// local
+func xavA64CspNhrCallDump(fname string, rtNm string) []any {
+	cnm := alCat(fname, "_cal")
+	cins := []any{
+		[]any{alSym("lbl"), cnm},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("sub-i"), 31, 31, 16},
+		[]any{alSym("stur-x"), 31, 29, -8},
+		[]any{alSym("bl"), rtNm},
+		[]any{alSym("mov-rr"), 31, 29},
+		[]any{alSym("ldp-post"), 29, 30, 31, 2},
+		[]any{alSym("ret")},
+	}
+	mins := []any{
+		[]any{alSym("lbl"), fname},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("sub-i"), 31, 31, 16},
+		[]any{alSym("stur-x"), 31, 29, -8},
+		[]any{alSym("bl"), cnm},
+		[]any{alSym("mov-rr"), 31, 29},
+		[]any{alSym("ldp-post"), 29, 30, 31, 2},
+		[]any{alSym("ret")},
+	}
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-nhr",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(cnm),
+				[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym(rtNm)}, alSym("a"), alSym("b")},
+					},
+					[]any{alSym("ret"), alSym("r")},
+				},
+			},
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call"), []any{alSym("sym"), alSym(cnm)}, alSym("a"), alSym("b")},
+					},
+					[]any{alSym("ret"), alSym("r")},
+				},
+			},
+		},
+		[]any{
+			[]any{
+				cnm,
+				0,
+				48,
+				nil,
+				cins,
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						0,
+						-1,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), cnm},
+							[]any{0, 0, alSym("main"), 5, 6},
+							[]any{0, 1, alSym("main"), 6, 9},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"a", []any{[]any{alSym("main"), -2, 0}}, "x0"},
+							[]any{"b", []any{[]any{alSym("main"), -2, 0}}, "x1"},
+							[]any{"r", []any{[]any{alSym("main"), 5, 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{5, []any{alSym("air"), 0, 0, alSym("main")}, 0}},
+					},
+					[]any{alSym("air-fn"), cnm},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val"), alSym("val")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{
+							alSym("layout"),
+							[]any{0, alSym("val"), alSym("gpr"), 0},
+							[]any{1, alSym("val"), alSym("gpr"), 1},
+						},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+			[]any{
+				fname,
+				0,
+				48,
+				nil,
+				mins,
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						0,
+						-1,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), fname},
+							[]any{0, 0, alSym("main"), 5, 6},
+							[]any{0, 1, alSym("main"), 6, 9},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"a", []any{[]any{alSym("main"), -2, 0}}, "x0"},
+							[]any{"b", []any{[]any{alSym("main"), -2, 0}}, "x1"},
+							[]any{"r", []any{[]any{alSym("main"), 5, 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{5, []any{alSym("air"), 0, 0, alSym("main")}, 0}},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val"), alSym("val")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{
+							alSym("layout"),
+							[]any{0, alSym("val"), alSym("gpr"), 0},
+							[]any{1, alSym("val"), alSym("gpr"), 1},
+						},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Negative AArch64 NHR exclusion fixtures (`rt_w1d_has_nan_mmap`-reaching helpers reading `x27`) and `rt_b_bytes_byte` non-fixnum.
+// local
+func xavA64NegNhrExclCases() []any {
+	spMsg := "recorded safepoint bit 0 differs from the recomputed 1"
+	return []any{
+		[]any{
+			"a64-csp-neg-nhr-rt-b-equal",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n1", "rt_b_equal"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-equal-bool",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n2", "rt_equal_bool"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-b-map-get",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n3", "rt_b_map_get"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-b-map-has",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n4", "rt_b_map_has"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-b-map-get-raw",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n5", "rt_b_map_get_raw"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-b-map-has-raw",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n6", "rt_b_map_has_raw"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-b-map-get-sym-raw",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n7", "rt_b_map_get_sym_raw"),
+			spMsg,
+		},
+		[]any{
+			"a64-csp-neg-nhr-rt-b-map-has-sym-raw",
+			nil,
+			xavA64CspNhrCallDump("xfn_nhr_n8", "rt_b_map_has_sym_raw"),
+			spMsg,
+		},
+		[]any{
+			"a64-r14-neg-bytes-byte-not-fixnum",
+			nil,
+			xavA64CspTDump(
+				"xfn_bbyte_n1",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_bbyte_n1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("movz"), 0, 400, 0},
+					[]any{alSym("bl"), "rt_b_bytes_byte"},
+					[]any{alSym("add-i"), 0, 0, 8},
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons",
 		},
 	}
 }

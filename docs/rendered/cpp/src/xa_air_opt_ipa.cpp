@@ -5311,14 +5311,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     (op == int64_t{262}) ||
     (op == int64_t{264}) ||
     (op == int64_t{265}) ||
-    ((op >= int64_t{268}) && (op <= int64_t{270}))) {
+    ((op >= int64_t{268}) && (op <= int64_t{270})) ||
+    ((op >= int64_t{273}) && (op <= int64_t{276}))) {
     return true;
   } else if ((op == int64_t{79}) ||
     (op == int64_t{81}) ||
     (op == int64_t{92}) ||
     (op == int64_t{95}) ||
     (op == int64_t{97}) ||
-    (op == int64_t{114})) {
+    (op == int64_t{114}) ||
+    (op == int64_t{259})) {
     return (!(al_nth(int64_t{2}, ins) == int64_t{5}));
   } else if ((op == int64_t{57}) ||
     (op == int64_t{58}) ||
@@ -5566,7 +5568,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (op == int64_t{262}) ||
       (op == int64_t{264}) ||
       (op == int64_t{265}) ||
-      ((op >= int64_t{268}) && (op <= int64_t{270}))) {
+      ((op >= int64_t{268}) && (op <= int64_t{270})) ||
+      ((op >= int64_t{273}) && (op <= int64_t{276}))) {
       return true;
     } else if ((op == int64_t{18}) ||
       (op == int64_t{19}) ||
@@ -5598,7 +5601,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (op == int64_t{92}) ||
       (op == int64_t{95}) ||
       (op == int64_t{97}) ||
-      (op == int64_t{114})) {
+      (op == int64_t{114}) ||
+      (op == int64_t{259})) {
       return (!(al_nth(int64_t{2}, ins) == int64_t{5}));
     } else if ((op == int64_t{29}) ||
       (op == int64_t{30}) ||

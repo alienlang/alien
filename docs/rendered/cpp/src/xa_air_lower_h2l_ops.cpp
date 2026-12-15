@@ -5828,7 +5828,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(rtn, "rt_b_i64_vec_sum") ||
     al_equal(rtn, "rt_b_i32_vec_sum") ||
     al_equal(rtn, "rt_b_u8_vec_sum") ||
-    al_equal(rtn, "rt_b_bytes_byte") ||
     al_equal(rtn, "rt_b_bytes_u16_at") ||
     al_equal(rtn, "rt_b_bytes_u32_at") ||
     al_equal(rtn, "rt_b_bytes_u56_at") ||

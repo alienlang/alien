@@ -973,7 +973,7 @@ def xa_be_x64_sh_rbp_escape_p(ins):
         return (al_bool(al_num_eq(nth(2, ins), 5)) and al_bool((not al_num_eq(nth(1, ins), 4))))
     elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 248) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(3, ins), 5))
-    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79):
+    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 259):
         return al_bool(al_num_eq(nth(2, ins), 5))
     else:
         return None
@@ -2818,7 +2818,11 @@ def xa_be_x64_pp_hbm_scan(xs, sm, cm, lbl_to_bid, live_in_m, ret_mask: int, um: 
         ins = head(xs)
         op = head(ins)
         r1 = tail(xs)
-        if (al_num_eq(op, 59) or al_num_eq(op, 60) or al_num_eq(op, 53) or al_num_eq(op, 180)):
+        if (al_num_eq(op, 59) or
+            al_num_eq(op, 60) or
+            al_num_eq(op, 53) or
+            al_num_eq(op, 180) or
+            (al_num_eq(op, 9) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))))):
             return None
         elif (al_num_eq(op, 1) and
             al_num_eq(nth(1, ins), 0) and
@@ -3246,161 +3250,164 @@ def xa_be_x64_crf_self_nogc_ok_p(ir, saves, used_cs: int, has_trap_jmp) -> bool:
 
 # Run final x86-64 MIR polish passes (`inv-br` -> `hoist-bt-mask` -> `demote-movsxd-rx32` -> `reloc-bridge` -> `thread-cmp-jmp` -> `align-back-loops`).
 def xa_be_x64_pp_hoist_bt_mask_ex(ir, no_mv_ret_p, reloc_ok_p):
-    ir0 = xa_be_x64_pp_inv_br_rw(ir, None)
-    hbm = (
-        cons(ir0, None)
-        if (not al_truthy(xa_be_x64_pp_hbm_has_bt_p(ir0)))
-        else (
-            lambda ref_m:
-                (
-                    lambda pro:
-                        (
-                            cons(ir0, None)
-                            if (pro is None)
-                            else (
-                                lambda pfx:
-                                    (
-                                        lambda sm:
-                                            (
-                                                lambda rest:
-                                                    (
-                                                        lambda cm:
-                                                            (
-                                                                lambda pw_m:
-                                                                    (
-                                                                        lambda sp:
-                                                                            (
-                                                                                lambda blks_raw:
-                                                                                    (
-                                                                                        lambda lbl_to_bid:
-                                                                                            (
-                                                                                                lambda ret_mask:
-                                                                                                    (
-                                                                                                        lambda ret_blk:
-                                                                                                            (
-                                                                                                                lambda blks:
-                                                                                                                    (
-                                                                                                                        lambda live_in_m:
-                                                                                                                            (
-                                                                                                                                cons(ir0, None)
-                                                                                                                                if (live_in_m is None)
-                                                                                                                                else (
-                                                                                                                                    lambda sc:
-                                                                                                                                        (
-                                                                                                                                            cons(ir0, [lbl_to_bid, live_in_m, ret_mask, -1])
-                                                                                                                                            if ((sc is None) or al_num_eq(al_len(nth(1, sc)), 0))
-                                                                                                                                            else (
-                                                                                                                                                lambda bk:
-                                                                                                                                                    (
-                                                                                                                                                        lambda kv:
-                                                                                                                                                            (
-                                                                                                                                                                lambda bc:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda fr:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda cr:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda kreg:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda cval:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        cons(ir0, [lbl_to_bid, live_in_m, ret_mask, -1])
-                                                                                                                                                                                                        if (kreg < 0)
-                                                                                                                                                                                                        else cons(
-                                                                                                                                                                                                            xa_rev_prepend(
-                                                                                                                                                                                                                xa_be_x64_pp_hbm_replace_init(pfx, kreg, kv, cval),
-                                                                                                                                                                                                                xa_be_x64_pp_hbm_rw(rest, kreg, kv, cval, lbl_to_bid, live_in_m, ret_mask, None)
-                                                                                                                                                                                                            ),
-                                                                                                                                                                                                            [lbl_to_bid, live_in_m, ret_mask, kreg]
+    if al_truthy(xa_be_x64_lv_has_lcall_p(ir, None, None)):
+        return ir
+    else:
+        ir0 = xa_be_x64_pp_inv_br_rw(ir, None)
+        hbm = (
+            cons(ir0, None)
+            if (not al_truthy(xa_be_x64_pp_hbm_has_bt_p(ir0)))
+            else (
+                lambda ref_m:
+                    (
+                        lambda pro:
+                            (
+                                cons(ir0, None)
+                                if (pro is None)
+                                else (
+                                    lambda pfx:
+                                        (
+                                            lambda sm:
+                                                (
+                                                    lambda rest:
+                                                        (
+                                                            lambda cm:
+                                                                (
+                                                                    lambda pw_m:
+                                                                        (
+                                                                            lambda sp:
+                                                                                (
+                                                                                    lambda blks_raw:
+                                                                                        (
+                                                                                            lambda lbl_to_bid:
+                                                                                                (
+                                                                                                    lambda ret_mask:
+                                                                                                        (
+                                                                                                            lambda ret_blk:
+                                                                                                                (
+                                                                                                                    lambda blks:
+                                                                                                                        (
+                                                                                                                            lambda live_in_m:
+                                                                                                                                (
+                                                                                                                                    cons(ir0, None)
+                                                                                                                                    if (live_in_m is None)
+                                                                                                                                    else (
+                                                                                                                                        lambda sc:
+                                                                                                                                            (
+                                                                                                                                                cons(ir0, [lbl_to_bid, live_in_m, ret_mask, -1])
+                                                                                                                                                if ((sc is None) or al_num_eq(al_len(nth(1, sc)), 0))
+                                                                                                                                                else (
+                                                                                                                                                    lambda bk:
+                                                                                                                                                        (
+                                                                                                                                                            lambda kv:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda bc:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda fr:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda cr:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda kreg:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    lambda cval:
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            cons(ir0, [lbl_to_bid, live_in_m, ret_mask, -1])
+                                                                                                                                                                                                            if (kreg < 0)
+                                                                                                                                                                                                            else cons(
+                                                                                                                                                                                                                xa_rev_prepend(
+                                                                                                                                                                                                                    xa_be_x64_pp_hbm_replace_init(pfx, kreg, kv, cval),
+                                                                                                                                                                                                                    xa_be_x64_pp_hbm_rw(rest, kreg, kv, cval, lbl_to_bid, live_in_m, ret_mask, None)
+                                                                                                                                                                                                                ),
+                                                                                                                                                                                                                [lbl_to_bid, live_in_m, ret_mask, kreg]
+                                                                                                                                                                                                            )
                                                                                                                                                                                                         )
-                                                                                                                                                                                                    )
-                                                                                                                                                                                            )((cm.get(cr) if ((fr < 0) and (cr >= 0)) else None))
-                                                                                                                                                                                    )((fr if (fr >= 0) else cr))
-                                                                                                                                                                            )((
-                                                                                                                                                                                    xa_be_x64_pp_hbm_pick_reg([3, 14, 15, 12, 13, 0, 1, 2, 8, 9, 10], cm, nth(2, sc))
-                                                                                                                                                                                    if ((fr < 0) and (not (kv is None)) and (bc >= 5) and (al_wrap((2 * bc)) > nth(3, sc)))
-                                                                                                                                                                                    else -1
-                                                                                                                                                                                ))
-                                                                                                                                                                    )((-1 if (kv is None) else xa_be_x64_pp_hbm_pick_reg([14, 15, 3, 12, 13], sm, nth(0, sc))))
-                                                                                                                                                            )((0 if (bk is None) else tail(bk)))
-                                                                                                                                                    )((None if (bk is None) else head(bk)))
-                                                                                                                                            )(xa_be_x64_pp_hbm_best_k(map_keys(nth(1, sc)), nth(1, sc), None, 0))
-                                                                                                                                        )
-                                                                                                                                )(xa_be_x64_pp_hbm_scan(rest, sm, cm, lbl_to_bid, live_in_m, ret_mask, (pw_m | ret_blk), ret_blk, 0, {}))
-                                                                                                                            )
-                                                                                                                    )((None if (blks is None) else xa_be_x64_lv_solve(blks, al_len(blks))))
-                                                                                                            )((
-                                                                                                                    None
-                                                                                                                    if (blks_raw is None)
-                                                                                                                    else xa_be_x64_lv_prep_blks(blks_raw, lbl_to_bid, None, ret_mask, None)
-                                                                                                                ))
-                                                                                                    )((263 if al_truthy(nth(2, sp)) else (0 if al_eq(no_mv_ret_p, sym("sr1")) else 4)))
-                                                                                            )((61759 if al_truthy(nth(2, sp)) else (61497 if al_eq(no_mv_ret_p, sym("sr1")) else 61501)))
-                                                                                    )(nth(1, sp))
-                                                                            )(nth(0, sp))
-                                                                    )(xa_be_x64_lv_split(
-                                                                            ir0,
-                                                                            ref_m,
-                                                                            None,
-                                                                            0,
-                                                                            None,
-                                                                            None,
-                                                                            None,
-                                                                            al_bool((not al_truthy(no_mv_ret_p))),
-                                                                            None,
-                                                                            {}
-                                                                        ))
-                                                            )(nth(4, pro))
-                                                    )(nth(3, pro))
-                                            )(nth(2, pro))
-                                    )(nth(1, pro))
-                            )(nth(0, pro))
-                        )
-                )(xa_be_x64_pp_hbm_pro(ir0, 0, ref_m, None, {}, {}, 0))
-        )(xa_be_x64_collect_ref_lbls(ir0, {}))
-    )
-    ir_dm0 = xa_be_x64_pp_demote_movsxd_rx32_ex(head(hbm), no_mv_ret_p, tail(hbm))
-    es32_r = (
-        xa_be_x64_pp_elim_sext32(ir_dm0, no_mv_ret_p, (tail(hbm) if al_eq(ir_dm0, head(hbm)) else None))
-        if al_eq(reloc_ok_p, sym("o2"))
-        else cons(ir_dm0, tail(hbm))
-    )
-    ir_es = head(es32_r)
-    sld_r = (
-        xa_be_x64_pp_sink_ld32_cmp_ex(ir_es, no_mv_ret_p, (tail(es32_r) if al_eq(ir_es, ir_dm0) else None))
-        if al_eq(reloc_ok_p, sym("o2"))
-        else cons(ir_es, tail(es32_r))
-    )
-    ir_sld = head(sld_r)
-    ir_lf = (
-        xa_be_x64_pp_lc_fma(ir_sld, no_mv_ret_p, (tail(sld_r) if al_eq(ir_sld, ir_es) else None))
-        if al_eq(reloc_ok_p, sym("o2"))
-        else ir_sld
-    )
-    ir_lc = (
-        xa_be_x64_pp_lc_stlf(
-            ir_lf,
-            no_mv_ret_p,
-            (tail(sld_r) if (al_eq(ir_lf, ir_sld) and al_eq(ir_sld, ir_es)) else None)
+                                                                                                                                                                                                )((cm.get(cr) if ((fr < 0) and (cr >= 0)) else None))
+                                                                                                                                                                                        )((fr if (fr >= 0) else cr))
+                                                                                                                                                                                )((
+                                                                                                                                                                                        xa_be_x64_pp_hbm_pick_reg([3, 14, 15, 12, 13, 0, 1, 2, 8, 9, 10], cm, nth(2, sc))
+                                                                                                                                                                                        if ((fr < 0) and (not (kv is None)) and (bc >= 5) and (al_wrap((2 * bc)) > nth(3, sc)))
+                                                                                                                                                                                        else -1
+                                                                                                                                                                                    ))
+                                                                                                                                                                        )((-1 if (kv is None) else xa_be_x64_pp_hbm_pick_reg([14, 15, 3, 12, 13], sm, nth(0, sc))))
+                                                                                                                                                                )((0 if (bk is None) else tail(bk)))
+                                                                                                                                                        )((None if (bk is None) else head(bk)))
+                                                                                                                                                )(xa_be_x64_pp_hbm_best_k(map_keys(nth(1, sc)), nth(1, sc), None, 0))
+                                                                                                                                            )
+                                                                                                                                    )(xa_be_x64_pp_hbm_scan(rest, sm, cm, lbl_to_bid, live_in_m, ret_mask, (pw_m | ret_blk), ret_blk, 0, {}))
+                                                                                                                                )
+                                                                                                                        )((None if (blks is None) else xa_be_x64_lv_solve(blks, al_len(blks))))
+                                                                                                                )((
+                                                                                                                        None
+                                                                                                                        if (blks_raw is None)
+                                                                                                                        else xa_be_x64_lv_prep_blks(blks_raw, lbl_to_bid, None, ret_mask, None)
+                                                                                                                    ))
+                                                                                                        )((263 if al_truthy(nth(2, sp)) else (0 if al_eq(no_mv_ret_p, sym("sr1")) else 4)))
+                                                                                                )((131071 if al_truthy(xa_be_x64_lv_has_lcall_p(ir0, None, None)) else (61759 if al_truthy(nth(2, sp)) else (61497 if al_eq(no_mv_ret_p, sym("sr1")) else 61501))))
+                                                                                        )(nth(1, sp))
+                                                                                )(nth(0, sp))
+                                                                        )(xa_be_x64_lv_split(
+                                                                                ir0,
+                                                                                ref_m,
+                                                                                None,
+                                                                                0,
+                                                                                None,
+                                                                                None,
+                                                                                None,
+                                                                                al_bool((not al_truthy(no_mv_ret_p))),
+                                                                                None,
+                                                                                {}
+                                                                            ))
+                                                                )(nth(4, pro))
+                                                        )(nth(3, pro))
+                                                )(nth(2, pro))
+                                        )(nth(1, pro))
+                                )(nth(0, pro))
+                            )
+                    )(xa_be_x64_pp_hbm_pro(ir0, 0, ref_m, None, {}, {}, 0))
+            )(xa_be_x64_collect_ref_lbls(ir0, {}))
         )
-        if al_eq(reloc_ok_p, sym("o2"))
-        else ir_lf
-    )
-    ir_dm1 = (
-        xa_be_x64_pp_cmov_stlf_fwd(ir_lc, no_mv_ret_p, (
-            tail(hbm)
-            if (al_eq(ir_lc, ir_lf) and
-                al_eq(ir_lf, ir_sld) and
-                al_eq(ir_sld, ir_es) and
-                al_eq(ir_es, head(hbm)))
-            else None
-        ))
-        if al_truthy(reloc_ok_p)
-        else ir_lc
-    )
-    ir_dm = xa_be_x64_pp_thread_cmp_jmp(ir_dm1)
-    ir_rb = (xa_be_x64_pp_reloc_bridge(ir_dm) if al_truthy(reloc_ok_p) else ir_dm)
-    return xa_be_x64_pp_align_back_loops_ex(ir_rb, al_eq(reloc_ok_p, sym("o2")))
+        ir_dm0 = xa_be_x64_pp_demote_movsxd_rx32_ex(head(hbm), no_mv_ret_p, tail(hbm))
+        es32_r = (
+            xa_be_x64_pp_elim_sext32(ir_dm0, no_mv_ret_p, (tail(hbm) if al_eq(ir_dm0, head(hbm)) else None))
+            if al_eq(reloc_ok_p, sym("o2"))
+            else cons(ir_dm0, tail(hbm))
+        )
+        ir_es = head(es32_r)
+        sld_r = (
+            xa_be_x64_pp_sink_ld32_cmp_ex(ir_es, no_mv_ret_p, (tail(es32_r) if al_eq(ir_es, ir_dm0) else None))
+            if al_eq(reloc_ok_p, sym("o2"))
+            else cons(ir_es, tail(es32_r))
+        )
+        ir_sld = head(sld_r)
+        ir_lf = (
+            xa_be_x64_pp_lc_fma(ir_sld, no_mv_ret_p, (tail(sld_r) if al_eq(ir_sld, ir_es) else None))
+            if al_eq(reloc_ok_p, sym("o2"))
+            else ir_sld
+        )
+        ir_lc = (
+            xa_be_x64_pp_lc_stlf(
+                ir_lf,
+                no_mv_ret_p,
+                (tail(sld_r) if (al_eq(ir_lf, ir_sld) and al_eq(ir_sld, ir_es)) else None)
+            )
+            if al_eq(reloc_ok_p, sym("o2"))
+            else ir_lf
+        )
+        ir_dm1 = (
+            xa_be_x64_pp_cmov_stlf_fwd(ir_lc, no_mv_ret_p, (
+                tail(hbm)
+                if (al_eq(ir_lc, ir_lf) and
+                    al_eq(ir_lf, ir_sld) and
+                    al_eq(ir_sld, ir_es) and
+                    al_eq(ir_es, head(hbm)))
+                else None
+            ))
+            if al_truthy(reloc_ok_p)
+            else ir_lc
+        )
+        ir_dm = xa_be_x64_pp_thread_cmp_jmp(ir_dm1)
+        ir_rb = (xa_be_x64_pp_reloc_bridge(ir_dm) if al_truthy(reloc_ok_p) else ir_dm)
+        return xa_be_x64_pp_align_back_loops_ex(ir_rb, al_eq(reloc_ok_p, sym("o2")))
 
 def xa_be_x64_pp_hoist_bt_mask(ir, no_mv_ret_p):
     return xa_be_x64_pp_hoist_bt_mask_ex(ir, no_mv_ret_p, None)
@@ -4231,6 +4238,7 @@ def xa_be_x64_pp_pick_dead_cs(cands, forb_m: int, xs, lt_m, no_mv_ret_p, lv_ctx)
             (al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, xs, lt_m, no_mv_ret_p, 96)) or
                 ((not (lv_ctx is None)) and
                     (not al_num_eq(r, nth(3, lv_ctx))) and
+                    (not (al_num_eq(nth(2, lv_ctx), 131071) and al_num_eq(r, 11))) and
                     al_truthy(xa_be_x64_pp_hbm_reg_dead_p(r, xs, nth(0, lv_ctx), nth(1, lv_ctx), nth(2, lv_ctx)))))):
             return r
         else:
@@ -5304,7 +5312,7 @@ def xa_be_x64_pp_csf_rw(xs, pfx: str, pshl, lt_m, ref_m, no_mv_ret_p, lv_ctx, ki
 
 def xa_be_x64_pp_cmov_stlf_fwd(ir, no_mv_ret_p, lv_ctx):
     if ((ir is None) or
-        al_truthy(xa_be_x64_pp_has_indirect_lbl_p(ir)) or
+        al_truthy(xa_be_x64_pp_has_ind_or_60_p(ir)) or
         (not al_truthy(xa_be_x64_pp_csf_last_nft_p(ir, -1))) or
         al_truthy(xa_be_x64_pp_csf_frame_split_p(tail(ir), None))):
         return ir
@@ -5327,7 +5335,7 @@ def xa_be_x64_pp_reloc_bridge(ir):
 # local
 def xa_be_x64_pp_demote_movsxd_rx32_ex(ir0, no_mv_ret_p, lv_ctx):
     lt_m = xa_be_x64_pp_dm120_lbl_map(ir0, {})
-    return xa_be_x64_pp_dm120_rw(ir0, lt_m, xa_be_x64_collect_ref_lbls(ir0, {}), xa_be_x64_pp_has_indirect_lbl_p(ir0), no_mv_ret_p, lv_ctx, None)
+    return xa_be_x64_pp_dm120_rw(ir0, lt_m, xa_be_x64_collect_ref_lbls(ir0, {}), xa_be_x64_pp_has_ind_or_60_p(ir0), no_mv_ret_p, lv_ctx, None)
 
 def xa_be_x64_pp_demote_movsxd_rx32(ir, no_mv_ret_p):
     return xa_be_x64_pp_demote_movsxd_rx32_ex(xa_be_x64_pp_inv_br_rw(ir, None), no_mv_ret_p, None)

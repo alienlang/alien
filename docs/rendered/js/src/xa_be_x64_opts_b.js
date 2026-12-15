@@ -1085,6 +1085,7 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 224n:
     case 225n:
     case 226n:
+    case 259n:
     case 262n:
     case 264n:
     case 265n:
@@ -1498,6 +1499,7 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 71n:
     case 79n:
     case 92n:
+    case 259n:
     {
       return [op, nth(1n, ins), xaAirRaChkCls(nth(2n, ins), remapM)];
     }
@@ -1800,7 +1802,8 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         (op === 262n) ||
         (op === 264n) ||
         (op === 265n) ||
-        ((op >= 268n) && (op <= 270n)))) {
+        ((op >= 268n) && (op <= 270n)) ||
+        ((op >= 273n) && (op <= 276n)))) {
         return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
       } else if (((op === 57n) ||
         (op === 58n) ||
@@ -1829,7 +1832,13 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         } else {
           return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
         }
-      } else if (((op === 79n) || (op === 81n) || (op === 92n) || (op === 95n) || (op === 97n) || (op === 114n))) {
+      } else if (((op === 79n) ||
+        (op === 81n) ||
+        (op === 92n) ||
+        (op === 95n) ||
+        (op === 97n) ||
+        (op === 114n) ||
+        (op === 259n))) {
         if (((nth(2n, ins) === 4n) || (nth(2n, ins) === 5n))) {
           return null;
         } else {

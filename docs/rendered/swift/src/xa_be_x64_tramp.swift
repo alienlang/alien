@@ -2343,7 +2343,9 @@ func xaBeX64PpSldLvCtx(_ ir: Any?, _ noMvRetP: Any?, _ lvCtx: Any?) -> Any? {
         let blksRaw = nth(0, sp)
         let lblToBid = nth(1, sp)
         let retMask = ({
-            if (nth(2, sp)) != nil {
+            if (xaBeX64LvHasLcallP(ir, nil, nil)) != nil {
+                return 131071
+            } else if (nth(2, sp)) != nil {
                 return 61759
             } else if noMvRetP == "sr1" {
                 return 61497
@@ -2747,7 +2749,7 @@ private func xaBeX64PpSldLastNftP(_ xs: Any?, _ ok: Bool) -> Bool {
 
 /// Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 func xaBeX64PpSinkLd32CmpEx(_ ir: Any?, _ noMvRetP: Any?, _ lvCtx: Any?) -> Any? {
-    if !xaBeX64PpSldHasCandP(ir) {
+    if (!xaBeX64PpSldHasCandP(ir) || (xaBeX64PpLocalCtlP(ir, nil, nil)) != nil) {
         return (ir, lvCtx)
     } else {
         let ltM = xaBeX64PpDm120LblMap(ir, [:])
@@ -3897,9 +3899,10 @@ private func xaBeX64LcfScanPfx1(_ xs: Any?, _ rem: Int64, _ refM: Any?, _ inTail
     }
 }
 
-/// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+/// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+/// before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 /// Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
-private func xaBeX64LcfScanPfx2(_ xs: Any?, _ rem: Int64, _ refM: Any?, _ a: Any?, _ lim: Any?, _ shk: Int64, _ disp: Int64, _ keepM: Int64, _ rwm: Any?, _ dm: Any?, _ acc: Any?) -> Any? {
+private func xaBeX64LcfScanPfx2(_ xs: Any?, _ rem: Int64, _ refM: Any?, _ a: Any?, _ lim: Any?, _ shk: Int64, _ disp: Int64, _ keepM: Int64, _ fok: Bool, _ rwm: Any?, _ dm: Any?, _ acc: Any?) -> Any? {
     if (xs == nil || rem <= 0) {
         return nil
     } else {
@@ -3917,20 +3920,39 @@ private func xaBeX64LcfScanPfx2(_ xs: Any?, _ rem: Int64, _ refM: Any?, _ a: Any
             let op = ins.0
             if op == 0 {
                 if ((xaBeX64PeepLocalLblP(nth(1, ins))) != nil && !(refM.index(forKey: nth(1, ins)) != nil)) {
-                    return xaBeX64LcfScanPfx2(r1, rem - 1, refM, a, lim, shk, disp, keepM, rwm, dm, acc)
+                    return xaBeX64LcfScanPfx2(r1, rem - 1, refM, a, lim, shk, disp, keepM, fok, rwm, dm, acc)
                 } else {
                     return nil
                 }
             } else if (op == 5 || op == 6) {
-                if (xaBeX64PeepLocalLblP(nth(2, ins))) != nil {
-                    return xaBeX64LcfScanPfx2(r1, rem - 1, refM, a, lim, shk, disp, keepM, rwm, dm, (ins, acc))
+                if (fok && (xaBeX64PeepLocalLblP(nth(2, ins))) != nil) {
+                    return xaBeX64LcfScanPfx2(r1, rem - 1, refM, a, lim, shk, disp, keepM, true, rwm, dm, (ins, acc))
                 } else {
                     return nil
                 }
             } else if !xaBeX64LcNoStoreP(op) {
                 return nil
+            } else if (!fok && (op == 76 || op == 140)) {
+                return nil
             } else {
                 let rwd = xaBeX64LcRwDef(ins)
+                let fok1 = (fok ||
+                    op == 10 ||
+                    op == 11 ||
+                    op == 12 ||
+                    op == 13 ||
+                    op == 22 ||
+                    op == 23 ||
+                    op == 24 ||
+                    op == 25 ||
+                    op == 26 ||
+                    op == 27 ||
+                    op == 28 ||
+                    op == 31 ||
+                    op == 32 ||
+                    op == 33 ||
+                    op == 61 ||
+                    op == 163)
                 if (rwd == nil || !((rwd.0 & keepM) == 0)) {
                     return nil
                 } else {
@@ -3943,6 +3965,7 @@ private func xaBeX64LcfScanPfx2(_ xs: Any?, _ rem: Int64, _ refM: Any?, _ a: Any
                         shk,
                         disp,
                         keepM,
+                        fok1,
                         rwm | rwd.0,
                         dm | rwd.1,
                         (ins, acc)
@@ -4052,7 +4075,7 @@ private func xaBeX64LcfMatchFma(_ xs: Any?, _ rv: Int64, _ r1: Int64, _ r2: Int6
                                     !(rres == rw) &&
                                     !(rres == rt) &&
                                     (!(hmw != nil) || !(rw == rdst)) &&
-                                    (rxm & (1 << rw)) == 0 &&
+                                    (rxm & ((1 << rw) | (1 << rt))) == 0 &&
                                     st.0 == 43 &&
                                     nth(1, st) == a &&
                                     nth(2, st) == rw &&
@@ -4154,7 +4177,7 @@ private func xaBeX64LcfTryP0s(_ p0s: Any?, _ hdr: Any?, _ r1: Any?, _ cands: Any
             let r2i = nth(0, ld2)
             let rv2 = nth(1, ld2)
             let keepM = (1 << r1i) | ((1 << rv1) | ((1 << r2i) | (1 << rv2)))
-            let p2 = xaBeX64LcfScanPfx2(nth(8, ld2), 8, refM, a, lim, shk, disp, keepM, 0, 0, nil)
+            let p2 = xaBeX64LcfScanPfx2(nth(8, ld2), 8, refM, a, lim, shk, disp, keepM, nil, 0, 0, nil)
             let ld3 = (p2 == nil ? nil : nth(1, p2))
             let fm = ({
                 if ld3 == nil {
@@ -4211,7 +4234,7 @@ private func xaBeX64LcfTryP0s(_ p0s: Any?, _ hdr: Any?, _ r1: Any?, _ cands: Any
                     nth(2, fi0) == a &&
                     nth(3, fi0) == iv &&
                     xaIdxDisp(fi0) <= 2147483600 &&
-                    ((allDm | rdstBit) & invM) == 0 &&
+                    ((allDm | rdstBit) & (invM | 48)) == 0 &&
                     (keepM & (p1m | (1 << rv))) == 0 &&
                     xaBeX64LcU2PfxOkP(pfx0.1, ivem, ltM) &&
                     p1m >= 0 &&
@@ -4357,7 +4380,7 @@ func xaBeX64PpLcFma(_ ir: Any?, _ noMvRetP: Any?, _ lvCtx: Any?) -> Any? {
 /// Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 func xaBeX64PpLcStlf(_ ir: Any?, _ noMvRetP: Any?, _ lvCtx: Any?) -> Any? {
     if (!(xaBeX64LcHasLdstP(ir, nil, nil)) ||
-        xaBeX64PpHasIndirectLblP(ir) != nil ||
+        xaBeX64PpHasIndOr60P(ir) != nil ||
         !(xaBeX64PpSldLastNftP(ir, nil)) ||
         (xaBeX64PpCsfFrameSplitP(ir.1, nil)) != nil) {
         return ir

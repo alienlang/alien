@@ -6810,7 +6810,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           );
         }
       } else {
-        return ((xa_be_x64_lv_call_use_mask(al_nth(int64_t{1}, ins), call_arity_m) & rb) == int64_t{0});
+        return ((!(al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, ins))))) &&
+          ((xa_be_x64_lv_call_use_mask(al_nth(int64_t{1}, ins), call_arity_m) & rb) == int64_t{0}));
       }
     } else if (((op == int64_t{7}) || (op == int64_t{8})) && al_has(lt_m, al_nth(int64_t{1}, ins))) {
       return xa_be_x64_ovf_dead_p(
@@ -7108,7 +7109,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (!al_truthy(xa_be_x64_ovf_has_jo_p(ir)))) {
     return ir;
   } else {
-    const auto rm = ((al_truthy(mv_ret_p) || al_truthy(xa_be_x64_ovf_has_mv_p(ir))) ? int64_t{61759} : int64_t{61497});
+    const auto rm = [&]() -> AlVal {
+      if (al_truthy(xa_be_x64_lv_has_lcall_p(ir, nullptr, nullptr))) {
+        return int64_t{131071};
+      } else if (al_truthy(mv_ret_p) || al_truthy(xa_be_x64_ovf_has_mv_p(ir))) {
+        return int64_t{61759};
+      } else {
+        return int64_t{61497};
+      }
+    }();
     return xa_be_x64_ovf_walk(
       ir,
       xa_be_x64_pp_lbl_tails(ir, AlMap{}),

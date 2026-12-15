@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -101,6 +101,39 @@ pub fn xa_be_x64_lv_call_use_mask(tgt: Val, call_arity_m: Val) -> Val {
     }
 }
 
+/// True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`).
+pub fn xa_be_x64_lv_has_lcall_p(xs: Val, has59: bool, hasll: bool) -> bool {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 9) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
+            true
+        } else if (op == 59) {
+            if al_truthy(&(hasll)) {
+                true
+            } else {
+                xa_be_x64_lv_has_lcall_p(tail(xs), true, hasll)
+            }
+        } else if (((op == 15) || (op == 16)) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins))))) {
+            if al_truthy(&(has59)) {
+                true
+            } else {
+                xa_be_x64_lv_has_lcall_p(tail(xs), has59, true)
+            }
+        } else if ((op == 47) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
+            if al_truthy(&(has59)) {
+                true
+            } else {
+                xa_be_x64_lv_has_lcall_p(tail(xs), has59, true)
+            }
+        } else {
+            xa_be_x64_lv_has_lcall_p(tail(xs), has59, hasll)
+        }
+    }
+}
+
 /// A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero.
 pub fn xa_be_x64_lv_get(live_in: Val, bid: Val) -> Val {
     let v = al_vec_ref(live_in, bid);
@@ -154,12 +187,18 @@ pub fn xa_be_x64_lv_step(ins: Val, live: i64, lbl_to_bid: Val, live_in_m: Val, c
                 65535
             } else if (tgt == "rt_x64_wr_slow") {
                 ((live & 62463) | 1040)
+            } else if al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt))) {
+                131071
             } else {
                 ((live & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)))
             }
         }
         59 => {
-            ((live & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63)))))
+            if (ret_mask == 131071) {
+                131071
+            } else {
+                ((live & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63)))))
+            }
         }
         1 => {
             ((live & (131071 ^ al_wrap((1 << (head(tail(ins)) & 63))))) | al_wrap((1 << (nth(2, ins) & 63))))
@@ -303,7 +342,7 @@ pub fn xa_be_x64_lv_step(ins: Val, live: i64, lbl_to_bid: Val, live_in_m: Val, c
 
 /// Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 /// Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val) -> Val {
+pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val, lcall_p: bool) -> Val {
     if rev_body.is_none() {
         (u | al_wrap((k << 17)))
     } else {
@@ -315,152 +354,158 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val) ->
                 cons((u | al_wrap((k << 17))), rev_body)
             }
             0 | 51 | 191 | 267 | 75 | 186 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 262 | 264 | 265 | 268 | 269 | 270 | 273 | 274 | 275 | 276 => {
-                xa_be_x64_lv_body_ud(rem, u, k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, u, k, call_arity_m, lcall_p)
             }
             9 => {
                 let tgt = head(tail(ins));
                 if (tgt == "rt_tail_guard_chk") {
-                    xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m, lcall_p)
                 } else if (tgt == "rt_x64_wr_slow") {
-                    xa_be_x64_lv_body_ud(rem, ((u & 62463) | 1040), (k | 68608), call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, ((u & 62463) | 1040), (k | 68608), call_arity_m, lcall_p)
+                } else if al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt))) {
+                    xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m, lcall_p)
                 } else {
-                    xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m, lcall_p)
                 }
             }
             59 => {
-                xa_be_x64_lv_body_ud(rem, ((u & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 69575), call_arity_m)
+                if al_truthy(&(lcall_p)) {
+                    xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m, lcall_p)
+                } else {
+                    xa_be_x64_lv_body_ud(rem, ((u & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 69575), call_arity_m, lcall_p)
+                }
             }
             1 | 2 | 14 | 38 | 56 | 77 | 78 | 189 | 135 | 139 | 143 | 245 | 261 => {
                 let db = al_wrap((1 << (head(tail(ins)) & 63)));
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m, lcall_p)
             }
             3 | 39 | 136 | 144 | 72 | 73 => {
-                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             4 | 15 | 16 | 70 | 80 | 84 | 93 | 132 | 271 | 272 => {
                 let db = al_wrap((1 << (head(tail(ins)) & 63)));
-                xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m, lcall_p)
             }
             10 | 13 => {
-                xa_be_x64_lv_body_ud(rem, ((u & 65535) | al_wrap((1 << (head(tail(ins)) & 63)))), (k | 65536), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & 65535) | al_wrap((1 << (head(tail(ins)) & 63)))), (k | 65536), call_arity_m, lcall_p)
             }
             11 | 12 | 31 | 32 | 33 | 266 => {
                 let db = al_wrap((1 << (head(tail(ins)) & 63)));
                 if al_truthy(&(xa_peep_nop_p(ins))) {
-                    xa_be_x64_lv_body_ud(rem, (u | db), k, call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, (u | db), k, call_arity_m, lcall_p)
                 } else {
-                    xa_be_x64_lv_body_ud(rem, ((u & 65535) | db), (k | 65536), call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, ((u & 65535) | db), (k | 65536), call_arity_m, lcall_p)
                 }
             }
             17 | 71 | 79 | 92 => {
-                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m, lcall_p)
             }
             18 => {
-                xa_be_x64_lv_body_ud(rem, (u | (16 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (16 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m, lcall_p)
             }
             19 => {
                 let db = al_wrap((1 << (head(tail(ins)) & 63)));
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | 16), (k | db), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | 16), (k | db), call_arity_m, lcall_p)
             }
             20 => {
-                xa_be_x64_lv_body_ud(rem, (u | 16), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | 16), k, call_arity_m, lcall_p)
             }
             22 | 23 | 24 | 25 | 26 | 28 => {
-                xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), (k | 65536), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), (k | 65536), call_arity_m, lcall_p)
             }
             263 => {
-                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             27 | 163 => {
                 let d = head(tail(ins));
                 let s = nth(2, ins);
                 if (d == s) {
                     let db = (65536 | al_wrap((1 << (d & 63))));
-                    xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m, lcall_p)
                 } else {
-                    xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63))))), (k | 65536), call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63))))), (k | 65536), call_arity_m, lcall_p)
                 }
             }
             29 | 30 => {
-                xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))), k, call_arity_m, lcall_p)
             }
             34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 207 => {
-                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m, lcall_p)
             }
             141 => {
                 let d = head(tail(ins));
                 if (pairp(rem) && (head(head(rem)) == 140) && (nth(2, head(rem)) == d)) {
                     let db = al_wrap((1 << (d & 63)));
-                    xa_be_x64_lv_body_ud(tail(rem), ((u & (131071 ^ db)) | 65536), (k | db), call_arity_m)
+                    xa_be_x64_lv_body_ud(tail(rem), ((u & (131071 ^ db)) | 65536), (k | db), call_arity_m, lcall_p)
                 } else {
-                    xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (d & 63)))), k, call_arity_m)
+                    xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (d & 63)))), k, call_arity_m, lcall_p)
                 }
             }
             142 | 96 | 98 | 107 | 115 | 122 | 128 | 151 => {
-                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m, lcall_p)
             }
             37 => {
-                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             40 | 42 | 44 | 187 | 120 | 148 | 246 | 247 => {
                 let db = al_wrap((1 << (head(tail(ins)) & 63)));
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), (k | db), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), (k | db), call_arity_m, lcall_p)
             }
             41 | 43 | 45 | 188 | 190 | 248 => {
-                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m, lcall_p)
             }
             52 => {
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 4)) | 1), (k | 4), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 4)) | 1), (k | 4), call_arity_m, lcall_p)
             }
             54 | 55 => {
-                xa_be_x64_lv_body_ud(rem, (u | 194), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | 194), k, call_arity_m, lcall_p)
             }
             243 | 244 => {
-                xa_be_x64_lv_body_ud(rem, (u | 131), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | 131), k, call_arity_m, lcall_p)
             }
             57 | 58 | 67 => {
-                xa_be_x64_lv_body_ud(rem, (u | (2 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (2 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m, lcall_p)
             }
             63 | 64 => {
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 5)) | (1 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 5), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 5)) | (1 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 5), call_arity_m, lcall_p)
             }
             65 | 66 | 238 => {
-                xa_be_x64_lv_body_ud(rem, (u | (5 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (5 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m, lcall_p)
             }
             68 => {
-                xa_be_x64_lv_body_ud(rem, (u & (131071 ^ 5)), (k | 5), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u & (131071 ^ 5)), (k | 5), call_arity_m, lcall_p)
             }
             69 => {
                 let db = (65536 | al_wrap((1 << (head(tail(ins)) & 63))));
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m, lcall_p)
             }
             74 => {
-                xa_be_x64_lv_body_ud(rem, ((u & 65535) | (1 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), (k | 65536), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & 65535) | (1 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), (k | 65536), call_arity_m, lcall_p)
             }
             76 => {
-                xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m, lcall_p)
             }
             140 => {
-                xa_be_x64_lv_body_ud(rem, (u | (65536 | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (65536 | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             145 => {
                 let db = al_wrap((1 << (nth(2, ins) & 63)));
-                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(3, ins) & 63)))), (k | db), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(3, ins) & 63)))), (k | db), call_arity_m, lcall_p)
             }
             91 => {
-                xa_be_x64_lv_body_ud(rem, (u & 65535), (k | 65536), call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u & 65535), (k | 65536), call_arity_m, lcall_p)
             }
             81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
-                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m, lcall_p)
             }
             196 | 197 | 210 => {
-                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             211 => {
-                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             _ => {
-                xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m)
+                xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m, lcall_p)
             }
         }
     }
@@ -521,8 +566,8 @@ pub fn xa_be_x64_lv_split(xs: Val, ref_m: Val, cold_first: Val, bid: i64, cur_lb
 /// Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 /// The segments are consumed backwards, in the same order as the original instruction transfers.
 // local
-fn xa_be_x64_lv_jcc_segments(rev_body: Val, lbl_to_bid: Val, call_arity_m: Val, acc: Val) -> Val {
-    let uk = xa_be_x64_lv_body_ud(rev_body, 0, 0, call_arity_m);
+fn xa_be_x64_lv_jcc_segments(rev_body: Val, lbl_to_bid: Val, call_arity_m: Val, lcall_p: Val, acc: Val) -> Val {
+    let uk = xa_be_x64_lv_body_ud(rev_body, 0, 0, call_arity_m, lcall_p);
     if (!pairp(uk)) {
         cons(uk, reverse(acc))
     } else {
@@ -530,7 +575,7 @@ fn xa_be_x64_lv_jcc_segments(rev_body: Val, lbl_to_bid: Val, call_arity_m: Val, 
         let tgt = nth(2, head(rest));
         let bid = lbl_to_bid.get(tgt);
         let edge = (if bid.is_none() { (if (tgt == "rt_sb_stack_err") { -12337 } else { -65536 }) } else { bid });
-        xa_be_x64_lv_jcc_segments(tail(rest), lbl_to_bid, call_arity_m, cons(cons(head(uk), edge), acc))
+        xa_be_x64_lv_jcc_segments(tail(rest), lbl_to_bid, call_arity_m, lcall_p, cons(cons(head(uk), edge), acc))
     }
 }
 
@@ -539,11 +584,12 @@ fn xa_be_x64_lv_jcc_segments(rev_body: Val, lbl_to_bid: Val, call_arity_m: Val, 
 fn xa_be_x64_lv_prep_jcc(rev_insts: Val, lbl_to_bid: Val, call_arity_m: Val, ret_mask: Val) -> Val {
     let ins = head(rev_insts);
     let op = head(ins);
+    let lcall_p = (ret_mask == 131071);
     match op {
         7 | 8 => {
             let tgt = head(tail(ins));
             let bid = lbl_to_bid.get(tgt);
-            let segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, None);
+            let segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, lcall_p, None);
             if bid.is_none() {
                 vec![
                     head(segs),
@@ -556,11 +602,11 @@ fn xa_be_x64_lv_prep_jcc(rev_insts: Val, lbl_to_bid: Val, call_arity_m: Val, ret
             }
         }
         21 | 60 => {
-            let segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, None);
+            let segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, lcall_p, None);
             vec![head(segs), 3, (if (op == 21) { ret_mask } else { 65535 }), tail(segs)]
         }
         _ => {
-            let segs = xa_be_x64_lv_jcc_segments(rev_insts, lbl_to_bid, call_arity_m, None);
+            let segs = xa_be_x64_lv_jcc_segments(rev_insts, lbl_to_bid, call_arity_m, lcall_p, None);
             vec![head(segs), 0, 0, tail(segs)]
         }
     }
@@ -575,6 +621,7 @@ pub fn xa_be_x64_lv_prep_blks(blks_list: Val, lbl_to_bid: Val, call_arity_m: Val
         let rev_insts = b[2];
         let ft_p = b[3];
         let has_jcc = b[4];
+        let lcall_p = (ret_mask == 131071);
         if al_truthy(&(has_jcc)) {
             let summary = xa_be_x64_lv_prep_jcc(rev_insts, lbl_to_bid, call_arity_m, ret_mask);
             let uk = head(summary);
@@ -585,7 +632,7 @@ pub fn xa_be_x64_lv_prep_blks(blks_list: Val, lbl_to_bid: Val, call_arity_m: Val
             if ((lop == 7) || (lop == 8)) {
                 let tgt = nth(1, last_ins);
                 let tbid = lbl_to_bid.get(tgt);
-                let uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m);
+                let uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m, lcall_p);
                 if (!tbid.is_none()) {
                     xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons(vec![b[0], b[1], rev_insts, None, (uk & 131071), (uk >> 17), 2, tbid], acc))
                 } else {
@@ -604,13 +651,13 @@ pub fn xa_be_x64_lv_prep_blks(blks_list: Val, lbl_to_bid: Val, call_arity_m: Val
                     ))
                 }
             } else if (lop == 21) {
-                let uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m);
+                let uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m, lcall_p);
                 xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons(vec![b[0], b[1], rev_insts, None, (uk & 131071), (uk >> 17), 3, ret_mask], acc))
             } else if (lop == 60) {
-                let uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m);
+                let uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m, lcall_p);
                 xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons(vec![b[0], b[1], rev_insts, None, (uk & 131071), (uk >> 17), 3, 65535], acc))
             } else {
-                let uk = xa_be_x64_lv_body_ud(rev_insts, 0, 0, call_arity_m);
+                let uk = xa_be_x64_lv_body_ud(rev_insts, 0, 0, call_arity_m, lcall_p);
                 xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons(vec![b[0], b[1], rev_insts, ft_p, (uk & 131071), (uk >> 17), 0, 0], acc))
             }
         }
@@ -2670,7 +2717,7 @@ pub fn xa_be_x64_liveness_opt_r3(ir_list: Val, ref_m: Val, cold_first: Val, call
         let sp = xa_be_x64_lv_split(ir0, ref0, cold_first, 0, None, None, None, mv_ret_p, None, HashMap::new());
         let blks_raw = nth(0, sp);
         let lbl_to_bid = nth(1, sp);
-        let ret_mask = (if al_truthy(&(nth(2, sp))) { 61759 } else { 61497 });
+        let ret_mask = (if al_truthy(&(xa_be_x64_lv_has_lcall_p(ir0, None, None))) { 131071 } else { (if al_truthy(&(nth(2, sp))) { 61759 } else { 61497 }) });
         if blks_raw.is_none() {
             ir0
         } else if (tail(blks_raw).is_none() && (!(al_truthy(&(al_at(head(blks_raw), 4)))))) {
@@ -5931,7 +5978,7 @@ pub fn xa_be_x64_avx2_vec_wrap(pair: Val, air_fn: Val, fr: Val) -> Val {
         let sp = xa_be_x64_lv_split(ir, ref_m, None, 0, None, None, None, mv_ret_p, None, HashMap::new());
         let blks_raw = nth(0, sp);
         let lbl_to_bid = nth(1, sp);
-        let ret_mask = (if al_truthy(&(nth(2, sp))) { 61759 } else { 61497 });
+        let ret_mask = (if al_truthy(&(xa_be_x64_lv_has_lcall_p(ir, None, None))) { 131071 } else { (if al_truthy(&(nth(2, sp))) { 61759 } else { 61497 }) });
         if blks_raw.is_none() {
             pair
         } else {

@@ -1325,6 +1325,7 @@ export function xaBeX64ShRbpEscapeP(ins: unknown): unknown {
     case 56n:
     case 71n:
     case 79n:
+    case 259n:
     {
       return al_bool((nth(2n, ins) === 5n));
     }
@@ -3474,7 +3475,11 @@ function xaBeX64PpHbmScan(xs: unknown, sm: unknown, cm: unknown, lblToBid: unkno
     const ins = head(xs);
     const op = head(ins);
     const r1 = tail(xs);
-    if (((op === 59n) || (op === 60n) || (op === 53n) || (op === 180n))) {
+    if (((op === 59n) ||
+      (op === 60n) ||
+      (op === 53n) ||
+      (op === 180n) ||
+      ((op === 9n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins)))))) {
       return null;
     } else if (((op === 1n) &&
       (nth(1n, ins) === 0n) &&
@@ -3951,108 +3956,112 @@ export function xaBeX64CrfSelfNogcOkP(ir: unknown, saves: unknown, usedCs: bigin
 
 /** Run final x86-64 MIR polish passes (`inv-br` -> `hoist-bt-mask` -> `demote-movsxd-rx32` -> `reloc-bridge` -> `thread-cmp-jmp` -> `align-back-loops`). */
 export function xaBeX64PpHoistBtMaskEx(ir: unknown, noMvRetP: unknown, relocOkP: unknown): unknown {
-  const ir0 = xaBeX64PpInvBrRw(ir, null);
-  const hbm = (
-    (!al_truthy(xaBeX64PpHbmHasBtP(ir0)))
-      ? cons(ir0, null)
-      : (() => {
-        const refM = xaBeX64CollectRefLbls(ir0, new Map());
-        const pro = xaBeX64PpHbmPro(ir0, 0n, refM, null, new Map(), new Map(), 0n);
-        if ((pro === null)) {
-          return cons(ir0, null);
-        } else {
-          const pfx = nth(0n, pro);
-          const sm = nth(1n, pro);
-          const rest = nth(2n, pro);
-          const cm = nth(3n, pro);
-          const pwM = nth(4n, pro);
-          const sp = xaBeX64LvSplit(
-            ir0,
-            refM,
-            null,
-            0n,
-            null,
-            null,
-            null,
-            al_bool((!al_truthy(noMvRetP))),
-            null,
-            new Map()
-          );
-          const blksRaw = nth(0n, sp);
-          const lblToBid = nth(1n, sp);
-          const retMask = (al_truthy(nth(2n, sp)) ? 61759n : (al_eq(noMvRetP, sym("sr1")) ? 61497n : 61501n));
-          const retBlk = (al_truthy(nth(2n, sp)) ? 263n : (al_eq(noMvRetP, sym("sr1")) ? 0n : 4n));
-          const blks = ((blksRaw === null) ? null : xaBeX64LvPrepBlks(blksRaw, lblToBid, null, retMask, null));
-          const liveInM = ((blks === null) ? null : xaBeX64LvSolve(blks, al_len(blks)));
-          if ((liveInM === null)) {
+  if (al_truthy(xaBeX64LvHasLcallP(ir, null, null))) {
+    return ir;
+  } else {
+    const ir0 = xaBeX64PpInvBrRw(ir, null);
+    const hbm = (
+      (!al_truthy(xaBeX64PpHbmHasBtP(ir0)))
+        ? cons(ir0, null)
+        : (() => {
+          const refM = xaBeX64CollectRefLbls(ir0, new Map());
+          const pro = xaBeX64PpHbmPro(ir0, 0n, refM, null, new Map(), new Map(), 0n);
+          if ((pro === null)) {
             return cons(ir0, null);
           } else {
-            const sc = xaBeX64PpHbmScan(rest, sm, cm, lblToBid, liveInM, retMask, (pwM | retBlk), retBlk, 0n, new Map());
-            if (((sc === null) || (al_len(nth(1n, sc)) === 0n))) {
-              return cons(ir0, [lblToBid, liveInM, retMask, -1n]);
+            const pfx = nth(0n, pro);
+            const sm = nth(1n, pro);
+            const rest = nth(2n, pro);
+            const cm = nth(3n, pro);
+            const pwM = nth(4n, pro);
+            const sp = xaBeX64LvSplit(
+              ir0,
+              refM,
+              null,
+              0n,
+              null,
+              null,
+              null,
+              al_bool((!al_truthy(noMvRetP))),
+              null,
+              new Map()
+            );
+            const blksRaw = nth(0n, sp);
+            const lblToBid = nth(1n, sp);
+            const retMask = (al_truthy(xaBeX64LvHasLcallP(ir0, null, null)) ? 131071n : (al_truthy(nth(2n, sp)) ? 61759n : (al_eq(noMvRetP, sym("sr1")) ? 61497n : 61501n)));
+            const retBlk = (al_truthy(nth(2n, sp)) ? 263n : (al_eq(noMvRetP, sym("sr1")) ? 0n : 4n));
+            const blks = ((blksRaw === null) ? null : xaBeX64LvPrepBlks(blksRaw, lblToBid, null, retMask, null));
+            const liveInM = ((blks === null) ? null : xaBeX64LvSolve(blks, al_len(blks)));
+            if ((liveInM === null)) {
+              return cons(ir0, null);
             } else {
-              const bk = xaBeX64PpHbmBestK(mapKeys(nth(1n, sc)), nth(1n, sc), null, 0n);
-              const kv = ((bk === null) ? null : head(bk));
-              const bc = ((bk === null) ? 0n : tail(bk));
-              const fr = ((kv === null) ? -1n : xaBeX64PpHbmPickReg([14n, 15n, 3n, 12n, 13n], sm, nth(0n, sc)));
-              const cr = (
-                ((fr < 0n) && (!(kv === null)) && (bc >= 5n) && (al_wrap((2n * bc)) > nth(3n, sc)))
-                  ? xaBeX64PpHbmPickReg([3n, 14n, 15n, 12n, 13n, 0n, 1n, 2n, 8n, 9n, 10n], cm, nth(2n, sc))
-                  : -1n
-              );
-              const kreg = ((fr >= 0n) ? fr : cr);
-              const cval = (((fr < 0n) && (cr >= 0n)) ? (cm.get(cr) ?? null) : null);
-              if ((kreg < 0n)) {
+              const sc = xaBeX64PpHbmScan(rest, sm, cm, lblToBid, liveInM, retMask, (pwM | retBlk), retBlk, 0n, new Map());
+              if (((sc === null) || (al_len(nth(1n, sc)) === 0n))) {
                 return cons(ir0, [lblToBid, liveInM, retMask, -1n]);
               } else {
-                return cons(
-                  xaRevPrepend(
-                    xaBeX64PpHbmReplaceInit(pfx, kreg, kv, cval),
-                    xaBeX64PpHbmRw(rest, kreg, kv, cval, lblToBid, liveInM, retMask, null)
-                  ),
-                  [lblToBid, liveInM, retMask, kreg]
+                const bk = xaBeX64PpHbmBestK(mapKeys(nth(1n, sc)), nth(1n, sc), null, 0n);
+                const kv = ((bk === null) ? null : head(bk));
+                const bc = ((bk === null) ? 0n : tail(bk));
+                const fr = ((kv === null) ? -1n : xaBeX64PpHbmPickReg([14n, 15n, 3n, 12n, 13n], sm, nth(0n, sc)));
+                const cr = (
+                  ((fr < 0n) && (!(kv === null)) && (bc >= 5n) && (al_wrap((2n * bc)) > nth(3n, sc)))
+                    ? xaBeX64PpHbmPickReg([3n, 14n, 15n, 12n, 13n, 0n, 1n, 2n, 8n, 9n, 10n], cm, nth(2n, sc))
+                    : -1n
                 );
+                const kreg = ((fr >= 0n) ? fr : cr);
+                const cval = (((fr < 0n) && (cr >= 0n)) ? (cm.get(cr) ?? null) : null);
+                if ((kreg < 0n)) {
+                  return cons(ir0, [lblToBid, liveInM, retMask, -1n]);
+                } else {
+                  return cons(
+                    xaRevPrepend(
+                      xaBeX64PpHbmReplaceInit(pfx, kreg, kv, cval),
+                      xaBeX64PpHbmRw(rest, kreg, kv, cval, lblToBid, liveInM, retMask, null)
+                    ),
+                    [lblToBid, liveInM, retMask, kreg]
+                  );
+                }
               }
             }
           }
-        }
-      })()
-  );
-  const irDm0 = xaBeX64PpDemoteMovsxdRx32Ex(head(hbm), noMvRetP, tail(hbm));
-  const es32R = (
-    al_eq(relocOkP, sym("o2"))
-      ? xaBeX64PpElimSext32(irDm0, noMvRetP, (al_eq(irDm0, head(hbm)) ? tail(hbm) : null))
-      : cons(irDm0, tail(hbm))
-  );
-  const irEs = head(es32R);
-  const sldR = (
-    al_eq(relocOkP, sym("o2"))
-      ? xaBeX64PpSinkLd32CmpEx(irEs, noMvRetP, (al_eq(irEs, irDm0) ? tail(es32R) : null))
-      : cons(irEs, tail(es32R))
-  );
-  const irSld = head(sldR);
-  const irLf = (
-    al_eq(relocOkP, sym("o2"))
-      ? xaBeX64PpLcFma(irSld, noMvRetP, (al_eq(irSld, irEs) ? tail(sldR) : null))
-      : irSld
-  );
-  const irLc = (
-    al_eq(relocOkP, sym("o2"))
-      ? xaBeX64PpLcStlf(irLf, noMvRetP, ((al_eq(irLf, irSld) && al_eq(irSld, irEs)) ? tail(sldR) : null))
-      : irLf
-  );
-  const irDm1 = (
-    al_truthy(relocOkP)
-      ? xaBeX64PpCmovStlfFwd(irLc, noMvRetP, (
-        (al_eq(irLc, irLf) && al_eq(irLf, irSld) && al_eq(irSld, irEs) && al_eq(irEs, head(hbm)))
-          ? tail(hbm)
-          : null
-      ))
-      : irLc
-  );
-  const irDm = xaBeX64PpThreadCmpJmp(irDm1);
-  const irRb = (al_truthy(relocOkP) ? xaBeX64PpRelocBridge(irDm) : irDm);
-  return xaBeX64PpAlignBackLoopsEx(irRb, al_eq(relocOkP, sym("o2")));
+        })()
+    );
+    const irDm0 = xaBeX64PpDemoteMovsxdRx32Ex(head(hbm), noMvRetP, tail(hbm));
+    const es32R = (
+      al_eq(relocOkP, sym("o2"))
+        ? xaBeX64PpElimSext32(irDm0, noMvRetP, (al_eq(irDm0, head(hbm)) ? tail(hbm) : null))
+        : cons(irDm0, tail(hbm))
+    );
+    const irEs = head(es32R);
+    const sldR = (
+      al_eq(relocOkP, sym("o2"))
+        ? xaBeX64PpSinkLd32CmpEx(irEs, noMvRetP, (al_eq(irEs, irDm0) ? tail(es32R) : null))
+        : cons(irEs, tail(es32R))
+    );
+    const irSld = head(sldR);
+    const irLf = (
+      al_eq(relocOkP, sym("o2"))
+        ? xaBeX64PpLcFma(irSld, noMvRetP, (al_eq(irSld, irEs) ? tail(sldR) : null))
+        : irSld
+    );
+    const irLc = (
+      al_eq(relocOkP, sym("o2"))
+        ? xaBeX64PpLcStlf(irLf, noMvRetP, ((al_eq(irLf, irSld) && al_eq(irSld, irEs)) ? tail(sldR) : null))
+        : irLf
+    );
+    const irDm1 = (
+      al_truthy(relocOkP)
+        ? xaBeX64PpCmovStlfFwd(irLc, noMvRetP, (
+          (al_eq(irLc, irLf) && al_eq(irLf, irSld) && al_eq(irSld, irEs) && al_eq(irEs, head(hbm)))
+            ? tail(hbm)
+            : null
+        ))
+        : irLc
+    );
+    const irDm = xaBeX64PpThreadCmpJmp(irDm1);
+    const irRb = (al_truthy(relocOkP) ? xaBeX64PpRelocBridge(irDm) : irDm);
+    return xaBeX64PpAlignBackLoopsEx(irRb, al_eq(relocOkP, sym("o2")));
+  }
 }
 
 export function xaBeX64PpHoistBtMask(ir: unknown, noMvRetP: unknown): unknown {
@@ -4900,6 +4909,7 @@ function xaBeX64PpPickDeadCs(cands: unknown, forbM: bigint, xs: unknown, ltM: un
       (al_truthy(xaBeX64PpR2DeadSrP(r, xs, ltM, noMvRetP, 96n)) ||
         ((!(lvCtx === null)) &&
           (!(r === nth(3n, lvCtx))) &&
+          (!((nth(2n, lvCtx) === 131071n) && (r === 11n))) &&
           al_truthy(xaBeX64PpHbmRegDeadP(r, xs, nth(0n, lvCtx), nth(1n, lvCtx), nth(2n, lvCtx))))))) {
       return r;
     } else {
@@ -6017,7 +6027,7 @@ function xaBeX64PpCsfRw(xs: unknown, pfx: string, pshl: unknown, ltM: unknown, r
 
 export function xaBeX64PpCmovStlfFwd(ir: unknown, noMvRetP: unknown, lvCtx: unknown): unknown {
   if (((ir === null) ||
-    al_truthy(xaBeX64PpHasIndirectLblP(ir)) ||
+    al_truthy(xaBeX64PpHasIndOr60P(ir)) ||
     (!(al_truthy(xaBeX64PpCsfLastNftP(ir, -1n)))) ||
     al_truthy(xaBeX64PpCsfFrameSplitP(tail(ir), null)))) {
     return ir;
@@ -6045,7 +6055,7 @@ export function xaBeX64PpRelocBridge(ir: unknown): unknown {
 // local
 function xaBeX64PpDemoteMovsxdRx32Ex(ir0: unknown, noMvRetP: unknown, lvCtx: unknown): unknown {
   const ltM = xaBeX64PpDm120LblMap(ir0, new Map());
-  return xaBeX64PpDm120Rw(ir0, ltM, xaBeX64CollectRefLbls(ir0, new Map()), xaBeX64PpHasIndirectLblP(ir0), noMvRetP, lvCtx, null);
+  return xaBeX64PpDm120Rw(ir0, ltM, xaBeX64CollectRefLbls(ir0, new Map()), xaBeX64PpHasIndOr60P(ir0), noMvRetP, lvCtx, null);
 }
 
 export function xaBeX64PpDemoteMovsxdRx32(ir: unknown, noMvRetP: unknown): unknown {

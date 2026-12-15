@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4403,70 +4403,87 @@ func xaGtypResolveEval(tp any, subst any, kstk any) any {
 	}
 }
 
-// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
-// independent local budget so join provenance never inflates an enclosing type's size budget.
-func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
-	d := xaGtypDerefRaw(tp, subst)
-	_c := xaGtypSizeChkIn(n, xaGtypSizeLim(), subst)
-	if (pairp(d) && (alEqual(alHead(d), "g") || alEqual(alHead(d), "m")) && pairp(nth(2, d))) {
-		args := nth(2, d)
-		lits := xaNthSafe(3, d)
-		return xaGtypResolveEv(
-			alHead(args),
-			subst,
-			alCons([]any{0, alHead(d), nth(1, d), nil, alTail(args), lits}, kstk),
-			(n + 1),
-		)
-	} else if (pairp(d) && alEqual(alHead(d), "h") && pairp(xaNthSafe(2, d))) {
-		lits := nth(2, d)
-		return xaGtypResolveEv(
-			alHead(lits),
-			subst,
-			alCons([]any{8, nth(1, d), nil, alTail(lits), xaGtypHetObl(d)}, kstk),
-			(n + 1),
-		)
-	} else if (pairp(d) && alEqual(alHead(d), "values") && pairp(nth(1, d))) {
-		ts := nth(1, d)
-		expl := xaNthSafe(2, d)
-		return xaGtypResolveEv(alHead(ts), subst, alCons([]any{5, nil, alTail(ts), expl}, kstk), (n + 1))
-	} else if alTruthy(xaGtypOrP(d)) {
-		ms := nth(1, d)
-		return xaGtypResolveEv(
-			alHead(ms),
-			subst,
-			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, d)}, kstk),
-			(n + 1),
-		)
-	} else if (alTruthy(xaGtypJaP(d)) && pairp(nth(1, d))) {
-		ms := nth(1, d)
-		return xaGtypResolveEv(alHead(ms), subst, alCons([]any{11, nil, alTail(ms), (n + 1)}, kstk), 0)
-	} else if (pairp(d) && alEqual(alHead(d), "?")) {
-		return xaGtypResolveEv(nth(1, d), subst, alCons([]any{6, xaNthSafe(2, d)}, kstk), (n + 1))
-	} else if (pairp(d) && alEqual(alHead(d), "fn")) {
-		fps := nth(1, d)
-		fret := nth(2, d)
-		feff := xaGtypFnEff(d)
-		if (fps == nil) {
-			return xaGtypResolveEv(fret, subst, alCons([]any{2, nil, feff}, kstk), (n + 1))
-		} else {
-			return xaGtypResolveEv(
-				alHead(fps),
-				subst,
-				alCons([]any{1, nil, alTail(fps), fret, feff}, kstk),
-				(n + 1),
-			)
-		}
-	} else if (pairp(d) && alEqual(alHead(d), "u")) {
-		return xaGtypResolveEv(nth(1, d), subst, alCons([]any{3, nth(2, d)}, kstk), (n + 1))
-	} else if alTruthy(xaGtypVnP(d)) {
-		return xaGtypResolveEv(
-			nth(2, d),
-			subst,
-			alCons([]any{10, nth(1, d), xaVecnResolveLen(nth(3, d), subst), xaNthSafe(4, d)}, kstk),
-			(n + 1),
-		)
+// Unwinds `xa-gtyp-resolve-ev` past an overflowing `"ja"` leaf back to its outermost frame, collapsing to `("ja" 'over)`.
+// local
+func xaGtypResolveJaDrop(kstk any, subst any) any {
+	if (kstk == nil) {
+		return []any{"ja", alSym("over")}
 	} else {
-		return xaGtypResolveCont(d, subst, kstk, (n + 1))
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		if (alEqual(alHead(fr), 11) && (nth(3, fr) >= 0)) {
+			return xaGtypResolveCont([]any{"ja", alSym("over")}, subst, rem, nth(3, fr))
+		} else {
+			return xaGtypResolveJaDrop(rem, subst)
+		}
+	}
+}
+
+// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+// independent local budget (`n < 0`, capped at 1024 nodes with no reset on nested `"ja"`) so join provenance neither
+// inflates an enclosing type's size budget nor expands exponential `"ja"` DAGs.
+func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
+	if (n < -1024) {
+		return xaGtypResolveJaDrop(kstk, subst)
+	} else {
+		d := xaGtypDerefRaw(tp, subst)
+		_c := func() any { if (n >= 0) { return xaGtypSizeChkIn(n, xaGtypSizeLim(), subst) }; return true }()
+		n1 := func() any { if (n < 0) { return alWrap((n - 1)) }; return alWrap((n + 1)) }()
+		if (pairp(d) && (alEqual(alHead(d), "g") || alEqual(alHead(d), "m")) && pairp(nth(2, d))) {
+			args := nth(2, d)
+			lits := xaNthSafe(3, d)
+			return xaGtypResolveEv(
+				alHead(args),
+				subst,
+				alCons([]any{0, alHead(d), nth(1, d), nil, alTail(args), lits}, kstk),
+				n1,
+			)
+		} else if (pairp(d) && alEqual(alHead(d), "h") && pairp(xaNthSafe(2, d))) {
+			lits := nth(2, d)
+			return xaGtypResolveEv(
+				alHead(lits),
+				subst,
+				alCons([]any{8, nth(1, d), nil, alTail(lits), xaGtypHetObl(d)}, kstk),
+				n1,
+			)
+		} else if (pairp(d) && alEqual(alHead(d), "values") && pairp(nth(1, d))) {
+			ts := nth(1, d)
+			expl := xaNthSafe(2, d)
+			return xaGtypResolveEv(alHead(ts), subst, alCons([]any{5, nil, alTail(ts), expl}, kstk), n1)
+		} else if alTruthy(xaGtypOrP(d)) {
+			ms := nth(1, d)
+			return xaGtypResolveEv(alHead(ms), subst, alCons([]any{9, nil, alTail(ms), xaNthSafe(2, d)}, kstk), n1)
+		} else if (alTruthy(xaGtypJaP(d)) && pairp(nth(1, d))) {
+			ms := nth(1, d)
+			return xaGtypResolveEv(
+				alHead(ms),
+				subst,
+				alCons([]any{11, nil, alTail(ms), func() any { if (n < 0) { return -1 }; return n1 }()}, kstk),
+				func() any { if (n < 0) { return n1 }; return -1 }(),
+			)
+		} else if (pairp(d) && alEqual(alHead(d), "?")) {
+			return xaGtypResolveEv(nth(1, d), subst, alCons([]any{6, xaNthSafe(2, d)}, kstk), n1)
+		} else if (pairp(d) && alEqual(alHead(d), "fn")) {
+			fps := nth(1, d)
+			fret := nth(2, d)
+			feff := xaGtypFnEff(d)
+			if (fps == nil) {
+				return xaGtypResolveEv(fret, subst, alCons([]any{2, nil, feff}, kstk), n1)
+			} else {
+				return xaGtypResolveEv(alHead(fps), subst, alCons([]any{1, nil, alTail(fps), fret, feff}, kstk), n1)
+			}
+		} else if (pairp(d) && alEqual(alHead(d), "u")) {
+			return xaGtypResolveEv(nth(1, d), subst, alCons([]any{3, nth(2, d)}, kstk), n1)
+		} else if alTruthy(xaGtypVnP(d)) {
+			return xaGtypResolveEv(
+				nth(2, d),
+				subst,
+				alCons([]any{10, nth(1, d), xaVecnResolveLen(nth(3, d), subst), xaNthSafe(4, d)}, kstk),
+				n1,
+			)
+		} else {
+			return xaGtypResolveCont(d, subst, kstk, n1)
+		}
 	}
 }
 
@@ -4571,10 +4588,16 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 		} else if alEqual(kind, 11) {
 			ndone := alCons(val, nth(1, fr))
 			todo := nth(2, fr)
+			on := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypResolveCont(xaGtypMkJa(reverse(ndone)), subst, rem, nth(3, fr))
+				return xaGtypResolveCont(
+					xaGtypMkJa(reverse(ndone)),
+					subst,
+					rem,
+					func() any { if (on < 0) { return n }; return on }(),
+				)
 			} else {
-				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{11, ndone, alTail(todo), nth(3, fr)}, rem), n)
+				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{11, ndone, alTail(todo), on}, rem), n)
 			}
 		} else {
 			ndone := alCons(val, nth(2, fr))
@@ -4759,31 +4782,47 @@ func xaGtypFmtContN(val any, subst any, kstk any, n any) any {
 	}
 }
 
-// Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes).
+// Explicit-stack occurs check preventing cyclic/infinite unification bindings (including through `"ja"` provenance),
+// deduplicating bound variables via `seen` and bounded by 4x `xa-gtyp-size-lim` nodes.
 func xaGtypOccursP(uid any, stk any, subst any) any {
-	return xaGtypOccursN(uid, stk, subst, 0)
+	return xaGtypOccursN(uid, stk, subst, 0, nil)
 }
 
-// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`.
-func xaGtypOccursN(uid any, stk any, subst any, n any) any {
+// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`.
+func xaGtypOccursN(uid any, stk any, subst any, n any, seen any) any {
 	if (stk == nil) {
 		return nil
 	} else {
-		t0 := xaGtypDeref(alHead(stk), subst)
+		t0 := alHead(stk)
 		rem := alTail(stk)
-		n1 := (n + 1)
-		_c := xaGtypSizeChk(n1, (4 * xaGtypSizeLim()))
+		n1 := alWrap((n + 1))
+		_c := xaGtypSizeChkIn(n1, (4 * xaGtypSizeLim()), subst)
 		if (pairp(t0) && alEqual(alHead(t0), "uv")) {
-			if alEqual(nth(1, t0), uid) {
+			id := nth(1, t0)
+			if alEqual(id, uid) {
 				return true
+			} else if (subst == nil) {
+				return xaGtypOccursN(uid, rem, subst, n1, seen)
 			} else {
-				return xaGtypOccursN(uid, rem, subst, n1)
+				key := xaGtypUvKey(id)
+				if (alTruthy(xaSbHasP(key, seen)) || (alHas(subst, key) == nil)) {
+					return xaGtypOccursN(uid, rem, subst, n1, seen)
+				} else {
+					v := alGet(subst, key)
+					return xaGtypOccursN(
+						uid,
+						func() any { if (v == nil) { return rem }; return alCons(v, rem) }(),
+						subst,
+						n1,
+						xaAvlPut(key, true, seen),
+					)
+				}
 			}
 		} else if (pairp(t0) && (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m"))) {
 			s1 := xaRevPrepend(nth(2, t0), rem)
 			lits := xaNthSafe(3, t0)
 			s2 := func() any { if pairp(lits) { return xaRevPrepend(lits, s1) }; return s1 }()
-			return xaGtypOccursN(uid, s2, subst, n1)
+			return xaGtypOccursN(uid, s2, subst, n1, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "h")) {
 			lits := xaNthSafe(2, t0)
 			return xaGtypOccursN(
@@ -4791,23 +4830,26 @@ func xaGtypOccursN(uid any, stk any, subst any, n any) any {
 				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
 				subst,
 				n1,
+				seen,
 			)
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
-			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1)
+			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1, seen)
 		} else if alTruthy(xaGtypOrP(t0)) {
-			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1)
+			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1, seen)
+		} else if (alTruthy(xaGtypJaP(t0)) && pairp(nth(1, t0))) {
+			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
-			return xaGtypOccursN(uid, alCons(nth(1, t0), rem), subst, n1)
+			return xaGtypOccursN(uid, alCons(nth(1, t0), rem), subst, n1, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "fn")) {
-			return xaGtypOccursN(uid, alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), subst, n1)
+			return xaGtypOccursN(uid, alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), subst, n1, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
-			return xaGtypOccursN(uid, alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst, n1)
+			return xaGtypOccursN(uid, alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst, n1, seen)
 		} else if alTruthy(xaGtypVnP(t0)) {
-			return xaGtypOccursN(uid, alCons(nth(2, t0), alCons(nth(3, t0), rem)), subst, n1)
+			return xaGtypOccursN(uid, alCons(nth(2, t0), alCons(nth(3, t0), rem)), subst, n1, seen)
 		} else if alTruthy(xaVlinP(t0)) {
-			return xaGtypOccursN(uid, xaFfiCstrSavedRegs(nth(2, t0), rem), subst, n1)
+			return xaGtypOccursN(uid, xaFfiCstrSavedRegs(nth(2, t0), rem), subst, n1, seen)
 		} else {
-			return xaGtypOccursN(uid, rem, subst, n1)
+			return xaGtypOccursN(uid, rem, subst, n1, seen)
 		}
 	}
 }

@@ -420,11 +420,16 @@ def xa_gtrec_unify_rm(t1, t2, rem, subst, n):
                 return cons(None, subst)
         elif (pairp(dv) and al_equal(head(dv), "uv")):
             ct = xa_gtrec_common_type(fs, subst, sym("none"))
-            return xa_gtyp_unify_loop_n(
-                cons(cons("sym", dk), rem),
-                xa_avl_put(xa_gtyp_uv_key(nth(1, dv)), (None if al_eq(ct, sym("none")) else ct), subst),
-                n
-            )
+            if ((not al_eq(ct, sym("none"))) and
+                (not (ct is None)) and
+                al_truthy(xa_gtyp_occurs_p(nth(1, dv), [ct], subst))):
+                return cons(None, subst)
+            else:
+                return xa_gtyp_unify_loop_n(
+                    cons(cons("sym", dk), rem),
+                    xa_avl_put(xa_gtyp_uv_key(nth(1, dv)), (None if al_eq(ct, sym("none")) else ct), subst),
+                    n
+                )
         else:
             return xa_gtyp_unify_loop_n(cons(cons("sym", dk), xa_gtrec_push_to_one(fs, dv, rem)), subst, n)
     else:

@@ -1216,6 +1216,7 @@ xa_be_x64_peep_rt_sv_p(Lbl) ->
                                                     (Lbl =:= "rt_b_at") orelse
                                                     (Lbl =:= "rt_b_cons") orelse
                                                     (Lbl =:= "rt_b_equal") orelse
+                                                    (Lbl =:= "rt_b_str_eq") orelse
                                                     (Lbl =:= "rt_b_bytes_skip_ws") orelse
                                                     (Lbl =:= "rt_b_bytes_find_html_special") orelse
                                                     (Lbl =:= "rt_b_bytes_scan_atom") orelse
@@ -7318,7 +7319,7 @@ end * Mul)),
     end.
 
 xa_be_x64_pp_r2_pass_ex4(Ir, NoMvRetP, UnrefOkP, HbLblOkP) ->
-    case (Ir =:= nil orelse Ir =:= []) of
+    case ((Ir =:= nil orelse Ir =:= []) orelse al_truthy(xa_be_x64_lv_has_lcall_p(Ir, nil, nil))) of
         true -> Ir;
         false ->
             Lt1 = xa_be_x64_pp_lbl_tails(Ir, #{}),

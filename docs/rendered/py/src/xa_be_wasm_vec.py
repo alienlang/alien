@@ -2234,16 +2234,19 @@ def xa_be_wasm_tree_multieval_p(op, dty):
                 (
                     al_equal(op, "v.sdot") or
                     (
-                        al_equal(op, "v.reduce") or
+                        al_equal(op, "v.umulhs") or
                         (
-                            al_equal(op, "l.fmin") or
+                            al_equal(op, "v.reduce") or
                             (
-                                al_equal(op, "l.fmax") or
+                                al_equal(op, "l.fmin") or
                                 (
-                                    (al_equal(op, "v.mul") and (pairp(dty) and al_equal(str(nth(1, dty)), "i8"))) or
+                                    al_equal(op, "l.fmax") or
                                     (
-                                        (al_equal(op, "v.min") or al_equal(op, "v.max")) and
-                                        (pairp(dty) and al_equal(str(nth(1, dty)), "i64"))
+                                        (al_equal(op, "v.mul") and (pairp(dty) and al_equal(str(nth(1, dty)), "i8"))) or
+                                        (
+                                            (al_equal(op, "v.min") or al_equal(op, "v.max")) and
+                                            (pairp(dty) and al_equal(str(nth(1, dty)), "i64"))
+                                        )
                                     )
                                 )
                             )

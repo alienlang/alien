@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1571,7 +1571,7 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             (head(t2) == "uv") &&
             (al_truthy(&(xa_gtyp_ja_p(xa_gtyp_deref_raw(head(pr), subst)))) ||
                 al_truthy(&(xa_gtyp_ea_p(xa_gtyp_deref_raw(head(pr), subst)))))) {
-            xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_gtyp_deref_raw(head(pr), subst), subst), n)
+            xa_gtyp_unify_loop_n(rem, xa_gtyp_bind_ja_safe(nth(1, t2), xa_gtyp_deref_raw(head(pr), subst), subst), n)
         } else if (t1.is_none() && pairp(t2) && (!(head(t2) == "eff"))) {
             xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(tail(pr), subst), n)
         } else if ((t2 == "__err__") && pairp(t1) && (head(t1) == "uv")) {
@@ -2972,6 +2972,20 @@ pub fn xa_gtyp_pid_split_p(d1: Val, d2: Val, subst: Val) -> Val {
     }
 }
 
+/// Binds open unification variable `uid` to join/explicit-any provenance `t1`, collapsing self-referential `"ja"` to
+/// `("ja" 'over)` so join provenance can never install a cyclic substitution.
+pub fn xa_gtyp_bind_ja_safe(uid: Val, t1: Val, subst: Val) -> Val {
+    xa_avl_put(
+        xa_gtyp_uv_key(uid),
+        if (al_truthy(&(xa_gtyp_ja_p(t1))) && al_truthy(&(xa_gtyp_occurs_p(uid, vec![t1], subst)))) {
+            vec!["ja", sym("over")]
+        } else {
+            t1
+        },
+        subst
+    )
+}
+
 /// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 /// an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
@@ -2980,7 +2994,7 @@ pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
     let a2 = (if t2.is_none() { true } else { al_or(xa_gtyp_ja_p(t2), || xa_gtyp_ea_p(t2)) });
     let d2 = (if al_truthy(&(p1)) { xa_gtyp_deref_raw(t2, head(dyn_)) } else { None });
     if (al_truthy(&(p1)) && al_truthy(&(xa_gtyp_open_uv_p(d2)))) {
-        cons(true, cons(xa_avl_put(xa_gtyp_uv_key(nth(1, d2)), t1, head(dyn_)), tail(dyn_)))
+        cons(true, cons(xa_gtyp_bind_ja_safe(nth(1, d2), t1, head(dyn_)), tail(dyn_)))
     } else if (al_truthy(&(a1)) &&
         al_truthy(&(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn_)))))) {
         cons(None, dyn_)
@@ -3497,8 +3511,32 @@ pub fn xa_gtyp_join_eff(e1: Val, e2: Val) -> Val {
     }
 }
 
-/// Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens 1-element
-/// `("g" "pair" (A "nil"))` to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
+/// Element type `el` when `t0` is a homogeneous proper pair-spine ending in `"nil"` or `("g" "list" (el))`, else nil.
+// local
+fn xa_gtyp_proper_pair_elem_loop(t0: Val, el: Val, n: Val) -> Val {
+    if (n > 64) {
+        None
+    } else if (t0 == "nil") {
+        el
+    } else if (pairp(t0) &&
+        (head(t0) == "g") &&
+        (nth(1, t0) == "list") &&
+        (xa_list_len(nth(2, t0)) == 1) &&
+        (head(nth(2, t0)) == el)) {
+        el
+    } else if (pairp(t0) &&
+        (head(t0) == "g") &&
+        (nth(1, t0) == "pair") &&
+        (xa_list_len(nth(2, t0)) == 2) &&
+        (nth(0, nth(2, t0)) == el)) {
+        xa_gtyp_proper_pair_elem_loop(nth(1, nth(2, t0)), el, al_wrap((n + 1)))
+    } else {
+        None
+    }
+}
+
+/// Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens homogeneous proper
+/// pair-spines to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
 pub fn xa_gtyp_join_nil_with(t0: Val, strict_p: Val) -> Val {
     if ((t0 == "nil") || (t0 == "bool") || (t0 == "list")) {
         t0
@@ -3510,6 +3548,24 @@ pub fn xa_gtyp_join_nil_with(t0: Val, strict_p: Val) -> Val {
         vec!["g", "list", vec![nth(0, nth(2, t0))]]
     } else if al_truthy(&(strict_p)) {
         xa_gtyp_mk_opt(t0)
+    } else if (pairp(t0) &&
+        (head(t0) == "g") &&
+        (nth(1, t0) == "pair") &&
+        (xa_list_len(nth(2, t0)) == 2) &&
+        al_truthy(&({
+            let el = nth(0, nth(2, t0));
+            (
+                (!el.is_none()) &&
+                (
+                    xa_gtyp_ja_p(el).is_none() &&
+                    (
+                        xa_gtyp_ea_p(el).is_none() &&
+                        (!((xa_gtyp_proper_pair_elem_loop(nth(1, nth(2, t0)), el, 0)).is_none()))
+                    )
+                )
+            )
+        }))) {
+        vec!["g", "list", vec![nth(0, nth(2, t0))]]
     } else {
         None
     }

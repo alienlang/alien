@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 240 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 242 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2402,7 +2402,8 @@ def xa_be_x64_ra_remat_once(air_fn, fast_ra_p, check_p, target, nogc_fns, ipra_m
         if al_truthy(fast_ra_p)
         else xa_air_ra_allocate_opts(nth(0, mir0), target, check_p)
     )
-    fn1 = (None if al_truthy(fast_ra_p) else xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target))
+    fn1a = (None if al_truthy(fast_ra_p) else xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target))
+    fn1 = (None if (fn1a is None) else xa_air_l_r1w_fn(fn1a))
     if (fn1 is None):
         return [air_fn, mir0, ra0]
     else:
@@ -2434,8 +2435,10 @@ def xa_be_x64_r1w_post_ra_fix(air_fn, mir, ra, fast_ra_p, check_p, target, nogc_
 # (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 # unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 def xa_be_x64_ra_remat_core(air_fn00, fast_ra_p, check_p, target, nogc_fns, ipra_m, fn_lbl_map):
-    air_fn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(air_fn00))
-    air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
+    air_fn0a = xa_air_l_r1w_fn(air_fn00)
+    air_fn0 = xa_be_x64_vsib_fold_fn(air_fn0a)
+    air_fn1 = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
+    air_fn = (air_fn1 if al_eq(air_fn1, air_fn0a) else xa_air_l_r1w_fn(air_fn1))
     r0 = xa_be_x64_ra_remat_once(air_fn, fast_ra_p, check_p, target, nogc_fns, ipra_m)
     return xa_be_x64_r1w_post_ra_fix(nth(0, r0), nth(1, r0), nth(2, r0), fast_ra_p, check_p, target, nogc_fns, ipra_m, fn_lbl_map, 3)
 
@@ -4476,6 +4479,15 @@ def xa_be_x64_pp_es32_fold_cmp(d: int, s: int, nx):
     else:
         return None
 
+# Fail-closed deadness wrapper for `elim-sext32`: never prove a register dead when `ctx` is `'nodead`.
+# local
+def xa_be_x64_pp_es32_dead_p(d: int, xs, lt_m, no_mv_ret_p, ctx) -> bool:
+    return (
+        xa_be_x64_pp_sld_dead_p(d, xs, lt_m, no_mv_ret_p, ctx)
+        if (not al_eq(ctx, sym("nodead")))
+        else None
+    )
+
 # Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`.
 # local
 def xa_be_x64_pp_es32_rw(xs, ft: bool, s32: int, in_m, has_ind: bool, lt_m, no_mv_ret_p, ctx, chg: bool, acc):
@@ -4518,11 +4530,11 @@ def xa_be_x64_pp_es32_rw(xs, ft: bool, s32: int, in_m, has_ind: bool, lt_m, no_m
                 (not al_num_eq(d, 5)) and
                 pairp(r1) and
                 (not (xa_be_x64_pp_es32_fold_cmp(d, s, head(r1)) is None)) and
-                al_truthy(xa_be_x64_pp_sld_dead_p(d, tail(r1), lt_m, no_mv_ret_p, ctx))):
+                al_truthy(xa_be_x64_pp_es32_dead_p(d, tail(r1), lt_m, no_mv_ret_p, ctx))):
                 return xa_be_x64_pp_es32_rw(tail(r1), True, (s32 & (65535 ^ al_wrap((1 << (d & 63))))), in_m, has_ind, lt_m, no_mv_ret_p, ctx, True, cons(xa_be_x64_pp_es32_fold_cmp(d, s, head(r1)), acc))
             elif ((not al_num_eq(d, 4)) and
                 (not al_num_eq(d, 5)) and
-                al_truthy(xa_be_x64_pp_sld_dead_p(d, r1, lt_m, no_mv_ret_p, ctx))):
+                al_truthy(xa_be_x64_pp_es32_dead_p(d, r1, lt_m, no_mv_ret_p, ctx))):
                 return xa_be_x64_pp_es32_rw(r1, True, (s32 & (65535 ^ al_wrap((1 << (d & 63))))), in_m, has_ind, lt_m, no_mv_ret_p, ctx, True, acc)
             else:
                 return xa_be_x64_pp_es32_rw(r1, True, (s32 | al_wrap((1 << (d & 63)))), in_m, has_ind, lt_m, no_mv_ret_p, ctx, True, cons([1, d, s], acc))
@@ -4530,7 +4542,7 @@ def xa_be_x64_pp_es32_rw(xs, ft: bool, s32: int, in_m, has_ind: bool, lt_m, no_m
             (not al_num_eq(nth(1, ins), 4)) and
             (not al_num_eq(nth(1, ins), 5)) and
             (al_num_eq(nth(1, ins), nth(2, ins)) or
-                al_truthy(xa_be_x64_pp_sld_dead_p(nth(1, ins), r1, lt_m, no_mv_ret_p, ctx)))):
+                al_truthy(xa_be_x64_pp_es32_dead_p(nth(1, ins), r1, lt_m, no_mv_ret_p, ctx)))):
             return xa_be_x64_pp_es32_rw(r1, ft, ((s32 & (65535 ^ al_wrap((1 << (nth(1, ins) & 63))))) if al_truthy(ft) else 0), in_m, has_ind, lt_m, no_mv_ret_p, ctx, True, acc)
         elif (al_num_eq(op, 7) or
             al_num_eq(op, 8) or
@@ -4543,7 +4555,7 @@ def xa_be_x64_pp_es32_rw(xs, ft: bool, s32: int, in_m, has_ind: bool, lt_m, no_m
 
 # Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`.
 # local
-def xa_be_x64_pp_has_60_or_lcall_p(xs: list[Any]) -> bool:
+def xa_be_x64_pp_has_60_or_lcall_p(xs) -> bool:
     if (xs is None):
         return None
     elif (al_num_eq(head(head(xs)), 60) or
@@ -4552,8 +4564,30 @@ def xa_be_x64_pp_has_60_or_lcall_p(xs: list[Any]) -> bool:
     else:
         return xa_be_x64_pp_has_60_or_lcall_p(tail(xs))
 
-def xa_be_x64_pp_has_ind_or_60_p(xs: list[Any]) -> bool:
+# Return true if `xs` has an indirect label reference, indirect jump (`op 60`), or direct local-label call (`op 9`).
+def xa_be_x64_pp_has_ind_or_60_p(xs) -> bool:
     return al_or(xa_be_x64_pp_has_indirect_lbl_p(xs), lambda: xa_be_x64_pp_has_60_or_lcall_p(xs))
+
+# Return true if `xs` calls a local label directly (`op 9`) or via `op 59` while any local label's address is taken.
+def xa_be_x64_pp_local_ctl_p(xs, c59: bool, la: bool) -> bool:
+    if (al_truthy(c59) and al_truthy(la)):
+        return True
+    elif (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 9) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+            return True
+        elif al_num_eq(op, 59):
+            return xa_be_x64_pp_local_ctl_p(tail(xs), True, la)
+        elif (al_num_eq(op, 47) or
+            ((al_num_eq(op, 15) or al_num_eq(op, 16) or al_num_eq(op, 180)) and
+                al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins)))) or
+            (al_num_eq(op, 17) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))))):
+            return xa_be_x64_pp_local_ctl_p(tail(xs), c59, True)
+        else:
+            return xa_be_x64_pp_local_ctl_p(tail(xs), c59, la)
 
 # Public entry for R26-1: returns `(cons new-ir lv-ctx)`.
 def xa_be_x64_pp_elim_sext32(ir, no_mv_ret_p, lv_ctx):
@@ -4562,12 +4596,17 @@ def xa_be_x64_pp_elim_sext32(ir, no_mv_ret_p, lv_ctx):
         return cons(ir, lv_ctx)
     else:
         has_145 = al_bool(al_num_eq(k, 2))
-        has_ind = (xa_be_x64_pp_has_ind_or_60_p(ir) if al_truthy(has_145) else True)
+        lctl = xa_be_x64_pp_local_ctl_p(ir, None, None)
+        has_ind = (
+            lctl
+            if al_truthy(lctl)
+            else (xa_be_x64_pp_has_ind_or_60_p(ir) if al_truthy(has_145) else True)
+        )
         in_m = ({} if al_truthy(has_ind) else xa_be_x64_pp_es32_solve(ir, {}, 8))
         lt_m = xa_be_x64_pp_dm120_lbl_map(ir, {})
-        ctx = (xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx) if al_truthy(has_145) else lv_ctx)
+        ctx = (sym("nodead") if al_truthy(lctl) else (xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx) if al_truthy(has_145) else lv_ctx))
         rw = xa_be_x64_pp_es32_rw(ir, True, 0, in_m, has_ind, lt_m, no_mv_ret_p, ctx, None, None)
-        return cons((ir if (rw is None) else rw), ctx)
+        return cons((ir if (rw is None) else rw), (lv_ctx if al_truthy(lctl) else ctx))
 
 # Shared helpers for R26-2 (`xa-be-x64-pp-lc-fma` in `xa_be_x64_tramp.aln`).
 def xa_be_x64_lcf_has_mul_p(xs) -> bool:

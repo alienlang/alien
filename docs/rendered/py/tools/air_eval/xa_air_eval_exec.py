@@ -292,6 +292,18 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
             (True, [(True if al_truthy(eqr) else None)])
         )
     ) if al_equal(__xar_k, "rt_b_equal") else (xaire_req_arity(
+        2,
+        "rt_b_str_eq",
+        vals,
+        xaire_ok_star_(
+            (a(xaire_deref_mem(nth(0, vals), dgen, mem)))(b(xaire_deref_mem(nth(1, vals), dgen, mem))),
+            (
+                (True, [(True if al_equal(a, b) else None)])
+                if (stringp(a) and stringp(b))
+                else (None, [sym("trap"), "type", "Expected string\n"])
+            )
+        )
+    ) if al_equal(__xar_k, "rt_b_str_eq") else (xaire_req_arity(
         1,
         "rt_b_numberp",
         vals,
@@ -494,7 +506,7 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
                 else xaire_trap("type", "rt_b_string_to_symbol expects string")
             )
         )
-    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st))))))))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st)))))))))))))))))))))))))))(rname))
 
 # Runtime routines for symbol/int/f64 conversions, list `nth`/`reverse`, string append and map
 # construction/length, falling through to `xaire-call-rt-map`.

@@ -946,6 +946,16 @@ inline double al_f64_trunc(double x) { return std::trunc(x); }
           al_values(true, al_list(al_if(al_truthy(eqr), [&]() { return true; }, [&]() { return nullptr; })))
         )
       );
+    } else if (al_equal(xar_case_k, "rt_b_str_eq")) {
+      return xaire_req_arity(
+        int64_t{2},
+        "rt_b_str_eq",
+        vals,
+        xaire_ok_star_(
+          (a(xaire_deref_mem(al_nth(int64_t{0}, vals), dgen, mem)))(b(xaire_deref_mem(al_nth(int64_t{1}, vals), dgen, mem))),
+          al_if((al_is_str(a) && al_is_str(b)), [&]() { return al_values(true, al_list(al_if(al_equal(a, b), [&]() { return true; }, [&]() { return nullptr; }))); }, [&]() { return al_values(nullptr, al_list(al_sym("trap"), "type", "Expected string\n")); })
+        )
+      );
     } else if (al_equal(xar_case_k, "rt_b_numberp")) {
       return xaire_req_arity(
         int64_t{1},

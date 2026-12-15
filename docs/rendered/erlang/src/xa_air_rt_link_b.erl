@@ -106,6 +106,7 @@ xa_air_rt_cli_min_u_ref_ok_p(Nm) ->
         (Nm =:= "rt_b_string_length") orelse
         (Nm =:= "rt_b_char_code_at") orelse
         (Nm =:= "rt_b_string_eq_at") orelse
+        (Nm =:= "rt_b_str_eq") orelse
         (Nm =:= "rt_b_string_find") orelse
         (Nm =:= "rt_write_all") orelse
         (Nm =:= "rt_write_cstr")).

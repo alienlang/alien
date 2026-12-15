@@ -5159,10 +5159,101 @@ xav_fpre_decoder_unit_tests() ->
         ["avx-vaddpd-unguarded", "xfn_u", user, xav_fp_u_bytes([197, 245, 88, 194, 195], nil), "UNGUARDED"],
         ["avx-vzeroupper-unguarded", "xfn_u", user, xav_fp_u_bytes([197, 248, 119, 195], nil), "UNGUARDED"],
         [
+            "avx2-vpsubd-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 65, 61, 250, 252, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpsrld-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 193, 5, 114, 208, 7, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpslld-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 193, 125, 114, 247, 5, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpblendd-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 67, 61, 2, 252, 170, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpblendd-guarded",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GFma) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 196, 67, 61, 2, 252, 170, 195], nil)),
+            "GUARDED"
+        ],
+        [
             "avx-vmovq-unguarded",
             "xfn_u",
             user,
             xav_fp_u_bytes([196, 225, 249, 110, 192, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpaddd-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 117, 254, 194, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmulld-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 117, 64, 194, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmovmskb-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 125, 215, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpbroadcastb-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 125, 120, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vbroadcastss-reg-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 125, 24, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vbroadcastsd-reg-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 125, 25, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmovsxdq-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 125, 37, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx-vbroadcastss-mem-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 125, 24, 0, 195], nil),
             "UNGUARDED"
         ],
         [

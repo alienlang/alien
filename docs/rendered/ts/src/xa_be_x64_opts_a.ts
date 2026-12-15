@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -149,6 +149,39 @@ export function xaBeX64LvCallUseMask(tgt: unknown, callArityM: unknown): unknown
   }
 }
 
+/** True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`). */
+export function xaBeX64LvHasLcallP(xs: unknown, has59: boolean, hasll: boolean): boolean {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 9n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+      return true;
+    } else if ((op === 59n)) {
+      if (al_truthy(hasll)) {
+        return true;
+      } else {
+        return xaBeX64LvHasLcallP(tail(xs), true, hasll);
+      }
+    } else if ((((op === 15n) || (op === 16n)) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))) {
+      if (al_truthy(has59)) {
+        return true;
+      } else {
+        return xaBeX64LvHasLcallP(tail(xs), has59, true);
+      }
+    } else if (((op === 47n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+      if (al_truthy(has59)) {
+        return true;
+      } else {
+        return xaBeX64LvHasLcallP(tail(xs), has59, true);
+      }
+    } else {
+      return xaBeX64LvHasLcallP(tail(xs), has59, hasll);
+    }
+  }
+}
+
 /** A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero. */
 export function xaBeX64LvGet(liveIn: unknown, bid: unknown): unknown {
   const v = al_vec_ref(liveIn, bid);
@@ -217,13 +250,19 @@ export function xaBeX64LvStep(ins: unknown, live: bigint, lblToBid: unknown, liv
         return 65535n;
       } else if (al_equal(tgt, "rt_x64_wr_slow")) {
         return ((live & 62463n) | 1040n);
+      } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
+        return 131071n;
       } else {
         return ((live & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM)));
       }
     }
     case 59n:
     {
-      return ((live & 61496n) | (63486n | al_wrap((1n << (head(tail(ins)) & 63n)))));
+      if ((retMask === 131071n)) {
+        return 131071n;
+      } else {
+        return ((live & 61496n) | (63486n | al_wrap((1n << (head(tail(ins)) & 63n)))));
+      }
     }
     case 1n:
     {
@@ -592,7 +631,7 @@ export function xaBeX64LvStep(ins: unknown, live: bigint, lblToBid: unknown, liv
  * Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
  * Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
  */
-export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArityM: unknown): unknown {
+export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArityM: unknown, lcallP: boolean): unknown {
   if ((revBody === null)) {
     return (u | al_wrap((k << 17n)));
   } else {
@@ -711,22 +750,28 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 275n:
       case 276n:
       {
-        return xaBeX64LvBodyUd(rem, u, k, callArityM);
+        return xaBeX64LvBodyUd(rem, u, k, callArityM, lcallP);
       }
       case 9n:
       {
         const tgt = head(tail(ins));
         if (al_equal(tgt, "rt_tail_guard_chk")) {
-          return xaBeX64LvBodyUd(rem, 65535n, (k | 65536n), callArityM);
+          return xaBeX64LvBodyUd(rem, 65535n, (k | 65536n), callArityM, lcallP);
         } else if (al_equal(tgt, "rt_x64_wr_slow")) {
-          return xaBeX64LvBodyUd(rem, ((u & 62463n) | 1040n), (k | 68608n), callArityM);
+          return xaBeX64LvBodyUd(rem, ((u & 62463n) | 1040n), (k | 68608n), callArityM, lcallP);
+        } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
+          return xaBeX64LvBodyUd(rem, 131071n, k, callArityM, lcallP);
         } else {
-          return xaBeX64LvBodyUd(rem, ((u & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM))), (k | 69575n), callArityM);
+          return xaBeX64LvBodyUd(rem, ((u & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM))), (k | 69575n), callArityM, lcallP);
         }
       }
       case 59n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 61496n) | (63486n | al_wrap((1n << (head(tail(ins)) & 63n))))), (k | 69575n), callArityM);
+        if (al_truthy(lcallP)) {
+          return xaBeX64LvBodyUd(rem, 131071n, k, callArityM, lcallP);
+        } else {
+          return xaBeX64LvBodyUd(rem, ((u & 61496n) | (63486n | al_wrap((1n << (head(tail(ins)) & 63n))))), (k | 69575n), callArityM, lcallP);
+        }
       }
       case 1n:
       case 2n:
@@ -743,7 +788,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 261n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM, lcallP);
       }
       case 3n:
       case 39n:
@@ -752,7 +797,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 72n:
       case 73n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM, lcallP);
       }
       case 4n:
       case 15n:
@@ -766,12 +811,12 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 272n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
-        return xaBeX64LvBodyUd(rem, (u & (131071n ^ db)), (k | db), callArityM);
+        return xaBeX64LvBodyUd(rem, (u & (131071n ^ db)), (k | db), callArityM, lcallP);
       }
       case 10n:
       case 13n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 65535n) | al_wrap((1n << (head(tail(ins)) & 63n)))), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 65535n) | al_wrap((1n << (head(tail(ins)) & 63n)))), (k | 65536n), callArityM, lcallP);
       }
       case 11n:
       case 12n:
@@ -782,9 +827,9 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         if (al_truthy(xaPeepNopP(ins))) {
-          return xaBeX64LvBodyUd(rem, (u | db), k, callArityM);
+          return xaBeX64LvBodyUd(rem, (u | db), k, callArityM, lcallP);
         } else {
-          return xaBeX64LvBodyUd(rem, ((u & 65535n) | db), (k | 65536n), callArityM);
+          return xaBeX64LvBodyUd(rem, ((u & 65535n) | db), (k | 65536n), callArityM, lcallP);
         }
       }
       case 17n:
@@ -792,20 +837,20 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 79n:
       case 92n:
       {
-        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(2n, ins) & 63n)))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(2n, ins) & 63n)))), k, callArityM, lcallP);
       }
       case 18n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (16n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (16n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM, lcallP);
       }
       case 19n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | 16n), (k | db), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | 16n), (k | db), callArityM, lcallP);
       }
       case 20n:
       {
-        return xaBeX64LvBodyUd(rem, (u | 16n), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | 16n), k, callArityM, lcallP);
       }
       case 22n:
       case 23n:
@@ -814,11 +859,11 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 26n:
       case 28n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), (k | 65536n), callArityM, lcallP);
       }
       case 263n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM, lcallP);
       }
       case 27n:
       case 163n:
@@ -827,15 +872,15 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
         const s = nth(2n, ins);
         if ((d === s)) {
           const db = (65536n | al_wrap((1n << (d & 63n))));
-          return xaBeX64LvBodyUd(rem, (u & (131071n ^ db)), (k | db), callArityM);
+          return xaBeX64LvBodyUd(rem, (u & (131071n ^ db)), (k | db), callArityM, lcallP);
         } else {
-          return xaBeX64LvBodyUd(rem, ((u & 65535n) | (al_wrap((1n << (d & 63n))) | al_wrap((1n << (s & 63n))))), (k | 65536n), callArityM);
+          return xaBeX64LvBodyUd(rem, ((u & 65535n) | (al_wrap((1n << (d & 63n))) | al_wrap((1n << (s & 63n))))), (k | 65536n), callArityM, lcallP);
         }
       }
       case 29n:
       case 30n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (65536n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (65536n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))))), k, callArityM, lcallP);
       }
       case 34n:
       case 35n:
@@ -847,16 +892,16 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 138n:
       case 207n:
       {
-        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM, lcallP);
       }
       case 141n:
       {
         const d = head(tail(ins));
         if ((pairp(rem) && (head(head(rem)) === 140n) && (nth(2n, head(rem)) === d))) {
           const db = al_wrap((1n << (d & 63n)));
-          return xaBeX64LvBodyUd(tail(rem), ((u & (131071n ^ db)) | 65536n), (k | db), callArityM);
+          return xaBeX64LvBodyUd(tail(rem), ((u & (131071n ^ db)) | 65536n), (k | db), callArityM, lcallP);
         } else {
-          return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (d & 63n)))), k, callArityM);
+          return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (d & 63n)))), k, callArityM, lcallP);
         }
       }
       case 142n:
@@ -868,11 +913,11 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 128n:
       case 151n:
       {
-        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM, lcallP);
       }
       case 37n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM, lcallP);
       }
       case 40n:
       case 42n:
@@ -884,7 +929,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 247n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), (k | db), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), (k | db), callArityM, lcallP);
       }
       case 41n:
       case 43n:
@@ -893,68 +938,68 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 190n:
       case 248n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM, lcallP);
       }
       case 52n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ 4n)) | 1n), (k | 4n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ 4n)) | 1n), (k | 4n), callArityM, lcallP);
       }
       case 54n:
       case 55n:
       {
-        return xaBeX64LvBodyUd(rem, (u | 194n), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | 194n), k, callArityM, lcallP);
       }
       case 243n:
       case 244n:
       {
-        return xaBeX64LvBodyUd(rem, (u | 131n), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | 131n), k, callArityM, lcallP);
       }
       case 57n:
       case 58n:
       case 67n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (2n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (2n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM, lcallP);
       }
       case 63n:
       case 64n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ 5n)) | (1n | al_wrap((1n << (head(tail(ins)) & 63n))))), (k | 5n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ 5n)) | (1n | al_wrap((1n << (head(tail(ins)) & 63n))))), (k | 5n), callArityM, lcallP);
       }
       case 65n:
       case 66n:
       case 238n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (5n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (5n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM, lcallP);
       }
       case 68n:
       {
-        return xaBeX64LvBodyUd(rem, (u & (131071n ^ 5n)), (k | 5n), callArityM);
+        return xaBeX64LvBodyUd(rem, (u & (131071n ^ 5n)), (k | 5n), callArityM, lcallP);
       }
       case 69n:
       {
         const db = (65536n | al_wrap((1n << (head(tail(ins)) & 63n))));
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM, lcallP);
       }
       case 74n:
       {
-        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (1n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & 65535n) | (1n | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), (k | 65536n), callArityM, lcallP);
       }
       case 76n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (65536n | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (65536n | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM, lcallP);
       }
       case 140n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (65536n | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (65536n | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM, lcallP);
       }
       case 145n:
       {
         const db = al_wrap((1n << (nth(2n, ins) & 63n)));
-        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(3n, ins) & 63n)))), (k | db), callArityM);
+        return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(3n, ins) & 63n)))), (k | db), callArityM, lcallP);
       }
       case 91n:
       {
-        return xaBeX64LvBodyUd(rem, (u & 65535n), (k | 65536n), callArityM);
+        return xaBeX64LvBodyUd(rem, (u & 65535n), (k | 65536n), callArityM, lcallP);
       }
       case 81n:
       case 95n:
@@ -968,21 +1013,21 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArit
       case 134n:
       case 171n:
       {
-        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(2n, ins) & 63n)))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(2n, ins) & 63n)))), k, callArityM, lcallP);
       }
       case 196n:
       case 197n:
       case 210n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM, lcallP);
       }
       case 211n:
       {
-        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM, lcallP);
       }
       default:
       {
-        return xaBeX64LvBodyUd(rem, 131071n, k, callArityM);
+        return xaBeX64LvBodyUd(rem, 131071n, k, callArityM, lcallP);
       }
     }
   }
@@ -1057,8 +1102,8 @@ export function xaBeX64LvSplit(xs: unknown, refM: unknown, coldFirst: unknown, b
  * The segments are consumed backwards, in the same order as the original instruction transfers.
  */
 // local
-function xaBeX64LvJccSegments(revBody: unknown, lblToBid: unknown, callArityM: unknown, acc: unknown): unknown {
-  const uk = xaBeX64LvBodyUd(revBody, 0n, 0n, callArityM);
+function xaBeX64LvJccSegments(revBody: unknown, lblToBid: unknown, callArityM: unknown, lcallP: unknown, acc: unknown): unknown {
+  const uk = xaBeX64LvBodyUd(revBody, 0n, 0n, callArityM, lcallP);
   if ((!pairp(uk))) {
     return cons(uk, reverse(acc));
   } else {
@@ -1066,7 +1111,7 @@ function xaBeX64LvJccSegments(revBody: unknown, lblToBid: unknown, callArityM: u
     const tgt = nth(2n, head(rest));
     const bid = (lblToBid.get(tgt) ?? null);
     const edge = ((bid === null) ? (al_equal(tgt, "rt_sb_stack_err") ? -12337n : -65536n) : bid);
-    return xaBeX64LvJccSegments(tail(rest), lblToBid, callArityM, cons(cons(head(uk), edge), acc));
+    return xaBeX64LvJccSegments(tail(rest), lblToBid, callArityM, lcallP, cons(cons(head(uk), edge), acc));
   }
 }
 
@@ -1075,13 +1120,14 @@ function xaBeX64LvJccSegments(revBody: unknown, lblToBid: unknown, callArityM: u
 function xaBeX64LvPrepJcc(revInsts: unknown, lblToBid: unknown, callArityM: unknown, retMask: unknown): unknown {
   const ins = head(revInsts);
   const op = head(ins);
+  const lcallP = al_bool((retMask === 131071n));
   switch (op) {
     case 7n:
     case 8n:
     {
       const tgt = head(tail(ins));
       const bid = (lblToBid.get(tgt) ?? null);
-      const segs = xaBeX64LvJccSegments(tail(revInsts), lblToBid, callArityM, null);
+      const segs = xaBeX64LvJccSegments(tail(revInsts), lblToBid, callArityM, lcallP, null);
       if ((bid === null)) {
         return [head(segs), 3n, ((retMask & 49160n) | xaBeX64LvCallUseMask(tgt, callArityM)), tail(segs)];
       } else {
@@ -1091,12 +1137,12 @@ function xaBeX64LvPrepJcc(revInsts: unknown, lblToBid: unknown, callArityM: unkn
     case 21n:
     case 60n:
     {
-      const segs = xaBeX64LvJccSegments(tail(revInsts), lblToBid, callArityM, null);
+      const segs = xaBeX64LvJccSegments(tail(revInsts), lblToBid, callArityM, lcallP, null);
       return [head(segs), 3n, ((op === 21n) ? retMask : 65535n), tail(segs)];
     }
     default:
     {
-      const segs = xaBeX64LvJccSegments(revInsts, lblToBid, callArityM, null);
+      const segs = xaBeX64LvJccSegments(revInsts, lblToBid, callArityM, lcallP, null);
       return [head(segs), 0n, 0n, tail(segs)];
     }
   }
@@ -1111,6 +1157,7 @@ export function xaBeX64LvPrepBlks(blksList: unknown, lblToBid: unknown, callArit
     const revInsts = al_vec_ref(b, 2n);
     const ftP = al_vec_ref(b, 3n);
     const hasJcc = al_vec_ref(b, 4n);
+    const lcallP = al_bool((retMask === 131071n));
     if (al_truthy(hasJcc)) {
       const summary = xaBeX64LvPrepJcc(revInsts, lblToBid, callArityM, retMask);
       const uk = head(summary);
@@ -1133,7 +1180,7 @@ export function xaBeX64LvPrepBlks(blksList: unknown, lblToBid: unknown, callArit
       if (((lop === 7n) || (lop === 8n))) {
         const tgt = nth(1n, lastIns);
         const tbid = (lblToBid.get(tgt) ?? null);
-        const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM);
+        const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM, lcallP);
         if ((!(tbid === null))) {
           return xaBeX64LvPrepBlks(tail(blksList), lblToBid, callArityM, retMask, cons(
             [al_vec_ref(b, 0n), al_vec_ref(b, 1n), revInsts, null, (uk & 131071n), (uk >> 17n), 2n, tbid],
@@ -1155,19 +1202,19 @@ export function xaBeX64LvPrepBlks(blksList: unknown, lblToBid: unknown, callArit
           ));
         }
       } else if ((lop === 21n)) {
-        const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM);
+        const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM, lcallP);
         return xaBeX64LvPrepBlks(tail(blksList), lblToBid, callArityM, retMask, cons(
           [al_vec_ref(b, 0n), al_vec_ref(b, 1n), revInsts, null, (uk & 131071n), (uk >> 17n), 3n, retMask],
           acc
         ));
       } else if ((lop === 60n)) {
-        const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM);
+        const uk = xaBeX64LvBodyUd(tail(revInsts), 0n, 0n, callArityM, lcallP);
         return xaBeX64LvPrepBlks(tail(blksList), lblToBid, callArityM, retMask, cons(
           [al_vec_ref(b, 0n), al_vec_ref(b, 1n), revInsts, null, (uk & 131071n), (uk >> 17n), 3n, 65535n],
           acc
         ));
       } else {
-        const uk = xaBeX64LvBodyUd(revInsts, 0n, 0n, callArityM);
+        const uk = xaBeX64LvBodyUd(revInsts, 0n, 0n, callArityM, lcallP);
         return xaBeX64LvPrepBlks(tail(blksList), lblToBid, callArityM, retMask, cons(
           [al_vec_ref(b, 0n), al_vec_ref(b, 1n), revInsts, ftP, (uk & 131071n), (uk >> 17n), 0n, 0n],
           acc
@@ -3738,7 +3785,7 @@ export function xaBeX64LivenessOptR3(irList: unknown, refM: unknown, coldFirst: 
     const sp = xaBeX64LvSplit(ir0, ref0, coldFirst, 0n, null, null, null, mvRetP, null, new Map());
     const blksRaw = nth(0n, sp);
     const lblToBid = nth(1n, sp);
-    const retMask = (al_truthy(nth(2n, sp)) ? 61759n : 61497n);
+    const retMask = (al_truthy(xaBeX64LvHasLcallP(ir0, null, null)) ? 131071n : (al_truthy(nth(2n, sp)) ? 61759n : 61497n));
     if ((blksRaw === null)) {
       return ir0;
     } else if (((tail(blksRaw) === null) && (!(al_truthy(al_at(head(blksRaw), 4n)))))) {
@@ -7237,7 +7284,7 @@ export function xaBeX64Avx2VecWrap(pair: unknown, airFn: unknown, fr: unknown): 
     const sp = xaBeX64LvSplit(ir, refM, null, 0n, null, null, null, mvRetP, null, new Map());
     const blksRaw = nth(0n, sp);
     const lblToBid = nth(1n, sp);
-    const retMask = (al_truthy(nth(2n, sp)) ? 61759n : 61497n);
+    const retMask = (al_truthy(xaBeX64LvHasLcallP(ir, null, null)) ? 131071n : (al_truthy(nth(2n, sp)) ? 61759n : 61497n));
     if ((blksRaw === null)) {
       return pair;
     } else {

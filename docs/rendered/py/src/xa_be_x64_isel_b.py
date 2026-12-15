@@ -170,7 +170,7 @@ def xa_be_x64_rt_imm_ret_p(rtn):
                     al_equal(rtn, "rt_b_bytes_find_byte_in") or
                     (
                         al_equal(rtn, "rt_b_bytes_find_html_special") or
-                        (al_equal(rtn, "rt_b_equal") or al_equal(rtn, "rt_b_len"))
+                        (al_equal(rtn, "rt_b_equal") or (al_equal(rtn, "rt_b_str_eq") or al_equal(rtn, "rt_b_len")))
                     )
                 )
             )

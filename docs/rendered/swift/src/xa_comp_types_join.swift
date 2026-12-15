@@ -2497,7 +2497,8 @@ private func xaGtypPutInferredSlot(_ t0: Any?, _ m0: Any?, _ dyn: Any?, _ strict
     if m0 == "__het__" {
         return ("__het__", dyn)
     } else if (xaGtypOpenUvP(dm) != nil && (xaGtypJaP(t0) != nil || xaGtypEaP(t0) != nil)) {
-        return (t0, (xaAvlPut(xaGtypUvKey(nth(1, dm)), t0, subst), dyn.1))
+        let s1 = xaGtypBindJaSafe(nth(1, dm), t0, subst)
+        return (xaGtypDerefRaw(dm, s1), (s1, dyn.1))
     } else if (xaGtypJaWashP(t0, m0, subst)) != nil {
         let jr = xaGtypJoin2Strict(t0, m0, dyn, true)
         if (jr.0 == nil || xaGtypJaP(jr.0) != nil) {
