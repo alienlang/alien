@@ -34276,13 +34276,13 @@ static float rt_vit_gemm_time(RtState *st, VtGemmEntry *e, const RtLtAlgo *algo,
 }
 
 /* FP32 / BF16 (and mixed bf16 x bf16 -> f32) configuration sweep beyond the heuristic list: every cuBLASLt algorithm id
- * with each of its tiles, stages, split-K counts {1,2,3,4,6,8} (in-place / compute-type reduction) and CTA swizzles that
- * cublasLtMatmulAlgoCheck accepts within the workspace, screened with 3 timed runs (at most VT_GEMM_SWEEP_MAX
- * configurations); the best few are re-timed with 7 runs against the heuristic winner. COMPUTE_32F accumulation is
- * unchanged: only the kernel tiling / split-K / swizzle choice differs. Bounded per GEMM: a configuration whose second
- * warmup takes more than VT_GEMM_SWEEP_BAIL x the best per-run time so far is dropped after that one run, and screening
- * stops (keeping the best so far) once it has used ALIEN_ML_VIT_GEMM_SWEEP_MS of wall clock (default
- * VT_GEMM_SWEEP_MS_DEFAULT). Disabled with ALIEN_ML_VIT_GEMM_SWEEP=0. */
+ * with each of its tiles, stages, split-K counts {1,2,3,4,6,8} (compute-type FP32 reduction for BF16 output; in-place or
+ * compute-type for FP32 output) and CTA swizzles that cublasLtMatmulAlgoCheck accepts within the workspace, screened with
+ * 3 timed runs (at most VT_GEMM_SWEEP_MAX configurations); the best few are re-timed with 7 runs against the heuristic
+ * winner. COMPUTE_32F accumulation is unchanged: only the kernel tiling / split-K / swizzle choice differs. Bounded per
+ * GEMM: a configuration whose second warmup takes more than VT_GEMM_SWEEP_BAIL x the best per-run time so far is dropped
+ * after that one run, and screening stops (keeping the best so far) once it has used ALIEN_ML_VIT_GEMM_SWEEP_MS of wall
+ * clock (default VT_GEMM_SWEEP_MS_DEFAULT). Disabled with ALIEN_ML_VIT_GEMM_SWEEP=0. */
 #define VT_GEMM_SWEEP_MAX 768
 #define VT_GEMM_SWEEP_KEEP 6
 #define VT_GEMM_SWEEP_BAIL 3.0f
@@ -34295,6 +34295,18 @@ static int64_t rt_vit_now_ns(void) {
 typedef cublasStatus_t (*VtLtAlgoIdsFn)(RtLtHandle, int, int, int, int, int, int, int, int *, int *);
 typedef cublasStatus_t (*VtLtAlgoInitFn)(RtLtHandle, int, int, int, int, int, int, int, RtLtAlgo *);
 typedef cublasStatus_t (*VtLtAlgoCapFn)(const RtLtAlgo *, int, void *, size_t, size_t *);
+typedef cublasStatus_t (*VtLtAlgoCfgGetFn)(const RtLtAlgo *, int, void *, size_t, size_t *);
+static bool rt_vit_bf16_inplace_splitk(struct RtCublasLt *lt, const VtGemmEntry *e, const RtLtAlgo *algo) {
+    if (e->out_dt != DT_BF16 || !lt->lib) return false;
+    VtLtAlgoCfgGetFn cfg_get = (VtLtAlgoCfgGetFn)dlsym(lt->lib, "cublasLtMatmulAlgoConfigGetAttribute");
+    if (!cfg_get) return false;
+    int sk = 1;
+    uint32_t red = 0;
+    size_t sz = 0;
+    (void)cfg_get(algo, 2, &sk, sizeof(sk), &sz);
+    (void)cfg_get(algo, 3, &red, sizeof(red), &sz);
+    return sk > 1 && red == 1u;
+}
 static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d,
                               CUdeviceptr ws, CUevent ev0, CUevent ev1, float *best) {
     struct RtCublasLt *lt = st->cublaslt;
@@ -34349,6 +34361,7 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
                         for (uint32_t red = 1; red <= 2 && !stop; ++red) {
                             int sk = splits[si];
                             if (sk > 1 && (!splitk || !(red_mask & red))) continue;
+                            if (sk > 1 && e->out_dt == DT_BF16 && red == 1u) continue;
                             if (sk == 1 && red != 1) continue;
                             uint32_t r2 = sk > 1 ? red : 0u;
                             RtLtAlgo cfg = base;
@@ -34414,7 +34427,9 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
     }
     /* Ramp GPU clocks to steady boost before timing candidate 0 (avoids cold-clock bias after weight I/O). */
     for (int i = 0; i < count; ++i) {
-        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws) continue;
+        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
+            rt_vit_bf16_inplace_splitk(lt, e, &cand[i].algo))
+            continue;
         for (int r = 0; r < 12; ++r)
             (void)rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws);
         (void)st->cu.cuStreamSynchronize(st->cu.stream);
@@ -34422,7 +34437,9 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
     }
     float best = INFINITY;
     for (int i = 0; i < count; ++i) {
-        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws) continue;
+        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
+            rt_vit_bf16_inplace_splitk(lt, e, &cand[i].algo))
+            continue;
         float ms = rt_vit_gemm_time(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws, ev0, ev1, 7, 0.f);
         if (ms < best) {
             best = ms;
