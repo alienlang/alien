@@ -488,6 +488,19 @@
          (cap-err (and (r/err-p (pw/write cols 1 1)) (r/err-p (pw/write cols 0 1)))))
     (and oki okd (fx< dt 120000000) cap-err)))
 
+;; Regression: legacy-scan-ok? and legacy-into must reject counts that wrap 61-bit (count * width) back to 0.
+(def- legacy-count-wrap-ok? () -> bool
+  (let* ((w16 (not (pb_bits/legacy-scan-ok? "" 0 0 65535 (fxshl 1 57))))
+         (w8 (not (pb_bits/legacy-scan-ok? "" 0 0 255 (fxshl 1 58))))
+         (w32 (not (pb_bits/legacy-scan-ok? "" 0 0 2147483647 (fxshl 1 56))))
+         (over (not (pb_bits/legacy-scan-ok? "" 0 0 1 (fx+ (pb_bits/max-run-values) 1))))
+         (good (pb_bits/legacy-scan-ok? (bytes-byte 170) 0 1 1 8))
+         (badv (not (pb_bits/legacy-scan-ok? (bytes-byte 255) 0 1 2 4)))
+         (vout (pb_bits/legacy-into (bytes-byte 170) 0 1 1 8 (i64-vec-make 8 0) 0))
+         (vok (and (fx= (i64-vec-ref vout 0) 1) (fx= (i64-vec-ref vout 1) 0)
+                   (fx= (i64-vec-ref vout 6) 1) (fx= (i64-vec-ref vout 7) 0))))
+    (and w16 w8 w32 over good badv vok)))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -512,4 +525,5 @@
     ((not (prealloc-and-forged-seg-ok?)) "FAIL: parquet pre-alloc bomb or forged Seg guard")
     ((not (snappy-plain-bomb-ok?)) "FAIL: multi-page Snappy PLAIN pre-alloc bomb")
     ((not (w12-many-runs-and-write-cap-ok?)) "FAIL: wd=12 hoisted dv4k DoS guard or writer chunk cap")
+    ((not (legacy-count-wrap-ok?)) "FAIL: legacy-scan-ok? 61-bit count*width wrap")
     (t "ALL_TESTS_PASSED")))

@@ -462,6 +462,86 @@
                  (cons (fx= (i64-vec-ref m4 1) 1) "w5 4ch mixed-sign +0.5 mismatch")
                  (cons (fx= (i64-vec-ref m4 2) -1) "w5 4ch mixed-sign -0.5 mismatch")))))
 
+;; Builds a minimal RF64 WAVE with a 0-byte ds64 data chunk (size 0xFFFFFFFF) before or after fmt.
+(def- mk-rf64-empty-data ((data-first bool)) -> str
+  (let* ((ds64 (cat "ds64" (bytes-u32 28) (bytes-u64 88) (bytes-u64 0) (bytes-u64 0) (bytes-u32 0)))
+         (fmt (cat "fmt " (bytes-u32 16) (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 4) 1) 1))
+                   (bytes-u32 44100) (bytes-u32 88200)
+                   (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 4) 2) 16))))
+         (dat (cat "data" (bytes-u32 4294967295)))
+         (junk (cat "JUNK" (bytes-u32 0))))
+    (cat "RF64" (bytes-u32 4294967295) "WAVE" ds64 (if data-first (cat dat fmt) (cat fmt dat junk)))))
+
+;; True iff decoding forged FrameRec fr with ch channels returns DErr.
+(def- flac-derr? ((s str) (fr ff/FrameRec) (ch i64)) -> bool
+  (match (ff/decode-run s (list fr) ch 0 (i64-vec-make (fx* ch (ff/framerec-bs fr)) 0))
+    ((ff/DErr _) t)
+    (_ nil)))
+
+;; True iff frames-walk-ok? rejects a real encoded stereo frame whose FrameRec bps is forged to bps.
+(def- walk-bps-ok? ((bps i64)) -> bool
+  (match (fe/flac-encode-opts (ipcm 44100 2 16 (sig 700 2 16))
+                              (fe/with-stereo (fe/with-blocksize (fe/enc-level 5) 192) 0))
+    ((res/Ok encoded)
+     (match (fm/parse-meta encoded)
+       ((res/Ok m)
+        (match (flac/flac-scan encoded m)
+          ((res/Ok recs)
+           (if (null recs)
+             nil
+             (let* ((fr (car recs))
+                    (rec (ff/make-framerec (ff/framerec-offset fr) (ff/framerec-hlen fr) (ff/framerec-end fr)
+                                           (ff/framerec-bs fr) (ff/framerec-assign fr) bps (ff/framerec-sample fr))))
+               (not (ff/frames-walk-ok? encoded (list rec) 2)))))
+          ((res/Err _) nil)))
+       ((res/Err _) nil)))
+    ((res/Err _) nil)))
+
+;; Regression: flac_frame decode-run/frames-walk-ok? validate channel assignment and bps, and RF64 0-byte data continues walking.
+(def- check-w6 () -> str
+  (let* ((s10 (bytes-from-tvec (u8-vec-make 10 0) 0 10))
+         (s12 (bytes-from-tvec (u8-vec-make 12 0) 0 12))
+         (s13 (bytes-from-tvec (u8-vec-make 13 0) 0 13))
+         (sv (bytes-of (list 0 0 0 0 0 0 2 0 0)))
+         (ok-mono (match (ff/decode-run s10 (list (ff/make-framerec 0 6 10 1 0 8 0)) 1 0 (i64-vec-make 1 0))
+                    ((ff/DOk v) (fx= (i64-vec-ref v 0) 0))
+                    (_ nil)))
+         (ok-ls (match (ff/decode-run s13 (list (ff/make-framerec 0 6 13 1 8 8 0)) 2 0 (i64-vec-make 2 0))
+                  ((ff/DOk v) (and (fx= (i64-vec-ref v 0) 0) (fx= (i64-vec-ref v 1) 0)))
+                  (_ nil)))
+         (rf64-a (wav/wav-inspect (mk-rf64-empty-data t)))
+         (rf64-b (wav/wav-inspect (mk-rf64-empty-data nil)))
+         (rf64-dec (wav/wav-decode (mk-rf64-empty-data t))))
+    (fails
+      (list (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 8 8 0) 1) "w6 assign=8 ch=1 must fail closed")
+            (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 9 8 0) 1) "w6 assign=9 ch=1 must fail closed")
+            (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 10 8 0) 1) "w6 assign=10 ch=1 must fail closed")
+            (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 8 8 0) 3) "w6 assign=8 ch=3 must fail closed")
+            (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 -1 8 0) 1) "w6 assign=-1 must fail closed")
+            (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 11 8 0) 2) "w6 assign=11 must fail closed")
+            (cons (flac-derr? s10 (ff/make-framerec 0 6 10 1 1 8 0) 1) "w6 assign=1 ch=1 must fail closed")
+            (cons (flac-derr? s12 (ff/make-framerec 0 6 12 1 0 8 0) 2) "w6 s12 assign=0 ch=2 must fail closed")
+            (cons (flac-derr? s12 (ff/make-framerec 0 6 12 1 11 8 0) 2) "w6 s12 assign=11 ch=2 must fail closed")
+            (cons (flac-derr? s13 (ff/make-framerec 0 6 13 1 0 8 0) 2) "w6 assign=0 ch=2 must fail closed")
+            (cons ok-mono "w6 valid mono assign=0 must still decode")
+            (cons ok-ls "w6 valid stereo assign=8 must still decode")
+            (cons (not (ff/frames-walk-ok? s10 (list (ff/make-framerec 0 6 10 1 8 8 0)) 1))
+                  "w6 frames-walk-ok? must reject assign=8 ch=1")
+            (cons (not (ff/frames-walk-ok? s12 (list (ff/make-framerec 0 6 12 1 11 8 0)) 2))
+                  "w6 frames-walk-ok? must reject s12 assign=11 ch=2")
+            (cons (not (ff/frames-walk-ok? sv (list (ff/make-framerec 0 6 9 8 0 288230376151711744 0)) 1))
+                  "w6 frames-walk-ok? must reject sv bps=2^58 wrap")
+            (cons (walk-bps-ok? -1152921504606846976) "w6 frames-walk-ok? must reject bps=-2^60")
+            (cons (walk-bps-ok? 1152921504606846975) "w6 frames-walk-ok? must reject bps=2^60-1")
+            (cons (ff/frames-walk-ok? s10 (list (ff/make-framerec 0 6 10 1 0 8 0)) 1)
+                  "w6 frames-walk-ok? must accept valid mono frame")
+            (cons (match rf64-a ((res/Ok wi) (and (fx= (wav/wavinfo-rate wi) 44100) (fx= (wav/wavinfo-frames wi) 0))) (_ nil))
+                  "w6 RF64 0-byte data before fmt must inspect cleanly")
+            (cons (match rf64-dec ((res/Ok p) (and (fx= (pcm/pcm-rate p) 44100) (fx= (pcm/pcm-frames p) 0))) (_ nil))
+                  "w6 RF64 0-byte data before fmt must decode cleanly")
+            (cons (match rf64-b ((res/Ok wi) (and (fx= (wav/wavinfo-frames wi) 0) (member "JUNK" (wav/wavinfo-chunks wi)))) (_ nil))
+                  "w6 RF64 0-byte data must not drop trailing JUNK chunk")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -473,6 +553,7 @@
                                     ((equal name "h5") (check-h5)) ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3))
                                     ((equal name "l1") (check-l1)) ((equal name "w1") (check-w1)) ((equal name "w2") (check-w2))
                                     ((equal name "w3") (check-w3)) ((equal name "w4") (check-w4)) ((equal name "w5") (check-w5))
+                                    ((equal name "w6") (check-w6))
                                     (t "unknown check"))))))
     (cond ((equal name "h3") (check-h3))
           ((eq (at r 0) 'ok) (at r 1))
@@ -480,7 +561,7 @@
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
