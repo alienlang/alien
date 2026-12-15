@@ -13110,7 +13110,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return a9;
 }
 
-/// Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray).
+/// Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray), 7..9 (4:4:4 1/2..1/8).
 // local
 [[nodiscard]] AlVal xa_r5x_jdec_blk_addr(auto acc) {
   return xa_asm(
@@ -13156,16 +13156,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
     mov_mr(int64_t{4}, int64_t{560}, int64_t{2}),
     jmp("Lr5j_db_go"),
     label("Lr5j_db_ext"),
-    mov_ri(int64_t{2}, int64_t{8}),
-    mov_mr(int64_t{4}, int64_t{368}, int64_t{2}),
+    mov_ri(int64_t{1}, int64_t{3}),
     cmp_ri(int64_t{9}, int64_t{5}),
     jcc("e", "Lr5j_db_m5"),
-    shl_ri(int64_t{0}, int64_t{3}),
+    cmp_ri(int64_t{9}, int64_t{7}),
+    jcc("b", "Lr5j_db_m4"),
+    mov_ri(int64_t{1}, int64_t{9}),
+    sub_rr(int64_t{1}, int64_t{9}),
+    label("Lr5j_db_m4"),
+    mov_ri(int64_t{2}, int64_t{1}),
+    shl_rcl(int64_t{2}),
+    mov_mr(int64_t{4}, int64_t{368}, int64_t{2}),
+    shl_rcl(int64_t{0}),
     add_rr(int64_t{6}, int64_t{0}),
     cmp_ri(int64_t{7}, int64_t{0}),
     jcc("e", "Lr5j_db_y0"),
     mov_rr(int64_t{2}, int64_t{11}),
-    shl_ri(int64_t{2}, int64_t{3}),
+    shl_rcl(int64_t{2}),
     add_rr(int64_t{6}, int64_t{2}),
     cmp_ri(int64_t{7}, int64_t{1}),
     jcc("e", "Lr5j_db_m41"),
@@ -13175,6 +13182,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     add_ri(int64_t{7}, int64_t{3}),
     jmp("Lr5j_db_c2"),
     label("Lr5j_db_m5"),
+    mov_ri(int64_t{2}, int64_t{8}),
+    mov_mr(int64_t{4}, int64_t{368}, int64_t{2}),
     cmp_ri(int64_t{7}, int64_t{2}),
     jcc("ae", "Lr5j_db_m5c"),
     shl_ri(int64_t{0}, int64_t{4}),
@@ -13250,7 +13259,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray).
+/// Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled).
 // local
 [[nodiscard]] AlVal xa_r5x_jpeg_dec_row_onto(auto acc) {
   const auto a0 = xa_r5x_st32s(
