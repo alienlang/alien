@@ -16,7 +16,7 @@
              (max-rows (if (fx> row-bytes 0) (fx/ 1048448 row-bytes) dst-h))
              (by-cap (if (fx<= max-rows 0)
                        dst-h
-                       (fx/ (fx+ dst-h (fx- max-rows 1)) max-rows)))
+                       (fx+ (fx/ (fx- dst-h 1) max-rows) 1)))
              (b0 (if (fx> by-cap 16) by-cap 16))
              (b1 (if (fx> b0 dst-h) dst-h b0)))
         (if (fx> b1 126) 126 b1))))
