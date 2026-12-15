@@ -5481,42 +5481,10 @@ xa_be_wasm_root_fns(Fns, Dm, Acc) ->
 %% zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
 % local
 xa_be_wasm_fast_builtin_p(S) ->
-    ((S =:= "rt_wasm_memory_size") orelse
-        (S =:= "rt_wasm_memory_grow") orelse
-        (S =:= "rt_wasm_host_write") orelse
-        (S =:= "rt_wasm_host_read") orelse
-        (S =:= "rt_wasm_host_exit") orelse
-        (S =:= "rt_wasm_clock_ns") orelse
-        (S =:= "rt_wasm_wall_ns") orelse
-        (S =:= "rt_wasm_stack_trap") orelse
-        (S =:= "rt_wasm_oob_trap") orelse
-        (S =:= "rt_wasm_sync_memlim") orelse
-        (S =:= "rt_wasm_host_return") orelse
-        (S =:= "rt_wasm_reset_state") orelse
-        (S =:= "rt_wasm_leaf_cold") orelse
-        (S =:= "rt_wasm_msg_i64ovf") orelse
-        (S =:= "rt_wasm_restore_state") orelse
-        (S =:= "rt_wasm_image_end") orelse
-        (S =:= "rt_wasm_mmap_base") orelse
-        (S =:= "rt_wasm_mm_brk") orelse
-        (S =:= "rt_wasm_mm_free") orelse
-        (S =:= "rt_wasm_ffi_base") orelse
-        (S =:= "rt_wasm_ffi_extent") orelse
-        (S =:= "rt_wasm_ffi_free_head") orelse
-        (S =:= "rt_wasm_ffi_limit") orelse
-        (S =:= "rt_wasm_msg_oob") orelse
-        (S =:= "rt_wasm_msg_stk") orelse
-        (S =:= "rt_wasm_sp_nl") orelse
-        (S =:= "rt_wasm_tail_argv") orelse
-        (S =:= "rt_wasm_scratch_cells") orelse
-        (S =:= "rt_wasm_static_str_t") orelse
-        (S =:= "rt_wasm_static_sym_t") orelse
-        (S =:= "rt_semi_size") orelse
-        (S =:= "rt_hash_seed") orelse
-        (S =:= "rt_val_empty_str") orelse
-        (S =:= "rt_str_empty") orelse
-        (S =:= "rt_val_t") orelse
-        (S =:= "rt_main_stk_limit")).
+    xa_set_has(
+        S,
+        " rt_wasm_memory_size rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+    ).
 
 %% True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 % local

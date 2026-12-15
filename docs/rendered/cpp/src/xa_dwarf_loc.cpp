@@ -492,14 +492,7 @@ inline std::string al_string_downcase(std::string s) {
 /// already resolved there; a refinement keeps the base type at its head).
 [[nodiscard]] AlVal xa_dwl_f64_type_p(auto ty) {
   if (al_is_str(ty)) {
-    return (al_equal(ty, "f64") ||
-      al_equal(ty, "f32") ||
-      al_equal(ty, "f64x2") ||
-      al_equal(ty, "f32x4") ||
-      al_equal(ty, "i64x2") ||
-      al_equal(ty, "i32x4") ||
-      al_equal(ty, "i16x8") ||
-      al_equal(ty, "i8x16"));
+    return xa_set_has(ty, " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 ");
   } else if (al_is_sym(ty)) {
     return xa_dwl_f64_type_p(al_str(ty));
   } else if (al_is_pair(ty)) {

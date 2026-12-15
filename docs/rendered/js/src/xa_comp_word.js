@@ -131,17 +131,9 @@ function xaWordPushfP(hn) {
  * fixnum (static type `i64`).
  */
 function xaWordPure2P(hn) {
-  return xaStrIn(
+  return xaSetHas(
     hn,
-    "bytes-u16-at",
-    "bytes-u32-at",
-    "bytes-u56-at",
-    "bytes-u16be-at",
-    "bytes-u32be-at",
-    "fxmulhi",
-    "u8-vec-u16-at",
-    "u8-vec-u32-at",
-    "u8-vec-u56-at"
+    " bytes-u16-at bytes-u32-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at "
   );
 }
 
@@ -162,20 +154,9 @@ function xaWordXxhP(hn) {
 
 /** The 4-argument AEAD seal/open builtins `(key nonce aad data)`. */
 function xaWordAead4P(hn) {
-  return xaStrIn(
+  return xaSetHas(
     hn,
-    "bytes-aes128-gcm-seal",
-    "bytes-aes128-gcm-open",
-    "bytes-aes256-gcm-seal",
-    "bytes-aes256-gcm-open",
-    "bytes-aes128-gcm-seal-iv",
-    "bytes-aes128-gcm-open-iv",
-    "bytes-aes256-gcm-seal-iv",
-    "bytes-aes256-gcm-open-iv",
-    "bytes-chacha20-poly1305-seal",
-    "bytes-chacha20-poly1305-open",
-    "bytes-aes256-gcm-siv-seal",
-    "bytes-aes256-gcm-siv-open"
+    " bytes-aes128-gcm-seal bytes-aes128-gcm-open bytes-aes256-gcm-seal bytes-aes256-gcm-open bytes-aes128-gcm-seal-iv bytes-aes128-gcm-open-iv bytes-aes256-gcm-seal-iv bytes-aes256-gcm-open-iv bytes-chacha20-poly1305-seal bytes-chacha20-poly1305-open bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open "
   );
 }
 

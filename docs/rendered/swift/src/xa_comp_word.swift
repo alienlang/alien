@@ -60,17 +60,9 @@ func xaWordPushfP(_ hn: Any?) -> Any? {
 /// Pure two-argument word builtins (the existing `bytes-u32-at` included) that never allocate and always return a
 /// fixnum (static type `i64`).
 func xaWordPure2P(_ hn: Any?) -> Any? {
-    return xaStrIn(
+    return xaSetHas(
         hn,
-        "bytes-u16-at",
-        "bytes-u32-at",
-        "bytes-u56-at",
-        "bytes-u16be-at",
-        "bytes-u32be-at",
-        "fxmulhi",
-        "u8-vec-u16-at",
-        "u8-vec-u32-at",
-        "u8-vec-u56-at"
+        " bytes-u16-at bytes-u32-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at "
     )
 }
 
@@ -91,20 +83,9 @@ func xaWordXxhP(_ hn: Any?) -> Any? {
 
 /// The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
 func xaWordAead4P(_ hn: Any?) -> Any? {
-    return xaStrIn(
+    return xaSetHas(
         hn,
-        "bytes-aes128-gcm-seal",
-        "bytes-aes128-gcm-open",
-        "bytes-aes256-gcm-seal",
-        "bytes-aes256-gcm-open",
-        "bytes-aes128-gcm-seal-iv",
-        "bytes-aes128-gcm-open-iv",
-        "bytes-aes256-gcm-seal-iv",
-        "bytes-aes256-gcm-open-iv",
-        "bytes-chacha20-poly1305-seal",
-        "bytes-chacha20-poly1305-open",
-        "bytes-aes256-gcm-siv-seal",
-        "bytes-aes256-gcm-siv-open"
+        " bytes-aes128-gcm-seal bytes-aes128-gcm-open bytes-aes256-gcm-seal bytes-aes256-gcm-open bytes-aes128-gcm-seal-iv bytes-aes128-gcm-open-iv bytes-aes256-gcm-seal-iv bytes-aes256-gcm-open-iv bytes-chacha20-poly1305-seal bytes-chacha20-poly1305-open bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open "
     )
 }
 

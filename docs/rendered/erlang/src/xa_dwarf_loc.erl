@@ -21,14 +21,7 @@ xa_dwl_param_name(P) ->
 %% already resolved there; a refinement keeps the base type at its head).
 xa_dwl_f64_type_p(Ty) ->
     case is_list(Ty) of
-        true -> ((Ty =:= "f64") orelse
-            (Ty =:= "f32") orelse
-            (Ty =:= "f64x2") orelse
-            (Ty =:= "f32x4") orelse
-            (Ty =:= "i64x2") orelse
-            (Ty =:= "i32x4") orelse
-            (Ty =:= "i16x8") orelse
-            (Ty =:= "i8x16"));
+        true -> xa_set_has(Ty, " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 ");
         false -> case is_atom(Ty) of
             true -> xa_dwl_f64_type_p(al_str(Ty));
             false -> case (is_list(Ty) andalso Ty =/= []) of

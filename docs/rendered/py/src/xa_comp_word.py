@@ -97,17 +97,9 @@ def xa_word_pushf_p(hn):
 # Pure two-argument word builtins (the existing `bytes-u32-at` included) that never allocate and always return a
 # fixnum (static type `i64`).
 def xa_word_pure2_p(hn):
-    return xa_str_in(
+    return xa_set_has(
         hn,
-        "bytes-u16-at",
-        "bytes-u32-at",
-        "bytes-u56-at",
-        "bytes-u16be-at",
-        "bytes-u32be-at",
-        "fxmulhi",
-        "u8-vec-u16-at",
-        "u8-vec-u32-at",
-        "u8-vec-u56-at"
+        " bytes-u16-at bytes-u32-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at "
     )
 
 # The float string loads: little-endian f64, little-endian f32 widened to f64 and big-endian f64.
@@ -124,20 +116,9 @@ def xa_word_xxh_p(hn):
 
 # The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
 def xa_word_aead4_p(hn):
-    return xa_str_in(
+    return xa_set_has(
         hn,
-        "bytes-aes128-gcm-seal",
-        "bytes-aes128-gcm-open",
-        "bytes-aes256-gcm-seal",
-        "bytes-aes256-gcm-open",
-        "bytes-aes128-gcm-seal-iv",
-        "bytes-aes128-gcm-open-iv",
-        "bytes-aes256-gcm-seal-iv",
-        "bytes-aes256-gcm-open-iv",
-        "bytes-chacha20-poly1305-seal",
-        "bytes-chacha20-poly1305-open",
-        "bytes-aes256-gcm-siv-seal",
-        "bytes-aes256-gcm-siv-open"
+        " bytes-aes128-gcm-seal bytes-aes128-gcm-open bytes-aes256-gcm-seal bytes-aes256-gcm-open bytes-aes128-gcm-seal-iv bytes-aes128-gcm-open-iv bytes-aes256-gcm-seal-iv bytes-aes256-gcm-open-iv bytes-chacha20-poly1305-seal bytes-chacha20-poly1305-open bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open "
     )
 
 # The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,

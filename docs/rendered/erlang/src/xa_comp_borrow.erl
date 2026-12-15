@@ -241,38 +241,10 @@ xa_bor_bind_alias_list(Pnames, Vars, Ld, Ad, Uid, Slot) ->
 
 %% Builtins that store an argument inside the container they build or update.
 xa_bor_store_ctor_p(Fname) ->
-    case is_list(Fname) of
-        true ->
-            xa_str_in(
-                Fname,
-                "cons",
-                "list",
-                "list*",
-                "vec",
-                "map",
-                "make-map",
-                "pvec",
-                "pvec-conj",
-                "pvec-set",
-                "append",
-                "put",
-                "map-put",
-                "vec-set",
-                "vec-set!",
-                "vec-push",
-                "vec-make",
-                "__xa_par_vec",
-                "make-vec",
-                "hash-set",
-                "send",
-                "spawn",
-                "atom",
-                "reset!",
-                "box",
-                "set-box!"
-            );
-        false -> nil
-    end.
+    xa_set_has(
+        Fname,
+        " cons list list* vec map make-map pvec pvec-conj pvec-set append put map-put vec-set vec-set! vec-push vec-make __xa_par_vec make-vec hash-set send spawn atom reset! box set-box! "
+    ).
 
 %% Decides a `ubor` value reaching a call argument of `fname` at 1-based index `i` with uniqueness slot `pt`:
 %% a borrow slot re-lends (accepted, `t`); a result-position form (`return-val`, `values`, `catch-return`)

@@ -1968,25 +1968,10 @@ pub fn xa_be_wasm_sys_const(nm: Val) -> Val {
 
 /// Format a user-facing diagnostic for an unsupported syscall on wasm32.
 pub fn xa_be_wasm_unsup_sys_msg(nm: Val, wasi: Val) -> Val {
-    if ((nm == "openat") ||
-        (nm == "open") ||
-        (nm == "statx") ||
-        (nm == "newfstatat") ||
-        (nm == "fstat") ||
-        (nm == "stat") ||
-        (nm == "lstat") ||
-        (nm == "unlinkat") ||
-        (nm == "unlink") ||
-        (nm == "mkdirat") ||
-        (nm == "mkdir") ||
-        (nm == "renameat") ||
-        (nm == "rename") ||
-        (nm == "getdents64") ||
-        (nm == "readlinkat") ||
-        (nm == "getcwd") ||
-        (nm == "ftruncate") ||
-        (nm == "fallocate") ||
-        (nm == "lseek")) {
+    if al_truthy(&(xa_set_has(
+        nm,
+        " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek "
+    ))) {
         concat("unsupported on ", (if al_truthy(&(wasi)) { "wasm32-wasi" } else { "wasm32" }), ": filesystem access (", (if (nm == "openat") { "open" } else { (if (nm == "statx") { "stat" } else { nm }) }), ")")
     } else {
         concat("unsupported on wasm32: syscall ", nm)

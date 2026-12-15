@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 203 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -932,6 +932,36 @@ export function xaKvUint(k: unknown, tbl: unknown): bigint {
     return -1n;
   } else {
     return xaKvUintLoop(tbl, p0, 0n);
+  }
+}
+
+/** Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`. */
+// local
+function xaSetFind(k: unknown, tbl: unknown, kl: bigint, tl: bigint, p: bigint): unknown {
+  const i = stringFind(tbl, k, p);
+  if ((i < 0n)) {
+    return null;
+  } else if (((i > 0n) &&
+    (al_at(tbl, al_wrap((i - 1n))) === 32n) &&
+    (al_wrap((i + kl)) < tl) &&
+    (al_at(tbl, al_wrap((i + kl))) === 32n))) {
+    return true;
+  } else {
+    return xaSetFind(k, tbl, kl, tl, al_wrap((i + 1n)));
+  }
+}
+
+/** Zero-allocation flat-set membership (`" k1 k2 ... "` entries). */
+export function xaSetHas(k: unknown, tbl: unknown): unknown {
+  if ((!stringp(k))) {
+    return null;
+  } else {
+    const kl = al_len(k);
+    if (((kl === 0n) || (stringFind(k, " ", 0n) >= 0n))) {
+      return null;
+    } else {
+      return xaSetFind(k, tbl, kl, al_len(tbl), 1n);
+    }
   }
 }
 

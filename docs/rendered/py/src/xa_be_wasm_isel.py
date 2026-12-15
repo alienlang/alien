@@ -1853,25 +1853,10 @@ def xa_be_wasm_sys_const(nm):
 
 # Format a user-facing diagnostic for an unsupported syscall on wasm32.
 def xa_be_wasm_unsup_sys_msg(nm, wasi):
-    if (al_equal(nm, "openat") or
-        al_equal(nm, "open") or
-        al_equal(nm, "statx") or
-        al_equal(nm, "newfstatat") or
-        al_equal(nm, "fstat") or
-        al_equal(nm, "stat") or
-        al_equal(nm, "lstat") or
-        al_equal(nm, "unlinkat") or
-        al_equal(nm, "unlink") or
-        al_equal(nm, "mkdirat") or
-        al_equal(nm, "mkdir") or
-        al_equal(nm, "renameat") or
-        al_equal(nm, "rename") or
-        al_equal(nm, "getdents64") or
-        al_equal(nm, "readlinkat") or
-        al_equal(nm, "getcwd") or
-        al_equal(nm, "ftruncate") or
-        al_equal(nm, "fallocate") or
-        al_equal(nm, "lseek")):
+    if al_truthy(xa_set_has(
+        nm,
+        " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek "
+    )):
         return ("unsupported on " + ("wasm32-wasi" if al_truthy(wasi) else "wasm32") + ": filesystem access (" + ("open" if al_equal(nm, "openat") else ("stat" if al_equal(nm, "statx") else nm)) + ")")
     else:
         return ("unsupported on wasm32: syscall " + nm)

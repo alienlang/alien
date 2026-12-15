@@ -53,22 +53,7 @@ def xa_dwl_param_name(p):
 # already resolved there; a refinement keeps the base type at its head).
 def xa_dwl_f64_type_p(ty):
     if stringp(ty):
-        return (
-            al_equal(ty, "f64") or
-            (
-                al_equal(ty, "f32") or
-                (
-                    al_equal(ty, "f64x2") or
-                    (
-                        al_equal(ty, "f32x4") or
-                        (
-                            al_equal(ty, "i64x2") or
-                            (al_equal(ty, "i32x4") or (al_equal(ty, "i16x8") or al_equal(ty, "i8x16")))
-                        )
-                    )
-                )
-            )
-        )
+        return xa_set_has(ty, " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 ")
     elif symbolp(ty):
         return xa_dwl_f64_type_p(symbol_to_string(ty))
     elif pairp(ty):

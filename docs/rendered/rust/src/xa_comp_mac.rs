@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -911,6 +911,36 @@ pub fn xa_kv_uint(k: Val, tbl: Val) -> i64 {
         -1
     } else {
         xa_kv_uint_loop(tbl, p0, 0)
+    }
+}
+
+/// Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+// local
+fn xa_set_find(k: Val, tbl: Val, kl: i64, tl: i64, p: i64) -> Val {
+    let i = string_find(tbl, k, p);
+    if (i < 0) {
+        None
+    } else if ((i > 0) &&
+        (al_at(tbl, al_wrap((i - 1))) == 32) &&
+        (al_wrap((i + kl)) < tl) &&
+        (al_at(tbl, al_wrap((i + kl))) == 32)) {
+        true
+    } else {
+        xa_set_find(k, tbl, kl, tl, al_wrap((i + 1)))
+    }
+}
+
+/// Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+pub fn xa_set_has(k: Val, tbl: Val) -> Val {
+    if (!stringp(k)) {
+        None
+    } else {
+        let kl = k.len();
+        if ((kl == 0) || (string_find(k, " ", 0) >= 0)) {
+            None
+        } else {
+            xa_set_find(k, tbl, kl, tbl.len(), 1)
+        }
     }
 }
 
