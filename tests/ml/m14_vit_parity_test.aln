@@ -349,28 +349,35 @@
     (vit! sess "VIT_ATTN_BWD" (list (str qb) (str ob) (str db) (str lse) (str dqb) (str work) "1"))
     (near "VIT_ATTN_BWD bf16 vs FP32 reference" (down-bf! sess dqb nq) (down! sess refd) nq 0.03)))
 
-;; Builds [16, 2048] cancellation matrix B: k in [0,510)=0.5, [510,512)=0.75 (+256.5), [1024,1534)=-0.5 (-255.0).
-(def- bf16-cancel-b-lp ((v f32-vec) (i i64) (n i64)) -> f32-vec
+;; Builds [16, K] cancellation matrix B: first half sums to +256.5, second half sums to -255.0 (net 1.5).
+(def- bf16-cancel-b-lp ((v f32-vec) (i i64) (n i64) (k-dim i64) (half i64)) -> f32-vec
   (if (fx>= i n) v
-    (let* ((k (fxmod i 2048))
+    (let* ((k (fxmod i k-dim))
            (x (cond ((fx< k 510) 0.5)
                     ((fx< k 512) 0.75)
-                    ((and (fx>= k 1024) (fx< k 1534)) -0.5)
+                    ((and (fx>= k half) (fx< k (fx+ half 510))) -0.5)
                     (t 0.0))))
-      (bf16-cancel-b-lp (f32-vec-set v i x) (fx+ i 1) n))))
+      (bf16-cancel-b-lp (f32-vec-set v i x) (fx+ i 1) n k-dim half))))
 
-;; Verifies BF16-output VIT_GEMM never uses INPLACE BF16 split-K reduction on cancelling partials.
-(def- live-vit-bf16-cancel ((sess rt/RtSession) (ws i64)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((ca32 (must (rt/rt-upload-f32 sess (f32-vec-make (fx* 16 2048) 1.0)) "ca"))
-         (cb32 (must (rt/rt-upload-f32 sess (bf16-cancel-b-lp (f32-vec-make (fx* 16 2048) 0.0) 0 (fx* 16 2048))) "cb"))
-         (cab (must (cg/cg-alloc! sess "bf16" (fx* 16 2048)) "cab"))
-         (cbb (must (cg/cg-alloc! sess "bf16" (fx* 16 2048)) "cbb"))
+;; Verifies BF16-output VIT_GEMM uses FP32 COMPUTE_TYPE split-K reduction on cancelling partials for [16, 16, K].
+(def- live-vit-bf16-cancel-k ((sess rt/RtSession) (ws i64) (k-dim i64)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((ne (fx* 16 k-dim))
+         (half (fx/ k-dim 2))
+         (ca32 (must (rt/rt-upload-f32 sess (f32-vec-make ne 1.0)) "ca"))
+         (cb32 (must (rt/rt-upload-f32 sess (bf16-cancel-b-lp (f32-vec-make ne 0.0) 0 ne k-dim half)) "cb"))
+         (cab (must (cg/cg-alloc! sess "bf16" ne) "cab"))
+         (cbb (must (cg/cg-alloc! sess "bf16" ne) "cbb"))
          (cdb (must (cg/cg-alloc! sess "bf16" (fx* 16 16)) "cdb")))
-    (must (xf/xf-cast! sess ca32 cab (fx* 16 2048)) "cast-a")
-    (must (xf/xf-cast! sess cb32 cbb (fx* 16 2048)) "cast-b")
-    (vit! sess "VIT_GEMM" (list (str cab) (str cbb) (str cdb) "0" "0" (str ws) "16" "16" "2048" "0" "1" "none"))
-    (near "VIT_GEMM (bf16 split-K FP32 reduction, 256.5 - 255.0 == 1.5)"
+    (must (xf/xf-cast! sess ca32 cab ne) "cast-a")
+    (must (xf/xf-cast! sess cb32 cbb ne) "cast-b")
+    (vit! sess "VIT_GEMM" (list (str cab) (str cbb) (str cdb) "0" "0" (str ws) "16" "16" (str k-dim) "0" "1" "none"))
+    (near (cat "VIT_GEMM (bf16 split-K FP32 reduction, K=" (str k-dim) ", 256.5 - 255.0 == 1.5)")
           (down-bf! sess cdb (fx* 16 16)) (f32-vec-make (fx* 16 16) 1.5) (fx* 16 16) 0.01)))
+
+;; Runs BF16 split-K cancellation regressions at K=2048 and K=8192 (heavy split-K regime on A100).
+(def- live-vit-bf16-cancel ((sess rt/RtSession) (ws i64)) -> any (!io !fs !fs-ro !net !try)
+  (live-vit-bf16-cancel-k sess ws 2048)
+  (live-vit-bf16-cancel-k sess ws 8192))
 
 ;; VIT_ADAMW (multi-tensor) is bitwise identical to two XFORM_ADAMW launches; VIT_GEMM matches XFORM_GEMM.
 (def- live-optim-gemm ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
