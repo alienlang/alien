@@ -509,16 +509,18 @@
       (t (error (cat "merge_clean_aot_compile: missing required structured field quick in strict mode at " label))))))
 
 ;; Validate c11_core_source_count against the expected AOT-only core source count (required in strict mode).
+;; Returns (count-verified . warnings); under --allow-legacy a missing count warns and returns nil.
 (def- check-c11-core-count ((root (map str sym)) (expected i64) (label str)
-                            (allow-legacy bool) (warns (list str))) -> (list str)
+                            (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
   (cond
     ((has root "c11_core_source_count")
      (let ((cnt (req-i64 root "c11_core_source_count" label)))
        (if (= cnt expected)
-         warns
+         (cons t warns)
          (error (cat "merge_clean_aot_compile: invalid c11_core_source_count=" (str cnt)
                      " (expected " (str expected) ") at " label)))))
-    (allow-legacy warns)
+    (allow-legacy
+     (cons nil (cons (cat "legacy input lacks structured c11_core_source_count provenance at " label) warns)))
     (t
      (error (cat "merge_clean_aot_compile: missing required c11_core_source_count in strict mode at " label)))))
 
@@ -561,10 +563,12 @@
 ;; Derive C11 AOT-only provenance strictly from structured fields plus exact canonical methodology.
 (def- resolve-c11-aot-only ((root (map str sym)) (canon-ok bool) (expected-srcs i64) (label str)
                             (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
-  (let* ((w0 (check-c11-core-count root expected-srcs label allow-legacy warns))
+  (let* ((rc (check-c11-core-count root expected-srcs label allow-legacy warns))
+         (cnt-ok (car rc))
+         (w0 (cdr rc))
          (flag (opt-bool root "c11_aot_only" label)))
     (cond
-      ((= flag 1) (cons canon-ok w0))
+      ((= flag 1) (cons (and canon-ok cnt-ok) w0))
       ((= flag 0)
        (if allow-legacy
          (cons nil (cons (cat "legacy non-AOT-only C11 provenance at " label) w0))
@@ -1650,6 +1654,13 @@
       (and (macrow-has-audit (get rows (workloadspec-id (car specs))))
            (all-mac-audited (cdr specs) rows))))
 
+;; Return true if any legacy warning records a --quick smoke input shard.
+(def- any-quick-warn? ((ws (list str))) -> bool
+  (cond
+    ((null ws) nil)
+    ((contains-sub? (car ws) "quick smoke input") t)
+    (t (any-quick-warn? (cdr ws)))))
+
 ;; Builds canonical v1 methodology notes strictly from validated structured provenance (never copies raw input prose).
 (def- default-meta-block ((prov ProvenanceSummary)
                           (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
@@ -1679,11 +1690,15 @@
                      "The AlienPic iOS objects both report " (str ios-raw) " raw bytes, with "
                      (str lin-gz) " gzip bytes on Linux and " (str mac-gz) " on macOS. Gzip implementations and archived filename metadata may differ."))
          (base-notes (list note0 note1 note2))
-         (notes (if (null warns)
-                  base-notes
-                  (append base-notes
-                          (list (cat "Merged with --allow-legacy (" (str (len warns))
-                                     " archived-input discrepancy notice(s); all raw measurements preserved verbatim without altering values or manufacturing PASS)."))))))
+         (notes1 (if (null warns)
+                   base-notes
+                   (append base-notes
+                           (list (cat "Merged with --allow-legacy (" (str (len warns))
+                                      " archived-input discrepancy notice(s); all raw measurements preserved verbatim without altering values or manufacturing PASS).")))))
+         (notes (if (any-quick-warn? warns)
+                  (append notes1
+                          (list "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark."))
+                  notes1)))
     (make-metablock
       "Trials start fresh compiler processes after deleting previous build outputs. OS and dependency caches remain warm. See the archived-input and Gradle caveats below."
       "Hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u) are measured separately from wall time."
@@ -1728,7 +1743,7 @@
          (dex-ok (and (provenancesummary-lin-dexdump prov)
                       (provenancesummary-perf-dexdump prov)
                       (provenancesummary-gr-dexdump prov)))
-         (dex-cav "Derived provenance caveat: at least one Linux shard did not establish Android SDK dexdump verification (dexdump_available=false or downgraded on non-canonical legacy input); Alien structural DEX validation ran without external dexdump cross-check.")
+         (dex-cav "Derived provenance caveat: at least one Linux shard did not establish Android SDK dexdump verification (dexdump_available=false, missing, or downgraded on non-canonical legacy input).")
          (notes5 (if (or dex-ok (str-in-list? dex-cav notes4))
                    notes4
                    (append notes4 (list dex-cav)))))
@@ -2321,6 +2336,7 @@
          (leg-noncanon-gr (resolve-canonical-methodology "Kotlin compilation ran in its own JVM, not in the Gradle process." (canonical-linux-gradle-methodology) "linux-gradle" "gr" t nil))
          (empty-m (parse-json-root "{}" "empty"))
          (aot-true (parse-json-root "{\"c11_aot_only\":true,\"c11_core_source_count\":8}" "aot"))
+         (aot-nocnt (parse-json-root "{\"c11_aot_only\":true}" "aot-nocnt"))
          (aot-bad-cnt (parse-json-root "{\"c11_aot_only\":true,\"c11_core_source_count\":999}" "cnt"))
          (strip-true (parse-json-root "{\"strip_outside_timing\":true}" "st1"))
          (strip-false (parse-json-root "{\"strip_outside_timing\":false}" "st0"))
@@ -2332,6 +2348,7 @@
          (bad-lin-miss (xa-try (lambda () (resolve-c11-aot-only empty-m t 8 "lin" nil nil))))
          (ok-lin-canon (resolve-c11-aot-only aot-true t 8 "lin" nil nil))
          (downgrade-lin (resolve-c11-aot-only aot-true nil 8 "lin" t nil))
+         (downgrade-nocnt (resolve-c11-aot-only aot-nocnt t 8 "lin" t nil))
          (bad-lin-cnt (xa-try (lambda () (resolve-c11-aot-only aot-bad-cnt t 8 "lin" nil nil))))
          (bad-strip (xa-try (lambda () (resolve-strip-outside strip-false t "mac" nil nil))))
          (ok-strip-canon (resolve-strip-outside strip-true t "lin" nil nil))
@@ -2345,6 +2362,7 @@
          (downgrade-gr (resolve-gradle-strategy gr-true nil "gr" t nil))
          (leg-gr-noinc (resolve-gradle-strategy gr-no-inc t "gr-leg" t nil))
          (leg-gr-out (resolve-gradle-strategy gr-leg-out t "gr-out" t nil))
+         (prov-all (make-provenancesummary t t t t t t t t t t t t))
          (prov-strip-f (make-provenancesummary t t t nil t t t t t t t t))
          (prov-dex-f (make-provenancesummary t t t t t t t t t nil t t))
          (prov-un (make-provenancesummary t t t t t t nil nil nil t t t))
@@ -2353,6 +2371,7 @@
          (def-strip-cav (attach-derived-caveats (default-meta-block prov-strip-f sr0 rw0 nil) prov-strip-f))
          (def-dex-cav (attach-derived-caveats (default-meta-block prov-dex-f sr0 rw0 nil) prov-dex-f))
          (def-un-cav (attach-derived-caveats (default-meta-block prov-un sr0 rw0 nil) prov-un))
+         (def-qk-cav (attach-derived-caveats (default-meta-block prov-all sr0 rw0 (list "quick smoke input preserved under --allow-legacy at lin")) prov-all))
          (ok-slc-json (cat "{\"source_line_counts\":{\"method\":" (j/quote-str (canonical-source-line-method))
                            ",\"alienpic\":{\"alien\":737,\"swiftui\":10095,\"compose\":10703,\"swiftui_plus_compose\":20798}"
                            ",\"pulse_feed\":{\"alien\":16,\"swiftui\":6563,\"compose\":6920,\"swiftui_plus_compose\":13483}}}"))
@@ -2366,6 +2385,7 @@
              (not (car leg-noncanon)) (not (null (cdr leg-noncanon)))
              (not (car leg-noncanon-gr)) (not (null (cdr leg-noncanon-gr)))
              (car ok-lin-canon) (not (car downgrade-lin))
+             (not (car downgrade-nocnt)) (not (null (cdr downgrade-nocnt)))
              (car ok-strip-canon) (not (car downgrade-strip))
              (not (car leg-strip-miss)) (not (null (cdr leg-strip-miss)))
              (not (car ok-dd-false)) (null (cdr ok-dd-false))
@@ -2378,8 +2398,9 @@
              (= (len (metablock-notes def-strip-cav)) 4)
              (str-in-list? "Derived provenance caveat: at least one input shard did not establish structured strip_outside_timing=true provenance." (metablock-notes def-strip-cav))
              (= (len (metablock-notes def-dex-cav)) 4)
-             (str-in-list? "Derived provenance caveat: at least one Linux shard did not establish Android SDK dexdump verification (dexdump_available=false or downgraded on non-canonical legacy input); Alien structural DEX validation ran without external dexdump cross-check." (metablock-notes def-dex-cav))
+             (str-in-list? "Derived provenance caveat: at least one Linux shard did not establish Android SDK dexdump verification (dexdump_available=false, missing, or downgraded on non-canonical legacy input)." (metablock-notes def-dex-cav))
              (= (len (metablock-notes def-un-cav)) 5)
+             (str-in-list? "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark." (metablock-notes def-qk-cav))
              (eq (at bad-n3 0) 'err) (eq (at bad-n2 0) 'err) (eq (at p2-bad 0) 'err)
              (eq (at bad-strict-meth 0) 'err)
              (eq (at bad-lin-miss 0) 'err) (eq (at bad-lin-cnt 0) 'err)
@@ -2390,20 +2411,33 @@
       (progn (print "[PASS] merge_clean_aot_compile self-check fixtures") 0)
       (error "merge_clean_aot_compile: self-check fixture accepted invalid input"))))
 
+;; Print all 4 canonical runner methodology strings as JSON for executable parity tests.
+(def- print-canonical-methodologies () -> i64 (!io)
+  (print
+    (cat "{\n"
+         "  \"linux\": " (j/quote-str (canonical-linux-wall-methodology)) ",\n"
+         "  \"linux_perf\": " (j/quote-str (canonical-linux-perf-methodology)) ",\n"
+         "  \"linux_gradle\": " (j/quote-str (canonical-linux-gradle-methodology)) ",\n"
+         "  \"macos_ios\": " (j/quote-str (canonical-macos-ios-methodology)) "\n"
+         "}\n"))
+  0)
+
 ;; CLI entry point catching errors cleanly to exit 1 with a single diagnostic.
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !try)
   (let ((args (cdr (sys-argv))))
-    (if (equal args (list "--self-check"))
-      (merge-self-check)
-      (let ((res (xa-try
-                   (lambda ()
-                     (let ((opts (parse-cli-args args
-                                   (make-mergeopts nil nil nil nil "" "" "pulse_feed" nil nil))))
-                       (if (mergeopts-show-help opts)
-                         (print-usage)
-                         (run-merge opts)))))))
-        (if (eq (at res 0) 'ok)
-          (j-erase (at res 1))
-          (progn
-            (print-err (cat "[FAIL] " (j-erase (at res 1))))
-            1))))))
+    (cond
+      ((equal args (list "--self-check")) (merge-self-check))
+      ((equal args (list "--print-methodologies")) (print-canonical-methodologies))
+      (t
+       (let ((res (xa-try
+                    (lambda ()
+                      (let ((opts (parse-cli-args args
+                                    (make-mergeopts nil nil nil nil "" "" "pulse_feed" nil nil))))
+                        (if (mergeopts-show-help opts)
+                          (print-usage)
+                          (run-merge opts)))))))
+         (if (eq (at res 0) 'ok)
+           (j-erase (at res 1))
+           (progn
+             (print-err (cat "[FAIL] " (j-erase (at res 1))))
+             1)))))))
