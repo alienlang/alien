@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_tmpl_subst/3, xa_air_rt_tmpl_s1/3, xa_air_rt_tmpl_s2/4, xa_air_rt_tmpl_s3/5, xa_air_rt_tmpl_s4/6, xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_crc32c_s8_bytes/0, xa_air_rt_w1d_mask8_bytes/0, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_concat/1, xa_air_rt_w1d_concat_rev/2, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_x64_ew_routine/11, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_routines/0]).
 
@@ -1955,7 +1955,7 @@ xa_air_rt_w1d_x64_ew_routines() ->
 
 %% Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
 xa_air_rt_w1d_a64_shared() ->
-    ["rt_w1x_f64_sum_sse", "rt_w1x_f64_dot_sse", "rt_w1x_f64_axpy_sse"].
+    ["rt_w1x_f64_sum_sse", "rt_w1x_f64_dot_sse", "rt_w1x_f64_axpy_sse", "rt_w1x_f64_mul_add1_sse"].
 
 %% Gives each routine form named in `names` an aarch64 `impl` arm equal to its x86-64 arm; others pass through. Raises
 %% unless every name matched exactly one routine, so a rename cannot leave a kernel on its portable stub.
@@ -3805,7 +3805,13 @@ xa_air_rt_w1d_simd_filter_i32() ->
                 ],
                 [portable, [ret, 0]]
             ]
-        ],
+        ]
+    ].
+
+%% Packed i32 range bitmask & f64 mul-add1 SIMD kernels (AVX2 + AArch64 NEON + x86-64 SSE2).
+% local
+xa_air_rt_w1d_simd_filter_i32b() ->
+    [
         [
             routine,
             "rt_w1x_i32_mask_range_avx",
@@ -3868,6 +3874,60 @@ xa_air_rt_w1d_simd_filter_i32() ->
                                     [store, i8, dp, 0, [trunc, i8, b]],
                                     ['set!', dp, ['ptr+', dp, 1]],
                                     ['set!', rem_b, ['+', rem_b, 8]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    aarch64,
+                    [
+                        'let*',
+                        [
+                            [vmn, [vec, i32, 4], [vbcast, [vec, i32, 4], mn]],
+                            [vmx, [vec, i32, 4], [vbcast, [vec, i32, 4], mx]],
+                            [cur, ptr, ['ptr+', vp, [shl, lo, 2]]],
+                            [dp, ptr, dst],
+                            [n, i64, ['-', hi, lo]],
+                            [k, i64, [shr, n, 3]]
+                        ],
+                        [
+                            while,
+                            ['>', k, 0],
+                            [
+                                'let*',
+                                [
+                                    [x0, [vec, i32, 4], [vload, [vec, i32, 4], cur, 0]],
+                                    [x1, [vec, i32, 4], [vload, [vec, i32, 4], cur, 16]],
+                                    [m0, i64, ['xor', [vmask, [vor, [vgt, vmn, x0], [vgt, x0, vmx]]], 15]],
+                                    [m1, i64, ['xor', [vmask, [vor, [vgt, vmn, x1], [vgt, x1, vmx]]], 15]]
+                                ],
+                                [store, i8, dp, 0, [trunc, i8, ['or', m0, [shl, m1, 4]]]],
+                                ['set!', dp, ['ptr+', dp, 1]],
+                                ['set!', cur, ['ptr+', cur, 32]],
+                                ['set!', k, ['-', k, 1]]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [['rem', i64, ['and', n, -8]], [span, i64, ['-', mx, mn]]],
+                            [
+                                'if',
+                                ['<', 'rem', n],
+                                [
+                                    'let',
+                                    [[b, i64, 0], [bit, i64, 0]],
+                                    [
+                                        while,
+                                        ['<', ['+', 'rem', bit], n],
+                                        [
+                                            'if',
+                                            ['u<=', ['-', [sext, i64, [loadx, i32, vp, ['+', lo, ['+', 'rem', bit]], 4, 0]], mn], span],
+                                            ['set!', b, ['or', b, [shl, 1, bit]]]
+                                        ],
+                                        ['set!', bit, ['+', bit, 1]]
+                                    ],
+                                    [store, i8, dp, 0, [trunc, i8, b]]
                                 ]
                             ]
                         ]
@@ -3939,147 +3999,70 @@ xa_air_rt_w1d_simd_filter_i32() ->
                 ],
                 [portable, [ret]]
             ]
-        ]
-    ].
-
-%% Builds the scalar bitmask refinement loop shared by f64 mask kernels (and the Win64 fallback arm).
-% local
-xa_air_rt_w1d_f64_mask_tail(StepForm) ->
-    xa_air_rt_tmpl_s1(
-        [
-            while,
-            ['<', bi, nb],
-            [
-                'let',
-                [
-                    [mb, i64, [zext, i64, [loadx, i8, mp, bi, 1, 0]]],
-                    [base, i64, ['+', lo, [shl, bi, 3]]],
-                    [ob, i64, 0]
-                ],
-                [
-                    while,
-                    ['!=', mb, 0],
-                    [
-                        'let*',
-                        [[tz, i64, [ctz, mb]], [idx, i64, ['+', base, tz]]],
-                        ['if', ['u>=', idx, vn], [tailcall, "rt_prim_oob"]],
-                        '$x0',
-                        ['set!', mb, ['and', mb, ['-', mb, 1]]]
-                    ]
-                ],
-                [storex, i8, dp, bi, 1, 0, [trunc, i8, ob]]
-            ],
-            ['set!', bi, ['+', bi, 1]]
         ],
-        '$x0',
-        StepForm
-    ).
-
-%% Builds an AVX2 8-lane/iter f64 packed-bitmask filter routine (`rt_w1x_f64_mask_range_avx` / `rt_w1x_f64_mask_lt_avx`).
-% local
-xa_air_rt_w1d_f64_mask_routine(Rname, ExtraParams, Vbinds, M0Expr, M1Expr, TailStep, WinP) ->
-    Tail = xa_air_rt_w1d_f64_mask_tail(TailStep),
-    xa_air_rt_tmpl_s3(
         [
             routine,
-            '$x0',
-            [[vp, ptr], [mp, ptr], [dp, ptr], [lo, i64], [vn, i64], [nb, i64], ['$@', '$x1']],
+            "rt_w1x_f64_mul_add1_sse",
+            [[pa, ptr], [pb, ptr], [pd, ptr], [n, i64], [alpha, f64], [one, f64]],
             '->',
             nil,
             [attrs, noguard],
-            [impl | '$x2']
-        ],
-        ['$x0', '$x1', '$x2'],
-        Rname,
-        ExtraParams,
-        xa_air_rt_tmpl_subst(
-            [[
-                'x86-64',
+            [
+                impl,
                 [
-                    'let*',
+                    'x86-64',
                     [
-                        ['$@', '$x0'],
-                        [safe_b, i64, [shr, ['-', vn, lo], 3]],
-                        [lim_b, i64, [select, ['<', nb, safe_b], nb, safe_b]],
-                        [bi, i64, 0],
-                        [cur, ptr, ['ptr+', vp, [shl, lo, 3]]]
-                    ],
-                    [
-                        while,
-                        ['<', bi, lim_b],
+                        'let',
                         [
-                            'let*',
+                            [va, [vec, f64, 2], [vbcast, [vec, f64, 2], alpha]],
+                            [v1, [vec, f64, 2], [vbcast, [vec, f64, 2], one]],
+                            [ca, ptr, pa],
+                            [cb, ptr, pb],
+                            [cd, ptr, pd],
+                            [k, i64, [shr, n, 2]]
+                        ],
+                        [
+                            while,
+                            ['>', k, 0],
                             [
-                                [mb, i64, [zext, i64, [loadx, i8, mp, bi, 1, 0]]],
-                                [x0, [vec, f64, 4], [vload, [vec, f64, 4], cur, 0]],
-                                [x1, [vec, f64, 4], [vload, [vec, f64, 4], cur, 32]],
-                                [m0, i64, '$x1'],
-                                [m1, i64, '$x2']
-                            ],
-                            [storex, i8, dp, bi, 1, 0, [trunc, i8, ['and', mb, ['or', m0, [shl, m1, 4]]]]],
-                            ['set!', cur, ['ptr+', cur, 64]],
-                            ['set!', bi, ['+', bi, 1]]
+                                'let',
+                                [
+                                    [a0, [vec, f64, 2], [vload, [vec, f64, 2], ca, 0]],
+                                    [a1, [vec, f64, 2], [vload, [vec, f64, 2], ca, 16]],
+                                    [b0, [vec, f64, 2], [vload, [vec, f64, 2], cb, 0]],
+                                    [b1, [vec, f64, 2], [vload, [vec, f64, 2], cb, 16]]
+                                ],
+                                [vstore, [vec, f64, 2], cd, 0, [vmul, a0, [vadd, v1, [vmul, va, b0]]]],
+                                [vstore, [vec, f64, 2], cd, 16, [vmul, a1, [vadd, v1, [vmul, va, b1]]]],
+                                ['set!', ca, ['ptr+', ca, 32]],
+                                ['set!', cb, ['ptr+', cb, 32]],
+                                ['set!', cd, ['ptr+', cd, 32]],
+                                ['set!', k, ['-', k, 1]]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [[i, i64, ['and', n, -4]]],
+                            [
+                                while,
+                                ['<', i, n],
+                                [
+                                    storex,
+                                    f64,
+                                    pd,
+                                    i,
+                                    8,
+                                    0,
+                                    [fmul, [loadx, f64, pa, i, 8, 0], [fadd, 1.0, [fmul, alpha, [loadx, f64, pb, i, 8, 0]]]]
+                                ],
+                                ['set!', i, ['+', i, 1]]
+                            ]
                         ]
-                    ],
-                    [vzeroupper],
-                    '$x3'
-                ]
-            ] | '$x4'],
-            ['$x0', '$x1', '$x2', '$x3', '$x4'],
-            [
-                Vbinds,
-                M0Expr,
-                M1Expr,
-                Tail,
-                case al_truthy(WinP) of
-                    true -> xa_air_rt_tmpl_s1([[windows, ['let', [[bi, i64, 0]], '$x0']], [portable, [ret]]], '$x0', Tail);
-                    false -> [[portable, [ret]]]
-                end
+                    ]
+                ],
+                [portable, [ret]]
             ]
-        )
-    ).
-
-%% AVX2 packed-bitmask f64 filter kernels (8 f64s/iter via vcmppd + vmovmskpd, 100% NaN-safe, zero branches!).
-% local
-xa_air_rt_w1d_simd_mask_f64() ->
-    [
-        xa_air_rt_w1d_f64_mask_routine(
-            "rt_w1x_f64_mask_range_avx",
-            [[mn, f64], [mx, f64]],
-            [
-                [vmn, [vec, f64, 4], [vbcast, [vec, f64, 4], mn]],
-                [vmx, [vec, f64, 4], [vbcast, [vec, f64, 4], mx]]
-            ],
-            [
-                'and',
-                [vmask, [vor, [vgt, x0, vmn], [veq, x0, vmn]]],
-                [vmask, [vor, [vgt, vmx, x0], [veq, x0, vmx]]]
-            ],
-            [
-                'and',
-                [vmask, [vor, [vgt, x1, vmn], [veq, x1, vmn]]],
-                [vmask, [vor, [vgt, vmx, x1], [veq, x1, vmx]]]
-            ],
-            [
-                'let',
-                [[x, f64, [loadx, f64, vp, idx, 8, 0]]],
-                [
-                    'set!',
-                    ob,
-                    ['or', ob, [shl, ['and', [select, ['f>=', x, mn], 1, 0], [select, ['f<=', x, mx], 1, 0]], tz]]
-                ]
-            ],
-            true
-        ),
-        xa_air_rt_w1d_f64_mask_routine(
-            "rt_w1x_f64_mask_lt_avx",
-            [[mx, f64]],
-            [[vmx, [vec, f64, 4], [vbcast, [vec, f64, 4], mx]]],
-            [vmask, [vgt, vmx, x0]],
-            [vmask, [vgt, vmx, x1]],
-            ['set!', ob, ['or', ob, [shl, [select, ['f<', [loadx, f64, vp, idx, 8, 0], mx], 1, 0], tz]]],
-            nil
-        )
+        ]
     ].
 
 %% Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
@@ -4097,6 +4080,7 @@ xa_air_rt_w1d_x64_simd_routines() ->
                     xa_air_rt_w1d_simd_part_08b(),
                     xa_air_rt_w1d_simd_part_09(),
                     xa_air_rt_w1d_simd_filter_i32(),
+                    xa_air_rt_w1d_simd_filter_i32b(),
                     xa_air_rt_w1d_simd_mask_f64(),
                     xa_air_rt_w1d_simd_extra_a(),
                     xa_air_rt_w1d_simd_extra_b()
