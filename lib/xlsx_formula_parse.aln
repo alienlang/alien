@@ -251,18 +251,24 @@
                 (match (tok-at toks (fx+ p1 1))
                   ((TBang)
                    (match (tok-at toks (fx+ p1 2))
-                     ((TIdent raw3) (finish-range sheet r1 c1 raw3 (fx+ p1 3)))
+                     ((TIdent raw3) (finish-range-sheet sheet raw2 r1 c1 raw3 (fx+ p1 3)))
                      (_ (PErr "xlsx: expected cell reference after '!' in range"))))
                   (_ (finish-range sheet r1 c1 raw2 (fx+ p1 1)))))
-               ((TQuoted _sh2)
+               ((TQuoted sh2)
                 (match (tok-at toks (fx+ p1 1))
                   ((TBang)
                    (match (tok-at toks (fx+ p1 2))
-                     ((TIdent raw3) (finish-range sheet r1 c1 raw3 (fx+ p1 3)))
+                     ((TIdent raw3) (finish-range-sheet sheet sh2 r1 c1 raw3 (fx+ p1 3)))
                      (_ (PErr "xlsx: expected cell reference after '!' in range"))))
                   (_ (PErr "xlsx: expected '!' after quoted sheet name in range"))))
                (_ (PErr "xlsx: expected cell reference after ':'")))))
           (_ (POk (FRefExpr (make-fref sheet r1 c1)) pos))))))
+
+  ;; Complete a range whose right endpoint explicitly named sheet sh2; reject cross-sheet 3D ranges.
+  (def- finish-range-sheet ((sheet (? str)) (sh2 str) (r1 i64) (c1 i64) (raw3 str) (nxt i64)) -> PRes
+    (if (and (not (null sheet)) (t/xlsx-ci-equal? sheet sh2))
+      (finish-range sheet r1 c1 raw3 nxt)
+      (PErr "xlsx: cross-sheet 3D ranges are not supported")))
 
   ;; Complete parsing the right endpoint of a range expression, normalizing r1<=r2 and c1<=c2.
   (def- finish-range ((sheet (? str)) (r1 i64) (c1 i64) (raw2 str) (nxt i64)) -> PRes
