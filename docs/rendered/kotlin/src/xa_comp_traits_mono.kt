@@ -596,27 +596,26 @@ fun xaTrUniformTy(tys: Any?, first: Any?): Any? {
 
 // Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 fun xaTrBuiltinTy(hn: Any?, tys: Any?): Any? {
-    when {
-        (xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")) != null -> {
+    when (xaKvCode(
+        hn,
+        " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+    )) {
+        105L -> {
             return "i64"
         }
-        (xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")) != null -> {
+        115L -> {
             return "str"
         }
-        hn == "sym" -> {
+        121L -> {
             return "sym"
         }
-        (xaStrIn(
-            hn, "null", "pairp", "vecp", "mapp", "numberp", "stringp", "symbolp",
-            "f64p", "not", "equal", "eq", "<", ">", "<=", ">=", "=", "fx<", "fx>",
-            "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64="
-        )) != null -> {
+        98L -> {
             return "bool"
         }
-        (xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float")) != null -> {
+        102L -> {
             return "f64"
         }
-        hn == "list" -> {
+        108L -> {
             val u = xaTrUniformTy(tys, null)
             if (u == null) {
                 return null
@@ -624,7 +623,7 @@ fun xaTrBuiltinTy(hn: Any?, tys: Any?): Any? {
                 return listOf("list", u)
             }
         }
-        hn == "vec" -> {
+        118L -> {
             val u = xaTrUniformTy(tys, null)
             if (u == null) {
                 return null
@@ -632,7 +631,7 @@ fun xaTrBuiltinTy(hn: Any?, tys: Any?): Any? {
                 return listOf("vec", u)
             }
         }
-        (xaStrIn(hn, "+", "-", "*")) != null -> {
+        97L -> {
             when {
                 (xaTrAllTyP(tys, "i64")) != null -> {
                     return "i64"

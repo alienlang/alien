@@ -938,65 +938,28 @@ def xa_vlin_sv_make_subtag(rtn):
 
 # Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
 def xa_vlin_sv_set_subtag(rtn):
-    if (al_equal(rtn, "rt_b_f64_vec_set") or al_equal(rtn, "rt_fbip_f64_vec_set")):
+    __xar_case_k = xa_kv_code(
+    rtn,
+    " rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f "
+)
+    if al_equal(__xar_case_k, 97):
         return 56
-    elif (al_equal(rtn, "rt_b_i64_vec_set") or
-        al_equal(rtn, "rt_fbip_i64_vec_set") or
-        al_equal(rtn, "rt_b_i64_vec_jpeg_fdct8x8") or
-        al_equal(rtn, "rt_fbip_i64_vec_jpeg_fdct8x8")):
+    elif al_equal(__xar_case_k, 98):
         return 136
-    elif (al_equal(rtn, "rt_b_f32_vec_set") or al_equal(rtn, "rt_fbip_f32_vec_set")):
+    elif al_equal(__xar_case_k, 99):
         return 88
-    elif (al_equal(rtn, "rt_b_i32_vec_set") or
-        al_equal(rtn, "rt_fbip_i32_vec_set") or
-        al_equal(rtn, "rt_b_u8_vec_resample_h") or
-        al_equal(rtn, "rt_fbip_u8_vec_resample_h") or
-        al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") or
-        al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block") or
-        al_equal(rtn, "rt_b_i32_vec_vp8l_xform") or
-        al_equal(rtn, "rt_fbip_i32_vec_vp8l_xform") or
-        al_equal(rtn, "rt_b_i32_vec_jpeg_idct8x8") or
-        al_equal(rtn, "rt_fbip_i32_vec_jpeg_idct8x8")):
+    elif al_equal(__xar_case_k, 100):
         return 184
-    elif (al_equal(rtn, "rt_b_u8_vec_set") or
-        al_equal(rtn, "rt_fbip_u8_vec_set") or
-        al_equal(rtn, "rt_b_u8_vec_set_u16") or
-        al_equal(rtn, "rt_fbip_u8_vec_set_u16") or
-        al_equal(rtn, "rt_b_u8_vec_set_u32") or
-        al_equal(rtn, "rt_fbip_u8_vec_set_u32") or
-        al_equal(rtn, "rt_b_u8_vec_set_u56") or
-        al_equal(rtn, "rt_fbip_u8_vec_set_u56") or
-        al_equal(rtn, "rt_b_u8_vec_copy") or
-        al_equal(rtn, "rt_fbip_u8_vec_copy") or
-        al_equal(rtn, "rt_b_u8_vec_fill") or
-        al_equal(rtn, "rt_fbip_u8_vec_fill") or
-        al_equal(rtn, "rt_b_secret_slot_aead_seal_into") or
-        al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into") or
-        al_equal(rtn, "rt_b_secret_slot_quic_1rtt_seal_into") or
-        al_equal(rtn, "rt_fbip_secret_slot_quic_1rtt_seal_into") or
-        al_equal(rtn, "rt_b_u8_vec_lut256") or
-        al_equal(rtn, "rt_fbip_u8_vec_lut256") or
-        al_equal(rtn, "rt_b_u8_vec_swizzle4") or
-        al_equal(rtn, "rt_fbip_u8_vec_swizzle4") or
-        al_equal(rtn, "rt_b_u8_vec_deinterleave") or
-        al_equal(rtn, "rt_fbip_u8_vec_deinterleave") or
-        al_equal(rtn, "rt_b_u8_vec_interleave") or
-        al_equal(rtn, "rt_fbip_u8_vec_interleave") or
-        al_equal(rtn, "rt_b_u8_vec_macc_u8") or
-        al_equal(rtn, "rt_fbip_u8_vec_macc_u8") or
-        al_equal(rtn, "rt_b_u8_vec_resample_v16") or
-        al_equal(rtn, "rt_fbip_u8_vec_resample_v16") or
-        al_equal(rtn, "rt_b_u8_vec_png_unfilter_row") or
-        al_equal(rtn, "rt_fbip_u8_vec_png_unfilter_row") or
-        (stringp(rtn) and
-            (al_truthy(string_eq_at(rtn, 0, "rt_b_r5_")) or al_truthy(string_eq_at(rtn, 0, "rt_fbip_r5_")))) or
-        al_equal(rtn, "rt_b_u8_vec_vp8_lpf") or
-        al_equal(rtn, "rt_fbip_u8_vec_vp8_lpf")):
+    elif al_equal(__xar_case_k, 101):
         return 248
-    elif (al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
+    elif al_equal(__xar_case_k, 102):
         return 104
     else:
-        return None
+        if (stringp(rtn) and
+            (al_truthy(string_eq_at(rtn, 0, "rt_b_r5_")) or al_truthy(string_eq_at(rtn, 0, "rt_fbip_r5_")))):
+            return 248
+        else:
+            return None
 
 # Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent.
 def xa_vlin_sv_km(st):

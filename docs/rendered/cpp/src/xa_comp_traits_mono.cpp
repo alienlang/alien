@@ -1052,67 +1052,64 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 [[nodiscard]] AlVal xa_tr_builtin_ty(auto hn, auto tys) {
-  if (al_truthy(xa_str_in(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"))) {
-    return al_sym("i64");
-  } else if (al_truthy(xa_str_in(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"))) {
-    return al_sym("str");
-  } else if (al_equal(hn, "sym")) {
-    return al_sym("sym");
-  } else if (al_truthy(xa_str_in(
+  const auto xar_case_k = xa_kv_code(
     hn,
-    "null",
-    "pairp",
-    "vecp",
-    "mapp",
-    "numberp",
-    "stringp",
-    "symbolp",
-    "f64p",
-    "not",
-    "equal",
-    "eq",
-    "<",
-    ">",
-    "<=",
-    ">=",
-    "=",
-    "fx<",
-    "fx>",
-    "fx<=",
-    "fx>=",
-    "fx=",
-    "f64<",
-    "f64>",
-    "f64="
-  ))) {
-    return al_sym("bool");
-  } else if (al_truthy(xa_str_in(hn, "f64+", "f64-", "f64*", "f64/", "float"))) {
-    return al_sym("f64");
-  } else if (al_equal(hn, "list")) {
-    const auto u = xa_tr_uniform_ty(tys, nullptr);
-    if (al_is_null(u)) {
-      return nullptr;
-    } else {
-      return al_list(al_sym("list"), u);
+    " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+  );
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{105}:
+      {
+        return al_sym("i64");
+      }
+      case int64_t{115}:
+      {
+        return al_sym("str");
+      }
+      case int64_t{121}:
+      {
+        return al_sym("sym");
+      }
+      case int64_t{98}:
+      {
+        return al_sym("bool");
+      }
+      case int64_t{102}:
+      {
+        return al_sym("f64");
+      }
+      case int64_t{108}:
+      {
+        const auto u = xa_tr_uniform_ty(tys, nullptr);
+        if (al_is_null(u)) {
+          return nullptr;
+        } else {
+          return al_list(al_sym("list"), u);
+        }
+      }
+      case int64_t{118}:
+      {
+        const auto u = xa_tr_uniform_ty(tys, nullptr);
+        if (al_is_null(u)) {
+          return nullptr;
+        } else {
+          return al_list(al_sym("vec"), u);
+        }
+      }
+      case int64_t{97}:
+      {
+        if (al_truthy(xa_tr_all_ty_p(tys, "i64"))) {
+          return al_sym("i64");
+        } else if (al_truthy(xa_tr_all_ty_p(tys, "f64"))) {
+          return al_sym("f64");
+        } else {
+          return nullptr;
+        }
+      }
+      default: break;
     }
-  } else if (al_equal(hn, "vec")) {
-    const auto u = xa_tr_uniform_ty(tys, nullptr);
-    if (al_is_null(u)) {
-      return nullptr;
-    } else {
-      return al_list(al_sym("vec"), u);
-    }
-  } else if (al_truthy(xa_str_in(hn, "+", "-", "*"))) {
-    if (al_truthy(xa_tr_all_ty_p(tys, "i64"))) {
-      return al_sym("i64");
-    } else if (al_truthy(xa_tr_all_ty_p(tys, "f64"))) {
-      return al_sym("f64");
-    } else {
-      return nullptr;
-    }
-  } else {
-    return nullptr;
   }
+  return nullptr;
 }
 
 /// Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.

@@ -481,55 +481,33 @@ def xa_tr_uniform_ty(tys, first):
 
 # Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 def xa_tr_builtin_ty(hn, tys):
-    if al_truthy(xa_str_in(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")):
+    __xar_case_k = xa_kv_code(
+    hn,
+    " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+)
+    if al_equal(__xar_case_k, 105):
         return sym("i64")
-    elif al_truthy(xa_str_in(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")):
+    elif al_equal(__xar_case_k, 115):
         return sym("str")
-    elif al_equal(hn, "sym"):
+    elif al_equal(__xar_case_k, 121):
         return sym("sym")
-    elif al_truthy(xa_str_in(
-        hn,
-        "null",
-        "pairp",
-        "vecp",
-        "mapp",
-        "numberp",
-        "stringp",
-        "symbolp",
-        "f64p",
-        "not",
-        "equal",
-        "eq",
-        "<",
-        ">",
-        "<=",
-        ">=",
-        "=",
-        "fx<",
-        "fx>",
-        "fx<=",
-        "fx>=",
-        "fx=",
-        "f64<",
-        "f64>",
-        "f64="
-    )):
+    elif al_equal(__xar_case_k, 98):
         return sym("bool")
-    elif al_truthy(xa_str_in(hn, "f64+", "f64-", "f64*", "f64/", "float")):
+    elif al_equal(__xar_case_k, 102):
         return sym("f64")
-    elif al_equal(hn, "list"):
+    elif al_equal(__xar_case_k, 108):
         u = xa_tr_uniform_ty(tys, None)
         if (u is None):
             return None
         else:
             return [sym("list"), u]
-    elif al_equal(hn, "vec"):
+    elif al_equal(__xar_case_k, 118):
         u = xa_tr_uniform_ty(tys, None)
         if (u is None):
             return None
         else:
             return [sym("vec"), u]
-    elif al_truthy(xa_str_in(hn, "+", "-", "*")):
+    elif al_equal(__xar_case_k, 97):
         if al_truthy(xa_tr_all_ty_p(tys, "i64")):
             return sym("i64")
         elif al_truthy(xa_tr_all_ty_p(tys, "f64")):

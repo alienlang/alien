@@ -2809,68 +2809,24 @@ func xaTrdynOpaqueChk(hn any, t0 any, state any) any {
 // dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 // in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 func xaTrdynBiOpaque(hn any, argVals any, state any, dyn any) any {
-	if alTruthy(xaStrIn(
+	__xar_case_k := xaKvCode(
 		hn,
-		"at",
-		"vec-ref",
-		"elt",
-		"nth",
-		"len",
-		"vec-len",
-		"length",
-		"equal",
-		"eq",
-		"=",
-		"hash",
-		"vec->list",
-		"vec-slice",
-		"vec-sub",
-		"vec-append",
-		"vec-take",
-		"vec-drop",
-		"vec-tail",
-		"vec-copy",
-		"vec-concat",
-		"pvec-ref",
-		"pvec-get",
-		"pvec-get-or",
-		"pvec-len",
-		"slice",
-		"sub",
-		"car",
-		"cdr",
-		"first",
-		"rest",
-		"reverse",
-		"string-length",
-		"aref",
-	)) {
+		" at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m ",
+	)
+	switch __xar_case_k {
+	case 97:
 		return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 1000)
-	} else if alTruthy(xaStrIn(
-		hn,
-		"put",
-		"get",
-		"get-or",
-		"map-get",
-		"map-get-or",
-		"map-put",
-		"has",
-		"map-has",
-		"del",
-		"map-del",
-		"vec-set",
-		"vec-get-or",
-	)) {
+	case 98:
 		return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 2)
-	} else if alTruthy(xaStrIn(hn, "vec-push", "pvec-push", "pvec-set")) {
+	case 99:
 		return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 1)
-	} else if alEqual(hn, "pmap-vec") {
+	case 112:
 		if (pairp(argVals) && pairp(alTail(argVals))) {
 			return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1, argVals), alHead(dyn)), state)
 		} else {
 			return true
 		}
-	} else if alEqual(hn, "pfold") {
+	case 102:
 		if (pairp(argVals) &&
 			pairp(alTail(argVals)) &&
 			pairp(alTail(alTail(argVals))) &&
@@ -2879,9 +2835,9 @@ func xaTrdynBiOpaque(hn any, argVals any, state any, dyn any) any {
 		} else {
 			return true
 		}
-	} else if alEqual(hn, "map") {
+	case 109:
 		return xaTrdynOpaqueKeys(hn, argVals, state, dyn)
-	} else {
+	default:
 		return true
 	}
 }

@@ -541,70 +541,33 @@ xa_tr_uniform_ty(Tys, First) ->
 
 %% Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 xa_tr_builtin_ty(Hn, Tys) ->
-    case al_truthy(xa_str_in(Hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")) of
-        true -> i64;
-        false -> case al_truthy(xa_str_in(Hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")) of
-            true -> str;
-            false -> case (Hn =:= "sym") of
-                true -> sym;
-                false -> case al_truthy(xa_str_in(
-                    Hn,
-                    "null",
-                    "pairp",
-                    "vecp",
-                    "mapp",
-                    "numberp",
-                    "stringp",
-                    "symbolp",
-                    "f64p",
-                    "not",
-                    "equal",
-                    "eq",
-                    "<",
-                    ">",
-                    "<=",
-                    ">=",
-                    "=",
-                    "fx<",
-                    "fx>",
-                    "fx<=",
-                    "fx>=",
-                    "fx=",
-                    "f64<",
-                    "f64>",
-                    "f64="
-                )) of
-                    true -> bool;
-                    false -> case al_truthy(xa_str_in(Hn, "f64+", "f64-", "f64*", "f64/", "float")) of
-                        true -> f64;
-                        false -> case (Hn =:= "list") of
-                            true -> U = xa_tr_uniform_ty(Tys, nil),
-                            case (U =:= nil orelse U =:= []) of
-                                true -> nil;
-                                false -> [list, U]
-                            end;
-                            false -> case (Hn =:= "vec") of
-                                true -> U_1 = xa_tr_uniform_ty(Tys, nil),
-                                case (U_1 =:= nil orelse U_1 =:= []) of
-                                    true -> nil;
-                                    false -> [vec, U_1]
-                                end;
-                                false -> case al_truthy(xa_str_in(Hn, "+", "-", "*")) of
-                                    true -> case al_truthy(xa_tr_all_ty_p(Tys, "i64")) of
-                                        true -> i64;
-                                        false -> case al_truthy(xa_tr_all_ty_p(Tys, "f64")) of
-                                            true -> f64;
-                                            false -> nil
-                                        end
-                                    end;
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end
-                end
+    case xa_kv_code(
+    Hn,
+    " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+) of
+        105 -> i64;
+        115 -> str;
+        121 -> sym;
+        98 -> bool;
+        102 -> f64;
+        108 -> U = xa_tr_uniform_ty(Tys, nil),
+        case (U =:= nil orelse U =:= []) of
+            true -> nil;
+            false -> [list, U]
+        end;
+        118 -> U_1 = xa_tr_uniform_ty(Tys, nil),
+        case (U_1 =:= nil orelse U_1 =:= []) of
+            true -> nil;
+            false -> [vec, U_1]
+        end;
+        97 -> case al_truthy(xa_tr_all_ty_p(Tys, "i64")) of
+            true -> i64;
+            false -> case al_truthy(xa_tr_all_ty_p(Tys, "f64")) of
+                true -> f64;
+                false -> nil
             end
-        end
+        end;
+        _ -> nil
     end.
 
 %% Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
