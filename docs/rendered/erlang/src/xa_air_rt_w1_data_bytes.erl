@@ -886,8 +886,36 @@ xa_air_rt_w1d_bytes_part_03() ->
                                         ['set!', pos, ['+', pos, 16]]
                                     ]
                                 ],
+                                ['if', ['==', pos, slen], [ret, ['i64->val', -8]]],
+                                [
+                                    'if',
+                                    ['<', ['-', slen, pos], 16],
+                                    [
+                                        'let*',
+                                        [
+                                            [last, i64, ['-', slen, 16]],
+                                            [mt, i64, [shr, [vmask, [veq, [vload, [vec, i8, 16], sp, last], vt]], ['-', pos, last]]]
+                                        ],
+                                        [ret, ['if', ['!=', mt, 0], ['fix-word', [shl, ['+', pos, [ctz, mt]], 3]], ['i64->val', -8]]]
+                                    ]
+                                ],
                                 [tailcall, "rt_w1d_find_byte_words", sp, pos, slen, target]
                             ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['<', ['-', slen, p1], 8],
+                        [
+                            'let',
+                            [[pos, i64, p1]],
+                            [
+                                while,
+                                ['<', pos, slen],
+                                ['if', ['==', [zext, i64, [load, i8, sp, pos]], target], [ret, ['fix-word', [shl, pos, 3]]]],
+                                ['set!', pos, ['+', pos, 1]]
+                            ],
+                            [ret, ['i64->val', -8]]
                         ]
                     ],
                     [tailcall, "rt_w1d_find_byte_words", sp, p1, slen, target]
@@ -907,6 +935,7 @@ xa_air_rt_w1d_bytes_part_03() ->
                             [
                                 'let',
                                 [[p2, i64, ['+', p1, 16]]],
+                                ['if', ['==', p2, slen], [ret, ['i64->val', -8]]],
                                 [
                                     'if',
                                     ['<=', ['+', p2, 16], slen],
@@ -914,6 +943,7 @@ xa_air_rt_w1d_bytes_part_03() ->
                                         'let',
                                         [[e1, [vec, i8, 16], [veq, [vload, [vec, i8, 16], ['ptr+', sp, p2], 0], vt]]],
                                         ['if', ['!=', [vred, min, e1], 0], [ret, ['fix-word', [shl, ['+', p2, [ctz, [vmask, e1]]], 3]]]],
+                                        ['if', ['==', ['+', p2, 16], slen], [ret, ['i64->val', -8]]],
                                         [tailcall, "rt_w1d_find_byte_words", sp, ['+', p2, 16], slen, target]
                                     ]
                                 ],

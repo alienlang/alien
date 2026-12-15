@@ -1349,8 +1349,56 @@ private fun xaAirRtW1dBytesPart03(): Any? {
                                 listOf("set!", "pos", listOf("+", "pos", 16L))
                             )
                         ),
+                        listOf("if", listOf("==", "pos", "slen"), listOf("ret", listOf("i64->val", -8L))),
+                        listOf(
+                            "if",
+                            listOf("<", listOf("-", "slen", "pos"), 16L),
+                            listOf(
+                                "let*",
+                                listOf(
+                                    listOf("last", "i64", listOf("-", "slen", 16L)),
+                                    listOf(
+                                        "mt",
+                                        "i64",
+                                        listOf(
+                                            "shr",
+                                            listOf("vmask", listOf("veq", listOf("vload", listOf("vec", "i8", 16L), "sp", "last"), "vt")),
+                                            listOf("-", "pos", "last")
+                                        )
+                                    )
+                                ),
+                                listOf(
+                                    "ret",
+                                    listOf(
+                                        "if",
+                                        listOf("!=", "mt", 0L),
+                                        listOf("fix-word", listOf("shl", listOf("+", "pos", listOf("ctz", "mt")), 3L)),
+                                        listOf("i64->val", -8L)
+                                    )
+                                )
+                            )
+                        ),
                         listOf("tailcall", "rt_w1d_find_byte_words", "sp", "pos", "slen", "target")
                     )
+                )
+            ),
+            listOf(
+                "if",
+                listOf("<", listOf("-", "slen", "p1"), 8L),
+                listOf(
+                    "let",
+                    listOf(listOf("pos", "i64", "p1")),
+                    listOf(
+                        "while",
+                        listOf("<", "pos", "slen"),
+                        listOf(
+                            "if",
+                            listOf("==", listOf("zext", "i64", listOf("load", "i8", "sp", "pos")), "target"),
+                            listOf("ret", listOf("fix-word", listOf("shl", "pos", 3L)))
+                        ),
+                        listOf("set!", "pos", listOf("+", "pos", 1L))
+                    ),
+                    listOf("ret", listOf("i64->val", -8L))
                 )
             ),
             listOf("tailcall", "rt_w1d_find_byte_words", "sp", "p1", "slen", "target")
@@ -1381,6 +1429,7 @@ private fun xaAirRtW1dBytesPart03(): Any? {
                     listOf(
                         "let",
                         listOf(listOf("p2", "i64", listOf("+", "p1", 16L))),
+                        listOf("if", listOf("==", "p2", "slen"), listOf("ret", listOf("i64->val", -8L))),
                         listOf(
                             "if",
                             listOf("<=", listOf("+", "p2", 16L), "slen"),
@@ -1400,6 +1449,11 @@ private fun xaAirRtW1dBytesPart03(): Any? {
                                         "ret",
                                         listOf("fix-word", listOf("shl", listOf("+", "p2", listOf("ctz", listOf("vmask", "e1"))), 3L))
                                     )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf("==", listOf("+", "p2", 16L), "slen"),
+                                    listOf("ret", listOf("i64->val", -8L))
                                 ),
                                 listOf("tailcall", "rt_w1d_find_byte_words", "sp", listOf("+", "p2", 16L), "slen", "target")
                             )

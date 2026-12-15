@@ -7996,31 +7996,69 @@ fn xa_air_rt_w1d_pvec_part_19() -> Val {
                         ]
                     ],
                     vec![
-                        sym("impl"),
+                        sym("let"),
                         vec![
-                            sym("x86-64"),
+                            vec![sym("dp"), sym("i64"), vec![sym("+"), vec![sym("+"), sym("vw"), 11], sym("i")]],
+                            vec![sym("sp"), sym("i64"), vec![sym("+"), sym("ws"), 14]]
+                        ],
+                        vec![
+                            sym("impl"),
                             vec![
-                                sym("if"),
-                                vec![sym("u<="), sym("n"), 64],
+                                sym("x86-64"),
                                 vec![
-                                    sym("tailcall"),
-                                    "rt_w1f_u8_copy_short",
-                                    vec![sym("i64->val"), sym("vw")],
-                                    vec![sym("+"), vec![sym("+"), sym("vw"), 11], sym("i")],
-                                    vec![sym("+"), sym("ws"), 14],
-                                    sym("n")
+                                    sym("if"),
+                                    vec![sym("u<="), sym("n"), 64],
+                                    vec![
+                                        sym("tailcall"),
+                                        "rt_w1f_u8_copy_short",
+                                        vec![sym("i64->val"), sym("vw")],
+                                        sym("dp"),
+                                        sym("sp"),
+                                        sym("n")
+                                    ],
+                                    vec![
+                                        sym("tailcall"),
+                                        "rt_w1f_u8_copy_avx_ret",
+                                        vec![sym("i64->val"), sym("vw")],
+                                        sym("dp"),
+                                        sym("sp"),
+                                        sym("n")
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("aarch64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("u<="), sym("n"), 64],
+                                    vec![
+                                        sym("tailcall"),
+                                        "rt_w1f_u8_copy_short",
+                                        vec![sym("i64->val"), sym("vw")],
+                                        sym("dp"),
+                                        sym("sp"),
+                                        sym("n")
+                                    ],
+                                    vec![
+                                        sym("tailcall"),
+                                        "rt_w1f_u8_copy_avx_ret",
+                                        vec![sym("i64->val"), sym("vw")],
+                                        sym("dp"),
+                                        sym("sp"),
+                                        sym("n")
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("portable"),
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("memcpy"), vec![sym("i64->ptr"), sym("dp")], vec![sym("i64->ptr"), sym("sp")], sym("n")],
+                                    vec![sym("ret"), vec![sym("i64->val"), sym("vw")]]
                                 ]
                             ]
-                        ],
-                        vec![sym("portable"), vec![sym("progn")]]
-                    ],
-                    vec![
-                        sym("memcpy"),
-                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("+"), sym("vw"), 11], sym("i")]],
-                        vec![sym("i64->ptr"), vec![sym("+"), sym("ws"), 14]],
-                        sym("n")
-                    ],
-                    vec![sym("ret"), vec![sym("i64->val"), sym("vw")]]
+                        ]
+                    ]
                 ]
             ]
         ],

@@ -7186,31 +7186,69 @@ function xaAirRtW1dPvecPart19(): unknown {
             ]
           ],
           [
-            sym("impl"),
+            sym("let"),
             [
-              sym("x86-64"),
+              [sym("dp"), sym("i64"), [sym("+"), [sym("+"), sym("vw"), 11n], sym("i")]],
+              [sym("sp"), sym("i64"), [sym("+"), sym("ws"), 14n]]
+            ],
+            [
+              sym("impl"),
               [
-                sym("if"),
-                [sym("u<="), sym("n"), 64n],
+                sym("x86-64"),
                 [
-                  sym("tailcall"),
-                  "rt_w1f_u8_copy_short",
-                  [sym("i64->val"), sym("vw")],
-                  [sym("+"), [sym("+"), sym("vw"), 11n], sym("i")],
-                  [sym("+"), sym("ws"), 14n],
-                  sym("n")
+                  sym("if"),
+                  [sym("u<="), sym("n"), 64n],
+                  [
+                    sym("tailcall"),
+                    "rt_w1f_u8_copy_short",
+                    [sym("i64->val"), sym("vw")],
+                    sym("dp"),
+                    sym("sp"),
+                    sym("n")
+                  ],
+                  [
+                    sym("tailcall"),
+                    "rt_w1f_u8_copy_avx_ret",
+                    [sym("i64->val"), sym("vw")],
+                    sym("dp"),
+                    sym("sp"),
+                    sym("n")
+                  ]
+                ]
+              ],
+              [
+                sym("aarch64"),
+                [
+                  sym("if"),
+                  [sym("u<="), sym("n"), 64n],
+                  [
+                    sym("tailcall"),
+                    "rt_w1f_u8_copy_short",
+                    [sym("i64->val"), sym("vw")],
+                    sym("dp"),
+                    sym("sp"),
+                    sym("n")
+                  ],
+                  [
+                    sym("tailcall"),
+                    "rt_w1f_u8_copy_avx_ret",
+                    [sym("i64->val"), sym("vw")],
+                    sym("dp"),
+                    sym("sp"),
+                    sym("n")
+                  ]
+                ]
+              ],
+              [
+                sym("portable"),
+                [
+                  sym("progn"),
+                  [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("n")],
+                  [sym("ret"), [sym("i64->val"), sym("vw")]]
                 ]
               ]
-            ],
-            [sym("portable"), [sym("progn")]]
-          ],
-          [
-            sym("memcpy"),
-            [sym("i64->ptr"), [sym("+"), [sym("+"), sym("vw"), 11n], sym("i")]],
-            [sym("i64->ptr"), [sym("+"), sym("ws"), 14n]],
-            sym("n")
-          ],
-          [sym("ret"), [sym("i64->val"), sym("vw")]]
+            ]
+          ]
         ]
       ]
     ],

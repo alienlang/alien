@@ -412,8 +412,60 @@ function xaAirRtPalFfiCbytes() {
                     [
                       sym("impl"),
                       [
+                        sym("x86-64"),
+                        [
+                          sym("if"),
+                          [sym("u<="), sym("n"), 64n],
+                          [
+                            sym("tailcall"),
+                            "rt_w1f_u8_copy_short",
+                            [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                            [sym("+"), sym("cur"), 16n],
+                            sym("p"),
+                            sym("n")
+                          ],
+                          [
+                            sym("if"),
+                            [sym("u<="), sym("n"), 2048n],
+                            [
+                              sym("tailcall"),
+                              "rt_w1f_u8_copy_avx_ret",
+                              [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                              [sym("+"), sym("cur"), 16n],
+                              sym("p"),
+                              sym("n")
+                            ],
+                            [
+                              sym("memcpy"),
+                              [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+                              [sym("i64->ptr"), sym("p")],
+                              sym("n")
+                            ]
+                          ]
+                        ]
+                      ],
+                      [
                         sym("aarch64"),
-                        [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16n], sym("p"), sym("n")]
+                        [
+                          sym("if"),
+                          [sym("u<="), sym("n"), 64n],
+                          [
+                            sym("tailcall"),
+                            "rt_w1f_u8_copy_short",
+                            [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                            [sym("+"), sym("cur"), 16n],
+                            sym("p"),
+                            sym("n")
+                          ],
+                          [
+                            sym("tailcall"),
+                            "rt_w1f_u8_copy_avx_ret",
+                            [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                            [sym("+"), sym("cur"), 16n],
+                            sym("p"),
+                            sym("n")
+                          ]
+                        ]
                       ],
                       [
                         sym("portable"),
@@ -1070,8 +1122,48 @@ function xaAirRtPalFfiBytesAndStrings() {
                           [
                             sym("impl"),
                             [
+                              sym("x86-64"),
+                              [
+                                sym("if"),
+                                [sym("u<="), sym("n"), 64n],
+                                [
+                                  sym("tailcall"),
+                                  "rt_w1f_u8_copy_short",
+                                  [sym("i64->val"), [sym("or"), sym("cur"), 5n]],
+                                  [sym("+"), sym("cur"), 16n],
+                                  sym("p"),
+                                  sym("n")
+                                ],
+                                [
+                                  sym("if"),
+                                  [sym("u<="), sym("n"), 2048n],
+                                  [sym("tailcall"), "rt_w1f_u8_copy_avx_ret", [sym("i64->val"), [sym("or"), sym("cur"), 5n]], [sym("+"), sym("cur"), 16n], sym("p"), sym("n")],
+                                  [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]], [sym("i64->ptr"), sym("p")], sym("n")]
+                                ]
+                              ]
+                            ],
+                            [
                               sym("aarch64"),
-                              [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16n], sym("p"), sym("n")]
+                              [
+                                sym("if"),
+                                [sym("u<="), sym("n"), 64n],
+                                [
+                                  sym("tailcall"),
+                                  "rt_w1f_u8_copy_short",
+                                  [sym("i64->val"), [sym("or"), sym("cur"), 5n]],
+                                  [sym("+"), sym("cur"), 16n],
+                                  sym("p"),
+                                  sym("n")
+                                ],
+                                [
+                                  sym("tailcall"),
+                                  "rt_w1f_u8_copy_avx_ret",
+                                  [sym("i64->val"), [sym("or"), sym("cur"), 5n]],
+                                  [sym("+"), sym("cur"), 16n],
+                                  sym("p"),
+                                  sym("n")
+                                ]
+                              ]
                             ],
                             [
                               sym("portable"),
@@ -1240,8 +1332,60 @@ function xaAirRtPalFfiBytesAndStrings() {
                         [
                           sym("impl"),
                           [
+                            sym("x86-64"),
+                            [
+                              sym("if"),
+                              [sym("u<="), sym("n"), 64n],
+                              [
+                                sym("tailcall"),
+                                "rt_w1f_u8_copy_short",
+                                [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                                [sym("+"), sym("cur"), 16n],
+                                sym("p"),
+                                sym("n")
+                              ],
+                              [
+                                sym("if"),
+                                [sym("u<="), sym("n"), 2048n],
+                                [
+                                  sym("tailcall"),
+                                  "rt_w1f_u8_copy_avx_ret",
+                                  [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                                  [sym("+"), sym("cur"), 16n],
+                                  sym("p"),
+                                  sym("n")
+                                ],
+                                [
+                                  sym("memcpy"),
+                                  [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+                                  [sym("i64->ptr"), sym("p")],
+                                  sym("n")
+                                ]
+                              ]
+                            ]
+                          ],
+                          [
                             sym("aarch64"),
-                            [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16n], sym("p"), sym("n")]
+                            [
+                              sym("if"),
+                              [sym("u<="), sym("n"), 64n],
+                              [
+                                sym("tailcall"),
+                                "rt_w1f_u8_copy_short",
+                                [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                                [sym("+"), sym("cur"), 16n],
+                                sym("p"),
+                                sym("n")
+                              ],
+                              [
+                                sym("tailcall"),
+                                "rt_w1f_u8_copy_avx_ret",
+                                [sym("i64->val"), [sym("or"), sym("cur"), 2n]],
+                                [sym("+"), sym("cur"), 16n],
+                                sym("p"),
+                                sym("n")
+                              ]
+                            ]
                           ],
                           [
                             sym("portable"),
@@ -2718,6 +2862,55 @@ function xaAirRtPalFfiByteMemory() {
       [sym("attrs"), sym("noguard")],
       sym("__sb__"),
       [
+        sym("impl"),
+        [sym("wasm32"), [sym("tailcall"), "rt_ffi_memset_slow", sym("dstv"), sym("bv"), sym("nv")]],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]],
+              [sym("wb"), sym("i64"), [sym("val->i64"), sym("bv")]],
+              [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("!="), [sym("and"), [sym("or"), [sym("or"), sym("wd"), sym("wb")], sym("wn")], 7n], 0n],
+                [sym("<="), sym("wd"), 0n],
+                [sym("u>"), sym("wb"), 2040n],
+                [sym("u>"), sym("wn"), 2147483648n]
+              ],
+              [sym("tailcall"), "rt_ffi_memset_slow", sym("dstv"), sym("bv"), sym("nv")]
+            ],
+            [sym("if"), [sym("=="), sym("wn"), 0n], [sym("ret"), sym("nv")]],
+            [
+              sym("let"),
+              [
+                [sym("d"), sym("i64"), [sym("shr"), sym("wd"), 3n]],
+                [sym("b"), sym("i64"), [sym("shr"), sym("wb"), 3n]],
+                [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3n]]
+              ],
+              [
+                sym("if"),
+                [sym("u<="), sym("n"), 128n],
+                [sym("tailcall"), "rt_w1f_u8_fill_short", sym("nv"), sym("d"), sym("b"), sym("n")],
+                [sym("tailcall"), "rt_w1f_u8_fill_avx_ret", sym("nv"), sym("d"), sym("b"), sym("n")]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_memset_slow",
+      [[sym("dstv"), sym("val")], [sym("bv"), sym("val")], [sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
         sym("let*"),
         [
           [sym("d"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("dstv")]],
@@ -2738,18 +2931,10 @@ function xaAirRtPalFfiByteMemory() {
             sym("progn"),
             [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
             [
-              sym("let"),
-              [
-                [sym("i"), sym("i64"), 0n],
-                [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
-                [sym("bb"), sym("i8"), [sym("trunc"), sym("i8"), sym("bi")]]
-              ],
-              [
-                sym("while"),
-                [sym("<"), sym("i"), sym("n")],
-                [sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
-                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
-              ]
+              sym("if"),
+              [sym("u>"), sym("n"), 128n],
+              [sym("call-void"), "rt_w1f_u8_fill_avx", sym("d"), sym("bi"), sym("n")],
+              [sym("memset"), [sym("i64->ptr"), sym("d")], [sym("trunc"), sym("i8"), sym("bi")], sym("n")]
             ]
           ]
         ],
@@ -8538,88 +8723,25 @@ function xaAirRtPalFfiScanRoutines() {
     [
       sym("impl"),
       [
+        sym("x86-64"),
+        [
+          sym("tailcall"),
+          "rt_w1f_u8_copy_avx_ret",
+          [sym("fix-word"), [sym("shl"), sym("n"), 3n]],
+          sym("d"),
+          sym("s"),
+          sym("n")
+        ]
+      ],
+      [
         sym("aarch64"),
         [
-          sym("let"),
-          [
-            [sym("dp"), sym("i64"), sym("d")],
-            [sym("sp"), sym("i64"), sym("s")],
-            [sym("rem"), sym("i64"), sym("n")]
-          ],
-          [
-            sym("while"),
-            [sym("u>="), sym("rem"), 64n],
-            [
-              sym("let*"),
-              [
-                [sym("sv"), sym("ptr"), [sym("i64->ptr"), sym("sp")]],
-                [sym("dv"), sym("ptr"), [sym("i64->ptr"), sym("dp")]],
-                [
-                  sym("v0"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 0n]
-                ],
-                [
-                  sym("v1"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 16n]
-                ],
-                [
-                  sym("v2"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 32n]
-                ],
-                [
-                  sym("v3"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 48n]
-                ]
-              ],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 0n, sym("v0")],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 16n, sym("v1")],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 32n, sym("v2")],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 48n, sym("v3")],
-              [sym("set!"), sym("sp"), [sym("+"), sym("sp"), 64n]],
-              [sym("set!"), sym("dp"), [sym("+"), sym("dp"), 64n]],
-              [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 64n]]
-            ]
-          ],
-          [
-            sym("if"),
-            [sym(">"), sym("rem"), 0n],
-            [
-              sym("let*"),
-              [
-                [sym("sv"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("+"), sym("s"), sym("n")], 64n]]],
-                [sym("dv"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("+"), sym("d"), sym("n")], 64n]]],
-                [
-                  sym("v0"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 0n]
-                ],
-                [
-                  sym("v1"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 16n]
-                ],
-                [
-                  sym("v2"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 32n]
-                ],
-                [
-                  sym("v3"),
-                  [sym("vec"), sym("i8"), 16n],
-                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sv"), 48n]
-                ]
-              ],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 0n, sym("v0")],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 16n, sym("v1")],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 32n, sym("v2")],
-              [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dv"), 48n, sym("v3")]
-            ]
-          ],
-          [sym("ret"), [sym("fix-word"), [sym("shl"), sym("n"), 3n]]]
+          sym("tailcall"),
+          "rt_w1f_u8_copy_avx_ret",
+          [sym("fix-word"), [sym("shl"), sym("n"), 3n]],
+          sym("d"),
+          sym("s"),
+          sym("n")
         ]
       ],
       [
