@@ -1487,3 +1487,148 @@
     (t
      (cat fn-name "@" (str idx) ": raw-mv function tail-transfers to target " (str tgt)
           " that does not return all required GPR lanes"))))
+
+;; True when AIR-L operand `a` is a proven tagged fixnum for `l.select` (`(i 0)` or an SSA var already in `acc`).
+(def- xav-a64-gc-lsel-arm-fix-p (a (acc xai-str-set)) -> bool
+  (or (and (pairp a) (equal (xav-air-id (car a)) "i") (pairp (cdr a)) (equal (nth 1 a) 0))
+      (let ((sn (xav-air-id a))) (and (stringp sn) (has acc sn)))))
+
+;; True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums.
+(def xav-a64-gc-lsel-fix-p (dst rhs (acc xai-str-set)) -> bool
+  (and (pairp dst) (pairp (cdr dst)) (equal (xav-air-id (nth 1 dst)) "val")
+       (pairp rhs) (equal (xav-air-id (car rhs)) "l.select") (fx= (xav-list-len rhs) 4)
+       (xav-a64-gc-lsel-arm-fix-p (nth 2 rhs) acc)
+       (xav-a64-gc-lsel-arm-fix-p (nth 3 rhs) acc)))
+
+;; True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause.
+(def- xav-a64-gc-any-handler-p (blks) -> bool
+  (cond
+    ((not (pairp blks)) nil)
+    ((let* ((b (car blks))
+            (body (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4)) (cdr (cdr (cdr b))) nil)))
+       (and (pairp body) (pairp (car body)) (equal (xav-air-id (car (car body))) "attrs")
+            (xav-a64-gc-attrs-has-p (cdr (car body)) "handler")))
+     t)
+    (t (xav-a64-gc-any-handler-p (cdr blks)))))
+
+;; Build `(values entry-name bmap pred-cnt)` across AIR-L `blks` (counting incoming terminator/operand edges per block).
+(def- xav-a64-gc-entry-cfg (blks entry (bm map) (pc xai-str-int-map)) -> (values any map xai-str-int-map)
+  (if (not (pairp blks))
+    (values entry bm pc)
+    (let ((b (car blks)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+        (let* ((bn (xav-air-id (nth 1 b)))
+               (body (cdr (cdr (cdr b))))
+               (tm (xav-a64-gc-last-elem body))
+               (pc1 (xav-a64-gc-inc-refs (xav-a64-gc-bparam-term-edges tm) pc)))
+          (xav-a64-gc-entry-cfg (cdr blks) (if (null entry) bn entry) (if (stringp bn) (put bm bn b) bm) pc1))
+        (xav-a64-gc-entry-cfg (cdr blks) entry bm pc)))))
+
+;; Increment incoming-edge counts in `pc` for each `(bname . args)` edge in `refs`.
+(def- xav-a64-gc-inc-refs ((refs list) (pc xai-str-int-map)) -> xai-str-int-map
+  (if (null refs)
+    pc
+    (let ((bn (car (car refs))))
+      (xav-a64-gc-inc-refs (cdr refs) (if (stringp bn) (put pc bn (fx+ (get-or pc bn 0) 1)) pc)))))
+
+;; True when block `bn` in `bm` is a pure trap block with zero instructions before `(trap ...)`.
+(def- xav-a64-gc-pure-trap-p ((bm map) (bn str)) -> bool
+  (let ((b (get-or bm bn nil)))
+    (if (not (and (pairp b) (fx>= (xav-list-len b) 4)))
+      nil
+      (let* ((body0 (cdr (cdr (cdr b))))
+             (body (if (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))
+                     (cdr body0) body0)))
+        (and (pairp body) (null (cdr body)) (pairp (car body)) (equal (xav-air-id (car (car body))) "trap"))))))
+
+;; True when block body `insts` (excluding its terminator) contains no calls or catch-enter ops.
+(def- xav-a64-gc-guard-body-pure-p (insts) -> bool
+  (cond
+    ((or (not (pairp insts)) (null (cdr insts))) t)
+    (t
+     (let* ((it (car insts))
+            (rhs (if (and (pairp it) (equal (xav-air-id (car it)) "=") (fx>= (xav-list-len it) 3)) (nth 2 it) it))
+            (op (if (pairp rhs) (xav-air-id (car rhs)) "")))
+       (if (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.rt")
+               (equal op "h.catch.enter") (equal op "l.catch.enter"))
+         nil
+         (xav-a64-gc-guard-body-pure-p (cdr insts)))))))
+
+;; Extract the plain block name of a zero-argument `br` target `ref` (`bname` or `(bname)`), else nil.
+(def- xav-a64-gc-plain-bref (ref) -> any
+  (cond
+    ((pairp ref) (if (null (cdr ref)) (xav-air-id (car ref)) nil))
+    (t (xav-air-id ref))))
+
+;; Match `(= (cond-nm b1) (want-op (l.and (l.val.bits V) (i 7)) (i 0)))` in `defs`, returning SSA var `V` or nil.
+(def- xav-a64-gc-match-fix-guard ((defs map) (cond-nm str) (want-op str)) -> any
+  (let ((p1 (get-or defs cond-nm nil)))
+    (if (not (and (pairp p1) (equal (xav-air-id (car p1)) want-op) (fx= (xav-list-len p1) 3)))
+      nil
+      (let* ((a1 (nth 1 p1)) (a2 (nth 2 p1))
+             (mnm (cond
+                    ((and (pairp a2) (equal (xav-air-id (car a2)) "i") (equal (nth 1 a2) 0)) (xav-air-id a1))
+                    ((and (pairp a1) (equal (xav-air-id (car a1)) "i") (equal (nth 1 a1) 0)) (xav-air-id a2))
+                    (t nil)))
+             (p2 (if (stringp mnm) (get-or defs mnm nil) nil)))
+        (if (not (and (pairp p2) (equal (xav-air-id (car p2)) "l.and") (fx= (xav-list-len p2) 3)))
+          nil
+          (let* ((b1 (nth 1 p2)) (b2 (nth 2 p2))
+                 (bnm (cond
+                        ((and (pairp b2) (equal (xav-air-id (car b2)) "i") (equal (nth 1 b2) 7)) (xav-air-id b1))
+                        ((and (pairp b1) (equal (xav-air-id (car b1)) "i") (equal (nth 1 b1) 7)) (xav-air-id b2))
+                        (t nil)))
+                 (p3 (if (stringp bnm) (get-or defs bnm nil) nil)))
+            (if (and (pairp p3) (equal (xav-air-id (car p3)) "l.val.bits") (fx= (xav-list-len p3) 2))
+              (xav-air-id (nth 1 p3))
+              nil)))))))
+
+;; Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`.
+(def- xav-a64-gc-blk-defs (insts (m map)) -> map
+  (if (or (not (pairp insts)) (null (cdr insts)))
+    m
+    (let* ((it (car insts))
+           (m1 (if (and (pairp it) (equal (xav-air-id (car it)) "=") (fx>= (xav-list-len it) 3)
+                        (pairp (nth 1 it)) (not (pairp (car (nth 1 it)))))
+                 (let ((dnm (xav-air-id (car (nth 1 it)))))
+                   (if (stringp dnm) (put m dnm (nth 2 it)) m))
+                 m)))
+      (xav-a64-gc-blk-defs (cdr insts) m1))))
+
+;; Walk the straight-line single-predecessor entry trap-guard chain from `bn`, adding guarded fixnum vars to `acc`.
+(def- xav-a64-gc-entry-guards-loop ((bm map) (pc xai-str-int-map) bn (vis xai-str-set) (fuel i64) (acc xai-str-set)) -> xai-str-set
+  (if (or (fx<= fuel 0) (not (stringp bn)) (has vis bn) (not (has bm bn)))
+    acc
+    (let* ((b (get bm bn))
+           (body0 (cdr (cdr (cdr b))))
+           (body (if (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))
+                   (cdr body0) body0))
+           (tm (xav-a64-gc-last-elem body)))
+      (if (not (and (xav-a64-gc-guard-body-pure-p body)
+                    (pairp tm) (equal (xav-air-id (car tm)) "br") (fx= (xav-list-len tm) 4)))
+        acc
+        (let* ((cn (xav-air-id (nth 1 tm)))
+               (t0 (xav-a64-gc-plain-bref (nth 2 tm)))
+               (t1 (xav-a64-gc-plain-bref (nth 3 tm)))
+               (tr0 (and (stringp t0) (xav-a64-gc-pure-trap-p bm t0)))
+               (tr1 (and (stringp t1) (xav-a64-gc-pure-trap-p bm t1)))
+               (defs (if (and (stringp cn) (or tr0 tr1)) (xav-a64-gc-blk-defs body (map)) (map))))
+          (cond
+            ((and tr1 (not tr0) (stringp t0) (fx= (get-or pc t0 0) 1))
+             (let ((v (if (stringp cn) (xav-a64-gc-match-fix-guard defs cn "l.eq") nil)))
+               (xav-a64-gc-entry-guards-loop bm pc t0 (put vis bn t) (fx- fuel 1)
+                 (if (stringp v) (put acc v t) acc))))
+            ((and tr0 (not tr1) (stringp t1) (fx= (get-or pc t1 0) 1))
+             (let ((v (if (stringp cn) (xav-a64-gc-match-fix-guard defs cn "l.ne") nil)))
+               (xav-a64-gc-entry-guards-loop bm pc t1 (put vis bn t) (fx- fuel 1)
+                 (if (stringp v) (put acc v t) acc))))
+            (t acc)))))))
+
+;; Add entry-dominating fixnum trap-guard variables of AIR-L `blks` into `acc` (skipped when any `handler` block exists).
+(def xav-a64-gc-entry-fix-guards (blks (acc xai-str-set)) -> xai-str-set
+  (if (or (not (pairp blks)) (xav-a64-gc-any-handler-p blks))
+    acc
+    (bind (entry bm pc) (xav-a64-gc-entry-cfg blks nil (map) (map))
+      (if (and (stringp entry) (fx= (get-or pc entry 0) 0))
+        (xav-a64-gc-entry-guards-loop bm pc entry (map) 16 acc)
+        acc))))
