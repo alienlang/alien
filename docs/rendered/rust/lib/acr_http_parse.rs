@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 4 structs | 39 effectful]
+// [Alien pure view (rust) | 150 fns, 4 structs | 39 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -70,13 +70,13 @@ pub mod acr_http_parse {
         bytes_ascii_downcase(s)
     }
 
-    /// Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
+    /// Advances index i past leading HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3; any byte above SP stops at once).
     // local
     fn trim_left_idx(s: String, i: i64, n: i64) -> i64 {
         if ((i >= n) ||
             al_truthy(&({
                 let b = al_at(s, i);
-                ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
+                ((b > 32) || (!((b == 32) || (b == 9))))
             }))) {
             i
         } else {
@@ -84,13 +84,13 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
+    /// Retreats index hi past trailing HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3).
     // local
     fn trim_right_idx(s: String, lo: i64, hi: i64) -> i64 {
         if ((hi <= lo) ||
             al_truthy(&({
                 let b = al_at(s, al_wrap((hi - 1)));
-                ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
+                ((b > 32) || (!((b == 32) || (b == 9))))
             }))) {
             hi
         } else {
@@ -1069,23 +1069,49 @@ pub mod acr_http_parse {
         header_has_token_ci_loop(val, 0, val.len(), target_lower)
     }
 
+    /// Returns t if any string element of xs carries exact comma-separated token target-lower (case-insensitive).
+    // local
+    fn header_list_has_token_ci_p(xs: Vec<String>, target_lower: String) -> bool {
+        if xs.is_none() {
+            None
+        } else if (stringp(head(xs)) && al_truthy(&(header_has_token_ci_p(head(xs), target_lower)))) {
+            true
+        } else {
+            header_list_has_token_ci_p(tail(xs), target_lower)
+        }
+    }
+
     /// Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+    /// Handles both single-string and list-valued Connection entries so repeated Connection lines never fail open.
     // local
     fn should_keep_alive_p(version: String, headers: HttpHeaders) -> bool {
         let conn0 = headers.get("connection");
-        let conn = (if stringp(conn0) { conn0 } else { "" });
-        if (conn.is_none() || (conn.len() == 0)) {
+        if conn0.is_none() {
             (!(version == "HTTP/1.0"))
-        } else if ((conn == "keep-alive") || (conn == "Keep-Alive")) {
-            true
-        } else if ((conn == "close") || (conn == "Close")) {
-            None
-        } else if al_truthy(&(header_has_token_ci_p(conn, "close"))) {
-            None
-        } else if (version == "HTTP/1.0") {
-            header_has_token_ci_p(conn, "keep-alive")
+        } else if stringp(conn0) {
+            if (conn0.len() == 0) {
+                (!(version == "HTTP/1.0"))
+            } else if ((conn0 == "keep-alive") || (conn0 == "Keep-Alive")) {
+                true
+            } else if ((conn0 == "close") || (conn0 == "Close")) {
+                None
+            } else if al_truthy(&(header_has_token_ci_p(conn0, "close"))) {
+                None
+            } else if (version == "HTTP/1.0") {
+                header_has_token_ci_p(conn0, "keep-alive")
+            } else {
+                true
+            }
+        } else if pairp(conn0) {
+            if al_truthy(&(header_list_has_token_ci_p(conn0, "close"))) {
+                None
+            } else if (version == "HTTP/1.0") {
+                header_list_has_token_ci_p(conn0, "keep-alive")
+            } else {
+                true
+            }
         } else {
-            true
+            (!(version == "HTTP/1.0"))
         }
     }
 
@@ -2977,11 +3003,11 @@ pub mod acr_http_parse {
         } else if ((hlen == 1) && hdrs.contains_key("content-type")) {
             let ct = hdrs.get("content-type");
             format_simple_response(status_line, {
-                let __xar_t18_tmp536 = canonical_content_type_line(ct);
-                if (__xar_t18_tmp536).is_none() {
+                let __xar_t18_tmp538 = canonical_content_type_line(ct);
+                if (__xar_t18_tmp538).is_none() {
                     concat("content-type: ", sanitize_hdr_str(ct.to_string()), "\r\n")
                 } else {
-                    let line = __xar_t18_tmp536;
+                    let line = __xar_t18_tmp538;
                     line
                 }
             }, conn_hdr, body, body0.len(), no_body)

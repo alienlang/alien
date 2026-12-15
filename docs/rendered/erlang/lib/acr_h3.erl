@@ -16,7 +16,7 @@
 -record(h3client, {conn, ctl_sid, ctl, host, qpack}).
 
 %% Preserve connection-level framing errors without allocating a frame list.
--record(h3parsed, {code, fields, status, body}).
+-record(h3parsed, {code, fields, status, body, has_trailers}).
 
 %% Incremental response scan for the wire/body caps. Negative ft marks start (-1), a framing error (-2),
 %% or an exhausted frame budget (-3). hb holds a split header; left counts ignorable frame slots; hdrs
@@ -630,10 +630,10 @@ conn_specific(N, V) ->
         ((N =:= "te") andalso (not (V =:= "trailers")))).
 
 %% True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-%% and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
+%% and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
 % local
-% -spec fields_allowed(list({string(), string()}), list(string()), list(string())) -> boolean().
-fields_allowed(Fs, Allowed, Seen) ->
+% -spec fields_allowed(list({string(), string()}), list(string()), list(string()), boolean()) -> boolean().
+fields_allowed(Fs, Allowed, Seen, AllowTe) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
         false ->
@@ -641,16 +641,16 @@ fields_allowed(Fs, Allowed, Seen) ->
             case al_truthy(conn_specific(N, al_cdr(al_car(Fs)))) of
                 true -> nil;
                 false -> case (N =:= "te") of
-                    true -> case (not al_null(member("te", Seen))) of
+                    true -> case ((not al_truthy(AllowTe)) orelse (not al_null(member("te", Seen)))) of
                         true -> nil;
-                        false -> fields_allowed(al_cdr(Fs), Allowed, al_cons("te", Seen))
+                        false -> fields_allowed(al_cdr(Fs), Allowed, al_cons("te", Seen), AllowTe)
                     end;
                     false -> case al_truthy(pseudo_p(N)) of
                         true -> case (al_null(member(N, Allowed)) orelse (not al_null(member(N, Seen)))) of
                             true -> nil;
-                            false -> fields_allowed(al_cdr(Fs), Allowed, al_cons(N, Seen))
+                            false -> fields_allowed(al_cdr(Fs), Allowed, al_cons(N, Seen), AllowTe)
                         end;
-                        false -> fields_allowed(al_cdr(Fs), Allowed, Seen)
+                        false -> fields_allowed(al_cdr(Fs), Allowed, Seen, AllowTe)
                     end
                 end
             end
@@ -720,7 +720,7 @@ request_fields_ok(Fs) ->
     P = h3_header_get(Fs, ":path"),
     case al_truthy(fields_valid(Fs, nil)) of
         true ->
-            case al_truthy(fields_allowed(Fs, [":method", ":scheme", ":authority", ":path"], nil)) of
+            case al_truthy(fields_allowed(Fs, [":method", ":scheme", ":authority", ":path"], nil, true)) of
                 true ->
                     case al_truthy(token_ok(M, 0)) of
                         true ->
@@ -752,13 +752,13 @@ request_fields_ok(Fs) ->
         false -> nil
     end.
 
-%% True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+%% True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
 % local
 % -spec response_fields_ok(list({string(), string()})) -> boolean().
 response_fields_ok(Fs) ->
     case al_truthy(fields_valid(Fs, nil)) of
         true ->
-            case al_truthy(fields_allowed(Fs, [":status"], nil)) of
+            case al_truthy(fields_allowed(Fs, [":status"], nil, nil)) of
                 true ->
                     (count_field(Fs, ":status", 0) =:= 1);
                 false -> nil
@@ -775,7 +775,7 @@ trailers_fields_ok(Fs) ->
         true ->
             case al_truthy(fields_valid(Fs, nil)) of
                 true ->
-                    case al_truthy(fields_allowed(Fs, nil, nil)) of
+                    case al_truthy(fields_allowed(Fs, nil, nil, nil)) of
                         true ->
                             ((count_field(Fs, "content-length", 0) =:= 0) andalso
                                 (count_field(Fs, "host", 0) =:= 0) andalso
@@ -868,7 +868,7 @@ parse_status(S) ->
             end
     end.
 
-make_h3parsed(Code, Fields, Status, Body) -> #h3parsed{code = Code, fields = Fields, status = Status, body = Body}.
+make_h3parsed(Code, Fields, Status, Body, HasTrailers) -> #h3parsed{code = Code, fields = Fields, status = Status, body = Body, has_trailers = HasTrailers}.
 h3parsed_p(X) -> is_record(X, h3parsed).
 h3parsed_code(#h3parsed{code = Val}) -> Val.
 h3parsed_with_code(Rec, Val) -> Rec#h3parsed{code = Val}.
@@ -878,6 +878,8 @@ h3parsed_status(#h3parsed{status = Val}) -> Val.
 h3parsed_with_status(Rec, Val) -> Rec#h3parsed{status = Val}.
 h3parsed_body(#h3parsed{body = Val}) -> Val.
 h3parsed_with_body(Rec, Val) -> Rec#h3parsed{body = Val}.
+h3parsed_has_trailers(#h3parsed{has_trailers = Val}) -> Val.
+h3parsed_with_has_trailers(Rec, Val) -> Rec#h3parsed{has_trailers = Val}.
 
 %% Bound work on frames that make no progress on headers or body bytes.
 % local
@@ -971,7 +973,8 @@ message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers)
             case (St < 0) of
                 true -> "";
                 false -> strbuf_to_str(Body)
-            end
+            end,
+            Trailers
         );
         false -> Size = al_len(Wire),
         TypeOk = acr_quic_wire:vlq_ok(Wire, Off, Size),
@@ -1006,9 +1009,9 @@ message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers)
             false -> P
         end,
         case (Err > 0) of
-            true -> make_h3parsed(Err, nil, -1, "");
+            true -> make_h3parsed(Err, nil, -1, "", nil);
             false -> case (Rem < 0) of
-                true -> make_h3parsed(0, nil, -1, "");
+                true -> make_h3parsed(0, nil, -1, "", nil);
                 false -> case (St < 0) of
                     true -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, St, Body, nil);
                     false -> case (Ft =:= 0) of
@@ -1039,7 +1042,7 @@ message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers)
                                     false -> message_status(Fields, Response)
                                 end,
                                 case ((Status =:= 1) andalso (Interim >= interim_limit())) of
-                                    true -> make_h3parsed(0, nil, -1, "");
+                                    true -> make_h3parsed(0, nil, -1, "", nil);
                                     false ->
                                         message_loop(
                                             Wire,
@@ -1098,7 +1101,7 @@ parsed_request(P) ->
             )
     end.
 
-%% Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+%% Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
 % local
 % -spec parsed_response(h3parsed(), boolean()) -> h3response() | nil.
 parsed_response(P, Head) ->
@@ -1111,7 +1114,7 @@ parsed_response(P, Head) ->
             ((St =:= 204) orelse (St =:= 304))
     end,
     case ((Fs =:= nil orelse Fs =:= []) orelse
-        (al_truthy(NoContent) andalso (al_len(Body) > 0)) orelse
+        (al_truthy(NoContent) andalso ((al_len(Body) > 0) orelse al_truthy(h3parsed_has_trailers(P)))) orelse
         (not al_truthy(length_ok(Fs, al_len(Body), (not al_truthy(NoContent)))))) of
         true -> nil;
         false -> make_h3response(St, regular_fields(Fs, nil), Body)
@@ -2685,7 +2688,7 @@ request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
     end,
     Wire = h3body_wire(Rd),
     Parsed = case (Wire =:= nil orelse Wire =:= []) of
-        true -> make_h3parsed(0, nil, -1, "");
+        true -> make_h3parsed(0, nil, -1, "", nil);
         false -> parse_message_opt(Wire, Sid, Owner, nil, QpackOn, Deadline)
     end,
     Code = h3parsed_code(Parsed),
@@ -3839,7 +3842,7 @@ finish_response(Cl, Sid, Rr, Head, Deadline) ->
     Tag = al_car(Rr),
     Parsed = case (Tag =:= ok) of
         true -> parse_message_opt(al_cdr(Rr), Sid, h3client_ctl(Cl), true, Qon, Deadline);
-        false -> make_h3parsed(0, nil, -1, "")
+        false -> make_h3parsed(0, nil, -1, "", nil)
     end,
     Code = h3parsed_code(Parsed),
     Pr = parsed_response(Parsed, Head),
