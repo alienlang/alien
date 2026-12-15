@@ -908,6 +908,12 @@
          (let ((c2 (check-eoi-skip-cost data end (fx+ pos 1) pos)))
            (if (fx>= c2 2) (fx+ (if (fx>= pos p-back) (fx- pos p-back) 0) c2) -1))))))
 
+  ;; Converts a direct R5 row loop's post-EOI offset result into total bytes consumed from scan start pos.
+  (def- r5-direct-cost ((r (res/Result (pair u8-vec i64) str)) (pos i64)) -> (res/Result (pair u8-vec i64) str)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cons (car pr) (fx- (cdr pr) pos))))))
+
   ;; Zero-alloc streaming MCU-row loop: reuses ONE 46 KiB cur-s + ONE 3.8 KiB prev-seam + ONE 3.8 KiB cpack across all rows.
   (def- jdec-420-r5-rows ((cfg JdecR5Cfg) (my i64) (pos i64) (bb i64) (bc i64)
                           (dc0 i64) (dc1 i64) (dc2 i64)
@@ -919,7 +925,7 @@
                (p-back (fx- pos (fxshr bc 3)))
                (eoi-c (check-eoi-cost data end p-back pos)))
           (if (fx>= eoi-c 2)
-            (res/Ok (cons (ops/freeze-u8-local dst) eoi-c))
+            (res/Ok (cons (ops/freeze-u8-local dst) (fx+ p-back eoi-c)))
             (res/Err "")))
         (let* ((st-off (jdecr5cfg-st-off cfg))
                (pw (jdecr5cfg-pw cfg))
@@ -985,11 +991,13 @@
           (res/Err "")
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
                  (cfg (make-jdecr5cfg data end w h pw cw ch mc mrows st-off tab)))
-            (jdec-420-r5-rows cfg 0 pos 0 0 0 0 0
-                              (u8-vec-make (fx+ pw (fxshl cw 1)) 0)
-                              (u8-vec-make (fx+ st-off 64) 0)
-                              (u8-vec-make (fxshl cw 2) 0)
-                              (u8-vec-make 0 0)))))))
+            (r5-direct-cost
+              (jdec-420-r5-rows cfg 0 pos 0 0 0 0 0
+                                (u8-vec-make (fx+ pw (fxshl cw 1)) 0)
+                                (u8-vec-make (fx+ st-off 64) 0)
+                                (u8-vec-make (fxshl cw 2) 0)
+                                (u8-vec-make 0 0))
+              pos))))))
 
   ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder (zero intermediate full-frame planes).
   ;; Returns (Ok rgb-u8-vec) on complete EOI-verified decode, or (Err "") to fall back to generic jpeg_scan.
@@ -1033,7 +1041,7 @@
                (p-back (fx- pos (fxshr bc 3)))
                (eoi-c (check-eoi-cost data end p-back pos)))
           (if (fx>= eoi-c 2)
-            (res/Ok (cons (ops/freeze-u8-local dst) eoi-c))
+            (res/Ok (cons (ops/freeze-u8-local dst) (fx+ p-back eoi-c)))
             (res/Err "")))
         (let* ((st-off (jdecr5cfg-st-off cfg)) (pw (jdecr5cfg-pw cfg))
                (sw (jdecr5cfg-w cfg)) (sh (jdecr5cfg-h cfg)) (mc (jdecr5cfg-mc cfg))
@@ -1073,10 +1081,12 @@
           (res/Err "")
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
                  (cfg (make-jdecr5cfg data end w h pw pw h mc mrows st-off tab)))
-            (jdec-420-scaled-r5-rows cfg 4 8 0 pos 0 0 0 0 0
-                                     (u8-vec-make (fx+ st-off 64) 0)
-                                     (u8-vec-make (if (fx= pw w) 0 (fxshl w 1)) 0)
-                                     (u8-vec-make 0 0)))))))
+            (r5-direct-cost
+              (jdec-420-scaled-r5-rows cfg 4 8 0 pos 0 0 0 0 0
+                                       (u8-vec-make (fx+ st-off 64) 0)
+                                       (u8-vec-make (if (fx= pw w) 0 (fxshl w 1)) 0)
+                                       (u8-vec-make 0 0))
+              pos))))))
 
   ;; Zero-alloc streaming Baseline 4:2:2 MCU-row loop (flt=16 mode=5 + single-call 8-row flt=10 bpp=11 is_422=1!).
   (def- jdec-422-r5-rows ((cfg JdecR5Cfg) (my i64) (pos i64) (bb i64) (bc i64)
@@ -1088,7 +1098,7 @@
                (p-back (fx- pos (fxshr bc 3)))
                (eoi-c (check-eoi-cost data end p-back pos)))
           (if (fx>= eoi-c 2)
-            (res/Ok (cons (ops/freeze-u8-local dst) eoi-c))
+            (res/Ok (cons (ops/freeze-u8-local dst) (fx+ p-back eoi-c)))
             (res/Err "")))
         (let* ((st-off (jdecr5cfg-st-off cfg)) (pw (jdecr5cfg-pw cfg)) (cw (jdecr5cfg-cw cfg))
                (w (jdecr5cfg-w cfg)) (h (jdecr5cfg-h cfg)) (mc (jdecr5cfg-mc cfg))
@@ -1141,9 +1151,11 @@
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
                  (cfg (make-jdecr5cfg data end w h pw cw h mc mrows st-off tab))
                  (dum (ops/freeze-u8-local (u8-vec-make 0 0))))
-            (jdec-422-r5-rows cfg 0 pos 0 0 0 0 0
-                              (u8-vec-make (fx+ st-off 64) 0) dum
-                              (u8-vec-make 0 0)))))))
+            (r5-direct-cost
+              (jdec-422-r5-rows cfg 0 pos 0 0 0 0 0
+                                (u8-vec-make (fx+ st-off 64) 0) dum
+                                (u8-vec-make 0 0))
+              pos))))))
 
   ;; Copies rows r..rend-1 of an 8-row Gray8 strip into dst (single bulk copy when pw == w!).
   (def- copy-gray-rows! ((dst !u8-vec) (cur-s &u8-vec) (y0 i64) (r i64) (rend i64) (w i64) (pw i64)) -> !u8-vec
@@ -1161,7 +1173,7 @@
                (p-back (fx- pos (fxshr bc 3)))
                (eoi-c (check-eoi-cost data end p-back pos)))
           (if (fx>= eoi-c 2)
-            (res/Ok (cons (ops/freeze-u8-local dst) eoi-c))
+            (res/Ok (cons (ops/freeze-u8-local dst) (fx+ p-back eoi-c)))
             (res/Err "")))
         (let* ((st-off (jdecr5cfg-st-off cfg)) (pw (jdecr5cfg-pw cfg))
                (w (jdecr5cfg-w cfg)) (h (jdecr5cfg-h cfg)) (mc (jdecr5cfg-mc cfg))
@@ -1205,9 +1217,11 @@
           (res/Err "")
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc0 ac0 qy qy))
                  (cfg (make-jdecr5cfg data end w h pw pw h mc mrows st-off tab)))
-            (jdec-gray-r5-rows cfg 0 pos 0 0 0
-                               (u8-vec-make (fx+ st-off 64) 0)
-                               (u8-vec-make 0 0)))))))
+            (r5-direct-cost
+              (jdec-gray-r5-rows cfg 0 pos 0 0 0
+                                 (u8-vec-make (fx+ st-off 64) 0)
+                                 (u8-vec-make 0 0))
+              pos))))))
 
   ;; Direct single-pass streaming scaled Baseline 4:2:0 YCbCr->RGB24 decoder (scale in {2, 4, 8}, zero full-frame planes).
   ;; Enforces max-bytes before allocating and returns (Ok (cons rgb eoi-cost)), or (Err "") to fall back to scalar path.
@@ -1235,10 +1249,12 @@
             (res/Err "")
             (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
                    (cfg (make-jdecr5cfg data end sw sh pw pw sh mc mrows st-off tab)))
-              (jdec-420-scaled-r5-rows cfg mode ms 0 pos 0 0 0 0 0
-                                       (u8-vec-make (fx+ st-off 64) 0)
-                                       (u8-vec-make (if (fx= pw sw) 0 (fxshl sw 1)) 0)
-                                       (u8-vec-make 0 0))))))))
+              (r5-direct-cost
+                (jdec-420-scaled-r5-rows cfg mode ms 0 pos 0 0 0 0 0
+                                         (u8-vec-make (fx+ st-off 64) 0)
+                                         (u8-vec-make (if (fx= pw sw) 0 (fxshl sw 1)) 0)
+                                         (u8-vec-make 0 0))
+                pos)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 20: R5 flt=19 Progressive JPEG AC First/Refine + Batched Strip AVX2 IDCT
