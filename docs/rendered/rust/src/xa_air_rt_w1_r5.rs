@@ -5846,7 +5846,14 @@ fn xa_air_rt_w1r5_jpeg_emit_ext_routine() -> Val {
                             sym("impl"),
                             vec![sym("wasm32"), vec![sym("progn")]],
                             vec![sym("windows"), vec![sym("progn")]],
-                            vec![sym("aarch64"), vec![sym("progn")]],
+                            vec![
+                                sym("aarch64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 4], 0],
+                                    vec![sym("call-void"), "rt_r5_jenc_hw", 14, sym("dp"), sym("rp"), sym("pp"), sym("cnt")]
+                                ]
+                            ],
                             vec![
                                 sym("portable"),
                                 vec![
@@ -6380,130 +6387,28 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                 ]
             ]
         ]
-    ], vec![sym("if"), vec![
-        sym("and"),
-        vec![sym("=="), sym("ok"), 1],
-        vec![sym(">"), sym("nmcu"), 0],
-        vec![sym("=="), sym("err"), 0],
-        vec![sym("<="), sym("cap"), sym("dlen")],
-        vec![sym(">="), sym("pos"), sym("min_pos")],
-        vec![sym("<="), sym("pos"), sym("cap")],
-        vec![sym(">="), vec![sym("-"), sym("cap"), sym("pos")], sym("min_rsv")],
-        vec![sym("<="), sym("bc"), 31]
     ], vec![
-        sym("impl"),
-        vec![sym("wasm32"), vec![sym("progn")]],
-        vec![sym("windows"), vec![sym("progn")]],
+        sym("if"),
         vec![
-            sym("aarch64"),
-            vec![
-                sym("if"),
-                vec![
-                    sym("and"),
-                    vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 4], 0],
-                    vec![
-                        sym("or"),
-                        vec![sym("=="), sym("mode"), 0],
-                        vec![sym("=="), sym("mode"), 1],
-                        vec![sym("=="), sym("mode"), 11],
-                        vec![sym("=="), sym("mode"), 12],
-                        vec![sym("=="), sym("mode"), 13]
-                    ]
-                ],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![
-                            sym("fbm"),
-                            sym("i64"),
-                            vec![
-                                sym("or"),
-                                15,
-                                vec![sym("or"), vec![sym("shl"), sym("mode"), 4], vec![sym("shl"), sym("stride"), 16]]
-                            ]
-                        ],
-                        vec![sym("ry"), sym("i64"), 0]
-                    ],
-                    vec![
-                        sym("while"),
-                        vec![sym("<"), sym("ry"), sym("nrows")],
-                        vec![
-                            sym("store"),
-                            sym("i32"),
-                            vec![sym("i64->ptr"), sym("dp")],
-                            56,
-                            vec![sym("trunc"), sym("i32"), 0]
-                        ],
-                        vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("cp"),
-                                    sym("i64"),
-                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 0]]
-                                ],
-                                vec![
-                                    sym("ce"),
-                                    sym("i64"),
-                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 24]]
-                                ]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![
-                                    sym("or"),
-                                    vec![sym("!="), sym("ce"), 0],
-                                    vec![sym("<"), vec![sym("-"), sym("cap"), sym("cp")], sym("min_rsv")]
-                                ],
-                                vec![sym("break")]
-                            ]
-                        ],
-                        vec![
-                            sym("call-void"),
-                            "rt_r5_jenc_hw",
-                            sym("fbm"),
-                            sym("dp"),
-                            vec![sym("+"), sym("rp"), vec![sym("*"), sym("ry"), sym("row_step")]],
-                            sym("pp"),
-                            sym("nmcu")
-                        ],
-                        vec![
-                            sym("if"),
-                            vec![
-                                sym("or"),
-                                vec![
-                                    sym("!="),
-                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 24]],
-                                    0
-                                ],
-                                vec![
-                                    sym("<"),
-                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 56]],
-                                    sym("nmcu")
-                                ]
-                            ],
-                            vec![sym("break")]
-                        ],
-                        vec![sym("set!"), sym("ry"), vec![sym("+"), sym("ry"), 1]]
-                    ],
-                    vec![
-                        sym("store"),
-                        sym("i32"),
-                        vec![sym("i64->ptr"), sym("dp")],
-                        60,
-                        vec![sym("trunc"), sym("i32"), sym("ry")]
-                    ]
-                ]
-            ]
+            sym("and"),
+            vec![sym("=="), sym("ok"), 1],
+            vec![sym(">"), sym("nmcu"), 0],
+            vec![sym("=="), sym("err"), 0],
+            vec![sym("<="), sym("cap"), sym("dlen")],
+            vec![sym(">="), sym("pos"), sym("min_pos")],
+            vec![sym("<="), sym("pos"), sym("cap")],
+            vec![sym(">="), vec![sym("-"), sym("cap"), sym("pos")], sym("min_rsv")],
+            vec![sym("<="), sym("bc"), 31]
         ],
         vec![
-            sym("portable"),
+            sym("impl"),
+            vec![sym("wasm32"), vec![sym("progn")]],
+            vec![sym("windows"), vec![sym("progn")]],
             vec![
-                sym("let"),
-                vec![vec![sym("fl"), sym("i64"), vec![sym("call"), "rt_w1f_media_hw_flags"]]],
+                sym("aarch64"),
                 vec![
                     sym("if"),
-                    vec![sym("!="), vec![sym("and"), sym("fl"), 4], 0],
+                    vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1f_media_hw_flags"], 4], 0],
                     vec![
                         sym("let"),
                         vec![
@@ -6554,7 +6459,7 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                             ],
                             vec![
                                 sym("call-void"),
-                                "rt_r5_png_unfilter_hw",
+                                "rt_r5_jenc_hw",
                                 sym("fbm"),
                                 sym("dp"),
                                 vec![sym("+"), sym("rp"), vec![sym("*"), sym("ry"), sym("row_step")]],
@@ -6589,9 +6494,104 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                         ]
                     ]
                 ]
+            ],
+            vec![
+                sym("portable"),
+                vec![
+                    sym("let"),
+                    vec![vec![sym("fl"), sym("i64"), vec![sym("call"), "rt_w1f_media_hw_flags"]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("fl"), 4], 0],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("fbm"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("or"),
+                                        15,
+                                        vec![sym("or"), vec![sym("shl"), sym("mode"), 4], vec![sym("shl"), sym("stride"), 16]]
+                                    ]
+                                ],
+                                vec![sym("ry"), sym("i64"), 0]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("ry"), sym("nrows")],
+                                vec![
+                                    sym("store"),
+                                    sym("i32"),
+                                    vec![sym("i64->ptr"), sym("dp")],
+                                    56,
+                                    vec![sym("trunc"), sym("i32"), 0]
+                                ],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("cp"),
+                                            sym("i64"),
+                                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 0]]
+                                        ],
+                                        vec![
+                                            sym("ce"),
+                                            sym("i64"),
+                                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 24]]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("!="), sym("ce"), 0],
+                                            vec![sym("<"), vec![sym("-"), sym("cap"), sym("cp")], sym("min_rsv")]
+                                        ],
+                                        vec![sym("break")]
+                                    ]
+                                ],
+                                vec![
+                                    sym("call-void"),
+                                    "rt_r5_png_unfilter_hw",
+                                    sym("fbm"),
+                                    sym("dp"),
+                                    vec![sym("+"), sym("rp"), vec![sym("*"), sym("ry"), sym("row_step")]],
+                                    sym("pp"),
+                                    sym("nmcu")
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("or"),
+                                        vec![
+                                            sym("!="),
+                                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 24]],
+                                            0
+                                        ],
+                                        vec![
+                                            sym("<"),
+                                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("dp")], 56]],
+                                            sym("nmcu")
+                                        ]
+                                    ],
+                                    vec![sym("break")]
+                                ],
+                                vec![sym("set!"), sym("ry"), vec![sym("+"), sym("ry"), 1]]
+                            ],
+                            vec![
+                                sym("store"),
+                                sym("i32"),
+                                vec![sym("i64->ptr"), sym("dp")],
+                                60,
+                                vec![sym("trunc"), sym("i32"), sym("ry")]
+                            ]
+                        ]
+                    ]
+                ]
             ]
         ]
-    ]], vec![sym("ret"), sym("out")]]]]]]]
+    ], vec![sym("ret"), sym("out")]]]]]]]
 }
 
 /// Checked fused Baseline 4:2:0 JPEG Huffman + pure-VEX AVX2 IDCT MCU-row decoder (flt 16).
