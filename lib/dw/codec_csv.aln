@@ -210,7 +210,10 @@
              (start-res (if (and has-header (fx> n 0))
                           (match (parse-fields-loop csv-str 0 n delim ncols (s/DW-MAX-CELL-BYTES) (pvec-empty))
                             ((res/Err e) (res/Err e))
-                            ((res/Ok pr) (res/Ok (cdr pr))))
+                            ((res/Ok pr)
+                             (if (not (fx= (pvec-len (car pr)) ncols))
+                               (res/Err (s/DwErrCorrupt "CSV header column count mismatch"))
+                               (res/Ok (cdr pr)))))
                           (res/Ok 0))))
         (match start-res
           ((res/Err e) (res/Err e))

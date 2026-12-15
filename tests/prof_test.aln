@@ -699,6 +699,125 @@
     (check "hex-loop-wrap-2p61-plus-5" (fx= (pt/hex-loop "2000000000000005" 0 16 0) -1))
     (check "hex-loop-neg-acc" (fx= (pt/hex-loop "ff" 0 2 -1) -1))))
 
+;; Builds a string repeating piece n times for prof_text UTF-8 truncation boundary checks.
+(def- rep-piece ((piece str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-piece piece (fx- n 1) (strbuf-push-str! sb piece))))
+
+;; Verifies clean-name stays <= 1024 valid UTF-8 bytes without splitting scalars and fit-label stays <= k chars on malformed UTF-8.
+(def- test-text-utf8-bounds ((fails (list str))) -> (list str)
+  (let* ((bad1024 (rep-piece (bytes-byte 255) 1024 (strbuf-new 1024)))
+         (cn-bad (pt/clean-name bad1024))
+         (bad100 (cat "x" (bytes-byte 1) (rep-piece (bytes-byte 255) 98 (strbuf-new 98))))
+         (cn-short (pt/clean-name bad100))
+         (ea (cat (bytes-byte 195) (bytes-byte 169)))
+         (mb1026 (rep-piece ea 513 (strbuf-new 1026)))
+         (cn-mb (pt/clean-name mb1026))
+         (mb-fast (cat (rep-piece ea 512 (strbuf-new 1024)) "ab"))
+         (cn-mb-fast (pt/clean-name mb-fast))
+         (asc-long (rep-piece "a" 1100 (strbuf-new 1100)))
+         (cn-asc-long (pt/clean-name asc-long))
+         (cn-342 (pt/clean-name (rep-piece (bytes-byte 255) 342 (strbuf-new 342))))
+         (cn-400 (pt/clean-name (rep-piece (bytes-byte 255) 400 (strbuf-new 400))))
+         (c1 (cat (bytes-byte 194) (bytes-byte 128)))
+         (a1023 (rep-piece "a" 1023 (strbuf-new 1023)))
+         (cn-c1 (pt/clean-name (cat a1023 c1)))
+         (cn-c1s (pt/clean-name (cat (bytes-byte 1) (rep-piece c1 11 (strbuf-new 22))
+                                     (rep-piece "a" 1010 (strbuf-new 1010)) c1 "a")))
+         (bad5 (rep-piece (bytes-byte 240) 5 (strbuf-new 5)))
+         (fl-bad5 (pt/fit-label bad5 4))
+         (mix5 (cat ea (rep-piece (bytes-byte 240) 3 (strbuf-new 3))))
+         (fl-mix (pt/fit-label mix5 3))
+         (cont6 (cat "a" (rep-piece (bytes-byte 128) 4 (strbuf-new 4)) "b"))
+         (fl-cont (pt/fit-label cont6 3)))
+    (->> fails
+      (check "clean-name-invalid-utf8-cap-1024" (and (fx<= (len cn-bad) 1024) (pt/clean-p cn-bad 0 (len cn-bad)) (pt/ends-p cn-bad "...")))
+      (check "clean-name-invalid-342-and-400-cap"
+        (and (fx= (len cn-342) 1023) (pt/clean-p cn-342 0 (len cn-342)) (pt/ends-p cn-342 "...")
+             (fx= (len cn-400) 1023) (pt/clean-p cn-400 0 (len cn-400)) (pt/ends-p cn-400 "...")))
+      (check "clean-name-c1-shrink-fits-1024"
+        (and (equal cn-c1 (cat a1023 "?"))
+             (fx= (len cn-c1s) 1024) (pt/clean-p cn-c1s 0 (len cn-c1s))
+             (not (pt/ends-p cn-c1s "...")) (pt/ends-p cn-c1s "?a")))
+      (check "clean-name-short-dirty-fastpath" (and (fx= (len cn-short) 296) (pt/clean-p cn-short 0 (len cn-short)) (pt/starts-p cn-short "x?")))
+      (check "clean-name-multibyte-no-fffd-split"
+        (and (fx= (len cn-mb) 1023) (pt/clean-p cn-mb 0 (len cn-mb))
+             (pt/ends-p cn-mb (cat ea "..."))
+             (not (pt/has-p cn-mb (pt/utf8-enc 65533)))))
+      (check "clean-name-long-clean-utf8-scalar-start"
+        (and (fx= (len cn-mb-fast) 1023) (pt/clean-p cn-mb-fast 0 (len cn-mb-fast))
+             (pt/ends-p cn-mb-fast (cat ea "..."))
+             (not (pt/has-p cn-mb-fast (pt/utf8-enc 65533)))))
+      (check "clean-name-long-clean-ascii-fastpath"
+        (and (fx= (len cn-asc-long) 1024) (pt/clean-p cn-asc-long 0 (len cn-asc-long)) (pt/ends-p cn-asc-long "a...")))
+      (check "fit-label-malformed-lead-cap" (and (fx= (len fl-bad5) 4) (equal fl-bad5 (cat (bytes-byte 240) (bytes-byte 240) ".."))))
+      (check "fit-label-valid-prefix-plus-malformed" (equal fl-mix (cat ea "..")))
+      (check "fit-label-lone-continuation-bytes-count" (equal fl-cont "a..")))))
+
+;; Pins every clean-trunc-loop cut arm at 1021/1024, 1025-byte boundaries, and fit-label UTF-8 scalar validation.
+(def- test-text-utf8-cut-pins ((fails (list str))) -> (list str)
+  (let* ((ea (cat (bytes-byte 195) (bytes-byte 169)))
+         (euro (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (c1 (cat (bytes-byte 194) (bytes-byte 128)))
+         (fffd (pt/utf8-enc 65533))
+         (c1-12 (rep-piece c1 12 (strbuf-new 24)))
+         (q12 (rep-piece "?" 12 (strbuf-new 12)))
+         (a1006 (rep-piece "a" 1006 (strbuf-new 1006)))
+         (a1007 (rep-piece "a" 1007 (strbuf-new 1007)))
+         (a1008 (rep-piece "a" 1008 (strbuf-new 1008)))
+         (a1009 (rep-piece "a" 1009 (strbuf-new 1009)))
+         (a1020 (rep-piece "a" 1020 (strbuf-new 1020)))
+         (a1021 (rep-piece "a" 1021 (strbuf-new 1021)))
+         (a1024 (rep-piece "a" 1024 (strbuf-new 1024)))
+         (p-asc (pt/clean-name (cat c1-12 a1009 "abcd")))
+         (p-c0 (pt/clean-name (cat c1-12 a1008 (bytes-byte 127) (bytes-byte 1) "ab" (bytes-byte 127))))
+         (p-mb (pt/clean-name (cat c1-12 a1008 ea ea ea)))
+         (p-mb-fit (pt/clean-name (cat c1-12 a1007 ea ea ea)))
+         (p-bad (pt/clean-name (cat c1-12 a1007 (bytes-byte 255) (bytes-byte 255) "aa")))
+         (p-bad-fit (pt/clean-name (cat c1-12 a1006 (bytes-byte 255) (bytes-byte 255) "aaaa")))
+         (p-bad0 (pt/clean-name (cat (bytes-byte 255) c1-12 a1006 "aaaa")))
+         (p-c1 (pt/clean-name (cat c1-12 a1008 c1 c1 c1 c1 c1)))
+         (p-fit-1021 (pt/clean-name (cat (rep-piece c1 15 (strbuf-new 30)) a1006)))
+         (p-1024 (pt/clean-name a1024))
+         (p-1025 (pt/clean-name (cat a1024 "b")))
+         (p-c0-1025 (pt/clean-name (cat a1020 (bytes-byte 1) "abcd")))
+         (p-341 (pt/clean-name (rep-piece (bytes-byte 255) 341 (strbuf-new 341))))
+         (fl-e0 (pt/fit-label (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 128) "ab") 4))
+         (fl-ed (pt/fit-label (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "ab") 4))
+         (fl-2b-nocont (pt/fit-label (cat (bytes-byte 195) "abcd") 4))
+         (fl-3b-1cont (pt/fit-label (cat (bytes-byte 226) (bytes-byte 130) "abc") 4))
+         (fl-3b-bad1 (pt/fit-label (cat (bytes-byte 226) "a" (bytes-byte 128) "bc") 4))
+         (fl-c0-lead (pt/fit-label (cat (bytes-byte 192) (bytes-byte 128) "abc") 4))
+         (fl-c1-lead (pt/fit-label (cat (bytes-byte 193) (bytes-byte 128) "abc") 4))
+         (fl-exact-k (pt/fit-label (cat "abc" ea) 4))
+         (fl-exact-3b (pt/fit-label (cat euro "abc") 4))
+         (fl-exact-4b (pt/fit-label (cat (pt/utf8-enc 128512) "abc") 4))
+         (fl-2euro (pt/fit-label (cat euro euro) 4)))
+    (->> fails
+      (check "clean-trunc-asc" (equal p-asc (cat q12 a1009 "...")))
+      (check "clean-trunc-c0" (equal p-c0 (cat q12 a1008 "?...")))
+      (check "clean-trunc-mb" (and (equal p-mb (cat q12 a1008 "...")) (equal p-mb-fit (cat q12 a1007 ea "..."))))
+      (check "clean-trunc-bad" (and (equal p-bad (cat q12 a1007 "...")) (equal p-bad-fit (cat q12 a1006 fffd "..."))))
+      (check "clean-trunc-bad0" (equal p-bad0 (cat fffd q12 a1006 "...")))
+      (check "clean-trunc-c1" (equal p-c1 (cat q12 a1008 "?...")))
+      (check "clean-trunc-fit-1021" (equal p-fit-1021 (cat (rep-piece "?" 15 (strbuf-new 15)) a1006)))
+      (check "clean-name-1024-1025-bounds"
+        (and (equal p-1024 a1024) (equal p-1025 (cat a1021 "...")) (equal p-c0-1025 (cat a1020 "?..."))
+             (fx= (len p-341) 1023) (not (pt/ends-p p-341 "..."))))
+      (check "fit-label-overlong-e0-and-ed"
+        (and (equal fl-e0 (cat (bytes-byte 224) (bytes-byte 128) ".."))
+             (equal fl-ed (cat (bytes-byte 237) (bytes-byte 160) ".."))))
+      (check "fit-label-lead-cont-validation"
+        (and (equal fl-2b-nocont (cat (bytes-byte 195) "a.."))
+             (equal fl-3b-1cont (cat (bytes-byte 226) (bytes-byte 130) ".."))
+             (equal fl-3b-bad1 (cat (bytes-byte 226) "a.."))
+             (equal fl-c0-lead (cat (bytes-byte 192) (bytes-byte 128) ".."))
+             (equal fl-c1-lead (cat (bytes-byte 193) (bytes-byte 128) ".."))))
+      (check "fit-label-exact-k-kept"
+        (and (equal fl-exact-k (cat "abc" ea))
+             (equal fl-exact-3b (cat euro "abc"))
+             (equal fl-exact-4b (cat (pt/utf8-enc 128512) "abc"))
+             (equal fl-2euro (cat euro euro)))))))
+
 ;; Runs every group and reports the first failures, or the pass marker followed by the render digest.
 (def main () -> str
   (let ((fails (->> nil
@@ -718,5 +837,7 @@
                  test-review
                  test-r24
                  test-wasm-stack
-                 test-text-overflow)))
+                 test-text-overflow
+                 test-text-utf8-bounds
+                 test-text-utf8-cut-pins)))
     (if (null fails) (cat "PROF_TESTS_PASSED " (render-digest)) (cat "FAIL: " (string-join (reverse fails) ", ")))))
