@@ -238,6 +238,162 @@
       ((not (funcall fin? (f64-vec-ref (at cs-vy 1) 0))) 714)
       (t 0))))
 
+;; Verify underflow-safe circle/AABB collision, exact pow2 tangencies, unit normals, and extreme-scale SoA chase accuracy.
+(def- check-extreme-scale-collision-and-soa () -> i64
+  (let* ((sc 2.778448436856347e-163)
+         (inf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (h-ca-hit (gcol/circle-aabb-test 1.0e-200 0.0 2.0e-200 0.0 0.0 0.0 0.0))
+         (h-near (gcol/circle-aabb-test 9.88e-301 6.60e-301 7.51e-161 4.01e-301 5.57e-301 1.35e-301 6.34e-301))
+         (near-n2 (f64+ (f64* (gcol/circleaabbhit-nx h-near) (gcol/circleaabbhit-nx h-near))
+                        (f64* (gcol/circleaabbhit-ny h-near) (gcol/circleaabbhit-ny h-near))))
+         (h-345 (gcol/circle-aabb-test (f64* 3.0 sc) (f64* 4.0 sc) (f64* 5.0 sc) 0.0 0.0 0.0 0.0))
+         (h-51213 (gcol/circle-aabb-test (f64* 5.0 sc) (f64* 12.0 sc) (f64* 13.0 sc) 0.0 0.0 0.0 0.0))
+         (h-r0-in (gcol/circle-aabb-test 1.0 5.0 0.0 0.0 0.0 10.0 10.0))
+         (cm-big-ex (gsoa/soa-chase-move! (f64-vec-make 1 1.0e160) (f64-vec-make 1 0.0) 0.0 0.0 1.0e149 1.0 1))
+         (cm-tiny (gsoa/soa-chase-move! (f64-vec-make 1 1.0e-200) (f64-vec-make 1 0.0) 0.0 0.0 1.0e-201 1.0 1))
+         ((ex-inf !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 3 10.0) 0 inf) 1 ninf))
+         ((ey-inf !f64-vec) (f64-vec-make 3 0.0))
+         (cm-inf (gsoa/soa-chase-move! ex-inf ey-inf 0.0 0.0 2.0 1.0 3))
+         ((ex-pfx !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 16 10.0) 0 1.0e-4) 15 inf))
+         ((ey-pfx !f64-vec) (f64-vec-make 16 0.0))
+         (cm-pfx (gsoa/soa-chase-move! ex-pfx ey-pfx 0.0 0.0 1.0 1.0 15))
+         ((ex-pfx-small !f64-vec) (f64-vec-set (f64-vec-make 16 0.0) 0 1.0e160))
+         ((ey-pfx-small !f64-vec) (f64-vec-make 16 0.0))
+         (cm-pfx-small (gsoa/soa-chase-move! ex-pfx-small ey-pfx-small 0.0 0.0 1.0e149 1.0 1))
+         ((ex-near !f64-vec) (f64-vec-set (f64-vec-make 120 1.0e149) 0 1.0e-4))
+         ((ey-near !f64-vec) (f64-vec-make 120 0.0))
+         (cm-near (gsoa/soa-chase-move! ex-near ey-near 0.0 0.0 1.0 1.0 120))
+         (ch-zero (gsoa/soa-chase-hits! (f64-vec-make 1 0.0) (f64-vec-make 1 0.0) 0.0 0.0 1.0e-200 1))
+         (ch-in (gsoa/soa-chase-hits! (f64-vec-make 1 5.0e-201) (f64-vec-make 1 0.0) 0.0 0.0 1.0e-200 1))
+         (ch-out (gsoa/soa-chase-hits! (f64-vec-make 1 8.0e-201) (f64-vec-make 1 8.0e-201) 0.0 0.0 1.0e-200 1))
+         (ch-sub (gsoa/soa-chase-hits! (f64-vec-make 1 1.0e-323) (f64-vec-make 1 0.0) 0.0 0.0 2.0e-323 1)))
+    (cond
+      ;; Tiny and subnormal disjoint circles must not false-positive when d^2 and (r0+r1)^2 underflow
+      ((gcol/circle-circle-hit? 0.0 0.0 1.0e-201 1.0e-200 0.0 1.0e-201) 801)
+      ((gcol/circle-circle-hit? 0.0 0.0 1.05e-162 2.5e-162 0.0 1.05e-162) 802)
+      ((not (gcol/circle-circle-hit? 0.0 0.0 1.0e-200 1.0e-200 0.0 1.0e-200)) 803)
+      ;; Tiny and subnormal disjoint circle-AABB pairs must not false-positive; true hits keep unit normal
+      ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 1.0e-200 0.0 1.0e-201 0.0 0.0 0.0 0.0)) 804)
+      ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 2.5e-162 0.0 2.1e-162 0.0 0.0 0.0 0.0)) 805)
+      ((or (not (gcol/circleaabbhit-hit h-ca-hit))
+           (not (f64= (gcol/circleaabbhit-nx h-ca-hit) 1.0))
+           (not (f64= (gcol/circleaabbhit-ny h-ca-hit) 0.0))
+           (not (f64= (gcol/circleaabbhit-pen h-ca-hit) 0.0))) 806)
+      ;; Near-surface tiny-scale circle-AABB hit must return a unit normal (never (0, 0))
+      ((or (not (gcol/circleaabbhit-hit h-near))
+           (not (and (f64> near-n2 0.999999) (f64< near-n2 1.000001)))) 813)
+      ;; Exact 3-4-5 and 5-12-13 tangencies at scale 2^-540 must hit under pow2 rescaling
+      ((not (gcol/circle-circle-hit? 0.0 0.0 (f64* 2.0 sc) (f64* 3.0 sc) (f64* 4.0 sc) (f64* 3.0 sc))) 814)
+      ((not (gcol/circleaabbhit-hit h-345)) 815)
+      ((not (gcol/circle-circle-hit? 0.0 0.0 (f64* 6.0 sc) (f64* 5.0 sc) (f64* 12.0 sc) (f64* 7.0 sc))) 816)
+      ((not (gcol/circleaabbhit-hit h-51213)) 817)
+      ;; Zero-radius interior point-in-box must still resolve shallowest edge normal and penetration
+      ((or (not (gcol/circleaabbhit-hit h-r0-in))
+           (not (f64= (gcol/circleaabbhit-nx h-r0-in) -1.0))
+           (not (f64= (gcol/circleaabbhit-pen h-r0-in) 1.0))) 818)
+      ;; Large entity coords with small target coords must move instead of overflowing d^2 to +Inf
+      ((not (f64< (f64-vec-ref (at cm-big-ex 0) 0) 1.0e160)) 807)
+      ;; Tiny positive step and coords must move toward target instead of stalling under 1e-6 floor
+      ((not (f64< (f64-vec-ref (at cm-tiny 0) 0) 1.0e-200)) 808)
+      ;; Full-length batch with +/-Inf must preserve +/-Inf (0 Inf->NaN corruptions) while moving finite entities
+      ((or (not (f64= (f64-vec-ref (at cm-inf 0) 0) inf))
+           (not (f64= (f64-vec-ref (at cm-inf 0) 1) ninf))
+           (not (f64< (f64-vec-ref (at cm-inf 0) 2) 10.0))) 819)
+      ;; Partial-prefix n < len ignores tail Inf (fast path on [0, 15)) and preserves tail; tiny prefix hits safe path
+      ((or (not (f64> (f64-vec-ref (at cm-pfx 0) 0) -0.2))
+           (not (f64< (f64-vec-ref (at cm-pfx 0) 0) 0.0))
+           (not (f64< (f64-vec-ref (at cm-pfx 0) 14) 10.0))
+           (not (f64= (f64-vec-ref (at cm-pfx 0) 15) inf))) 820)
+      ((or (not (f64< (f64-vec-ref (at cm-pfx-small 0) 0) 1.0e160))
+           (not (f64= (f64-vec-ref (at cm-pfx-small 0) 1) 0.0))) 821)
+      ;; Near-1e149 batch whose dot sum exceeds 9.9e299 must deterministically take the fast path (< 1e150 scalar gate)
+      ((or (not (f64> (f64-vec-ref (at cm-near 0) 0) -0.2))
+           (not (f64< (f64-vec-ref (at cm-near 0) 0) 0.0))
+           (not (f64= (f64-vec-ref (at cm-near 0) 1) 1.0e149))) 822)
+      ;; Tiny and subnormal hit-r must detect direct/interior hits and reject exterior entities
+      ((not (fx= (at ch-zero 2) 1)) 809)
+      ((not (fx= (at ch-in 2) 1)) 810)
+      ((not (fx= (at ch-out 2) 0)) 811)
+      ((not (fx= (at ch-sub 2) 1)) 812)
+      (t 0))))
+
+;; Pin exact gate boundaries for SoA dot/scalar thresholds and circle-AABB tangency and underflow thresholds.
+(def- check-gate-boundary-pins () -> i64
+  (let* ((nan (f64/ 0.0 0.0))
+         ((ex-x150 !f64-vec) (f64-vec-set (f64-vec-make 2 1.0e150) 0 1.0e-4))
+         ((ey-x150 !f64-vec) (f64-vec-make 2 0.0))
+         (cm-x150 (gsoa/soa-chase-move! ex-x150 ey-x150 0.0 0.0 1.0 1.0 2))
+         ((ex-nx150 !f64-vec) (f64-vec-set (f64-vec-make 2 -1.0e150) 0 1.0e-4))
+         ((ey-nx150 !f64-vec) (f64-vec-make 2 0.0))
+         (cm-nx150 (gsoa/soa-chase-move! ex-nx150 ey-nx150 0.0 0.0 1.0 1.0 2))
+         ((ex-y150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 0 1.0e-4))
+         ((ey-y150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 1 1.0e150))
+         (cm-y150 (gsoa/soa-chase-move! ex-y150 ey-y150 0.0 0.0 1.0 1.0 2))
+         ((ex-ny150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 0 1.0e-4))
+         ((ey-ny150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 1 -1.0e150))
+         (cm-ny150 (gsoa/soa-chase-move! ex-ny150 ey-ny150 0.0 0.0 1.0 1.0 2))
+         ((ex-sub150 !f64-vec) (f64-vec-set (f64-vec-make 2 9.999999999999998e149) 0 1.0e-4))
+         ((ey-sub150 !f64-vec) (f64-vec-make 2 0.0))
+         (cm-sub150 (gsoa/soa-chase-move! ex-sub150 ey-sub150 0.0 0.0 1.0 1.0 2))
+         ((ex-nan !f64-vec) (f64-vec-set (f64-vec-make 2 nan) 0 1.0e-4))
+         ((ey-nan !f64-vec) (f64-vec-make 2 0.0))
+         (cm-nan (gsoa/soa-chase-move! ex-nan ey-nan 0.0 0.0 1.0 1.0 2))
+         (nan1 (f64-vec-ref (at cm-nan 0) 1))
+         ((ex-ynan !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 0 1.0e-4))
+         ((ey-ynan !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 1 nan))
+         (cm-ynan (gsoa/soa-chase-move! ex-ynan ey-ynan 0.0 0.0 1.0 1.0 2))
+         (ynan1 (f64-vec-ref (at cm-ynan 1) 1))
+         (h-tan (gcol/circle-aabb-test 13.0 14.0 5.0 0.0 0.0 10.0 10.0))
+         (dnx (gcore/ag-f64-abs (f64- (gcol/circleaabbhit-nx h-tan) 0.6)))
+         (dny (gcore/ag-f64-abs (f64- (gcol/circleaabbhit-ny h-tan) 0.8))))
+    (cond
+      ;; 823: entity x at exact +/-1.0e150 routes batch to safe path (unit step < -0.5)
+      ((or (not (f64< (f64-vec-ref (at cm-x150 0) 0) -0.5))
+           (not (f64< (f64-vec-ref (at cm-nx150 0) 0) -0.5))) 823)
+      ;; 824: entity y at exact +/-1.0e150 routes batch to safe path (unit step < -0.5)
+      ((or (not (f64< (f64-vec-ref (at cm-y150 0) 0) -0.5))
+           (not (f64< (f64-vec-ref (at cm-ny150 0) 0) -0.5))) 824)
+      ;; 825: 9.999999999999998e149 stays below 1e150 scalar gate (fast path) even though its square exceeds 9.9e299
+      ((or (not (f64> (f64-vec-ref (at cm-sub150 0) 0) -0.2))
+           (not (f64< (f64-vec-ref (at cm-sub150 0) 0) 0.0))) 825)
+      ;; 826: entity x or y = NaN routes batch to safe path (< -0.5) and preserves NaN
+      ((or (not (f64< (f64-vec-ref (at cm-nan 0) 0) -0.5))
+           (f64= nan1 nan1)
+           (not (f64< (f64-vec-ref (at cm-ynan 0) 0) -0.5))
+           (f64= ynan1 ynan1)) 826)
+      ;; 827: exact 3-4-5 circle-AABB tangency (d2 == r2) hits with unit normal (0.6, 0.8) within 1e-12
+      ((or (not (gcol/circleaabbhit-hit h-tan))
+           (not (f64< dnx 1.0e-12))
+           (not (f64< dny 1.0e-12))) 827)
+      ;; 828: disjoint circle with r^2 in [1e-310, 1e-300) must miss
+      ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 1.0e-153 0.0 3.0e-155 0.0 0.0 0.0 0.0)) 828)
+      ;; 829: disjoint circle with r^2 in [1e-300, 1e-290) must miss
+      ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 1.0e-146 0.0 3.0e-148 0.0 0.0 0.0 0.0)) 829)
+      (t 0))))
+
+;; Pin subnormal-squaring containment, circle-circle tangency/overflow miss, and tiny scaled chase-hit strictness.
+(def- check-underflow-miss-pins () -> i64
+  (let* ((tx 9.44237562045309e-156)
+         (ty 1.907783581318271e-155)
+         (tr 2.1286668989592615e-155)
+         (sc 2.8451311993408992e-160)
+         (h-tan (gsoa/soa-chase-hits! (f64-vec-make 1 (f64* 3.0 sc))
+                                      (f64-vec-make 1 (f64* 4.0 sc))
+                                      0.0 0.0 (f64* 5.0 sc) 1)))
+    (cond
+      ;; 830: tiny circle containing (0,0) with subnormal d^2 > r^2 must hit in circle-aabb-test
+      ((not (gcol/circleaabbhit-hit (gcol/circle-aabb-test tx ty tr 0.0 0.0 0.0 0.0))) 830)
+      ;; 831: same tiny containment must hit in circle-circle-hit?
+      ((not (gcol/circle-circle-hit? 0.0 0.0 0.0 tx ty tr)) 831)
+      ;; 832: exact 3-4-5 circle-circle tangency in normal range must hit
+      ((not (gcol/circle-circle-hit? 0.0 0.0 2.0 3.0 4.0 3.0)) 832)
+      ;; 833: overflowed radius sum with exact distance > r0+r1 must miss
+      ((gcol/circle-circle-hit? 0.0 0.0 0.9e308 1.414e308 1.414e308 0.9e308) 833)
+      ;; 834: exact tiny 3-4-5 chase-hit boundary uses strict < matching fast path (0 hits)
+      ((not (fx= (at h-tan 2) 0)) 834)
+      (t 0))))
+
 (def main () -> i64
   (let ((r1 (check-core-step)))
     (if (not (fx= r1 0)) r1
@@ -250,4 +406,10 @@
                   (let ((r5 (check-audio-and-net-guards)))
                     (if (not (fx= r5 0)) r5
                       (let ((r6 (check-hardening)))
-                        (if (not (fx= r6 0)) r6 (check-soa-hardening))))))))))))))
+                        (if (not (fx= r6 0)) r6
+                          (let ((r7 (check-soa-hardening)))
+                            (if (not (fx= r7 0)) r7
+                              (let ((r8 (check-extreme-scale-collision-and-soa)))
+                                (if (not (fx= r8 0)) r8
+                                  (let ((r9 (check-gate-boundary-pins)))
+                                    (if (not (fx= r9 0)) r9 (check-underflow-miss-pins))))))))))))))))))))
