@@ -1806,22 +1806,23 @@ def xa_air_opt_l_sr_binop(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
         ntag0 = map_put(tag0_m, d0, True)
         nfit = map_put(fit61_m, d0, True)
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, nci64, cb1_m, not_b1_m, def_m, nsubst, [nfit, alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
-    elif (((al_equal(opstr, "l.add") or
-                al_equal(opstr, "l.sub") or
-                al_equal(opstr, "l.or") or
-                al_equal(opstr, "l.xor")) and
-            (not (cb is None)) and
-            al_num_eq(tail(cb), 0)) or
-        ((al_equal(opstr, "l.shl") or al_equal(opstr, "l.sar") or al_equal(opstr, "l.shr")) and
-            (not (cb is None)) and
-            al_truthy(xa_air_l_fixnum_fits(tail(cb))) and
-            al_num_eq((tail(cb) & 63), 0)) or
-        (al_equal(opstr, "l.mul") and (not (cb is None)) and al_num_eq(tail(cb), 1)) or
-        (al_equal(opstr, "l.and") and (not (cb is None)) and al_num_eq(tail(cb), -1)) or
-        ((al_equal(opstr, "l.and") or al_equal(opstr, "l.or")) and
-            al_eq(xa_air_v_op_tag(a0), sym("var")) and
-            al_eq(xa_air_v_op_tag(a1), sym("var")) and
-            al_equal(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)))):
+    elif ((not al_truthy(xa_air_opt_r2_hoisted_var_p(d0))) and
+        (((al_equal(opstr, "l.add") or
+                    al_equal(opstr, "l.sub") or
+                    al_equal(opstr, "l.or") or
+                    al_equal(opstr, "l.xor")) and
+                (not (cb is None)) and
+                al_num_eq(tail(cb), 0)) or
+            ((al_equal(opstr, "l.shl") or al_equal(opstr, "l.sar") or al_equal(opstr, "l.shr")) and
+                (not (cb is None)) and
+                al_truthy(xa_air_l_fixnum_fits(tail(cb))) and
+                al_num_eq((tail(cb) & 63), 0)) or
+            (al_equal(opstr, "l.mul") and (not (cb is None)) and al_num_eq(tail(cb), 1)) or
+            (al_equal(opstr, "l.and") and (not (cb is None)) and al_num_eq(tail(cb), -1)) or
+            ((al_equal(opstr, "l.and") or al_equal(opstr, "l.or")) and
+                al_eq(xa_air_v_op_tag(a0), sym("var")) and
+                al_eq(xa_air_v_op_tag(a1), sym("var")) and
+                al_equal(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1))))):
         cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), [nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, True), True)
     elif (((al_equal(opstr, "l.add") or al_equal(opstr, "l.or") or al_equal(opstr, "l.xor")) and

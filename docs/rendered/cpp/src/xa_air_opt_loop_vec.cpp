@@ -3050,12 +3050,22 @@ inline std::string al_string_downcase(std::string s) {
           return xa_air_opt_lv_other_inv_p(hps, int64_t{0}, al_at_c<0>(iv), ok_idxs, lp, fx);
         }
       );
-      const auto e3 = [&]() -> AlVal {
+      const auto e3a = [&]() -> AlVal {
         if (al_truthy(oinv) &&
           (al_truthy(pwf_ok) || (al_truthy(inv_ok) && (xa_list_len(bids) == int64_t{2})))) {
           return xa_air_opt_lv_map_expr(al_nth(int64_t{5}, sargs), ety, kind, sc, lp, iv, fx);
         } else {
           return nullptr;
+        }
+      }();
+      const auto e3 = [&]() -> AlVal {
+        if (al_is_null(e3a) &&
+          al_equal(ety, "i8") &&
+          al_truthy(oinv) &&
+          (al_truthy(pwf_ok) || (al_truthy(inv_ok) && (xa_list_len(bids) == int64_t{2})))) {
+          return xa_air_opt_lv_match_u8_sel(al_nth(int64_t{5}, sargs), dstop, lp, iv, fx);
+        } else {
+          return e3a;
         }
       }();
       const auto expr = [&]() -> AlVal {
@@ -3451,6 +3461,12 @@ inline std::string al_string_downcase(std::string s) {
       xa_air_opt_lv_mmt_leaves(al_nth(int64_t{1}, expr), al_sym("vec"), nullptr),
       nullptr
     );
+  } else if (al_eq(al_head(expr), al_sym("u8-sat")) || al_eq(al_head(expr), al_sym("u8-rng"))) {
+    if (al_eq(al_nth(int64_t{1}, expr), al_sym("self"))) {
+      return nullptr;
+    } else {
+      return al_list(al_nth(int64_t{1}, expr));
+    }
   } else {
     const auto l0 = al_nth(int64_t{2}, expr);
     const auto l1 = al_nth(int64_t{3}, expr);
@@ -4174,6 +4190,8 @@ inline std::string al_string_downcase(std::string s) {
         ms,
         nullptr
       );
+    } else if (al_eq(al_head(expr), al_sym("u8-sat")) || al_eq(al_head(expr), al_sym("u8-rng"))) {
+      return xa_air_opt_lv_u8_sel_prep(expr, vty, conds, ms, fx);
     } else {
       return xa_air_opt_lv_map_prep_sc(ety, vty, expr, lp, fx, al_at_c<2>(dk), conds, ms);
     }
@@ -4549,6 +4567,8 @@ inline std::string al_string_downcase(std::string s) {
   const auto comp = [&]() -> AlVal {
     if (al_eq(al_head(expr), al_sym("fused"))) {
       return nullptr;
+    } else if (al_eq(al_head(expr), al_sym("u8-sat")) || al_eq(al_head(expr), al_sym("u8-rng"))) {
+      return xa_air_opt_lv_u8_sel_body(expr, mdst, msrcs, vsc, al_head(off), vty, al_tail(off), fx);
     } else if (al_eq(al_head(expr), al_sym("axpy"))) {
       const auto la = xa_air_opt_loop_emit(
         al_tail(off),

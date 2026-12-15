@@ -1820,6 +1820,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto blk = al_vec_ref(blocks, cur);
     const auto at = xa_air_blk_attrs(blk);
     if (al_truthy(xa_air_v_has_attr_p(at, "loop-header")) ||
+      al_truthy(xa_air_v_has_attr_p(at, "lv-bce-fh")) ||
       al_truthy(xa_air_v_has_attr_p(at, "handler")) ||
       al_has(inst_tgts, al_str(xa_air_blk_name(blk)))) {
       return nullptr;

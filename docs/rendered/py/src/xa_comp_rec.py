@@ -4328,7 +4328,16 @@ def xa_air_opt_l_fn_post_ro(fn, ro_fns):
         f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b))
         f5 = xa_air_opt_r1_load2_win_fn(f4)
         f6 = (f5 if al_eq(f5, f4) else xa_air_opt_r1_sink_br_fn(f5))
-        return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f6))
+        f7 = (
+            lambda fa:
+                (
+                    f6
+                    if (al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) or
+                        al_truthy(xa_air_v_has_attr_p(fa, "opt-size")))
+                    else xa_air_opt_l_hoist_imm64_fn(f6)
+                )
+        )(xa_air_fn_attrs(f6))
+        return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7))
 
 def xa_air_opt_l_fn_post(fn):
     return xa_air_opt_l_fn_post_ro(fn, None)

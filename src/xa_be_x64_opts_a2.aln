@@ -1026,7 +1026,7 @@
            (xa-be-x64-dup-back-edges (cdr xs) hdrs s1 cold-first cold1 (cons ins (if (or (fx= pa 191) (fx= pa 267)) (cdr acc) acc)) ref)))
         ((and (fx= op 0) (pairp (get seen (nth 1 ins))) (let ((k (car (get seen (nth 1 ins))))) (or (eq k 'b1) (eq k 'b1-32) (eq k 'b1-64)))
               (not (and (pairp acc) (or (fx= (car (car acc)) 51) (fx= (car (car acc)) 191) (fx= (car (car acc)) 267))))
-              (xa-be-x64-tight-b1-p (cdr xs) (cdr (get seen (nth 1 ins))) 64))
+              (xa-be-x64-tight-b1-p (cdr xs) (cdr (get seen (nth 1 ins))) 128))
          (let ((k (car (get seen (nth 1 ins)))))
            (xa-be-x64-dup-back-edges (cdr xs) hdrs seen cold-first cold1 (cons ins (cons (cond ((eq k 'b1-64) '(267)) ((eq k 'b1-32) '(191)) (t '(51))) acc)) ref)))
         ((and (fx= op 7) (not cold1) (eq (get seen (nth 1 ins)) t))

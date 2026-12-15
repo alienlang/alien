@@ -4469,7 +4469,12 @@ private func xaBeX64PpTryR2526(_ ins: Any?, _ op: Int64, _ r1: Any?, _ ltM: Any?
         let cc = nth(1, nth(2, r1))
         let ncc = (k1 == 0 ? cc : xaBeX64InvertCc(cc))
         return ([[141, d], [140, ncc, d], ci], cddr(r1).1)
-    } else if ((op == 5 || op == 6) && pairp(r1) && r1.0 == [51] && pairp(r1.1) && cadr(r1).0 == 0) {
+    } else if ((op == 5 || op == 6) &&
+        pairp(r1) &&
+        r1.0 == [51] &&
+        pairp(r1.1) &&
+        cadr(r1).0 == 0 &&
+        !(lposM != nil && (lposM.1.index(forKey: nth(1, cadr(r1))) != nil))) {
         return ([ins], r1.1)
     } else if (op == 22 &&
         nth(1, ins) == nth(2, ins) &&

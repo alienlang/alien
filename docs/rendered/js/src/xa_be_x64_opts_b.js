@@ -6012,13 +6012,16 @@ function xaBeX64PpRawLoop(xs, ltM, align32P, singleRetP, acc) {
       al_truthy((() => {
         const pop = head(head(acc));
         return (
-          al_bool((pop === 7n)) ||
-          (al_bool((pop === 8n)) || (al_bool((pop === 21n)) || al_bool((pop === 75n))))
+          al_bool((pop === 5n)) ||
+          (
+            al_bool((pop === 7n)) ||
+            (al_bool((pop === 8n)) || (al_bool((pop === 21n)) || al_bool((pop === 75n))))
+          )
         );
       })()) &&
       pairp(r1) &&
       (head(head(r1)) === 0n) &&
-      al_truthy(xaBeX64PpTightLoopP(nth(1n, head(r1)), tail(r1), 42n)))) {
+      al_truthy(xaBeX64PpTightLoopP(nth(1n, head(r1)), tail(r1), 48n)))) {
       return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, cons([191n], acc));
     } else if (((op === 3n) &&
       (nth(1n, ins) === 5n) &&

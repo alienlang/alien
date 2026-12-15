@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7518,6 +7518,298 @@ func xaAirOptLvMatchBeqSel(lp any, iv any, fx any, tblk any, tterm any) any {
 		} else {
 			return nil
 		}
+	}
+}
+
+// True when `op` is a `var` with destination type `"i64"`.
+// local
+func xaAirOptLvI64P(op any, fx any) any {
+	return alAnd(
+		xaAirOptLicmVarP(op),
+		func() any {
+			return alEqual(alStr(xaAirOptLicmTypeOf(nth(1, op), alVecRef(fx, 2))), "i64")
+		},
+	)
+}
+
+// Match unit-stride `(l.zext i64 (l.loadx i8 base i 1 11))` (or `i64` tagged `shl 3`), returning `'self` if `base == dstop` or `base`.
+// local
+func xaAirOptLvU8SelBase(a any, tagP any, dstop any, lp any, iv any, fx any) any {
+	z := func() any {
+		if (!alTruthy(tagP)) {
+			return a
+		} else if (alTruthy(xaAirOptLvI64P(a, fx)) &&
+			alEqual(xaAirOptLoopDefOp(a, fx), "l.shl") &&
+			alEqual(xaAirOptLoopImm(nth(1, xaAirOptLoopDefArgs(a, fx))), 3)) {
+			return nth(0, xaAirOptLoopDefArgs(a, fx))
+		} else {
+			return nil
+		}
+	}()
+	za := func() any { if (alTruthy(xaAirOptLvI64P(z, fx)) && alEqual(xaAirOptLoopDefOp(z, fx), "l.zext")) { return xaAirOptLoopDefArgs(z, fx) }; return nil }()
+	ld := func() any { if (pairp(za) && (xaListLen(za) == 2)) { return nth(1, za) }; return nil }()
+	la := func() any { if ((!(ld == nil)) && alEqual(xaAirOptLoopDefOp(ld, fx), "l.loadx")) { return xaAirOptLoopDefArgs(ld, fx) }; return nil }()
+	if ((xaListLen(la) == 5) &&
+		pairp(nth(0, la)) &&
+		alEq(alHead(nth(0, la)), alSym("imm-type")) &&
+		alEqual(alStr(nth(1, nth(0, la))), "i8") &&
+		alEqual(xaAirOptLoopImm(nth(4, la)), 11) &&
+		alTruthy(xaAirOptLvIdxOkP(nth(2, la), xaAirOptLoopImm(nth(3, la)), 1, iv, fx)) &&
+		alTruthy(xaAirOptLicmVarP(nth(1, la))) &&
+		alTruthy(xaAirOptLoopKindP(xaAirOptLicmFactsOf(nth(1, nth(1, la)), alVecRef(fx, 2)), "u8-vec"))) {
+		if alEqual(nth(1, la), dstop) {
+			return alSym("self")
+		} else if alTruthy(xaAirOptLoopInvP(nth(1, la), lp, fx)) {
+			return nth(1, la)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Extract signed constant offset `d` when `i64` `op` is `(l.add c (i d))`, `(l.add (i d) c)` or `(l.sub c (i -d))`, else nil.
+// local
+func xaAirOptLvU8Addk(op any, c any, tagP any, fx any) any {
+	dop := func() any { if alTruthy(xaAirOptLvI64P(op, fx)) { return xaAirOptLoopDefOp(op, fx) }; return "" }()
+	das := xaAirOptLoopDefArgs(op, fx)
+	if (!(xaListLen(das) == 2)) {
+		return nil
+	} else {
+		d0 := func() any {
+			if (alEqual(dop, "l.add") && alEqual(nth(0, das), c)) {
+				return xaAirOptLoopImm(nth(1, das))
+			} else if (alEqual(dop, "l.add") && alEqual(nth(1, das), c)) {
+				return xaAirOptLoopImm(nth(0, das))
+			} else if (alEqual(dop, "l.sub") && alEqual(nth(0, das), c) && numberp(xaAirOptLoopImm(nth(1, das)))) {
+				return (0 - xaAirOptLoopImm(nth(1, das)))
+			} else {
+				return nil
+			}
+		}()
+		if ((d0 == nil) || (!numberp(d0))) {
+			return nil
+		} else if (!alTruthy(tagP)) {
+			return d0
+		} else if (alMod(d0, 8) == 0) {
+			return alDiv(d0, 8)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Matches `u8-vec` saturating add `min(c + k, 255)` (`('u8-sat src k)`) or shifted-range add `(A <= c <= B) ? c + D : c`
+// (`('u8-rng src bias lim delta)`), supporting both `src != dst` and in-place `src == dst` (`'self`).
+func xaAirOptLvMatchU8Sel(val any, dstop any, lp any, iv any, fx any) any {
+	v1 := xaAirOptLvFollow1pred(val, lp, fx)
+	trP := alEqual(xaAirOptLoopDefOp(v1, fx), "l.trunc")
+	ta := func() any { if alTruthy(trP) { return nth(1, xaAirOptLoopDefArgs(v1, fx)) }; return nil }()
+	tagP := alAnd(
+		trP,
+		func() any {
+			return alAnd(
+				xaAirOptLvI64P(ta, fx),
+				func() any {
+					return (alEqual(xaAirOptLoopDefOp(ta, fx), "l.sar") &&
+						alEqual(nth(1, xaAirOptLoopDefArgs(ta, fx)), []any{alSym("imm-i"), 3}))
+				},
+			)
+		},
+	)
+	v0 := func() any {
+		if (!alTruthy(trP)) {
+			return nil
+		} else if alTruthy(tagP) {
+			return nth(0, xaAirOptLoopDefArgs(ta, fx))
+		} else {
+			return ta
+		}
+	}()
+	sa := func() any { if (alTruthy(xaAirOptLvI64P(v0, fx)) && alEqual(xaAirOptLoopDefOp(v0, fx), "l.select")) { return xaAirOptLoopDefArgs(v0, fx) }; return nil }()
+	if (!(xaListLen(sa) == 3)) {
+		return nil
+	} else {
+		cop := xaAirOptLoopDefOp(nth(0, sa), fx)
+		cas := xaAirOptLoopDefArgs(nth(0, sa), fx)
+		top := nth(1, sa)
+		fop := nth(2, sa)
+		k255 := func() any { if alTruthy(tagP) { return 2040 }; return 255 }()
+		if (!(xaListLen(cas) == 2)) {
+			return nil
+		} else {
+			a0 := nth(0, cas)
+			a1 := nth(1, cas)
+			i1 := xaAirOptLoopImm(a1)
+			i0 := xaAirOptLoopImm(a0)
+			cx := func() any {
+				if numberp(i1) {
+					return a0
+				} else if numberp(i0) {
+					return a1
+				} else {
+					return nil
+				}
+			}()
+			ck0 := func() any {
+				if numberp(i1) {
+					return i1
+				} else if numberp(i0) {
+					return i0
+				} else {
+					return nil
+				}
+			}()
+			ncop := func() any {
+				if numberp(i1) {
+					return cop
+				} else {
+					if alEqual(cop, "l.lt") {
+						return "l.gt"
+					} else if alEqual(cop, "l.gt") {
+						return "l.lt"
+					} else if alEqual(cop, "l.le") {
+						return "l.ge"
+					} else if alEqual(cop, "l.ge") {
+						return "l.le"
+					} else {
+						return ""
+					}
+				}
+			}()
+			ck := func() any { if ((ck0 == nil) || (!alTruthy(tagP))) { return ck0 }; return func() any { if (alMod(ck0, 8) == 0) { return alDiv(ck0, 8) }; return nil }() }()
+			if ((!(cx == nil)) &&
+				numberp(ck) &&
+				(((alEqual(ncop, "l.lt") || alEqual(ncop, "l.le")) && alEqual(xaAirOptLoopImm(fop), k255)) ||
+					((alEqual(ncop, "l.ge") || alEqual(ncop, "l.gt")) && alEqual(xaAirOptLoopImm(top), k255)))) {
+				dk := xaAirOptLvU8Addk(
+					func() any { if (alEqual(ncop, "l.lt") || alEqual(ncop, "l.le")) { return top }; return fop }(),
+					cx,
+					tagP,
+					fx,
+				)
+				thr := func() any { if (alEqual(ncop, "l.lt") || alEqual(ncop, "l.ge")) { return ck }; return (ck + 1) }()
+				base := func() any { if (numberp(dk) && (dk >= 1) && (dk <= 254) && (thr == (256 - dk))) { return xaAirOptLvU8SelBase(cx, tagP, dstop, lp, iv, fx) }; return nil }()
+				if (base == nil) {
+					return nil
+				} else {
+					return []any{alSym("u8-sat"), base, dk}
+				}
+			} else if ((!alTruthy(tagP)) &&
+				numberp(i1) &&
+				(alEqual(cop, "l.ule") || alEqual(cop, "l.ult")) &&
+				alTruthy(xaAirOptLvI64P(a0, fx)) &&
+				alEqual(xaAirOptLoopDefOp(a0, fx), "l.sub")) {
+				das := xaAirOptLoopDefArgs(a0, fx)
+				bx := func() any { if (xaListLen(das) == 2) { return nth(0, das) }; return nil }()
+				lo := func() any { if (xaListLen(das) == 2) { return xaAirOptLoopImm(nth(1, das)) }; return nil }()
+				w := func() any { if alEqual(cop, "l.ule") { return i1 }; return (i1 - 1) }()
+				dk := func() any { if ((!(bx == nil)) && numberp(lo) && alEqual(fop, bx)) { return xaAirOptLvU8Addk(top, bx, nil, fx) }; return nil }()
+				base := func() any {
+					if (numberp(dk) &&
+						(lo >= 0) &&
+						(lo <= 255) &&
+						(w >= 0) &&
+						(w <= 127) &&
+						((lo + w) <= 255) &&
+						((lo + dk) >= 0) &&
+						((lo + dk) <= 255) &&
+						(((lo + w) + dk) >= 0) &&
+						(((lo + w) + dk) <= 255)) {
+						return xaAirOptLvU8SelBase(bx, nil, dstop, lp, iv, fx)
+					} else {
+						return nil
+					}
+				}()
+				if (base == nil) {
+					return nil
+				} else {
+					return []any{alSym("u8-rng"), base, (alWrap((128 - lo)) & 255), (alWrap((w - 127)) & 255), (dk & 255)}
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Materialize and broadcast a list of byte constants `ks` at `(vec i8 16)` in the preheader: `(list vscs conds ms)`.
+func xaAirOptLvU8BcastKs(ks any, vty any, conds any, ms any, fx any, acc any) any {
+	if (ks == nil) {
+		return []any{reverse(acc), conds, ms}
+	} else {
+		kv := xaAirOptLoopEmit(
+			ms,
+			"lv_uk",
+			"i64",
+			"l.add",
+			[]any{[]any{alSym("imm-i"), alHead(ks)}, []any{alSym("imm-i"), 0}},
+			fx,
+		)
+		vb := xaAirOptLoopEmit(
+			alTail(kv),
+			"lv_uv",
+			vty,
+			"v.broadcast",
+			[]any{[]any{alSym("imm-type"), vty}, alHead(kv)},
+			fx,
+		)
+		return xaAirOptLvU8BcastKs(alTail(ks), vty, conds, alTail(vb), fx, alCons(alHead(vb), acc))
+	}
+}
+
+// Preheader broadcasts for `'u8-sat` and `'u8-rng` map expressions.
+func xaAirOptLvU8SelPrep(expr any, vty any, conds any, ms any, fx any) any {
+	return xaAirOptLvU8BcastKs(
+		func() any {
+			if alEq(alHead(expr), alSym("u8-sat")) {
+				k := nth(2, expr)
+				if (k == 1) {
+					return []any{1, 255}
+				} else {
+					return []any{k, 128, (alWrap((126 - k)) & 255)}
+				}
+			} else {
+				return []any{nth(2, expr), nth(3, expr), nth(4, expr)}
+			}
+		}(),
+		vty,
+		conds,
+		ms,
+		fx,
+		nil,
+	)
+}
+
+// Emit 16-byte SIMD body computation for `'u8-sat` or `'u8-rng`, returning `(list res-var nil nil ms)`.
+func xaAirOptLvU8SelBody(expr any, mdst any, msrcs any, vsc any, off any, vty any, ms any, fx any) any {
+	lbase := func() any { if alEq(nth(1, expr), alSym("self")) { return mdst }; return nth(0, msrcs) }()
+	ld := xaAirOptLoopEmit(
+		ms,
+		"lv_la",
+		vty,
+		"v.load",
+		[]any{[]any{alSym("imm-type"), vty}, lbase, off},
+		fx,
+	)
+	if (alEq(alHead(expr), alSym("u8-sat")) && (nth(2, expr) == 1)) {
+		eq := xaAirOptLoopEmit(alTail(ld), "lv_eq", vty, "v.cmpeq", []any{alHead(ld), nth(1, vsc)}, fx)
+		inc := xaAirOptLoopEmit(alTail(eq), "lv_in", vty, "v.add", []any{alHead(ld), nth(0, vsc)}, fx)
+		res := xaAirOptLoopEmit(alTail(inc), "lv_vr", vty, "v.or", []any{alHead(inc), alHead(eq)}, fx)
+		return []any{alHead(res), nil, nil, alTail(res)}
+	} else if alEq(alHead(expr), alSym("u8-sat")) {
+		sh := xaAirOptLoopEmit(alTail(ld), "lv_sh", vty, "v.add", []any{alHead(ld), nth(1, vsc)}, fx)
+		gt := xaAirOptLoopEmit(alTail(sh), "lv_gt", vty, "v.cmpgt", []any{alHead(sh), nth(2, vsc)}, fx)
+		inc := xaAirOptLoopEmit(alTail(gt), "lv_in", vty, "v.add", []any{alHead(ld), nth(0, vsc)}, fx)
+		res := xaAirOptLoopEmit(alTail(inc), "lv_vr", vty, "v.or", []any{alHead(inc), alHead(gt)}, fx)
+		return []any{alHead(res), nil, nil, alTail(res)}
+	} else {
+		sh := xaAirOptLoopEmit(alTail(ld), "lv_sh", vty, "v.add", []any{alHead(ld), nth(0, vsc)}, fx)
+		gt := xaAirOptLoopEmit(alTail(sh), "lv_gt", vty, "v.cmpgt", []any{nth(1, vsc), alHead(sh)}, fx)
+		an := xaAirOptLoopEmit(alTail(gt), "lv_an", vty, "v.and", []any{alHead(gt), nth(2, vsc)}, fx)
+		res := xaAirOptLoopEmit(alTail(an), "lv_vr", vty, "v.add", []any{alHead(ld), alHead(an)}, fx)
+		return []any{alHead(res), nil, nil, alTail(res)}
 	}
 }
 

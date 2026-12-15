@@ -1880,8 +1880,10 @@
             (ncc (if (fx= k1 0) cc (xa-be-x64-invert-cc cc))))
        (cons (list (list 141 d) (list 140 ncc d) ci) (cdr (cddr r1)))))
     ;; Drop fallthrough `op 51` (`.p2align 4` pure NOP alignment pseudo-op, `xa_ir_asm.aln:2684`) immediately after a
-    ;; conditional branch `(5|6 cc L)` before a label `(0 L2)` so fallthrough iterations never execute 1..15B of NOPs.
-    ((and (or (fx= op 5) (fx= op 6)) (pairp r1) (equal (car r1) '(51)) (pairp (cdr r1)) (fx= (car (cadr r1)) 0))
+    ;; conditional branch `(5|6 cc L)` before a non-loop label `(0 L2)` (keep it when `L2` is a backward-branch loop
+    ;; header in `lpos-m`, where the conditional branch is the one-shot loop-entry guard).
+    ((and (or (fx= op 5) (fx= op 6)) (pairp r1) (equal (car r1) '(51)) (pairp (cdr r1)) (fx= (car (cadr r1)) 0)
+          (not (and (not (null lpos-m)) (has (cdr lpos-m) (nth 1 (cadr r1))))))
      (cons (list ins) (cdr r1)))
     ((and (fx= op 22) (fx= (nth 1 ins) (nth 2 ins)) (pairp r1)
           (let ((nx (car r1)))

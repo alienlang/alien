@@ -1616,7 +1616,7 @@ def xa_be_x64_dup_back_edges(xs, hdrs, seen, cold_first, in_cold, acc, ref):
                 (al_num_eq(head(head(acc)), 51) or
                     al_num_eq(head(head(acc)), 191) or
                     al_num_eq(head(head(acc)), 267)))) and
-            al_truthy(xa_be_x64_tight_b1_p(tail(xs), tail(seen.get(nth(1, ins))), 64))):
+            al_truthy(xa_be_x64_tight_b1_p(tail(xs), tail(seen.get(nth(1, ins))), 128))):
             k = head(seen.get(nth(1, ins)))
             return xa_be_x64_dup_back_edges(tail(xs), hdrs, seen, cold_first, cold1, cons(
                 ins,

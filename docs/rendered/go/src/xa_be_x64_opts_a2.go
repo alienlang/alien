@@ -2149,7 +2149,7 @@ func xaBeX64DupBackEdges(xs any, hdrs any, seen any, coldFirst any, inCold any, 
 			}()) &&
 			(!(pairp(acc) &&
 				((alHead(alHead(acc)) == 51) || (alHead(alHead(acc)) == 191) || (alHead(alHead(acc)) == 267)))) &&
-			alTruthy(xaBeX64TightB1P(alTail(xs), alTail(alGet(seen, nth(1, ins))), 64))) {
+			alTruthy(xaBeX64TightB1P(alTail(xs), alTail(alGet(seen, nth(1, ins))), 128))) {
 			k := alHead(alGet(seen, nth(1, ins)))
 			return xaBeX64DupBackEdges(
 				alTail(xs),

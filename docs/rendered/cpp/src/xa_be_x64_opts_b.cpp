@@ -8338,11 +8338,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_is_pair(acc) &&
       al_truthy([&]() -> AlVal {
         const auto pop = al_head(al_head(acc));
-        return ((pop == int64_t{7}) || (pop == int64_t{8}) || (pop == int64_t{21}) || (pop == int64_t{75}));
+        return ((pop == int64_t{5}) ||
+          (pop == int64_t{7}) ||
+          (pop == int64_t{8}) ||
+          (pop == int64_t{21}) ||
+          (pop == int64_t{75}));
       }()) &&
       al_is_pair(r1) &&
       (al_head(al_head(r1)) == int64_t{0}) &&
-      al_truthy(xa_be_x64_pp_tight_loop_p(al_nth(int64_t{1}, al_head(r1)), al_tail(r1), int64_t{42}))) {
+      al_truthy(xa_be_x64_pp_tight_loop_p(al_nth(int64_t{1}, al_head(r1)), al_tail(r1), int64_t{48}))) {
       return xa_be_x64_pp_raw_loop(
         r1,
         lt_m,

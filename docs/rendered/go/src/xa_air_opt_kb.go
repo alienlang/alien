@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -925,9 +925,339 @@ func xaAirOptKbHconst(args any) any {
 	}
 }
 
+// Negate a comparison opcode for false-arm `l.select` range refinement.
+// local
+func xaAirOptKbNegCmp(op any) any {
+	if alEqual(op, "l.lt") {
+		return "l.ge"
+	} else if alEqual(op, "l.ge") {
+		return "l.lt"
+	} else if alEqual(op, "l.le") {
+		return "l.gt"
+	} else if alEqual(op, "l.gt") {
+		return "l.le"
+	} else if alEqual(op, "l.ult") {
+		return "l.uge"
+	} else if alEqual(op, "l.uge") {
+		return "l.ult"
+	} else if alEqual(op, "l.ule") {
+		return "l.ugt"
+	} else if alEqual(op, "l.ugt") {
+		return "l.ule"
+	} else if alEqual(op, "l.eq") {
+		return "l.ne"
+	} else if alEqual(op, "l.ne") {
+		return "l.eq"
+	} else {
+		return ""
+	}
+}
+
+// Flip a comparison opcode when normalizing `k op x` to `x op' k`.
+// local
+func xaAirOptKbFlipCmp(op any) any {
+	if alEqual(op, "l.lt") {
+		return "l.gt"
+	} else if alEqual(op, "l.gt") {
+		return "l.lt"
+	} else if alEqual(op, "l.le") {
+		return "l.ge"
+	} else if alEqual(op, "l.ge") {
+		return "l.le"
+	} else if alEqual(op, "l.ult") {
+		return "l.ugt"
+	} else if alEqual(op, "l.ugt") {
+		return "l.ult"
+	} else if alEqual(op, "l.ule") {
+		return "l.uge"
+	} else if alEqual(op, "l.uge") {
+		return "l.ule"
+	} else if alEqual(op, "l.eq") {
+		return "l.eq"
+	} else if alEqual(op, "l.ne") {
+		return "l.ne"
+	} else {
+		return ""
+	}
+}
+
+// Tighten signed interval `(lo . hi)` under `x op k` (unsigned ops tighten when both `lo >= 0` and `k >= 0`).
+// local
+func xaAirOptKbRefRng(op any, lo any, hi any, k any) any {
+	uok := ((lo >= 0) && (k >= 0))
+	lo1 := func() any {
+		if (alEqual(op, "l.ge") || (alTruthy(uok) && alEqual(op, "l.uge")) || alEqual(op, "l.eq")) {
+			if (k > lo) {
+				return k
+			} else {
+				return lo
+			}
+		} else if (alEqual(op, "l.gt") || (alTruthy(uok) && alEqual(op, "l.ugt"))) {
+			if ((k + 1) > lo) {
+				return (k + 1)
+			} else {
+				return lo
+			}
+		} else if (alEqual(op, "l.ne") && (lo == k)) {
+			return (lo + 1)
+		} else {
+			return lo
+		}
+	}()
+	hi1 := func() any {
+		if (alEqual(op, "l.le") || (alTruthy(uok) && alEqual(op, "l.ule")) || alEqual(op, "l.eq")) {
+			if (k < hi) {
+				return k
+			} else {
+				return hi
+			}
+		} else if (alEqual(op, "l.lt") || (alTruthy(uok) && alEqual(op, "l.ult"))) {
+			if ((k - 1) < hi) {
+				return (k - 1)
+			} else {
+				return hi
+			}
+		} else if (alEqual(op, "l.ne") && (hi == k)) {
+			return (hi - 1)
+		} else {
+			return hi
+		}
+	}()
+	return alCons(lo1, hi1)
+}
+
+// Build refined abstract value from original `x-av` and tightened interval `(lo . hi)`, or `'empty` when empty.
+// local
+func xaAirOptKbMkRef(xAv any, lo any, hi any) any {
+	if (lo > hi) {
+		return alSym("empty")
+	} else if (lo == hi) {
+		return xaAirOptKbK(lo)
+	} else {
+		return xaAirOptKbMk(nil, 0, xaAirOptKbM(xAv), lo, hi)
+	}
+}
+
+// Extract `(list x true-av false-av)` refining `x`'s known interval under comparison `cond-op`, else nil.
+// local
+func xaAirOptKbCondRef(condOp any, avM any, valtbl any, blocks any) any {
+	cd := func() any { if ((!(blocks == nil)) && alEq(xaAirVOpTag(condOp), alSym("var"))) { return xaAirOptKbDefOf(condOp, valtbl, blocks) }; return nil }()
+	if (cd == nil) {
+		return nil
+	} else {
+		cop := alHead(cd)
+		cas := xaAirInstArgs(alTail(cd))
+		if (!(xaListLen(cas) == 2)) {
+			return nil
+		} else {
+			a0 := nth(0, cas)
+			a1 := nth(1, cas)
+			v0 := alEq(xaAirVOpTag(a0), alSym("var"))
+			i1 := alEq(xaAirVOpTag(a1), alSym("imm-i"))
+			i0 := alEq(xaAirVOpTag(a0), alSym("imm-i"))
+			v1 := alEq(xaAirVOpTag(a1), alSym("var"))
+			x := func() any {
+				if (alTruthy(v0) && alTruthy(i1)) {
+					return xaAirVOpArg1(a0)
+				} else if (alTruthy(i0) && alTruthy(v1)) {
+					return xaAirVOpArg1(a1)
+				} else {
+					return nil
+				}
+			}()
+			k0 := func() any {
+				if (alTruthy(v0) && alTruthy(i1)) {
+					return xaAirVOpArg1(a1)
+				} else if (alTruthy(i0) && alTruthy(v1)) {
+					return xaAirVOpArg1(a0)
+				} else {
+					return nil
+				}
+			}()
+			k := func() any { if (numberp(k0) && (!f64p(k0))) { return xaAirOptKbWrap(k0) }; return nil }()
+			nop := func() any { if alTruthy(v0) { return cop }; return xaAirOptKbFlipCmp(cop) }()
+			x64 := ((!(x == nil)) && alEqual(alStr(xaAirVValType(x, valtbl)), "i64"))
+			xav := func() any { if alTruthy(x64) { return xaAirOptKbWord([]any{alSym("var"), x}, avM, valtbl) }; return nil }()
+			lo := func() any { if (xav == nil) { return nil }; return xaAirOptKbLo(xav) }()
+			hi := func() any { if (xav == nil) { return nil }; return xaAirOptKbHi(xav) }()
+			if (alTruthy(x64) &&
+				(!(k == nil)) &&
+				(alEqual(nop, "l.ule") ||
+					alEqual(nop, "l.ult") ||
+					alEqual(nop, "l.ugt") ||
+					alEqual(nop, "l.uge")) &&
+				(k >= 0) &&
+				(k < 4611686018427387904) &&
+				alTruthy(func() any {
+					dd := xaAirOptKbDefOf([]any{alSym("var"), x}, valtbl, blocks)
+					return alAnd(
+						pairp(dd),
+						func() any {
+							return alAnd(
+								alEqual(alHead(dd), "l.sub"),
+								func() any {
+									return func() any {
+										dds := xaAirInstDsts(alTail(dd))
+										das := xaAirInstArgs(alTail(dd))
+										return alAnd(
+											pairp(dds),
+											func() any {
+												return alAnd(
+													alEqual(alStr(xaAirVParamType(alHead(dds))), "i64"),
+													func() any {
+														return alAnd(
+															(xaListLen(das) == 2),
+															func() any {
+																return alAnd(
+																	alEq(xaAirVOpTag(nth(0, das)), alSym("var")),
+																	func() any {
+																		return alAnd(
+																			alEqual(alStr(xaAirVValType(xaAirVOpArg1(nth(0, das)), valtbl)), "i64"),
+																			func() any {
+																				return alAnd(
+																					alEq(xaAirVOpTag(nth(1, das)), alSym("imm-i")),
+																					func() any {
+																						return func() any {
+																							a0_2 := xaAirVOpArg1(nth(1, das))
+																							return alAnd(
+																								numberp(a0_2),
+																								func() any {
+																									return alAnd(
+																										(!f64p(a0_2)),
+																										func() any {
+																											return func() any {
+																												a := xaAirOptKbWrap(a0_2)
+																												return ((a >= -4611686018427387904) && (a <= 4611686018427387904))
+																											}()
+																										},
+																									)
+																								},
+																							)
+																						}()
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									}()
+								},
+							)
+						},
+					)
+				}())) {
+				das := xaAirInstArgs(alTail(xaAirOptKbDefOf([]any{alSym("var"), x}, valtbl, blocks)))
+				bx := xaAirVOpArg1(nth(0, das))
+				a := xaAirOptKbWrap(xaAirVOpArg1(nth(1, das)))
+				bav := xaAirOptKbWord([]any{alSym("var"), bx}, avM, valtbl)
+				blo := func() any { if (bav == nil) { return nil }; return xaAirOptKbLo(bav) }()
+				bhi := func() any { if (bav == nil) { return nil }; return xaAirOptKbHi(bav) }()
+				inT := (alEqual(nop, "l.ule") || alEqual(nop, "l.ult"))
+				hir := func() any { if (alEqual(nop, "l.ule") || alEqual(nop, "l.ugt")) { return (a + k) }; return ((a + k) - 1) }()
+				if ((blo == nil) || (bhi == nil) || (hir < a)) {
+					return nil
+				} else {
+					rav := xaAirOptKbMkRef(
+						bav,
+						func() any { if (a > blo) { return a }; return blo }(),
+						func() any { if (hir < bhi) { return hir }; return bhi }(),
+					)
+					if alTruthy(inT) {
+						return []any{bx, rav, bav}
+					} else {
+						return []any{bx, bav, rav}
+					}
+				}
+			} else if ((!alTruthy(x64)) ||
+				(k == nil) ||
+				(lo == nil) ||
+				(hi == nil) ||
+				alEqual(xaAirOptKbNegCmp(nop), "")) {
+				return nil
+			} else {
+				rt := xaAirOptKbRefRng(nop, lo, hi, k)
+				rf := xaAirOptKbRefRng(xaAirOptKbNegCmp(nop), lo, hi, k)
+				return []any{
+					x,
+					xaAirOptKbMkRef(xav, alHead(rt), alTail(rt)),
+					xaAirOptKbMkRef(xav, alHead(rf), alTail(rf)),
+				}
+			}
+		}
+	}
+}
+
+// Evaluate one `l.select` arm `arm-op` under refined `x -> x-ref`, looking through `l.add`/`l.sub` of imm and 1 nested `l.select`.
+// local
+func xaAirOptKbSelArm(armOp any, x any, xRef any, avM any, foldM any, valtbl any, blocks any, depth int64) any {
+	if alEq(xRef, alSym("empty")) {
+		return alSym("empty")
+	} else if (!(alEq(xaAirVOpTag(armOp), alSym("var")))) {
+		return xaAirOptKbWord(armOp, avM, valtbl)
+	} else if alEqual(xaAirVOpArg1(armOp), x) {
+		return xRef
+	} else {
+		yd := xaAirOptKbDefOf(armOp, valtbl, blocks)
+		aty := alStr(xaAirVValType(xaAirVOpArg1(armOp), valtbl))
+		if (yd == nil) {
+			return xaAirOptKbWord(armOp, avM, valtbl)
+		} else {
+			yop := alHead(yd)
+			yas := xaAirInstArgs(alTail(yd))
+			if (alEqual(aty, "i64") &&
+				(alEqual(yop, "l.add") || alEqual(yop, "l.sub")) &&
+				(xaListLen(yas) == 2) &&
+				((alEq(xaAirVOpTag(nth(0, yas)), alSym("var")) &&
+						alEqual(xaAirVOpArg1(nth(0, yas)), x) &&
+						alEq(xaAirVOpTag(nth(1, yas)), alSym("imm-i"))) ||
+					(alEqual(yop, "l.add") &&
+						alEq(xaAirVOpTag(nth(1, yas)), alSym("var")) &&
+						alEqual(xaAirVOpArg1(nth(1, yas)), x) &&
+						alEq(xaAirVOpTag(nth(0, yas)), alSym("imm-i"))))) {
+				return xaAirOptKbBinop(yop, nth(0, yas), nth(1, yas), alPut(avM, x, xRef))
+			} else if ((depth > 0) &&
+				(alEqual(aty, "i64") || alEqual(aty, "val")) &&
+				alEqual(yop, "l.select") &&
+				(xaListLen(yas) == 3)) {
+				return xaAirOptKbSelRefine(yas, alPut(avM, x, xRef), foldM, valtbl, blocks, alWrap((depth - 1)))
+			} else {
+				return xaAirOptKbWord(armOp, avM, valtbl)
+			}
+		}
+	}
+}
+
+// Condition-refined abstract transfer for `(l.select cond t-op f-op)`.
+// local
+func xaAirOptKbSelRefine(args any, avM any, foldM any, valtbl any, blocks any, depth int64) any {
+	cr := xaAirOptKbCondRef(alHead(args), avM, valtbl, blocks)
+	if (cr == nil) {
+		return xaAirOptKbJoin(
+			xaAirOptKbWord(nth(1, args), avM, valtbl),
+			xaAirOptKbWord(nth(2, args), avM, valtbl),
+		)
+	} else {
+		ta := xaAirOptKbSelArm(nth(1, args), nth(0, cr), nth(1, cr), avM, foldM, valtbl, blocks, depth)
+		fa := xaAirOptKbSelArm(nth(2, args), nth(0, cr), nth(2, cr), avM, foldM, valtbl, blocks, depth)
+		if alEq(ta, alSym("empty")) {
+			return fa
+		} else if alEq(fa, alSym("empty")) {
+			return ta
+		} else {
+			return xaAirOptKbJoin(ta, fa)
+		}
+	}
+}
+
 // Abstract value of the single destination of instruction op/args (nil when unknown): integer ops, the free
-// re-tags `l.val.bits` (same bits) and `l.fix.word` (bits AND -8), `h.refine`, `l.select` and constants.
-func xaAirOptKbXfer(opstr any, args any, avM any, foldM any, slenM any, valtbl any) any {
+// re-tags `l.val.bits` (same bits) and `l.fix.word` (bits AND -8), `h.refine`, condition-refined `l.select` and constants.
+func xaAirOptKbXferEx(opstr any, args any, avM any, foldM any, slenM any, valtbl any, blocks any) any {
 	if (pairp(args) && pairp(alTail(args)) && alTruthy(xaAirOptLBinOpP(opstr))) {
 		return xaAirOptKbBinop(opstr, alHead(args), nth(1, args), avM)
 	} else if alEqual(opstr, "l.val.bits") {
@@ -968,14 +1298,16 @@ func xaAirOptKbXfer(opstr any, args any, avM any, foldM any, slenM any, valtbl a
 		} else if alEq(cv, alSym("false")) {
 			return xaAirOptKbWord(nth(2, args), avM, valtbl)
 		} else {
-			return xaAirOptKbJoin(
-				xaAirOptKbWord(nth(1, args), avM, valtbl),
-				xaAirOptKbWord(nth(2, args), avM, valtbl),
-			)
+			return xaAirOptKbSelRefine(args, avM, foldM, valtbl, blocks, 1)
 		}
 	} else {
 		return nil
 	}
+}
+
+// 6-arg compatibility wrapper for `xa-air-opt-kb-xfer-ex` without cross-block `l.select` condition lookup.
+func xaAirOptKbXfer(opstr any, args any, avM any, foldM any, slenM any, valtbl any) any {
+	return xaAirOptKbXferEx(opstr, args, avM, foldM, slenM, valtbl, nil)
 }
 
 // Signed `a < b` (or-eq: `a <= b`) decided by the bounds: 'true, 'false or nil.
@@ -1226,7 +1558,7 @@ func xaAirOptKbCandP(ins any, opstr any, av any, avM any) any {
 
 // Walk step for an `l.*` instruction with one destination: a decided comparison enters fold-m, and an `i64` or
 // `val` result with a known abstract value enters av-m. Returns the new (av-m fold-m slen-m spec-m cand), or nil.
-func xaAirOptKbStepL(ins any, opstr any, valtbl any, avM any, foldM any, slenM any, specM any, cand any) any {
+func xaAirOptKbStepL(ins any, opstr any, blocks any, valtbl any, avM any, foldM any, slenM any, specM any, cand any) any {
 	dsts := xaAirInstDsts(ins)
 	args := xaAirInstArgs(ins)
 	if ((dsts == nil) || (!(alTail(dsts) == nil))) {
@@ -1253,7 +1585,7 @@ func xaAirOptKbStepL(ins any, opstr any, valtbl any, avM any, foldM any, slenM a
 			if alTruthy(xaAirOptR2HoistedVarP(dn)) {
 				return nil
 			} else {
-				av := xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
+				av := xaAirOptKbXferEx(opstr, args, avM, foldM, slenM, valtbl, blocks)
 				if (av == nil) {
 					return nil
 				} else {
@@ -1300,7 +1632,7 @@ func xaAirOptKbStepH(ins any, opstr any, blkidx any, valtbl any, avM any, foldM 
 
 // Abstract interpretation of insts[i..n), threading (av-m fold-m slen-m spec-m cand); cand records that some
 // rewrite may apply. Returns that list.
-func xaAirOptKbInsts(insts []any, i int64, n int64, blkidx any, valtbl any, avM any, foldM any, slenM any, specM any, cand any) any {
+func xaAirOptKbInsts(insts []any, i int64, n int64, blocks any, blkidx any, valtbl any, avM any, foldM any, slenM any, specM any, cand any) any {
 	if (i >= n) {
 		return []any{avM, foldM, slenM, specM, cand}
 	} else {
@@ -1310,22 +1642,35 @@ func xaAirOptKbInsts(insts []any, i int64, n int64, blkidx any, valtbl any, avM 
 		c0 := func() any { if (alLen(opstr) >= 4) { return alAt(opstr, 0) }; return 0 }()
 		r := func() any {
 			if (c0 == 108) {
-				return xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand)
+				return xaAirOptKbStepL(ins, opstr, blocks, valtbl, avM, foldM, slenM, specM, cand)
 			} else if (c0 == 104) {
 				return xaAirOptKbStepH(ins, opstr, blkidx, valtbl, avM, foldM, slenM, specM, cand)
 			} else if ((c0 == 99) && alEqual(opstr, "call.rt")) {
-				return xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand)
+				return xaAirOptKbStepL(ins, opstr, blocks, valtbl, avM, foldM, slenM, specM, cand)
 			} else {
 				return nil
 			}
 		}()
 		if (r == nil) {
-			return xaAirOptKbInsts(insts, alWrap((i + 1)), n, blkidx, valtbl, avM, foldM, slenM, specM, cand)
+			return xaAirOptKbInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				blocks,
+				blkidx,
+				valtbl,
+				avM,
+				foldM,
+				slenM,
+				specM,
+				cand,
+			)
 		} else {
 			return xaAirOptKbInsts(
 				insts,
 				alWrap((i + 1)),
 				n,
+				blocks,
 				blkidx,
 				valtbl,
 				alHead(r),
@@ -1635,7 +1980,7 @@ func xaAirOptKbWalk(rpo any, blocks any, blkidx any, rn any, valtbl any, avM any
 				}
 			}()
 			insts := xaAirBlkInsts(blk)
-			ir := xaAirOptKbInsts(insts, 0, alLen(insts), blkidx, valtbl, av1, foldM, slenM, specM, cand)
+			ir := xaAirOptKbInsts(insts, 0, alLen(insts), blocks, blkidx, valtbl, av1, foldM, slenM, specM, cand)
 			av2 := alHead(ir)
 			fold2 := nth(1, ir)
 			pend2 := xaAirOptKbEdges(xaAirBlkTerm(blk), xaAirOptRnGet(rn, b), rn, blkidx, av2, fold2, valtbl, pendM)
@@ -2208,8 +2553,26 @@ func xaAirOptKbCmpDecidedP(opstr any, insts []any, i int64, valtbl any, blocks a
 						av0 := func() any { if ((v == nil) || alTruthy(xaAirOptKbTagTestP(insts, i, v))) { return nil }; return xaAirOptKbNearAv(insts, i, v, valtbl, 6) }()
 						av := func() any { if ((!(av0 == nil)) || (v == nil)) { return av0 }; return xaAirOptKbDefAv(v, valtbl, blocks) }()
 						k := func() any { if (av == nil) { return nil }; return xaAirOptKbOpnd(func() any { if alTruthy(immB) { return b }; return a }(), map[any]any{}) }()
-						return ((!(av == nil)) &&
-							(!(func() any { if alTruthy(immB) { return xaAirOptKbCmp(opstr, av, k) }; return xaAirOptKbCmp(opstr, k, av) }() == nil)))
+						return alOr(
+							((!(av == nil)) &&
+								(!(func() any { if alTruthy(immB) { return xaAirOptKbCmp(opstr, av, k) }; return xaAirOptKbCmp(opstr, k, av) }() == nil))),
+							func() any {
+								return alAnd(
+									(!(v == nil)),
+									func() any {
+										return alAnd(
+											alEq(xaAirVOpTag(v), alSym("var")),
+											func() any {
+												return func() any {
+													sd := xaAirOptKbDefOf(v, valtbl, blocks)
+													return (pairp(sd) && alEqual(alHead(sd), "l.select"))
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
 					}()
 				},
 			)

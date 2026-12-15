@@ -5742,7 +5742,17 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 			q15 := xaAirOptR1SinkBrFn(q14)
 			q16 := func() any { if (alEq(q15, q6) && ((qm & 16) == 0)) { return q15 }; return xaAirOptR1Load2WinFn(q15) }()
 			q17 := func() any { if (alEq(q15, q14) && alEq(q16, q15)) { return q16 }; return xaAirOptR1SinkBrFn(q16) }()
-			q18 := xaAirOptR1SinkColdFn(q17)
+			q17b := func() any {
+				fa := xaAirFnAttrs(q17)
+				if ((!alTruthy(cyc)) ||
+					alTruthy(xaAirVHasAttrP(fa, "tgt-wasm")) ||
+					alTruthy(xaAirVHasAttrP(fa, "opt-size"))) {
+					return q17
+				} else {
+					return xaAirOptLHoistImm64Fn(q17)
+				}
+			}()
+			q18 := xaAirOptR1SinkColdFn(q17b)
 			if (xaAirWproofCallsOf(q18) == nil) {
 				return q18
 			} else {
