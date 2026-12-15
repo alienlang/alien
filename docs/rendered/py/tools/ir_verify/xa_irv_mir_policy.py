@@ -1705,6 +1705,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_sys_fd_read_bytes") or
             al_equal(nm, "rt_b_slice_ref") or
             al_equal(nm, "rt_b_slice_eq") or
+            al_equal(nm, "rt_b_str_eq") or
             al_equal(nm, "rt_b_secret_slot_aes128_ecb") or
             al_equal(nm, "rt_b_secret_slot_ct_eq") or
             al_equal(nm, "rt_b_secret_slot_concat") or
@@ -2583,7 +2584,8 @@ def xav_amir_rt_val_arg_n(tgt: str) -> int:
             elif (al_equal(tgt, "rt_b_string_ref") or
                 al_equal(tgt, "rt_b_string_join") or
                 al_equal(tgt, "rt_b_slice_ref") or
-                al_equal(tgt, "rt_b_slice_eq")):
+                al_equal(tgt, "rt_b_slice_eq") or
+                al_equal(tgt, "rt_b_str_eq")):
                 return 2
             elif (al_equal(tgt, "rt_b_substring") or
                 al_equal(tgt, "rt_b_string_eq_at") or

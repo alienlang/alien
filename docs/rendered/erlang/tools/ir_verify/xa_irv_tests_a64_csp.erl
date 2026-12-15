@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -307,6 +307,37 @@ xav_a64_csp_pos_cases() ->
                 [movz, 16, 7, 0],
                 ['v-dup-gpr', d2, 31, 16],
                 ['stp-q-off', 31, 31, 29, -3],
+                [bl, "rt_b_cons"],
+                ['ldur-x', 19, 29, -16],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]
+        )
+    ],
+    [
+        "a64-csp-pos-rt-b-str-eq",
+        true,
+        xav_a64_csp_t_dump(
+            "xfn_streq_a64",
+            3,
+            [
+                [lbl, "xfn_streq_a64"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['sub-i', 31, 31, 48],
+                [movz, 16, 3, 0],
+                ['stp-off', 19, 16, 29, -2],
+                [movz, 16, 7, 0],
+                ['stp-off', 16, 16, 29, -4],
+                [movz, 0, 7, 0],
+                [bl, "rt_b_str"],
+                [movz, 0, 7, 0],
+                [movz, 1, 7, 0],
+                [bl, "rt_b_str_eq"],
+                ['stur-x', 0, 29, -24],
+                [movz, 0, 7, 0],
+                [movz, 1, 7, 0],
                 [bl, "rt_b_cons"],
                 ['ldur-x', 19, 29, -16],
                 ['mov-rr', 31, 29],
@@ -5175,6 +5206,93 @@ xav_a64_csp_pos_movw_cases() ->
         ]
     ].
 
+%% Negative A-CSP/GC fixtures for Wave S1 `rt_b_str_eq`: enforces arity 2 (rejects dead `x1` and frame-pointer `x0`)
+%% and treats `rt_b_str_eq` fail-closed as a GC safepoint (rejects an uninitialized GC-root slot).
+% local
+% -spec xav_a64_csp_neg_str_eq_cases() -> list().
+xav_a64_csp_neg_str_eq_cases() ->
+    [
+        [
+            "a64-csp-neg-rt-b-str-eq-clob-x1",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_streq_a64n1",
+                3,
+                [
+                    [lbl, "xfn_streq_a64n1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    [movz, 16, 3, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stp-off', 16, 16, 29, -4],
+                    [movz, 0, 7, 0],
+                    [bl, "rt_b_str"],
+                    [movz, 0, 7, 0],
+                    [bl, "rt_b_str_eq"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "call-clobbered dead register passed in x1 to rt_b_str_eq"
+        ],
+        [
+            "a64-csp-neg-rt-b-str-eq-fp-x0",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_streq_a64n2",
+                3,
+                [
+                    [lbl, "xfn_streq_a64n2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    [movz, 16, 3, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stp-off', 16, 16, 29, -4],
+                    ['mov-rr', 0, 29],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_str_eq"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "frame/stack/TC pointer passed in x0 to rt_b_str_eq"
+        ],
+        [
+            "a64-csp-neg-rt-b-str-eq-uninit-gc-root",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_streq_a64n3",
+                3,
+                [
+                    [lbl, "xfn_streq_a64n3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    [movz, 16, 3, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -32],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_str_eq"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-24]"
+        ]
+    ].
+
 %% Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
 % local
 % -spec xav_a64_csp_neg_movw_cases() -> list().
@@ -5679,7 +5797,7 @@ xav_a64_neg_wrap_cases() ->
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases())))))))))))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_csp_neg_str_eq_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases()))))))))))))))).
 
 %% `xs` without its first `k` elements.
 % local

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 52 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5664,6 +5664,50 @@ func xavAirMirPosNilm() []any {
 	}
 }
 
+// Positive MIR fixture for Wave S1 `rt_b_str_eq`: 2-arg helper accepts call-clobbered `rdx` and returns a tagged `(val)`.
+func xavAirMirPosStrEq() []any {
+	return []any{
+		alCons("air-mir-pos-rt-b-str-eq-arity2-clob-rdx", []any{
+			alSym("xa-air-mir-dump"),
+			"pos",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_streq_pos_1",
+					2,
+					64,
+					true,
+					[]any{
+						[]any{0, "xfn_streq_pos_1"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 2},
+						[]any{18, 3},
+						[]any{20, 7},
+						[]any{12, 4, 64},
+						[]any{4, 7, 7},
+						[]any{9, "rt_b_str"},
+						[]any{15, 7, "xstr_1"},
+						[]any{11, 7, 2},
+						[]any{15, 6, "xstr_2"},
+						[]any{11, 6, 2},
+						[]any{9, "rt_b_str_eq"},
+						[]any{3, 5, -24, 0},
+						[]any{4, 7, 7},
+						[]any{4, 6, 7},
+						[]any{9, "rt_b_cons"},
+						[]any{2, 3, 5, -16},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+			},
+		}),
+	}
+}
+
 // Negative MIR fixtures pinning MUST (`fxand`) join soundness for `nilm`/`nilsm` and rejecting constant-7 header loads.
 func xavAirNegNilmCases() []any {
 	return []any{
@@ -5751,6 +5795,84 @@ func xavAirNegNilmExpected() XaiStrPairList {
 		alCons("air-mir-neg-nilm-merge-param-and-7", "xfn_nilm_neg_1@14: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-nilm-slot-merge-param-and-7", "xfn_nilm_neg_2@16: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-nilm-const7-hdr-launder", "xfn_nilm_neg_3@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+	}
+}
+
+// Negative MIR fixtures for Wave S1 `rt_b_str_eq`: rejects forged raw `rdi`/`rsi` (`xav-amir-rt-val-arg-n` == 2)
+// and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
+func xavAirNegStrEqCases() []any {
+	return []any{
+		xavAmirNeg(
+			"air-mir-neg-rt-b-str-eq-raw-arg2",
+			"xfn_streq_neg_1",
+			2,
+			true,
+			[]any{0, "xfn_streq_neg_1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 7, 7},
+			[]any{4, 6, 2},
+			[]any{9, "rt_b_str_eq"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-rt-b-str-eq-raw-arg1",
+			"xfn_streq_neg_2",
+			2,
+			true,
+			[]any{0, "xfn_streq_neg_2"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 7, 2},
+			[]any{4, 6, 7},
+			[]any{9, "rt_b_str_eq"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-rt-b-str-eq-raw-gc-root",
+			"xfn_streq_neg_3",
+			2,
+			true,
+			[]any{0, "xfn_streq_neg_3"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 2},
+			[]any{3, 5, -24, 0},
+			[]any{4, 7, 7},
+			[]any{4, 6, 7},
+			[]any{9, "rt_b_str_eq"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+	}
+}
+
+// Expected rejection reasons for `xav-air-neg-str-eq-cases`.
+func xavAirNegStrEqExpected() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"),
+		alCons("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"),
+		alCons("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq"),
 	}
 }
 

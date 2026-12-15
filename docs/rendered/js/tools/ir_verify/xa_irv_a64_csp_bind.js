@@ -1740,6 +1740,7 @@ function xavA64CspRtValRetP(sym_2) {
       "rt_b_slicep",
       "rt_b_spawn",
       "rt_b_str",
+      "rt_b_str_eq",
       "rt_b_strbuf_clear",
       "rt_b_strbuf_len",
       "rt_b_strbuf_new",

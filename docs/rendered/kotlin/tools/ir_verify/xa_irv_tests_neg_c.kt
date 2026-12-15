@@ -6371,7 +6371,8 @@ fun xavAirNegativeTests(): Any? {
             xavAirNegVpackCases(),
             xavAirNegCloFpxCases(),
             xavAirNegLeafCases(),
-            xavAirNegNilmCases()
+            xavAirNegNilmCases(),
+            xavAirNegStrEqCases()
         ),
         null
     )
