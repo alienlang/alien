@@ -437,18 +437,20 @@
         (hermite-loop ya fa yb fb h00 h10 h01 h11 (f64-vec-set out i a3) (fx+ i 1) n))))
 
   ;; Cubic Hermite interpolant at t between (ta, ya, fa) and (tb, yb, fb): third-order dense output.
-  ;; Uses the zero-alloc scalar loop for n < 4 and AVX2/FMA3 f64-vec-axpy for n >= 4 (100% bit-exact; empty vec on mismatch).
+  ;; Uses the zero-alloc scalar loop for n < 4 and AVX2/FMA3 f64-vec-axpy for n >= 4 (empty vec on mismatch; copies ya when ta == tb).
   (def hermite-eval ((tq f64) (ta f64) (ya f64-vec) (fa f64-vec) (tb f64) (yb f64-vec) (fb f64-vec)) -> f64-vec
     (let ((n (f64-vec-len ya)))
       (if (not (and (fx= (f64-vec-len fa) n) (fx= (f64-vec-len yb) n) (fx= (f64-vec-len fb) n)))
         (f64-vec-make 0 0.0)
-        (let* ((h (f64- tb ta))
-               (s (f64/ (f64- tq ta) h))
-               (s1 (f64- 1.0 s))
-               (h00 (f64* (f64+ 1.0 (f64* 2.0 s)) (f64* s1 s1)))
-               (h10 (f64* (f64* s (f64* s1 s1)) h))
-               (h01 (f64* (f64* s s) (f64- 3.0 (f64* 2.0 s))))
-               (h11 (f64* (f64* (f64* s s) (f64- s 1.0)) h)))
-          (if (fx< n 4)
-            (hermite-loop ya fa yb fb h00 h10 h01 h11 (f64-vec-make n 0.0) 0 n)
-            (f64-vec-axpy h11 fb (f64-vec-axpy h01 yb (f64-vec-axpy h10 fa (f64-vec-scale ya h00))))))))))
+        (let ((h (f64- tb ta)))
+          (if (and (f64= h 0.0) (f64= tq tq))
+            (f64-vec-scale ya 1.0)
+            (let* ((s (f64/ (f64- tq ta) h))
+                   (s1 (f64- 1.0 s))
+                   (h00 (f64* (f64+ 1.0 (f64* 2.0 s)) (f64* s1 s1)))
+                   (h10 (f64* (f64* s (f64* s1 s1)) h))
+                   (h01 (f64* (f64* s s) (f64- 3.0 (f64* 2.0 s))))
+                   (h11 (f64* (f64* (f64* s s) (f64- s 1.0)) h)))
+              (if (fx< n 4)
+                (hermite-loop ya fa yb fb h00 h10 h01 h11 (f64-vec-make n 0.0) 0 n)
+                (f64-vec-axpy h11 fb (f64-vec-axpy h01 yb (f64-vec-axpy h10 fa (f64-vec-scale ya h00))))))))))))
