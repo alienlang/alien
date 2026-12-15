@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 78 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 79 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -770,6 +770,37 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
           sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{31}, int64_t{16}),
           sexp(al_sym("stp-q-off"), int64_t{31}, int64_t{31}, int64_t{29}, int64_t{-3}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+    al_list(
+      "a64-csp-pos-rt-b-str-eq",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_streq_a64",
+        int64_t{3},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_streq_a64"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{48}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_str"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_str_eq"),
+          sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
           sexp(al_sym("bl"), "rt_b_cons"),
           sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
           sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
@@ -6776,6 +6807,93 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
+/// Negative A-CSP/GC fixtures for Wave S1 `rt_b_str_eq`: enforces arity 2 (rejects dead `x1` and frame-pointer `x0`)
+/// and treats `rt_b_str_eq` fail-closed as a GC safepoint (rejects an uninitialized GC-root slot).
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neg_str_eq_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-csp-neg-rt-b-str-eq-clob-x1",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_streq_a64n1",
+        int64_t{3},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_streq_a64n1"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{48}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_str"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_str_eq"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "call-clobbered dead register passed in x1 to rt_b_str_eq"
+    ),
+    al_list(
+      "a64-csp-neg-rt-b-str-eq-fp-x0",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_streq_a64n2",
+        int64_t{3},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_streq_a64n2"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{48}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4}),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{29}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_str_eq"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "frame/stack/TC pointer passed in x0 to rt_b_str_eq"
+    ),
+    al_list(
+      "a64-csp-neg-rt-b-str-eq-uninit-gc-root",
+      true,
+      xav_a64_csp_t_dump(
+        "xfn_streq_a64n3",
+        int64_t{3},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_streq_a64n3"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{48}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-32}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_b_str_eq"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-24]"
+    ),
+  };
+}
+
 /// Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_neg_movw_cases() {
@@ -7325,7 +7443,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_csp_cases() {
-  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), al_append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases()))))))))))))));
+  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), al_append(xav_a64_csp_neg_str_eq_cases(), al_append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())))))))))))))));
 }
 
 /// `xs` without its first `k` elements.

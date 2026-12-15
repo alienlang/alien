@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 52 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1606,6 +1606,52 @@ def xav_air_mir_pos_nilm() -> list[Any]:
         )
     ]
 
+# Positive MIR fixture for Wave S1 `rt_b_str_eq`: 2-arg helper accepts call-clobbered `rdx` and returns a tagged `(val)`.
+def xav_air_mir_pos_str_eq() -> list[Any]:
+    return [
+        cons(
+            "air-mir-pos-rt-b-str-eq-arity2-clob-rdx",
+            [
+                sym("xa-air-mir-dump"),
+                "pos",
+                None,
+                None,
+                [
+                    [
+                        "xfn_streq_pos_1",
+                        2,
+                        64,
+                        True,
+                        [
+                            [0, "xfn_streq_pos_1"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 2],
+                            [18, 3],
+                            [20, 7],
+                            [12, 4, 64],
+                            [4, 7, 7],
+                            [9, "rt_b_str"],
+                            [15, 7, "xstr_1"],
+                            [11, 7, 2],
+                            [15, 6, "xstr_2"],
+                            [11, 6, 2],
+                            [9, "rt_b_str_eq"],
+                            [3, 5, -24, 0],
+                            [4, 7, 7],
+                            [4, 6, 7],
+                            [9, "rt_b_cons"],
+                            [2, 3, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]
+            ]
+        )
+    ]
+
 # Negative MIR fixtures pinning MUST (`fxand`) join soundness for `nilm`/`nilsm` and rejecting constant-7 header loads.
 def xav_air_neg_nilm_cases() -> list[Any]:
     return [
@@ -1628,6 +1674,32 @@ def xav_air_neg_nilm_expected() -> XaiStrPairList:
         cons(
             "air-mir-neg-nilm-const7-hdr-launder",
             "xfn_nilm_neg_3@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        )
+    ]
+
+# Negative MIR fixtures for Wave S1 `rt_b_str_eq`: rejects forged raw `rdi`/`rsi` (`xav-amir-rt-val-arg-n` == 2)
+# and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
+def xav_air_neg_str_eq_cases() -> list[Any]:
+    return [
+        xav_amir_neg("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1", 2, True, [0, "xfn_streq_neg_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 7, 7], [4, 6, 2], [9, "rt_b_str_eq"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2", 2, True, [0, "xfn_streq_neg_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 7, 2], [4, 6, 7], [9, "rt_b_str_eq"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3", 2, True, [0, "xfn_streq_neg_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 2], [3, 5, -24, 0], [4, 7, 7], [4, 6, 7], [9, "rt_b_str_eq"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+    ]
+
+# Expected rejection reasons for `xav-air-neg-str-eq-cases`.
+def xav_air_neg_str_eq_expected() -> XaiStrPairList:
+    return [
+        cons(
+            "air-mir-neg-rt-b-str-eq-raw-arg2",
+            "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"
+        ),
+        cons(
+            "air-mir-neg-rt-b-str-eq-raw-arg1",
+            "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"
+        ),
+        cons(
+            "air-mir-neg-rt-b-str-eq-raw-gc-root",
+            "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq"
         )
     ]
 
