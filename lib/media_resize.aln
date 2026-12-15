@@ -72,6 +72,23 @@
     (fx/ (fx* b dst-h) bands))
 
   ;; Allocation-free band walk debiting 8 work units per band and tail-calling finalize on completion.
+  ;; Counts exact horizontal source rows processed across 24-row streamed strips inside band [y0, y1).
+  (def- stream-band-src-rows-go ((mode ResizeMode) (src-h i64) (dst-h i64) (y i64) (y1 i64) (acc i64)) -> i64
+    (if (fx>= y y1)
+      acc
+      (let* ((ye (let ((e (fx+ y 24))) (if (fx< e y1) e y1)))
+             (ss (resize-band-sy0 mode src-h dst-h y))
+             (se (resize-band-sy1 mode src-h dst-h ye)))
+        (stream-band-src-rows-go mode src-h dst-h ye y1 (fx+ acc (fx- se ss))))))
+
+  ;; Returns exact horizontal source-row count processed by resize-separable! for band [y0, y1).
+  (def- band-effective-sh ((mode ResizeMode) (src-w i64) (src-h i64) (dst-w i64) (dst-h i64)
+                            (ch i64) (y0 i64) (y1 i64) (sh i64)) -> i64
+    (let ((bytes (mf/sat-bytes-mul 4 (mf/sat-bytes-mul sh (mf/sat-bytes-mul dst-w ch)))))
+      (if (and (fx> bytes 1048576) (fx> (fx- y1 y0) 24) (fx<= (axis-taps mode src-w dst-w) 65536))
+        (stream-band-src-rows-go mode src-h dst-h y0 y1 0)
+        sh)))
+
   (def- walk-bands-admit ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64) (nbytes i64)
                           (mode ResizeMode) (bands i64) (par? bool) (tx i64) (ty i64) (nx-taps i64) (ny-taps i64)
                           (plim mf/PipelineLimits) (b i64) (max-sh i64) (tot-sh i64) (rem i64)) -> (res/Result ResizeBudget str)
@@ -85,9 +102,10 @@
               (sy0 (resize-band-sy0 mode src-h dst-h y0))
               (sy1 (resize-band-sy1 mode src-h dst-h y1))
               (sh (fx- sy1 sy0))
+              (eff-sh (band-effective-sh mode src-w src-h dst-w dst-h ch y0 y1 sh))
               (nmax (if (fx> sh max-sh) sh max-sh)))
          (walk-bands-admit src-w src-h dst-w dst-h ch nbytes mode bands par? tx ty nx-taps ny-taps
-                           plim (fx+ b 1) nmax (fx+ tot-sh sh) (fx- rem 8))))))
+                           plim (fx+ b 1) nmax (fx+ tot-sh eff-sh) (fx- rem 8))))))
 
   ;; Finalizes ResizeBudget with zero intermediate allocation on rejection.
   (def- finalize-resize-admit ((dst-w i64) (dst-h i64) (ch i64) (nbytes i64) (bands i64) (par? bool)
