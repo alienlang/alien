@@ -1,0 +1,629 @@
+;;; lib/ml/spec_fast.aln -- Fast CPU speculative decoding helpers (batched draft via PLAN_DECODE_GREEDY
+;;; and fused persistent-pool FP32 Llama verification via CPU_LLAMA_VERIFY_F32).
+
+(module ml.spec_fast
+  (import str :as s)
+  (import common_util :as _cu)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.runtime :as rt)
+  (import ml.quant :as qnt)
+  (import ml.infer_model :as mdl)
+  (import ml.static_plan :as sp)
+  (export SpecVerifyHandle make-specverifyhandle specverifyhandle-p
+          spec-verify-init! spec-verify-free! spec-verify-run!
+          spec-propose-batch! spec-propose-feed! spec-blocks-safe-p spec-pre-reserve-eligible-p
+          spec-bounds-ok-p spec-fast-eligible-p spec-run-in-daemon! spec-run-in-daemon-checked!
+          spec-target-only-run!
+          drop-i64 take-i64 last-i64 i64-list-to-set iota-list add-owned-handles any-handle-in-set-p)
+
+  ;; Daemon-resident handles for fused CPU_LLAMA_VERIFY_F32 over one FP32 target snapshot.
+  (struct SpecVerifyHandle (desc-h i64) (kv-h i64) (width i64) (bs i64) (n-pos i64))
+
+  ;; Returns t iff none of the standard Llama projection bias keys exist in fp-handles for layer li.
+  (def- layer-bias-free-p ((fp (map str i64)) (li i64)) -> bool
+    (let ((lp (cat "model.layers." (str li))))
+      (and (fx= (map-get-or fp (cat lp ".self_attn.q_proj.bias") 0) 0)
+           (fx= (map-get-or fp (cat lp ".self_attn.k_proj.bias") 0) 0)
+           (fx= (map-get-or fp (cat lp ".self_attn.v_proj.bias") 0) 0)
+           (fx= (map-get-or fp (cat lp ".self_attn.o_proj.bias") 0) 0)
+           (fx= (map-get-or fp (cat lp ".mlp.gate_proj.bias") 0) 0)
+           (fx= (map-get-or fp (cat lp ".mlp.up_proj.bias") 0) 0)
+           (fx= (map-get-or fp (cat lp ".mlp.down_proj.bias") 0) 0))))
+
+  ;; Appends the 9 required FP32 weight handles of layers [li..nl) onto acc (in reverse), or nil if invalid.
+  (def- collect-layer-hs ((fp (map str i64)) (li i64) (nl i64) (acc (list i64))) -> (? (list i64))
+    (cond
+      ((fx>= li nl) (reverse acc))
+      ((not (layer-bias-free-p fp li)) nil)
+      (t
+       (let* ((lp (cat "model.layers." (str li)))
+              (n1 (map-get-or fp (cat lp ".input_layernorm.weight") 0))
+              (wq (map-get-or fp (cat lp ".self_attn.q_proj.weight") 0))
+              (wk (map-get-or fp (cat lp ".self_attn.k_proj.weight") 0))
+              (wv (map-get-or fp (cat lp ".self_attn.v_proj.weight") 0))
+              (wo (map-get-or fp (cat lp ".self_attn.o_proj.weight") 0))
+              (n2 (map-get-or fp (cat lp ".post_attention_layernorm.weight") 0))
+              (wg (map-get-or fp (cat lp ".mlp.gate_proj.weight") 0))
+              (wu (map-get-or fp (cat lp ".mlp.up_proj.weight") 0))
+              (wd (map-get-or fp (cat lp ".mlp.down_proj.weight") 0)))
+         (if (or (fx<= n1 0) (fx<= wq 0) (fx<= wk 0) (fx<= wv 0) (fx<= wo 0)
+                 (fx<= n2 0) (fx<= wg 0) (fx<= wu 0) (fx<= wd 0))
+           nil
+           (collect-layer-hs fp (fx+ li 1) nl
+                             (cons wd (cons wu (cons wg (cons n2 (cons wo (cons wv (cons wk (cons wq (cons n1 acc)))))))))))))))
+
+  ;; Interleaves k-pools and v-pools in layer order [k0, v0, k1, v1, ...].
+  (def- zip-kv ((ks (list i64)) (vs (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (null ks) (null vs))
+      (reverse acc)
+      (zip-kv (cdr ks) (cdr vs) (cons (car vs) (cons (car ks) acc)))))
+
+  ;; Converts a list of i64s into a contiguous i64-vec.
+  (def- i64-list-to-vec-loop ((v !i64-vec) (xs (list i64)) (i i64)) -> !i64-vec
+    (if (null xs) v
+      (let (((v2 !i64-vec) (put v i (car xs))))
+        (i64-list-to-vec-loop v2 (cdr xs) (fx+ i 1)))))
+
+  ;; Builds an i64-vec from xs.
+  (def- i64-list-to-vec ((xs (list i64))) -> i64-vec
+    (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+      (i64-list-to-vec-loop v xs 0)))
+
+  ;; Builds the target FP32 descriptor i64 list for CPU_LLAMA_VERIFY_F32 / CPU_LLAMA_SPEC_RUN, or nil.
+  (def- build-target-desc ((mw mdl/ModelWeights) (plan mdl/FwdPlan) (width i64) (bs i64)) -> (? (list i64))
+    (let* ((cfg (mdl/modelweights-cfg mw))
+           (nl (mdl/infermodelconfig-n-layers cfg))
+           (d (mdl/infermodelconfig-d-model cfg)) (ff (mdl/infermodelconfig-d-ff cfg))
+           (nh (mdl/infermodelconfig-n-heads cfg)) (nk (mdl/infermodelconfig-n-kv-heads cfg))
+           (hd (mdl/infermodelconfig-head-dim cfg)) (v (mdl/infermodelconfig-vocab-size cfg))
+           (n-pos (mdl/fwdplan-n-pos plan)) (hs (mdl/infer-fwd-plan-owned-handles plan)))
+      (if (not (and (eq (mdl/modelweights-arch mw) 'llama) (eq (mdl/modelweights-quant-mode mw) 'none)
+                    (fx= (len (mdl/modelweights-q-weights mw)) 0)
+                    (fx>= nl 1) (fx<= nl 512) (fx> d 0) (fx> ff 0) (fx> nh 0) (fx> nk 0) (fx>= hd 2)
+                    (fx= (fxmod hd 2) 0) (fx= (fxmod nh nk) 0) (fx= d (fx* nh hd))
+                    (fx> v 0) (fx<= v 16777216) (fx>= n-pos 1) (fx>= width 1) (fx>= bs 1) (fx<= bs 64)
+                    (fx>= (length hs) 2) (fx> (car hs) 0) (fx> (cadr hs) 0)))
+        nil
+        (let* ((fp (mdl/modelweights-fp-handles mw))
+               (emb-h (map-get-or fp "model.embed_tokens.weight" 0))
+               (fn-h (map-get-or fp "model.norm.weight" 0))
+               (lm-k (if (mdl/infermodelconfig-tie-embeddings cfg) "model.embed_tokens.weight" "lm_head.weight"))
+               (lm-h (map-get-or fp lm-k 0))
+               (lhs (collect-layer-hs fp 0 nl nil)))
+          (if (or (fx<= emb-h 0) (fx<= fn-h 0) (fx<= lm-h 0) (null lhs))
+            nil
+            (append (list nl d ff nh nk hd v n-pos width bs
+                          (bc/f32-to-bits (mdl/infermodelconfig-norm-eps cfg))
+                          (bc/f32-to-bits (f64/ 1.0 (f64sqrt (f64 hd))))
+                          emb-h fn-h lm-h (car hs) (cadr hs))
+                    lhs))))))
+
+  ;; Uploads resident descriptor and KV-handle tensors for CPU_LLAMA_VERIFY_F32 when target is an eligible
+  ;; unadapted CPU FP32 Llama snapshot; returns nil otherwise (caller uses eager spec-run!).
+  (def spec-verify-init! ((sess rt/RtSession) (mw mdl/ModelWeights) (plan mdl/FwdPlan)
+                          (k-pools (list i64)) (v-pools (list i64))
+                          (max-blocks i64) (bs i64)) -> (? SpecVerifyHandle) (!io !fs !net !try)
+    (let* ((nl (mdl/infermodelconfig-n-layers (mdl/modelweights-cfg mw)))
+           (n-pos (mdl/fwdplan-n-pos plan))
+           (need-w (if (fx> bs 0) (fx/ (fx+ n-pos (fx- bs 1)) bs) 0))
+           (width (if (fx< need-w max-blocks) need-w max-blocks))
+           (desc (if (and (equal (rt/rtsession-backend sess) "cpu")
+                          (fx= (length k-pools) nl) (fx= (length v-pools) nl))
+                   (build-target-desc mw plan width bs)
+                   nil)))
+      (if (null desc) nil
+        (let ((rd (rt/rt-upload-i64 sess (i64-list-to-vec desc))))
+          (if (not (and (pairp rd) (eq (car rd) 'ok))) nil
+            (let ((rk (rt/rt-upload-i64 sess (i64-list-to-vec (zip-kv k-pools v-pools nil)))))
+              (if (not (and (pairp rk) (eq (car rk) 'ok)))
+                (let ((_f (rt/rt-free sess (cdr rd)))) nil)
+                (make-specverifyhandle (cdr rd) (cdr rk) width bs n-pos))))))))
+
+  ;; Releases the descriptor and KV-handle tensors created by spec-verify-init!.
+  (def spec-verify-free! ((sess rt/RtSession) (svh (? SpecVerifyHandle))) -> bool (!io !net !try)
+    (if (null svh)
+      t
+      (let ((_f1 (rt/rt-free sess (specverifyhandle-desc-h svh)))
+            (_f2 (rt/rt-free sess (specverifyhandle-kv-h svh))))
+        t)))
+
+  ;; Linear O(M) cursor helper walking slots and bt tail in lockstep across block boundaries.
+  (def- slots-match-bt-loop ((slots (list i64)) (bt-cur (list i64)) (bidx i64) (off i64)
+                             (left i64) (bs i64) (w i64)) -> bool
+    (cond
+      ((fx<= left 0) t)
+      ((or (null slots) (null (cdr slots)) (null bt-cur) (fx>= bidx w)) nil)
+      (t
+       (let ((phys (car slots)) (soff (cadr slots)) (next-off (fx+ off 1)))
+         (and (fx= (car bt-cur) phys) (fx= soff off)
+              (if (fx= next-off bs)
+                (slots-match-bt-loop (cdr (cdr slots)) (cdr bt-cur) (fx+ bidx 1) 0 (fx- left 1) bs w)
+                (slots-match-bt-loop (cdr (cdr slots)) bt-cur bidx next-off (fx- left 1) bs w)))))))
+
+  ;; Checks in O(B + M) that every (phys off) slot pair for [pos..pos+left) matches bt[p/bs] and p%bs.
+  (def- slots-match-bt-p ((slots (list i64)) (bt (list i64)) (pos i64) (left i64) (bs i64) (w i64)) -> bool
+    (if (fx<= left 0) t
+      (let ((bidx (fx/ pos bs)))
+        (slots-match-bt-loop slots (drop-i64 bt bidx) bidx (fxmod pos bs) left bs w))))
+
+  ;; Writes list xs into i32-vec v starting at dst.
+  (def- put-i32-list ((v !i32-vec) (xs (list i64)) (dst i64)) -> !i32-vec
+    (if (null xs) v
+      (let (((v2 !i32-vec) (put v dst (car xs))))
+        (put-i32-list v2 (cdr xs) (fx+ dst 1)))))
+
+  ;; Writes ascending positions [pos..pos+m) into i32-vec v starting at dst.
+  (def- put-i32-iota ((v !i32-vec) (pos i64) (left i64) (dst i64)) -> !i32-vec
+    (if (fx<= left 0) v
+      (let (((v2 !i32-vec) (put v dst pos)))
+        (put-i32-iota v2 (fx+ pos 1) (fx- left 1) (fx+ dst 1)))))
+
+  ;; Writes bt into v[dst..end), padding trailing entries with -1.
+  (def- put-i32-bt ((v !i32-vec) (bt (list i64)) (dst i64) (end i64)) -> !i32-vec
+    (if (fx>= dst end) v
+      (let* ((blk (if (null bt) -1 (car bt)))
+             (rest (if (null bt) nil (cdr bt)))
+             ((v2 !i32-vec) (put v dst blk)))
+        (put-i32-bt v2 rest (fx+ dst 1) end))))
+
+  ;; Builds the packed metadata [toks(M), poss(M), slots(2M), bt(width)] for CPU_LLAMA_VERIFY_F32.
+  (def- build-verify-meta ((toks (list i64)) (start-pos i64) (m i64)
+                           (slots (list i64)) (bt (list i64)) (width i64)) -> i32-vec
+    (let* (((v0 !i32-vec) (i32-vec-make (fx+ (fx* 4 m) width) -1))
+           ((v1 !i32-vec) (put-i32-list v0 toks 0))
+           ((v2 !i32-vec) (put-i32-iota v1 start-pos m m))
+           ((v3 !i32-vec) (put-i32-list v2 slots (fx* 2 m))))
+      (put-i32-bt v3 bt (fx* 4 m) (fx+ (fx* 4 m) width))))
+
+  ;; Extracts M greedy token IDs from a [2*M] f32 probe vector, or nil if any probe is non-finite.
+  (def- parse-verify-probes ((pv f32-vec) (i i64) (m i64) (acc (list i64))) -> (? (list i64))
+    (if (fx>= i m)
+      (reverse acc)
+      (let ((v0 (f32-vec-ref pv (fx* 2 i)))
+            (v1 (f32-vec-ref pv (fx+ (fx* 2 i) 1))))
+        (if (and (num/f64-finite-p v0) (num/f64-finite-p v1) (not (f64> v0 0.0)))
+          (parse-verify-probes pv (fx+ i 1) m (cons (int (f64- 0.0 v0)) acc))
+          nil))))
+
+  ;; Runs fused M-token FP32 Llama verification via CPU_LLAMA_VERIFY_F32, returning (ok . token-ids),
+  ;; (fallback . nil) when ineligible or non-finite, or (err . msg) on a daemon execution error.
+  (def spec-verify-run! ((sess rt/RtSession) (svh SpecVerifyHandle)
+                         (toks (list i64)) (start-pos i64)
+                         (slots (list i64)) (bt (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((m (length toks))
+           (w (specverifyhandle-width svh))
+           (bs (specverifyhandle-bs svh))
+           (n-pos (specverifyhandle-n-pos svh)))
+      (if (not (and (fx>= m 1) (fx<= m 16) (fx>= start-pos 0)
+                    (fx<= (fx+ start-pos m) n-pos)
+                    (slots-match-bt-p slots bt start-pos m bs w)))
+        (cons 'fallback nil)
+        (let ((rm (rt/rt-upload-i32 sess (build-verify-meta toks start-pos m slots bt w))))
+          (if (not (and (pairp rm) (eq (car rm) 'ok)))
+            rm
+            (let* ((mh (cdr rm))
+                   (op (cat "CPU_LLAMA_VERIFY_F32 h:" (str (specverifyhandle-desc-h svh))
+                            " h:" (str mh) " h:" (str (specverifyhandle-kv-h svh)) " " (str m)))
+                   (rr (rt/rt-batch-run sess (list mh) '(0) (list op))))
+              (if (not (and (pairp rr) (eq (car rr) 'ok)))
+                (progn (rt/rt-free sess mh) rr)
+                (let* ((oh (car (cdr rr)))
+                       (rdl (rt/rt-download-f32 sess oh))
+                       (_fr (rt/rt-free sess oh)))
+                  (if (not (and (pairp rdl) (eq (car rdl) 'ok)))
+                    rdl
+                    (let ((ids (parse-verify-probes (cdr rdl) 0 m nil)))
+                      (if (null ids) (cons 'fallback nil) (cons 'ok ids))))))))))))
+
+  ;; Returns xs without its first n elements.
+  (def drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
+
+  ;; Tail-recursive accumulator helper for take-i64 (O(1) Wasm32 stack).
+  (def- take-i64-loop ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-i64-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Returns the first n elements of xs.
+  (def take-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (take-i64-loop xs n nil))
+
+  ;; Generates ascending integer sequence [start, start + count) with tail-recursive accumulation.
+  (def iota-list ((start i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0) (reverse acc) (iota-list (fx+ start 1) (fx- count 1) (cons start acc))))
+
+  ;; Inserts every positive daemon handle ID in hs into seen.
+  (def add-owned-handles ((hs (list i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (cond
+      ((null hs) seen)
+      ((fx= (car hs) 0) (add-owned-handles (cdr hs) seen))
+      (t (add-owned-handles (cdr hs) (put seen (car hs) t)))))
+
+  ;; Returns t iff any handle ID in hs is present in seen.
+  (def any-handle-in-set-p ((hs (list i64)) (seen (map i64 bool))) -> bool
+    (and (not (null hs)) (or (has seen (car hs)) (any-handle-in-set-p (cdr hs) seen))))
+
+  ;; Builds an O(1)-lookup (map i64 bool) set from integer list xs in O(|xs|) time.
+  (def i64-list-to-set ((xs (list i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null xs) seen (i64-list-to-set (cdr xs) (put seen (car xs) t))))
+
+  ;; Returns the last element of xs, or fallback when xs is empty.
+  (def last-i64 ((xs (list i64)) (fallback i64)) -> i64
+    (cond ((null xs) fallback) ((null (cdr xs)) (car xs)) (t (last-i64 (cdr xs) fallback))))
+
+  ;; Returns t iff every CoW destination block in flattened (src dst valid) ops is an unreferenced free block (O(|cops|)).
+  (def- cops-dsts-free-p ((ops (list i64)) (seq-refs (map i64 i64)) (radix-ref (map i64 bool)) (num-blocks i64)) -> bool
+    (if (or (null ops) (null (cdr ops)) (null (cdr (cdr ops)))) t
+      (let ((dst (car (cdr ops))))
+        (and (fx>= dst 0) (fx< dst num-blocks)
+             (fx= (map-get-or seq-refs dst 0) 0) (not (has radix-ref dst))
+             (cops-dsts-free-p (cdr (cdr (cdr ops))) seq-refs radix-ref num-blocks)))))
+
+  ;; Returns t iff every (phys off) write slot targets a free block or sid's unshared tail block (O(|slots|)).
+  (def- slots-writable-p ((slots (list i64)) (seq-refs (map i64 i64)) (radix-ref (map i64 bool))
+                          (num-blocks i64) (own-tail i64)) -> bool
+    (if (or (null slots) (null (cdr slots))) t
+      (let* ((phys (car slots))
+             (rc (map-get-or seq-refs phys 0)))
+        (and (fx>= phys 0) (fx< phys num-blocks) (not (has radix-ref phys))
+             (or (fx= rc 0) (and (fx= phys own-tail) (fx= rc 1)))
+             (slots-writable-p (cdr (cdr slots)) seq-refs radix-ref num-blocks own-tail)))))
+
+  ;; Returns t iff tentative writes and CoW destinations stay strictly within free or unshared tail blocks (O(touched)).
+  (def spec-blocks-safe-p ((cops (list i64)) (slots (list i64)) (seq-refs (map i64 i64))
+                           (radix-ref (map i64 bool)) (num-blocks i64) (own-tail i64)) -> bool
+    (and (cops-dsts-free-p cops seq-refs radix-ref num-blocks)
+         (slots-writable-p slots seq-refs radix-ref num-blocks own-tail)))
+
+  ;; Parses the decimal token IDs from a PLAN_DECODE_GREEDY reply.
+  (def- parse-greedy-ids ((ws (list str)) (acc (list i64))) -> (? (list i64))
+    (if (null ws)
+      (reverse acc)
+      (let ((v (string-to-number (car ws))))
+        (if (and (fixnump v) (fx>= v 0)) (parse-greedy-ids (cdr ws) (cons v acc)) nil))))
+
+  ;; Runs count greedy draft steps in one PLAN_DECODE_GREEDY RPC starting with prev at start-pos over
+  ;; reserved slots, returning (ok . proposed-ids) or (fallback . nil) when ineligible or non-finite.
+  (def spec-propose-batch! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (plan mdl/FwdPlan)
+                            (k-pools (list i64)) (v-pools (list i64))
+                            (prev i64) (start-pos i64) (count i64)
+                            (slots (list i64)) (bt (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((pid (mdl/fwdplan-dec-plan-id plan))
+           (bs (mdl/fwdplan-dec-bs plan))
+           (w (mdl/fwdplan-dec-width plan))
+           (lim (if (eq (mdl/infermodelconfig-arch cfg) 'gpt2)
+                  (mdl/infermodelconfig-max-seq-len cfg)
+                  (mdl/fwdplan-n-pos plan))))
+      (if (not (and (fx> pid 0) (fx>= count 1) (fx>= start-pos 0)
+                    (fx<= (fx+ start-pos count) lim)
+                    (fx<= (fx+ start-pos count) (fx* w bs))
+                    (slots-match-bt-p slots bt start-pos count bs w)))
+        (cons 'fallback nil)
+        (let* (((v0 !i32-vec) (i32-vec-make (fx+ 4 w) -1))
+               ((v1 !i32-vec) (put v0 0 prev))
+               ((v2 !i32-vec) (put v1 1 start-pos))
+               ((v3 !i32-vec) (put v2 2 (car slots)))
+               ((v4 !i32-vec) (put v3 3 (cadr slots)))
+               (meta-v (put-i32-bt v4 bt 4 (fx+ 4 w)))
+               (rm (rt/rt-upload-i32 sess meta-v)))
+          (if (not (and (pairp rm) (eq (car rm) 'ok)))
+            (cons 'fallback nil)
+            (let* ((mh (cdr rm))
+                   (kv (zip-kv k-pools v-pools nil))
+                   (line (string-join
+                           (append (list "PLAN_DECODE_GREEDY" (str pid) (str count) (str bs) (str mh) (str (length kv)))
+                                   (append (_cu/join-ints-loop kv nil) (list "0")))
+                           " "))
+                   (rr (rt/rt-rpc sess line))
+                   (_fr (rt/rt-free sess mh)))
+              (if (not (and (pairp rr) (eq (car rr) 'ok)))
+                (cons 'fallback nil)
+                (let* ((ws (s/split-ws (cdr rr)))
+                       (st (if (null ws) nil (string-to-number (car ws))))
+                       (ids (if (fx< (length ws) 2) nil (parse-greedy-ids (cdr (cdr ws)) nil))))
+                  (if (and (fixnump st) (fx= st 0) (not (null ids)) (fx= (length ids) count))
+                    (cons 'ok ids)
+                    (cons 'fallback nil))))))))))
+
+  ;; Feeds a length-1 or length-2 d-feed and proposes k-eff greedy draft tokens via PLAN_DECODE_GREEDY.
+  (def spec-propose-feed! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (plan mdl/FwdPlan)
+                           (k-pools (list i64)) (v-pools (list i64)) (d-feed (list i64))
+                           (k-eff i64) (slots (list i64)) (base i64) (bt (list i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((fl (length d-feed))
+           (r0 (if (fx= fl 1) (cons 'ok nil)
+                 (spec-propose-batch! sess cfg plan k-pools v-pools (car d-feed) base 1 slots bt))))
+      (if (not (eq (car r0) 'ok))
+        (cons 'fallback nil)
+        (spec-propose-batch! sess cfg plan k-pools v-pools
+                             (if (fx= fl 1) (car d-feed) (cadr d-feed))
+                             (fx+ base (fx- fl 1)) k-eff
+                             (if (fx= fl 1) slots (drop-i64 slots 2)) bt))))
+
+  ;; Returns draft mode code for CPU_LLAMA_SPEC_RUN (1=ggml_q8_0, 2=ggml_q4_0, 3=q4_g32), or 0.
+  (def- draft-mode-code ((m sym)) -> i64
+    (cond ((eq m 'ggml_q8_0) 1) ((eq m 'ggml_q4_0) 2) ((eq m 'q4_g32) 3) (t 0)))
+
+  ;; Collects the 16 per-layer handles (norm1, 4 attn qw/sc, norm2, 3 mlp qw/sc) for draft mode.
+  (def- collect-draft-layer-hs ((fp (map str i64)) (qm (map str qnt/QuantWeight)) (want sym)
+                                (li i64) (nl i64) (acc (list i64))) -> (? (list i64))
+    (cond
+      ((fx>= li nl) (reverse acc))
+      ((not (layer-bias-free-p fp li)) nil)
+      (t
+       (let* ((lp (cat "model.layers." (str li)))
+              (n1 (map-get-or fp (cat lp ".input_layernorm.weight") 0))
+              (n2 (map-get-or fp (cat lp ".post_attention_layernorm.weight") 0))
+              (qq (map-get-or qm (cat lp ".self_attn.q_proj.weight") nil))
+              (qk (map-get-or qm (cat lp ".self_attn.k_proj.weight") nil))
+              (qv (map-get-or qm (cat lp ".self_attn.v_proj.weight") nil))
+              (qo (map-get-or qm (cat lp ".self_attn.o_proj.weight") nil))
+              (qg (map-get-or qm (cat lp ".mlp.gate_proj.weight") nil))
+              (qu (map-get-or qm (cat lp ".mlp.up_proj.weight") nil))
+              (qd (map-get-or qm (cat lp ".mlp.down_proj.weight") nil)))
+         (if (or (fx<= n1 0) (fx<= n2 0) (null qq) (null qk) (null qv) (null qo) (null qg) (null qu) (null qd)
+                 (not (eq (qnt/quantweight-scheme qq) want)) (not (eq (qnt/quantweight-scheme qk) want))
+                 (not (eq (qnt/quantweight-scheme qv) want)) (not (eq (qnt/quantweight-scheme qo) want))
+                 (not (eq (qnt/quantweight-scheme qg) want)) (not (eq (qnt/quantweight-scheme qu) want))
+                 (not (eq (qnt/quantweight-scheme qd) want)))
+           nil
+           (collect-draft-layer-hs fp qm want (fx+ li 1) nl
+             (cons (qnt/quantweight-s-handle qd) (cons (qnt/quantweight-w-handle qd)
+             (cons (qnt/quantweight-s-handle qu) (cons (qnt/quantweight-w-handle qu)
+             (cons (qnt/quantweight-s-handle qg) (cons (qnt/quantweight-w-handle qg)
+             (cons n2
+             (cons (qnt/quantweight-s-handle qo) (cons (qnt/quantweight-w-handle qo)
+             (cons (qnt/quantweight-s-handle qv) (cons (qnt/quantweight-w-handle qv)
+             (cons (qnt/quantweight-s-handle qk) (cons (qnt/quantweight-w-handle qk)
+             (cons (qnt/quantweight-s-handle qq) (cons (qnt/quantweight-w-handle qq)
+             (cons n1 acc))))))))))))))))))))))
+
+  ;; Builds the draft descriptor i64 list for CPU_LLAMA_SPEC_RUN, or nil when ineligible.
+  (def- build-draft-desc ((mw mdl/ModelWeights) (plan mdl/FwdPlan) (width i64) (bs i64)) -> (? (list i64))
+    (let* ((cfg (mdl/modelweights-cfg mw))
+           (qm-sym (mdl/modelweights-quant-mode mw))
+           (mc (draft-mode-code qm-sym))
+           (nl (mdl/infermodelconfig-n-layers cfg))
+           (d (mdl/infermodelconfig-d-model cfg)) (ff (mdl/infermodelconfig-d-ff cfg))
+           (nh (mdl/infermodelconfig-n-heads cfg)) (nk (mdl/infermodelconfig-n-kv-heads cfg))
+           (hd (mdl/infermodelconfig-head-dim cfg)) (v (mdl/infermodelconfig-vocab-size cfg))
+           (n-pos (mdl/fwdplan-n-pos plan)) (hs (mdl/infer-fwd-plan-owned-handles plan)))
+      (if (not (and (eq (mdl/modelweights-arch mw) 'llama) (fx> mc 0)
+                    (fx>= nl 1) (fx<= nl 512) (fx>= d 32) (fx= (fxmod d 32) 0)
+                    (fx>= ff 32) (fx= (fxmod ff 32) 0) (fx>= hd 2) (fx= (fxmod hd 2) 0)
+                    (fx= (fxmod nh nk) 0) (fx= d (fx* nh hd)) (fx> v 0) (fx<= v 16777216)
+                    (fx>= (length hs) 2) (fx> (car hs) 0) (fx> (cadr hs) 0)))
+        nil
+        (let* ((fp (mdl/modelweights-fp-handles mw))
+               (qm (mdl/modelweights-q-weights mw))
+               (emb-h (map-get-or fp "model.embed_tokens.weight" 0))
+               (fn-h (map-get-or fp "model.norm.weight" 0))
+               (lm-k (if (mdl/infermodelconfig-tie-embeddings cfg) "model.embed_tokens.weight" "lm_head.weight"))
+               (lm-f16 (map-get-or fp "lm_head.f16" 0))
+               (lm-qw0 (map-get-or qm "lm_head.weight" nil))
+               (lm-qw (if (null lm-qw0) (map-get-or qm lm-k nil) lm-qw0))
+               (lm-wh (cond
+                        ((fx> lm-f16 0) lm-f16)
+                        ((and (not (null lm-qw)) (eq (qnt/quantweight-scheme lm-qw) 'q8_0)) (qnt/quantweight-w-handle lm-qw))
+                        (t (map-get-or fp lm-k 0))))
+               (lm-sh (cond
+                        ((fx> lm-f16 0) -1)
+                        ((and (not (null lm-qw)) (eq (qnt/quantweight-scheme lm-qw) 'q8_0)) (qnt/quantweight-s-handle lm-qw))
+                        (t 0)))
+               (lhs (collect-draft-layer-hs fp qm qm-sym 0 nl nil)))
+          (if (or (fx<= emb-h 0) (fx<= fn-h 0) (fx<= lm-wh 0) (null lhs))
+            nil
+            (append (list nl d ff nh nk hd v n-pos width bs
+                          (bc/f32-to-bits (mdl/infermodelconfig-norm-eps cfg))
+                          (bc/f32-to-bits (f64/ 1.0 (f64sqrt (f64 hd))))
+                          mc emb-h fn-h lm-wh lm-sh (car hs) (cadr hs))
+                    lhs))))))
+
+  ;; Reads i64 elements [i..end) from v into a list.
+  (def- i64-vec-slice ((v i64-vec) (i i64) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i end) (reverse acc) (i64-vec-slice v (fx+ i 1) end (cons (at v i) acc))))
+
+  ;; Returns t when draft and target configs share identical Llama geometry for CPU_LLAMA_SPEC_RUN.
+  (def- spec-cfgs-match-p ((dc mdl/InferModelConfig) (tc mdl/InferModelConfig)) -> bool
+    (and (fx= (mdl/infermodelconfig-n-layers dc) (mdl/infermodelconfig-n-layers tc))
+         (fx= (mdl/infermodelconfig-d-model dc) (mdl/infermodelconfig-d-model tc))
+         (fx= (mdl/infermodelconfig-d-ff dc) (mdl/infermodelconfig-d-ff tc))
+         (fx= (mdl/infermodelconfig-n-heads dc) (mdl/infermodelconfig-n-heads tc))
+         (fx= (mdl/infermodelconfig-n-kv-heads dc) (mdl/infermodelconfig-n-kv-heads tc))
+         (fx= (mdl/infermodelconfig-head-dim dc) (mdl/infermodelconfig-head-dim tc))
+         (fx= (mdl/infermodelconfig-vocab-size dc) (mdl/infermodelconfig-vocab-size tc))))
+
+  ;; Returns t when the daemon supports the draft quantization mode (q4_g32 fast path needs AVX-512).
+  (def- spec-draft-isa-ok! ((sess rt/RtSession) (d-mw mdl/ModelWeights)) -> bool (!io !net !try)
+    (if (not (eq (mdl/modelweights-quant-mode d-mw) 'q4_g32)) t
+      (let ((ri (rt/rt-info sess)))
+        (and (pairp ri) (eq (car ri) 'ok) (equal (map-get-or (cdr ri) "cpu_avx512" "0") "1")))))
+
+  ;; Checks cheap daemon, ISA, geometry, and descriptor eligibility BEFORE reserving KV blocks.
+  (def spec-pre-reserve-eligible-p ((sess rt/RtSession)
+                                    (d-mw mdl/ModelWeights) (d-plan mdl/FwdPlan) (d-kp (list i64)) (d-vp (list i64)) (d-bs i64)
+                                    (d-pref (list i64))
+                                    (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan) (t-kp (list i64)) (t-vp (list i64)) (t-bs i64)
+                                    (t-pref (list i64)) (eos-ids (list i64)) (k-draft i64) (max-new i64))
+    -> bool (!io !net !try)
+    (let* ((d-cfg (mdl/modelweights-cfg d-mw))
+           (t-cfg (mdl/modelweights-cfg t-mw))
+           (nl (mdl/infermodelconfig-n-layers t-cfg)))
+      (and (equal (rt/rtsession-backend sess) "cpu")
+           (spec-cfgs-match-p d-cfg t-cfg)
+           (fx>= k-draft 1) (fx<= k-draft 15) (fx>= max-new 2) (fx<= max-new 65536)
+           (fx<= (length d-pref) 64) (fx<= (length t-pref) 1) (fx<= (length eos-ids) 64)
+           (fx= (length d-kp) nl) (fx= (length d-vp) nl)
+           (fx= (length t-kp) nl) (fx= (length t-vp) nl)
+           (spec-draft-isa-ok! sess d-mw)
+           (not (null (build-draft-desc d-mw d-plan 1 d-bs)))
+           (not (null (build-target-desc t-mw t-plan 1 t-bs))))))
+
+  ;; Pure O(1) post-reservation bounds check using cached block-table widths and prefill lengths.
+  (def spec-bounds-ok-p ((d-plan mdl/FwdPlan) (d-w i64) (d-bs i64) (d-base i64) (d-plen i64)
+                         (t-plan mdl/FwdPlan) (t-w i64) (t-bs i64) (t-base i64) (t-plen i64)
+                         (base-pos i64) (max-new i64)) -> bool
+    (let ((max-pos (fx+ base-pos (fx- max-new 2))))
+      (and (fx> d-w 0) (fx> t-w 0)
+           (fx= (fx+ d-base d-plen) base-pos)
+           (fx= (fx+ t-base t-plen) base-pos)
+           (fx< max-pos (mdl/fwdplan-n-pos t-plan)) (fx< (fx/ max-pos t-bs) t-w)
+           (fx< max-pos (mdl/fwdplan-n-pos d-plan)) (fx< (fx/ max-pos d-bs) d-w))))
+
+  ;; Returns t when the draft/target pair and reservations satisfy all CPU_LLAMA_SPEC_RUN preconditions,
+  ;; composing spec-pre-reserve-eligible-p and spec-bounds-ok-p with zero duplicated logic.
+  (def spec-fast-eligible-p ((sess rt/RtSession)
+                             (d-mw mdl/ModelWeights) (d-plan mdl/FwdPlan)
+                             (d-kp (list i64)) (d-vp (list i64)) (d-bt (list i64)) (d-bs i64)
+                             (d-base i64) (d-pref (list i64))
+                             (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan)
+                             (t-kp (list i64)) (t-vp (list i64)) (t-bt (list i64)) (t-bs i64)
+                             (t-base i64) (t-pref (list i64))
+                             (base-pos i64) (eos-ids (list i64))
+                             (k-draft i64) (max-new i64)) -> bool (!io !net !try)
+    (and (spec-bounds-ok-p d-plan (length d-bt) d-bs d-base (length d-pref)
+                           t-plan (length t-bt) t-bs t-base (length t-pref) base-pos max-new)
+         (spec-pre-reserve-eligible-p sess d-mw d-plan d-kp d-vp d-bs d-pref
+                                      t-mw t-plan t-kp t-vp t-bs t-pref eos-ids k-draft max-new)))
+
+  ;; Internal runner for CPU_LLAMA_SPEC_RUN; skips redundant rt-info ISA check when isa-checked is t.
+  (def- spec-run-core! ((sess rt/RtSession) (isa-checked bool)
+                        (d-mw mdl/ModelWeights) (d-plan mdl/FwdPlan)
+                        (d-kp (list i64)) (d-vp (list i64)) (d-bt (list i64)) (d-bs i64)
+                        (d-base i64) (d-pref (list i64))
+                        (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan)
+                        (t-kp (list i64)) (t-vp (list i64)) (t-bt (list i64)) (t-bs i64)
+                        (t-base i64) (t-pref (list i64))
+                        (pending i64) (base-pos i64) (eos-ids (list i64))
+                        (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((d-w (length d-bt)) (t-w (length t-bt)) (n-eos (length eos-ids))
+           (d-plen (length d-pref)) (t-plen (length t-pref))
+           (d-cfg (mdl/modelweights-cfg d-mw))
+           (t-cfg (mdl/modelweights-cfg t-mw))
+           (nl (mdl/infermodelconfig-n-layers t-cfg))
+           (elig (and (equal (rt/rtsession-backend sess) "cpu")
+                      (spec-cfgs-match-p d-cfg t-cfg)
+                      (fx>= k-draft 1) (fx<= k-draft 15) (fx>= max-new 2) (fx<= max-new 65536)
+                      (fx<= d-plen 64) (fx<= t-plen 1) (fx<= n-eos 64)
+                      (fx= (length d-kp) nl) (fx= (length d-vp) nl)
+                      (fx= (length t-kp) nl) (fx= (length t-vp) nl)
+                      (spec-bounds-ok-p d-plan d-w d-bs d-base d-plen t-plan t-w t-bs t-base t-plen base-pos max-new)
+                      (or isa-checked (spec-draft-isa-ok! sess d-mw))))
+           (d-desc (if elig (build-draft-desc d-mw d-plan d-w d-bs) nil))
+           (t-desc (if (null d-desc) nil (build-target-desc t-mw t-plan t-w t-bs))))
+      (if (or (null d-desc) (null t-desc))
+        (cons 'fallback nil)
+        (let* ((packed (append d-desc (append t-desc (append (zip-kv d-kp d-vp nil) (zip-kv t-kp t-vp nil)))))
+               (rp (rt/rt-upload-i64 sess (i64-list-to-vec packed)))
+               (meta (i32-vec-from-list
+                       (append (list pending base-pos d-base d-plen t-base t-plen d-w t-w n-eos)
+                               (append d-pref (append t-pref (append eos-ids (append d-bt t-bt)))))))
+               (rm (if (eq (car rp) 'ok) (rt/rt-upload-i32 sess meta) rp)))
+          (if (not (eq (car rm) 'ok))
+            (progn (if (eq (car rp) 'ok) (rt/rt-free sess (cdr rp)) t) (cons 'fallback nil))
+            (let* ((ph (cdr rp)) (mh (cdr rm))
+                   (op (cat "CPU_LLAMA_SPEC_RUN h:" (str ph) " h:" (str mh) " " (str k-draft) " " (str max-new)))
+                   (rr (rt/rt-batch-run sess (list ph mh) '(0) (list op))))
+              (if (not (eq (car rr) 'ok))
+                (progn (rt/rt-free sess ph) (rt/rt-free sess mh) (cons 'fallback nil))
+                (let* ((oh (car (cdr rr)))
+                       (rdl (rt/rt-download-i64 sess oh))
+                       (_fr (rt/rt-free sess oh)))
+                  (if (not (eq (car rdl) 'ok))
+                    (cons 'fallback nil)
+                    (let* ((rv (cdr rdl))
+                           (st (at rv 0)) (ne (at rv 1)))
+                      (if (not (and (fx= st 0) (fx>= ne 1) (fx= (len rv) (fx+ 8 ne))))
+                        (cons 'fallback nil)
+                        (cons 'ok (list (i64-vec-slice rv 8 (fx+ 8 ne) nil)
+                                        (at rv 2) (at rv 3) (at rv 4)
+                                        (if (fx= (at rv 5) 1) 'stop 'length)
+                                        (at rv 6) (at rv 7))))))))))))))
+
+  ;; Runs the entire speculative decode loop in ONE packed CPU_LLAMA_SPEC_RUN RPC when ISA was already verified.
+  (def spec-run-in-daemon-checked! ((sess rt/RtSession)
+                                    (d-mw mdl/ModelWeights) (d-plan mdl/FwdPlan)
+                                    (d-kp (list i64)) (d-vp (list i64)) (d-bt (list i64)) (d-bs i64)
+                                    (d-base i64) (d-pref (list i64))
+                                    (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan)
+                                    (t-kp (list i64)) (t-vp (list i64)) (t-bt (list i64)) (t-bs i64)
+                                    (t-base i64) (t-pref (list i64))
+                                    (pending i64) (base-pos i64) (eos-ids (list i64))
+                                    (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (spec-run-core! sess t d-mw d-plan d-kp d-vp d-bt d-bs d-base d-pref
+                    t-mw t-plan t-kp t-vp t-bt t-bs t-base t-pref pending base-pos eos-ids k-draft max-new))
+
+  ;; Runs the entire speculative decode loop (plus optional 1-token target or short draft prompt prefill) in
+  ;; ONE packed CPU_LLAMA_SPEC_RUN RPC (1 packed i64 upload + 1 i32 upload + 1 batch-run donating both).
+  (def spec-run-in-daemon! ((sess rt/RtSession)
+                            (d-mw mdl/ModelWeights) (d-plan mdl/FwdPlan)
+                            (d-kp (list i64)) (d-vp (list i64)) (d-bt (list i64)) (d-bs i64)
+                            (d-base i64) (d-pref (list i64))
+                            (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan)
+                            (t-kp (list i64)) (t-vp (list i64)) (t-bt (list i64)) (t-bs i64)
+                            (t-base i64) (t-pref (list i64))
+                            (pending i64) (base-pos i64) (eos-ids (list i64))
+                            (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (spec-run-core! sess nil d-mw d-plan d-kp d-vp d-bt d-bs d-base d-pref
+                    t-mw t-plan t-kp t-vp t-bt t-bs t-base t-pref pending base-pos eos-ids k-draft max-new))
+
+  ;; Builds a list of n zeros for unused draft descriptor slots in k_draft=0 target-only mode.
+  (def- zero-i64-list ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (zero-i64-list (fx- n 1) (cons 0 acc))))
+
+  ;; Runs single-RPC persistent-pool FP32 target-only decode via CPU_LLAMA_SPEC_RUN with k_draft=0,
+  ;; giving an apples-to-apples persistent-pool baseline against speculative draft arms.
+  (def spec-target-only-run! ((sess rt/RtSession)
+                              (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan)
+                              (t-kp (list i64)) (t-vp (list i64)) (t-bt (list i64)) (t-bs i64)
+                              (t-base i64) (t-pref (list i64))
+                              (pending i64) (base-pos i64) (eos-ids (list i64))
+                              (max-new i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((t-w (length t-bt)) (n-eos (length eos-ids)) (t-plen (length t-pref))
+           (max-pos (if (fx> max-new 1) (fx+ base-pos (fx- max-new 2)) (fx- base-pos 1)))
+           (t-cfg (mdl/modelweights-cfg t-mw))
+           (nl (mdl/infermodelconfig-n-layers t-cfg))
+           (d (mdl/infermodelconfig-d-model t-cfg))
+           (ff (mdl/infermodelconfig-d-ff t-cfg))
+           (nh (mdl/infermodelconfig-n-heads t-cfg))
+           (nk (mdl/infermodelconfig-n-kv-heads t-cfg))
+           (hd (fx/ d nh))
+           (v (mdl/infermodelconfig-vocab-size t-cfg))
+           (npos (mdl/fwdplan-n-pos t-plan))
+           (elig (and (equal (rt/rtsession-backend sess) "cpu")
+                      (fx>= max-new 1) (fx<= max-new 65536)
+                      (fx<= t-plen 1) (fx= (fx+ t-base t-plen) base-pos)
+                      (fx<= n-eos 64) (fx> t-w 0)
+                      (fx= (length t-kp) nl) (fx= (length t-vp) nl)
+                      (or (fx< max-pos 0) (and (fx< max-pos npos) (fx< (fx/ max-pos t-bs) t-w)))))
+           (t-desc (if elig (build-target-desc t-mw t-plan t-w t-bs) nil)))
+      (if (null t-desc)
+        (cons 'fallback nil)
+        (let* ((d-hdr (list nl d ff nh nk hd v npos 1 t-bs 0 0 0 0 0 0 0 0 0))
+               (d-desc (append d-hdr (zero-i64-list (fx* 16 nl) nil)))
+               (packed (append d-desc (append t-desc (append (zero-i64-list (fx* 2 nl) nil) (zip-kv t-kp t-vp nil)))))
+               (rp (rt/rt-upload-i64 sess (i64-list-to-vec packed)))
+               (meta (i32-vec-from-list
+                       (append (list pending base-pos base-pos 0 t-base t-plen 1 t-w n-eos)
+                               (append t-pref (append eos-ids (cons 0 t-bt))))))
+               (rm (if (eq (car rp) 'ok) (rt/rt-upload-i32 sess meta) rp)))
+          (if (not (eq (car rm) 'ok))
+            (progn (if (eq (car rp) 'ok) (rt/rt-free sess (cdr rp)) t) (cons 'fallback nil))
+            (let* ((ph (cdr rp)) (mh (cdr rm))
+                   (op (cat "CPU_LLAMA_SPEC_RUN h:" (str ph) " h:" (str mh) " 0 " (str max-new)))
+                   (rr (rt/rt-batch-run sess (list ph mh) '(0) (list op))))
+              (if (not (eq (car rr) 'ok))
+                (progn (rt/rt-free sess ph) (rt/rt-free sess mh) (cons 'fallback nil))
+                (let* ((oh (car (cdr rr)))
+                       (rdl (rt/rt-download-i64 sess oh))
+                       (_fr (rt/rt-free sess oh)))
+                  (if (not (eq (car rdl) 'ok))
+                    (cons 'fallback nil)
+                    (let* ((rv (cdr rdl))
+                           (st (at rv 0)) (ne (at rv 1)))
+                      (if (not (and (fx= st 0) (fx>= ne 1) (fx= (len rv) (fx+ 8 ne))))
+                        (cons 'fallback nil)
+                        (cons 'ok (list (i64-vec-slice rv 8 (fx+ 8 ne) nil)
+                                        (at rv 2) (at rv 3) (at rv 4)
+                                        (if (fx= (at rv 5) 1) 'stop 'length)
+                                        (at rv 6) (at rv 7)))))))))))))))
