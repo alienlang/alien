@@ -18,7 +18,7 @@
 ;;; Rules: compile insns +5%, runtime insns +3%, sizes +2%, memory +5%, any invariant violation. Wall time fails above
 ;;; +10% only without perf on quiet cores and on a median of 3 or more samples (startup and AlienPic emit walls only
 ;;; warn). Tiers: --quick (developers), --full (CI and the commit watchdog, adds the real-world apps), --heavy (with
-;;; --full: the Stage-2 self-compile and the media codec libraries).
+;;; --full: the Stage-2 self-compile).
 ;;; Host-dependent budgets live in per-host profiles (CPU model and ISA features); sizes and invariants are host
 ;;; independent. --ratchet only tightens. Loosening a budget is a reviewed hand edit of budgets.json with a reason.
 ;;; Exit status: 0 pass (warnings allowed), 1 regression, 2 harness or configuration error.
@@ -128,11 +128,13 @@
   (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "browser_web_wasm32" "app_dbm_wasm32"
         "app_db_offline_wasm32" "app_ml_retrieval_wasm32"))
 
-;; ELF outputs (x86-64 and AArch64) whose PT_LOAD segments are budgeted (size.<id>.text, .data, .bss), so code growth
-;; cannot hide behind data or padding changes. The compiler binary is measured the same way (size.compiler.*).
+;; ELF outputs (x86-64 and AArch64) whose code, data and zero-fill sizes are budgeted (size.<id>.text, .data, .bss),
+;; so code growth cannot hide behind data or padding changes: executables by PT_LOAD segment, relocatable objects (the
+;; media libraries) by allocated section. The compiler binary is measured the same way (size.compiler.*).
 (def- segment-outputs () -> (list str)
   (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64" "app_aliendb_x64" "app_web_starter_x64" "app_crypto_x64"
-        "app_ml_retrieval_x64" "app_aliendb_a64" "app_web_starter_a64" "app_crypto_a64" "app_ml_retrieval_a64"))
+        "app_ml_retrieval_x64" "app_aliendb_a64" "app_web_starter_a64" "app_crypto_a64" "app_ml_retrieval_a64"
+        "app_media_full_x64" "app_media_full_a64" "media_os_a64"))
 
 ;; x86-64 ELF outputs disassembled with objdump for the zero-(bad)-instruction invariant.
 (def- disasm-outputs () -> (list str)
@@ -1103,10 +1105,18 @@
     (cond
       ((not (nonempty-file-p path)) (add-err st (cat id " exited 0 without writing " (at eo 0))))
       ((not (equal head (magic-bytes (at eo 2)))) (add-err st (cat id ": " (at eo 0) " does not start with its format magic")))
+      ((not (emit-valid-p id (read-file-or-empty path))) (add-err st (cat id ": " (at eo 0) " is truncated or malformed")))
       ((and (fx> rep 1) (not (fx= (sh/file-size path) (sh/file-size p1))))
        (add-err st (cat id ": repetition " (str rep) " output size differs from repetition 1")))
       (t (let ((st1 (absorb-perf cfg st tid mb r)))
            (if (fx= rep 1) (put st1 "samples" (add-sample (get st1 "samples") (at eo 1) (sh/file-size path))) st1))))))
+
+;; Structural check of an emit output beyond its magic: the AMBC header's total-length field (bytes 8-11) must equal
+;; the file size; the AOT object must be an ELF64 AArch64 (machine 183) relocatable with an in-bounds section table.
+(def- emit-valid-p ((id str) (b str)) -> bool
+  (if (equal id "app_alienpic_aot")
+    (and (elf-rel-p b) (fx= (le b 18 2) 183) (pairp (elf-sections b)))
+    (and (fx>= (len b) 12) (fx= (le b 8 4) (len b)))))
 
 ;; The 4 magic bytes named by m ("\x7fELF" is 0x7f followed by ELF).
 (def- magic-bytes ((m str)) -> str
@@ -1264,8 +1274,7 @@
          (st1 (put st "samples" (sized-loop cfg (get cfg "compiles") sm2)))
          (st2 (absorb-gz cfg st1 (sel-outputs cfg (gz-outputs))))
          (st3 (absorb-segments st2 "compiler" (get cfg "compiler")))
-         (st4 (absorb-seg-loop cfg st3 (sel-outputs cfg (segment-outputs))))
-         )
+         (st4 (absorb-seg-loop cfg st3 (sel-outputs cfg (segment-outputs)))))
     (absorb-invariants cfg st4)))
 
 ;; The members of ids that this run compiled (selected by tier and --only).
@@ -1310,14 +1319,67 @@
 ;; Adds size.<name>.text (executable PT_LOAD file bytes), .data (writable PT_LOAD file bytes) and .bss (writable
 ;; memory beyond file bytes) for one ELF64 file; a file that is not ELF64 is an error.
 (def- absorb-segments ((st any) (name str) (path str)) -> any (!fs-ro !try)
-  (let ((segs (elf-segments (read-file-or-empty path))))
-    (if (null segs)
+  (let* ((b (read-file-or-empty path))
+         (tdb (if (elf-rel-p b) (rel-breakdown (elf-sections b)) (exec-breakdown (elf-segments b)))))
+    (if (null tdb)
       (add-err st (cat "size." name ": " path " is not a readable ELF64 file"))
       (let ((sm (get st "samples")))
         (put st "samples"
-             (add-sample (add-sample (add-sample sm (cat "size." name ".text") (seg-sum segs 1 0 0))
-                                     (cat "size." name ".data") (seg-sum segs 2 1 0))
-                         (cat "size." name ".bss") (seg-sum segs 2 2 0)))))))
+             (add-sample (add-sample (add-sample sm (cat "size." name ".text") (at tdb 0)) (cat "size." name ".data") (at tdb 1))
+                         (cat "size." name ".bss") (at tdb 2)))))))
+
+;; #(text data bss) of an executable from its PT_LOAD segments, or nil.
+(def- exec-breakdown ((segs (list any))) -> any
+  (if (null segs) nil (vec (seg-sum segs 1 0 0) (seg-sum segs 2 1 0) (seg-sum segs 2 2 0))))
+
+;; True when b is an ELF64 little-endian relocatable object (e_type ET_REL).
+(def- elf-rel-p ((b str)) -> bool
+  (and (fx>= (len b) 64) (fx= (at b 0) 127) (fx= (at b 1) 69) (fx= (at b 2) 76) (fx= (at b 3) 70) (fx= (at b 4) 2) (fx= (at b 5) 1)
+       (fx= (le b 16 2) 1)))
+
+;; Section headers of an ELF64 relocatable object as #(type flags size offset), or nil when the table or any section
+;; with file bytes runs past the end of the file or a field does not fit.
+(def- elf-sections ((b str)) -> (list any)
+  (let* ((shoff (le64 b 40))
+         (shent (le b 58 2))
+         (shnum (le b 60 2)))
+    (if (or (fx< shoff 0) (fx< shent 64) (fx= shnum 0) (fx> (fx+ shoff (fx* shent shnum)) (len b)))
+      nil
+      (let ((secs (shdr-loop b shoff shent shnum 0 nil)))
+        (if (secs-valid-p secs (len b)) secs nil)))))
+
+;; Reads shnum section headers starting at shoff.
+(def- shdr-loop ((b str) (off i64) (ent i64) (n i64) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((o (fx+ off (fx* i ent))))
+      (shdr-loop b off ent n (fx+ i 1) (cons (vec (le b (fx+ o 4) 4) (le64 b (fx+ o 8)) (le64 b (fx+ o 32)) (le64 b (fx+ o 24))) acc)))))
+
+;; True when every section field fit and every section with file bytes (not SHT_NOBITS) lies inside the file.
+(def- secs-valid-p ((secs (list any)) (n i64)) -> bool
+  (cond
+    ((null secs) t)
+    ((let ((sc (car secs)))
+       (or (fx< (at sc 1) 0) (fx< (at sc 2) 0) (fx< (at sc 3) 0)
+           (and (not (fx= (at sc 0) 8)) (fx> (fx+ (at sc 3) (at sc 2)) n))))
+     nil)
+    (t (secs-valid-p (cdr secs) n))))
+
+;; #(text data bss) of a relocatable object from its allocated sections: executable, other file-backed, and
+;; SHT_NOBITS; nil for an unreadable section table.
+(def- rel-breakdown ((secs (list any))) -> any
+  (if (null secs) nil (vec (sec-sum secs 1 0) (sec-sum secs 2 0) (sec-sum secs 3 0))))
+
+;; Sums SHF_ALLOC section sizes: kind 1 = executable, 2 = other file-backed, 3 = SHT_NOBITS.
+(def- sec-sum ((secs (list any)) (kind i64) (acc i64)) -> i64
+  (if (null secs)
+    acc
+    (let* ((sc (car secs))
+           (alloc (fx= (fxand (at sc 1) 2) 2))
+           (x (fx= (fxand (at sc 1) 4) 4))
+           (nobits (fx= (at sc 0) 8))
+           (hit (and alloc (cond ((fx= kind 1) (and x (not nobits))) ((fx= kind 2) (and (not x) (not nobits))) (t nobits)))))
+      (sec-sum (cdr secs) kind (if hit (fx+ acc (at sc 2)) acc)))))
 
 ;; Little-endian unsigned integer of n bytes (n <= 7) at offset i of b.
 (def- le ((b str) (i i64) (n i64)) -> i64
@@ -1718,8 +1780,7 @@
                 nil))
          (dis (if (and (stringp (get cfg "objdump-bin")) (pairp (keep-strs (disasm-outputs) cids nil))) (list "invariant.disasm_bad") nil))
          (brw (if (member-str "browser_web_wasm32" cids) (list "invariant.browser_web_over_1mib") nil))
-         (fp (if (get cfg "stage2") (list "invariant.stage2_fixed_point") nil))
-         )
+         (fp (if (get cfg "stage2") (list "invariant.stage2_fixed_point") nil)))
     (append base (append segs (append gz (append rss (append dis (append brw fp))))))))
 
 ;; size.<id>.text/.data/.bss ids.
@@ -2177,6 +2238,13 @@
                      (not (host-metric-p "invariant.disasm_bad")) (host-metric-p "mem.x.max_rss_kb")
                      (host-metric-p "size.hello_o1_wasm32.gz9") (not (host-metric-p "size.hello_o1_wasm32.bytes")))
         "v2 metric categories")
+      (st-check (and (equal (sec-sum (list (vec 1 6 100 64) (vec 1 2 40 164) (vec 8 3 4096 0) (vec 1 0 7 0)) 1 0) 100)
+                     (equal (rel-breakdown (list (vec 1 6 100 64) (vec 1 2 40 164) (vec 8 3 4096 0) (vec 1 0 7 0))) (vec 100 40 4096))
+                     (not (secs-valid-p (list (vec 1 2 100 50)) 120)) (secs-valid-p (list (vec 8 3 1000000 0)) 120)
+                     (not (emit-valid-p "app_alienpic_ambc" "AMBC\x01\x00\x00\x00"))
+                     (heavy1-id-p "size.lib_x.bytes" (list (vec "lib_x" "heavy1" "a.aln" "-O1" "x86-64-linux" "obj" nil)))
+                     (not (heavy1-id-p "size.lib_x.bytes" (list (vec "lib_x" "full1" "a.aln" "-O1" "x86-64-linux" "obj" nil)))))
+        "relocatable section breakdown and emit structure checks")
       (st-check (and (null (elf-segments (st-elf (list (vec 1 5 5000 5000))))) (null (elf-segments (st-elf (list (vec 1 5 72057594037927936 1)))))
                      (null (elf-segments (st-elf (list (vec 1 5 100 10)))))
                      (load-aligned-p 4096 4198400 4096) (not (load-aligned-p 1 4194304 65536)) (not (load-aligned-p 0 0 24))
