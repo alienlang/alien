@@ -2214,8 +2214,8 @@
                                    (fx= (xa-air-opt-kb-st-ops m "p2_u8_rng_minfx_dk" "v.store") 0))
         (cat pfx "-u8-rng-minfx-dk-notrap")))))
 
-;; P2 Round-1 audit soundness self-test: verifies all 7 sealed AIR-L repros plus -2^60 u8-sat/u8-rng matcher
-;; probes stay sound and verified under both isolated passes and full `xa-air-opt-l-mod`.
+;; P2 Round-1 audit soundness self-test: verifies all 7 sealed AIR-L repros, -2^60 u8-sat/u8-rng matcher probes,
+;; and post-landing regressions (no in-header s3f sar, leaf-IV shl3 continuation refinement, demanded-mask before hoist).
 (def xa-air-opt-p2-audit-selftest ()
   (let ((pr (xa-air-parse-str (cat (xa-air-opt-p2-audit-st-src-a) (xa-air-opt-p2-audit-st-src-b)))))
     (if (xa-air-err-p pr)
@@ -2229,5 +2229,128 @@
           (list "p2-audit-full-opt")
           (xa-air-opt-licm-st-fails
             (cons (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "p2-audit-fixture-verify")
-              (append (xa-air-opt-p2-st-checks m-iso "p2-iso") (xa-air-opt-p2-st-checks m-full "p2-full")))
+              (append (xa-air-opt-p2-st-checks m-iso "p2-iso")
+                (append (xa-air-opt-p2-st-checks m-full "p2-full") (xa-air-opt-p2-r2-reg-checks))))
             nil))))))
+
+;; Count instructions with opcode `op` inside the named block `bnm` of function `fn` (-1 if block absent).
+(def- xa-air-opt-p2-blk-op-cnt (fn bnm op)
+  (let* ((blks (xa-air-fn-blocks fn)) (bi (xa-air-fn-blkidx fn)) (bid (if (null bi) nil (get bi bnm))))
+    (if (null bid) -1 (xa-air-opt-p2-insts-op-cnt (xa-air-blk-insts (vec-ref blks bid)) 0 op 0))))
+
+;; Tail-recursive helper counting instructions with opcode `op` in `insts[i..]`.
+(def- xa-air-opt-p2-insts-op-cnt ((insts vec) (i i64) op (acc i64)) -> i64
+  (if (fx>= i (vec-len insts)) acc
+    (xa-air-opt-p2-insts-op-cnt insts (fx+ i 1) op
+      (if (equal (str (xa-air-inst-op (vec-ref insts i))) op) (fx+ acc 1) acc))))
+
+;; True when function `fn` contains a hoisted `_lhk_*` preheader materialization of constant `k`.
+(def- xa-air-opt-p2-has-lhk-p (fn k)
+  (xa-air-opt-p2-blks-has-lhk-p (xa-air-fn-blocks fn) 0 k))
+
+;; Scan `blocks[b..]` for `(= (_lhk_* i64) (l.add (i k) (i 0)))`.
+(def- xa-air-opt-p2-blks-has-lhk-p ((blocks vec) (b i64) k)
+  (cond ((fx>= b (vec-len blocks)) nil)
+        ((xa-air-opt-p2-insts-has-lhk-p (xa-air-blk-insts (vec-ref blocks b)) 0 k) t)
+        (t (xa-air-opt-p2-blks-has-lhk-p blocks (fx+ b 1) k))))
+
+;; Scan `insts[i..]` for `(= (_lhk_* i64) (l.add (i k) (i 0)))`.
+(def- xa-air-opt-p2-insts-has-lhk-p ((insts vec) (i i64) k)
+  (if (fx>= i (vec-len insts)) nil
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "l.add") (pairp ds)
+               (xa-air-opt-r2-hoisted-var-p (xa-air-v-dst-name (car ds)))
+               (fx= (xa-list-len as) 2) (equal (nth 0 as) (list 'imm-i k)) (equal (nth 1 as) '(imm-i 0)))
+        t (xa-air-opt-p2-insts-has-lhk-p insts (fx+ i 1) k)))))
+
+;; Fixtures for the three post-landing regressions (in-header s3f sar, leaf-IV shl3 cont refinement, demanded-mask before hoist).
+(def- xa-air-opt-p2-r2-reg-src ()
+  (cat
+    "(air-module p2_r2_reg\n"
+    "  (func p2_s3f_inhdr ((n val ((range 0 65536) fix))) -> (i64)\n"
+    "    (attrs (effects div) loop-opt)\n"
+    "    (block pre ((n val ((range 0 65536) fix))) (jump (hdr (i 0))))\n"
+    "    (block hdr ((ix i64)) (attrs loop-header)\n"
+    "      (= (nb i64) (l.val.bits n))\n"
+    "      (= (i8 i64) (l.shl ix (i 3)))\n"
+    "      (= (dn b1) (l.ge i8 nb))\n"
+    "      (br dn exit body))\n"
+    "    (block body ()\n"
+    "      (= (s i64) (l.add i8 (i 8)))\n"
+    "      (= (nx i64) (l.sar s (i 3)))\n"
+    "      (jump (hdr nx)))\n"
+    "    (block exit () (ret ix)))\n"
+    "  (func p2_leaf_shl3 ((n val (fix))) -> (i64)\n"
+    "    (attrs (effects div) loop-opt)\n"
+    "    (block entry ((n val (fix)))\n"
+    "      (= (nb i64) (l.val.bits n))\n"
+    "      (= (lm i64) (l.sub nb (i 64)))\n"
+    "      (= (lr i64) (l.sar lm (i 3)))\n"
+    "      (jump (hdr (i 0))))\n"
+    "    (block hdr ((ix i64)) (attrs lv-bce-fh)\n"
+    "      (= (i8 i64) (l.shl ix (i 3)))\n"
+    "      (= (ok b1) (l.lt ix lr))\n"
+    "      (br ok body done))\n"
+    "    (block body ()\n"
+    "      (= (n8 i64) (l.add i8 (i 128)))\n"
+    "      (= (ni i64) (l.sar n8 (i 3)))\n"
+    "      (jump (hdr ni)))\n"
+    "    (block done () (ret ix)))\n"
+    "  (func p2_dm_before_hoist ((n i64) (acc0 i64)) -> (i64)\n"
+    "    (attrs (effects div) loop-opt)\n"
+    "    (block entry ((n i64) (acc0 i64)) (jump (lu0 (i 0) acc0)))\n"
+    "    (block lu0 ((ix i64) (a0 i64)) (attrs loop-header)\n"
+    "      (= (ok b1) (l.lt ix n))\n"
+    "      (br ok b0 done))\n"
+    "    (block b0 ()\n"
+    "      (= (s0 i64) (l.shl a0 (i 5))) (= (t0 i64) (l.add s0 a0)) (= (m0 i64) (l.and t0 (i 4294967295)))\n"
+    "      (jump b1))\n"
+    "    (block b1 ()\n"
+    "      (= (s1 i64) (l.shl m0 (i 5))) (= (t1 i64) (l.add s1 m0)) (= (m1 i64) (l.and t1 (i 4294967295)))\n"
+    "      (jump b2))\n"
+    "    (block b2 ()\n"
+    "      (= (s2 i64) (l.shl m1 (i 5))) (= (t2 i64) (l.add s2 m1)) (= (m2 i64) (l.and t2 (i 4294967295)))\n"
+    "      (jump b3))\n"
+    "    (block b3 ()\n"
+    "      (= (s3 i64) (l.shl m2 (i 5))) (= (t3 i64) (l.add s3 m2)) (= (m3 i64) (l.and t3 (i 4294967295)))\n"
+    "      (= (nx i64) (l.add ix (i 4)))\n"
+    "      (jump (lu0 nx m3)))\n"
+    "    (block done () (ret a0)))\n"
+    "  (func p2_hoist_and_kept ((n i64) (h0 i64)) -> (i64)\n"
+    "    (attrs (effects div) loop-opt)\n"
+    "    (block entry ((n i64) (h0 i64)) (jump (hdr (i 0) h0)))\n"
+    "    (block hdr ((ix i64) (h i64)) (attrs loop-header)\n"
+    "      (= (ok b1) (l.lt ix n))\n"
+    "      (br ok body done))\n"
+    "    (block body ()\n"
+    "      (= (a i64) (l.and h (i 34359738360)))\n"
+    "      (= (b i64) (l.shr a (i 11)))\n"
+    "      (= (c i64) (l.xor a b))\n"
+    "      (= (d i64) (l.and c (i 34359738360)))\n"
+    "      (= (e i64) (l.shr d (i 7)))\n"
+    "      (= (f i64) (l.xor d e))\n"
+    "      (= (g i64) (l.and f (i 34359738360)))\n"
+    "      (= (nx i64) (l.add ix (i 1)))\n"
+    "      (jump (hdr nx g)))\n"
+    "    (block done () (ret h))))\n"))
+
+;; Verify the three post-landing regressions (no in-header sar3, leaf-IV shl3 cont refinement, demanded-mask before hoist).
+(def- xa-air-opt-p2-r2-reg-checks ()
+  (let ((pr (xa-air-parse-str (xa-air-opt-p2-r2-reg-src))))
+    (if (xa-air-err-p pr)
+      (list (xa-air-opt-kb-st-check nil "p2-r2-reg-parse"))
+      (let* ((m0 (cdr pr))
+             (f-inhdr (xa-air-opt-r1-sar3-fn (xa-air-opt-licm-st-find-fn m0 "p2_s3f_inhdr")))
+             (f-leaf (xa-air-opt-licm-st-find-fn m0 "p2_leaf_shl3"))
+             (an-leaf (xa-be-leaf-iv-analyze f-leaf (put (map) "n" (xa-be-leaf-iv-sv t 0 524288 t))))
+             (f-dm (xa-air-opt-l-fn-pre (xa-air-opt-licm-st-find-fn m0 "p2_dm_before_hoist")))
+             (f-hk (xa-air-opt-l-fn-pre (xa-air-opt-licm-st-find-fn m0 "p2_hoist_and_kept")))
+             (m-dm (xa-air-mk-mod "dm" nil (list f-dm) nil)))
+        (list
+          (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "p2-r2-reg-verify")
+          (xa-air-opt-kb-st-check (fx= (xa-air-opt-p2-blk-op-cnt f-inhdr "hdr" "l.sar") 0) "p2-s3f-no-inheader-sar")
+          (xa-air-opt-kb-st-check (not (eq an-leaf 'fail)) "p2-leaf-iv-shl3-cont")
+          (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m-dm "p2_dm_before_hoist" "l.and") 2)
+                                       (not (xa-air-opt-p2-has-lhk-p f-dm 4294967295)))
+            "p2-o2-demanded-before-hoist")
+          (xa-air-opt-kb-st-check (xa-air-opt-p2-has-lhk-p f-hk 34359738360) "p2-o2-hoist-live-and-kept"))))))
