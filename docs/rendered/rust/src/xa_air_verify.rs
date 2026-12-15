@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -396,83 +396,24 @@ pub fn xa_air_v_check_op_list(ops: Val, blocks: Val, blkidx: Val, valtbl: Val, d
     }
 }
 
-/// Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
-pub fn xa_air_v_unique_alloc_op_p(opstr: Val) -> Val {
+/// Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`).
+// local
+fn xa_air_v_tok_in_p(x: Val, tbl: Val) -> Val {
     (
-        (opstr == "h.cons") ||
-        (
-            (opstr == "h.vec.new") ||
-            (
-                (opstr == "h.vec.set") ||
-                (
-                    (opstr == "h.vec.set.reuse") ||
-                    (
-                        (opstr == "h.map.put") ||
-                        (
-                            (opstr == "h.map.put.reuse") ||
-                            (
-                                (opstr == "h.rev.reuse") ||
-                                (
-                                    (opstr == "h.str.cat") ||
-                                    (
-                                        (opstr == "h.struct.new") ||
-                                        (
-                                            (opstr == "h.clo.new") ||
-                                            (
-                                                (opstr == "h.f64.box") ||
-                                                ((opstr == "l.alloc") || ((opstr == "l.alloc.fill") || (opstr == "l.tag")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+        stringp(x) &&
+        ((string_find(x, "|", 0) < 0) && (string_find(tbl, concat("|", x, "|"), 0) >= 0))
     )
+}
+
+/// Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
+/// Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
+pub fn xa_air_v_unique_alloc_op_p(opstr: Val) -> Val {
+    xa_air_v_tok_in_p(opstr, "|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|")
 }
 
 /// Fresh-allocating runtime calls (results never alias an input)
 pub fn xa_air_v_unique_alloc_rt_p(cname: Val) -> Val {
-    (
-        (cname == "rt_b_map_put") ||
-        (
-            (cname == "rt_b_vec_set") ||
-            (
-                (cname == "rt_b_vec") ||
-                (
-                    (cname == "rt_b_vec_make") ||
-                    (
-                        (cname == "rt_b_vecx_append") ||
-                        (
-                            (cname == "rt_b_vecx_push") ||
-                            (
-                                (cname == "rt_b_vecx_sub") ||
-                                (
-                                    (cname == "rt_b_vecx_take") ||
-                                    (
-                                        (cname == "rt_b_vecx_drop") ||
-                                        (
-                                            (cname == "rt_b_vecx_tail") ||
-                                            (
-                                                (cname == "rt_b_list_to_vec") ||
-                                                (
-                                                    (cname == "rt_b_f64_vec_make") ||
-                                                    ((cname == "rt_str_append2") || ((cname == "rt_b_string_append") || (cname == "rt_f64_box")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(cname, "|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|")
 }
 
 /// In-place FBIP runtime calls: may only produce unique when marked consuming (reuse)
@@ -589,43 +530,7 @@ pub fn xa_air_v_check_unique_const_valtbl_blks(vnames: Val, valtbl: Val, blocks:
 
 /// Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 pub fn xa_air_v_mem_op_p(opstr: Val) -> Val {
-    (
-        (opstr == "l.load") ||
-        (
-            (opstr == "l.load.imm") ||
-            (
-                (opstr == "l.load.vol") ||
-                (
-                    (opstr == "l.store") ||
-                    (
-                        (opstr == "l.store.vol") ||
-                        (
-                            (opstr == "l.store.wb") ||
-                            (
-                                (opstr == "v.load") ||
-                                (
-                                    (opstr == "v.store") ||
-                                    (
-                                        (opstr == "l.load.acq") ||
-                                        (
-                                            (opstr == "l.load.sc") ||
-                                            (
-                                                (opstr == "l.store.rel") ||
-                                                (
-                                                    (opstr == "l.store.sc") ||
-                                                    ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|")
 }
 
 /// Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
@@ -794,48 +699,12 @@ pub fn xa_air_v_check_tc_idx(idx_op: Val, opstr: Val, sname: Val, qwords: Val, p
 
 /// Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
 pub fn xa_air_v_ptr_mem_load_op_p(opstr: Val) -> Val {
-    (
-        (opstr == "l.load") ||
-        (
-            (opstr == "l.load.imm") ||
-            (
-                (opstr == "l.load.vol") ||
-                (
-                    (opstr == "l.load.acq") ||
-                    (
-                        (opstr == "l.load.sc") ||
-                        (
-                            (opstr == "l.loadx") ||
-                            ((opstr == "l.tc.load") || ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd"))))
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|")
 }
 
 /// Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 pub fn xa_air_v_ptr_mem_store_op_p(opstr: Val) -> Val {
-    (
-        (opstr == "l.store") ||
-        (
-            (opstr == "l.store.vol") ||
-            (
-                (opstr == "l.storex") ||
-                (
-                    (opstr == "l.store.rel") ||
-                    (
-                        (opstr == "l.store.sc") ||
-                        (
-                            (opstr == "l.tc.store") ||
-                            ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|")
 }
 
 /// Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
@@ -1045,49 +914,13 @@ pub fn xa_air_v_atomic_ord_bad_p(opstr: Val, ostr: Val) -> Val {
     if al_truthy(&(xa_air_io_ord_p(ostr))) {
         (!(opstr == "l.fence"))
     } else if (opstr == "l.load.acq") {
-        (
-            (ostr == "rel") ||
-            (
-                (ostr == "release") ||
-                ((ostr == "acqrel") || ((ostr == "acq_rel") || ((ostr == "rlx") || (ostr == "relaxed"))))
-            )
-        )
+        xa_air_v_tok_in_p(ostr, "|rel|release|acqrel|acq_rel|rlx|relaxed|")
     } else if (opstr == "l.load.sc") {
-        (
-            (ostr == "rel") ||
-            (
-                (ostr == "release") ||
-                (
-                    (ostr == "acqrel") ||
-                    (
-                        (ostr == "acq_rel") ||
-                        ((ostr == "acq") || ((ostr == "acquire") || ((ostr == "rlx") || (ostr == "relaxed"))))
-                    )
-                )
-            )
-        )
+        xa_air_v_tok_in_p(ostr, "|rel|release|acqrel|acq_rel|acq|acquire|rlx|relaxed|")
     } else if (opstr == "l.store.rel") {
-        (
-            (ostr == "acq") ||
-            (
-                (ostr == "acquire") ||
-                ((ostr == "acqrel") || ((ostr == "acq_rel") || ((ostr == "rlx") || (ostr == "relaxed"))))
-            )
-        )
+        xa_air_v_tok_in_p(ostr, "|acq|acquire|acqrel|acq_rel|rlx|relaxed|")
     } else if (opstr == "l.store.sc") {
-        (
-            (ostr == "acq") ||
-            (
-                (ostr == "acquire") ||
-                (
-                    (ostr == "acqrel") ||
-                    (
-                        (ostr == "acq_rel") ||
-                        ((ostr == "rel") || ((ostr == "release") || ((ostr == "rlx") || (ostr == "relaxed"))))
-                    )
-                )
-            )
-        )
+        xa_air_v_tok_in_p(ostr, "|acq|acquire|acqrel|acq_rel|rel|release|rlx|relaxed|")
     } else if (opstr == "l.fence") {
         ((ostr == "rlx") || (ostr == "relaxed"))
     } else {
@@ -1104,10 +937,7 @@ pub fn xa_air_v_atomic_off_op(opstr: Val, rem: Val) -> Val {
         } else {
             None
         }
-    } else if ((opstr == "l.store.rel") ||
-        (opstr == "l.store.sc") ||
-        (opstr == "l.xchg") ||
-        (opstr == "l.xadd")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.store.rel|l.store.sc|l.xchg|l.xadd|"))) {
         if (n >= 3) {
             nth(1, rem)
         } else {
@@ -1126,7 +956,7 @@ pub fn xa_air_v_atomic_off_op(opstr: Val, rem: Val) -> Val {
 
 /// Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause.
 pub fn xa_air_v_atomic_needs_ord_p(opstr: Val) -> Val {
-    ((opstr == "l.cas") || ((opstr == "l.xchg") || ((opstr == "l.xadd") || (opstr == "l.fence"))))
+    xa_air_v_tok_in_p(opstr, "|l.cas|l.xchg|l.xadd|l.fence|")
 }
 
 /// Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain.
@@ -1485,271 +1315,7 @@ pub fn xa_air_v_check_all_args_i64_or_ptr(args: Val, valtbl: Val, fn_name: Val, 
 
 /// Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 pub fn xa_air_v_known_sys_p(sname: Val) -> Val {
-    (
-        (sname == "read") ||
-        (
-            (sname == "write") ||
-            (
-                (sname == "open") ||
-                (
-                    (sname == "close") ||
-                    (
-                        (sname == "stat") ||
-                        (
-                            (sname == "fstat") ||
-                            (
-                                (sname == "lstat") ||
-                                (
-                                    (sname == "poll") ||
-                                    (
-                                        (sname == "lseek") ||
-                                        (
-                                            (sname == "mmap") ||
-                                            (
-                                                (sname == "mprotect") ||
-                                                (
-                                                    (sname == "munmap") ||
-                                                    (
-                                                        (sname == "madvise") ||
-                                                        (
-                                                            (sname == "mlock") ||
-                                                            (
-                                                                (sname == "brk") ||
-                                                                (
-                                                                    (sname == "rt_sigaction") ||
-                                                                    (
-                                                                        (sname == "ioctl") ||
-                                                                        (
-                                                                            (sname == "pread64") ||
-                                                                            (
-                                                                                (sname == "pwrite64") ||
-                                                                                (
-                                                                                    (sname == "pipe") ||
-                                                                                    (
-                                                                                        (sname == "sched_yield") ||
-                                                                                        (
-                                                                                            (sname == "dup") ||
-                                                                                            (
-                                                                                                (sname == "dup2") ||
-                                                                                                (
-                                                                                                    (sname == "nanosleep") ||
-                                                                                                    (
-                                                                                                        (sname == "getpid") ||
-                                                                                                        (
-                                                                                                            (sname == "socket") ||
-                                                                                                            (
-                                                                                                                (sname == "connect") ||
-                                                                                                                (
-                                                                                                                    (sname == "accept") ||
-                                                                                                                    (
-                                                                                                                        (sname == "sendto") ||
-                                                                                                                        (
-                                                                                                                            (sname == "recvfrom") ||
-                                                                                                                            (
-                                                                                                                                (sname == "shutdown") ||
-                                                                                                                                (
-                                                                                                                                    (sname == "bind") ||
-                                                                                                                                    (
-                                                                                                                                        (sname == "listen") ||
-                                                                                                                                        (
-                                                                                                                                            (sname == "setsockopt") ||
-                                                                                                                                            (
-                                                                                                                                                (sname == "getsockopt") ||
-                                                                                                                                                (
-                                                                                                                                                    (sname == "clone") ||
-                                                                                                                                                    (
-                                                                                                                                                        (sname == "fork") ||
-                                                                                                                                                        (
-                                                                                                                                                            (sname == "execve") ||
-                                                                                                                                                            (
-                                                                                                                                                                (sname == "exit") ||
-                                                                                                                                                                (
-                                                                                                                                                                    (sname == "wait4") ||
-                                                                                                                                                                    (
-                                                                                                                                                                        (sname == "waitid") ||
-                                                                                                                                                                        (
-                                                                                                                                                                            (sname == "kill") ||
-                                                                                                                                                                            (
-                                                                                                                                                                                (sname == "setpgid") ||
-                                                                                                                                                                                (
-                                                                                                                                                                                    (sname == "fcntl") ||
-                                                                                                                                                                                    (
-                                                                                                                                                                                        (sname == "flock") ||
-                                                                                                                                                                                        (
-                                                                                                                                                                                            (sname == "fsync") ||
-                                                                                                                                                                                            (
-                                                                                                                                                                                                (sname == "fdatasync") ||
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    (sname == "ftruncate") ||
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        (sname == "fallocate") ||
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            (sname == "getcwd") ||
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                (sname == "chdir") ||
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    (sname == "rename") ||
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        (sname == "mkdir") ||
-                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                            (sname == "rmdir") ||
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                (sname == "unlink") ||
-                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                    (sname == "readlink") ||
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        (sname == "chmod") ||
-                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                            (sname == "umask") ||
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                (sname == "getrlimit") ||
-                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                    (sname == "getuid") ||
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        (sname == "getgid") ||
-                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                            (sname == "geteuid") ||
-                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                (sname == "getegid") ||
-                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                    (sname == "getppid") ||
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        (sname == "arch_prctl") ||
-                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                            (sname == "gettid") ||
-                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                (sname == "futex") ||
-                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                    (sname == "getdents64") ||
-                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                        (sname == "clock_gettime") ||
-                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                            (sname == "exit_group") ||
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                (sname == "openat") ||
-                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                    (sname == "mkdirat") ||
-                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                        (sname == "newfstatat") ||
-                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                            (sname == "unlinkat") ||
-                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                (sname == "readlinkat") ||
-                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                    (sname == "renameat") ||
-                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                        (sname == "fchmodat") ||
-                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                            (sname == "ppoll") ||
-                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                (sname == "dup3") ||
-                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                    (sname == "pipe2") ||
-                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                        (sname == "renameat2") ||
-                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                            (sname == "getrandom") ||
-                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                (sname == "statx") ||
-                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                    (sname == "prctl") ||
-                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                        (sname == "accept4") ||
-                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                            (sname == "prlimit64") ||
-                                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                                (sname == "seccomp") ||
-                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                    (sname == "close_range") ||
-                                                                                                                                                                                                                                                                                                                                                                    ((sname == "fchmod") || ((sname == "io_uring_setup") || (sname == "io_uring_enter")))
-                                                                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                )
-                                                                                                                                                                                                            )
-                                                                                                                                                                                                        )
-                                                                                                                                                                                                    )
-                                                                                                                                                                                                )
-                                                                                                                                                                                            )
-                                                                                                                                                                                        )
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(sname, "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|")
 }
 
 /// Checks whether an operand refers to static imm-data or an immutable SSA value.
@@ -1767,34 +1333,7 @@ pub fn xa_air_v_op_immutable_p(op: Val, valtbl: Val, blocks: Val) -> Val {
 
 /// Selects the memory typing checker for loads, stores, and barriered stores.
 pub fn xa_air_v_typing_mem_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "l.load") ||
-        (
-            (opstr == "l.load.imm") ||
-            (
-                (opstr == "l.load.vol") ||
-                (
-                    (opstr == "l.load.acq") ||
-                    (
-                        (opstr == "l.load.sc") ||
-                        (
-                            (opstr == "l.loadx") ||
-                            (
-                                (opstr == "l.store") ||
-                                (
-                                    (opstr == "l.store.vol") ||
-                                    (
-                                        (opstr == "l.store.rel") ||
-                                        ((opstr == "l.store.sc") || ((opstr == "l.storex") || (opstr == "l.store.wb")))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|")
 }
 
 /// Memory loads, stores, and write-barrier stores.
@@ -1805,11 +1344,7 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
     let src = xa_air_inst_src(inst);
     let ndsts = xa_list_len(dsts);
     let d0ty = (if pairp(dsts) { xa_air_v_param_type(head(dsts)) } else { None });
-    if ((opstr == "l.load") ||
-        (opstr == "l.load.imm") ||
-        (opstr == "l.load.vol") ||
-        (opstr == "l.load.acq") ||
-        (opstr == "l.load.sc")) {
+    if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|"))) {
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { None });
         let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
@@ -1886,10 +1421,7 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
                 xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
             }
         )
-    } else if ((opstr == "l.store") ||
-        (opstr == "l.store.vol") ||
-        (opstr == "l.store.rel") ||
-        (opstr == "l.store.sc")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.store|l.store.vol|l.store.rel|l.store.sc|"))) {
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { None });
         let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
@@ -2040,109 +1572,7 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
 
 /// True for opcodes handled by xa-air-v-check-inst-typing-conv.
 pub fn xa_air_v_typing_conv_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "l.bitcast") ||
-        (
-            (opstr == "l.val.bits") ||
-            (
-                (opstr == "l.fix.word") ||
-                (
-                    (opstr == "l.alloc") ||
-                    (
-                        (opstr == "l.alloc.fill") ||
-                        (
-                            (opstr == "l.tag") ||
-                            (
-                                (opstr == "l.addr") ||
-                                (
-                                    (opstr == "l.add") ||
-                                    (
-                                        (opstr == "l.sub") ||
-                                        (
-                                            (opstr == "l.mul") ||
-                                            (
-                                                (opstr == "l.and") ||
-                                                (
-                                                    (opstr == "l.or") ||
-                                                    (
-                                                        (opstr == "l.xor") ||
-                                                        (
-                                                            (opstr == "l.shl") ||
-                                                            (
-                                                                (opstr == "l.shr") ||
-                                                                (
-                                                                    (opstr == "l.sar") ||
-                                                                    (
-                                                                        (opstr == "l.sdiv") ||
-                                                                        (
-                                                                            (opstr == "l.udiv") ||
-                                                                            (
-                                                                                (opstr == "l.srem") ||
-                                                                                (
-                                                                                    (opstr == "l.urem") ||
-                                                                                    (
-                                                                                        (opstr == "l.mulh") ||
-                                                                                        (
-                                                                                            (opstr == "l.umulh") ||
-                                                                                            (
-                                                                                                (opstr == "l.not") ||
-                                                                                                (
-                                                                                                    (opstr == "l.neg") ||
-                                                                                                    (
-                                                                                                        (opstr == "l.popcnt") ||
-                                                                                                        (
-                                                                                                            (opstr == "l.clz") ||
-                                                                                                            (
-                                                                                                                (opstr == "l.ctz") ||
-                                                                                                                (
-                                                                                                                    (opstr == "l.bswap") ||
-                                                                                                                    (
-                                                                                                                        (opstr == "l.rotr32") ||
-                                                                                                                        (
-                                                                                                                            (opstr == "l.zext") ||
-                                                                                                                            (
-                                                                                                                                (opstr == "l.sext") ||
-                                                                                                                                (
-                                                                                                                                    (opstr == "l.trunc") ||
-                                                                                                                                    (
-                                                                                                                                        (opstr == "l.add.ovf") ||
-                                                                                                                                        (
-                                                                                                                                            (opstr == "l.sub.ovf") ||
-                                                                                                                                            ((opstr == "l.mul.ovf") || ((opstr == "l.add.c") || (opstr == "l.sub.c")))
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|")
 }
 
 /// Bitcasts, scalar conversions, allocations, tags, and raw-integer ALU ops.
@@ -2312,28 +1742,7 @@ pub fn xa_air_v_check_inst_typing_conv(inst: Val, valtbl: Val, blocks: Val, data
         } else {
             xa_air_v_push_err(e1, fn_name, blk_name, src, "l.addr arg0 must have type val")
         }
-    } else if ((opstr == "l.add") ||
-        (opstr == "l.sub") ||
-        (opstr == "l.mul") ||
-        (opstr == "l.and") ||
-        (opstr == "l.or") ||
-        (opstr == "l.xor") ||
-        (opstr == "l.shl") ||
-        (opstr == "l.shr") ||
-        (opstr == "l.sar") ||
-        (opstr == "l.sdiv") ||
-        (opstr == "l.udiv") ||
-        (opstr == "l.srem") ||
-        (opstr == "l.urem") ||
-        (opstr == "l.mulh") ||
-        (opstr == "l.umulh") ||
-        (opstr == "l.not") ||
-        (opstr == "l.neg") ||
-        (opstr == "l.popcnt") ||
-        (opstr == "l.clz") ||
-        (opstr == "l.ctz") ||
-        (opstr == "l.bswap") ||
-        (opstr == "l.rotr32")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_raw_int_type_p(d0ty)))) {
             errs
         } else {
@@ -2372,11 +1781,7 @@ pub fn xa_air_v_check_inst_typing_conv(inst: Val, valtbl: Val, blocks: Val, data
                 concat(opstr, " invalid source type ", format_sexp(sty))
             )
         }
-    } else if ((opstr == "l.add.ovf") ||
-        (opstr == "l.sub.ovf") ||
-        (opstr == "l.mul.ovf") ||
-        (opstr == "l.add.c") ||
-        (opstr == "l.sub.c")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|"))) {
         let e1 = if ((ndsts == 2) &&
                 al_truthy(&(xa_air_v_type_is_p(xa_air_v_param_type(nth(0, dsts)), "i64"))) &&
                 al_truthy(&(xa_air_v_type_is_p(xa_air_v_param_type(nth(1, dsts)), "b1")))) {
@@ -2392,91 +1797,7 @@ pub fn xa_air_v_check_inst_typing_conv(inst: Val, valtbl: Val, blocks: Val, data
 
 /// True for opcodes handled by xa-air-v-check-inst-typing-cmp.
 pub fn xa_air_v_typing_cmp_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "l.eq") ||
-        (
-            (opstr == "l.ne") ||
-            (
-                (opstr == "l.lt") ||
-                (
-                    (opstr == "l.le") ||
-                    (
-                        (opstr == "l.gt") ||
-                        (
-                            (opstr == "l.ge") ||
-                            (
-                                (opstr == "l.ult") ||
-                                (
-                                    (opstr == "l.ule") ||
-                                    (
-                                        (opstr == "l.ugt") ||
-                                        (
-                                            (opstr == "l.uge") ||
-                                            (
-                                                (opstr == "l.fcmp") ||
-                                                (
-                                                    (opstr == "l.select") ||
-                                                    (
-                                                        (opstr == "l.fadd") ||
-                                                        (
-                                                            (opstr == "l.fsub") ||
-                                                            (
-                                                                (opstr == "l.fmul") ||
-                                                                (
-                                                                    (opstr == "l.fdiv") ||
-                                                                    (
-                                                                        (opstr == "l.fsqrt") ||
-                                                                        (
-                                                                            (opstr == "l.ffloor") ||
-                                                                            (
-                                                                                (opstr == "l.fceil") ||
-                                                                                (
-                                                                                    (opstr == "l.ftrunc") ||
-                                                                                    (
-                                                                                        (opstr == "l.fma") ||
-                                                                                        (
-                                                                                            (opstr == "l.fmsub") ||
-                                                                                            (
-                                                                                                (opstr == "l.fmin") ||
-                                                                                                (
-                                                                                                    (opstr == "l.fmax") ||
-                                                                                                    (
-                                                                                                        (opstr == "l.cvt.i64.f64") ||
-                                                                                                        (
-                                                                                                            (opstr == "l.cvt.f64.i64") ||
-                                                                                                            (
-                                                                                                                (opstr == "l.cvt.f32.f64") ||
-                                                                                                                (
-                                                                                                                    (opstr == "l.cvt.f64.f32") ||
-                                                                                                                    ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|")
 }
 
 /// Comparisons, float arithmetic, conversions, and atomic compare-exchange ops.
@@ -2487,16 +1808,7 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
     let src = xa_air_inst_src(inst);
     let ndsts = xa_list_len(dsts);
     let d0ty = (if pairp(dsts) { xa_air_v_param_type(head(dsts)) } else { None });
-    if ((opstr == "l.eq") ||
-        (opstr == "l.ne") ||
-        (opstr == "l.lt") ||
-        (opstr == "l.le") ||
-        (opstr == "l.gt") ||
-        (opstr == "l.ge") ||
-        (opstr == "l.ult") ||
-        (opstr == "l.ule") ||
-        (opstr == "l.ugt") ||
-        (opstr == "l.uge")) {
+    if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "b1")))) {
             errs
         } else {
@@ -2532,24 +1844,14 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, "l.select arm types must match dst type")
         }
-    } else if ((opstr == "l.fadd") ||
-        (opstr == "l.fsub") ||
-        (opstr == "l.fmul") ||
-        (opstr == "l.fdiv") ||
-        (opstr == "l.fsqrt") ||
-        (opstr == "l.fma") ||
-        (opstr == "l.fmsub")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.fma|l.fmsub|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_float_type_p(d0ty)))) {
             errs
         } else {
             xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " must produce 1 float dst"))
         };
         xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
-    } else if ((opstr == "l.fmin") ||
-        (opstr == "l.fmax") ||
-        (opstr == "l.ffloor") ||
-        (opstr == "l.fceil") ||
-        (opstr == "l.ftrunc")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|l.fmin|l.fmax|l.ffloor|l.fceil|l.ftrunc|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "f64")))) {
             errs
         } else {
@@ -2682,151 +1984,7 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
 
 /// True for opcodes handled by xa-air-v-check-inst-typing-h.
 pub fn xa_air_v_typing_h_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "h.refine") ||
-        (
-            (opstr == "h.f64.unbox") ||
-            (
-                (opstr == "h.f64.box") ||
-                (
-                    (opstr == "h.is") ||
-                    (
-                        (opstr == "h.null?") ||
-                        (
-                            (opstr == "h.fx.eq") ||
-                            (
-                                (opstr == "h.fx.lt") ||
-                                (
-                                    (opstr == "h.fx.le") ||
-                                    (
-                                        (opstr == "h.fx.gt") ||
-                                        (
-                                            (opstr == "h.fx.ge") ||
-                                            (
-                                                (opstr == "h.num.eq") ||
-                                                (
-                                                    (opstr == "h.lt") ||
-                                                    (
-                                                        (opstr == "h.le") ||
-                                                        (
-                                                            (opstr == "h.gt") ||
-                                                            (
-                                                                (opstr == "h.ge") ||
-                                                                (
-                                                                    (opstr == "h.eq") ||
-                                                                    (
-                                                                        (opstr == "h.ne") ||
-                                                                        (
-                                                                            (opstr == "h.equal") ||
-                                                                            (
-                                                                                (opstr == "h.const") ||
-                                                                                (
-                                                                                    (opstr == "h.check") ||
-                                                                                    (
-                                                                                        (opstr == "h.add") ||
-                                                                                        (
-                                                                                            (opstr == "h.sub") ||
-                                                                                            (
-                                                                                                (opstr == "h.mul") ||
-                                                                                                (
-                                                                                                    (opstr == "h.div") ||
-                                                                                                    (
-                                                                                                        (opstr == "h.mod") ||
-                                                                                                        (
-                                                                                                            (opstr == "h.fx.add") ||
-                                                                                                            (
-                                                                                                                (opstr == "h.fx.sub") ||
-                                                                                                                (
-                                                                                                                    (opstr == "h.fx.mul") ||
-                                                                                                                    (
-                                                                                                                        (opstr == "h.fx.div") ||
-                                                                                                                        (
-                                                                                                                            (opstr == "h.fx.mod") ||
-                                                                                                                            (
-                                                                                                                                (opstr == "h.fx.and") ||
-                                                                                                                                (
-                                                                                                                                    (opstr == "h.fx.or") ||
-                                                                                                                                    (
-                                                                                                                                        (opstr == "h.fx.xor") ||
-                                                                                                                                        (
-                                                                                                                                            (opstr == "h.fx.shl") ||
-                                                                                                                                            (
-                                                                                                                                                (opstr == "h.fx.shr") ||
-                                                                                                                                                (
-                                                                                                                                                    (opstr == "h.cons") ||
-                                                                                                                                                    (
-                                                                                                                                                        (opstr == "h.car") ||
-                                                                                                                                                        (
-                                                                                                                                                            (opstr == "h.cdr") ||
-                                                                                                                                                            (
-                                                                                                                                                                (opstr == "h.vec.new") ||
-                                                                                                                                                                (
-                                                                                                                                                                    (opstr == "h.vec.len") ||
-                                                                                                                                                                    (
-                                                                                                                                                                        (opstr == "h.str.len") ||
-                                                                                                                                                                        (
-                                                                                                                                                                            (opstr == "h.str.cat") ||
-                                                                                                                                                                            (
-                                                                                                                                                                                (opstr == "h.map.get") ||
-                                                                                                                                                                                (
-                                                                                                                                                                                    (opstr == "h.map.put") ||
-                                                                                                                                                                                    (
-                                                                                                                                                                                        (opstr == "h.map.put.reuse") ||
-                                                                                                                                                                                        (
-                                                                                                                                                                                            (opstr == "h.rev.reuse") ||
-                                                                                                                                                                                            (
-                                                                                                                                                                                                (opstr == "h.vec.ref") ||
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    (opstr == "h.vec.set") ||
-                                                                                                                                                                                                    ((opstr == "h.vec.set.reuse") || ((opstr == "h.str.byte") || (opstr == "h.arena.exit")))
-                                                                                                                                                                                                )
-                                                                                                                                                                                            )
-                                                                                                                                                                                        )
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|h.refine|h.f64.unbox|h.f64.box|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|h.const|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|h.arena.exit|")
 }
 
 /// AIR-H value, unboxing, checked, vector, and arena-exit ops.
@@ -2872,21 +2030,7 @@ pub fn xa_air_v_check_inst_typing_h(inst: Val, valtbl: Val, blocks: Val, data_ma
             xa_air_v_push_err(errs, fn_name, blk_name, src, "h.f64.box must produce val")
         };
         xa_air_v_check_all_args_type(args, "f64", valtbl, fn_name, blk_name, src, opstr, e1)
-    } else if ((opstr == "h.is") ||
-        (opstr == "h.null?") ||
-        (opstr == "h.fx.eq") ||
-        (opstr == "h.fx.lt") ||
-        (opstr == "h.fx.le") ||
-        (opstr == "h.fx.gt") ||
-        (opstr == "h.fx.ge") ||
-        (opstr == "h.num.eq") ||
-        (opstr == "h.lt") ||
-        (opstr == "h.le") ||
-        (opstr == "h.gt") ||
-        (opstr == "h.ge") ||
-        (opstr == "h.eq") ||
-        (opstr == "h.ne") ||
-        (opstr == "h.equal")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "b1")))) {
             errs
         } else {
@@ -2921,33 +2065,7 @@ pub fn xa_air_v_check_inst_typing_h(inst: Val, valtbl: Val, blocks: Val, data_ma
         } else {
             e1
         }
-    } else if ((opstr == "h.check") ||
-        (opstr == "h.add") ||
-        (opstr == "h.sub") ||
-        (opstr == "h.mul") ||
-        (opstr == "h.div") ||
-        (opstr == "h.mod") ||
-        (opstr == "h.fx.add") ||
-        (opstr == "h.fx.sub") ||
-        (opstr == "h.fx.mul") ||
-        (opstr == "h.fx.div") ||
-        (opstr == "h.fx.mod") ||
-        (opstr == "h.fx.and") ||
-        (opstr == "h.fx.or") ||
-        (opstr == "h.fx.xor") ||
-        (opstr == "h.fx.shl") ||
-        (opstr == "h.fx.shr") ||
-        (opstr == "h.cons") ||
-        (opstr == "h.car") ||
-        (opstr == "h.cdr") ||
-        (opstr == "h.vec.new") ||
-        (opstr == "h.vec.len") ||
-        (opstr == "h.str.len") ||
-        (opstr == "h.str.cat") ||
-        (opstr == "h.map.get") ||
-        (opstr == "h.map.put") ||
-        (opstr == "h.map.put.reuse") ||
-        (opstr == "h.rev.reuse")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "val")))) {
             errs
         } else {
@@ -2959,10 +2077,7 @@ pub fn xa_air_v_check_inst_typing_h(inst: Val, valtbl: Val, blocks: Val, data_ma
             args
         };
         xa_air_v_check_all_args_type(vargs, "val", valtbl, fn_name, blk_name, src, opstr, e1)
-    } else if ((opstr == "h.vec.ref") ||
-        (opstr == "h.vec.set") ||
-        (opstr == "h.vec.set.reuse") ||
-        (opstr == "h.str.byte")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "val")))) {
             errs
         } else {
@@ -3009,61 +2124,7 @@ pub fn xa_air_v_check_inst_typing_h(inst: Val, valtbl: Val, blocks: Val, data_ma
 
 /// True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "v.load") ||
-        (
-            (opstr == "v.store") ||
-            (
-                (opstr == "v.add") ||
-                (
-                    (opstr == "v.sub") ||
-                    (
-                        (opstr == "v.mul") ||
-                        (
-                            (opstr == "v.min") ||
-                            (
-                                (opstr == "v.max") ||
-                                (
-                                    (opstr == "v.fma") ||
-                                    (
-                                        (opstr == "v.cmpeq") ||
-                                        (
-                                            (opstr == "v.cmpgt") ||
-                                            (
-                                                (opstr == "v.or") ||
-                                                (
-                                                    (opstr == "v.and") ||
-                                                    (
-                                                        (opstr == "v.xor") ||
-                                                        (
-                                                            (opstr == "v.broadcast") ||
-                                                            (
-                                                                (opstr == "v.pack") ||
-                                                                (
-                                                                    (opstr == "v.packh") ||
-                                                                    (
-                                                                        (opstr == "v.widen") ||
-                                                                        (
-                                                                            (opstr == "v.div") ||
-                                                                            ((opstr == "v.sqrt") || ((opstr == "v.umulhs") || ((opstr == "v.shr") || (opstr == "v.shl"))))
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|")
 }
 
 /// SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -3143,17 +2204,7 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
         } else {
             xa_air_v_push_err(e3b, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
         }
-    } else if ((opstr == "v.add") ||
-        (opstr == "v.sub") ||
-        (opstr == "v.mul") ||
-        (opstr == "v.min") ||
-        (opstr == "v.max") ||
-        (opstr == "v.fma") ||
-        (opstr == "v.cmpeq") ||
-        (opstr == "v.cmpgt") ||
-        (opstr == "v.or") ||
-        (opstr == "v.and") ||
-        (opstr == "v.xor")) {
+    } else if al_truthy(&(xa_air_v_tok_in_p(opstr, "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|"))) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_vec_type_p(d0ty)))) {
             errs
         } else {
@@ -3332,10 +2383,7 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
 
 /// True for opcodes handled by xa-air-v-check-inst-typing-vec-b.
 pub fn xa_air_v_typing_vec_b_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "v.extract") ||
-        ((opstr == "v.zeroupper") || ((opstr == "v.movemask") || (opstr == "v.reduce")))
-    )
+    xa_air_v_tok_in_p(opstr, "|v.extract|v.zeroupper|v.movemask|v.reduce|")
 }
 
 /// SIMD extract, zeroupper, movemask, and reduce ops.
@@ -3444,7 +2492,7 @@ pub fn xa_air_v_check_inst_typing_vec_b(inst: Val, valtbl: Val, blocks: Val, dat
             xa_air_v_push_err(e0, fn_name, blk_name, src, "v.reduce arg mismatches imm-type")
         };
         let ety = (if al_truthy(&(xa_air_v_vec_type_p(sty))) { nth(1, sty) } else { None });
-        let rop_ok = (if ((rop == "add") || (rop == "mul") || (rop == "min") || (rop == "max")) { true } else { (if ((rop == "and") || (rop == "or") || (rop == "xor")) { (!al_truthy(&(xa_air_v_float_type_p(ety)))) } else { None }) });
+        let rop_ok = (if al_truthy(&(xa_air_v_tok_in_p(rop, "|add|mul|min|max|"))) { true } else { (if ((rop == "and") || (rop == "or") || (rop == "xor")) { (!al_truthy(&(xa_air_v_float_type_p(ety)))) } else { None }) });
         let e2 = if (ety.is_none() || al_truthy(&(rop_ok))) {
             e1
         } else {
@@ -3470,40 +2518,7 @@ pub fn xa_air_v_check_inst_typing_vec_b(inst: Val, valtbl: Val, blocks: Val, dat
 
 /// True for opcodes handled by xa-air-v-check-inst-typing-misc.
 pub fn xa_air_v_typing_misc_op_p(opstr: Val) -> bool {
-    (
-        (opstr == "l.clo.self") ||
-        (
-            (opstr == "l.ptr.to.i64") ||
-            (
-                (opstr == "l.i64.to.ptr") ||
-                (
-                    (opstr == "l.ptr.add") ||
-                    (
-                        (opstr == "l.val.from.i64") ||
-                        (
-                            (opstr == "l.hp.get") ||
-                            (
-                                (opstr == "l.hl.get") ||
-                                (
-                                    (opstr == "l.fp.get") ||
-                                    (
-                                        (opstr == "l.hp.set") ||
-                                        (
-                                            (opstr == "l.hl.set") ||
-                                            (
-                                                (opstr == "l.sym.addr") ||
-                                                ((opstr == "l.alloca") || ((opstr == "l.icache.flush") || (opstr == "l.isa")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(opstr, "|l.clo.self|l.ptr.to.i64|l.i64.to.ptr|l.ptr.add|l.val.from.i64|l.hp.get|l.hl.get|l.fp.get|l.hp.set|l.hl.set|l.sym.addr|l.alloca|l.icache.flush|l.isa|")
 }
 
 /// Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
@@ -3833,133 +2848,7 @@ fn xa_air_v_acr_clo_target_p(name: Val) -> Val {
     if al_truthy(&(string_eq_at(name, 0, "__acr_b_"))) {
         {
             let s = (&name[8..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            (
-                (s == "self") ||
-                (
-                    (s == "spawn") ||
-                    (
-                        (s == "send") ||
-                        (
-                            (s == "recv") ||
-                            (
-                                (s == "recv_timeout") ||
-                                (
-                                    (s == "recv_mbox_raw") ||
-                                    (
-                                        (s == "monitor") ||
-                                        (
-                                            (s == "read_file") ||
-                                            (
-                                                (s == "write_file") ||
-                                                (
-                                                    (s == "append_file") ||
-                                                    (
-                                                        (s == "bytes_write_file") ||
-                                                        (
-                                                            (s == "fd_flock") ||
-                                                            (
-                                                                (s == "fd_fdatasync") ||
-                                                                (
-                                                                    (s == "fd_fsync_dir") ||
-                                                                    (
-                                                                        (s == "sys_stat") ||
-                                                                        (
-                                                                            (s == "sys_mkdir") ||
-                                                                            (
-                                                                                (s == "sys_rename") ||
-                                                                                (
-                                                                                    (s == "sys_unlink") ||
-                                                                                    (
-                                                                                        (s == "read_line") ||
-                                                                                        (
-                                                                                            (s == "sys_exec") ||
-                                                                                            (
-                                                                                                (s == "proc_spawn") ||
-                                                                                                (
-                                                                                                    (s == "proc_write") ||
-                                                                                                    (
-                                                                                                        (s == "proc_read_line") ||
-                                                                                                        (
-                                                                                                            (s == "proc_wait") ||
-                                                                                                            (
-                                                                                                                (s == "sys_lstat") ||
-                                                                                                                (
-                                                                                                                    (s == "sys_readlink") ||
-                                                                                                                    (
-                                                                                                                        (s == "sys_getcwd") ||
-                                                                                                                        (
-                                                                                                                            (s == "sys_readdir") ||
-                                                                                                                            (
-                                                                                                                                (s == "unix_listen") ||
-                                                                                                                                (
-                                                                                                                                    (s == "unix_connect") ||
-                                                                                                                                    (
-                                                                                                                                        (s == "unix_accept") ||
-                                                                                                                                        (
-                                                                                                                                            (s == "unix_read_line") ||
-                                                                                                                                            (
-                                                                                                                                                (s == "unix_read_line_bounded") ||
-                                                                                                                                                (
-                                                                                                                                                    (s == "unix_write") ||
-                                                                                                                                                    (
-                                                                                                                                                        (s == "unix_write_bounded") ||
-                                                                                                                                                        (
-                                                                                                                                                            (s == "unix_close") ||
-                                                                                                                                                            (
-                                                                                                                                                                (s == "future") ||
-                                                                                                                                                                (
-                                                                                                                                                                    (s == "force") ||
-                                                                                                                                                                    (
-                                                                                                                                                                        (s == "pmap") ||
-                                                                                                                                                                        (
-                                                                                                                                                                            (s == "pmap_vec") ||
-                                                                                                                                                                            (
-                                                                                                                                                                                (s == "pfold") ||
-                                                                                                                                                                                (
-                                                                                                                                                                                    (s == "par_run") ||
-                                                                                                                                                                                    ((s == "node_listen") || ((s == "node_connect") || (s == "shm_ring_call")))
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+            xa_air_v_tok_in_p(s, "|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|")
         }
     } else {
         None
@@ -4180,37 +3069,7 @@ pub fn xa_air_v_extra_typing_p(op: Val, args: Val, dsts: Val, valtbl: Val, data_
 
 /// Identify the boxed control and machine operations checked by the extra typing rules.
 pub fn xa_air_v_extra_typing_op_p(op: Val) -> Val {
-    (
-        (op == "call.clo") ||
-        (
-            (op == "h.mv.call") ||
-            (
-                (op == "h.clo.new") ||
-                (
-                    (op == "h.struct.new") ||
-                    (
-                        (op == "h.struct.get") ||
-                        (
-                            (op == "h.case") ||
-                            (
-                                (op == "h.catch.enter") ||
-                                (
-                                    (op == "h.catch.exit") ||
-                                    (
-                                        (op == "h.fuel") ||
-                                        (
-                                            (op == "h.arena.enter") ||
-                                            ((op == "l.spin-hint") || ((op == "l.cycles") || (op == "l.cpu.has")))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_air_v_tok_in_p(op, "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|")
 }
 
 /// Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
@@ -4692,10 +3551,7 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         } else {
             0
         };
-        let is_ptr_op = (
-            (opstr == "l.alloc") ||
-            ((opstr == "l.alloc.fill") || ((opstr == "l.addr") || (opstr == "l.tag")))
-        );
+        let is_ptr_op = xa_air_v_tok_in_p(opstr, "|l.alloc|l.alloc.fill|l.addr|l.tag|");
         let b2 = (if al_truthy(&(is_ptr_op)) { 2 } else { 0 });
         let b4 = if (al_truthy(&(is_ptr_op)) ||
                 al_truthy(&(xa_air_v_wb_op_p(opstr))) ||
@@ -4786,73 +3642,11 @@ pub fn xa_air_v_all_val_types_p(ts: Val) -> Val {
 
 /// Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
 pub fn xa_air_v_ret_guard_kind_valid_p(k: Val) -> Val {
-    (
-        stringp(k) &&
-        (
-            (k == "any") ||
-            (
-                (k == "fix") ||
-                (
-                    (k == "f64") ||
-                    (
-                        (k == "string") ||
-                        (
-                            (k == "symbol") ||
-                            (
-                                (k == "pair") ||
-                                (
-                                    (k == "list") ||
-                                    (
-                                        (k == "vec") ||
-                                        (
-                                            (k == "map") ||
-                                            (
-                                                (k == "closure") ||
-                                                (
-                                                    (k == "slice") ||
-                                                    (
-                                                        (k == "pid") ||
-                                                        (
-                                                            (k == "i64-vec") ||
-                                                            (
-                                                                (k == "f64-vec") ||
-                                                                (
-                                                                    (k == "f32-vec") ||
-                                                                    (
-                                                                        (k == "i32-vec") ||
-                                                                        (
-                                                                            (k == "u8-vec") ||
-                                                                            (
-                                                                                (k == "number") ||
-                                                                                (
-                                                                                    (k == "bigint") ||
-                                                                                    (
-                                                                                        (k == "future") ||
-                                                                                        (
-                                                                                            (k == "raw-f64-struct") ||
-                                                                                            ((k == "raw-i64-struct") || ((k == "ext-bytes") || (k == "mut-bytes")))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    if stringp(k) {
+        xa_air_v_tok_in_p(k, "|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|")
+    } else {
+        None
+    }
 }
 
 /// Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.

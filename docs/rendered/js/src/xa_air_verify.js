@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -409,86 +409,29 @@ function xaAirVCheckOpList(ops, blocks, blkidx, valtbl, dataMap, fnName, blkName
   }
 }
 
-/** Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact. */
-function xaAirVUniqueAllocOpP(opstr) {
+/** Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`). */
+// local
+function xaAirVTokInP(x, tbl) {
   return (
-    al_equal(opstr, "h.cons") ||
+    stringp(x) &&
     (
-      al_equal(opstr, "h.vec.new") ||
-      (
-        al_equal(opstr, "h.vec.set") ||
-        (
-          al_equal(opstr, "h.vec.set.reuse") ||
-          (
-            al_equal(opstr, "h.map.put") ||
-            (
-              al_equal(opstr, "h.map.put.reuse") ||
-              (
-                al_equal(opstr, "h.rev.reuse") ||
-                (
-                  al_equal(opstr, "h.str.cat") ||
-                  (
-                    al_equal(opstr, "h.struct.new") ||
-                    (
-                      al_equal(opstr, "h.clo.new") ||
-                      (
-                        al_equal(opstr, "h.f64.box") ||
-                        (al_equal(opstr, "l.alloc") || (al_equal(opstr, "l.alloc.fill") || al_equal(opstr, "l.tag")))
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
+      al_bool((stringFind(x, "|", 0n) < 0n)) &&
+      al_bool((stringFind(tbl, ("|" + x + "|"), 0n) >= 0n))
     )
   );
 }
 
+/**
+ * Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
+ * Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
+ */
+function xaAirVUniqueAllocOpP(opstr) {
+  return xaAirVTokInP(opstr, "|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|");
+}
+
 /** Fresh-allocating runtime calls (results never alias an input) */
 function xaAirVUniqueAllocRtP(cname) {
-  return (
-    al_equal(cname, "rt_b_map_put") ||
-    (
-      al_equal(cname, "rt_b_vec_set") ||
-      (
-        al_equal(cname, "rt_b_vec") ||
-        (
-          al_equal(cname, "rt_b_vec_make") ||
-          (
-            al_equal(cname, "rt_b_vecx_append") ||
-            (
-              al_equal(cname, "rt_b_vecx_push") ||
-              (
-                al_equal(cname, "rt_b_vecx_sub") ||
-                (
-                  al_equal(cname, "rt_b_vecx_take") ||
-                  (
-                    al_equal(cname, "rt_b_vecx_drop") ||
-                    (
-                      al_equal(cname, "rt_b_vecx_tail") ||
-                      (
-                        al_equal(cname, "rt_b_list_to_vec") ||
-                        (
-                          al_equal(cname, "rt_b_f64_vec_make") ||
-                          (
-                            al_equal(cname, "rt_str_append2") ||
-                            (al_equal(cname, "rt_b_string_append") || al_equal(cname, "rt_f64_box"))
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(cname, "|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|");
 }
 
 /** In-place FBIP runtime calls: may only produce unique when marked consuming (reuse) */
@@ -602,43 +545,7 @@ function xaAirVCheckUniqueConstValtblBlks(vnames, valtbl, blocks, fnName, errs) 
 
 /** Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking. */
 function xaAirVMemOpP(opstr) {
-  return (
-    al_equal(opstr, "l.load") ||
-    (
-      al_equal(opstr, "l.load.imm") ||
-      (
-        al_equal(opstr, "l.load.vol") ||
-        (
-          al_equal(opstr, "l.store") ||
-          (
-            al_equal(opstr, "l.store.vol") ||
-            (
-              al_equal(opstr, "l.store.wb") ||
-              (
-                al_equal(opstr, "v.load") ||
-                (
-                  al_equal(opstr, "v.store") ||
-                  (
-                    al_equal(opstr, "l.load.acq") ||
-                    (
-                      al_equal(opstr, "l.load.sc") ||
-                      (
-                        al_equal(opstr, "l.store.rel") ||
-                        (
-                          al_equal(opstr, "l.store.sc") ||
-                          (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|");
 }
 
 /** Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type. */
@@ -799,51 +706,12 @@ function xaAirVCheckTcIdx(idxOp, opstr, sname, qwords, privP, valtbl, fnName, bl
 
 /** Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads). */
 function xaAirVPtrMemLoadOpP(opstr) {
-  return (
-    al_equal(opstr, "l.load") ||
-    (
-      al_equal(opstr, "l.load.imm") ||
-      (
-        al_equal(opstr, "l.load.vol") ||
-        (
-          al_equal(opstr, "l.load.acq") ||
-          (
-            al_equal(opstr, "l.load.sc") ||
-            (
-              al_equal(opstr, "l.loadx") ||
-              (
-                al_equal(opstr, "l.tc.load") ||
-                (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|");
 }
 
 /** Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores). */
 function xaAirVPtrMemStoreOpP(opstr) {
-  return (
-    al_equal(opstr, "l.store") ||
-    (
-      al_equal(opstr, "l.store.vol") ||
-      (
-        al_equal(opstr, "l.storex") ||
-        (
-          al_equal(opstr, "l.store.rel") ||
-          (
-            al_equal(opstr, "l.store.sc") ||
-            (
-              al_equal(opstr, "l.tc.store") ||
-              (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|");
 }
 
 /** Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty. */
@@ -1042,61 +910,13 @@ function xaAirVAtomicOrdBadP(opstr, ostr) {
   if (al_truthy(xaAirIoOrdP(ostr))) {
     return al_bool((!(al_equal(opstr, "l.fence"))));
   } else if (al_equal(opstr, "l.load.acq")) {
-    return (
-      al_equal(ostr, "rel") ||
-      (
-        al_equal(ostr, "release") ||
-        (
-          al_equal(ostr, "acqrel") ||
-          (al_equal(ostr, "acq_rel") || (al_equal(ostr, "rlx") || al_equal(ostr, "relaxed")))
-        )
-      )
-    );
+    return xaAirVTokInP(ostr, "|rel|release|acqrel|acq_rel|rlx|relaxed|");
   } else if (al_equal(opstr, "l.load.sc")) {
-    return (
-      al_equal(ostr, "rel") ||
-      (
-        al_equal(ostr, "release") ||
-        (
-          al_equal(ostr, "acqrel") ||
-          (
-            al_equal(ostr, "acq_rel") ||
-            (
-              al_equal(ostr, "acq") ||
-              (al_equal(ostr, "acquire") || (al_equal(ostr, "rlx") || al_equal(ostr, "relaxed")))
-            )
-          )
-        )
-      )
-    );
+    return xaAirVTokInP(ostr, "|rel|release|acqrel|acq_rel|acq|acquire|rlx|relaxed|");
   } else if (al_equal(opstr, "l.store.rel")) {
-    return (
-      al_equal(ostr, "acq") ||
-      (
-        al_equal(ostr, "acquire") ||
-        (
-          al_equal(ostr, "acqrel") ||
-          (al_equal(ostr, "acq_rel") || (al_equal(ostr, "rlx") || al_equal(ostr, "relaxed")))
-        )
-      )
-    );
+    return xaAirVTokInP(ostr, "|acq|acquire|acqrel|acq_rel|rlx|relaxed|");
   } else if (al_equal(opstr, "l.store.sc")) {
-    return (
-      al_equal(ostr, "acq") ||
-      (
-        al_equal(ostr, "acquire") ||
-        (
-          al_equal(ostr, "acqrel") ||
-          (
-            al_equal(ostr, "acq_rel") ||
-            (
-              al_equal(ostr, "rel") ||
-              (al_equal(ostr, "release") || (al_equal(ostr, "rlx") || al_equal(ostr, "relaxed")))
-            )
-          )
-        )
-      )
-    );
+    return xaAirVTokInP(ostr, "|acq|acquire|acqrel|acq_rel|rel|release|rlx|relaxed|");
   } else if (al_equal(opstr, "l.fence")) {
     return (al_equal(ostr, "rlx") || al_equal(ostr, "relaxed"));
   } else {
@@ -1113,10 +933,7 @@ function xaAirVAtomicOffOp(opstr, rem) {
     } else {
       return null;
     }
-  } else if ((al_equal(opstr, "l.store.rel") ||
-    al_equal(opstr, "l.store.sc") ||
-    al_equal(opstr, "l.xchg") ||
-    al_equal(opstr, "l.xadd"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|l.store.rel|l.store.sc|l.xchg|l.xadd|"))) {
     if ((n >= 3n)) {
       return nth(1n, rem);
     } else {
@@ -1135,10 +952,7 @@ function xaAirVAtomicOffOp(opstr, rem) {
 
 /** Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause. */
 function xaAirVAtomicNeedsOrdP(opstr) {
-  return (
-    al_equal(opstr, "l.cas") ||
-    (al_equal(opstr, "l.xchg") || (al_equal(opstr, "l.xadd") || al_equal(opstr, "l.fence")))
-  );
+  return xaAirVTokInP(opstr, "|l.cas|l.xchg|l.xadd|l.fence|");
 }
 
 /** Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain. */
@@ -1479,274 +1293,7 @@ function xaAirVCheckAllArgsI64OrPtr(args, valtbl, fnName, blkName, src, opstr, e
 
 /** Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions. */
 function xaAirVKnownSysP(sname) {
-  return (
-    al_equal(sname, "read") ||
-    (
-      al_equal(sname, "write") ||
-      (
-        al_equal(sname, "open") ||
-        (
-          al_equal(sname, "close") ||
-          (
-            al_equal(sname, "stat") ||
-            (
-              al_equal(sname, "fstat") ||
-              (
-                al_equal(sname, "lstat") ||
-                (
-                  al_equal(sname, "poll") ||
-                  (
-                    al_equal(sname, "lseek") ||
-                    (
-                      al_equal(sname, "mmap") ||
-                      (
-                        al_equal(sname, "mprotect") ||
-                        (
-                          al_equal(sname, "munmap") ||
-                          (
-                            al_equal(sname, "madvise") ||
-                            (
-                              al_equal(sname, "mlock") ||
-                              (
-                                al_equal(sname, "brk") ||
-                                (
-                                  al_equal(sname, "rt_sigaction") ||
-                                  (
-                                    al_equal(sname, "ioctl") ||
-                                    (
-                                      al_equal(sname, "pread64") ||
-                                      (
-                                        al_equal(sname, "pwrite64") ||
-                                        (
-                                          al_equal(sname, "pipe") ||
-                                          (
-                                            al_equal(sname, "sched_yield") ||
-                                            (
-                                              al_equal(sname, "dup") ||
-                                              (
-                                                al_equal(sname, "dup2") ||
-                                                (
-                                                  al_equal(sname, "nanosleep") ||
-                                                  (
-                                                    al_equal(sname, "getpid") ||
-                                                    (
-                                                      al_equal(sname, "socket") ||
-                                                      (
-                                                        al_equal(sname, "connect") ||
-                                                        (
-                                                          al_equal(sname, "accept") ||
-                                                          (
-                                                            al_equal(sname, "sendto") ||
-                                                            (
-                                                              al_equal(sname, "recvfrom") ||
-                                                              (
-                                                                al_equal(sname, "shutdown") ||
-                                                                (
-                                                                  al_equal(sname, "bind") ||
-                                                                  (
-                                                                    al_equal(sname, "listen") ||
-                                                                    (
-                                                                      al_equal(sname, "setsockopt") ||
-                                                                      (
-                                                                        al_equal(sname, "getsockopt") ||
-                                                                        (
-                                                                          al_equal(sname, "clone") ||
-                                                                          (
-                                                                            al_equal(sname, "fork") ||
-                                                                            (
-                                                                              al_equal(sname, "execve") ||
-                                                                              (
-                                                                                al_equal(sname, "exit") ||
-                                                                                (
-                                                                                  al_equal(sname, "wait4") ||
-                                                                                  (
-                                                                                    al_equal(sname, "waitid") ||
-                                                                                    (
-                                                                                      al_equal(sname, "kill") ||
-                                                                                      (
-                                                                                        al_equal(sname, "setpgid") ||
-                                                                                        (
-                                                                                          al_equal(sname, "fcntl") ||
-                                                                                          (
-                                                                                            al_equal(sname, "flock") ||
-                                                                                            (
-                                                                                              al_equal(sname, "fsync") ||
-                                                                                              (
-                                                                                                al_equal(sname, "fdatasync") ||
-                                                                                                (
-                                                                                                  al_equal(sname, "ftruncate") ||
-                                                                                                  (
-                                                                                                    al_equal(sname, "fallocate") ||
-                                                                                                    (
-                                                                                                      al_equal(sname, "getcwd") ||
-                                                                                                      (
-                                                                                                        al_equal(sname, "chdir") ||
-                                                                                                        (
-                                                                                                          al_equal(sname, "rename") ||
-                                                                                                          (
-                                                                                                            al_equal(sname, "mkdir") ||
-                                                                                                            (
-                                                                                                              al_equal(sname, "rmdir") ||
-                                                                                                              (
-                                                                                                                al_equal(sname, "unlink") ||
-                                                                                                                (
-                                                                                                                  al_equal(sname, "readlink") ||
-                                                                                                                  (
-                                                                                                                    al_equal(sname, "chmod") ||
-                                                                                                                    (
-                                                                                                                      al_equal(sname, "umask") ||
-                                                                                                                      (
-                                                                                                                        al_equal(sname, "getrlimit") ||
-                                                                                                                        (
-                                                                                                                          al_equal(sname, "getuid") ||
-                                                                                                                          (
-                                                                                                                            al_equal(sname, "getgid") ||
-                                                                                                                            (
-                                                                                                                              al_equal(sname, "geteuid") ||
-                                                                                                                              (
-                                                                                                                                al_equal(sname, "getegid") ||
-                                                                                                                                (
-                                                                                                                                  al_equal(sname, "getppid") ||
-                                                                                                                                  (
-                                                                                                                                    al_equal(sname, "arch_prctl") ||
-                                                                                                                                    (
-                                                                                                                                      al_equal(sname, "gettid") ||
-                                                                                                                                      (
-                                                                                                                                        al_equal(sname, "futex") ||
-                                                                                                                                        (
-                                                                                                                                          al_equal(sname, "getdents64") ||
-                                                                                                                                          (
-                                                                                                                                            al_equal(sname, "clock_gettime") ||
-                                                                                                                                            (
-                                                                                                                                              al_equal(sname, "exit_group") ||
-                                                                                                                                              (
-                                                                                                                                                al_equal(sname, "openat") ||
-                                                                                                                                                (
-                                                                                                                                                  al_equal(sname, "mkdirat") ||
-                                                                                                                                                  (
-                                                                                                                                                    al_equal(sname, "newfstatat") ||
-                                                                                                                                                    (
-                                                                                                                                                      al_equal(sname, "unlinkat") ||
-                                                                                                                                                      (
-                                                                                                                                                        al_equal(sname, "readlinkat") ||
-                                                                                                                                                        (
-                                                                                                                                                          al_equal(sname, "renameat") ||
-                                                                                                                                                          (
-                                                                                                                                                            al_equal(sname, "fchmodat") ||
-                                                                                                                                                            (
-                                                                                                                                                              al_equal(sname, "ppoll") ||
-                                                                                                                                                              (
-                                                                                                                                                                al_equal(sname, "dup3") ||
-                                                                                                                                                                (
-                                                                                                                                                                  al_equal(sname, "pipe2") ||
-                                                                                                                                                                  (
-                                                                                                                                                                    al_equal(sname, "renameat2") ||
-                                                                                                                                                                    (
-                                                                                                                                                                      al_equal(sname, "getrandom") ||
-                                                                                                                                                                      (
-                                                                                                                                                                        al_equal(sname, "statx") ||
-                                                                                                                                                                        (
-                                                                                                                                                                          al_equal(sname, "prctl") ||
-                                                                                                                                                                          (
-                                                                                                                                                                            al_equal(sname, "accept4") ||
-                                                                                                                                                                            (
-                                                                                                                                                                              al_equal(sname, "prlimit64") ||
-                                                                                                                                                                              (
-                                                                                                                                                                                al_equal(sname, "seccomp") ||
-                                                                                                                                                                                (
-                                                                                                                                                                                  al_equal(sname, "close_range") ||
-                                                                                                                                                                                  (
-                                                                                                                                                                                    al_equal(sname, "fchmod") ||
-                                                                                                                                                                                    (al_equal(sname, "io_uring_setup") || al_equal(sname, "io_uring_enter"))
-                                                                                                                                                                                  )
-                                                                                                                                                                                )
-                                                                                                                                                                              )
-                                                                                                                                                                            )
-                                                                                                                                                                          )
-                                                                                                                                                                        )
-                                                                                                                                                                      )
-                                                                                                                                                                    )
-                                                                                                                                                                  )
-                                                                                                                                                                )
-                                                                                                                                                              )
-                                                                                                                                                            )
-                                                                                                                                                          )
-                                                                                                                                                        )
-                                                                                                                                                      )
-                                                                                                                                                    )
-                                                                                                                                                  )
-                                                                                                                                                )
-                                                                                                                                              )
-                                                                                                                                            )
-                                                                                                                                          )
-                                                                                                                                        )
-                                                                                                                                      )
-                                                                                                                                    )
-                                                                                                                                  )
-                                                                                                                                )
-                                                                                                                              )
-                                                                                                                            )
-                                                                                                                          )
-                                                                                                                        )
-                                                                                                                      )
-                                                                                                                    )
-                                                                                                                  )
-                                                                                                                )
-                                                                                                              )
-                                                                                                            )
-                                                                                                          )
-                                                                                                        )
-                                                                                                      )
-                                                                                                    )
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(sname, "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|");
 }
 
 /** Checks whether an operand refers to static imm-data or an immutable SSA value. */
@@ -1765,37 +1312,7 @@ function xaAirVOpImmutableP(op, valtbl, blocks) {
 /** Selects the memory typing checker for loads, stores, and barriered stores. */
 /** @returns {boolean} */
 function xaAirVTypingMemOpP(opstr) {
-  return (
-    al_equal(opstr, "l.load") ||
-    (
-      al_equal(opstr, "l.load.imm") ||
-      (
-        al_equal(opstr, "l.load.vol") ||
-        (
-          al_equal(opstr, "l.load.acq") ||
-          (
-            al_equal(opstr, "l.load.sc") ||
-            (
-              al_equal(opstr, "l.loadx") ||
-              (
-                al_equal(opstr, "l.store") ||
-                (
-                  al_equal(opstr, "l.store.vol") ||
-                  (
-                    al_equal(opstr, "l.store.rel") ||
-                    (
-                      al_equal(opstr, "l.store.sc") ||
-                      (al_equal(opstr, "l.storex") || al_equal(opstr, "l.store.wb"))
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|");
 }
 
 /** Memory loads, stores, and write-barrier stores. */
@@ -1806,11 +1323,7 @@ function xaAirVCheckInstTypingMem(inst, valtbl, blocks, dataMap, fnMap, privP, f
   const src = xaAirInstSrc(inst);
   const ndsts = xaListLen(dsts);
   const d0ty = (pairp(dsts) ? xaAirVParamType(head(dsts)) : null);
-  if ((al_equal(opstr, "l.load") ||
-    al_equal(opstr, "l.load.imm") ||
-    al_equal(opstr, "l.load.vol") ||
-    al_equal(opstr, "l.load.acq") ||
-    al_equal(opstr, "l.load.sc"))) {
+  if (al_truthy(xaAirVTokInP(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|"))) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
     const rem = (al_truthy(hasTy) ? tail(args) : args);
@@ -1879,10 +1392,7 @@ function xaAirVCheckInstTypingMem(inst, valtbl, blocks, dataMap, fnMap, privP, f
           : xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64")
       )
     );
-  } else if ((al_equal(opstr, "l.store") ||
-    al_equal(opstr, "l.store.vol") ||
-    al_equal(opstr, "l.store.rel") ||
-    al_equal(opstr, "l.store.sc"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|l.store|l.store.vol|l.store.rel|l.store.sc|"))) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
     const rem = (al_truthy(hasTy) ? tail(args) : args);
@@ -2022,109 +1532,7 @@ function xaAirVCheckInstTypingMem(inst, valtbl, blocks, dataMap, fnMap, privP, f
 /** True for opcodes handled by xa-air-v-check-inst-typing-conv. */
 /** @returns {boolean} */
 function xaAirVTypingConvOpP(opstr) {
-  return (
-    al_equal(opstr, "l.bitcast") ||
-    (
-      al_equal(opstr, "l.val.bits") ||
-      (
-        al_equal(opstr, "l.fix.word") ||
-        (
-          al_equal(opstr, "l.alloc") ||
-          (
-            al_equal(opstr, "l.alloc.fill") ||
-            (
-              al_equal(opstr, "l.tag") ||
-              (
-                al_equal(opstr, "l.addr") ||
-                (
-                  al_equal(opstr, "l.add") ||
-                  (
-                    al_equal(opstr, "l.sub") ||
-                    (
-                      al_equal(opstr, "l.mul") ||
-                      (
-                        al_equal(opstr, "l.and") ||
-                        (
-                          al_equal(opstr, "l.or") ||
-                          (
-                            al_equal(opstr, "l.xor") ||
-                            (
-                              al_equal(opstr, "l.shl") ||
-                              (
-                                al_equal(opstr, "l.shr") ||
-                                (
-                                  al_equal(opstr, "l.sar") ||
-                                  (
-                                    al_equal(opstr, "l.sdiv") ||
-                                    (
-                                      al_equal(opstr, "l.udiv") ||
-                                      (
-                                        al_equal(opstr, "l.srem") ||
-                                        (
-                                          al_equal(opstr, "l.urem") ||
-                                          (
-                                            al_equal(opstr, "l.mulh") ||
-                                            (
-                                              al_equal(opstr, "l.umulh") ||
-                                              (
-                                                al_equal(opstr, "l.not") ||
-                                                (
-                                                  al_equal(opstr, "l.neg") ||
-                                                  (
-                                                    al_equal(opstr, "l.popcnt") ||
-                                                    (
-                                                      al_equal(opstr, "l.clz") ||
-                                                      (
-                                                        al_equal(opstr, "l.ctz") ||
-                                                        (
-                                                          al_equal(opstr, "l.bswap") ||
-                                                          (
-                                                            al_equal(opstr, "l.rotr32") ||
-                                                            (
-                                                              al_equal(opstr, "l.zext") ||
-                                                              (
-                                                                al_equal(opstr, "l.sext") ||
-                                                                (
-                                                                  al_equal(opstr, "l.trunc") ||
-                                                                  (
-                                                                    al_equal(opstr, "l.add.ovf") ||
-                                                                    (
-                                                                      al_equal(opstr, "l.sub.ovf") ||
-                                                                      (al_equal(opstr, "l.mul.ovf") || (al_equal(opstr, "l.add.c") || al_equal(opstr, "l.sub.c")))
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|");
 }
 
 /** Bitcasts, scalar conversions, allocations, tags, and raw-integer ALU ops. */
@@ -2266,28 +1674,7 @@ function xaAirVCheckInstTypingConv(inst, valtbl, blocks, dataMap, fnMap, privP, 
     } else {
       return xaAirVPushErr(e1, fnName, blkName, src, "l.addr arg0 must have type val");
     }
-  } else if ((al_equal(opstr, "l.add") ||
-    al_equal(opstr, "l.sub") ||
-    al_equal(opstr, "l.mul") ||
-    al_equal(opstr, "l.and") ||
-    al_equal(opstr, "l.or") ||
-    al_equal(opstr, "l.xor") ||
-    al_equal(opstr, "l.shl") ||
-    al_equal(opstr, "l.shr") ||
-    al_equal(opstr, "l.sar") ||
-    al_equal(opstr, "l.sdiv") ||
-    al_equal(opstr, "l.udiv") ||
-    al_equal(opstr, "l.srem") ||
-    al_equal(opstr, "l.urem") ||
-    al_equal(opstr, "l.mulh") ||
-    al_equal(opstr, "l.umulh") ||
-    al_equal(opstr, "l.not") ||
-    al_equal(opstr, "l.neg") ||
-    al_equal(opstr, "l.popcnt") ||
-    al_equal(opstr, "l.clz") ||
-    al_equal(opstr, "l.ctz") ||
-    al_equal(opstr, "l.bswap") ||
-    al_equal(opstr, "l.rotr32"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVRawIntTypeP(d0ty)))
         ? errs
@@ -2316,11 +1703,7 @@ function xaAirVCheckInstTypingConv(inst, valtbl, blocks, dataMap, fnMap, privP, 
     } else {
       return xaAirVPushErr(e2, fnName, blkName, src, (opstr + " invalid source type " + formatSexp(sty)));
     }
-  } else if ((al_equal(opstr, "l.add.ovf") ||
-    al_equal(opstr, "l.sub.ovf") ||
-    al_equal(opstr, "l.mul.ovf") ||
-    al_equal(opstr, "l.add.c") ||
-    al_equal(opstr, "l.sub.c"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|"))) {
     const e1 = (
       ((ndsts === 2n) &&
         al_truthy(xaAirVTypeIsP(xaAirVParamType(nth(0n, dsts)), "i64")) &&
@@ -2337,91 +1720,7 @@ function xaAirVCheckInstTypingConv(inst, valtbl, blocks, dataMap, fnMap, privP, 
 /** True for opcodes handled by xa-air-v-check-inst-typing-cmp. */
 /** @returns {boolean} */
 function xaAirVTypingCmpOpP(opstr) {
-  return (
-    al_equal(opstr, "l.eq") ||
-    (
-      al_equal(opstr, "l.ne") ||
-      (
-        al_equal(opstr, "l.lt") ||
-        (
-          al_equal(opstr, "l.le") ||
-          (
-            al_equal(opstr, "l.gt") ||
-            (
-              al_equal(opstr, "l.ge") ||
-              (
-                al_equal(opstr, "l.ult") ||
-                (
-                  al_equal(opstr, "l.ule") ||
-                  (
-                    al_equal(opstr, "l.ugt") ||
-                    (
-                      al_equal(opstr, "l.uge") ||
-                      (
-                        al_equal(opstr, "l.fcmp") ||
-                        (
-                          al_equal(opstr, "l.select") ||
-                          (
-                            al_equal(opstr, "l.fadd") ||
-                            (
-                              al_equal(opstr, "l.fsub") ||
-                              (
-                                al_equal(opstr, "l.fmul") ||
-                                (
-                                  al_equal(opstr, "l.fdiv") ||
-                                  (
-                                    al_equal(opstr, "l.fsqrt") ||
-                                    (
-                                      al_equal(opstr, "l.ffloor") ||
-                                      (
-                                        al_equal(opstr, "l.fceil") ||
-                                        (
-                                          al_equal(opstr, "l.ftrunc") ||
-                                          (
-                                            al_equal(opstr, "l.fma") ||
-                                            (
-                                              al_equal(opstr, "l.fmsub") ||
-                                              (
-                                                al_equal(opstr, "l.fmin") ||
-                                                (
-                                                  al_equal(opstr, "l.fmax") ||
-                                                  (
-                                                    al_equal(opstr, "l.cvt.i64.f64") ||
-                                                    (
-                                                      al_equal(opstr, "l.cvt.f64.i64") ||
-                                                      (
-                                                        al_equal(opstr, "l.cvt.f32.f64") ||
-                                                        (
-                                                          al_equal(opstr, "l.cvt.f64.f32") ||
-                                                          (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|");
 }
 
 /** Comparisons, float arithmetic, conversions, and atomic compare-exchange ops. */
@@ -2432,16 +1731,7 @@ function xaAirVCheckInstTypingCmp(inst, valtbl, blocks, dataMap, fnMap, privP, f
   const src = xaAirInstSrc(inst);
   const ndsts = xaListLen(dsts);
   const d0ty = (pairp(dsts) ? xaAirVParamType(head(dsts)) : null);
-  if ((al_equal(opstr, "l.eq") ||
-    al_equal(opstr, "l.ne") ||
-    al_equal(opstr, "l.lt") ||
-    al_equal(opstr, "l.le") ||
-    al_equal(opstr, "l.gt") ||
-    al_equal(opstr, "l.ge") ||
-    al_equal(opstr, "l.ult") ||
-    al_equal(opstr, "l.ule") ||
-    al_equal(opstr, "l.ugt") ||
-    al_equal(opstr, "l.uge"))) {
+  if (al_truthy(xaAirVTokInP(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "b1")))
         ? errs
@@ -2469,24 +1759,14 @@ function xaAirVCheckInstTypingCmp(inst, valtbl, blocks, dataMap, fnMap, privP, f
     } else {
       return xaAirVPushErr(e2, fnName, blkName, src, "l.select arm types must match dst type");
     }
-  } else if ((al_equal(opstr, "l.fadd") ||
-    al_equal(opstr, "l.fsub") ||
-    al_equal(opstr, "l.fmul") ||
-    al_equal(opstr, "l.fdiv") ||
-    al_equal(opstr, "l.fsqrt") ||
-    al_equal(opstr, "l.fma") ||
-    al_equal(opstr, "l.fmsub"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.fma|l.fmsub|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVFloatTypeP(d0ty)))
         ? errs
         : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce 1 float dst"))
     );
     return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
-  } else if ((al_equal(opstr, "l.fmin") ||
-    al_equal(opstr, "l.fmax") ||
-    al_equal(opstr, "l.ffloor") ||
-    al_equal(opstr, "l.fceil") ||
-    al_equal(opstr, "l.ftrunc"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|l.fmin|l.fmax|l.ffloor|l.fceil|l.ftrunc|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "f64")))
         ? errs
@@ -2592,154 +1872,7 @@ function xaAirVCheckInstTypingCmp(inst, valtbl, blocks, dataMap, fnMap, privP, f
 /** True for opcodes handled by xa-air-v-check-inst-typing-h. */
 /** @returns {boolean} */
 function xaAirVTypingHOpP(opstr) {
-  return (
-    al_equal(opstr, "h.refine") ||
-    (
-      al_equal(opstr, "h.f64.unbox") ||
-      (
-        al_equal(opstr, "h.f64.box") ||
-        (
-          al_equal(opstr, "h.is") ||
-          (
-            al_equal(opstr, "h.null?") ||
-            (
-              al_equal(opstr, "h.fx.eq") ||
-              (
-                al_equal(opstr, "h.fx.lt") ||
-                (
-                  al_equal(opstr, "h.fx.le") ||
-                  (
-                    al_equal(opstr, "h.fx.gt") ||
-                    (
-                      al_equal(opstr, "h.fx.ge") ||
-                      (
-                        al_equal(opstr, "h.num.eq") ||
-                        (
-                          al_equal(opstr, "h.lt") ||
-                          (
-                            al_equal(opstr, "h.le") ||
-                            (
-                              al_equal(opstr, "h.gt") ||
-                              (
-                                al_equal(opstr, "h.ge") ||
-                                (
-                                  al_equal(opstr, "h.eq") ||
-                                  (
-                                    al_equal(opstr, "h.ne") ||
-                                    (
-                                      al_equal(opstr, "h.equal") ||
-                                      (
-                                        al_equal(opstr, "h.const") ||
-                                        (
-                                          al_equal(opstr, "h.check") ||
-                                          (
-                                            al_equal(opstr, "h.add") ||
-                                            (
-                                              al_equal(opstr, "h.sub") ||
-                                              (
-                                                al_equal(opstr, "h.mul") ||
-                                                (
-                                                  al_equal(opstr, "h.div") ||
-                                                  (
-                                                    al_equal(opstr, "h.mod") ||
-                                                    (
-                                                      al_equal(opstr, "h.fx.add") ||
-                                                      (
-                                                        al_equal(opstr, "h.fx.sub") ||
-                                                        (
-                                                          al_equal(opstr, "h.fx.mul") ||
-                                                          (
-                                                            al_equal(opstr, "h.fx.div") ||
-                                                            (
-                                                              al_equal(opstr, "h.fx.mod") ||
-                                                              (
-                                                                al_equal(opstr, "h.fx.and") ||
-                                                                (
-                                                                  al_equal(opstr, "h.fx.or") ||
-                                                                  (
-                                                                    al_equal(opstr, "h.fx.xor") ||
-                                                                    (
-                                                                      al_equal(opstr, "h.fx.shl") ||
-                                                                      (
-                                                                        al_equal(opstr, "h.fx.shr") ||
-                                                                        (
-                                                                          al_equal(opstr, "h.cons") ||
-                                                                          (
-                                                                            al_equal(opstr, "h.car") ||
-                                                                            (
-                                                                              al_equal(opstr, "h.cdr") ||
-                                                                              (
-                                                                                al_equal(opstr, "h.vec.new") ||
-                                                                                (
-                                                                                  al_equal(opstr, "h.vec.len") ||
-                                                                                  (
-                                                                                    al_equal(opstr, "h.str.len") ||
-                                                                                    (
-                                                                                      al_equal(opstr, "h.str.cat") ||
-                                                                                      (
-                                                                                        al_equal(opstr, "h.map.get") ||
-                                                                                        (
-                                                                                          al_equal(opstr, "h.map.put") ||
-                                                                                          (
-                                                                                            al_equal(opstr, "h.map.put.reuse") ||
-                                                                                            (
-                                                                                              al_equal(opstr, "h.rev.reuse") ||
-                                                                                              (
-                                                                                                al_equal(opstr, "h.vec.ref") ||
-                                                                                                (
-                                                                                                  al_equal(opstr, "h.vec.set") ||
-                                                                                                  (
-                                                                                                    al_equal(opstr, "h.vec.set.reuse") ||
-                                                                                                    (al_equal(opstr, "h.str.byte") || al_equal(opstr, "h.arena.exit"))
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|h.refine|h.f64.unbox|h.f64.box|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|h.const|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|h.arena.exit|");
 }
 
 /** AIR-H value, unboxing, checked, vector, and arena-exit ops. */
@@ -2784,21 +1917,7 @@ function xaAirVCheckInstTypingH(inst, valtbl, blocks, dataMap, fnMap, privP, fnN
         : xaAirVPushErr(errs, fnName, blkName, src, "h.f64.box must produce val")
     );
     return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1);
-  } else if ((al_equal(opstr, "h.is") ||
-    al_equal(opstr, "h.null?") ||
-    al_equal(opstr, "h.fx.eq") ||
-    al_equal(opstr, "h.fx.lt") ||
-    al_equal(opstr, "h.fx.le") ||
-    al_equal(opstr, "h.fx.gt") ||
-    al_equal(opstr, "h.fx.ge") ||
-    al_equal(opstr, "h.num.eq") ||
-    al_equal(opstr, "h.lt") ||
-    al_equal(opstr, "h.le") ||
-    al_equal(opstr, "h.gt") ||
-    al_equal(opstr, "h.ge") ||
-    al_equal(opstr, "h.eq") ||
-    al_equal(opstr, "h.ne") ||
-    al_equal(opstr, "h.equal"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "b1")))
         ? errs
@@ -2827,33 +1946,7 @@ function xaAirVCheckInstTypingH(inst, valtbl, blocks, dataMap, fnMap, privP, fnN
     } else {
       return e1;
     }
-  } else if ((al_equal(opstr, "h.check") ||
-    al_equal(opstr, "h.add") ||
-    al_equal(opstr, "h.sub") ||
-    al_equal(opstr, "h.mul") ||
-    al_equal(opstr, "h.div") ||
-    al_equal(opstr, "h.mod") ||
-    al_equal(opstr, "h.fx.add") ||
-    al_equal(opstr, "h.fx.sub") ||
-    al_equal(opstr, "h.fx.mul") ||
-    al_equal(opstr, "h.fx.div") ||
-    al_equal(opstr, "h.fx.mod") ||
-    al_equal(opstr, "h.fx.and") ||
-    al_equal(opstr, "h.fx.or") ||
-    al_equal(opstr, "h.fx.xor") ||
-    al_equal(opstr, "h.fx.shl") ||
-    al_equal(opstr, "h.fx.shr") ||
-    al_equal(opstr, "h.cons") ||
-    al_equal(opstr, "h.car") ||
-    al_equal(opstr, "h.cdr") ||
-    al_equal(opstr, "h.vec.new") ||
-    al_equal(opstr, "h.vec.len") ||
-    al_equal(opstr, "h.str.len") ||
-    al_equal(opstr, "h.str.cat") ||
-    al_equal(opstr, "h.map.get") ||
-    al_equal(opstr, "h.map.put") ||
-    al_equal(opstr, "h.map.put.reuse") ||
-    al_equal(opstr, "h.rev.reuse"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "val")))
         ? errs
@@ -2865,10 +1958,7 @@ function xaAirVCheckInstTypingH(inst, valtbl, blocks, dataMap, fnMap, privP, fnN
         : args
     );
     return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1);
-  } else if ((al_equal(opstr, "h.vec.ref") ||
-    al_equal(opstr, "h.vec.set") ||
-    al_equal(opstr, "h.vec.set.reuse") ||
-    al_equal(opstr, "h.str.byte"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "val")))
         ? errs
@@ -2912,64 +2002,7 @@ function xaAirVCheckInstTypingH(inst, valtbl, blocks, dataMap, fnMap, privP, fnN
 /** True for opcodes handled by xa-air-v-check-inst-typing-vec-a. */
 /** @returns {boolean} */
 function xaAirVTypingVecAOpP(opstr) {
-  return (
-    al_equal(opstr, "v.load") ||
-    (
-      al_equal(opstr, "v.store") ||
-      (
-        al_equal(opstr, "v.add") ||
-        (
-          al_equal(opstr, "v.sub") ||
-          (
-            al_equal(opstr, "v.mul") ||
-            (
-              al_equal(opstr, "v.min") ||
-              (
-                al_equal(opstr, "v.max") ||
-                (
-                  al_equal(opstr, "v.fma") ||
-                  (
-                    al_equal(opstr, "v.cmpeq") ||
-                    (
-                      al_equal(opstr, "v.cmpgt") ||
-                      (
-                        al_equal(opstr, "v.or") ||
-                        (
-                          al_equal(opstr, "v.and") ||
-                          (
-                            al_equal(opstr, "v.xor") ||
-                            (
-                              al_equal(opstr, "v.broadcast") ||
-                              (
-                                al_equal(opstr, "v.pack") ||
-                                (
-                                  al_equal(opstr, "v.packh") ||
-                                  (
-                                    al_equal(opstr, "v.widen") ||
-                                    (
-                                      al_equal(opstr, "v.div") ||
-                                      (
-                                        al_equal(opstr, "v.sqrt") ||
-                                        (al_equal(opstr, "v.umulhs") || (al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")))
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|");
 }
 
 /** SIMD loads, stores, arithmetic, broadcast, and widen ops. */
@@ -3032,17 +2065,7 @@ function xaAirVCheckInstTypingVecA(inst, valtbl, blocks, dataMap, fnMap, privP, 
     } else {
       return xaAirVPushErr(e3b, fnName, blkName, src, "v.store value must be vec matching imm-type");
     }
-  } else if ((al_equal(opstr, "v.add") ||
-    al_equal(opstr, "v.sub") ||
-    al_equal(opstr, "v.mul") ||
-    al_equal(opstr, "v.min") ||
-    al_equal(opstr, "v.max") ||
-    al_equal(opstr, "v.fma") ||
-    al_equal(opstr, "v.cmpeq") ||
-    al_equal(opstr, "v.cmpgt") ||
-    al_equal(opstr, "v.or") ||
-    al_equal(opstr, "v.and") ||
-    al_equal(opstr, "v.xor"))) {
+  } else if (al_truthy(xaAirVTokInP(opstr, "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty)))
         ? errs
@@ -3218,13 +2241,7 @@ function xaAirVCheckInstTypingVecA(inst, valtbl, blocks, dataMap, fnMap, privP, 
 /** True for opcodes handled by xa-air-v-check-inst-typing-vec-b. */
 /** @returns {boolean} */
 function xaAirVTypingVecBOpP(opstr) {
-  return (
-    al_equal(opstr, "v.extract") ||
-    (
-      al_equal(opstr, "v.zeroupper") ||
-      (al_equal(opstr, "v.movemask") || al_equal(opstr, "v.reduce"))
-    )
-  );
+  return xaAirVTokInP(opstr, "|v.extract|v.zeroupper|v.movemask|v.reduce|");
 }
 
 /** SIMD extract, zeroupper, movemask, and reduce ops. */
@@ -3326,7 +2343,7 @@ function xaAirVCheckInstTypingVecB(inst, valtbl, blocks, dataMap, fnMap, privP, 
         : xaAirVPushErr(e0, fnName, blkName, src, "v.reduce arg mismatches imm-type")
     );
     const ety = (al_truthy(xaAirVVecTypeP(sty)) ? nth(1n, sty) : null);
-    const ropOk = ((al_equal(rop, "add") || al_equal(rop, "mul") || al_equal(rop, "min") || al_equal(rop, "max")) ? true : ((al_equal(rop, "and") || al_equal(rop, "or") || al_equal(rop, "xor")) ? al_bool((!al_truthy(xaAirVFloatTypeP(ety)))) : null));
+    const ropOk = (al_truthy(xaAirVTokInP(rop, "|add|mul|min|max|")) ? true : ((al_equal(rop, "and") || al_equal(rop, "or") || al_equal(rop, "xor")) ? al_bool((!al_truthy(xaAirVFloatTypeP(ety)))) : null));
     const e2 = (
       ((ety === null) || al_truthy(ropOk))
         ? e1
@@ -3351,40 +2368,7 @@ function xaAirVCheckInstTypingVecB(inst, valtbl, blocks, dataMap, fnMap, privP, 
 /** True for opcodes handled by xa-air-v-check-inst-typing-misc. */
 /** @returns {boolean} */
 function xaAirVTypingMiscOpP(opstr) {
-  return (
-    al_equal(opstr, "l.clo.self") ||
-    (
-      al_equal(opstr, "l.ptr.to.i64") ||
-      (
-        al_equal(opstr, "l.i64.to.ptr") ||
-        (
-          al_equal(opstr, "l.ptr.add") ||
-          (
-            al_equal(opstr, "l.val.from.i64") ||
-            (
-              al_equal(opstr, "l.hp.get") ||
-              (
-                al_equal(opstr, "l.hl.get") ||
-                (
-                  al_equal(opstr, "l.fp.get") ||
-                  (
-                    al_equal(opstr, "l.hp.set") ||
-                    (
-                      al_equal(opstr, "l.hl.set") ||
-                      (
-                        al_equal(opstr, "l.sym.addr") ||
-                        (al_equal(opstr, "l.alloca") || (al_equal(opstr, "l.icache.flush") || al_equal(opstr, "l.isa")))
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(opstr, "|l.clo.self|l.ptr.to.i64|l.i64.to.ptr|l.ptr.add|l.val.from.i64|l.hp.get|l.hl.get|l.fp.get|l.hp.set|l.hl.set|l.sym.addr|l.alloca|l.icache.flush|l.isa|");
 }
 
 /** Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops. */
@@ -3686,133 +2670,7 @@ function xaAirVAcrCloTargetP(name) {
     al_truthy(stringEqAt(name, 0n, "__acr_b_"))
       ? (() => {
         const s = al_sub(name, 8n, al_len(name));
-        return (
-          al_equal(s, "self") ||
-          (
-            al_equal(s, "spawn") ||
-            (
-              al_equal(s, "send") ||
-              (
-                al_equal(s, "recv") ||
-                (
-                  al_equal(s, "recv_timeout") ||
-                  (
-                    al_equal(s, "recv_mbox_raw") ||
-                    (
-                      al_equal(s, "monitor") ||
-                      (
-                        al_equal(s, "read_file") ||
-                        (
-                          al_equal(s, "write_file") ||
-                          (
-                            al_equal(s, "append_file") ||
-                            (
-                              al_equal(s, "bytes_write_file") ||
-                              (
-                                al_equal(s, "fd_flock") ||
-                                (
-                                  al_equal(s, "fd_fdatasync") ||
-                                  (
-                                    al_equal(s, "fd_fsync_dir") ||
-                                    (
-                                      al_equal(s, "sys_stat") ||
-                                      (
-                                        al_equal(s, "sys_mkdir") ||
-                                        (
-                                          al_equal(s, "sys_rename") ||
-                                          (
-                                            al_equal(s, "sys_unlink") ||
-                                            (
-                                              al_equal(s, "read_line") ||
-                                              (
-                                                al_equal(s, "sys_exec") ||
-                                                (
-                                                  al_equal(s, "proc_spawn") ||
-                                                  (
-                                                    al_equal(s, "proc_write") ||
-                                                    (
-                                                      al_equal(s, "proc_read_line") ||
-                                                      (
-                                                        al_equal(s, "proc_wait") ||
-                                                        (
-                                                          al_equal(s, "sys_lstat") ||
-                                                          (
-                                                            al_equal(s, "sys_readlink") ||
-                                                            (
-                                                              al_equal(s, "sys_getcwd") ||
-                                                              (
-                                                                al_equal(s, "sys_readdir") ||
-                                                                (
-                                                                  al_equal(s, "unix_listen") ||
-                                                                  (
-                                                                    al_equal(s, "unix_connect") ||
-                                                                    (
-                                                                      al_equal(s, "unix_accept") ||
-                                                                      (
-                                                                        al_equal(s, "unix_read_line") ||
-                                                                        (
-                                                                          al_equal(s, "unix_read_line_bounded") ||
-                                                                          (
-                                                                            al_equal(s, "unix_write") ||
-                                                                            (
-                                                                              al_equal(s, "unix_write_bounded") ||
-                                                                              (
-                                                                                al_equal(s, "unix_close") ||
-                                                                                (
-                                                                                  al_equal(s, "future") ||
-                                                                                  (
-                                                                                    al_equal(s, "force") ||
-                                                                                    (
-                                                                                      al_equal(s, "pmap") ||
-                                                                                      (
-                                                                                        al_equal(s, "pmap_vec") ||
-                                                                                        (
-                                                                                          al_equal(s, "pfold") ||
-                                                                                          (
-                                                                                            al_equal(s, "par_run") ||
-                                                                                            (al_equal(s, "node_listen") || (al_equal(s, "node_connect") || al_equal(s, "shm_ring_call")))
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        );
+        return xaAirVTokInP(s, "|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|");
       })()
       : null
   );
@@ -4023,37 +2881,7 @@ function xaAirVExtraTypingP(op, args, dsts, valtbl, dataMap, fnMap) {
 
 /** Identify the boxed control and machine operations checked by the extra typing rules. */
 function xaAirVExtraTypingOpP(op) {
-  return (
-    al_equal(op, "call.clo") ||
-    (
-      al_equal(op, "h.mv.call") ||
-      (
-        al_equal(op, "h.clo.new") ||
-        (
-          al_equal(op, "h.struct.new") ||
-          (
-            al_equal(op, "h.struct.get") ||
-            (
-              al_equal(op, "h.case") ||
-              (
-                al_equal(op, "h.catch.enter") ||
-                (
-                  al_equal(op, "h.catch.exit") ||
-                  (
-                    al_equal(op, "h.fuel") ||
-                    (
-                      al_equal(op, "h.arena.enter") ||
-                      (al_equal(op, "l.spin-hint") || (al_equal(op, "l.cycles") || al_equal(op, "l.cpu.has")))
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaAirVTokInP(op, "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|");
 }
 
 /** Dispatch operand, result and call-signature checks, rejecting operations without a typing rule. */
@@ -4458,10 +3286,7 @@ function xaAirVCheckInstsStruct(insts, i, n, b, seenNonRefine, blocks, blkidx, v
         ? 1n
         : 0n
     );
-    const isPtrOp = (
-      al_equal(opstr, "l.alloc") ||
-      (al_equal(opstr, "l.alloc.fill") || (al_equal(opstr, "l.addr") || al_equal(opstr, "l.tag")))
-    );
+    const isPtrOp = xaAirVTokInP(opstr, "|l.alloc|l.alloc.fill|l.addr|l.tag|");
     const b2 = (al_truthy(isPtrOp) ? 2n : 0n);
     const b4 = (
       (al_truthy(isPtrOp) ||
@@ -4541,71 +3366,9 @@ function xaAirVAllValTypesP(ts) {
 /** Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes. */
 function xaAirVRetGuardKindValidP(k) {
   return (
-    stringp(k) &&
-    (
-      al_equal(k, "any") ||
-      (
-        al_equal(k, "fix") ||
-        (
-          al_equal(k, "f64") ||
-          (
-            al_equal(k, "string") ||
-            (
-              al_equal(k, "symbol") ||
-              (
-                al_equal(k, "pair") ||
-                (
-                  al_equal(k, "list") ||
-                  (
-                    al_equal(k, "vec") ||
-                    (
-                      al_equal(k, "map") ||
-                      (
-                        al_equal(k, "closure") ||
-                        (
-                          al_equal(k, "slice") ||
-                          (
-                            al_equal(k, "pid") ||
-                            (
-                              al_equal(k, "i64-vec") ||
-                              (
-                                al_equal(k, "f64-vec") ||
-                                (
-                                  al_equal(k, "f32-vec") ||
-                                  (
-                                    al_equal(k, "i32-vec") ||
-                                    (
-                                      al_equal(k, "u8-vec") ||
-                                      (
-                                        al_equal(k, "number") ||
-                                        (
-                                          al_equal(k, "bigint") ||
-                                          (
-                                            al_equal(k, "future") ||
-                                            (
-                                              al_equal(k, "raw-f64-struct") ||
-                                              (al_equal(k, "raw-i64-struct") || (al_equal(k, "ext-bytes") || al_equal(k, "mut-bytes")))
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+    stringp(k)
+      ? xaAirVTokInP(k, "|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|")
+      : null
   );
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -131,98 +131,59 @@ pub fn xa_x64_mir_unknown_err(op: Val) -> Val {
     panic!("{}", concat("Unknown x86-64 MIR opcode: ", op.to_string()));
 }
 
-/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-pub fn xa_op_id_a(op: String) -> i64 {
-    if (op == "add-ri") {
-        11
-    } else if (op == "add32-ri") {
-        266
-    } else if (op == "add-rr") {
-        23
-    } else if (op == "and-ri") {
-        31
-    } else if (op == "and-rr") {
-        26
-    } else if (op == "adc-rr") {
-        29
-    } else if (op == "ascii") {
-        48
-    } else if (op == "align8") {
-        50
-    } else if (op == "align16") {
-        51
-    } else if (op == "align32") {
-        191
-    } else if (op == "align64") {
-        267
-    } else if (op == "addsd-xx") {
-        86
-    } else if (op == "addpd-xx") {
-        99
-    } else if (op == "addss-xx") {
-        118
-    } else if (op == "addps-xx") {
-        169
+/// Parse unsigned decimal integer in `s[i..end)`.
+// local
+fn xa_op_id_uint(s: Val, i: Val, end: Val, acc: Val) -> Val {
+    if (i >= end) {
+        acc
+    } else {
+        xa_op_id_uint(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+    }
+}
+
+/// Look up `op` in `|op:id|` flat string table, returning opcode id or -1 if absent.
+// local
+fn xa_op_id_str_get(op: String, tbl: String) -> i64 {
+    if ((string_find(op, "|", 0) >= 0) || (string_find(op, ":", 0) >= 0)) {
+        -1
+    } else {
+        let pos = string_find(tbl, concat("|", op, ":"), 0);
+        if (pos < 0) {
+            -1
+        } else {
+            let a0 = al_wrap((pos + al_wrap((op.len() + 2))));
+            let e0 = string_find(tbl, "|", a0);
+            xa_op_id_uint(tbl, a0, e0, 0)
+        }
+    }
+}
+
+/// Look up `op` in flat string table `tbl` or trap via `xa-op-id-bad`.
+// local
+fn xa_op_id_str(op: String, tbl: String) -> i64 {
+    let id = xa_op_id_str_get(op, tbl);
+    if (id >= 0) {
+        id
     } else {
         xa_op_id_bad(op)
     }
+}
+
+/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+pub fn xa_op_id_a(op: String) -> i64 {
+    xa_op_id_str(op, "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|")
 }
 
 /// Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
 pub fn xa_op_id_c(op: String) -> i64 {
-    if (op == "cmp-ri") {
-        10
-    } else if (op == "cmp-rr") {
-        22
-    } else if (op == "call") {
-        9
-    } else if (op == "call-r") {
-        59
-    } else if (op == "cpuid") {
-        103
-    } else if (op == "cqo") {
-        52
-    } else if (op == "cmovcc") {
-        76
-    } else if (op == "cvtsi2sd-xr") {
-        92
-    } else if (op == "cvttsd2si-rx") {
-        93
-    } else if (op == "cvtss2sd-xx") {
-        116
-    } else if (op == "cvtsd2ss-xx") {
-        117
-    } else if (op == "cmpps-xxi") {
-        223
-    } else {
-        xa_op_id_bad(op)
-    }
+    xa_op_id_str(op, "|cmp-ri:10|cmp-rr:22|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|")
 }
 
 /// Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
 pub fn xa_op_id_m(op: String) -> i64 {
-    if (op == "mov-rr") {
-        1
-    } else if (op == "mov-rm") {
-        2
-    } else if (op == "mov-mr") {
-        3
-    } else if (op == "mov-ri") {
-        4
-    } else if (op == "mov-rrip") {
-        16
-    } else if (op == "mov-ripr") {
-        17
-    } else if (op == "mov-mr8") {
-        39
-    } else if (op == "movzx-rm8") {
-        38
-    } else if (op == "movzx-rx8") {
-        40
-    } else if (op == "mov-xr8") {
-        41
-    } else if (op == "mov-rx32") {
-        42
+    let id = xa_op_id_str_get(op, "|mov-rr:1|mov-rm:2|mov-mr:3|mov-ri:4|mov-rrip:16|mov-ripr:17|mov-mr8:39|movzx-rm8:38|movzx-rx8:40|mov-xr8:41|mov-rx32:42|");
+    if (id >= 0) {
+        id
     } else {
         xa_op_id_m2(op)
     }
@@ -230,259 +191,24 @@ pub fn xa_op_id_m(op: String) -> i64 {
 
 /// Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
 pub fn xa_op_id_m2(op: String) -> i64 {
-    if (op == "mov-xr32") {
-        43
-    } else if (op == "mov-rx64") {
-        44
-    } else if (op == "mov-xr64") {
-        45
-    } else if (op == "mov-rr32") {
-        56
-    } else if (op == "mov-rgs") {
-        70
-    } else if (op == "mov-gsr") {
-        71
-    } else if (op == "mul-r") {
-        63
-    } else if (op == "movq-xr") {
-        79
-    } else if (op == "movq-rx") {
-        80
-    } else if (op == "movdqu-xm") {
-        81
-    } else if (op == "mulsd-xx") {
-        88
-    } else if (op == "minsd-xx") {
-        184
-    } else if (op == "maxsd-xx") {
-        185
-    } else if (op == "minps-xx") {
-        200
-    } else if (op == "minpd-xx") {
-        201
-    } else if (op == "maxps-xx") {
-        202
-    } else if (op == "maxpd-xx") {
-        203
-    } else if (op == "mulpd-xx") {
-        100
-    } else if (op == "movsd-xx") {
-        94
-    } else if (op == "movsd-xm") {
-        95
-    } else if (op == "movsd-mx") {
-        96
-    } else if (op == "movupd-xm") {
-        97
-    } else if (op == "movupd-mx") {
-        98
-    } else if (op == "movss-xm") {
-        114
-    } else if (op == "movss-mx") {
-        115
-    } else if (op == "mulss-xx") {
-        119
-    } else if (op == "mulps-xx") {
-        170
-    } else if (op == "movsxd-rx32") {
-        120
-    } else if (op == "mov-rm32") {
-        135
-    } else if (op == "movsxd-rm32") {
-        261
-    } else if (op == "bt-rr") {
-        263
-    } else if (op == "mov-mr32") {
-        136
-    } else if (op == "movzx-rb") {
-        141
-    } else if (op == "mov-mi64") {
-        142
-    } else if (op == "movsx-rm16") {
-        143
-    } else if (op == "movzx-rm16") {
-        245
-    } else if (op == "movzx-rx16") {
-        246
-    } else if (op == "mov-rx32-1") {
-        247
-    } else if (op == "mov-xr32-1") {
-        248
-    } else if (op == "mov-mr16") {
-        144
-    } else if (op == "movsx-rr") {
-        145
-    } else if (op == "mov-gsi64") {
-        150
-    } else if (op == "movdqu-mx") {
-        151
-    } else if (op == "movdqa-xx") {
-        152
-    } else if (op == "movdqu-xrip") {
-        180
-    } else {
-        xa_op_id_bad(op)
-    }
+    xa_op_id_str(op, "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|")
 }
 
 /// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 pub fn xa_op_id_p(op: String) -> i64 {
-    if (op == "push") {
-        18
-    } else if (op == "pop") {
-        19
-    } else if (op == "push-i") {
-        20
-    } else if (op == "popcnt-rr") {
-        69
-    } else if (op == "pause") {
-        75
-    } else if (op == "pcmpeqb-xx") {
-        82
-    } else if (op == "por-xx") {
-        83
-    } else if (op == "pmovmskb-rx") {
-        84
-    } else if (op == "punpcklqdq-xx") {
-        85
-    } else if (op == "punpckhqdq-xx") {
-        153
-    } else if (op == "paddd-xx") {
-        154
-    } else if (op == "paddb-xx") {
-        179
-    } else if (op == "pcmpgtb-xx") {
-        181
-    } else if (op == "paddq-xx") {
-        192
-    } else if (op == "psubq-xx") {
-        193
-    } else if (op == "pand-xx") {
-        195
-    } else if (op == "psubd-xx") {
-        199
-    } else if (op == "pcmpgtd-xx") {
-        204
-    } else if (op == "pmuludq-xx") {
-        205
-    } else if (op == "punpckldq-xx") {
-        206
-    } else if (op == "pshufd-xxi") {
-        155
-    } else if (op == "pshufb-xx") {
-        156
-    } else if (op == "palignr-xxi") {
-        157
-    } else if (op == "pxor-xx") {
-        168
-    } else if (op == "pmaddwd-xx") {
-        217
-    } else if (op == "punpcklbw-xx") {
-        218
-    } else if (op == "punpckhbw-xx") {
-        219
-    } else if (op == "psraw-xi") {
-        220
-    } else if (op == "packssdw-xx") {
-        222
-    } else if (op == "pandn-xx") {
-        224
-    } else {
-        xa_op_id_bad(op)
-    }
+    xa_op_id_str(op, "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|")
 }
 
 /// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 pub fn xa_op_id_s(op: String) -> i64 {
-    if (op == "sub-ri") {
-        12
-    } else if (op == "sub-rr") {
-        24
-    } else if (op == "sbb-rr") {
-        30
-    } else if (op == "shl-ri") {
-        34
-    } else if (op == "shr-ri") {
-        35
-    } else if (op == "sar-ri") {
-        36
-    } else if (op == "syscall") {
-        53
-    } else if (op == "shl-rcl") {
-        57
-    } else if (op == "shr-rcl") {
-        58
-    } else if (op == "sar-rcl") {
-        67
-    } else if (op == "subsd-xx") {
-        87
-    } else if (op == "subpd-xx") {
-        194
-    } else if (op == "subps-xx") {
-        198
-    } else if (op == "sqrtsd-xx") {
-        90
-    } else if (op == "sqrtpd-xx") {
-        209
-    } else if (op == "setcc") {
-        140
-    } else if (op == "sha256rnds2-xx") {
-        158
-    } else if (op == "sha256msg1-xx") {
-        159
-    } else if (op == "sha256msg2-xx") {
-        160
-    } else if (op == "sha1rnds4-xxi") {
-        239
-    } else if (op == "sha1nexte-xx") {
-        240
-    } else if (op == "sha1msg1-xx") {
-        241
-    } else if (op == "sha1msg2-xx") {
-        242
-    } else if (op == "shufps-xxi") {
-        221
-    } else {
-        xa_op_id_bad(op)
-    }
+    xa_op_id_str(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|")
 }
 
 /// Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 pub fn xa_op_id_v(op: String) -> i64 {
-    if (op == "vzeroupper") {
-        105
-    } else if (op == "vmovupd-ym") {
-        106
-    } else if (op == "vmovupd-my") {
-        107
-    } else if (op == "vaddpd-yyy") {
-        108
-    } else if (op == "vmulpd-yyy") {
-        109
-    } else if (op == "vfmadd231pd-yyy") {
-        110
-    } else if (op == "vfmadd231sd-xxx") {
-        161
-    } else if (op == "vbroadcastsd-ym") {
-        111
-    } else if (op == "vextractf128-xyi") {
-        112
-    } else if (op == "vpxor-yyy") {
-        113
-    } else if (op == "vsubpd-yyy") {
-        212
-    } else if (op == "vdivpd-yyy") {
-        213
-    } else if (op == "vsqrtpd-yy") {
-        214
-    } else if (op == "vfnmadd231sd-xxx") {
-        215
-    } else if (op == "vfnmadd231ss-xxx") {
-        216
-    } else if (op == "vcvtph2ps-xx") {
-        225
-    } else if (op == "vcvtps2ph-xxi") {
-        226
+    let id = xa_op_id_str_get(op, "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|");
+    if (id >= 0) {
+        id
     } else {
         xa_op_id_v2(op)
     }
@@ -490,104 +216,10 @@ pub fn xa_op_id_v(op: String) -> i64 {
 
 /// Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
 pub fn xa_op_id_v2(op: String) -> i64 {
-    if (op == "vmovups-ym") {
-        121
-    } else if (op == "vmovups-my") {
-        122
-    } else if (op == "vaddps-yyy") {
-        123
-    } else if (op == "vmulps-yyy") {
-        124
-    } else if (op == "vfmadd231ps-yyy") {
-        125
-    } else if (op == "vfmadd231ss-xxx") {
-        162
-    } else if (op == "vbroadcastss-ym") {
-        126
-    } else if (op == "vmovdqu-ym") {
-        127
-    } else if (op == "vmovdqu-my") {
-        128
-    } else if (op == "vpaddd-yyy") {
-        129
-    } else if (op == "vpmulld-yyy") {
-        130
-    } else if (op == "vpcmpeqb-yyy") {
-        131
-    } else if (op == "vpmovmskb-ry") {
-        132
-    } else if (op == "vpbroadcastb-yx") {
-        133
-    } else if (op == "vcvtps2pd-ym") {
-        134
-    } else if (op == "vmovapd-yy") {
-        164
-    } else if (op == "vbroadcastsd-yx") {
-        165
-    } else if (op == "vbroadcastss-yx") {
-        166
-    } else if (op == "vcvtps2pd-yx") {
-        167
-    } else if (op == "vpmovsxdq-ym") {
-        171
-    } else if (op == "vpaddq-yyy") {
-        172
-    } else if (op == "vpmovsxdq-yx") {
-        173
-    } else if (op == "vpor-yyy") {
-        174
-    } else if (op == "vfmadd213pd-yyy") {
-        175
-    } else if (op == "vfmadd213ps-yyy") {
-        176
-    } else if (op == "vpsubq-yyy") {
-        249
-    } else if (op == "vpand-yyy") {
-        250
-    } else if (op == "vpmuludq-yyy") {
-        251
-    } else if (op == "vpunpcklqdq-yyy") {
-        252
-    } else if (op == "vpsrlq-yyi") {
-        253
-    } else if (op == "vpsllq-yyi") {
-        254
-    } else if (op == "vpshufd-yyi") {
-        255
-    } else if (op == "vpbroadcastq-yx") {
-        256
-    } else if (op == "vinserti128-yyxi") {
-        257
-    } else if (op == "vextracti128-xyi") {
-        258
-    } else if (op == "vmovq-xr") {
-        259
-    } else if (op == "vmovq-rx") {
-        260
-    } else if (op == "vpmullq-yyy") {
-        264
-    } else if (op == "vprolq-yyi") {
-        265
-    } else if (op == "vpcmpgtb-yyy") {
-        268
-    } else if (op == "vpcmpgtd-yyy") {
-        269
-    } else if (op == "vcmppd-yyyi") {
-        270
-    } else if (op == "vmovmskps-ry") {
-        271
-    } else if (op == "vmovmskpd-ry") {
-        272
-    } else if (op == "vpsubd-yyy") {
-        273
-    } else if (op == "vpsrld-yyi") {
-        274
-    } else if (op == "vpslld-yyi") {
-        275
-    } else if (op == "vpblendd-yyyi") {
+    if (op == "vpblendd-yyyi") {
         276
     } else {
-        xa_op_id_bad(op)
+        xa_op_id_str(op, "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|")
     }
 }
 
@@ -603,33 +235,13 @@ pub fn xa_op_id(op: Val) -> i64 {
                 xa_op_id_a(op)
             }
             98 => {
-                if (op == "bsf-rr") {
-                    78
-                } else if (op == "bsr-rr") {
-                    139
-                } else if (op == "bswap32") {
-                    138
-                } else if (op == "bswap64") {
-                    207
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|")
             }
             99 => {
                 xa_op_id_c(op)
             }
             100 => {
-                if (op == "div-r") {
-                    65
-                } else if (op == "div-r32") {
-                    238
-                } else if (op == "divsd-xx") {
-                    89
-                } else if (op == "divpd-xx") {
-                    208
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|div-r:65|div-r32:238|divsd-xx:89|divpd-xx:208|")
             }
             102 => {
                 if (op == "fence") {
@@ -646,57 +258,13 @@ pub fn xa_op_id(op: Val) -> i64 {
                 }
             }
             105 => {
-                if (op == "imul-rr") {
-                    37
-                } else if (op == "imul-r") {
-                    64
-                } else if (op == "idiv-r") {
-                    66
-                } else if (op == "imul-rri") {
-                    77
-                } else if (op == "in-al-dx") {
-                    227
-                } else if (op == "in-ax-dx") {
-                    228
-                } else if (op == "in-eax-dx") {
-                    229
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|")
             }
             106 => {
-                if (op == "jcc") {
-                    5
-                } else if (op == "jcc-s") {
-                    6
-                } else if (op == "jmp") {
-                    7
-                } else if (op == "jmp-s") {
-                    8
-                } else if (op == "jmp-r") {
-                    60
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|")
             }
             108 => {
-                if (op == "label") {
-                    0
-                } else if (op == "lea-rm") {
-                    14
-                } else if (op == "lea-rip") {
-                    15
-                } else if (op == "lea-sib") {
-                    148
-                } else if (op == "lock-xadd-mr") {
-                    72
-                } else if (op == "lock-xchg-mr") {
-                    73
-                } else if (op == "lock-cmpxchg-mr") {
-                    74
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|")
             }
             109 => {
                 xa_op_id_m(op)
@@ -711,19 +279,7 @@ pub fn xa_op_id(op: Val) -> i64 {
                 }
             }
             111 => {
-                if (op == "or-rr") {
-                    25
-                } else if (op == "or-ri") {
-                    32
-                } else if (op == "out-dx-al") {
-                    230
-                } else if (op == "out-dx-ax") {
-                    231
-                } else if (op == "out-dx-eax") {
-                    232
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|or-rr:25|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|")
             }
             112 => {
                 xa_op_id_p(op)
@@ -738,35 +294,7 @@ pub fn xa_op_id(op: Val) -> i64 {
                 }
             }
             114 => {
-                if (op == "ret") {
-                    21
-                } else if (op == "rep-movsb") {
-                    54
-                } else if (op == "rep-movsq") {
-                    55
-                } else if (op == "rep-stosb") {
-                    243
-                } else if (op == "rep-stosq") {
-                    244
-                } else if (op == "rdtsc") {
-                    68
-                } else if (op == "ror-ri32") {
-                    137
-                } else if (op == "ror-ri64") {
-                    183
-                } else if (op == "rdgsbase") {
-                    177
-                } else if (op == "rdmsr") {
-                    233
-                } else if (op == "rdrand-r") {
-                    235
-                } else if (op == "rdseed-r") {
-                    236
-                } else if (op == "roundsd-xxi") {
-                    262
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|ret:21|rep-movsb:54|rep-movsq:55|rep-stosb:243|rep-stosq:244|rdtsc:68|ror-ri32:137|ror-ri64:183|rdgsbase:177|rdmsr:233|rdrand-r:235|rdseed-r:236|roundsd-xxi:262|")
             }
             115 => {
                 xa_op_id_s(op)
@@ -804,17 +332,7 @@ pub fn xa_op_id(op: Val) -> i64 {
                 }
             }
             120 => {
-                if (op == "xor-rr") {
-                    27
-                } else if (op == "xor-rr32") {
-                    163
-                } else if (op == "xor-ri") {
-                    33
-                } else if (op == "xgetbv") {
-                    104
-                } else {
-                    xa_op_id_bad(op)
-                }
+                xa_op_id_str(op, "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|")
             }
             122 => {
                 if (op == "zero-bytes") {
