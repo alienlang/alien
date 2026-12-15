@@ -223,16 +223,16 @@
             (find-kern-v0 data (fx+ koff 4) (fx+ koff klen) (if (fx> ntab 64) 64 ntab)))
           (values -1 0)))))
 
-  ;; Clamps any TtfLimits (including raw make-ttflimits) to hard security ceilings.
+  ;; Clamps any TtfLimits (including raw make-ttflimits) to hard security ceilings without polymorphic dispatch.
   (def- clamp-ttf-limits ((lim TtfLimits)) -> TtfLimits
-    (ttf-limits
-      (ttflimits-max-file-bytes lim)
-      (ttflimits-max-tables lim)
-      (ttflimits-max-glyphs lim)
-      (ttflimits-max-contours lim)
-      (ttflimits-max-points lim)
-      (ttflimits-max-compound-depth lim)
-      (ttflimits-max-components lim)))
+    (make-ttflimits
+      (_cu/clamp-cap (ttflimits-max-file-bytes lim) 67108864)
+      (_cu/clamp-cap (ttflimits-max-tables lim) 1024)
+      (_cu/clamp-cap (ttflimits-max-glyphs lim) 65536)
+      (_cu/clamp-cap (ttflimits-max-contours lim) 16384)
+      (_cu/clamp-cap (ttflimits-max-points lim) 262144)
+      (_cu/clamp-cap (ttflimits-max-compound-depth lim) 32)
+      (_cu/clamp-cap (ttflimits-max-components lim) 1024)))
 
   ;; Parses and validates TrueType (.ttf) SFNT bytes under explicit TtfLimits without raising.
   (def ttf-parse-opts ((data str) (lim TtfLimits)) -> (res/Result TtfFont str)
