@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3264,21 +3264,58 @@ def xa_be_a64_w256_var_idx(op, vars, k: int):
     else:
         return xa_be_a64_w256_var_idx(op, tail(vars), al_wrap((k + 1)))
 
-# True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
-# or the same outside invariant operands to their shared remainder block.
+# Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+# `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
 # local
-def xa_be_a64_w256_exits_match_p(as4, as2, h4vs, h2vs):
+def xa_be_a64_w256_hdr_proj(insts, i: int, n: int, hvs, m):
+    if (i >= n):
+        return m
+    else:
+        ins = al_vec_ref(insts, i)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        m1 = (
+            (
+                lambda idx:
+                    (
+                        map_put(m, xa_air_v_dst_name(head(ds)), [sym("proj"), op, idx, xa_air_v_param_type(head(ds))])
+                        if (idx >= 0)
+                        else m
+                    )
+            )(xa_be_a64_w256_var_idx(head(args), hvs, 0))
+            if ((al_equal(op, "l.val.bits") or al_equal(op, "l.copy")) and
+                pairp(ds) and
+                (tail(ds) is None) and
+                pairp(args) and
+                (tail(args) is None))
+            else m
+        )
+        return xa_be_a64_w256_hdr_proj(insts, al_wrap((i + 1)), n, hvs, m1)
+
+# Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`.
+# local
+def xa_be_a64_w256_exit_key(op, hvs, hm):
+    p = xa_be_a64_w256_var_idx(op, hvs, 0)
+    if (p >= 0):
+        return [sym("param"), p]
+    elif (pairp(op) and al_eq(xa_air_v_op_tag(op), sym("var")) and (xa_air_v_op_arg1(op) in hm)):
+        return hm.get(xa_air_v_op_arg1(op))
+    else:
+        return [sym("inv"), op]
+
+# True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+# pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+# local
+def xa_be_a64_w256_exits_match_p(as4, as2, h4vs, h2vs, h4m, h2m):
     if ((as4 is None) and (as2 is None)):
         return True
     elif ((as4 is None) or (as2 is None)):
         return None
+    elif al_equal(xa_be_a64_w256_exit_key(head(as4), h4vs, h4m), xa_be_a64_w256_exit_key(head(as2), h2vs, h2m)):
+        return xa_be_a64_w256_exits_match_p(tail(as4), tail(as2), h4vs, h2vs, h4m, h2m)
     else:
-        p4 = xa_be_a64_w256_var_idx(head(as4), h4vs, 0)
-        p2 = xa_be_a64_w256_var_idx(head(as2), h2vs, 0)
-        if al_truthy((al_bool(al_num_eq(p4, p2)) if ((p4 >= 0) or (p2 >= 0)) else al_equal(head(as4), head(as2)))):
-            return xa_be_a64_w256_exits_match_p(tail(as4), tail(as2), h4vs, h2vs)
-        else:
-            return None
+        return None
 
 # Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
 # local
@@ -3420,9 +3457,13 @@ def xa_be_a64_w256_one_sel(b: int, blocks, blkidx, preds_m):
             h2ps = xa_air_blk_params(h2)
             h4vs = xa_air_sroa_param_vars(h4ps, None)
             h2vs = xa_air_sroa_param_vars(h2ps, None)
+            h4is = xa_air_blk_insts(h4)
+            h2is = xa_air_blk_insts(h2)
+            h4m = xa_be_a64_w256_hdr_proj(h4is, 0, al_len(h4is), h4vs, {})
+            h2m = xa_be_a64_w256_hdr_proj(h2is, 0, al_len(h2is), h2vs, {})
             ex_ok = (
                 (
-                    xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs)
+                    xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs, h4m, h2m)
                     if al_equal(head(jvz), nth(1, ex2))
                     else None
                 )
