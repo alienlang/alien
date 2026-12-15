@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_retguard_fact/1, xa_air_l_emit_call1_attrs/5, xa_air_l_emit_call1/4, xa_air_l_sacc_key/1, xa_air_l_sacc_note/3, xa_air_l_sacc_proven_p/4, xa_air_l_sacc_refine_field/3, xa_air_l_sacc_load/3, xa_air_l_emit_sacc_proven/4, xa_air_l_emit_sacc_checked/7, xa_air_l_emit_sacc_inline/4, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_call_opts/8, xa_air_l_eval_thread_step/7, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_uniq_walk/4, xa_air_l_uniq_step/4, xa_air_l_uniq_sym_sh/4, xa_air_l_uniq_form_step/5, xa_air_l_uniq_bi_step/6, xa_air_l_uniq_cond_arms/5, xa_air_l_uniq_catch_all_p/4, xa_air_l_uniq_case_arms/3, xa_air_l_uniq_let_arm/3, xa_air_l_uniq_mvlet_arm/2, xa_air_l_uniq_plain_shadow/2, xa_air_l_uniq_let_shadow/3, xa_air_l_uniq_init_kind/1, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2, xa_air_l_r1w_sarmul_run/3]).
+-export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_retguard_fact/1, xa_air_l_emit_call1_attrs/5, xa_air_l_emit_call1/4, xa_air_l_sacc_key/1, xa_air_l_sacc_note/3, xa_air_l_sacc_proven_p/4, xa_air_l_sacc_refine_field/3, xa_air_l_sacc_load/3, xa_air_l_emit_sacc_proven/4, xa_air_l_emit_sacc_checked/7, xa_air_l_emit_sacc_inline/4, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_call_opts/8, xa_air_l_eval_thread_step/7, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_uniq_walk/4, xa_air_l_uniq_step/4, xa_air_l_uniq_sym_sh/4, xa_air_l_uniq_form_step/5, xa_air_l_uniq_bi_step/6, xa_air_l_uniq_cond_arms/5, xa_air_l_uniq_catch_all_p/4, xa_air_l_uniq_case_arms/3, xa_air_l_uniq_let_arm/3, xa_air_l_uniq_mvlet_arm/2, xa_air_l_uniq_plain_shadow/2, xa_air_l_uniq_let_shadow/3, xa_air_l_uniq_init_kind/1, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2, xa_air_l_r1w_sarmul_run/4]).
 
 %% Finalize a lowered expression value for the current tail/multi-value context and invoke the
 %% continuation machine.
@@ -4878,7 +4878,7 @@ xa_air_l_r1w_sar3_b(Blocks, B, Nb, Sm, Cm) ->
             xa_air_l_r1w_sar3_b(Blocks, al_wrap((B + 1)), Nb, al_car(R), al_cdr(R))
     end.
 
-%% Count occurrences of keys of `watch` across operand list `ops` (strictly tail-recursive over `blk-ref`/`sw-arm`).
+%% Count occurrences of `watch` keys (or all vars when `watch` is `nil`) across `ops` (strictly tail-recursive).
 % local
 xa_air_l_r1w_cnt_ops(Ops, Watch, Cnt) ->
     case (Ops =:= nil orelse Ops =:= []) of
@@ -4890,7 +4890,8 @@ xa_air_l_r1w_cnt_ops(Ops, Watch, Cnt) ->
                 true -> al_car(A);
                 false -> nil
             end,
-            case ((Tg =:= var) andalso maps:is_key(al_nth(1, A), Watch)) of
+            case ((Tg =:= var) andalso
+                ((Watch =:= nil orelse Watch =:= []) orelse maps:is_key(al_nth(1, A), Watch))) of
                 true -> Nm = al_nth(1, A),
                 xa_air_l_r1w_cnt_ops(
                     Rest,
@@ -4950,15 +4951,53 @@ xa_air_l_r1w_cnt_b(Blocks, B, Nb, Watch, Cnt) ->
             )
     end.
 
-%% If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx`) and `ac` is `(imm-i 8*c)` or hoisted `(var k)` in `cm`,
-%% return `(list w new-c-op k-or-nil)` (`ok-cm` is `nil` on pass 1, or the map of all-uses-rewritten hoisted keys on pass 2).
+%% Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
 % local
-xa_air_l_r1w_sm_pair(Av, Ac, Fx, Sar3m, Cm, OkCm) ->
+xa_air_l_r1w_nc_i(Is, J, N, Nc) ->
+    case (J >= N) of
+        true -> Nc;
+        false ->
+            Ins = al_at(Is, J),
+            xa_air_l_r1w_nc_i(
+                Is,
+                al_wrap((J + 1)),
+                N,
+                case al_truthy(xa_air_l_r1w_clears_p(Ins)) of
+                    true -> Nc;
+                    false -> xa_air_l_r1w_cnt_ops(xa_air_inst_args(Ins), nil, Nc)
+                end
+            )
+    end.
+
+% local
+xa_air_l_r1w_nc_b(Blocks, B, Nb, Nc) ->
+    case (B >= Nb) of
+        true -> Nc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Is = xa_air_blk_insts(Blk),
+            Tm = xa_air_blk_term(Blk),
+            Nc1 = xa_air_l_r1w_nc_i(Is, 0, al_len(Is), Nc),
+            xa_air_l_r1w_nc_b(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                case (Tm =:= nil orelse Tm =:= []) of
+                    true -> Nc1;
+                    false -> xa_air_l_r1w_cnt_ops(xa_air_term_args(Tm), nil, Nc1)
+                end
+            )
+    end.
+
+%% If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+% local
+xa_air_l_r1w_sm_pair(Av, Ac, P, Fx, Rt0, Nc, Sar3m, Cm, OkCm) ->
     W = case (xa_air_v_op_tag(Av) =:= var) of
         true -> maps:get(xa_air_v_op_arg1(Av), Sar3m, nil);
         false -> nil
     end,
-    case ((W =:= nil orelse W =:= []) orelse (not maps:is_key(W, Fx))) of
+    case ((W =:= nil orelse W =:= []) orelse
+        (not (maps:is_key(W, Fx) orelse (maps:is_key(W, Rt0) andalso (not maps:is_key(P, Nc)))))) of
         true -> nil;
         false -> case (xa_air_v_op_tag(Ac) =:= 'imm-i') of
             true -> C = xa_air_v_op_arg1(Ac),
@@ -4991,9 +5030,9 @@ xa_air_l_r1w_sm_pair(Av, Ac, Fx, Sar3m, Cm, OkCm) ->
         end
     end.
 
-%% Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` in `fx`.
+%% Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` (`fx` or `rt0`+clear-only).
 % local
-xa_air_l_r1w_sm_i(Insts, J, N, Fx, Sar3m, Cm, OkCm, Acc, Rw, Krw) ->
+xa_air_l_r1w_sm_i(Insts, J, N, Fx, Rt0, Nc, Sar3m, Cm, OkCm, Acc, Rw, Krw) ->
     case (J >= N) of
         true -> [xa_air_list_to_vec(lists:reverse(Acc)), Rw, Krw];
         false ->
@@ -5008,12 +5047,16 @@ xa_air_l_r1w_sm_i(Insts, J, N, Fx, Sar3m, Cm, OkCm, Acc, Rw, Krw) ->
                 al_pairp(al_cdr(As)) andalso
                 al_null(al_cdr(al_cdr(As))) andalso
                 (not al_truthy(xa_air_l_r1w_mulh_next_p(Insts, J)))),
+            Dn = case al_truthy(Okm) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> ""
+            end,
             P0 = case al_truthy(Okm) of
-                true -> xa_air_l_r1w_sm_pair(al_nth(0, As), al_nth(1, As), Fx, Sar3m, Cm, OkCm);
+                true -> xa_air_l_r1w_sm_pair(al_nth(0, As), al_nth(1, As), Dn, Fx, Rt0, Nc, Sar3m, Cm, OkCm);
                 false -> nil
             end,
             P1 = case (al_truthy(Okm) andalso (P0 =:= nil orelse P0 =:= [])) of
-                true -> xa_air_l_r1w_sm_pair(al_nth(1, As), al_nth(0, As), Fx, Sar3m, Cm, OkCm);
+                true -> xa_air_l_r1w_sm_pair(al_nth(1, As), al_nth(0, As), Dn, Fx, Rt0, Nc, Sar3m, Cm, OkCm);
                 false -> nil
             end,
             Ni = case (not (P0 =:= nil orelse P0 =:= [])) of
@@ -5067,6 +5110,8 @@ end + 1)))
                 al_wrap((J + 1)),
                 N,
                 xa_air_l_r1w_fx_step(Insts, J, Fx),
+                xa_air_l_r1w_fx_step(Insts, J, Rt0),
+                Nc,
                 Sar3m,
                 Cm,
                 OkCm,
@@ -5076,24 +5121,57 @@ end + 1)))
             )
     end.
 
-%% Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+%% Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in` and `rt0-in`.
 % local
-xa_air_l_r1w_sm_b(Blocks, B, Nb, FxIn, Sar3m, Cm, OkCm, Acc, Rw, Krw) ->
+xa_air_l_r1w_sm_b(Blocks, B, Nb, FxIn, Rt0In, Nc, Sar3m, Cm, OkCm, Acc, Rw, Krw) ->
     case (B >= Nb) of
         true -> [xa_air_list_to_vec(lists:reverse(Acc)), Rw, Krw];
         false ->
             Blk = al_at(Blocks, B),
             Bfx = maps:get(B, FxIn, nil),
+            Brt = maps:get(B, Rt0In, nil),
             case (Bfx =:= nil orelse Bfx =:= []) of
-                true -> xa_air_l_r1w_sm_b(Blocks, al_wrap((B + 1)), Nb, FxIn, Sar3m, Cm, OkCm, al_cons(Blk, Acc), Rw, Krw);
-                false ->
-                    Is = xa_air_blk_insts(Blk),
-                    R = xa_air_l_r1w_sm_i(Is, 0, al_len(Is), Bfx, Sar3m, Cm, OkCm, nil, Rw, Krw),
+                true ->
                     xa_air_l_r1w_sm_b(
                         Blocks,
                         al_wrap((B + 1)),
                         Nb,
                         FxIn,
+                        Rt0In,
+                        Nc,
+                        Sar3m,
+                        Cm,
+                        OkCm,
+                        al_cons(Blk, Acc),
+                        Rw,
+                        Krw
+                    );
+                false ->
+                    Is = xa_air_blk_insts(Blk),
+                    R = xa_air_l_r1w_sm_i(
+                        Is,
+                        0,
+                        al_len(Is),
+                        Bfx,
+                        case (Brt =:= nil orelse Brt =:= []) of
+                            true -> Bfx;
+                            false -> Brt
+                        end,
+                        Nc,
+                        Sar3m,
+                        Cm,
+                        OkCm,
+                        nil,
+                        Rw,
+                        Krw
+                    ),
+                    xa_air_l_r1w_sm_b(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        FxIn,
+                        Rt0In,
+                        Nc,
                         Sar3m,
                         Cm,
                         OkCm,
@@ -5130,7 +5208,7 @@ xa_air_l_r1w_sm_ok_k(Ks, Krw, Tot, Acc) ->
             )
     end.
 
-%% Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8 (clearing stale facts/attrs).
+%% Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8.
 % local
 xa_air_l_r1w_sm_fin_i(Insts, J, N, DeadC, Live, OkCm, Cm, Acc) ->
     case (J >= N) of
@@ -5209,18 +5287,52 @@ xa_air_l_r1w_sm_mrg(Ks, A) ->
         false -> xa_air_l_r1w_sm_mrg(al_cdr(Ks), al_put(A, al_car(Ks), true))
     end.
 
+%% Return `t` iff any `l.mul` in `blocks[b..nb)` uses a `sar3m` var (skips `rt0`/`nc` when no `sar3+mul` candidate exists).
+% local
+xa_air_l_r1w_has_sm_i(Is, J, N, S) ->
+    case (J >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Is, J),
+            As = xa_air_inst_args(Ins),
+            case ((al_str(xa_air_inst_op(Ins)) =:= "l.mul") andalso
+                (is_list(As) andalso As =/= []) andalso
+                al_pairp(al_cdr(As)) andalso
+                (((xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+                        maps:is_key(xa_air_v_op_arg1(al_nth(0, As)), S)) orelse
+                    ((xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
+                        maps:is_key(xa_air_v_op_arg1(al_nth(1, As)), S)))) of
+                true -> true;
+                false -> xa_air_l_r1w_has_sm_i(Is, al_wrap((J + 1)), N, S)
+            end
+    end.
+
+% local
+xa_air_l_r1w_has_sm_b(Blocks, B, Nb, S) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Is = xa_air_blk_insts(al_at(Blocks, B)),
+            case al_truthy(xa_air_l_r1w_has_sm_i(Is, 0, al_len(Is), S)) of
+                true -> true;
+                false -> xa_air_l_r1w_has_sm_b(Blocks, al_wrap((B + 1)), Nb, S)
+            end
+    end.
+
 %% Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn) ->
+xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn, Blkidx) ->
     case (al_len(FxIn) =:= 0) of
         true -> nil;
         false ->
             Sc = xa_air_l_r1w_sar3_b(Blocks, 0, Nb, #{}, #{}),
             Sar3m = al_car(Sc),
             Cm = al_cdr(Sc),
-            case (al_len(Sar3m) =:= 0) of
+            case ((al_len(Sar3m) =:= 0) orelse (not al_truthy(xa_air_l_r1w_has_sm_b(Blocks, 0, Nb, Sar3m)))) of
                 true -> nil;
                 false ->
-                    R0 = xa_air_l_r1w_sm_b(Blocks, 0, Nb, FxIn, Sar3m, Cm, nil, nil, #{}, #{}),
+                    Rt0In = xa_air_l_r1w_fx_run_ex(Blocks, Nb, Blkidx, true),
+                    Nc = xa_air_l_r1w_nc_b(Blocks, 0, Nb, #{}),
+                    R0 = xa_air_l_r1w_sm_b(Blocks, 0, Nb, FxIn, Rt0In, Nc, Sar3m, Cm, nil, nil, #{}, #{}),
                     Krw0 = al_nth(2, R0),
                     OkCm = case (al_len(Krw0) =:= 0) of
                         true -> #{};
@@ -5228,7 +5340,7 @@ xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn) ->
                     end,
                     R = case (al_len(OkCm) =:= al_len(Krw0)) of
                         true -> R0;
-                        false -> xa_air_l_r1w_sm_b(Blocks, 0, Nb, FxIn, Sar3m, Cm, OkCm, nil, #{}, #{})
+                        false -> xa_air_l_r1w_sm_b(Blocks, 0, Nb, FxIn, Rt0In, Nc, Sar3m, Cm, OkCm, nil, #{}, #{})
                     end,
                     Rw = al_nth(1, R),
                     case (al_len(Rw) =:= 0) of
