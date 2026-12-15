@@ -403,6 +403,10 @@
 ;; frames, which hold no cold-safepoint call).
 (def xa-be-a64-fr-csp-call-sites (fr) (if (fx> (vec-len fr) 27) (at fr 27) nil))
 
+;; Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+;; `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+(def xa-be-a64-fr-sp-rel-p (fr) (if (fx> (vec-len fr) 28) (at fr 28) nil))
+
 ;; Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 (def xa-be-a64-attr-flag-p (attrs key)
   (let ((h (xa-air-v-get-attr attrs key)))
@@ -781,13 +785,28 @@
              (frameless-p 0)
              (has-alloca (fx+ alloca-end-pos t2-out))
              (t (fx+ (xa-be-a64-align-up (fx+ tmp-base 64) 16) t2-out))))
+         (sp-rel-p (and force-frame-p (not frameless-p) (not eff-counted) (not isr-p)
+                        (not has-call) (not has-simd) (not has-alloca)
+                        (null prof-fid) (fx= t2-out 0)
+                        (fx> total-below 256) (fx<= total-below 4080)))
          (fr (vec 'a64-frame
              eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
              saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs rmap1
              tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-             prof-fid prof-off alloca-base-fp-off alloca-offs-map pos-after-prof nil t2-out
-             (xa-be-a64-csp-call-sites air-fn ra-res))))
+             prof-fid prof-off alloca-base-fp-off alloca-offs-map
+             (if sp-rel-p nil pos-after-prof) nil t2-out
+             (xa-be-a64-csp-call-sites air-fn ra-res) sp-rel-p)))
     (put fr 25 (xa-be-a64-build-xlocs vregs 0 nv loc-map fr nil))))
+
+;; Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+;; holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+(def xa-be-a64-mem-xloc (off fr)
+  (if (and (xa-be-a64-fr-sp-rel-p fr) (fx< off -256))
+    (let* ((uoff (fx+ (xa-be-a64-fr-tot-below fr) off)))
+      (if (and (fx>= uoff 0) (fx<= uoff 4080) (fx= (fxand uoff 7) 0))
+        (cons 'mem-sp (cons off uoff))
+        (cons 'mem off)))
+    (cons 'mem off)))
 
 ;; Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
 (def xa-be-a64-resolve-loc-typed (loc simd-p fr)
@@ -804,18 +823,18 @@
      (let ((tag (car loc)))
        (cond
          ((eq tag 'gc-slot)
-          (cons 'mem (fx- -16 (fx* 8 (nth 1 loc)))))
+          (xa-be-a64-mem-xloc (fx- -16 (fx* 8 (nth 1 loc))) fr))
          ((eq tag 'raw-slot)
           (let ((off (get (xa-be-a64-fr-raw-map fr) (nth 1 loc))))
             (if (null off)
               (error (cat "Missing raw-slot offset: " (str (nth 1 loc))))
-              (cons (if simd-p 'mem-simd 'mem) off))))
+              (if simd-p (cons 'mem-simd off) (xa-be-a64-mem-xloc off fr)))))
          ((eq tag 'simd-slot)
           (let ((off (get (xa-be-a64-fr-raw-map fr) (nth 1 loc))))
             (if (null off)
               (error (cat "Missing simd-slot offset: " (str (nth 1 loc))))
               (cons 'mem-simd off))))
-         ((eq tag 'scratch-slot) (cons 'mem (xa-be-a64-fr-tmp0 fr)))
+         ((eq tag 'scratch-slot) (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp0 fr) fr))
          ((eq tag 'fp-tmp) (cons 'mem-16tmp (xa-be-a64-fr-tmp0 fr)))
          ((eq tag 'fp-tmp2) (cons 'mem-16tmp (xa-be-a64-fr-tmp1 fr)))
          ((eq tag 'simd-tmp) (cons 'mem-simd (xa-be-a64-fr-tmp0 fr)))
@@ -914,6 +933,8 @@
     (cond
       ((eq tag 'gpr)
        (if (fx= val reg) st (xa-be-a64-emit (list 'mov-rr reg val) st)))
+      ((eq tag 'mem-sp)
+       (xa-be-a64-emit (list 'ldr-x reg 31 (cdr val)) st))
       ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp))
        (xa-be-a64-emit-load-off 'x reg 29 val (if (fx= reg 17) 16 17) st))
       ((eq tag 'fpr)
@@ -929,6 +950,8 @@
     (cond
       ((eq tag 'gpr)
        (if (fx= val reg) st (xa-be-a64-emit (list 'mov-rr val reg) st)))
+      ((eq tag 'mem-sp)
+       (xa-be-a64-emit (list 'str-x reg 31 (cdr val)) st))
       ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp))
        (if (and (fx= reg 17) (not (xa-be-a64-off-direct-p val 8)))
          (->> st
@@ -955,6 +978,8 @@
          ((fx= val freg) st)
          ((xa-be-a64-fr-has-simd fr) (xa-be-a64-emit (list 'v-mov freg val) st))
          (t (xa-be-a64-emit (list 'fmov-dd freg val) st))))
+      ((eq tag 'mem-sp)
+       (xa-be-a64-emit (list 'ldr-d freg 31 (cdr val)) st))
       ((eq tag 'mem)
        (xa-be-a64-emit-load-off 'd freg 29 val 17 st))
       ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp))
@@ -983,6 +1008,8 @@
          ((fx= val freg) st)
          ((xa-be-a64-fr-has-simd fr) (xa-be-a64-emit (list 'v-mov val freg) st))
          (t (xa-be-a64-emit (list 'fmov-dd val freg) st))))
+      ((eq tag 'mem-sp)
+       (xa-be-a64-emit (list 'str-d freg 31 (cdr val)) st))
       ((eq tag 'mem)
        (xa-be-a64-emit-store-off 'd freg 29 val 17 st))
       ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp))
@@ -1022,16 +1049,20 @@
              (xa-be-a64-emit (list 'add-i 31 31 16)))))
         (t
          ;; mem-to-mem 8B via x17 (preserving x16!)
-         (let ((st1 (xa-be-a64-emit-load-off 'x 17 29 sv 17 st)))
-           (if (xa-be-a64-off-direct-p dv 8)
-             (xa-be-a64-emit-store-off 'x 17 29 dv 17 st1)
-             (->> st1
-               (xa-be-a64-emit (list 'sub-i 31 31 16))
-               (xa-be-a64-emit (list 'str-x 16 31 0))
-               (xa-be-a64-emit-add-off 16 29 dv 16)
-               (xa-be-a64-emit (list 'str-x 17 16 0))
-               (xa-be-a64-emit (list 'ldr-x 16 31 0))
-               (xa-be-a64-emit (list 'add-i 31 31 16))))))))))
+         (let ((st1 (if (eq s-t 'mem-sp)
+                      (xa-be-a64-emit (list 'ldr-x 17 31 (cdr sv)) st)
+                      (xa-be-a64-emit-load-off 'x 17 29 sv 17 st))))
+           (cond
+             ((eq dt 'mem-sp) (xa-be-a64-emit (list 'str-x 17 31 (cdr dv)) st1))
+             ((xa-be-a64-off-direct-p dv 8) (xa-be-a64-emit-store-off 'x 17 29 dv 17 st1))
+             (t
+              (->> st1
+                (xa-be-a64-emit (list 'sub-i 31 31 16))
+                (xa-be-a64-emit (list 'str-x 16 31 0))
+                (xa-be-a64-emit-add-off 16 29 dv 16)
+                (xa-be-a64-emit (list 'str-x 17 16 0))
+                (xa-be-a64-emit (list 'ldr-x 16 31 0))
+                (xa-be-a64-emit (list 'add-i 31 31 16)))))))))))
 
 ;; Fast O(1) resolver for 0- and 1-move parallel copies, delegating 2+ moves to `xa-air-ra-resolve-parcopy`.
 (def xa-be-a64-resolve-parcopy-fast (pairs)
