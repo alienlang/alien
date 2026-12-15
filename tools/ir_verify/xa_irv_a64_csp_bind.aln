@@ -1370,7 +1370,9 @@
   (if (and (equal (nth 1 pi) "h.const") (pairp (nth 2 pi)))
     (let ((arg (nth 0 (nth 2 pi))))
       (cond
-        ((and (pairp arg) (equal (xav-a64-csp-head arg) "i") (fixnump (nth 1 arg))) (fxshl (nth 1 arg) 3))
+        ((and (pairp arg) (equal (xav-a64-csp-head arg) "i") (fixnump (nth 1 arg))
+              (fx>= (nth 1 arg) -35184372088832) (fx<= (nth 1 arg) 35184372088831))
+         (fxshl (nth 1 arg) 3))
         ((null arg) 7)
         ((eq arg t) 15)
         (t t)))
