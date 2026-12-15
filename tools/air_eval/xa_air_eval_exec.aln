@@ -1472,6 +1472,43 @@
     (xaire-sdot-lanes (cdr cs) (xaire-simd-drop xs count) (xaire-simd-drop ys count) count
       (cons (xaire-int-wrap (xaire-sdot-sum xs ys count (car cs)) 32) out))))
 
+;; Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`.
+(def- xaire-umulhs-lanes (xs ys (sh i64) out)
+  (if (null xs) (reverse out)
+    (let* ((a (mod (car xs) 4294967296)) (b (mod (car ys) 4294967296))
+           (q (/ (* a b) (* 4294967296 (fxshl 1 (fx- sh 32))))))
+      (xaire-umulhs-lanes (cdr xs) (cdr ys) sh (cons (xaire-int-wrap q 32) out)))))
+
+;; Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`.
+(def- xaire-shift32-lanes (xs (k i64) shr-p out)
+  (if (null xs) (reverse out)
+    (let* ((u (mod (car xs) 4294967296))
+           (r (if shr-p (fxshr u k) (* u (fxshl 1 k)))))
+      (xaire-shift32-lanes (cdr xs) k shr-p (cons (xaire-int-wrap r 32) out)))))
+
+;; Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`.
+(def- xaire-eval-v-i32-ext ((op str) (args xaae-any-list) (env any) (mdata any) (vt any))
+  (let* ((um-p (equal op "v.umulhs"))
+         (need (if um-p 3 2)))
+    (if (not (= (xaire-list-len args) need))
+      (xaire-trap "arity" (cat op " expects " (str need) " operands"))
+      (let* ((k-op (nth (fx- need 1) args))
+             (k (if (and (pairp k-op) (eq (car k-op) 'imm-i)) (nth 1 k-op) -1)))
+        (if (not (and (numberp k) (not (f64p k)) (>= k 0) (<= k 31)))
+          (xaire-trap "type" (cat op " expects immediate shift 0..31"))
+          (xaire-ok* ((xs (xaire-eval-ops args env mdata vt)))
+            (let* ((v0 (nth 0 xs))
+                   (v1 (if um-p (nth 1 xs) v0))
+                   (n0 (if (xaire-tag-head-p v0 'xaire-vec) (xaire-list-len (nth 2 v0)) 0))
+                   (n1 (if (xaire-tag-head-p v1 'xaire-vec) (xaire-list-len (nth 2 v1)) 0)))
+              (cond
+                ((or (not (xaire-tag-head-p v0 'xaire-vec)) (not (xaire-tag-head-p v1 'xaire-vec))
+                     (not (equal (nth 1 v0) "i32")) (not (equal (nth 1 v1) "i32"))
+                     (not (= n0 n1)) (not (or (= n0 4) (= n0 8))))
+                 (xaire-trap "type" (cat op " expects matching (vec i32 4|8) operands")))
+                (um-p (values t (xaire-mk-vec "i32" (xaire-umulhs-lanes (nth 2 v0) (nth 2 v1) (fx+ 32 k) nil))))
+                (t (values t (xaire-mk-vec "i32" (xaire-shift32-lanes (nth 2 v0) k (equal op "v.shr") nil))))))))))))
+
 ;; Check operand lane kinds and widths before interpreting the signed-dot groups.
 (def- xaire-sdot (cs xs ys)
   (let* ((ety (nth 1 xs)) (count (cond ((equal ety "i8") 4) ((equal ety "i16") 2) (t 0))))
@@ -1578,6 +1615,10 @@
       ("v.sdot"
        (xaire-ok* ((vs (xaire-eval-ops args env mdata vt))
                    (v (xaire-sdot (nth 0 vs) (nth 1 vs) (nth 2 vs))))
+         (xaire-finish1 st dsts v facts)))
+
+      (("v.umulhs" "v.shr" "v.shl")
+       (xaire-ok* ((v (xaire-eval-v-i32-ext op args env mdata vt)))
          (xaire-finish1 st dsts v facts)))
 
       ("v.fma"

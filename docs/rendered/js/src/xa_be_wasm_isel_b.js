@@ -2973,24 +2973,33 @@ function xaBeWasmSimdOpP(op) {
                       (
                         al_equal(op, "v.fma") ||
                         (
-                          al_equal(op, "v.sdot") ||
+                          al_equal(op, "v.umulhs") ||
                           (
-                            al_equal(op, "v.broadcast") ||
+                            al_equal(op, "v.shr") ||
                             (
-                              al_equal(op, "v.pack") ||
+                              al_equal(op, "v.shl") ||
                               (
-                                al_equal(op, "v.packh") ||
+                                al_equal(op, "v.sdot") ||
                                 (
-                                  al_equal(op, "v.extract") ||
+                                  al_equal(op, "v.broadcast") ||
                                   (
-                                    al_equal(op, "v.movemask") ||
+                                    al_equal(op, "v.pack") ||
                                     (
-                                      al_equal(op, "v.widen") ||
+                                      al_equal(op, "v.packh") ||
                                       (
-                                        al_equal(op, "v.reduce") ||
+                                        al_equal(op, "v.extract") ||
                                         (
-                                          al_equal(op, "v.div") ||
-                                          (al_equal(op, "v.sqrt") || (al_equal(op, "v.f16.widen") || al_equal(op, "v.f16.narrow")))
+                                          al_equal(op, "v.movemask") ||
+                                          (
+                                            al_equal(op, "v.widen") ||
+                                            (
+                                              al_equal(op, "v.reduce") ||
+                                              (
+                                                al_equal(op, "v.div") ||
+                                                (al_equal(op, "v.sqrt") || (al_equal(op, "v.f16.widen") || al_equal(op, "v.f16.narrow")))
+                                              )
+                                            )
+                                          )
                                         )
                                       )
                                     )

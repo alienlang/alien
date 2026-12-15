@@ -3501,6 +3501,9 @@ xa_be_wasm_simd_op_p(Op) ->
         (Op =:= "v.cmpeq") orelse
         (Op =:= "v.cmpgt") orelse
         (Op =:= "v.fma") orelse
+        (Op =:= "v.umulhs") orelse
+        (Op =:= "v.shr") orelse
+        (Op =:= "v.shl") orelse
         (Op =:= "v.sdot") orelse
         (Op =:= "v.broadcast") orelse
         (Op =:= "v.pack") orelse

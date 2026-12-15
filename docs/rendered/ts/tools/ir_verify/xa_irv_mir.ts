@@ -1125,6 +1125,18 @@ function xavAmirCheckAvx2Lane(ins: unknown, fnName: string, idx: bigint, op: big
     } else {
       return (fnName + "@" + al_str(idx) + ": invalid vcmppd operand in op 270");
     }
+  } else if ((op === 276n)) {
+    if (((alen === 5n) &&
+      al_truthy(xavRegOkP(xavI1(ins))) &&
+      al_truthy(xavRegOkP(xavI2(ins))) &&
+      al_truthy(xavRegOkP(xavI3(ins))) &&
+      al_truthy(fixnump(xavI4(ins))) &&
+      (xavI4(ins) >= 0n) &&
+      (xavI4(ins) <= 255n))) {
+      return null;
+    } else {
+      return (fnName + "@" + al_str(idx) + ": invalid vpblendd operand in op 276");
+    }
   } else if (((alen === 4n) &&
     al_truthy(xavRegOkP(xavI1(ins))) &&
     al_truthy(xavRegOkP(xavI2(ins))) &&
@@ -1151,12 +1163,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 272n) ||
+      (op > 276n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..272: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..276: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1255,6 +1267,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 264n:
         case 268n:
         case 269n:
+        case 273n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1485,6 +1498,8 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 255n:
         case 262n:
         case 265n:
+        case 274n:
+        case 275n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1500,6 +1515,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 257n:
         case 258n:
         case 270n:
+        case 276n:
         {
           return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen);
         }
@@ -2008,6 +2024,10 @@ function xavFpxKeepSmP(op: bigint): boolean {
     case 270n:
     case 271n:
     case 272n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return true;
     }
@@ -3282,7 +3302,7 @@ function xavAmirNhrScanInsts(insts: readonly unknown[], idx: bigint, blkStart: b
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 272n) ||
+      (op > 276n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||

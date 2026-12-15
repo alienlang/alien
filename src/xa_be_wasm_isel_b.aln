@@ -1720,7 +1720,8 @@
 (def xa-be-wasm-simd-op-p (op)
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
       (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.cmpeq") (equal op "v.cmpgt")
-      (equal op "v.fma") (equal op "v.sdot") (equal op "v.broadcast") (equal op "v.pack") (equal op "v.packh") (equal op "v.extract") (equal op "v.movemask")
+      (equal op "v.fma") (equal op "v.umulhs") (equal op "v.shr") (equal op "v.shl")
+      (equal op "v.sdot") (equal op "v.broadcast") (equal op "v.pack") (equal op "v.packh") (equal op "v.extract") (equal op "v.movemask")
       (equal op "v.widen") (equal op "v.reduce") (equal op "v.div") (equal op "v.sqrt")
       (equal op "v.f16.widen") (equal op "v.f16.narrow")))
 

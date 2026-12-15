@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 95 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -472,6 +472,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_x64_v_float_p(auto ety);
 [[nodiscard]] AlVal xa_be_x64_v_fast_extract(auto src_op, auto k, auto d0_xloc, auto d0_ty, auto valtbl, auto loc_map, auto vmap, auto fr, auto st);
 [[nodiscard]] AlVal xa_be_x64_emit_v_widen_lanes(auto k, auto lanes, auto fl_p, auto tmp0, auto tmp1, auto tx, auto st);
+[[nodiscard]] AlVal xa_be_x64_v_fast_i32_ext(auto opstr, auto args, auto d0_xloc, auto d0_ty, auto loc_map, auto vmap, auto fr, auto st);
 
 /// Write tagged nil into RA-scheduled dead GC slots before arena exit so stale arena pointers are not evacuated.
 [[nodiscard]] AlVal xa_be_x64_emit_scrub_list(auto locs, auto fr, auto st) {
@@ -3779,6 +3780,8 @@ inline std::string al_string_downcase(std::string s) {
     } else if (al_equal(opstr, "v.sub")) {
       if (al_equal(ety, "f64")) {
         return int64_t{212};
+      } else if (al_equal(ety, "i32")) {
+        return int64_t{273};
       } else {
         return nullptr;
       }
@@ -3818,6 +3821,8 @@ inline std::string al_string_downcase(std::string s) {
       }
     } else if (al_equal(opstr, "v.or")) {
       return int64_t{174};
+    } else if (al_equal(opstr, "v.and")) {
+      return int64_t{250};
     } else if (al_equal(opstr, "v.xor")) {
       if (al_truthy(xa_be_x64_v_float_p(ety))) {
         return nullptr;
@@ -3984,7 +3989,7 @@ inline std::string al_string_downcase(std::string s) {
       return nullptr;
     } else {
       [[maybe_unused]] const auto _x_th_1 = st;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{79}, dx, sg), _x_th_1);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{259}, dx, sg), _x_th_1);
       return xa_be_x64_emit(al_list(int64_t{133}, dx, dx), _x_th_2);
     }
   } else if ((tb == int64_t{32}) && (al_equal(ety, "i32") || al_equal(ety, "i64"))) {
@@ -3992,12 +3997,12 @@ inline std::string al_string_downcase(std::string s) {
     const auto bop = (al_equal(ety, "i32") ? int64_t{166} : int64_t{165});
     if (sg >= int64_t{0}) {
       [[maybe_unused]] const auto _x_th_1 = st;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{79}, dx, sg), _x_th_1);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{259}, dx, sg), _x_th_1);
       return xa_be_x64_emit(al_list(bop, dx, dx), _x_th_2);
     } else if (al_eq(tag, al_sym("var")) || al_eq(tag, al_sym("imm-i"))) {
       [[maybe_unused]] const auto _x_th_1 = st;
       [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_gpr(src_op, int64_t{11}, loc_map, vmap, fr, nullptr, nullptr, _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{79}, dx, int64_t{11}), _x_th_2);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{259}, dx, int64_t{11}), _x_th_2);
       return xa_be_x64_emit(al_list(bop, dx, dx), _x_th_3);
     } else {
       return nullptr;
@@ -4105,6 +4110,8 @@ inline std::string al_string_downcase(std::string s) {
     return xa_be_x64_v_fast_sqrt(al_head(rem), d0_xloc, d0_ty, loc_map, vmap, fr, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st);
+  } else if (al_equal(opstr, "v.umulhs") || al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")) {
+    return xa_be_x64_v_fast_i32_ext(opstr, args, d0_xloc, d0_ty, loc_map, vmap, fr, st);
   } else if (al_equal(opstr, "v.broadcast")) {
     return xa_be_x64_v_fast_broadcast(al_head(rem), d0_xloc, d0_ty, loc_map, vmap, fr, st);
   } else if (al_equal(opstr, "v.movemask")) {
@@ -4366,6 +4373,161 @@ inline std::string al_string_downcase(std::string s) {
         }
       }()
     );
+  }
+}
+
+/// Register-resident 32-byte AVX2 lowering for `v.umulhs` (u32*u32 >> (32+s)), `v.shr` (`vpsrld`), and `v.shl` (`vpslld`).
+/// Uses native AVX2 ops (`251`/`255`/`274`/`275`/`276`), scratch `t0` (spilled only if live), and a saved `t1` when `ax != bx` and `dx` aliases `ax`/`bx`.
+[[nodiscard]] AlVal xa_be_x64_v_fast_i32_ext(auto opstr, auto args, auto d0_xloc, auto d0_ty, auto loc_map, auto vmap, auto fr, auto st) {
+  const auto vi = xa_be_x64_vec_info(d0_ty);
+  const auto ety = al_nth(int64_t{0}, vi);
+  const auto tb = al_nth(int64_t{3}, vi);
+  const auto um_p = al_equal(opstr, "v.umulhs");
+  const auto dx = xa_be_x64_op_xmm_id(d0_xloc);
+  const auto ax = xa_be_x64_v_op_xid(al_nth(int64_t{0}, args), loc_map, vmap, fr);
+  const auto bx = al_if(al_truthy(um_p), [&]() { return xa_be_x64_v_op_xid(al_nth(int64_t{1}, args), loc_map, vmap, fr); }, [&]() { return int64_t{0}; });
+  const auto k = xa_air_v_op_arg1(al_nth((al_truthy(um_p) ? int64_t{2} : int64_t{1}), args));
+  if ((!(tb == int64_t{32})) ||
+    (!(al_equal(ety, "i32"))) ||
+    (dx < int64_t{0}) ||
+    (ax < int64_t{0}) ||
+    (al_truthy(um_p) && (bx < int64_t{0}))) {
+    return nullptr;
+  } else if ((!al_truthy(um_p)) && (k == int64_t{0})) {
+    if (dx == ax) {
+      return st;
+    } else {
+      return xa_be_x64_emit(al_list(int64_t{164}, dx, ax), st);
+    }
+  } else if (!al_truthy(um_p)) {
+    return xa_be_x64_emit(
+      al_list((al_equal(opstr, "v.shr") ? int64_t{274} : int64_t{275}), dx, ax, k),
+      st
+    );
+  } else {
+    const auto same_ab = (ax == bx);
+    const auto reuse_dx = ((!(dx == ax)) && (!(dx == bx)));
+    const auto need_t1 = ((!al_truthy(same_ab)) && (!al_truthy(reuse_dx)));
+    const auto t0 = xa_be_x64_pick_xmm_temp(fr, al_list(dx, ax, bx));
+    const auto t1 = al_if(al_truthy(need_t1), [&]() { return xa_be_x64_pick_xmm_temp(fr, al_list(dx, ax, bx, t0)); }, [&]() { return dx; });
+    const auto f0 = xa_be_x64_xmm_free_p(fr, t0);
+    const auto f1 = al_or((!al_truthy(need_t1)), [&]() -> AlVal { return xa_be_x64_xmm_free_p(fr, t1); });
+    const auto tmp3 = xa_be_x64_fr_tmp3(fr);
+    const auto tmp1 = xa_be_x64_fr_tmp1(fr);
+    const auto s0 = al_if(al_truthy(f0), [&]() { return st; }, [&]() { return xa_be_x64_emit(al_list(int64_t{128}, int64_t{5}, tmp3, t0), st); });
+    const auto s1 = al_if(al_truthy(f1), [&]() { return s0; }, [&]() { return xa_be_x64_emit(al_list(int64_t{128}, int64_t{5}, tmp1, t1), s0); });
+    const auto s2 = [&]() -> AlVal {
+      if (al_truthy(same_ab)) {
+        [[maybe_unused]] const auto _x_th_1 = s1;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{255}, t0, ax, int64_t{245}), _x_th_1);
+        return xa_be_x64_emit(al_list(int64_t{251}, t0, t0, t0), _x_th_2);
+      } else {
+        [[maybe_unused]] const auto _x_th_1 = s1;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{255}, t0, ax, int64_t{245}), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{255}, t1, bx, int64_t{245}), _x_th_2);
+        return xa_be_x64_emit(al_list(int64_t{251}, t0, t0, t1), _x_th_3);
+      }
+    }();
+    const auto s3 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = s2;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{251}, dx, ax, bx), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{255}, dx, dx, int64_t{245}), _x_th_2);
+      return xa_be_x64_emit(al_list(int64_t{276}, dx, dx, t0, int64_t{170}), _x_th_3);
+    }();
+    const auto s4 = al_if((k > int64_t{0}), [&]() { return xa_be_x64_emit(al_list(int64_t{274}, dx, dx, k), s3); }, [&]() { return s3; });
+    const auto s5 = al_if(al_truthy(f1), [&]() { return s4; }, [&]() { return xa_be_x64_emit(al_list(int64_t{127}, t1, int64_t{5}, tmp1), s4); });
+    if (al_truthy(f0)) {
+      return s5;
+    } else {
+      return xa_be_x64_emit(al_list(int64_t{127}, t0, int64_t{5}, tmp3), s5);
+    }
+  }
+}
+
+/// Lane loop for 128-bit staged fallback of `v.umulhs`, `v.shr`, and `v.shl` over `i32` lanes.
+[[nodiscard]] AlVal xa_be_x64_v_i32_ext_loop(auto opstr, auto k, auto idx, auto lanes, auto tmp0, auto tmp1, auto st) {
+  if (idx >= lanes) {
+    return st;
+  } else {
+    const auto d_a = al_fx_add(tmp0, al_fx_mul(idx, int64_t{4}));
+    const auto s1 = xa_be_x64_emit(al_list(int64_t{135}, int64_t{0}, int64_t{5}, d_a), st);
+    const auto s2 = [&]() -> AlVal {
+      if (al_equal(opstr, "v.umulhs")) {
+        [[maybe_unused]] const auto _x_th_1 = s1;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(
+          al_list(
+            int64_t{135},
+            int64_t{11},
+            int64_t{5},
+            al_fx_add(tmp1, al_fx_mul(idx, int64_t{4}))
+          ),
+          _x_th_1
+        );
+        [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{37}, int64_t{0}, int64_t{11}), _x_th_2);
+        return xa_be_x64_emit(al_list(int64_t{35}, int64_t{0}, al_fx_add(int64_t{32}, k)), _x_th_3);
+      } else if (al_equal(opstr, "v.shr") && (k > int64_t{0})) {
+        return xa_be_x64_emit(al_list(int64_t{35}, int64_t{0}, k), s1);
+      } else if (al_equal(opstr, "v.shl") && (k > int64_t{0})) {
+        return xa_be_x64_emit(al_list(int64_t{34}, int64_t{0}, k), s1);
+      } else {
+        return s1;
+      }
+    }();
+    return xa_be_x64_v_i32_ext_loop(
+      opstr,
+      k,
+      al_fx_add(idx, int64_t{1}),
+      lanes,
+      tmp0,
+      tmp1,
+      xa_be_x64_emit(al_list(int64_t{136}, int64_t{5}, d_a, int64_t{0}), s2)
+    );
+  }
+}
+
+/// 128-bit staged scalar fallback for `v.umulhs`, `v.shr`, and `v.shl` on `(vec i32 4)` (baseline SSE2, zero SSE4.1).
+[[nodiscard]] AlVal xa_be_x64_emit_v_i32_ext(auto opstr, auto d0_xloc, auto d0_ty, auto args, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+  const auto um_p = al_equal(opstr, "v.umulhs");
+  const auto lanes = al_nth(int64_t{1}, xa_be_x64_vec_info(d0_ty));
+  const auto op_a = al_nth(int64_t{0}, args);
+  const auto op_b = al_if(al_truthy(um_p), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return nullptr; });
+  const auto k = xa_air_v_op_arg1(al_nth((al_truthy(um_p) ? int64_t{2} : int64_t{1}), args));
+  const auto tmp0 = xa_be_x64_fr_tmp0(fr);
+  const auto tmp1 = xa_be_x64_fr_tmp1(fr);
+  const auto tmp2 = xa_be_x64_fr_tmp2(fr);
+  const auto ax = xa_be_x64_v_op_xid(op_a, loc_map, vmap, fr);
+  const auto bx = al_if(al_truthy(um_p), [&]() { return xa_be_x64_v_op_xid(op_b, loc_map, vmap, fr); }, [&]() { return int64_t{-1}; });
+  const auto tx = xa_be_x64_pick_xmm_temp(fr, al_list(ax, bx));
+  const auto s0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit_xmm_tmp_save(fr, int64_t{5}, tmp2, tx, _x_th_1);
+    return xa_be_x64_emit(al_list(int64_t{18}, int64_t{0}), _x_th_2);
+  }();
+  const auto s1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = s0;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(op_a, tx, loc_map, vmap, fr, data_map, _x_th_1);
+    return xa_be_x64_emit(al_list(int64_t{98}, int64_t{5}, tmp0, tx), _x_th_2);
+  }();
+  const auto s2 = [&]() -> AlVal {
+    if (!al_truthy(um_p)) {
+      return s1;
+    } else {
+      [[maybe_unused]] const auto _x_th_1 = s1;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(op_b, tx, loc_map, vmap, fr, data_map, _x_th_1);
+      return xa_be_x64_emit(al_list(int64_t{98}, int64_t{5}, tmp1, tx), _x_th_2);
+    }
+  }();
+  const auto s3 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = s2;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_v_i32_ext_loop(opstr, k, int64_t{0}, lanes, tmp0, tmp1, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{19}, int64_t{0}), _x_th_2);
+    return xa_be_x64_emit_xmm_tmp_rest(fr, tx, int64_t{5}, tmp2, _x_th_3);
+  }();
+  const auto dx = xa_be_x64_op_xmm_id(d0_xloc);
+  if (dx >= int64_t{0}) {
+    return xa_be_x64_emit(al_list(int64_t{97}, dx, int64_t{5}, tmp0), s3);
+  } else {
+    return xa_be_x64_mov_xloc(d0_xloc, al_cons(al_sym("mem-simd"), tmp0), fr, s3);
   }
 }
 

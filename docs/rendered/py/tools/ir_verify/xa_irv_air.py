@@ -1347,6 +1347,9 @@ def xav_air_op_rows() -> list[Any]:
         ["v.and", 2, 2, None],
         ["v.xor", 2, 2, None],
         ["v.fma", 3, 3, None],
+        ["v.umulhs", 3, 3, None],
+        ["v.shr", 2, 2, None],
+        ["v.shl", 2, 2, None],
         ["v.broadcast", 1, 2, None],
         ["v.pack", 3, 3, None],
         ["v.packh", 3, 3, None],
@@ -3329,6 +3332,33 @@ def xav_air_v_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrM
             xav_air_dst1_err(dsts, "vec", op),
             lambda: xav_air_opnd_in_err(xav_air_nth_opnd(rem, 0), "vec", val_ty, "v.widen operand")
         )
+    elif al_equal(op, "v.umulhs"):
+        k = xav_air_nth_opnd(args, 2)
+        t0 = xav_air_opnd_ty(xav_air_nth_opnd(args, 0), val_ty)
+        t1 = xav_air_opnd_ty(xav_air_nth_opnd(args, 1), val_ty)
+        if (not (pairp(dsts) and
+            (tail(dsts) is None) and
+            (al_equal(d0, "vec:i32:4") or al_equal(d0, "vec:i32:8")))):
+            return "v.umulhs requires one (vec i32 4|8) destination"
+        elif (not (al_equal(t0, d0) and al_equal(t1, d0))):
+            return "v.umulhs requires two operands matching its destination type"
+        elif (not (al_truthy(xav_air_int_imm_p(k)) and (nth(1, k) >= 0) and (nth(1, k) <= 31))):
+            return "v.umulhs expects immediate shift 0..31"
+        else:
+            return None
+    elif (al_equal(op, "v.shr") or al_equal(op, "v.shl")):
+        k = xav_air_nth_opnd(args, 1)
+        t0 = xav_air_opnd_ty(xav_air_nth_opnd(args, 0), val_ty)
+        if (not (pairp(dsts) and
+            (tail(dsts) is None) and
+            (al_equal(d0, "vec:i32:4") or al_equal(d0, "vec:i32:8")))):
+            return (op + " requires one (vec i32 4|8) destination")
+        elif (not al_equal(t0, d0)):
+            return (op + " requires an operand matching its destination type")
+        elif (not (al_truthy(xav_air_int_imm_p(k)) and (nth(1, k) >= 0) and (nth(1, k) <= 31))):
+            return (op + " expects immediate shift 0..31")
+        else:
+            return None
     elif al_equal(op, "v.movemask"):
         return al_or(
             xav_air_dst1_err(dsts, "i64", op),

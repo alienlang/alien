@@ -2736,6 +2736,12 @@ template <typename A = AlVal, typename B = AlVal>
     return sexp("l", "op", int64_t{2}, int64_t{2}, int64_t{0}, int64_t{0});
   } else if (al_equal(op, "v.fma")) {
     return sexp("l", "op", int64_t{3}, int64_t{3}, int64_t{0}, int64_t{0});
+  } else if (al_equal(op, "v.umulhs")) {
+    return sexp("l", "op", int64_t{3}, int64_t{3}, int64_t{0}, int64_t{0});
+  } else if (al_equal(op, "v.shr")) {
+    return sexp("l", "op", int64_t{2}, int64_t{2}, int64_t{0}, int64_t{0});
+  } else if (al_equal(op, "v.shl")) {
+    return sexp("l", "op", int64_t{2}, int64_t{2}, int64_t{0}, int64_t{0});
   } else if (al_equal(op, "v.sdot")) {
     return sexp("l", "op", int64_t{3}, int64_t{3}, int64_t{0}, int64_t{0});
   } else if (al_equal(op, "v.f16.widen")) {

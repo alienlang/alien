@@ -671,6 +671,10 @@ function xaBeX64ExtDefMask(ins) {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return 0n;
     }
@@ -5349,6 +5353,7 @@ function xaBeX64ChkAvx2IntOk(op, ins) {
             }
             case 257n:
             case 270n:
+            case 276n:
             {
               return 5n;
             }
@@ -5371,6 +5376,7 @@ function xaBeX64ChkAvx2IntOk(op, ins) {
                       case 264n:
                       case 268n:
                       case 269n:
+                      case 273n:
                       {
                         return xaBeX64ChkRegP(nth(3n, ins));
                       }
@@ -5378,6 +5384,8 @@ function xaBeX64ChkAvx2IntOk(op, ins) {
                       case 254n:
                       case 255n:
                       case 265n:
+                      case 274n:
+                      case 275n:
                       {
                         return (
                           numberp(nth(3n, ins)) &&
@@ -5420,6 +5428,20 @@ function xaBeX64ChkAvx2IntOk(op, ins) {
                               (
                                 al_bool((!(f64p(nth(4n, ins))))) &&
                                 (al_bool((nth(4n, ins) >= 0n)) && al_bool((nth(4n, ins) <= 31n)))
+                              )
+                            )
+                            : null
+                        );
+                      }
+                      case 276n:
+                      {
+                        return (
+                          al_truthy(xaBeX64ChkRegP(nth(3n, ins)))
+                            ? (
+                              numberp(nth(4n, ins)) &&
+                              (
+                                al_bool((!(f64p(nth(4n, ins))))) &&
+                                (al_bool((nth(4n, ins) >= 0n)) && al_bool((nth(4n, ins) <= 255n)))
                               )
                             )
                             : null

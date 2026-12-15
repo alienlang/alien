@@ -3403,6 +3403,7 @@ inline std::string al_string_downcase(std::string s) {
     "v.f16.widen"(xa_be_wasm_emit_vf16(ins, true, fx, mc, acc)),
     "v.f16.narrow"(xa_be_wasm_emit_vf16(ins, nullptr, fx, mc, acc)),
     "v.sdot"(xa_be_wasm_emit_vsdot(ins, fx, mc, acc)),
+    ("v.umulhs"("v.shr", "v.shl"))(xa_be_wasm_emit_vi32ext(ins, op, fx, mc, acc)),
     "v.pack"("v.packh")(xa_be_wasm_emit_vpack(ins, fx, mc, acc)),
     "v.broadcast"(xa_be_wasm_emit_vbcast(ins, fx, mc, acc)),
     "v.extract"(xa_be_wasm_emit_vextract(ins, fx, mc, acc)),

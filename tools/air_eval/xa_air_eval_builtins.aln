@@ -2005,7 +2005,7 @@
      (xaire-eval-l-mem inst st))
     ((v.load v.store v.add v.sub v.mul v.div v.sqrt v.min v.max v.fma v.sdot v.f16.widen v.f16.narrow
       v.broadcast v.cmpeq v.cmpgt v.movemask v.reduce
-      v.or v.and v.xor v.widen v.extract v.zeroupper)
+      v.or v.and v.xor v.widen v.extract v.zeroupper v.umulhs v.shr v.shl)
      (xaire-eval-simd inst st))
     (else (values nil (list 'trap "user" (cat "unsupported instruction: " (nth 2 inst)))))))
 

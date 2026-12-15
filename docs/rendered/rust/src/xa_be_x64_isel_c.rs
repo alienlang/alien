@@ -1863,6 +1863,8 @@ pub fn xa_be_x64_lower_inst_op_v(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st:
         xa_be_x64_emit_f16(ins, d0_xloc, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "v.fma") {
         xa_be_x64_emit_v_fma(ins, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+    } else if ((opstr == "v.umulhs") || (opstr == "v.shr") || (opstr == "v.shl")) {
+        xa_be_x64_emit_v_i32_ext(opstr, d0_xloc, d0_ty, args, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "v.movemask") {
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let src_op = (if al_truthy(&(has_ty)) { nth(1, args) } else { head(args) });

@@ -1325,6 +1325,18 @@ template <typename V = AlVal>
     } else {
       return al_cat(fn_name, "@", al_str(idx), ": invalid vcmppd operand in op 270");
     }
+  } else if (op == int64_t{276}) {
+    if ((alen == int64_t{5}) &&
+      al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i3(ins))) &&
+      al_truthy(fixnump(xav_i4(ins))) &&
+      (xav_i4(ins) >= int64_t{0}) &&
+      (xav_i4(ins) <= int64_t{255})) {
+      return std::nullopt;
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid vpblendd operand in op 276");
+    }
   } else if ((alen == int64_t{4}) &&
     al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
     al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
@@ -1350,12 +1362,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{272}) ||
+      (op > int64_t{276}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..272: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..276: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1470,6 +1482,7 @@ template <typename V = AlVal>
           case int64_t{264}:
           case int64_t{268}:
           case int64_t{269}:
+          case int64_t{273}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1708,6 +1721,8 @@ template <typename V = AlVal>
           case int64_t{255}:
           case int64_t{262}:
           case int64_t{265}:
+          case int64_t{274}:
+          case int64_t{275}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1723,6 +1738,7 @@ template <typename V = AlVal>
           case int64_t{257}:
           case int64_t{258}:
           case int64_t{270}:
+          case int64_t{276}:
           {
             return xav_amir_check_avx2_lane(ins, fn_name, idx, op, alen);
           }
@@ -2277,6 +2293,10 @@ template <typename V = AlVal>
     case int64_t{270}:
     case int64_t{271}:
     case int64_t{272}:
+    case int64_t{273}:
+    case int64_t{274}:
+    case int64_t{275}:
+    case int64_t{276}:
     {
       return true;
     }
@@ -3523,7 +3543,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{272}) ||
+      (op > int64_t{276}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||

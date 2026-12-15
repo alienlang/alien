@@ -2709,6 +2709,9 @@ func xaBeWasmSimdOpP(_ op: Any?) -> Any? {
         op == "v.cmpeq" ||
         op == "v.cmpgt" ||
         op == "v.fma" ||
+        op == "v.umulhs" ||
+        op == "v.shr" ||
+        op == "v.shl" ||
         op == "v.sdot" ||
         op == "v.broadcast" ||
         op == "v.pack" ||

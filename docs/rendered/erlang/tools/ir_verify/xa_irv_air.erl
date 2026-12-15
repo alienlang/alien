@@ -1578,6 +1578,9 @@ xav_air_op_rows() ->
         ["v.and", 2, 2, nil],
         ["v.xor", 2, 2, nil],
         ["v.fma", 3, 3, nil],
+        ["v.umulhs", 3, 3, nil],
+        ["v.shr", 2, 2, nil],
+        ["v.shl", 2, 2, nil],
         ["v.broadcast", 1, 2, nil],
         ["v.pack", 3, 3, nil],
         ["v.packh", 3, 3, nil],
@@ -3703,42 +3706,75 @@ xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
                         _ ->
                             xav_air_opnd_in_err(xav_air_nth_opnd(Rem, 0), "vec", ValTy, "v.widen operand")
                     end;
-                    false -> case (Op =:= "v.movemask") of
-                        true -> case xav_air_dst1_err(Dsts, "i64", Op) of
-                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                            _ ->
-                                xav_air_opnd_in_err(xav_air_nth_opnd(Rem, 0), "vec", ValTy, "v.movemask operand")
+                    false -> case (Op =:= "v.umulhs") of
+                        true -> K = xav_air_nth_opnd(Args, 2),
+                        T0_1 = xav_air_opnd_ty(xav_air_nth_opnd(Args, 0), ValTy),
+                        T1_1 = xav_air_opnd_ty(xav_air_nth_opnd(Args, 1), ValTy),
+                        case (not ((is_list(Dsts) andalso Dsts =/= []) andalso
+                            al_null(al_cdr(Dsts)) andalso
+                            ((D0 =:= "vec:i32:4") orelse (D0 =:= "vec:i32:8")))) of
+                            true -> "v.umulhs requires one (vec i32 4|8) destination";
+                            false -> case (not ((T0_1 =:= D0) andalso (T1_1 =:= D0))) of
+                                true -> "v.umulhs requires two operands matching its destination type";
+                                false -> case (not (al_truthy(xav_air_int_imm_p(K)) andalso (al_nth(1, K) >= 0) andalso (al_nth(1, K) =< 31))) of
+                                    true -> "v.umulhs expects immediate shift 0..31";
+                                    false -> nil
+                                end
+                            end
                         end;
-                        false -> case (Op =:= "v.extract") of
-                            true -> case (not (is_list(Mty) andalso
-                                (al_truthy(xav_air_vec_ty_p(Mty)) orelse al_truthy(xav_air_ty_in_p(Mty, "scalar"))))) of
-                                true -> "v.extract needs a leading lane or vector (type T)";
-                                false -> case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)) andalso (D0 =:= Mty))) of
-                                    true -> "v.extract needs one destination of its (type T)";
-                                    false -> case (not (al_truthy(xav_air_int_imm_p(xav_air_nth_opnd(Rem, 1))) andalso
-                                        (al_nth(1, xav_air_nth_opnd(Rem, 1)) >= 0))) of
-                                        true -> "v.extract expects a vector and an immediate index";
-                                        false -> xav_air_opnd_in_err(xav_air_nth_opnd(Rem, 0), "vec", ValTy, "v.extract operand")
+                        false -> case ((Op =:= "v.shr") orelse (Op =:= "v.shl")) of
+                            true -> K_1 = xav_air_nth_opnd(Args, 1),
+                            T0_2 = xav_air_opnd_ty(xav_air_nth_opnd(Args, 0), ValTy),
+                            case (not ((is_list(Dsts) andalso Dsts =/= []) andalso
+                                al_null(al_cdr(Dsts)) andalso
+                                ((D0 =:= "vec:i32:4") orelse (D0 =:= "vec:i32:8")))) of
+                                true -> (Op ++ " requires one (vec i32 4|8) destination");
+                                false -> case (not (T0_2 =:= D0)) of
+                                    true -> (Op ++ " requires an operand matching its destination type");
+                                    false -> case (not (al_truthy(xav_air_int_imm_p(K_1)) andalso (al_nth(1, K_1) >= 0) andalso (al_nth(1, K_1) =< 31))) of
+                                        true -> (Op ++ " expects immediate shift 0..31");
+                                        false -> nil
                                     end
                                 end
                             end;
-                            false -> case (Op =:= "v.reduce") of
-                                true -> R1 = case al_truthy(xav_air_sym_opnd_p(al_car(Args))) of
-                                    true -> al_cdr(Args);
-                                    false -> Args
-                                end,
-                                R2 = xav_air_after_ty(R1),
-                                case xav_air_dst1_err(Dsts, "scalar", Op) of
-                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                            false -> case (Op =:= "v.movemask") of
+                                true -> case xav_air_dst1_err(Dsts, "i64", Op) of
+                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                     _ ->
-                                        xav_air_opnd_in_err(xav_air_nth_opnd(R2, 0), "vec", ValTy, "v.reduce operand")
+                                        xav_air_opnd_in_err(xav_air_nth_opnd(Rem, 0), "vec", ValTy, "v.movemask operand")
                                 end;
-                                false -> case (Op =:= "v.zeroupper") of
-                                    true -> case ((Dsts =:= nil orelse Dsts =:= []) andalso (Args =:= nil orelse Args =:= [])) of
-                                        true -> nil;
-                                        false -> "v.zeroupper takes no operands and no destinations"
+                                false -> case (Op =:= "v.extract") of
+                                    true -> case (not (is_list(Mty) andalso
+                                        (al_truthy(xav_air_vec_ty_p(Mty)) orelse al_truthy(xav_air_ty_in_p(Mty, "scalar"))))) of
+                                        true -> "v.extract needs a leading lane or vector (type T)";
+                                        false -> case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)) andalso (D0 =:= Mty))) of
+                                            true -> "v.extract needs one destination of its (type T)";
+                                            false -> case (not (al_truthy(xav_air_int_imm_p(xav_air_nth_opnd(Rem, 1))) andalso
+                                                (al_nth(1, xav_air_nth_opnd(Rem, 1)) >= 0))) of
+                                                true -> "v.extract expects a vector and an immediate index";
+                                                false -> xav_air_opnd_in_err(xav_air_nth_opnd(Rem, 0), "vec", ValTy, "v.extract operand")
+                                            end
+                                        end
                                     end;
-                                    false -> nil
+                                    false -> case (Op =:= "v.reduce") of
+                                        true -> R1 = case al_truthy(xav_air_sym_opnd_p(al_car(Args))) of
+                                            true -> al_cdr(Args);
+                                            false -> Args
+                                        end,
+                                        R2 = xav_air_after_ty(R1),
+                                        case xav_air_dst1_err(Dsts, "scalar", Op) of
+                                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                            _ ->
+                                                xav_air_opnd_in_err(xav_air_nth_opnd(R2, 0), "vec", ValTy, "v.reduce operand")
+                                        end;
+                                        false -> case (Op =:= "v.zeroupper") of
+                                            true -> case ((Dsts =:= nil orelse Dsts =:= []) andalso (Args =:= nil orelse Args =:= [])) of
+                                                true -> nil;
+                                                false -> "v.zeroupper takes no operands and no destinations"
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
                                 end
                             end
                         end

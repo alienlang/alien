@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 91 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2581,6 +2581,77 @@ fn xaire_sdot_lanes(cs: Val, xs: Val, ys: Val, count: Val, out: Val) -> Val {
     }
 }
 
+/// Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`.
+// local
+fn xaire_umulhs_lanes(xs: Val, ys: Val, sh: i64, out: Val) -> Val {
+    if xs.is_none() {
+        reverse(out)
+    } else {
+        let a = al_mod(head(xs), 4294967296);
+        let b = al_mod(head(ys), 4294967296);
+        let q = al_div((a * b), (4294967296 * al_wrap((1 << (al_wrap((sh - 32)) & 63)))));
+        xaire_umulhs_lanes(tail(xs), tail(ys), sh, cons(xaire_int_wrap(q, 32), out))
+    }
+}
+
+/// Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`.
+// local
+fn xaire_shift32_lanes(xs: Val, k: i64, shr_p: Val, out: Val) -> Val {
+    if xs.is_none() {
+        reverse(out)
+    } else {
+        let u = al_mod(head(xs), 4294967296);
+        let r = (if al_truthy(&(shr_p)) { (u >> (k & 63)) } else { (u * al_wrap((1 << (k & 63)))) });
+        xaire_shift32_lanes(tail(xs), k, shr_p, cons(xaire_int_wrap(r, 32), out))
+    }
+}
+
+/// Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`.
+// local
+fn xaire_eval_v_i32_ext(op: String, args: XaaeAnyList, env: Val, mdata: Val, vt: Val) -> Val {
+    let um_p = (op == "v.umulhs");
+    let need = (if al_truthy(&(um_p)) { 3 } else { 2 });
+    if (!(xaire_list_len(args) == need)) {
+        xaire_trap("arity", concat(op, " expects ", need.to_string(), " operands"))
+    } else {
+        let k_op = nth(al_wrap((need - 1)), args);
+        let k = (if (pairp(k_op) && al_eq(head(k_op), sym("imm-i"))) { nth(1, k_op) } else { -1 });
+        if (!(numberp(k) && (!f64p(k)) && (k >= 0) && (k <= 31))) {
+            xaire_trap("type", concat(op, " expects immediate shift 0..31"))
+        } else {
+            xaire_ok_star_(
+                (xs(xaire_eval_ops(args, env, mdata, vt)))(),
+                {
+                    let v0 = nth(0, xs);
+                    let v1 = (if al_truthy(&(um_p)) { nth(1, xs) } else { v0 });
+                    let n0 = if al_truthy(&(xaire_tag_head_p(v0, sym("xaire-vec")))) {
+                        xaire_list_len(nth(2, v0))
+                    } else {
+                        0
+                    };
+                    let n1 = if al_truthy(&(xaire_tag_head_p(v1, sym("xaire-vec")))) {
+                        xaire_list_len(nth(2, v1))
+                    } else {
+                        0
+                    };
+                    if ((!(al_truthy(&(xaire_tag_head_p(v0, sym("xaire-vec")))))) ||
+                        (!(al_truthy(&(xaire_tag_head_p(v1, sym("xaire-vec")))))) ||
+                        (!(nth(1, v0) == "i32")) ||
+                        (!(nth(1, v1) == "i32")) ||
+                        (!(n0 == n1)) ||
+                        (!((n0 == 4) || (n0 == 8)))) {
+                        xaire_trap("type", concat(op, " expects matching (vec i32 4|8) operands"))
+                    } else if al_truthy(&(um_p)) {
+                        (true, xaire_mk_vec("i32", xaire_umulhs_lanes(nth(2, v0), nth(2, v1), al_wrap((32 + k)), None)))
+                    } else {
+                        (true, xaire_mk_vec("i32", xaire_shift32_lanes(nth(2, v0), k, (op == "v.shr"), None)))
+                    }
+                }
+            )
+        }
+    }
+}
+
 /// Check operand lane kinds and widths before interpreting the signed-dot groups.
 // local
 fn xaire_sdot(cs: Val, xs: Val, ys: Val) -> Val {
@@ -2757,6 +2828,12 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
             "v.sdot" => {
                 xaire_ok_star_(
                     (vs(xaire_eval_ops(args, env, mdata, vt)))(v(xaire_sdot(nth(0, vs), nth(1, vs), nth(2, vs)))),
+                    xaire_finish1(st, dsts, v, facts)
+                )
+            }
+            "v.umulhs" | "v.shr" | "v.shl" => {
+                xaire_ok_star_(
+                    (v(xaire_eval_v_i32_ext(op, args, env, mdata, vt)))(),
                     xaire_finish1(st, dsts, v, facts)
                 )
             }

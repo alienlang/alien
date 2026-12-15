@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -29,6 +29,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if (a is b or a == b) else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
@@ -432,7 +440,7 @@ def xa_air_opt_lv_avx2_sel(sel_nm, t_nm, f_nm, taken, fx):
     )
 
 # Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
-# header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+# header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
 # any edge copies run after the upper halves are clean.
 def xa_air_opt_lv_avx2_vz(vz_nm, href_nm, hvars):
     return xa_air_mk_blk(
@@ -4758,7 +4766,7 @@ def xa_air_opt_lv_try_hdrs(hdrs, fn, fx, done):
                 )
             )
         )
-        lp = (None if al_truthy(skip) else xa_air_opt_loop_rec(h, fx))
+        lp = (None if al_truthy(skip) else xa_air_opt_loop_rec_n(h, fx, 48))
         iv = (None if (lp is None) else xa_air_opt_loop_iv(lp, fx))
         if al_truthy(skip):
             return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, map_put(done, key, True))
@@ -5254,6 +5262,56 @@ def xa_air_opt_lv_fr_match_b(accs, hps, lp, iv, fx, out):
         t0 = (xa_air_opt_lv_fr_tree(nth(1, as_), 0, lp, iv, fx, 0) if (al_truthy(af) and (not al_truthy(bs))) else (xa_air_opt_lv_fr_tree(nth(0, as_), 0, lp, iv, fx, 0) if (al_truthy(bs) and (not al_truthy(af))) else None))
         if (al_truthy(t0) and al_truthy(nth(2, xa_air_opt_lv_fr_scan([t0], None, None, None, 0)))):
             return xa_air_opt_lv_fr_match_b(tail(accs), hps, lp, iv, fx, cons([k, op, af, t0], out))
+        else:
+            return None
+
+# Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization.
+def xa_air_opt_lv_i32_wrap(x):
+    u = (x % 4294967296)
+    if (u >= 2147483648):
+        return (u - 4294967296)
+    else:
+        return u
+
+# Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1.
+def xa_air_opt_lv_i32_p2(d, k: int):
+    if ((d < 2) or (k > 30)):
+        return -1
+    elif al_num_eq(d, 2):
+        return al_wrap((k + 1))
+    elif (not al_num_eq((d % 2), 0)):
+        return -1
+    else:
+        return xa_air_opt_lv_i32_p2(al_div(d, 2), al_wrap((k + 1)))
+
+# Integer floor of `log2(d)` for `d >= 2`.
+def xa_air_opt_lv_ilog2(d, k: int):
+    if (d < 2):
+        return k
+    else:
+        return xa_air_opt_lv_ilog2(al_div(d, 2), al_wrap((k + 1)))
+
+# Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
+# local
+def xa_air_opt_lv_match_srem(rem, cx):
+    fx = cx[1]
+    pb = cx[3]
+    as_ = (
+        xa_air_opt_loop_def_args(rem, fx)
+        if (al_truthy(xa_air_opt_licm_var_p(rem)) and al_equal(xa_air_opt_loop_def_op(rem, fx), "l.sub"))
+        else None
+    )
+    if (not al_num_eq(xa_list_len(as_), 2)):
+        return None
+    else:
+        x = xa_air_opt_lv_u_res(nth(0, as_), pb, 0)
+        pr = xa_air_opt_lv_u_res(nth(1, as_), pb, 0)
+        qv = xa_air_opt_lv_lin_mul_root(pr, cx, 0)
+        sd = (None if (qv is None) else xa_air_opt_lv_match_sdiv(qv, cx))
+        if (pairp(sd) and
+            al_equal(head(sd), x) and
+            al_equal(xa_air_opt_lv_lin_mul(pr, qv, cx, 0), tail(sd))):
+            return [x, tail(sd), qv]
         else:
             return None
 

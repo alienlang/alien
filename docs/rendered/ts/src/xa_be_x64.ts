@@ -2251,34 +2251,43 @@ export function xaBeX64InstMayUseTmpP(ins: unknown): unknown {
                                                                                                         (
                                                                                                           al_equal(op, "v.fma") ||
                                                                                                           (
-                                                                                                            al_equal(op, "v.cmpeq") ||
+                                                                                                            al_equal(op, "v.umulhs") ||
                                                                                                             (
-                                                                                                              al_equal(op, "v.cmpgt") ||
+                                                                                                              al_equal(op, "v.shr") ||
                                                                                                               (
-                                                                                                                al_equal(op, "v.movemask") ||
+                                                                                                                al_equal(op, "v.shl") ||
                                                                                                                 (
-                                                                                                                  al_equal(op, "v.broadcast") ||
+                                                                                                                  al_equal(op, "v.cmpeq") ||
                                                                                                                   (
-                                                                                                                    al_equal(op, "v.pack") ||
+                                                                                                                    al_equal(op, "v.cmpgt") ||
                                                                                                                     (
-                                                                                                                      al_equal(op, "v.packh") ||
+                                                                                                                      al_equal(op, "v.movemask") ||
                                                                                                                       (
-                                                                                                                        al_equal(op, "v.reduce") ||
+                                                                                                                        al_equal(op, "v.broadcast") ||
                                                                                                                         (
-                                                                                                                          al_equal(op, "l.eq") ||
+                                                                                                                          al_equal(op, "v.pack") ||
                                                                                                                           (
-                                                                                                                            al_equal(op, "l.ne") ||
+                                                                                                                            al_equal(op, "v.packh") ||
                                                                                                                             (
-                                                                                                                              al_equal(op, "l.lt") ||
+                                                                                                                              al_equal(op, "v.reduce") ||
                                                                                                                               (
-                                                                                                                                al_equal(op, "l.le") ||
+                                                                                                                                al_equal(op, "l.eq") ||
                                                                                                                                 (
-                                                                                                                                  al_equal(op, "l.gt") ||
+                                                                                                                                  al_equal(op, "l.ne") ||
                                                                                                                                   (
-                                                                                                                                    al_equal(op, "l.ge") ||
+                                                                                                                                    al_equal(op, "l.lt") ||
                                                                                                                                     (
-                                                                                                                                      al_equal(op, "l.ult") ||
-                                                                                                                                      (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                                      al_equal(op, "l.le") ||
+                                                                                                                                      (
+                                                                                                                                        al_equal(op, "l.gt") ||
+                                                                                                                                        (
+                                                                                                                                          al_equal(op, "l.ge") ||
+                                                                                                                                          (
+                                                                                                                                            al_equal(op, "l.ult") ||
+                                                                                                                                            (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                                          )
+                                                                                                                                        )
+                                                                                                                                      )
                                                                                                                                     )
                                                                                                                                   )
                                                                                                                                 )

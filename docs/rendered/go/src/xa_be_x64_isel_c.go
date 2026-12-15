@@ -2255,6 +2255,8 @@ func xaBeX64LowerInstOpV(ins any, ipos any, airFn any, ctx any, st any, opstr an
 		return xaBeX64EmitF16(ins, d0Xloc, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "v.fma") {
 		return xaBeX64EmitVFma(ins, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+	} else if (alEqual(opstr, "v.umulhs") || alEqual(opstr, "v.shr") || alEqual(opstr, "v.shl")) {
+		return xaBeX64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "v.movemask") {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -191,12 +191,15 @@ fn xa_be_wasm_sdot_byte_half(a: Val, b: Val, extend: Val, fx: Val, mc: Val, acc:
     cons(xa_obj_wasm_simd(186, xa_obj_wasm_simd(extend, head(rb))), tail(rb))
 }
 
-/// True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
+/// True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 // local
 fn xa_be_wasm_insts_has_sdot_p(insts: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
-    } else if ((xa_air_inst_op(xa_air_v_inst_at(insts, i))).to_string() == "v.sdot") {
+    } else if al_truthy(&({
+        let op = (xa_air_inst_op(xa_air_v_inst_at(insts, i))).to_string();
+        ((op == "v.sdot") || (op == "v.umulhs"))
+    })) {
         true
     } else {
         xa_be_wasm_insts_has_sdot_p(insts, al_wrap((i + 1)), n)
@@ -243,6 +246,33 @@ pub fn xa_be_wasm_emit_vsdot(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
         let ev = xa_be_wasm_sdot_shuf_locals(tv0, tv1, vec![0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], head(r0));
         let od = xa_be_wasm_sdot_shuf_locals(tv0, tv1, vec![4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31], ev);
         cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(174, xa_obj_wasm_simd(174, od))), tail(r0))
+    }
+}
+
+/// Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+pub fn xa_be_wasm_emit_vi32ext(ins: Val, op: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    if (op == "v.umulhs") {
+        let a = nth(0, args);
+        let b = nth(1, args);
+        let sh = al_wrap((32 + xa_air_v_op_arg1(nth(2, args))));
+        let tv0 = fx.get("tv0");
+        let tv1 = fx.get("tv1");
+        let r0 = xa_be_wasm_vpush2(a, b, 222, fx, mc, acc);
+        let c0 = xa_obj_wasm_local_set(tv0, xa_obj_wasm_simd(205, xa_obj_wasm_i32_const(sh, head(r0))));
+        let r1 = xa_be_wasm_vpush2(a, b, 223, fx, tail(r0), c0);
+        let c1 = xa_obj_wasm_local_set(tv1, xa_obj_wasm_simd(205, xa_obj_wasm_i32_const(sh, head(r1))));
+        let shuf = xa_be_wasm_sdot_shuf_locals(tv0, tv1, vec![0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], c1);
+        cons(xa_be_wasm_set(d0, 123, fx, shuf), tail(r1))
+    } else {
+        let r = xa_be_wasm_op(nth(0, args), 123, None, fx, mc, acc);
+        let k = xa_air_v_op_arg1(nth(1, args));
+        let code = (if (op == "v.shr") { 173 } else { 171 });
+        cons(
+            xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(code, xa_obj_wasm_i32_const(k, head(r)))),
+            tail(r)
+        )
     }
 }
 

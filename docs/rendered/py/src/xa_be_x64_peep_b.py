@@ -577,7 +577,7 @@ def xa_be_x64_ext_u16_pair_loop(xs, lt_m, acc):
 def xa_be_x64_ext_def_mask(ins):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211) or al_equal(__xar_case_k, 248) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 270):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211) or al_equal(__xar_case_k, 248) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 270) or al_equal(__xar_case_k, 273) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275) or al_equal(__xar_case_k, 276):
         return 0
     elif al_equal(__xar_case_k, 17):
         return 2048
@@ -4547,13 +4547,13 @@ def xa_be_x64_chk_avx2_int_ok(op, ins):
         (
             (
                 (
-                    (lambda __xar_k: (xa_be_x64_chk_reg_p(nth(3, ins)) if al_equal(__xar_k, 249) or al_equal(__xar_k, 250) or al_equal(__xar_k, 251) or al_equal(__xar_k, 252) or al_equal(__xar_k, 264) or al_equal(__xar_k, 268) or al_equal(__xar_k, 269) else ((
+                    (lambda __xar_k: (xa_be_x64_chk_reg_p(nth(3, ins)) if al_equal(__xar_k, 249) or al_equal(__xar_k, 250) or al_equal(__xar_k, 251) or al_equal(__xar_k, 252) or al_equal(__xar_k, 264) or al_equal(__xar_k, 268) or al_equal(__xar_k, 269) or al_equal(__xar_k, 273) else ((
                         numberp(nth(3, ins)) and
                         (
                             al_bool((not f64p(nth(3, ins)))) and
                             (al_bool((nth(3, ins) >= 0)) and al_bool((nth(3, ins) <= 255)))
                         )
-                    ) if al_equal(__xar_k, 253) or al_equal(__xar_k, 254) or al_equal(__xar_k, 255) or al_equal(__xar_k, 265) else ((
+                    ) if al_equal(__xar_k, 253) or al_equal(__xar_k, 254) or al_equal(__xar_k, 255) or al_equal(__xar_k, 265) or al_equal(__xar_k, 274) or al_equal(__xar_k, 275) else ((
                         (
                             numberp(nth(4, ins)) and
                             (
@@ -4579,14 +4579,24 @@ def xa_be_x64_chk_avx2_int_ok(op, ins):
                         )
                         if al_truthy(xa_be_x64_chk_reg_p(nth(3, ins)))
                         else None
-                    ) if al_equal(__xar_k, 270) else True))))))(op)
+                    ) if al_equal(__xar_k, 270) else ((
+                        (
+                            numberp(nth(4, ins)) and
+                            (
+                                al_bool((not f64p(nth(4, ins)))) and
+                                (al_bool((nth(4, ins) >= 0)) and al_bool((nth(4, ins) <= 255)))
+                            )
+                        )
+                        if al_truthy(xa_be_x64_chk_reg_p(nth(3, ins)))
+                        else None
+                    ) if al_equal(__xar_k, 276) else True)))))))(op)
                     if al_truthy(xa_be_x64_chk_reg_p(nth(2, ins)))
                     else None
                 )
                 if al_truthy(xa_be_x64_chk_reg_p(nth(1, ins)))
                 else None
             )
-            if al_num_eq(xa_list_len(ins), (lambda __xar_k: (3 if al_equal(__xar_k, 256) or al_equal(__xar_k, 259) or al_equal(__xar_k, 260) or al_equal(__xar_k, 271) or al_equal(__xar_k, 272) else (5 if al_equal(__xar_k, 257) or al_equal(__xar_k, 270) else 4)))(op))
+            if al_num_eq(xa_list_len(ins), (lambda __xar_k: (3 if al_equal(__xar_k, 256) or al_equal(__xar_k, 259) or al_equal(__xar_k, 260) or al_equal(__xar_k, 271) or al_equal(__xar_k, 272) else (5 if al_equal(__xar_k, 257) or al_equal(__xar_k, 270) or al_equal(__xar_k, 276) else 4)))(op))
             else None
         )
         if al_truthy(xa_asm_proper_list_p(ins))

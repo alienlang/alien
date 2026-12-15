@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4732,6 +4732,463 @@ fn xa_air_opt_lh_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, bloc
                     xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, map_put(bm1, pre, npv), entry_ins, nth(2, pr), true)
                 }
             }
+        }
+    }
+}
+
+/// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+// local
+fn xa_air_opt_lv_bc_key(ins: Val) -> Val {
+    let as_ = xa_air_inst_args(ins);
+    if ((xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "v.broadcast") &&
+        (xa_list_len(as_) == 2) &&
+        pairp(nth(1, as_)) &&
+        al_eq(head(nth(1, as_)), sym("imm-i")) &&
+        pairp(xa_air_inst_dsts(ins))) {
+        (nth(1, as_)).to_string()
+    } else {
+        None
+    }
+}
+
+/// Scan `insts[i..n)` collecting constant `v.broadcast` counts in `cnt`, first instruction in `fst`, and order `ord`.
+// local
+fn xa_air_opt_lv_bc_scan(insts: Val, i: i64, n: i64, cnt: Val, fst: Val, ord: Val) -> Val {
+    if (i >= n) {
+        vec![cnt, fst, ord]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let k = xa_air_opt_lv_bc_key(ins);
+        if k.is_none() {
+            xa_air_opt_lv_bc_scan(insts, al_wrap((i + 1)), n, cnt, fst, ord)
+        } else {
+            xa_air_opt_lv_bc_scan(insts, al_wrap((i + 1)), n, map_put(cnt, k, al_wrap(((if cnt.contains_key(k) { cnt.get(k) } else { 0 }) + 1))), (if fst.contains_key(k) { fst } else { map_put(fst, k, ins) }), (if fst.contains_key(k) { ord } else { cons(k, ord) }))
+        }
+    }
+}
+
+/// Pick up to `cap` keys from `ks` not already in `sub` (all if `all-p`, else `count >= 2` or `(imm-i 0)`).
+/// Returns `(list hlist sub bm rem-cap)`.
+// local
+fn xa_air_opt_lv_bc_pick(ks: Val, cnt: Val, fst: Val, cap: i64, all_p: Val, hlist: Val, sub: Val, bm: Val) -> Val {
+    if (ks.is_none() || (cap <= 0)) {
+        vec![hlist, sub, bm, cap]
+    } else {
+        let k = head(ks);
+        let ins = fst.get(k);
+        let nm = nth(0, head(xa_air_inst_dsts(ins)));
+        if ((!sub.contains_key(k)) && (al_truthy(&(all_p)) || (cnt.get(k) >= 2) || (k == "(imm-i 0)"))) {
+            xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, al_wrap((cap - 1)), all_p, cons(ins, hlist), map_put(sub, k, vec![sym("var"), nm]), map_put(bm, concat("bc:", nm), true))
+        } else {
+            xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, cap, all_p, hlist, sub, bm)
+        }
+    }
+}
+
+/// Rewrite block `blk` dropping hoisted constant `v.broadcast`s (`sub`: key -> var) threading rename map `env`: `(blk . env)`.
+// local
+fn xa_air_opt_lv_bc_rw(blk: Val, sub: Val, env: Val) -> Val {
+    let insts = xa_air_blk_insts(blk);
+    let r = xa_air_opt_lv_bc_rw_go(insts, 0, insts.len(), sub, env, None);
+    cons(
+        xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_air_list_to_vec(reverse(head(r))),
+            xa_air_opt_subst_term(xa_air_blk_term(blk), tail(r)),
+            xa_air_blk_attrs(blk)
+        ),
+        tail(r)
+    )
+}
+
+/// Instruction loop for `xa-air-opt-lv-bc-rw`.
+// local
+fn xa_air_opt_lv_bc_rw_go(insts: Val, i: i64, n: i64, sub: Val, env: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(acc, env)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let k = xa_air_opt_lv_bc_key(ins);
+        if ((!k.is_none()) && sub.contains_key(k)) {
+            xa_air_opt_lv_bc_rw_go(insts, al_wrap((i + 1)), n, sub, map_put(env, nth(0, head(xa_air_inst_dsts(ins))), sub.get(k)), acc)
+        } else {
+            xa_air_opt_lv_bc_rw_go(insts, al_wrap((i + 1)), n, sub, env, cons(xa_air_opt_subst_inst(ins, env), acc))
+        }
+    }
+}
+
+/// Hoist up to `cap` constant `v.broadcast` instructions from `vb` (and optional `vbst`) into preheader list `pre-rev`.
+/// Repeated and zero constants are hoisted first; remaining capacity fills with single-use constants.
+pub fn xa_air_opt_lv_hoist_bc(pre_rev: Val, vb: Val, vbst: Val, cap: i64, bm: Val) -> Val {
+    if (cap <= 0) {
+        vec![pre_rev, vb, vbst, bm]
+    } else {
+        let s1 = xa_air_opt_lv_bc_scan(xa_air_blk_insts(vb), 0, xa_air_blk_insts(vb).len(), HashMap::new(), HashMap::new(), None);
+        let s2 = if vbst.is_none() {
+            s1
+        } else {
+            xa_air_opt_lv_bc_scan(xa_air_blk_insts(vbst), 0, xa_air_blk_insts(vbst).len(), nth(0, s1), nth(1, s1), nth(2, s1))
+        };
+        let ord = reverse(nth(2, s2));
+        if ord.is_none() {
+            vec![pre_rev, vb, vbst, bm]
+        } else {
+            let p1 = xa_air_opt_lv_bc_pick(ord, nth(0, s2), nth(1, s2), cap, None, None, HashMap::new(), bm);
+            let pk = xa_air_opt_lv_bc_pick(ord, nth(0, s2), nth(1, s2), nth(3, p1), true, nth(0, p1), nth(1, p1), nth(2, p1));
+            if (nth(0, pk)).is_none() {
+                vec![pre_rev, vb, vbst, bm]
+            } else {
+                let r1 = xa_air_opt_lv_bc_rw(vb, nth(1, pk), HashMap::new());
+                let r2 = (if vbst.is_none() { None } else { xa_air_opt_lv_bc_rw(vbst, nth(1, pk), tail(r1)) });
+                vec![
+                    append(nth(0, pk), pre_rev),
+                    head(r1),
+                    (if r2.is_none() { None } else { head(r2) }),
+                    nth(2, pk)
+                ]
+            }
+        }
+    }
+}
+
+/// Try descending broadcast hoist capacities `caps` and return the first `(list pre-rev vb vbst bm)` that passes
+/// `xa-air-opt-lv-press-ok-p`, or nil if none fits the register budget.
+pub fn xa_air_opt_lv_hoist_fit(pre_rev: Val, vb: Val, vbst: Val, vh: Val, bm: Val, fx: Val, wide_p: Val, multi: Val, caps: Val) -> Val {
+    if caps.is_none() {
+        None
+    } else {
+        let hb = xa_air_opt_lv_hoist_bc(pre_rev, vb, vbst, head(caps), bm);
+        let vb1 = nth(1, hb);
+        let vst1 = nth(2, hb);
+        let bm1 = nth(3, hb);
+        if al_truthy(&(xa_air_opt_lv_press_ok_p(
+            (if vst1.is_none() { vb1 } else { vst1 }),
+            vh,
+            bm1,
+            fx,
+            (if al_truthy(&(wide_p)) { wide_p } else { bm1.contains_key("cm") }),
+            multi,
+            (if vst1.is_none() { None } else { vb1 })
+        ))) {
+            hb
+        } else {
+            xa_air_opt_lv_hoist_fit(pre_rev, vb, vbst, vh, bm, fx, wide_p, multi, tail(caps))
+        }
+    }
+}
+
+/// Exact BigInt-safe interval `[lo . hi]` evaluator for an `i32` DAG node under load/invariant bound `B` (`[-B, B-1]`).
+// local
+fn xa_air_opt_lv_i32_iv(nd: Val, b: Val, ivm: Val) -> Val {
+    let tag = head(nd);
+    if (al_eq(tag, sym("l")) || al_eq(tag, sym("ii32"))) {
+        cons(cons((0 - b), (b - 1)), ivm)
+    } else if al_eq(tag, sym("ic")) {
+        cons(cons(nth(1, nd), nth(1, nd)), ivm)
+    } else {
+        xa_air_opt_lv_i32_iv_op(nd, b, ivm)
+    }
+}
+
+/// Tightened interval for `v.sub` of non-negative `x` minus `fdiv(x, d)` (or `(x - fdiv(x, d1)) - fdiv(x, d2)`).
+// local
+fn xa_air_opt_lv_i32_sub_iv(nx: Val, ny: Val, a0: Val, a1: Val, b0: Val, b1: Val, ivm: Val) -> Val {
+    let uy = xa_air_opt_lv_i32_unwrap(ny);
+    let ux = xa_air_opt_lv_i32_unwrap(nx);
+    if ((a0 >= 0) &&
+        al_eq(head(uy), sym("idv")) &&
+        al_eq(nth(1, uy), sym("fdiv")) &&
+        (nth(3, uy) >= 2) &&
+        al_truthy(&(xa_air_opt_lv_vt_eq(vec![cons(nx, nth(2, uy))], 0, 4)))) {
+        cons((a0 - al_div(a0, nth(3, uy))), (a1 - al_div(a1, nth(3, uy))))
+    } else if ((a0 >= 0) &&
+        al_eq(head(uy), sym("idv")) &&
+        al_eq(nth(1, uy), sym("fdiv")) &&
+        (nth(3, uy) >= 2) &&
+        al_eq(head(ux), sym("o")) &&
+        (nth(1, ux) == "v.sub") &&
+        al_truthy(&({
+            let uxy = xa_air_opt_lv_i32_unwrap(nth(3, ux));
+            if al_eq(head(uxy), sym("idv")) {
+                if al_eq(nth(1, uxy), sym("fdiv")) {
+                    if (nth(3, uxy) >= 2) {
+                        if (head(xa_air_opt_lv_i32_get_iv(nth(2, ux), ivm)) >= 0) {
+                            if al_truthy(&(xa_air_opt_lv_vt_eq(vec![cons(nth(2, ux), nth(2, uy))], 0, 4))) {
+                                xa_air_opt_lv_vt_eq(vec![cons(nth(2, ux), nth(2, uxy))], 0, 4)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        cons(0, a1)
+    } else {
+        cons((a0 - b1), (a1 - b0))
+    }
+}
+
+/// Mutual helper evaluating interval bounds of `'idg`, `'o`, `'ish`, `'idv`, `'isl` nodes.
+// local
+fn xa_air_opt_lv_i32_iv_op(nd: Val, b: Val, ivm: Val) -> Val {
+    let tag = head(nd);
+    if al_eq(tag, sym("idg")) {
+        if ivm.contains_key(nth(1, nd)) {
+            cons(ivm.get(nth(1, nd)), ivm)
+        } else {
+            let r = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm);
+            if al_truthy(&(r)) {
+                cons(head(r), map_put(tail(r), nth(1, nd), head(r)))
+            } else {
+                None
+            }
+        }
+    } else if al_eq(tag, sym("idv")) {
+        let rx = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm);
+        let d = nth(3, nd);
+        let k = nth(1, nd);
+        if rx.is_none() {
+            None
+        } else {
+            let lo = head(head(rx));
+            let hi = tail(head(rx));
+            let iv = (if al_eq(k, sym("fmod")) { cons(0, (d - 1)) } else { (if al_eq(k, sym("fdiv")) { cons(al_div(lo, d), al_div(hi, d)) } else { cons(
+                (if (lo < 0) { (0 - al_div((0 - lo), d)) } else { al_div(lo, d) }),
+                (if (hi < 0) { (0 - al_div((0 - hi), d)) } else { al_div(hi, d) })
+            ) }) });
+            cons(iv, map_put(tail(rx), concat("iv:", nd.to_string()), iv))
+        }
+    } else if al_eq(tag, sym("ish")) {
+        let rx = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm);
+        let sop = nth(1, nd);
+        let k = nth(3, nd);
+        if rx.is_none() {
+            None
+        } else {
+            let lo = head(head(rx));
+            let hi = tail(head(rx));
+            let p = al_wrap((1 << (k & 63)));
+            let iv = (if (sop == "v.shl") { cons((lo * p), (hi * p)) } else { (if (sop == "v.sar") { cons(al_div(lo, p), al_div(hi, p)) } else { (if (sop == "v.shr63") { cons(0, 1) } else { (if (lo >= 0) { cons(al_div(lo, p), al_div(hi, p)) } else { None }) }) }) });
+            if (pairp(iv) && (head(iv) >= -2147483648) && (tail(iv) <= 2147483647)) {
+                cons(iv, map_put(tail(rx), concat("iv:", nd.to_string()), iv))
+            } else {
+                None
+            }
+        }
+    } else if al_eq(tag, sym("isl")) {
+        let ra = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm);
+        let rb = (if al_truthy(&(ra)) { xa_air_opt_lv_i32_iv(nth(3, nd), b, tail(ra)) } else { None });
+        let rt = (if al_truthy(&(rb)) { xa_air_opt_lv_i32_iv(nth(4, nd), b, tail(rb)) } else { None });
+        let rf = (if al_truthy(&(rt)) { xa_air_opt_lv_i32_iv(nth(5, nd), b, tail(rt)) } else { None });
+        if rf.is_none() {
+            None
+        } else {
+            cons(
+                cons(
+                    (if (head(head(rt)) < head(head(rf))) { head(head(rt)) } else { head(head(rf)) }),
+                    (if (tail(head(rt)) > tail(head(rf))) { tail(head(rt)) } else { tail(head(rf)) })
+                ),
+                tail(rf)
+            )
+        }
+    } else if al_eq(tag, sym("o")) {
+        let rx = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm);
+        let ry = (if al_truthy(&(rx)) { xa_air_opt_lv_i32_iv(nth(3, nd), b, tail(rx)) } else { None });
+        let vop = nth(1, nd);
+        if ry.is_none() {
+            None
+        } else {
+            let a0 = head(head(rx));
+            let a1 = tail(head(rx));
+            let b0 = head(head(ry));
+            let b1 = tail(head(ry));
+            let iv = (if (vop == "v.add") { cons((a0 + b0), (a1 + b1)) } else { (if (vop == "v.sub") { xa_air_opt_lv_i32_sub_iv(nth(2, nd), nth(3, nd), a0, a1, b0, b1, tail(ry)) } else { (if (vop == "v.mul") { {
+                let p0 = (a0 * b0);
+                let p1 = (a0 * b1);
+                let p2 = (a1 * b0);
+                let p3 = (a1 * b1);
+                let lo0 = (if (p0 < p1) { p0 } else { p1 });
+                let lo1 = (if (p2 < p3) { p2 } else { p3 });
+                let hi0 = (if (p0 > p1) { p0 } else { p1 });
+                let hi1 = (if (p2 > p3) { p2 } else { p3 });
+                cons((if (lo0 < lo1) { lo0 } else { lo1 }), (if (hi0 > hi1) { hi0 } else { hi1 }))
+            } } else { (if ((vop == "v.and") && al_eq(head(nth(3, nd)), sym("ic")) && (nth(1, nth(3, nd)) >= 0)) { cons(0, nth(1, nth(3, nd))) } else { (if ((vop == "v.and") && al_eq(head(nth(2, nd)), sym("ic")) && (nth(1, nth(2, nd)) >= 0)) { cons(0, nth(1, nth(2, nd))) } else { cons(-2147483648, 2147483647) }) }) }) }) });
+            if ((head(iv) >= -2147483648) && (tail(iv) <= 2147483647)) {
+                cons(iv, tail(ry))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Evaluate intervals of all trees `ts` under bound `b`: returns `ivm` if all fit in `i32`, else nil.
+// local
+fn xa_air_opt_lv_i32_iv_all(ts: Val, b: Val, ivm: Val) -> Val {
+    if ts.is_none() {
+        ivm
+    } else {
+        let r = xa_air_opt_lv_i32_iv(head(ts), b, ivm);
+        if r.is_none() {
+            None
+        } else {
+            xa_air_opt_lv_i32_iv_all(tail(ts), b, tail(r))
+        }
+    }
+}
+
+/// Pick the largest safe symmetric input bound `B` from `(2^31, 2^30, 2^22, 2^15, 2^10)` where all trees `ts` never
+/// overflow signed `i32`: returns `(list B ivm load-names)` or nil.
+pub fn xa_air_opt_lv_i32_meta(ts: Val, bs: Val, lds_list: Val) -> Val {
+    if bs.is_none() {
+        None
+    } else {
+        let ivm = xa_air_opt_lv_i32_iv_all(ts, head(bs), HashMap::new());
+        if (!ivm.is_none()) {
+            vec![head(bs), ivm, xa_air_opt_lv_i32_lnames(lds_list, None, HashMap::new())]
+        } else {
+            xa_air_opt_lv_i32_meta(ts, tail(bs), lds_list)
+        }
+    }
+}
+
+/// Strip trailing power-of-2 factors from `d`: returns `(tz . d_odd)`.
+// local
+fn xa_air_opt_lv_ctz_div(d: Val, tz: i64) -> Val {
+    if ((d < 2) || (!(al_mod(d, 2) == 0))) {
+        cons(tz, d)
+    } else {
+        xa_air_opt_lv_ctz_div(al_div(d, 2), al_wrap((tz + 1)))
+    }
+}
+
+/// Check whether `(x * M) >>> k` is exact for all `x in [0, hi]` and divisor `d` over shifts `ks`: returns `(k . m)` or nil.
+// local
+fn xa_air_opt_lv_find_sdiv(hi: Val, d: Val, ks: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else {
+        let k = head(ks);
+        let p2 = al_wrap((1 << (k & 63)));
+        let m = al_div((p2 + (d - 1)), d);
+        let rem = ((m * d) - p2);
+        if (((hi * m) < 4294967296) && ((hi * rem) < p2)) {
+            cons(k, m)
+        } else {
+            xa_air_opt_lv_find_sdiv(hi, d, tail(ks))
+        }
+    }
+}
+
+/// Emit unsigned `floor(x / d)` via `(x * M) >>> k` (or `((x >>> tz) * M) >>> k` for even `d`) when exact on `[0, hi]`.
+pub fn xa_air_opt_lv_sv_small_div_any(vx: Val, hi: Val, d: Val, vty: Val, ms: Val, fx: Val) -> Val {
+    let sm = xa_air_opt_lv_sv_small_div(vx, hi, d, vec![12, 16, 20, 24], vty, ms, fx);
+    if (!sm.is_none()) {
+        sm
+    } else {
+        let cd = xa_air_opt_lv_ctz_div(d, 0);
+        let tz = head(cd);
+        let do_ = tail(cd);
+        let hi2 = (if (tz >= 1) { al_div(hi, al_wrap((1 << (tz & 63)))) } else { 0 });
+        let km = if ((tz >= 1) && (do_ >= 3)) {
+            xa_air_opt_lv_find_sdiv(hi2, do_, vec![12, 16, 20, 24])
+        } else {
+            None
+        };
+        if km.is_none() {
+            None
+        } else {
+            let sh = xa_air_opt_loop_emit(ms, "lv_dt", vty, "v.shr", vec![vx, vec![sym("imm-i"), tz]], fx);
+            let cm = xa_air_opt_lv_sv_ic(tail(km), vty, tail(sh), fx);
+            let pr = xa_air_opt_loop_emit(tail(cm), "lv_dm", vty, "v.mul", vec![head(sh), head(cm)], fx);
+            xa_air_opt_loop_emit(
+                tail(pr),
+                "lv_ds",
+                vty,
+                "v.shr",
+                vec![head(pr), vec![sym("imm-i"), head(km)]],
+                fx
+            )
+        }
+    }
+}
+
+/// Extract `(base . c)` when `nd` unwraps to `(v.add base (ic c))` or `(v.add (ic c) base)`, else nil.
+// local
+fn xa_air_opt_lv_i32_split_c(nd: Val) -> Val {
+    let u = xa_air_opt_lv_i32_unwrap(nd);
+    if (!(pairp(u) && al_eq(head(u), sym("o")) && (nth(1, u) == "v.add"))) {
+        None
+    } else {
+        let u2 = xa_air_opt_lv_i32_unwrap(nth(2, u));
+        let u3 = xa_air_opt_lv_i32_unwrap(nth(3, u));
+        if al_eq(head(u3), sym("ic")) {
+            cons(nth(2, u), nth(1, u3))
+        } else if al_eq(head(u2), sym("ic")) {
+            cons(nth(3, u), nth(1, u2))
+        } else {
+            None
+        }
+    }
+}
+
+/// Combine `base + c` (dropping `+ 0` and folding nested constant addends within signed `i32`).
+// local
+fn xa_air_opt_lv_i32_add_c(base: Val, c: Val) -> Val {
+    let sp = xa_air_opt_lv_i32_split_c(base);
+    if (c == 0) {
+        base
+    } else if (pairp(sp) && ((tail(sp) + c) >= -2147483648) && ((tail(sp) + c) <= 2147483647)) {
+        let s = (tail(sp) + c);
+        if (s == 0) {
+            head(sp)
+        } else {
+            vec![sym("o"), "v.add", head(sp), vec![sym("ic"), s]]
+        }
+    } else {
+        vec![sym("o"), "v.add", base, vec![sym("ic"), c]]
+    }
+}
+
+/// Normalize `v.sub x (ic c)` to `v.add x (ic -c)` and float/combine constant addends in `i32` add chains.
+pub fn xa_air_opt_lv_i32_fold_add(vop: Val, nx: Val, ny: Val) -> Val {
+    let ux = xa_air_opt_lv_i32_unwrap(nx);
+    let uy = xa_air_opt_lv_i32_unwrap(ny);
+    if ((vop == "v.sub") && al_eq(head(uy), sym("ic")) && (nth(1, uy) > -2147483648)) {
+        xa_air_opt_lv_i32_add_c(nx, (0 - nth(1, uy)))
+    } else if (!(vop == "v.add")) {
+        vec![sym("o"), vop, nx, ny]
+    } else if al_eq(head(uy), sym("ic")) {
+        xa_air_opt_lv_i32_add_c(nx, nth(1, uy))
+    } else if al_eq(head(ux), sym("ic")) {
+        xa_air_opt_lv_i32_add_c(ny, nth(1, ux))
+    } else {
+        let sx = xa_air_opt_lv_i32_split_c(nx);
+        let sy = xa_air_opt_lv_i32_split_c(ny);
+        if (pairp(sx) &&
+            pairp(sy) &&
+            ((tail(sx) + tail(sy)) >= -2147483648) &&
+            ((tail(sx) + tail(sy)) <= 2147483647)) {
+            xa_air_opt_lv_i32_add_c(vec![sym("o"), "v.add", head(sx), head(sy)], (tail(sx) + tail(sy)))
+        } else if pairp(sx) {
+            xa_air_opt_lv_i32_add_c(vec![sym("o"), "v.add", head(sx), ny], tail(sx))
+        } else if pairp(sy) {
+            xa_air_opt_lv_i32_add_c(vec![sym("o"), "v.add", nx, head(sy)], tail(sy))
+        } else {
+            vec![sym("o"), vop, nx, ny]
         }
     }
 }

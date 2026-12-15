@@ -1521,6 +1521,9 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["v.and", 2, 2, None],
         vec!["v.xor", 2, 2, None],
         vec!["v.fma", 3, 3, None],
+        vec!["v.umulhs", 3, 3, None],
+        vec!["v.shr", 2, 2, None],
+        vec!["v.shl", 2, 2, None],
         vec!["v.broadcast", 1, 2, None],
         vec!["v.pack", 3, 3, None],
         vec!["v.packh", 3, 3, None],
@@ -3552,6 +3555,31 @@ pub fn xav_air_v_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty:
             xav_air_dst1_err(dsts, "vec", op),
             || xav_air_opnd_in_err(xav_air_nth_opnd(rem, 0), "vec", val_ty, "v.widen operand")
         )
+    } else if (op == "v.umulhs") {
+        let k = xav_air_nth_opnd(args, 2);
+        let t0 = xav_air_opnd_ty(xav_air_nth_opnd(args, 0), val_ty);
+        let t1 = xav_air_opnd_ty(xav_air_nth_opnd(args, 1), val_ty);
+        if (!(pairp(dsts) && tail(dsts).is_none() && ((d0 == "vec:i32:4") || (d0 == "vec:i32:8")))) {
+            "v.umulhs requires one (vec i32 4|8) destination"
+        } else if (!((t0 == d0) && (t1 == d0))) {
+            "v.umulhs requires two operands matching its destination type"
+        } else if (!(al_truthy(&(xav_air_int_imm_p(k))) && (nth(1, k) >= 0) && (nth(1, k) <= 31))) {
+            "v.umulhs expects immediate shift 0..31"
+        } else {
+            None
+        }
+    } else if ((op == "v.shr") || (op == "v.shl")) {
+        let k = xav_air_nth_opnd(args, 1);
+        let t0 = xav_air_opnd_ty(xav_air_nth_opnd(args, 0), val_ty);
+        if (!(pairp(dsts) && tail(dsts).is_none() && ((d0 == "vec:i32:4") || (d0 == "vec:i32:8")))) {
+            concat(op, " requires one (vec i32 4|8) destination")
+        } else if (!(t0 == d0)) {
+            concat(op, " requires an operand matching its destination type")
+        } else if (!(al_truthy(&(xav_air_int_imm_p(k))) && (nth(1, k) >= 0) && (nth(1, k) <= 31))) {
+            concat(op, " expects immediate shift 0..31")
+        } else {
+            None
+        }
     } else if (op == "v.movemask") {
         al_or(
             xav_air_dst1_err(dsts, "i64", op),

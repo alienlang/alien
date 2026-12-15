@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -17,6 +17,8 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`: either
@@ -504,7 +506,7 @@ pub fn xa_air_opt_lv_avx2_sel(sel_nm: Val, t_nm: Val, f_nm: Val, taken: Val, fx:
 }
 
 /// Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
-/// header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+/// header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
 /// any edge copies run after the upper halves are clean.
 pub fn xa_air_opt_lv_avx2_vz(vz_nm: Val, href_nm: Val, hvars: Val) -> Val {
     xa_air_mk_blk(
@@ -5342,7 +5344,7 @@ pub fn xa_air_opt_lv_try_hdrs(hdrs: Val, fn_: Val, fx: Val, done: Val) -> Val {
                 )
             )
         );
-        let lp = (if al_truthy(&(skip)) { None } else { xa_air_opt_loop_rec(h, fx) });
+        let lp = (if al_truthy(&(skip)) { None } else { xa_air_opt_loop_rec_n(h, fx, 48) });
         let iv = (if lp.is_none() { None } else { xa_air_opt_loop_iv(lp, fx) });
         if al_truthy(&(skip)) {
             xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, map_put(done, key, true))
@@ -5915,6 +5917,63 @@ pub fn xa_air_opt_lv_fr_match_b(accs: Val, hps: Val, lp: Val, iv: Val, fx: Val, 
         let t0 = (if (al_truthy(&(af)) && (!al_truthy(&(bs)))) { xa_air_opt_lv_fr_tree(nth(1, as_), 0, lp, iv, fx, 0) } else { (if (al_truthy(&(bs)) && (!al_truthy(&(af)))) { xa_air_opt_lv_fr_tree(nth(0, as_), 0, lp, iv, fx, 0) } else { None }) });
         if (al_truthy(&(t0)) && al_truthy(&(nth(2, xa_air_opt_lv_fr_scan(vec![t0], None, None, None, 0))))) {
             xa_air_opt_lv_fr_match_b(tail(accs), hps, lp, iv, fx, cons(vec![k, op, af, t0], out))
+        } else {
+            None
+        }
+    }
+}
+
+/// Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization.
+pub fn xa_air_opt_lv_i32_wrap(x: Val) -> Val {
+    let u = al_mod(x, 4294967296);
+    if (u >= 2147483648) {
+        (u - 4294967296)
+    } else {
+        u
+    }
+}
+
+/// Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1.
+pub fn xa_air_opt_lv_i32_p2(d: Val, k: i64) -> Val {
+    if ((d < 2) || (k > 30)) {
+        -1
+    } else if (d == 2) {
+        al_wrap((k + 1))
+    } else if (!(al_mod(d, 2) == 0)) {
+        -1
+    } else {
+        xa_air_opt_lv_i32_p2(al_div(d, 2), al_wrap((k + 1)))
+    }
+}
+
+/// Integer floor of `log2(d)` for `d >= 2`.
+pub fn xa_air_opt_lv_ilog2(d: Val, k: i64) -> Val {
+    if (d < 2) {
+        k
+    } else {
+        xa_air_opt_lv_ilog2(al_div(d, 2), al_wrap((k + 1)))
+    }
+}
+
+/// Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
+// local
+fn xa_air_opt_lv_match_srem(rem: Val, cx: Val) -> Val {
+    let fx = cx[1];
+    let pb = cx[3];
+    let as_ = if (al_truthy(&(xa_air_opt_licm_var_p(rem))) && (xa_air_opt_loop_def_op(rem, fx) == "l.sub")) {
+        xa_air_opt_loop_def_args(rem, fx)
+    } else {
+        None
+    };
+    if (!(xa_list_len(as_) == 2)) {
+        None
+    } else {
+        let x = xa_air_opt_lv_u_res(nth(0, as_), pb, 0);
+        let pr = xa_air_opt_lv_u_res(nth(1, as_), pb, 0);
+        let qv = xa_air_opt_lv_lin_mul_root(pr, cx, 0);
+        let sd = (if qv.is_none() { None } else { xa_air_opt_lv_match_sdiv(qv, cx) });
+        if (pairp(sd) && (head(sd) == x) && (xa_air_opt_lv_lin_mul(pr, qv, cx, 0) == tail(sd))) {
+            vec![x, tail(sd), qv]
         } else {
             None
         }

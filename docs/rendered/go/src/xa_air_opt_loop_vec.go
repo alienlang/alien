@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,8 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
@@ -667,7 +669,7 @@ func xaAirOptLvAvx2Sel(selNm any, tNm any, fNm any, taken any, fx any) any {
 }
 
 // Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
-// header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+// header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
 // any edge copies run after the upper halves are clean.
 func xaAirOptLvAvx2Vz(vzNm any, hrefNm any, hvars any) any {
 	return xaAirMkBlk(
@@ -6195,7 +6197,7 @@ func xaAirOptLvTryHdrs(hdrs any, fn any, fx any, done any) any {
 			alHas(bi, alCat(hn, "_lvd0")) ||
 			alHas(bi, alCat(hn, "_lve0")) ||
 			alHas(bi, alCat(hn, "_vec0")))
-		lp := func() any { if alTruthy(skip) { return nil }; return xaAirOptLoopRec(h, fx) }()
+		lp := func() any { if alTruthy(skip) { return nil }; return xaAirOptLoopRecN(h, fx, 48) }()
 		iv := func() any { if (lp == nil) { return nil }; return xaAirOptLoopIv(lp, fx) }()
 		if alTruthy(skip) {
 			return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, alPut(done, key, true))
@@ -6842,6 +6844,59 @@ func xaAirOptLvFrMatchB(accs any, hps any, lp any, iv any, fx any, out any) any 
 		}()
 		if (alTruthy(t0) && alTruthy(nth(2, xaAirOptLvFrScan([]any{t0}, nil, nil, nil, 0)))) {
 			return xaAirOptLvFrMatchB(alTail(accs), hps, lp, iv, fx, alCons([]any{k, op, af, t0}, out))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization.
+func xaAirOptLvI32Wrap(x any) any {
+	u := alMod(x, 4294967296)
+	if (u >= 2147483648) {
+		return (u - 4294967296)
+	} else {
+		return u
+	}
+}
+
+// Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1.
+func xaAirOptLvI32P2(d any, k int64) any {
+	if ((d < 2) || (k > 30)) {
+		return -1
+	} else if (d == 2) {
+		return alWrap((k + 1))
+	} else if (!(alMod(d, 2) == 0)) {
+		return -1
+	} else {
+		return xaAirOptLvI32P2(alDiv(d, 2), alWrap((k + 1)))
+	}
+}
+
+// Integer floor of `log2(d)` for `d >= 2`.
+func xaAirOptLvIlog2(d any, k int64) any {
+	if (d < 2) {
+		return k
+	} else {
+		return xaAirOptLvIlog2(alDiv(d, 2), alWrap((k + 1)))
+	}
+}
+
+// Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
+// local
+func xaAirOptLvMatchSrem(rem any, cx any) any {
+	fx := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	as := func() any { if (alTruthy(xaAirOptLicmVarP(rem)) && alEqual(xaAirOptLoopDefOp(rem, fx), "l.sub")) { return xaAirOptLoopDefArgs(rem, fx) }; return nil }()
+	if (!(xaListLen(as) == 2)) {
+		return nil
+	} else {
+		x := xaAirOptLvURes(nth(0, as), pb, 0)
+		pr := xaAirOptLvURes(nth(1, as), pb, 0)
+		qv := xaAirOptLvLinMulRoot(pr, cx, 0)
+		sd := func() any { if (qv == nil) { return nil }; return xaAirOptLvMatchSdiv(qv, cx) }()
+		if (pairp(sd) && alEqual(alHead(sd), x) && alEqual(xaAirOptLvLinMul(pr, qv, cx, 0), alTail(sd))) {
+			return []any{x, alTail(sd), qv}
 		} else {
 			return nil
 		}

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -214,12 +214,15 @@ function xaBeWasmSdotByteHalf(a: unknown, b: unknown, extend: unknown, fx: unkno
   return cons(xaObjWasmSimd(186n, xaObjWasmSimd(extend, head(rb))), tail(rb));
 }
 
-/** True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals). */
+/** True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals). */
 // local
 function xaBeWasmInstsHasSdotP(insts: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return null;
-  } else if (al_equal(al_str(xaAirInstOp(xaAirVInstAt(insts, i))), "v.sdot")) {
+  } else if (al_truthy((() => {
+    const op = al_str(xaAirInstOp(xaAirVInstAt(insts, i)));
+    return (al_equal(op, "v.sdot") || al_equal(op, "v.umulhs"));
+  })())) {
     return true;
   } else {
     return xaBeWasmInstsHasSdotP(insts, al_wrap((i + 1n)), n);
@@ -266,6 +269,30 @@ export function xaBeWasmEmitVsdot(ins: unknown, fx: unknown, mc: unknown, acc: u
     const ev = xaBeWasmSdotShufLocals(tv0, tv1, [0n, 1n, 2n, 3n, 8n, 9n, 10n, 11n, 16n, 17n, 18n, 19n, 24n, 25n, 26n, 27n], head(r0));
     const od = xaBeWasmSdotShufLocals(tv0, tv1, [4n, 5n, 6n, 7n, 12n, 13n, 14n, 15n, 20n, 21n, 22n, 23n, 28n, 29n, 30n, 31n], ev);
     return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(174n, xaObjWasmSimd(174n, od))), tail(r0));
+  }
+}
+
+/** Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4. */
+export function xaBeWasmEmitVi32ext(ins: unknown, op: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
+  if (al_equal(op, "v.umulhs")) {
+    const a = nth(0n, args);
+    const b = nth(1n, args);
+    const sh = al_wrap((32n + xaAirVOpArg1(nth(2n, args))));
+    const tv0 = (fx.get("tv0") ?? null);
+    const tv1 = (fx.get("tv1") ?? null);
+    const r0 = xaBeWasmVpush2(a, b, 222n, fx, mc, acc);
+    const c0 = xaObjWasmLocalSet(tv0, xaObjWasmSimd(205n, xaObjWasmI32Const(sh, head(r0))));
+    const r1 = xaBeWasmVpush2(a, b, 223n, fx, tail(r0), c0);
+    const c1 = xaObjWasmLocalSet(tv1, xaObjWasmSimd(205n, xaObjWasmI32Const(sh, head(r1))));
+    const shuf = xaBeWasmSdotShufLocals(tv0, tv1, [0n, 1n, 2n, 3n, 8n, 9n, 10n, 11n, 16n, 17n, 18n, 19n, 24n, 25n, 26n, 27n], c1);
+    return cons(xaBeWasmSet(d0, 123n, fx, shuf), tail(r1));
+  } else {
+    const r = xaBeWasmOp(nth(0n, args), 123n, null, fx, mc, acc);
+    const k = xaAirVOpArg1(nth(1n, args));
+    const code = (al_equal(op, "v.shr") ? 173n : 171n);
+    return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(code, xaObjWasmI32Const(k, head(r)))), tail(r));
   }
 }
 

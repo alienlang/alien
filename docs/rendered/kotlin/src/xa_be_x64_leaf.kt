@@ -1941,11 +1941,23 @@ fun xaBeX64WideInstBadP(ins: Any?, valtbl: Any?, vmap: Any?, locMap: Any?): Any?
             opstr == "v.cmpeq" ||
             opstr == "v.cmpgt" ||
             opstr == "v.xor" ||
-            opstr == "v.or") -> {
+            opstr == "v.or" ||
+            opstr == "v.and") -> {
             return (!pairp(args.second) ||
                 xaBeX64RaOpXmm(nth(0L, args), vmap, locMap) < 0L ||
                 xaBeX64RaOpXmm(nth(1L, args), vmap, locMap) < 0L ||
                 (xaBeX64VBinopOpc(opstr, nth(0L, xaBeX64VecInfo(d0Ty)), 32L)) == null)
+        }
+        opstr == "v.umulhs" -> {
+            return (!(xaListLen(args) == 3L) ||
+                xaBeX64RaOpXmm(nth(0L, args), vmap, locMap) < 0L ||
+                xaBeX64RaOpXmm(nth(1L, args), vmap, locMap) < 0L ||
+                !(nth(0L, xaBeX64VecInfo(d0Ty)) == "i32"))
+        }
+        (opstr == "v.shr" || opstr == "v.shl") -> {
+            return (!(xaListLen(args) == 2L) ||
+                xaBeX64RaOpXmm(nth(0L, args), vmap, locMap) < 0L ||
+                !(nth(0L, xaBeX64VecInfo(d0Ty)) == "i32"))
         }
         opstr == "v.fma" -> {
             return (!pairp(args.second.second) ||

@@ -3548,7 +3548,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(opstr, "v.packh") ||
     al_equal(opstr, "v.widen") ||
     al_equal(opstr, "v.div") ||
-    al_equal(opstr, "v.sqrt"));
+    al_equal(opstr, "v.sqrt") ||
+    al_equal(opstr, "v.umulhs") ||
+    al_equal(opstr, "v.shr") ||
+    al_equal(opstr, "v.shl"));
 }
 
 /// SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -3682,6 +3685,103 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         blk_name,
         src,
         "v.broadcast arg must match vec element type"
+      );
+    }
+  } else if (al_equal(opstr, "v.umulhs")) {
+    const auto k = al_if((xa_list_len(args) == int64_t{3}), [&]() { return al_nth(int64_t{2}, args); }, [&]() { return nullptr; });
+    const auto kv = al_if(al_eq(xa_air_v_op_tag(k), al_sym("imm-i")), [&]() { return xa_air_v_op_arg1(k); }, [&]() { return nullptr; });
+    const auto ok = al_and(
+      (ndsts == int64_t{1}),
+      [&]() -> AlVal {
+        return al_and(
+          xa_air_v_vec_type_p(d0ty),
+          [&]() -> AlVal {
+            return al_and(
+              al_equal(al_str(al_nth(int64_t{1}, d0ty)), "i32"),
+              [&]() -> AlVal {
+                return al_and(
+                  (al_equal(al_nth(int64_t{2}, d0ty), int64_t{4}) ||
+                    al_equal(al_nth(int64_t{2}, d0ty), int64_t{8})),
+                  [&]() -> AlVal {
+                    return al_and(
+                      (xa_list_len(args) == int64_t{3}),
+                      [&]() -> AlVal {
+                        return al_and(
+                          xa_air_type_eq_p(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), d0ty),
+                          [&]() -> AlVal {
+                            return al_and(
+                              xa_air_type_eq_p(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), d0ty),
+                              [&]() -> AlVal {
+                                return (al_is_int(kv) && (!al_is_f64(kv)) && (kv >= int64_t{0}) && (kv <= int64_t{31}));
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    if (al_truthy(ok)) {
+      return errs;
+    } else {
+      return xa_air_v_push_err(
+        errs,
+        fn_name,
+        blk_name,
+        src,
+        "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"
+      );
+    }
+  } else if (al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")) {
+    const auto k = al_if((xa_list_len(args) == int64_t{2}), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return nullptr; });
+    const auto kv = al_if(al_eq(xa_air_v_op_tag(k), al_sym("imm-i")), [&]() { return xa_air_v_op_arg1(k); }, [&]() { return nullptr; });
+    const auto ok = al_and(
+      (ndsts == int64_t{1}),
+      [&]() -> AlVal {
+        return al_and(
+          xa_air_v_vec_type_p(d0ty),
+          [&]() -> AlVal {
+            return al_and(
+              al_equal(al_str(al_nth(int64_t{1}, d0ty)), "i32"),
+              [&]() -> AlVal {
+                return al_and(
+                  (al_equal(al_nth(int64_t{2}, d0ty), int64_t{4}) ||
+                    al_equal(al_nth(int64_t{2}, d0ty), int64_t{8})),
+                  [&]() -> AlVal {
+                    return al_and(
+                      (xa_list_len(args) == int64_t{2}),
+                      [&]() -> AlVal {
+                        return al_and(
+                          xa_air_type_eq_p(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), d0ty),
+                          [&]() -> AlVal {
+                            return (al_is_int(kv) && (!al_is_f64(kv)) && (kv >= int64_t{0}) && (kv <= int64_t{31}));
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    if (al_truthy(ok)) {
+      return errs;
+    } else {
+      return xa_air_v_push_err(
+        errs,
+        fn_name,
+        blk_name,
+        src,
+        al_cat(opstr, " expects (vec i32 4|8), imm 0..31")
       );
     }
   } else if (al_equal(opstr, "v.widen")) {

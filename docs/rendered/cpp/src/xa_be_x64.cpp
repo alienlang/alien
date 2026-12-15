@@ -2591,6 +2591,9 @@ template <typename Tk = AlVal, typename Tv = AlVal>
     al_equal(op, "v.div") ||
     al_equal(op, "v.sqrt") ||
     al_equal(op, "v.fma") ||
+    al_equal(op, "v.umulhs") ||
+    al_equal(op, "v.shr") ||
+    al_equal(op, "v.shl") ||
     al_equal(op, "v.cmpeq") ||
     al_equal(op, "v.cmpgt") ||
     al_equal(op, "v.movemask") ||

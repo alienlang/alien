@@ -1953,7 +1953,8 @@ function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.xor") ||
-    al_equal(opstr, "v.or"))) {
+    al_equal(opstr, "v.or") ||
+    al_equal(opstr, "v.and"))) {
     return (
       al_bool((!pairp(tail(args)))) ||
       (
@@ -1962,6 +1963,25 @@ function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
           al_bool((xaBeX64RaOpXmm(nth(1n, args), vmap, locMap) < 0n)) ||
           al_bool((xaBeX64VBinopOpc(opstr, nth(0n, xaBeX64VecInfo(d0Ty)), 32n) === null))
         )
+      )
+    );
+  } else if (al_equal(opstr, "v.umulhs")) {
+    return (
+      al_bool((!(xaListLen(args) === 3n))) ||
+      (
+        al_bool((xaBeX64RaOpXmm(nth(0n, args), vmap, locMap) < 0n)) ||
+        (
+          al_bool((xaBeX64RaOpXmm(nth(1n, args), vmap, locMap) < 0n)) ||
+          al_bool((!(al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "i32"))))
+        )
+      )
+    );
+  } else if ((al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl"))) {
+    return (
+      al_bool((!(xaListLen(args) === 2n))) ||
+      (
+        al_bool((xaBeX64RaOpXmm(nth(0n, args), vmap, locMap) < 0n)) ||
+        al_bool((!(al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "i32"))))
       )
     );
   } else if (al_equal(opstr, "v.fma")) {
