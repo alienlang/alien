@@ -371,8 +371,10 @@
     (must (xf/xf-cast! sess ca32 cab ne) "cast-a")
     (must (xf/xf-cast! sess cb32 cbb ne) "cast-b")
     (vit! sess "VIT_GEMM" (list (str cab) (str cbb) (str cdb) "0" "0" (str ws) "16" "16" (str k-dim) "0" "1" "none"))
-    (near (cat "VIT_GEMM (bf16 split-K FP32 reduction, K=" (str k-dim) ", 256.5 - 255.0 == 1.5)")
-          (down-bf! sess cdb (fx* 16 16)) (f32-vec-make (fx* 16 16) 1.5) (fx* 16 16) 0.01)))
+    (let* ((lbl (cat "VIT_GEMM (bf16 split-K FP32 reduction, K=" (str k-dim) ", 256.5 - 255.0 == 1.5)"))
+           (d (max-diff (down-bf! sess cdb (fx* 16 16)) (f32-vec-make (fx* 16 16) 1.5) 0 0 (fx* 16 16) 0.0)))
+      (check (cat lbl ": expected exact 0.0, got max err " (str d)) (and (finite-p d) (f64= d 0.0)))
+      (print (cat "[PASS] " lbl " (max err " (str d) ")")))))
 
 ;; Runs BF16 split-K cancellation regressions at K=2048 and K=8192 (heavy split-K regime on A100).
 (def- live-vit-bf16-cancel ((sess rt/RtSession) (ws i64)) -> any (!io !fs !fs-ro !net !try)
@@ -441,7 +443,8 @@
           ((not (sh/file-p src))
            (error (cat "M14 VIT FAIL: missing " src)))
           (t
-           (let* ((tmp (cat "/tmp/m14_vit_bf16_splitk_guard_" (sh/rand-hex 4)))
+           (let* ((tdir (sh/getenv-or "TMPDIR" "/tmp"))
+                  (tmp (sh/path-join tdir (cat "m14_vit_bf16_splitk_guard_" (sh/rand-hex 4))))
                   (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wno-overlength-strings"
                                         "-Iext/ml" src "-o" tmp "-pthread" "-ldl" "-lm") nil))
                   (brc (at b 0)) (berr (at b 2)))
@@ -498,11 +501,17 @@
          (out (at res 1))
          (err (at res 2)))
     (check (cat "forced split-K proof subprocess failed (rc=" (str rc) "): " out "\n" err) (fx= rc 0))
+    (check (cat "forced split-K proof missing K=2048 exact 0.0 pass in stdout: " out)
+           (s/contains out "K=2048, 256.5 - 255.0 == 1.5) (max err 0.0)"))
+    (check (cat "forced split-K proof missing K=8192 exact 0.0 pass in stdout: " out)
+           (s/contains out "K=8192, 256.5 - 255.0 == 1.5) (max err 0.0)"))
     (let ((l1 (verify-splitk-proof-line err 2048))
-          (l2 (verify-splitk-proof-line err 8192)))
+          (l2 (verify-splitk-proof-line err 8192))
+          (sout (s/trim-right out)))
+      (if (fx> (len sout) 0) (print sout) nil)
       (print l1)
       (print l2)
-      (print "[PASS] live: forced BF16 splitK >= 2 (COMPUTE_TYPE red=2) cancellation verified at K=2048 and K=8192"))))
+      (print "[PASS] live: forced BF16 splitK >= 2 (COMPUTE_TYPE red=2) exact 0.0 cancellation verified at K=2048 and K=8192"))))
 
 ;; Live CUDA parity; [SKIP] without a device or runtime.
 (def- live ((rt-bin str)) -> any (!io !fs !fs-ro !net !exec !try)
@@ -524,7 +533,7 @@
           (print "[PASS] live: active_handles == 0")
           (if (not (equal (sh/getenv "ALIEN_ML_VIT_FORCE_SPLITK_TEST") "1"))
             (live-forced-splitk-proof! rt-bin)
-            nil))))))
+            (print "[SKIP] forced BF16 split-K subprocess: ALIEN_ML_VIT_FORCE_SPLITK_TEST=1 already set in parent env")))))))
 
 ;; Returns true when flag appears in argv.
 (def- argv-has-p ((xs (list any)) (flag str)) -> bool
