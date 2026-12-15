@@ -104,11 +104,11 @@
   ;; 1. Dense Key Bitsets (32 bits per fixnum word, shift + mask only)
   ;; ---------------------------------------------------------------------------
 
-  ;; Words needed for a span of keys (1 when empty, -1 on 61-bit fixnum wrap).
+  ;; Words needed for a span of keys (1 when empty, -1 on 61-bit fixnum wrap or > 8M-word / 64 MiB cap).
   (def- bs-words ((bmin i64) (bmax i64)) -> i64
     (if (fx< bmax bmin) 1
       (let ((d (fx- bmax bmin)))
-        (if (fx< d 0) -1 (fx+ (fxshr d 5) 1)))))
+        (if (or (fx< d 0) (fx> (fxshr d 5) 8388607)) -1 (fx+ (fxshr d 5) 1)))))
 
   ;; True iff bit pos is set.
   (def- bs-hit ((ws i64-vec) (pos i64)) -> bool
@@ -261,7 +261,7 @@
                            (bmin i64) (bmax i64) (lo i64) (hi i64)) -> (res/Result ext/DwBitSetJoin s/DwErr)
     (let ((nw (bs-words bmin bmax)))
       (if (fx<= nw 0)
-        (res/Err (s/DwErrOverflow "semi-join bitset key span exceeds 61-bit range"))
+        (res/Err (s/DwErrOverflow "semi-join bitset key span exceeds 64 MiB cap or 61-bit range"))
         (bits-work-lp sc work kc bmin bmax lo hi 0 nil (i64-vec-make nw 0)))))
 
   ;; dst |= src over words [i..n).
@@ -277,12 +277,19 @@
         (merge-bits-lp (cdr bs) (fx+ nr (ext/dwbitsetjoin-nrows b)) (or hn (ext/dwbitsetjoin-has-null b)) nw
                        (or-words-lp (ext/dwbitsetjoin-bits b) 0 nw dst) bmin bmax))))
 
+  ;; True iff every partial bitset in bs carries at least nw backing words.
+  (def- bits-lens-ok-p ((bs (list ext/DwBitSetJoin)) (nw i64)) -> bool
+    (or (null bs)
+        (and (fx>= (i64-vec-len (ext/dwbitsetjoin-bits (car bs))) nw)
+             (bits-lens-ok-p (cdr bs) nw))))
+
   ;; Merge per-worker partial bitsets (all built over the same [bmin..bmax]) into one ext/DwBitSetJoin.
   (def dw-semi-bits-merge ((bs (list ext/DwBitSetJoin)) (bmin i64) (bmax i64)) -> ext/DwBitSetJoin
     (let* ((nw0 (bs-words bmin bmax)) (nw (if (fx<= nw0 0) 1 nw0)))
       (cond
         ((null bs) (ext/make-dwbitsetjoin 0 bmin bmax nil (i64-vec-make nw 0)))
         ((null (cdr bs)) (car bs))
+        ((not (bits-lens-ok-p bs nw)) (ext/make-dwbitsetjoin 0 bmin bmax nil (i64-vec-make nw 0)))
         (t (merge-bits-lp bs 0 nil nw (i64-vec-make nw 0) bmin bmax)))))
 
   ;; ---------------------------------------------------------------------------
@@ -464,18 +471,24 @@
            (and (fx>= sl 0) (fx< sl span) (fx= (i32-vec-ref dir sl) (fx+ b 1))
                 (uniq-check-rows col (fx+ r 1) nr (fx+ b 1) bmin span dir))))))
 
-  ;; Tight non-NULL i64 fill pass (out-of-span keys skipped; verified by the check pass).
+  ;; Tight non-NULL i64 fill pass (out-of-span or non-fixnum keys skipped; verified by the check pass).
   (def- uniq-fill-i64 ((d i64-vec) (r i64) (nr i64) (b i64) (bmin i64) (span i64) (dir !i32-vec)) -> !i32-vec
     (if (fx>= r nr) dir
-      (let ((sl (fx- (i64-vec-ref d r) bmin)))
-        (uniq-fill-i64 d (fx+ r 1) nr (fx+ b 1) bmin span (if (or (fx< sl 0) (fx>= sl span)) dir (i32-vec-set dir sl (fx+ b 1)))))))
+      (let ((k (i64-vec-ref d r)))
+        (if (not (fixnump k))
+          (uniq-fill-i64 d (fx+ r 1) nr (fx+ b 1) bmin span dir)
+          (let ((sl (fx- k bmin)))
+            (uniq-fill-i64 d (fx+ r 1) nr (fx+ b 1) bmin span
+                           (if (or (fx< sl 0) (fx>= sl span)) dir (i32-vec-set dir sl (fx+ b 1)))))))))
 
-  ;; Tight non-NULL i64 check pass.
+  ;; Tight non-NULL i64 check pass (fails closed on out-of-span, duplicate, or non-fixnum keys).
   (def- uniq-check-i64 ((d i64-vec) (r i64) (nr i64) (b i64) (bmin i64) (span i64) (dir i32-vec)) -> bool
     (if (fx>= r nr) t
-      (let ((sl (fx- (i64-vec-ref d r) bmin)))
-        (and (fx>= sl 0) (fx< sl span) (fx= (i32-vec-ref dir sl) (fx+ b 1))
-             (uniq-check-i64 d (fx+ r 1) nr (fx+ b 1) bmin span dir)))))
+      (let ((k (i64-vec-ref d r)))
+        (and (fixnump k)
+             (let ((sl (fx- k bmin)))
+               (and (fx>= sl 0) (fx< sl span) (fx= (i32-vec-ref dir sl) (fx+ b 1))
+                    (uniq-check-i64 d (fx+ r 1) nr (fx+ b 1) bmin span dir)))))))
 
   ;; Fill pass over chunks [ci..) of the flat chunk list assigning global build row ids.
   (def- uniq-fill-chs ((chs (pvec c/DwChunk)) (rk i64) (ci i64) (b i64) (bmin i64) (span i64) (dir !i32-vec)) -> !i32-vec
@@ -597,9 +610,13 @@
   ;; Filter + multi-index probe one work item: index probes first when the stripe predicate is total.
   (def dw-mp-ix-filter-item ((sc s/DwSchema) (ixs (pvec DwUniqIdx)) (lks (pvec i64)) (ch c/DwChunk) (spred (? p/DwPred)))
                             -> (res/Result c/DwSelVec s/DwErr)
-    (let ((nr (c/dwchunk-rows ch)))
+    (let ((nr (c/dwchunk-rows ch)) (ni (pvec-len ixs)))
       (cond
+        ((not (fx= ni (pvec-len lks)))
+         (res/Err (s/DwErrInvalidArg "multi-probe index and key vector length mismatch")))
         ((fx= nr 0) (res/Ok (sel-none)))
+        ((fx= ni 0)
+         (if (null spred) (res/Ok (c/dw-sel-all nr)) (es/dw-filter-chunk-all sc ch spred)))
         ((or (null spred) (p/dw-pred-total-p spred))
          (let* ((j0 (pvec-ref ixs 0))
                 (s1 (ix-narrow-all ixs lks ch 1 (ix-narrow-col j0 (pvec-ref (c/dwchunk-cols ch) (pvec-ref lks 0)) nil nr))))
