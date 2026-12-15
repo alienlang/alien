@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -238,6 +238,39 @@ func xaBeX64LvCallUseMask(tgt any, callArityM any) any {
 	}
 }
 
+// True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`).
+func xaBeX64LvHasLcallP(xs any, has59 bool, hasll bool) bool {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 9) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) {
+			return true
+		} else if (op == 59) {
+			if alTruthy(hasll) {
+				return true
+			} else {
+				return xaBeX64LvHasLcallP(alTail(xs), true, hasll)
+			}
+		} else if (((op == 15) || (op == 16)) && alTruthy(xaBeX64PeepLocalLblP(nth(2, ins)))) {
+			if alTruthy(has59) {
+				return true
+			} else {
+				return xaBeX64LvHasLcallP(alTail(xs), has59, true)
+			}
+		} else if ((op == 47) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) {
+			if alTruthy(has59) {
+				return true
+			} else {
+				return xaBeX64LvHasLcallP(alTail(xs), has59, true)
+			}
+		} else {
+			return xaBeX64LvHasLcallP(alTail(xs), has59, hasll)
+		}
+	}
+}
+
 // A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero.
 func xaBeX64LvGet(liveIn any, bid any) any {
 	v := alVecRef(liveIn, bid)
@@ -299,11 +332,17 @@ func xaBeX64LvStep(ins any, live int64, lblToBid any, liveInM any, callArityM an
 			return 65535
 		} else if alEqual(tgt, "rt_x64_wr_slow") {
 			return ((live & 62463) | 1040)
+		} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+			return 131071
 		} else {
 			return ((live & 61496) | (49160 | xaBeX64LvCallUseMask(tgt, callArityM)))
 		}
 	case 59:
-		return ((live & 61496) | (63486 | alWrap(alShl(1, alHead(alTail(ins))))))
+		if (retMask == 131071) {
+			return 131071
+		} else {
+			return ((live & 61496) | (63486 | alWrap(alShl(1, alHead(alTail(ins))))))
+		}
 	case 1:
 		return ((live & (131071 ^ alWrap(alShl(1, alHead(alTail(ins)))))) | alWrap(alShl(1, nth(2, ins))))
 	case 2, 14, 38, 135, 143, 245, 261:
@@ -404,7 +443,7 @@ func xaBeX64LvStep(ins any, live int64, lblToBid any, liveInM any, callArityM an
 
 // Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 // Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
+func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any, lcallP bool) any {
 	if (revBody == nil) {
 		return (u | alWrap(alShl(k, 17)))
 	} else {
@@ -416,28 +455,36 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 		case 5, 6:
 			return alCons((u | alWrap(alShl(k, 17))), revBody)
 		case 0, 51, 191, 267, 75, 186, 150, 82, 83, 85, 86, 87, 88, 89, 90, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 262, 264, 265, 268, 269, 270, 273, 274, 275, 276:
-			return xaBeX64LvBodyUd(rem, u, k, callArityM)
+			return xaBeX64LvBodyUd(rem, u, k, callArityM, lcallP)
 		case 9:
 			tgt := alHead(alTail(ins))
 			if alEqual(tgt, "rt_tail_guard_chk") {
-				return xaBeX64LvBodyUd(rem, 65535, (k | 65536), callArityM)
+				return xaBeX64LvBodyUd(rem, 65535, (k | 65536), callArityM, lcallP)
 			} else if alEqual(tgt, "rt_x64_wr_slow") {
-				return xaBeX64LvBodyUd(rem, ((u & 62463) | 1040), (k | 68608), callArityM)
+				return xaBeX64LvBodyUd(rem, ((u & 62463) | 1040), (k | 68608), callArityM, lcallP)
+			} else if alTruthy(xaBeX64PeepLocalLblP(tgt)) {
+				return xaBeX64LvBodyUd(rem, 131071, k, callArityM, lcallP)
 			} else {
 				return xaBeX64LvBodyUd(
 					rem,
 					((u & 61496) | (49160 | xaBeX64LvCallUseMask(tgt, callArityM))),
 					(k | 69575),
 					callArityM,
+					lcallP,
 				)
 			}
 		case 59:
-			return xaBeX64LvBodyUd(
-				rem,
-				((u & 61496) | (63486 | alWrap(alShl(1, alHead(alTail(ins)))))),
-				(k | 69575),
-				callArityM,
-			)
+			if alTruthy(lcallP) {
+				return xaBeX64LvBodyUd(rem, 131071, k, callArityM, lcallP)
+			} else {
+				return xaBeX64LvBodyUd(
+					rem,
+					((u & 61496) | (63486 | alWrap(alShl(1, alHead(alTail(ins)))))),
+					(k | 69575),
+					callArityM,
+					lcallP,
+				)
+			}
 		case 1, 2, 14, 38, 56, 77, 78, 189, 135, 139, 143, 245, 261:
 			db := alWrap(alShl(1, alHead(alTail(ins))))
 			return xaBeX64LvBodyUd(
@@ -445,6 +492,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				((u & (131071 ^ db)) | alWrap(alShl(1, nth(2, ins)))),
 				(k | db),
 				callArityM,
+				lcallP,
 			)
 		case 3, 39, 136, 144, 72, 73:
 			return xaBeX64LvBodyUd(
@@ -452,39 +500,42 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				(u | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(3, ins))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 4, 15, 16, 70, 80, 84, 93, 132, 271, 272:
 			db := alWrap(alShl(1, alHead(alTail(ins))))
-			return xaBeX64LvBodyUd(rem, (u & (131071 ^ db)), (k | db), callArityM)
+			return xaBeX64LvBodyUd(rem, (u & (131071 ^ db)), (k | db), callArityM, lcallP)
 		case 10, 13:
 			return xaBeX64LvBodyUd(
 				rem,
 				((u & 65535) | alWrap(alShl(1, alHead(alTail(ins))))),
 				(k | 65536),
 				callArityM,
+				lcallP,
 			)
 		case 11, 12, 31, 32, 33, 266:
 			db := alWrap(alShl(1, alHead(alTail(ins))))
 			if alTruthy(xaPeepNopP(ins)) {
-				return xaBeX64LvBodyUd(rem, (u | db), k, callArityM)
+				return xaBeX64LvBodyUd(rem, (u | db), k, callArityM, lcallP)
 			} else {
-				return xaBeX64LvBodyUd(rem, ((u & 65535) | db), (k | 65536), callArityM)
+				return xaBeX64LvBodyUd(rem, ((u & 65535) | db), (k | 65536), callArityM, lcallP)
 			}
 		case 17, 71, 79, 92:
-			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, nth(2, ins)))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, nth(2, ins)))), k, callArityM, lcallP)
 		case 18:
-			return xaBeX64LvBodyUd(rem, (u | (16 | alWrap(alShl(1, alHead(alTail(ins)))))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | (16 | alWrap(alShl(1, alHead(alTail(ins)))))), k, callArityM, lcallP)
 		case 19:
 			db := alWrap(alShl(1, alHead(alTail(ins))))
-			return xaBeX64LvBodyUd(rem, ((u & (131071 ^ db)) | 16), (k | db), callArityM)
+			return xaBeX64LvBodyUd(rem, ((u & (131071 ^ db)) | 16), (k | db), callArityM, lcallP)
 		case 20:
-			return xaBeX64LvBodyUd(rem, (u | 16), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | 16), k, callArityM, lcallP)
 		case 22, 23, 24, 25, 26, 28:
 			return xaBeX64LvBodyUd(
 				rem,
 				((u & 65535) | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins))))),
 				(k | 65536),
 				callArityM,
+				lcallP,
 			)
 		case 263:
 			return xaBeX64LvBodyUd(
@@ -492,19 +543,21 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				(u | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 27, 163:
 			d := alHead(alTail(ins))
 			s := nth(2, ins)
 			if (d == s) {
 				db := (65536 | alWrap(alShl(1, d)))
-				return xaBeX64LvBodyUd(rem, (u & (131071 ^ db)), (k | db), callArityM)
+				return xaBeX64LvBodyUd(rem, (u & (131071 ^ db)), (k | db), callArityM, lcallP)
 			} else {
 				return xaBeX64LvBodyUd(
 					rem,
 					((u & 65535) | (alWrap(alShl(1, d)) | alWrap(alShl(1, s)))),
 					(k | 65536),
 					callArityM,
+					lcallP,
 				)
 			}
 		case 29, 30:
@@ -513,25 +566,27 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				(u | (65536 | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins)))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 34, 35, 36, 61, 62, 137, 183, 138, 207:
-			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, alHead(alTail(ins))))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, alHead(alTail(ins))))), k, callArityM, lcallP)
 		case 141:
 			d := alHead(alTail(ins))
 			if (pairp(rem) && (alHead(alHead(rem)) == 140) && (nth(2, alHead(rem)) == d)) {
 				db := alWrap(alShl(1, d))
-				return xaBeX64LvBodyUd(alTail(rem), ((u & (131071 ^ db)) | 65536), (k | db), callArityM)
+				return xaBeX64LvBodyUd(alTail(rem), ((u & (131071 ^ db)) | 65536), (k | db), callArityM, lcallP)
 			} else {
-				return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, d))), k, callArityM)
+				return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, d))), k, callArityM, lcallP)
 			}
 		case 142, 96, 98, 107, 115, 122, 128, 151:
-			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, alHead(alTail(ins))))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, alHead(alTail(ins))))), k, callArityM, lcallP)
 		case 37:
 			return xaBeX64LvBodyUd(
 				rem,
 				(u | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 40, 42, 44, 187, 120, 148, 246, 247:
 			db := alWrap(alShl(1, alHead(alTail(ins))))
@@ -540,6 +595,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				((u & (131071 ^ db)) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))),
 				(k | db),
 				callArityM,
+				lcallP,
 			)
 		case 41, 43, 45, 188, 190, 248:
 			return xaBeX64LvBodyUd(
@@ -547,26 +603,28 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				(u | (alWrap(alShl(1, alHead(alTail(ins)))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 52:
-			return xaBeX64LvBodyUd(rem, ((u & (131071 ^ 4)) | 1), (k | 4), callArityM)
+			return xaBeX64LvBodyUd(rem, ((u & (131071 ^ 4)) | 1), (k | 4), callArityM, lcallP)
 		case 54, 55:
-			return xaBeX64LvBodyUd(rem, (u | 194), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | 194), k, callArityM, lcallP)
 		case 243, 244:
-			return xaBeX64LvBodyUd(rem, (u | 131), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | 131), k, callArityM, lcallP)
 		case 57, 58, 67:
-			return xaBeX64LvBodyUd(rem, (u | (2 | alWrap(alShl(1, alHead(alTail(ins)))))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | (2 | alWrap(alShl(1, alHead(alTail(ins)))))), k, callArityM, lcallP)
 		case 63, 64:
 			return xaBeX64LvBodyUd(
 				rem,
 				((u & (131071 ^ 5)) | (1 | alWrap(alShl(1, alHead(alTail(ins)))))),
 				(k | 5),
 				callArityM,
+				lcallP,
 			)
 		case 65, 66, 238:
-			return xaBeX64LvBodyUd(rem, (u | (5 | alWrap(alShl(1, alHead(alTail(ins)))))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | (5 | alWrap(alShl(1, alHead(alTail(ins)))))), k, callArityM, lcallP)
 		case 68:
-			return xaBeX64LvBodyUd(rem, (u & (131071 ^ 5)), (k | 5), callArityM)
+			return xaBeX64LvBodyUd(rem, (u & (131071 ^ 5)), (k | 5), callArityM, lcallP)
 		case 69:
 			db := (65536 | alWrap(alShl(1, alHead(alTail(ins)))))
 			return xaBeX64LvBodyUd(
@@ -574,6 +632,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				((u & (131071 ^ db)) | alWrap(alShl(1, nth(2, ins)))),
 				(k | db),
 				callArityM,
+				lcallP,
 			)
 		case 74:
 			return xaBeX64LvBodyUd(
@@ -581,6 +640,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				((u & 65535) | (1 | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(3, ins)))))),
 				(k | 65536),
 				callArityM,
+				lcallP,
 			)
 		case 76:
 			return xaBeX64LvBodyUd(
@@ -588,9 +648,10 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				(u | (65536 | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 140:
-			return xaBeX64LvBodyUd(rem, (u | (65536 | alWrap(alShl(1, nth(2, ins))))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | (65536 | alWrap(alShl(1, nth(2, ins))))), k, callArityM, lcallP)
 		case 145:
 			db := alWrap(alShl(1, nth(2, ins)))
 			return xaBeX64LvBodyUd(
@@ -598,17 +659,19 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				((u & (131071 ^ db)) | alWrap(alShl(1, nth(3, ins)))),
 				(k | db),
 				callArityM,
+				lcallP,
 			)
 		case 91:
-			return xaBeX64LvBodyUd(rem, (u & 65535), (k | 65536), callArityM)
+			return xaBeX64LvBodyUd(rem, (u & 65535), (k | 65536), callArityM, lcallP)
 		case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
-			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, nth(2, ins)))), k, callArityM)
+			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, nth(2, ins)))), k, callArityM, lcallP)
 		case 196, 197, 210:
 			return xaBeX64LvBodyUd(
 				rem,
 				(u | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		case 211:
 			return xaBeX64LvBodyUd(
@@ -616,9 +679,10 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any) any {
 				(u | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins))))),
 				k,
 				callArityM,
+				lcallP,
 			)
 		default:
-			return xaBeX64LvBodyUd(rem, 131071, k, callArityM)
+			return xaBeX64LvBodyUd(rem, 131071, k, callArityM, lcallP)
 		}
 	}
 }
@@ -746,8 +810,8 @@ func xaBeX64LvSplit(xs any, refM any, coldFirst any, bid int64, curLbls any, cur
 // Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 // The segments are consumed backwards, in the same order as the original instruction transfers.
 // local
-func xaBeX64LvJccSegments(revBody any, lblToBid any, callArityM any, acc any) any {
-	uk := xaBeX64LvBodyUd(revBody, 0, 0, callArityM)
+func xaBeX64LvJccSegments(revBody any, lblToBid any, callArityM any, lcallP any, acc any) any {
+	uk := xaBeX64LvBodyUd(revBody, 0, 0, callArityM, lcallP)
 	if (!pairp(uk)) {
 		return alCons(uk, reverse(acc))
 	} else {
@@ -755,7 +819,13 @@ func xaBeX64LvJccSegments(revBody any, lblToBid any, callArityM any, acc any) an
 		tgt := nth(2, alHead(rest))
 		bid := alGet(lblToBid, tgt)
 		edge := func() any { if (bid == nil) { return func() any { if alEqual(tgt, "rt_sb_stack_err") { return -12337 }; return -65536 }() }; return bid }()
-		return xaBeX64LvJccSegments(alTail(rest), lblToBid, callArityM, alCons(alCons(alHead(uk), edge), acc))
+		return xaBeX64LvJccSegments(
+			alTail(rest),
+			lblToBid,
+			callArityM,
+			lcallP,
+			alCons(alCons(alHead(uk), edge), acc),
+		)
 	}
 }
 
@@ -764,12 +834,13 @@ func xaBeX64LvJccSegments(revBody any, lblToBid any, callArityM any, acc any) an
 func xaBeX64LvPrepJcc(revInsts any, lblToBid any, callArityM any, retMask any) any {
 	ins := alHead(revInsts)
 	op := alHead(ins)
+	lcallP := (retMask == 131071)
 	__xar_case_k := op
 	switch __xar_case_k {
 	case 7, 8:
 		tgt := alHead(alTail(ins))
 		bid := alGet(lblToBid, tgt)
-		segs := xaBeX64LvJccSegments(alTail(revInsts), lblToBid, callArityM, nil)
+		segs := xaBeX64LvJccSegments(alTail(revInsts), lblToBid, callArityM, lcallP, nil)
 		if (bid == nil) {
 			return []any{
 				alHead(segs),
@@ -781,7 +852,7 @@ func xaBeX64LvPrepJcc(revInsts any, lblToBid any, callArityM any, retMask any) a
 			return []any{alHead(segs), 2, bid, alTail(segs)}
 		}
 	case 21, 60:
-		segs := xaBeX64LvJccSegments(alTail(revInsts), lblToBid, callArityM, nil)
+		segs := xaBeX64LvJccSegments(alTail(revInsts), lblToBid, callArityM, lcallP, nil)
 		return []any{
 			alHead(segs),
 			3,
@@ -789,7 +860,7 @@ func xaBeX64LvPrepJcc(revInsts any, lblToBid any, callArityM any, retMask any) a
 			alTail(segs),
 		}
 	default:
-		segs := xaBeX64LvJccSegments(revInsts, lblToBid, callArityM, nil)
+		segs := xaBeX64LvJccSegments(revInsts, lblToBid, callArityM, lcallP, nil)
 		return []any{alHead(segs), 0, 0, alTail(segs)}
 	}
 }
@@ -803,6 +874,7 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 		revInsts := alVecRef(b, 2)
 		ftP := alVecRef(b, 3)
 		hasJcc := alVecRef(b, 4)
+		lcallP := (retMask == 131071)
 		if alTruthy(hasJcc) {
 			summary := xaBeX64LvPrepJcc(revInsts, lblToBid, callArityM, retMask)
 			uk := alHead(summary)
@@ -828,7 +900,7 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 			if ((lop == 7) || (lop == 8)) {
 				tgt := nth(1, lastIns)
 				tbid := alGet(lblToBid, tgt)
-				uk := xaBeX64LvBodyUd(alTail(revInsts), 0, 0, callArityM)
+				uk := xaBeX64LvBodyUd(alTail(revInsts), 0, 0, callArityM, lcallP)
 				if (!(tbid == nil)) {
 					return xaBeX64LvPrepBlks(
 						alTail(blksList),
@@ -856,7 +928,7 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 					)
 				}
 			} else if (lop == 21) {
-				uk := xaBeX64LvBodyUd(alTail(revInsts), 0, 0, callArityM)
+				uk := xaBeX64LvBodyUd(alTail(revInsts), 0, 0, callArityM, lcallP)
 				return xaBeX64LvPrepBlks(
 					alTail(blksList),
 					lblToBid,
@@ -865,7 +937,7 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 					alCons([]any{alVecRef(b, 0), alVecRef(b, 1), revInsts, nil, (uk & 131071), alShr(uk, 17), 3, retMask}, acc),
 				)
 			} else if (lop == 60) {
-				uk := xaBeX64LvBodyUd(alTail(revInsts), 0, 0, callArityM)
+				uk := xaBeX64LvBodyUd(alTail(revInsts), 0, 0, callArityM, lcallP)
 				return xaBeX64LvPrepBlks(
 					alTail(blksList),
 					lblToBid,
@@ -874,7 +946,7 @@ func xaBeX64LvPrepBlks(blksList any, lblToBid any, callArityM any, retMask any, 
 					alCons([]any{alVecRef(b, 0), alVecRef(b, 1), revInsts, nil, (uk & 131071), alShr(uk, 17), 3, 65535}, acc),
 				)
 			} else {
-				uk := xaBeX64LvBodyUd(revInsts, 0, 0, callArityM)
+				uk := xaBeX64LvBodyUd(revInsts, 0, 0, callArityM, lcallP)
 				return xaBeX64LvPrepBlks(
 					alTail(blksList),
 					lblToBid,
@@ -3037,7 +3109,15 @@ func xaBeX64LivenessOptR3(irList any, refM any, coldFirst any, callArityM any, s
 		sp := xaBeX64LvSplit(ir0, ref0, coldFirst, 0, nil, nil, nil, mvRetP, nil, map[any]any{})
 		blksRaw := nth(0, sp)
 		lblToBid := nth(1, sp)
-		retMask := func() any { if alTruthy(nth(2, sp)) { return 61759 }; return 61497 }()
+		retMask := func() any {
+			if alTruthy(xaBeX64LvHasLcallP(ir0, nil, nil)) {
+				return 131071
+			} else if alTruthy(nth(2, sp)) {
+				return 61759
+			} else {
+				return 61497
+			}
+		}()
 		if (blksRaw == nil) {
 			return ir0
 		} else if ((alTail(blksRaw) == nil) && (!(alTruthy(alAt(alHead(blksRaw), 4))))) {
@@ -6836,7 +6916,15 @@ func xaBeX64Avx2VecWrap(pair any, airFn any, fr any) any {
 		sp := xaBeX64LvSplit(ir, refM, nil, 0, nil, nil, nil, mvRetP, nil, map[any]any{})
 		blksRaw := nth(0, sp)
 		lblToBid := nth(1, sp)
-		retMask := func() any { if alTruthy(nth(2, sp)) { return 61759 }; return 61497 }()
+		retMask := func() any {
+			if alTruthy(xaBeX64LvHasLcallP(ir, nil, nil)) {
+				return 131071
+			} else if alTruthy(nth(2, sp)) {
+				return 61759
+			} else {
+				return 61497
+			}
+		}()
 		if (blksRaw == nil) {
 			return pair
 		} else {

@@ -2570,7 +2570,6 @@ private func xaAirH2lRtNumRetP(_ rtn: Any?) -> Any? {
         rtn == "rt_b_i64_vec_sum" ||
         rtn == "rt_b_i32_vec_sum" ||
         rtn == "rt_b_u8_vec_sum" ||
-        rtn == "rt_b_bytes_byte" ||
         rtn == "rt_b_bytes_u16_at" ||
         rtn == "rt_b_bytes_u32_at" ||
         rtn == "rt_b_bytes_u56_at" ||

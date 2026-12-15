@@ -1453,7 +1453,7 @@ xav_fpx_sm_kill(Sm, Ks, Wdisp, Acc) ->
 % -spec xav_fpx_keep_flags_p(integer()) -> boolean().
 xav_fpx_keep_flags_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 142 -> true;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 142; AlCase_1 =:= 259; AlCase_1 =:= 273; AlCase_1 =:= 274; AlCase_1 =:= 275; AlCase_1 =:= 276 -> true;
         _ -> nil
     end.
 

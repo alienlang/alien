@@ -391,7 +391,11 @@ xa_air_rt_w1s_rt_gc_run_preamble_stmts(AcrPoolP) ->
     impl,
     [
         apple,
-        ['if', ['!=', [call, "rt_pal_darwin_reuse_all"], 0], [progn, ['call-void', "rt_gc_oom"], [ret]]]
+        [
+            'if',
+            ['!=', [call, "rt_pal_darwin_reuse_all"], 0],
+            [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+        ]
     ]
 ], append(
     case al_truthy(AcrPoolP) of
@@ -3042,6 +3046,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
                     [rr, i64, ['-', ['tc-load', 'old-alt-end'], sb]]
                 ],
                 ['if', ['==', ['and', rs, 1], 0], [ret]],
+                [impl, [apple, [store, i64, ['i64->ptr', ['+', ['tc-load', base], 73792]], 0, 0]]],
                 ['tc-store', 'old-alt-start', 0],
                 ['tc-store', 'old-alt-end', 0],
                 ['sys-void', munmap, sb, rr],

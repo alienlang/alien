@@ -1621,7 +1621,7 @@ fn xav_fpx_sm_kill(sm: HashMap<Val, Val>, ks: Vec<Val>, wdisp: i64, acc: HashMap
 // local
 fn xav_fpx_keep_flags_p(op: i64) -> bool {
     match op {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 14 | 15 | 16 | 17 | 18 | 19 | 79 | 80 | 142 => {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 14 | 15 | 16 | 17 | 18 | 19 | 79 | 80 | 142 | 259 | 273 | 274 | 275 | 276 => {
             true
         }
         _ => {

@@ -5177,7 +5177,8 @@ func xaBeX64OvfDeadP(r any, xs any, ltM any, callArityM any, retMask any, fuel i
 					return xaBeX64OvfDeadP(r, alTail(xs), ltM, callArityM, retMask, alWrap((fuel - 1)))
 				}
 			} else {
-				return ((xaBeX64LvCallUseMask(nth(1, ins), callArityM) & rb) == 0)
+				return ((!(alTruthy(xaBeX64PeepLocalLblP(nth(1, ins))))) &&
+					((xaBeX64LvCallUseMask(nth(1, ins), callArityM) & rb) == 0))
 			}
 		} else if (((op == 7) || (op == 8)) && alHas(ltM, nth(1, ins))) {
 			return xaBeX64OvfDeadP(r, alGet(ltM, nth(1, ins)), ltM, callArityM, retMask, alWrap((fuel - 1)))
@@ -5396,7 +5397,15 @@ func xaBeX64OvfUndo(ir any, callArityM any, mvRetP any) any {
 		(!alTruthy(xaBeX64OvfHasJoP(ir)))) {
 		return ir
 	} else {
-		rm := func() any { if (alTruthy(mvRetP) || alTruthy(xaBeX64OvfHasMvP(ir))) { return 61759 }; return 61497 }()
+		rm := func() any {
+			if alTruthy(xaBeX64LvHasLcallP(ir, nil, nil)) {
+				return 131071
+			} else if (alTruthy(mvRetP) || alTruthy(xaBeX64OvfHasMvP(ir))) {
+				return 61759
+			} else {
+				return 61497
+			}
+		}()
 		return xaBeX64OvfWalk(
 			ir,
 			xaBeX64PpLblTails(ir, map[any]any{}),

@@ -324,6 +324,16 @@ private func xaireCallRtNumStr(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeS
                     (true, [(eqr != nil ? true : nil)])
                 )
             )
+        case "rt_b_str_eq":
+            return xaireReqArity(
+                2,
+                "rt_b_str_eq",
+                vals,
+                xaireOkStar(
+                    (a(xaireDerefMem(nth(0, vals), dgen, mem)))(b(xaireDerefMem(nth(1, vals), dgen, mem))),
+                    ((stringp(a) && stringp(b)) ? (true, [(a == b ? true : nil)]) : (nil, ["trap", "type", "Expected string\n"]))
+                )
+            )
         case "rt_b_numberp":
             return xaireReqArity(
                 1,

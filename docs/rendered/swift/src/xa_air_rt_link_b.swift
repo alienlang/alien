@@ -114,6 +114,7 @@ private func xaAirRtCliMinURefOkP(_ nm: Any?) -> Any? {
         nm == "rt_b_string_length" ||
         nm == "rt_b_char_code_at" ||
         nm == "rt_b_string_eq_at" ||
+        nm == "rt_b_str_eq" ||
         nm == "rt_b_string_find" ||
         nm == "rt_write_all" ||
         nm == "rt_write_cstr")

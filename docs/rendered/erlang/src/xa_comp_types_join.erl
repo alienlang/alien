@@ -3150,7 +3150,8 @@ xa_gtyp_put_inferred_slot(T0, M0, Dyn, StrictP) ->
         true -> al_cons("__het__", Dyn);
         false -> case (al_truthy(xa_gtyp_open_uv_p(Dm)) andalso
             (al_truthy(xa_gtyp_ja_p(T0)) orelse al_truthy(xa_gtyp_ea_p(T0)))) of
-            true -> [T0 | al_cons(xa_avl_put(xa_gtyp_uv_key(al_nth(1, Dm)), T0, Subst), al_cdr(Dyn))];
+            true -> S1 = xa_gtyp_bind_ja_safe(al_nth(1, Dm), T0, Subst),
+            [xa_gtyp_deref_raw(Dm, S1) | al_cons(S1, al_cdr(Dyn))];
             false -> case al_truthy(xa_gtyp_ja_wash_p(T0, M0, Subst)) of
                 true -> Jr = xa_gtyp_join2_strict(T0, M0, Dyn, true),
                 case (al_null(al_car(Jr)) orelse al_truthy(xa_gtyp_ja_p(al_car(Jr)))) of

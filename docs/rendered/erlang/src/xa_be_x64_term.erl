@@ -5482,7 +5482,9 @@ xa_be_x64_ovf_dead_p(R, Xs, LtM, CallArityM, RetMask, Fuel) ->
                                         false -> xa_be_x64_ovf_dead_p(R, al_cdr(Xs), LtM, CallArityM, RetMask, al_wrap((Fuel - 1)))
                                     end
                                 end;
-                            false -> ((xa_be_x64_lv_call_use_mask(al_nth(1, Ins), CallArityM) band Rb) =:= 0)
+                            false ->
+                                ((not al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) andalso
+                                    ((xa_be_x64_lv_call_use_mask(al_nth(1, Ins), CallArityM) band Rb) =:= 0))
                         end;
                         false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso maps:is_key(al_nth(1, Ins), LtM)) of
                             true -> xa_be_x64_ovf_dead_p(
@@ -5720,9 +5722,12 @@ xa_be_x64_ovf_undo(Ir, CallArityM, MvRetP) ->
         (not al_truthy(xa_be_x64_ovf_has_jo_p(Ir)))) of
         true -> Ir;
         false ->
-            Rm = case (al_truthy(MvRetP) orelse al_truthy(xa_be_x64_ovf_has_mv_p(Ir))) of
-                true -> 61759;
-                false -> 61497
+            Rm = case al_truthy(xa_be_x64_lv_has_lcall_p(Ir, nil, nil)) of
+                true -> 131071;
+                false -> case (al_truthy(MvRetP) orelse al_truthy(xa_be_x64_ovf_has_mv_p(Ir))) of
+                    true -> 61759;
+                    false -> 61497
+                end
             end,
             xa_be_x64_ovf_walk(
                 Ir,

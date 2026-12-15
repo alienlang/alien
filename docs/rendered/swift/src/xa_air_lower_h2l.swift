@@ -797,26 +797,9 @@ func xaAirLR1wFn(_ fn: Any?) -> Any? {
     } else {
         let fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
         let smBs = ((mask & 4) == 0 ? nil : xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)))
-        let bs1 = (smBs == nil ? blocks : smBs)
-        let fn1 = ({
-            if smBs == nil {
-                return fn
-            } else {
-                return xaAirMkFn(
-                    xaAirFnName(fn),
-                    xaAirFnParams(fn),
-                    xaAirFnRets(fn),
-                    xaAirFnEffects(fn),
-                    xaAirFnCaps(fn),
-                    bs1,
-                    xaAirFnValtbl(fn),
-                    xaAirFnValord(fn),
-                    xaAirFnBlkidx(fn),
-                    xaAirFnAttrs(fn)
-                )
-            }
-        }())
-        let fxIn1 = ((smBs == nil || !((mask & 3) == 3)) ? fxIn : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn)))
+        let fn1 = (smBs == nil ? fn : xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn)))
+        let bs1 = xaAirFnBlocks(fn1)
+        let fxIn1 = ((smBs == nil || !((mask & 3) == 3)) ? fxIn : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1)))
         let tm = ({
             if !((mask & 3) == 3) {
                 return [:]
@@ -827,22 +810,23 @@ func xaAirLR1wFn(_ fn: Any?) -> Any? {
             }
         }())
         let tb = (Int64(tm.count) == 0 ? nil : xaAirLR1wBlks(bs1, 0, nb, tm, nil, nil))
-        let nbs = (tb == nil ? smBs : tb)
-        if nbs == nil {
-            return fn
-        } else {
+        if tb != nil {
             return xaAirMkFn(
-                xaAirFnName(fn),
-                xaAirFnParams(fn),
-                xaAirFnRets(fn),
-                xaAirFnEffects(fn),
-                xaAirFnCaps(fn),
-                nbs,
-                xaAirFnValtbl(fn),
-                xaAirFnValord(fn),
-                xaAirFnBlkidx(fn),
-                xaAirFnAttrs(fn)
+                xaAirFnName(fn1),
+                xaAirFnParams(fn1),
+                xaAirFnRets(fn1),
+                xaAirFnEffects(fn1),
+                xaAirFnCaps(fn1),
+                tb,
+                xaAirFnValtbl(fn1),
+                xaAirFnValord(fn1),
+                xaAirFnBlkidx(fn1),
+                xaAirFnAttrs(fn1)
             )
+        } else if smBs != nil {
+            return fn1
+        } else {
+            return fn
         }
     }
 }

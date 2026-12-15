@@ -3334,7 +3334,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto blks_raw = al_nth(int64_t{0}, sp);
     const auto lbl_to_bid = al_nth(int64_t{1}, sp);
     const auto ret_mask = [&]() -> AlVal {
-      if (al_truthy(al_nth(int64_t{2}, sp))) {
+      if (al_truthy(xa_be_x64_lv_has_lcall_p(ir, nullptr, nullptr))) {
+        return int64_t{131071};
+      } else if (al_truthy(al_nth(int64_t{2}, sp))) {
         return int64_t{61759};
       } else if (al_eq(no_mv_ret_p, al_sym("sr1"))) {
         return int64_t{61497};
@@ -3907,7 +3909,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 [[nodiscard]] AlVal xa_be_x64_pp_sink_ld32_cmp_ex(auto ir, auto no_mv_ret_p, auto lv_ctx) {
-  if (!xa_be_x64_pp_sld_has_cand_p(ir)) {
+  if ((!xa_be_x64_pp_sld_has_cand_p(ir)) ||
+    al_truthy(xa_be_x64_pp_local_ctl_p(ir, nullptr, nullptr))) {
     return al_cons(ir, lv_ctx);
   } else {
     const auto lt_m = xa_be_x64_pp_dm120_lbl_map(ir, AlMap{});
@@ -5606,10 +5609,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+/// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+/// before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 /// Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
 // local
-[[nodiscard]] AlVal xa_be_x64_lcf_scan_pfx2(auto xs, int64_t rem, auto ref_m, auto a, auto lim, int64_t shk, int64_t disp, int64_t keep_m, auto rwm, auto dm, auto acc) {
+[[nodiscard]] AlVal xa_be_x64_lcf_scan_pfx2(auto xs, int64_t rem, auto ref_m, auto a, auto lim, int64_t shk, int64_t disp, int64_t keep_m, bool fok, auto rwm, auto dm, auto acc) {
   if (al_is_null(xs) || (rem <= int64_t{0})) {
     return nullptr;
   } else {
@@ -5637,6 +5641,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             shk,
             disp,
             keep_m,
+            fok,
             rwm,
             dm,
             acc
@@ -5645,7 +5650,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return nullptr;
         }
       } else if ((op == int64_t{5}) || (op == int64_t{6})) {
-        if (al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{2}, ins)))) {
+        if (fok && al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{2}, ins)))) {
           return xa_be_x64_lcf_scan_pfx2(
             r1,
             al_fx_sub(rem, int64_t{1}),
@@ -5655,6 +5660,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             shk,
             disp,
             keep_m,
+            true,
             rwm,
             dm,
             al_cons(ins, acc)
@@ -5664,8 +5670,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       } else if (!xa_be_x64_lc_no_store_p(op)) {
         return nullptr;
+      } else if ((!fok) && ((op == int64_t{76}) || (op == int64_t{140}))) {
+        return nullptr;
       } else {
         const auto rwd = xa_be_x64_lc_rw_def(ins);
+        const auto fok1 = al_or(
+          fok,
+          [&]() -> AlVal {
+            return ((op == int64_t{10}) ||
+              (op == int64_t{11}) ||
+              (op == int64_t{12}) ||
+              (op == int64_t{13}) ||
+              (op == int64_t{22}) ||
+              (op == int64_t{23}) ||
+              (op == int64_t{24}) ||
+              (op == int64_t{25}) ||
+              (op == int64_t{26}) ||
+              (op == int64_t{27}) ||
+              (op == int64_t{28}) ||
+              (op == int64_t{31}) ||
+              (op == int64_t{32}) ||
+              (op == int64_t{33}) ||
+              (op == int64_t{61}) ||
+              (op == int64_t{163}));
+          }
+        );
         if (al_is_null(rwd) || (!((al_head(rwd) & keep_m) == int64_t{0}))) {
           return nullptr;
         } else {
@@ -5678,6 +5707,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             shk,
             disp,
             keep_m,
+            al_truthy(fok1),
             (rwm | al_head(rwd)),
             (dm | al_tail(rwd)),
             al_cons(ins, acc)
@@ -5835,7 +5865,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                   (!(rres == rw)) &&
                   (!(rres == rt)) &&
                   ((!al_truthy(hmw)) || (!(rw == rdst))) &&
-                  ((rxm & al_shl(int64_t{1}, rw)) == int64_t{0}) &&
+                  ((rxm & (al_shl(int64_t{1}, rw) | al_shl(int64_t{1}, rt))) == int64_t{0}) &&
                   (al_head(st) == int64_t{43}) &&
                   (al_nth(int64_t{1}, st) == a) &&
                   (al_nth(int64_t{2}, st) == rw) &&
@@ -6001,6 +6031,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         shk,
         disp,
         keep_m,
+        false,
         int64_t{0},
         int64_t{0},
         nullptr
@@ -6072,7 +6103,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                           (xa_idx_disp(fi0) <= int64_t{2147483600}),
                           [&]() -> AlVal {
                             return al_and(
-                              (((all_dm | rdst_bit) & inv_m) == int64_t{0}),
+                              (((all_dm | rdst_bit) & (inv_m | int64_t{48})) == int64_t{0}),
                               [&]() -> AlVal {
                                 return al_and(
                                   ((keep_m & (p1m | al_shl(int64_t{1}, rv))) == int64_t{0}),
@@ -6331,7 +6362,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 [[nodiscard]] AlVal xa_be_x64_pp_lc_stlf(auto ir, auto no_mv_ret_p, auto lv_ctx) {
   if ((!(xa_be_x64_lc_has_ldst_p(ir, false, false))) ||
-    al_truthy(xa_be_x64_pp_has_indirect_lbl_p(ir)) ||
+    al_truthy(xa_be_x64_pp_has_ind_or_60_p(ir)) ||
     (!(xa_be_x64_pp_sld_last_nft_p(ir, false))) ||
     al_truthy(xa_be_x64_pp_csf_frame_split_p(al_tail(ir), nullptr))) {
     return ir;

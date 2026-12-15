@@ -330,6 +330,24 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                 ]}
             )
         );
+        "rt_b_str_eq" -> xaire_req_arity(
+            2,
+            "rt_b_str_eq",
+            Vals,
+            xaire_ok_star_(
+                (a(xaire_deref_mem(al_nth(0, Vals), dgen, mem)))(b(xaire_deref_mem(al_nth(1, Vals), dgen, mem))),
+                case (is_list(a) andalso is_list(b)) of
+                    true ->
+                        {values, true, [
+                    case (a =:= b) of
+                        true -> true;
+                        false -> nil
+                    end
+                ]};
+                    false -> {values, nil, [trap, "type", "Expected string\n"]}
+                end
+            )
+        );
         "rt_b_numberp" -> xaire_req_arity(
             1,
             "rt_b_numberp",

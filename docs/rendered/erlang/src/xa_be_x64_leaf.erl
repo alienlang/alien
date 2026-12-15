@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 204 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 205 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p_win/2, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_xmm_ok_p/2, xa_be_x64_leaf_mins_ok_p_opts/3, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_dbg/2, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/6, xa_be_x64_leaf_emit_blks/6, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir_opts/7, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_first_lbl/1, xa_be_x64_leaf_index/3, xa_be_x64_emit_export_c_tramps_loop_opt/7, xa_be_x64_emit_export_c_tramps_loop_opt2/8, xa_be_x64_emit_export_c_tramps_td_data/8, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_lib_lifecycle_wrappers_td_opt/3, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_lower_isa/8, xa_md_bytes_loop/2, xa_md_rex/2, xa_md_modrm/2, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
 
@@ -5062,7 +5062,9 @@ xa_be_x64_fpx_args_priv_p(Args, Rem, P) ->
                 false -> al_str(Nm)
             end,
             case (al_truthy(xa_be_x64_fpx_private_label_p(S)) orelse
-                (al_truthy(P) andalso al_truthy(xa_sb_get_val(S, P)))) of
+                (al_truthy(P) andalso
+                    (al_truthy(xa_sb_get_val(S, P)) orelse
+                        ((not is_list(Nm)) andalso al_truthy(xa_sb_get_val(Nm, P)))))) of
                 true -> true;
                 false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
             end;
@@ -5082,26 +5084,50 @@ xa_be_x64_fpx_args_priv_p(Args, Rem, P) ->
                 end;
                 false -> case (Tag =:= 'sw-arm') of
                     true -> Br = xa_air_v_op_arg2(O),
-                    A2_1 = case ((is_list(Br) andalso Br =/= []) andalso (al_car(Br) =:= 'blk-ref')) of
-                        true -> xa_air_v_op_arg2(Br);
-                        false -> nil
-                    end,
-                    case (is_list(A2_1) andalso A2_1 =/= []) of
-                        true ->
-                            xa_be_x64_fpx_args_priv_p(
-                                A2_1,
-                                case al_pairp(al_cdr(Args)) of
-                                    true -> al_cons(al_cdr(Args), Rem);
-                                    false -> Rem
-                                end,
-                                P
-                            );
-                        false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
+                    case ((is_list(Br) andalso Br =/= []) andalso (al_car(Br) =:= 'blk-ref')) of
+                        true -> A2_1 = xa_air_v_op_arg2(Br),
+                        case (is_list(A2_1) andalso A2_1 =/= []) of
+                            true ->
+                                xa_be_x64_fpx_args_priv_p(
+                                    A2_1,
+                                    case al_pairp(al_cdr(Args)) of
+                                        true -> al_cons(al_cdr(Args), Rem);
+                                        false -> Rem
+                                    end,
+                                    P
+                                );
+                            false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
+                        end;
+                        false -> case (is_list(Br) andalso Br =/= []) of
+                            true -> xa_be_x64_fpx_args_priv_p(al_cons(Br, al_cdr(Args)), Rem, P);
+                            false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
+                        end
                     end;
                     false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
                 end
             end
         end
+    end.
+
+%% True when `call.rt` or `tailcall.rt` carries a non-`imm-sym` callee (`imm-str`, bare string, or symbol) naming a private `rt_*` or `p` key.
+% local
+% -spec xa_be_x64_fpx_rt_callee_priv_p(any(), any(), any()) -> boolean().
+xa_be_x64_fpx_rt_callee_priv_p(Op, Args, P) ->
+    case ((Op =:= "call.rt") orelse (Op =:= "tailcall.rt")) of
+        true ->
+            begin
+                Cn = xa_air_v_callee_name(Args),
+                case is_list(Cn) of
+                    true ->
+                        case xa_be_x64_fpx_private_label_p(Cn) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case al_truthy(P) of true -> xa_sb_get_val(Cn, P); false -> nil end
+                        end;
+                    false -> nil
+                end
+            end;
+        false -> nil
     end.
 
 %% True when `op` can trigger FP feature legalization or cached-flag folding.
@@ -5134,15 +5160,22 @@ xa_be_x64_fpx_op_interesting_p(Op0) ->
         false -> nil
     end.
 
-%% One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+%% One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, `p` key, or list fixture exists.
 % local
 % -spec xa_be_x64_fpx_user_needs_p(any(), integer(), integer(), any(), integer(), integer(), any()) -> boolean().
 xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, I, Ni, P) ->
     case (I < Ni) of
         true -> In = al_at(Is, I),
         Op = xa_air_inst_op(In),
+        As = xa_air_inst_args(In),
         case (al_truthy(xa_be_x64_fpx_op_interesting_p(Op)) orelse
-            al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(In), nil, P))) of
+            ((is_list(As) andalso As =/= []) andalso
+                al_truthy(begin
+                    A0 = al_car(As),
+                    ((not (is_list(A0) andalso A0 =/= [])) orelse (al_car(A0) =:= 'imm-str'))
+                end) andalso
+                al_truthy(xa_be_x64_fpx_rt_callee_priv_p(Op, As, P))) orelse
+            al_truthy(xa_be_x64_fpx_args_priv_p(As, nil, P))) of
             true -> true;
             false -> xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, al_wrap((I + 1)), Ni, P)
         end;
@@ -5151,11 +5184,32 @@ xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, I, Ni, P) ->
             false -> Blk = al_at(Bs, B),
             Tm = xa_air_blk_term(Blk),
             case ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_term_args(Tm), nil, P))) of
+                al_truthy(begin
+                    Tas = xa_air_term_args(Tm),
+                    case case (is_list(Tas) andalso Tas =/= []) of
+                        true ->
+                            case al_truthy(begin
+                                A0_1 = al_car(Tas),
+                                ((not (is_list(A0_1) andalso A0_1 =/= [])) orelse (al_car(A0_1) =:= 'imm-str'))
+                            end) of
+                                true ->
+                                    xa_be_x64_fpx_rt_callee_priv_p(xa_air_term_op(Tm), Tas, P);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_be_x64_fpx_args_priv_p(Tas, nil, P)
+                    end
+                end)) of
                 true -> true;
                 false ->
                     Nis = xa_air_blk_insts(Blk),
-                    xa_be_x64_fpx_user_needs_p(Bs, al_wrap((B + 1)), Nb, Nis, 0, al_len(Nis), P)
+                    case (is_tuple(Nis) andalso element(1, Nis) =:= al_vec) of
+                        true -> xa_be_x64_fpx_user_needs_p(Bs, al_wrap((B + 1)), Nb, Nis, 0, al_len(Nis), P);
+                        false -> true
+                    end
             end
         end
     end.
@@ -5164,7 +5218,8 @@ xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, I, Ni, P) ->
 xa_be_x64_legalize_fpx(Orig, P, Runtime) ->
     Bs0 = xa_air_fn_blocks(Orig),
     case ((Runtime =:= nil orelse Runtime =:= []) andalso
-        (not al_truthy(xa_be_x64_fpx_user_needs_p(Bs0, 0, xa_air_v_nblks(Bs0), nil, 0, 0, P)))) of
+        (is_tuple(Bs0) andalso element(1, Bs0) =:= al_vec) andalso
+        (not al_truthy(xa_be_x64_fpx_user_needs_p(Bs0, 0, al_len(Bs0), nil, 0, 0, P)))) of
         true -> Orig;
         false ->
             Fn = xa_be_x64_fpx_fold(Orig),

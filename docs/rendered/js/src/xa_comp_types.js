@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4152,47 +4152,69 @@ function xaGtypResolveEval(tp, subst, kstk) {
   }
 }
 
+/** Unwinds `xa-gtyp-resolve-ev` past an overflowing `"ja"` leaf back to its outermost frame, collapsing to `("ja" 'over)`. */
+// local
+function xaGtypResolveJaDrop(kstk, subst) {
+  if ((kstk === null)) {
+    return ["ja", sym("over")];
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    if ((al_equal(head(fr), 11n) && (nth(3n, fr) >= 0n))) {
+      return xaGtypResolveCont(["ja", sym("over")], subst, rem, nth(3n, fr));
+    } else {
+      return xaGtypResolveJaDrop(rem, subst);
+    }
+  }
+}
+
 /**
  * Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
- * independent local budget so join provenance never inflates an enclosing type's size budget.
+ * independent local budget (`n < 0`, capped at 1024 nodes with no reset on nested `"ja"`) so join provenance neither
+ * inflates an enclosing type's size budget nor expands exponential `"ja"` DAGs.
  */
 function xaGtypResolveEv(tp, subst, kstk, n) {
-  const d = xaGtypDerefRaw(tp, subst);
-  const _c = xaGtypSizeChkIn(n, xaGtypSizeLim(), subst);
-  if ((pairp(d) && (al_equal(head(d), "g") || al_equal(head(d), "m")) && pairp(nth(2n, d)))) {
-    const args = nth(2n, d);
-    const lits = xaNthSafe(3n, d);
-    return xaGtypResolveEv(head(args), subst, cons([0n, head(d), nth(1n, d), null, tail(args), lits], kstk), (n + 1n));
-  } else if ((pairp(d) && al_equal(head(d), "h") && pairp(xaNthSafe(2n, d)))) {
-    const lits = nth(2n, d);
-    return xaGtypResolveEv(head(lits), subst, cons([8n, nth(1n, d), null, tail(lits), xaGtypHetObl(d)], kstk), (n + 1n));
-  } else if ((pairp(d) && al_equal(head(d), "values") && pairp(nth(1n, d)))) {
-    const ts = nth(1n, d);
-    const expl = xaNthSafe(2n, d);
-    return xaGtypResolveEv(head(ts), subst, cons([5n, null, tail(ts), expl], kstk), (n + 1n));
-  } else if (al_truthy(xaGtypOrP(d))) {
-    const ms = nth(1n, d);
-    return xaGtypResolveEv(head(ms), subst, cons([9n, null, tail(ms), xaNthSafe(2n, d)], kstk), (n + 1n));
-  } else if ((al_truthy(xaGtypJaP(d)) && pairp(nth(1n, d)))) {
-    const ms = nth(1n, d);
-    return xaGtypResolveEv(head(ms), subst, cons([11n, null, tail(ms), (n + 1n)], kstk), 0n);
-  } else if ((pairp(d) && al_equal(head(d), "?"))) {
-    return xaGtypResolveEv(nth(1n, d), subst, cons([6n, xaNthSafe(2n, d)], kstk), (n + 1n));
-  } else if ((pairp(d) && al_equal(head(d), "fn"))) {
-    const fps = nth(1n, d);
-    const fret = nth(2n, d);
-    const feff = xaGtypFnEff(d);
-    if ((fps === null)) {
-      return xaGtypResolveEv(fret, subst, cons([2n, null, feff], kstk), (n + 1n));
-    } else {
-      return xaGtypResolveEv(head(fps), subst, cons([1n, null, tail(fps), fret, feff], kstk), (n + 1n));
-    }
-  } else if ((pairp(d) && al_equal(head(d), "u"))) {
-    return xaGtypResolveEv(nth(1n, d), subst, cons([3n, nth(2n, d)], kstk), (n + 1n));
-  } else if (al_truthy(xaGtypVnP(d))) {
-    return xaGtypResolveEv(nth(2n, d), subst, cons([10n, nth(1n, d), xaVecnResolveLen(nth(3n, d), subst), xaNthSafe(4n, d)], kstk), (n + 1n));
+  if ((n < -1024n)) {
+    return xaGtypResolveJaDrop(kstk, subst);
   } else {
-    return xaGtypResolveCont(d, subst, kstk, (n + 1n));
+    const d = xaGtypDerefRaw(tp, subst);
+    const _c = ((n >= 0n) ? xaGtypSizeChkIn(n, xaGtypSizeLim(), subst) : true);
+    const n1 = ((n < 0n) ? al_wrap((n - 1n)) : al_wrap((n + 1n)));
+    if ((pairp(d) && (al_equal(head(d), "g") || al_equal(head(d), "m")) && pairp(nth(2n, d)))) {
+      const args = nth(2n, d);
+      const lits = xaNthSafe(3n, d);
+      return xaGtypResolveEv(head(args), subst, cons([0n, head(d), nth(1n, d), null, tail(args), lits], kstk), n1);
+    } else if ((pairp(d) && al_equal(head(d), "h") && pairp(xaNthSafe(2n, d)))) {
+      const lits = nth(2n, d);
+      return xaGtypResolveEv(head(lits), subst, cons([8n, nth(1n, d), null, tail(lits), xaGtypHetObl(d)], kstk), n1);
+    } else if ((pairp(d) && al_equal(head(d), "values") && pairp(nth(1n, d)))) {
+      const ts = nth(1n, d);
+      const expl = xaNthSafe(2n, d);
+      return xaGtypResolveEv(head(ts), subst, cons([5n, null, tail(ts), expl], kstk), n1);
+    } else if (al_truthy(xaGtypOrP(d))) {
+      const ms = nth(1n, d);
+      return xaGtypResolveEv(head(ms), subst, cons([9n, null, tail(ms), xaNthSafe(2n, d)], kstk), n1);
+    } else if ((al_truthy(xaGtypJaP(d)) && pairp(nth(1n, d)))) {
+      const ms = nth(1n, d);
+      return xaGtypResolveEv(head(ms), subst, cons([11n, null, tail(ms), ((n < 0n) ? -1n : n1)], kstk), ((n < 0n) ? n1 : -1n));
+    } else if ((pairp(d) && al_equal(head(d), "?"))) {
+      return xaGtypResolveEv(nth(1n, d), subst, cons([6n, xaNthSafe(2n, d)], kstk), n1);
+    } else if ((pairp(d) && al_equal(head(d), "fn"))) {
+      const fps = nth(1n, d);
+      const fret = nth(2n, d);
+      const feff = xaGtypFnEff(d);
+      if ((fps === null)) {
+        return xaGtypResolveEv(fret, subst, cons([2n, null, feff], kstk), n1);
+      } else {
+        return xaGtypResolveEv(head(fps), subst, cons([1n, null, tail(fps), fret, feff], kstk), n1);
+      }
+    } else if ((pairp(d) && al_equal(head(d), "u"))) {
+      return xaGtypResolveEv(nth(1n, d), subst, cons([3n, nth(2n, d)], kstk), n1);
+    } else if (al_truthy(xaGtypVnP(d))) {
+      return xaGtypResolveEv(nth(2n, d), subst, cons([10n, nth(1n, d), xaVecnResolveLen(nth(3n, d), subst), xaNthSafe(4n, d)], kstk), n1);
+    } else {
+      return xaGtypResolveCont(d, subst, kstk, n1);
+    }
   }
 }
 
@@ -4271,10 +4293,11 @@ function xaGtypResolveCont(val, subst, kstk, n) {
     } else if (al_equal(kind, 11n)) {
       const ndone = cons(val, nth(1n, fr));
       const todo = nth(2n, fr);
+      const on = nth(3n, fr);
       if ((todo === null)) {
-        return xaGtypResolveCont(xaGtypMkJa(reverse(ndone)), subst, rem, nth(3n, fr));
+        return xaGtypResolveCont(xaGtypMkJa(reverse(ndone)), subst, rem, ((on < 0n) ? n : on));
       } else {
-        return xaGtypResolveEv(head(todo), subst, cons([11n, ndone, tail(todo), nth(3n, fr)], rem), n);
+        return xaGtypResolveEv(head(todo), subst, cons([11n, ndone, tail(todo), on], rem), n);
       }
     } else {
       const ndone = cons(val, nth(2n, fr));
@@ -4424,50 +4447,64 @@ function xaGtypFmtContN(val, subst, kstk, n) {
   }
 }
 
-/** Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes). */
+/**
+ * Explicit-stack occurs check preventing cyclic/infinite unification bindings (including through `"ja"` provenance),
+ * deduplicating bound variables via `seen` and bounded by 4x `xa-gtyp-size-lim` nodes.
+ */
 function xaGtypOccursP(uid, stk, subst) {
-  return xaGtypOccursN(uid, stk, subst, 0n);
+  return xaGtypOccursN(uid, stk, subst, 0n, null);
 }
 
-/** Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`. */
-function xaGtypOccursN(uid, stk, subst, n) {
+/** Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`. */
+function xaGtypOccursN(uid, stk, subst, n, seen) {
   if ((stk === null)) {
     return null;
   } else {
-    const t0 = xaGtypDeref(head(stk), subst);
+    const t0 = head(stk);
     const rem = tail(stk);
-    const n1 = (n + 1n);
-    const _c = xaGtypSizeChk(n1, (4n * xaGtypSizeLim()));
+    const n1 = al_wrap((n + 1n));
+    const _c = xaGtypSizeChkIn(n1, (4n * xaGtypSizeLim()), subst);
     if ((pairp(t0) && al_equal(head(t0), "uv"))) {
-      if (al_equal(nth(1n, t0), uid)) {
+      const id = nth(1n, t0);
+      if (al_equal(id, uid)) {
         return true;
+      } else if ((subst === null)) {
+        return xaGtypOccursN(uid, rem, subst, n1, seen);
       } else {
-        return xaGtypOccursN(uid, rem, subst, n1);
+        const key = xaGtypUvKey(id);
+        if ((al_truthy(xaSbHasP(key, seen)) || (al_bool(subst.has(key)) === null))) {
+          return xaGtypOccursN(uid, rem, subst, n1, seen);
+        } else {
+          const v = (subst.get(key) ?? null);
+          return xaGtypOccursN(uid, ((v === null) ? rem : cons(v, rem)), subst, n1, xaAvlPut(key, true, seen));
+        }
       }
     } else if ((pairp(t0) && (al_equal(head(t0), "g") || al_equal(head(t0), "m")))) {
       const s1 = xaRevPrepend(nth(2n, t0), rem);
       const lits = xaNthSafe(3n, t0);
       const s2 = (pairp(lits) ? xaRevPrepend(lits, s1) : s1);
-      return xaGtypOccursN(uid, s2, subst, n1);
+      return xaGtypOccursN(uid, s2, subst, n1, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "h"))) {
       const lits = xaNthSafe(2n, t0);
-      return xaGtypOccursN(uid, (pairp(lits) ? xaRevPrepend(lits, rem) : rem), subst, n1);
+      return xaGtypOccursN(uid, (pairp(lits) ? xaRevPrepend(lits, rem) : rem), subst, n1, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "values"))) {
-      return xaGtypOccursN(uid, xaRevPrepend(nth(1n, t0), rem), subst, n1);
+      return xaGtypOccursN(uid, xaRevPrepend(nth(1n, t0), rem), subst, n1, seen);
     } else if (al_truthy(xaGtypOrP(t0))) {
-      return xaGtypOccursN(uid, xaRevPrepend(nth(1n, t0), rem), subst, n1);
+      return xaGtypOccursN(uid, xaRevPrepend(nth(1n, t0), rem), subst, n1, seen);
+    } else if ((al_truthy(xaGtypJaP(t0)) && pairp(nth(1n, t0)))) {
+      return xaGtypOccursN(uid, xaRevPrepend(nth(1n, t0), rem), subst, n1, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "?"))) {
-      return xaGtypOccursN(uid, cons(nth(1n, t0), rem), subst, n1);
+      return xaGtypOccursN(uid, cons(nth(1n, t0), rem), subst, n1, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "fn"))) {
-      return xaGtypOccursN(uid, cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem)), subst, n1);
+      return xaGtypOccursN(uid, cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem)), subst, n1, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
-      return xaGtypOccursN(uid, cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst, n1);
+      return xaGtypOccursN(uid, cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst, n1, seen);
     } else if (al_truthy(xaGtypVnP(t0))) {
-      return xaGtypOccursN(uid, cons(nth(2n, t0), cons(nth(3n, t0), rem)), subst, n1);
+      return xaGtypOccursN(uid, cons(nth(2n, t0), cons(nth(3n, t0), rem)), subst, n1, seen);
     } else if (al_truthy(xaVlinP(t0))) {
-      return xaGtypOccursN(uid, xaFfiCstrSavedRegs(nth(2n, t0), rem), subst, n1);
+      return xaGtypOccursN(uid, xaFfiCstrSavedRegs(nth(2n, t0), rem), subst, n1, seen);
     } else {
-      return xaGtypOccursN(uid, rem, subst, n1);
+      return xaGtypOccursN(uid, rem, subst, n1, seen);
     }
   }
 }

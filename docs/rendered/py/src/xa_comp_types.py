@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3442,44 +3442,62 @@ def xa_gtyp_resolve_eval(tp, subst, kstk):
     else:
         return xa_gtyp_resolve_ev(tp, subst, kstk, 0)
 
-# Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
-# independent local budget so join provenance never inflates an enclosing type's size budget.
-def xa_gtyp_resolve_ev(tp, subst, kstk, n):
-    d = xa_gtyp_deref_raw(tp, subst)
-    _c = xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst)
-    if (pairp(d) and (al_equal(head(d), "g") or al_equal(head(d), "m")) and pairp(nth(2, d))):
-        args = nth(2, d)
-        lits = xa_nth_safe(3, d)
-        return xa_gtyp_resolve_ev(head(args), subst, cons([0, head(d), nth(1, d), None, tail(args), lits], kstk), (n + 1))
-    elif (pairp(d) and al_equal(head(d), "h") and pairp(xa_nth_safe(2, d))):
-        lits = nth(2, d)
-        return xa_gtyp_resolve_ev(head(lits), subst, cons([8, nth(1, d), None, tail(lits), xa_gtyp_het_obl(d)], kstk), (n + 1))
-    elif (pairp(d) and al_equal(head(d), "values") and pairp(nth(1, d))):
-        ts = nth(1, d)
-        expl = xa_nth_safe(2, d)
-        return xa_gtyp_resolve_ev(head(ts), subst, cons([5, None, tail(ts), expl], kstk), (n + 1))
-    elif al_truthy(xa_gtyp_or_p(d)):
-        ms = nth(1, d)
-        return xa_gtyp_resolve_ev(head(ms), subst, cons([9, None, tail(ms), xa_nth_safe(2, d)], kstk), (n + 1))
-    elif (al_truthy(xa_gtyp_ja_p(d)) and pairp(nth(1, d))):
-        ms = nth(1, d)
-        return xa_gtyp_resolve_ev(head(ms), subst, cons([11, None, tail(ms), (n + 1)], kstk), 0)
-    elif (pairp(d) and al_equal(head(d), "?")):
-        return xa_gtyp_resolve_ev(nth(1, d), subst, cons([6, xa_nth_safe(2, d)], kstk), (n + 1))
-    elif (pairp(d) and al_equal(head(d), "fn")):
-        fps = nth(1, d)
-        fret = nth(2, d)
-        feff = xa_gtyp_fn_eff(d)
-        if (fps is None):
-            return xa_gtyp_resolve_ev(fret, subst, cons([2, None, feff], kstk), (n + 1))
-        else:
-            return xa_gtyp_resolve_ev(head(fps), subst, cons([1, None, tail(fps), fret, feff], kstk), (n + 1))
-    elif (pairp(d) and al_equal(head(d), "u")):
-        return xa_gtyp_resolve_ev(nth(1, d), subst, cons([3, nth(2, d)], kstk), (n + 1))
-    elif al_truthy(xa_gtyp_vn_p(d)):
-        return xa_gtyp_resolve_ev(nth(2, d), subst, cons([10, nth(1, d), xa_vecn_resolve_len(nth(3, d), subst), xa_nth_safe(4, d)], kstk), (n + 1))
+# Unwinds `xa-gtyp-resolve-ev` past an overflowing `"ja"` leaf back to its outermost frame, collapsing to `("ja" 'over)`.
+# local
+def xa_gtyp_resolve_ja_drop(kstk, subst):
+    if (kstk is None):
+        return ["ja", sym("over")]
     else:
-        return xa_gtyp_resolve_cont(d, subst, kstk, (n + 1))
+        fr = head(kstk)
+        rem = tail(kstk)
+        if (al_equal(head(fr), 11) and (nth(3, fr) >= 0)):
+            return xa_gtyp_resolve_cont(["ja", sym("over")], subst, rem, nth(3, fr))
+        else:
+            return xa_gtyp_resolve_ja_drop(rem, subst)
+
+# Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+# independent local budget (`n < 0`, capped at 1024 nodes with no reset on nested `"ja"`) so join provenance neither
+# inflates an enclosing type's size budget nor expands exponential `"ja"` DAGs.
+def xa_gtyp_resolve_ev(tp, subst, kstk, n):
+    if (n < -1024):
+        return xa_gtyp_resolve_ja_drop(kstk, subst)
+    else:
+        d = xa_gtyp_deref_raw(tp, subst)
+        _c = (xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst) if (n >= 0) else True)
+        n1 = (al_wrap((n - 1)) if (n < 0) else al_wrap((n + 1)))
+        if (pairp(d) and (al_equal(head(d), "g") or al_equal(head(d), "m")) and pairp(nth(2, d))):
+            args = nth(2, d)
+            lits = xa_nth_safe(3, d)
+            return xa_gtyp_resolve_ev(head(args), subst, cons([0, head(d), nth(1, d), None, tail(args), lits], kstk), n1)
+        elif (pairp(d) and al_equal(head(d), "h") and pairp(xa_nth_safe(2, d))):
+            lits = nth(2, d)
+            return xa_gtyp_resolve_ev(head(lits), subst, cons([8, nth(1, d), None, tail(lits), xa_gtyp_het_obl(d)], kstk), n1)
+        elif (pairp(d) and al_equal(head(d), "values") and pairp(nth(1, d))):
+            ts = nth(1, d)
+            expl = xa_nth_safe(2, d)
+            return xa_gtyp_resolve_ev(head(ts), subst, cons([5, None, tail(ts), expl], kstk), n1)
+        elif al_truthy(xa_gtyp_or_p(d)):
+            ms = nth(1, d)
+            return xa_gtyp_resolve_ev(head(ms), subst, cons([9, None, tail(ms), xa_nth_safe(2, d)], kstk), n1)
+        elif (al_truthy(xa_gtyp_ja_p(d)) and pairp(nth(1, d))):
+            ms = nth(1, d)
+            return xa_gtyp_resolve_ev(head(ms), subst, cons([11, None, tail(ms), (-1 if (n < 0) else n1)], kstk), (n1 if (n < 0) else -1))
+        elif (pairp(d) and al_equal(head(d), "?")):
+            return xa_gtyp_resolve_ev(nth(1, d), subst, cons([6, xa_nth_safe(2, d)], kstk), n1)
+        elif (pairp(d) and al_equal(head(d), "fn")):
+            fps = nth(1, d)
+            fret = nth(2, d)
+            feff = xa_gtyp_fn_eff(d)
+            if (fps is None):
+                return xa_gtyp_resolve_ev(fret, subst, cons([2, None, feff], kstk), n1)
+            else:
+                return xa_gtyp_resolve_ev(head(fps), subst, cons([1, None, tail(fps), fret, feff], kstk), n1)
+        elif (pairp(d) and al_equal(head(d), "u")):
+            return xa_gtyp_resolve_ev(nth(1, d), subst, cons([3, nth(2, d)], kstk), n1)
+        elif al_truthy(xa_gtyp_vn_p(d)):
+            return xa_gtyp_resolve_ev(nth(2, d), subst, cons([10, nth(1, d), xa_vecn_resolve_len(nth(3, d), subst), xa_nth_safe(4, d)], kstk), n1)
+        else:
+            return xa_gtyp_resolve_cont(d, subst, kstk, n1)
 
 # Continuation step of `xa-gtyp-resolve-eval` rebuilding resolved `"g"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
 def xa_gtyp_resolve_cont(val, subst, kstk, n):
@@ -3550,10 +3568,11 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
         elif al_equal(kind, 11):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
+            on = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_resolve_cont(xa_gtyp_mk_ja(reverse(ndone)), subst, rem, nth(3, fr))
+                return xa_gtyp_resolve_cont(xa_gtyp_mk_ja(reverse(ndone)), subst, rem, (n if (on < 0) else on))
             else:
-                return xa_gtyp_resolve_ev(head(todo), subst, cons([11, ndone, tail(todo), nth(3, fr)], rem), n)
+                return xa_gtyp_resolve_ev(head(todo), subst, cons([11, ndone, tail(todo), on], rem), n)
         else:
             ndone = cons(val, nth(2, fr))
             todo = nth(3, fr)
@@ -3683,48 +3702,59 @@ def xa_gtyp_fmt_cont_n(val, subst, kstk, n):
         else:
             return xa_gtyp_fmt_cont_n(("(? " + (val + ")")), subst, rem, n)
 
-# Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes).
+# Explicit-stack occurs check preventing cyclic/infinite unification bindings (including through `"ja"` provenance),
+# deduplicating bound variables via `seen` and bounded by 4x `xa-gtyp-size-lim` nodes.
 def xa_gtyp_occurs_p(uid, stk, subst):
-    return xa_gtyp_occurs_n(uid, stk, subst, 0)
+    return xa_gtyp_occurs_n(uid, stk, subst, 0, None)
 
-# Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`.
-def xa_gtyp_occurs_n(uid, stk, subst, n):
+# Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`.
+def xa_gtyp_occurs_n(uid, stk, subst, n, seen):
     if (stk is None):
         return None
     else:
-        t0 = xa_gtyp_deref(head(stk), subst)
+        t0 = head(stk)
         rem = tail(stk)
-        n1 = (n + 1)
-        _c = xa_gtyp_size_chk(n1, (4 * xa_gtyp_size_lim()))
+        n1 = al_wrap((n + 1))
+        _c = xa_gtyp_size_chk_in(n1, (4 * xa_gtyp_size_lim()), subst)
         if (pairp(t0) and al_equal(head(t0), "uv")):
-            if al_equal(nth(1, t0), uid):
+            id = nth(1, t0)
+            if al_equal(id, uid):
                 return True
+            elif (subst is None):
+                return xa_gtyp_occurs_n(uid, rem, subst, n1, seen)
             else:
-                return xa_gtyp_occurs_n(uid, rem, subst, n1)
+                key = xa_gtyp_uv_key(id)
+                if (al_truthy(xa_sb_has_p(key, seen)) or (al_bool((key in subst)) is None)):
+                    return xa_gtyp_occurs_n(uid, rem, subst, n1, seen)
+                else:
+                    v = subst.get(key)
+                    return xa_gtyp_occurs_n(uid, (rem if (v is None) else cons(v, rem)), subst, n1, xa_avl_put(key, True, seen))
         elif (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
             s1 = xa_rev_prepend(nth(2, t0), rem)
             lits = xa_nth_safe(3, t0)
             s2 = (xa_rev_prepend(lits, s1) if pairp(lits) else s1)
-            return xa_gtyp_occurs_n(uid, s2, subst, n1)
+            return xa_gtyp_occurs_n(uid, s2, subst, n1, seen)
         elif (pairp(t0) and al_equal(head(t0), "h")):
             lits = xa_nth_safe(2, t0)
-            return xa_gtyp_occurs_n(uid, (xa_rev_prepend(lits, rem) if pairp(lits) else rem), subst, n1)
+            return xa_gtyp_occurs_n(uid, (xa_rev_prepend(lits, rem) if pairp(lits) else rem), subst, n1, seen)
         elif (pairp(t0) and al_equal(head(t0), "values")):
-            return xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1)
+            return xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1, seen)
         elif al_truthy(xa_gtyp_or_p(t0)):
-            return xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1)
+            return xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1, seen)
+        elif (al_truthy(xa_gtyp_ja_p(t0)) and pairp(nth(1, t0))):
+            return xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1, seen)
         elif (pairp(t0) and al_equal(head(t0), "?")):
-            return xa_gtyp_occurs_n(uid, cons(nth(1, t0), rem), subst, n1)
+            return xa_gtyp_occurs_n(uid, cons(nth(1, t0), rem), subst, n1, seen)
         elif (pairp(t0) and al_equal(head(t0), "fn")):
-            return xa_gtyp_occurs_n(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, n1)
+            return xa_gtyp_occurs_n(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, n1, seen)
         elif (pairp(t0) and al_equal(head(t0), "u")):
-            return xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1)
+            return xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1, seen)
         elif al_truthy(xa_gtyp_vn_p(t0)):
-            return xa_gtyp_occurs_n(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, n1)
+            return xa_gtyp_occurs_n(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, n1, seen)
         elif al_truthy(xa_vlin_p(t0)):
-            return xa_gtyp_occurs_n(uid, xa_ffi_cstr_saved_regs(nth(2, t0), rem), subst, n1)
+            return xa_gtyp_occurs_n(uid, xa_ffi_cstr_saved_regs(nth(2, t0), rem), subst, n1, seen)
         else:
-            return xa_gtyp_occurs_n(uid, rem, subst, n1)
+            return xa_gtyp_occurs_n(uid, rem, subst, n1, seen)
 
 # Zips two parallel type-argument lists onto the unification constraint stack.
 def xa_gtyp_push_pairs[A, B](xs: list[A], ys: list[B], stk: XaCompAnaPairList[A, B]) -> XaCompAnaPairList[A, B]:

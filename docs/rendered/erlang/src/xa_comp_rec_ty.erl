@@ -519,18 +519,24 @@ xa_gtrec_unify_rm(T1, T2, Rem, Subst, N) ->
                     end;
                     false -> case ((is_list(Dv) andalso Dv =/= []) andalso (al_car(Dv) =:= "uv")) of
                         true -> Ct = xa_gtrec_common_type(Fs, Subst, none),
-                        xa_gtyp_unify_loop_n(
-                            al_cons(al_cons("sym", Dk), Rem),
-                            xa_avl_put(
-                                xa_gtyp_uv_key(al_nth(1, Dv)),
-                                case (Ct =:= none) of
-                                    true -> nil;
-                                    false -> Ct
-                                end,
-                                Subst
-                            ),
-                            N
-                        );
+                        case ((not (Ct =:= none)) andalso
+                            (not (Ct =:= nil orelse Ct =:= [])) andalso
+                            al_truthy(xa_gtyp_occurs_p(al_nth(1, Dv), [Ct], Subst))) of
+                            true -> al_cons(nil, Subst);
+                            false ->
+                                xa_gtyp_unify_loop_n(
+                                    al_cons(al_cons("sym", Dk), Rem),
+                                    xa_avl_put(
+                                        xa_gtyp_uv_key(al_nth(1, Dv)),
+                                        case (Ct =:= none) of
+                                            true -> nil;
+                                            false -> Ct
+                                        end,
+                                        Subst
+                                    ),
+                                    N
+                                )
+                        end;
                         false -> xa_gtyp_unify_loop_n(al_cons(al_cons("sym", Dk), xa_gtrec_push_to_one(Fs, Dv, Rem)), Subst, N)
                     end
                 end;

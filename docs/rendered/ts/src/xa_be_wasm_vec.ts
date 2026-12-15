@@ -2380,16 +2380,19 @@ function xaBeWasmTreeMultievalP(op: unknown, dty: unknown): unknown {
         (
           al_equal(op, "v.sdot") ||
           (
-            al_equal(op, "v.reduce") ||
+            al_equal(op, "v.umulhs") ||
             (
-              al_equal(op, "l.fmin") ||
+              al_equal(op, "v.reduce") ||
               (
-                al_equal(op, "l.fmax") ||
+                al_equal(op, "l.fmin") ||
                 (
-                  (al_equal(op, "v.mul") && (pairp(dty) && al_equal(al_str(nth(1n, dty)), "i8"))) ||
+                  al_equal(op, "l.fmax") ||
                   (
-                    (al_equal(op, "v.min") || al_equal(op, "v.max")) &&
-                    (pairp(dty) && al_equal(al_str(nth(1n, dty)), "i64"))
+                    (al_equal(op, "v.mul") && (pairp(dty) && al_equal(al_str(nth(1n, dty)), "i8"))) ||
+                    (
+                      (al_equal(op, "v.min") || al_equal(op, "v.max")) &&
+                      (pairp(dty) && al_equal(al_str(nth(1n, dty)), "i64"))
+                    )
                   )
                 )
               )

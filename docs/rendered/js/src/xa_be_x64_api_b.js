@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 240 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 242 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2844,7 +2844,8 @@ function xaBeX64RaRematOnce(airFn, fastRaP, checkP, target, nogcFns, ipraM) {
       ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
       : xaAirRaAllocateOpts(nth(0n, mir0), target, checkP)
   );
-  const fn1 = (al_truthy(fastRaP) ? null : xaAirRaRematFn(airFn, nth(0n, mir0), ra0, target));
+  const fn1a = (al_truthy(fastRaP) ? null : xaAirRaRematFn(airFn, nth(0n, mir0), ra0, target));
+  const fn1 = ((fn1a === null) ? null : xaAirLR1wFn(fn1a));
   if ((fn1 === null)) {
     return [airFn, mir0, ra0];
   } else {
@@ -2886,8 +2887,10 @@ function xaBeX64R1wPostRaFix(airFn, mir, ra, fastRaP, checkP, target, nogcFns, i
  * unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
  */
 function xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM, fnLblMap) {
-  const airFn0 = xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00));
-  const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
+  const airFn0a = xaAirLR1wFn(airFn00);
+  const airFn0 = xaBeX64VsibFoldFn(airFn0a);
+  const airFn1 = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
+  const airFn = (al_eq(airFn1, airFn0a) ? airFn1 : xaAirLR1wFn(airFn1));
   const r0 = xaBeX64RaRematOnce(airFn, fastRaP, checkP, target, nogcFns, ipraM);
   return xaBeX64R1wPostRaFix(nth(0n, r0), nth(1n, r0), nth(2n, r0), fastRaP, checkP, target, nogcFns, ipraM, fnLblMap, 3n);
 }
@@ -5276,6 +5279,13 @@ function xaBeX64PpEs32FoldCmp(d, s, nx) {
   }
 }
 
+/** Fail-closed deadness wrapper for `elim-sext32`: never prove a register dead when `ctx` is `'nodead`. */
+// local
+/** @param {bigint} d @returns {boolean} */
+function xaBeX64PpEs32DeadP(d, xs, ltM, noMvRetP, ctx) {
+  return ((!(al_eq(ctx, sym("nodead")))) ? xaBeX64PpSldDeadP(d, xs, ltM, noMvRetP, ctx) : null);
+}
+
 /** Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`. */
 // local
 /** @param {boolean} ft @param {bigint} s32 @param {boolean} hasInd @param {boolean} chg */
@@ -5320,9 +5330,9 @@ function xaBeX64PpEs32Rw(xs, ft, s32, inM, hasInd, ltM, noMvRetP, ctx, chg, acc)
         (!(d === 5n)) &&
         pairp(r1) &&
         (!(xaBeX64PpEs32FoldCmp(d, s, head(r1)) === null)) &&
-        al_truthy(xaBeX64PpSldDeadP(d, tail(r1), ltM, noMvRetP, ctx)))) {
+        al_truthy(xaBeX64PpEs32DeadP(d, tail(r1), ltM, noMvRetP, ctx)))) {
         return xaBeX64PpEs32Rw(tail(r1), true, (s32 & (65535n ^ al_wrap((1n << (d & 63n))))), inM, hasInd, ltM, noMvRetP, ctx, true, cons(xaBeX64PpEs32FoldCmp(d, s, head(r1)), acc));
-      } else if (((!(d === 4n)) && (!(d === 5n)) && al_truthy(xaBeX64PpSldDeadP(d, r1, ltM, noMvRetP, ctx)))) {
+      } else if (((!(d === 4n)) && (!(d === 5n)) && al_truthy(xaBeX64PpEs32DeadP(d, r1, ltM, noMvRetP, ctx)))) {
         return xaBeX64PpEs32Rw(r1, true, (s32 & (65535n ^ al_wrap((1n << (d & 63n))))), inM, hasInd, ltM, noMvRetP, ctx, true, acc);
       } else {
         return xaBeX64PpEs32Rw(r1, true, (s32 | al_wrap((1n << (d & 63n)))), inM, hasInd, ltM, noMvRetP, ctx, true, cons([1n, d, s], acc));
@@ -5331,7 +5341,7 @@ function xaBeX64PpEs32Rw(xs, ft, s32, inM, hasInd, ltM, noMvRetP, ctx, chg, acc)
       (!(nth(1n, ins) === 4n)) &&
       (!(nth(1n, ins) === 5n)) &&
       ((nth(1n, ins) === nth(2n, ins)) ||
-        al_truthy(xaBeX64PpSldDeadP(nth(1n, ins), r1, ltM, noMvRetP, ctx))))) {
+        al_truthy(xaBeX64PpEs32DeadP(nth(1n, ins), r1, ltM, noMvRetP, ctx))))) {
       return xaBeX64PpEs32Rw(r1, ft, (al_truthy(ft) ? (s32 & (65535n ^ al_wrap((1n << (nth(1n, ins) & 63n))))) : 0n), inM, hasInd, ltM, noMvRetP, ctx, true, acc);
     } else if (((op === 7n) ||
       (op === 8n) ||
@@ -5347,7 +5357,7 @@ function xaBeX64PpEs32Rw(xs, ft, s32, inM, hasInd, ltM, noMvRetP, ctx, chg, acc)
 
 /** Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`. */
 // local
-/** @param {readonly unknown[]} xs @returns {boolean} */
+/** @returns {boolean} */
 function xaBeX64PpHas60OrLcallP(xs) {
   if ((xs === null)) {
     return null;
@@ -5359,9 +5369,35 @@ function xaBeX64PpHas60OrLcallP(xs) {
   }
 }
 
-/** @param {readonly unknown[]} xs @returns {boolean} */
+/** Return true if `xs` has an indirect label reference, indirect jump (`op 60`), or direct local-label call (`op 9`). */
+/** @returns {boolean} */
 function xaBeX64PpHasIndOr60P(xs) {
   return al_or(xaBeX64PpHasIndirectLblP(xs), () => xaBeX64PpHas60OrLcallP(xs));
+}
+
+/** Return true if `xs` calls a local label directly (`op 9`) or via `op 59` while any local label's address is taken. */
+/** @param {boolean} c59 @param {boolean} la @returns {boolean} */
+function xaBeX64PpLocalCtlP(xs, c59, la) {
+  if ((al_truthy(c59) && al_truthy(la))) {
+    return true;
+  } else if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 9n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+      return true;
+    } else if ((op === 59n)) {
+      return xaBeX64PpLocalCtlP(tail(xs), true, la);
+    } else if (((op === 47n) ||
+      (((op === 15n) || (op === 16n) || (op === 180n)) &&
+        al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins)))) ||
+      ((op === 17n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins)))))) {
+      return xaBeX64PpLocalCtlP(tail(xs), c59, true);
+    } else {
+      return xaBeX64PpLocalCtlP(tail(xs), c59, la);
+    }
+  }
 }
 
 /** Public entry for R26-1: returns `(cons new-ir lv-ctx)`. */
@@ -5371,12 +5407,13 @@ function xaBeX64PpElimSext32(ir, noMvRetP, lvCtx) {
     return cons(ir, lvCtx);
   } else {
     const has145 = al_bool((k === 2n));
-    const hasInd = (al_truthy(has145) ? xaBeX64PpHasIndOr60P(ir) : true);
+    const lctl = xaBeX64PpLocalCtlP(ir, null, null);
+    const hasInd = (al_truthy(lctl) ? lctl : (al_truthy(has145) ? xaBeX64PpHasIndOr60P(ir) : true));
     const inM = (al_truthy(hasInd) ? new Map() : xaBeX64PpEs32Solve(ir, new Map(), 8n));
     const ltM = xaBeX64PpDm120LblMap(ir, new Map());
-    const ctx = (al_truthy(has145) ? xaBeX64PpSldLvCtx(ir, noMvRetP, lvCtx) : lvCtx);
+    const ctx = (al_truthy(lctl) ? sym("nodead") : (al_truthy(has145) ? xaBeX64PpSldLvCtx(ir, noMvRetP, lvCtx) : lvCtx));
     const rw = xaBeX64PpEs32Rw(ir, true, 0n, inM, hasInd, ltM, noMvRetP, ctx, null, null);
-    return cons(((rw === null) ? ir : rw), ctx);
+    return cons(((rw === null) ? ir : rw), (al_truthy(lctl) ? lvCtx : ctx));
   }
 }
 

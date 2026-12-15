@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 165 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/12, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_tgt_fl_dead_p/3, xa_be_x64_lv_rewrite_blk/11, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_stub_scan/5, xa_be_x64_post_peep_raw_opts/3, xa_be_x64_post_peep_raw/1, xa_be_x64_no_mv_fwd_blks_p/3, xa_be_x64_compact_raw_frame_ex/6, xa_be_x64_xs_class/1, xa_be_x64_xs_scalar_ir_p/2, xa_be_x64_xs_ud/1, xa_be_x64_xs_live_before/2, xa_be_x64_xs_dst/1, xa_be_x64_xs_pure_def_p/1, xa_be_x64_xs_retarget/2, xa_be_x64_xs_pair_rw/3, xa_be_x64_xs_bwd_pair/5, xa_be_x64_xs_bwd/4, xa_be_x64_xs_kill_reg/3, xa_be_x64_xs_kill_eq/3, xa_be_x64_xs_kill_slot/4, xa_be_x64_xs_slot_get/2, xa_be_x64_xs_eq_p/3, xa_be_x64_lv_fold_const_swap/10, xa_be_x64_lv_rw_lea/11, xa_be_x64_xs_frame_write/1, xa_be_x64_xs_fwd_step/4, xa_be_x64_xs_fwd/5, xa_be_x64_xs_peep/4, xa_be_x64_avx_free_list/2, xa_be_x64_avx_emit_consts/6, xa_be_x64_avx_emit_v256_masks/2, xa_be_x64_avx_emit_v256_loop/12, xa_be_x64_avx_interleave/4, xa_be_x64_avx_retarget_sc/2, xa_be_x64_avx_alloc_lbls/3, xa_be_x64_avx_exit_live/7, xa_be_x64_avx_retarget_y/3, xa_be_x64_avx2_vec_wrap/3]).
+-export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_has_lcall_p/3, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/5, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/12, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_tgt_fl_dead_p/3, xa_be_x64_lv_rewrite_blk/11, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_stub_scan/5, xa_be_x64_post_peep_raw_opts/3, xa_be_x64_post_peep_raw/1, xa_be_x64_no_mv_fwd_blks_p/3, xa_be_x64_compact_raw_frame_ex/6, xa_be_x64_xs_class/1, xa_be_x64_xs_scalar_ir_p/2, xa_be_x64_xs_ud/1, xa_be_x64_xs_live_before/2, xa_be_x64_xs_dst/1, xa_be_x64_xs_pure_def_p/1, xa_be_x64_xs_retarget/2, xa_be_x64_xs_pair_rw/3, xa_be_x64_xs_bwd_pair/5, xa_be_x64_xs_bwd/4, xa_be_x64_xs_kill_reg/3, xa_be_x64_xs_kill_eq/3, xa_be_x64_xs_kill_slot/4, xa_be_x64_xs_slot_get/2, xa_be_x64_xs_eq_p/3, xa_be_x64_lv_fold_const_swap/10, xa_be_x64_lv_rw_lea/11, xa_be_x64_xs_frame_write/1, xa_be_x64_xs_fwd_step/4, xa_be_x64_xs_fwd/5, xa_be_x64_xs_peep/4, xa_be_x64_avx_free_list/2, xa_be_x64_avx_emit_consts/6, xa_be_x64_avx_emit_v256_masks/2, xa_be_x64_avx_emit_v256_loop/12, xa_be_x64_avx_interleave/4, xa_be_x64_avx_retarget_sc/2, xa_be_x64_avx_alloc_lbls/3, xa_be_x64_avx_exit_live/7, xa_be_x64_avx_retarget_y/3, xa_be_x64_avx2_vec_wrap/3]).
 
 %% src/xa_be_x64_opts_a.aln -- x86-64 AIR-L Backend Kit: Backend Optimizations Part A (section 8b: liveness rewriter, br-clean, stub/ddb, dead-slot-stores, lcse, loop rotation)
 %% Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
@@ -76,6 +76,38 @@ xa_be_x64_lv_call_use_mask(Tgt, CallArityM) ->
         end
     end.
 
+%% True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`).
+% -spec xa_be_x64_lv_has_lcall_p(any(), boolean(), boolean()) -> boolean().
+xa_be_x64_lv_has_lcall_p(Xs, Has59, Hasll) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((Op =:= 9) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) of
+                true -> true;
+                false -> case (Op =:= 59) of
+                    true -> case al_truthy(Hasll) of
+                        true -> true;
+                        false -> xa_be_x64_lv_has_lcall_p(al_cdr(Xs), true, Hasll)
+                    end;
+                    false -> case (((Op =:= 15) orelse (Op =:= 16)) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
+                        true -> case al_truthy(Has59) of
+                            true -> true;
+                            false -> xa_be_x64_lv_has_lcall_p(al_cdr(Xs), Has59, true)
+                        end;
+                        false -> case ((Op =:= 47) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) of
+                            true -> case al_truthy(Has59) of
+                                true -> true;
+                                false -> xa_be_x64_lv_has_lcall_p(al_cdr(Xs), Has59, true)
+                            end;
+                            false -> xa_be_x64_lv_has_lcall_p(al_cdr(Xs), Has59, Hasll)
+                        end
+                    end
+                end
+            end
+    end.
+
 %% A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero.
 xa_be_x64_lv_get(LiveIn, Bid) ->
     V = al_at(LiveIn, Bid),
@@ -128,10 +160,16 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
             true -> 65535;
             false -> case (Tgt_2 =:= "rt_x64_wr_slow") of
                 true -> ((Live band 62463) bor 1040);
-                false -> ((Live band 61496) bor (49160 bor xa_be_x64_lv_call_use_mask(Tgt_2, CallArityM)))
+                false -> case al_truthy(xa_be_x64_peep_local_lbl_p(Tgt_2)) of
+                    true -> 131071;
+                    false -> ((Live band 61496) bor (49160 bor xa_be_x64_lv_call_use_mask(Tgt_2, CallArityM)))
+                end
             end
         end;
-        59 -> ((Live band 61496) bor (63486 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
+        59 -> case (RetMask =:= 131071) of
+            true -> 131071;
+            false -> ((Live band 61496) bor (63486 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))))
+        end;
         1 -> ((Live band (131071 bxor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
         AlCase_4 when AlCase_4 =:= 2; AlCase_4 =:= 14; AlCase_4 =:= 38; AlCase_4 =:= 135; AlCase_4 =:= 143; AlCase_4 =:= 245; AlCase_4 =:= 261 -> ((Live band (131071 bxor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
         AlCase_5 when AlCase_5 =:= 3; AlCase_5 =:= 39; AlCase_5 =:= 136; AlCase_5 =:= 144 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
@@ -187,8 +225,8 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
 
 %% Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 %% Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-% -spec xa_be_x64_lv_body_ud(any(), integer(), integer(), any()) -> any().
-xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
+% -spec xa_be_x64_lv_body_ud(any(), integer(), integer(), any(), boolean()) -> any().
+xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
     case (RevBody =:= nil orelse RevBody =:= []) of
         true -> (U bor al_wrap((K bsl 17)));
         false ->
@@ -197,193 +235,241 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
             Rem = al_cdr(RevBody),
             case Op of
                 AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6 -> al_cons((U bor al_wrap((K bsl 17))), RevBody);
-                AlCase_2 when AlCase_2 =:= 0; AlCase_2 =:= 51; AlCase_2 =:= 191; AlCase_2 =:= 267; AlCase_2 =:= 75; AlCase_2 =:= 186; AlCase_2 =:= 150; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 105; AlCase_2 =:= 108; AlCase_2 =:= 109; AlCase_2 =:= 110; AlCase_2 =:= 112; AlCase_2 =:= 113; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 123; AlCase_2 =:= 124; AlCase_2 =:= 125; AlCase_2 =:= 129; AlCase_2 =:= 130; AlCase_2 =:= 131; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 155; AlCase_2 =:= 156; AlCase_2 =:= 157; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 161; AlCase_2 =:= 162; AlCase_2 =:= 164; AlCase_2 =:= 165; AlCase_2 =:= 166; AlCase_2 =:= 167; AlCase_2 =:= 168; AlCase_2 =:= 169; AlCase_2 =:= 170; AlCase_2 =:= 172; AlCase_2 =:= 173; AlCase_2 =:= 174; AlCase_2 =:= 175; AlCase_2 =:= 176; AlCase_2 =:= 179; AlCase_2 =:= 180; AlCase_2 =:= 181; AlCase_2 =:= 184; AlCase_2 =:= 185; AlCase_2 =:= 192; AlCase_2 =:= 193; AlCase_2 =:= 194; AlCase_2 =:= 195; AlCase_2 =:= 198; AlCase_2 =:= 199; AlCase_2 =:= 200; AlCase_2 =:= 201; AlCase_2 =:= 202; AlCase_2 =:= 203; AlCase_2 =:= 204; AlCase_2 =:= 205; AlCase_2 =:= 206; AlCase_2 =:= 208; AlCase_2 =:= 209; AlCase_2 =:= 212; AlCase_2 =:= 213; AlCase_2 =:= 214; AlCase_2 =:= 215; AlCase_2 =:= 216; AlCase_2 =:= 217; AlCase_2 =:= 218; AlCase_2 =:= 219; AlCase_2 =:= 220; AlCase_2 =:= 221; AlCase_2 =:= 222; AlCase_2 =:= 223; AlCase_2 =:= 224; AlCase_2 =:= 225; AlCase_2 =:= 226; AlCase_2 =:= 262; AlCase_2 =:= 264; AlCase_2 =:= 265; AlCase_2 =:= 268; AlCase_2 =:= 269; AlCase_2 =:= 270; AlCase_2 =:= 273; AlCase_2 =:= 274; AlCase_2 =:= 275; AlCase_2 =:= 276 -> xa_be_x64_lv_body_ud(Rem, U, K, CallArityM);
+                AlCase_2 when AlCase_2 =:= 0; AlCase_2 =:= 51; AlCase_2 =:= 191; AlCase_2 =:= 267; AlCase_2 =:= 75; AlCase_2 =:= 186; AlCase_2 =:= 150; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 105; AlCase_2 =:= 108; AlCase_2 =:= 109; AlCase_2 =:= 110; AlCase_2 =:= 112; AlCase_2 =:= 113; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 123; AlCase_2 =:= 124; AlCase_2 =:= 125; AlCase_2 =:= 129; AlCase_2 =:= 130; AlCase_2 =:= 131; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 155; AlCase_2 =:= 156; AlCase_2 =:= 157; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 161; AlCase_2 =:= 162; AlCase_2 =:= 164; AlCase_2 =:= 165; AlCase_2 =:= 166; AlCase_2 =:= 167; AlCase_2 =:= 168; AlCase_2 =:= 169; AlCase_2 =:= 170; AlCase_2 =:= 172; AlCase_2 =:= 173; AlCase_2 =:= 174; AlCase_2 =:= 175; AlCase_2 =:= 176; AlCase_2 =:= 179; AlCase_2 =:= 180; AlCase_2 =:= 181; AlCase_2 =:= 184; AlCase_2 =:= 185; AlCase_2 =:= 192; AlCase_2 =:= 193; AlCase_2 =:= 194; AlCase_2 =:= 195; AlCase_2 =:= 198; AlCase_2 =:= 199; AlCase_2 =:= 200; AlCase_2 =:= 201; AlCase_2 =:= 202; AlCase_2 =:= 203; AlCase_2 =:= 204; AlCase_2 =:= 205; AlCase_2 =:= 206; AlCase_2 =:= 208; AlCase_2 =:= 209; AlCase_2 =:= 212; AlCase_2 =:= 213; AlCase_2 =:= 214; AlCase_2 =:= 215; AlCase_2 =:= 216; AlCase_2 =:= 217; AlCase_2 =:= 218; AlCase_2 =:= 219; AlCase_2 =:= 220; AlCase_2 =:= 221; AlCase_2 =:= 222; AlCase_2 =:= 223; AlCase_2 =:= 224; AlCase_2 =:= 225; AlCase_2 =:= 226; AlCase_2 =:= 262; AlCase_2 =:= 264; AlCase_2 =:= 265; AlCase_2 =:= 268; AlCase_2 =:= 269; AlCase_2 =:= 270; AlCase_2 =:= 273; AlCase_2 =:= 274; AlCase_2 =:= 275; AlCase_2 =:= 276 -> xa_be_x64_lv_body_ud(Rem, U, K, CallArityM, LcallP);
                 9 -> Tgt = al_car(al_cdr(Ins)),
                 case (Tgt =:= "rt_tail_guard_chk") of
-                    true -> xa_be_x64_lv_body_ud(Rem, 65535, (K bor 65536), CallArityM);
+                    true -> xa_be_x64_lv_body_ud(Rem, 65535, (K bor 65536), CallArityM, LcallP);
                     false -> case (Tgt =:= "rt_x64_wr_slow") of
-                        true -> xa_be_x64_lv_body_ud(Rem, ((U band 62463) bor 1040), (K bor 68608), CallArityM);
-                        false -> xa_be_x64_lv_body_ud(
-                            Rem,
-                            ((U band 61496) bor (49160 bor xa_be_x64_lv_call_use_mask(Tgt, CallArityM))),
-                            (K bor 69575),
-                            CallArityM
-                        )
+                        true -> xa_be_x64_lv_body_ud(Rem, ((U band 62463) bor 1040), (K bor 68608), CallArityM, LcallP);
+                        false -> case al_truthy(xa_be_x64_peep_local_lbl_p(Tgt)) of
+                            true -> xa_be_x64_lv_body_ud(Rem, 131071, K, CallArityM, LcallP);
+                            false -> xa_be_x64_lv_body_ud(
+                                Rem,
+                                ((U band 61496) bor (49160 bor xa_be_x64_lv_call_use_mask(Tgt, CallArityM))),
+                                (K bor 69575),
+                                CallArityM,
+                                LcallP
+                            )
+                        end
                     end
                 end;
-                59 -> xa_be_x64_lv_body_ud(
-                    Rem,
-                    ((U band 61496) bor (63486 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
-                    (K bor 69575),
-                    CallArityM
-                );
+                59 -> case al_truthy(LcallP) of
+                    true -> xa_be_x64_lv_body_ud(Rem, 131071, K, CallArityM, LcallP);
+                    false ->
+                        xa_be_x64_lv_body_ud(
+                            Rem,
+                            ((U band 61496) bor (63486 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
+                            (K bor 69575),
+                            CallArityM,
+                            LcallP
+                        )
+                end;
                 AlCase_3 when AlCase_3 =:= 1; AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 56; AlCase_3 =:= 77; AlCase_3 =:= 78; AlCase_3 =:= 189; AlCase_3 =:= 135; AlCase_3 =:= 139; AlCase_3 =:= 143; AlCase_3 =:= 245; AlCase_3 =:= 261 -> Db = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
                 xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor Db)) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))),
                     (K bor Db),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_4 when AlCase_4 =:= 3; AlCase_4 =:= 39; AlCase_4 =:= 136; AlCase_4 =:= 144; AlCase_4 =:= 72; AlCase_4 =:= 73 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_5 when AlCase_5 =:= 4; AlCase_5 =:= 15; AlCase_5 =:= 16; AlCase_5 =:= 70; AlCase_5 =:= 80; AlCase_5 =:= 84; AlCase_5 =:= 93; AlCase_5 =:= 132; AlCase_5 =:= 271; AlCase_5 =:= 272 -> Db_1 = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
-                xa_be_x64_lv_body_ud(Rem, (U band (131071 bxor Db_1)), (K bor Db_1), CallArityM);
+                xa_be_x64_lv_body_ud(Rem, (U band (131071 bxor Db_1)), (K bor Db_1), CallArityM, LcallP);
                 AlCase_6 when AlCase_6 =:= 10; AlCase_6 =:= 13 -> xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band 65535) bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))),
                     (K bor 65536),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_7 when AlCase_7 =:= 11; AlCase_7 =:= 12; AlCase_7 =:= 31; AlCase_7 =:= 32; AlCase_7 =:= 33; AlCase_7 =:= 266 -> Db_2 = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
                 case al_truthy(xa_peep_nop_p(Ins)) of
-                    true -> xa_be_x64_lv_body_ud(Rem, (U bor Db_2), K, CallArityM);
-                    false -> xa_be_x64_lv_body_ud(Rem, ((U band 65535) bor Db_2), (K bor 65536), CallArityM)
+                    true -> xa_be_x64_lv_body_ud(Rem, (U bor Db_2), K, CallArityM, LcallP);
+                    false -> xa_be_x64_lv_body_ud(Rem, ((U band 65535) bor Db_2), (K bor 65536), CallArityM, LcallP)
                 end;
-                AlCase_8 when AlCase_8 =:= 17; AlCase_8 =:= 71; AlCase_8 =:= 79; AlCase_8 =:= 92 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), K, CallArityM);
+                AlCase_8 when AlCase_8 =:= 17; AlCase_8 =:= 71; AlCase_8 =:= 79; AlCase_8 =:= 92 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), K, CallArityM, LcallP);
                 18 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (16 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 19 -> Db_3 = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
-                xa_be_x64_lv_body_ud(Rem, ((U band (131071 bxor Db_3)) bor 16), (K bor Db_3), CallArityM);
-                20 -> xa_be_x64_lv_body_ud(Rem, (U bor 16), K, CallArityM);
+                xa_be_x64_lv_body_ud(Rem, ((U band (131071 bxor Db_3)) bor 16), (K bor Db_3), CallArityM, LcallP);
+                20 -> xa_be_x64_lv_body_ud(Rem, (U bor 16), K, CallArityM, LcallP);
                 AlCase_9 when AlCase_9 =:= 22; AlCase_9 =:= 23; AlCase_9 =:= 24; AlCase_9 =:= 25; AlCase_9 =:= 26; AlCase_9 =:= 28 -> xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band 65535) bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))),
                     (K bor 65536),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 263 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_10 when AlCase_10 =:= 27; AlCase_10 =:= 163 -> D = al_car(al_cdr(Ins)),
                 S = al_nth(2, Ins),
                 case (D =:= S) of
                     true ->
                         Db_4 = (65536 bor al_wrap((1 bsl (D band 63)))),
-                        xa_be_x64_lv_body_ud(Rem, (U band (131071 bxor Db_4)), (K bor Db_4), CallArityM);
+                        xa_be_x64_lv_body_ud(Rem, (U band (131071 bxor Db_4)), (K bor Db_4), CallArityM, LcallP);
                     false ->
                         xa_be_x64_lv_body_ud(
                             Rem,
                             ((U band 65535) bor (al_wrap((1 bsl (D band 63))) bor al_wrap((1 bsl (S band 63))))),
                             (K bor 65536),
-                            CallArityM
+                            CallArityM,
+                            LcallP
                         )
                 end;
                 AlCase_11 when AlCase_11 =:= 29; AlCase_11 =:= 30 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (65536 bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
-                AlCase_12 when AlCase_12 =:= 34; AlCase_12 =:= 35; AlCase_12 =:= 36; AlCase_12 =:= 61; AlCase_12 =:= 62; AlCase_12 =:= 137; AlCase_12 =:= 183; AlCase_12 =:= 138; AlCase_12 =:= 207 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))), K, CallArityM);
+                AlCase_12 when AlCase_12 =:= 34; AlCase_12 =:= 35; AlCase_12 =:= 36; AlCase_12 =:= 61; AlCase_12 =:= 62; AlCase_12 =:= 137; AlCase_12 =:= 183; AlCase_12 =:= 138; AlCase_12 =:= 207 -> xa_be_x64_lv_body_ud(
+                    Rem,
+                    (U bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))),
+                    K,
+                    CallArityM,
+                    LcallP
+                );
                 141 -> D_1 = al_car(al_cdr(Ins)),
                 case ((is_list(Rem) andalso Rem =/= []) andalso
                     (al_car(al_car(Rem)) =:= 140) andalso
                     (al_nth(2, al_car(Rem)) =:= D_1)) of
                     true ->
                         Db_5 = al_wrap((1 bsl (D_1 band 63))),
-                        xa_be_x64_lv_body_ud(al_cdr(Rem), ((U band (131071 bxor Db_5)) bor 65536), (K bor Db_5), CallArityM);
-                    false -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (D_1 band 63)))), K, CallArityM)
+                        xa_be_x64_lv_body_ud(
+                            al_cdr(Rem),
+                            ((U band (131071 bxor Db_5)) bor 65536),
+                            (K bor Db_5),
+                            CallArityM,
+                            LcallP
+                        );
+                    false -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (D_1 band 63)))), K, CallArityM, LcallP)
                 end;
-                AlCase_13 when AlCase_13 =:= 142; AlCase_13 =:= 96; AlCase_13 =:= 98; AlCase_13 =:= 107; AlCase_13 =:= 115; AlCase_13 =:= 122; AlCase_13 =:= 128; AlCase_13 =:= 151 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))), K, CallArityM);
+                AlCase_13 when AlCase_13 =:= 142; AlCase_13 =:= 96; AlCase_13 =:= 98; AlCase_13 =:= 107; AlCase_13 =:= 115; AlCase_13 =:= 122; AlCase_13 =:= 128; AlCase_13 =:= 151 -> xa_be_x64_lv_body_ud(
+                    Rem,
+                    (U bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))),
+                    K,
+                    CallArityM,
+                    LcallP
+                );
                 37 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_14 when AlCase_14 =:= 40; AlCase_14 =:= 42; AlCase_14 =:= 44; AlCase_14 =:= 187; AlCase_14 =:= 120; AlCase_14 =:= 148; AlCase_14 =:= 246; AlCase_14 =:= 247 -> Db_6 = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
                 xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor Db_6)) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))),
                     (K bor Db_6),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_15 when AlCase_15 =:= 41; AlCase_15 =:= 43; AlCase_15 =:= 45; AlCase_15 =:= 188; AlCase_15 =:= 190; AlCase_15 =:= 248 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
-                52 -> xa_be_x64_lv_body_ud(Rem, ((U band (131071 bxor 4)) bor 1), (K bor 4), CallArityM);
-                AlCase_16 when AlCase_16 =:= 54; AlCase_16 =:= 55 -> xa_be_x64_lv_body_ud(Rem, (U bor 194), K, CallArityM);
-                AlCase_17 when AlCase_17 =:= 243; AlCase_17 =:= 244 -> xa_be_x64_lv_body_ud(Rem, (U bor 131), K, CallArityM);
+                52 -> xa_be_x64_lv_body_ud(Rem, ((U band (131071 bxor 4)) bor 1), (K bor 4), CallArityM, LcallP);
+                AlCase_16 when AlCase_16 =:= 54; AlCase_16 =:= 55 -> xa_be_x64_lv_body_ud(Rem, (U bor 194), K, CallArityM, LcallP);
+                AlCase_17 when AlCase_17 =:= 243; AlCase_17 =:= 244 -> xa_be_x64_lv_body_ud(Rem, (U bor 131), K, CallArityM, LcallP);
                 AlCase_18 when AlCase_18 =:= 57; AlCase_18 =:= 58; AlCase_18 =:= 67 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (2 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_19 when AlCase_19 =:= 63; AlCase_19 =:= 64 -> xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor 5)) bor (1 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     (K bor 5),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 AlCase_20 when AlCase_20 =:= 65; AlCase_20 =:= 66; AlCase_20 =:= 238 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (5 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
-                68 -> xa_be_x64_lv_body_ud(Rem, (U band (131071 bxor 5)), (K bor 5), CallArityM);
+                68 -> xa_be_x64_lv_body_ud(Rem, (U band (131071 bxor 5)), (K bor 5), CallArityM, LcallP);
                 69 -> Db_7 = (65536 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))),
                 xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor Db_7)) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))),
                     (K bor Db_7),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 74 -> xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band 65535) bor (1 bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))))),
                     (K bor 65536),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 76 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (65536 bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 140 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (65536 bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 145 -> Db_8 = al_wrap((1 bsl (al_nth(2, Ins) band 63))),
                 xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor Db_8)) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))),
                     (K bor Db_8),
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
-                91 -> xa_be_x64_lv_body_ud(Rem, (U band 65535), (K bor 65536), CallArityM);
-                AlCase_21 when AlCase_21 =:= 81; AlCase_21 =:= 95; AlCase_21 =:= 97; AlCase_21 =:= 106; AlCase_21 =:= 111; AlCase_21 =:= 114; AlCase_21 =:= 121; AlCase_21 =:= 126; AlCase_21 =:= 127; AlCase_21 =:= 134; AlCase_21 =:= 171 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), K, CallArityM);
+                91 -> xa_be_x64_lv_body_ud(Rem, (U band 65535), (K bor 65536), CallArityM, LcallP);
+                AlCase_21 when AlCase_21 =:= 81; AlCase_21 =:= 95; AlCase_21 =:= 97; AlCase_21 =:= 106; AlCase_21 =:= 111; AlCase_21 =:= 114; AlCase_21 =:= 121; AlCase_21 =:= 126; AlCase_21 =:= 127; AlCase_21 =:= 134; AlCase_21 =:= 171 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), K, CallArityM, LcallP);
                 AlCase_22 when AlCase_22 =:= 196; AlCase_22 =:= 197; AlCase_22 =:= 210 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
                 211 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))),
                     K,
-                    CallArityM
+                    CallArityM,
+                    LcallP
                 );
-                _ -> xa_be_x64_lv_body_ud(Rem, 131071, K, CallArityM)
+                _ -> xa_be_x64_lv_body_ud(Rem, 131071, K, CallArityM, LcallP)
             end
     end.
 
@@ -515,8 +601,8 @@ xa_be_x64_lv_split(Xs, RefM, ColdFirst, Bid, CurLbls, CurRev, CurJcc, MvP, BlksA
 %% Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 %% The segments are consumed backwards, in the same order as the original instruction transfers.
 % local
-xa_be_x64_lv_jcc_segments(RevBody, LblToBid, CallArityM, Acc) ->
-    Uk = xa_be_x64_lv_body_ud(RevBody, 0, 0, CallArityM),
+xa_be_x64_lv_jcc_segments(RevBody, LblToBid, CallArityM, LcallP, Acc) ->
+    Uk = xa_be_x64_lv_body_ud(RevBody, 0, 0, CallArityM, LcallP),
     case (not (is_list(Uk) andalso Uk =/= [])) of
         true -> al_cons(Uk, lists:reverse(Acc));
         false ->
@@ -535,6 +621,7 @@ xa_be_x64_lv_jcc_segments(RevBody, LblToBid, CallArityM, Acc) ->
                 al_cdr(Rest),
                 LblToBid,
                 CallArityM,
+                LcallP,
                 al_cons(al_cons(al_car(Uk), Edge), Acc)
             )
     end.
@@ -544,10 +631,11 @@ xa_be_x64_lv_jcc_segments(RevBody, LblToBid, CallArityM, Acc) ->
 xa_be_x64_lv_prep_jcc(RevInsts, LblToBid, CallArityM, RetMask) ->
     Ins = al_car(RevInsts),
     Op = al_car(Ins),
+    LcallP = (RetMask =:= 131071),
     case Op of
         AlCase_1 when AlCase_1 =:= 7; AlCase_1 =:= 8 -> Tgt = al_car(al_cdr(Ins)),
         Bid = maps:get(Tgt, LblToBid, nil),
-        Segs = xa_be_x64_lv_jcc_segments(al_cdr(RevInsts), LblToBid, CallArityM, nil),
+        Segs = xa_be_x64_lv_jcc_segments(al_cdr(RevInsts), LblToBid, CallArityM, LcallP, nil),
         case (Bid =:= nil orelse Bid =:= []) of
             true ->
                 [
@@ -558,7 +646,7 @@ xa_be_x64_lv_prep_jcc(RevInsts, LblToBid, CallArityM, RetMask) ->
                 ];
             false -> [al_car(Segs), 2, Bid, al_cdr(Segs)]
         end;
-        AlCase_2 when AlCase_2 =:= 21; AlCase_2 =:= 60 -> Segs_1 = xa_be_x64_lv_jcc_segments(al_cdr(RevInsts), LblToBid, CallArityM, nil),
+        AlCase_2 when AlCase_2 =:= 21; AlCase_2 =:= 60 -> Segs_1 = xa_be_x64_lv_jcc_segments(al_cdr(RevInsts), LblToBid, CallArityM, LcallP, nil),
         [
             al_car(Segs_1),
             3,
@@ -568,7 +656,7 @@ xa_be_x64_lv_prep_jcc(RevInsts, LblToBid, CallArityM, RetMask) ->
             end,
             al_cdr(Segs_1)
         ];
-        _ -> Segs_2 = xa_be_x64_lv_jcc_segments(RevInsts, LblToBid, CallArityM, nil),
+        _ -> Segs_2 = xa_be_x64_lv_jcc_segments(RevInsts, LblToBid, CallArityM, LcallP, nil),
         [al_car(Segs_2), 0, 0, al_cdr(Segs_2)]
     end.
 
@@ -581,6 +669,7 @@ xa_be_x64_lv_prep_blks(BlksList, LblToBid, CallArityM, RetMask, Acc) ->
             RevInsts = al_at(B, 2),
             FtP = al_at(B, 3),
             HasJcc = al_at(B, 4),
+            LcallP = (RetMask =:= 131071),
             case al_truthy(HasJcc) of
                 true ->
                     Summary = xa_be_x64_lv_prep_jcc(RevInsts, LblToBid, CallArityM, RetMask),
@@ -604,7 +693,7 @@ xa_be_x64_lv_prep_blks(BlksList, LblToBid, CallArityM, RetMask, Acc) ->
                     case ((Lop =:= 7) orelse (Lop =:= 8)) of
                         true -> Tgt = al_nth(1, LastIns),
                         Tbid = maps:get(Tgt, LblToBid, nil),
-                        Uk_1 = xa_be_x64_lv_body_ud(al_cdr(RevInsts), 0, 0, CallArityM),
+                        Uk_1 = xa_be_x64_lv_body_ud(al_cdr(RevInsts), 0, 0, CallArityM, LcallP),
                         case (not (Tbid =:= nil orelse Tbid =:= [])) of
                             true ->
                                 xa_be_x64_lv_prep_blks(
@@ -633,7 +722,7 @@ xa_be_x64_lv_prep_blks(BlksList, LblToBid, CallArityM, RetMask, Acc) ->
                                 )
                         end;
                         false -> case (Lop =:= 21) of
-                            true -> Uk_2 = xa_be_x64_lv_body_ud(al_cdr(RevInsts), 0, 0, CallArityM),
+                            true -> Uk_2 = xa_be_x64_lv_body_ud(al_cdr(RevInsts), 0, 0, CallArityM, LcallP),
                             xa_be_x64_lv_prep_blks(
                                 al_cdr(BlksList),
                                 LblToBid,
@@ -642,7 +731,7 @@ xa_be_x64_lv_prep_blks(BlksList, LblToBid, CallArityM, RetMask, Acc) ->
                                 al_cons(al_vec([al_at(B, 0), al_at(B, 1), RevInsts, nil, (Uk_2 band 131071), (Uk_2 bsr 17), 3, RetMask]), Acc)
                             );
                             false -> case (Lop =:= 60) of
-                                true -> Uk_3 = xa_be_x64_lv_body_ud(al_cdr(RevInsts), 0, 0, CallArityM),
+                                true -> Uk_3 = xa_be_x64_lv_body_ud(al_cdr(RevInsts), 0, 0, CallArityM, LcallP),
                                 xa_be_x64_lv_prep_blks(
                                     al_cdr(BlksList),
                                     LblToBid,
@@ -650,7 +739,7 @@ xa_be_x64_lv_prep_blks(BlksList, LblToBid, CallArityM, RetMask, Acc) ->
                                     RetMask,
                                     al_cons(al_vec([al_at(B, 0), al_at(B, 1), RevInsts, nil, (Uk_3 band 131071), (Uk_3 bsr 17), 3, 65535]), Acc)
                                 );
-                                false -> Uk_4 = xa_be_x64_lv_body_ud(RevInsts, 0, 0, CallArityM),
+                                false -> Uk_4 = xa_be_x64_lv_body_ud(RevInsts, 0, 0, CallArityM, LcallP),
                                 xa_be_x64_lv_prep_blks(
                                     al_cdr(BlksList),
                                     LblToBid,
@@ -2786,9 +2875,12 @@ xa_be_x64_liveness_opt_r3(IrList, RefM, ColdFirst, CallArityM, SafeSlotMin, MvRe
             Sp = xa_be_x64_lv_split(Ir0, Ref0, ColdFirst, 0, nil, nil, nil, MvRetP, nil, #{}),
             BlksRaw = al_nth(0, Sp),
             LblToBid = al_nth(1, Sp),
-            RetMask = case al_truthy(al_nth(2, Sp)) of
-                true -> 61759;
-                false -> 61497
+            RetMask = case al_truthy(xa_be_x64_lv_has_lcall_p(Ir0, nil, nil)) of
+                true -> 131071;
+                false -> case al_truthy(al_nth(2, Sp)) of
+                    true -> 61759;
+                    false -> 61497
+                end
             end,
             case (BlksRaw =:= nil orelse BlksRaw =:= []) of
                 true -> Ir0;
@@ -6814,9 +6906,12 @@ xa_be_x64_avx2_vec_wrap(Pair, AirFn, Fr) ->
             Sp = xa_be_x64_lv_split(Ir, RefM, nil, 0, nil, nil, nil, MvRetP, nil, #{}),
             BlksRaw = al_nth(0, Sp),
             LblToBid = al_nth(1, Sp),
-            RetMask = case al_truthy(al_nth(2, Sp)) of
-                true -> 61759;
-                false -> 61497
+            RetMask = case al_truthy(xa_be_x64_lv_has_lcall_p(Ir, nil, nil)) of
+                true -> 131071;
+                false -> case al_truthy(al_nth(2, Sp)) of
+                    true -> 61759;
+                    false -> 61497
+                end
             end,
             case (BlksRaw =:= nil orelse BlksRaw =:= []) of
                 true -> Pair;

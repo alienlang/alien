@@ -474,11 +474,17 @@ pub fn xa_gtrec_unify_rm(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val 
             }
         } else if (pairp(dv) && (head(dv) == "uv")) {
             let ct = xa_gtrec_common_type(fs, subst, sym("none"));
-            xa_gtyp_unify_loop_n(
-                cons(cons("sym", dk), rem),
-                xa_avl_put(xa_gtyp_uv_key(nth(1, dv)), (if al_eq(ct, sym("none")) { None } else { ct }), subst),
-                n
-            )
+            if ((!(al_eq(ct, sym("none")))) &&
+                (!ct.is_none()) &&
+                al_truthy(&(xa_gtyp_occurs_p(nth(1, dv), vec![ct], subst)))) {
+                cons(None, subst)
+            } else {
+                xa_gtyp_unify_loop_n(
+                    cons(cons("sym", dk), rem),
+                    xa_avl_put(xa_gtyp_uv_key(nth(1, dv)), (if al_eq(ct, sym("none")) { None } else { ct }), subst),
+                    n
+                )
+            }
         } else {
             xa_gtyp_unify_loop_n(cons(cons("sym", dk), xa_gtrec_push_to_one(fs, dv, rem)), subst, n)
         }

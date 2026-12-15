@@ -301,6 +301,7 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
                 rtName == "rt_b_fx_sub" ||
                 rtName == "rt_b_member" ||
                 rtName == "rt_b_num_eq" ||
+                rtName == "rt_b_str_eq" ||
                 rtName == "rt_rem_slot") {
                 return 2
             } else if rtName == "rt_call_clo" {

@@ -915,27 +915,16 @@ pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
         } else {
             xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn_))
         };
-        let bs1 = (if sm_bs.is_none() { blocks } else { sm_bs });
         let fn1 = if sm_bs.is_none() {
             fn_
         } else {
-            xa_air_mk_fn(
-                xa_air_fn_name(fn_),
-                xa_air_fn_params(fn_),
-                xa_air_fn_rets(fn_),
-                xa_air_fn_effects(fn_),
-                xa_air_fn_caps(fn_),
-                bs1,
-                xa_air_fn_valtbl(fn_),
-                xa_air_fn_valord(fn_),
-                xa_air_fn_blkidx(fn_),
-                xa_air_fn_attrs(fn_)
-            )
+            xa_air_opt_rebuild_fn_bi(fn_, sm_bs, xa_air_fn_blkidx(fn_))
         };
+        let bs1 = xa_air_fn_blocks(fn1);
         let fx_in1 = if (sm_bs.is_none() || (!((mask & 3) == 3))) {
             fx_in
         } else {
-            xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn_))
+            xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn1))
         };
         let tm = if (!((mask & 3) == 3)) {
             HashMap::new()
@@ -947,22 +936,23 @@ pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
             }
         };
         let tb = (if (tm.len() == 0) { None } else { xa_air_l_r1w_blks(bs1, 0, nb, tm, None, None) });
-        let nbs = (if tb.is_none() { sm_bs } else { tb });
-        if nbs.is_none() {
-            fn_
-        } else {
+        if (!tb.is_none()) {
             xa_air_mk_fn(
-                xa_air_fn_name(fn_),
-                xa_air_fn_params(fn_),
-                xa_air_fn_rets(fn_),
-                xa_air_fn_effects(fn_),
-                xa_air_fn_caps(fn_),
-                nbs,
-                xa_air_fn_valtbl(fn_),
-                xa_air_fn_valord(fn_),
-                xa_air_fn_blkidx(fn_),
-                xa_air_fn_attrs(fn_)
+                xa_air_fn_name(fn1),
+                xa_air_fn_params(fn1),
+                xa_air_fn_rets(fn1),
+                xa_air_fn_effects(fn1),
+                xa_air_fn_caps(fn1),
+                tb,
+                xa_air_fn_valtbl(fn1),
+                xa_air_fn_valord(fn1),
+                xa_air_fn_blkidx(fn1),
+                xa_air_fn_attrs(fn1)
             )
+        } else if (!sm_bs.is_none()) {
+            fn1
+        } else {
+            fn_
         }
     }
 }

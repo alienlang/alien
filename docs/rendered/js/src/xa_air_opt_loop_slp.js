@@ -3858,7 +3858,7 @@ function xaAirOptLvW4EtyP(ety, gs) {
   } else if (al_equal(ety, "f32")) {
     return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.mul", "v.fma"], new Map());
   } else if (al_equal(ety, "i32")) {
-    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"], new Map());
+    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"], new Map());
   } else if (al_equal(ety, "i8")) {
     return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.xor", "v.or"], new Map());
   } else {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 84 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 86 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -1138,7 +1138,8 @@ xav_a64_pos_r703_cases() ->
                 ]
             )
         ],
-        ["a64-csp-pos-andbm-gap-raw-spill", nil, xav_a64_csp_andbm_gap_dump("xfn_abgap_p1", nil)]
+        ["a64-csp-pos-andbm-gap-raw-spill", nil, xav_a64_csp_andbm_gap_dump("xfn_abgap_p1", nil)],
+        ["a64-csp-pos-nhr-char-code-at", nil, xav_a64_csp_nhr_call_dump("xfn_nhr_ok", "rt_b_char_code_at")]
     ].
 
 %% Build a `csp-v1` dump testing `and-bm r src 0 2` separated from `cbnz r` by unrelated instructions (`clob-src-p` nil)
@@ -2418,514 +2419,720 @@ xav_a64_neg_l2_cases() ->
 % local
 % -spec xav_a64_neg_x27_pin_cases() -> list().
 xav_a64_neg_x27_pin_cases() ->
+    (xav_a64_neg_nhr_excl_cases() ++ [
     [
+        "a64-neg-x27-cmp-r-signed-gt",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_c04",
+            0,
+            [
+                [lbl, "xfn_x27_c04"],
+                [movz, 16, 64, 0],
+                ['cmp-r', 0, 16],
+                [bcond, "gt", ".Ls"],
+                ['and-bm', 0, 0, 61, 60],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_c04@8: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-cmp-r-1g-hi",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h02",
+            0,
+            [
+                [lbl, "xfn_x27_h02"],
+                [movz, 16, 16384, 1],
+                ['cmp-r', 0, 16],
+                [bcond, "hi", ".Ls"],
+                ['and-bm', 0, 0, 61, 60],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h02@8: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-cmp-r-flag-collision",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_c02",
+            0,
+            [
+                [lbl, "xfn_x27_c02"],
+                [movz, 16, 4, 0],
+                [movk, 16, 32768, 1],
+                ['cmp-r', 0, 16],
+                [bcond, "hi", ".Ls"],
+                ['and-bm', 0, 0, 61, 60],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_c02@9: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-const-unaligned-add-r",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h04",
+            0,
+            [
+                [lbl, "xfn_x27_h04"],
+                [movz, 1, 12, 0],
+                ['add-r', 16, 27, 1],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h04@5: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-chain-unaligned-step",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h10",
+            0,
+            [
+                [lbl, "xfn_x27_h10"],
+                ['add-i', 16, 27, 8],
+                ['add-i', 17, 16, 7],
+                ['cmp-r', 17, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 17],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h10@5: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-aligned-plus-add-i4",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h12",
+            0,
+            [
+                [lbl, "xfn_x27_h12"],
+                [movz, 16, 64, 0],
+                ['and-bm', 0, 0, 61, 60],
+                ['add-i', 0, 0, 4],
+                ['cmp-r', 0, 16],
+                [bcond, "hi", ".Ls"],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h12@9: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-ubfm-lsl2",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h14",
+            0,
+            [
+                [lbl, "xfn_x27_h14"],
+                [movz, 16, 64, 0],
+                ['cmp-r', 0, 16],
+                [bcond, "hi", ".Ls"],
+                [ubfm, 0, 0, 62, 61],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h14@8: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-movrr-unaligned",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h15",
+            0,
+            [
+                [lbl, "xfn_x27_h15"],
+                ['add-i', 17, 27, 8],
+                ['mov-rr', 1, 0],
+                [movz, 16, 64, 0],
+                ['cmp-r', 1, 16],
+                [bcond, "hi", ".Ls"],
+                ['add-r', 16, 27, 1],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h15@9: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-andbm-lowmask",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h16",
+            0,
+            [
+                [lbl, "xfn_x27_h16"],
+                ['add-i', 17, 27, 8],
+                ['and-bm', 0, 0, 0, 5],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h16@6: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-aligned-then-ldrb",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h17",
+            0,
+            [
+                [lbl, "xfn_x27_h17"],
+                ['add-i', 17, 27, 8],
+                ['and-bm', 0, 0, 61, 60],
+                ['ldr-b', 0, 1, 0],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h17@7: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-merge-nonempty-align",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h18",
+            0,
+            [
+                [lbl, "xfn_x27_h18"],
+                ['add-i', 17, 27, 8],
+                ['and-bm', 1, 1, 61, 60],
+                [movz, 16, 64, 0],
+                ['cmp-r', 0, 16],
+                [bcond, "hi", ".Ls"],
+                [cbz, 2, ".Lj"],
+                ['and-bm', 0, 0, 61, 60],
+                [lbl, ".Lj"],
+                ['add-r', 16, 27, 0],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h18@12: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-merge-left-delta",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h19",
+            0,
+            [
+                [lbl, "xfn_x27_h19"],
+                [cbz, 2, ".La"],
+                ['add-i', 16, 27, 8],
+                [b, ".Lj"],
+                [lbl, ".La"],
+                ['add-i', 17, 27, 8],
+                ['sub-i', 16, 27, 64],
+                [lbl, ".Lj"],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h19@10: corrupted heap pointer x27"
+    ],
+    [
+        "a64-neg-x27-merge-right-delta",
+        nil,
+        xav_a64_csp_t_dump(
+            "xfn_x27_h19b",
+            0,
+            [
+                [lbl, "xfn_x27_h19b"],
+                [cbz, 2, ".La"],
+                ['add-i', 17, 27, 8],
+                ['sub-i', 16, 27, 64],
+                [b, ".Lj"],
+                [lbl, ".La"],
+                ['add-i', 16, 27, 8],
+                [lbl, ".Lj"],
+                ['cmp-r', 16, 26],
+                [bcond, "hi", ".Ls"],
+                ['mov-rr', 27, 16],
+                [movz, 0, 0, 0],
+                [ret],
+                [lbl, ".Ls"],
+                [movz, 0, 0, 0],
+                [ret]
+            ]
+        ),
+        "xfn_x27_h19b@10: corrupted heap pointer x27"
+    ],
+    [
+        "t2-neg-a64-raw-mv-xzr216-with-call",
+        nil,
         [
-            "a64-neg-x27-cmp-r-signed-gt",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_c04",
-                0,
-                [
-                    [lbl, "xfn_x27_c04"],
-                    [movz, 16, 64, 0],
-                    ['cmp-r', 0, 16],
-                    [bcond, "gt", ".Ls"],
-                    ['and-bm', 0, 0, 61, 60],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_c04@8: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-cmp-r-1g-hi",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h02",
-                0,
-                [
-                    [lbl, "xfn_x27_h02"],
-                    [movz, 16, 16384, 1],
-                    ['cmp-r', 0, 16],
-                    [bcond, "hi", ".Ls"],
-                    ['and-bm', 0, 0, 61, 60],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h02@8: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-cmp-r-flag-collision",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_c02",
-                0,
-                [
-                    [lbl, "xfn_x27_c02"],
-                    [movz, 16, 4, 0],
-                    [movk, 16, 32768, 1],
-                    ['cmp-r', 0, 16],
-                    [bcond, "hi", ".Ls"],
-                    ['and-bm', 0, 0, 61, 60],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_c02@9: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-const-unaligned-add-r",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h04",
-                0,
-                [
-                    [lbl, "xfn_x27_h04"],
-                    [movz, 1, 12, 0],
-                    ['add-r', 16, 27, 1],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h04@5: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-chain-unaligned-step",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h10",
-                0,
-                [
-                    [lbl, "xfn_x27_h10"],
-                    ['add-i', 16, 27, 8],
-                    ['add-i', 17, 16, 7],
-                    ['cmp-r', 17, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 17],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h10@5: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-aligned-plus-add-i4",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h12",
-                0,
-                [
-                    [lbl, "xfn_x27_h12"],
-                    [movz, 16, 64, 0],
-                    ['and-bm', 0, 0, 61, 60],
-                    ['add-i', 0, 0, 4],
-                    ['cmp-r', 0, 16],
-                    [bcond, "hi", ".Ls"],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h12@9: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-ubfm-lsl2",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h14",
-                0,
-                [
-                    [lbl, "xfn_x27_h14"],
-                    [movz, 16, 64, 0],
-                    ['cmp-r', 0, 16],
-                    [bcond, "hi", ".Ls"],
-                    [ubfm, 0, 0, 62, 61],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h14@8: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-movrr-unaligned",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h15",
-                0,
-                [
-                    [lbl, "xfn_x27_h15"],
-                    ['add-i', 17, 27, 8],
-                    ['mov-rr', 1, 0],
-                    [movz, 16, 64, 0],
-                    ['cmp-r', 1, 16],
-                    [bcond, "hi", ".Ls"],
-                    ['add-r', 16, 27, 1],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h15@9: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-andbm-lowmask",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h16",
-                0,
-                [
-                    [lbl, "xfn_x27_h16"],
-                    ['add-i', 17, 27, 8],
-                    ['and-bm', 0, 0, 0, 5],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h16@6: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-aligned-then-ldrb",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h17",
-                0,
-                [
-                    [lbl, "xfn_x27_h17"],
-                    ['add-i', 17, 27, 8],
-                    ['and-bm', 0, 0, 61, 60],
-                    ['ldr-b', 0, 1, 0],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h17@7: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-merge-nonempty-align",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h18",
-                0,
-                [
-                    [lbl, "xfn_x27_h18"],
-                    ['add-i', 17, 27, 8],
-                    ['and-bm', 1, 1, 61, 60],
-                    [movz, 16, 64, 0],
-                    ['cmp-r', 0, 16],
-                    [bcond, "hi", ".Ls"],
-                    [cbz, 2, ".Lj"],
-                    ['and-bm', 0, 0, 61, 60],
-                    [lbl, ".Lj"],
-                    ['add-r', 16, 27, 0],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h18@12: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-merge-left-delta",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h19",
-                0,
-                [
-                    [lbl, "xfn_x27_h19"],
-                    [cbz, 2, ".La"],
-                    ['add-i', 16, 27, 8],
-                    [b, ".Lj"],
-                    [lbl, ".La"],
-                    ['add-i', 17, 27, 8],
-                    ['sub-i', 16, 27, 64],
-                    [lbl, ".Lj"],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h19@10: corrupted heap pointer x27"
-        ],
-        [
-            "a64-neg-x27-merge-right-delta",
-            nil,
-            xav_a64_csp_t_dump(
-                "xfn_x27_h19b",
-                0,
-                [
-                    [lbl, "xfn_x27_h19b"],
-                    [cbz, 2, ".La"],
-                    ['add-i', 17, 27, 8],
-                    ['sub-i', 16, 27, 64],
-                    [b, ".Lj"],
-                    [lbl, ".La"],
-                    ['add-i', 16, 27, 8],
-                    [lbl, ".Lj"],
-                    ['cmp-r', 16, 26],
-                    [bcond, "hi", ".Ls"],
-                    ['mov-rr', 27, 16],
-                    [movz, 0, 0, 0],
-                    [ret],
-                    [lbl, ".Ls"],
-                    [movz, 0, 0, 0],
-                    [ret]
-                ]
-            ),
-            "xfn_x27_h19b@10: corrupted heap pointer x27"
-        ],
-        [
-            "t2-neg-a64-raw-mv-xzr216-with-call",
+            'xa-air-a64-mir-dump-v2',
+            "a64-t2",
             nil,
             [
-                'xa-air-a64-mir-dump-v2',
-                "a64-t2",
-                nil,
+                'air-module',
+                "m",
                 [
-                    'air-module',
-                    "m",
-                    [
-                        func,
-                        "f_rmv2",
-                        [[x, val], [y, val]],
-                        '->',
-                        [val, val],
-                        [attrs, [conv, 'raw-mv']],
-                        [block, entry, [[x, val], [y, val]], [ret, x, y]]
-                    ]
-                ],
+                    func,
+                    "f_rmv2",
+                    [[x, val], [y, val]],
+                    '->',
+                    [val, val],
+                    [attrs, [conv, 'raw-mv']],
+                    [block, entry, [[x, val], [y, val]], [ret, x, y]]
+                ]
+            ],
+            [
                 [
+                    "xfn_f_rmv2",
+                    0,
+                    16,
+                    nil,
                     [
-                        "xfn_f_rmv2",
-                        0,
-                        16,
-                        nil,
+                        [lbl, "xfn_f_rmv2"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['sub-i', 31, 31, 16],
+                        ['stur-x', 31, 28, 216],
+                        [movz, 0, 16, 0],
+                        [bl, "rt_alloc"],
+                        [movz, 0, 7, 0],
+                        [movz, 1, 7, 0],
+                        ['add-i', 31, 31, 16],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ],
+                    nil,
+                    [
+                        ev,
+                        1,
                         [
-                            [lbl, "xfn_f_rmv2"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['sub-i', 31, 31, 16],
-                            ['stur-x', 31, 28, 216],
-                            [movz, 0, 16, 0],
-                            [bl, "rt_alloc"],
-                            [movz, 0, 7, 0],
-                            [movz, 1, 7, 0],
-                            ['add-i', 31, 31, 16],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
+                            'csp-v1',
+                            0,
+                            -1,
+                            [imap, [fn, "f_rmv2"], [0, 0, main, 1, 12]],
+                            [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
+                            [use],
+                            [calls, [6, [rt, alloc], 1]]
                         ],
-                        nil,
+                        ['air-fn', "f_rmv2"],
                         [
-                            ev,
-                            1,
-                            [
-                                'csp-v1',
-                                0,
-                                -1,
-                                [imap, [fn, "f_rmv2"], [0, 0, main, 1, 12]],
-                                [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
-                                [use],
-                                [calls, [6, [rt, alloc], 1]]
-                            ],
-                            ['air-fn', "f_rmv2"],
-                            [
-                                'tier2-v1',
-                                [sig, [params, val, val], [rets, val, val], ['raw-mv']],
-                                [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
-                                0,
-                                0,
-                                ['entry-copy', 0, 0],
-                                [calls]
-                            ]
+                            'tier2-v1',
+                            [sig, [params, val, val], [rets, val, val], ['raw-mv']],
+                            [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                            0,
+                            0,
+                            ['entry-copy', 0, 0],
+                            [calls]
                         ]
                     ]
                 ]
-            ],
-            "xfn_f_rmv2@4: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+            ]
         ],
+        "xfn_f_rmv2@4: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+    ],
+    [
+        "t2-neg-a64-raw-mv-tc232-copy",
+        nil,
         [
-            "t2-neg-a64-raw-mv-tc232-copy",
+            'xa-air-a64-mir-dump-v2',
+            "a64-t2",
             nil,
             [
-                'xa-air-a64-mir-dump-v2',
-                "a64-t2",
-                nil,
+                'air-module',
+                "m",
                 [
-                    'air-module',
-                    "m",
-                    [
-                        func,
-                        "f_rmv3",
-                        [[x, val], [y, val]],
-                        '->',
-                        [val, val],
-                        [attrs, [conv, 'raw-mv']],
-                        [block, entry, [[x, val], [y, val]], [ret, x, y]]
-                    ]
-                ],
+                    func,
+                    "f_rmv3",
+                    [[x, val], [y, val]],
+                    '->',
+                    [val, val],
+                    [attrs, [conv, 'raw-mv']],
+                    [block, entry, [[x, val], [y, val]], [ret, x, y]]
+                ]
+            ],
+            [
                 [
+                    "xfn_f_rmv3",
+                    0,
+                    16,
+                    nil,
+                    [[lbl, "xfn_f_rmv3"], ['add-i', 5, 28, 232], ['stur-x', 31, 5, 0], [ret]],
+                    nil,
                     [
-                        "xfn_f_rmv3",
-                        0,
-                        16,
-                        nil,
-                        [[lbl, "xfn_f_rmv3"], ['add-i', 5, 28, 232], ['stur-x', 31, 5, 0], [ret]],
-                        nil,
+                        ev,
+                        1,
                         [
-                            ev,
-                            1,
-                            [
-                                'csp-v1',
-                                0,
-                                -1,
-                                [imap, [fn, "f_rmv3"], [0, 0, main, 1, 4]],
-                                [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
-                                [use],
-                                [calls]
-                            ],
-                            ['air-fn', "f_rmv3"],
-                            [
-                                'tier2-v1',
-                                [sig, [params, val, val], [rets, val, val], ['raw-mv']],
-                                [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
-                                0,
-                                0,
-                                ['entry-copy', 0, 0],
-                                [calls]
-                            ]
+                            'csp-v1',
+                            0,
+                            -1,
+                            [imap, [fn, "f_rmv3"], [0, 0, main, 1, 4]],
+                            [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
+                            [use],
+                            [calls]
+                        ],
+                        ['air-fn', "f_rmv3"],
+                        [
+                            'tier2-v1',
+                            [sig, [params, val, val], [rets, val, val], ['raw-mv']],
+                            [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                            0,
+                            0,
+                            ['entry-copy', 0, 0],
+                            [calls]
                         ]
                     ]
                 ]
-            ],
-            "xfn_f_rmv3@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 232]"
+            ]
         ],
+        "xfn_f_rmv3@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 232]"
+    ],
+    [
+        "t2-neg-a64-raw-mv-tc240-strx-copy",
+        nil,
         [
-            "t2-neg-a64-raw-mv-tc240-strx-copy",
+            'xa-air-a64-mir-dump-v2',
+            "a64-t2",
             nil,
             [
-                'xa-air-a64-mir-dump-v2',
-                "a64-t2",
-                nil,
+                'air-module',
+                "m",
                 [
-                    'air-module',
-                    "m",
-                    [
-                        func,
-                        "f_rmv4",
-                        [[x, val], [y, val]],
-                        '->',
-                        [val, val],
-                        [attrs, [conv, 'raw-mv']],
-                        [block, entry, [[x, val], [y, val]], [ret, x, y]]
-                    ]
-                ],
+                    func,
+                    "f_rmv4",
+                    [[x, val], [y, val]],
+                    '->',
+                    [val, val],
+                    [attrs, [conv, 'raw-mv']],
+                    [block, entry, [[x, val], [y, val]], [ret, x, y]]
+                ]
+            ],
+            [
                 [
+                    "xfn_f_rmv4",
+                    0,
+                    16,
+                    nil,
+                    [[lbl, "xfn_f_rmv4"], ['add-i', 5, 28, 8], ['str-x', 0, 5, 240], [ret]],
+                    nil,
                     [
-                        "xfn_f_rmv4",
-                        0,
-                        16,
-                        nil,
-                        [[lbl, "xfn_f_rmv4"], ['add-i', 5, 28, 8], ['str-x', 0, 5, 240], [ret]],
-                        nil,
+                        ev,
+                        1,
                         [
-                            ev,
-                            1,
-                            [
-                                'csp-v1',
-                                0,
-                                -1,
-                                [imap, [fn, "f_rmv4"], [0, 0, main, 1, 4]],
-                                [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
-                                [use],
-                                [calls]
-                            ],
-                            ['air-fn', "f_rmv4"],
-                            [
-                                'tier2-v1',
-                                [sig, [params, val, val], [rets, val, val], ['raw-mv']],
-                                [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
-                                0,
-                                0,
-                                ['entry-copy', 0, 0],
-                                [calls]
-                            ]
+                            'csp-v1',
+                            0,
+                            -1,
+                            [imap, [fn, "f_rmv4"], [0, 0, main, 1, 4]],
+                            [def, ["x", [[main, -2, 0]], "x0"], ["y", [[main, -2, 0]], "x1"]],
+                            [use],
+                            [calls]
+                        ],
+                        ['air-fn', "f_rmv4"],
+                        [
+                            'tier2-v1',
+                            [sig, [params, val, val], [rets, val, val], ['raw-mv']],
+                            [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                            0,
+                            0,
+                            ['entry-copy', 0, 0],
+                            [calls]
                         ]
                     ]
                 ]
+            ]
+        ],
+        "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"
+    ]
+]).
+
+%% Build a 2-fn AIR-bound `-v2` dump where callee invokes `(call.rt (sym RT) a b)` and caller claims `sp=0` (NHR demotion).
+% local
+% -spec xav_a64_csp_nhr_call_dump(string(), string()) -> list().
+xav_a64_csp_nhr_call_dump(Fname, RtNm) ->
+    Cnm = (Fname ++ "_cal"),
+    Cins = [
+        [lbl, Cnm],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        ['stur-x', 31, 29, -8],
+        [bl, RtNm],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    Mins = [
+        [lbl, Fname],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        ['stur-x', 31, 29, -8],
+        [bl, Cnm],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-nhr",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Cnm),
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[a, val], [b, val]],
+                    ['=', [r, val], ['call.rt', [sym, al_sym(RtNm)], a, b]],
+                    [ret, r]
+                ]
             ],
-            "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"
+            [
+                func,
+                al_sym(Fname),
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                [block, entry, [[a, val], [b, val]], ['=', [r, val], [call, [sym, al_sym(Cnm)], a, b]], [ret, r]]
+            ]
+        ],
+        [
+            [
+                Cnm,
+                0,
+                48,
+                nil,
+                Cins,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        0,
+                        -1,
+                        [imap, [fn, Cnm], [0, 0, main, 5, 6], [0, 1, main, 6, 9]],
+                        [def, ["a", [[main, -2, 0]], "x0"], ["b", [[main, -2, 0]], "x1"], ["r", [[main, 5, 0]], "x0"]],
+                        [use],
+                        [calls, [5, [air, 0, 0, main], 0]]
+                    ],
+                    ['air-fn', Cnm],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ],
+            [
+                Fname,
+                0,
+                48,
+                nil,
+                Mins,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        0,
+                        -1,
+                        [imap, [fn, Fname], [0, 0, main, 5, 6], [0, 1, main, 6, 9]],
+                        [def, ["a", [[main, -2, 0]], "x0"], ["b", [[main, -2, 0]], "x1"], ["r", [[main, 5, 0]], "x0"]],
+                        [use],
+                        [calls, [5, [air, 0, 0, main], 0]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Negative AArch64 NHR exclusion fixtures (`rt_w1d_has_nan_mmap`-reaching helpers reading `x27`) and `rt_b_bytes_byte` non-fixnum.
+% local
+% -spec xav_a64_neg_nhr_excl_cases() -> list().
+xav_a64_neg_nhr_excl_cases() ->
+    SpMsg = "recorded safepoint bit 0 differs from the recomputed 1",
+    [
+        ["a64-csp-neg-nhr-rt-b-equal", nil, xav_a64_csp_nhr_call_dump("xfn_nhr_n1", "rt_b_equal"), SpMsg],
+        [
+            "a64-csp-neg-nhr-rt-equal-bool",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n2", "rt_equal_bool"),
+            SpMsg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-get",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n3", "rt_b_map_get"),
+            SpMsg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-has",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n4", "rt_b_map_has"),
+            SpMsg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-get-raw",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n5", "rt_b_map_get_raw"),
+            SpMsg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-has-raw",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n6", "rt_b_map_has_raw"),
+            SpMsg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-get-sym-raw",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n7", "rt_b_map_get_sym_raw"),
+            SpMsg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-has-sym-raw",
+            nil,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n8", "rt_b_map_has_sym_raw"),
+            SpMsg
+        ],
+        [
+            "a64-r14-neg-bytes-byte-not-fixnum",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_bbyte_n1",
+                2,
+                [
+                    [lbl, "xfn_bbyte_n1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 0, 400, 0],
+                    [bl, "rt_b_bytes_byte"],
+                    ['add-i', 0, 0, 8],
+                    ['stur-x', 0, 29, -24],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons"
         ]
     ].
 

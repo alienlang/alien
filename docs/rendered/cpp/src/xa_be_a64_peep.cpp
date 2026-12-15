@@ -723,7 +723,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
-/// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+/// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` (including `rt_w1d_has_nan_mmap`-reaching
+/// equality and map lookups) or touch GC metadata.
 [[nodiscard]] AlVal xa_be_a64_rt_nhr_p(auto callee) {
   return al_and(
     al_is_str(callee),
@@ -741,6 +742,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             (!(al_equal(callee, "rt_w1d_vec_writable"))) &&
             (!(al_equal(callee, "rt_w1d_hash_seed"))) &&
             (!(al_equal(callee, "rt_w1d_strbuf_writable"))) &&
+            (!(al_equal(callee, "rt_b_equal"))) &&
+            (!(al_equal(callee, "rt_equal_bool"))) &&
+            (!(al_equal(callee, "rt_b_assoc"))) &&
+            (!(al_equal(callee, "rt_b_member"))) &&
+            (!(al_equal(callee, "rt_b_map_get"))) &&
+            (!(al_equal(callee, "rt_b_map_has"))) &&
+            (!(al_equal(callee, "rt_b_map_get_raw"))) &&
+            (!(al_equal(callee, "rt_b_map_has_raw"))) &&
+            (!(al_equal(callee, "rt_b_map_get_sym_raw"))) &&
+            (!(al_equal(callee, "rt_b_map_has_sym_raw"))) &&
             (!(al_equal(callee, "rt_b_fx_add"))) &&
             (!(al_equal(callee, "rt_b_fx_sub"))) &&
             (!(al_equal(callee, "rt_b_fx_mul"))) &&

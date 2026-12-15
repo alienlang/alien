@@ -3798,6 +3798,7 @@ func xaBeA64PeepRtSvP(lbl any) any {
 														alEqual(lbl, "rt_b_at") ||
 														alEqual(lbl, "rt_b_cons") ||
 														alEqual(lbl, "rt_b_equal") ||
+														alEqual(lbl, "rt_b_str_eq") ||
 														alEqual(lbl, "rt_b_bytes_skip_ws") ||
 														alEqual(lbl, "rt_b_bytes_find_html_special") ||
 														alEqual(lbl, "rt_b_bytes_scan_atom") ||

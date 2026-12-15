@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3955,45 +3955,67 @@ pub fn xa_gtyp_resolve_eval(tp: Val, subst: Val, kstk: Val) -> Val {
     }
 }
 
-/// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
-/// independent local budget so join provenance never inflates an enclosing type's size budget.
-pub fn xa_gtyp_resolve_ev(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
-    let d = xa_gtyp_deref_raw(tp, subst);
-    let _c = xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst);
-    if (pairp(d) && ((head(d) == "g") || (head(d) == "m")) && pairp(nth(2, d))) {
-        let args = nth(2, d);
-        let lits = xa_nth_safe(3, d);
-        xa_gtyp_resolve_ev(head(args), subst, cons(vec![0, head(d), nth(1, d), None, tail(args), lits], kstk), (n + 1))
-    } else if (pairp(d) && (head(d) == "h") && pairp(xa_nth_safe(2, d))) {
-        let lits = nth(2, d);
-        xa_gtyp_resolve_ev(head(lits), subst, cons(vec![8, nth(1, d), None, tail(lits), xa_gtyp_het_obl(d)], kstk), (n + 1))
-    } else if (pairp(d) && (head(d) == "values") && pairp(nth(1, d))) {
-        let ts = nth(1, d);
-        let expl = xa_nth_safe(2, d);
-        xa_gtyp_resolve_ev(head(ts), subst, cons(vec![5, None, tail(ts), expl], kstk), (n + 1))
-    } else if al_truthy(&(xa_gtyp_or_p(d))) {
-        let ms = nth(1, d);
-        xa_gtyp_resolve_ev(head(ms), subst, cons(vec![9, None, tail(ms), xa_nth_safe(2, d)], kstk), (n + 1))
-    } else if (al_truthy(&(xa_gtyp_ja_p(d))) && pairp(nth(1, d))) {
-        let ms = nth(1, d);
-        xa_gtyp_resolve_ev(head(ms), subst, cons(vec![11, None, tail(ms), (n + 1)], kstk), 0)
-    } else if (pairp(d) && (head(d) == "?")) {
-        xa_gtyp_resolve_ev(nth(1, d), subst, cons(vec![6, xa_nth_safe(2, d)], kstk), (n + 1))
-    } else if (pairp(d) && (head(d) == "fn")) {
-        let fps = nth(1, d);
-        let fret = nth(2, d);
-        let feff = xa_gtyp_fn_eff(d);
-        if fps.is_none() {
-            xa_gtyp_resolve_ev(fret, subst, cons(vec![2, None, feff], kstk), (n + 1))
-        } else {
-            xa_gtyp_resolve_ev(head(fps), subst, cons(vec![1, None, tail(fps), fret, feff], kstk), (n + 1))
-        }
-    } else if (pairp(d) && (head(d) == "u")) {
-        xa_gtyp_resolve_ev(nth(1, d), subst, cons(vec![3, nth(2, d)], kstk), (n + 1))
-    } else if al_truthy(&(xa_gtyp_vn_p(d))) {
-        xa_gtyp_resolve_ev(nth(2, d), subst, cons(vec![10, nth(1, d), xa_vecn_resolve_len(nth(3, d), subst), xa_nth_safe(4, d)], kstk), (n + 1))
+/// Unwinds `xa-gtyp-resolve-ev` past an overflowing `"ja"` leaf back to its outermost frame, collapsing to `("ja" 'over)`.
+// local
+fn xa_gtyp_resolve_ja_drop(kstk: Val, subst: Val) -> Val {
+    if kstk.is_none() {
+        vec!["ja", sym("over")]
     } else {
-        xa_gtyp_resolve_cont(d, subst, kstk, (n + 1))
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        if ((head(fr) == 11) && (nth(3, fr) >= 0)) {
+            xa_gtyp_resolve_cont(vec!["ja", sym("over")], subst, rem, nth(3, fr))
+        } else {
+            xa_gtyp_resolve_ja_drop(rem, subst)
+        }
+    }
+}
+
+/// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+/// independent local budget (`n < 0`, capped at 1024 nodes with no reset on nested `"ja"`) so join provenance neither
+/// inflates an enclosing type's size budget nor expands exponential `"ja"` DAGs.
+pub fn xa_gtyp_resolve_ev(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
+    if (n < -1024) {
+        xa_gtyp_resolve_ja_drop(kstk, subst)
+    } else {
+        let d = xa_gtyp_deref_raw(tp, subst);
+        let _c = (if (n >= 0) { xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst) } else { true });
+        let n1 = (if (n < 0) { al_wrap((n - 1)) } else { al_wrap((n + 1)) });
+        if (pairp(d) && ((head(d) == "g") || (head(d) == "m")) && pairp(nth(2, d))) {
+            let args = nth(2, d);
+            let lits = xa_nth_safe(3, d);
+            xa_gtyp_resolve_ev(head(args), subst, cons(vec![0, head(d), nth(1, d), None, tail(args), lits], kstk), n1)
+        } else if (pairp(d) && (head(d) == "h") && pairp(xa_nth_safe(2, d))) {
+            let lits = nth(2, d);
+            xa_gtyp_resolve_ev(head(lits), subst, cons(vec![8, nth(1, d), None, tail(lits), xa_gtyp_het_obl(d)], kstk), n1)
+        } else if (pairp(d) && (head(d) == "values") && pairp(nth(1, d))) {
+            let ts = nth(1, d);
+            let expl = xa_nth_safe(2, d);
+            xa_gtyp_resolve_ev(head(ts), subst, cons(vec![5, None, tail(ts), expl], kstk), n1)
+        } else if al_truthy(&(xa_gtyp_or_p(d))) {
+            let ms = nth(1, d);
+            xa_gtyp_resolve_ev(head(ms), subst, cons(vec![9, None, tail(ms), xa_nth_safe(2, d)], kstk), n1)
+        } else if (al_truthy(&(xa_gtyp_ja_p(d))) && pairp(nth(1, d))) {
+            let ms = nth(1, d);
+            xa_gtyp_resolve_ev(head(ms), subst, cons(vec![11, None, tail(ms), (if (n < 0) { -1 } else { n1 })], kstk), (if (n < 0) { n1 } else { -1 }))
+        } else if (pairp(d) && (head(d) == "?")) {
+            xa_gtyp_resolve_ev(nth(1, d), subst, cons(vec![6, xa_nth_safe(2, d)], kstk), n1)
+        } else if (pairp(d) && (head(d) == "fn")) {
+            let fps = nth(1, d);
+            let fret = nth(2, d);
+            let feff = xa_gtyp_fn_eff(d);
+            if fps.is_none() {
+                xa_gtyp_resolve_ev(fret, subst, cons(vec![2, None, feff], kstk), n1)
+            } else {
+                xa_gtyp_resolve_ev(head(fps), subst, cons(vec![1, None, tail(fps), fret, feff], kstk), n1)
+            }
+        } else if (pairp(d) && (head(d) == "u")) {
+            xa_gtyp_resolve_ev(nth(1, d), subst, cons(vec![3, nth(2, d)], kstk), n1)
+        } else if al_truthy(&(xa_gtyp_vn_p(d))) {
+            xa_gtyp_resolve_ev(nth(2, d), subst, cons(vec![10, nth(1, d), xa_vecn_resolve_len(nth(3, d), subst), xa_nth_safe(4, d)], kstk), n1)
+        } else {
+            xa_gtyp_resolve_cont(d, subst, kstk, n1)
+        }
     }
 }
 
@@ -4076,10 +4098,11 @@ pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
         } else if (kind == 11) {
             let ndone = cons(val, nth(1, fr));
             let todo = nth(2, fr);
+            let on = nth(3, fr);
             if todo.is_none() {
-                xa_gtyp_resolve_cont(xa_gtyp_mk_ja(reverse(ndone)), subst, rem, nth(3, fr))
+                xa_gtyp_resolve_cont(xa_gtyp_mk_ja(reverse(ndone)), subst, rem, (if (on < 0) { n } else { on }))
             } else {
-                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![11, ndone, tail(todo), nth(3, fr)], rem), n)
+                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![11, ndone, tail(todo), on], rem), n)
             }
         } else {
             let ndone = cons(val, nth(2, fr));
@@ -4229,50 +4252,62 @@ pub fn xa_gtyp_fmt_cont_n(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
     }
 }
 
-/// Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes).
+/// Explicit-stack occurs check preventing cyclic/infinite unification bindings (including through `"ja"` provenance),
+/// deduplicating bound variables via `seen` and bounded by 4x `xa-gtyp-size-lim` nodes.
 pub fn xa_gtyp_occurs_p(uid: Val, stk: Val, subst: Val) -> Val {
-    xa_gtyp_occurs_n(uid, stk, subst, 0)
+    xa_gtyp_occurs_n(uid, stk, subst, 0, None)
 }
 
-/// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`.
-pub fn xa_gtyp_occurs_n(uid: Val, stk: Val, subst: Val, n: Val) -> Val {
+/// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`.
+pub fn xa_gtyp_occurs_n(uid: Val, stk: Val, subst: Val, n: Val, seen: Val) -> Val {
     if stk.is_none() {
         None
     } else {
-        let t0 = xa_gtyp_deref(head(stk), subst);
+        let t0 = head(stk);
         let rem = tail(stk);
-        let n1 = (n + 1);
-        let _c = xa_gtyp_size_chk(n1, (4 * xa_gtyp_size_lim()));
+        let n1 = al_wrap((n + 1));
+        let _c = xa_gtyp_size_chk_in(n1, (4 * xa_gtyp_size_lim()), subst);
         if (pairp(t0) && (head(t0) == "uv")) {
-            if (nth(1, t0) == uid) {
+            let id = nth(1, t0);
+            if (id == uid) {
                 true
+            } else if subst.is_none() {
+                xa_gtyp_occurs_n(uid, rem, subst, n1, seen)
             } else {
-                xa_gtyp_occurs_n(uid, rem, subst, n1)
+                let key = xa_gtyp_uv_key(id);
+                if (al_truthy(&(xa_sb_has_p(key, seen))) || subst.contains_key(key).is_none()) {
+                    xa_gtyp_occurs_n(uid, rem, subst, n1, seen)
+                } else {
+                    let v = subst.get(key);
+                    xa_gtyp_occurs_n(uid, (if v.is_none() { rem } else { cons(v, rem) }), subst, n1, xa_avl_put(key, true, seen))
+                }
             }
         } else if (pairp(t0) && ((head(t0) == "g") || (head(t0) == "m"))) {
             let s1 = xa_rev_prepend(nth(2, t0), rem);
             let lits = xa_nth_safe(3, t0);
             let s2 = (if pairp(lits) { xa_rev_prepend(lits, s1) } else { s1 });
-            xa_gtyp_occurs_n(uid, s2, subst, n1)
+            xa_gtyp_occurs_n(uid, s2, subst, n1, seen)
         } else if (pairp(t0) && (head(t0) == "h")) {
             let lits = xa_nth_safe(2, t0);
-            xa_gtyp_occurs_n(uid, (if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }), subst, n1)
+            xa_gtyp_occurs_n(uid, (if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }), subst, n1, seen)
         } else if (pairp(t0) && (head(t0) == "values")) {
-            xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1)
+            xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1, seen)
         } else if al_truthy(&(xa_gtyp_or_p(t0))) {
-            xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1)
+            xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1, seen)
+        } else if (al_truthy(&(xa_gtyp_ja_p(t0))) && pairp(nth(1, t0))) {
+            xa_gtyp_occurs_n(uid, xa_rev_prepend(nth(1, t0), rem), subst, n1, seen)
         } else if (pairp(t0) && (head(t0) == "?")) {
-            xa_gtyp_occurs_n(uid, cons(nth(1, t0), rem), subst, n1)
+            xa_gtyp_occurs_n(uid, cons(nth(1, t0), rem), subst, n1, seen)
         } else if (pairp(t0) && (head(t0) == "fn")) {
-            xa_gtyp_occurs_n(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, n1)
+            xa_gtyp_occurs_n(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, n1, seen)
         } else if (pairp(t0) && (head(t0) == "u")) {
-            xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1)
+            xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1, seen)
         } else if al_truthy(&(xa_gtyp_vn_p(t0))) {
-            xa_gtyp_occurs_n(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, n1)
+            xa_gtyp_occurs_n(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, n1, seen)
         } else if al_truthy(&(xa_vlin_p(t0))) {
-            xa_gtyp_occurs_n(uid, xa_ffi_cstr_saved_regs(nth(2, t0), rem), subst, n1)
+            xa_gtyp_occurs_n(uid, xa_ffi_cstr_saved_regs(nth(2, t0), rem), subst, n1, seen)
         } else {
-            xa_gtyp_occurs_n(uid, rem, subst, n1)
+            xa_gtyp_occurs_n(uid, rem, subst, n1, seen)
         }
     }
 }

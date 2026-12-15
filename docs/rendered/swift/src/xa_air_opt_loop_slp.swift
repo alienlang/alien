@@ -3582,7 +3582,7 @@ func xaAirOptLvW4EtyP(_ ety: Any?, _ gs: Any?) -> Any? {
     } else if ety == "i32" {
         return xaAirOptLvW4OpsP(
             xaAirOptLvMsTrees(gs, nil),
-            ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"],
+            ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"],
             [:]
         )
     } else if ety == "i8" {

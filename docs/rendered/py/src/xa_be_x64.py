@@ -882,7 +882,8 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             al_equal(rt_name, "rt_b_sys_exec") or
             al_equal(rt_name, "rt_b_sys_fd_read_bytes") or
             al_equal(rt_name, "rt_b_slice_ref") or
-            al_equal(rt_name, "rt_b_slice_eq")):
+            al_equal(rt_name, "rt_b_slice_eq") or
+            al_equal(rt_name, "rt_b_str_eq")):
             return 2
         elif (al_equal(rt_name, "rt_b_substring") or
             al_equal(rt_name, "rt_b_string_eq_at") or

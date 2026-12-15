@@ -2245,7 +2245,7 @@ fun xaBeX64CollectRefLbls(xs: Any?, m: Any?): Any? {
                     if (xaBeX64PeepLocalLblP(lbl) != null) (m + (lbl to true)) else m
                 )
             }
-            7L, 8L, 17L, 47L -> {
+            7L, 8L, 9L, 17L, 47L -> {
                 val lbl = cadr(ins)
                 return xaBeX64CollectRefLbls(
                     xs.second,
@@ -3337,7 +3337,7 @@ fun xaBeX64PpFlagsDeadP(xs: Any?, fuel: Long): Any? {
         val ins = xs.first
         val op = ins.first
         when {
-            (op == 9L ||
+            ((op == 9L && !((xaBeX64PeepLocalLblP(nth(1L, ins))) != null)) ||
                 op == 21L ||
                 op == 10L ||
                 op == 11L ||

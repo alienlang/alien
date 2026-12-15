@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression suite for join-any ("ja") occurs-check cycles, safe "ja" UV bindings, bounded "ja" DAG resolution,
+;; and homogeneous proper pair-spine nil joins across map-fold, pfold, generic calls, and inferred maps.
+
+;; Generic identity-pair helper exercising top-level xa-gtyp-unify-one on join-any provenance.
+(def- (same a) ((x a) (y a)) -> a x)
+
+;; Generic vector-pair helper exercising nested xa-gtyp-unify-loop-n on join-any provenance.
+(def- (same-box a) ((x (vec a)) (y (vec a))) -> (vec a) x)
+
+;; Generic discarding binder allowing reverse-order unresolved join-any UV DAG construction.
+(def- (bind-ja a) ((x a) (y a)) -> i64 0)
+
+;; map-fold step mixing cons and nested nil-branch join over untyped accumulator parameter.
+(def- run-mf ((m (map str i64))) -> (list i64)
+  (map-fold (lambda (acc k v) (if (> v 0) (cons v (if (> v 3) acc nil)) acc)) nil m))
+
+;; pfold combiner mixing cons and nested nil-branch join over untyped accumulator parameter.
+(def- run-pf ((xs (vec i64))) -> (list i64) (!actors)
+  (pfold (lambda (x) x) (lambda (acc x) (if (> x 0) (cons x (if (> x 3) acc nil)) acc)) nil xs))
+
+;; Non-empty pair-seeded map-fold with nil branch widening cleanly to (list i64).
+(def- run-nonempty-nil ((m (map str i64))) -> (list i64)
+  (map-fold (lambda (acc k v) (if (> v 0) nil (cons v acc))) (cons 0 (cons 1 nil)) m))
+
+;; Standalone lambda, direct/nested generic ja unify, and inferred-map slot ja cycle probes.
+(def- run-cycles () -> i64
+  (let* ((f1 (lambda (acc v) (if (> v 0) (cons v (if (> v 3) acc nil)) acc)))
+         (f2 (lambda (acc v) (same acc (if (> v 3) acc nil))))
+         (f3 (lambda (acc v) (same-box (vec acc) (vec (if (> v 3) acc nil)))))
+         (f4 (lambda (acc v) (let ((mp (put (map) "k" acc))) (put mp "k" (if (> v 3) acc nil)))))
+         (r1 (f1 (cons 9 nil) 5))
+         (r2 (f2 7 1))
+         (r3 (vec-ref (f3 8 1) 0))
+         (r4 (get (f4 6 5) "k")))
+    (fx+ (car r1) (fx+ (if (pairp (cdr r1)) (car (cdr r1)) 0) (fx+ r2 (fx+ r3 r4))))))
+
+;; Acyclic reverse-order 20-deep join-any UV DAG verifying bounded resolution without exponential blowup.
+(def- run-ja-dag () -> i64
+  (let ((f (lambda (u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20 c)
+             (let ((_20 (bind-ja u20 (if c (cons u19 u19) nil)))
+                   (_19 (bind-ja u19 (if c (cons u18 u18) nil)))
+                   (_18 (bind-ja u18 (if c (cons u17 u17) nil)))
+                   (_17 (bind-ja u17 (if c (cons u16 u16) nil)))
+                   (_16 (bind-ja u16 (if c (cons u15 u15) nil)))
+                   (_15 (bind-ja u15 (if c (cons u14 u14) nil)))
+                   (_14 (bind-ja u14 (if c (cons u13 u13) nil)))
+                   (_13 (bind-ja u13 (if c (cons u12 u12) nil)))
+                   (_12 (bind-ja u12 (if c (cons u11 u11) nil)))
+                   (_11 (bind-ja u11 (if c (cons u10 u10) nil)))
+                   (_10 (bind-ja u10 (if c (cons u9 u9) nil)))
+                   (_9 (bind-ja u9 (if c (cons u8 u8) nil)))
+                   (_8 (bind-ja u8 (if c (cons u7 u7) nil)))
+                   (_7 (bind-ja u7 (if c (cons u6 u6) nil)))
+                   (_6 (bind-ja u6 (if c (cons u5 u5) nil)))
+                   (_5 (bind-ja u5 (if c (cons u4 u4) nil)))
+                   (_4 (bind-ja u4 (if c (cons u3 u3) nil)))
+                   (_3 (bind-ja u3 (if c (cons u2 u2) nil)))
+                   (_2 (bind-ja u2 (if c (cons u1 u1) nil)))
+                   (_1 (bind-ja u1 (if c (cons u0 u0) nil))))
+               u20))))
+    (if (equal (f 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 t) 1) 1 0)))
+
+;; Verify every cycle/DAG and pair-spine join case produces exact runtime results.
+(def main () -> (list i64) (!actors)
+  (let* ((m1 (put (map) "a" 5))
+         (m2 (put (map) "a" -2))
+         (mf (run-mf m1))
+         (pf (run-pf (vec 5 4)))
+         (ne1 (run-nonempty-nil m1))
+         (ne2 (run-nonempty-nil m2)))
+    (list (if (pairp mf) (car mf) -1)
+          (if (pairp pf) (car pf) -1)
+          (if (null ne1) 0 1)
+          (if (pairp ne2) (car ne2) 99)
+          (run-cycles)
+          (run-ja-dag))))

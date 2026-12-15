@@ -669,6 +669,7 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(rtn, "rt_b_bytes_find_byte_in") ||
     al_equal(rtn, "rt_b_bytes_find_html_special") ||
     al_equal(rtn, "rt_b_equal") ||
+    al_equal(rtn, "rt_b_str_eq") ||
     al_equal(rtn, "rt_b_len"));
 }
 

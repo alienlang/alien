@@ -156,7 +156,10 @@ fn xa_air_rt_cli_min_u_ref_ok_p(nm: Val) -> Val {
                                                                                                                                         (nm == "rt_b_char_code_at") ||
                                                                                                                                         (
                                                                                                                                             (nm == "rt_b_string_eq_at") ||
-                                                                                                                                            ((nm == "rt_b_string_find") || ((nm == "rt_write_all") || (nm == "rt_write_cstr")))
+                                                                                                                                            (
+                                                                                                                                                (nm == "rt_b_str_eq") ||
+                                                                                                                                                ((nm == "rt_b_string_find") || ((nm == "rt_write_all") || (nm == "rt_write_cstr")))
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )

@@ -3451,6 +3451,7 @@ xa_be_a64_peep_rt_sv_p(Lbl) ->
                                                     (Lbl =:= "rt_b_at") orelse
                                                     (Lbl =:= "rt_b_cons") orelse
                                                     (Lbl =:= "rt_b_equal") orelse
+                                                    (Lbl =:= "rt_b_str_eq") orelse
                                                     (Lbl =:= "rt_b_bytes_skip_ws") orelse
                                                     (Lbl =:= "rt_b_bytes_find_html_special") orelse
                                                     (Lbl =:= "rt_b_bytes_scan_atom") orelse

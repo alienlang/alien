@@ -125,7 +125,8 @@ xa_be_a64_emit_f64_imm_to_fpr(Xloc, Op, St) ->
     xa_be_a64_emit_f64_bits_fpr(Bits, xa_be_a64_op_fpr_id(Xloc), 16, St).
 
 %% Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
-%% variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+%% variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` (including `rt_w1d_has_nan_mmap`-reaching
+%% equality and map lookups) or touch GC metadata.
 xa_be_a64_rt_nhr_p(Callee) ->
     case is_list(Callee) of
         true ->
@@ -141,6 +142,16 @@ xa_be_a64_rt_nhr_p(Callee) ->
                         (not (Callee =:= "rt_w1d_vec_writable")) andalso
                         (not (Callee =:= "rt_w1d_hash_seed")) andalso
                         (not (Callee =:= "rt_w1d_strbuf_writable")) andalso
+                        (not (Callee =:= "rt_b_equal")) andalso
+                        (not (Callee =:= "rt_equal_bool")) andalso
+                        (not (Callee =:= "rt_b_assoc")) andalso
+                        (not (Callee =:= "rt_b_member")) andalso
+                        (not (Callee =:= "rt_b_map_get")) andalso
+                        (not (Callee =:= "rt_b_map_has")) andalso
+                        (not (Callee =:= "rt_b_map_get_raw")) andalso
+                        (not (Callee =:= "rt_b_map_has_raw")) andalso
+                        (not (Callee =:= "rt_b_map_get_sym_raw")) andalso
+                        (not (Callee =:= "rt_b_map_has_sym_raw")) andalso
                         (not (Callee =:= "rt_b_fx_add")) andalso
                         (not (Callee =:= "rt_b_fx_sub")) andalso
                         (not (Callee =:= "rt_b_fx_mul")) andalso

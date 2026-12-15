@@ -3026,7 +3026,8 @@ private fun xaGtypPutInferredSlot(t0: Any?, m0: Any?, dyn: Any?, strictP: Any?):
             return Pair("__het__", dyn)
         }
         (xaGtypOpenUvP(dm) != null && (xaGtypJaP(t0) != null || xaGtypEaP(t0) != null)) -> {
-            return Pair(t0, Pair(xaAvlPut(xaGtypUvKey(nth(1L, dm)), t0, subst), dyn.second))
+            val s1 = xaGtypBindJaSafe(nth(1L, dm), t0, subst)
+            return Pair(xaGtypDerefRaw(dm, s1), Pair(s1, dyn.second))
         }
         (xaGtypJaWashP(t0, m0, subst)) != null -> {
             val jr = xaGtypJoin2Strict(t0, m0, dyn, true)
