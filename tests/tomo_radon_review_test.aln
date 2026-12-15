@@ -114,7 +114,7 @@
 (def- fill-row1 ((v !f64-vec) (i i64)) -> f64-vec
   (if (fx= i 16) v (fill-row1 (f64-vec-set v i (if (fx< i 8) 0.0 1.0e300)) (fx+ i 1))))
 ;; Check that a Result fails with the exact expected diagnostic string.
-(def- err-eq? ((res (r/Result f64-vec str)) (want str)) -> bool
+(def- (err-eq? a) ((res (r/Result a str)) (want str)) -> bool
   (match res ((r/Ok _) nil) ((r/Err e) (equal e want))))
 ;; Spectrum-times-filter overflow must report non-finite filtered input, while pre-filter FFT overflow reports overflow.
 (def- filter-overflow ((lim tr/TomoLimits)) -> bool
@@ -177,15 +177,60 @@
            (err-eq? (it/tomo-mlem p2 y2 x2 8 lim) "tomo: positive counts on a zero-prediction ray")
            (err-eq? (it/tomo-mlem p2 y2 x2 40 lim) "tomo: positive counts on a zero-prediction ray")
            (err-eq? (it/tomo-mlem p2 y2 x2 41 lim) "tomo: projection overflow")))))
+;; Oversized forged i32-vec offsets (> 33554433 lanes) must return Err instead of trapping f64-vec-make.
+(def- forged-oversized-offsets ((lim tr/TomoLimits)) -> bool
+  (let* ((x1 (f64-vec-from-list (list 1.0)))
+         (p-over (vec '__struct_tomo_radon/tomoplan 1 1 1 (i32-vec-make 33554434 0)
+                      (i32-vec-make 0 0) (f64-vec-make 1 0.0)))
+         (ok-over (and (err-eq? (tr/tomo-plan-shape p-over) "tomo: invalid plan record")
+                       (err-eq? (tr/tomo-radon-forward p-over x1) "tomo: invalid plan record")
+                       (err-eq? (tr/tomo-radon-forward-range p-over x1 0 33554433) "tomo: invalid plan record")
+                       (err-eq? (tr/tomo-radon-forward-range p-over x1 0 1) "tomo: invalid plan record")
+                       (err-eq? (tr/tomo-radon-adjoint-range p-over x1 0 1) "tomo: invalid plan record")
+                       (err-eq? (it/tomo-mlem p-over x1 x1 1 lim) "tomo: invalid plan record"))))
+    (and ok-over
+         (let ((p-max (vec '__struct_tomo_radon/tomoplan 1 1 1 (i32-vec-make 33554433 0)
+                           (i32-vec-make 0 0) (f64-vec-make 1 0.0))))
+           (and (match (tr/tomo-plan-shape p-max) ((r/Ok s) (fx= (at s 3) 33554432)) ((r/Err _) nil))
+                (match (tr/tomo-radon-forward-range p-max x1 0 1)
+                  ((r/Ok v) (and (fx= (f64-vec-len v) 1) (f64= (f64-vec-ref v 0) 0.0)))
+                  ((r/Err _) nil)))))))
+;; Specialized pow2 forward gather (n=4096) and 4096-chunk CSC MLEM validation must reject NaN/negative/OOB tails.
+(def- pow2-and-csc-tails ((lim tr/TomoLimits)) -> bool
+  (let* ((o27 (i32-vec-from-list (list 0 27)))
+         (idx27 (i32-vec-make 27 0))
+         (w27 (f64-vec-make 28 1.0))
+         (x4k (f64-vec-make 4096 1.0))
+         (p-combo (vec '__struct_tomo_radon/tomoplan 64 64 1 o27 idx27
+                       (f64-vec-set (f64-vec-set w27 1 -1.0) 2 (f64/ 0.0 0.0))))
+         (p-tail-nan (vec '__struct_tomo_radon/tomoplan 64 64 1 o27 idx27
+                          (f64-vec-set (f64-vec-set w27 25 -1.0) 26 (f64/ 0.0 0.0))))
+         (p-tail-oob (vec '__struct_tomo_radon/tomoplan 64 64 1 o27 (i32-vec-set idx27 26 4096) w27))
+         (o4097 (i32-vec-from-list (list 0 4097)))
+         (idx4097 (i32-vec-make 4097 0))
+         (w4097 (f64-vec-make 4098 0.5))
+         (y1 (f64-vec-from-list (list 1.0)))
+         (x64 (f64-vec-make 64 1.0))
+         (p-csc-ok (vec '__struct_tomo_radon/tomoplan 8 8 1 o4097 idx4097 w4097))
+         (p-csc-badw (vec '__struct_tomo_radon/tomoplan 8 8 1 o4097 idx4097 (f64-vec-set w4097 4097 0.0)))
+         (p-csc-badq (vec '__struct_tomo_radon/tomoplan 8 8 1 o4097 (i32-vec-set idx4097 4096 64) w4097)))
+    (and (err-eq? (tr/tomo-radon-forward p-combo x4k) "tomo: projection overflow")
+         (err-eq? (tr/tomo-radon-forward p-tail-nan x4k) "tomo: projection overflow")
+         (err-eq? (tr/tomo-radon-forward p-tail-oob x4k) "tomo: projection overflow")
+         (match (it/tomo-mlem p-csc-ok y1 x64 41 lim) ((r/Ok v) (tr/tomo-data-finite? v)) ((r/Err _) nil))
+         (err-eq? (it/tomo-mlem p-csc-badw y1 x64 41 lim) "tomo: invalid ray storage")
+         (err-eq? (it/tomo-mlem p-csc-badq y1 x64 41 lim) "tomo: invalid ray storage"))))
 ;; Report independent outcomes so the old-library run proves the expected failures without short-circuiting.
 (def main () -> str
   (let* ((lim (tr/tomo-default-limits)) (w (fan-wrap lim)) (e (fan-endpoint lim))
          (lo (scale-check 1.0e-165 lim)) (hi (scale-check 1.0e160 lim))
          (norm (tiny-tv 1.0e-200 lim)) (sub (tiny-tv 1.0e-310 lim))
          (se (siddon-entry lim)) (ps (parker-seam lim)) (ht (huge-tv lim))
-         (fo (filter-overflow lim)) (ic (inscribed-fbp lim)) (mp (mlem-err-prec lim)) (mb (mlem-band lim)))
+         (fo (filter-overflow lim)) (ic (inscribed-fbp lim)) (mp (mlem-err-prec lim)) (mb (mlem-band lim))
+         (ov (forged-oversized-offsets lim)) (pt (pow2-and-csc-tails lim)))
     (cat "TOMO_REVIEW wrap=" (str w) " edge=" (str e) " low=" (str lo) " high=" (str hi)
          " tiny_tv=" (str norm) " subnormal_tv=" (str sub)
          " entry=" (str se) " seam=" (str ps) " huge_tv=" (str ht)
          " filter_ovf=" (str fo) " inscribed=" (str ic) " mlem_prec=" (str mp) " mlem_band=" (str mb)
-         (if (and w e lo hi norm sub se ps ht fo ic mp mb) " ALL_TESTS_PASSED" ""))))
+         " big_offsets=" (str ov) " pow2_csc=" (str pt)
+         (if (and w e lo hi norm sub se ps ht fo ic mp mb ov pt) " ALL_TESTS_PASSED" ""))))
