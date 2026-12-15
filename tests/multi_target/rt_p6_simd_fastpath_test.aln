@@ -210,12 +210,77 @@
     "           (chk-mdot-len 65) (chk-vecx-all) (chk-ham-nb 99))\n"
     "    1 0))\n"))
 
-;; Minimal ESM harness for Node V8 to load and run the exported Wasm32 test entrypoint.
+;; Minimal ESM harness for Node V8 to load, run, and (with --no-simd) verify 0 v128/0xFD SIMD ops in the Wasm32 module.
 (def- p6-wasm-js () -> str
   (cat
     "import fs from 'node:fs';\n"
+    "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) === 0) return [r >>> 0, p]; s += 7; } }\n"
+    "function skipLeb(b, p) { while (b[p++] & 128) {} return p; }\n"
+    "function vt(x) { if (x === 0x63 || x === 0x64) throw new Error('unsupported ref type'); return x === 0x7b ? 1 : 0; }\n"
+    "function checkNoSimd(b) {\n"
+    "  let p = 8, v128 = 0, fdOps = 0;\n"
+    "  while (p < b.length) {\n"
+    "    const id = b[p++]; const [sz, q] = uleb(b, p); p = q; const end = p + sz;\n"
+    "    if (id === 1) {\n"
+    "      const [n, q0] = uleb(b, p); let c = q0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        if (b[c++] !== 0x60) throw new Error('unexpected type form');\n"
+    "        const [np, qp] = uleb(b, c); c = qp; for (let j = 0; j < np; j++) v128 += vt(b[c++]);\n"
+    "        const [nr, qr] = uleb(b, c); c = qr; for (let j = 0; j < nr; j++) v128 += vt(b[c++]);\n"
+    "      }\n"
+    "    } else if (id === 2) {\n"
+    "      if (uleb(b, p)[0] !== 0) throw new Error('unexpected wasm import');\n"
+    "    } else if (id === 6) {\n"
+    "      const [n, q0] = uleb(b, p); let c = q0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        v128 += vt(b[c++]); c++;\n"
+    "        while (c < end && b[c] !== 0x0b) {\n"
+    "          const op = b[c++];\n"
+    "          if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd2) c = skipLeb(b, c);\n"
+    "          else if (op === 0x43) c += 4; else if (op === 0x44) c += 8; else if (op === 0xd0) c = skipLeb(b, c);\n"
+    "          else if (op === 0xfd) { fdOps++; const [sub, sq] = uleb(b, c); c = sq; if (sub === 12) c += 16; else throw new Error('unexpected global 0xfd'); }\n"
+    "          else throw new Error('unexpected global init op 0x' + op.toString(16));\n"
+    "        }\n"
+    "        c++;\n"
+    "      }\n"
+    "    } else if (id === 10) {\n"
+    "      const [n, q0] = uleb(b, p); let c = q0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = uleb(b, q1); let k = q2;\n"
+    "        for (let d = 0; d < nd; d++) { const [cnt, q3] = uleb(b, k); v128 += vt(b[q3]) * cnt; k = q3 + 1; }\n"
+    "        while (k < be) {\n"
+    "          const op = b[k++];\n"
+    "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+    "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) { const bt = b[k]; v128 += vt(bt); k = (bt & 0x80) ? skipLeb(b, k) : k + 1; }\n"
+    "          else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x18 || (op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0x41 || op === 0x42 || op === 0xd2) k = skipLeb(b, k);\n"
+    "          else if (op === 0x0e) { const [tc, tq] = uleb(b, k); k = tq; for (let t = 0; t <= tc; t++) k = skipLeb(b, k); }\n"
+    "          else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3e)) { if (op >= 0x28 && (b[k] & 0x40)) throw new Error('unsupported memarg'); k = skipLeb(b, skipLeb(b, k)); }\n"
+    "          else if (op === 0x1c) { const [vc, vq] = uleb(b, k); for (let t = 0; t < vc; t++) v128 += vt(b[vq + t]); k = vq + vc; }\n"
+    "          else if (op === 0xd0) k = skipLeb(b, k); else if (op === 0x43) k += 4; else if (op === 0x44) k += 8;\n"
+    "          else if (op === 0xfc) {\n"
+    "            const [sub, sq] = uleb(b, k); k = sq;\n"
+    "            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) k = skipLeb(b, skipLeb(b, k));\n"
+    "            else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) k = skipLeb(b, k);\n"
+    "            else if (sub > 7) throw new Error('unknown 0xfc sub=' + sub);\n"
+    "          } else if (op === 0xfd) {\n"
+    "            fdOps++; const [sub, sq] = uleb(b, k); k = sq;\n"
+    "            if (sub <= 11 || sub === 92 || sub === 93) k = skipLeb(b, skipLeb(b, k));\n"
+    "            else if (sub === 12 || sub === 13) k += 16;\n"
+    "            else if (sub >= 21 && sub <= 34) k += 1;\n"
+    "            else if (sub >= 84 && sub <= 91) k = skipLeb(b, skipLeb(b, k)) + 1;\n"
+    "          } else throw new Error('unknown wasm opcode 0x' + op.toString(16));\n"
+    "        }\n"
+    "        if (k !== be) throw new Error('body decode desync: ' + k + ' !== ' + be);\n"
+    "        c = be;\n"
+    "      }\n"
+    "    }\n"
+    "    p = end;\n"
+    "  }\n"
+    "  if (v128 !== 0 || fdOps !== 0) throw new Error('expected 0 SIMD ops/types, got v128=' + v128 + ' fdOps=' + fdOps);\n"
+    "}\n"
     "const bytes = fs.readFileSync(process.argv[2]);\n"
     "if (!WebAssembly.validate(bytes)) throw new Error('validate failed');\n"
+    "if (process.argv[3] === '--no-simd') checkNoSimd(bytes);\n"
     "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
     "const e = instance.exports;\n"
     "if (e.alien_lib_init() !== 0) throw new Error('init failed');\n"
@@ -268,7 +333,7 @@
                      (p6-chk st "aarch64-linux live parity under qemu-aarch64"
                        (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_P6_SIMD\n0"))))
                    (progn (print "  [SKIP] qemu-aarch64 not found") st)))
-             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with --no-experimental-wasm-simd)
+             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with 0-v128/0xFD bytecode verification)
              (bwasm (p6-run "build wasm32" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--file" lib-aln "--out-obj" obj-wasm)))
              (st (p6-chk st "wasm32-unknown-unknown --lib build" (fx= (nth 0 bwasm) 0)))
              (node (sh/which "node"))
@@ -280,8 +345,8 @@
              (bwasm-ns (p6-run "build wasm32 no-simd" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-no-simd" "--file" lib-aln "--out-obj" obj-wasm-ns)))
              (st (p6-chk st "wasm32-unknown-unknown --wasm-no-simd --lib build" (fx= (nth 0 bwasm-ns) 0)))
              (st (if (and (fx= (nth 0 bwasm-ns) 0) (not (null node)))
-                   (let ((rn2 (p6-run "node wasm32 no-simd" (list node "--no-experimental-wasm-simd" wasm-js obj-wasm-ns))))
-                     (p6-chk st "wasm32 --wasm-no-simd live parity under node --no-experimental-wasm-simd"
+                   (let ((rn2 (p6-run "node wasm32 no-simd" (list node wasm-js obj-wasm-ns "--no-simd"))))
+                     (p6-chk st "wasm32 --wasm-no-simd live parity + 0-SIMD bytecode proof under Node V8"
                        (and (fx= (nth 0 rn2) 0) (equal (s/trim (nth 1 rn2)) "WASM_RES=1"))))
                    (progn (print "  [SKIP] node not found") st)))
              ;; 5. Win64 COFF --lib build
