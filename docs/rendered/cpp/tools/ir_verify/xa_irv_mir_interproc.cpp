@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 224 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -551,9 +551,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] int64_t xav_amir_clo_slot_scan(XaiInstVec imap, int64_t i, int64_t rem, int64_t off, int64_t px, int64_t pk);
 [[nodiscard]] AlVal xav_amir_tsv_mop(int64_t op, int64_t k, std::vector<AlVal> ins);
 [[nodiscard]] bool xav_amir_tsv_exit_p(std::vector<AlVal> ins, XaiStrIntMap lmap);
-[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_xfer(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, int64_t i, std::vector<AlVal> ins, int64_t op, XaiIntSet seen, int64_t fuel);
-[[nodiscard]] AlVal xav_amir_blk_arg_xfer(XaiInstVec imap, std::vector<AlVal> ins, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail);
-[[nodiscard]] AlVal xav_amir_blk_arg_plain(XaiInstVec imap, std::vector<AlVal> ins, int64_t op, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail);
+[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_p(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, auto jctx, int64_t i, XaiIntSet seen, int64_t fuel);
+[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_xfer(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, auto jctx, int64_t i, std::vector<AlVal> ins, int64_t op, XaiIntSet seen, int64_t fuel);
+[[nodiscard]] AlVal xav_amir_blk_arg_xfer(XaiInstVec imap, std::vector<AlVal> ins, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, auto jctx, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail);
+[[nodiscard]] AlVal xav_amir_blk_arg_plain(XaiInstVec imap, std::vector<AlVal> ins, int64_t op, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, auto jctx, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail);
 [[nodiscard]] bool xav_amir_has_blk_p(XaiIntList succs, int64_t k);
 [[nodiscard]] bool xav_amir_succs_after_p(XaiIntList succs, int64_t b);
 [[nodiscard]] std::vector<int64_t> xav_amir_fn_liveness_pass(int64_t b, int64_t nb, std::vector<AlVal> bsum, XaiStrIntMap masks, std::vector<int64_t> lin);
@@ -1230,44 +1231,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
-// local
-[[nodiscard]] bool xav_amir_isr_epi_tail_p(XaiInstVec imap, int64_t i, int64_t n) {
-  if (i >= n) {
-    return false;
-  } else {
-    const auto ins = al_at(imap, i);
-    const auto op = al_head(ins);
-    if (al_equal(ins, sexp(int64_t{1}, int64_t{4}, int64_t{5})) &&
-      (al_fx_add(i, int64_t{2}) < n) &&
-      al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(int64_t{19}, int64_t{5})) &&
-      al_equal(al_at(imap, al_fx_add(i, int64_t{2})), sexp(int64_t{21}))) {
-      return true;
-    } else if ((op == int64_t{2}) && al_equal(xav_i2(ins), int64_t{5})) {
-      return xav_amir_isr_epi_tail_p(imap, al_fx_add(i, int64_t{1}), n);
-    } else {
-      return false;
-    }
-  }
-}
-
-/// True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to negative slots distinct
-/// from `slot`.
-// local
-[[nodiscard]] bool xav_amir_isr_pro_saves_p(XaiInstVec imap, int64_t i, int64_t save_idx, int64_t slot) {
-  if (i >= save_idx) {
-    return true;
-  } else {
-    const auto ins = al_at(imap, i);
-    return ((al_head(ins) == int64_t{3}) &&
-      al_equal(xav_i1(ins), int64_t{5}) &&
-      al_truthy(fixnump(xav_i2(ins))) &&
-      (xav_i2(ins) <= int64_t{-16}) &&
-      (!(xav_i2(ins) == slot)) &&
-      xav_amir_isr_pro_saves_p(imap, al_fx_add(i, int64_t{1}), save_idx, slot));
-  }
-}
-
 /// True when `imap[0..save-idx)` matches the exact uncounted ISR prologue: entry label(s) `(0 lbl)`, `push rbp`,
 /// `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and contiguous prologue saves.
 // local
@@ -1291,7 +1254,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(xav_i1(i3), int64_t{4}) &&
       al_truthy(fixnump(xav_i2(i3))) &&
       (xav_i2(i3) >= al_fx_sub(al_fx_sub(int64_t{0}, slot), int64_t{8})) &&
-      xav_amir_isr_pro_saves_p(imap, al_fx_add(i, int64_t{4}), save_idx, slot));
+      al_truthy(xav_amir_cs_pro_saves_p(imap, al_fx_add(i, int64_t{4}), save_idx, slot)));
   }
 }
 
@@ -1386,7 +1349,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if ((o < al_fx_add(slot, int64_t{8})) && (al_fx_add(o, int64_t{8}) > slot)) {
         return ((o == slot) &&
           al_equal(xav_i1(ins), reg) &&
-          xav_amir_isr_epi_tail_p(imap, al_fx_add(i, int64_t{1}), n) &&
+          al_truthy(xav_amir_isr_epi_tail_p(imap, al_fx_add(i, int64_t{1}), n)) &&
           xav_amir_isr_slot_ok_p(imap, al_fx_add(i, int64_t{1}), n, save_idx, slot, reg, true));
       } else {
         return xav_amir_isr_slot_ok_p(
@@ -1781,15 +1744,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Walk every verified jump-table target block id in `bids` for `xav-amir-tsv-dead-p`.
+// local
+[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_jtbl(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, auto jctx, XaiIntList bids, XaiIntSet seen, int64_t fuel) {
+  if (al_is_null(bids)) {
+    return std::make_tuple(true, seen, fuel);
+  } else {
+    const auto [ok, s2, f2] = xav_amir_tsv_dead_p(
+      imap,
+      n,
+      lmap,
+      rb,
+      rret,
+      jctx,
+      al_head(al_at(al_head(jctx), al_head(bids))),
+      seen,
+      fuel
+    );
+    if (al_truthy(ok)) {
+      return xav_amir_tsv_dead_jtbl(imap, n, lmap, rb, rret, jctx, al_tail(bids), s2, f2);
+    } else {
+      return std::make_tuple(false, s2, f2);
+    }
+  }
+}
+
 /// True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
 /// partial write) or ends in `ud2`, a `ret` that returns no register of `rret` (xav-amir-tsv-ret-mask), or a runtime
 /// tail transfer whose xav-amir-rt-use-mask omits it, before any read. A store that may write the multi-value count or
 /// marker (xav-amir-tsv-mv-store-p) reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
-/// call or transfer, an indirect one, a jump table, any transfer to rt_unwind_return (which hands the unwind target the
-/// multi-value registers too), an unknown label or running out of `fuel` fails closed. Labels already walked (`seen`)
-/// count as covered, which closes loops. Returns `(values dead seen fuel)`.
+/// call or transfer, an unverified indirect transfer, any transfer to rt_unwind_return (which hands the unwind target
+/// the multi-value registers too), an unknown label or running out of `fuel` fails closed. Verified jump-table
+/// dispatches (`op 60` resolving in `jctx` = `(bmap . jmap)` when `rb` is not the target register) check every arm.
+/// Labels already walked (`seen`) count as covered, which closes loops. Returns `(values dead seen fuel)`.
 // local
-[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_p(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, int64_t i, XaiIntSet seen, int64_t fuel) {
+[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_p(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, auto jctx, int64_t i, XaiIntSet seen, int64_t fuel) {
   if ((i >= n) || (fuel <= int64_t{0})) {
     return std::make_tuple(false, seen, int64_t{0});
   } else {
@@ -1805,6 +1794,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           lmap,
           rb,
           rret,
+          jctx,
           al_fx_add(i, int64_t{1}),
           al_put(seen, i, true),
           al_fx_sub(fuel, int64_t{1})
@@ -1815,8 +1805,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (op == int64_t{75}) {
       return std::make_tuple(true, seen, fuel);
     } else if ((op == int64_t{5}) || (op == int64_t{7}) || (op == int64_t{9})) {
-      return xav_amir_tsv_dead_xfer(imap, n, lmap, rb, rret, i, ins, op, seen, fuel);
-    } else if ((op == int64_t{6}) || (op == int64_t{8}) || (op == int64_t{59}) || (op == int64_t{60})) {
+      return xav_amir_tsv_dead_xfer(imap, n, lmap, rb, rret, jctx, i, ins, op, seen, fuel);
+    } else if (op == int64_t{60}) {
+      const auto treg = xav_i1(ins);
+      if (al_is_null(jctx) ||
+        (!al_truthy(fixnump(treg))) ||
+        (!((rb & xav_bitm(treg)) == int64_t{0}))) {
+        return std::make_tuple(false, seen, fuel);
+      } else {
+        const auto [_jl, tlbl] = xav_amir_jtbl_load_site(imap, int64_t{0}, al_fx_sub(i, int64_t{1}), treg, int64_t{3});
+        if (al_is_str(tlbl) && al_has(al_tail(jctx), tlbl)) {
+          return xav_amir_tsv_dead_jtbl(
+            imap,
+            n,
+            lmap,
+            rb,
+            rret,
+            jctx,
+            al_narrow<XaiIntList>(al_get(al_tail(jctx), tlbl)),
+            seen,
+            al_fx_sub(fuel, int64_t{1})
+          );
+        } else {
+          return std::make_tuple(false, seen, fuel);
+        }
+      }
+    } else if ((op == int64_t{6}) || (op == int64_t{8}) || (op == int64_t{59})) {
       return std::make_tuple(false, seen, fuel);
     } else {
       const auto [rm, wm, _xr, _xw] = xav_amir_rw_masks(ins);
@@ -1837,6 +1851,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           lmap,
           rb,
           rret,
+          jctx,
           al_fx_add(i, int64_t{1}),
           seen,
           al_fx_sub(fuel, int64_t{1})
@@ -1848,15 +1863,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// xav-amir-tsv-dead-p step for a direct call `(9 tgt)`, jump `(7 tgt)` or conditional jump `(5 cc tgt)` at `i`.
 // local
-[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_xfer(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, int64_t i, std::vector<AlVal> ins, int64_t op, XaiIntSet seen, int64_t fuel) {
+[[nodiscard]] std::tuple<bool, XaiIntSet, int64_t> xav_amir_tsv_dead_xfer(XaiInstVec imap, int64_t n, XaiStrIntMap lmap, int64_t rb, int64_t rret, auto jctx, int64_t i, std::vector<AlVal> ins, int64_t op, XaiIntSet seen, int64_t fuel) {
   const auto tgt = al_if((op == int64_t{5}), [&]() { return xav_i2(ins); }, [&]() { return xav_i1(ins); });
   const auto li = al_if(((!(op == int64_t{9})) && (al_is_str(tgt) || al_truthy(fixnump(tgt)))), [&]() { return al_map_get_or(lmap, xav_lbl_key(tgt), int64_t{-1}); }, [&]() { return int64_t{-1}; });
   if ((li >= int64_t{0}) && (op == int64_t{7})) {
-    return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, li, seen, al_fx_sub(fuel, int64_t{1}));
+    return xav_amir_tsv_dead_p(
+      imap,
+      n,
+      lmap,
+      rb,
+      rret,
+      jctx,
+      li,
+      seen,
+      al_fx_sub(fuel, int64_t{1})
+    );
   } else if (li >= int64_t{0}) {
-    const auto [ok, s2, f2] = xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, li, seen, al_fx_sub(fuel, int64_t{1}));
+    const auto [ok, s2, f2] = xav_amir_tsv_dead_p(
+      imap,
+      n,
+      lmap,
+      rb,
+      rret,
+      jctx,
+      li,
+      seen,
+      al_fx_sub(fuel, int64_t{1})
+    );
     if (al_truthy(ok)) {
-      return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, al_fx_add(i, int64_t{1}), s2, f2);
+      return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, al_fx_add(i, int64_t{1}), s2, f2);
     } else {
       return std::make_tuple(false, s2, f2);
     }
@@ -1877,6 +1912,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       lmap,
       rb,
       rret,
+      jctx,
       al_fx_add(i, int64_t{1}),
       seen,
       al_fx_sub(fuel, int64_t{1})
@@ -1887,7 +1923,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when `imap[i..n)` has an exact reload `(2 r 5 off)` (or `seen` one already) and every one leaves `r` dead
 /// (xav-amir-tsv-dead-p, `ret` returning the registers of `rret`).
 // local
-[[nodiscard]] bool xav_amir_tsv_reloads_dead_p(XaiInstVec imap, int64_t i, int64_t n, int64_t off, int64_t r, XaiStrIntMap lmap, int64_t rret, bool seen) {
+[[nodiscard]] bool xav_amir_tsv_reloads_dead_p(XaiInstVec imap, int64_t i, int64_t n, int64_t off, int64_t r, XaiStrIntMap lmap, int64_t rret, auto jctx, bool seen) {
   if (i >= n) {
     return seen;
   } else if (al_truthy([&]() -> AlVal {
@@ -1903,14 +1939,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       lmap,
       xav_bitm(r),
       rret,
+      jctx,
       al_fx_add(i, int64_t{1}),
       AlMap{},
       int64_t{16384}
     );
     return (al_truthy(ok) &&
-      xav_amir_tsv_reloads_dead_p(imap, al_fx_add(i, int64_t{1}), n, off, r, lmap, rret, true));
+      xav_amir_tsv_reloads_dead_p(
+        imap,
+        al_fx_add(i, int64_t{1}),
+        n,
+        off,
+        r,
+        lmap,
+        rret,
+        jctx,
+        true
+      ));
   } else {
-    return xav_amir_tsv_reloads_dead_p(imap, al_fx_add(i, int64_t{1}), n, off, r, lmap, rret, seen);
+    return xav_amir_tsv_reloads_dead_p(
+      imap,
+      al_fx_add(i, int64_t{1}),
+      n,
+      off,
+      r,
+      lmap,
+      rret,
+      jctx,
+      seen
+    );
   }
 }
 
@@ -1918,13 +1975,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// an aligned frame word below every GC slot a collection may scan (xav-amir-tsv-gc-hi from the declared `ngc`, so the
 /// parked word, which may be any caller's dead, frame or thread-context value, is never a root), nothing else can
 /// observe `[rbp + off]` (xav-amir-tsv-slot-ok-p), at least one exact reload exists after the frame setup
-/// (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload, so the parked
-/// value reaches no use and the spill reads nothing that matters, in whichever block it sits. The x86-64 RA emits such a
-/// temporary save around a hoisted computation (the `lib/sat_gen.aln` `shuffle` loop preheader parks rcx in `[rbp-80]`
-/// below its 5 GC slots, just after the stack-guard block), and counting it as a read made a tail caller's dead,
-/// clobbered rcx an argument.
+/// (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload (with `rax` bit 0
+/// always live at `ret`), so the parked value reaches no use and the spill reads nothing that matters, in whichever block
+/// it sits.
 // local
-[[nodiscard]] bool xav_amir_tsv_save_p(XaiInstVec imap, int64_t si, int64_t off, int64_t r, int64_t ngc) {
+[[nodiscard]] bool xav_amir_tsv_save_p(XaiInstVec imap, int64_t si, int64_t off, int64_t r, int64_t ngc, auto jctx) {
   const auto n = al_len(imap);
   const auto hi = xav_amir_tsv_gc_hi(imap, int64_t{0}, n, ngc);
   return ((hi >= int64_t{0}) &&
@@ -1942,9 +1997,121 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           off,
           r,
           lmap,
-          xav_amir_tsv_ret_mask(imap, int64_t{0}, n, int64_t{0}),
+          (int64_t{1} | xav_amir_tsv_ret_mask(imap, int64_t{0}, n, int64_t{0})),
+          jctx,
           false
         ));
+    }()));
+}
+
+/// True when every instruction in `imap[i..n)` other than `si` keeps `[rbp + off]` isolated (`xav-amir-tsv-ins-ok-p`,
+/// disjoint `rbp` loads/stores via `xav-amir-cs-rbp-disjoint-p`, or a straight-line paired scratch `push`/`pop` below
+/// `[rbp + off]` tracked by `pbal`) and any exact reload `(2 r 5 off)` sits strictly after `si` in a `ret`-ending
+/// epilogue tail (`xav-amir-isr-epi-tail-p`).
+// local
+[[nodiscard]] bool xav_amir_cs_slot_ok_p(XaiInstVec imap, int64_t i, int64_t n, int64_t si, int64_t off, int64_t r, XaiStrIntMap lmap, int64_t pbal) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto ins = al_at(imap, i);
+    const auto op = al_head(ins);
+    const auto rst = ((op == int64_t{0}) ||
+      (op == int64_t{5}) ||
+      (op == int64_t{6}) ||
+      (op == int64_t{7}) ||
+      (op == int64_t{8}) ||
+      (op == int64_t{9}) ||
+      (op == int64_t{21}) ||
+      (op == int64_t{59}) ||
+      (op == int64_t{60}));
+    if (i == si) {
+      return xav_amir_cs_slot_ok_p(imap, al_fx_add(i, int64_t{1}), n, si, off, r, lmap, int64_t{0});
+    } else if ((op == int64_t{19}) &&
+      (pbal > int64_t{0}) &&
+      (i > si) &&
+      al_truthy(fixnump(xav_i1(ins))) &&
+      (!(xav_i1(ins) == int64_t{4})) &&
+      (!(xav_i1(ins) == int64_t{5}))) {
+      return xav_amir_cs_slot_ok_p(
+        imap,
+        al_fx_add(i, int64_t{1}),
+        n,
+        si,
+        off,
+        r,
+        lmap,
+        al_fx_sub(pbal, int64_t{1})
+      );
+    } else if ((op == int64_t{2}) &&
+      al_equal(xav_i1(ins), r) &&
+      al_equal(xav_i2(ins), int64_t{5}) &&
+      al_equal(xav_i3(ins), off)) {
+      return ((i > si) &&
+        al_truthy(xav_amir_isr_epi_tail_p(imap, al_fx_add(i, int64_t{1}), n)) &&
+        xav_amir_cs_slot_ok_p(imap, al_fx_add(i, int64_t{1}), n, si, off, r, lmap, int64_t{0}));
+    } else if (xav_amir_tsv_ins_ok_p(imap, i, si, off, r, lmap) ||
+      al_truthy(xav_amir_cs_rbp_disjoint_p(ins, off))) {
+      const auto nb = [&]() -> AlVal {
+        if (al_truthy(rst)) {
+          return int64_t{0};
+        } else if ((op == int64_t{18}) && (i > si)) {
+          return al_fx_add(pbal, int64_t{1});
+        } else {
+          return pbal;
+        }
+      }();
+      return xav_amir_cs_slot_ok_p(imap, al_fx_add(i, int64_t{1}), n, si, off, r, lmap, nb);
+    } else {
+      return false;
+    }
+  }
+}
+
+/// True when `(3 5 off r)` at entry-block index `si` is a pure SysV callee-save of `rbx`/`r14`/`r15` to an un-scanned
+/// frame slot (either an NHR header slot distinct from declared r12/r13 save slots with no other header write, or strictly
+/// below every GC slot) that is only ever read by `ret`-ending epilogue restores.
+// local
+[[nodiscard]] bool xav_amir_cs_pro_save_p(XaiInstVec imap, int64_t si, int64_t off, int64_t r, int64_t ngc) {
+  const auto ph = xav_amir_cs_pro_hdr(imap, int64_t{0}, si, off);
+  return (al_is_pair(ph) &&
+    al_truthy([&]() -> AlVal {
+      const auto n = al_len(imap);
+      const auto hdr_idx = al_head(ph);
+      const auto hdr = al_tail(ph);
+      const auto hm = xav_amir_nhr_hdr_meta(hdr);
+      const auto nogc = [&]() -> AlVal {
+        if ((hm > int64_t{0}) && (ngc == int64_t{0})) {
+          return al_and(
+            (!(off == al_fx_mul(int64_t{-8}, (al_shr(hm, int64_t{4}) & int64_t{15})))),
+            [&]() -> AlVal {
+              return al_and(
+                (!(off == al_fx_mul(int64_t{-8}, (hm & int64_t{15})))),
+                [&]() -> AlVal {
+                  return xav_amir_cs_no_other_hdr_p(imap, int64_t{0}, n, hdr_idx);
+                }
+              );
+            }
+          );
+        } else {
+          const auto hi = xav_amir_tsv_gc_hi(imap, int64_t{0}, n, ngc);
+          return ((hi >= int64_t{0}) && (off <= al_fx_mul(int64_t{-8}, al_fx_add(hi, int64_t{2}))));
+        }
+      }();
+      return al_and(
+        nogc,
+        [&]() -> AlVal {
+          return xav_amir_cs_slot_ok_p(
+            imap,
+            int64_t{0},
+            n,
+            si,
+            off,
+            r,
+            xav_amir_tsv_lbl_idx(imap, int64_t{0}, n, AlMap{}),
+            int64_t{0}
+          );
+        }
+      );
     }()));
 }
 
@@ -1952,13 +2119,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
 /// block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
 /// implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
-/// cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR prologue
-/// callee-save restored only in epilogue tails, or a spill whose reloads all leave the register dead
-/// (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+/// cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR or SysV
+/// callee-save prologue spill restored only in `ret`-ending epilogue tails, or a spill whose reloads all leave the
+/// register dead (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 /// rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 /// them as values after the call.
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_blk_arg_sum(XaiInstVec imap, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, int64_t used, int64_t defd, std::vector<AlVal> callees) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_blk_arg_sum(XaiInstVec imap, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, auto jctx, int64_t used, int64_t defd, std::vector<AlVal> callees) {
   if (idx >= end) {
     return std::make_tuple(used, defd, callees);
   } else {
@@ -1983,6 +2150,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees
@@ -1998,6 +2166,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2019,6 +2188,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             trap_succ,
             entry_p,
             ngc,
+            jctx,
             used,
             defd,
             callees,
@@ -2036,6 +2206,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             trap_succ,
             entry_p,
             ngc,
+            jctx,
             (used | (int64_t{1} & avail)),
             defd,
             callees
@@ -2058,6 +2229,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2092,6 +2264,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2124,6 +2297,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               (used | (rm & avail)),
               defd,
               callees
@@ -2140,6 +2314,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2161,6 +2336,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               (used | (rm & avail)),
               defd,
               callees
@@ -2177,6 +2353,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2197,6 +2374,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               (defd | (xav_bitm(xav_i2(ins)) & int64_t{53199})),
               callees
@@ -2213,6 +2391,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2235,6 +2414,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               (used | (rm & avail)),
               (defd | (xav_bitm(xav_i1(ins)) & int64_t{53199})),
               callees
@@ -2251,6 +2431,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2264,20 +2445,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             (trap_succ ||
               (al_truthy(fixnump(xav_i2(ins))) &&
                 al_truthy(fixnump(xav_i3(ins))) &&
-                (!((xav_bitm(xav_i3(ins)) & int64_t{4038}) == int64_t{0})) &&
-                ((entry_p &&
-                    xav_amir_isr_pro_ok_p(imap, int64_t{0}, idx, xav_i2(ins)) &&
-                    xav_amir_isr_slot_ok_p(
-                      imap,
-                      al_fx_add(idx, int64_t{1}),
-                      al_len(imap),
-                      idx,
-                      xav_i2(ins),
-                      xav_i3(ins),
-                      false
-                    )) ||
-                  ((!((xav_bitm(xav_i3(ins)) & avail) == int64_t{0})) &&
-                    xav_amir_tsv_save_p(imap, idx, xav_i2(ins), xav_i3(ins), ngc)))))) {
+                al_truthy([&]() -> AlVal {
+                  const auto rb = xav_bitm(xav_i3(ins));
+                  return al_or(
+                    al_and(
+                      entry_p,
+                      [&]() -> AlVal {
+                        return ((!((rb & int64_t{4038}) == int64_t{0})) &&
+                          xav_amir_isr_pro_ok_p(imap, int64_t{0}, idx, xav_i2(ins)) &&
+                          xav_amir_isr_slot_ok_p(
+                            imap,
+                            al_fx_add(idx, int64_t{1}),
+                            al_len(imap),
+                            idx,
+                            xav_i2(ins),
+                            xav_i3(ins),
+                            false
+                          ));
+                      }
+                    ),
+                    [&]() -> AlVal {
+                      return al_or(
+                        ((idx < int64_t{24}) &&
+                          (!((rb & int64_t{49160}) == int64_t{0})) &&
+                          xav_amir_cs_pro_save_p(imap, idx, xav_i2(ins), xav_i3(ins), ngc)),
+                        [&]() -> AlVal {
+                          return ((!((rb & int64_t{4039}) == int64_t{0})) &&
+                            (!((rb & avail) == int64_t{0})) &&
+                            xav_amir_tsv_save_p(imap, idx, xav_i2(ins), xav_i3(ins), ngc, jctx));
+                        }
+                      );
+                    }
+                  );
+                }())))) {
             return xav_amir_blk_arg_sum(
               imap,
               al_fx_add(idx, int64_t{1}),
@@ -2287,6 +2487,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees
@@ -2303,6 +2504,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               trap_succ,
               entry_p,
               ngc,
+              jctx,
               used,
               defd,
               callees,
@@ -2324,6 +2526,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       trap_succ,
       entry_p,
       ngc,
+      jctx,
       used,
       defd,
       callees,
@@ -2335,7 +2538,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// xav-amir-blk-arg-sum step for a non-local transfer (xav-amir-xfer-arg-use): its argument uses, return-register
 /// definitions and user callee edge.
 // local
-[[nodiscard]] AlVal xav_amir_blk_arg_xfer(XaiInstVec imap, std::vector<AlVal> ins, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail) {
+[[nodiscard]] AlVal xav_amir_blk_arg_xfer(XaiInstVec imap, std::vector<AlVal> ins, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, auto jctx, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail) {
   const auto [rm, dm, callee] = xav_amir_xfer_arg_use(imap, ins, idx, is_jtbl);
   return xav_amir_blk_arg_sum(
     imap,
@@ -2346,6 +2549,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     trap_succ,
     entry_p,
     ngc,
+    jctx,
     (used | (rm & avail)),
     (defd | (dm & int64_t{53199})),
     al_if(al_is_null(callee), [&]() { return callees; }, [&]() { return al_cons(al_cons(callee, avail), callees); })
@@ -2355,7 +2559,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
 /// setcc, bsf/bsr or syscall) defines its destination.
 // local
-[[nodiscard]] AlVal xav_amir_blk_arg_plain(XaiInstVec imap, std::vector<AlVal> ins, int64_t op, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail) {
+[[nodiscard]] AlVal xav_amir_blk_arg_plain(XaiInstVec imap, std::vector<AlVal> ins, int64_t op, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, auto jctx, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail) {
   const auto [rm, wm, _xr, _xw] = xav_amir_rw_masks(ins);
   const auto full_w = (!((op == int64_t{76}) ||
     (op == int64_t{140}) ||
@@ -2371,6 +2575,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     trap_succ,
     entry_p,
     ngc,
+    jctx,
     (used | (rm & avail)),
     al_if(al_truthy(full_w), [&]() { return (defd | (wm & int64_t{53199})); }, [&]() { return defd; }),
     callees
@@ -2417,6 +2622,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           );
         }
       );
+      const auto jctx = al_if(has_jtbl, [&]() { return al_cons(bmap, jtbl_map); }, [&]() { return nullptr; });
       const auto [u, d, cs] = xav_amir_blk_arg_sum(
         imap,
         al_head(br),
@@ -2426,6 +2632,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_truthy(trap_succ),
         (b == int64_t{0}),
         ngc,
+        jctx,
         int64_t{0},
         int64_t{0},
         {}
