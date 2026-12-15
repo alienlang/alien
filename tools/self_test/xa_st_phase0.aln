@@ -1654,21 +1654,64 @@
     ((null (get have (car ks))) (car ks))
     (t (xat-irvp-first-missing (cdr ks) have))))
 
-;; Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+;; Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+(def- xat-irvp-bi-stem (s i n acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (char-code-at s (fx+ i 1)) 62))
+         (xat-irvp-bi-stem s (fx+ i 2) n (cons "_to_" acc)))
+        ((fx= c 45) (xat-irvp-bi-stem s (fx+ i 1) n (cons "_" acc)))
+        ((fx= c 33) (xat-irvp-bi-stem s (fx+ i 1) n acc))
+        ((fx= c 63) (xat-irvp-bi-stem s (fx+ i 1) n (cons "_p" acc)))
+        (t (xat-irvp-bi-stem s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+;; Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+(def- xat-irvp-bi-tbl-pairs (tbl pos acc)
+  (let* ((n (len tbl))
+         (sp (string-find tbl " " pos)))
+    (cond
+      ((fx>= pos n) acc)
+      ((fx= sp pos) (xat-irvp-bi-tbl-pairs tbl (fx+ pos 1) acc))
+      (t
+       (let* ((end (if (fx< sp 0) n sp))
+              (c1 (string-find tbl ":" pos)))
+         (if (or (fx< c1 0) (fx>= c1 end))
+           (xat-irvp-bi-tbl-pairs tbl (fx+ end 1) acc)
+           (let* ((nm (sub tbl pos c1))
+                  (c2 (string-find tbl ":" (fx+ c1 1)))
+                  (clo
+                    (if (or (fx< c2 0) (fx>= c2 end))
+                      (cat "rt_clo_" (xat-irvp-bi-stem nm 0 (len nm) nil))
+                      (let ((c3 (string-find tbl ":" (fx+ c2 1))))
+                        (if (or (fx< c3 0) (fx>= c3 end))
+                          (cat "rt_clo_" (sub tbl (fx+ c2 1) end))
+                          (sub tbl (fx+ c3 1) end))))))
+             (xat-irvp-bi-tbl-pairs tbl (fx+ end 1)
+               (if (and (fx> (len clo) 7) (equal (sub clo 0 7) "rt_clo_"))
+                 (cons (cons nm clo) acc)
+                 acc)))))))))
+
+;; Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`.
 (def- xat-irvp-bi-pairs (todo acc)
   (if (null todo)
     acc
-    (let ((x (car todo)) (r (cdr todo)))
-      (if (not (pairp x))
-        (xat-irvp-bi-pairs r acc)
-        (let ((hit (and (pairp (car x)) (pairp (cdr x)) (pairp (cadr x)) (null (cddr x))
-                        (let ((tst (car x)) (res (cadr x)))
-                          (and (eq (car tst) 'equal) (pairp (cdr tst)) (eq (cadr tst) 'name) (pairp (cddr tst))
-                               (stringp (nth 2 tst)) (eq (car res) 'list) (fx= (xat-list-len res) 4)
-                               (stringp (nth 3 res)) (fx> (len (nth 3 res)) 7)
-                               (equal (sub (nth 3 res) 0 7) "rt_clo_"))))))
-          (xat-irvp-bi-pairs (cons (car x) (cons (cdr x) r))
-            (if hit (cons (cons (nth 2 (car x)) (nth 3 (cadr x))) acc) acc)))))))
+    (let ((x (car todo))
+          (r (cdr todo)))
+      (cond
+        ((not (pairp x)) (xat-irvp-bi-pairs r acc))
+        ((and (eq (car x) 'xa-bi-tbl) (fx= (xat-list-len x) 3) (stringp (nth 2 x)))
+         (xat-irvp-bi-pairs r (xat-irvp-bi-tbl-pairs (nth 2 x) 0 acc)))
+        (t
+         (let ((hit (and (pairp (car x)) (pairp (cdr x)) (pairp (cadr x)) (null (cddr x))
+                         (let ((tst (car x)) (res (cadr x)))
+                           (and (eq (car tst) 'equal) (pairp (cdr tst)) (eq (cadr tst) 'name) (pairp (cddr tst))
+                                (stringp (nth 2 tst)) (eq (car res) 'list) (fx= (xat-list-len res) 4)
+                                (stringp (nth 3 res)) (fx> (len (nth 3 res)) 7)
+                                (equal (sub (nth 3 res) 0 7) "rt_clo_"))))))
+           (xat-irvp-bi-pairs (cons (car x) (cons (cdr x) r))
+             (if hit (cons (cons (nth 2 (car x)) (nth 3 (cadr x))) acc) acc))))))))
 
 ;; Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 (def- xat-irvp-bclo-descs (todo acc)
