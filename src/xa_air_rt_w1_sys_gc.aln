@@ -307,7 +307,8 @@
       (attrs noguard)
       (let* ((orig_depth i64 (tc-load arena-depth))
              (depth i64 orig_depth)
-             (arr i64 (+ (tc-load base) 63424))
+             (tc i64 (tc-load base))
+             (arr i64 (+ tc 63424))
              (new_abase i64 0))
         (while (> depth 0)
           (let* ((ent i64 (+ arr (shl (- depth 1) 5)))
@@ -321,50 +322,181 @@
                   (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1))
                   (set! new_abase (load i64 (i64->ptr ent) 0))
                   (break))))))
+        (if (< depth orig_depth)
+          (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0))
         (tc-store arena-depth depth)
         (tc-store arena-base new_abase)
         (if (and (< depth orig_depth) (> depth 0))
           (tc-store arena-epoch (loadx i64 (i64->ptr (+ arr 8768)) depth 8 0)))))
    ))
 
+;; Tree substitution helper: splices dynamically-built peak-tracking forms into quoted routine lists
+;; at placeholder `'_` (zero extra symbols or static xa_qs_cells .bss in build/alien-compiler).
+(def xa-air-rt-subst (sym val x)
+  (cond
+    ((eq x sym) val)
+    ((pairp x) (xa-air-rt-subst-l sym val x nil))
+    (t x)))
+
+(def- xa-air-rt-subst-l (sym val xs acc)
+  (if (null xs) (reverse acc) (xa-air-rt-subst-l sym val (cdr xs) (cons (xa-air-rt-subst sym val (car xs)) acc))))
+
+;; Second dynamic AST builder (keeps both helpers well below the 150-LOC fn cap; zero static xa_qs_cells).
+(def- xa-air-rt-gc-form-b (k)
+  (cond
+    ((fx= k 0)
+     (list 'routine "rt_w1s_arena_exit_dirty" (list (list 'v 'val)) '-> (list 'val) (list 'attrs 'noguard)
+       (list 'let*
+         (list (list 'd 'i64 (list 'tc-load 'arena-depth)) (list 'tc 'i64 (list 'tc-load 'base))
+               (list 'nd 'i64 (list '- 'd 1)) (list 'e 'i64 (list '+ (list '+ 'tc 63424) (list 'shl 'nd 5))))
+         (list 'call-void "rt_w1s_sync_arenas" 'e 0)
+         (list 'tc-store 'arena-depth 'nd)
+         (list 'if (list '> 'nd 0)
+           (list 'let (list (list 'o 'i64 (list '- 'e 32)))
+             (list 'tc-store 'arena-base (list 'load 'i64 (list 'i64->ptr 'o) 0))
+             (list 'tc-store 'arena-epoch (list 'loadx 'i64 (list 'i64->ptr (list '+ 'tc 72192)) 'nd 8 0))
+             (list 'store 'i64 (list 'i64->ptr 'o) 16 (list 'or (list 'load 'i64 (list 'i64->ptr 'o) 16) 1))
+             (list 'ret 'v)))
+         (list 'tc-store 'arena-base 0)
+         (list 'if
+           (list 'or
+             (list 'and (list '!= (list 'tc-load 'sandbox) 2) (list '!= (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 73768)) 0) 0))
+             (list 'and (list '!= (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 122888)) 0) 0)
+               (list '!= (list 'and (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 122992)) 0) 4611686018427387904) 0)))
+           (list 'tailcall "rt_w1s_arena_shrink_ret" 'v))
+         (list 'ret 'v))))
+    ((fx= k 1)
+     (list 'routine "rt_w1s_sbin_sweep" (list (list 'tc 'i64)) '-> (list 'i64) (list 'attrs 'noguard)
+       (list 'let (list (list 'tb 'i64 (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69648)) 0)) (list 'lv 'i64 0))
+         (list 'if (list '!= 'tb 0)
+           (list 'let (list (list 'ln 'i64 (list 'load 'i64 (list 'i64->ptr 'tb) 8)) (list 'ep 'i64 (list '+ 'tb 16)) (list 'i 'i64 0) (list 'w 'i64 0))
+             (list 'while (list '< 'i 'ln)
+               (list 'let (list (list 'mk 'i64 (list 'loadx 'i64 (list 'i64->ptr 'ep) 'i 8 0)))
+                 (list 'if (list '!= (list 'and 'mk 1) 0)
+                   (list 'let (list (list 'm 'i64 (list 'and 'mk -2)))
+                     (list 'storex 'i64 (list 'i64->ptr 'ep) 'w 8 0 'm)
+                     (list 'set! 'lv (list '+ 'lv (list 'load 'i64 (list 'i64->ptr 'm) 0)))
+                     (list 'set! 'w (list '+ 'w 1)))
+                   (list 'call-void "rt_w1s_slab_drop_tc" 'tc 'mk)))
+               (list 'set! 'i (list '+ 'i 1)))
+             (list 'if (list '== 'w 0)
+               (list 'let (list (list 'tb2 'i64 (list 'call "rt_w1s_sbin_bytes" (list 'load 'i64 (list 'i64->ptr 'tb) 0))))
+                 (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69648)) 0 0)
+                 (list 'impl
+                   (list 'apple (list 'call-void "rt_pal_munmap_raw" 'tb 'tb2))
+                   (list 'portable (list 'sys-void 'munmap 'tb 'tb2))))
+               (list 'progn
+                 (list 'store 'i64 (list 'i64->ptr 'tb) 8 'w)
+                 (list 'if (list '!= 'w 'ln) (list 'call-void "rt_w1s_sbin_reindex" 'tb 'w))))
+             (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69704)) 0 0)
+             (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69712)) 0 0)))
+         (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0 'lv)
+         (list 'ret 'lv))))
+    ((fx= k 2)
+     (list 'routine "rt_arena_exit_mv" nil '-> nil (list 'attrs 'noguard)
+       (list 'let (list (list 'd 'i64 (list 'tc-load 'arena-depth)))
+         (list 'if (list '== 'd 0) (list 'ret))
+         (list 'let*
+           (list (list 'tc 'i64 (list 'tc-load 'base)) (list 'nd 'i64 (list '- 'd 1)) (list 'a 'i64 (list '+ 'tc 63424))
+                 (list 'nb 'i64 (list 'if (list '== 'nd 0) 0 (list 'load 'i64 (list 'i64->ptr (list '+ 'a (list 'shl (list '- 'nd 1) 5))) 0))))
+           (list 'call-void "rt_w1s_sync_arenas" (list '+ 'a (list 'shl 'nd 5)) 0)
+           (list 'tc-store 'arena-depth 'nd)
+           (list 'tc-store 'arena-base 'nb)
+           (list 'if (list '> 'nd 0)
+             (list 'let (list (list 'o 'i64 (list '+ 'a (list 'shl (list '- 'nd 1) 5))))
+               (list 'tc-store 'arena-epoch (list 'loadx 'i64 (list 'i64->ptr (list '+ 'tc 72192)) 'nd 8 0))
+               (list 'store 'i64 (list 'i64->ptr 'o) 16 (list 'or (list 'load 'i64 (list 'i64->ptr 'o) 16) 1))
+               (list 'ret))
+             (list 'tailcall "rt_w1s_nursery_shrink"))))))
+    (t
+     (list 'routine "rt_arena_unwind_to_depth" (list (list 'td 'i64) (list 'md 'i64)) '-> nil (list 'attrs 'noguard)
+       (list 'let (list (list 'd 'i64 (list 'tc-load 'arena-depth)))
+         (list 'if (list 'u<= 'd 'td) (list 'ret))
+         (list 'let*
+           (list (list 'tc 'i64 (list 'tc-load 'base)) (list 'a 'i64 (list '+ 'tc 63424)) (list 'dr 'i64 'md) (list 'k 'i64 'td))
+           (list 'call-void "rt_w1s_sync_arenas" (list '+ 'a (list 'shl 'td 5)) 0)
+           (list 'while (list '< 'k 'd)
+             (list 'let (list (list 'f 'i64 (list 'load 'i64 (list 'i64->ptr (list '+ 'a (list 'shl 'k 5))) 16)))
+               (list 'if (list '!= (list 'and 'f 3) 0) (list 'set! 'dr 1)))
+             (list 'set! 'k (list '+ 'k 1)))
+           (list 'tc-store 'arena-depth 'td)
+           (list 'if (list '== 'td 0) (list 'progn (list 'tc-store 'arena-base 0) (list 'ret)))
+           (list 'let (list (list 'e 'i64 (list '+ 'a (list 'shl (list '- 'td 1) 5))))
+             (list 'tc-store 'arena-base (list 'load 'i64 (list 'i64->ptr 'e) 0))
+             (list 'tc-store 'arena-epoch (list 'loadx 'i64 (list 'i64->ptr (list '+ 'tc 72192)) 'td 8 0))
+             (list 'if (list '!= 'dr 0) (list 'store 'i64 (list 'i64->ptr 'e) 16 (list 'or (list 'load 'i64 (list 'i64->ptr 'e) 16) 1))))))))))
+
+;; Single dynamic AST builder for Wave 2 GC/LOS/arena peak-tracking forms using TC Page 17 offsets
+;; (69968=peak-live, 69976=peak-los, 69984=peak-arena, 69992=los-live; zero static xa_qs_cells .bss).
+(def xa-air-rt-gc-form (k a b)
+  (cond
+    ((fx= k 0)
+     (list 'let (list (list 'x 'i64 (list '- 'cur_hp 'saved_hp)) (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69984))))
+       (list 'if (list 'u> 'x (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'x))))
+    ((fx= k 1)
+     (list 'let*
+       (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968)))
+             (list 'mbytes 'i64 (list 'load 'i64 (list 'i64->ptr 'm) 0))
+             (list 'x 'i64 (list '+ (list 'load 'i64 'p 24) 'mbytes))
+             (list 'y 'i64 (list '+ (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 168)) 0) 'x)))
+       (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69704)) 0 (list '+ (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69704)) 0) a))
+       (list 'store 'i64 'p 24 'x)
+       (list 'if (list 'u> 'x (list 'load 'i64 'p 8)) (list 'store 'i64 'p 8 'x))
+       (list 'if (list 'u> 'y (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'y))
+       (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69712)) 0 (list '+ (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69712)) 0) 1))))
+    ((fx= k 2)
+     (if b
+       (list 'let*
+         (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968)))
+               (list 'x 'i64 a)
+               (list 'y 'i64 (list '+ 'x (list 'load 'i64 'p 24))))
+         (list 'tc-store 'gc-bytes-live 'x)
+         (list 'if (list 'u> 'y (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'y)))
+       (list 'let (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968))) (list 'x 'i64 a))
+         (list 'tc-store 'gc-bytes-live 'x)
+         (list 'if (list 'u> 'x (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'x)))))
+    ((fx= k 3)
+     (list
+       (list 'let (list (list 'p 'ptr (list 'i64->ptr (list '+ 'tc 69968))))
+         (list 'if (list 'u> 'live_t (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'live_t))
+         (list 'if (list 'u> 'live_los (list 'load 'i64 'p 8)) (list 'store 'i64 'p 8 'live_los)))))
+    ((fx= k 4)
+     (list 'progn (list 'store 'i64 'sb 2936 (list 'tc-load 'gc-bytes-live))
+       (list 'store 'i64 'sb 2944 (list 'load 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0))))
+    ((fx= k 5)
+     (list 'progn (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0 0) (list 'tc-store 'gc-bytes-live 0)))
+    ((fx= k 6)
+     (list 'progn (list 'tc-store 'gc-bytes-live (list 'load 'i64 'sb 2936))
+       (list 'store 'i64 (list 'i64->ptr (list '+ 'tc 69992)) 0 (list 'load 'i64 'sb 2944))))
+    ((fx= k 7)
+     (list 'routine "rt_w1s_sync_arenas" (list (list 'tc 'i64) (list 'b 'i64)) '-> nil (list 'attrs 'noguard)
+       (list 'if (list '== 'b 0)
+         (list 'let (list (list 's 'i64 (list 'load 'i64 (list 'i64->ptr 'tc) 0)) (list 'c 'i64 (list 'hp-get)))
+           (list 'if (list 'and (list 'u>= 's (list 'tc-load 'nursery-start)) (list 'u<= 'c (list 'tc-load 'nursery-end)) (list 'u> 'c 's))
+             (list 'let (list (list 'x 'i64 (list '- 'c 's)) (list 'p 'ptr (list 'i64->ptr (list '+ (list 'tc-load 'base) 69984))))
+               (list 'if (list 'u> 'x (list 'load 'i64 'p 0)) (list 'store 'i64 'p 0 'x)))))
+         (list 'let (list (list 'd 'i64 (list 'tc-load 'arena-depth)))
+           (list 'if (list '!= 'd 0)
+             (list 'progn
+               (list 'tc-store 'arena-base 'b)
+               (list 'let (list (list 'e 'i64 (list '+ 'tc 63424)) (list 'i 'i64 0))
+                 (list 'while (list '< 'i 'd)
+                   (list 'store 'i64 (list 'i64->ptr 'e) 0 'b)
+                   (list 'set! 'e (list '+ 'e 32))
+                   (list 'set! 'i (list '+ 'i 1))))))))))
+    ((fx= k 8) (xa-air-rt-gc-form-b 0))
+    ((fx= k 10) (xa-air-rt-gc-form-b 1))
+    ((fx= k 11) (xa-air-rt-gc-form-b 2))
+    ((fx= k 12) (xa-air-rt-gc-form-b 3))
+    (t
+     (list 'if (list '> (list 'tc-load 'arena-depth) 0)
+       (list 'call-void "rt_w1s_sync_arenas" (list '+ 'tc 63424) 0)))))
+
 ;; Part 2 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 7 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-02 ()
-  '(
-    (routine "rt_arena_unwind_to_depth" ((target_depth i64) (mark_dirty i64)) -> ()
-      (attrs noguard)
-      (let ((depth i64 (tc-load arena-depth)))
-        (if (u<= depth target_depth)
-          (ret))
-        (let* ((tc i64 (tc-load base))
-               (arr i64 (+ tc 63424))
-               (dirty i64 mark_dirty)
-               (k i64 target_depth))
-          ;; Preserve dirty (bit 0) and large-old-alloc remset (bit 1) flags from every popped frame.
-          (while (< k depth)
-            (let ((fl i64 (load i64 (i64->ptr (+ arr (shl k 5))) 16)))
-              (if (!= (and fl 3) 0)
-                (set! dirty 1)))
-            (set! k (+ k 1)))
-          (tc-store arena-depth target_depth)
-          (if (== target_depth 0)
-            (progn (tc-store arena-base 0) (ret)))
-          (let ((ent i64 (+ arr (shl (- target_depth 1) 5))))
-            (tc-store arena-base (load i64 (i64->ptr ent) 0))
-            (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) target_depth 8 0))
-            (if (!= dirty 0)
-              (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1)))))))
-    (routine "rt_w1s_sync_arenas" ((tc i64) (base_hp i64)) -> ()
-      (attrs noguard)
-      (let ((depth i64 (tc-load arena-depth)))
-        (if (== depth 0)
-          (ret))
-        (tc-store arena-base base_hp)
-        (let ((ent i64 (+ tc 63424))
-              (i i64 0))
-          (while (< i depth)
-            (store i64 (i64->ptr ent) 0 base_hp)
-            (set! ent (+ ent 32))
-            (set! i (+ i 1))))))
+  (cons (xa-air-rt-gc-form 7 nil nil)
+    (cons (xa-air-rt-gc-form 12 nil nil)
+     '(
     ;; 1 when both RLIMIT_AS (9) and RLIMIT_DATA (2) soft limits are at least need (unsigned; -1 checks RLIM_INFINITY),
     ;; else 0. Uses prlimit64, which every 64-bit Linux ABI provides (getrlimit is absent on newer asm-generic ports).
     (routine "rt_w1s_rlim_ge2" ((need i64)) -> (i64)
@@ -441,7 +573,7 @@
           (if (> nb 0)
             (call-void "rt_w1s_prefault_init" nb sz))
           (ret nb))))
-   ))
+   ))))
 
 ;; Part 3 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-03 ()
@@ -830,7 +962,8 @@
 
 ;; Part 6 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 5 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-06 ()
-  '(
+  (cons (xa-air-rt-gc-form 11 nil nil)
+   '(
     ;; Undo one forwarding of an aborted rt_w1s_arena_evac_val for tagged word w: an object in [a_s, a_s + asz) whose
     ;; header forwards to its old-gen copy gets that header back, and the copy's first word then holds the object.
     (routine "rt_w1s_evac_unfwd" ((w i64) (a_s i64) (asz i64)) -> ()
@@ -903,23 +1036,6 @@
           (set! ri (+ ri 1)))
         (tc-store remset-count wi)
         (ret found)))
-    (routine "rt_arena_exit_mv" () -> ()
-      (attrs noguard)
-      (let ((depth i64 (tc-load arena-depth)))
-        (if (== depth 0)
-          (ret))
-        (let* ((tc i64 (tc-load base))
-               (new_depth i64 (- depth 1))
-               (arr i64 (+ tc 63424))
-               (new_abase i64 (if (== new_depth 0) 0 (load i64 (i64->ptr (+ arr (shl (- new_depth 1) 5))) 0))))
-          (tc-store arena-depth new_depth)
-          (tc-store arena-base new_abase)
-          (if (> new_depth 0)
-            (let ((outer i64 (+ arr (shl (- new_depth 1) 5))))
-              (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) new_depth 8 0))
-              (store i64 (i64->ptr outer) 16 (or (load i64 (i64->ptr outer) 16) 1))
-              (ret))
-            (tailcall "rt_w1s_nursery_shrink")))))
     ;; Cold helper for rt_arena_exit when weak futures or sandbox mode 2 require full rt_w1s_arena_do_reset.
     (routine "rt_w1s_arena_reset_ret" ((v val) (tc i64) (saved_hp i64)) -> (val)
       (call-void "rt_w1s_arena_do_reset" tc saved_hp)
@@ -928,11 +1044,12 @@
                (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0))
         (tailcall "rt_w1s_arena_shrink_ret" v))
       (ret v))
-   ))
+   )))
 
 ;; Part 7 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-07 ()
-  '(
+  (cons (xa-air-rt-gc-form 8 nil nil)
+   '(
     ;; Cold helper for rt_arena_exit when the return value lives inside [saved_hp, cur_hp) and must be evacuated.
     (routine "rt_w1s_arena_exit_evac" ((v val) (saved_hp i64) (cur_hp i64) (new_depth i64)) -> (val)
       (let* ((tc i64 (tc-load base))
@@ -1026,27 +1143,6 @@
                  (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0))
           (tailcall "rt_w1s_arena_shrink_ret" v))
         (ret v)))
-    ;; Cold helper for rt_arena_exit on dirty/GC/empty pop (tailcalled so hot path stays frameless).
-    (routine "rt_w1s_arena_exit_dirty" ((v val)) -> (val)
-      (attrs noguard)
-      (let* ((depth i64 (tc-load arena-depth))
-             (tc i64 (tc-load base))
-             (new_depth i64 (- depth 1))
-             (ent i64 (+ (+ tc 63424) (shl new_depth 5))))
-        (tc-store arena-depth new_depth)
-        (if (> new_depth 0)
-          (let ((outer i64 (- ent 32)))
-            (tc-store arena-base (load i64 (i64->ptr outer) 0))
-            (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) new_depth 8 0))
-            (store i64 (i64->ptr outer) 16 (or (load i64 (i64->ptr outer) 16) 1))
-            (ret v)))
-        (tc-store arena-base 0)
-        (if (or (and (!= (tc-load sandbox) 2)
-                     (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0))
-                (and (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                     (!= (and (load i64 (i64->ptr (+ tc 122992)) 0) 4611686018427387904) 0)))
-          (tailcall "rt_w1s_arena_shrink_ret" v))
-        (ret v)))
     ;; Cold helper for rt_arena_exit when outermost reset shrinks a grown nursery region or returns a borrowed
     ;; pooled ACR arena nursery (TC+122992 bit 62); v is GC-rooted across the optional rt_gc_entry unspill.
     (routine "rt_w1s_arena_shrink_ret" ((v val)) -> (val)
@@ -1061,11 +1157,12 @@
             (call-void "rt_gc_entry")
             (store i64 (i64->ptr (+ tc 123000)) 0 0))))
       (ret v))
-   ))
+   )))
 
 ;; Part 8 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-08 ()
-  '(
+  (xa-air-rt-subst '_ (xa-air-rt-gc-form 0 nil nil)
+   '(
     ;; Frameless hot-path with-arena exit (depth == 1): handles O(1) outermost nursery rewind with zero stack frame,
     ;; zero shift/index latency, and zero calls, tailcalling cold helpers for depth != 1, dirty/GC/empty exit,
     ;; evacuation, sandbox/weak-future reset, grown-nursery shrink, or large-old-alloc remset inspection.
@@ -1086,6 +1183,7 @@
                 (cur_hp i64 (hp-get)))
             (if (u<= cur_hp saved_hp)
               (tailcall "rt_w1s_arena_exit_dirty" v))
+            _
             ;; Every path below may rewind the heap over [saved_hp, cur_hp). The GC-scanned TC mv-roots can still hold
             ;; arena-born values 4..7 of a multiple-value return made in the region (nothing clears them after the
             ;; receive), and a later minor GC would treat such a stale root as an object start inside whatever is
@@ -1132,6 +1230,7 @@
                 (cur_hp i64 (hp-get)))
             (if (u<= cur_hp saved_hp)
               (tailcall "rt_w1s_arena_exit_dirty" v))
+            (call-void "rt_w1s_sync_arenas" (+ tc 63424) 0)
             (tc-store mv-roots 0 (nil))
             (tc-store mv-roots 1 (nil))
             (tc-store mv-roots 2 (nil))
@@ -1150,12 +1249,13 @@
             (hp-set saved_hp)
             (ret v)))))
     ;; Keep future finalization separate from the shared slab table.
-   ))
+   )))
 
 ;; Per-TC hold table: [capacity, length], dense [mapping | mark] words, then 2*capacity buckets.
 ;; Buckets are dense indices plus one, never addresses or owning references. Capacity is a power of two.
 (def- xa-air-rt-w1s-sbin-routines ()
-  '(
+  (cons (xa-air-rt-gc-form 10 nil nil)
+   '(
     (routine "rt_w1s_sbin_bytes" ((cap i64)) -> (i64)
       (attrs noguard no-tc)
       (let ((pgmask i64 (if (== (arch-id) 1) 16383 4095)))
@@ -1198,41 +1298,7 @@
       (attrs noguard)
       (let ((tab i64 (load i64 (i64->ptr (+ (tc-load base) 69648)) 0)))
         (if (!= tab 0) (call-void "rt_w1s_sbin_mark_in" tab m))))
-    ;; Compact survivors and reindex only when at least one mapping dies. Outside capped heaps, sandboxes, small
-    ;; nurseries (GC64K) and ACR green actors, dead pointer-free leaf slabs return to the bounded process slab pool
-    ;; (rt_w1s_slab_pool_put); otherwise they unmap directly. An emptied table unmaps so TC+69648 returns to 0
-    ;; (re-enabling fast non-sbin major scans and ACR stack-detach).
-    (routine "rt_w1s_sbin_sweep" ((tc i64)) -> (i64)
-      (attrs noguard)
-      (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0))
-            (live_los i64 0))
-        (if (!= tab 0)
-          (let ((len i64 (load i64 (i64->ptr tab) 8))
-                (ep i64 (+ tab 16))
-                (i i64 0)
-                (w i64 0))
-            (while (< i len)
-              (let ((marked i64 (loadx i64 (i64->ptr ep) i 8 0)))
-                (if (!= (and marked 1) 0)
-                  (let ((m i64 (and marked -2)))
-                    (storex i64 (i64->ptr ep) w 8 0 m)
-                    (set! live_los (+ live_los (load i64 (i64->ptr m) 0)))
-                    (set! w (+ w 1)))
-                  (call-void "rt_w1s_slab_drop_tc" tc marked)))
-              (set! i (+ i 1)))
-            (if (== w 0)
-              (let ((tbytes i64 (call "rt_w1s_sbin_bytes" (load i64 (i64->ptr tab) 0))))
-                (store i64 (i64->ptr (+ tc 69648)) 0 0)
-                (impl
-                  (apple (call-void "rt_pal_munmap_raw" tab tbytes))
-                  (portable (sys-void munmap tab tbytes))))
-              (progn
-                (store i64 (i64->ptr tab) 8 w)
-                (if (!= w len) (call-void "rt_w1s_sbin_reindex" tab w))))
-            (store i64 (i64->ptr (+ tc 69704)) 0 0)
-            (store i64 (i64->ptr (+ tc 69712)) 0 0)))
-        (ret live_los)))
-   ))
+   )))
 
 ;; Bounded process-wide large-slab reuse pool: unified lock/pop/push/drain, guarded TC drop, bucketing, worker alloc.
 ;; Layout of rt_slab_pool (536 B used, 544 B 16B-aligned in .bss): [0]=lock, [8]=cnt (0..32), [16]=total_bytes (<= 33816576), [24+16*i]={addr, bytes}.
@@ -1366,7 +1432,8 @@
 ;; xf-leaf layout ([bytes, refcnt, hdr|4, payload..., freeze_memo=0]) tracked in TC+69648 so major GC marks in O(1)
 ;; without copying, minor GC skips them, actor spawn/send shares them zero-copy, and actor/lib teardown frees them.
 (def- xa-air-rt-w1s-los-routines ()
-  '(
+  (xa-air-rt-subst '_ (xa-air-rt-gc-form 1 'totb nil)
+   '(
     ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64) so promoted slabs avoid 4x virtual
     ;; address waste under RLIMIT_AS; rt_w2p_xf_leaf_valid accepts both this exact page size and rt_w2p_xf_map_bytes.
     (routine "rt_w1s_los_map_bytes" ((need i64)) -> (i64)
@@ -1402,9 +1469,7 @@
           (store i64 (i64->ptr slot) 0 (+ len 1))
           (store i64 (i64->ptr tab) 8 (+ len 1))
           (if (== is_maj 0)
-            (progn
-              (store i64 (i64->ptr (+ tc 69704)) 0 (+ (load i64 (i64->ptr (+ tc 69704)) 0) totb))
-              (store i64 (i64->ptr (+ tc 69712)) 0 (+ (load i64 (i64->ptr (+ tc 69712)) 0) 1))))
+            _)
           (ret 1))))
     ;; Promote a surviving >= 256 KiB pointer-free leaf (str, u8/i32/f32/i64/f64-vec) during major GC into a non-moving
     ;; page-backed LOS slab. On ACR actors (TC+122888 != 0), keep i64-vec/f64-vec (sub 136/56) in old-gen so O(1)
@@ -1473,7 +1538,7 @@
                 (apple (call-void "rt_pal_munmap_raw" tab bytes))
                 (portable (sys-void munmap tab bytes))))
             (if (!= len 0) (call-void "rt_w1s_sbin_reindex" tab 0))))))
-   ))
+   )))
 
 ;; ACR-aware initial old-gen sizing and soft-end cap for rt_old_alloc so pooled 64 KiB..2 MiB ACR actor slabs stay in
 ;; their bucket instead of mapping 1 MiB up front or filling past 2 MiB and thrashing raw unpooled mmap/munmap pairs.
