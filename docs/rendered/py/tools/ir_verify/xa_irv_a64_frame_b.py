@@ -4070,7 +4070,17 @@ def xav_a64_gc_step_ldx(ins: list[Any], st0: list[Any]) -> list[Any]:
                 )
             )
         )
-        s1 = xav_a64_gc_upd_gpr(st0, rd, tag_p, None, pf_p, None, None, 0, -2)
+        keep_ci = (
+            al_bool((rd >= 0)) and
+            (
+                al_bool((rd < 31)) and
+                (
+                    al_bool((not al_num_eq(rd, al_at(st0, 13)))) and
+                    al_bool(al_num_eq((al_at(st0, 12) & xav_bit(rd)), 0))
+                )
+            )
+        )
+        s1 = xav_a64_gc_upd_gpr(st0, rd, tag_p, None, pf_p, None, None, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
         s2 = (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), 1)) if (al_truthy(is_fp) and (w < 16) and al_num_eq(sk, 4) and (rd >= 0) and (rd < 31)) else (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), al_wrap((10 + base)))) if ((not al_truthy(is_fp)) and
             (not al_num_eq(base, 28)) and
             al_num_eq(off, 3) and

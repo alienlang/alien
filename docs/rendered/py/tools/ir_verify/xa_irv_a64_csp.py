@@ -2164,14 +2164,25 @@ def xav_a64_csp_rename(st: list[Any], pairs: list[Any], gcs: dict[Any, Any]) -> 
         rn = (lambda x: xav_a64_csp_ren_tok(x, al_at(ent, 0), al_at(ent, 1), al_at(ent, 2), gcs))
         s1 = map_put(xav_a64_csp_st_map_regs(st, 0, rn), 64, al_map_fold((lambda m, k, t1: map_put(m, k, rn(t1))), {}, al_at(st, 64)))
         return al_map_fold((lambda s2, k, nm: (
-            map_put(s2, k, xav_a64_csp_tok_add(al_at(s2, k), nm))
-            if (k >= 0)
-            else map_put(s2, 64, map_put(al_at(s2, 64), k, xav_a64_csp_tok_add(al_map_get_or(al_at(s2, 64), k, sym("unk")), nm)))
-        )), s1, hits)
+            lambda cur:
+                (
+                    lambda t1:
+                        (
+                            lambda t2:
+                                (map_put(s2, k, t2) if (k >= 0) else map_put(s2, 64, map_put(al_at(s2, 64), k, t2)))
+                        )((
+                                cons(sym("f0"), tail(t1))
+                                if (pairp(t1) and
+                                    al_truthy(xav_a64_csp_tag0_p(cur, gcs)) and
+                                    (not al_truthy(xav_a64_csp_tag0_p(t1, gcs))))
+                                else t1
+                            ))
+                )(xav_a64_csp_tok_add(cur, nm))
+        )((al_at(s2, k) if (k >= 0) else al_map_get_or(al_at(s2, 64), k, sym("unk"))))), s1, hits)
 
 # Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-# and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-# dropped); any other token unchanged.
+# and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+# of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 # local
 def xav_a64_csp_ren_tok(x, gm: dict[Any, Any], tm: dict[Any, Any], tos: dict[Any, Any], gcs: dict[Any, Any]) -> Any:
     ns = xav_a64_csp_tnames(x)
@@ -2180,11 +2191,18 @@ def xav_a64_csp_ren_tok(x, gm: dict[Any, Any], tm: dict[Any, Any], tos: dict[Any
     elif (ns is None):
         return x
     else:
-        r = xav_a64_csp_tmk(head(x), xav_list_fold(
+        r0 = xav_a64_csp_tmk(head(x), xav_list_fold(
             (lambda acc, nm: append(al_map_get_or(gm, nm, None), (acc if (nm in tos) else cons(nm, acc)))),
             None,
             ns
         ))
+        r = (
+            cons(sym("f0"), tail(r0))
+            if (pairp(r0) and
+                al_truthy(xav_a64_csp_tag0_p(x, gcs)) and
+                (not al_truthy(xav_a64_csp_tag0_p(r0, gcs))))
+            else r0
+        )
         if ((not al_eq(r, sym("unk"))) and
             ((not al_truthy(xav_a64_csp_dp_join_p(x, gcs))) or al_truthy(xav_a64_csp_dp_join_p(r, gcs)))):
             return r

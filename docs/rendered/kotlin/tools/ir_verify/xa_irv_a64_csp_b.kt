@@ -604,7 +604,7 @@ private fun xavA64CspInState(b: Long, cfg: List<Any?>, outs: Map<Any?, Any?>, ax
                     v[ps.toInt()].first == "lbl")
                 val ch = if (bid >= 0L && !(dupLbl != null)) xavA64CspEdgeRen(ax, xavA64CspEdgeOwner(cfg, ov, p, 4L), bid, tw) else null
                 val r0 = if (pairp(ch)) xavA64CspBadSelClob(o1, xavA64CspRenameChain(o1, ch, ax[8]), v, cfg, p, ch, ax[8]) else o1
-                val r = if (bid >= 0L) xavA64CspEdgeMovSync(r0, v, cfg, p) else r0
+                val r = if (bid >= 0L) xavA64CspEdgeMovSync(r0, v, cfg, p, ax[8]) else r0
                 if (acc == null) {
                     r
                 } else {

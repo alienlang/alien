@@ -1019,7 +1019,7 @@ private func xavA64CspStepTag0(_ st: [Any], _ ins: [Any], _ d: Any, _ vt: Any?, 
 
 /// Propagate edge-renamed SSA names from `dst` back to `src` when predecessor block `p` ends with `(mov-rr dst src)`
 /// (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
-private func xavA64CspEdgeMovSync(_ st: [Any], _ v: [Any], _ cfg: [Any], _ p: Int64) -> [Any] {
+private func xavA64CspEdgeMovSync(_ st: [Any], _ v: [Any], _ cfg: [Any], _ p: Int64, _ gcs: [AnyHashable: Any]) -> [Any] {
     let ps = cfg[0][Int(p)]
     let pe = cfg[1][Int(p)]
     let k = ((pe > ps && (xavA64CspBrP(v[Int(pe - 1)])) != nil) ? pe - 2 : pe - 1)
@@ -1032,7 +1032,9 @@ private func xavA64CspEdgeMovSync(_ st: [Any], _ v: [Any], _ cfg: [Any], _ p: In
             let srct = st[Int(src)]
             if (pairp(xavA64CspTnames(dt)) &&
                 !(xavA64CspFrameTokP(srct) != nil || srct == "clob" || srct == "stale")) {
-                return st.merging([src: xavListFold({ (t1, nm) -> Any in xavA64CspTokAdd(t1, nm) }, srct, xavA64CspTnames(dt))]) { _, new in new }
+                let t1 = xavListFold({ (t0, nm) -> Any in xavA64CspTokAdd(t0, nm) }, srct, xavA64CspTnames(dt))
+                let t2 = ((pairp(t1) && xavA64CspTag0P(srct, gcs) && !(xavA64CspTag0P(t1, gcs))) ? ("f0", t1.1) : t1)
+                return st.merging([src: t2]) { _, new in new }
             } else {
                 return st
             }
@@ -2717,13 +2719,14 @@ private func xavA64CspTag0PropLoop(_ af: [Any], _ eqv: [AnyHashable: Any], _ pm:
             m,
             af[1]
         )
-        let m2 = xavA64CspTag0Phis(af, eqv, pm, m1, 0, af[6])
+        let m2 = xavA64CspTag0Phis(af, eqv, pm, m1, 1, af[6])
         return xavA64CspTag0PropLoop(af, eqv, pm, m2, rounds - 1)
     }
 }
 
-/// Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
-/// proven tag-000 under `eqv` and `m` as `b1`.
+/// Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
+/// caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
+/// `m` as `tag0`.
 private func xavA64CspTag0Phis(_ af: [Any], _ eqv: [AnyHashable: Any], _ pm: [AnyHashable: Any], _ m: [AnyHashable: Any], _ bi: Int64, _ nb: Int64) -> [AnyHashable: Any] {
     if bi >= nb {
         return m
@@ -2741,8 +2744,8 @@ private func xavA64CspTag0Phis(_ af: [Any], _ eqv: [AnyHashable: Any], _ pm: [An
     }
 }
 
-/// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
-/// when all non-self incoming args are tag-000.
+/// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
+/// when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
 private func xavA64CspTag0BlkPhis(_ eqv: [AnyHashable: Any], _ ies: [Any], _ m: [AnyHashable: Any], _ ps: [Any], _ pi: Int64) -> [AnyHashable: Any] {
     if ps == nil {
         return m
@@ -2752,20 +2755,26 @@ private func xavA64CspTag0BlkPhis(_ eqv: [AnyHashable: Any], _ ies: [Any], _ m: 
             if m[pnm, default: nil] == "tag0" {
                 return m
             } else {
-                let ok = xavListFold(
-                    { (acc: Bool, `as`) -> Bool in
-                        if !(acc != nil) {
-                            return nil
+                let st = xavListFold(
+                    { (acc, `as`) -> Any in
+                        if !(acc.0 != nil) {
+                            return acc
                         } else {
                             let a = ((pairp(`as`) && pi < xavListLen(`as`)) ? nth(pi, `as`) : nil)
                             let ar = (symbolp(a) ? xavA64CspRoot(eqv, String(a), 16) : "")
-                            return ((symbolp(a) && ar == pnm) || xavA64CspArgTag0P(a, eqv, m))
+                            if (symbolp(a) && ar == pnm) {
+                                return acc
+                            } else if xavA64CspArgTag0P(a, eqv, m) {
+                                return (true, true)
+                            } else {
+                                return (nil, nil)
+                            }
                         }
                     },
-                    true,
+                    (true, nil),
                     ies
                 )
-                if ok != nil {
+                if (st.0 != nil && st.1 != nil) {
                     return m.merging([pnm: "tag0"]) { _, new in new }
                 } else {
                     return m
@@ -2793,12 +2802,16 @@ private func xavA64CspAirTag0OpP(_ pi: [Any], _ eqv: [AnyHashable: Any], _ m: [A
     let args = nth(2, pi)
     if xavA64CspAirTag0P(pi) {
         return true
+    } else if (op == "l.select" && pairp(args) && xavListLen(args) == 3) {
+        return (xavA64CspArgTag0P(nth(1, args), eqv, m) && xavA64CspArgTag0P(nth(2, args), eqv, m))
     } else if !(pairp(args) && xavListLen(args) == 2) {
         return nil
     } else if (member(op, ["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"])) != nil {
         return (xavA64CspArgTag0P(nth(0, args), eqv, m) && xavA64CspArgTag0P(nth(1, args), eqv, m))
-    } else if op == "l.mul" {
+    } else if (member(op, ["l.mul", "l.and"])) != nil {
         return (xavA64CspArgTag0P(nth(0, args), eqv, m) || xavA64CspArgTag0P(nth(1, args), eqv, m))
+    } else if op == "l.shl" {
+        return xavA64CspArgTag0P(nth(0, args), eqv, m)
     } else {
         return nil
     }

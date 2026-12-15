@@ -3543,6 +3543,36 @@ def xav_a64_pos_r1074_cases() -> list[Any]:
             )
         ],
         [
+            "a64-pos-gc-ldur-keep-ci",
+            None,
+            xav_a64_csp_t_dump(
+                "xfn_ldci_p",
+                2,
+                [
+                    [sym("lbl"), "xfn_ldci_p"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("movz"), 16, 2, 0],
+                    [sym("stp-off"), 19, 16, 29, -2],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("stur-x"), 16, 29, -24],
+                    [sym("and-bm"), 6, 0, 0, 2],
+                    [sym("cmp-i"), 6, 0],
+                    [sym("ldur-x"), 2, 29, -24],
+                    [sym("bcond"), "ne", ".Lno"],
+                    [sym("ubfm"), 2, 0, 62, 61],
+                    [sym("stur-x"), 2, 29, -24],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("lbl"), ".Lno"],
+                    [sym("ldur-x"), 19, 29, -16],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]
+            )
+        ],
+        [
             "a64-pos-r1074-sa-find-k48-x19-bl",
             True,
             [
@@ -3727,6 +3757,37 @@ def xav_a64_neg_r1074_cases() -> list[Any]:
                     [sym("cmp-i"), 1, 0],
                     [sym("bcond"), "ne", ".Lno"],
                     [sym("ldur-x"), 0, 29, -24],
+                    [sym("ubfm"), 2, 0, 62, 61],
+                    [sym("stur-x"), 2, 29, -24],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("lbl"), ".Lno"],
+                    [sym("ldur-x"), 19, 29, -16],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]
+            ),
+            "R1 violation"
+        ],
+        [
+            "a64-neg-gc-ldur-clob-ci",
+            None,
+            xav_a64_csp_t_dump(
+                "xfn_ldci_n",
+                2,
+                [
+                    [sym("lbl"), "xfn_ldci_n"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("movz"), 16, 2, 0],
+                    [sym("stp-off"), 19, 16, 29, -2],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("stur-x"), 16, 29, -24],
+                    [sym("and-bm"), 6, 0, 0, 2],
+                    [sym("cmp-i"), 6, 0],
+                    [sym("ldur-x"), 0, 29, -24],
+                    [sym("bcond"), "ne", ".Lno"],
                     [sym("ubfm"), 2, 0, 62, 61],
                     [sym("stur-x"), 2, 29, -24],
                     [sym("bl"), "rt_b_cons"],

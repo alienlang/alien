@@ -978,7 +978,7 @@ def xav_a64_csp_step_tag0(st: list[Any], ins: list[Any], d: Any, vt, gcs: dict[A
 # Propagate edge-renamed SSA names from `dst` back to `src` when predecessor block `p` ends with `(mov-rr dst src)`
 # (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
 # local
-def xav_a64_csp_edge_mov_sync(st: list[Any], v: list[Any], cfg: list[Any], p: int) -> list[Any]:
+def xav_a64_csp_edge_mov_sync(st: list[Any], v: list[Any], cfg: list[Any], p: int, gcs: dict[Any, Any]) -> list[Any]:
     ps = al_at(al_at(cfg, 0), p)
     pe = al_at(al_at(cfg, 1), p)
     k = (
@@ -1000,7 +1000,15 @@ def xav_a64_csp_edge_mov_sync(st: list[Any], v: list[Any], cfg: list[Any], p: in
                 (not (al_truthy(xav_a64_csp_frame_tok_p(srct)) or
                     al_eq(srct, sym("clob")) or
                     al_eq(srct, sym("stale"))))):
-                return map_put(st, src, xav_list_fold((lambda t1, nm: xav_a64_csp_tok_add(t1, nm)), srct, xav_a64_csp_tnames(dt)))
+                t1 = xav_list_fold((lambda t0, nm: xav_a64_csp_tok_add(t0, nm)), srct, xav_a64_csp_tnames(dt))
+                t2 = (
+                    cons(sym("f0"), tail(t1))
+                    if (pairp(t1) and
+                        al_truthy(xav_a64_csp_tag0_p(srct, gcs)) and
+                        (not al_truthy(xav_a64_csp_tag0_p(t1, gcs))))
+                    else t1
+                )
+                return map_put(st, src, t2)
             else:
                 return st
         else:
@@ -2654,11 +2662,12 @@ def xav_a64_csp_tag0_prop_loop(af: list[Any], eqv: dict[Any, Any], pm: dict[Any,
             m,
             al_at(af, 1)
         )
-        m2 = xav_a64_csp_tag0_phis(af, eqv, pm, m1, 0, al_at(af, 6))
+        m2 = xav_a64_csp_tag0_phis(af, eqv, pm, m1, 1, al_at(af, 6))
         return xav_a64_csp_tag0_prop_loop(af, eqv, pm, m2, al_wrap((rounds - 1)))
 
-# Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
-# proven tag-000 under `eqv` and `m` as `b1`.
+# Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
+# caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
+# `m` as `tag0`.
 # local
 def xav_a64_csp_tag0_phis(af: list[Any], eqv: dict[Any, Any], pm: dict[Any, Any], m: dict[Any, Any], bi: int, nb: int) -> dict[Any, Any]:
     if (bi >= nb):
@@ -2668,8 +2677,8 @@ def xav_a64_csp_tag0_phis(af: list[Any], eqv: dict[Any, Any], pm: dict[Any, Any]
         ies = al_map_get_or(pm, bi, None)
         return xav_a64_csp_tag0_phis(af, eqv, pm, (m if ((ps is None) or (ies is None)) else xav_a64_csp_tag0_blk_phis(eqv, ies, m, ps, 0)), al_wrap((bi + 1)), nb)
 
-# Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
-# when all non-self incoming args are tag-000.
+# Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
+# when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
 # local
 def xav_a64_csp_tag0_blk_phis(eqv: dict[Any, Any], ies: list[Any], m: dict[Any, Any], ps: list[Any], pi: int) -> dict[Any, Any]:
     if (ps is None):
@@ -2680,21 +2689,21 @@ def xav_a64_csp_tag0_blk_phis(eqv: dict[Any, Any], ies: list[Any], m: dict[Any, 
             m
             if al_eq(al_map_get_or(m, pnm, None), sym("tag0"))
             else (
-                lambda ok:
-                    (map_put(m, pnm, sym("tag0")) if al_truthy(ok) else m)
+                lambda st:
+                    (map_put(m, pnm, sym("tag0")) if (al_truthy(head(st)) and al_truthy(tail(st))) else m)
             )(xav_list_fold(
                     (lambda acc, as_: (
-                        None
-                        if (not al_truthy(acc))
+                        acc
+                        if (not al_truthy(head(acc)))
                         else (
                             lambda a:
                                 (
                                     lambda ar:
-                                        (True if (symbolp(a) and al_equal(ar, pnm)) else xav_a64_csp_arg_tag0_p(a, eqv, m))
+                                        (acc if (symbolp(a) and al_equal(ar, pnm)) else (cons(True, True) if al_truthy(xav_a64_csp_arg_tag0_p(a, eqv, m)) else cons(None, None)))
                                 )((xav_a64_csp_root(eqv, str(a), 16) if symbolp(a) else ""))
                         )((nth(pi, as_) if (pairp(as_) and (pi < xav_list_len(as_))) else None))
                     )),
-                    True,
+                    cons(True, None),
                     ies
                 ))
         )
@@ -2717,6 +2726,12 @@ def xav_a64_csp_air_tag0_op_p(pi: list[Any], eqv: dict[Any, Any], m: dict[Any, A
     args = nth(2, pi)
     if al_truthy(xav_a64_csp_air_tag0_p(pi)):
         return True
+    elif (al_equal(op, "l.select") and pairp(args) and al_num_eq(xav_list_len(args), 3)):
+        return (
+            xav_a64_csp_arg_tag0_p(nth(2, args), eqv, m)
+            if al_truthy(xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m))
+            else None
+        )
     elif (not (pairp(args) and al_num_eq(xav_list_len(args), 2))):
         return None
     elif al_truthy(member(op, ["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"])):
@@ -2725,11 +2740,13 @@ def xav_a64_csp_air_tag0_op_p(pi: list[Any], eqv: dict[Any, Any], m: dict[Any, A
             if al_truthy(xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m))
             else None
         )
-    elif al_equal(op, "l.mul"):
+    elif al_truthy(member(op, ["l.mul", "l.and"])):
         return al_or(
             xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m),
             lambda: xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m)
         )
+    elif al_equal(op, "l.shl"):
+        return xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m)
     else:
         return None
 

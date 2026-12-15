@@ -551,7 +551,7 @@ fn xav_a64_csp_in_state(b: i64, cfg: Vec<Val>, outs: HashMap<Val, Val>, ax: Vec<
                 } else {
                     o1
                 };
-                let r = (if (bid >= 0) { xav_a64_csp_edge_mov_sync(r0, v, cfg, p) } else { r0 });
+                let r = (if (bid >= 0) { xav_a64_csp_edge_mov_sync(r0, v, cfg, p, al_at(ax, 8)) } else { r0 });
                 if acc.is_none() {
                     r
                 } else {

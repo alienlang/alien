@@ -2488,18 +2488,21 @@ private fun xavA64CspRename(st: List<Any?>, pairs: List<Any?>, gcs: Map<Any?, An
         val rn = { x -> xavA64CspRenTok(x, ent[0], ent[1], ent[2], gcs) }
         val s1 = ((xavA64CspStMapRegs(st, 0L, rn)) + (64L to run { val mf_fn = { m: Map<Any?, Any?>, k: Long, t1 -> (m + (k to rn(t1))) }; val mf_init = emptyMap(); val mf_map = st[64]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }))
         return run { val mf_fn = { s2: List<Any?>, k: Long, nm ->
+            val cur = if (k >= 0L) s2[k.toInt()] else s2[64].getOrDefault(k, "unk")
+            val t1 = xavA64CspTokAdd(cur, nm)
+            val t2 = if (pairp(t1) && (xavA64CspTag0P(cur, gcs)) != null && !((xavA64CspTag0P(t1, gcs)) != null)) Pair("f0", t1.second) else t1
             if (k >= 0L) {
-                (s2 + (k to xavA64CspTokAdd(s2[k.toInt()], nm)))
+                (s2 + (k to t2))
             } else {
-                (s2 + (64L to (s2[64] + (k to xavA64CspTokAdd(s2[64].getOrDefault(k, "unk"), nm)))))
+                (s2 + (64L to (s2[64] + (k to t2))))
             }
         }; val mf_init = s1; val mf_map = hits; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     }
 }
 
 // Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-// and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-// dropped); any other token unchanged.
+// and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+// of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 private fun xavA64CspRenTok(x: Any?, gm: Map<Any?, Any?>, tm: Map<Any?, Any?>, tos: Map<Any?, Any?>, gcs: Map<Any?, Any?>): Any? {
     val ns = xavA64CspTnames(x)
     when {
@@ -2510,7 +2513,7 @@ private fun xavA64CspRenTok(x: Any?, gm: Map<Any?, Any?>, tm: Map<Any?, Any?>, t
             return x
         }
         else -> {
-            val r = xavA64CspTmk(
+            val r0 = xavA64CspTmk(
                 x.first,
                 xavListFold(
                     { acc: List<Any?>, nm ->
@@ -2520,6 +2523,7 @@ private fun xavA64CspRenTok(x: Any?, gm: Map<Any?, Any?>, tm: Map<Any?, Any?>, t
                     ns
                 )
             )
+            val r = if (pairp(r0) && (xavA64CspTag0P(x, gcs)) != null && !((xavA64CspTag0P(r0, gcs)) != null)) Pair("f0", r0.second) else r0
             when {
                 (!(r == "unk") && (!((xavA64CspDpJoinP(x, gcs)) != null) || (xavA64CspDpJoinP(r, gcs)) != null)) -> {
                     return r

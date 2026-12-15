@@ -4843,7 +4843,14 @@ function xavA64GcStepLdx(ins, st0) {
           )
       )
     );
-    const s1 = xavA64GcUpdGpr(st0, rd, tagP, null, pfP, null, null, 0n, -2n);
+    const keepCi = (
+      al_bool((rd >= 0n)) &&
+      (
+        al_bool((rd < 31n)) &&
+        (al_bool((!(rd === al_at(st0, 13n)))) && al_bool(((al_at(st0, 12n) & xavBit(rd)) === 0n)))
+      )
+    );
+    const s1 = xavA64GcUpdGpr(st0, rd, tagP, null, pfP, null, null, (al_truthy(keepCi) ? al_at(st0, 12n) : 0n), (al_truthy(keepCi) ? al_at(st0, 13n) : -2n));
     const s2 = ((al_truthy(isFp) && (w < 16n) && (sk === 4n) && (rd >= 0n) && (rd < 31n)) ? mapPut(s1, 15n, mapPut(al_at(s1, 15n), al_wrap((600n + rd)), 1n)) : (((!al_truthy(isFp)) &&
       (!(base === 28n)) &&
       (off === 3n) &&

@@ -4395,7 +4395,11 @@ fn xav_a64_gc_step_ldx(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
                 }
             }
         );
-        let s1 = xav_a64_gc_upd_gpr(st0, rd, tag_p, None, pf_p, None, None, 0, -2);
+        let keep_ci = (
+            (rd >= 0) &&
+            ((rd < 31) && ((!(rd == al_at(st0, 13))) && ((al_at(st0, 12) & xav_bit(rd)) == 0)))
+        );
+        let s1 = xav_a64_gc_upd_gpr(st0, rd, tag_p, None, pf_p, None, None, (if al_truthy(&(keep_ci)) { al_at(st0, 12) } else { 0 }), (if al_truthy(&(keep_ci)) { al_at(st0, 13) } else { -2 }));
         let s2 = (if (al_truthy(&(is_fp)) && (w < 16) && (sk == 4) && (rd >= 0) && (rd < 31)) { map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), 1)) } else { (if ((!al_truthy(&(is_fp))) &&
             (!(base == 28)) &&
             (off == 3) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2356,10 +2356,90 @@ fn xa_be_a64_ev_stub_ret_p(ir: Val, os: Val) -> Val {
     }
 }
 
+/// True when an unmatched stub body starting at `ir`/`os` pushes the frame (`stp-pre 29 30 31 -2`) and ends in a
+/// call-free unconditional branch `b`/`b-far` (an out-of-line shrink-wrap prologue bridge).
+// local
+fn xa_be_a64_ev_stub_pro_p(ir: Val, os: Val) -> Val {
+    if pairp(ir) {
+        if pairp(os) {
+            if head(os).is_none() {
+                if (head(ir) == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+                    xa_be_a64_ev_stub_pro_tail_p(tail(ir), tail(os))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tail of xa-be-a64-ev-stub-pro-p: all unmatched, no labels or calls, ending in `b`/`b-far`.
+// local
+fn xa_be_a64_ev_stub_pro_tail_p(ir: Val, os: Val) -> Val {
+    if (ir.is_none() || os.is_none() || (!head(os).is_none())) {
+        None
+    } else if al_eq(head(head(ir)), sym("lbl")) {
+        None
+    } else if al_truthy(&(member(head(head(ir)), vec![sym("bl"), sym("blr")]))) {
+        None
+    } else if al_truthy(&(member(head(head(ir)), vec![sym("b"), sym("b-far")]))) {
+        true
+    } else if al_truthy(&(member(head(head(ir)), vec![sym("brk"), sym("ret"), sym("br")]))) {
+        None
+    } else {
+        xa_be_a64_ev_stub_pro_tail_p(tail(ir), tail(os))
+    }
+}
+
+/// True when some remaining `(lbl _)` in `ir`/`os` already has a non-nil AIR owner (more hot blocks follow).
+// local
+fn xa_be_a64_ev_has_hot_lbl_p(ir: Val, os: Val) -> Val {
+    if (ir.is_none() || os.is_none()) {
+        None
+    } else if (al_eq(head(head(ir)), sym("lbl")) && (!head(os).is_none())) {
+        true
+    } else {
+        xa_be_a64_ev_has_hot_lbl_p(tail(ir), tail(os))
+    }
+}
+
+/// True when an unmatched stub body starting at `ir` holds only noreturn trap calls followed by `brk` and ends in
+/// `brk` (an appended shrink-wrap cold trap stub).
+// local
+fn xa_be_a64_ev_stub_trap_p(ir: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if al_eq(head(head(ir)), sym("lbl")) {
+        None
+    } else if al_eq(head(head(ir)), sym("brk")) {
+        true
+    } else if al_eq(head(head(ir)), sym("blr")) {
+        None
+    } else if al_eq(head(head(ir)), sym("bl")) {
+        if al_truthy(&(xa_be_a64_csp_ev_noreturn_p(nth(1, head(ir))))) {
+            (pairp(tail(ir)) && al_eq(head(head(tail(ir))), sym("brk")))
+        } else {
+            None
+        }
+    } else if al_truthy(&(member(head(head(ir)), vec![sym("ret"), sym("b"), sym("b-far"), sym("br")]))) {
+        None
+    } else {
+        xa_be_a64_ev_stub_trap_p(tail(ir))
+    }
+}
+
 /// Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 /// cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 /// label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
-/// shrink-wrap exit stubs); `cold-p`: the cold tail began, `stub`: the current stub owner, on `acc`.
+/// shrink-wrap exit stubs), and any unmatched out-of-line shrink-wrap prologue bridge, call-free exit stub, or tail trap
+/// stub gets its prologue/cold owner even before any cold range; `cold-p`: the cold tail began, `stub`: the current stub
+/// owner, on `acc`.
 pub fn xa_be_a64_ev_stubs(ir: Val, os: Val, cold_p: Val, stub: Val, acc: Val, bo: Val) -> Val {
     if (ir.is_none() || os.is_none()) {
         reverse(acc)
@@ -2368,14 +2448,20 @@ pub fn xa_be_a64_ev_stubs(ir: Val, os: Val, cold_p: Val, stub: Val, acc: Val, bo
         let lbl_p = al_eq(head(head(ir)), sym("lbl"));
         let c1 = (if al_truthy(&(cold_p)) { cold_p } else { (if vecp(o) { al_at(o, 2) } else { None }) });
         let bw = (if al_truthy(&(lbl_p)) { bo.get(nth(1, head(ir))) } else { None });
-        let s1 = (if (!o.is_none()) { None } else { (if (al_truthy(&(c1)) && al_truthy(&(lbl_p))) { if (vecp(bw) &&
+        let s1 = (if (!o.is_none()) { None } else { (if (al_truthy(&(lbl_p)) && al_truthy(&(xa_be_a64_ev_stub_pro_p(tail(ir), tail(os))))) { vec![-1, -1, None, 0] } else { (if (al_truthy(&(c1)) && al_truthy(&(lbl_p))) { if (vecp(bw) &&
                 (!(al_truthy(&(al_at(bw, 2))))) &&
                 (al_at(bw, 0) >= 0) &&
                 (!(al_truthy(&(xa_be_a64_ev_stub_ret_p(tail(ir), tail(os))))))) {
             vec![al_at(bw, 0), al_at(bw, 1), true]
         } else {
             vec![-1, -1, true]
-        } } else { stub }) });
+        } } else { (if (al_truthy(&(lbl_p)) &&
+            al_truthy(&(xa_be_a64_ev_stub_trap_p(tail(ir)))) &&
+            (!(al_truthy(&(xa_be_a64_ev_has_hot_lbl_p(tail(ir), tail(os))))))) { vec![-1, -1, true] } else { (if (al_truthy(&(lbl_p)) && al_truthy(&(xa_be_a64_ev_stub_ret_p(tail(ir), tail(os))))) { if al_truthy(&(xa_be_a64_ev_has_hot_lbl_p(tail(ir), tail(os)))) {
+            vec![-1, -1, None, 0]
+        } else {
+            vec![-1, -1, true]
+        } } else { (if al_truthy(&(lbl_p)) { None } else { stub }) }) }) }) }) });
         xa_be_a64_ev_stubs(tail(ir), tail(os), c1, s1, cons((if (vecp(s1) && o.is_none()) { s1 } else { o }), acc), bo)
     }
 }
