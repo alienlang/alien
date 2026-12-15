@@ -8,7 +8,7 @@
           render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
           assemble-jpeg-image decode-420-r5-direct decode-420-r5-direct-work
           decode-444-r5-direct-work decode-422-r5-direct-work decode-gray-r5-direct-work
-          decode-420-scaled-r5-direct
+          decode-420-scaled-r5-direct decode-444-scaled-r5-direct
           prog-idct-r5-hw-ok? prog-ac-r5-scan prog-dc-r5-scan prog-dc-scatter-r5!
           prog-render-420-r5 prog-render-420-r5-into! prog-render-420-scaled-r5
           prog-budget-end prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?)
@@ -1031,7 +1031,7 @@
                  ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst doff cur-s yoff cp2 0 sw)))
             (render-420-scaled-rows! cfg mode ms my (fx+ r 1) rend cur-s cp2 d1))))))
 
-  ;; Zero-alloc streaming scaled 4:2:0 / 4:4:4 MCU-row loop (modes 1..4; reuses ONE L1-hot strip + ONE row scratch cp0).
+  ;; Zero-alloc streaming scaled 4:2:0 / 4:4:4 MCU-row loop (modes 1..4, 7..9; reuses ONE L1-hot strip + ONE row scratch cp0).
   (def- jdec-420-scaled-r5-rows ((cfg JdecR5Cfg) (mode i64) (ms i64) (my i64)
                                  (pos i64) (bb i64) (bc i64) (dc0 i64) (dc1 i64) (dc2 i64)
                                  (cur-s !u8-vec) (cp0 !u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
@@ -1223,25 +1223,27 @@
                                  (u8-vec-make 0 0))
               pos))))))
 
-  ;; Direct single-pass streaming scaled Baseline 4:2:0 YCbCr->RGB24 decoder (scale in {2, 4, 8}, zero full-frame planes).
+  ;; Shared core for single-pass streaming scaled Baseline 4:2:0 (modes 1..3) and 4:4:4 (modes 7..9) YCbCr->RGB24 decode.
   ;; Enforces max-bytes before allocating and returns (Ok (cons rgb eoi-cost)), or (Err "") to fall back to scalar path.
-  (def decode-420-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
-                                    (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
-                                    (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (let ((mode (cond ((fx= scale 2) 1) ((fx= scale 4) 2) ((fx= scale 8) 3) (t 0))))
-      (if (or (fx= mode 0) (fx< w 16) (fx> w 65535) (fx< h 16) (fx> h 65535)
+  (def- decode-scaled-r5-direct-core ((is444? bool) (data str) (pos i64) (end i64) (w i64) (h i64) (scale i64)
+                                      (max-bytes i64) (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                                      (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((sidx (cond ((fx= scale 2) 1) ((fx= scale 4) 2) ((fx= scale 8) 3) (t 0)))
+           (min-wh (if is444? 1 16)))
+      (if (or (fx= sidx 0) (fx< w min-wh) (fx> w 65535) (fx< h min-wh) (fx> h 65535)
               (fx< pos 0) (fx< end pos) (fx> end (len data))
               (fx< (i64-vec-len dc0) 2336) (fx< (i64-vec-len ac0) 2336)
               (fx< (i64-vec-len dc1) 2336) (fx< (i64-vec-len ac1) 2336)
               (fx< (i64-vec-len qy) 64) (fx< (i64-vec-len qc) 64))
         (res/Err "")
-        (let* ((ms (fxshr 16 mode))
-               (mc (fxshr (fx+ w 15) 4))
-               (mrows (fxshr (fx+ h 15) 4))
+        (let* ((mode (if is444? (fx+ sidx 6) sidx))
+               (ms (fxshr (if is444? 8 16) sidx))
+               (mc (if is444? (fxshr (fx+ w 7) 3) (fxshr (fx+ w 15) 4)))
+               (mrows (if is444? (fxshr (fx+ h 7) 3) (fxshr (fx+ h 15) 4)))
                (sw (fx/ (fx+ w (fx- scale 1)) scale))
                (sh (fx/ (fx+ h (fx- scale 1)) scale))
                (pw (fx* mc ms))
-               (st-off (fx* pw (fx* 3 ms)))
+               (st-off (fxand (fx+ (fx* pw (fx* 3 ms)) 7) -8))
                (out-b (fx* (fx* sw sh) 3))
                (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
           (if (or (fx< sw 1) (fx> sw pw) (fx< sh 1) (fx> out-b lim-b)
@@ -1255,6 +1257,18 @@
                                          (u8-vec-make (if (fx= pw sw) 0 (fxshl sw 1)) 0)
                                          (u8-vec-make 0 0))
                 pos)))))))
+
+  ;; Direct single-pass streaming scaled Baseline 4:2:0 YCbCr->RGB24 decoder (scale in {2, 4, 8}, zero full-frame planes).
+  (def decode-420-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
+                                    (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                                    (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
+    (decode-scaled-r5-direct-core nil data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
+
+  ;; Direct single-pass streaming scaled Baseline 4:4:4 YCbCr->RGB24 decoder (scale in {2, 4, 8}, zero full-frame planes).
+  (def decode-444-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
+                                    (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                                    (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
+    (decode-scaled-r5-direct-core t data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 20: R5 flt=19 Progressive JPEG AC First/Refine + Batched Strip AVX2 IDCT

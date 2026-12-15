@@ -5174,8 +5174,8 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
     ])
 
 # Checked fused Baseline JPEG Huffman + AVX2/NEON IDCT MCU-row decoder (flt 16).
-# Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4, 5 = 4:2:2, 6 = Gray. Writes mode-dependent Y/Cb/Cr planes into
-# dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
+# Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4 (1/1), 5 = 4:2:2, 6 = Gray, 7..9 = 4:4:4 (1/2..1/8). Writes mode-dependent
+# Y/Cb/Cr planes into dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
 # (+0 pos, +8 bb, +16 bc, +24..+40 dc0..dc2, +48 completed MCU count, +56 status; send passed in +56 temporarily).
 # On markers, EOF, invalid codes, or dequantized AC (or full-IDCT DC) outside [-1024, 1023] (1x1 skips AC; DC-only clamps),
 # HW rolls back entropy/DC state to the failing MCU boundary and reports progress in +48 (partial pixel stores for
@@ -5220,7 +5220,7 @@ def xa_air_rt_w1r5_jpeg_dec_ext_routine():
             ],
             [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
         ],
-        [sym("if"), [sym("u>"), sym("mode"), 6], [sym("tailcall"), "rt_prim_oob_val"]],
+        [sym("if"), [sym("u>"), sym("mode"), 9], [sym("tailcall"), "rt_prim_oob_val"]],
         [
             sym("let*"),
             [
@@ -5231,7 +5231,12 @@ def xa_air_rt_w1r5_jpeg_dec_ext_routine():
                         sym("if"),
                         [sym("u<="), sym("mode"), 3],
                         [sym("-"), 4, sym("mode")],
-                        [sym("if"), [sym("=="), sym("mode"), 5], 4, 3]
+                        [
+                            sym("if"),
+                            [sym(">="), sym("mode"), 7],
+                            [sym("-"), 9, sym("mode")],
+                            [sym("if"), [sym("=="), sym("mode"), 5], 4, 3]
+                        ]
                     ]
                 ],
                 [sym("ms"), sym("i64"), [sym("shl"), 1, sym("sh")]],
@@ -5244,13 +5249,13 @@ def xa_air_rt_w1r5_jpeg_dec_ext_routine():
                         [sym("*"), sym("pw"), 24],
                         [
                             sym("if"),
-                            [sym("u<="), sym("mode"), 3],
-                            [sym("*"), sym("pw"), [sym("*"), 3, sym("ms")]],
+                            [sym("=="), sym("mode"), 5],
+                            [sym("*"), sym("pw"), 16],
                             [
                                 sym("if"),
-                                [sym("=="), sym("mode"), 4],
-                                [sym("*"), sym("pw"), 24],
-                                [sym("if"), [sym("=="), sym("mode"), 5], [sym("*"), sym("pw"), 16], [sym("*"), sym("pw"), 8]]
+                                [sym("=="), sym("mode"), 6],
+                                [sym("*"), sym("pw"), 8],
+                                [sym("*"), sym("pw"), [sym("*"), 3, sym("ms")]]
                             ]
                         ]
                     ]

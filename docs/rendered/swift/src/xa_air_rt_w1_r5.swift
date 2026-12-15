@@ -3786,8 +3786,8 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
 }
 
 /// Checked fused Baseline JPEG Huffman + AVX2/NEON IDCT MCU-row decoder (flt 16).
-/// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4, 5 = 4:2:2, 6 = Gray. Writes mode-dependent Y/Cb/Cr planes into
-/// dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
+/// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4 (1/1), 5 = 4:2:2, 6 = Gray, 7..9 = 4:4:4 (1/2..1/8). Writes mode-dependent
+/// Y/Cb/Cr planes into dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
 /// (+0 pos, +8 bb, +16 bc, +24..+40 dc0..dc2, +48 completed MCU count, +56 status; send passed in +56 temporarily).
 /// On markers, EOF, invalid codes, or dequantized AC (or full-IDCT DC) outside [-1024, 1023] (1x1 skips AC; DC-only clamps),
 /// HW rolls back entropy/DC state to the failing MCU boundary and reports progress in +48 (partial pixel stores for
@@ -3833,11 +3833,20 @@ private func xaAirRtW1r5JpegDecExtRoutine() -> Any? {
                 ],
                 ["sb", "i64", ["tc-load", "sandbox"]]
             ],
-            ["if", ["u>", "mode", 6], ["tailcall", "rt_prim_oob_val"]],
+            ["if", ["u>", "mode", 9], ["tailcall", "rt_prim_oob_val"]],
             [
                 "let*",
                 [
-                    ["sh", "i64", ["if", ["u<=", "mode", 3], ["-", 4, "mode"], ["if", ["==", "mode", 5], 4, 3]]],
+                    [
+                        "sh",
+                        "i64",
+                        [
+                            "if",
+                            ["u<=", "mode", 3],
+                            ["-", 4, "mode"],
+                            ["if", [">=", "mode", 7], ["-", 9, "mode"], ["if", ["==", "mode", 5], 4, 3]]
+                        ]
+                    ],
                     ["ms", "i64", ["shl", 1, "sh"]],
                     [
                         "min_st",
@@ -3848,14 +3857,9 @@ private func xaAirRtW1r5JpegDecExtRoutine() -> Any? {
                             ["*", "pw", 24],
                             [
                                 "if",
-                                ["u<=", "mode", 3],
-                                ["*", "pw", ["*", 3, "ms"]],
-                                [
-                                    "if",
-                                    ["==", "mode", 4],
-                                    ["*", "pw", 24],
-                                    ["if", ["==", "mode", 5], ["*", "pw", 16], ["*", "pw", 8]]
-                                ]
+                                ["==", "mode", 5],
+                                ["*", "pw", 16],
+                                ["if", ["==", "mode", 6], ["*", "pw", 8], ["*", "pw", ["*", 3, "ms"]]]
                             ]
                         ]
                     ]
