@@ -884,13 +884,12 @@ func xaAirLR1wClearsP(ins any) any {
 	)
 }
 
-// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-// operand. A tainted value may be a raw word to alien-ir-verify.
-func xaAirLR1wTaintsP(insts any, j any, b any, fn any, preds any, tm any) any {
+// True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+func xaAirLR1wTaintsP(insts any, j any, b any, fn any, preds any, tm any, fx_2 any) any {
 	ins := alVecRef(insts, j)
 	ds := xaAirInstDsts(ins)
 	op := alStr(xaAirInstOp(ins))
+	as := xaAirInstArgs(ins)
 	return alAnd(
 		pairp(ds),
 		func() any {
@@ -899,11 +898,15 @@ func xaAirLR1wTaintsP(insts any, j any, b any, fn any, preds any, tm any) any {
 				func() any {
 					return func() any {
 						if alTruthy(xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) {
-							return (!(alTruthy(xaAirLR1wMulOkP(insts, j, b, fn, preds))))
+							return ((!(alTruthy(xaAirLR1wMulOkP(insts, j, b, fn, preds)))) &&
+								(!(pairp(as) &&
+									pairp(alTail(as)) &&
+									(!(alTruthy(xaAirLR1wMulhNextP(insts, j)))) &&
+									(alTruthy(xaAirLR1wFxArgP(nth(0, as), fx_2)) || alTruthy(xaAirLR1wFxArgP(nth(1, as), fx_2))))))
 						} else if alTruthy(xaAirLR1wClearsP(ins)) {
 							return nil
 						} else if alTruthy(stringEqAt(op, 0, "l.")) {
-							return xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm)
+							return xaAirLR1wAnyTaintedP(as, tm)
 						} else {
 							return nil
 						}
@@ -914,8 +917,8 @@ func xaAirLR1wTaintsP(insts any, j any, b any, fn any, preds any, tm any) any {
 	)
 }
 
-// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-func xaAirLR1wTaintInsts(insts any, j any, n any, b any, fn any, preds any, tm any) any {
+// Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+func xaAirLR1wTaintInsts(insts any, j any, n any, b any, fn any, preds any, tm any, fx_2 any) any {
 	if (j >= n) {
 		return tm
 	} else {
@@ -926,7 +929,8 @@ func xaAirLR1wTaintInsts(insts any, j any, n any, b any, fn any, preds any, tm a
 			b,
 			fn,
 			preds,
-			func() any { if alTruthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm)) { return alPut(tm, xaAirVDstName(alHead(xaAirInstDsts(alVecRef(insts, j)))), true) }; return tm }(),
+			func() any { if alTruthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm, fx_2)) { return alPut(tm, xaAirVDstName(alHead(xaAirInstDsts(alVecRef(insts, j)))), true) }; return tm }(),
+			xaAirLR1wFxStep(insts, j, fx_2),
 		)
 	}
 }
@@ -975,14 +979,22 @@ func xaAirLR1wTaintEdges(args any, fn any, tm any) any {
 	}
 }
 
-// One pass of the taint analysis over `blocks[b..nb)`.
-func xaAirLR1wTaintBlks(blocks any, b any, nb any, fn any, preds any, tm any) any {
+// One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+func xaAirLR1wTaintBlks(blocks any, b any, nb any, fn any, preds any, tm any, fxIn any) any {
 	if (b >= nb) {
 		return tm
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
-		tm1 := xaAirLR1wTaintInsts(insts, 0, alLen(insts), b, fn, preds, tm)
+		bfx := func() any {
+			f0 := alGet(fxIn, b)
+			if (f0 == nil) {
+				return map[any]any{}
+			} else {
+				return f0
+			}
+		}()
+		tm1 := xaAirLR1wTaintInsts(insts, 0, alLen(insts), b, fn, preds, tm, bfx)
 		term := xaAirBlkTerm(blk)
 		return xaAirLR1wTaintBlks(
 			blocks,
@@ -991,17 +1003,18 @@ func xaAirLR1wTaintBlks(blocks any, b any, nb any, fn any, preds any, tm any) an
 			fn,
 			preds,
 			func() any { if (!(term == nil)) { return xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) }; return tm1 }(),
+			fxIn,
 		)
 	}
 }
 
 // Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-func xaAirLR1wTaintFix(blocks any, nb any, fn any, preds any, tm any) any {
-	tm1 := xaAirLR1wTaintBlks(blocks, 0, nb, fn, preds, tm)
+func xaAirLR1wTaintFix(blocks any, nb any, fn any, preds any, tm any, fxIn any) any {
+	tm1 := xaAirLR1wTaintBlks(blocks, 0, nb, fn, preds, tm, fxIn)
 	if (alLen(tm1) == alLen(tm)) {
 		return tm1
 	} else {
-		return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1)
+		return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1, fxIn)
 	}
 }
 
@@ -1151,7 +1164,8 @@ func xaAirLR1wFn(fn any) any {
 	} else {
 		var preds0 map[any]any = alPut(map[any]any{}, xaAirBlkName(alVecRef(blocks, 0)), alCons(1, -1)) // !unique
 		preds := xaAirLR1wPreds(blocks, 0, nb, preds0)
-		tm := xaAirLR1wTaintFix(blocks, nb, fn, preds, map[any]any{})
+		fxIn := xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
+		tm := xaAirLR1wTaintFix(blocks, nb, fn, preds, map[any]any{}, fxIn)
 		nbs := func() any { if (alLen(tm) == 0) { return nil }; return xaAirLR1wBlks(blocks, 0, nb, tm, nil, nil) }()
 		if (nbs == nil) {
 			return fn

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 277 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -192,6 +192,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
 func xaAirH2lTvecKindStr(ek any) any {
@@ -5644,6 +5651,279 @@ func xaAirWproofProbe(fi any, op any, r any) any {
 		return []any{"cnt8"}
 	} else {
 		return nil
+	}
+}
+
+// True when operand `op` is an `'imm-i` multiple of 8 or a `'var` proven `tag0` in live set `fx`.
+func xaAirLR1wFxArgP(op any, fx_2 any) any {
+	tg := xaAirVOpTag(op)
+	if alEq(tg, alSym("imm-i")) {
+		k := xaAirVOpArg1(op)
+		return (numberp(k) && (!f64p(k)) && (alMod(k, 8) == 0))
+	} else if alEq(tg, alSym("var")) {
+		return alHas(fx_2, xaAirVOpArg1(op))
+	} else {
+		return nil
+	}
+}
+
+// True when `ins` may cross a call, allocation, or barrier (clearing machine `aux.fx` proofs).
+// local
+func xaAirLR1wFxCallP(ins any) any {
+	o := alStr(xaAirInstOp(ins))
+	return alAnd(
+		xaAirLR1wCallInsP(ins),
+		func() any {
+			return ((!(alEqual(o, "h.const"))) && (!(alEqual(o, "h.refine"))) && (!(alEqual(o, "l.alloca"))))
+		},
+	)
+}
+
+// True when `insts[j]` produces a machine-visible `tag0` first destination (`aux.fx`/`tag0` on both x64 and A64).
+// local
+func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
+	ins := alVecRef(insts, j)
+	ds := xaAirInstDsts(ins)
+	op := alStr(xaAirInstOp(ins))
+	as := xaAirInstArgs(ins)
+	return alAnd(
+		pairp(ds),
+		func() any {
+			return alAnd(
+				(alTail(ds) == nil),
+				func() any {
+					return alAnd(
+						pairp(as),
+						func() any {
+							return func() any {
+								dt := alStr(xaAirVParamType(alHead(ds)))
+								a0 := alHead(as)
+								if alEqual(op, "h.const") {
+									return alAnd(
+										alEqual(dt, "val"),
+										func() any {
+											return alAnd(
+												alEq(xaAirVOpTag(a0), alSym("imm-i")),
+												func() any {
+													return func() any {
+														k := xaAirVOpArg1(a0)
+														return (numberp(k) && (!f64p(k)) && (k >= -140737488355328) && (k <= 140737488355327))
+													}()
+												},
+											)
+										},
+									)
+								} else if (alEqual(op, "l.val.bits") || alEqual(op, "l.copy") || alEqual(op, "h.refine")) {
+									return (alEq(xaAirVOpTag(a0), alSym("var")) && alHas(fx_2, xaAirVOpArg1(a0)))
+								} else if alEqual(op, "l.fix.word") {
+									return alAnd(
+										xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0"),
+										func() any {
+											return xaAirLR1wFxArgP(a0, fx_2)
+										},
+									)
+								} else if ((!(alEqual(dt, "i64"))) || (!pairp(alTail(as)))) {
+									return nil
+								} else if alEqual(op, "l.shl") {
+									a1 := nth(1, as)
+									return alAnd(
+										alEq(xaAirVOpTag(a1), alSym("imm-i")),
+										func() any {
+											return alAnd(xaAirLFixnumFits(xaAirVOpArg1(a1)), func() any { return ((xaAirVOpArg1(a1) & 63) >= 3) })
+										},
+									)
+								} else if alEqual(op, "l.and") {
+									a1 := nth(1, as)
+									return alOr(
+										alAnd(alEq(xaAirVOpTag(a1), alSym("imm-i")), func() any { return xaAirLR1wFxArgP(a1, fx_2) }),
+										func() any {
+											return alOr(
+												alAnd(alEq(xaAirVOpTag(a0), alSym("imm-i")), func() any { return xaAirLR1wFxArgP(a0, fx_2) }),
+												func() any {
+													return (alEq(xaAirVOpTag(a0), alSym("var")) &&
+														alHas(fx_2, xaAirVOpArg1(a0)) &&
+														alEq(xaAirVOpTag(a1), alSym("var")) &&
+														alHas(fx_2, xaAirVOpArg1(a1)))
+												},
+											)
+										},
+									)
+								} else if alEqual(op, "l.mul") {
+									return alAnd(
+										(!(alTruthy(xaAirLR1wMulhNextP(insts, j)))),
+										func() any {
+											return alOr(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
+										},
+									)
+								} else if alEqual(op, "l.add") {
+									return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
+								} else if alEqual(op, "l.sub") {
+									return alAnd(
+										(!(alEq(xaAirVOpTag(a0), alSym("imm-i")) && (xaAirVOpArg1(a0) == 0))),
+										func() any {
+											return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
+										},
+									)
+								} else if (alEqual(op, "l.or") || alEqual(op, "l.xor")) {
+									return (alEq(xaAirVOpTag(a0), alSym("var")) &&
+										alHas(fx_2, xaAirVOpArg1(a0)) &&
+										alEq(xaAirVOpTag(nth(1, as)), alSym("var")) &&
+										alHas(fx_2, xaAirVOpArg1(nth(1, as))))
+								} else {
+									return nil
+								}
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+func xaAirLR1wFxStep(insts any, j any, fx_2 any) any {
+	ins := alVecRef(insts, j)
+	if alTruthy(xaAirLR1wFxCallP(ins)) {
+		return map[any]any{}
+	} else if ((alLen(fx_2) < 64) && alTruthy(xaAirLR1wFxDefP(insts, j, fx_2))) {
+		return alPut(fx_2, xaAirVDstName(alHead(xaAirInstDsts(ins))), true)
+	} else {
+		return fx_2
+	}
+}
+
+// Live `tag0` set at the end of `insts[j..n)` starting from `fx`.
+// local
+func xaAirLR1wFxInsts(insts any, j any, n any, fx_2 any) any {
+	if (j >= n) {
+		return fx_2
+	} else {
+		return xaAirLR1wFxInsts(insts, alWrap((j + 1)), n, xaAirLR1wFxStep(insts, j, fx_2))
+	}
+}
+
+// Map intersection of `tag0` set `b` against key list `ks`.
+// local
+func xaAirLR1wFxInter(ks any, b any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if alHas(b, alHead(ks)) {
+		return xaAirLR1wFxInter(alTail(ks), b, alPut(acc, alHead(ks), true))
+	} else {
+		return xaAirLR1wFxInter(alTail(ks), b, acc)
+	}
+}
+
+// Seed block 0 and every `handler` block in `blocks[b..nb)` with empty `(map)` so handler edges participate in joins.
+// local
+func xaAirLR1wFxSeed(blocks any, b any, nb any, m any) any {
+	if (b >= nb) {
+		return m
+	} else {
+		return xaAirLR1wFxSeed(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			func() any { if ((b == 0) || alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blocks, b)), "handler"))) { return alPut(m, b, map[any]any{}) }; return m }(),
+		)
+	}
+}
+
+// Bind destination block params `ps` from edge args `vs` using `src-fx` (dropping non-`tag0` params).
+// local
+func xaAirLR1wFxBind(ps any, vs any, srcFx any, dstFx any) any {
+	if ((ps == nil) || (vs == nil)) {
+		return dstFx
+	} else {
+		nm := xaAirVParamName(alHead(ps))
+		return xaAirLR1wFxBind(
+			alTail(ps),
+			alTail(vs),
+			srcFx,
+			func() any { if alTruthy(xaAirLR1wFxArgP(alHead(vs), srcFx)) { return alPut(dstFx, nm, true) }; return alDel(dstFx, nm) }(),
+		)
+	}
+}
+
+// Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
+// local
+func xaAirLR1wFxEdges(args any, srcFx any, blocks any, blkidx any, inM any, chg any) any {
+	if (args == nil) {
+		return alCons(inM, chg)
+	} else {
+		a := alHead(args)
+		br := func() any {
+			if alEq(xaAirVOpTag(a), alSym("blk-ref")) {
+				return a
+			} else if alEq(xaAirVOpTag(a), alSym("sw-arm")) {
+				return nth(2, a)
+			} else {
+				return nil
+			}
+		}()
+		bi := func() any { if (br == nil) { return nil }; return alGet(blkidx, xaAirVOpArg1(br)) }()
+		if ((!numberp(bi)) ||
+			(bi == 0) ||
+			alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blocks, bi)), "handler"))) {
+			return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, inM, chg)
+		} else {
+			efx := xaAirLR1wFxBind(xaAirBlkParams(alVecRef(blocks, bi)), nth(2, br), srcFx, srcFx)
+			old := alGet(inM, bi)
+			if (old == nil) {
+				return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, alPut(inM, bi, efx), true)
+			} else {
+				jn := xaAirLR1wFxInter(mapKeys(old), efx, map[any]any{})
+				if (alLen(jn) == alLen(old)) {
+					return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, inM, chg)
+				} else {
+					return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, alPut(inM, bi, jn), true)
+				}
+			}
+		}
+	}
+}
+
+// One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
+// local
+func xaAirLR1wFxPass(blocks any, b any, nb any, blkidx any, inM any, chg any) any {
+	if (b >= nb) {
+		return alCons(inM, chg)
+	} else {
+		bfx := alGet(inM, b)
+		if (bfx == nil) {
+			return xaAirLR1wFxPass(blocks, alWrap((b + 1)), nb, blkidx, inM, chg)
+		} else {
+			blk := alVecRef(blocks, b)
+			is := xaAirBlkInsts(blk)
+			tm := xaAirBlkTerm(blk)
+			efx := xaAirLR1wFxInsts(is, 0, alLen(is), bfx)
+			r := func() any { if (tm == nil) { return alCons(inM, chg) }; return xaAirLR1wFxEdges(xaAirTermArgs(tm), efx, blocks, blkidx, inM, chg) }()
+			return xaAirLR1wFxPass(blocks, alWrap((b + 1)), nb, blkidx, alHead(r), alTail(r))
+		}
+	}
+}
+
+// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
+func xaAirLR1wFxFix(blocks any, nb any, blkidx any, inM any, rem any) any {
+	if ((rem <= 0) || (nb > 128)) {
+		return map[any]any{}
+	} else {
+		r := xaAirLR1wFxPass(blocks, 0, nb, blkidx, inM, nil)
+		if (alTail(r) == nil) {
+			return alHead(r)
+		} else {
+			return xaAirLR1wFxFix(blocks, nb, blkidx, alHead(r), alWrap((rem - 1)))
+		}
+	}
+}
+
+// Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
+func xaAirLR1wFxRun(blocks any, nb any, blkidx any) any {
+	if (nb > 128) {
+		return map[any]any{}
+	} else {
+		return xaAirLR1wFxFix(blocks, nb, blkidx, xaAirLR1wFxSeed(blocks, 0, nb, map[any]any{}), 12)
 	}
 }
 

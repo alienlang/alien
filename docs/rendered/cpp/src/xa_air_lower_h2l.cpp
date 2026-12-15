@@ -1303,13 +1303,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-/// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-/// operand. A tainted value may be a raw word to alien-ir-verify.
-[[nodiscard]] AlVal xa_air_l_r1w_taints_p(auto insts, auto j, auto b, auto fn, auto preds, auto tm) {
+/// True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+[[nodiscard]] AlVal xa_air_l_r1w_taints_p(auto insts, auto j, auto b, auto fn, auto preds, auto tm, auto fx) {
   const auto ins = al_vec_ref(insts, j);
   const auto ds = xa_air_inst_dsts(ins);
   const auto op = al_str(xa_air_inst_op(ins));
+  const auto as = xa_air_inst_args(ins);
   return al_and(
     al_is_pair(ds),
     [&]() -> AlVal {
@@ -1318,11 +1317,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         [&]() -> AlVal {
           return [&]() -> AlVal {
             if (al_truthy(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf"))) {
-              return (!(al_truthy(xa_air_l_r1w_mul_ok_p(insts, j, b, fn, preds))));
+              return ((!(al_truthy(xa_air_l_r1w_mul_ok_p(insts, j, b, fn, preds)))) &&
+                (!(al_is_pair(as) &&
+                  al_is_pair(al_tail(as)) &&
+                  (!(al_truthy(xa_air_l_r1w_mulh_next_p(insts, j)))) &&
+                  (al_truthy(xa_air_l_r1w_fx_arg_p(al_nth(int64_t{0}, as), fx)) ||
+                    al_truthy(xa_air_l_r1w_fx_arg_p(al_nth(int64_t{1}, as), fx))))));
             } else if (al_truthy(xa_air_l_r1w_clears_p(ins))) {
               return nullptr;
             } else if (al_string_eq_at(op, int64_t{0}, "l.")) {
-              return xa_air_l_r1w_any_tainted_p(xa_air_inst_args(ins), tm);
+              return xa_air_l_r1w_any_tainted_p(as, tm);
             } else {
               return nullptr;
             }
@@ -1333,8 +1337,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-[[nodiscard]] AlVal xa_air_l_r1w_taint_insts(auto insts, auto j, auto n, auto b, auto fn, auto preds, auto tm) {
+/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+[[nodiscard]] AlVal xa_air_l_r1w_taint_insts(auto insts, auto j, auto n, auto b, auto fn, auto preds, auto tm, auto fx) {
   if (j >= n) {
     return tm;
   } else {
@@ -1345,7 +1349,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       b,
       fn,
       preds,
-      al_if(al_truthy(xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm)), [&]() { return al_put(tm, xa_air_v_dst_name(al_head(xa_air_inst_dsts(al_vec_ref(insts, j)))), true); }, [&]() { return tm; })
+      al_if(al_truthy(xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm, fx)), [&]() { return al_put(tm, xa_air_v_dst_name(al_head(xa_air_inst_dsts(al_vec_ref(insts, j)))), true); }, [&]() { return tm; }),
+      xa_air_l_r1w_fx_step(insts, j, fx)
     );
   }
 }
@@ -1404,14 +1409,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// One pass of the taint analysis over `blocks[b..nb)`.
-[[nodiscard]] AlVal xa_air_l_r1w_taint_blks(auto blocks, auto b, auto nb, auto fn, auto preds, auto tm) {
+/// One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+[[nodiscard]] AlVal xa_air_l_r1w_taint_blks(auto blocks, auto b, auto nb, auto fn, auto preds, auto tm, auto fx_in) {
   if (b >= nb) {
     return tm;
   } else {
     const auto blk = al_vec_ref(blocks, b);
     const auto insts = xa_air_blk_insts(blk);
-    const auto tm1 = xa_air_l_r1w_taint_insts(insts, int64_t{0}, al_len(insts), b, fn, preds, tm);
+    const auto bfx = [&]() -> AlVal {
+      const auto f0 = al_get(fx_in, b);
+      if (al_is_null(f0)) {
+        return AlMap{};
+      } else {
+        return f0;
+      }
+    }();
+    const auto tm1 = xa_air_l_r1w_taint_insts(insts, int64_t{0}, al_len(insts), b, fn, preds, tm, bfx);
     const auto term = xa_air_blk_term(blk);
     return xa_air_l_r1w_taint_blks(
       blocks,
@@ -1419,18 +1432,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nb,
       fn,
       preds,
-      al_if((!al_is_null(term)), [&]() { return xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn, tm1); }, [&]() { return tm1; })
+      al_if((!al_is_null(term)), [&]() { return xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn, tm1); }, [&]() { return tm1; }),
+      fx_in
     );
   }
 }
 
 /// Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-[[nodiscard]] AlVal xa_air_l_r1w_taint_fix(auto blocks, auto nb, auto fn, auto preds, auto tm) {
-  const auto tm1 = xa_air_l_r1w_taint_blks(blocks, int64_t{0}, nb, fn, preds, tm);
+[[nodiscard]] AlVal xa_air_l_r1w_taint_fix(auto blocks, auto nb, auto fn, auto preds, auto tm, auto fx_in) {
+  const auto tm1 = xa_air_l_r1w_taint_blks(blocks, int64_t{0}, nb, fn, preds, tm, fx_in);
   if (al_len(tm1) == al_len(tm)) {
     return tm1;
   } else {
-    return xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm1);
+    return xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm1, fx_in);
   }
 }
 
@@ -1585,7 +1599,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const AlMap preds0 = al_put(AlMap{}, xa_air_blk_name(al_at_c<0>(blocks)), al_cons(int64_t{1}, int64_t{-1})); // !unique
     const auto preds = xa_air_l_r1w_preds(blocks, int64_t{0}, nb, preds0);
-    const auto tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, AlMap{});
+    const auto fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn));
+    const auto tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, AlMap{}, fx_in);
     const auto nbs = al_if((al_len(tm) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_blks(blocks, int64_t{0}, nb, tm, nullptr, nullptr); });
     if (al_is_null(nbs)) {
       return fn;

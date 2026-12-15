@@ -2846,3 +2846,113 @@
       ((and (equal o "l.shr") (xa-air-wproof-imm-p (nth 1 as) 8) (xa-air-wproof-imm-p (nth 2 (xa-air-inst-args h)) -5)) (list "hsz"))
       ((and (equal o "l.shl") (xa-air-wproof-imm-p (nth 1 as) 3) (xa-air-wproof-imm-p (nth 2 (xa-air-inst-args h)) 3)) (list "cnt8"))
       (t nil))))
+
+;; True when operand `op` is an `'imm-i` multiple of 8 or a `'var` proven `tag0` in live set `fx`.
+(def xa-air-l-r1w-fx-arg-p (op fx)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond ((eq tg 'imm-i) (let ((k (xa-air-v-op-arg1 op))) (and (numberp k) (not (f64p k)) (= (mod k 8) 0))))
+          ((eq tg 'var) (has fx (xa-air-v-op-arg1 op)))
+          (t nil))))
+
+;; True when `ins` may cross a call, allocation, or barrier (clearing machine `aux.fx` proofs).
+(def- xa-air-l-r1w-fx-call-p (ins)
+  (let ((o (str (xa-air-inst-op ins))))
+    (and (xa-air-l-r1w-call-ins-p ins) (not (equal o "h.const")) (not (equal o "h.refine")) (not (equal o "l.alloca")))))
+
+;; True when `insts[j]` produces a machine-visible `tag0` first destination (`aux.fx`/`tag0` on both x64 and A64).
+(def- xa-air-l-r1w-fx-def-p (insts j fx)
+  (let* ((ins (vec-ref insts j)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+    (and (pairp ds) (null (cdr ds)) (pairp as)
+         (let ((dt (str (xa-air-v-param-type (car ds)))) (a0 (car as)))
+           (cond
+             ((equal op "h.const")
+              (and (equal dt "val") (eq (xa-air-v-op-tag a0) 'imm-i)
+                   (let ((k (xa-air-v-op-arg1 a0))) (and (numberp k) (not (f64p k)) (>= k -140737488355328) (<= k 140737488355327)))))
+             ((or (equal op "l.val.bits") (equal op "l.copy") (equal op "h.refine"))
+              (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
+             ((equal op "l.fix.word") (and (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0") (xa-air-l-r1w-fx-arg-p a0 fx)))
+             ((or (not (equal dt "i64")) (not (pairp (cdr as)))) nil)
+             ((equal op "l.shl")
+              (let ((a1 (nth 1 as)))
+                (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1)) (fx>= (fxand (xa-air-v-op-arg1 a1) 63) 3))))
+             ((equal op "l.and")
+              (let ((a1 (nth 1 as)))
+                (or (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-r1w-fx-arg-p a1 fx))
+                    (and (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-l-r1w-fx-arg-p a0 fx))
+                    (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0)) (eq (xa-air-v-op-tag a1) 'var) (has fx (xa-air-v-op-arg1 a1))))))
+             ((equal op "l.mul")
+              (and (not (xa-air-l-r1w-mulh-next-p insts j)) (or (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx))))
+             ((equal op "l.add") (and (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
+             ((equal op "l.sub")
+              (and (not (and (eq (xa-air-v-op-tag a0) 'imm-i) (= (xa-air-v-op-arg1 a0) 0)))
+                   (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
+             ((or (equal op "l.or") (equal op "l.xor"))
+              (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0)) (eq (xa-air-v-op-tag (nth 1 as)) 'var) (has fx (xa-air-v-op-arg1 (nth 1 as)))))
+             (t nil))))))
+
+;; Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+(def xa-air-l-r1w-fx-step (insts j fx)
+  (let ((ins (vec-ref insts j)))
+    (cond ((xa-air-l-r1w-fx-call-p ins) (map))
+          ((and (fx< (map-len fx) 64) (xa-air-l-r1w-fx-def-p insts j fx))
+           (put fx (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) t))
+          (t fx))))
+
+;; Live `tag0` set at the end of `insts[j..n)` starting from `fx`.
+(def- xa-air-l-r1w-fx-insts (insts j n fx)
+  (if (fx>= j n) fx (xa-air-l-r1w-fx-insts insts (fx+ j 1) n (xa-air-l-r1w-fx-step insts j fx))))
+
+;; Map intersection of `tag0` set `b` against key list `ks`.
+(def- xa-air-l-r1w-fx-inter (ks b acc)
+  (cond ((null ks) acc) ((has b (car ks)) (xa-air-l-r1w-fx-inter (cdr ks) b (put acc (car ks) t))) (t (xa-air-l-r1w-fx-inter (cdr ks) b acc))))
+
+;; Seed block 0 and every `handler` block in `blocks[b..nb)` with empty `(map)` so handler edges participate in joins.
+(def- xa-air-l-r1w-fx-seed (blocks b nb m)
+  (if (fx>= b nb) m
+    (xa-air-l-r1w-fx-seed blocks (fx+ b 1) nb
+      (if (or (fx= b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "handler")) (put m b (map)) m))))
+
+;; Bind destination block params `ps` from edge args `vs` using `src-fx` (dropping non-`tag0` params).
+(def- xa-air-l-r1w-fx-bind (ps vs src-fx dst-fx)
+  (if (or (null ps) (null vs)) dst-fx
+    (let ((nm (xa-air-v-param-name (car ps))))
+      (xa-air-l-r1w-fx-bind (cdr ps) (cdr vs) src-fx (if (xa-air-l-r1w-fx-arg-p (car vs) src-fx) (put dst-fx nm t) (del dst-fx nm))))))
+
+;; Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
+(def- xa-air-l-r1w-fx-edges (args src-fx blocks blkidx in-m chg)
+  (if (null args) (cons in-m chg)
+    (let* ((a (car args))
+           (br (cond ((eq (xa-air-v-op-tag a) 'blk-ref) a) ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a)) (t nil)))
+           (bi (if (null br) nil (get blkidx (xa-air-v-op-arg1 br)))))
+      (if (or (not (numberp bi)) (fx= bi 0) (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks bi)) "handler"))
+        (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx in-m chg)
+        (let* ((efx (xa-air-l-r1w-fx-bind (xa-air-blk-params (vec-ref blocks bi)) (nth 2 br) src-fx src-fx))
+               (old (get in-m bi)))
+          (if (null old)
+            (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx (put in-m bi efx) t)
+            (let ((jn (xa-air-l-r1w-fx-inter (map-keys old) efx (map))))
+              (if (fx= (map-len jn) (map-len old))
+                (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx in-m chg)
+                (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx (put in-m bi jn) t)))))))))
+
+;; One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
+(def- xa-air-l-r1w-fx-pass (blocks b nb blkidx in-m chg)
+  (if (fx>= b nb) (cons in-m chg)
+    (let ((bfx (get in-m b)))
+      (if (null bfx)
+        (xa-air-l-r1w-fx-pass blocks (fx+ b 1) nb blkidx in-m chg)
+        (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+               (efx (xa-air-l-r1w-fx-insts is 0 (vec-len is) bfx))
+               (r (if (null tm) (cons in-m chg) (xa-air-l-r1w-fx-edges (xa-air-term-args tm) efx blocks blkidx in-m chg))))
+          (xa-air-l-r1w-fx-pass blocks (fx+ b 1) nb blkidx (car r) (cdr r)))))))
+
+;; Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
+(def xa-air-l-r1w-fx-fix (blocks nb blkidx in-m rem)
+  (cond
+    ((or (fx<= rem 0) (fx> nb 128)) (map))
+    (t (let ((r (xa-air-l-r1w-fx-pass blocks 0 nb blkidx in-m nil)))
+         (if (null (cdr r)) (car r) (xa-air-l-r1w-fx-fix blocks nb blkidx (car r) (fx- rem 1)))))))
+
+;; Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
+(def xa-air-l-r1w-fx-run (blocks nb blkidx)
+  (if (fx> nb 128) (map) (xa-air-l-r1w-fx-fix blocks nb blkidx (xa-air-l-r1w-fx-seed blocks 0 nb (map)) 12)))
