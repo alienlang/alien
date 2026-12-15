@@ -4808,7 +4808,14 @@ private fun xaAirRtW1r5JpegEmitExtRoutine(): Any? {
                                 "impl",
                                 listOf("wasm32", listOf("progn")),
                                 listOf("windows", listOf("progn")),
-                                listOf("aarch64", listOf("progn")),
+                                listOf(
+                                    "aarch64",
+                                    listOf(
+                                        "if",
+                                        listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 4L), 0L),
+                                        listOf("call-void", "rt_r5_jenc_hw", 14L, "dp", "rp", "pp", "cnt")
+                                    )
+                                ),
                                 listOf(
                                     "portable",
                                     listOf(
@@ -5277,18 +5284,7 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
                     "aarch64",
                     listOf(
                         "if",
-                        listOf(
-                            "and",
-                            listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 4L), 0L),
-                            listOf(
-                                "or",
-                                listOf("==", "mode", 0L),
-                                listOf("==", "mode", 1L),
-                                listOf("==", "mode", 11L),
-                                listOf("==", "mode", 12L),
-                                listOf("==", "mode", 13L)
-                            )
-                        ),
+                        listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 4L), 0L),
                         listOf(
                             "let",
                             listOf(

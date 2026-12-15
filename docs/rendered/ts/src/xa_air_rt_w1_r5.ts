@@ -5350,7 +5350,14 @@ function xaAirRtW1r5JpegEmitExtRoutine(): unknown {
                   sym("impl"),
                   [sym("wasm32"), [sym("progn")]],
                   [sym("windows"), [sym("progn")]],
-                  [sym("aarch64"), [sym("progn")]],
+                  [
+                    sym("aarch64"),
+                    [
+                      sym("if"),
+                      [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 4n], 0n],
+                      [sym("call-void"), "rt_r5_jenc_hw", 14n, sym("dp"), sym("rp"), sym("pp"), sym("cnt")]
+                    ]
+                  ],
                   [
                     sym("portable"),
                     [
@@ -5884,18 +5891,7 @@ function xaAirRtW1r5JpegEncRowExtRoutine(): unknown {
           sym("aarch64"),
           [
             sym("if"),
-            [
-              sym("and"),
-              [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 4n], 0n],
-              [
-                sym("or"),
-                [sym("=="), sym("mode"), 0n],
-                [sym("=="), sym("mode"), 1n],
-                [sym("=="), sym("mode"), 11n],
-                [sym("=="), sym("mode"), 12n],
-                [sym("=="), sym("mode"), 13n]
-              ]
-            ],
+            [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 4n], 0n],
             [
               sym("let"),
               [
