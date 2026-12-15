@@ -1344,7 +1344,11 @@
          (graw (bytes-from-tvec gpix 0 gn))
          (gim (match (img/image-make 4096 1032 1 8 gpix) ((res/Ok i) i) ((res/Err e) (error e))))
          (gb-im (match (je/jpeg-encode-fast gim 82) ((res/Ok s) s) ((res/Err e) (error e))))
-         (gb-raw (match (je/jpeg-encode-fast-raw graw 4096 1032 1 82) ((res/Ok s) s) ((res/Err e) (error e)))))
+         (gb-raw (match (je/jpeg-encode-fast-raw graw 4096 1032 1 82) ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Wide-thin partial-bottom RGB8 (65520x8 Q100 opt): must stay fast under GC64K (no arena FBIP fallback).
+         (wn (fx* (fx* 65520 8) 3))
+         (wim (match (img/image-make 65520 8 3 8 (u8-vec-make wn 137)) ((res/Ok i) i) ((res/Err e) (error e))))
+         (wres (je/jpeg-encode-opts wim (je/jpeg-enc-opts 100 'y420 t 0 67108864))))
     (chk-sha4 bf 191 247 38 103 "m4c 3008x2000 fast sha")
     (chk-sha4 bo 122 190 166 167 "m4c 3008x2000 opt sha")
     (chk (and (fx= (len bf) 4169347) (fx= (len bo) 3948407)) "m4c 3008x2000 exact lens")
@@ -1354,7 +1358,9 @@
          "m4c large opt max-out 4096")
     (chk (match cap-part ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
          "m4c partial-bottom noisy opt max-out 4096")
-    (chk (equal gb-raw gb-im) "m4c >65536-MCU gray raw == image fast")))
+    (chk (equal gb-raw gb-im) "m4c >65536-MCU gray raw == image fast")
+    (chk (match wres ((res/Ok s) (and (fx> (len s) 1000) (fx= (byte s 0) 255) (fx= (byte s 1) 216))) ((res/Err _) nil))
+         "m4c 65520x8 wide-thin partial-bottom Q100 opt")))
 
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
