@@ -2636,11 +2636,8 @@ private func xaAirRtCoreListPart1() -> Any? {
             [["col", "val"], ["idx", "val"]],
             "->",
             ["val"],
-            [
-                "if",
-                ["!=", ["and", ["val->i64", "idx"], 7], 0],
-                ["progn", ["call-void", "rt_err_not_num"], ["ret", [nil]]]
-            ],
+            ["attrs", "noguard"],
+            ["if", ["!=", ["and", ["val->i64", "idx"], 7], 0], ["tailcall", "rt_err_not_num_val"]],
             [
                 "let*",
                 [["w", "i64", ["val->i64", "col"]], ["tg", "i64", ["and", "w", 7]]],
