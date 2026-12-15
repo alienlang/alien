@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 256 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 261 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_uub_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_zct/1, xct_uub_of/1, xct_lb_of/1, xct_max_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_ub/1, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn_di/4, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/4, xct_rounds/4, xct_noret_check/3, xct_check_air_opts/6, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -30,6 +30,7 @@ xct_mk(S, Kz, Ko, Hz, Fx, Rs, So) ->
         Rs,
         So,
         Hz,
+        nil,
         nil,
         nil,
         nil,
@@ -95,6 +96,10 @@ xct_lb(V) ->
 xct_uub(V) ->
     al_at(V, 12).
 
+%% Exact unmodified entry boxed borrowed-buffer span tag (`"p:arg<i>"` or `"c:arg<i>"`), or nil.
+xct_zct(V) ->
+    al_at(V, 13).
+
 %% Effective exclusive unsigned upper bound u > 0 (0 <=u v < u) from slot 12 and known bits (hz + kz), or nil.
 xct_uub_of(V) ->
     U0 = xct_uub(V),
@@ -114,6 +119,49 @@ xct_uub_of(V) ->
                 false -> nil
             end
         end
+    end.
+
+%% Effective lower bound of a non-negative scalar `v` (from slot 11 or exact known constant), or nil.
+xct_lb_of(V) ->
+    case is_number(xct_lb(V)) of
+        true -> xct_lb(V);
+        false -> case al_truthy(xct_known_p(V)) of
+            true -> xct_ko(V);
+            false -> nil
+        end
+    end.
+
+%% Align an inclusive non-negative bound `m` down using trailing known-zero bits `kz` (up to 64-byte stride).
+% local
+% -spec xct_align_max(integer(), integer()) -> integer().
+xct_align_max(M, Kz) ->
+    case ((Kz band 63) =:= 63) of
+        true -> (M band -64);
+        false -> case ((Kz band 31) =:= 31) of
+            true -> (M band -32);
+            false -> case ((Kz band 15) =:= 15) of
+                true -> (M band -16);
+                false -> case ((Kz band 7) =:= 7) of
+                    true -> (M band -8);
+                    false -> case ((Kz band 3) =:= 3) of
+                        true -> (M band -4);
+                        false -> case ((Kz band 1) =:= 1) of
+                            true -> (M band -2);
+                            false -> M
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Inclusive upper bound of a proven non-negative scalar `v` (from exclusive `xct-uub-of` and trailing known-zero
+%% alignment bits in `kz`), or nil when unbounded.
+xct_max_of(V) ->
+    U = xct_uub_of(V),
+    case ((not is_number(U)) orelse (U =< 0)) of
+        true -> nil;
+        false -> xct_align_max(al_wrap((U - 1)), xct_kz(V))
     end.
 
 %% Copy v with length set ln.
@@ -258,6 +306,91 @@ xct_rs_join(A, B) ->
         end
     end.
 
+%% Monotonic finite-height upper-bound join for `slot 12` (`uub`): preserves exact `u` when both sides agree or one
+%% side is a known constant `< u`, otherwise jumps up through a 9-level power-of-two ladder to guarantee O(1) fixpoint.
+% local
+% -spec xct_uub_ladder(integer()) -> any().
+xct_uub_ladder(U) ->
+    case (U =< 16) of
+        true -> 16;
+        false -> case (U =< 32) of
+            true -> 32;
+            false -> case (U =< 64) of
+                true -> 64;
+                false -> case (U =< 128) of
+                    true -> 128;
+                    false -> case (U =< 256) of
+                        true -> 256;
+                        false -> case (U =< 512) of
+                            true -> 512;
+                            false -> case (U =< 1024) of
+                                true -> 1024;
+                                false -> case (U =< 4096) of
+                                    true -> 4096;
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
+%% Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
+%% bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+% local
+xct_uub_join(A, B, Ua, Ub) ->
+    Sa = xct_uub(A),
+    Sb = xct_uub(B),
+    case ((not is_number(Ua)) orelse (not is_number(Ub))) of
+        true -> nil;
+        false -> case ((Sa =:= nil orelse Sa =:= []) andalso (Sb =:= nil orelse Sb =:= [])) of
+            true -> nil;
+            false -> case (is_number(Sa) andalso ((Sb =:= nil orelse Sb =:= []) orelse (Sb =< Sa)) andalso (Ub =< Sa)) of
+                true -> Sa;
+                false -> case ((Sa =:= nil orelse Sa =:= []) andalso is_number(Sb) andalso (Ua =< Sb)) of
+                    true -> Sb;
+                    false -> case (is_number(Sa) andalso is_number(Sb) andalso (Sa =:= Sb)) of
+                        true -> Sa;
+                        false -> case (Ua =:= Ub) of
+                            true -> Ua;
+                            false -> case (al_truthy(xct_known_p(A)) andalso (xct_ko(A) < Ub)) of
+                                true -> Ub;
+                                false -> case (al_truthy(xct_known_p(B)) andalso (xct_ko(B) < Ua)) of
+                                    true -> Ua;
+                                    false -> case al_truthy(begin
+                                        Hi = case (Ua > Ub) of
+                                            true -> Ua;
+                                            false -> Ub
+                                        end,
+                                        Mn = case (Ua < Ub) of
+                                            true -> Ua;
+                                            false -> Ub
+                                        end,
+                                        ((Hi =< 4096) andalso (Hi >= al_wrap((2 * Mn))))
+                                    end) of
+                                        true -> case (Ua > Ub) of
+                                            true -> Ua;
+                                            false -> Ub
+                                        end;
+                                        false -> xct_uub_ladder(
+                                            case (Ua > Ub) of
+                                                true -> Ua;
+                                                false -> Ub
+                                            end
+                                        )
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Least upper bound of two abstract values (nil is bottom = not yet reached).
 %% Joining a heap pointer with the exact tagged nil sentinel (word 7, modeled as "const" at Level A) keeps
 %% its region set plus "const" rather than widening to "unk".
@@ -266,40 +399,44 @@ xct_join(A, B) ->
         true -> B;
         false -> case (B =:= nil orelse B =:= []) of
             true -> A;
-            false -> SoA = xct_so(A),
-            SoB = xct_so(B),
-            SoEq = ((not (SoA =:= nil orelse SoA =:= [])) andalso
-                (not (SoB =:= nil orelse SoB =:= [])) andalso
-                (SoA =:= SoB)),
-            Ra = case (al_truthy(xct_exact_nil_p(A)) andalso (not al_null(xct_rs(B)))) of
-                true -> al_put(#{}, "const", true);
-                false -> xct_rs(A)
-            end,
-            Rb = case (al_truthy(xct_exact_nil_p(B)) andalso (not al_null(xct_rs(A)))) of
-                true -> al_put(#{}, "const", true);
-                false -> xct_rs(B)
-            end,
-            Rs = xct_rs_join(Ra, Rb),
-            Rs2 = case ((not al_truthy(SoEq)) andalso
-                ((not (SoA =:= nil orelse SoA =:= [])) orelse (not (SoB =:= nil orelse SoB =:= [])))) of
-                true -> xct_rs_add_unk(Rs);
-                false -> Rs
-            end,
-            R = xct_mk(
-                case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
-                (xct_kz(A) band xct_kz(B)),
-                (xct_ko(A) band xct_ko(B)),
-                case al_truthy(xct_hz(A)) of true -> xct_hz(B); false -> nil end,
-                case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end,
-                Rs2,
-                case al_truthy(SoEq) of
-                    true -> SoA;
-                    false -> nil
-                end
-            ),
-            Ua = xct_uub_of(A),
-            Ub = xct_uub_of(B),
-            al_put(al_put(al_put(xct_with_ln(
+            false -> case al_truthy(xct_same_p(A, B)) of
+                true -> A;
+                false -> SoA = xct_so(A),
+                SoB = xct_so(B),
+                SoEq = ((not (SoA =:= nil orelse SoA =:= [])) andalso
+                    (not (SoB =:= nil orelse SoB =:= [])) andalso
+                    (SoA =:= SoB)),
+                Ra = case (al_truthy(xct_exact_nil_p(A)) andalso (not al_null(xct_rs(B)))) of
+                    true -> al_put(#{}, "const", true);
+                    false -> xct_rs(A)
+                end,
+                Rb = case (al_truthy(xct_exact_nil_p(B)) andalso (not al_null(xct_rs(A)))) of
+                    true -> al_put(#{}, "const", true);
+                    false -> xct_rs(B)
+                end,
+                Rs = xct_rs_join(Ra, Rb),
+                Rs2 = case ((not al_truthy(SoEq)) andalso
+                    ((not (SoA =:= nil orelse SoA =:= [])) orelse (not (SoB =:= nil orelse SoB =:= [])))) of
+                    true -> xct_rs_add_unk(Rs);
+                    false -> Rs
+                end,
+                R = xct_mk(
+                    case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
+                    (xct_kz(A) band xct_kz(B)),
+                    (xct_ko(A) band xct_ko(B)),
+                    case al_truthy(xct_hz(A)) of true -> xct_hz(B); false -> nil end,
+                    case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end,
+                    Rs2,
+                    case al_truthy(SoEq) of
+                        true -> SoA;
+                        false -> nil
+                    end
+                ),
+                La = xct_lb_of(A),
+                Lb = xct_lb_of(B),
+                Ua = xct_uub_of(A),
+                Ub = xct_uub_of(B),
+                al_put(al_put(al_put(al_put(xct_with_ln(
     xct_with_po(
         case (al_truthy(xct_nn(A)) andalso al_truthy(xct_nn(B))) of
             true -> xct_with_nn(R);
@@ -308,21 +445,20 @@ xct_join(A, B) ->
         xct_po_join(xct_po(A), xct_po(B))
     ),
     xct_ln_join(xct_ln(A), xct_ln(B))
-), 10, case al_truthy(xct_sm(A)) of true -> xct_sm(B); false -> nil end), 11, case (is_number(xct_lb(A)) andalso is_number(xct_lb(B))) of
+), 10, case al_truthy(xct_sm(A)) of true -> xct_sm(B); false -> nil end), 11, case (is_number(La) andalso
+    is_number(Lb) andalso
+    (is_number(xct_lb(A)) orelse is_number(xct_lb(B)) orelse (not (La =:= Lb)))) of
     true ->
-        case (xct_lb(A) < xct_lb(B)) of
-            true -> xct_lb(A);
-            false -> xct_lb(B)
+        case (La < Lb) of
+            true -> La;
+            false -> Lb
         end;
     false -> nil
-end), 12, case (is_number(Ua) andalso is_number(Ub)) of
-    true ->
-        case (Ua > Ub) of
-            true -> Ua;
-            false -> Ub
-        end;
+end), 12, xct_uub_join(A, B, Ua, Ub)), 13, case ((not al_null(xct_zct(A))) andalso (xct_zct(A) =:= xct_zct(B))) of
+    true -> xct_zct(A);
     false -> nil
 end)
+            end
         end
     end.
 
@@ -336,86 +472,13 @@ xct_po_lb(P) ->
         end
     end.
 
-%% Join of two object positions: equal exact positions stay exact, otherwise the smaller lower bound.
-xct_po_join(A, B) ->
-    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
-        true -> nil;
-        false -> case (is_number(A) andalso is_number(B) andalso (A =:= B)) of
-            true -> A;
-            false -> [
-                case (xct_po_lb(A) < xct_po_lb(B)) of
-                    true -> xct_po_lb(A);
-                    false -> xct_po_lb(B)
-                end
-            ]
-        end
-    end.
-
-%% Add two fixnums, returning nil if either operand or the sum leaves [-2^58, 2^58] so object positions stay below 2^63.
-% -spec xct_po_sum(integer(), integer()) -> any().
-xct_po_sum(A, B) ->
-    Lim = 288230376151711744,
-    case ((A < al_wrap((0 - Lim))) orelse (A > Lim) orelse (B < al_wrap((0 - Lim))) orelse (B > Lim)) of
-        true -> nil;
-        false -> S = al_wrap((A + B)),
-        case ((S < al_wrap((0 - Lim))) orelse (S > Lim)) of
-            true -> nil;
-            false -> S
-        end
-    end.
-
-%% Shift an object position by a constant (exactness preserved; drops to nil if the offset leaves [-2^58, 2^58]).
-% -spec xct_po_add(any(), integer()) -> any().
-xct_po_add(P, K) ->
-    case (P =:= nil orelse P =:= []) of
-        true -> nil;
-        false ->
-            S = xct_po_sum(xct_po_lb(P), K),
-            case (S =:= nil orelse S =:= []) of
-                true -> nil;
-                false -> case (is_list(P) andalso P =/= []) of
-                    true -> [S];
-                    false -> S
-                end
-            end
-    end.
-
-%% Position of a + b (or a - b): pointer plus a known constant shifts it; an exact pointer position plus one
-%% non-negative scalar keeps a lower bound (chaining a second unbounded nn offset fails closed against 2^64 wrap).
-% -spec xct_po_addsub(any(), any(), boolean()) -> any().
-xct_po_addsub(A, B, SubP) ->
-    Pa = xct_po(A),
-    Pb = xct_po(B),
-    case ((not (Pa =:= nil orelse Pa =:= [])) andalso
-        (Pb =:= nil orelse Pb =:= []) andalso
-        al_truthy(xct_known_p(B))) of
-        true -> xct_po_add(
-            Pa,
-            case al_truthy(SubP) of
-                true -> al_wrap((0 - xct_ko(B)));
-                false -> xct_ko(B)
-            end
-        );
-        false -> case (is_number(Pa) andalso
-            (Pb =:= nil orelse Pb =:= []) andalso
-            (not al_truthy(SubP)) andalso
-            al_truthy(xct_nn(B)) andalso
-            al_null(xct_rs(B))) of
-            true -> [Pa];
-            false -> case ((not al_truthy(SubP)) andalso
-                (not (Pb =:= nil orelse Pb =:= [])) andalso
-                (Pa =:= nil orelse Pa =:= []) andalso
-                al_truthy(xct_known_p(A))) of
-                true -> xct_po_add(Pb, xct_ko(A));
-                false -> case ((not al_truthy(SubP)) andalso
-                    is_number(Pb) andalso
-                    (Pa =:= nil orelse Pa =:= []) andalso
-                    al_truthy(xct_nn(A)) andalso
-                    al_null(xct_rs(A))) of
-                    true -> [Pb];
-                    false -> nil
-                end
-            end
+%% Upper bound of an object position (exact integer or `(lo . hi)` finite interval; nil when unbounded/unknown).
+xct_po_ub(P) ->
+    case is_number(P) of
+        true -> P;
+        false -> case ((is_list(P) andalso P =/= []) andalso is_number(al_cdr(P))) of
+            true -> al_cdr(P);
+            false -> nil
         end
     end.
 
@@ -463,6 +526,9 @@ end ++ case al_null(xct_lb(V)) of
 end ++ case al_null(xct_uub(V)) of
     true -> "";
     false -> ("u" ++ al_str(xct_uub(V)))
+end ++ case al_null(xct_zct(V)) of
+    true -> "";
+    false -> ("z" ++ al_str(xct_zct(V)))
 end)
     end.
 
@@ -472,7 +538,8 @@ xct_same_p(A, B) ->
     (xct_ser(A) =:= xct_ser(B)).
 
 %% Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
-%% a non-negative fixnum m gives a result in [0, m], so it is a non-negative fixnum whatever the other operand.
+%% a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
+%% `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
 xct_and(A, B) ->
     Hz = case xct_hz(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_hz(B) end,
     Nfx = case case al_truthy(xct_nn(A)) of true -> xct_fx(A); false -> nil end of
@@ -497,9 +564,34 @@ xct_and(A, B) ->
         xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
         nil
     ),
-    case (al_truthy(xct_nn(A)) orelse al_truthy(xct_nn(B))) of
+    R1 = case (al_truthy(xct_nn(A)) orelse al_truthy(xct_nn(B))) of
         true -> xct_with_nn(R);
         false -> R
+    end,
+    Ua = case (al_truthy(xct_nn(A)) andalso al_truthy(xct_scalar_p(A)) andalso al_truthy(xct_scalar_p(B))) of
+        true -> xct_uub(A);
+        false -> nil
+    end,
+    Ub = case (al_truthy(xct_nn(B)) andalso al_truthy(xct_scalar_p(A)) andalso al_truthy(xct_scalar_p(B))) of
+        true -> xct_uub(B);
+        false -> nil
+    end,
+    U = case (is_number(Ua) andalso is_number(Ub)) of
+        true -> case (Ua < Ub) of
+            true -> Ua;
+            false -> Ub
+        end;
+        false -> case is_number(Ua) of
+            true -> Ua;
+            false -> case is_number(Ub) of
+                true -> Ub;
+                false -> nil
+            end
+        end
+    end,
+    case (is_number(U) andalso (not al_truthy(xct_known_p(R1)))) of
+        true -> al_put(R1, 12, U);
+        false -> R1
     end.
 
 %% Bitwise or.
@@ -623,16 +715,69 @@ end band M),
         )
     ).
 
-%% a - k for a non-negative fixnum a with lower bound lb >= k (k a known constant): the result r is a non-negative
-%% fixnum with lower bound lb - k.
+%% Propagate lower bound (`lb`, slot 11) and exclusive unsigned upper bound (`uub`, slot 12) for pure scalar
+%% `a - k` (when `lb(a) >= k >= 0`) and `a + b` (when both `a` and `b` are non-negative with bounded `xct-max-of`).
 % -spec xct_lb_sub(any(), any(), boolean(), any()) -> any().
 xct_lb_sub(A, B, SubP, R) ->
-    case (al_truthy(SubP) andalso
+    Pure = case al_truthy(xct_scalar_p(A)) of true -> xct_scalar_p(B); false -> nil end,
+    La = xct_lb_of(A),
+    R1 = case (al_truthy(SubP) andalso
         al_truthy(xct_nfx_k_p(A, B)) andalso
-        is_number(xct_lb(A)) andalso
-        (xct_lb(A) >= xct_ko(B))) of
-        true -> al_put(xct_with_nn(al_put(R, 4, true)), 11, al_wrap((xct_lb(A) - xct_ko(B))));
-        false -> R
+        is_number(La) andalso
+        (La >= xct_ko(B))) of
+        true -> K = xct_ko(B),
+        R0 = al_put(xct_with_nn(al_put(R, 4, true)), 11, al_wrap((La - K))),
+        Ma = xct_max_of(A),
+        case (is_number(Ma) andalso (Ma =< 67108864) andalso (Ma >= K)) of
+            true -> al_put(R0, 12, al_wrap((al_wrap((Ma - K)) + 1)));
+            false -> R0
+        end;
+        false -> case ((not al_truthy(SubP)) andalso
+            al_truthy(xct_nfx_k_p(A, B)) andalso
+            is_number(La) andalso
+            (La >= 0) andalso
+            (xct_ko(B) >= 0) andalso
+            (not al_truthy(xct_known_p(R)))) of
+            true -> al_put(R, 11, La);
+            false -> R
+        end
+    end,
+    case ((not al_truthy(SubP)) andalso
+        al_truthy(Pure) andalso
+        al_truthy(xct_nn(A)) andalso
+        al_truthy(xct_nn(B)) andalso
+        (not al_truthy(xct_known_p(R1)))) of
+        true ->
+            Ma_1 = xct_max_of(A),
+            Mb = xct_max_of(B),
+            case (is_number(Ma_1) andalso is_number(Mb) andalso (Ma_1 =< 67108864) andalso (Mb =< 67108864)) of
+                true ->
+                    Sm = al_wrap((Ma_1 + Mb)),
+                    R2 = al_put(xct_with_nn(R1), 4, true),
+                    R3 = case (Sm < 65536) of
+                        true -> al_put(R2, 3, true);
+                        false -> R2
+                    end,
+                    case ((is_number(xct_uub(A)) orelse is_number(xct_uub(B))) andalso (Sm =< 4096)) of
+                        true ->
+                            Ea = case is_number(xct_uub(A)) of
+                                true -> xct_align_max(al_wrap((xct_uub(A) - 1)), xct_kz(A));
+                                false -> Ma_1
+                            end,
+                            Eb = case is_number(xct_uub(B)) of
+                                true -> xct_align_max(al_wrap((xct_uub(B) - 1)), xct_kz(B));
+                                false -> Mb
+                            end,
+                            Es = al_wrap((Ea + Eb)),
+                            case (Es =< 4096) of
+                                true -> al_put(R3, 12, al_wrap((Es + 1)));
+                                false -> R3
+                            end;
+                        false -> R3
+                    end;
+                false -> R1
+            end;
+        false -> R1
     end.
 
 %% True when a is a non-negative fixnum scalar and b a known constant in [0, 2^16): a + b < 2^61 stays non-negative.
@@ -660,7 +805,7 @@ xct_nfx_k_p(A, B) ->
         false -> nil
     end.
 
-%% Multiplication: trailing known-zero bits add up.
+%% Multiply: preserve trailing zero bits, exact constants, and (for non-negative bounded scalars) power-of-two shifts or bounded `uub`.
 xct_mul(A, B) ->
     Za = xct_tz(A, 0),
     Zb = xct_tz(B, 0),
@@ -671,16 +816,64 @@ xct_mul(A, B) ->
     Rs = xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
     case (al_truthy(xct_known_p(A)) andalso al_truthy(xct_known_p(B))) of
         true -> xct_with_rs(xct_const((xct_ko(A) * xct_ko(B))), Rs, nil);
-        false ->
-            xct_mk(
-                case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
-                xct_lomask(Z),
-                0,
-                nil,
-                nil,
-                Rs,
-                nil
-            )
+        false -> case (al_truthy(xct_known_p(B)) andalso
+            al_null(xct_rs(A)) andalso
+            al_null(xct_so(A)) andalso
+            al_null(xct_rs(B)) andalso
+            al_null(xct_so(B))) of
+            true -> K = xct_ko(B),
+            case (K =:= 2) of
+                true -> xct_shl_k(A, 1);
+                false -> case (K =:= 4) of
+                    true -> xct_shl_k(A, 2);
+                    false -> case (K =:= 8) of
+                        true -> xct_shl_k(A, 3);
+                        false -> case (K =:= 16) of
+                            true -> xct_shl_k(A, 4);
+                            false -> case (K =:= 32) of
+                                true -> xct_shl_k(A, 5);
+                                false -> case (K =:= 64) of
+                                    true -> xct_shl_k(A, 6);
+                                    false -> Ma = case al_truthy(xct_nn(A)) of
+                                        true -> xct_max_of(A);
+                                        false -> nil
+                                    end,
+                                    R0 = xct_mk(
+                                        case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
+                                        xct_lomask(Z),
+                                        0,
+                                        nil,
+                                        nil,
+                                        Rs,
+                                        nil
+                                    ),
+                                    case ((K > 0) andalso (K =< 4096) andalso is_number(Ma) andalso (Ma =< 16384)) of
+                                        true -> al_put(xct_with_nn(al_put(R0, 4, true)), 12, al_wrap((al_wrap((Ma * K)) + 1)));
+                                        false -> R0
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end;
+            false -> case (al_truthy(xct_known_p(A)) andalso
+                al_null(xct_rs(A)) andalso
+                al_null(xct_so(A)) andalso
+                al_null(xct_rs(B)) andalso
+                al_null(xct_so(B))) of
+                true -> xct_mul(B, A);
+                false -> xct_mk(
+                    case xct_s(A) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xct_s(B) end,
+                    xct_lomask(Z),
+                    0,
+                    nil,
+                    nil,
+                    Rs,
+                    nil
+                )
+            end
+        end
     end.
 
 %% Number of consecutive known-zero low bits of v (0..16).
@@ -743,16 +936,35 @@ xct_shl_k(A, K) ->
                     xct_mem_rs(A),
                     nil
                 ),
-                case (al_truthy(HzNn) orelse al_truthy(FxNn)) of
+                Ua = case (al_truthy(xct_nn(A)) andalso al_null(xct_rs(A)) andalso al_null(xct_so(A))) of
+                    true ->
+                        case is_number(xct_uub(A)) of
+                            true -> xct_uub(A);
+                            false -> xct_uub_of(A)
+                        end;
+                    false -> nil
+                end,
+                Nu = case (is_number(Ua) andalso
+                    (Ua > 0) andalso
+                    (Ua =< 67108864) andalso
+                    (al_wrap((Ua bsl (K band 63))) =< 67108864)) of
+                    true -> al_wrap((Ua bsl (K band 63)));
+                    false -> nil
+                end,
+                R1 = case (al_truthy(HzNn) orelse al_truthy(FxNn) orelse is_number(Nu)) of
                     true -> xct_with_nn(R);
                     false -> R
+                end,
+                case is_number(Nu) of
+                    true -> al_put(R1, 12, Nu);
+                    false -> R1
                 end
             end
         end
     end.
 
 %% Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
-%% non-negative (the sign bit shifted in by sar is 0).
+%% non-negative (the sign bit shifted in by sar is 0) and tightens any proven `uub`.
 % -spec xct_shr_k(any(), integer(), boolean()) -> any().
 xct_shr_k(A, K, ArithP) ->
     Fx = case case al_truthy(ArithP) of true -> (K >= 3); false -> nil end of
@@ -769,7 +981,15 @@ xct_shr_k(A, K, ArithP) ->
             end
     end,
     Rs = xct_mem_rs(A),
-    case (K =< 0) of
+    Ua = case (al_truthy(xct_nn(A)) andalso al_null(xct_rs(A)) andalso al_null(xct_so(A))) of
+        true -> xct_uub_of(A);
+        false -> nil
+    end,
+    Nu = case (is_number(Ua) andalso (Ua > 0) andalso (K < 16)) of
+        true -> al_wrap(((al_wrap((Ua - 1)) bsr (K band 63)) + 1));
+        false -> nil
+    end,
+    R = case (K =< 0) of
         true -> A;
         false -> case ((K >= 16) andalso al_truthy(xct_hz(A))) of
             true -> xct_with_rs(xct_const(0), Rs, nil);
@@ -792,6 +1012,10 @@ xct_shr_k(A, K, ArithP) ->
                 end
             end
         end
+    end,
+    case ((K > 0) andalso is_number(Nu)) of
+        true -> al_put(R, 12, Nu);
+        false -> R
     end.
 
 %% Bitwise not.
@@ -1351,42 +1575,35 @@ xct_fld_put(C, Id, Off, V) ->
     end.
 
 %% Heap store of v (taint s, range flag fx) through regions ids: an exact aligned word store updates the field slots
-%% of every tracked region and joins the region-wide bits; any other store (or one through an unattributed pointer)
-%% drops the slots of every region it may reach.
+%% of every tracked region and joins the region-wide bits (recording definite-init `"di:<id>:<off>"` in `c["facts"]`
+%% when writing an exact single `l.alloca` region); any other store drops the slots of every region it may reach.
 % -spec xct_heap_store(xai_cfg_map(), xai_str_list(), any(), integer(), any(), any(), any()) -> xai_cfg_map().
 xct_heap_store(C, Ids, Objrel, W, V, S, Fx) ->
     case (al_truthy(xct_fld_word_p(Objrel, W)) andalso
         (not al_truthy(xav_list_any_p(fun(Id) -> (Id =:= "unk") end, Ids)))) of
         true ->
-            xav_list_fold(
+            C1 = xav_list_fold(
                 fun(Acc, Id_1) -> xct_fld_put(Acc, Id_1, Objrel, V) end,
                 xct_rg_join_loop(C, Ids, Objrel, S, Fx),
                 Ids
-            );
+            ),
+            Alsz = maps:get("alsz", C1, nil),
+            Fs = maps:get("facts", C1, nil),
+            case ((not (Alsz =:= nil orelse Alsz =:= [])) andalso
+                is_map(Fs) andalso
+                (xav_list_len(Ids) =:= 1) andalso
+                maps:is_key(al_car(Ids), Alsz) andalso
+                (not al_truthy(xct_alloca_rec_p(C1, al_car(Ids))))) of
+                true -> al_put(C1, "facts", al_put(Fs, ("di:" ++ al_car(Ids) ++ ":" ++ al_str(Objrel)), true));
+                false -> C1
+            end;
         false -> xct_rg_write_loop(C, Ids, Objrel, S, Fx)
     end.
 
-%% Exact value of an aligned word load at objrel through regions ids: the join of their slots when every region is
-%% tracked and holds that slot, else nil (the caller uses the region-wide bits).
+%% Exact value of an aligned word load at objrel through regions ids, requiring definite init via `c["facts"]` or `c["bdi"]`.
 % -spec xct_fld_load(xai_cfg_map(), xai_str_list(), any(), integer()) -> any().
 xct_fld_load(C, Ids, Objrel, W) ->
-    case (al_truthy(xct_fld_word_p(Objrel, W)) andalso
-        al_truthy(xav_list_all_p(
-            fun(Id) -> case al_truthy(xct_fld_live_p(C, Id)) of
-                    true ->
-                        maps:is_key(Objrel, maps:get(Id, maps:get("fld", C, nil), nil));
-                    false -> nil
-                end end,
-            Ids
-        ))) of
-        true ->
-            xav_list_fold(
-                fun(Acc, Id_1) -> xct_join(Acc, maps:get(Objrel, maps:get(Id_1, maps:get("fld", C, nil), nil), nil)) end,
-                nil,
-                Ids
-            );
-        false -> nil
-    end.
+    xct_fld_load_di(C, Ids, Objrel, W, maps:get("bdi", C, nil)).
 
 %% True when a store of v to the exact thread-context byte offset off is a GC-scanned value slot write that carries
 %% no secret type information: off is one of the four x86-64 multi-value roots gs:[232..264) or an aligned word of the
@@ -2002,9 +2219,32 @@ xct_rt_kind(Name) ->
                                                                                                                                                         true -> "unbox";
                                                                                                                                                         false -> case (Name =:= "rt_i64_to_val") of
                                                                                                                                                             true -> "box";
-                                                                                                                                                            false -> case al_truthy(xct_rt_abort_p(Name)) of
-                                                                                                                                                                true -> "abort";
-                                                                                                                                                                false -> nil
+                                                                                                                                                            false -> case (Name =:= "rt_aead_hw_probe") of
+                                                                                                                                                                true -> "hw-probe";
+                                                                                                                                                                false -> case ((Name =:= "rt_aead_aes128_gcm_hw") orelse (Name =:= "rt_aead_aes256_gcm_hw")) of
+                                                                                                                                                                    true -> "zc-gcm-hw";
+                                                                                                                                                                    false -> case ((Name =:= "rt_aead_chacha20_avx2") orelse (Name =:= "rt_aead_chacha20_avx512")) of
+                                                                                                                                                                        true -> "zc-cc-hw";
+                                                                                                                                                                        false -> case (Name =:= "rt_sha256_blocks_shani") of
+                                                                                                                                                                            true -> "zc-shani";
+                                                                                                                                                                            false -> case ((Name =:= "rt_ffi_zc_sha256") orelse (Name =:= "rt_ffi_zc_hmac_sha256")) of
+                                                                                                                                                                                true -> "zc-ffi-hash";
+                                                                                                                                                                                false -> case ((Name =:= "rt_ffi_zc_aes128_gcm_seal") orelse
+                                                                                                                                                                                    (Name =:= "rt_ffi_zc_aes128_gcm_open") orelse
+                                                                                                                                                                                    (Name =:= "rt_ffi_zc_aes256_gcm_seal") orelse
+                                                                                                                                                                                    (Name =:= "rt_ffi_zc_aes256_gcm_open") orelse
+                                                                                                                                                                                    (Name =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
+                                                                                                                                                                                    (Name =:= "rt_ffi_zc_chacha20_poly1305_open")) of
+                                                                                                                                                                                    true -> "zc-ffi-aead";
+                                                                                                                                                                                    false -> case al_truthy(xct_rt_abort_p(Name)) of
+                                                                                                                                                                                        true -> "abort";
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end
+                                                                                                                                                                                end
+                                                                                                                                                                            end
+                                                                                                                                                                        end
+                                                                                                                                                                    end
+                                                                                                                                                                end
                                                                                                                                                             end
                                                                                                                                                         end
                                                                                                                                                     end
@@ -3333,8 +3573,46 @@ xct_rt_apply(C, Name, Args, Site, Where) ->
                             true -> xct_rt_unbox(C, xct_arg(Args, 0), Name, Where);
                             false -> case (Kind =:= "box") of
                                 true -> xct_rt_box(C, xct_arg(Args, 0), Name, Where);
-                                false -> {values, C2_1, R_1} = xct_rt_write(C, Kind, Name, Args, Site, Where),
-                                {values, C2_1, R_1, true}
+                                false -> case (Kind =:= "hw-probe") of
+                                    true -> case (not al_truthy(maps:get("rt-mode", C, nil))) of
+                                        true ->
+                                            {values, xct_viol(
+    C,
+    (Where ++ ": privileged HW probe " ++ Name ++ " forbidden outside --ct-rt (fail closed)")
+), xct_top(), nil};
+                                        false -> {values, xct_need_pub(C, xct_arg(Args, 0), ("argument passed to " ++ Name), Where), xct_pub(), true}
+                                    end;
+                                    false -> case ((Kind =:= "zc-gcm-hw") orelse (Kind =:= "zc-cc-hw")) of
+                                        true -> case (not al_truthy(maps:get("rt-mode", C, nil))) of
+                                            true ->
+                                                {values, xct_viol(
+    C,
+    (Where ++ ": privileged HW crypto leaf " ++ Name ++ " forbidden outside --ct-rt (fail closed)")
+), xct_sec(), nil};
+                                            false ->
+                                                {values, C2_1, R_1} = xct_rt_zc_aead_hw(C, (Kind =:= "zc-gcm-hw"), Name, Args, Where),
+                                                {values, C2_1, R_1, true}
+                                        end;
+                                        false -> case (Kind =:= "zc-shani") of
+                                            true -> case (not al_truthy(maps:get("rt-mode", C, nil))) of
+                                                true ->
+                                                    {values, xct_viol(
+    C,
+    (Where ++ ": privileged HW crypto leaf " ++ Name ++ " forbidden outside --ct-rt (fail closed)")
+), xct_sec(), nil};
+                                                false ->
+                                                    {values, C2_2, R_2} = xct_rt_zc_shani(C, Name, Args, Where),
+                                                    {values, C2_2, R_2, true}
+                                            end;
+                                            false -> case ((Kind =:= "zc-ffi-hash") orelse (Kind =:= "zc-ffi-aead")) of
+                                                true -> {values, C2_3, R_3} = xct_rt_zc_ffi(C, Name, Args, Where),
+                                                {values, C2_3, R_3, true};
+                                                false -> {values, C2_4, R_4} = xct_rt_write(C, Kind, Name, Args, Site, Where),
+                                                {values, C2_4, R_4, true}
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -3372,7 +3650,7 @@ xct_last_colon(S, I) ->
         end
     end.
 
-%% Kind named by a spec suffix byte, or nil.
+%% Kind named by a spec suffix byte, or nil (`p` = borrowed secret raw buffer, `P` = borrowed public raw buffer).
 % -spec xct_suffix_kind(integer()) -> any().
 xct_suffix_kind(B) ->
     case (B =:= 115) of
@@ -3383,7 +3661,13 @@ xct_suffix_kind(B) ->
                 true -> "i64fix";
                 false -> case (B =:= 120) of
                     true -> "fix";
-                    false -> nil
+                    false -> case (B =:= 112) of
+                        true -> "rawbuf-s";
+                        false -> case (B =:= 80) of
+                            true -> "rawbuf-p";
+                            false -> nil
+                        end
+                    end
                 end
             end
         end
@@ -3440,29 +3724,33 @@ xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
         end
     end.
 
-%% True when a struct field list opens at i: "[" (boxed struct) or "r[" (raw i64 struct).
+%% True when a struct field list opens at i: "[" (boxed struct), "r[" (raw Alien struct), or "c[" (raw C-ABI struct).
 % -spec xct_struct_open_p(string(), integer()) -> boolean().
 xct_struct_open_p(S, I) ->
     ((I < al_len(S)) andalso
         ((al_at(S, I) =:= 91) orelse
-            ((al_at(S, I) =:= 114) andalso
+            (((al_at(S, I) =:= 114) orelse (al_at(S, I) =:= 99)) andalso
                 (al_wrap((I + 1)) < al_len(S)) andalso
                 (al_at(S, al_wrap((I + 1))) =:= 91)))).
 
-%% Parse a struct parameter spec at i into ((list raw-p fields) . next-index) or 'bad. Each field is one kind
-%% byte (p public scalar, x secret scalar, P public object, s / S string with secret / public bytes, v / V i64-vec
-%% with secret / public elements, n i64-vec with secret fixnum-range elements), a decimal public constant ("."
-%% separates adjacent constants) or a nested struct spec.
+%% Parse a struct parameter spec at i into ((list mode fields) . next-index) or 'bad, with mode nil (boxed Alien),
+%% t (raw Alien `r[...]`), or `'c` (raw C-ABI `c[...]`).
 % -spec xct_parse_struct(string(), integer()) -> any().
 xct_parse_struct(S, I) ->
-    RawP = (al_at(S, I) =:= 114),
+    Mode = case (al_at(S, I) =:= 99) of
+        true -> c;
+        false -> case (al_at(S, I) =:= 114) of
+            true -> true;
+            false -> nil
+        end
+    end,
     xct_parse_fields(
         S,
-        case al_truthy(RawP) of
-            true -> al_wrap((I + 2));
-            false -> al_wrap((I + 1))
+        case (Mode =:= nil orelse Mode =:= []) of
+            true -> al_wrap((I + 1));
+            false -> al_wrap((I + 2))
         end,
-        RawP,
+        Mode,
         nil
     ).
 
@@ -3483,34 +3771,41 @@ xct_digits_val(S, I, E, Acc) ->
     end.
 
 %% Field-list loop of xct-parse-struct (fields accumulated in reverse).
-% -spec xct_parse_fields(string(), integer(), boolean(), list()) -> any().
-xct_parse_fields(S, I, RawP, Acc) ->
+% -spec xct_parse_fields(string(), integer(), any(), list()) -> any().
+xct_parse_fields(S, I, Mode, Acc) ->
+    CP = (Mode =:= c),
+    RawP = (Mode =:= true),
     case (I >= al_len(S)) of
         true -> bad;
         false -> case (al_at(S, I) =:= 93) of
-            true -> al_cons([RawP, lists:reverse(Acc)], al_wrap((I + 1)));
+            true -> al_cons([Mode, lists:reverse(Acc)], al_wrap((I + 1)));
             false -> case (al_at(S, I) =:= 46) of
-                true -> xct_parse_fields(S, al_wrap((I + 1)), RawP, Acc);
+                true -> xct_parse_fields(S, al_wrap((I + 1)), Mode, Acc);
                 false -> case ((al_at(S, I) >= 48) andalso (al_at(S, I) =< 57)) of
                     true -> E = xct_digits_end(S, I),
                     case (al_wrap((E - I)) > 6) of
                         true -> bad;
-                        false -> xct_parse_fields(S, E, RawP, al_cons(xct_digits_val(S, I, E, 0), Acc))
+                        false -> xct_parse_fields(S, E, Mode, al_cons(xct_digits_val(S, I, E, 0), Acc))
                     end;
-                    false -> case ((not al_truthy(RawP)) andalso al_truthy(xct_struct_open_p(S, I))) of
+                    false -> case ((not al_truthy(RawP)) andalso
+                        al_truthy(xct_struct_open_p(S, I)) andalso
+                        ((not al_truthy(CP)) orelse (al_at(S, I) =:= 99))) of
                         true -> R = xct_parse_struct(S, I),
                         case (is_list(R) andalso R =/= []) of
-                            true -> xct_parse_fields(S, al_cdr(R), RawP, al_cons(al_car(R), Acc));
+                            true -> xct_parse_fields(S, al_cdr(R), Mode, al_cons(al_car(R), Acc));
                             false -> bad
                         end;
                         false -> case al_truthy(xav_list_any_p(
                             fun(B) -> (B =:= al_at(S, I)) end,
-                            case al_truthy(RawP) of
-                                true -> [112, 120];
-                                false -> [112, 120, 80, 115, 83, 118, 86, 110]
+                            case al_truthy(CP) of
+                                true -> [112, 120, 98, 66];
+                                false -> case al_truthy(RawP) of
+                                    true -> [112, 120];
+                                    false -> [112, 120, 80, 115, 83, 118, 86, 110]
+                                end
                             end
                         )) of
-                            true -> xct_parse_fields(S, al_wrap((I + 1)), RawP, al_cons(al_sub(S, I, al_wrap((I + 1))), Acc));
+                            true -> xct_parse_fields(S, al_wrap((I + 1)), Mode, al_cons(al_sub(S, I, al_wrap((I + 1))), Acc));
                             false -> bad
                         end
                     end
@@ -3604,7 +3899,13 @@ end};
                         true -> {values, xct_rg_put(C, Id, nil, Secret, nil, "i64vec"), xct_ptr_av(Id, "i64vec")};
                         false -> case (Kind =:= "i64fix") of
                             true -> {values, xct_rg_put(C, Id, nil, Secret, true, "i64vec"), xct_ptr_av(Id, "i64vec")};
-                            false -> {values, xct_rg_put(C, Id, Secret, Secret, nil, "obj"), xct_mk(Secret, 0, 0, nil, nil, al_put(#{}, Id, true), nil)}
+                            false -> case (Kind =:= "rawbuf-s") of
+                                true -> {values, xct_rg_put(C, Id, true, true, nil, "rawbuf"), xct_with_po(xct_mk(nil, 0, 0, nil, nil, al_put(#{}, Id, true), nil), 0)};
+                                false -> case (Kind =:= "rawbuf-p") of
+                                    true -> {values, xct_rg_put(C, Id, nil, nil, nil, "rawbuf"), xct_with_po(xct_mk(nil, 0, 0, nil, nil, al_put(#{}, Id, true), nil), 0)};
+                                    false -> {values, xct_rg_put(C, Id, Secret, Secret, nil, "obj"), xct_mk(Secret, 0, 0, nil, nil, al_put(#{}, Id, true), nil)}
+                                end
+                            end
                         end
                     end
                 end
@@ -3612,39 +3913,41 @@ end};
         end
     end.
 
-%% Entry struct region id for spec (list raw-p fields), laid out as the compiler allocates it: a raw i64 struct has
-%% header ((16 + 8n) << 8) | 152, the type symbol at 8 and fields from 16; a boxed struct header ((24 + 8n) << 8) | 104,
-%% length n + 1 at 8, the type symbol at 16 and fields from 24. Every other word reads as secret (fail closed past the
-%% declared fields). Returns (values c tagged-pointer).
+%% Entry struct region id for spec (list mode fields): mode `'c` builds a raw C-ABI struct (`xct-entry-c-struct`),
+%% mode `t` builds a raw Alien struct, and mode `nil` builds a boxed Alien struct.
 % -spec xct_entry_struct(xai_cfg_map(), any(), string()) -> any().
 xct_entry_struct(C, Spec, Id) ->
-    RawP = al_nth(0, Spec),
-    N = xav_list_len(al_nth(1, Spec)),
-    Hdr = case al_truthy(RawP) of
-        true -> (al_wrap((al_wrap((16 + al_wrap((8 * N)))) bsl 8)) bor 152);
-        false -> (al_wrap((al_wrap((24 + al_wrap((8 * N)))) bsl 8)) bor 104)
-    end,
-    M0 = al_put(al_put(#{}, 0, xct_const(Hdr)), 8, case al_truthy(RawP) of
+    case (al_nth(0, Spec) =:= c) of
+        true -> xct_entry_c_struct(C, al_nth(1, Spec), Id);
+        false ->
+            RawP = al_nth(0, Spec),
+            N = xav_list_len(al_nth(1, Spec)),
+            Hdr = case al_truthy(RawP) of
+                true -> (al_wrap((al_wrap((16 + al_wrap((8 * N)))) bsl 8)) bor 152);
+                false -> (al_wrap((al_wrap((24 + al_wrap((8 * N)))) bsl 8)) bor 104)
+            end,
+            M0 = al_put(al_put(#{}, 0, xct_const(Hdr)), 8, case al_truthy(RawP) of
     true -> xct_ptr_av("const", "obj");
     false -> xct_const(al_wrap((N + 1)))
 end),
-    M1 = case al_truthy(RawP) of
-        true -> M0;
-        false -> al_put(M0, 16, xct_ptr_av("const", "obj"))
-    end,
-    {values, C2, M} = xct_entry_fields(
-        C,
-        al_nth(1, Spec),
-        Id,
-        RawP,
-        case al_truthy(RawP) of
-            true -> 16;
-            false -> 24
-        end,
-        0,
-        M1
-    ),
-    {values, xct_fld_init(al_put(xct_rg_put(C2, Id, nil, true, nil, "obj"), "sspec", true), Id, M), xct_with_po(xct_mk(nil, 2, 5, nil, nil, al_put(#{}, Id, true), nil), 5)}.
+            M1 = case al_truthy(RawP) of
+                true -> M0;
+                false -> al_put(M0, 16, xct_ptr_av("const", "obj"))
+            end,
+            {values, C2, M} = xct_entry_fields(
+                C,
+                al_nth(1, Spec),
+                Id,
+                RawP,
+                case al_truthy(RawP) of
+                    true -> 16;
+                    false -> 24
+                end,
+                0,
+                M1
+            ),
+            {values, xct_fld_init(al_put(xct_rg_put(C2, Id, nil, true, nil, "obj"), "sspec", true), Id, M), xct_with_po(xct_mk(nil, 2, 5, nil, nil, al_put(#{}, Id, true), nil), 5)}
+    end.
 
 %% Build the slots of the struct fields from byte offset off: (values c slots).
 % -spec xct_entry_fields(xai_cfg_map(), list(), string(), boolean(), integer(), integer(), xct_amap()) -> any().
@@ -3700,17 +4003,7 @@ end};
 %% Build the entry argument list for parameter kinds against the secret index list: (values c avs).
 % -spec xct_entry_args_loop(xai_cfg_map(), xai_str_list(), integer(), list(), xct_amap(), list()) -> any().
 xct_entry_args_loop(C, Kinds, I, Idxs, Ovr, Acc) ->
-    case (Kinds =:= nil orelse Kinds =:= []) of
-        true -> {values, C, lists:reverse(Acc)};
-        false ->
-            {values, C2, Av} = xct_entry_arg(
-                C,
-                al_map_get_or(Ovr, I, al_car(Kinds)),
-                I,
-                xav_list_any_p(fun(J) -> (J =:= I) end, Idxs)
-            ),
-            xct_entry_args_loop(C2, al_cdr(Kinds), al_wrap((I + 1)), Idxs, Ovr, al_cons(Av, Acc))
-    end.
+    xct_entry_args_zc(C, Kinds, I, Idxs, Ovr, nil, Acc).
 
 %% Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
 % local
@@ -3947,8 +4240,8 @@ xct_opnd(C, X) ->
         end
     end.
 
-%% Value of SSA name n refined by dominating "t0:n" (tag-0 fixnum word), "fx:n" (0 <= n < 2^60), and "ub:n"
-%% (0 <= n < 2^16) branch facts for public pure scalars. Secret values and pointers are never narrowed by range facts.
+%% Value of SSA name n refined in place by dominating "t0:n", "fx:n", "ub:n", and "u:<U>:n" branch facts for public
+%% pure scalars. Intersects new bounds with existing bounds (never drops `lb`/`sm` or widens `uub`).
 % -spec xct_tag0_refine(xai_cfg_map(), string(), any()) -> any().
 xct_tag0_refine(C, N, V) ->
     case (V =:= nil orelse V =:= []) of
@@ -3958,36 +4251,48 @@ xct_tag0_refine(C, N, V) ->
             Vn = al_map_get_or(maps:get("loc", C, nil), N, N),
             V1 = case maps:is_key(("t0:" ++ N), F) of
                 true ->
-                    R = xct_mk(
-                        xct_s(V),
-                        (xct_kz(V) bor 7),
-                        (xct_ko(V) band 65528),
-                        xct_hz(V),
-                        xct_fx(V),
-                        xct_rs(V),
-                        xct_so(V)
-                    ),
-                    xct_with_po(
-                        case al_truthy(xct_nn(V)) of
-                            true -> xct_with_nn(R);
-                            false -> R
-                        end,
-                        xct_po(V)
-                    );
+                    Kz = (xct_kz(V) bor 7),
+                    Ko = (xct_ko(V) band 65528),
+                    Full = case al_truthy(xct_hz(V)) of true -> ((Kz bor Ko) =:= 65535); false -> nil end,
+                    R = al_put(al_put(V, 1, Kz), 2, Ko),
+                    case al_truthy(Full) of
+                        true -> al_put(al_put(R, 0, nil), 4, true);
+                        false -> R
+                    end;
                 false -> V
             end,
-            V2 = case ((not al_truthy(xct_s(V1))) andalso
+            V1b = case ((not al_truthy(xct_s(V1))) andalso
                 al_truthy(xct_scalar_p(V1)) andalso
-                (maps:is_key(("fx:" ++ N), F) orelse maps:is_key(("fx:" ++ Vn), F))) of
-                true -> xct_with_nn(al_put(V1, 4, true));
+                (maps:is_key(N, F) orelse maps:is_key(Vn, F))) of
+                true -> xct_with_nn(V1);
                 false -> V1
             end,
-            case ((not al_truthy(xct_s(V2))) andalso
+            V2 = case ((not al_truthy(xct_s(V1b))) andalso
+                al_truthy(xct_scalar_p(V1b)) andalso
+                (maps:is_key(("fx:" ++ N), F) orelse maps:is_key(("fx:" ++ Vn), F))) of
+                true -> xct_with_nn(al_put(V1b, 4, true));
+                false -> V1b
+            end,
+            V3 = case ((not al_truthy(xct_s(V2))) andalso
                 al_truthy(xct_nn(V2)) andalso
                 al_truthy(xct_scalar_p(V2)) andalso
                 (maps:is_key(("ub:" ++ N), F) orelse maps:is_key(("ub:" ++ Vn), F))) of
-                true -> xct_with_nn(xct_mk(nil, xct_kz(V2), xct_ko(V2), true, true, nil, nil));
+                true ->
+                    Ou = xct_uub(V2),
+                    Nu = case (is_number(Ou) andalso (Ou < 65536)) of
+                        true -> Ou;
+                        false -> 65536
+                    end,
+                    R_1 = al_put(al_put(al_put(xct_with_nn(V2), 3, true), 4, true), 12, Nu),
+                    case ((xct_kz(R_1) bor xct_ko(R_1)) =:= 65535) of
+                        true -> al_put(R_1, 0, nil);
+                        false -> R_1
+                    end;
                 false -> V2
+            end,
+            case ((not al_truthy(xct_s(V3))) andalso al_truthy(xct_nn(V3)) andalso al_truthy(xct_scalar_p(V3))) of
+                true -> xct_refine_u_facts(maps:keys(F), N, Vn, V3);
+                false -> V3
             end
     end.
 
@@ -4209,7 +4514,7 @@ xct_scaled_idx_nn_p(Idx, Nn0, Sc) ->
         end
     end.
 
-%% Transfer and sink checks for l.load / l.loadx and their ordered variants.
+%% Transfer and sink checks for l.load / l.loadx and their ordered variants (with Level A `l.alloca` span checks).
 % -spec xct_eval_load(xai_cfg_map(), string(), list(), list()) -> any().
 xct_eval_load(C, Op, Dsts, Args) ->
     Sh = xct_mem_shape(Op, Args),
@@ -4233,37 +4538,76 @@ xct_eval_load(C, Op, Dsts, Args) ->
                 true -> xct_viol(C2a, (xct_where(C2a) ++ ": secret scale in " ++ Op ++ " (secret table lookup)"));
                 false -> C2a
             end,
+            W = (al_wrap((xct_ty_width(Ty) + 7)) bsr 3),
+            Sc = case al_truthy(Indexed) of
+                true -> xct_idx_scale(al_nth(2, Sh), Scav);
+                false -> 1
+            end,
+            Disp = xct_disp_of(al_nth(3, Sh)),
             IdxNn = case al_truthy(Indexed) of
                 true ->
-                    xct_scaled_idx_nn_p(Idx, xct_idx_nn_p(C, al_nth(1, Sh), Idx), xct_idx_scale(al_nth(2, Sh), Scav));
+                    xct_scaled_idx_nn_p(Idx, xct_idx_nn_p(C, al_nth(1, Sh), Idx), Sc);
                 false -> nil
             end,
-            Orel = xct_orel_w(
-                xct_objrel(Base, xct_disp_of(al_nth(3, Sh)), Indexed, IdxNn),
-                (al_wrap((xct_ty_width(Ty) + 7)) bsr 3)
-            ),
-            {values, S, Fx} = xct_rg_read_word(
+            Ids0 = xct_base_ids(Base),
+            RawOrel = xct_objrel(Base, Disp, Indexed, IdxNn),
+            Orel = xct_orel_w(RawOrel, W),
+            DynD = ((not al_truthy(Indexed)) andalso (Disp =:= nil orelse Disp =:= [])),
+            {values, Oerr, Alw} = xct_alloca_access_check(
                 C2,
-                xct_base_ids(Base),
-                Orel,
-                case al_truthy(Indexed) of
+                Ids0,
+                Base,
+                case Indexed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> DynD end,
+                case al_truthy(DynD) of
+                    true -> Dav;
+                    false -> Idx
+                end,
+                case al_truthy(DynD) of
+                    true -> 1;
+                    false -> Sc
+                end,
+                case al_truthy(DynD) of
                     true -> 0;
-                    false -> (al_wrap((xct_ty_width(Ty) + 7)) bsr 3)
+                    false -> Disp
+                end,
+                RawOrel,
+                W
+            ),
+            C2b = case (Oerr =:= nil orelse Oerr =:= []) of
+                true -> C2;
+                false -> xct_viol(C2, (xct_where(C2) ++ ": " ++ Oerr))
+            end,
+            Rids = case al_truthy(Alw) of
+                true -> al_cons("unk", xcb_alloca_all_ids(C2b, Ids0));
+                false -> Ids0
+            end,
+            Rorel = case al_truthy(Alw) of
+                true -> nil;
+                false -> Orel
+            end,
+            {values, S, Fx} = xct_rg_read_word(
+                C2b,
+                Rids,
+                Rorel,
+                case ((not al_truthy(Indexed)) andalso (not al_truthy(Alw))) of
+                    true -> W;
+                    false -> 0
                 end
             ),
             V = xct_loaded(Ty, S, Fx),
-            Fv = case (al_truthy(Indexed) orelse (not al_truthy(xct_word_ty_p(Ty)))) of
+            Fv = case (al_truthy(Indexed) orelse al_truthy(Alw) orelse (not al_truthy(xct_word_ty_p(Ty)))) of
                 true -> nil;
-                false -> xct_fld_load(C2, xct_base_ids(Base), Orel, 8)
+                false -> xct_fld_load(C2b, Ids0, Orel, 8)
             end,
             xct_def_dsts(
-                C2,
+                C2b,
                 Dsts,
                 case (not (Fv =:= nil orelse Fv =:= [])) of
                     true -> Fv;
                     false -> case ((not al_truthy(Indexed)) andalso
+                        (not al_truthy(Alw)) andalso
                         ((Ty =:= "i64") orelse (Ty =:= "u64")) andalso
-                        al_truthy(xct_meta_load_p(C2, Base, Orel, 8))) of
+                        al_truthy(xct_meta_load_p(C2b, Base, Orel, 8))) of
                         true -> xct_meta_av(V, Orel);
                         false -> V
                     end
@@ -4300,7 +4644,7 @@ xct_idx_nn_p(C, X, Idx) ->
             end
     end.
 
-%% Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
+%% Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants (with Level A `l.alloca` span checks).
 % -spec xct_eval_store(xai_cfg_map(), string(), list()) -> any().
 xct_eval_store(C, Op, Args) ->
     Sh = xct_mem_shape(Op, Args),
@@ -4334,22 +4678,62 @@ xct_eval_store(C, Op, Args) ->
             end,
             Fx = case (Ty =:= "i64") of true -> xct_fx(Val); false -> nil end,
             W = (al_wrap((xct_ty_width(Ty) + 7)) bsr 3),
+            Sc = case al_truthy(Indexed) of
+                true -> xct_idx_scale(al_nth(2, Sh), Scav);
+                false -> 1
+            end,
+            Disp = xct_disp_of(al_nth(3, Sh)),
             IdxNn = case al_truthy(Indexed) of
                 true ->
-                    xct_scaled_idx_nn_p(Idx, xct_idx_nn_p(C, al_nth(1, Sh), Idx), xct_idx_scale(al_nth(2, Sh), Scav));
+                    xct_scaled_idx_nn_p(Idx, xct_idx_nn_p(C, al_nth(1, Sh), Idx), Sc);
                 false -> nil
             end,
-            Orel = xct_orel_w(xct_objrel(Base, xct_disp_of(al_nth(3, Sh)), Indexed, IdxNn), W),
-            xct_heap_store(
+            Ids0 = xct_base_ids(Base),
+            RawOrel = xct_objrel(Base, Disp, Indexed, IdxNn),
+            Orel = xct_orel_w(RawOrel, W),
+            DynD = ((not al_truthy(Indexed)) andalso (Disp =:= nil orelse Disp =:= [])),
+            {values, Oerr, Alw} = xct_alloca_access_check(
                 C2,
-                xct_base_ids(Base),
-                Orel,
-                case (al_truthy(Indexed) orelse (not al_truthy(xct_word_ty_p(Ty)))) of
+                Ids0,
+                Base,
+                case Indexed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> DynD end,
+                case al_truthy(DynD) of
+                    true -> Dav;
+                    false -> Idx
+                end,
+                case al_truthy(DynD) of
+                    true -> 1;
+                    false -> Sc
+                end,
+                case al_truthy(DynD) of
+                    true -> 0;
+                    false -> Disp
+                end,
+                RawOrel,
+                W
+            ),
+            C2b = case (Oerr =:= nil orelse Oerr =:= []) of
+                true -> C2;
+                false -> xct_viol(C2, (xct_where(C2) ++ ": " ++ Oerr))
+            end,
+            Wids = case al_truthy(Alw) of
+                true -> al_cons("unk", xcb_alloca_all_ids(C2b, Ids0));
+                false -> Ids0
+            end,
+            Sorel = case al_truthy(Alw) of
+                true -> nil;
+                false -> Orel
+            end,
+            xct_heap_store(
+                C2b,
+                Wids,
+                Sorel,
+                case (al_truthy(Indexed) orelse al_truthy(Alw) orelse (not al_truthy(xct_word_ty_p(Ty)))) of
                     true -> 0;
                     false -> W
                 end,
                 Val,
-                xct_store_taint(C2, Val),
+                xct_store_taint(C2b, Val),
                 Fx
             )
         end
@@ -4689,7 +5073,10 @@ xct_eval_unop(C, Op, Dst, Args, Cls) ->
             Narrow = (Dw < 64),
             case (A =:= nil orelse A =:= []) of
                 true -> C;
-                false -> case ((Op =:= "l.val.bits") orelse (Op =:= "h.refine")) of
+                false -> case ((Op =:= "l.val.bits") orelse
+                    (Op =:= "h.refine") orelse
+                    (Op =:= "l.i64.to.ptr") orelse
+                    (Op =:= "l.ptr.to.i64")) of
                     true -> xct_def(xct_loc_alias(C, Dst, xct_vn(C, SrcOp), xct_vn_local_p(C, SrcOp)), Dst, A);
                     false -> case (Op =:= "l.fix.word") of
                         true -> case (al_truthy(xct_fixnum_p(A)) orelse al_truthy(xav_air_clauses_has_attr_p(Cls, "tag0"))) of
@@ -4985,6 +5372,8 @@ xct_unop_p(Op) ->
         (Op =:= "h.refine") orelse
         (Op =:= "l.addr") orelse
         (Op =:= "l.bitcast") orelse
+        (Op =:= "l.i64.to.ptr") orelse
+        (Op =:= "l.ptr.to.i64") orelse
         (Op =:= "l.tag") orelse
         (Op =:= "l.zext") orelse
         (Op =:= "l.sext") orelse
@@ -5082,30 +5471,42 @@ xct_eval_inst(C, Ins) ->
                                     true -> xct_eval_select(C_1, Dst, Args);
                                     false -> case ((Op =:= "l.alloc") orelse (Op =:= "l.alloc.fill")) of
                                         true -> xct_eval_alloc(C_1, Op, Dst, Args);
-                                        false -> case al_truthy(xct_float_op_p(Op)) of
-                                            true -> xct_eval_float(C_1, Op, Dsts, Args);
-                                            false -> case (Op =:= "l.tc.load") of
-                                                true -> xct_def_dsts(
-                                                    C_1,
-                                                    Dsts,
-                                                    case al_truthy(maps:get("unkst", C_1, nil)) of
-                                                        true -> xct_top();
-                                                        false -> xct_pub()
-                                                    end
-                                                );
-                                                false -> case ((Op =:= "l.cycles") orelse (Op =:= "l.cpu.has")) of
-                                                    true -> xct_def_dsts(C_1, Dsts, xct_pub());
-                                                    false -> case ((Op =:= "l.fence") orelse (Op =:= "l.spin-hint")) of
-                                                        true -> C_1;
-                                                        false -> case (Op =:= "l.tc.store") of
-                                                            true -> xct_eval_tcstore(C_1, Args);
-                                                            false -> case ((Op =:= "l.memcpy") orelse (Op =:= "l.memset")) of
-                                                                true -> xct_eval_mem(C_1, Op, Args);
-                                                                false -> case (Op =:= "l.sym.addr") of
-                                                                    true -> xct_def(C_1, Dst, xct_ptr_av(("g:" ++ al_str(xct_sym_name(al_car(Args)))), "obj"));
-                                                                    false -> case ((Op =:= "call") orelse (Op =:= "call.rt")) of
-                                                                        true -> xct_eval_call(C_1, Op, Dsts, Args);
-                                                                        false -> xct_viol(C_1, (xct_where(C_1) ++ ": unmodeled AIR-L opcode " ++ Op ++ " (fail closed)"))
+                                        false -> case (Op =:= "l.alloca") of
+                                            true -> xct_eval_alloca(C_1, Dst, Args);
+                                            false -> case (Op =:= "v.load") of
+                                                true -> xct_eval_vload(C_1, Dsts, Args);
+                                                false -> case (Op =:= "v.store") of
+                                                    true -> xct_eval_vstore(C_1, Args);
+                                                    false -> case (Op =:= "call.ext.raw") of
+                                                        true -> xct_eval_ext_raw(C_1, Dsts, Args);
+                                                        false -> case al_truthy(xct_float_op_p(Op)) of
+                                                            true -> xct_eval_float(C_1, Op, Dsts, Args);
+                                                            false -> case (Op =:= "l.tc.load") of
+                                                                true -> xct_def_dsts(
+                                                                    C_1,
+                                                                    Dsts,
+                                                                    case al_truthy(maps:get("unkst", C_1, nil)) of
+                                                                        true -> xct_top();
+                                                                        false -> xct_pub()
+                                                                    end
+                                                                );
+                                                                false -> case ((Op =:= "l.cycles") orelse (Op =:= "l.cpu.has")) of
+                                                                    true -> xct_def_dsts(C_1, Dsts, xct_pub());
+                                                                    false -> case ((Op =:= "l.fence") orelse (Op =:= "l.spin-hint")) of
+                                                                        true -> C_1;
+                                                                        false -> case (Op =:= "l.tc.store") of
+                                                                            true -> xct_eval_tcstore(C_1, Args);
+                                                                            false -> case ((Op =:= "l.memcpy") orelse (Op =:= "l.memset")) of
+                                                                                true -> xct_eval_mem(C_1, Op, Args);
+                                                                                false -> case (Op =:= "l.sym.addr") of
+                                                                                    true -> xct_def(C_1, Dst, xct_ptr_av(("g:" ++ al_str(xct_sym_name(al_car(Args)))), "obj"));
+                                                                                    false -> case ((Op =:= "call") orelse (Op =:= "call.rt")) of
+                                                                                        true -> xct_eval_call(C_1, Op, Dsts, Args);
+                                                                                        false -> xct_viol(C_1, (xct_where(C_1) ++ ": unmodeled AIR-L opcode " ++ Op ++ " (fail closed)"))
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -5173,7 +5574,7 @@ xct_eval_tcstore(C, Args) ->
         false -> C
     end.
 
-%% memcpy/memset: a secret length or pointer is a sink; contents flow into the destination regions.
+%% memcpy/memset: a secret length or pointer is a sink; validates `l.alloca` span bounds and flows contents into destination.
 % -spec xct_eval_mem(xai_cfg_map(), string(), list()) -> any().
 xct_eval_mem(C, Op, Args) ->
     D = xct_opnd(C, al_nth(0, Args)),
@@ -5188,13 +5589,41 @@ xct_eval_mem(C, Op, Args) ->
                 true -> xct_viol(C, (xct_where(C) ++ ": secret pointer or length in " ++ Op));
                 false -> C
             end,
+            Nbytes = case al_truthy(xct_known_p(N)) of
+                true -> xct_ko(N);
+                false -> case (al_truthy(xct_nn(N)) andalso is_number(xct_max_of(N)) andalso (xct_max_of(N) =< 67108864)) of
+                    true -> xct_max_of(N);
+                    false -> nil
+                end
+            end,
+            DAe = xct_zc_buf_alloca_err(C1, D, Nbytes, "destination", Op),
+            SAe = case (Op =:= "l.memcpy") of
+                true -> xct_zc_buf_alloca_err(C1, Sv, Nbytes, "source", Op);
+                false -> nil
+            end,
+            C2a = case (DAe =:= nil orelse DAe =:= []) of
+                true -> C1;
+                false -> xct_viol(C1, (xct_where(C1) ++ ": " ++ DAe))
+            end,
+            C2 = case (SAe =:= nil orelse SAe =:= []) of
+                true -> C2a;
+                false -> xct_viol(C2a, (xct_where(C2a) ++ ": " ++ SAe))
+            end,
+            Sids = case (SAe =:= nil orelse SAe =:= []) of
+                true -> xct_base_ids(Sv);
+                false -> xcb_alloca_all_ids(C2, xct_base_ids(Sv))
+            end,
+            Dids = case (DAe =:= nil orelse DAe =:= []) of
+                true -> xct_base_ids(D);
+                false -> al_cons("unk", xcb_alloca_all_ids(C2, xct_base_ids(D)))
+            end,
             S = case (Op =:= "l.memcpy") of
                 true ->
-                    {values, Rs, Rfx} = xct_rg_read_loop(C1, xct_base_ids(Sv), nil, nil, true),
+                    {values, Rs, _Rfx} = xct_rg_read_loop(C2, Sids, nil, nil, true),
                     Rs;
                 false -> xct_s(Sv)
             end,
-            xct_rg_write_loop(C1, xct_base_ids(D), nil, S, nil)
+            xct_rg_write_loop(C2, Dids, nil, S, nil)
     end.
 
 %% Name string of a (sym NAME) operand, or nil.
@@ -5221,8 +5650,8 @@ xct_eval_call(C, Op, Dsts, Args) ->
     xct_def_dsts(C2, Dsts, R).
 
 %% Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
-%% A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
-%% stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
+%% In `--ct-rt` mode, a module stub sharing a trusted HW leaf's name (`hw-probe`, `zc-gcm-hw`, `zc-cc-hw`, `zc-shani`)
+%% fails closed instead of shadowing the audited HW summary.
 % -spec xct_do_call(xai_cfg_map(), string(), list(), string()) -> any().
 xct_do_call(C, Op, Args, Dst) ->
     Name = xct_sym_name(al_car(Args)),
@@ -5232,17 +5661,28 @@ xct_do_call(C, Op, Args, Dst) ->
         true -> {values, C, nil};
         false -> case (Name =:= nil orelse Name =:= []) of
             true -> {values, xct_viol(C, (Where ++ ": indirect call (unaudited control transfer)")), xct_top()};
-            false -> case (((Op =:= "call") orelse (Op =:= "tailcall")) andalso
+            false -> case (al_truthy(maps:get("rt-mode", C, nil)) andalso
+                al_truthy(xct_rt_hw_leaf_kind_p(xct_rt_kind(Name))) andalso
                 maps:is_key(Name, maps:get("fns", C, nil))) of
-                true -> xct_call_fn(C, Name, Avs);
-                false -> case (Name =:= "rt_x64_wr_slow") of
-                    true -> {values, xct_viol(C, (Where ++ ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xct_top()};
-                    false -> {values, C2, R, Handled} = xct_rt_apply(C, Name, Avs, (maps:get("fn", C, nil) ++ "@" ++ Dst), Where),
-                    case al_truthy(Handled) of
-                        true -> {values, C2, R};
-                        false -> case al_truthy(xav_list_any_p(fun(V) -> xct_reach_secret_p(C2, V) end, Avs)) of
-                            true -> {values, xct_viol(C2, (Where ++ ": call to non-CT-summarized function " ++ Name ++ " with secret input")), R};
-                            false -> {values, xav_list_fold(fun(Acc, Id) -> xct_fld_kill(Acc, Id) end, C2, maps:keys(maps:get("fld", C2, nil))), R}
+                true -> {values, xct_viol(
+    C,
+    (Where ++ ": trusted HW leaf " ++ Name ++ " is shadowed by a module stub in --ct-rt dump (fail closed)")
+), xct_top()};
+                false -> case (((Op =:= "call") orelse
+                        (Op =:= "tailcall") orelse
+                        (al_truthy(maps:get("rt-mode", C, nil)) andalso
+                            ((Op =:= "call.rt") orelse (Op =:= "tailcall.rt")))) andalso
+                    maps:is_key(Name, maps:get("fns", C, nil))) of
+                    true -> xct_call_fn(C, Name, Avs, Dst);
+                    false -> case (Name =:= "rt_x64_wr_slow") of
+                        true -> {values, xct_viol(C, (Where ++ ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xct_top()};
+                        false -> {values, C2, R, Handled} = xct_rt_apply(C, Name, Avs, (maps:get("fn", C, nil) ++ "@" ++ Dst), Where),
+                        case al_truthy(Handled) of
+                            true -> {values, C2, R};
+                            false -> case al_truthy(xav_list_any_p(fun(V) -> xct_reach_secret_p(C2, V) end, Avs)) of
+                                true -> {values, xct_viol(C2, (Where ++ ": call to non-CT-summarized function " ++ Name ++ " with secret input")), R};
+                                false -> {values, xav_list_fold(fun(Acc, Id) -> xct_fld_kill(Acc, Id) end, C2, maps:keys(maps:get("fld", C2, nil))), R}
+                            end
                         end
                     end
                 end
@@ -5265,7 +5705,8 @@ xct_edge(C, Bname, Argforms, Extra) ->
                 true -> xct_viol(C, (xct_where(C) ++ ": block argument count mismatch for " ++ Bname));
                 false -> Ps = xav_list_fold(fun(Acc, P) -> al_put(Acc, P, true) end, #{}, al_at(B, 1)),
                 Cx = al_put(C, "facts", xav_list_fold(fun(Acc_1, N) -> al_put(Acc_1, N, true) end, maps:get("facts", C, nil), Extra)),
-                Nn = xct_param_nn(Cx, al_at(B, 1), Argforms, Avs, nil),
+                Avs2 = xct_opnds(Cx, Argforms),
+                Nn = xct_param_nn(Cx, al_at(B, 1), Argforms, Avs2, nil),
                 Ex = xav_list_fold(
                     fun(Acc_2, K) -> case al_truthy(xct_fact_redef_p(Ps, K)) of
                             true -> Acc_2;
@@ -5274,7 +5715,7 @@ xct_edge(C, Bname, Argforms, Extra) ->
                     nil,
                     Extra
                 ),
-                C1 = xct_bind_params(xct_edge_facts(C, Bname, (Ex ++ Nn), Ps), al_at(B, 1), Avs),
+                C1 = xct_bind_params(xct_edge_facts(C, Bname, (Ex ++ Nn), Ps), al_at(B, 1), Avs2),
                 Reach = maps:get("reach", C1, nil),
                 case maps:is_key(Bname, Reach) of
                     true -> C1;
@@ -5450,11 +5891,8 @@ xct_sh3_ub_facts(C, Nm, Va) ->
             end
     end.
 
-%% Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
-%% non-negative on the edge where the comparison holds; a signed public pure-scalar compare x < K or x <= K (or the
-%% failing edge of x >= K or x > K) against a public scalar K in [0, 2^16) records "ub:x" (plus "ub:orig" when x is a
-%% block-local non-wrapping 64-bit orig << 3) and the other edge proves x non-negative; the true edge of a tag test
-%% t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
+%% Facts a br on a compare establishes: (then-names . else-names), including tight `"u:<U>:x"` upper bounds and
+%% callee return-0 definite-init facts (`diz:<nm>`) when comparing a call result against 0.
 % -spec xct_br_facts(xai_cfg_map(), any()) -> {list(), list()}.
 xct_br_facts(C, CondX) ->
     D = case (is_atom(CondX) andalso
@@ -5474,37 +5912,85 @@ xct_br_facts(C, CondX) ->
                     true -> [(Pfx ++ Nm), (Pfx ++ Va)];
                     false -> [(Pfx ++ Nm)]
                 end end,
-            Ubs = fun() -> (Both("ub:") ++ xct_sh3_ub_facts(C, Nm, Va)) end,
-            Ufx = fun() -> case ((not al_truthy(xct_s(B))) andalso
+            Bmax = case ((not al_truthy(xct_s(B))) andalso al_truthy(xct_scalar_p(B)) andalso al_truthy(xct_nn(B))) of
+                true -> xct_max_of(B);
+                false -> nil
+            end,
+            Uf = fun(Strict) -> U = case is_number(Bmax) of
+                    true ->
+                        case al_truthy(Strict) of
+                            true -> Bmax;
+                            false -> al_wrap((Bmax + 1))
+                        end;
+                    false -> nil
+                end,
+                case (is_number(U) andalso (U > 0) andalso (U < 65536)) of
+                    true -> Both(("u:" ++ al_str(U) ++ ":"));
+                    false -> nil
+                end end,
+            Ubs = fun(Strict_1) -> (Uf(Strict_1) ++ (Both("ub:") ++ xct_sh3_ub_facts(C, Nm, Va))) end,
+            Ufx = fun(Strict_2) -> Base = case ((not al_truthy(xct_s(B))) andalso
                     al_truthy(xct_scalar_p(B)) andalso
                     al_truthy(xct_fx(B)) andalso
                     (not al_truthy(xct_s(A))) andalso
                     al_truthy(xct_scalar_p(A))) of
                     true -> (Both("") ++ Both("fx:"));
                     false -> Both("")
-                end end,
-            case ((al_car(D) =:= "eq") andalso
-                al_truthy(xct_known_p(B)) andalso
-                (xct_ko(B) =:= 0) andalso
-                maps:is_key(("t7:" ++ Nm), maps:get("cdefs", C, nil))) of
-                true -> [[("t0:" ++ maps:get(("t7:" ++ Nm), maps:get("cdefs", C, nil), nil))]];
-                false -> case (not al_truthy(xct_nn(B))) of
-                    true -> [nil];
-                    false -> case ((al_car(D) =:= "ult") orelse (al_car(D) =:= "ule")) of
-                        true -> [Ufx()];
-                        false -> case ((al_car(D) =:= "uge") orelse (al_car(D) =:= "ugt")) of
-                            true -> al_cons(nil, Ufx());
-                            false -> case (not ((al_truthy(xct_known_p(B)) orelse al_truthy(xct_hz(B))) andalso
-                                (not al_truthy(xct_s(B))) andalso
-                                al_truthy(xct_scalar_p(B)) andalso
-                                (not al_truthy(xct_s(A))) andalso
-                                al_truthy(xct_scalar_p(A)))) of
-                                true -> [nil];
-                                false -> case ((al_car(D) =:= "lt") orelse (al_car(D) =:= "le")) of
-                                    true -> al_cons(Ubs(), Both(""));
-                                    false -> case ((al_car(D) =:= "ge") orelse (al_car(D) =:= "gt")) of
-                                        true -> al_cons(Both(""), Ubs());
-                                        false -> [nil]
+                end,
+                (Uf(Strict_2) ++ Base) end,
+            Diz = case maps:get(("diz:" ++ Nm), maps:get("cdefs", C, nil), nil) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Va =:= nil orelse Va =:= []) of
+                        true -> nil;
+                        false -> maps:get(("diz:" ++ Va), maps:get("cdefs", C, nil), nil)
+                    end
+            end,
+            DizKs = case is_map(Diz) of
+                true -> maps:keys(Diz);
+                false -> nil
+            end,
+            case ((al_car(D) =:= "eq") andalso al_truthy(xct_known_p(B)) andalso (xct_ko(B) =:= 0)) of
+                true -> T0 = case maps:is_key(("t7:" ++ Nm), maps:get("cdefs", C, nil)) of
+                    true -> [("t0:" ++ maps:get(("t7:" ++ Nm), maps:get("cdefs", C, nil), nil))];
+                    false -> nil
+                end,
+                [(T0 ++ DizKs)];
+                false -> case ((al_car(D) =:= "ne") andalso
+                    al_truthy(xct_known_p(B)) andalso
+                    (xct_ko(B) =:= 0) andalso
+                    (is_list(DizKs) andalso DizKs =/= [])) of
+                    true -> al_cons(nil, DizKs);
+                    false -> case (not al_truthy(xct_nn(B))) of
+                        true -> [nil];
+                        false -> case (al_car(D) =:= "ult") of
+                            true -> [Ufx(true)];
+                            false -> case (al_car(D) =:= "ule") of
+                                true -> [Ufx(nil)];
+                                false -> case (al_car(D) =:= "uge") of
+                                    true -> al_cons(nil, Ufx(true));
+                                    false -> case (al_car(D) =:= "ugt") of
+                                        true -> al_cons(nil, Ufx(nil));
+                                        false -> case (not ((al_truthy(xct_known_p(B)) orelse al_truthy(xct_hz(B))) andalso
+                                            (not al_truthy(xct_s(B))) andalso
+                                            al_truthy(xct_scalar_p(B)) andalso
+                                            (not al_truthy(xct_s(A))) andalso
+                                            al_truthy(xct_scalar_p(A)))) of
+                                            true -> [nil];
+                                            false -> case (al_car(D) =:= "lt") of
+                                                true -> al_cons(Ubs(true), Both(""));
+                                                false -> case (al_car(D) =:= "le") of
+                                                    true -> al_cons(Ubs(nil), Both(""));
+                                                    false -> case (al_car(D) =:= "ge") of
+                                                        true -> al_cons(Both(""), Ubs(true));
+                                                        false -> case (al_car(D) =:= "gt") of
+                                                            true -> al_cons(Both(""), Ubs(nil));
+                                                            false -> [nil]
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -5534,7 +6020,7 @@ xct_eval_switch(C, Term) ->
         end
     end.
 
-%% Join a returned value into the function result.
+%% Join a returned value into the function result and intersect definite-init facts over all exits (and over ret==0 exits).
 % -spec xct_add_ret(xai_cfg_map(), any()) -> xai_cfg_map().
 xct_add_ret(C, R) ->
     case (R =:= nil orelse R =:= []) of
@@ -5542,9 +6028,22 @@ xct_add_ret(C, R) ->
         false ->
             Old = maps:get("ret", C, nil),
             Nv = xct_join(Old, R),
-            case ((not (Old =:= nil orelse Old =:= [])) andalso al_truthy(xct_same_p(Old, Nv))) of
+            Di = xct_di_only(maps:get("facts", C, nil)),
+            OldDi = maps:get("ret-di", C, nil),
+            Ndi = xct_di_inter(OldDi, Di),
+            MayZ = (xct_ko(R) =:= 0),
+            OldDz = maps:get("ret-diz", C, nil),
+            Ndz = case al_truthy(MayZ) of
+                true -> xct_di_inter(OldDz, Di);
+                false -> OldDz
+            end,
+            Chg = ((Old =:= nil orelse Old =:= []) orelse
+                (not al_truthy(xct_same_p(Old, Nv))) orelse
+                (not (xct_di_ser(OldDi) =:= xct_di_ser(Ndi))) orelse
+                (not (xct_di_ser(OldDz) =:= xct_di_ser(Ndz)))),
+            case (not al_truthy(Chg)) of
                 true -> C;
-                false -> al_put(al_put(C, "ret", Nv), "chg", true)
+                false -> al_put(al_put(al_put(al_put(C, "ret", Nv), "ret-di", Ndi), "ret-diz", Ndz), "chg", true)
             end
     end.
 
@@ -5602,19 +6101,30 @@ xct_eval_term(C, Term) ->
         end
     end.
 
-%% True when fact key k ("x", "ub:x", "t0:x", "fx:x", optionally with an "@+k" offset) is about a value defs redefines.
+%% True when fact key k ("x", "ub:x", "t0:x", "fx:x", "u:<U>:x", optionally with "@+k") is about a value defs redefines.
 % -spec xct_fact_redef_p(xct_amap(), string()) -> boolean().
 xct_fact_redef_p(Defs, K) ->
-    K1 = case (al_truthy(xav_str_starts_with_p(K, "ub:")) orelse
-        al_truthy(xav_str_starts_with_p(K, "t0:")) orelse
-        al_truthy(xav_str_starts_with_p(K, "fx:"))) of
-        true -> al_sub(K, 3, al_len(K));
-        false -> K
-    end,
-    AtI = string_find(K1, "@+", 0),
-    (maps:is_key(K, Defs) orelse
-        maps:is_key(K1, Defs) orelse
-        ((AtI >= 0) andalso maps:is_key(al_sub(K1, 0, AtI), Defs))).
+    case al_truthy(xav_str_starts_with_p(K, "di:")) of
+        true -> nil;
+        false ->
+            K1 = case (al_truthy(xav_str_starts_with_p(K, "ub:")) orelse
+                al_truthy(xav_str_starts_with_p(K, "t0:")) orelse
+                al_truthy(xav_str_starts_with_p(K, "fx:"))) of
+                true -> al_sub(K, 3, al_len(K));
+                false -> case al_truthy(xav_str_starts_with_p(K, "u:")) of
+                    true -> C2 = string_find(K, ":", 2),
+                    case (C2 > 2) of
+                        true -> al_sub(K, al_wrap((C2 + 1)), al_len(K));
+                        false -> K
+                    end;
+                    false -> K
+                end
+            end,
+            AtI = string_find(K1, "@+", 0),
+            (maps:is_key(K, Defs) orelse
+                maps:is_key(K1, Defs) orelse
+                ((AtI >= 0) andalso maps:is_key(al_sub(K1, 0, AtI), Defs)))
+    end.
 
 %% Evaluate one block: instructions in order with the entry facts minus facts about values the block redefines
 %% (including "x@+k" offsets of them), then the terminator. Identities are SSA facts, so they persist across blocks.
@@ -5681,6 +6191,8 @@ xct_frame_keys() ->
         "vals",
         "reach",
         "ret",
+        "ret-di",
+        "ret-diz",
         "chg",
         "loc",
         "tys",
@@ -5700,26 +6212,34 @@ xct_copy_keys(Dst, Src, Ks) ->
         false -> xct_copy_keys(al_put(Dst, al_car(Ks), maps:get(al_car(Ks), Src, nil)), Src, al_cdr(Ks))
     end.
 
-%% Analyze parsed function pf for argument values avs to its fixpoint plus one checking pass: (values c ret).
-% -spec xct_run_fn(xai_cfg_map(), any(), list()) -> any().
-xct_run_fn(C, Pf, Avs) ->
+%% Analyze parsed function pf for argument values avs and incoming definite-init facts `in-di`: (values c ret ret-di ret-diz).
+% -spec xct_run_fn_di(xai_cfg_map(), any(), list(), xct_amap()) -> any().
+xct_run_fn_di(C, Pf, Avs, InDi) ->
     Entry = al_car(al_at(Pf, 2)),
     C0 = xct_copy_keys(#{}, C, xct_frame_keys()),
-    C1 = al_put(al_put(al_put(al_put(al_put(C, "fn", al_at(Pf, 0)), "pf", Pf), "ret", nil), "loc", #{}), "tys", #{}),
-    C2 = al_put(al_put(al_put(al_put(C1, "vals", #{}), "reach", al_put(#{}, al_at(Entry, 0), true)), "check", nil), "bfacts", al_put(#{}, al_at(Entry, 0), #{})),
+    C1 = al_put(al_put(al_put(al_put(al_put(al_put(al_put(C, "fn", al_at(Pf, 0)), "pf", Pf), "ret", nil), "ret-di", nil), "ret-diz", nil), "loc", #{}), "tys", #{}),
+    C2 = al_put(al_put(al_put(al_put(C1, "vals", #{}), "reach", al_put(#{}, al_at(Entry, 0), true)), "check", nil), "bfacts", al_put(#{}, al_at(Entry, 0), InDi)),
     case (not (xav_list_len(Avs) =:= xav_list_len(al_at(Entry, 1)))) of
         true ->
             {values, xct_copy_keys(
     xct_viol(al_put(C2, "check", true), ("[A] " ++ al_at(Pf, 0) ++ ": argument count mismatch")),
     C0,
     xct_frame_keys()
-), xct_top()};
+), xct_top(), nil, nil};
         false ->
             C3 = xct_fix_loop(xct_bind_params(C2, al_at(Entry, 1), Avs), 0),
             C4 = xct_pass(al_put(C3, "check", true)),
             R = maps:get("ret", C4, nil),
-            {values, xct_copy_keys(C4, C0, xct_frame_keys()), R}
+            Rdi = maps:get("ret-di", C4, nil),
+            Rdz = maps:get("ret-diz", C4, nil),
+            {values, xct_copy_keys(C4, C0, xct_frame_keys()), R, Rdi, Rdz}
     end.
+
+%% Analyze parsed function pf for argument values avs to its fixpoint plus one checking pass: (values c ret).
+% -spec xct_run_fn(xai_cfg_map(), any(), list()) -> any().
+xct_run_fn(C, Pf, Avs) ->
+    {values, C2, R, _Rdi, _Rdz} = xct_run_fn_di(C, Pf, Avs, #{}),
+    {values, C2, R}.
 
 %% Parsed record of module function name (cached); an unparsable body yields its error string.
 % -spec xct_get_parsed(xai_cfg_map(), string()) -> any().
@@ -5753,33 +6273,51 @@ xct_widen(V) ->
 xct_ser_list(Avs) ->
     xav_list_fold(fun(Acc, V) -> (Acc ++ "," ++ xct_ser(V)) end, "", Avs).
 
-%% Interprocedural call of module function name: per-round memoized by context; a context already on the call
-%% stack (recursion) uses the previous round's summary, and the round loop iterates until summaries are stable.
-% -spec xct_call_fn(xai_cfg_map(), string(), list()) -> any().
-xct_call_fn(C, Name, Avs0) ->
-    N = al_map_get_or(maps:get("nctx", C, nil), Name, 0),
+%% Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
+% -spec xct_call_fn(xai_cfg_map(), string(), list(), string()) -> any().
+xct_call_fn(C, Name, Avs0, Dst) ->
+    C0 = xct_rec_mark(C, Name),
+    N = al_map_get_or(maps:get("nctx", C0, nil), Name, 0),
     Avs = case (N >= 16) of
         true -> lists:reverse(xav_list_fold(fun(Acc, V) -> al_cons(xct_widen(V), Acc) end, nil, Avs0));
         false -> Avs0
     end,
-    Key = (Name ++ "|" ++ xct_ser_list(Avs)),
-    case (maps:is_key(Key, maps:get("rdone", C, nil)) orelse
-        maps:is_key(Key, maps:get("inprog", C, nil))) of
-        true -> {values, C, maps:get(Key, maps:get("memo", C, nil), nil)};
-        false -> {values, C1, Pf} = xct_get_parsed(
-            al_put(al_put(C, "nctx", al_put(maps:get("nctx", C, nil), Name, al_wrap((N + 1)))), "inprog", al_put(maps:get("inprog", C, nil), Key, true)),
+    InDi = xct_di_only(maps:get("facts", C0, nil)),
+    Key = (Name ++ "|" ++ xct_ser_list(Avs) ++ "|" ++ xct_di_ser(InDi)),
+    case (maps:is_key(Key, maps:get("rdone", C0, nil)) orelse
+        maps:is_key(Key, maps:get("inprog", C0, nil))) of
+        true -> xct_apply_call_sum(C0, maps:get(Key, maps:get("memo", C0, nil), nil), Dst);
+        false -> Ostk = maps:get("act-stack", C0, nil),
+        {values, C1, Pf} = xct_get_parsed(
+            al_put(al_put(al_put(C0, "nctx", al_put(maps:get("nctx", C0, nil), Name, al_wrap((N + 1)))), "inprog", al_put(maps:get("inprog", C0, nil), Key, true)), "act-stack", al_cons(Name, Ostk)),
             Name
         ),
         case is_list(Pf) of
-            true -> {values, al_put(xct_viol(al_put(C1, "check", true), ("[A] unparsable AIR-L function " ++ Pf)), "check", maps:get("check", C1, nil)), xct_top()};
+            true -> {values, al_put(al_put(xct_viol(al_put(C1, "check", true), ("[A] unparsable AIR-L function " ++ Pf)), "check", maps:get("check", C1, nil)), "act-stack", Ostk), xct_top()};
             false ->
-                {values, C2, R} = xct_run_fn(C1, Pf, Avs),
+                {values, C2, R, Rdi, Rdz} = xct_run_fn_di(C1, Pf, Avs, InDi),
+                Sum = case (R =:= nil orelse R =:= []) of
+                    true -> nil;
+                    false -> [R, Rdi, Rdz]
+                end,
                 Old = maps:get(Key, maps:get("memo", C2, nil), nil),
-                C3 = case (maps:is_key(Key, maps:get("memo", C2, nil)) andalso (xct_ser(Old) =:= xct_ser(R))) of
+                Same = case maps:is_key(Key, maps:get("memo", C2, nil)) of
+                    true ->
+                        case ((Old =:= nil orelse Old =:= []) orelse (Sum =:= nil orelse Sum =:= [])) of
+                            true -> ((Old =:= nil orelse Old =:= []) andalso (Sum =:= nil orelse Sum =:= []));
+                            false ->
+                                ((xct_ser(al_nth(0, Old)) =:= xct_ser(al_nth(0, Sum))) andalso
+                                    (xct_di_ser(al_nth(1, Old)) =:= xct_di_ser(al_nth(1, Sum))) andalso
+                                    (xct_di_ser(al_nth(2, Old)) =:= xct_di_ser(al_nth(2, Sum))))
+                        end;
+                    false -> nil
+                end,
+                C3 = case al_truthy(Same) of
                     true -> C2;
                     false -> al_put(C2, "mchg", true)
                 end,
-                {values, al_put(al_put(al_put(C3, "memo", al_put(maps:get("memo", C3, nil), Key, R)), "rdone", al_put(maps:get("rdone", C3, nil), Key, true)), "inprog", maps:remove(Key, maps:get("inprog", C3, nil))), R}
+                C4 = al_put(al_put(al_put(al_put(C3, "memo", al_put(maps:get("memo", C3, nil), Key, Sum)), "rdone", al_put(maps:get("rdone", C3, nil), Key, true)), "inprog", maps:remove(Key, maps:get("inprog", C3, nil))), "act-stack", Ostk),
+                xct_apply_call_sum(C4, Sum, Dst)
         end
     end.
 
@@ -5787,8 +6325,8 @@ xct_call_fn(C, Name, Avs0) ->
 % -spec xct_rounds(xai_cfg_map(), string(), list(), integer()) -> xai_cfg_map().
 xct_rounds(C, Name, Avs, N) ->
     Sv = al_map_get_or(C, "sver", 0),
-    C1 = al_put(al_put(al_put(al_put(al_put(al_put(C, "viol", nil), "vseen", #{}), "rdone", #{}), "mchg", nil), "inprog", #{}), "nctx", #{}),
-    {values, C2, R} = xct_call_fn(C1, Name, Avs),
+    C1 = al_put(al_put(al_put(al_put(al_put(al_put(al_put(C, "viol", nil), "vseen", #{}), "rdone", #{}), "mchg", nil), "inprog", #{}), "nctx", #{}), "act-stack", nil),
+    {values, C2, R} = xct_call_fn(C1, Name, Avs, ""),
     case ((not al_truthy(maps:get("mchg", C2, nil))) andalso (Sv =:= al_map_get_or(C2, "sver", 0))) of
         true -> xct_noret_check(C2, ("[A] " ++ Name), R);
         false -> case (N > 40) of
@@ -5806,10 +6344,10 @@ xct_noret_check(C, Who, R) ->
         false -> C
     end.
 
-%% Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
-%% Returns (values ok-p message violations resolved-name).
-% -spec xct_check_air(any(), any(), list(), xct_amap(), list()) -> any().
-xct_check_air(Lmod, Want0, Idxs, Ovr, Declass) ->
+%% Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
+%% `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
+% -spec xct_check_air_opts(any(), any(), list(), xct_amap(), list(), boolean()) -> any().
+xct_check_air_opts(Lmod, Want0, Idxs, Ovr, Declass, RtMode) ->
     ExactP = (is_list(Want0) andalso Want0 =/= []),
     Want = case (is_list(Want0) andalso Want0 =/= []) of
         true -> al_cdr(Want0);
@@ -5837,7 +6375,7 @@ xct_check_air(Lmod, Want0, Idxs, Ovr, Declass) ->
                         true -> {values, nil, (Name ++ ": secret parameter index out of range (arity " ++ al_str(xav_list_len(Kinds)) ++ ")"), nil, Name};
                         false ->
                             {values, C0, Avs} = xct_entry_args_loop(
-                                al_put(al_put(xct_new_ctx(Declass), "fns", Fns), "pfs", #{}),
+                                al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "rt-mode", RtMode), "fns", Fns), "pfs", #{}), "rec-fns", xct_precompute_rec_fns(Fns, RtMode)),
                                 Kinds,
                                 0,
                                 Idxs,
@@ -5852,6 +6390,12 @@ end, Viols, Name}
                     end
             end
     end.
+
+%% Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
+%% Returns (values ok-p message violations resolved-name).
+% -spec xct_check_air(any(), any(), list(), xct_amap(), list()) -> any().
+xct_check_air(Lmod, Want0, Idxs, Ovr, Declass) ->
+    xct_check_air_opts(Lmod, Want0, Idxs, Ovr, Declass, nil).
 
 %% Alien semantics helpers
 

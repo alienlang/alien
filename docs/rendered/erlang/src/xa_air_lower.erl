@@ -3627,7 +3627,11 @@ xa_air_l_rt_builtin_lo(Hn) ->
             case xa_air_l_rt_builtin_eb(Hn) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    xa_air_l_w13_fp_builtin(Hn)
+                    case xa_air_l_w13_fp_builtin(Hn) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xa_word_zc_ffi_lower_builtin(Hn)
+                    end
             end
     end.
 

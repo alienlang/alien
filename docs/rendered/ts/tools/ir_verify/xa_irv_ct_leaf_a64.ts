@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 21 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 22 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -39,6 +39,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -123,7 +127,7 @@ export function xclA64Br(w: bigint, addr: bigint): unknown {
       return xclJcc(
         4n,
         tgt,
-        ((cc === 3n) ? 1n : ((cc === 2n) ? 2n : ((cc === 9n) ? 3n : ((cc === 8n) ? 4n : 0n)))),
+        ((cc === 3n) ? 1n : ((cc === 2n) ? 2n : ((cc === 9n) ? 3n : ((cc === 8n) ? 4n : ((cc === 0n) ? 5n : ((cc === 1n) ? 6n : 0n)))))),
         "b.cond"
       );
     }
@@ -142,17 +146,29 @@ export function xclA64Br(w: bigint, addr: bigint): unknown {
       al_wrap((al_wrap((10n + xclAb(w, 24n, 1n))) + ((xclAb(w, 31n, 1n) === 1n) ? 0n : 2n)))
     );
   } else if ((((w & 2113929216n) === 905969664n) && (!((w & 31n) === 31n)))) {
-    return xclIns(
-      4n,
-      4n,
-      null,
-      [(w & 31n)],
-      null,
-      al_wrap((addr + al_wrap((4n * xclAsx(xclAb(w, 5n, 14n), 14n))))),
-      "tbz/tbnz"
+    return vecSet(
+      xclIns(
+        4n,
+        4n,
+        null,
+        [(w & 31n)],
+        null,
+        al_wrap((addr + al_wrap((4n * xclAsx(xclAb(w, 5n, 14n), 14n))))),
+        "tbz/tbnz"
+      ),
+      9n,
+      al_wrap((14n + xclAb(w, 24n, 1n)))
     );
   } else if (((w & 4227858432n) === 2483027968n)) {
-    return xclBad(4n, "bl (leaves must not call out)");
+    return xclIns(
+      4n,
+      18n,
+      null,
+      null,
+      null,
+      al_wrap((addr + al_wrap((4n * xclAsx(xclAb(w, 0n, 26n), 26n))))),
+      "bl"
+    );
   } else {
     return xclBad(4n, ("unmodeled branch/system word 0x" + xclHex(w)));
   }
@@ -165,7 +181,15 @@ export function xclA64Dpi(w: bigint): unknown {
   const k = xclAb(w, 23n, 3n);
   const s = al_bool((xclAb(w, 29n, 1n) === 1n));
   if ((k < 2n)) {
-    return xclIns(4n, 12n, xclAz(rd), null, [-2n, -1n, 0n, 0n, 0n, 1n], -1n, "adr");
+    return xclIns(
+      4n,
+      12n,
+      xclAz(rd),
+      null,
+      [-2n, -1n, 0n, 0n, 0n, 1n],
+      -1n,
+      ((xclAb(w, 31n, 1n) === 1n) ? "adrp" : "adr")
+    );
   } else if ((k === 2n)) {
     const imm = al_wrap((xclAb(w, 10n, 12n) << (((xclAb(w, 22n, 1n) === 1n) ? 12n : 0n) & 63n)));
     const sub = al_bool((xclAb(w, 30n, 1n) === 1n));
@@ -354,6 +378,8 @@ export function xclAls(ld: boolean, keys: unknown, mem: unknown, txt: string, sx
     return xclIns(4n, 0n, keys, null, mem, -1n, txt);
   } else if (al_truthy(ld)) {
     return xclIns(4n, 1n, keys, null, mem, -1n, txt);
+  } else if ((keys === null)) {
+    return vecSet(xclIns(4n, 2n, null, null, mem, -1n, txt), 9n, 0n);
   } else if ((xavListLen(keys) === 1n)) {
     return xclIns(4n, 1n, null, keys, mem, -1n, txt);
   } else {
@@ -388,8 +414,9 @@ export function xclAlsWl(size: bigint, v: bigint, opc: bigint): unknown {
 }
 
 /**
- * Loads and stores: unsigned offset, unscaled immediate and register offset single registers, and signed-offset
- * pairs; literal loads, writeback forms, exclusives and structure loads fail closed.
+ * Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
+ * pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
+ * (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
  */
 export function xclA64Ls(w: bigint): unknown {
   const rt = (w & 31n);
@@ -399,7 +426,13 @@ export function xclA64Ls(w: bigint): unknown {
   const opc = xclAb(w, 22n, 2n);
   const key = ((v === 1n) ? xclAvk(rt) : rt);
   const keys = (((v === 0n) && (rt === 31n)) ? null : [key]);
-  if (((w & 989855744n) === 402653184n)) {
+  if ((((w & 1073740800n) === 148896768n) && ((size === 0n) || (size === 3n)))) {
+    return xclIns(4n, 24n, keys, null, [rn, -1n, 0n, al_wrap((1n << (size & 63n))), 1n, 1n], -1n, "ldar");
+  } else if (((w & 4294966272n) === 3361733632n)) {
+    return xclIns(4n, 23n, keys, [rn], null, -1n, "ldaxr");
+  } else if (((w & 4292934656n) === 3355507712n)) {
+    return xclIns(4n, 23n, xclAz(xclAb(w, 16n, 5n)), cons(rn, keys), null, -1n, "stlxr");
+  } else if (((w & 989855744n) === 402653184n)) {
     return xclBad(4n, "pc-relative literal load (inline data in .text)");
   } else if (((w & 989855744n) === 956301312n)) {
     const wl = xclAlsWl(size, v, opc);
@@ -447,10 +480,31 @@ export function xclA64Ls(w: bigint): unknown {
     const rt2 = xclAb(w, 10n, 5n);
     const k2 = ((v === 1n) ? xclAvk(rt2) : rt2);
     const ks = xavAppendFast(keys, (((v === 0n) && (rt2 === 31n)) ? null : [k2]));
-    if (((m === 1n) || (m === 3n) || (o2 === 3n) || ((v === 0n) && (o2 === 1n)))) {
+    if (((v === 0n) &&
+      (o2 === 2n) &&
+      (((m === 3n) && (!al_truthy(ld))) || ((m === 1n) && al_truthy(ld))) &&
+      (rn === 31n))) {
+      return vecSet(
+        vecSet(
+          xclIns(
+            4n,
+            22n,
+            (al_truthy(ld) ? ks : null),
+            (al_truthy(ld) ? null : ks),
+            [rn, -1n, 0n, 16n, (al_truthy(ld) ? 1n : 2n), 1n],
+            -1n,
+            "ldp/stp-wb"
+          ),
+          9n,
+          al_wrap((xclAsx(xclAb(w, 15n, 7n), 7n) * wd))
+        ),
+        10n,
+        [rt, rt2]
+      );
+    } else if (((m === 1n) || (m === 3n) || (o2 === 3n) || ((v === 0n) && (o2 === 1n)))) {
       return xclBad(4n, "unmodeled load/store pair (writeback)");
     } else {
-      return xclIns(
+      const ins = xclIns(
         4n,
         0n,
         (al_truthy(ld) ? ks : null),
@@ -466,6 +520,15 @@ export function xclA64Ls(w: bigint): unknown {
         -1n,
         "ldp/stp"
       );
+      if ((wd === 8n)) {
+        return vecSet(
+          ins,
+          10n,
+          [(((v === 0n) && (rt === 31n)) ? -1n : key), (((v === 0n) && (rt2 === 31n)) ? -1n : k2)]
+        );
+      } else {
+        return ins;
+      }
     }
   } else {
     return xclBad(4n, ("unmodeled load/store word 0x" + xclHex(w)));
@@ -966,6 +1029,46 @@ export function xclSelftestLoop(cases: unknown, n: bigint): unknown {
   }
 }
 
+/** Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2). */
+// local
+function xclShimR3SelftestOkP(): boolean {
+  const st0 = xclCput(
+    xclInitSt(31n, [cons(28n, 11n), cons(9n, xclSpv(-256n, -256n)), cons(31n, xclSpv(-512n, -512n))]),
+    -3n,
+    xclSpv(-256n, -256n)
+  );
+  const stNo = xclCput(st0, -3n, xclSpv(-448n, -448n));
+  const cx = mapPut(mapPut(mapPut(new Map(), "arch", "aarch64"), "pol", [6n, 0n, null]), "av", xclAv("aarch64", 6n));
+  const insTc = vecSet(xclIns(4n, 18n, null, null, null, 0n, "bl"), 10n, sym("tc-save"));
+  const rOv = xclShimStepCall(st0, insTc, cx);
+  const rNo = xclShimStepCall(stNo, insTc, cx);
+  return (
+    al_bool((tail(rOv) === null)) &&
+    (
+      al_bool((!((al_at(head(rOv), 1n)).has(-3n)))) &&
+      (
+        al_bool((tail(rNo) === null)) &&
+        (
+          al_bool((al_map_get_or(al_at(head(rNo), 1n), -3n, -1n) === xclSpv(-448n, -448n))) &&
+          (
+            al_bool((xclAddiVEx(xclTcbHiWithOff(8192n), 512n, 8n) === 19n)) &&
+            (
+              al_bool((xclAddiVEx(xclTcbHiWithOff(65536n), 1088n, 8n) === 19n)) &&
+              (
+                al_bool((!(xclAddiVEx(xclTcbHiWithOff(4096n), 512n, 8n) === 19n))) &&
+                (
+                  al_bool((!(xclAddiVEx(xclTcbHiWithOff(8192n), 1088n, 8n) === 19n))) &&
+                  al_bool((!(xclAddiVEx(51n, 512n, 8n) === 19n)))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`. */
 export function xclSelftest(): unknown {
   const jtblOk = (
@@ -982,6 +1085,8 @@ export function xclSelftest(): unknown {
     return cons(null, "xcb-digits 61-bit overflow wraparound regression");
   } else if ((!al_truthy(xcbCoordSelftestOkP()))) {
     return cons(null, "xcb 61-bit checked stack-coordinate regression");
+  } else if ((!al_truthy(xclShimR3SelftestOkP()))) {
+    return cons(null, "xcl shim R3 tc-save token / CATCH_REC offset regression");
   } else {
     return xclSelftestLoop(xclUnitCases(), 0n);
   }

@@ -429,37 +429,67 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
         k = (al_wrap((0 - k0)) if al_truthy(sub_p) else k0)
         a = xcb_reg(st, rn)
         b = xct_const(k0)
-        r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k)
-        if ((not al_truthy(fl)) and al_num_eq(d, 31) and (not (xct_so(a) is None)) and (xct_so(r) is None)):
-            return (xct_viol(c, (xcb_where(c, idx) + ": sp arithmetic offset overflow (fail closed)")), st, 3, None)
-        else:
-            st1 = (xca_wz(st, d, r, xcb_fresh(idx)) if al_truthy(fl) else (xcb_set(st, 31, r) if al_num_eq(d, 31) else xcb_off_vn(
-                xcb_set_vn(st, d, r, xcb_fresh(idx)),
-                (None if al_num_eq(rn, 31) else xcb_vn(st, rn)),
-                k,
-                idx
-            )))
-            if al_truthy(fl):
-                va0 = (None if (al_num_eq(rn, 31) or al_num_eq(d, rn)) else xcb_vn(st, rn))
-                need_vn = (
+        iv = c.get("iv")
+        nx = (al_at(iv, al_wrap((idx + 1))) if (al_wrap((idx + 1)) < al_len(iv)) else None)
+        defer_al = (
+            (
+                (
                     (
-                        al_bool((not al_num_eq(rn, 31))) and
-                        (al_bool((not al_num_eq(d, rn))) and al_bool((va0 is None)))
+                        (al_equal(nth(1, nx), d) and al_equal(nth(2, nx), d))
+                        if al_truthy(al_or(
+                            (al_eq(head(nx), sym("sub-i")) if al_truthy(sub_p) else None),
+                            lambda: (al_bool((not al_truthy(sub_p))) and al_eq(head(nx), sym("add-i")))
+                        ))
+                        else None
                     )
-                    if al_truthy(sub_p)
+                    if al_num_eq(xav_list_len(nx), 4)
                     else None
                 )
-                va = (("n" + str(idx)) if al_truthy(need_vn) else va0)
-                st2 = (xcb_set_vn(st1, rn, a, va) if al_truthy(need_vn) else st1)
-                return (c, xcb_set_flags_xk(
-                    st2,
-                    xct_s(a),
-                    (xcb_cmp_src(a, b, None) if al_truthy(sub_p) else xcb_arith_src(r)),
-                    (cons(va, xcb_bnd(b)) if (al_truthy(sub_p) and (not (va is None))) else None),
-                    (xcb_small_k(b) if al_truthy(sub_p) else None)
-                ), 0, None)
+                if pairp(nx)
+                else None
+            )
+            if al_truthy(xav_str_ends_with_p(s, "12"))
+            else None
+        )
+        c2, alv = (
+    (c, None)
+    if (al_truthy(fl) or al_num_eq(d, 31) or al_truthy(defer_al))
+    else xcb_try_alloca_mat(c, a, k)
+)
+        if (not (alv is None)):
+            return (c2, xcb_set_vn(st, d, alv, xcb_fresh(idx)), 0, None)
+        else:
+            r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k)
+            if ((not al_truthy(fl)) and al_num_eq(d, 31) and (not (xct_so(a) is None)) and (xct_so(r) is None)):
+                return (xct_viol(c, (xcb_where(c, idx) + ": sp arithmetic offset overflow (fail closed)")), st, 3, None)
             else:
-                return (c, st1, 0, None)
+                st1 = (xca_wz(st, d, r, xcb_fresh(idx)) if al_truthy(fl) else (xcb_set(st, 31, r) if al_num_eq(d, 31) else xcb_off_vn(
+                    xcb_set_vn(st, d, r, xcb_fresh(idx)),
+                    (None if al_num_eq(rn, 31) else xcb_vn(st, rn)),
+                    k,
+                    idx
+                )))
+                if al_truthy(fl):
+                    va0 = (None if (al_num_eq(rn, 31) or al_num_eq(d, rn)) else xcb_vn(st, rn))
+                    need_vn = (
+                        (
+                            al_bool((not al_num_eq(rn, 31))) and
+                            (al_bool((not al_num_eq(d, rn))) and al_bool((va0 is None)))
+                        )
+                        if al_truthy(sub_p)
+                        else None
+                    )
+                    va = (("n" + str(idx)) if al_truthy(need_vn) else va0)
+                    st2 = (xcb_set_vn(st1, rn, a, va) if al_truthy(need_vn) else st1)
+                    return (c, xcb_set_flags_xk(
+                        st2,
+                        xct_s(a),
+                        (xcb_cmp_src(a, b, None) if al_truthy(sub_p) else xcb_arith_src(r)),
+                        (cons(va, xcb_bnd(b)) if (al_truthy(sub_p) and (not (va is None))) else None),
+                        (xcb_small_k(b) if al_truthy(sub_p) else None)
+                    ), 0, None)
+                else:
+                    return (c, st1, 0, None)
 
 # Logical immediates (and/orr/eor with N = 1 or the replicated N = 0 forms). Rd = 31 encodes sp here, so such a
 # write replaces the stack pointer with an untracked value (fail closed on later stack accesses).
@@ -961,7 +991,7 @@ def xca_ld(c: XaiCfgMap, st, idx: int, dst: int, b: int, ix: int, sc: int, disp:
         return (xcb_addr_check(c1, st, b, ix, idx), (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, v, vn)), 0, None)
     else:
         c2, av = xcb_load_sc(c, st, b, ix, sc, disp, w, signed_p, idx)
-        return (c2, (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, av, vn)), 0, None)
+        return (c2, (st if al_num_eq(dst, 31) else (xcb_bind_stack_ld_vn(c2, st, dst, b, ix, disp, w, av, vn) if (dst < 31) else xcb_set_vn(st, dst, av, vn))), 0, None)
 
 # An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
 # (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
@@ -1115,12 +1145,26 @@ def xca_step_pair(c: XaiCfgMap, st, ins, idx: int):
         if al_eq(op, sym("stp-pre")):
             bv = xcb_reg(st, b)
             nbv = xcb_so_imm(xct_addsub(bv, xct_const(off), None), bv, off)
+            lr_save = (
+                (
+                    (
+                        ((xcb_a64_lr_reg_p(st) if al_equal(xct_so(bv), 0) else None) if al_num_eq(imm7, -2) else None)
+                        if al_num_eq(b, 31)
+                        else None
+                    )
+                    if al_num_eq(r2, 30)
+                    else None
+                )
+                if al_num_eq(r1, 29)
+                else None
+            )
             if ((not (xct_so(bv) is None)) and (xct_so(nbv) is None)):
                 return (xct_viol(c, (xcb_where(c, idx) + ": stp-pre stack offset overflow (fail closed)")), xcb_drop_sv(st), 3, None)
             else:
                 st1 = xcb_set(st, b, nbv)
                 c1, st2, k1, t1 = xca_st(c, st1, idx, b, -1, 1, 0, 8, xca_rz(st, r1))
-                return xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2))
+                c2, st3, k2, t2 = xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2))
+                return (c2, (xcb_a64_mark_lr_slot(st3) if al_truthy(lr_save) else st3), k2, t2)
         elif al_eq(op, sym("ldp-post")):
             c1, st1 = xca_ld_pair(c, st, idx, r1, r2, b, 0, 8)
             bv = xcb_reg(st1, b)
@@ -1479,9 +1523,14 @@ def xca_clobber(st, k: int):
 # Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 def xca_rt_call(c: XaiCfgMap, st, name: str, idx: int):
     where = xcb_where(c, idx)
-    args = xca_arg_avs(st)
+    base_args = xca_arg_avs(st)
     site = (c.get("fn") + "@" + str(idx))
-    c2, r, handled = xct_rt_apply(c, name, args, site, where)
+    c1, args = (
+    lambda nex:
+        (xcb_rt_load_extra(c, st, 0, nex, where, base_args) if (nex > 0) else (c, base_args))
+)(xcb_rt_extra_arg_n(name, "a64"))
+    c2a, r, handled = xct_rt_apply(map_put(c1, "bdi", xcb_di(st)), name, args, site, where)
+    c2 = map_del(c2a, "bdi")
     if (not al_truthy(handled)):
         return (xct_viol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), None)
     elif (r is None):
@@ -1504,6 +1553,11 @@ def xca_step_call(c: XaiCfgMap, st, ins, idx: int):
         return (xct_viol(c, (xcb_where(c, idx) + ": call with untracked stack pointer")), st, 3, None)
     elif (sp > 0):
         return (xct_viol(c, (xcb_where(c, idx) + ": call with stack pointer above entry frame (fail closed)")), st, 3, None)
+    elif (stringp(tgt) and al_truthy(xcb_hw_stub_shadow_p(c, tgt))):
+        return (xct_viol(
+            c,
+            (xcb_where(c, idx) + ": trusted HW leaf " + tgt + " is shadowed by a MIR stub in --ct-rt dump (fail closed)")
+        ), st, 3, None)
     elif (stringp(tgt) and (tgt in c.get("mfns"))):
         c2, st2 = xcb_user_call(c, xcb_set(st, 30, xct_pub()), tgt, sp, None, idx)
         if (st2 is None):
@@ -1512,6 +1566,14 @@ def xca_step_call(c: XaiCfgMap, st, ins, idx: int):
             return (c2, xcb_set(st2, 30, xct_pub()), 0, None)
     elif (stringp(tgt) and al_truthy(xcb_rt_target_p(c, tgt))):
         c2, st2 = xca_rt_call(c, st, tgt, idx)
+        if (st2 is None):
+            return (c2, st, 3, None)
+        else:
+            return (c2, st2, 0, None)
+    elif (stringp(tgt) and
+        al_truthy(c.get("rt-mode")) and
+        (al_equal(tgt, "getenv") or al_equal(tgt, "getauxval"))):
+        c2, st2 = xcb_rt_ext_call(c, st, tgt, idx, True)
         if (st2 is None):
             return (c2, st, 3, None)
         else:
@@ -1528,7 +1590,12 @@ def xca_tail(c: XaiCfgMap, st, tgt: str, idx: int):
     sp = xct_so(spv)
     mfn_p = al_bool((tgt in c.get("mfns")))
     abort_p = xcb_rt_abort_tgt_p(c, tgt)
-    if ((sp is None) or al_truthy(xct_s(spv))):
+    if al_truthy(xcb_hw_stub_shadow_p(c, tgt)):
+        return xct_viol(
+            c,
+            (xcb_where(c, idx) + ": trusted HW leaf " + tgt + " is shadowed by a MIR stub in --ct-rt dump (fail closed)")
+        )
+    elif ((sp is None) or al_truthy(xct_s(spv))):
         return xct_viol(
             c,
             (xcb_where(c, idx) + ": tail transfer with untracked or secret stack pointer (fail closed)")
@@ -1672,8 +1739,9 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
             if (not al_truthy(secret))
             else None
         )
+        rvn = (None if (al_truthy(bc) or al_truthy(tb) or al_truthy(secret)) else xcb_vn(st, nth(1, ins)))
         sp = xca_sp(st)
-        sts = (xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) if al_truthy(sg) else cons(st, st))))
+        sts = (xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) if al_truthy(sg) else (cons(st, xcb_apply_diz(st, rvn)) if (al_eq(op, sym("cbz")) and (not (rvn is None))) else (cons(xcb_apply_diz(st, rvn), st) if (al_eq(op, sym("cbnz")) and (not (rvn is None))) else cons(st, st))))))
         return xca_cond_out(c1, sts, idx, dec, tgt)
 
 # Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every
@@ -1719,7 +1787,10 @@ def xca_step_jmp(c: XaiCfgMap, st, ins, idx: int):
             tlbl = xcb_jtt_of(st, nth(1, ins))
             js = (
                 None
-                if ((tlbl is None) or al_truthy(c.get("unkwr")) or (("g:" + tlbl) in c.get("store")))
+                if ((tlbl is None) or
+                    al_truthy(c.get("unkwr")) or
+                    al_truthy(c.get("unkstk")) or
+                    (("g:" + tlbl) in c.get("store")))
                 else xcb_jtbl_idxs_for(c, tlbl)
             )
             if (al_eq(js, sym("bad")) or (js is None)):

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 200 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 202 fns, 0 structs | 22 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2714,6 +2714,114 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
+// local
+[[nodiscard]] AlVal xa_obj_x64_prewarm_init_ir(auto entry_ir, auto aead_p, auto sha_p, auto r15_p, auto in_init, auto acc) {
+  if (al_is_null(entry_ir) || ((!al_truthy(aead_p)) && (!al_truthy(sha_p)))) {
+    if (al_is_null(acc)) {
+      return entry_ir;
+    } else {
+      return xa_rev_prepend(acc, entry_ir);
+    }
+  } else {
+    const auto ins = al_head(entry_ir);
+    const auto rest = al_tail(entry_ir);
+    const auto l0 = al_and(
+      al_is_pair(ins),
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(al_head(ins), int64_t{0}),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_pair(al_tail(ins)),
+              [&]() -> AlVal {
+                return al_and(al_is_str(al_head(al_tail(ins))), [&]() -> AlVal { return al_head(al_tail(ins)); });
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto in1 = al_if(al_equal(ins, sexp(int64_t{0}, "rt_lib_run_init_on_tc")), [&]() { return true; }, [&]() { return in_init; });
+    const auto calls = xa_append_fast(
+      al_if(al_truthy(aead_p), [&]() { return sexp(sexp(int64_t{9}, "rt_w1d_aead_hw_flags")); }, [&]() { return nullptr; }),
+      al_if(al_truthy(sha_p), [&]() { return sexp(sexp(int64_t{9}, "rt_w1d_sha256_hw_flag")); }, [&]() { return nullptr; })
+    );
+    if (al_truthy(in_init) &&
+      (al_equal(ins, sexp(int64_t{21})) ||
+        (al_truthy(l0) && (!((al_len(l0) > int64_t{0}) && (al_at_c<0>(l0) == int64_t{46})))))) {
+      return xa_rev_prepend(acc, entry_ir);
+    } else if (al_truthy(in1) &&
+      (!al_truthy(r15_p)) &&
+      al_equal(ins, sexp(int64_t{3}, int64_t{4}, int64_t{8}, int64_t{7}))) {
+      return xa_rev_prepend(
+        al_cons(ins, acc),
+        xa_append_fast(
+          calls,
+          al_cons(sexp(int64_t{2}, int64_t{7}, int64_t{4}, int64_t{8}), rest)
+        )
+      );
+    } else if (al_truthy(in1) &&
+      al_truthy(r15_p) &&
+      al_equal(ins, sexp(int64_t{1}, int64_t{5}, int64_t{4}))) {
+      return xa_rev_prepend(
+        al_cons(ins, acc),
+        al_cons(sexp(int64_t{1}, int64_t{3}, int64_t{7}), xa_append_fast(calls, al_cons(sexp(int64_t{1}, int64_t{7}, int64_t{3}), rest)))
+      );
+    } else {
+      return xa_obj_x64_prewarm_init_ir(rest, aead_p, sha_p, r15_p, in1, al_cons(ins, acc));
+    }
+  }
+}
+
+/// Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn).
+// local
+[[nodiscard]] AlVal xa_obj_a64_prewarm_init_ir(auto entry_ir, auto aead_p, auto sha_p, auto in_init, auto acc) {
+  if (al_is_null(entry_ir) || ((!al_truthy(aead_p)) && (!al_truthy(sha_p)))) {
+    if (al_is_null(acc)) {
+      return entry_ir;
+    } else {
+      return xa_rev_prepend(acc, entry_ir);
+    }
+  } else {
+    const auto ins = al_head(entry_ir);
+    const auto rest = al_tail(entry_ir);
+    const auto l0 = al_and(
+      al_is_pair(ins),
+      [&]() -> AlVal {
+        return al_and(
+          al_eq(al_head(ins), al_sym("lbl")),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_pair(al_tail(ins)),
+              [&]() -> AlVal {
+                return al_and(al_is_str(al_head(al_tail(ins))), [&]() -> AlVal { return al_head(al_tail(ins)); });
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto in1 = al_if(al_equal(ins, sexp(al_sym("lbl"), "rt_lib_run_init_on_tc")), [&]() { return true; }, [&]() { return in_init; });
+    const auto calls = xa_append_fast(
+      al_if(al_truthy(aead_p), [&]() { return sexp(sexp(al_sym("bl"), "rt_w1d_aead_hw_flags")); }, [&]() { return nullptr; }),
+      al_if(al_truthy(sha_p), [&]() { return sexp(sexp(al_sym("bl"), "rt_w1d_sha256_hw_flag")); }, [&]() { return nullptr; })
+    );
+    if (al_truthy(in_init) &&
+      (al_equal(ins, sexp(al_sym("ret"))) ||
+        (al_truthy(l0) && (!((al_len(l0) > int64_t{0}) && (al_at_c<0>(l0) == int64_t{46})))))) {
+      return xa_rev_prepend(acc, entry_ir);
+    } else if (al_truthy(in1) && al_equal(ins, sexp(al_sym("mov-rr"), int64_t{28}, int64_t{0}))) {
+      return xa_rev_prepend(
+        acc,
+        al_cons(sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}), xa_append_fast(calls, al_cons(sexp(al_sym("mov-rr"), int64_t{28}, int64_t{19}), rest)))
+      );
+    } else {
+      return xa_obj_a64_prewarm_init_ir(rest, aead_p, sha_p, in1, al_cons(ins, acc));
+    }
+  }
+}
+
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // effects: (!fs-ro !try)
@@ -2740,6 +2848,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto rt_irs = al_nth(int64_t{1}, hyb);
   const auto bclo_refs1 = al_nth(int64_t{2}, hyb);
   const auto kept_m = al_nth(int64_t{3}, hyb);
+  const auto entry_ir_2 = [&]() -> AlVal {
+    if (al_truthy(lib_p)) {
+      return xa_obj_x64_prewarm_init_ir(
+        entry_ir,
+        xa_sb_has_p("rt_w1d_aead_hw_flags", kept_m),
+        xa_sb_has_p("rt_w1d_sha256_hw_flag", kept_m),
+        nullptr,
+        nullptr,
+        nullptr
+      );
+    } else {
+      return entry_ir;
+    }
+  }();
   const auto rt_pos = al_nth(int64_t{4}, hyb);
   const auto rt_sdefs = al_nth(int64_t{5}, hyb);
   const auto rt_cacc = al_nth(int64_t{6}, hyb);
@@ -2753,7 +2875,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls),
       tmpl_refs
     );
-    [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, _x_th_4);
@@ -2781,7 +2903,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto cstubs = xa_obj_x64_compact_stubs_live_m(obj_alts, kept_m, stub_refs, AlMap{}, nullptr);
   const auto code_all = xa_obj_flatten_irs_rev(
     al_list(
-      entry_ir,
+      entry_ir_2,
       cb_enter_ir,
       exp_ir,
       cb_ir,
@@ -3108,6 +3230,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto modf = al_nth(int64_t{0}, ipr);
       const auto init_ir = al_nth(int64_t{1}, ipr);
       const auto qs_data = al_nth(int64_t{2}, ipr);
+      const auto rt_fns = xa_air_mod_funcs(rt_mod);
+      const auto entry_ir_2 = [&]() -> AlVal {
+        if (al_truthy(lib_p)) {
+          return xa_obj_x64_prewarm_init_ir(
+            entry_ir,
+            xa_obj_a64_has_fn_p(rt_fns, "rt_w1d_aead_hw_flags"),
+            xa_obj_a64_has_fn_p(rt_fns, "rt_w1d_sha256_hw_flag"),
+            al_or(tc_r15_p, [&]() -> AlVal { return win64_p; }),
+            nullptr,
+            nullptr
+          );
+        } else {
+          return entry_ir;
+        }
+      }();
       const auto bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(nullptr, modf));
       const auto code_refs_nt = [&]() -> AlVal {
         if (al_is_null(qs_data) && (!al_is_null(kept_fns))) {
@@ -3115,7 +3252,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls),
             AlMap{}
           );
-          [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, _x_th_1);
+          [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, _x_th_1);
           [[maybe_unused]] const auto _x_th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, _x_th_2);
           [[maybe_unused]] const auto _x_th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, _x_th_3);
           [[maybe_unused]] const auto _x_th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, _x_th_4);
@@ -3143,7 +3280,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto udata = al_if(al_truthy(sa_p), [&]() { return xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()); }, [&]() { return udata0; });
       const auto pre_refs = [&]() -> AlVal {
         [[maybe_unused]] const auto _x_th_1 = xa_obj_x64_collect_ref_lbls(udata, AlMap{});
-        [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, _x_th_1);
+        [[maybe_unused]] const auto _x_th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, _x_th_2);
         [[maybe_unused]] const auto _x_th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, _x_th_3);
         [[maybe_unused]] const auto _x_th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, _x_th_4);
@@ -3152,7 +3289,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         [[maybe_unused]] const auto _x_th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
         return xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_8);
       }();
-      const auto rt_fns = xa_air_mod_funcs(rt_mod);
       const auto tramp_base = xa_obj_x64_tramps_shaken(
         tc_r15_p,
         android_p,
@@ -3169,7 +3305,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto cstubs = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_obj_x64_compact_stubs_live(obj_alts, rt_fns, stub_refs, AlMap{}, nullptr); });
       const auto code_all = xa_obj_flatten_irs_rev(
         al_list(
-          entry_ir,
+          entry_ir_2,
           cb_enter_ir,
           exp_ir,
           cb_ir,
@@ -3631,6 +3767,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto rt_sigs = al_nth(int64_t{2}, raw);
     const auto rt_lbl_map = al_nth(int64_t{3}, raw);
     const auto rt_names_m = xa_air_rt_rform_names_map(rt_rforms0, AlMap{});
+    const auto entry_ir_2 = [&]() -> AlVal {
+      if (al_truthy(lib_p)) {
+        return xa_obj_a64_prewarm_init_ir(
+          entry_ir,
+          xa_sb_has_p("rt_w1d_aead_hw_flags", rt_names_m),
+          xa_sb_has_p("rt_w1d_sha256_hw_flag", rt_names_m),
+          nullptr,
+          nullptr
+        );
+      } else {
+        return entry_ir;
+      }
+    }();
     const auto rt_dm = xa_be_x64_build_data_map_loop(rt_mod_data, AlMap{});
     const auto cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2_2);
     const auto pswap = xa_obj_a64_apple_pthread_swap_rforms(
@@ -3675,7 +3824,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls),
           t_refs
         );
-        [[maybe_unused]] const auto _x_th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, _x_th_1);
+        [[maybe_unused]] const auto _x_th_2 = xa_obj_a64_collect_ref_lbls(entry_ir_2, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, _x_th_2);
         [[maybe_unused]] const auto _x_th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, _x_th_3);
         [[maybe_unused]] const auto _x_th_5 = xa_obj_a64_collect_ref_lbls(init_ir, _x_th_4);
@@ -3743,7 +3892,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto tramp_ir = xa_append_fast(tramp_base, cstubs);
     const auto code_all = xa_obj_flatten_irs_rev(
       al_list(
-        entry_ir,
+        entry_ir_2,
         exp_ir,
         cb_ir,
         tramp_ir,

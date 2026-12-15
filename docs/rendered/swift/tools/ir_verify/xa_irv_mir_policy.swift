@@ -684,7 +684,15 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
         case 120:
             return lbl == "rt_ffi_xxh64"
         case 122:
-            return lbl == "rt_ffi_zeroize"
+            return (lbl == "rt_ffi_zeroize" ||
+                lbl == "rt_ffi_zc_aes128_gcm_seal" ||
+                lbl == "rt_ffi_zc_aes128_gcm_open" ||
+                lbl == "rt_ffi_zc_aes256_gcm_seal" ||
+                lbl == "rt_ffi_zc_aes256_gcm_open" ||
+                lbl == "rt_ffi_zc_chacha20_poly1305_seal" ||
+                lbl == "rt_ffi_zc_chacha20_poly1305_open" ||
+                lbl == "rt_ffi_zc_sha256" ||
+                lbl == "rt_ffi_zc_hmac_sha256")
         default:
             return nil
         }
@@ -1846,6 +1854,16 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
         case 122:
             if nm == "rt_ffi_zeroize" {
                 return 2
+            } else if nm == "rt_ffi_zc_sha256" {
+                return 4
+            } else if (nm == "rt_ffi_zc_hmac_sha256" ||
+                nm == "rt_ffi_zc_aes128_gcm_seal" ||
+                nm == "rt_ffi_zc_aes128_gcm_open" ||
+                nm == "rt_ffi_zc_aes256_gcm_seal" ||
+                nm == "rt_ffi_zc_aes256_gcm_open" ||
+                nm == "rt_ffi_zc_chacha20_poly1305_seal" ||
+                nm == "rt_ffi_zc_chacha20_poly1305_open") {
+                return 6
             } else {
                 return -1
             }

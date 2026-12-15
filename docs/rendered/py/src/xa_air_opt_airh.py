@@ -293,7 +293,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
             return ["kind", "f64"]
         elif al_equal(xa_word_rt_kind(rtn), "string"):
             return ["kind", "string"]
-        elif al_truthy(xa_word_rt_fixres_p(rtn)):
+        elif (al_truthy(xa_word_rt_fixres_p(rtn)) or al_truthy(xa_word_rt_zc_ffi_p(rtn))):
             return "fix"
         elif al_truthy(xa_word_ntt_rt_p(rtn)):
             return ["kind", "i64-vec"]

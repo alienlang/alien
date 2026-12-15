@@ -448,30 +448,61 @@ pub fn xca_step_addi(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let k = (if al_truthy(&(sub_p)) { al_wrap((0 - k0)) } else { k0 });
         let a = xcb_reg(st, rn);
         let b = xct_const(k0);
-        let r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k);
-        if ((!al_truthy(&(fl))) && (d == 31) && (!xct_so(a).is_none()) && xct_so(r).is_none()) {
-            (xct_viol(c, concat(xcb_where(c, idx), ": sp arithmetic offset overflow (fail closed)")), st, 3, None)
-        } else {
-            let st1 = (if al_truthy(&(fl)) { xca_wz(st, d, r, xcb_fresh(idx)) } else { (if (d == 31) { xcb_set(st, 31, r) } else { xcb_off_vn(
-                xcb_set_vn(st, d, r, xcb_fresh(idx)),
-                (if (rn == 31) { None } else { xcb_vn(st, rn) }),
-                k,
-                idx
-            ) }) });
-            if al_truthy(&(fl)) {
-                let va0 = (if ((rn == 31) || (d == rn)) { None } else { xcb_vn(st, rn) });
-                let need_vn = (if al_truthy(&(sub_p)) { ((!(rn == 31)) && ((!(d == rn)) && va0.is_none())) } else { None });
-                let va = (if al_truthy(&(need_vn)) { concat("n", idx.to_string()) } else { va0 });
-                let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, rn, a, va) } else { st1 });
-                (c, xcb_set_flags_xk(
-                    st2,
-                    xct_s(a),
-                    (if al_truthy(&(sub_p)) { xcb_cmp_src(a, b, None) } else { xcb_arith_src(r) }),
-                    (if (al_truthy(&(sub_p)) && (!va.is_none())) { cons(va, xcb_bnd(b)) } else { None }),
-                    (if al_truthy(&(sub_p)) { xcb_small_k(b) } else { None })
-                ), 0, None)
+        let iv = c.get("iv");
+        let nx = (if (al_wrap((idx + 1)) < iv.len()) { al_at(iv, al_wrap((idx + 1))) } else { None });
+        let defer_al = if al_truthy(&(xav_str_ends_with_p(s, "12"))) {
+            if pairp(nx) {
+                if (xav_list_len(nx) == 4) {
+                    if al_truthy(&(al_or(
+                            (if al_truthy(&(sub_p)) { al_eq(head(nx), sym("sub-i")) } else { None }),
+                            || ((!al_truthy(&(sub_p))) && al_eq(head(nx), sym("add-i")))
+                        ))) {
+                        ((nth(1, nx) == d) && (nth(2, nx) == d))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                (c, st1, 0, None)
+                None
+            }
+        } else {
+            None
+        };
+        let (c2, alv) = if (al_truthy(&(fl)) || (d == 31) || al_truthy(&(defer_al))) {
+    (c, None)
+} else {
+    xcb_try_alloca_mat(c, a, k)
+};
+        if (!alv.is_none()) {
+            (c2, xcb_set_vn(st, d, alv, xcb_fresh(idx)), 0, None)
+        } else {
+            let r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k);
+            if ((!al_truthy(&(fl))) && (d == 31) && (!xct_so(a).is_none()) && xct_so(r).is_none()) {
+                (xct_viol(c, concat(xcb_where(c, idx), ": sp arithmetic offset overflow (fail closed)")), st, 3, None)
+            } else {
+                let st1 = (if al_truthy(&(fl)) { xca_wz(st, d, r, xcb_fresh(idx)) } else { (if (d == 31) { xcb_set(st, 31, r) } else { xcb_off_vn(
+                    xcb_set_vn(st, d, r, xcb_fresh(idx)),
+                    (if (rn == 31) { None } else { xcb_vn(st, rn) }),
+                    k,
+                    idx
+                ) }) });
+                if al_truthy(&(fl)) {
+                    let va0 = (if ((rn == 31) || (d == rn)) { None } else { xcb_vn(st, rn) });
+                    let need_vn = (if al_truthy(&(sub_p)) { ((!(rn == 31)) && ((!(d == rn)) && va0.is_none())) } else { None });
+                    let va = (if al_truthy(&(need_vn)) { concat("n", idx.to_string()) } else { va0 });
+                    let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, rn, a, va) } else { st1 });
+                    (c, xcb_set_flags_xk(
+                        st2,
+                        xct_s(a),
+                        (if al_truthy(&(sub_p)) { xcb_cmp_src(a, b, None) } else { xcb_arith_src(r) }),
+                        (if (al_truthy(&(sub_p)) && (!va.is_none())) { cons(va, xcb_bnd(b)) } else { None }),
+                        (if al_truthy(&(sub_p)) { xcb_small_k(b) } else { None })
+                    ), 0, None)
+                } else {
+                    (c, st1, 0, None)
+                }
             }
         }
     }
@@ -1016,7 +1047,7 @@ pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, sc: i6
         (xcb_addr_check(c1, st, b, ix, idx), (if (dst == 31) { st } else { xcb_set_vn(st, dst, v, vn) }), 0, None)
     } else {
         let (c2, av) = xcb_load_sc(c, st, b, ix, sc, disp, w, signed_p, idx);
-        (c2, (if (dst == 31) { st } else { xcb_set_vn(st, dst, av, vn) }), 0, None)
+        (c2, (if (dst == 31) { st } else { (if (dst < 31) { xcb_bind_stack_ld_vn(c2, st, dst, b, ix, disp, w, av, vn) } else { xcb_set_vn(st, dst, av, vn) }) }), 0, None)
     }
 }
 
@@ -1187,12 +1218,30 @@ pub fn xca_step_pair(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         if al_eq(op, sym("stp-pre")) {
             let bv = xcb_reg(st, b);
             let nbv = xcb_so_imm(xct_addsub(bv, xct_const(off), None), bv, off);
+            let lr_save = if (r1 == 29) {
+                if (r2 == 30) {
+                    if (b == 31) {
+                        if (imm7 == -2) {
+                            (if (xct_so(bv) == 0) { xcb_a64_lr_reg_p(st) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if ((!xct_so(bv).is_none()) && xct_so(nbv).is_none()) {
                 (xct_viol(c, concat(xcb_where(c, idx), ": stp-pre stack offset overflow (fail closed)")), xcb_drop_sv(st), 3, None)
             } else {
                 let st1 = xcb_set(st, b, nbv);
                 let (c1, st2, k1, t1) = xca_st(c, st1, idx, b, -1, 1, 0, 8, xca_rz(st, r1));
-                xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2))
+                let (c2, st3, k2, t2) = xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2));
+                (c2, (if al_truthy(&(lr_save)) { xcb_a64_mark_lr_slot(st3) } else { st3 }), k2, t2)
             }
         } else if al_eq(op, sym("ldp-post")) {
             let (c1, st1) = xca_ld_pair(c, st, idx, r1, r2, b, 0, 8);
@@ -1654,9 +1703,18 @@ pub fn xca_clobber(st: Val, k: i64) -> Val {
 /// Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 pub fn xca_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
     let where_ = xcb_where(c, idx);
-    let args = xca_arg_avs(st);
+    let base_args = xca_arg_avs(st);
     let site = concat(c.get("fn"), "@", idx.to_string());
-    let (c2, r, handled) = xct_rt_apply(c, name, args, site, where_);
+    let (c1, args) = {
+    let nex = xcb_rt_extra_arg_n(name, "a64");
+    if (nex > 0) {
+        xcb_rt_load_extra(c, st, 0, nex, where_, base_args)
+    } else {
+        (c, base_args)
+    }
+};
+    let (c2a, r, handled) = xct_rt_apply(map_put(c1, "bdi", xcb_di(st)), name, args, site, where_);
+    let c2 = map_del(c2a, "bdi");
     if (!al_truthy(&(handled))) {
         (xct_viol(c2, concat(where_, ": call to unaudited runtime helper ", name, " (fail closed)")), None)
     } else if r.is_none() {
@@ -1681,6 +1739,11 @@ pub fn xca_step_call(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (xct_viol(c, concat(xcb_where(c, idx), ": call with untracked stack pointer")), st, 3, None)
     } else if (sp > 0) {
         (xct_viol(c, concat(xcb_where(c, idx), ": call with stack pointer above entry frame (fail closed)")), st, 3, None)
+    } else if (stringp(tgt) && al_truthy(&(xcb_hw_stub_shadow_p(c, tgt)))) {
+        (xct_viol(
+            c,
+            concat(xcb_where(c, idx), ": trusted HW leaf ", tgt, " is shadowed by a MIR stub in --ct-rt dump (fail closed)")
+        ), st, 3, None)
     } else if (stringp(tgt) && c.get("mfns").contains_key(tgt)) {
         let (c2, st2) = xcb_user_call(c, xcb_set(st, 30, xct_pub()), tgt, sp, None, idx);
         if st2.is_none() {
@@ -1690,6 +1753,13 @@ pub fn xca_step_call(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         }
     } else if (stringp(tgt) && al_truthy(&(xcb_rt_target_p(c, tgt)))) {
         let (c2, st2) = xca_rt_call(c, st, tgt, idx);
+        if st2.is_none() {
+            (c2, st, 3, None)
+        } else {
+            (c2, st2, 0, None)
+        }
+    } else if (stringp(tgt) && al_truthy(&(c.get("rt-mode"))) && ((tgt == "getenv") || (tgt == "getauxval"))) {
+        let (c2, st2) = xcb_rt_ext_call(c, st, tgt, idx, true);
         if st2.is_none() {
             (c2, st, 3, None)
         } else {
@@ -1712,7 +1782,12 @@ pub fn xca_tail(c: XaiCfgMap, st: Val, tgt: String, idx: i64) -> Val {
     let sp = xct_so(spv);
     let mfn_p = c.get("mfns").contains_key(tgt);
     let abort_p = xcb_rt_abort_tgt_p(c, tgt);
-    if (sp.is_none() || al_truthy(&(xct_s(spv)))) {
+    if al_truthy(&(xcb_hw_stub_shadow_p(c, tgt))) {
+        xct_viol(
+            c,
+            concat(xcb_where(c, idx), ": trusted HW leaf ", tgt, " is shadowed by a MIR stub in --ct-rt dump (fail closed)")
+        )
+    } else if (sp.is_none() || al_truthy(&(xct_s(spv)))) {
         xct_viol(
             c,
             concat(xcb_where(c, idx), ": tail transfer with untracked or secret stack pointer (fail closed)")
@@ -1876,8 +1951,13 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         } else {
             None
         };
+        let rvn = if (al_truthy(&(bc)) || al_truthy(&(tb)) || al_truthy(&(secret))) {
+            None
+        } else {
+            xcb_vn(st, nth(1, ins))
+        };
         let sp = xca_sp(st);
-        let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) } else { cons(st, st) }) }) });
+        let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) } else { (if (al_eq(op, sym("cbz")) && (!rvn.is_none())) { cons(st, xcb_apply_diz(st, rvn)) } else { (if (al_eq(op, sym("cbnz")) && (!rvn.is_none())) { cons(xcb_apply_diz(st, rvn), st) } else { cons(st, st) }) }) }) }) });
         xca_cond_out(c1, sts, idx, dec, tgt)
     }
 }
@@ -1931,6 +2011,7 @@ pub fn xca_step_jmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             let tlbl = xcb_jtt_of(st, nth(1, ins));
             let js = if (tlbl.is_none() ||
                     al_truthy(&(c.get("unkwr"))) ||
+                    al_truthy(&(c.get("unkstk"))) ||
                     c.get("store").contains_key(concat("g:", tlbl))) {
                 None
             } else {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1536,6 +1536,79 @@ def xa_obj_life_names_opt(lib_pfx, eb_p):
     else:
         return xa_ffi_lifecycle_names_core(lib_pfx)
 
+# Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
+# local
+def xa_obj_x64_prewarm_init_ir(entry_ir, aead_p, sha_p, r15_p, in_init, acc):
+    if ((entry_ir is None) or ((not al_truthy(aead_p)) and (not al_truthy(sha_p)))):
+        if (acc is None):
+            return entry_ir
+        else:
+            return xa_rev_prepend(acc, entry_ir)
+    else:
+        ins = head(entry_ir)
+        rest = tail(entry_ir)
+        l0 = (
+            (
+                ((head(tail(ins)) if stringp(head(tail(ins))) else None) if pairp(tail(ins)) else None)
+                if al_equal(head(ins), 0)
+                else None
+            )
+            if pairp(ins)
+            else None
+        )
+        in1 = (True if al_equal(ins, [0, "rt_lib_run_init_on_tc"]) else in_init)
+        calls = xa_append_fast(
+            ([[9, "rt_w1d_aead_hw_flags"]] if al_truthy(aead_p) else None),
+            ([[9, "rt_w1d_sha256_hw_flag"]] if al_truthy(sha_p) else None)
+        )
+        if (al_truthy(in_init) and
+            (al_equal(ins, [21]) or
+                (al_truthy(l0) and (not ((al_len(l0) > 0) and al_num_eq(al_at(l0, 0), 46)))))):
+            return xa_rev_prepend(acc, entry_ir)
+        elif (al_truthy(in1) and (not al_truthy(r15_p)) and al_equal(ins, [3, 4, 8, 7])):
+            return xa_rev_prepend(cons(ins, acc), xa_append_fast(calls, cons([2, 7, 4, 8], rest)))
+        elif (al_truthy(in1) and al_truthy(r15_p) and al_equal(ins, [1, 5, 4])):
+            return xa_rev_prepend(cons(ins, acc), cons([1, 3, 7], xa_append_fast(calls, cons([1, 7, 3], rest))))
+        else:
+            return xa_obj_x64_prewarm_init_ir(rest, aead_p, sha_p, r15_p, in1, cons(ins, acc))
+
+# Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn).
+# local
+def xa_obj_a64_prewarm_init_ir(entry_ir, aead_p, sha_p, in_init, acc):
+    if ((entry_ir is None) or ((not al_truthy(aead_p)) and (not al_truthy(sha_p)))):
+        if (acc is None):
+            return entry_ir
+        else:
+            return xa_rev_prepend(acc, entry_ir)
+    else:
+        ins = head(entry_ir)
+        rest = tail(entry_ir)
+        l0 = (
+            (
+                ((head(tail(ins)) if stringp(head(tail(ins))) else None) if pairp(tail(ins)) else None)
+                if al_eq(head(ins), sym("lbl"))
+                else None
+            )
+            if pairp(ins)
+            else None
+        )
+        in1 = (True if al_equal(ins, [sym("lbl"), "rt_lib_run_init_on_tc"]) else in_init)
+        calls = xa_append_fast(
+            ([[sym("bl"), "rt_w1d_aead_hw_flags"]] if al_truthy(aead_p) else None),
+            ([[sym("bl"), "rt_w1d_sha256_hw_flag"]] if al_truthy(sha_p) else None)
+        )
+        if (al_truthy(in_init) and
+            (al_equal(ins, [sym("ret")]) or
+                (al_truthy(l0) and (not ((al_len(l0) > 0) and al_num_eq(al_at(l0, 0), 46)))))):
+            return xa_rev_prepend(acc, entry_ir)
+        elif (al_truthy(in1) and al_equal(ins, [sym("mov-rr"), 28, 0])):
+            return xa_rev_prepend(
+                acc,
+                cons([sym("mov-rr"), 19, 0], xa_append_fast(calls, cons([sym("mov-rr"), 28, 19], rest)))
+            )
+        else:
+            return xa_obj_a64_prewarm_init_ir(rest, aead_p, sha_p, in1, cons(ins, acc))
+
 # Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 # local
 # !caps: (!fs-ro !try)
@@ -1550,6 +1623,11 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
     rt_irs = nth(1, hyb)
     bclo_refs1 = nth(2, hyb)
     kept_m = nth(3, hyb)
+    entry_ir_2 = (
+        xa_obj_x64_prewarm_init_ir(entry_ir, xa_sb_has_p("rt_w1d_aead_hw_flags", kept_m), xa_sb_has_p("rt_w1d_sha256_hw_flag", kept_m), None, None, None)
+        if al_truthy(lib_p)
+        else entry_ir
+    )
     rt_pos = nth(4, hyb)
     rt_sdefs = nth(5, hyb)
     rt_cacc = nth(6, hyb)
@@ -1581,7 +1659,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
                                     )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
                             )(xa_obj_x64_collect_ref_lbls(exp_ir, __th_3))
                     )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
-            )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
+            )(xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1))
     )(xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), tmpl_refs))
     udata0 = xa_build_user_data_shaken_fns_opts(modf, code_refs, kept_fns, kept_flbls, btbl_p)
     udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
@@ -1595,7 +1673,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
     stub_refs = xa_obj_x64_collect_ref_lbls(pthr_ir, xa_obj_x64_collect_ref_lbls(tramp_base, pre_refs))
     cstubs = xa_obj_x64_compact_stubs_live_m(obj_alts, kept_m, stub_refs, {}, None)
     code_all = xa_obj_flatten_irs_rev([
-        entry_ir,
+        entry_ir_2,
         cb_enter_ir,
         exp_ir,
         cb_ir,
@@ -1837,6 +1915,12 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             modf = nth(0, ipr)
             init_ir = nth(1, ipr)
             qs_data = nth(2, ipr)
+            rt_fns = xa_air_mod_funcs(rt_mod)
+            entry_ir_2 = (
+                xa_obj_x64_prewarm_init_ir(entry_ir, xa_obj_a64_has_fn_p(rt_fns, "rt_w1d_aead_hw_flags"), xa_obj_a64_has_fn_p(rt_fns, "rt_w1d_sha256_hw_flag"), (tc_r15_p if al_truthy(tc_r15_p) else win64_p), None, None)
+                if al_truthy(lib_p)
+                else entry_ir
+            )
             bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
             code_refs_nt = (
                 (
@@ -1862,7 +1946,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                                                 )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
                                         )(xa_obj_x64_collect_ref_lbls(exp_ir, __th_3))
                                 )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
-                        )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
+                        )(xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1))
                 )(xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), {}))
                 if ((qs_data is None) and (not (kept_fns is None)))
                 else None
@@ -1902,9 +1986,8 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                                             )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
                                     )(xa_obj_x64_collect_ref_lbls(exp_ir, __th_3))
                             )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
-                    )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
+                    )(xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1))
             )(xa_obj_x64_collect_ref_lbls(udata, {}))
-            rt_fns = xa_air_mod_funcs(rt_mod)
             tramp_base = xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, (lib_p if al_truthy(lib_p) else has_ffi), uses_jit_p, xa_obj_a64_has_fn_p(rt_fns, "rt_gc_run"), xa_rt_ffi_bmi2_needed_p_fns(rt_fns), pre_refs, tail(pswap))
             pthr_ir = xa_obj_x64_pthr_ir(win64_p, tc_r15_p, uses_jit_p, pre_refs, sa_p)
             stub_refs = (
@@ -1918,7 +2001,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 else xa_obj_x64_compact_stubs_live(obj_alts, rt_fns, stub_refs, {}, None)
             )
             code_all = xa_obj_flatten_irs_rev([
-                entry_ir,
+                entry_ir_2,
                 cb_enter_ir,
                 exp_ir,
                 cb_ir,
@@ -2270,6 +2353,11 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         rt_sigs = nth(2, raw)
         rt_lbl_map = nth(3, raw)
         rt_names_m = xa_air_rt_rform_names_map(rt_rforms0, {})
+        entry_ir_2 = (
+            xa_obj_a64_prewarm_init_ir(entry_ir, xa_sb_has_p("rt_w1d_aead_hw_flags", rt_names_m), xa_sb_has_p("rt_w1d_sha256_hw_flag", rt_names_m), None, None)
+            if al_truthy(lib_p)
+            else entry_ir
+        )
         rt_dm = xa_be_x64_build_data_map_loop(rt_mod_data, {})
         cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2_2)
         pswap = xa_obj_a64_apple_pthread_swap_rforms((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), rt_rforms0, rt_names_m)
@@ -2312,7 +2400,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
                                             )(xa_obj_a64_collect_ref_lbls(init_ir, __th_4))
                                     )(xa_obj_a64_collect_ref_lbls(cb_ir, __th_3))
                             )(xa_obj_a64_collect_ref_lbls(exp_ir, __th_2))
-                    )(xa_obj_a64_collect_ref_lbls(entry_ir, __th_1))
+                    )(xa_obj_a64_collect_ref_lbls(entry_ir_2, __th_1))
             )(xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), t_refs))
         )
         udata0 = xa_be_a64_x86data_to_a64_loop(
@@ -2360,7 +2448,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         )
         tramp_ir = xa_append_fast(tramp_base, cstubs)
         code_all = xa_obj_flatten_irs_rev([
-            entry_ir,
+            entry_ir_2,
             exp_ir,
             cb_ir,
             tramp_ir,
