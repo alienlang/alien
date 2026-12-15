@@ -1220,6 +1220,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto as = xa_air_inst_args(ins);
     const auto one = (al_is_pair(ds) &&
       al_is_null(al_tail(ds)) &&
+      al_equal(al_str(xa_air_v_param_type(al_head(ds))), "i64") &&
       (xa_list_len(as) == int64_t{2}) &&
       al_is_null(xa_air_inst_facts(ins)) &&
       al_is_null(xa_air_inst_attrs(ins)));

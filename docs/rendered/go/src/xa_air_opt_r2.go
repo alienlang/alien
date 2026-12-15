@@ -774,6 +774,7 @@ func xaAirR2usB0ConstMap(insts []any, i int64, n int64, sm any) any {
 		as := xaAirInstArgs(ins)
 		one := (pairp(ds) &&
 			(alTail(ds) == nil) &&
+			alEqual(alStr(xaAirVParamType(alHead(ds))), "i64") &&
 			(xaListLen(as) == 2) &&
 			(xaAirInstFacts(ins) == nil) &&
 			(xaAirInstAttrs(ins) == nil))
