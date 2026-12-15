@@ -1033,7 +1033,18 @@ private theorem pn_nonce_bytes (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 : UInt8)
     dsimp only [c10]; rw [u8_toNat_ofNat _ (by omega)]; omega
   have hc11_e : (c11.toNat : Int) = pn % 256 := by
     dsimp only [c11]; rw [u8_toNat_ofNat _ (by omega)]; omega
+  have hlen12 : aNot (aFxEq (aLen (AVal.str [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11])) (AVal.int 12)) = AVal.nil := by
+    have h12f : aIsFix (Int.ofNat 12) = true := by simp only [aIsFix, aFxHalf, decide_eq_true_eq, Int.ofNat_eq_natCast]; omega
+    have h12f' : aIsFix 12 = true := by simp only [aIsFix, aFxHalf, decide_eq_true_eq]; omega
+    simp only [aLen, List.length_cons, List.length_nil, Nat.reduceAdd, aFxEq, h12f, h12f', Bool.and_self, ite_true,
+      Int.ofNat_eq_natCast, show ((12 : Nat) : Int) = 12 by rfl, decide_true, aBool, aNot, aTruth, aTrue,
+      Bool.not_true, Bool.false_eq_true, ite_false]
+  have hlt0 : aFxLt (AVal.int pn) (AVal.int 0) = AVal.nil := by
+    have h0f : aIsFix 0 = true := by simp only [aIsFix, aFxHalf, decide_eq_true_eq]; omega
+    simp only [aFxLt, hfpn, h0f, Bool.and_self, ite_true,
+      show ¬ (pn < 0) by omega, decide_false, aBool, Bool.false_eq_true, ite_false]
   simp only [pn_nonce, aGuardTy, aIsStr, ite_true, aGuard, in61_true hfpn,
+    hlen12, hlt0, aTruth, Bool.false_eq_true, ite_false,
     hsub04, hu32_4, hu32_8, hsh32, hsw1, hsw2]
   rw [← hc7_e, ← hc6_e, ← hc5_e, ← hc4_e, ← hc11_e, ← hc10_e, ← hc9_e, ← hc8_e,
       pack_xor_u32 b4 b5 b6 b7 c4 c5 c6 c7, pack_xor_u32 b8 b9 b10 b11 c8 c9 c10 c11]
