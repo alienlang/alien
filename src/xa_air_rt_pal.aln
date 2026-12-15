@@ -2680,12 +2680,35 @@
               (set! tot (+ tot (call "rt_pal_madvise_dontneed_inward" nlo ne))))))
         (ret tot)))
 
-    ;; Fast-path automatic post-call trim on outermost `--lib` C-FFI exit (runs on TC with `[rbp-8] == 0` so dead
-    ;; marshaled args are not rooted and the outer catch barrier is still active; safe because `xa-be-x64-tramp-unmarshal-ret`
-    ;; only returns scalar C values, never raw Alien heap pointers). O(1) amortized with zero thrashing: triggers major GC
-    ;; only when newly allocated bytes `(u_nur + delta_old)` exceed `max(8 MiB, 2 * gc-bytes-live)` (backing off both nursery
-    ;; and old-gen against retained live data), and runs `MADV_DONTNEED` at most once per GC epoch (cached in free slot `TC+70136`).
-    (routine "rt_lib_exit_maybe_trim" () -> ()
+    ;; Public C-ABI `<pfx>alien_lib_thread_trim()`: advises unused nursery/old-gen/alt-space pages of the calling
+    ;; thread's attached `--lib` TC back to the OS (`MADV_DONTNEED` / `MADV_FREE`), keeping a 1 MiB warm floor.
+    ;; Returns advised byte count (`>= 0`), `0` if unattached, or `-1` if uninitialized / reentrant / runtime thread.
+    (routine "rt_lib_thread_trim" () -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret 0))
+        (win64 (ret 0))
+        (wasm32 (ret 0))
+        (portable
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+            (ret -1))
+          (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
+                 (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
+            (if (== tc 0) (ret 0))
+            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0)
+                    (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
+              (ret -1))
+            (let ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0)))
+              (ret (call "rt_lib_trim_tc_unused" tc hp 1048576)))))))
+   ))
+
+;; Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
+(def- xa-air-rt-pal-lib-exit-trim-routines ()
+  '(
+    ;; Cold slow path of `rt_lib_exit_maybe_trim`: evaluates full GC and page-trim criteria, caches `ep` in
+    ;; `TC+70136` even when neither GC nor trim is needed (sound because `f_nur`/`f_old`/`f_alt` cannot grow until
+    ;; a GC increments `ep`), and triggers major GC + `MADV_DONTNEED` when transient allocations exceed thresholds.
+    (routine "rt_lib_exit_maybe_trim_slow" () -> ()
       (attrs noguard)
       (impl
         (static (ret))
@@ -2716,7 +2739,9 @@
                  (need_trim b1 (and (!= ep (load i64 (i64->ptr (+ tc 70136)) 0))
                                     (or (u> f_nur 8388608) (u> f_old 8388608) (u> f_alt 8388608)))))
             (if (and (not need_gc) (not need_trim))
-              (ret))
+              (progn
+                (store i64 (i64->ptr (+ tc 70136)) 0 ep)
+                (ret)))
             (if need_gc
               (progn
                 (tc-store is-major 1)
@@ -2726,26 +2751,25 @@
               (store i64 (i64->ptr (+ tc 70136)) 0 ep2)
               (ret))))))
 
-    ;; Public C-ABI `<pfx>alien_lib_thread_trim()`: advises unused nursery/old-gen/alt-space pages of the calling
-    ;; thread's attached `--lib` TC back to the OS (`MADV_DONTNEED` / `MADV_FREE`), keeping a 1 MiB warm floor.
-    ;; Returns advised byte count (`>= 0`), `0` if unattached, or `-1` if uninitialized / reentrant / runtime thread.
-    (routine "rt_lib_thread_trim" () -> (i64)
-      (attrs noguard no-tc)
+    ;; Frameless fast-path automatic post-call trim on outermost `--lib` C-FFI exit (runs on TC with `[rbp-8] == 0`
+    ;; so dead marshaled args are not rooted and the outer catch barrier is still active; safe because
+    ;; `xa-be-x64-tramp-unmarshal-ret` only returns scalar C values, never raw Alien heap pointers).
+    ;; If `ep == TC[70136]` (so `need_trim` is false), `u_nur <= 4 MiB`, and `u_old <= 4 MiB` (so `u_nur + delta_old <= 8 MiB <= thr`
+    ;; and `need_gc` is false), returns immediately without allocating a stack frame; otherwise tail-calls `rt_lib_exit_maybe_trim_slow`.
+    (routine "rt_lib_exit_maybe_trim" () -> ()
+      (attrs noguard)
       (impl
-        (static (ret 0))
-        (win64 (ret 0))
-        (wasm32 (ret 0))
+        (static (ret))
+        (win64 (ret))
+        (wasm32 (ret))
         (portable
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-            (ret -1))
-          (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
-                 (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
-            (if (== tc 0) (ret 0))
-            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0)
-                    (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
-              (ret -1))
-            (let ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0)))
-              (ret (call "rt_lib_trim_tc_unused" tc hp 1048576)))))))
+          (let* ((tc i64 (tc-load base))
+                 (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
+            (if (and (== ep (load i64 (i64->ptr (+ tc 70136)) 0))
+                     (u<= (- (hp-get) (tc-load nursery-start)) 4194304)
+                     (u<= (- (tc-load old-bump) (tc-load old-start)) 4194304))
+              (ret))
+            (tailcall "rt_lib_exit_maybe_trim_slow")))))
    ))
 
 ;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
@@ -2762,4 +2786,5 @@
           (xa-air-rt-pal-mut-bytes-core)
           (xa-air-rt-pal-mut-bytes-write)
           (xa-air-rt-pal-lib-trim-routines)
+          (xa-air-rt-pal-lib-exit-trim-routines)
           (xa-air-rt-pal-lib-routines))))
