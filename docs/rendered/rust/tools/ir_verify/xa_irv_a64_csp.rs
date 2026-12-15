@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -670,7 +670,7 @@ fn xav_a64_csp_fspan(ins: Vec<Val>, xb: Val) -> Val {
     }
 }
 
-/// True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7.
+/// True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 // local
 fn xav_a64_csp_vnil_p(v: Vec<Val>, p: i64, j: i64, r: Val) -> bool {
     if (j <= p) {
@@ -679,7 +679,10 @@ fn xav_a64_csp_vnil_p(v: Vec<Val>, p: i64, j: i64, r: Val) -> bool {
         let ins = al_at(v, j);
         (
             al_eq(head(ins), sym("v-dup-gpr")) &&
-            (xav_a64_csp_const(v, al_wrap((p + 1)), j, xav_i3(ins), -1) == 7)
+            (
+                al_eq(xav_i1(ins), sym("d2")) &&
+                (xav_a64_csp_const(v, al_wrap((p + 1)), j, xav_i3(ins), -1) == 7)
+            )
         )
     } else {
         xav_a64_csp_vnil_p(v, p, al_wrap((j - 1)), r)
@@ -732,7 +735,7 @@ pub fn xav_a64_csp_pro_p(v: Vec<Val>, p: i64, i: i64, xb: Val) -> bool {
     } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movk") {
         ((xav_i1(ins) == 16) || (xav_i1(ins) == 17))
     } else if __xar_case_k == sym("v-dup-gpr") {
-        ((xav_i3(ins) == 16) || (xav_i3(ins) == 17))
+        (al_eq(xav_i1(ins), sym("d2")) && ((xav_i3(ins) == 16) || (xav_i3(ins) == 17)))
     } else if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") {
         (if pairp(fs) { xav_a64_csp_pro_src_ok(v, p, i, xav_i1(ins), w0) } else { None })
     } else if __xar_case_k == sym("stp-off") {
@@ -2893,6 +2896,15 @@ fn xav_a64_csp_fm_del(m: HashMap<Val, Val>, k: i64, hi: i64) -> HashMap<Val, Val
     }
 }
 
+/// Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`.
+pub fn xav_a64_csp_ftok(x: Val) -> Val {
+    if (pairp(x) && al_eq(head(x), sym("qk"))) {
+        cons(sym("k"), tail(x))
+    } else {
+        x
+    }
+}
+
 /// State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
 /// and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
 // local
@@ -2907,7 +2919,7 @@ fn xav_a64_csp_step_store(st: Vec<Val>, ins: Vec<Val>, j: i64, o: i64, cx: Vec<V
         if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") {
             vec![cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), None))]
         } else if __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") {
-            vec![cons(lo, al_at(st, al_wrap((32 + xav_i1(ins)))))]
+            vec![cons(lo, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins))))))]
         } else if __xar_case_k == sym("stp-off") {
             vec![
                 cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), None)),
@@ -2915,8 +2927,8 @@ fn xav_a64_csp_step_store(st: Vec<Val>, ins: Vec<Val>, j: i64, o: i64, cx: Vec<V
             ]
         } else if __xar_case_k == sym("stp-d-off") {
             vec![
-                cons(lo, al_at(st, al_wrap((32 + xav_i1(ins))))),
-                cons(al_wrap((lo + 8)), al_at(st, al_wrap((32 + xav_i2(ins)))))
+                cons(lo, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins)))))),
+                cons(al_wrap((lo + 8)), xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
             ]
         } else if __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") {
             let q = xav_a64_csp_qtok(al_at(st, al_wrap((32 + xav_i1(ins)))), fr, al_at(cx, 2), al_at(cx, 6));
@@ -2947,13 +2959,26 @@ fn xav_a64_csp_fresh_words(lo: i64, hi: i64, fr: Val) -> Vec<Val> {
     }
 }
 
+/// Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
+// local
+fn xav_a64_csp_q_narrow(st: Vec<Val>, r: i64, e: i64) -> Vec<Val> {
+    if (r >= e) {
+        st
+    } else {
+        let x = al_at(st, r);
+        let nx = xav_a64_csp_ftok(x);
+        xav_a64_csp_q_narrow((if al_eq(nx, x) { st } else { map_put(st, r, nx) }), al_wrap((r + 1)), e)
+    }
+}
+
 /// State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
-/// register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
-/// root registers and the GC footprint (`nn` slots) turns stale.
+/// register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+/// at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
 // local
 fn xav_a64_csp_step_call(st: Vec<Val>, j: i64, g: i64, f: i64, sp_p: bool, vt: Val, nn: i64, raw: HashMap<Val, Val>) -> Vec<Val> {
     let s1 = xav_a64_csp_clob_range(st, 0, 19, g, j);
-    let s2a = map_put(xav_a64_csp_clob_range(xav_a64_csp_clob_range(s1, 32, 40, al_wrap((32 + f)), j), 48, 64, 0, j), 30, sym("clob"));
+    let s2c = xav_a64_csp_clob_range(xav_a64_csp_clob_range(s1, 32, 40, al_wrap((32 + f)), j), 48, 64, 0, j);
+    let s2a = map_put(xav_a64_csp_q_narrow(s2c, 40, 48), 30, sym("clob"));
     let td = (if (al_truthy(&(sp_p)) && mapp(vt)) { sym("stale") } else { sym("clob") });
     let s2 = map_put(s2a, 64, map_put(al_map_fold((|m: HashMap<Val, Val>, k: i64, t1| -> HashMap<Val, Val> {
         map_put(m, k, (if (k >= 1000000) { td } else { t1 }))
@@ -3317,17 +3342,19 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
         }
     } else if __xar_case_k == sym("movk") {
         xav_a64_csp_gset(st, d, xav_a64_csp_movk_tok(xav_a64_csp_gtok(st, d, None), xav_i2(ins), xav_i3(ins), cx, fr))
-    } else if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("v-mov") {
+    } else if __xar_case_k == sym("v-mov") {
         map_put(st, al_wrap((32 + d)), al_at(st, al_wrap((32 + xav_i2(ins)))))
+    } else if __xar_case_k == sym("fmov-dd") {
+        map_put(st, al_wrap((32 + d)), xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
     } else if __xar_case_k == sym("fmov-xd") {
-        xav_a64_csp_gset(st, d, al_at(st, al_wrap((32 + xav_i2(ins)))))
+        xav_a64_csp_gset(st, d, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
     } else if __xar_case_k == sym("fmov-dx") {
         map_put(st, al_wrap((32 + d)), xav_a64_csp_gtok(st, xav_i2(ins), None))
     } else if __xar_case_k == sym("v-dup-gpr") {
         map_put(st, al_wrap((32 + xav_i2(ins))), {
             let c = xav_a64_csp_gtok(st, xav_i3(ins), None);
-            if (pairp(c) && al_eq(head(c), sym("k"))) {
-                c
+            if (pairp(c) && al_eq(head(c), sym("k")) && (al_eq(xav_i1(ins), sym("d2")) || (tail(c) == 0))) {
+                cons(sym("qk"), tail(c))
             } else if al_truthy(&(xav_a64_csp_frame_tok_p(c))) {
                 sym("fpu")
             } else if al_truthy(&(xav_a64_csp_tc_tok_p(c))) {
@@ -3589,7 +3616,9 @@ fn xav_a64_csp_copy_src(st: Vec<Val>, ins: Vec<Val>, sl: i64) -> Val {
     let __xar_case_k = head(ins);
     if __xar_case_k == sym("mov-rr") {
         xav_a64_csp_gtok(st, xav_i2(ins), true)
-    } else if __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("v-mov") {
+    } else if __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-dd") {
+        xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins)))))
+    } else if __xar_case_k == sym("v-mov") {
         al_at(st, al_wrap((32 + xav_i2(ins))))
     } else if __xar_case_k == sym("fmov-dx") {
         xav_a64_csp_gtok(st, xav_i2(ins), None)

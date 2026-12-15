@@ -2643,12 +2643,12 @@ private fun xavA64CspFpMaskPtrP(st: List<Any?>, m: Long, r: Long, vt: Any?, gcs:
     }
 }
 
-// Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-// derived pointers `(dp . N)`, else fresh.
+// Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+// stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 private fun xavA64CspQtok(q: Any?, fr: Any?, vt: Any?, gcs: Map<Any?, Any?>): Any? {
     when {
-        (pairp(q) && q.first == "k") -> {
-            return q
+        (pairp(q) && q.first == "qk") -> {
+            return Pair("k", q.second)
         }
         q == "stale" -> {
             return "stale"
@@ -3425,7 +3425,7 @@ private fun xavA64CspStepTcStore(st: List<Any?>, ins: List<Any?>, lo: Long, hi: 
                 (fm + (k to xavA64CspGtok(st, xavI1(ins), null)))
             }
             ((member(op, listOf("str-d", "stur-d"))) != null && k >= 0L) -> {
-                (fm + (k to st[(32L + xavI1(ins)).toInt()]))
+                (fm + (k to xavA64CspFtok(st[(32L + xavI1(ins)).toInt()])))
             }
             (op == "stp-off" && k >= 0L) -> {
                 val m1 = (fm + (k to xavA64CspGtok(st, xavI1(ins), null)))
@@ -3436,9 +3436,9 @@ private fun xavA64CspStepTcStore(st: List<Any?>, ins: List<Any?>, lo: Long, hi: 
                 }
             }
             (op == "stp-d-off" && k >= 0L) -> {
-                val m1 = (fm + (k to st[(32L + xavI1(ins)).toInt()]))
+                val m1 = (fm + (k to xavA64CspFtok(st[(32L + xavI1(ins)).toInt()])))
                 if (k2 >= 0L) {
-                    (m1 + (k2 to st[(32L + xavI2(ins)).toInt()]))
+                    (m1 + (k2 to xavA64CspFtok(st[(32L + xavI2(ins)).toInt()])))
                 } else {
                     m1
                 }

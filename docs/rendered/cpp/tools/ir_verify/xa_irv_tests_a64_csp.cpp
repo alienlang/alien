@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 79 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 82 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -417,6 +417,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_r1074_cases();
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_tag0_cases();
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_pos_movw_cases();
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neon_q2_dump(std::string fname, std::vector<AlVal> pre, std::vector<AlVal> mid, std::vector<AlVal> post);
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neon_q_dump(std::string fname, std::vector<AlVal> mid);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_drop_n(std::vector<AlVal> xs, int64_t k);
 [[nodiscard]] std::string xav_a64_csp_far_binds(int64_t i, std::vector<AlVal> acc);
 [[nodiscard]] std::string xav_a64_csp_far_uses(int64_t i, std::vector<AlVal> acc);
@@ -1043,6 +1045,34 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
           sexp(al_sym("ret"))
         )
+      )
+    ),
+    al_list(
+      "a64-csp-pos-vdup-d2-vmov-sturq-nil",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_p1",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("v-mov"), int64_t{1}, int64_t{0}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56})
+        )
+      )
+    ),
+    al_list(
+      "a64-csp-pos-call-v8-qk-lo-nil",
+      nullptr,
+      xav_a64_csp_neon_q2_dump(
+        "xfn_vq_p2",
+        sexp(
+          sexp(al_sym("stur-d"), int64_t{8}, int64_t{29}, int64_t{-32}),
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{8}, int64_t{5})
+        ),
+        sexp(sexp(al_sym("fmov-xd"), int64_t{4}, int64_t{8})),
+        sexp(sexp(al_sym("ldur-d"), int64_t{8}, int64_t{29}, int64_t{-32}))
       )
     )
   ), xav_a64_pos_r703_cases()))));
@@ -7440,10 +7470,448 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
+/// Build an AIR-bound `-v2` dump running `pre` before `bl rt_b_cons`, `mid` before storing `x4` into `[x29-24]`, and `post` before epilogue.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neon_q2_dump(std::string fname, std::vector<AlVal> pre, std::vector<AlVal> mid, std::vector<AlVal> post) {
+  const auto p = xav_list_len(pre);
+  const auto pro = al_list(
+    al_list(al_sym("lbl"), fname),
+    sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+    sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+    sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{64}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+    sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+    sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-24})
+  );
+  const auto call_seq = sexp(sexp(al_sym("mov-rr"), int64_t{1}, int64_t{0}), sexp(al_sym("bl"), "rt_b_cons"));
+  const auto ep = sexp(
+    sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+    sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+    sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+    sexp(al_sym("ret"))
+  );
+  const auto insts = al_append(pro, al_append(pre, al_append(call_seq, al_append(mid, al_cons(sexp(al_sym("stur-x"), int64_t{4}, int64_t{29}, int64_t{-24}), al_append(post, ep))))));
+  const auto n = xav_list_len(insts);
+  return std::vector<AlVal>{
+    al_sym("xa-air-a64-mir-dump-v2"),
+    "a64-neon-q",
+    nullptr,
+    al_list(
+      al_sym("air-module"),
+      al_sym("m"),
+      al_list(
+        al_sym("func"),
+        al_sym(fname),
+        sexp(sexp(al_sym("a"), al_sym("val"))),
+        al_sym("->"),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs")),
+        sexp(
+          al_sym("block"),
+          al_sym("entry"),
+          sexp(sexp(al_sym("a"), al_sym("val"))),
+          sexp(
+            al_sym("="),
+            sexp(al_sym("r"), al_sym("val")),
+            sexp(
+              al_sym("call.rt"),
+              sexp(al_sym("sym"), al_sym("rt_b_cons")),
+              al_sym("a"),
+              al_sym("a")
+            )
+          ),
+          sexp(al_sym("ret"), al_sym("r"))
+        )
+      )
+    ),
+    al_list(
+      al_list(
+        fname,
+        int64_t{2},
+        int64_t{64},
+        true,
+        insts,
+        nullptr,
+        al_list(
+          al_sym("ev"),
+          int64_t{1},
+          al_list(
+            al_sym("csp-v1"),
+            int64_t{2},
+            int64_t{7},
+            al_list(
+              al_sym("imap"),
+              al_list(al_sym("fn"), fname),
+              al_list(int64_t{0}, int64_t{0}, al_sym("main"), int64_t{8}, al_fx_add(int64_t{10}, p)),
+              al_list(int64_t{0}, int64_t{1}, al_sym("main"), al_fx_add(int64_t{10}, p), n)
+            ),
+            al_list(
+              al_sym("def"),
+              sexp("a", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x0"),
+              al_list(
+                "r",
+                al_list(al_list(al_sym("main"), al_fx_add(int64_t{9}, p), int64_t{0})),
+                "x0"
+              )
+            ),
+            sexp(al_sym("use")),
+            al_list(
+              al_sym("calls"),
+              al_list(
+                al_fx_add(int64_t{9}, p),
+                sexp(al_sym("air"), int64_t{0}, int64_t{0}, al_sym("main")),
+                int64_t{1}
+              )
+            )
+          ),
+          al_list(al_sym("air-fn"), fname),
+          sexp(
+            al_sym("tier2-v1"),
+            sexp(
+              al_sym("sig"),
+              sexp(al_sym("params"), al_sym("val")),
+              sexp(al_sym("rets"), al_sym("val")),
+              al_sym("legacy")
+            ),
+            sexp(al_sym("layout"), sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0})),
+            int64_t{0},
+            int64_t{0},
+            sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+            sexp(al_sym("calls"))
+          )
+        )
+      )
+    ),
+  };
+}
+
+/// Build an AIR-bound `-v2` dump executing `mid` after `bl rt_b_cons` and storing `x4` into GC slot `[x29-24]`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neon_q_dump(std::string fname, std::vector<AlVal> mid) {
+  return xav_a64_csp_neon_q2_dump(fname, {}, mid, {});
+}
+
+/// Negative A-CSP fixtures: sub-64-bit `v-dup-gpr` forgery, scalar FP to 128-bit `stur-q` forgery, and `v8..v15` call-clobber.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_neg_vdup_q_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-csp-neg-vdup-b16-nil-fmovxd",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n1",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("b16"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-xd"), int64_t{4}, int64_t{0})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-b8-nil-fmovxd",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n2",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("b8"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-xd"), int64_t{4}, int64_t{0})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-h8-nil-fmovxd",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n3",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("h8"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-xd"), int64_t{4}, int64_t{0})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-s4-nil-fmovxd",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n4",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("s4"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-xd"), int64_t{4}, int64_t{0})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-fmovdx-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n5",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("fmov-dx"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("stur-q"), int64_t{0}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-fmovdd-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n6",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-dd"), int64_t{1}, int64_t{0}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-ldurd-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n7",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{5}, int64_t{29}, int64_t{-48}),
+          sexp(al_sym("ldur-d"), int64_t{0}, int64_t{29}, int64_t{-48}),
+          sexp(al_sym("stur-q"), int64_t{0}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-pro-vdup-b16-nil",
+      true,
+      xav_a64_csp_v2(
+        "xfn_vq_n8",
+        int64_t{5},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_vq_n8"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{64}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{5}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("b16"), int64_t{31}, int64_t{16}),
+          sexp(al_sym("stp-q-off"), int64_t{31}, int64_t{31}, int64_t{29}, int64_t{-3}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("ev"),
+          int64_t{1},
+          sexp(
+            al_sym("csp-v1"),
+            int64_t{5},
+            int64_t{8},
+            sexp(al_sym("imap")),
+            sexp(al_sym("def")),
+            sexp(al_sym("use")),
+            sexp(al_sym("calls"), sexp(int64_t{9}, sexp(al_sym("call"), "rt_b_cons"), int64_t{1}))
+          )
+        )
+      ),
+      "differs from the prologue"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-s4-256-fmovxd",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n9",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{256}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("s4"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-xd"), int64_t{4}, int64_t{0})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-call-v8-qk-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q2_dump(
+        "xfn_vq_nc8",
+        sexp(
+          sexp(al_sym("stur-d"), int64_t{8}, int64_t{29}, int64_t{-32}),
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{8}, int64_t{5})
+        ),
+        sexp(
+          sexp(al_sym("stur-q"), int64_t{8}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        ),
+        sexp(sexp(al_sym("ldur-d"), int64_t{8}, int64_t{29}, int64_t{-32}))
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-call-v15-qk-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q2_dump(
+        "xfn_vq_nc15",
+        sexp(
+          sexp(al_sym("stur-d"), int64_t{15}, int64_t{29}, int64_t{-32}),
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{15}, int64_t{5})
+        ),
+        sexp(
+          sexp(al_sym("stur-q"), int64_t{15}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        ),
+        sexp(sexp(al_sym("ldur-d"), int64_t{15}, int64_t{29}, int64_t{-32}))
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-fmovxd-fmovdx-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n10",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("fmov-xd"), int64_t{6}, int64_t{0}),
+          sexp(al_sym("fmov-dx"), int64_t{1}, int64_t{6}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-sturd-ldurd-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n11",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("stur-d"), int64_t{0}, int64_t{29}, int64_t{-40}),
+          sexp(al_sym("ldur-d"), int64_t{1}, int64_t{29}, int64_t{-40}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-stpd-lane2-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n12",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("stp-d-off"), int64_t{0}, int64_t{0}, int64_t{29}, int64_t{-6}),
+          sexp(al_sym("ldp-d-off"), int64_t{1}, int64_t{2}, int64_t{29}, int64_t{-6}),
+          sexp(al_sym("stur-q"), int64_t{2}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-stpd-lane1-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n13",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("stp-d-off"), int64_t{0}, int64_t{0}, int64_t{29}, int64_t{-6}),
+          sexp(al_sym("ldp-d-off"), int64_t{1}, int64_t{2}, int64_t{29}, int64_t{-6}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-tc-strd-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n14",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("str-d"), int64_t{0}, int64_t{28}, int64_t{520}),
+          sexp(al_sym("ldr-d"), int64_t{1}, int64_t{28}, int64_t{520}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-tc-stpd-lane1-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n15",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("add-i"), int64_t{9}, int64_t{28}, int64_t{512}),
+          sexp(al_sym("stp-d-off"), int64_t{0}, int64_t{0}, int64_t{9}, int64_t{1}),
+          sexp(al_sym("ldp-d-off"), int64_t{1}, int64_t{2}, int64_t{9}, int64_t{1}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+    al_list(
+      "a64-csp-neg-vdup-d2-tc-stpd-lane2-sturq-hi64-tag1",
+      nullptr,
+      xav_a64_csp_neon_q_dump(
+        "xfn_vq_n16",
+        sexp(
+          sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("v-dup-gpr"), al_sym("d2"), int64_t{0}, int64_t{5}),
+          sexp(al_sym("add-i"), int64_t{9}, int64_t{28}, int64_t{512}),
+          sexp(al_sym("stp-d-off"), int64_t{0}, int64_t{0}, int64_t{9}, int64_t{1}),
+          sexp(al_sym("ldp-d-off"), int64_t{2}, int64_t{1}, int64_t{9}, int64_t{1}),
+          sexp(al_sym("stur-q"), int64_t{1}, int64_t{29}, int64_t{-64}),
+          sexp(al_sym("ldur-x"), int64_t{4}, int64_t{29}, int64_t{-56}),
+          sexp(al_sym("add-i"), int64_t{4}, int64_t{4}, int64_t{1})
+        )
+      ),
+      "stores a word of unproven type"
+    ),
+  };
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_csp_cases() {
-  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), al_append(xav_a64_csp_neg_str_eq_cases(), al_append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())))))))))))))));
+  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_gc_r14_cases(), al_append(xav_a64_neg_gc_r14_cases_b(), al_append(xav_a64_neg_gc_csop_cases(), al_append(xav_a64_neg_r672_cases(), al_append(xav_a64_neg_gc_bm0_csel_cases(), al_append(xav_a64_neg_r703_cases(), al_append(xav_a64_neg_l2_cases(), al_append(xav_a64_csp_neg_r1074_cases(), al_append(xav_a64_csp_neg_tag0_cases(), al_append(xav_a64_csp_neg_movw_cases(), al_append(xav_a64_csp_neg_str_eq_cases(), al_append(xav_a64_csp_neg_vdup_q_cases(), al_append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases()))))))))))))))));
 }
 
 /// `xs` without its first `k` elements.

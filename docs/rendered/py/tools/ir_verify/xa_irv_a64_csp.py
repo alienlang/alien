@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -578,7 +578,7 @@ def xav_a64_csp_fspan(ins: list[Any], xb: Any) -> Any:
     else:
         return cons(al_wrap((adj + head(tail(sp)))), al_wrap((adj + tail(tail(sp)))))
 
-# True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7.
+# True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 # local
 def xav_a64_csp_vnil_p(v: list[Any], p: int, j: int, r: Any) -> bool:
     if (j <= p):
@@ -587,7 +587,10 @@ def xav_a64_csp_vnil_p(v: list[Any], p: int, j: int, r: Any) -> bool:
         ins = al_at(v, j)
         return (
             al_eq(head(ins), sym("v-dup-gpr")) and
-            al_bool(al_num_eq(xav_a64_csp_const(v, al_wrap((p + 1)), j, xav_i3(ins), -1), 7))
+            (
+                al_eq(xav_i1(ins), sym("d2")) and
+                al_bool(al_num_eq(xav_a64_csp_const(v, al_wrap((p + 1)), j, xav_i3(ins), -1), 7))
+            )
         )
     else:
         return xav_a64_csp_vnil_p(v, p, al_wrap((j - 1)), r)
@@ -635,7 +638,7 @@ def xav_a64_csp_pro_p(v: list[Any], p: int, i: int, xb: Any) -> bool:
     elif al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movk")):
         return (al_equal(xav_i1(ins), 16) or al_equal(xav_i1(ins), 17))
     elif al_equal(__xar_case_k, sym("v-dup-gpr")):
-        return (al_equal(xav_i3(ins), 16) or al_equal(xav_i3(ins), 17))
+        return (al_eq(xav_i1(ins), sym("d2")) and (al_equal(xav_i3(ins), 16) or al_equal(xav_i3(ins), 17)))
     elif al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("str-x")):
         return (xav_a64_csp_pro_src_ok(v, p, i, xav_i1(ins), w0) if pairp(fs) else None)
     elif al_equal(__xar_case_k, sym("stp-off")):
@@ -2409,6 +2412,13 @@ def xav_a64_csp_fm_del(m: dict[Any, Any], k: int, hi: int) -> dict[Any, Any]:
     else:
         return xav_a64_csp_fm_del((map_del(m, k) if (k in m) else m), al_wrap((k + 1)), hi)
 
+# Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`.
+def xav_a64_csp_ftok(x):
+    if (pairp(x) and al_eq(head(x), sym("qk"))):
+        return cons(sym("k"), tail(x))
+    else:
+        return x
+
 # State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
 # and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
 # local
@@ -2418,12 +2428,12 @@ def xav_a64_csp_step_store(st: list[Any], ins: list[Any], j: int, o: int, cx: li
     hi = al_wrap((o + tail(tail(sp))))
     op = head(ins)
     fr = cons(sym("i"), al_wrap((al_wrap((j * 64)) + 62)))
-    ws = (lambda __xar_k: ([cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), None))] if al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-x")) else ([cons(lo, al_at(st, al_wrap((32 + xav_i1(ins)))))] if al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("str-d")) else ([
+    ws = (lambda __xar_k: ([cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), None))] if al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-x")) else ([cons(lo, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins))))))] if al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("str-d")) else ([
         cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), None)),
         cons(al_wrap((lo + 8)), xav_a64_csp_gtok(st, xav_i2(ins), None))
     ] if al_equal(__xar_k, sym("stp-off")) else ([
-        cons(lo, al_at(st, al_wrap((32 + xav_i1(ins))))),
-        cons(al_wrap((lo + 8)), al_at(st, al_wrap((32 + xav_i2(ins)))))
+        cons(lo, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins)))))),
+        cons(al_wrap((lo + 8)), xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
     ] if al_equal(__xar_k, sym("stp-d-off")) else ((
         lambda q:
             [cons(lo, q), cons(al_wrap((lo + 8)), q)]
@@ -2446,13 +2456,24 @@ def xav_a64_csp_fresh_words(lo: int, hi: int, fr) -> list[Any]:
     else:
         return None
 
+# Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
+# local
+def xav_a64_csp_q_narrow(st: list[Any], r: int, e: int) -> list[Any]:
+    if (r >= e):
+        return st
+    else:
+        x = al_at(st, r)
+        nx = xav_a64_csp_ftok(x)
+        return xav_a64_csp_q_narrow((st if al_eq(nx, x) else map_put(st, r, nx)), al_wrap((r + 1)), e)
+
 # State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
-# register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
-# root registers and the GC footprint (`nn` slots) turns stale.
+# register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+# at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
 # local
 def xav_a64_csp_step_call(st: list[Any], j: int, g: int, f: int, sp_p: bool, vt: Any, nn: int, raw: dict[Any, Any]) -> list[Any]:
     s1 = xav_a64_csp_clob_range(st, 0, 19, g, j)
-    s2a = map_put(xav_a64_csp_clob_range(xav_a64_csp_clob_range(s1, 32, 40, al_wrap((32 + f)), j), 48, 64, 0, j), 30, sym("clob"))
+    s2c = xav_a64_csp_clob_range(xav_a64_csp_clob_range(s1, 32, 40, al_wrap((32 + f)), j), 48, 64, 0, j)
+    s2a = map_put(xav_a64_csp_q_narrow(s2c, 40, 48), 30, sym("clob"))
     td = (sym("stale") if (al_truthy(sp_p) and mapp(vt)) else sym("clob"))
     s2 = map_put(s2a, 64, map_put(al_map_fold((lambda m, k, t1: map_put(m, k, (td if (k >= 1000000) else t1))), {}, al_at(s2a, 64)), 1000000, td))
     if (al_truthy(sp_p) and mapp(vt)):
@@ -2779,16 +2800,20 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
             return s1
     elif al_equal(__xar_case_k, sym("movk")):
         return xav_a64_csp_gset(st, d, xav_a64_csp_movk_tok(xav_a64_csp_gtok(st, d, None), xav_i2(ins), xav_i3(ins), cx, fr))
-    elif al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("v-mov")):
+    elif al_equal(__xar_case_k, sym("v-mov")):
         return map_put(st, al_wrap((32 + d)), al_at(st, al_wrap((32 + xav_i2(ins)))))
+    elif al_equal(__xar_case_k, sym("fmov-dd")):
+        return map_put(st, al_wrap((32 + d)), xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
     elif al_equal(__xar_case_k, sym("fmov-xd")):
-        return xav_a64_csp_gset(st, d, al_at(st, al_wrap((32 + xav_i2(ins)))))
+        return xav_a64_csp_gset(st, d, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
     elif al_equal(__xar_case_k, sym("fmov-dx")):
         return map_put(st, al_wrap((32 + d)), xav_a64_csp_gtok(st, xav_i2(ins), None))
     elif al_equal(__xar_case_k, sym("v-dup-gpr")):
         return map_put(st, al_wrap((32 + xav_i2(ins))), (
             lambda c:
-                (c if (pairp(c) and al_eq(head(c), sym("k"))) else (sym("fpu") if al_truthy(xav_a64_csp_frame_tok_p(c)) else (sym("tcu") if al_truthy(xav_a64_csp_tc_tok_p(c)) else (cons(sym("dp"), tail(fr)) if al_truthy(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6))) else fr))))
+                (cons(sym("qk"), tail(c)) if (pairp(c) and
+                    al_eq(head(c), sym("k")) and
+                    (al_eq(xav_i1(ins), sym("d2")) or al_num_eq(tail(c), 0))) else (sym("fpu") if al_truthy(xav_a64_csp_frame_tok_p(c)) else (sym("tcu") if al_truthy(xav_a64_csp_tc_tok_p(c)) else (cons(sym("dp"), tail(fr)) if al_truthy(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6))) else fr))))
         )(xav_a64_csp_gtok(st, xav_i3(ins), None)))
     elif al_equal(__xar_case_k, sym("bl")) or al_equal(__xar_case_k, sym("blr")):
         ci = al_map_get_or(al_at(cx, 1), j, [8, 8, True])
@@ -2968,7 +2993,9 @@ def xav_a64_csp_copy_src(st: list[Any], ins: list[Any], sl: int) -> Any:
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, sym("mov-rr")):
         return xav_a64_csp_gtok(st, xav_i2(ins), True)
-    elif al_equal(__xar_case_k, sym("fmov-xd")) or al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("v-mov")):
+    elif al_equal(__xar_case_k, sym("fmov-xd")) or al_equal(__xar_case_k, sym("fmov-dd")):
+        return xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins)))))
+    elif al_equal(__xar_case_k, sym("v-mov")):
         return al_at(st, al_wrap((32 + xav_i2(ins))))
     elif al_equal(__xar_case_k, sym("fmov-dx")):
         return xav_a64_csp_gtok(st, xav_i2(ins), None)
