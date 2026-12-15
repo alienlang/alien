@@ -1220,6 +1220,15 @@
                    ((res/Err _) nil))))
     (and ok-rgb ok-rgba ok-rgba16 ok-oob ok-16 ok-16a)))
 
+;; Verifies png-decode-pixels-u8 handles non-direct scanlines exceeding the 64 MiB string cap via 32 KiB pages.
+(def- test-png-decode-u8-over-64m () -> bool
+  (let* ((w 8192)
+         (h 8192)
+         (raw-len (fx* h (fx+ 1 w)))
+         (raw (u8-vec-set (u8-vec-make raw-len 0) 0 99))
+         (sp (pf/make-pngspec w h 8 3 0 3 8 'rgb (u8-vec-make 768 0) 256 nil (u8-vec-make 0 0) -1 -1 -1)))
+    (err-eq? (pf/png-decode-pixels-u8 sp raw raw-len) "png: invalid scanline filter type")))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1241,4 +1250,5 @@
     ((not (test-png-tiny-idat-bomb)) "FAIL: test-png-tiny-idat-bomb")
     ((not (test-png-pal8-and-dyn-prealloc-bombs)) "FAIL: test-png-pal8-and-dyn-prealloc-bombs")
     ((not (test-streaming-pal8-and-16bit)) "FAIL: test-streaming-pal8-and-16bit")
+    ((not (test-png-decode-u8-over-64m)) "FAIL: test-png-decode-u8-over-64m")
     (t "ALL_TESTS_PASSED")))
