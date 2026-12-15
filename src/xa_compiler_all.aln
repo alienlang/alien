@@ -123257,7 +123257,7 @@
 ;; Checked R5 VP8L whole-image zero-copy pixel-stream decoder entrypoint (flt=17):
 ;; dst=pix_u8 (!u8-vec, pixels|cc|80B state at doff), raw=s (str), roff=send, prev=all_vtabs (u8-vec), poff=vtabs_off.
 (def- xa-air-rt-w1r5-vp8l-dec-ext-routine ()
-  '(routine "rt_w1r5_vp8l_dec_ext"
+  `(routine "rt_w1r5_vp8l_dec_ext"
      ((flt_v val) (bpp_v val) (dst val) (doff_v val) (raw val) (roff_v val)
       (prev val) (poff_v val) (rb_v val) (affine i64)) -> (val)
      (let ((dw i64 (val->i64 dst)) (rw i64 (val->i64 raw)) (pw i64 (val->i64 prev)))
@@ -123314,7 +123314,7 @@
            (impl
              (wasm32 (progn))
              (windows (progn))
-             (aarch64 (progn))
+             (aarch64 (if (!= (and (call "rt_w1f_media_hw_flags") 4) 0) ,(xa-r5a-vp8l-port-body)))
              (portable
                (let ((fl i64 (call "rt_w1f_media_hw_flags")))
                  (if (!= (and fl 12) 0)
@@ -303430,54 +303430,33 @@ RI U2 ^ !RI0 xA8w
 
 ;; Emit inline NEON 16x16 RGB24 -> 384B L1 stack [sp+640..1023] (Y[256]|Cb[64]|Cr[64]) for flt 15 mode=11.
 (def- xa-r5a-jenc-rgb16 (acc)
-  (->> acc
-    (xa-r5a-hoist-rgb-ycc)
-    (cons '(add-r-lsl 6 26 26 1)) (cons '(add-r-lsl 6 20 6 4))
-    (cons '(ldr-x 8 31 1032)) (cons '(add-i 9 31 640)) (cons '(add-i 10 31 896)) (cons '(add-i 11 31 960))
-    (cons '(movz 12 8 0))
-    (cons '(lbl ".Lr5a_r16lp"))
-    (cons '(raw-u32 1279279296))
-    (xa-r5a-ycc-row8 nil 16) (xa-r5a-ycc-row8 t 16)
-    (cons '(str-q 6 9 0)) (cons '(str-q 7 31 0))
-    (cons '(add-r 6 6 8)) (cons '(raw-u32 1279279296))
-    (xa-r5a-ycc-row8 nil 48) (xa-r5a-ycc-row8 t 48)
-    (cons '(str-q 6 9 16)) (cons '(str-q 7 31 32))
-    (cons '(add-r 6 6 8)) (cons '(add-i 9 9 32))
-    (cons '(movz 13 0 0))
-    (cons '(lbl ".Lr5a_r16c"))
-    (cons '(add-i 14 31 0)) (cons '(add-r-lsl 14 14 13 1))
-    (cons '(ldr-b 0 14 0)) (cons '(ldr-b 1 14 1)) (cons '(add-r 0 0 1))
+  (->> acc (xa-r5a-hoist-rgb-ycc)
+    (cons '(add-r-lsl 6 26 26 1)) (cons '(add-r-lsl 6 20 6 4)) (cons '(ldr-x 8 31 1032))
+    (cons '(add-i 9 31 640)) (cons '(add-i 10 31 896)) (cons '(add-i 11 31 960)) (cons '(movz 12 8 0))
+    (cons '(lbl ".Lr5a_r16lp")) (cons '(raw-u32 1279279296)) (xa-r5a-ycc-row8 nil 16) (xa-r5a-ycc-row8 t 16)
+    (cons '(str-q 6 9 0)) (cons '(str-q 7 31 0)) (cons '(add-r 6 6 8)) (cons '(raw-u32 1279279296))
+    (xa-r5a-ycc-row8 nil 48) (xa-r5a-ycc-row8 t 48) (cons '(str-q 6 9 16)) (cons '(str-q 7 31 32))
+    (cons '(add-r 6 6 8)) (cons '(add-i 9 9 32)) (cons '(movz 13 0 0)) (cons '(lbl ".Lr5a_r16c"))
+    (cons '(add-i 14 31 0)) (cons '(add-r-lsl 14 14 13 1)) (cons '(ldr-b 0 14 0)) (cons '(ldr-b 1 14 1)) (cons '(add-r 0 0 1))
     (cons '(ldr-b 1 14 32)) (cons '(add-r 0 0 1)) (cons '(ldr-b 1 14 33)) (cons '(add-r 0 0 1))
-    (cons '(ubfm 1 13 0 0)) (cons '(add-i 1 1 1)) (cons '(add-r 0 0 1)) (cons '(ubfm 0 0 2 63))
-    (cons '(str-rb 0 10 13 0))
-    (cons '(ldr-b 0 14 16)) (cons '(ldr-b 1 14 17)) (cons '(add-r 0 0 1))
-    (cons '(ldr-b 1 14 48)) (cons '(add-r 0 0 1)) (cons '(ldr-b 1 14 49)) (cons '(add-r 0 0 1))
-    (cons '(ubfm 1 13 0 0)) (cons '(add-i 1 1 1)) (cons '(add-r 0 0 1)) (cons '(ubfm 0 0 2 63))
-    (cons '(str-rb 0 11 13 0))
-    (cons '(add-i 13 13 1)) (cons '(cmp-i 13 8)) (cons '(bcond "lo" ".Lr5a_r16c"))
-    (cons '(add-i 10 10 8)) (cons '(add-i 11 11 8))
-    (cons '(sub-i 12 12 1)) (cons '(cbnz 12 ".Lr5a_r16lp"))
-    (cons '(b ".Lr5a_je_nrgb"))))
+    (cons '(ubfm 1 13 0 0)) (cons '(add-i 1 1 1)) (cons '(add-r 0 0 1)) (cons '(ubfm 0 0 2 63)) (cons '(str-rb 0 10 13 0))
+    (cons '(ldr-b 0 14 16)) (cons '(ldr-b 1 14 17)) (cons '(add-r 0 0 1)) (cons '(ldr-b 1 14 48)) (cons '(add-r 0 0 1))
+    (cons '(ldr-b 1 14 49)) (cons '(add-r 0 0 1)) (cons '(ubfm 1 13 0 0)) (cons '(add-i 1 1 1)) (cons '(add-r 0 0 1))
+    (cons '(ubfm 0 0 2 63)) (cons '(str-rb 0 11 13 0)) (cons '(add-i 13 13 1)) (cons '(cmp-i 13 8)) (cons '(bcond "lo" ".Lr5a_r16c"))
+    (cons '(add-i 10 10 8)) (cons '(add-i 11 11 8)) (cons '(sub-i 12 12 1)) (cons '(cbnz 12 ".Lr5a_r16lp")) (cons '(b ".Lr5a_je_nrgb"))))
 
 ;; Emit inline NEON 8x8 RGB24 -> 192B L1 stack [sp+640..831] (Y[64]|Cb[64]|Cr[64]) for flt 15 mode=13 (exact 24B/row ld3!).
 (def- xa-r5a-jenc-rgb8 (acc)
-  (->> acc
-    (cons '(lbl ".Lr5a_je_rgb8"))
-    (xa-r5a-hoist-rgb-ycc)
-    (cons '(add-r-lsl 6 26 26 1)) (cons '(add-r-lsl 6 20 6 3))
-    (cons '(ldr-x 8 31 1032)) (cons '(add-i 9 31 640)) (cons '(add-i 10 31 704)) (cons '(add-i 11 31 768))
-    (cons '(movz 12 8 0))
-    (cons '(lbl ".Lr5a_r8lp"))
-    ;; ld3 {v0.8b, v1.8b, v2.8b}, [x6] (0x0C4040C0 = 205537472): loads EXACTLY 24 bytes (8 RGB24 pixels)!
-    (cons '(raw-u32 205537472))
+  (->> acc (cons '(lbl ".Lr5a_je_rgb8")) (xa-r5a-hoist-rgb-ycc)
+    (cons '(add-r-lsl 6 26 26 1)) (cons '(add-r-lsl 6 20 6 3)) (cons '(ldr-x 8 31 1032))
+    (cons '(add-i 9 31 640)) (cons '(add-i 10 31 704)) (cons '(add-i 11 31 768)) (cons '(movz 12 8 0))
+    (cons '(lbl ".Lr5a_r8lp")) (cons '(raw-u32 205537472))
     (cons (xa-r4a-r2 789095424 3 0)) (cons (xa-r4a-r2 789095424 4 1)) (cons (xa-r4a-r2 789095424 5 2))
     (xa-r5a-ycc4-half nil) (xa-r5a-ycc4-half t)
-    (cons (xa-r4a-r2 773924864 6 28)) (cons '(str-d 6 9 0))
-    (cons (xa-r4a-r2 773924864 7 29)) (cons '(str-d 7 10 0))
-    (cons (xa-r4a-r2 773924864 3 30)) (cons '(str-d 3 11 0))
-    (cons '(add-r 6 6 8)) (cons '(add-i 9 9 8)) (cons '(add-i 10 10 8)) (cons '(add-i 11 11 8))
-    (cons '(sub-i 12 12 1)) (cons '(cbnz 12 ".Lr5a_r8lp"))
-    (cons '(b ".Lr5a_je_nrgb"))))
+    (cons (xa-r4a-r2 773924864 6 28)) (cons '(str-d 6 9 0)) (cons (xa-r4a-r2 773924864 7 29)) (cons '(str-d 7 10 0))
+    (cons (xa-r4a-r2 773924864 3 30)) (cons '(str-d 3 11 0)) (cons '(add-r 6 6 8))
+    (cons '(add-i 9 9 8)) (cons '(add-i 10 10 8)) (cons '(add-i 11 11 8)) (cons '(sub-i 12 12 1))
+    (cons '(cbnz 12 ".Lr5a_r8lp")) (cons '(b ".Lr5a_je_nrgb"))))
 
 ;; Emit AArch64 NEON `flt 15 mode=0/1/11/12/13` fused JPEG fast encoder (Gray8, Y420, RGB24->Y420, Y444, RGB24->Y444).
 (def- xa-r5a-jenc-row-onto (acc)
@@ -303574,55 +303553,32 @@ RI U2 ^ !RI0 xA8w
 
 ;; Top-level AArch64 NEON color leaf (`rt_r5_color_hw`: flt 9/10/11 row & strip color kernels).
 (def- xa-r5a-color-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
-      (xa-r5a-color-row-onto)
-      (xa-r5a-color-rgb420-onto)
-      (xa-r5a-color-onto)
-      (cons '(lbl ".Lr5a_col_z")) (cons '(movz 0 0 0))
-      (cons '(lbl ".Lr5a_col_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
+  (reverse (->> (list (list 'lbl lbl)) (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
+             (xa-r5a-color-row-onto) (xa-r5a-color-rgb420-onto) (xa-r5a-color-onto)
+             (cons '(lbl ".Lr5a_col_z")) (cons '(movz 0 0 0)) (cons '(lbl ".Lr5a_col_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
 ;; Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
-;; Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
 (def- xa-r5a-jprog-idct-onto (acc)
-  (let* ((a0 (->> acc
-               (cons '(lbl ".Lr5a_jprog_idct"))
-               (cons '(sub-i 31 31 640))
+  (let* ((a0 (->> acc (cons '(lbl ".Lr5a_jprog_idct")) (cons '(sub-i 31 31 640))
                (cons '(str-x 19 31 512)) (cons '(str-x 20 31 520)) (cons '(str-x 21 31 528))
                (cons '(str-x 22 31 536)) (cons '(str-x 23 31 544)) (cons '(str-x 24 31 552))
                (cons '(str-x 25 31 560)) (cons '(str-x 26 31 568)) (cons '(str-x 27 31 576))
-               (cons '(mov-rr 19 1)) (cons '(mov-rr 20 2)) (cons '(mov-rr 21 3))
-               (cons '(mov-rr 22 15)) (cons '(mov-rr 23 4)) (cons '(ubfm 24 15 61 60))
-               (cons '(movz 25 0 0))
-               (cons '(lbl ".Lr5a_jpi_by")) (cons '(cmp-r 25 23)) (cons '(bcond "hs" ".Lr5a_jpi_dn"))
-               (cons '(movz 26 0 0))
+               (cons '(mov-rr 19 1)) (cons '(mov-rr 20 2)) (cons '(mov-rr 21 3)) (cons '(mov-rr 22 15))
+               (cons '(mov-rr 23 4)) (cons '(ubfm 24 15 61 60)) (cons '(movz 25 0 0))
+               (cons '(lbl ".Lr5a_jpi_by")) (cons '(cmp-r 25 23)) (cons '(bcond "hs" ".Lr5a_jpi_dn")) (cons '(movz 26 0 0))
                (cons '(lbl ".Lr5a_jpi_bx")) (cons '(cmp-r 26 22)) (cons '(bcond "hs" ".Lr5a_jpi_byn"))
-               ;; x6 = src_blk = rp + ((by*bw + bx) << 7); x27 = dst_blk = dp + (by<<3)*stride + (bx<<3).
                (cons '(mul 6 25 22)) (cons '(add-r 6 6 26)) (cons '(add-r-lsl 6 20 6 7))
                (cons '(ubfm 0 25 61 60)) (cons '(mul 27 0 24)) (cons '(add-r-lsl 27 27 26 3)) (cons '(add-r 27 27 19))
-               ;; Fast 16-word u64 DC-only check across [x6+0..127].
-               (cons '(ldr-x 0 6 0)) (cons '(ubfm 0 0 16 63)) (cons '(movz 7 8 0))
-               (cons '(lbl ".Lr5a_jpi_dck"))
-               (cons '(add-r 1 6 7)) (cons '(ldr-x 1 1 0)) (cons '(orr-r 0 0 1))
-               (cons '(add-i 7 7 8)) (cons '(cmp-i 7 128)) (cons '(bcond "lo" ".Lr5a_jpi_dck"))
-               (cons '(cbnz 0 ".Lr5a_jpi_fl"))
-               ;; DC-only fast path: v = clamp255(128 + ((s16(src[0])*s16(q[0]) + 4) >> 3)), fill 8x8 via str-d!
-               (cons '(ldr-h 0 6 0)) (cons '(sbfm 0 0 0 15))
-               (cons '(ldr-h 1 21 0)) (cons '(sbfm 1 1 0 15))
+               (cons '(ldr-x 0 6 0)) (cons '(ubfm 0 0 16 63)) (cons '(movz 7 8 0)) (cons '(lbl ".Lr5a_jpi_dck"))
+               (cons '(add-r 1 6 7)) (cons '(ldr-x 1 1 0)) (cons '(orr-r 0 0 1)) (cons '(add-i 7 7 8))
+               (cons '(cmp-i 7 128)) (cons '(bcond "lo" ".Lr5a_jpi_dck")) (cons '(cbnz 0 ".Lr5a_jpi_fl"))
+               (cons '(ldr-h 0 6 0)) (cons '(sbfm 0 0 0 15)) (cons '(ldr-h 1 21 0)) (cons '(sbfm 1 1 0 15))
                (cons '(mul 0 0 1)) (cons '(add-i 0 0 4)) (cons '(sbfm 0 0 3 63)) (cons '(add-i 0 0 128))
                (cons '(cmp-i 0 0)) (cons '(bcond "ge" ".Lr5a_jpi_dc1")) (cons '(movz 0 0 0)) (cons '(lbl ".Lr5a_jpi_dc1"))
                (cons '(cmp-i 0 255)) (cons '(bcond "le" ".Lr5a_jpi_dc2")) (cons '(movz 0 255 0)) (cons '(lbl ".Lr5a_jpi_dc2"))
-               ;; dup v0.16b, w0 (0x4E010C00 = 1308691456).
-               (cons (xa-r4a-r2 1308691456 0 0))
-               (cons '(mov-rr 1 27)) (cons '(movz 2 8 0))
-               (cons '(lbl ".Lr5a_jpi_dcl"))
-               (cons '(str-d 0 1 0)) (cons '(add-r 1 1 24)) (cons '(sub-i 2 2 1)) (cons '(cbnz 2 ".Lr5a_jpi_dcl"))
-               (cons '(b ".Lr5a_jpi_bxn"))
-               ;; Full block: dequant + zigzag scatter k=0..63 into [sp+0..255] (s32[64]), then pure NEON 8x8 IDCT!
-               (cons '(lbl ".Lr5a_jpi_fl"))
-               (cons '(movz 7 0 0)) (cons '(add-i 8 21 128))
-               (cons '(lbl ".Lr5a_jpi_sc"))
+               (cons (xa-r4a-r2 1308691456 0 0)) (cons '(mov-rr 1 27)) (cons '(movz 2 8 0)) (cons '(lbl ".Lr5a_jpi_dcl"))
+               (cons '(str-d 0 1 0)) (cons '(add-r 1 1 24)) (cons '(sub-i 2 2 1)) (cons '(cbnz 2 ".Lr5a_jpi_dcl")) (cons '(b ".Lr5a_jpi_bxn"))
+               (cons '(lbl ".Lr5a_jpi_fl")) (cons '(movz 7 0 0)) (cons '(add-i 8 21 128)) (cons '(lbl ".Lr5a_jpi_sc"))
                (cons '(add-r-lsl 9 6 7 1)) (cons '(ldr-h 0 9 0)) (cons '(sbfm 0 0 0 15))
                (cons '(add-r-lsl 10 21 7 1)) (cons '(ldr-h 1 10 0)) (cons '(sbfm 1 1 0 15))
                (cons '(mul 0 0 1)) (cons '(add-r 11 8 7)) (cons '(ldr-b 2 11 0))
@@ -303631,14 +303587,9 @@ RI U2 ^ !RI0 xA8w
          (a1 (xa-r5a-idct-pass-onto a0 ".Lr5a_jpip1" 0 0 1024 11))
          (a2 (xa-r5a-trn-quad (xa-r5a-trn-quad (xa-r5a-trn-quad (xa-r5a-trn-quad a1 0 256) 16 384) 128 272) 144 400))
          (a3 (xa-r5a-idct-pass-onto a2 ".Lr5a_jpip2" 256 0 131072 18)))
-    (->> (xa-r5a-idct-st8-half
-           (xa-r5a-idct-st8-half
-             (->> a3 (xa-r5a-dup-s4 27 128) (cons '(mov-rr 0 27)) (cons '(mov-rr 1 24)))
-             0)
-           16)
+    (->> (xa-r5a-idct-st8-half (xa-r5a-idct-st8-half (->> a3 (xa-r5a-dup-s4 27 128) (cons '(mov-rr 0 27)) (cons '(mov-rr 1 24))) 0) 16)
       (cons '(lbl ".Lr5a_jpi_bxn")) (cons '(add-i 26 26 1)) (cons '(b ".Lr5a_jpi_bx"))
-      (cons '(lbl ".Lr5a_jpi_byn")) (cons '(add-i 25 25 1)) (cons '(b ".Lr5a_jpi_by"))
-      (cons '(lbl ".Lr5a_jpi_dn"))
+      (cons '(lbl ".Lr5a_jpi_byn")) (cons '(add-i 25 25 1)) (cons '(b ".Lr5a_jpi_by")) (cons '(lbl ".Lr5a_jpi_dn"))
       (cons '(ldr-x 19 31 512)) (cons '(ldr-x 20 31 520)) (cons '(ldr-x 21 31 528))
       (cons '(ldr-x 22 31 536)) (cons '(ldr-x 23 31 544)) (cons '(ldr-x 24 31 552))
       (cons '(ldr-x 25 31 560)) (cons '(ldr-x 26 31 568)) (cons '(ldr-x 27 31 576))
@@ -303646,29 +303597,18 @@ RI U2 ^ !RI0 xA8w
 
 ;; Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6 & flt 19 bpp=8 8x8 prog IDCT).
 (def- xa-r5a-jdec-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
-      (cons '(cmp-i 5 8)) (cons '(bcond "eq" ".Lr5a_jprog_idct"))
-      (cons '(cmp-i 5 2)) (cons '(bcond "ne" ".Lr5a_jd_z"))
-      (xa-r5a-jdec-row-onto)
-      (xa-r5a-jprog-idct-onto)
-      (cons '(lbl ".Lr5a_jd_z")) (cons '(movz 0 0 0))
-      (cons '(lbl ".Lr5a_jd_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
+  (reverse (->> (list (list 'lbl lbl)) (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
+             (cons '(cmp-i 5 8)) (cons '(bcond "eq" ".Lr5a_jprog_idct")) (cons '(cmp-i 5 2)) (cons '(bcond "ne" ".Lr5a_jd_z"))
+             (xa-r5a-jdec-row-onto) (xa-r5a-jprog-idct-onto)
+             (cons '(lbl ".Lr5a_jd_z")) (cons '(movz 0 0 0)) (cons '(lbl ".Lr5a_jd_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
 ;; Top-level AArch64 NEON fused JPEG encoder leaf (`rt_r5_jenc_hw`: flt 15 modes 0/1/11/12/13).
 (def- xa-r5a-jenc-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
-      (cons '(cmp-i 5 0)) (cons '(bcond "eq" ".Lr5a_jenc_row"))
-      (cons '(cmp-i 5 1)) (cons '(bcond "eq" ".Lr5a_jenc_row"))
-      (cons '(cmp-i 5 12)) (cons '(bcond "eq" ".Lr5a_jenc_row"))
-      (cons '(cmp-i 5 13)) (cons '(bcond "eq" ".Lr5a_jenc_row"))
-      (cons '(cmp-i 5 11)) (cons '(bcond "ne" ".Lr5a_je_z"))
-      (xa-r5a-jenc-row-onto)
-      (cons '(lbl ".Lr5a_je_z")) (cons '(movz 0 0 0))
-      (cons '(lbl ".Lr5a_je_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
+  (reverse (->> (list (list 'lbl lbl)) (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
+             (cons '(cmp-i 5 0)) (cons '(bcond "eq" ".Lr5a_jenc_row")) (cons '(cmp-i 5 1)) (cons '(bcond "eq" ".Lr5a_jenc_row"))
+             (cons '(cmp-i 5 12)) (cons '(bcond "eq" ".Lr5a_jenc_row")) (cons '(cmp-i 5 13)) (cons '(bcond "eq" ".Lr5a_jenc_row"))
+             (cons '(cmp-i 5 11)) (cons '(bcond "ne" ".Lr5a_je_z")) (xa-r5a-jenc-row-onto)
+             (cons '(lbl ".Lr5a_je_z")) (cons '(movz 0 0 0)) (cons '(lbl ".Lr5a_je_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
 ;; Dispatch R5 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R5 leaf).
 (def xa-a64-r5-media-leaf-ir (fname lbl)
@@ -303684,6 +303624,123 @@ RI U2 ^ !RI0 xA8w
     ((equal fname "rt_r5_fdct8x8_hw") (xa-r5a-fdct8x8-ir lbl))
     ((equal fname "rt_r5_vp8_lpf_hw") (xa-r5a-vp8-lpf-ir lbl))
     (t nil)))
+
+;; AArch64 VP8L pixel-stream decoder (`xa-r5a-vp8l-port-body`, inlined into `rt_w1r5_vp8l_dec_ext`).
+;; Reloads >= 57 valid LSB-first bits of the VP8L stream at bit position q into bw.
+(def- xa-r5a-vp8l-reload () '(set! bw (shr (load i64 (i64->ptr rp) (shr q 3)) (and q 7))))
+
+;; Looks up the 10-bit primary entry at table offset off into e, resolving a len==15 secondary link; e=0 on miss.
+(def- xa-r5a-vp8l-look (off is-b)
+  `(progn (set! e (zext i64 (load i32 (i64->ptr vt) (+ ,off (shl (and bw 1023) 2)))))
+     (if (== (and ,(if is-b '(shr e 8) 'e) 15) 15)
+       (let* ((sb i64 ,(if is-b '(and e 7) '(and (shr e 4) 7)))
+              (ix i64 (+ (and (shr e ,(if is-b 12 8)) 65535) (and (shr bw 10) (- (shl 1 sb) 1)))))
+         (if (or (< sb 1) (> sb 5) (u>= ix sec_len)) (set! e 0) (set! e (zext i64 (load i32 (i64->ptr secp) (shl ix 2)))))))))
+
+;; Consumes the low `ln` bits of bw (advancing q by ln).
+(def- xa-r5a-vp8l-eat (ln) `(let ((k i64 ,ln)) (set! q (+ q k)) (set! bw (shr bw k))))
+
+;; Reads RFC 9649 prefix symbol `code` (0..39) extra bits into v (unsigned < 4 guard; reloads bw at q first when rl).
+(def- xa-r5a-vp8l-prefix (code v rl)
+  `(if (u< ,code 4) (set! ,v (+ ,code 1))
+     (let ((eb i64 (shr (- ,code 2) 1))) ,(if rl (xa-r5a-vp8l-reload) '(progn))
+       (set! ,v (+ (+ (shl (+ 2 (and ,code 1)) eb) (and bw (- (shl 1 eb) 1))) 1)) ,(xa-r5a-vp8l-eat 'eb))))
+
+;; Stores literal ARGB px at pixel i, updates the color cache, and commits p=q, i+=1.
+(def- xa-r5a-vp8l-emit ()
+  '(progn (store i32 (i64->ptr dp) (shl i 2) (trunc i32 px))
+     (if (> cb 0) (store i32 (i64->ptr ccp) (shl (shr (and (* px 506832829) 4294967295) ccsh) 2) (trunc i32 px)))
+     (set! i (+ i 1)) (set! p q)))
+
+;; Copies ml pixels from distance dist (with color-cache inserts), or sets status -10 on invalid back-reference.
+(def- xa-r5a-vp8l-lz77 ()
+  '(if (or (u> dist i) (u> ml (- n i))) (set! st -10)
+     (let ((k i64 0))
+       (while (< k ml)
+         (set! px (zext i64 (load i32 (i64->ptr dp) (shl (- (+ i k) dist) 2))))
+         (store i32 (i64->ptr dp) (shl (+ i k) 2) (trunc i32 px))
+         (if (> cb 0) (store i32 (i64->ptr ccp) (shl (shr (and (* px 506832829) 4294967295) ccsh) 2) (trunc i32 px)))
+         (set! k (+ k 1)))
+       (set! i (+ i ml)) (set! p q))))
+
+;; Handles G symbol sym >= 256 (bw past G code): color-cache hit (sym >= 280) or LZ77 back-reference.
+(def- xa-r5a-vp8l-copy ()
+  `(if (u>= sym 280)
+     (if (u>= (- sym 280) cc_sz) (set! st 2) (progn (set! px (zext i64 (load i32 (i64->ptr ccp) (shl (- sym 280) 2)))) ,(xa-r5a-vp8l-emit)))
+     (let ((lc i64 (- sym 256)) (ml i64 0) (dc i64 0) (dv i64 0) (dist i64 0))
+       ,(xa-r5a-vp8l-prefix 'lc 'ml nil) ,(xa-r5a-vp8l-look 16384 nil)
+       (if (== e 0) (set! st 2)
+         (progn (set! dc (and (shr e 4) 63)) ,(xa-r5a-vp8l-eat '(and e 15))
+           (if (u>= dc 40) (set! st 2)
+             (progn ,(xa-r5a-vp8l-prefix 'dc 'dv t)
+               (if (> dv 120) (set! dist (- dv 120))
+                 (let ((b i64 (zext i64 (load i8 (i64->ptr pp) (- dv 1)))))
+                   (set! dist (+ (* (shr b 4) w) (- 8 (and b 15)))) (if (< dist 1) (set! dist 1))))
+               ,(xa-r5a-vp8l-lz77))))))))
+
+;; Decodes R (+4096), B (+8192) and A (+12288, after one reload) following literal green g and emits the pixel.
+(def- xa-r5a-vp8l-rba ()
+  `(progn ,(xa-r5a-vp8l-look 4096 nil)
+     (if (== e 0) (set! st 2)
+       (let ((r i64 (and (shr e 16) 255))) ,(xa-r5a-vp8l-eat '(and e 15)) ,(xa-r5a-vp8l-look 8192 t)
+         (if (== e 0) (set! st 2)
+           (let ((b i64 (and e 255))) (set! q (+ q (and (shr e 8) 15))) ,(xa-r5a-vp8l-reload) ,(xa-r5a-vp8l-look 12288 nil)
+             (if (== e 0) (set! st 2)
+               (progn (set! q (+ q (and e 15))) (set! px (or (and e 4278190080) (or (shl r 16) (or (shl g 8) b)))) ,(xa-r5a-vp8l-emit)))))))))
+
+;; Mode 1 (G-only + const RBA) and mode 2 (four 10-bit channel tables) pixel body.
+(def- xa-r5a-vp8l-m12 ()
+  `(progn ,(xa-r5a-vp8l-look 0 nil)
+     (if (== e 0) (set! st 2)
+       (progn (set! sym (and (shr e 4) 4095)) ,(xa-r5a-vp8l-eat '(and e 15))
+         (if (u>= sym 256) ,(xa-r5a-vp8l-copy)
+           (let ((g i64 sym)) (if (== mode 1) (progn (set! px (or cpx (shl g 8))) ,(xa-r5a-vp8l-emit)) ,(xa-r5a-vp8l-rba))))))))
+
+;; Mode 0 (fused G+R at +0, R at +4096, B + const alpha at +8192) pixel body (guards sym >= 256 & primary-only R fusion).
+(def- xa-r5a-vp8l-m0 ()
+  `(progn (set! e (zext i64 (load i32 (i64->ptr vt) (shl (and bw 1023) 2))))
+     (let ((g i64 -1) (r i64 -1) (sec i64 0))
+       (if (and (u< e 16777216) (== (and e 15) 15))
+         (let* ((sb i64 (and (shr e 4) 7)) (ix i64 (+ (and (shr e 8) 65535) (and (shr bw 10) (- (shl 1 sb) 1)))))
+           (set! sec 1) (if (or (< sb 1) (> sb 5) (u>= ix sec_len)) (set! e 0) (set! e (zext i64 (load i32 (i64->ptr secp) (shl ix 2)))))))
+       (if (== e 0) (set! st 2)
+         (if (!= (and e 2147483648) 0)
+           (progn (set! sym (and (shr e 4) 4095))
+             (if (u< sym 256) (set! st 2) (progn ,(xa-r5a-vp8l-eat '(and e 15)) ,(xa-r5a-vp8l-copy))))
+           (progn (set! g (and (shr e 8) 255)) (if (and (== sec 0) (u>= e 16777216)) (set! r (and (shr e 16) 255)))
+             ,(xa-r5a-vp8l-eat '(and e 15))
+             (if (< r 0) (progn ,(xa-r5a-vp8l-look 4096 nil)
+                           (if (== e 0) (set! st 2) (progn (set! r (and (shr e 16) 255)) ,(xa-r5a-vp8l-eat '(and e 15))))))
+             (if (>= r 0) (progn ,(xa-r5a-vp8l-look 8192 t)
+                            (if (== e 0) (set! st 2)
+                              (progn (set! q (+ q (and (shr e 8) 15)))
+                                (set! px (or (and e 4278190335) (or (shl r 16) (shl g 8)))) ,(xa-r5a-vp8l-emit)))))))))))
+
+;; Selects the prefix group and run end for pixel i, or sets st=1 at image end / st=2 on bad gid.
+(def- xa-r5a-vp8l-tile ()
+  '(if (u>= i n) (set! st 1)
+     (let* ((y i64 (udiv i w)) (x i64 (- i (* y w))) (gid i64 0))
+       (if (== sh 0) (set! tend n)
+         (let ((xe i64 (shl (+ (shr x sh) 1) sh)))
+           (set! gid (zext i64 (load i32 (i64->ptr pp) (+ moff (shl (+ (* (shr y sh) stride) (shr x sh)) 2)))))
+           (set! tend (+ (- i x) (if (u< xe w) xe w)))))
+       (if (u>= gid cnt) (set! st 2)
+         (progn (set! mode (zext i64 (load i32 (i64->ptr pp) (+ 128 (shl gid 3)))))
+           (set! cpx (zext i64 (load i32 (i64->ptr pp) (+ 132 (shl gid 3)))))
+           (set! vt (+ pp (+ vtabs_off (* gid 20480)))))))))
+
+;; Inlined AArch64 VP8L pixel-stream decoder body for `rt_w1r5_vp8l_dec_ext` (zero dead x86-64 template stub).
+(def xa-r5a-vp8l-port-body ()
+  `(let* ((stp i64 (+ dp st_off)) (p i64 p0) (i i64 i0) (n i64 n0) (cb i64 cb0) (w i64 w0) (sh i64 sh0) (stride i64 str0)
+          (sec_len i64 (shr (- plen (+ vtabs_off (* cnt 20480))) 2)) (secp i64 (+ pp (+ vtabs_off (* cnt 20480))))
+          (ccp i64 (+ dp (shl n 2))) (ccsh i64 (- 32 cb)) (safe i64 (shl (- send 16) 3))
+          (st i64 0) (tend i64 0) (mode i64 0) (cpx i64 0) (vt i64 0) (q i64 0) (bw i64 0) (e i64 0) (sym i64 0) (px i64 0))
+     (while (== st 0)
+       (if (u>= i tend) ,(xa-r5a-vp8l-tile)
+         (if (u> p safe) (set! st 1) (progn (set! q p) ,(xa-r5a-vp8l-reload) (if (== mode 0) ,(xa-r5a-vp8l-m0) ,(xa-r5a-vp8l-m12))))))
+     (let ((y i64 (udiv i w)))
+       (store i64 (i64->ptr stp) 0 p) (store i64 (i64->ptr stp) 8 i) (store i64 (i64->ptr stp) 16 (- i (* y w)))
+       (store i64 (i64->ptr stp) 24 y) (store i64 (i64->ptr stp) 72 st))))
 
 ;;; src/xa_be_a64_tramp.aln -- AArch64 AIR-L Backend Kit: C-ABI / Darwin / Linux Lifecycle, Trampolines & Parallel Compile
 ;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);

@@ -1248,7 +1248,7 @@
 ;; Checked R5 VP8L whole-image zero-copy pixel-stream decoder entrypoint (flt=17):
 ;; dst=pix_u8 (!u8-vec, pixels|cc|80B state at doff), raw=s (str), roff=send, prev=all_vtabs (u8-vec), poff=vtabs_off.
 (def- xa-air-rt-w1r5-vp8l-dec-ext-routine ()
-  '(routine "rt_w1r5_vp8l_dec_ext"
+  `(routine "rt_w1r5_vp8l_dec_ext"
      ((flt_v val) (bpp_v val) (dst val) (doff_v val) (raw val) (roff_v val)
       (prev val) (poff_v val) (rb_v val) (affine i64)) -> (val)
      (let ((dw i64 (val->i64 dst)) (rw i64 (val->i64 raw)) (pw i64 (val->i64 prev)))
@@ -1305,7 +1305,7 @@
            (impl
              (wasm32 (progn))
              (windows (progn))
-             (aarch64 (progn))
+             (aarch64 (if (!= (and (call "rt_w1f_media_hw_flags") 4) 0) ,(xa-r5a-vp8l-port-body)))
              (portable
                (let ((fl i64 (call "rt_w1f_media_hw_flags")))
                  (if (!= (and fl 12) 0)

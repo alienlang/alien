@@ -297,39 +297,6 @@
   ;; VP8L pixel packing and ALPH decoding (Section 6.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs straight RGBA bytes from i32-vec ARGB into affine !u8-vec.
-  (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((v (i32-vec-ref src i))
-             (px (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
-        (rgba-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
-
-  ;; Packs RGBA bytes applying deferred subtract-green inverse.
-  (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((v (i32-vec-ref src i))
-             (g (fxand (fxshr v 8) 255))
-             (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
-             (px (fxor (fxand v 4278255360) (fxor (fxshr rb 16) (fxshl (fxand rb 255) 16)))))
-        (rgba-green-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
-
-  ;; Swizzles a 256-entry ARGB palette into little-endian RGBA u32 words.
-  (def- swizzle-pal ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= i 256)
-      out
-      (let* ((v (i32-vec-ref pal i))
-             (px (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
-        (swizzle-pal pal (fx+ i 1) (i64-vec-set out i px)))))
-
-  ;; Packs RGBA bytes resolving deferred 256-entry palette indices.
-  (def- rgba-pal-u8! ((src i32-vec) (rpal i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let ((px (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))
-        (rgba-pal-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
-
   ;; Extracts green channel (alpha) directly from ARGB i32-vec into !u8-vec.
   (def- alph-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= i n)
@@ -344,33 +311,33 @@
              (g (fxand (fxshr argb 8) 255)))
         (alph-pal-u8! src pal (fx+ i 1) n (u8-vec-set out i g)))))
 
-  ;; Applies RFC 9649 Section 2.7.1.4 inverse alpha filter (1=horiz, 2=vert, 3=grad) in place.
-  (def- alph-unfilter! ((buf !u8-vec) (w i64) (h i64) (filt i64) (y i64) (x i64)) -> u8-vec
-    (cond
-      ((fx= filt 0) buf)
-      ((fx>= y h) buf)
-      ((fx>= x w) (alph-unfilter! buf w h filt (fx+ y 1) 0))
-      (t
-       (let* ((idx (fx+ (fx* y w) x))
-              (raw (u8-vec-ref buf idx))
-              (pred (cond
-                      ((fx= filt 1)
-                       (cond ((fx> x 0) (u8-vec-ref buf (fx- idx 1)))
-                             ((fx> y 0) (u8-vec-ref buf (fx- idx w)))
-                             (t 0)))
-                      ((fx= filt 2)
-                       (cond ((fx> y 0) (u8-vec-ref buf (fx- idx w)))
-                             ((fx> x 0) (u8-vec-ref buf (fx- idx 1)))
-                             (t 0)))
-                      (t (cond
-                           ((and (fx= x 0) (fx= y 0)) 0)
-                           ((fx= y 0) (u8-vec-ref buf (fx- idx 1)))
-                           ((fx= x 0) (u8-vec-ref buf (fx- idx w)))
-                           (t (let ((p (fx- (fx+ (u8-vec-ref buf (fx- idx 1))
-                                                 (u8-vec-ref buf (fx- idx w)))
-                                            (u8-vec-ref buf (fx- (fx- idx w) 1)))))
-                                (cond ((fx< p 0) 0) ((fx> p 255) 255) (t p)))))))))
-         (alph-unfilter! (u8-vec-set buf idx (fxand (fx+ raw pred) 255)) w h filt y (fx+ x 1))))))
+  ;; Reconstructs one gradient-filtered alpha row at [o, o+w) for y >= 1: x = 0 predicts from above, x >= 1 from
+  ;; clip(left + above - above_left) (RFC 9649 Section 2.7.1.4), walking i in (o, end) with the decoded left byte.
+  (def- alph-grad-row! ((buf !u8-vec) (w i64) (i i64) (end i64) (left i64)) -> !u8-vec
+    (if (fx>= i end)
+      buf
+      (let* ((top (u8-vec-ref buf (fx- i w)))
+             (p (fx- (fx+ left top) (u8-vec-ref buf (fx- (fx- i w) 1))))
+             (v (fxand (fx+ (u8-vec-ref buf i) (cond ((fx< p 0) 0) ((fx> p 255) 255) (t p))) 255)))
+        (alph-grad-row! (u8-vec-set buf i v) w (fx+ i 1) end v))))
+
+  ;; Applies the RFC 9649 Section 2.7.1.4 inverse alpha filter (1=horiz, 2=vert, 3=grad) in place, row by row:
+  ;; row 0 of every filter is a left-predicted PNG Sub row, vertical rows are PNG Up rows, horizontal rows are Sub rows
+  ;; whose first byte is first predicted from above, and gradient rows run the exact clamped scalar predictor.
+  (def- alph-unfilter! ((buf !u8-vec) (w i64) (h i64) (filt i64) (y i64)) -> !u8-vec
+    (if (or (fx= filt 0) (fx>= y h))
+      buf
+      (let* ((o (fx* y w))
+             ((b1 !u8-vec)
+              (cond
+                ((fx= y 0) (u8-vec-png-unfilter-row 1 1 buf 0 buf 0 buf 0 w))
+                ((fx= filt 2) (u8-vec-png-unfilter-row 2 1 buf o buf o buf (fx- o w) w))
+                (t (let* ((v0 (fxand (fx+ (u8-vec-ref buf o) (u8-vec-ref buf (fx- o w))) 255))
+                          ((b0 !u8-vec) (u8-vec-set buf o v0)))
+                     (if (fx= filt 1)
+                       (u8-vec-png-unfilter-row 1 1 b0 o b0 o b0 0 w)
+                       (alph-grad-row! b0 w (fx+ o 1) (fx+ o w) v0)))))))
+        (alph-unfilter! b1 w h filt (fx+ y 1)))))
 
   ;; Decodes an ALPH chunk [as0, ae0) for a frame of size (fw, fh) under dual (rem-lut, rem-work) budgets.
   (def- decode-alph ((s str) (as0 i64) (ae0 i64) (fw i64) (fh i64) (lim c/CodecLimits)
@@ -392,8 +359,8 @@
          (let ((npx (fx* fw fh)))
            (if (not (fx= (fx- alen 1) npx))
              (res/Err "webp: invalid raw ALPH length")
-             (let (((buf !u8-vec) (u8-vec-copy-str (u8-vec-make npx 0) 0 (sub s (fx+ as0 1) ae0))))
-               (res/Ok (cons (alph-unfilter! buf fw fh filt 0 0) (cons rem-lut rem-work)))))))
+             (let (((buf !u8-vec) (u8-vec-png-unfilter-row 0 1 (u8-vec-make npx 0) 0 s (fx+ as0 1) (u8-vec-make 0 0) 0 npx)))
+               (res/Ok (cons (alph-unfilter! buf fw fh filt 0) (cons rem-lut rem-work)))))))
         (t
          (match (tr/decode-transforms-for-rgba-budget (h/make-bitinput s (fxshl ae0 3))
                                                       (fxshl (fx+ as0 1) 3) fw fh
@@ -410,7 +377,7 @@
                    ((buf !u8-vec) (if (fx> (i32-vec-len pal) 0)
                                     (alph-pal-u8! src pal 0 npx (u8-vec-make npx 0))
                                     (alph-green-u8! src 0 npx (u8-vec-make npx 0)))))
-              (res/Ok (cons (alph-unfilter! buf fw fh filt 0 0) buds)))))))))
+              (res/Ok (cons (alph-unfilter! buf fw fh filt 0) buds)))))))))
 
   ;; Decodes one VP8L chunk [s0, e0), validating expected (ew, eh) when ew > 0, returning (rgba . (alpha-used . (rlut . rwork))).
   (def- decode-vp8l-rgba ((s str) (s0 i64) (e0 i64) (ew i64) (eh i64) (vp8x-check-alpha bool) (vp8x-alpha bool)
@@ -438,17 +405,7 @@
                                                         rem-lut rem-work)
              ((res/Err e) (res/Err e))
              ((res/Ok rdb)
-              (let* ((rd (car rdb))
-                     (npx (fxshr nbytes 2))
-                     (src (tr/rgbaready-data rd))
-                     (pal (tr/rgbaready-defer-pal rd))
-                     (rgba (cond
-                             ((fx> (i32-vec-len pal) 0)
-                              (rgba-pal-u8! src (swizzle-pal pal 0 (i64-vec-make 256 0)) 0 npx (u8-vec-make nbytes 0)))
-                             ((tr/rgbaready-defer-green rd)
-                              (rgba-green-u8! src 0 npx (u8-vec-make nbytes 0)))
-                             (t (rgba-u8! src 0 npx (u8-vec-make nbytes 0))))))
-                (res/Ok (cons (cons rgba ha) (cdr rdb)))))))))))
+              (res/Ok (cons (cons (tr/vp8l-pack-rgba (car rdb) (fxshr nbytes 2)) ha) (cdr rdb))))))))))
 
   ;; Pre-validates an ALPH chunk header byte (reserved, preprocessing, compression) before any allocation.
   (def- check-alph-header ((s str) (as0 i64)) -> (res/Result bool str)
@@ -462,7 +419,33 @@
         ((fx> comp 1) (res/Err "webp: invalid ALPH compression"))
         (t (res/Ok t)))))
 
+  ;; Converts decoded YUV420 planes plus an optional w*h alpha plane (empty = opaque) into RGBA (fancy or nearest).
+  (def- yuv-rgba ((yuv vd/Vp8Yuv) (alpha u8-vec) (fancy bool)) -> u8-vec
+    (let ((w (vd/vp8yuv-width yuv)) (h (vd/vp8yuv-height yuv)))
+      (if fancy
+        (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
+                            alpha w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))
+        (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
+                                    alpha w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))))
+
+  ;; Decodes the VP8 payload [s0, e0) of a validated (w, h) frame with an already decoded alpha plane (empty = none):
+  ;; the streaming decoder splices alpha into its unique output in place, the YUV-plane path is the exact fallback.
+  (def- decode-vp8-pixels ((s str) (s0 i64) (e0 i64) (alpha u8-vec) (lim c/CodecLimits) (fancy bool))
+                          -> (res/Result u8-vec str)
+    (let ((mw (let ((m (c/codeclimits-max-width lim))) (if (fx< m 16383) m 16383)))
+          (mh (let ((m (c/codeclimits-max-height lim))) (if (fx< m 16383) m 16383))))
+      (match (vd/vp8-decode-rgba-stream-alpha s s0 e0 mw mh (c/codeclimits-max-pixels lim)
+                                             (c/codeclimits-max-bytes lim) fancy alpha)
+        ((res/Ok sr) (res/Ok (car sr)))
+        ((res/Err e)
+         (if (fx> (len e) 0)
+           (res/Err e)
+           (match (vd/vp8-decode-yuv-limits s s0 e0 mw mh (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))
+             ((res/Err e2) (res/Err e2))
+             ((res/Ok yuv) (res/Ok (yuv-rgba yuv alpha fancy)))))))))
+
   ;; Decodes one VP8 chunk [s0, e0) with optional ALPH [as0, ae0) into RGBA u8-vec.
+  ;; The ALPH plane is decoded first (after the zero-allocation VP8 header check) so no RGBA copy is ever made.
   (def- decode-vp8-rgba ((s str) (s0 i64) (e0 i64) (as0 i64) (ae0 i64) (ew i64) (eh i64)
                          (lim c/CodecLimits) (fancy bool) (rem-lut i64) (rem-work i64))
                          -> (res/Result (pair (pair u8-vec bool) (pair i64 i64)) str)
@@ -474,58 +457,17 @@
       (t
        (match (check-vp8-header s s0 e0 ew eh lim)
          ((res/Err e) (res/Err e))
-         ((res/Ok _wh)
-          (let ((mw (let ((m (c/codeclimits-max-width lim))) (if (fx< m 16383) m 16383)))
-                (mh (let ((m (c/codeclimits-max-height lim))) (if (fx< m 16383) m 16383))))
-            ;; Exact RFC 6386 138 KiB L2-hot 3-slot streaming fast path for ALL lossy VP8 (fancy, no_fancy, VP8+ALPH, ANMF)!
-            (match (vd/vp8-decode-rgba-stream-opts s s0 e0 mw mh
-                                                   (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim) fancy)
-              ((res/Ok sr)
-               (let ((w (car (cdr sr))) (h (cdr (cdr sr))))
-                 (cond
-                   ((and (fx> ew 0) (or (not (fx= w ew)) (not (fx= h eh))))
-                    (res/Err "webp: VP8X canvas dimension mismatch"))
-                   ((fx< (c/raster-bytes w h lim) 0)
-                    (res/Err "webp: VP8 dimensions exceed limits"))
-                   ((fx> as0 0)
-                    (match (decode-alph s as0 ae0 w h lim rem-lut rem-work)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok ab)
-                       (let ((rgba (u8-vec-png-unfilter-row 12 4 (car sr) 0 (car ab) 0 (car ab) 0 (fx* w h))))
-                         (res/Ok (cons (cons rgba t) (cdr ab)))))))
-                   (t (res/Ok (cons (cons (car sr) nil) (cons rem-lut rem-work)))))))
-              ((res/Err e)
-               (if (fx> (len e) 0)
-                 (res/Err e)
-                 (match (vd/vp8-decode-yuv-limits s s0 e0 mw mh
-                                                  (c/codeclimits-max-pixels lim)
-                                                  (c/codeclimits-max-bytes lim))
-                   ((res/Err e2) (res/Err e2))
-                   ((res/Ok yuv)
-                    (let ((w (vd/vp8yuv-width yuv)) (h (vd/vp8yuv-height yuv)))
-                      (cond
-                        ((and (fx> ew 0) (or (not (fx= w ew)) (not (fx= h eh))))
-                         (res/Err "webp: VP8X canvas dimension mismatch"))
-                        ((fx< (c/raster-bytes w h lim) 0)
-                         (res/Err "webp: VP8 dimensions exceed limits"))
-                        ((fx> as0 0)
-                         (match (decode-alph s as0 ae0 w h lim rem-lut rem-work)
-                           ((res/Err e2) (res/Err e2))
-                           ((res/Ok ab)
-                            (let ((rgba (if fancy
-                                          (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                                              (car ab) w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))
-                                          (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                                                      (car ab) w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))))
-                              (res/Ok (cons (cons rgba t) (cdr ab)))))))
-                        (t
-                         (let* ((emp (u8-vec-make 0 0))
-                                (rgba (if fancy
-                                        (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                                            emp w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))
-                                        (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                                                    emp w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))))
-                           (res/Ok (cons (cons rgba nil) (cons rem-lut rem-work))))))))))))))))))
+         ((res/Ok wh)
+          (if (fx> as0 0)
+            (match (decode-alph s as0 ae0 (car wh) (cdr wh) lim rem-lut rem-work)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ab)
+               (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok rgba) (res/Ok (cons (cons rgba t) (cdr ab)))))))
+            (match (decode-vp8-pixels s s0 e0 (u8-vec-make 0 0) lim fancy)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rgba) (res/Ok (cons (cons rgba nil) (cons rem-lut rem-work)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Animation compositing (exact libwebp 1.6.0 IsKeyFrame & BlendPixelNonPremult)
@@ -551,56 +493,54 @@
                       (ob0 (fxshr (fx* (fx+ (fx* sb sa) (fx* db dfa)) scale) 24)))
                  (fxor or0 (fxor (fxshl og0 8) (fxor (fxshl ob0 16) (fxshl ba 24)))))))))))
 
-  ;; Reads a little-endian 32-bit unsigned word from v[p..p+4).
-  (def- get-u32 ((v u8-vec) (p i64)) -> i64
-    (fxor (u8-vec-ref v p)
-          (fxor (fxshl (u8-vec-ref v (fx+ p 1)) 8)
-                (fxor (fxshl (u8-vec-ref v (fx+ p 2)) 16)
-                      (fxshl (u8-vec-ref v (fx+ p 3)) 24)))))
-
-  ;; Composites one row of sub-frame rgba into affine !u8-vec canvas in place (raw copy for x in [raw0, raw1), else blend).
-  (def- comp-row! ((canvas !u8-vec) (src u8-vec) (coff i64) (soff i64) (x i64) (fw i64) (raw0 i64) (raw1 i64)) -> !u8-vec
-    (if (fx>= x fw)
+  ;; Alpha-blends n straight-alpha source pixels src[spos..] over canvas[cpos..] in place (BlendPixelNonPremult);
+  ;; opaque source pixels are stored directly and fully transparent ones leave the canvas untouched.
+  (def- blend-run! ((canvas !u8-vec) (src u8-vec) (cpos i64) (spos i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
       canvas
-      (let* ((cpos (fx+ coff (fxshl x 2)))
-             (spos (fx+ soff (fxshl x 2)))
-             (spx (get-u32 src spos))
-             (out (if (and (fx>= x raw0) (fx< x raw1))
-                    spx
-                    (let ((dst (fxor (u8-vec-ref canvas cpos)
-                                     (fxor (fxshl (u8-vec-ref canvas (fx+ cpos 1)) 8)
-                                           (fxor (fxshl (u8-vec-ref canvas (fx+ cpos 2)) 16)
-                                                 (fxshl (u8-vec-ref canvas (fx+ cpos 3)) 24))))))
-                      (blend-pixel-u32 dst spx)))))
-        (comp-row! (u8-vec-set-u32 canvas cpos out) src coff soff (fx+ x 1) fw raw0 raw1))))
+      (let* ((spx (u8-vec-u32-at src spos))
+             (sa (fxshr spx 24))
+             ((c1 !u8-vec) (cond
+                             ((fx= sa 255) (u8-vec-set-u32 canvas cpos spx))
+                             ((fx= sa 0) canvas)
+                             (t (u8-vec-set-u32 canvas cpos (blend-pixel-u32 (u8-vec-u32-at canvas cpos) spx))))))
+        (blend-run! c1 src (fx+ cpos 4) (fx+ spos 4) (fx- n 1)))))
 
-  ;; Composites sub-frame [0..fw) x [0..fh) into affine !u8-vec canvas at (fx, fy), matching libwebp FindBlendRangeAtRow.
-  (def- comp-rect! ((canvas !u8-vec) (src u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
-                    (overwrite? bool) (has-cleared bool) (pfx i64) (pfy i64) (pfw i64) (pfh i64) (y i64)) -> !u8-vec
+  ;; Composites one sub-frame row: x in [raw0, raw1) is blitted raw (libwebp FindBlendRangeAtRow), the rest blended.
+  (def- comp-row! ((canvas !u8-vec) (src u8-vec) (coff i64) (soff i64) (fw i64) (raw0 i64) (raw1 i64)) -> !u8-vec
+    (if (fx>= raw0 raw1)
+      (blend-run! canvas src coff soff fw)
+      (let* (((c1 !u8-vec) (blend-run! canvas src coff soff raw0))
+             ((c2 !u8-vec) (u8-vec-copy c1 (fx+ coff (fxshl raw0 2)) src (fx+ soff (fxshl raw0 2)) (fxshl (fx- raw1 raw0) 2))))
+        (blend-run! c2 src (fx+ coff (fxshl raw1 2)) (fx+ soff (fxshl raw1 2)) (fx- fw raw1)))))
+
+  ;; Composites sub-frame rows [y, fh) into affine !u8-vec canvas at (fx, fy) for blend mode, matching libwebp
+  ;; FindBlendRangeAtRow: rows crossing a just-disposed previous rect copy that span raw instead of blending.
+  (def- blend-rect! ((canvas !u8-vec) (src u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
+                     (has-cleared bool) (pfx i64) (pfy i64) (pfw i64) (pfh i64) (y i64)) -> !u8-vec
     (if (fx>= y fh)
       canvas
       (let* ((cy (fx+ fy y))
-             (coff (fxshl (fx+ (fx* cy cw) fx) 2))
-             (soff (fxshl (fx* y fw) 2))
-             (raw0 (cond
-                     (overwrite? 0)
-                     ((and has-cleared (fx>= cy pfy) (fx< cy (fx+ pfy pfh)))
-                      (let ((d (fx- pfx fx))) (if (fx< d 0) 0 d)))
-                     (t 0)))
-             (raw1 (cond
-                     (overwrite? fw)
-                     ((and has-cleared (fx>= cy pfy) (fx< cy (fx+ pfy pfh)))
-                      (let ((d (fx- (fx+ pfx pfw) fx))) (if (fx> d fw) fw d)))
-                     (t 0)))
-             ((c1 !u8-vec) (comp-row! canvas src coff soff 0 fw raw0 raw1)))
-        (comp-rect! c1 src cw fx fy fw fh overwrite? has-cleared pfx pfy pfw pfh (fx+ y 1)))))
+             (in-prev (and has-cleared (fx>= cy pfy) (fx< cy (fx+ pfy pfh))))
+             (raw0 (if in-prev (let ((d (fx- pfx fx))) (if (fx< d 0) 0 d)) 0))
+             (raw1 (if in-prev (let ((d (fx- (fx+ pfx pfw) fx))) (if (fx> d fw) fw d)) 0))
+             ((c1 !u8-vec) (comp-row! canvas src (fxshl (fx+ (fx* cy cw) fx) 2) (fxshl (fx* y fw) 2) fw raw0 raw1)))
+        (blend-rect! c1 src cw fx fy fw fh has-cleared pfx pfy pfw pfh (fx+ y 1)))))
 
-  ;; Clears affine !u8-vec canvas sub-rect [fx..fx+fw) x [fy..fy+fh) to transparent black (0x00000000) in place.
+  ;; Composites a sub-frame into the canvas: overwrite frames are one 2D row blit, blend frames go through blend-rect!.
+  (def- comp-rect! ((canvas !u8-vec) (src u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
+                    (overwrite? bool) (has-cleared bool) (pfx i64) (pfy i64) (pfw i64) (pfh i64)) -> !u8-vec
+    (if overwrite?
+      (u8-vec-blit-2d canvas (fxshl (fx+ (fx* fy cw) fx) 2) (fxshl cw 2) src 0 (fxshl fw 2) (fxshl fw 2) fh)
+      (blend-rect! canvas src cw fx fy fw fh has-cleared pfx pfy pfw pfh 0)))
+
+  ;; Clears affine !u8-vec canvas sub-rect [fx..fx+fw) x [fy..fy+fh) to transparent black in place (one fill when full width).
   (def- clear-rect! ((canvas !u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64) (y i64)) -> !u8-vec
-    (if (fx>= y fh)
-      canvas
-      (let ((coff (fxshl (fx+ (fx* (fx+ fy y) cw) fx) 2)))
-        (clear-rect! (u8-vec-fill canvas coff (fxshl fw 2) 0) cw fx fy fw fh (fx+ y 1)))))
+    (cond
+      ((fx>= y fh) canvas)
+      ((fx= fw cw) (u8-vec-fill canvas (fxshl (fx* (fx+ fy y) cw) 2) (fxshl (fx* (fx- fh y) cw) 2) 0))
+      (t (let ((coff (fxshl (fx+ (fx* (fx+ fy y) cw) fx) 2)))
+           (clear-rect! (u8-vec-fill canvas coff (fxshl fw 2) 0) cw fx fy fw fh (fx+ y 1))))))
 
   ;; Walks inner sub-chunks of an ANMF chunk [pos, end) strictly (no nested ANMF/ANIM/VP8X, immediate ALPH->VP8).
   (def- walk-anmf-inner ((s str) (pos i64) (end i64) (left i64) (ikind sym)
@@ -781,8 +721,9 @@
                                   ((fx= prev-disp 1) (clear-rect! c0 cw prev-fx prev-fy prev-fw prev-fh 0))
                                   (t c0)))
                                (has-cleared (and (not is-key) (fx= blend 0) (fx= prev-disp 1)))
-                               ((c2 !u8-vec) (comp-rect! c1 rgba cw fx fy fw fh (or is-key (fx= blend 1))
-                                                         has-cleared prev-fx prev-fy prev-fw prev-fh 0))
+                               (opaque-vp8 (and (eq (anmfinner-img-kind inn) 'vp8) (not f-has-alpha)))
+                               ((c2 !u8-vec) (comp-rect! c1 rgba cw fx fy fw fh (or is-key (fx= blend 1) opaque-vp8)
+                                                         has-cleared prev-fx prev-fy prev-fw prev-fh))
                                (last-frame (or (null (cdr spans)) (and (fx> keep 0) (fx>= (fx+ idx 1) keep)))))
                           (if last-frame
                             (match (img/image-make cw ch 4 8 c2)
@@ -790,7 +731,7 @@
                               ((res/Ok im)
                                (res/Ok (cons (funcall fold acc (make-webpframe im dur fx fy fw fh dispose blend))
                                              (rifflayout-loop-count ly)))))
-                            (let ((snap (u8-vec-copy (u8-vec-make cbytes 0) 0 c2 0 cbytes)))
+                            (let ((snap (vec-take c2 cbytes)))
                               (match (img/image-make cw ch 4 8 snap)
                                 ((res/Err e) (res/Err e))
                                 ((res/Ok im)

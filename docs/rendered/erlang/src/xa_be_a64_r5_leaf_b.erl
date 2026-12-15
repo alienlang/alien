@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_a64_r5_media_leaf_ir/2]).
+-export([xa_a64_r5_media_leaf_ir/2, xa_r5a_vp8l_port_body/0]).
 
 %% Shared NEON BT.601 RGB->YCbCr 4-pixel helper (R=v3, G=v4, B=v5 8h -> Y=v28, Cb=v29, Cr=v30 8h).
 %% Hoisted constants: v20=19595, v21=38470, v22=7471, v23=-27439, v24=32768, v25=8421375, v26=-11059, v27=-21709, v31=-5329.
@@ -1200,7 +1200,6 @@ xa_r5a_color_ir(Lbl) ->
 end).
 
 %% Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
-%% Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
 % local
 xa_r5a_jprog_idct_onto(Acc) ->
     A0 = begin
@@ -1412,6 +1411,165 @@ xa_a64_r5_media_leaf_ir(Fname, Lbl) ->
             end
         end
     end.
+
+%% AArch64 VP8L pixel-stream decoder (`xa-r5a-vp8l-port-body`, inlined into `rt_w1r5_vp8l_dec_ext`).
+%% Reloads >= 57 valid LSB-first bits of the VP8L stream at bit position q into bw.
+% local
+xa_r5a_vp8l_reload() ->
+    ['set!', bw, [shr, [load, i64, ['i64->ptr', rp], [shr, q, 3]], ['and', q, 7]]].
+
+%% Looks up the 10-bit primary entry at table offset off into e, resolving a len==15 secondary link; e=0 on miss.
+% local
+xa_r5a_vp8l_look(Off, IsB) ->
+    [progn, ['set!', e, [zext, i64, [load, i32, ['i64->ptr', vt], ['+', Off, [shl, ['and', bw, 1023], 2]]]]], ['if', ['==', ['and', case al_truthy(IsB) of
+    true -> [shr, e, 8];
+    false -> e
+end, 15], 15], ['let*', [[sb, i64, case al_truthy(IsB) of
+    true -> ['and', e, 7];
+    false -> ['and', [shr, e, 4], 7]
+end], [ix, i64, ['+', ['and', [shr, e, case al_truthy(IsB) of
+    true -> 12;
+    false -> 8
+end], 65535], ['and', [shr, bw, 10], ['-', [shl, 1, sb], 1]]]]], ['if', ['or', ['<', sb, 1], ['>', sb, 5], ['u>=', ix, sec_len]], ['set!', e, 0], ['set!', e, [zext, i64, [load, i32, ['i64->ptr', secp], [shl, ix, 2]]]]]]]].
+
+%% Consumes the low `ln` bits of bw (advancing q by ln).
+% local
+xa_r5a_vp8l_eat(Ln) ->
+    ['let', [[k, i64, Ln]], ['set!', q, ['+', q, k]], ['set!', bw, [shr, bw, k]]].
+
+%% Reads RFC 9649 prefix symbol `code` (0..39) extra bits into v (unsigned < 4 guard; reloads bw at q first when rl).
+% local
+xa_r5a_vp8l_prefix(Code, V, Rl) ->
+    ['if', ['u<', Code, 4], ['set!', V, ['+', Code, 1]], ['let', [[eb, i64, [shr, ['-', Code, 2], 1]]], case al_truthy(Rl) of
+    true -> xa_r5a_vp8l_reload();
+    false -> [progn]
+end, ['set!', V, ['+', ['+', [shl, ['+', 2, ['and', Code, 1]], eb], ['and', bw, ['-', [shl, 1, eb], 1]]], 1]], xa_r5a_vp8l_eat(eb)]].
+
+%% Stores literal ARGB px at pixel i, updates the color cache, and commits p=q, i+=1.
+% local
+xa_r5a_vp8l_emit() ->
+    [
+        progn,
+        [store, i32, ['i64->ptr', dp], [shl, i, 2], [trunc, i32, px]],
+        [
+            'if',
+            ['>', cb, 0],
+            [
+                store,
+                i32,
+                ['i64->ptr', ccp],
+                [shl, [shr, ['and', ['*', px, 506832829], 4294967295], ccsh], 2],
+                [trunc, i32, px]
+            ]
+        ],
+        ['set!', i, ['+', i, 1]],
+        ['set!', p, q]
+    ].
+
+%% Copies ml pixels from distance dist (with color-cache inserts), or sets status -10 on invalid back-reference.
+% local
+xa_r5a_vp8l_lz77() ->
+    [
+        'if',
+        ['or', ['u>', dist, i], ['u>', ml, ['-', n, i]]],
+        ['set!', st, -10],
+        [
+            'let',
+            [[k, i64, 0]],
+            [
+                while,
+                ['<', k, ml],
+                ['set!', px, [zext, i64, [load, i32, ['i64->ptr', dp], [shl, ['-', ['+', i, k], dist], 2]]]],
+                [store, i32, ['i64->ptr', dp], [shl, ['+', i, k], 2], [trunc, i32, px]],
+                [
+                    'if',
+                    ['>', cb, 0],
+                    [
+                        store,
+                        i32,
+                        ['i64->ptr', ccp],
+                        [shl, [shr, ['and', ['*', px, 506832829], 4294967295], ccsh], 2],
+                        [trunc, i32, px]
+                    ]
+                ],
+                ['set!', k, ['+', k, 1]]
+            ],
+            ['set!', i, ['+', i, ml]],
+            ['set!', p, q]
+        ]
+    ].
+
+%% Handles G symbol sym >= 256 (bw past G code): color-cache hit (sym >= 280) or LZ77 back-reference.
+% local
+xa_r5a_vp8l_copy() ->
+    ['if', ['u>=', sym, 280], ['if', ['u>=', ['-', sym, 280], cc_sz], ['set!', st, 2], [progn, ['set!', px, [zext, i64, [load, i32, ['i64->ptr', ccp], [shl, ['-', sym, 280], 2]]]], xa_r5a_vp8l_emit()]], ['let', [[lc, i64, ['-', sym, 256]], [ml, i64, 0], [dc, i64, 0], [dv, i64, 0], [dist, i64, 0]], xa_r5a_vp8l_prefix(lc, ml, nil), xa_r5a_vp8l_look(16384, nil), ['if', ['==', e, 0], ['set!', st, 2], [progn, ['set!', dc, ['and', [shr, e, 4], 63]], xa_r5a_vp8l_eat(['and', e, 15]), ['if', ['u>=', dc, 40], ['set!', st, 2], [progn, xa_r5a_vp8l_prefix(dc, dv, true), ['if', ['>', dv, 120], ['set!', dist, ['-', dv, 120]], ['let', [[b, i64, [zext, i64, [load, i8, ['i64->ptr', pp], ['-', dv, 1]]]]], ['set!', dist, ['+', ['*', [shr, b, 4], w], ['-', 8, ['and', b, 15]]]], ['if', ['<', dist, 1], ['set!', dist, 1]]]], xa_r5a_vp8l_lz77()]]]]]].
+
+%% Decodes R (+4096), B (+8192) and A (+12288, after one reload) following literal green g and emits the pixel.
+% local
+xa_r5a_vp8l_rba() ->
+    [progn, xa_r5a_vp8l_look(4096, nil), ['if', ['==', e, 0], ['set!', st, 2], ['let', [[r, i64, ['and', [shr, e, 16], 255]]], xa_r5a_vp8l_eat(['and', e, 15]), xa_r5a_vp8l_look(8192, true), ['if', ['==', e, 0], ['set!', st, 2], ['let', [[b, i64, ['and', e, 255]]], ['set!', q, ['+', q, ['and', [shr, e, 8], 15]]], xa_r5a_vp8l_reload(), xa_r5a_vp8l_look(12288, nil), ['if', ['==', e, 0], ['set!', st, 2], [progn, ['set!', q, ['+', q, ['and', e, 15]]], ['set!', px, ['or', ['and', e, 4278190080], ['or', [shl, r, 16], ['or', [shl, g, 8], b]]]], xa_r5a_vp8l_emit()]]]]]]].
+
+%% Mode 1 (G-only + const RBA) and mode 2 (four 10-bit channel tables) pixel body.
+% local
+xa_r5a_vp8l_m12() ->
+    [progn, xa_r5a_vp8l_look(0, nil), ['if', ['==', e, 0], ['set!', st, 2], [progn, ['set!', sym, ['and', [shr, e, 4], 4095]], xa_r5a_vp8l_eat(['and', e, 15]), ['if', ['u>=', sym, 256], xa_r5a_vp8l_copy(), ['let', [[g, i64, sym]], ['if', ['==', mode, 1], [progn, ['set!', px, ['or', cpx, [shl, g, 8]]], xa_r5a_vp8l_emit()], xa_r5a_vp8l_rba()]]]]]].
+
+%% Mode 0 (fused G+R at +0, R at +4096, B + const alpha at +8192) pixel body (guards sym >= 256 & primary-only R fusion).
+% local
+xa_r5a_vp8l_m0() ->
+    [progn, ['set!', e, [zext, i64, [load, i32, ['i64->ptr', vt], [shl, ['and', bw, 1023], 2]]]], ['let', [[g, i64, -1], [r, i64, -1], [sec, i64, 0]], ['if', ['and', ['u<', e, 16777216], ['==', ['and', e, 15], 15]], ['let*', [[sb, i64, ['and', [shr, e, 4], 7]], [ix, i64, ['+', ['and', [shr, e, 8], 65535], ['and', [shr, bw, 10], ['-', [shl, 1, sb], 1]]]]], ['set!', sec, 1], ['if', ['or', ['<', sb, 1], ['>', sb, 5], ['u>=', ix, sec_len]], ['set!', e, 0], ['set!', e, [zext, i64, [load, i32, ['i64->ptr', secp], [shl, ix, 2]]]]]]], ['if', ['==', e, 0], ['set!', st, 2], ['if', ['!=', ['and', e, 2147483648], 0], [progn, ['set!', sym, ['and', [shr, e, 4], 4095]], ['if', ['u<', sym, 256], ['set!', st, 2], [progn, xa_r5a_vp8l_eat(['and', e, 15]), xa_r5a_vp8l_copy()]]], [progn, ['set!', g, ['and', [shr, e, 8], 255]], ['if', ['and', ['==', sec, 0], ['u>=', e, 16777216]], ['set!', r, ['and', [shr, e, 16], 255]]], xa_r5a_vp8l_eat(['and', e, 15]), ['if', ['<', r, 0], [progn, xa_r5a_vp8l_look(4096, nil), ['if', ['==', e, 0], ['set!', st, 2], [progn, ['set!', r, ['and', [shr, e, 16], 255]], xa_r5a_vp8l_eat(['and', e, 15])]]]], ['if', ['>=', r, 0], [progn, xa_r5a_vp8l_look(8192, true), ['if', ['==', e, 0], ['set!', st, 2], [progn, ['set!', q, ['+', q, ['and', [shr, e, 8], 15]]], ['set!', px, ['or', ['and', e, 4278190335], ['or', [shl, r, 16], [shl, g, 8]]]], xa_r5a_vp8l_emit()]]]]]]]]].
+
+%% Selects the prefix group and run end for pixel i, or sets st=1 at image end / st=2 on bad gid.
+% local
+xa_r5a_vp8l_tile() ->
+    [
+        'if',
+        ['u>=', i, n],
+        ['set!', st, 1],
+        [
+            'let*',
+            [[y, i64, [udiv, i, w]], [x, i64, ['-', i, ['*', y, w]]], [gid, i64, 0]],
+            [
+                'if',
+                ['==', sh, 0],
+                ['set!', tend, n],
+                [
+                    'let',
+                    [[xe, i64, [shl, ['+', [shr, x, sh], 1], sh]]],
+                    [
+                        'set!',
+                        gid,
+                        [
+                            zext,
+                            i64,
+                            [
+                                load,
+                                i32,
+                                ['i64->ptr', pp],
+                                ['+', moff, [shl, ['+', ['*', [shr, y, sh], stride], [shr, x, sh]], 2]]
+                            ]
+                        ]
+                    ],
+                    ['set!', tend, ['+', ['-', i, x], ['if', ['u<', xe, w], xe, w]]]
+                ]
+            ],
+            [
+                'if',
+                ['u>=', gid, cnt],
+                ['set!', st, 2],
+                [
+                    progn,
+                    ['set!', mode, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', 128, [shl, gid, 3]]]]],
+                    ['set!', cpx, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', 132, [shl, gid, 3]]]]],
+                    ['set!', vt, ['+', pp, ['+', vtabs_off, ['*', gid, 20480]]]]
+                ]
+            ]
+        ]
+    ].
+
+%% Inlined AArch64 VP8L pixel-stream decoder body for `rt_w1r5_vp8l_dec_ext` (zero dead x86-64 template stub).
+xa_r5a_vp8l_port_body() ->
+    ['let*', [[stp, i64, ['+', dp, st_off]], [p, i64, p0], [i, i64, i0], [n, i64, n0], [cb, i64, cb0], [w, i64, w0], [sh, i64, sh0], [stride, i64, str0], [sec_len, i64, [shr, ['-', plen, ['+', vtabs_off, ['*', cnt, 20480]]], 2]], [secp, i64, ['+', pp, ['+', vtabs_off, ['*', cnt, 20480]]]], [ccp, i64, ['+', dp, [shl, n, 2]]], [ccsh, i64, ['-', 32, cb]], [safe, i64, [shl, ['-', send, 16], 3]], [st, i64, 0], [tend, i64, 0], [mode, i64, 0], [cpx, i64, 0], [vt, i64, 0], [q, i64, 0], [bw, i64, 0], [e, i64, 0], [sym, i64, 0], [px, i64, 0]], [while, ['==', st, 0], ['if', ['u>=', i, tend], xa_r5a_vp8l_tile(), ['if', ['u>', p, safe], ['set!', st, 1], [progn, ['set!', q, p], xa_r5a_vp8l_reload(), ['if', ['==', mode, 0], xa_r5a_vp8l_m0(), xa_r5a_vp8l_m12()]]]]], ['let', [[y, i64, [udiv, i, w]]], [store, i64, ['i64->ptr', stp], 0, p], [store, i64, ['i64->ptr', stp], 8, i], [store, i64, ['i64->ptr', stp], 16, ['-', i, ['*', y, w]]], [store, i64, ['i64->ptr', stp], 24, y], [store, i64, ['i64->ptr', stp], 72, st]]].
 
 %% Alien semantics helpers
 

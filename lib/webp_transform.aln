@@ -4,7 +4,8 @@
   (export RgbaReady rgbaready-data rgbaready-defer-green rgbaready-defer-pal
           RgbaReadyU8 rgbareadyu8-data rgbareadyu8-defer-green rgbareadyu8-defer-pal
           decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim
-          decode-transforms-u8-lim decode-transforms-for-rgba-budget bundle-bits)
+          decode-transforms-u8-lim decode-transforms-for-rgba-budget bundle-bits
+          vp8l-pack-rgba vp8l-pack-rgba-u8)
   (import result :as res)
   (import webp_huffman :as h)
   (import webp_pixels :as p)
@@ -738,4 +739,79 @@
     (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels))))
       (if (or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
         (res/Err "webp: invalid image stream")
-        (transforms-u8 in bit0 w height 0 nil limit cap 8388608)))))
+        (transforms-u8 in bit0 w height 0 nil limit cap 8388608))))
+
+  ;; Packs straight RGBA bytes directly into affine !u8-vec via 1-pass R5 flt=12 bpp=1 AVX2/SSSE3 BGRA->RGBA swizzle.
+  (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (u8-vec-png-unfilter-row 12 1 out (fxshl i 2) src i (u8-vec-make 0 0) 0 (fx- n i)))
+
+  ;; Fuses deferred subtract-green inverse + BGRA->RGBA swizzle into 1-pass R5 flt=12 bpp=2 AVX2/SSSE3 pack.
+  (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (u8-vec-png-unfilter-row 12 2 out (fxshl i 2) src i (u8-vec-make 0 0) 0 (fx- n i)))
+
+  ;; Pre-swizzles a 256-entry ARGB palette into little-endian RGBA u32 words (stored in i64-vec for zero s32 overhead).
+  (def- swizzle-pal-rgba ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i 256)
+      out
+      (let* ((v (i32-vec-ref pal i))
+             (px (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
+        (swizzle-pal-rgba pal (fx+ i 1) (i64-vec-set out i px)))))
+
+  ;; Fuses final unbundled palette lookup directly into R1 u8-vec-set-u32 RGBA output (4x unrolled + tail).
+  (def- rgba-pal-u8! ((src i32-vec) (rpal i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((p0 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255)))
+              (p1 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 1)) 8) 255)))
+              (p2 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 2)) 8) 255)))
+              (p3 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 3)) 8) 255)))
+              (o (fxshl i 2))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) p1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) p2)))
+         (rgba-pal-u8! src rpal (fx+ i 4) n (u8-vec-set-u32 o3 (fx+ o 12) p3))))
+      ((fx< i n)
+       (let ((px (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))
+         (rgba-pal-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px))))
+      (t out)))
+
+  ;; Fuses final unbundled palette lookup directly from u8-vec src (green channel at byte 4*i+1) into RGBA u8-vec (4x unrolled).
+  (def- rgba-pal-from-u8! ((src u8-vec) (rpal i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((o (fxshl i 2))
+              (p0 (i64-vec-ref rpal (u8-vec-ref src (fx+ o 1))))
+              (p1 (i64-vec-ref rpal (u8-vec-ref src (fx+ o 5))))
+              (p2 (i64-vec-ref rpal (u8-vec-ref src (fx+ o 9))))
+              (p3 (i64-vec-ref rpal (u8-vec-ref src (fx+ o 13))))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) p1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) p2)))
+         (rgba-pal-from-u8! src rpal (fx+ i 4) n (u8-vec-set-u32 o3 (fx+ o 12) p3))))
+      ((fx< i n)
+       (let* ((o (fxshl i 2)) (px (i64-vec-ref rpal (u8-vec-ref src (fx+ o 1)))))
+         (rgba-pal-from-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out o px))))
+      (t out)))
+
+  ;; Packs an R5 flt=17 u8 raster (deferred palette or subtract-green) into npx straight RGBA8 pixels.
+  (def vp8l-pack-rgba-u8 ((rdu RgbaReadyU8) (npx i64)) -> u8-vec
+    (let ((src (rgbareadyu8-data rdu))
+          (pal (rgbareadyu8-defer-pal rdu))
+          (nbytes (fxshl npx 2)))
+      (cond
+        ((fx> (i32-vec-len pal) 0)
+         (rgba-pal-from-u8! src (swizzle-pal-rgba pal 0 (i64-vec-make 256 0)) 0 npx (u8-vec-make nbytes 0)))
+        ((rgbareadyu8-defer-green rdu)
+         (u8-vec-png-unfilter-row 12 2 (u8-vec-make nbytes 0) 0 src 0 (u8-vec-make 0 0) 0 npx))
+        (t (u8-vec-png-unfilter-row 12 1 (u8-vec-make nbytes 0) 0 src 0 (u8-vec-make 0 0) 0 npx)))))
+
+  ;; Packs an i32 ARGB raster (deferred palette or subtract-green) into npx straight RGBA8 pixels.
+  (def vp8l-pack-rgba ((rd RgbaReady) (npx i64)) -> u8-vec
+    (let ((src (rgbaready-data rd))
+          (pal (rgbaready-defer-pal rd))
+          (nbytes (fxshl npx 2)))
+      (cond
+        ((fx> (i32-vec-len pal) 0)
+         (rgba-pal-u8! src (swizzle-pal-rgba pal 0 (i64-vec-make 256 0)) 0 npx (u8-vec-make nbytes 0)))
+        ((rgbaready-defer-green rd) (rgba-green-u8! src 0 npx (u8-vec-make nbytes 0)))
+        (t (rgba-u8! src 0 npx (u8-vec-make nbytes 0)))))))
