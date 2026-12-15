@@ -449,12 +449,17 @@
            ((SyncLive) (cons (make-synccursor ch ls dg (SyncNeedsResync dg ls)) nil))
            (_ (cons cur nil))))
         ((SyncWireResync rch mg ms)
-         (if (not (equal rch ch))
-           (cons cur nil)
-           (match st
-             ((SyncRevoked) (cons cur nil))
-             ((SyncLive) (cons (make-synccursor ch ls dg (resync-max dg ls mg ms)) nil))
-             ((SyncNeedsResync tg ts) (cons (make-synccursor ch ls dg (resync-max tg ts mg ms)) nil)))))
+         (cond
+           ((not (equal rch ch)) (cons cur nil))
+           ((or (fx< mg 1) (fx> mg (SYNC-MAX-SEQ)) (fx< ms 0) (fx> ms (SYNC-MAX-SEQ)))
+            (match st
+              ((SyncLive) (cons (make-synccursor ch ls dg (SyncNeedsResync dg ls)) nil))
+              (_ (cons cur nil))))
+           (t
+            (match st
+              ((SyncRevoked) (cons cur nil))
+              ((SyncLive) (cons (make-synccursor ch ls dg (resync-max dg ls mg ms)) nil))
+              ((SyncNeedsResync tg ts) (cons (make-synccursor ch ls dg (resync-max tg ts mg ms)) nil))))))
         ((SyncWireDelta d)
          (if (not (equal (syncdelta-channel d) ch))
            (cons cur nil)
@@ -580,14 +585,16 @@
            (res/Err "sync-outbox: idem-key body-hash conflict")))
         ((fx>= (len (syncoutbox-pending ob)) (syncoutbox-max-count ob))
          (res/Err "sync-outbox: count cap exceeded"))
-        ((fx> (fx+ (syncoutbox-cur-bytes ob) sz) (syncoutbox-max-bytes ob))
+        ((let ((cb (let ((c0 (syncoutbox-cur-bytes ob))) (if (fx< c0 0) 0 c0))))
+           (fx> (fx+ cb sz) (syncoutbox-max-bytes ob)))
          (res/Err "sync-outbox: byte cap exceeded"))
         (t
-         (res/Ok (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
-                   (syncoutbox-max-count ob) (syncoutbox-max-bytes ob)
-                   (fx+ (syncoutbox-cur-bytes ob) sz)
-                   (append (syncoutbox-pending ob) (list m))
-                   (syncoutbox-rejected ob)))))))
+         (let ((cb (let ((c0 (syncoutbox-cur-bytes ob))) (if (fx< c0 0) 0 c0))))
+           (res/Ok (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
+                     (syncoutbox-max-count ob) (syncoutbox-max-bytes ob)
+                     (fx+ cb sz)
+                     (append (syncoutbox-pending ob) (list m))
+                     (syncoutbox-rejected ob))))))))
 
   (def- drop-idem-loop ((xs (list PendingMutation)) (k str) (acc (list PendingMutation)) (freed i64))
       -> (pair (list PendingMutation) i64)
@@ -622,10 +629,12 @@
           (syncoutbox-max-count ob1) (syncoutbox-max-bytes ob1) (syncoutbox-cur-bytes ob1)
           (syncoutbox-pending ob1) trimmed))))
 
-  ;; Purge pending & rejected entries and bump session-gen for principal switch or logout.
+  ;; Purge pending & rejected entries and advance session-gen (without 61-bit wraparound) for principal switch or logout.
   (def sync-outbox-purge ((ob SyncOutbox) (new-principal-id i64)) -> SyncOutbox
-    (make-syncoutbox new-principal-id (fx+ (syncoutbox-session-gen ob) 1)
-      (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) 0 nil nil))
+    (let* ((g (syncoutbox-session-gen ob))
+           (next-g (if (or (fx< g 0) (fx>= g 1152921504606846975)) 1 (fx+ g 1))))
+      (make-syncoutbox new-principal-id next-g
+        (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) 0 nil nil)))
 
   ;; Atomic local revocation step (SSE mvc-revoked-v1, logout, principal switch, 401, or 403 revoked/expired):
   ;; checks captured-gen first, then bumps session-gen, purges outbox, and transitions cursor to SyncRevoked.
