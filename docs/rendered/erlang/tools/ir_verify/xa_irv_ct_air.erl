@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 261 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_zct/1, xct_uub_of/1, xct_lb_of/1, xct_max_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_ub/1, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn_di/4, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/4, xct_rounds/4, xct_noret_check/3, xct_check_air_opts/6, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_zct/1, xct_uub_of/1, xct_lb_of/1, xct_max_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_ub/1, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/4, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn_di/4, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/4, xct_rounds/4, xct_noret_check/3, xct_check_air_opts/6, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -210,9 +210,12 @@ xct_const(C) ->
         true ->
             Lo = (C band 65535),
             V = xct_mk(nil, (Lo bxor 65535), Lo, ((C >= 0) andalso (C < 65536)), true, nil, nil),
-            case (C >= 0) of
-                true -> xct_with_nn(V);
-                false -> V
+            case ((C >= 65536) andalso (C =< 2147483648)) of
+                true -> al_put(xct_with_nn(V), 12, al_wrap((C + 1)));
+                false -> case (C >= 0) of
+                    true -> xct_with_nn(V);
+                    false -> V
+                end
             end;
         false -> xct_pub()
     end.
@@ -327,7 +330,16 @@ xct_uub_ladder(U) ->
                                 true -> 1024;
                                 false -> case (U =< 4096) of
                                     true -> 4096;
-                                    false -> nil
+                                    false -> case (U =< 65536) of
+                                        true -> 65536;
+                                        false -> case (U =< 16777216) of
+                                            true -> 16777216;
+                                            false -> case (U =< 2147483649) of
+                                                true -> 2147483649;
+                                                false -> nil
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -537,86 +549,41 @@ end)
 xct_same_p(A, B) ->
     (xct_ser(A) =:= xct_ser(B)).
 
-%% Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
-%% a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
-%% `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
+%% Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 xct_and(A, B) ->
-    Hz = case xct_hz(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_hz(B) end,
-    Nfx = case case al_truthy(xct_nn(A)) of true -> xct_fx(A); false -> nil end of
-        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-        _ ->
-            case al_truthy(xct_nn(B)) of true -> xct_fx(B); false -> nil end
-    end,
-    R = xct_mk(
-        case xct_s(A) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xct_s(B) end,
-        (xct_kz(A) bor xct_kz(B)),
-        (xct_ko(A) band xct_ko(B)),
-        Hz,
-        case Hz of
-            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-            _ ->
-                case Nfx of
-                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                    _ ->
-                        case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end
-                end
-        end,
-        xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
-        nil
-    ),
-    R1 = case (al_truthy(xct_nn(A)) orelse al_truthy(xct_nn(B))) of
-        true -> xct_with_nn(R);
-        false -> R
-    end,
-    Ua = case (al_truthy(xct_nn(A)) andalso al_truthy(xct_scalar_p(A)) andalso al_truthy(xct_scalar_p(B))) of
-        true -> xct_uub(A);
-        false -> nil
-    end,
-    Ub = case (al_truthy(xct_nn(B)) andalso al_truthy(xct_scalar_p(A)) andalso al_truthy(xct_scalar_p(B))) of
-        true -> xct_uub(B);
-        false -> nil
-    end,
-    U = case (is_number(Ua) andalso is_number(Ub)) of
-        true -> case (Ua < Ub) of
-            true -> Ua;
-            false -> Ub
-        end;
-        false -> case is_number(Ua) of
-            true -> Ua;
-            false -> case is_number(Ub) of
-                true -> Ub;
-                false -> nil
-            end
-        end
-    end,
-    case (is_number(U) andalso (not al_truthy(xct_known_p(R1)))) of
-        true -> al_put(R1, 12, U);
-        false -> R1
-    end.
+    xct_and_raw(A, B, nil).
 
-%% Bitwise or.
+%% Bitwise or: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 xct_or(A, B) ->
+    Rs0 = xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
     xct_mk(
         case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
         (xct_kz(A) band xct_kz(B)),
         (xct_ko(A) bor xct_ko(B)),
         case al_truthy(xct_hz(A)) of true -> xct_hz(B); false -> nil end,
         case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end,
-        xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
+        case (Rs0 =:= nil orelse Rs0 =:= []) of
+            true -> nil;
+            false -> xct_rs_add_unk(Rs0)
+        end,
         nil
     ).
 
-%% Bitwise xor.
+%% Bitwise xor: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 xct_xor(A, B) ->
     Kz = ((xct_kz(A) band xct_kz(B)) bor (xct_ko(A) band xct_ko(B))),
     Ko = ((xct_kz(A) band xct_ko(B)) bor (xct_ko(A) band xct_kz(B))),
+    Rs0 = xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
     xct_mk(
         case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
         Kz,
         Ko,
         case al_truthy(xct_hz(A)) of true -> xct_hz(B); false -> nil end,
         case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end,
-        xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
+        case (Rs0 =:= nil orelse Rs0 =:= []) of
+            true -> nil;
+            false -> xct_rs_add_unk(Rs0)
+        end,
         nil
     ).
 
@@ -750,7 +717,10 @@ xct_lb_sub(A, B, SubP, R) ->
         true ->
             Ma_1 = xct_max_of(A),
             Mb = xct_max_of(B),
-            case (is_number(Ma_1) andalso is_number(Mb) andalso (Ma_1 =< 67108864) andalso (Mb =< 67108864)) of
+            case (is_number(Ma_1) andalso
+                is_number(Mb) andalso
+                (al_truthy(xct_hz(A)) orelse (Ma_1 =< 4096)) andalso
+                (al_truthy(xct_hz(B)) orelse (Mb =< 4096))) of
                 true ->
                     Sm = al_wrap((Ma_1 + Mb)),
                     R2 = al_put(xct_with_nn(R1), 4, true),
@@ -2154,91 +2124,111 @@ xct_rt_kind(Name) ->
                                                                 true -> "aead-cbcmac";
                                                                 false -> case (Name =:= "rt_b_bytes_aes128_ctr32be") of
                                                                     true -> "aead-ctr";
-                                                                    false -> case ((Name =:= "rt_b_bytes_aes128_gcm_seal") orelse
-                                                                        (Name =:= "rt_b_bytes_aes256_gcm_seal") orelse
-                                                                        (Name =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
-                                                                        (Name =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
-                                                                        (Name =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
-                                                                        (Name =:= "rt_b_bytes_aes256_gcm_siv_seal")) of
-                                                                        true -> "aead-seal";
-                                                                        false -> case ((Name =:= "rt_b_bytes_aes128_gcm_open") orelse
-                                                                            (Name =:= "rt_b_bytes_aes256_gcm_open") orelse
-                                                                            (Name =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
-                                                                            (Name =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
-                                                                            (Name =:= "rt_b_bytes_chacha20_poly1305_open") orelse
-                                                                            (Name =:= "rt_b_bytes_aes256_gcm_siv_open")) of
-                                                                            true -> "aead-open";
-                                                                            false -> case ((Name =:= "rt_b_secret_slot_aead_seal_into") orelse
-                                                                                (Name =:= "rt_fbip_secret_slot_aead_seal_into")) of
-                                                                                true -> "sslot-seal-into";
-                                                                                false -> case ((Name =:= "rt_b_secret_slot_aead_open_into") orelse
-                                                                                    (Name =:= "rt_fbip_secret_slot_aead_open_into")) of
-                                                                                    true -> "sslot-open-into";
-                                                                                    false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_seal_into") orelse
-                                                                                        (Name =:= "rt_fbip_secret_slot_quic_1rtt_seal_into")) of
-                                                                                        true -> "sslot-quic-seal";
-                                                                                        false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_open_into") orelse
-                                                                                            (Name =:= "rt_fbip_secret_slot_quic_1rtt_open_into")) of
-                                                                                            true -> "sslot-quic-open";
-                                                                                            false -> case (Name =:= "rt_b_secret_slot_tls13_seal") of
-                                                                                                true -> "sslot-tls13-seal";
-                                                                                                false -> case (Name =:= "rt_b_secret_slot_tls13_open") of
-                                                                                                    true -> "sslot-tls13-open";
-                                                                                                    false -> case ((Name =:= "rt_b_i32_vec_argon2_fill_block") orelse
-                                                                                                        (Name =:= "rt_fbip_i32_vec_argon2_fill_block")) of
-                                                                                                        true -> "argon2-fill";
-                                                                                                        false -> case (Name =:= "rt_b_bytes_modexp_ct") of
-                                                                                                            true -> "modexp";
-                                                                                                            false -> case (Name =:= "rt_b_strbuf_new") of
-                                                                                                                true -> "sbnew";
-                                                                                                                false -> case (Name =:= "rt_alloc") of
-                                                                                                                    true -> "alloc";
-                                                                                                                    false -> case ((Name =:= "rt_fbip_strbuf_push_u56") orelse
-                                                                                                                        (Name =:= "rt_fbip_strbuf_push_u32") orelse
-                                                                                                                        (Name =:= "rt_fbip_strbuf_push_u16") orelse
-                                                                                                                        (Name =:= "rt_fbip_strbuf_push_byte")) of
-                                                                                                                        true -> "sbpush";
-                                                                                                                        false -> case ((Name =:= "rt_b_strbuf_push_str") orelse (Name =:= "rt_fbip_strbuf_push_str")) of
-                                                                                                                            true -> "sbpush-str";
-                                                                                                                            false -> case ((Name =:= "rt_b_strbuf_push_slice") orelse (Name =:= "rt_fbip_strbuf_push_slice")) of
-                                                                                                                                true -> "sbpush-slice";
-                                                                                                                                false -> case ((Name =:= "rt_b_strbuf_to_str") orelse (Name =:= "rt_fbip_strbuf_to_str")) of
-                                                                                                                                    true -> "sbstr";
-                                                                                                                                    false -> case ((Name =:= "rt_str_append2") orelse (Name =:= "rt_b_substring")) of
-                                                                                                                                        true -> "strcopy";
-                                                                                                                                        false -> case (Name =:= "rt_b_bytes_patch_u32") of
-                                                                                                                                            true -> "patch32";
-                                                                                                                                            false -> case ((Name =:= "rt_w1d_vec_writable") orelse
-                                                                                                                                                (Name =:= "rt_w1d_strbuf_writable") orelse
-                                                                                                                                                (Name =:= "rt_w1d_in_nursery") orelse
-                                                                                                                                                (Name =:= "rt_w1d_hash_seed")) of
-                                                                                                                                                true -> "meta0";
-                                                                                                                                                false -> case (Name =:= "rt_b_fxmulhi") of
-                                                                                                                                                    true -> "mulhi";
-                                                                                                                                                    false -> case (Name =:= "rt_val_to_raw_i64") of
-                                                                                                                                                        true -> "unbox";
-                                                                                                                                                        false -> case (Name =:= "rt_i64_to_val") of
-                                                                                                                                                            true -> "box";
-                                                                                                                                                            false -> case (Name =:= "rt_aead_hw_probe") of
-                                                                                                                                                                true -> "hw-probe";
-                                                                                                                                                                false -> case ((Name =:= "rt_aead_aes128_gcm_hw") orelse (Name =:= "rt_aead_aes256_gcm_hw")) of
-                                                                                                                                                                    true -> "zc-gcm-hw";
-                                                                                                                                                                    false -> case ((Name =:= "rt_aead_chacha20_avx2") orelse (Name =:= "rt_aead_chacha20_avx512")) of
-                                                                                                                                                                        true -> "zc-cc-hw";
-                                                                                                                                                                        false -> case (Name =:= "rt_sha256_blocks_shani") of
-                                                                                                                                                                            true -> "zc-shani";
-                                                                                                                                                                            false -> case ((Name =:= "rt_ffi_zc_sha256") orelse (Name =:= "rt_ffi_zc_hmac_sha256")) of
-                                                                                                                                                                                true -> "zc-ffi-hash";
-                                                                                                                                                                                false -> case ((Name =:= "rt_ffi_zc_aes128_gcm_seal") orelse
-                                                                                                                                                                                    (Name =:= "rt_ffi_zc_aes128_gcm_open") orelse
-                                                                                                                                                                                    (Name =:= "rt_ffi_zc_aes256_gcm_seal") orelse
-                                                                                                                                                                                    (Name =:= "rt_ffi_zc_aes256_gcm_open") orelse
-                                                                                                                                                                                    (Name =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
-                                                                                                                                                                                    (Name =:= "rt_ffi_zc_chacha20_poly1305_open")) of
-                                                                                                                                                                                    true -> "zc-ffi-aead";
-                                                                                                                                                                                    false -> case al_truthy(xct_rt_abort_p(Name)) of
-                                                                                                                                                                                        true -> "abort";
-                                                                                                                                                                                        false -> nil
+                                                                    false -> case (Name =:= "rt_b_bytes_chacha20_block") of
+                                                                        true -> "cc-blk";
+                                                                        false -> case (Name =:= "rt_b_bytes_chacha20_xor") of
+                                                                            true -> "cc-xor";
+                                                                            false -> case ((Name =:= "rt_b_bytes_aes128_gcm_seal") orelse
+                                                                                (Name =:= "rt_b_bytes_aes256_gcm_seal") orelse
+                                                                                (Name =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
+                                                                                (Name =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
+                                                                                (Name =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
+                                                                                (Name =:= "rt_b_bytes_aes256_gcm_siv_seal")) of
+                                                                                true -> "aead-seal";
+                                                                                false -> case ((Name =:= "rt_b_bytes_aes128_gcm_open") orelse
+                                                                                    (Name =:= "rt_b_bytes_aes256_gcm_open") orelse
+                                                                                    (Name =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
+                                                                                    (Name =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
+                                                                                    (Name =:= "rt_b_bytes_chacha20_poly1305_open") orelse
+                                                                                    (Name =:= "rt_b_bytes_aes256_gcm_siv_open")) of
+                                                                                    true -> "aead-open";
+                                                                                    false -> case ((Name =:= "rt_b_secret_slot_aead_seal_into") orelse
+                                                                                        (Name =:= "rt_fbip_secret_slot_aead_seal_into")) of
+                                                                                        true -> "sslot-seal-into";
+                                                                                        false -> case ((Name =:= "rt_b_secret_slot_aead_open_into") orelse
+                                                                                            (Name =:= "rt_fbip_secret_slot_aead_open_into")) of
+                                                                                            true -> "sslot-open-into";
+                                                                                            false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_seal_into") orelse
+                                                                                                (Name =:= "rt_fbip_secret_slot_quic_1rtt_seal_into")) of
+                                                                                                true -> "sslot-quic-seal";
+                                                                                                false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_open_into") orelse
+                                                                                                    (Name =:= "rt_fbip_secret_slot_quic_1rtt_open_into")) of
+                                                                                                    true -> "sslot-quic-open";
+                                                                                                    false -> case (Name =:= "rt_b_secret_slot_tls13_seal") of
+                                                                                                        true -> "sslot-tls13-seal";
+                                                                                                        false -> case (Name =:= "rt_b_secret_slot_tls13_open") of
+                                                                                                            true -> "sslot-tls13-open";
+                                                                                                            false -> case ((Name =:= "rt_b_i32_vec_argon2_fill_block") orelse
+                                                                                                                (Name =:= "rt_fbip_i32_vec_argon2_fill_block")) of
+                                                                                                                true -> "argon2-fill";
+                                                                                                                false -> case (Name =:= "rt_b_bytes_modexp_ct") of
+                                                                                                                    true -> "modexp";
+                                                                                                                    false -> case (Name =:= "rt_b_strbuf_new") of
+                                                                                                                        true -> "sbnew";
+                                                                                                                        false -> case (Name =:= "rt_alloc") of
+                                                                                                                            true -> "alloc";
+                                                                                                                            false -> case ((Name =:= "rt_fbip_strbuf_push_u56") orelse
+                                                                                                                                (Name =:= "rt_fbip_strbuf_push_u32") orelse
+                                                                                                                                (Name =:= "rt_fbip_strbuf_push_u16") orelse
+                                                                                                                                (Name =:= "rt_fbip_strbuf_push_byte")) of
+                                                                                                                                true -> "sbpush";
+                                                                                                                                false -> case ((Name =:= "rt_b_strbuf_push_str") orelse (Name =:= "rt_fbip_strbuf_push_str")) of
+                                                                                                                                    true -> "sbpush-str";
+                                                                                                                                    false -> case ((Name =:= "rt_b_strbuf_push_slice") orelse (Name =:= "rt_fbip_strbuf_push_slice")) of
+                                                                                                                                        true -> "sbpush-slice";
+                                                                                                                                        false -> case ((Name =:= "rt_b_strbuf_to_str") orelse (Name =:= "rt_fbip_strbuf_to_str")) of
+                                                                                                                                            true -> "sbstr";
+                                                                                                                                            false -> case ((Name =:= "rt_str_append2") orelse (Name =:= "rt_b_substring")) of
+                                                                                                                                                true -> "strcopy";
+                                                                                                                                                false -> case (Name =:= "rt_b_bytes_patch_u32") of
+                                                                                                                                                    true -> "patch32";
+                                                                                                                                                    false -> case ((Name =:= "rt_w1d_vec_writable") orelse
+                                                                                                                                                        (Name =:= "rt_w1d_strbuf_writable") orelse
+                                                                                                                                                        (Name =:= "rt_w1d_in_nursery") orelse
+                                                                                                                                                        (Name =:= "rt_w1d_hash_seed")) of
+                                                                                                                                                        true -> "meta0";
+                                                                                                                                                        false -> case (Name =:= "rt_b_fxmulhi") of
+                                                                                                                                                            true -> "mulhi";
+                                                                                                                                                            false -> case (Name =:= "rt_val_to_raw_i64") of
+                                                                                                                                                                true -> "unbox";
+                                                                                                                                                                false -> case (Name =:= "rt_i64_to_val") of
+                                                                                                                                                                    true -> "box";
+                                                                                                                                                                    false -> case (Name =:= "rt_aead_hw_probe") of
+                                                                                                                                                                        true -> "hw-probe";
+                                                                                                                                                                        false -> case ((Name =:= "rt_aead_aes128_gcm_hw") orelse (Name =:= "rt_aead_aes256_gcm_hw")) of
+                                                                                                                                                                            true -> "zc-gcm-hw";
+                                                                                                                                                                            false -> case ((Name =:= "rt_aead_chacha20_avx2") orelse (Name =:= "rt_aead_chacha20_avx512")) of
+                                                                                                                                                                                true -> "zc-cc-hw";
+                                                                                                                                                                                false -> case (Name =:= "rt_aead_chacha20_block_hw") of
+                                                                                                                                                                                    true -> "zc-cc-blk-hw";
+                                                                                                                                                                                    false -> case (Name =:= "rt_aead_chacha20_xor_hw") of
+                                                                                                                                                                                        true -> "zc-cc-xor-hw";
+                                                                                                                                                                                        false -> case (Name =:= "rt_sha256_blocks_shani") of
+                                                                                                                                                                                            true -> "zc-shani";
+                                                                                                                                                                                            false -> case ((Name =:= "rt_ffi_zc_sha256") orelse
+                                                                                                                                                                                                (Name =:= "rt_ffi_zc_hmac_sha256") orelse
+                                                                                                                                                                                                (Name =:= "rt_ffi_zc_chacha20_hp_mask")) of
+                                                                                                                                                                                                true -> "zc-ffi-hash";
+                                                                                                                                                                                                false -> case (Name =:= "rt_ffi_zc_chacha20_block") of
+                                                                                                                                                                                                    true -> "zc-ffi-cc7";
+                                                                                                                                                                                                    false -> case (Name =:= "rt_ffi_zc_chacha20_xor") of
+                                                                                                                                                                                                        true -> "zc-ffi-cc9";
+                                                                                                                                                                                                        false -> case ((Name =:= "rt_ffi_zc_aes128_gcm_seal") orelse
+                                                                                                                                                                                                            (Name =:= "rt_ffi_zc_aes128_gcm_open") orelse
+                                                                                                                                                                                                            (Name =:= "rt_ffi_zc_aes256_gcm_seal") orelse
+                                                                                                                                                                                                            (Name =:= "rt_ffi_zc_aes256_gcm_open") orelse
+                                                                                                                                                                                                            (Name =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
+                                                                                                                                                                                                            (Name =:= "rt_ffi_zc_chacha20_poly1305_open")) of
+                                                                                                                                                                                                            true -> "zc-ffi-aead";
+                                                                                                                                                                                                            false -> case al_truthy(xct_rt_abort_p(Name)) of
+                                                                                                                                                                                                                true -> "abort";
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                        end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                                end
+                                                                                                                                                                                            end
+                                                                                                                                                                                        end
                                                                                                                                                                                     end
                                                                                                                                                                                 end
                                                                                                                                                                             end
@@ -2500,30 +2490,32 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
                                         (Kind =:= "aead-seal") orelse
                                         (Kind =:= "aead-open")) of
                                         true -> xct_rt_aead(C, Kind, Name, Args, Site, Where);
-                                        false -> case ((Kind =:= "sslot-seal-into") orelse (Kind =:= "sslot-open-into")) of
-                                            true -> xct_rt_sslot_aead_into(C, (Kind =:= "sslot-open-into"), Name, Args, Site, Where);
-                                            false -> case ((Kind =:= "sslot-quic-seal") orelse (Kind =:= "sslot-quic-open")) of
-                                                true -> xct_rt_sslot_quic(C, (Kind =:= "sslot-quic-open"), Name, Args, Site, Where);
-                                                false -> case ((Kind =:= "sslot-tls13-seal") orelse (Kind =:= "sslot-tls13-open")) of
-                                                    true -> xct_rt_sslot_tls13(C, (Kind =:= "sslot-tls13-open"), Name, Args, Site, Where);
-                                                    false -> case (Kind =:= "argon2-fill") of
-                                                        true -> xct_rt_argon2_fill(C, Name, Args, Site, Where);
-                                                        false -> case (Kind =:= "modexp") of
-                                                            true -> xct_rt_modexp(C, Name, Args, Site, Where);
-                                                            false -> case (Kind =:= "strcopy") of
-                                                                true -> xct_rt_strcopy(C, Name, Args, Site, Where);
-                                                                false -> case (Kind =:= "patch32") of
-                                                                    true -> C1_1 = xct_need_pub(
-                                                                        xct_need_pub(C, A0, ("string pointer passed to " ++ Name), Where),
-                                                                        A1,
-                                                                        ("offset passed to " ++ Name),
-                                                                        Where
-                                                                    ),
-                                                                    C2_2 = xct_need_fixnum(C1_1, A2, Name, Where),
-                                                                    Ids_1 = xct_base_ids(A0),
-                                                                    {values, Ms, Mfx} = xct_rg_read_meta(C2_2, Ids_1),
-                                                                    {values, Cs, Cfx} = xct_rg_read_loop(C2_2, Ids_1, 16, nil, true),
-                                                                    {values, xct_rg_put(
+                                        false -> case ((Kind =:= "cc-blk") orelse (Kind =:= "cc-xor")) of
+                                            true -> xct_rt_cc_stream(C, (Kind =:= "cc-xor"), Name, Args, Site, Where);
+                                            false -> case ((Kind =:= "sslot-seal-into") orelse (Kind =:= "sslot-open-into")) of
+                                                true -> xct_rt_sslot_aead_into(C, (Kind =:= "sslot-open-into"), Name, Args, Site, Where);
+                                                false -> case ((Kind =:= "sslot-quic-seal") orelse (Kind =:= "sslot-quic-open")) of
+                                                    true -> xct_rt_sslot_quic(C, (Kind =:= "sslot-quic-open"), Name, Args, Site, Where);
+                                                    false -> case ((Kind =:= "sslot-tls13-seal") orelse (Kind =:= "sslot-tls13-open")) of
+                                                        true -> xct_rt_sslot_tls13(C, (Kind =:= "sslot-tls13-open"), Name, Args, Site, Where);
+                                                        false -> case (Kind =:= "argon2-fill") of
+                                                            true -> xct_rt_argon2_fill(C, Name, Args, Site, Where);
+                                                            false -> case (Kind =:= "modexp") of
+                                                                true -> xct_rt_modexp(C, Name, Args, Site, Where);
+                                                                false -> case (Kind =:= "strcopy") of
+                                                                    true -> xct_rt_strcopy(C, Name, Args, Site, Where);
+                                                                    false -> case (Kind =:= "patch32") of
+                                                                        true -> C1_1 = xct_need_pub(
+                                                                            xct_need_pub(C, A0, ("string pointer passed to " ++ Name), Where),
+                                                                            A1,
+                                                                            ("offset passed to " ++ Name),
+                                                                            Where
+                                                                        ),
+                                                                        C2_2 = xct_need_fixnum(C1_1, A2, Name, Where),
+                                                                        Ids_1 = xct_base_ids(A0),
+                                                                        {values, Ms, Mfx} = xct_rg_read_meta(C2_2, Ids_1),
+                                                                        {values, Cs, Cfx} = xct_rg_read_loop(C2_2, Ids_1, 16, nil, true),
+                                                                        {values, xct_rg_put(
     case al_truthy(Ms) of
         true -> xct_viol(C2_2, (Where ++ ": secret string length passed to " ++ Name));
         false -> C2_2
@@ -2534,29 +2526,29 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
     nil,
     "str"
 ), xct_with_ln(xct_ptr_av(Site, "str"), xct_ln(A0))};
-                                                                    false -> case (Kind =:= "vmake") of
-                                                                        true -> C1_2 = xct_need_fixnum(
-                                                                            xct_need_pub(C, A0, ("allocation length passed to " ++ Name), Where),
-                                                                            A1,
-                                                                            Name,
-                                                                            Where
-                                                                        ),
-                                                                        {values, xct_rg_put(C1_2, Site, nil, xct_s(A1), xct_fixnum_p(A1), "i64vec"), xct_ptr_av(Site, "i64vec")};
-                                                                        false -> case (Kind =:= "sbnew") of
-                                                                            true -> {values, xct_rg_put(xct_need_pub(C, A0, ("capacity passed to " ++ Name), Where), Site, nil, nil, nil, "sbuf"), xct_ptr_av(Site, "sbuf")};
-                                                                            false -> case (Kind =:= "vlist") of
-                                                                                true -> C0 = xct_need_pub(C, A0, ("list pointer passed to " ++ Name), Where),
-                                                                                C1_3 = case al_truthy(xct_reach_secret_p(C0, A0)) of
-                                                                                    true ->
-                                                                                        xct_viol(
-                                                                                            C0,
-                                                                                            (Where ++ ": secret list content passed to " ++ Name ++ " (secret-dependent spine walk, allocation length and element tag dispatch)")
-                                                                                        );
-                                                                                    false -> C0
-                                                                                end,
-                                                                                {values, xct_rg_put(C1_3, Site, nil, nil, nil, "i64vec"), xct_ptr_av(Site, "i64vec")};
-                                                                                false -> case (Kind =:= "alloc") of
-                                                                                    true -> {values, xct_fld_init(
+                                                                        false -> case (Kind =:= "vmake") of
+                                                                            true -> C1_2 = xct_need_fixnum(
+                                                                                xct_need_pub(C, A0, ("allocation length passed to " ++ Name), Where),
+                                                                                A1,
+                                                                                Name,
+                                                                                Where
+                                                                            ),
+                                                                            {values, xct_rg_put(C1_2, Site, nil, xct_s(A1), xct_fixnum_p(A1), "i64vec"), xct_ptr_av(Site, "i64vec")};
+                                                                            false -> case (Kind =:= "sbnew") of
+                                                                                true -> {values, xct_rg_put(xct_need_pub(C, A0, ("capacity passed to " ++ Name), Where), Site, nil, nil, nil, "sbuf"), xct_ptr_av(Site, "sbuf")};
+                                                                                false -> case (Kind =:= "vlist") of
+                                                                                    true -> C0 = xct_need_pub(C, A0, ("list pointer passed to " ++ Name), Where),
+                                                                                    C1_3 = case al_truthy(xct_reach_secret_p(C0, A0)) of
+                                                                                        true ->
+                                                                                            xct_viol(
+                                                                                                C0,
+                                                                                                (Where ++ ": secret list content passed to " ++ Name ++ " (secret-dependent spine walk, allocation length and element tag dispatch)")
+                                                                                            );
+                                                                                        false -> C0
+                                                                                    end,
+                                                                                    {values, xct_rg_put(C1_3, Site, nil, nil, nil, "i64vec"), xct_ptr_av(Site, "i64vec")};
+                                                                                    false -> case (Kind =:= "alloc") of
+                                                                                        true -> {values, xct_fld_init(
     xct_rg_put(
         xct_need_pub(C, A0, ("allocation length passed to " ++ Name), Where),
         Site,
@@ -2568,17 +2560,18 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
     Site,
     #{}
 ), xct_with_po(xct_ptr_av(Site, "obj"), 0)};
-                                                                                    false -> case (Kind =:= "sbpush") of
-                                                                                        true -> C1_4 = xct_need_fixnum(xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where), A1, Name, Where),
-                                                                                        Ids_2 = xct_base_ids(A0),
-                                                                                        C2_3 = case al_truthy(xct_rg_meta_sec_p(C1_4, Ids_2, true)) of
-                                                                                            true -> xct_viol(C1_4, (Where ++ ": secret buffer metadata or length passed to " ++ Name));
-                                                                                            false -> C1_4
-                                                                                        end,
-                                                                                        {values, xct_rg_write_loop(C2_3, Ids_2, 24, xct_s(A1), nil), A0};
-                                                                                        false -> case ((Kind =:= "sbpush-str") orelse (Kind =:= "sbpush-slice")) of
-                                                                                            true -> xct_rt_sbpush_span(C, (Kind =:= "sbpush-slice"), Name, Args, Site, Where);
-                                                                                            false -> xct_rt_sbstr(C, Name, A0, Site, Where)
+                                                                                        false -> case (Kind =:= "sbpush") of
+                                                                                            true -> C1_4 = xct_need_fixnum(xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where), A1, Name, Where),
+                                                                                            Ids_2 = xct_base_ids(A0),
+                                                                                            C2_3 = case al_truthy(xct_rg_meta_sec_p(C1_4, Ids_2, true)) of
+                                                                                                true -> xct_viol(C1_4, (Where ++ ": secret buffer metadata or length passed to " ++ Name));
+                                                                                                false -> C1_4
+                                                                                            end,
+                                                                                            {values, xct_rg_write_loop(C2_3, Ids_2, 24, xct_s(A1), nil), A0};
+                                                                                            false -> case ((Kind =:= "sbpush-str") orelse (Kind =:= "sbpush-slice")) of
+                                                                                                true -> xct_rt_sbpush_span(C, (Kind =:= "sbpush-slice"), Name, Args, Site, Where);
+                                                                                                false -> xct_rt_sbstr(C, Name, A0, Site, Where)
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -3593,7 +3586,7 @@ xct_rt_apply(C, Name, Args, Site, Where) ->
                                                 {values, C2_1, R_1} = xct_rt_zc_aead_hw(C, (Kind =:= "zc-gcm-hw"), Name, Args, Where),
                                                 {values, C2_1, R_1, true}
                                         end;
-                                        false -> case (Kind =:= "zc-shani") of
+                                        false -> case ((Kind =:= "zc-cc-blk-hw") orelse (Kind =:= "zc-cc-xor-hw")) of
                                             true -> case (not al_truthy(maps:get("rt-mode", C, nil))) of
                                                 true ->
                                                     {values, xct_viol(
@@ -3601,14 +3594,29 @@ xct_rt_apply(C, Name, Args, Site, Where) ->
     (Where ++ ": privileged HW crypto leaf " ++ Name ++ " forbidden outside --ct-rt (fail closed)")
 ), xct_sec(), nil};
                                                 false ->
-                                                    {values, C2_2, R_2} = xct_rt_zc_shani(C, Name, Args, Where),
+                                                    {values, C2_2, R_2} = xct_rt_zc_cc_hw(C, (Kind =:= "zc-cc-xor-hw"), Name, Args, Where),
                                                     {values, C2_2, R_2, true}
                                             end;
-                                            false -> case ((Kind =:= "zc-ffi-hash") orelse (Kind =:= "zc-ffi-aead")) of
-                                                true -> {values, C2_3, R_3} = xct_rt_zc_ffi(C, Name, Args, Where),
-                                                {values, C2_3, R_3, true};
-                                                false -> {values, C2_4, R_4} = xct_rt_write(C, Kind, Name, Args, Site, Where),
-                                                {values, C2_4, R_4, true}
+                                            false -> case (Kind =:= "zc-shani") of
+                                                true -> case (not al_truthy(maps:get("rt-mode", C, nil))) of
+                                                    true ->
+                                                        {values, xct_viol(
+    C,
+    (Where ++ ": privileged HW crypto leaf " ++ Name ++ " forbidden outside --ct-rt (fail closed)")
+), xct_sec(), nil};
+                                                    false ->
+                                                        {values, C2_3, R_3} = xct_rt_zc_shani(C, Name, Args, Where),
+                                                        {values, C2_3, R_3, true}
+                                                end;
+                                                false -> case ((Kind =:= "zc-ffi-hash") orelse
+                                                    (Kind =:= "zc-ffi-cc7") orelse
+                                                    (Kind =:= "zc-ffi-cc9") orelse
+                                                    (Kind =:= "zc-ffi-aead")) of
+                                                    true -> {values, C2_4, R_4} = xct_rt_zc_ffi(C, Name, Args, Where),
+                                                    {values, C2_4, R_4, true};
+                                                    false -> {values, C2_5, R_5} = xct_rt_write(C, Kind, Name, Args, Site, Where),
+                                                    {values, C2_5, R_5, true}
+                                                end
                                             end
                                         end
                                     end
@@ -3633,7 +3641,7 @@ xct_parse_spec(Spec) ->
         true -> {values, nil, nil, nil, nil, ("invalid --ct-check spec (expected <fn>:<i,j,...>): " ++ Spec)};
         false ->
             R = xct_parse_idx_list(al_sub(Spec, al_wrap((K + 1)), al_len(Spec)), 0, 0, nil, nil, #{}),
-            case (R =:= bad) of
+            case ((R =:= bad) orelse (not al_truthy(xct_span_ovr_ok_p(al_car(R), al_cdr(R))))) of
                 true -> {values, nil, nil, nil, nil, ("invalid secret parameter index list in --ct-check spec: " ++ Spec)};
                 false -> {values, true, al_sub(Spec, 0, K), al_car(R), al_cdr(R), nil}
             end
@@ -3674,19 +3682,26 @@ xct_suffix_kind(B) ->
     end.
 
 %% Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-%% (indices . overrides) or 'bad.
+%% (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
 % -spec xct_parse_idx_list(string(), integer(), integer(), boolean(), list(), xct_amap()) -> any().
 xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
+    InOut = fun(K) -> xav_list_any_p(fun(J) -> (J =:= K) end, Out) end,
     case (I >= al_len(S)) of
-        true -> case al_truthy(Have) of
-            true -> al_cons(lists:reverse(al_cons(Acc, Out)), Ovr);
-            false -> case (Out =:= nil orelse Out =:= []) of
-                true -> al_cons(nil, Ovr);
-                false -> bad
+        true -> case (al_truthy(Have) andalso
+            al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil))) andalso
+            al_truthy(InOut(Acc))) of
+            true -> bad;
+            false -> case al_truthy(Have) of
+                true -> al_cons(lists:reverse(al_cons(Acc, Out)), Ovr);
+                false -> case (Out =:= nil orelse Out =:= []) of
+                    true -> al_cons(nil, Ovr);
+                    false -> bad
+                end
             end
         end;
         false -> case (al_at(S, I) =:= 44) of
-            true -> case al_truthy(Have) of
+            true -> case (al_truthy(Have) andalso
+                (not (al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil))) andalso al_truthy(InOut(Acc))))) of
                 true -> xct_parse_idx_list(S, al_wrap((I + 1)), 0, nil, al_cons(Acc, Out), Ovr);
                 false -> bad
             end;
@@ -3702,22 +3717,39 @@ xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
                 false -> case (al_truthy(Have) andalso
                     (not al_null(xct_suffix_kind(al_at(S, I)))) andalso
                     ((al_wrap((I + 1)) =:= al_len(S)) orelse (al_at(S, al_wrap((I + 1))) =:= 44))) of
-                    true -> xct_parse_idx_list(
-                        S,
-                        al_wrap((I + 1)),
-                        Acc,
-                        Have,
-                        Out,
-                        al_put(Ovr, Acc, xct_suffix_kind(al_at(S, I)))
-                    );
-                    false -> case (al_truthy(Have) andalso al_truthy(xct_struct_open_p(S, I))) of
-                        true -> R = xct_parse_struct(S, I),
+                    true -> case al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil))) of
+                        true -> bad;
+                        false ->
+                            xct_parse_idx_list(
+                                S,
+                                al_wrap((I + 1)),
+                                Acc,
+                                Have,
+                                Out,
+                                al_put(Ovr, Acc, xct_suffix_kind(al_at(S, I)))
+                            )
+                    end;
+                    false -> case (al_truthy(Have) andalso
+                        ((al_at(S, I) =:= 112) orelse (al_at(S, I) =:= 80)) andalso
+                        (al_wrap((I + 1)) < al_len(S)) andalso
+                        (al_at(S, al_wrap((I + 1))) =:= 61)) of
+                        true -> R = xct_parse_span_cap(S, I, Acc),
                         case ((is_list(R) andalso R =/= []) andalso
-                            ((al_cdr(R) =:= al_len(S)) orelse (al_at(S, al_cdr(R)) =:= 44))) of
+                            (not maps:is_key(Acc, Ovr)) andalso
+                            (not al_truthy(InOut(Acc)))) of
                             true -> xct_parse_idx_list(S, al_cdr(R), Acc, Have, Out, al_put(Ovr, Acc, al_car(R)));
                             false -> bad
                         end;
-                        false -> bad
+                        false -> case (al_truthy(Have) andalso al_truthy(xct_struct_open_p(S, I))) of
+                            true -> R_1 = xct_parse_struct(S, I),
+                            case ((is_list(R_1) andalso R_1 =/= []) andalso
+                                (not al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil)))) andalso
+                                ((al_cdr(R_1) =:= al_len(S)) orelse (al_at(S, al_cdr(R_1)) =:= 44))) of
+                                true -> xct_parse_idx_list(S, al_cdr(R_1), Acc, Have, Out, al_put(Ovr, Acc, al_car(R_1)));
+                                false -> bad
+                            end;
+                            false -> bad
+                        end
                     end
                 end
             end
@@ -3903,7 +3935,13 @@ end};
                                 true -> {values, xct_rg_put(C, Id, true, true, nil, "rawbuf"), xct_with_po(xct_mk(nil, 0, 0, nil, nil, al_put(#{}, Id, true), nil), 0)};
                                 false -> case (Kind =:= "rawbuf-p") of
                                     true -> {values, xct_rg_put(C, Id, nil, nil, nil, "rawbuf"), xct_with_po(xct_mk(nil, 0, 0, nil, nil, al_put(#{}, Id, true), nil), 0)};
-                                    false -> {values, xct_rg_put(C, Id, Secret, Secret, nil, "obj"), xct_mk(Secret, 0, 0, nil, nil, al_put(#{}, Id, true), nil)}
+                                    false -> {values, xct_rg_put(C, Id, Secret, Secret, nil, "obj"), begin
+    Av = xct_mk(Secret, 0, 0, nil, nil, al_put(#{}, Id, true), nil),
+    case al_truthy(Secret) of
+        true -> Av;
+        false -> al_put(Av, 13, "val0")
+    end
+end}
                                 end
                             end
                         end
@@ -4975,8 +5013,9 @@ xct_eval_binop(C, Op, Dst, Args) ->
                     );
                     false -> case (Op =:= "l.and") of
                         true -> case al_truthy(Narrow) of
-                            true -> xct_def(C, Dst, xct_data([A, B]));
+                            true -> xct_def(C, Dst, xct_data_unattr([A, B]));
                             false ->
+                                Ut = ((xct_imm(al_nth(0, Args)) =:= -8) orelse (xct_imm(al_nth(1, Args)) =:= -8)),
                                 xct_def(
                                     case (is_atom(al_nth(0, Args)) andalso
                                         (not al_null(al_nth(0, Args))) andalso
@@ -4986,7 +5025,7 @@ xct_eval_binop(C, Op, Dst, Args) ->
                                         false -> C
                                     end,
                                     Dst,
-                                    xct_and(A, B)
+                                    xct_and_raw(A, B, Ut)
                                 )
                         end;
                         false -> case (Op =:= "l.or") of
@@ -4994,7 +5033,7 @@ xct_eval_binop(C, Op, Dst, Args) ->
                                 C,
                                 Dst,
                                 case al_truthy(Narrow) of
-                                    true -> xct_data([A, B]);
+                                    true -> xct_data_unattr([A, B]);
                                     false -> xct_or(A, B)
                                 end
                             );
@@ -5003,7 +5042,7 @@ xct_eval_binop(C, Op, Dst, Args) ->
                                     C,
                                     Dst,
                                     case al_truthy(Narrow) of
-                                        true -> xct_data([A, B]);
+                                        true -> xct_data_unattr([A, B]);
                                         false -> xct_xor(A, B)
                                     end
                                 );
@@ -5186,7 +5225,7 @@ xct_eval_unop(C, Op, Dst, Args, Cls) ->
                                             end
                                         );
                                         false -> case (Op =:= "l.trunc") of
-                                            true -> xct_def(C, Dst, xct_data([A]));
+                                            true -> xct_def(C, Dst, xct_data_unattr([A]));
                                             false -> case (Op =:= "l.not") of
                                                 true -> xct_def(
                                                     C,
@@ -5411,17 +5450,17 @@ xct_binop_p(Op) ->
 %% h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
 %% when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
 %% public pointers into constant data.
-% -spec xct_eval_hconst(xai_cfg_map(), string(), list()) -> any().
-xct_eval_hconst(C, Dst, Args) ->
+% -spec xct_eval_hconst(xai_cfg_map(), string(), list(), any()) -> any().
+xct_eval_hconst(C, Dst, Args, Cls) ->
     X = al_car(Args),
     xct_def(
         C,
         Dst,
         case ((is_list(X) andalso X =/= []) andalso (xav_air_id(al_car(X)) =:= "i")) of
             true -> xct_hconst_int(al_nth(1, X));
-            false -> case ((is_list(X) andalso X =/= []) andalso (xav_air_id(al_car(X)) =:= "str")) of
+            false -> case al_truthy(xct_hconst_str_p(X, Cls)) of
                 true -> xct_ptr_av("cstr", "str");
-                false -> xct_ptr_av("const", "obj")
+                false -> al_put(xct_ptr_av("const", "obj"), 13, "val0")
             end
         end
     ).
@@ -5451,7 +5490,7 @@ xct_eval_inst(C, Ins) ->
         false -> al_put(C, "tys", al_put(maps:get("tys", C, nil), Dst, al_cdr(al_car(Dsts))))
     end,
     case (Op =:= "h.const") of
-        true -> xct_eval_hconst(C_1, Dst, Args);
+        true -> xct_eval_hconst(C_1, Dst, Args, al_nth(3, Ins));
         false -> case al_truthy(xct_load_op_p(Op)) of
             true -> xct_eval_load(C_1, Op, Dsts, Args);
             false -> case al_truthy(xct_store_op_p(Op)) of
@@ -5673,15 +5712,20 @@ xct_do_call(C, Op, Args, Dst) ->
                         (al_truthy(maps:get("rt-mode", C, nil)) andalso
                             ((Op =:= "call.rt") orelse (Op =:= "tailcall.rt")))) andalso
                     maps:is_key(Name, maps:get("fns", C, nil))) of
-                    true -> xct_call_fn(C, Name, Avs, Dst);
+                    true -> {values, C2, R} = xct_call_fn(C, Name, Avs, Dst),
+                    {values, xct_resolve_diz_au(C2, Dst, al_cdr(Args)), R};
                     false -> case (Name =:= "rt_x64_wr_slow") of
                         true -> {values, xct_viol(C, (Where ++ ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xct_top()};
-                        false -> {values, C2, R, Handled} = xct_rt_apply(C, Name, Avs, (maps:get("fn", C, nil) ++ "@" ++ Dst), Where),
+                        false -> {values, C2_1, R_1, Handled} = xct_rt_apply(C, Name, Avs, (maps:get("fn", C, nil) ++ "@" ++ Dst), Where),
                         case al_truthy(Handled) of
-                            true -> {values, C2, R};
-                            false -> case al_truthy(xav_list_any_p(fun(V) -> xct_reach_secret_p(C2, V) end, Avs)) of
-                                true -> {values, xct_viol(C2, (Where ++ ": call to non-CT-summarized function " ++ Name ++ " with secret input")), R};
-                                false -> {values, xav_list_fold(fun(Acc, Id) -> xct_fld_kill(Acc, Id) end, C2, maps:keys(maps:get("fld", C2, nil))), R}
+                            true -> {values, C2_1, R_1};
+                            false -> case al_truthy(xav_list_any_p(fun(V) -> xct_reach_secret_p(C2_1, V) end, Avs)) of
+                                true -> {values, xct_viol(C2_1, (Where ++ ": call to non-CT-summarized function " ++ Name ++ " with secret input")), R_1};
+                                false -> {values, xav_list_fold(
+    fun(Acc, Id) -> xct_fld_kill(Acc, Id) end,
+    C2_1,
+    maps:keys(maps:get("fld", C2_1, nil))
+), R_1}
                             end
                         end
                     end
@@ -5924,11 +5968,14 @@ xct_br_facts(C, CondX) ->
                         end;
                     false -> nil
                 end,
-                case (is_number(U) andalso (U > 0) andalso (U < 65536)) of
+                case (is_number(U) andalso (U > 0) andalso (U =< 2147483649)) of
                     true -> Both(("u:" ++ al_str(U) ++ ":"));
                     false -> nil
                 end end,
-            Ubs = fun(Strict_1) -> (Uf(Strict_1) ++ (Both("ub:") ++ xct_sh3_ub_facts(C, Nm, Va))) end,
+            Ubs = fun(Strict_1) -> case (al_truthy(xct_known_p(B)) orelse al_truthy(xct_hz(B))) of
+                    true -> (Uf(Strict_1) ++ (Both("ub:") ++ xct_sh3_ub_facts(C, Nm, Va)));
+                    false -> Uf(Strict_1)
+                end end,
             Ufx = fun(Strict_2) -> Base = case ((not al_truthy(xct_s(B))) andalso
                     al_truthy(xct_scalar_p(B)) andalso
                     al_truthy(xct_fx(B)) andalso
@@ -5971,7 +6018,9 @@ xct_br_facts(C, CondX) ->
                                     true -> al_cons(nil, Ufx(true));
                                     false -> case (al_car(D) =:= "ugt") of
                                         true -> al_cons(nil, Ufx(nil));
-                                        false -> case (not ((al_truthy(xct_known_p(B)) orelse al_truthy(xct_hz(B))) andalso
+                                        false -> case (not ((al_truthy(xct_known_p(B)) orelse
+                                                al_truthy(xct_hz(B)) orelse
+                                                (is_number(Bmax) andalso (Bmax =< 2147483648))) andalso
                                             (not al_truthy(xct_s(B))) andalso
                                             al_truthy(xct_scalar_p(B)) andalso
                                             (not al_truthy(xct_s(A))) andalso
@@ -6034,7 +6083,7 @@ xct_add_ret(C, R) ->
             MayZ = (xct_ko(R) =:= 0),
             OldDz = maps:get("ret-diz", C, nil),
             Ndz = case al_truthy(MayZ) of
-                true -> xct_di_inter(OldDz, Di);
+                true -> xct_di_inter(OldDz, xct_ret_diz_facts(C, Di));
                 false -> OldDz
             end,
             Chg = ((Old =:= nil orelse Old =:= []) orelse
@@ -6371,10 +6420,12 @@ xct_check_air_opts(Lmod, Want0, Idxs, Ovr, Declass, RtMode) ->
                     F = maps:get(Name, Fns, nil),
                     Kinds = lists:reverse(xav_list_fold(fun(Acc, P) -> al_cons(xct_param_kind(P), Acc) end, nil, al_nth(2, F))),
                     Bad = xav_list_any_p(fun(I) -> (I >= xav_list_len(Kinds)) end, Idxs),
+                    Serr = xct_span_bind_err(Name, Kinds, Idxs, Ovr),
                     case al_truthy(Bad) of
                         true -> {values, nil, (Name ++ ": secret parameter index out of range (arity " ++ al_str(xav_list_len(Kinds)) ++ ")"), nil, Name};
-                        false ->
-                            {values, C0, Avs} = xct_entry_args_loop(
+                        false -> case (not (Serr =:= nil orelse Serr =:= [])) of
+                            true -> {values, nil, Serr, nil, Name};
+                            false -> {values, C0, Avs} = xct_entry_args_loop(
                                 al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "rt-mode", RtMode), "fns", Fns), "pfs", #{}), "rec-fns", xct_precompute_rec_fns(Fns, RtMode)),
                                 Kinds,
                                 0,
@@ -6387,6 +6438,7 @@ xct_check_air_opts(Lmod, Want0, Idxs, Ovr, Declass, RtMode) ->
     true -> "OK";
     false -> al_car(Viols)
 end, Viols, Name}
+                        end
                     end
             end
     end.

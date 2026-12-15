@@ -934,11 +934,11 @@
        (res/Err "crypto: chacha20 counter overflow"))
       (t (res/Ok t))))
 
-  ;; Produce one 64-byte RFC 8439 ChaCha20 keystream block.
+  ;; Produce one 64-byte RFC 8439 ChaCha20 keystream block (`bytes-chacha20-block` SIMD fast path with portable fallback).
   (def chacha20-block ((key str) (counter i64) (nonce str)) -> (res/Result str str)
     (match (chacha20-check-inputs key counter nonce 64)
       ((res/Err e) (res/Err e))
-      ((res/Ok _) (res/Ok (chacha20-block-raw key counter nonce)))))
+      ((res/Ok _) (res/Ok (bytes-chacha20-block key counter nonce)))))
 
   ;; Append rem (< 64) XORed tail bytes from data[off..end) and keystream blk[0..rem) into buf.
   (def- chacha20-xor-tail ((data str) (off i64) (blk str) (i i64) (rem i64) (buf !strbuf)) -> str
@@ -975,11 +975,11 @@
                             k0 k1 k2 k3 k4 k5 k6 k7 tail-ctr n0 n1 n2 (zero-block64) 0 64 (strbuf-new 64)))))
               (chacha20-xor-tail data full-end blk 0 tail-rem buf1)))))))
 
-  ;; Encrypt or decrypt data with RFC 8439 ChaCha20 starting at 32-bit block counter.
+  ;; Encrypt or decrypt data with RFC 8439 ChaCha20 starting at 32-bit block counter (`bytes-chacha20-xor` SIMD fast path).
   (def chacha20-xor ((key str) (counter i64) (nonce str) (data str)) -> (res/Result str str)
     (match (chacha20-check-inputs key counter nonce (len data))
       ((res/Err e) (res/Err e))
-      ((res/Ok _) (res/Ok (chacha20-stream key counter nonce data 0 (len data))))))
+      ((res/Ok _) (res/Ok (bytes-chacha20-xor key counter nonce data)))))
 
   ;; Five 26-bit Poly1305 accumulator limbs returned from the tight full-block inner loop.
   (struct PolyAcc (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64))

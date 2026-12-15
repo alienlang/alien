@@ -1194,7 +1194,7 @@ Measured on a single quiet pinned AMD EPYC Genoa x86-64 core (`taskset -c 163`, 
   - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **677 ops/s** keygen (**1.38x** OpenSSL), **25.6 ops/s** sign (**1.22x** OpenSSL), **433 ops/s** verify (**1.26x** OpenSSL)
 - **Audit scope & internal verification:**
   - Not externally audited or FIPS 140-3 validated ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
-  - Internally verified with **32** Lean 4.36.0 proof files (**1,440** public theorems with zero unproven gaps, `#print axioms` audited), `174` `--ct-leaf` machine-code checks, `2,504` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`).
+  - Internally verified with **32** Lean 4.36.0 proof files (**1,440** public theorems with zero unproven gaps, `#print axioms` audited), `438` `--ct-leaf` machine-code checks, `2,943` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
 

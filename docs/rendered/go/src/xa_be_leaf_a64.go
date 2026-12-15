@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3385,6 +3385,65 @@ func xaBeA64LeafEmitTramp3(cSym any, params0 any, cl any, general any) any {
 	)
 }
 
+// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+// local
+func xaBeA64LeafZcFastBody(cSym any, rtZcSym any, nparams any) any {
+	if (nparams <= 6) {
+		return []any{[]any{alSym("lbl"), xaBeLeafFastLbl(cSym)}, []any{alSym("b"), rtZcSym}}
+	} else {
+		fsz := func() any {
+			if (nparams == 7) {
+				return 64
+			} else if (nparams == 9) {
+				return 80
+			} else {
+				return 96
+			}
+		}()
+		d := xaBeLeafMkDesc("aarch64", "aapcs64", true, nil, nil, fsz, nil)
+		pack := func() any {
+			if (nparams == 7) {
+				return []any{
+					[]any{alSym("stp-off"), 0, 1, 31, 0},
+					[]any{alSym("stp-off"), 2, 3, 31, 2},
+					[]any{alSym("stp-off"), 4, 5, 31, 4},
+					[]any{alSym("str-x"), 6, 31, 48},
+				}
+			} else if (nparams == 9) {
+				return []any{
+					[]any{alSym("stp-off"), 0, 1, 31, 0},
+					[]any{alSym("stp-off"), 2, 3, 31, 2},
+					[]any{alSym("stp-off"), 4, 5, 31, 4},
+					[]any{alSym("stp-off"), 6, 7, 31, 6},
+					[]any{alSym("ldr-x"), 9, 29, 16},
+					[]any{alSym("str-x"), 9, 31, 64},
+				}
+			} else {
+				return []any{
+					[]any{alSym("stp-off"), 0, 1, 31, 0},
+					[]any{alSym("stp-off"), 2, 3, 31, 2},
+					[]any{alSym("stp-off"), 4, 5, 31, 4},
+					[]any{alSym("stp-off"), 6, 7, 31, 6},
+					[]any{alSym("ldp-off"), 9, 10, 29, 2},
+					[]any{alSym("ldp-off"), 11, 12, 29, 4},
+					[]any{alSym("stp-off"), 9, 10, 31, 8},
+					[]any{alSym("stp-off"), 11, 12, 31, 10},
+				}
+			}
+		}()
+		return alCons([]any{alSym("lbl"), xaBeLeafFastLbl(cSym)}, xaAppendFast(
+			xaBeA64LeafPrologue(d),
+			xaAppendFast(
+				pack,
+				xaAppendFast(
+					[]any{[]any{alSym("mov-rr"), 0, 31}, []any{alSym("bl"), rtZcSym}},
+					xaBeA64LeafEpilogue(d, []any{alSym("ret")}),
+				),
+			),
+		))
+	}
+}
+
 // Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
 // local
 func xaBeA64LeafZcTrampTry(d any, flbl any, idx any, general any) any {
@@ -3394,31 +3453,7 @@ func xaBeA64LeafZcTrampTry(d any, flbl any, idx any, general any) any {
 	} else {
 		cSym := xaFfiExpCSym(d)
 		slow := xaBeLeafSlowLbl(cSym)
-		fast := func() any {
-			if (alTail(m) <= 6) {
-				return []any{[]any{alSym("lbl"), xaBeLeafFastLbl(cSym)}, []any{alSym("b"), alHead(m)}}
-			} else {
-				fd := xaBeLeafMkDesc("aarch64", "aapcs64", true, nil, nil, 96, nil)
-				return alCons([]any{alSym("lbl"), xaBeLeafFastLbl(cSym)}, xaAppendFast(
-					xaBeA64LeafPrologue(fd),
-					xaAppendFast(
-						[]any{
-							[]any{alSym("stp-off"), 0, 1, 31, 0},
-							[]any{alSym("stp-off"), 2, 3, 31, 2},
-							[]any{alSym("stp-off"), 4, 5, 31, 4},
-							[]any{alSym("stp-off"), 6, 7, 31, 6},
-							[]any{alSym("ldp-off"), 9, 10, 29, 2},
-							[]any{alSym("ldp-off"), 11, 12, 29, 4},
-							[]any{alSym("stp-off"), 9, 10, 31, 8},
-							[]any{alSym("stp-off"), 11, 12, 31, 10},
-							[]any{alSym("mov-rr"), 0, 31},
-							[]any{alSym("bl"), alHead(m)},
-						},
-						xaBeA64LeafEpilogue(fd, []any{alSym("ret")}),
-					),
-				))
-			}
-		}()
+		fast := xaBeA64LeafZcFastBody(cSym, alHead(m), alTail(m))
 		return xaRevPrepend(
 			xaBeA64LeafEntryGuards(cSym, slow),
 			xaAppendFast(fast, alCons([]any{alSym("lbl"), slow}, alTail(general))),

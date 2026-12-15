@@ -227,12 +227,12 @@ pub fn xcb_flags_k(fl: Val) -> Val {
     }
 }
 
-/// Upper bound of b when it is a public scalar known to lie in [0, 2^16), else nil.
+/// Upper bound of b when it is a public scalar known to lie in [0, 2^31], else nil.
 pub fn xcb_small_k(b: Val) -> Val {
     if ((!al_truthy(&(xct_s(b)))) && xct_rs(b).is_none() && xct_so(b).is_none()) {
         if al_truthy(&(xct_known_p(b))) {
             xct_ko(b)
-        } else if (al_truthy(&(xct_nn(b))) && numberp(xct_max_of(b)) && (xct_max_of(b) <= 65535)) {
+        } else if (al_truthy(&(xct_nn(b))) && numberp(xct_max_of(b)) && (xct_max_of(b) <= 2147483648)) {
             xct_max_of(b)
         } else if al_truthy(&(xct_hz(b))) {
             65535
@@ -250,10 +250,12 @@ pub fn xcb_small_k(b: Val) -> Val {
 /// public pure scalar register or active slot holding orig lies in [0, 2^16) too.
 pub fn xcb_ub_refine(st: Val, sp: Val, fl: Val, holds: bool) -> Val {
     let x = al_at(fl, 2);
+    let k = xcb_flags_k(fl);
     if ((!al_truthy(&(holds))) ||
         al_truthy(&(al_at(fl, 0))) ||
         (!pairp(x)) ||
-        xcb_flags_k(fl).is_none()) {
+        k.is_none() ||
+        (k > 65535)) {
         st
     } else {
         let st1 = xcb_vn_map(st, sp, head(x), (|v| {
@@ -1123,7 +1125,7 @@ pub fn xcb_so_imm(r: Val, a: Val, k: Val) -> Val {
 }
 
 /// Register-register / register-immediate ALU op result and flags source: (values av src).
-pub fn xcb_alu(op: i64, a: Val, b: Val) -> Val {
+pub fn xcb_alu(op: i64, a: Val, b: Val, untag_p: bool) -> Val {
     if (op == 266) {
         (xct_and(xct_addsub(a, b, None), xct_const(4294967295)), None)
     } else if ((op == 23) || (op == 11)) {
@@ -1133,7 +1135,7 @@ pub fn xcb_alu(op: i64, a: Val, b: Val) -> Val {
         let r = xct_addsub(a, b, true);
         (r, xcb_arith_src(r))
     } else if ((op == 26) || (op == 31)) {
-        let r = xct_and(a, b);
+        let r = xct_and_raw(a, b, untag_p);
         (r, xcb_logic_src(r))
     } else if ((op == 25) || (op == 32)) {
         let r = xct_or(a, b);
@@ -1169,7 +1171,7 @@ pub fn xcb_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         if (al_truthy(&(same)) && ((op == 27) || (op == 24))) {
             (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, vec!["eq"]), 0, None)
         } else {
-            let (r0, src) = xcb_alu(op, a, b);
+            let (r0, src) = xcb_alu(op, a, b, ((op == 31) && (s2 == -8)));
             let k = (if (op == 11) { s2 } else { (if (op == 12) { xcb_fx_sub(0, s2) } else { None }) });
             let r = (if k.is_none() { r0 } else { xcb_so_imm(xcb_imm_add(a, k), a, k) });
             let rsp_ovf = if (d == 4) {
@@ -1954,7 +1956,7 @@ pub fn xcb_step_rmw(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         let (c2, av) = xcb_load(c, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, None, idx);
         let b = xcb_reg(st, nth(3, ins));
-        let (r, src) = xcb_alu(nth(5, ins), av, b);
+        let (r, src) = xcb_alu(nth(5, ins), av, b, None);
         let (c3, st3) = xcb_store(c2, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, r, idx);
         (c3, xcb_set_flags(st3, al_or(xct_s(av), || xct_s(b)), src), 0, None)
     }
@@ -2437,7 +2439,7 @@ pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         } else if (op == 15) {
             let r = nth(1, ins);
             let lbl = nth(2, ins);
-            let st1 = xcb_set_vn(st, r, xct_ptr_av(concat("g:", lbl.to_string()), "obj"), xcb_fresh(idx));
+            let st1 = xcb_set_vn(st, r, xcb_gptr_av(lbl), xcb_fresh(idx));
             (c, (if al_truthy(&(xcb_fn_has_jtbl_p(c, lbl))) { xcb_mark_jtb(st1, r, lbl) } else { st1 }), 0, None)
         } else if (op == 16) {
             (c, xcb_set_vn(st, nth(1, ins), xct_cell_load_av(c, nth(2, ins)), xcb_fresh(idx)), 0, None)
@@ -3117,14 +3119,16 @@ pub fn xcb_rt_write_av(name: String, args: Vec<Val>) -> Val {
     }
 }
 
-/// A runtime helper that writes through its first argument (xcb-rt-write-av) or through raw boxed pointers
-/// (`zc-ffi-hash`, `zc-ffi-aead`) taints active caller stack slots; proven-disjoint ZC spans restore saved AArch64 LR
-/// and record sticky `unkptr`/`unkstk`, otherwise record `unkwr`/`unkptr`/`unkst` (plus `xcb-unk-store` on TCB args).
+/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
+/// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
 pub fn xcb_rt_unk_write(c: XaiCfgMap, st: Val, name: String, args: Vec<Val>, where_: String) -> Val {
     let kind = xct_rt_kind(name);
     let v = xcb_rt_write_av(name, args);
     let a0 = xct_arg(args, 0);
-    if ((kind == "zc-ffi-hash") || (kind == "zc-ffi-aead")) {
+    if ((kind == "zc-ffi-hash") ||
+        (kind == "zc-ffi-cc7") ||
+        (kind == "zc-ffi-cc9") ||
+        (kind == "zc-ffi-aead")) {
         let d = xct_mk(true, 0, 0, None, None, xct_unk_rs(), None);
         let sp = xcb_cur_sp(c, st);
         let has_tc = xav_list_any_p(
@@ -3444,13 +3448,7 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
             let back = (if clr_sl.is_none() { back0 } else { map_put(back0, "lr-slot", clr_sl) });
             let regs = map_put((if al_truthy(&(tail_p)) { back } else { map_put(back, spk, xcb_reg(st, spk)) }), "sbfree", al_map_get_or(al_at(st, 0), "sbfree", xcb_sbfree0()));
             let fr = xcb_sbfree_ids(ex);
-            let rvn = xcb_fresh(idx);
-            let edz2 = xcb_di_drop_pfx(ex_diz, cpfx);
-            let loc0 = if ((!al_truthy(&(tail_p))) && mapp(edz2) && (edz2.len() > 0)) {
-                map_put(map_put(HashMap::new(), 0, rvn), concat("diz:", rvn), edz2)
-            } else {
-                HashMap::new()
-            };
+            let loc0 = xcb_call_loc0(c2, st, lbl, tail_p, idx, ex_diz, cpfx);
             (c2, xcb_after_call(c2, xcb_sbfree_add(vec![regs, vec![true, None, None], xcb_dangle_map(al_at(st_live, 2), fr), loc0], fr)))
         }
     }
@@ -3726,16 +3724,22 @@ pub fn xcb_uub_refine(st: Val, sp: Val, fl: Val, cc: String, taken_p: bool) -> V
     if (u.is_none() || (u <= 0)) {
         st
     } else {
-        xcb_vn_map(st, sp, head(x), (|v| {
-            if ((!al_truthy(&(xct_s(v)))) &&
-                al_truthy(&(xct_scalar_p(v))) &&
-                ((!al_truthy(&(need_nn))) || al_truthy(&(xct_nn(v))))) {
-                let old = xct_uub(v);
-                map_put(xct_with_nn(v), 12, (if (numberp(old) && (old < u)) { old } else { u }))
-            } else {
-                v
-            }
-        }))
+        xcb_record_au_di(
+            st,
+            xcb_vn_map(st, sp, head(x), (|v| {
+                if ((!al_truthy(&(xct_s(v)))) &&
+                    al_truthy(&(xct_scalar_p(v))) &&
+                    ((!al_truthy(&(need_nn))) || al_truthy(&(xct_nn(v))))) {
+                    let old = xct_uub(v);
+                    map_put(xct_with_nn(v), 12, (if (numberp(old) && (old < u)) { old } else { u }))
+                } else {
+                    v
+                }
+            })),
+            head(x),
+            u,
+            need_nn
+        )
     }
 }
 
@@ -3752,8 +3756,8 @@ pub fn xcb_edge_states(st: Val, sp: Val, cc: String, fl: Val) -> Val {
     let f0 = xcb_uub_refine(xcb_ub_refine(xcb_fall_facts((if (al_truthy(&(sg)) && (cc == "s")) { xcb_sgn_refine(st, sp, head(x)) } else { st }), sp, ((cc == "ae") || (cc == "a")), fl), sp, fl, ((cc == "ge") || (cc == "g"))), sp, fl, cc, None);
     let t0 = xcb_uub_refine(xcb_ub_refine(xcb_fall_facts((if (al_truthy(&(sg)) && (cc == "ns")) { xcb_sgn_refine(st, sp, head(x)) } else { st }), sp, ((cc == "b") || (cc == "be")), fl), sp, fl, ((cc == "l") || (cc == "le"))), sp, fl, cc, true);
     cons(
-        (if (al_truthy(&(ztest)) && (cc == "ne")) { xcb_apply_diz(f0, head(x)) } else { f0 }),
-        (if (al_truthy(&(ztest)) && (cc == "e")) { xcb_apply_diz(t0, head(x)) } else { t0 })
+        (if (al_truthy(&(ztest)) && (cc == "ne")) { xcb_apply_diz(f0, sp, head(x)) } else { f0 }),
+        (if (al_truthy(&(ztest)) && (cc == "e")) { xcb_apply_diz(t0, sp, head(x)) } else { t0 })
     )
 }
 
@@ -5293,21 +5297,34 @@ pub fn xcb_check_mir_opts(lmod: Val, mir: Vec<Val>, want0: Val, idxs: Vec<Val>, 
         (None, lerr, None)
     } else {
         let (okf, fns, lnames, errf) = xct_index_funcs((if pairp(lmod) { tail(lmod) } else { None }), HashMap::new(), None);
-        let pos_ln = if (al_truthy(&(okf)) && al_truthy(&(xcb_mir_pos_order_ok_p(mir, lnames)))) {
+        let pos_ln = if (al_truthy(&(okf)) && al_truthy(&(xcb_mir_pos_order_ok_p(mir, lnames, fns)))) {
             lnames
         } else {
             None
         };
-        let exact_ok = xcb_mir_all_untagged_in_fns_p(mir, (if al_truthy(&(okf)) { fns } else { HashMap::new() }));
+        let exact_ok = if (!pos_ln.is_none()) {
+            xcb_mir_all_untagged_in_fns_p(mir, fns)
+        } else {
+            (!al_truthy(&(xcb_mir_has_untagged_gen_p(mir))))
+        };
         let (mfns, mnames, labels) = xcb_index_mir(mir, (if al_truthy(&(okf)) { fns } else { HashMap::new() }), pos_ln, exact_ok, HashMap::new(), HashMap::new(), None);
         let (by_air, rerr) = if (al_truthy(&(okf)) && (!lnames.is_none())) {
     xct_resolve_name_ex(lnames, want, exact_p)
 } else {
     (None, None)
 };
-        let (lbl, berr) = xcb_pick_mir_lbl(mfns, mnames, labels, by_air, want, exact_p, exact_ok);
+        let (lbl, berr) = xcb_pick_mir_lbl(
+    (if al_truthy(&(okf)) { fns } else { HashMap::new() }),
+    mfns,
+    mnames,
+    labels,
+    by_air,
+    want,
+    exact_p,
+    exact_ok
+);
         let (f, ferr) = if (al_truthy(&(okf)) && (!lnames.is_none()) && (!lbl.is_none())) {
-    xcb_mir_air_fn(fns, by_air, mfns.get(lbl), lbl, exact_ok)
+    xcb_mir_air_fn(fns, mnames, by_air, mfns.get(lbl), lbl)
 } else {
     (None, None)
 };
@@ -5324,6 +5341,7 @@ pub fn xcb_check_mir_opts(lmod: Val, mir: Vec<Val>, want0: Val, idxs: Vec<Val>, 
                 )
             )
         };
+        let serr = xct_span_bind_err(want, kinds, idxs, ovr);
         if (!berr.is_none()) {
             (None, berr, None)
         } else if (!ferr.is_none()) {
@@ -5334,15 +5352,17 @@ pub fn xcb_check_mir_opts(lmod: Val, mir: Vec<Val>, want0: Val, idxs: Vec<Val>, 
             (xcb_mir_bind_prio(mfns, mnames, lbl, by_air, exact_ok) == 1) &&
             (!(xav_list_len(labels) == xav_list_len(lnames)))) {
             (None, concat("AIR-L/MIR function count mismatch (", xav_list_len(lnames).to_string(), " vs ", xav_list_len(labels).to_string(), "): cannot map ", want, " to its MIR label"), None)
+        } else if (al_truthy(&(okf)) && (!lnames.is_none()) && f.is_none()) {
+            (None, concat(want, ": cannot bind MIR label ", lbl, " to a validated AIR-L signature"), None)
         } else if ((!f.is_none()) && al_truthy(&(xcb_mixed_overflow_p(nth(2, f), xcb_nreg(arch), 0, 0)))) {
             (None, concat(want, ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), None)
-        } else if (al_truthy(&(xav_list_any_p(
+        } else if (f.is_none() &&
+            al_truthy(&(xav_list_any_p(
                 (|i| -> bool {
                     (i >= xcb_nreg(arch))
                 }),
                 idxs
-            ))) &&
-            (f.is_none() || (!(al_truthy(&(xcb_gpr_params_p(nth(2, f)))))))) {
+            )))) {
             (None, concat(want, ": secret parameter index >= ", xcb_nreg(arch).to_string(), " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), None)
         } else if al_truthy(&(xav_list_any_p(
             (|i| -> bool {
@@ -5351,13 +5371,17 @@ pub fn xcb_check_mir_opts(lmod: Val, mir: Vec<Val>, want0: Val, idxs: Vec<Val>, 
             idxs
         ))) {
             (None, concat(want, ": secret parameter index out of range"), None)
+        } else if (!serr.is_none()) {
+            (None, serr, None)
         } else {
             let c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "rt-mode", rt_mode), "afns", (if al_truthy(&(okf)) { fns } else { HashMap::new() })), "mfns", mfns), "mnames", mnames), "mlbls", mlbls), "rt", rt_tbls), "gs", HashMap::new()), "rec-fns", xcb_precompute_rec_fns(mfns, (arch == "a64"))), arch));
             let ps = (if f.is_none() { None } else { nth(2, f) });
             let (c1a, avs) = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None);
-            let c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch));
-            let est = (if (arch == "a64") { xca_entry_state(avs, ps) } else { xcb_entry_state(avs, ps) });
-            let viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args(est, avs, 0, xcb_nreg(arch)), 0)).get("viol"));
+            let gpr_ovf = (if (!f.is_none()) { xcb_gpr_params_p(ps) } else { None });
+            let c1 = (if al_truthy(&(gpr_ovf)) { xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch)) } else { c1a });
+            let est0 = (if (arch == "a64") { xca_entry_state(avs, ps) } else { xcb_entry_state(avs, ps) });
+            let est = (if al_truthy(&(gpr_ovf)) { xcb_seed_tc_args(est0, avs, 0, xcb_nreg(arch)) } else { est0 });
+            let viols = reverse((xcb_rounds(c1, lbl, est, 0)).get("viol"));
             (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols)
         }
     }
@@ -5581,7 +5605,7 @@ pub fn xcb_secret_desc(idxs: Vec<Val>, ovr: XctAmap) -> String {
                     (|acc: XaiStrList, i: i64| -> XaiStrList {
                         let k = ovr.get(i);
                         cons(
-                            concat("#", i.to_string(), ":", (if k.is_none() { "auto" } else { (if stringp(k) { k } else { "struct" }) })),
+                            concat("#", i.to_string(), ":", (if k.is_none() { "auto" } else { (if stringp(k) { k } else { (if (pairp(k) && al_eq(head(k), sym("span"))) { concat(nth(1, k), "=", (nth(2, k)).to_string()) } else { "struct" }) }) })),
                             acc
                         )
                     }),

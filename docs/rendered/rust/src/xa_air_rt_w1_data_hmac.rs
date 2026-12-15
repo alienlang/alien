@@ -26,7 +26,11 @@ pub fn xa_air_rt_w1d_hmac_data() -> Val {
             "rt_d_sha256_slice_bad_arg",
             "string",
             "bytes-sha256-slice: invalid offset, length, or total size\n"
-        ]
+        ],
+        vec![sym("data"), "rt_d_cc_bad_key", "string", "bytes-chacha20: key must be 32 bytes\n"],
+        vec![sym("data"), "rt_d_cc_bad_nonce", "string", "bytes-chacha20: nonce must be 12 bytes\n"],
+        vec![sym("data"), "rt_d_cc_bad_ctr", "string", "bytes-chacha20: counter out of u32 range\n"],
+        vec![sym("data"), "rt_d_cc_ctr_ovf", "string", "bytes-chacha20: counter overflow\n"]
     ]
 }
 
@@ -2375,11 +2379,12 @@ fn xa_air_rt_w1d_sslot_quic_ops() -> Val {
                 ],
                 vec![
                     sym("call-void"),
-                    "rt_w1d_chacha20_block_sw",
+                    "rt_w1d_chacha20_block_hw",
                     sym("hpp"),
                     vec![sym("+"), sym("samplep"), 4],
                     sym("ctr"),
-                    sym("blk")
+                    vec![sym("ptr->i64"), sym("blk")],
+                    sym("fl")
                 ],
                 vec![
                     sym("store"),

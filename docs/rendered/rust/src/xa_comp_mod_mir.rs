@@ -1629,7 +1629,14 @@ fn xa_comp_rt_live_w1d_subs(visited: Val, acc: Val, em: Val) -> Val {
     } else {
         s6
     };
-    let s8 = if visited.contains_key("rt_d_hmac_sha256_bad_st") {
+    let s8 = if (visited.contains_key("rt_d_hmac_sha256_bad_st") ||
+            visited.contains_key("rt_d_sha256_mid_bad_blk") ||
+            visited.contains_key("rt_d_sha256_mid_bad_arg") ||
+            visited.contains_key("rt_d_sha256_slice_bad_arg") ||
+            visited.contains_key("rt_d_cc_bad_key") ||
+            visited.contains_key("rt_d_cc_bad_nonce") ||
+            visited.contains_key("rt_d_cc_bad_ctr") ||
+            visited.contains_key("rt_d_cc_ctr_ovf")) {
         xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), None, visited, None, head(s7), tail(s7))
     } else {
         s7

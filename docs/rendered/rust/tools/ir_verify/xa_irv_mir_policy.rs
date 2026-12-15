@@ -1046,7 +1046,16 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                                         (lbl == "rt_ffi_zc_chacha20_poly1305_seal") ||
                                         (
                                             (lbl == "rt_ffi_zc_chacha20_poly1305_open") ||
-                                            ((lbl == "rt_ffi_zc_sha256") || (lbl == "rt_ffi_zc_hmac_sha256"))
+                                            (
+                                                (lbl == "rt_ffi_zc_sha256") ||
+                                                (
+                                                    (lbl == "rt_ffi_zc_hmac_sha256") ||
+                                                    (
+                                                        (lbl == "rt_ffi_zc_chacha20_block") ||
+                                                        ((lbl == "rt_ffi_zc_chacha20_hp_mask") || (lbl == "rt_ffi_zc_chacha20_xor"))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -1595,6 +1604,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_blake2b") ||
                 (nm == "rt_b_bytes_aes128_cbc_mac") ||
                 (nm == "rt_b_bytes_aes128_ctr32be") ||
+                (nm == "rt_b_bytes_chacha20_block") ||
                 (nm == "rt_b_bytes_modexp_ct")) {
                 3
             } else if ((nm == "rt_b_bytes_find_byte_in") ||
@@ -1611,6 +1621,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes256_gcm_open_iv") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_seal") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_open") ||
+                (nm == "rt_b_bytes_chacha20_xor") ||
                 (nm == "rt_b_bytes_aes256_gcm_siv_seal") ||
                 (nm == "rt_b_bytes_aes256_gcm_siv_open") ||
                 (nm == "rt_b_bytes_keccak_sponge") ||
@@ -2342,6 +2353,9 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                 } else if (nm == "rt_ffi_zc_sha256") {
                     4
                 } else if ((nm == "rt_ffi_zc_hmac_sha256") ||
+                    (nm == "rt_ffi_zc_chacha20_block") ||
+                    (nm == "rt_ffi_zc_chacha20_hp_mask") ||
+                    (nm == "rt_ffi_zc_chacha20_xor") ||
                     (nm == "rt_ffi_zc_aes128_gcm_seal") ||
                     (nm == "rt_ffi_zc_aes128_gcm_open") ||
                     (nm == "rt_ffi_zc_aes256_gcm_seal") ||
@@ -2595,6 +2609,8 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_aead_aes_ecb_hw") ||
         (tgt == "rt_aead_aes128_cbcmac_hw") ||
         (tgt == "rt_aead_aes128_ctr_hw") ||
+        (tgt == "rt_aead_chacha20_block_hw") ||
+        (tgt == "rt_aead_chacha20_xor_hw") ||
         (tgt == "rt_aead_aes128_gcm_hw") ||
         (tgt == "rt_aead_aes256_gcm_hw") ||
         (tgt == "rt_aead_chacha20_avx2")) {

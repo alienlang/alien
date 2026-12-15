@@ -908,6 +908,9 @@ fun xalImpureOpP(sym: Any?): Any? {
             s == "ffi-chacha20-poly1305-open" ||
             s == "ffi-sha256" ||
             s == "ffi-hmac-sha256" ||
+            s == "ffi-chacha20-block" ||
+            s == "ffi-chacha20-hp-mask" ||
+            s == "ffi-chacha20-xor" ||
             s == "sys-fd-read-ptr" ||
             s == "sys-fd-read-exact-ptr" ||
             s == "sys-fd-write-ptr" ||

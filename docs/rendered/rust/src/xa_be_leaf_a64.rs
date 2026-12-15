@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2698,6 +2698,52 @@ pub fn xa_be_a64_leaf_emit_tramp3(c_sym: Val, params0: Val, cl: Val, general: Va
     xa_rev_prepend(entry, xa_append_fast(cl[1], cons(vec![sym("lbl"), slow], tail(general))))
 }
 
+/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+// local
+fn xa_be_a64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val {
+    if (nparams <= 6) {
+        vec![vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)], vec![sym("b"), rt_zc_sym]]
+    } else {
+        let fsz = (if (nparams == 7) { 64 } else { (if (nparams == 9) { 80 } else { 96 }) });
+        let d = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, None, None, fsz, None);
+        let pack = (if (nparams == 7) { vec![
+            vec![sym("stp-off"), 0, 1, 31, 0],
+            vec![sym("stp-off"), 2, 3, 31, 2],
+            vec![sym("stp-off"), 4, 5, 31, 4],
+            vec![sym("str-x"), 6, 31, 48]
+        ] } else { (if (nparams == 9) { vec![
+            vec![sym("stp-off"), 0, 1, 31, 0],
+            vec![sym("stp-off"), 2, 3, 31, 2],
+            vec![sym("stp-off"), 4, 5, 31, 4],
+            vec![sym("stp-off"), 6, 7, 31, 6],
+            vec![sym("ldr-x"), 9, 29, 16],
+            vec![sym("str-x"), 9, 31, 64]
+        ] } else { vec![
+            vec![sym("stp-off"), 0, 1, 31, 0],
+            vec![sym("stp-off"), 2, 3, 31, 2],
+            vec![sym("stp-off"), 4, 5, 31, 4],
+            vec![sym("stp-off"), 6, 7, 31, 6],
+            vec![sym("ldp-off"), 9, 10, 29, 2],
+            vec![sym("ldp-off"), 11, 12, 29, 4],
+            vec![sym("stp-off"), 9, 10, 31, 8],
+            vec![sym("stp-off"), 11, 12, 31, 10]
+        ] }) });
+        cons(
+            vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)],
+            xa_append_fast(
+                xa_be_a64_leaf_prologue(d),
+                xa_append_fast(
+                    pack,
+                    xa_append_fast(
+                        vec![vec![sym("mov-rr"), 0, 31], vec![sym("bl"), rt_zc_sym]],
+                        xa_be_a64_leaf_epilogue(d, vec![sym("ret")])
+                    )
+                )
+            )
+        )
+    }
+}
+
 /// Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
 // local
 fn xa_be_a64_leaf_zc_tramp_try(d: Val, flbl: Val, idx: Val, general: Val) -> Val {
@@ -2707,34 +2753,7 @@ fn xa_be_a64_leaf_zc_tramp_try(d: Val, flbl: Val, idx: Val, general: Val) -> Val
     } else {
         let c_sym = xa_ffi_exp_c_sym(d);
         let slow = xa_be_leaf_slow_lbl(c_sym);
-        let fast = if (tail(m) <= 6) {
-            vec![vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)], vec![sym("b"), head(m)]]
-        } else {
-            {
-                let fd = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, None, None, 96, None);
-                cons(
-                    vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)],
-                    xa_append_fast(
-                        xa_be_a64_leaf_prologue(fd),
-                        xa_append_fast(
-                            vec![
-                                vec![sym("stp-off"), 0, 1, 31, 0],
-                                vec![sym("stp-off"), 2, 3, 31, 2],
-                                vec![sym("stp-off"), 4, 5, 31, 4],
-                                vec![sym("stp-off"), 6, 7, 31, 6],
-                                vec![sym("ldp-off"), 9, 10, 29, 2],
-                                vec![sym("ldp-off"), 11, 12, 29, 4],
-                                vec![sym("stp-off"), 9, 10, 31, 8],
-                                vec![sym("stp-off"), 11, 12, 31, 10],
-                                vec![sym("mov-rr"), 0, 31],
-                                vec![sym("bl"), head(m)]
-                            ],
-                            xa_be_a64_leaf_epilogue(fd, vec![sym("ret")])
-                        )
-                    )
-                )
-            }
-        };
+        let fast = xa_be_a64_leaf_zc_fast_body(c_sym, head(m), tail(m));
         xa_rev_prepend(
             xa_be_a64_leaf_entry_guards(c_sym, slow),
             xa_append_fast(fast, cons(vec![sym("lbl"), slow], tail(general)))

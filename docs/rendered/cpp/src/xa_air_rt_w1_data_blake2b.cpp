@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 16 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -209,6 +209,12 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -243,15 +249,6 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
-template <typename T> inline int64_t al_int(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
-  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);
-  else if constexpr (std::is_same_v<D, std::string>) return x.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x));
-  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
-  else { (void)x; return 0; }
-}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -266,22 +263,6 @@ template <typename T> inline std::string al_str(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string("nil");
   else { (void)x; return {}; }
 }
-template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
-  using D = std::decay_t<C>;
-  const int64_t raw = al_int(idx);
-  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
-    const int64_t n = static_cast<int64_t>(c.size());
-    const int64_t k = raw < 0 ? raw + n : raw;
-    if (k < 0 || k >= n) throw std::out_of_range("al_at");
-    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));
-  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {
-    const int64_t n = static_cast<int64_t>(c.size());
-    const int64_t k = raw < 0 ? raw + n : raw;
-    if (k < 0 || k >= n) throw std::out_of_range("al_at");
-    return c[static_cast<std::size_t>(k)];
-  } else { (void)c; (void)raw; return AlVal{}; }
-}
-template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -292,6 +273,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+
+[[nodiscard]] AlVal xa_air_rt_w1d_b2b_sigma();
 
 /// Serialize a list of (low32 high32) 64-bit word pairs into little-endian bytes for static .rodata.
 // local
@@ -309,14 +292,43 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Static BLAKE2b and Argon2 data: 64-byte little-endian IV table and parameter validation error messages.
+/// Scale one SIGMA row of 16 word indices into 16 byte offsets (`8 * idx`), prepending onto `acc`.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_b2b_sigma_row_bytes(auto row, auto acc) {
+  if (al_is_null(row)) {
+    return acc;
+  } else {
+    return xa_air_rt_w1d_b2b_sigma_row_bytes(
+      al_tail(row),
+      al_cons(al_shl(al_head(row), int64_t{3}), acc)
+    );
+  }
+}
+
+/// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_b2b_sigma_bytes(auto rows, auto acc) {
+  if (al_is_null(rows)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_rt_w1d_b2b_sigma_bytes(
+      al_tail(rows),
+      xa_air_rt_w1d_b2b_sigma_row_bytes(al_head(rows), acc)
+    );
+  }
+}
+
+/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
 [[nodiscard]] AlVal xa_air_rt_w1d_blake2b_data() {
   return al_list(
     al_list(
       al_sym("data"),
       "rt_d_blake2b_iv",
       "raw",
-      xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_sha512_iv_halves(), nullptr)
+      xa_append_fast(
+        xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_sha512_iv_halves(), nullptr),
+        xa_air_rt_w1d_b2b_sigma_bytes(xa_air_rt_w1d_b2b_sigma(), nullptr)
+      )
     ),
     sexp(
       al_sym("data"),
@@ -556,9 +568,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Emit one RFC 7693 G(v, a, b, c, d, m[mx], m[my]) quarter-round; two-step rotates match xa-air-rotl-match.
+/// Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_b2b_g(auto va, auto vb, auto vc, auto vd, auto mx, auto my) {
+[[nodiscard]] AlVal xa_air_rt_w1d_b2b_g(auto va, auto vb, auto vc, auto vd, auto jx, auto jy) {
   return al_list(
     al_list(
       al_sym("set!"),
@@ -566,7 +578,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_list(
         al_sym("+"),
         al_list(al_sym("+"), va, vb),
-        al_list(al_sym("load"), al_sym("i64"), al_sym("bp"), (mx * int64_t{8}))
+        al_list(
+          al_sym("load"),
+          al_sym("i64"),
+          al_sym("bp"),
+          al_list(
+            al_sym("zext"),
+            al_sym("i64"),
+            al_list(al_sym("load"), al_sym("i8"), al_sym("sp"), jx)
+          )
+        )
       )
     ),
     al_list(al_sym("set!"), vd, al_list(al_sym("xor"), vd, va)),
@@ -596,7 +617,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_list(
         al_sym("+"),
         al_list(al_sym("+"), va, vb),
-        al_list(al_sym("load"), al_sym("i64"), al_sym("bp"), (my * int64_t{8}))
+        al_list(
+          al_sym("load"),
+          al_sym("i64"),
+          al_sym("bp"),
+          al_list(
+            al_sym("zext"),
+            al_sym("i64"),
+            al_list(al_sym("load"), al_sym("i8"), al_sym("sp"), jy)
+          )
+        )
       )
     ),
     al_list(al_sym("set!"), vd, al_list(al_sym("xor"), vd, va)),
@@ -623,16 +653,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Emit all eight G quarter-rounds (four column, four diagonal) for one SIGMA row.
+/// Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`.
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_b2b_round(auto row) {
+[[nodiscard]] AlVal xa_air_rt_w1d_b2b_round() {
   [[maybe_unused]] const auto _x_th_1 = xa_air_rt_w1d_b2b_g(
     al_sym("v3"),
     al_sym("v4"),
     al_sym("v9"),
     al_sym("v14"),
-    al_nth(int64_t{14}, row),
-    al_nth(int64_t{15}, row)
+    int64_t{14},
+    int64_t{15}
   );
   [[maybe_unused]] const auto _x_th_2 = xa_append_fast(
     xa_air_rt_w1d_b2b_g(
@@ -640,8 +670,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v7"),
       al_sym("v8"),
       al_sym("v13"),
-      al_nth(int64_t{12}, row),
-      al_nth(int64_t{13}, row)
+      int64_t{12},
+      int64_t{13}
     ),
     _x_th_1
   );
@@ -651,8 +681,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v6"),
       al_sym("v11"),
       al_sym("v12"),
-      al_nth(int64_t{10}, row),
-      al_nth(int64_t{11}, row)
+      int64_t{10},
+      int64_t{11}
     ),
     _x_th_2
   );
@@ -662,8 +692,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v5"),
       al_sym("v10"),
       al_sym("v15"),
-      al_nth(int64_t{8}, row),
-      al_nth(int64_t{9}, row)
+      int64_t{8},
+      int64_t{9}
     ),
     _x_th_3
   );
@@ -673,8 +703,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v7"),
       al_sym("v11"),
       al_sym("v15"),
-      al_nth(int64_t{6}, row),
-      al_nth(int64_t{7}, row)
+      int64_t{6},
+      int64_t{7}
     ),
     _x_th_4
   );
@@ -684,8 +714,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v6"),
       al_sym("v10"),
       al_sym("v14"),
-      al_nth(int64_t{4}, row),
-      al_nth(int64_t{5}, row)
+      int64_t{4},
+      int64_t{5}
     ),
     _x_th_5
   );
@@ -695,8 +725,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v5"),
       al_sym("v9"),
       al_sym("v13"),
-      al_nth(int64_t{2}, row),
-      al_nth(int64_t{3}, row)
+      int64_t{2},
+      int64_t{3}
     ),
     _x_th_6
   );
@@ -706,30 +736,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("v4"),
       al_sym("v8"),
       al_sym("v12"),
-      al_nth(int64_t{0}, row),
-      al_nth(int64_t{1}, row)
+      int64_t{0},
+      int64_t{1}
     ),
     _x_th_7
   );
 }
 
-/// Flatten all twelve unrolled BLAKE2b rounds in order with compile-time constant message offsets.
-// local
-[[nodiscard]] AlVal xa_air_rt_w1d_b2b_rounds(auto rows, auto acc) {
-  if (al_is_null(rows)) {
-    return acc;
-  } else {
-    return xa_air_rt_w1d_b2b_rounds(
-      al_tail(rows),
-      xa_append_fast(acc, xa_air_rt_w1d_b2b_round(al_head(rows)))
-    );
-  }
-}
-
-/// Fully unrolled constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
+/// Compact constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_blake2b_compress_routine() {
-  const auto rounds = xa_air_rt_w1d_b2b_rounds(xa_air_rt_w1d_b2b_sigma(), nullptr);
+  const auto body = xa_air_rt_w1d_b2b_round();
   return al_list(
     al_sym("routine"),
     "rt_w1d_blake2b_compress",
@@ -755,6 +772,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_blake2b_iv"))
           )
         ),
+        sexp(al_sym("sp"), al_sym("ptr"), sexp(al_sym("ptr+"), al_sym("iv"), int64_t{64})),
+        sexp(al_sym("r"), al_sym("i64"), int64_t{0}),
         sexp(
           al_sym("v0"),
           al_sym("i64"),
@@ -848,7 +867,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("load"), al_sym("i64"), al_sym("iv"), int64_t{56})
         )
       ),
-      al_cons(al_sym("progn"), rounds),
+      al_list(
+        al_sym("while"),
+        sexp(al_sym("<"), al_sym("r"), int64_t{12}),
+        al_cons(al_sym("progn"), body),
+        sexp(al_sym("set!"), al_sym("sp"), sexp(al_sym("ptr+"), al_sym("sp"), int64_t{16})),
+        sexp(al_sym("set!"), al_sym("r"), sexp(al_sym("+"), al_sym("r"), int64_t{1}))
+      ),
       sexp(
         al_sym("store"),
         al_sym("i64"),

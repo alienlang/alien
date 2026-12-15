@@ -700,7 +700,10 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
                     (Lbl =:= "rt_ffi_zc_chacha20_poly1305_open") orelse
                     (Lbl =:= "rt_ffi_zc_sha256") orelse
-                    (Lbl =:= "rt_ffi_zc_hmac_sha256"));
+                    (Lbl =:= "rt_ffi_zc_hmac_sha256") orelse
+                    (Lbl =:= "rt_ffi_zc_chacha20_block") orelse
+                    (Lbl =:= "rt_ffi_zc_chacha20_hp_mask") orelse
+                    (Lbl =:= "rt_ffi_zc_chacha20_xor"));
                 _ -> nil
             end
     end.
@@ -1305,6 +1308,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_blake2b") orelse
                     (Nm =:= "rt_b_bytes_aes128_cbc_mac") orelse
                     (Nm =:= "rt_b_bytes_aes128_ctr32be") orelse
+                    (Nm =:= "rt_b_bytes_chacha20_block") orelse
                     (Nm =:= "rt_b_bytes_modexp_ct")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
@@ -1321,6 +1325,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_open") orelse
+                        (Nm =:= "rt_b_bytes_chacha20_xor") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_siv_seal") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_siv_open") orelse
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
@@ -2021,6 +2026,9 @@ xav_amir_rt_arity_ffi(Nm) ->
                     false -> case (Nm =:= "rt_ffi_zc_sha256") of
                         true -> 4;
                         false -> case ((Nm =:= "rt_ffi_zc_hmac_sha256") orelse
+                            (Nm =:= "rt_ffi_zc_chacha20_block") orelse
+                            (Nm =:= "rt_ffi_zc_chacha20_hp_mask") orelse
+                            (Nm =:= "rt_ffi_zc_chacha20_xor") orelse
                             (Nm =:= "rt_ffi_zc_aes128_gcm_seal") orelse
                             (Nm =:= "rt_ffi_zc_aes128_gcm_open") orelse
                             (Nm =:= "rt_ffi_zc_aes256_gcm_seal") orelse
@@ -2289,6 +2297,8 @@ xav_amir_rt_arity(Tgt) ->
                                         (Tgt =:= "rt_aead_aes_ecb_hw") orelse
                                         (Tgt =:= "rt_aead_aes128_cbcmac_hw") orelse
                                         (Tgt =:= "rt_aead_aes128_ctr_hw") orelse
+                                        (Tgt =:= "rt_aead_chacha20_block_hw") orelse
+                                        (Tgt =:= "rt_aead_chacha20_xor_hw") orelse
                                         (Tgt =:= "rt_aead_aes128_gcm_hw") orelse
                                         (Tgt =:= "rt_aead_aes256_gcm_hw") orelse
                                         (Tgt =:= "rt_aead_chacha20_avx2")) of

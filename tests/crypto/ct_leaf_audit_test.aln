@@ -63,6 +63,7 @@
        "         (o2 (bytes-aes256-gcm-open k2 n \"aad\" c2))\n"
        "         (c3 (bytes-chacha20-poly1305-seal k2 n \"aad\" \"hello world\"))\n"
        "         (o3 (bytes-chacha20-poly1305-open k2 n \"aad\" c3))\n"
+       "         (cc (cat (bytes-chacha20-block k2 1 n) (bytes-chacha20-xor k2 1 n \"hello world\")))\n"
        "         (e (cat (bytes-aes128-ecb-block k k) (bytes-aes256-ecb-block k2 k) (bytes-aes128-ecb-decrypt-block k k) (bytes-aes256-ecb-decrypt-block k2 k) (bytes-aes128-cbc-mac k k k) (bytes-aes128-ctr32be k k \"hello\")))\n"
        "         (h (cat (bytes-sha512 \"x\") (bytes-sha384 \"y\") (bytes-sha1 \"z\")))\n"
        "         (st (cat k2 k2 k2 k2 k2 k2 (sub k2 0 8)))\n"
@@ -71,11 +72,12 @@
        "         (w (i64-vec-pqmul (i64-vec-make 256 0) (i64-vec-make 256 1) (i64-vec-make 256 2) 4))\n"
        "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0))\n"
        "         (me (bytes-modexp-ct \"a\" \"b\" \"c\")))\n"
-       "    (fx+ (len ecc) (len (cat c1 c2 c3 e h kk me (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
+       "    (fx+ (len ecc) (len (cat c1 c2 c3 cc e h kk me (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
 
 ;; Every hand-emitted crypto leaf symbol of the x86-64 fixture.
 (def- x64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+        "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
         "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
         "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
@@ -91,6 +93,7 @@
 ;; Every hand-emitted crypto leaf symbol of the AArch64 fixture.
 (def- a64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+        "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
         "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
         "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64"))
@@ -332,7 +335,34 @@
           "F" "entry shim has no reachable slow/fast dispatch exit" "alien_sha256")
     (list "x64 R2 self-looping fast AEAD shim rejected (no reachable exit)"
           "ebfe"
-          "F" "no reachable valid return exit" "xa_lf_fast_alien_aes128_gcm_open")))
+          "F" "no reachable valid return exit" "xa_lf_fast_alien_aes128_gcm_open")
+    (list "x64 cc20-block leaf unzeroized xmm0 rejected"
+          "488b07 f30f6f00 c3"
+          "F" "secret left in xmm0" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-block leaf secret ctx[16] counter branch rejected"
+          "488b4710 4885c0 7400 c3"
+          "F" "conditional branch on secret data" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-block leaf secret ctx[16] counter indexed load rejected"
+          "488b4710 488b0f 0fb60401 c3"
+          "F" "secret-indexed memory access" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-xor leaf secret branch rejected"
+          "488b07 488b00 4885c0 7400 c3"
+          "F" "conditional branch on secret data" "rt_aead_chacha20_xor_hw")
+    (list "x64 cc20-xor leaf secret ctx[16] counter branch rejected"
+          "8b4710 85c0 7400 c3"
+          "F" "conditional branch on secret data" "rt_aead_chacha20_xor_hw")
+    (list "x64 cc20-block fast shim stack-arg OOB [rsp+16] rejected"
+          "488b442410 c3"
+          "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_chacha20_block")
+    (list "x64 cc20-xor fast shim stack-arg OOB [rsp+32] rejected"
+          "488b442420 c3"
+          "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_chacha20_xor")
+    (list "x64 cc20-hp-mask fast shim stack-arg [rsp+8] rejected"
+          "488b442408 c3"
+          "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_chacha20_hp_mask")
+    (list "x64 cc20-hp-mask fast shim forbidden r15 access rejected"
+          "498907 c3"
+          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_chacha20_hp_mask")))
 
 ;; Synthetic AArch64 machine-code cases (label hex expect-pass needle [leaf policy]).
 (def- a64-cases () -> (list (list str))
@@ -480,7 +510,76 @@
           "F" "non-fast-slot TC save buffer load without proven buf[128] != 0" "__xa_a64_tramp_exit")
     (list "a64 R3 TCB_HI(4096)+512 does not forge CATCH_REC"
           "8a074091 4a010891 f0030091 500900f9 c0035fd6"
-          "F" "non-scalar value stored to shifted TCB slot" "__xa_a64_tramp_entry")))
+          "F" "non-scalar value stored to shifted TCB slot" "__xa_a64_tramp_entry")
+    (list "a64 cc20-block leaf unzeroized x1 rejected"
+          "010040f9 210040f9 c0035fd6"
+          "F" "secret left in x1" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-block leaf secret ctx[16] counter cbz rejected"
+          "011040b9 21000034 e1031faa c0035fd6"
+          "F" "conditional branch on secret data" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-xor leaf unzeroized v0 rejected"
+          "010040f9 2000c03d c0035fd6"
+          "F" "secret left in v0" "rt_aead_chacha20_xor_hw")
+    (list "a64 cc20-block fast shim forbidden caller-stack read [sp+0] rejected"
+          "e10340f9 c0035fd6"
+          "F" "stack access outside the allocated frame" "xa_lf_fast_alien_chacha20_block")
+    (list "a64 cc20-xor fast shim stack-arg OOB [sp+8] rejected"
+          "e10740f9 c0035fd6"
+          "F" "stack access outside the allocated frame" "xa_lf_fast_alien_chacha20_xor")))
+
+;; ChaCha20 HW leaf seal regressions on x86-64: GPR/flags wipe, EXACT1 return, outp-only store, 40B/56B ctx bounds.
+(def- x64-cc20-seal-cases () -> (list (list str))
+  (list
+    (list "x64 cc20-block leaf unzeroized rdx from secret key rejected"
+          "488b07 488b10 b801000000 c3" "F" "secret left in r2" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-xor leaf unzeroized rdx from secret ctx[16] rejected"
+          "488b4710 4889c2 b801000000 c3" "F" "secret left in r2" "rt_aead_chacha20_xor_hw")
+    (list "x64 cc20-block leaf unzeroized flags from secret ctx[16] rejected"
+          "488b4710 4885c0 b801000000 c3" "F" "secret left in flags" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-block leaf non-1 return (0) rejected"
+          "31c0 c3" "F" "ChaCha20 HW leaf must return exact public constant 1" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-xor leaf secret return rejected"
+          "488b4710 c3" "F" "secret value returned in rax/x0" "rt_aead_chacha20_xor_hw")
+    (list "x64 cc20-block leaf store into ctx rejected"
+          "48c70700000000 b801000000 c3" "F" "store into read-only ChaCha20 ctx forbidden" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-block leaf store into input key ptr rejected"
+          "488b0f 488901 b801000000 c3" "F" "ChaCha20 HW leaf store outside declared outp buffer" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-xor leaf store into input src ptr rejected"
+          "488b4f18 488901 b801000000 c3" "F" "ChaCha20 HW leaf store outside declared outp buffer" "rt_aead_chacha20_xor_hw")
+    (list "x64 cc20-block leaf negative offset outp store rejected"
+          "488b4f18 488941f8 b801000000 c3" "F" "negative offset store through ChaCha20 outp forbidden" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-block leaf ctx load OOB [rdi+40] rejected"
+          "488b4f28 b801000000 c3" "F" "ChaCha20 block ctx load out of 40B bounds" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-xor leaf ctx load OOB [rdi+56] rejected"
+          "488b4f38 b801000000 c3" "F" "ChaCha20 xor ctx load out of 56B bounds" "rt_aead_chacha20_xor_hw")
+    (list "x64 cc20-block leaf ctx load negative [rdi-8] rejected"
+          "488b4ff8 b801000000 c3" "F" "ChaCha20 block ctx load out of 40B bounds" "rt_aead_chacha20_block_hw")
+    (list "x64 cc20-block leaf valid outp store + scrub + ret 1 passes"
+          "488b4f18 488b4710 488901 31c0 31c9 b801000000 c3" "P" "" "rt_aead_chacha20_block_hw")))
+
+;; ChaCha20 HW leaf seal regressions on AArch64: flags wipe, EXACT1 return, outp-only store, 40B/56B ctx bounds.
+(def- a64-cc20-seal-cases () -> (list (list str))
+  (list
+    (list "a64 cc20-block leaf unzeroized x9 from secret key rejected"
+          "010040f9 290040f9 200080d2 c0035fd6" "F" "secret left in x9" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-block leaf unzeroized flags from secret ctx[16] rejected"
+          "011040b9 3f0000f1 e1031faa 200080d2 c0035fd6" "F" "secret left in flags" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-xor leaf unzeroized flags from secret key rejected"
+          "010040f9 210040f9 3f0000f1 e1031faa 200080d2 c0035fd6" "F" "secret left in flags" "rt_aead_chacha20_xor_hw")
+    (list "a64 cc20-block leaf non-1 return (0) rejected"
+          "000080d2 c0035fd6" "F" "ChaCha20 HW leaf must return exact public constant 1" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-xor leaf secret return rejected"
+          "001040b9 c0035fd6" "F" "secret value returned in rax/x0" "rt_aead_chacha20_xor_hw")
+    (list "a64 cc20-block leaf store into ctx rejected"
+          "1f0000f9 200080d2 c0035fd6" "F" "store into read-only ChaCha20 ctx forbidden" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-xor leaf store into input key ptr rejected"
+          "010040f9 3f0000f9 200080d2 c0035fd6" "F" "ChaCha20 HW leaf store outside declared outp buffer" "rt_aead_chacha20_xor_hw")
+    (list "a64 cc20-block leaf ctx load OOB [x0,#40] rejected"
+          "011440f9 200080d2 c0035fd6" "F" "ChaCha20 block ctx load out of 40B bounds" "rt_aead_chacha20_block_hw")
+    (list "a64 cc20-xor leaf ctx load OOB [x0,#56] rejected"
+          "011c40f9 200080d2 c0035fd6" "F" "ChaCha20 xor ctx load out of 56B bounds" "rt_aead_chacha20_xor_hw")
+    (list "a64 cc20-xor leaf valid outp store + scrub + ret 1 passes"
+          "011440f9 021040b9 220000b9 e1031faa e2031faa 1f0000f1 200080d2 c0035fd6" "P" "" "rt_aead_chacha20_xor_hw")))
 
 ;; Run every synthetic case of arch: (pair fails count).
 (def- check-hex ((ivf str) (arch str) (cases (list (list str))) (fails (list str)) (n i64)) -> (pair (list str) i64) !exec
@@ -532,7 +631,7 @@
          (r (run (list compiler "--jit-aln" src "--call" "run"))))
     (cons (chk (and (fx= (cdr r) 0) (str-has (car r) "ecc-fuel-ok")) (cat "ECC sandbox fuel: " (car r)) nil) 1)))
 
-;; All 24 C-ABI crypto shim symbols (plus the 2 AArch64 TC trampoline helpers when `a64-p`).
+;; All 33 C-ABI crypto shim symbols (plus the 2 AArch64 TC trampoline helpers when `a64-p`).
 (def- cabi-shim-names ((a64-p bool)) -> (list str)
   (append
     (list "alien_aes128_gcm_seal" "xa_lf_fast_alien_aes128_gcm_seal" "xa_lf_slow_alien_aes128_gcm_seal"
@@ -542,7 +641,10 @@
           "alien_chacha20_poly1305_seal" "xa_lf_fast_alien_chacha20_poly1305_seal" "xa_lf_slow_alien_chacha20_poly1305_seal"
           "alien_chacha20_poly1305_open" "xa_lf_fast_alien_chacha20_poly1305_open" "xa_lf_slow_alien_chacha20_poly1305_open"
           "alien_sha256" "xa_lf_fast_alien_sha256" "xa_lf_slow_alien_sha256"
-          "alien_hmac_sha256" "xa_lf_fast_alien_hmac_sha256" "xa_lf_slow_alien_hmac_sha256")
+          "alien_hmac_sha256" "xa_lf_fast_alien_hmac_sha256" "xa_lf_slow_alien_hmac_sha256"
+          "alien_chacha20_block" "xa_lf_fast_alien_chacha20_block" "xa_lf_slow_alien_chacha20_block"
+          "alien_chacha20_hp_mask" "xa_lf_fast_alien_chacha20_hp_mask" "xa_lf_slow_alien_chacha20_hp_mask"
+          "alien_chacha20_xor" "xa_lf_fast_alien_chacha20_xor" "xa_lf_slow_alien_chacha20_xor")
     (if a64-p
       (list "__xa_a64_tramp_entry" "__xa_a64_tramp_exit" "__xa_a64_tramp_catch_f" "__xa_a64_tramp_catch_r"
             "__xa_a64_tramp_tc_rest")
@@ -914,8 +1016,10 @@
               (check-cabi-r2-seal-elf ivf dir)
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)
+              (check-hex ivf "x86-64" (x64-cc20-seal-cases) nil 0)
               (check-hex ivf "aarch64" (a64-cases) nil 0)
               (check-hex ivf "aarch64" (a64-shim-hardening-cases) nil 0)
+              (check-hex ivf "aarch64" (a64-cc20-seal-cases) nil 0)
               (check-ecc-fuel compiler dir))
         nil 0))))
 

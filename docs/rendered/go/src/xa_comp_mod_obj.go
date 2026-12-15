@@ -1942,18 +1942,28 @@ func xaObjX64TrampsShaken(tcR15P any, androidP any, win64P any, ffiP any, usesJi
 																		xaSbHasP("rt_aead_aes128_ctr_hw", refM),
 																		func() any {
 																			return alOr(
-																				xaSbHasP("rt_aead_aes128_gcm_hw", refM),
+																				xaSbHasP("rt_aead_chacha20_block_hw", refM),
 																				func() any {
 																					return alOr(
-																						xaSbHasP("rt_aead_aes256_gcm_hw", refM),
+																						xaSbHasP("rt_aead_chacha20_xor_hw", refM),
 																						func() any {
 																							return alOr(
-																								xaSbHasP("rt_aead_chacha20_avx2", refM),
+																								xaSbHasP("rt_aead_aes128_gcm_hw", refM),
 																								func() any {
 																									return alOr(
-																										xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM),
+																										xaSbHasP("rt_aead_aes256_gcm_hw", refM),
 																										func() any {
-																											return xaSbHasP("rt_argon2_fill_block_avx2", refM)
+																											return alOr(
+																												xaSbHasP("rt_aead_chacha20_avx2", refM),
+																												func() any {
+																													return alOr(
+																														xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM),
+																														func() any {
+																															return xaSbHasP("rt_argon2_fill_block_avx2", refM)
+																														},
+																													)
+																												},
+																											)
 																										},
 																									)
 																								},

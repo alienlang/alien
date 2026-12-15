@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 package alien
 
@@ -1411,6 +1411,22 @@ func xaeBBytesSha256Slice(args any, genv any) any {
 		xaeRaise("Runtime type error: bytes-sha256-slice expects i64")
 	}
 	return bytesSha256Slice(hdr, data, off, slen)
+}
+
+// Builtin handler for RFC 8439 bytes-chacha20-block(key, counter, nonce) delegating directly to the compiled builtin.
+func xaeBBytesChacha20Block(args any, genv any) any {
+	if (!(alLen(args) == 3)) {
+		xaeRaise("bytes-chacha20-block expects 3 arguments")
+	}
+	return bytesChacha20Block(nth(0, args), nth(1, args), nth(2, args))
+}
+
+// Builtin handler for RFC 8439 bytes-chacha20-xor(key, counter, nonce, data) delegating directly to the compiled builtin.
+func xaeBBytesChacha20Xor(args any, genv any) any {
+	if (!(alLen(args) == 4)) {
+		xaeRaise("bytes-chacha20-xor expects 4 arguments")
+	}
+	return bytesChacha20Xor(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
 }
 
 func init() {

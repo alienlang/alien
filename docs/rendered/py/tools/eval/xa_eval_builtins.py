@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 12 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -965,6 +965,18 @@ def xae_b_bytes_sha256_slice(args, genv):
     if (not (al_truthy(fixnump(off)) and al_truthy(fixnump(slen)))):
         xae_raise("Runtime type error: bytes-sha256-slice expects i64")
     return bytes_sha256_slice(hdr, data, off, slen)
+
+# Builtin handler for RFC 8439 bytes-chacha20-block(key, counter, nonce) delegating directly to the compiled builtin.
+def xae_b_bytes_chacha20_block(args, genv):
+    if (not al_num_eq(al_len(args), 3)):
+        xae_raise("bytes-chacha20-block expects 3 arguments")
+    return bytes_chacha20_block(nth(0, args), nth(1, args), nth(2, args))
+
+# Builtin handler for RFC 8439 bytes-chacha20-xor(key, counter, nonce, data) delegating directly to the compiled builtin.
+def xae_b_bytes_chacha20_xor(args, genv):
+    if (not al_num_eq(al_len(args), 4)):
+        xae_raise("bytes-chacha20-xor expects 4 arguments")
+    return bytes_chacha20_xor(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
 
 xae_def_b(xae_b_string_downcase, "string-downcase", string_downcase, str)
 

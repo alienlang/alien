@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3042,7 +3042,15 @@ func xaBeX64LeafCloneUEx(uIr any, flbl any, cSym any, fixr any, win64P any, csP 
 		}
 	}()
 	lm0 := func() any { if alEq(body0, alSym("fail")) { return alSym("fail") }; return xaBeX64LeafLabelMap(body0, flbl, alCat(".Llf_", alCat(cSym, "_")), map[any]any{}, map[any]any{}) }()
-	lm := func() any { if (alEq(lm0, alSym("fail")) || alHas(lm0, b0) || (alTruthy(roErrP) && alHas(lm0, alTail(bail)))) { return alSym("fail") }; return func() any { if pairp(bail) { return alPut(alPut(lm0, alHead(bail), alHead(bail)), alTail(bail), alTail(bail)) }; return alPut(lm0, bail, bail) }() }()
+	lm := func() any {
+		if (alEq(lm0, alSym("fail")) || alHas(lm0, b0) || (alTruthy(roErrP) && alHas(lm0, alTail(bail)))) {
+			return alSym("fail")
+		} else if pairp(bail) {
+			return alPut(alPut(lm0, alHead(bail), alHead(bail)), alTail(bail), alTail(bail))
+		} else {
+			return alPut(lm0, bail, bail)
+		}
+	}()
 	tails := func() any {
 		if alEq(lm, alSym("fail")) {
 			return nil
@@ -4444,6 +4452,9 @@ func xaBeLeafZcRtTarget(rtn any, n any) any {
 		[]any{
 			alCons("rt_ffi_zc_sha256", alCons(4, "rt_zc_sha256_raw")),
 			alCons("rt_ffi_zc_hmac_sha256", alCons(6, "rt_zc_hmac_sha256_raw")),
+			alCons("rt_ffi_zc_chacha20_hp_mask", alCons(6, "rt_zc_chacha20_hp_mask_raw")),
+			alCons("rt_ffi_zc_chacha20_block", alCons(7, "rt_zc_chacha20_block_raw")),
+			alCons("rt_ffi_zc_chacha20_xor", alCons(9, "rt_zc_chacha20_xor_raw")),
 			alCons("rt_ffi_zc_aes128_gcm_seal", alCons(12, "rt_zc_aes128_gcm_seal_ctx")),
 			alCons("rt_ffi_zc_aes128_gcm_open", alCons(12, "rt_zc_aes128_gcm_open_ctx")),
 			alCons("rt_ffi_zc_aes256_gcm_seal", alCons(12, "rt_zc_aes256_gcm_seal_ctx")),
@@ -4461,15 +4472,55 @@ func xaBeLeafZcRtTarget(rtn any, n any) any {
 
 // True when `params` is a list of alternating `(c-ptr, i64)` pairs.
 // local
-func xaBeLeafZcParamsOkP(params any) any {
+func xaBeLeafZcPairsOkP(params any) any {
 	if (params == nil) {
 		return true
 	} else if (pairp(alTail(params)) &&
 		alEqual(xaBeX64ParamFty(alHead(params)), "c-ptr") &&
 		alEqual(xaBeX64ParamFty(alHead(alTail(params))), "i64")) {
-		return xaBeLeafZcParamsOkP(alTail(alTail(params)))
+		return xaBeLeafZcPairsOkP(alTail(alTail(params)))
 	} else {
 		return nil
+	}
+}
+
+// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+// local
+func xaBeLeafZcParamsOkP(params any, nparams any) any {
+	if ((nparams == 7) || (nparams == 9)) {
+		return alAnd(
+			pairp(params),
+			func() any {
+				return alAnd(
+					pairp(alTail(params)),
+					func() any {
+						return alAnd(
+							pairp(alTail(alTail(params))),
+							func() any {
+								return alAnd(
+									alEqual(xaBeX64ParamFty(alHead(params)), "c-ptr"),
+									func() any {
+										return alAnd(
+											alEqual(xaBeX64ParamFty(alHead(alTail(params))), "i64"),
+											func() any {
+												return alAnd(
+													alEqual(xaBeX64ParamFty(nth(2, params)), "i64"),
+													func() any {
+														return xaBeLeafZcPairsOkP(alTail(alTail(alTail(params))))
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return xaBeLeafZcPairsOkP(params)
 	}
 }
 
@@ -4722,9 +4773,9 @@ func xaBeLeafZcCryptoMatch(d any, flbl any, idx any) any {
 	nparams := xaListLen(params)
 	retTy := alStr(xaFfiExpRet(d))
 	if (!(pairp(hit) &&
-		((nparams == 4) || (nparams == 6) || (nparams == 12)) &&
+		((nparams == 4) || (nparams == 6) || (nparams == 7) || (nparams == 9) || (nparams == 12)) &&
 		(alEqual(retTy, "i64") || alEqual(retTy, "int")) &&
-		alTruthy(xaBeLeafZcParamsOkP(params)) &&
+		alTruthy(xaBeLeafZcParamsOkP(params, nparams)) &&
 		alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d)))))) {
 		return nil
 	} else {
@@ -4753,23 +4804,45 @@ func xaBeLeafZcCryptoMatch(d any, flbl any, idx any) any {
 	}
 }
 
-// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR body: 1-insn tail jump (4/6-arg hash) or 96B framed stack packer (12-arg AEAD).
+// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
 // local
 func xaBeX64LeafZcFastBody(cSym any, rtZcSym any, nparams any) any {
 	if (nparams <= 6) {
 		return []any{[]any{0, xaBeLeafFastLbl(cSym)}, []any{7, rtZcSym}}
 	} else {
-		d := xaBeLeafMkDesc("x86-64", "sysv", true, nil, nil, 96, nil)
-		return alCons([]any{0, xaBeLeafFastLbl(cSym)}, xaAppendFast(
-			xaBeX64LeafPrologue(d),
-			xaAppendFast(
-				[]any{
-					[]any{3, 5, -96, 7},
-					[]any{3, 5, -88, 6},
-					[]any{3, 5, -80, 2},
-					[]any{3, 5, -72, 1},
-					[]any{3, 5, -64, 8},
-					[]any{3, 5, -56, 9},
+		fsz := func() any {
+			if (nparams == 7) {
+				return 64
+			} else if (nparams == 9) {
+				return 80
+			} else {
+				return 96
+			}
+		}()
+		b0 := alWrap((0 - fsz))
+		d := xaBeLeafMkDesc("x86-64", "sysv", true, nil, nil, fsz, nil)
+		packRegs := []any{
+			[]any{3, 5, b0, 7},
+			[]any{3, 5, alWrap((b0 + 8)), 6},
+			[]any{3, 5, alWrap((b0 + 16)), 2},
+			[]any{3, 5, alWrap((b0 + 24)), 1},
+			[]any{3, 5, alWrap((b0 + 32)), 8},
+			[]any{3, 5, alWrap((b0 + 40)), 9},
+		}
+		packStk := func() any {
+			if (nparams == 7) {
+				return []any{[]any{2, 0, 5, 16}, []any{3, 5, -16, 0}}
+			} else if (nparams == 9) {
+				return []any{
+					[]any{2, 0, 5, 16},
+					[]any{2, 10, 5, 24},
+					[]any{3, 5, -32, 0},
+					[]any{3, 5, -24, 10},
+					[]any{2, 0, 5, 32},
+					[]any{3, 5, -16, 0},
+				}
+			} else {
+				return []any{
 					[]any{2, 0, 5, 16},
 					[]any{2, 10, 5, 24},
 					[]any{3, 5, -48, 0},
@@ -4782,10 +4855,17 @@ func xaBeX64LeafZcFastBody(cSym any, rtZcSym any, nparams any) any {
 					[]any{2, 10, 5, 56},
 					[]any{3, 5, -16, 0},
 					[]any{3, 5, -8, 10},
-					[]any{1, 7, 4},
-					[]any{9, rtZcSym},
-				},
-				xaBeX64LeafEpilogue(d, []any{21}),
+				}
+			}
+		}()
+		return alCons([]any{0, xaBeLeafFastLbl(cSym)}, xaAppendFast(
+			xaBeX64LeafPrologue(d),
+			xaAppendFast(
+				packRegs,
+				xaAppendFast(
+					packStk,
+					xaAppendFast([]any{[]any{1, 7, 4}, []any{9, rtZcSym}}, xaBeX64LeafEpilogue(d, []any{21})),
+				),
 			),
 		))
 	}

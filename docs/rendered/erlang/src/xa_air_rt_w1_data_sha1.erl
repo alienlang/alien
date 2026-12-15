@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 14 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_sha1_data/0, xa_air_rt_w1d_aes_blk_stubs/1, xa_air_rt_w1d_sha1_routines/0]).
 
@@ -26,87 +26,9 @@ xa_air_rt_w1d_sha1_data() ->
         ]
     ].
 
-%% Emit the core state-update pair for one SHA-1 round `rnd` using current schedule word `w`.
-% local
-xa_air_rt_w1d_sha1_step(Rnd, Va, Vb, Vc, Vd, Ve) ->
-    Fexpr = case (Rnd < 20) of
-        true -> ['xor', Vd, ['and', Vb, ['xor', Vc, Vd]]];
-        false -> case (Rnd < 40) of
-            true -> ['xor', Vb, ['xor', Vc, Vd]];
-            false -> case (Rnd < 60) of
-                true -> ['or', ['and', Vb, Vc], ['and', Vd, ['or', Vb, Vc]]];
-                false -> ['xor', Vb, ['xor', Vc, Vd]]
-            end
-        end
-    end,
-    Kconst = case (Rnd < 20) of
-        true -> 1518500249;
-        false -> case (Rnd < 40) of
-            true -> 1859775393;
-            false -> case (Rnd < 60) of
-                true -> -1894007588;
-                false -> -899497514
-            end
-        end
-    end,
-    [
-        ['set!', Ve, ['+', ['+', ['+', Ve, [rotr32, Va, 27]], ['+', Fexpr, Kconst]], w]],
-        ['set!', Vb, [rotr32, Vb, 2]]
-    ].
-
-%% Emit cyclic 16-word message-schedule expansion and state update for SHA-1 round `rnd` in 16..79.
-% local
-xa_air_rt_w1d_sha1_sched_step(Rnd, Va, Vb, Vc, Vd, Ve) ->
-    S = (Rnd band 15),
-    I2 = ((S + 2) band 15),
-    I8 = ((S + 8) band 15),
-    I13 = ((S + 13) band 15),
-    Wload = [
-        'set!',
-        w,
-        [
-            rotr32,
-            [
-                'xor',
-                ['xor', [zext, i64, [load, i32, wp, (I13 * 4)]], [zext, i64, [load, i32, wp, (I8 * 4)]]],
-                ['xor', [zext, i64, [load, i32, wp, (I2 * 4)]], [zext, i64, [load, i32, wp, (S * 4)]]]
-            ],
-            31
-        ]
-    ],
-    Step = xa_air_rt_w1d_sha1_step(Rnd, Va, Vb, Vc, Vd, Ve),
-    case (Rnd < 77) of
-        true -> [Wload | al_cons([store, i32, wp, (S * 4), [trunc, i32, w]], Step)];
-        false -> al_cons(Wload, Step)
-    end.
-
-%% Flatten all 80 unrolled SHA-1 rounds while rotating the five working variable names each step.
-% local
-xa_air_rt_w1d_sha1_rounds(Rnd, Stvars, Acc) ->
-    case (Rnd >= 80) of
-        true -> Acc;
-        false ->
-            Va = al_nth(0, Stvars),
-            Vb = al_nth(1, Stvars),
-            Vc = al_nth(2, Stvars),
-            Vd = al_nth(3, Stvars),
-            Ve = al_nth(4, Stvars),
-            Nst = [Ve, Va, Vb, Vc, Vd],
-            Stmts = case (Rnd < 16) of
-                true -> Step = xa_air_rt_w1d_sha1_step(Rnd, Va, Vb, Vc, Vd, Ve),
-                case ((Rnd band 1) =:= 0) of
-                    true -> [['set!', qw, [bswap64, [load, i64, bp, (Rnd * 4)]]] | [['set!', w, [shr, qw, 32]] | al_cons([store, i32, wp, (Rnd * 4), [trunc, i32, w]], Step)]];
-                    false -> [['set!', w, qw] | al_cons([store, i32, wp, (Rnd * 4), [trunc, i32, w]], Step)]
-                end;
-                false -> xa_air_rt_w1d_sha1_sched_step(Rnd, Va, Vb, Vc, Vd, Ve)
-            end,
-            xa_air_rt_w1d_sha1_rounds((Rnd + 1), Nst, xa_append_fast(Acc, Stmts))
-    end.
-
-%% Fully unrolled constant-time 80-round FIPS 180-4 SHA-1 multi-block compressor `rt_w1d_sha1_compress`.
+%% Compact constant-time 80-round FIPS 180-4 SHA-1 multi-block SW fallback compressor `rt_w1d_sha1_compress`.
 % local
 xa_air_rt_w1d_sha1_compress_routine() ->
-    Rounds = xa_air_rt_w1d_sha1_rounds(0, [a, b, c, d, e], nil),
     [
         routine,
         "rt_w1d_sha1_compress",
@@ -116,7 +38,7 @@ xa_air_rt_w1d_sha1_compress_routine() ->
         [attrs, noguard],
         [
             'let',
-            [[bp, ptr, ['i64->ptr', blk]], ['rem', i64, nblks], [qw, i64, 0], [w, i64, 0]],
+            [[bp, ptr, ['i64->ptr', blk]], ['rem', i64, nblks]],
             [
                 while,
                 ['>', 'rem', 0],
@@ -127,9 +49,79 @@ xa_air_rt_w1d_sha1_compress_routine() ->
                         [b, i64, [zext, i64, [load, i32, st, 4]]],
                         [c, i64, [zext, i64, [load, i32, st, 8]]],
                         [d, i64, [zext, i64, [load, i32, st, 12]]],
-                        [e, i64, [zext, i64, [load, i32, st, 16]]]
+                        [e, i64, [zext, i64, [load, i32, st, 16]]],
+                        [rnd, i64, 0]
                     ],
-                    al_cons(progn, Rounds),
+                    [
+                        while,
+                        ['<', rnd, 80],
+                        [
+                            'let*',
+                            [
+                                [s, i64, ['and', rnd, 15]],
+                                [s4, i64, [shl, s, 2]],
+                                [
+                                    w,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['<', rnd, 16],
+                                        [zext, i64, [bswap32, [load, i32, bp, s4]]],
+                                        [
+                                            rotr32,
+                                            [
+                                                'xor',
+                                                [
+                                                    'xor',
+                                                    [zext, i64, [load, i32, wp, [shl, ['and', ['+', s, 13], 15], 2]]],
+                                                    [zext, i64, [load, i32, wp, [shl, ['and', ['+', s, 8], 15], 2]]]
+                                                ],
+                                                [
+                                                    'xor',
+                                                    [zext, i64, [load, i32, wp, [shl, ['and', ['+', s, 2], 15], 2]]],
+                                                    [zext, i64, [load, i32, wp, s4]]
+                                                ]
+                                            ],
+                                            31
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    f,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['<', rnd, 20],
+                                        ['xor', d, ['and', b, ['xor', c, d]]],
+                                        [
+                                            'if',
+                                            ['<', rnd, 40],
+                                            ['xor', b, ['xor', c, d]],
+                                            ['if', ['<', rnd, 60], ['or', ['and', b, c], ['and', d, ['or', b, c]]], ['xor', b, ['xor', c, d]]]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    k,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['<', rnd, 20],
+                                        1518500249,
+                                        ['if', ['<', rnd, 40], 1859775393, ['if', ['<', rnd, 60], -1894007588, -899497514]]
+                                    ]
+                                ],
+                                [t0, i64, ['+', ['+', ['+', e, [rotr32, a, 27]], ['+', f, k]], w]]
+                            ],
+                            [store, i32, wp, s4, [trunc, i32, w]],
+                            ['set!', e, d],
+                            ['set!', d, c],
+                            ['set!', c, [rotr32, b, 2]],
+                            ['set!', b, a],
+                            ['set!', a, t0],
+                            ['set!', rnd, ['+', rnd, 1]]
+                        ]
+                    ],
                     [store, i32, st, 0, [trunc, i32, ['+', [zext, i64, [load, i32, st, 0]], a]]],
                     [store, i32, st, 4, [trunc, i32, ['+', [zext, i64, [load, i32, st, 4]], b]]],
                     [store, i32, st, 8, [trunc, i32, ['+', [zext, i64, [load, i32, st, 8]], c]]],
@@ -1165,7 +1157,7 @@ xa_air_rt_w1d_ecc_vmul_routine() ->
         ]
     ].
 
-%% Target stubs for the AES ECB/CBC-MAC/CTR leaves (`a64-p` selects `a64-aead-hw` replacement on Linux AArch64).
+%% Target stubs for the AES ECB/CBC-MAC/CTR and SIMD ChaCha20 leaves (`a64-p` selects `a64-aead-hw` replacement).
 xa_air_rt_w1d_aes_blk_stubs(A64P) ->
     case al_truthy(A64P) of
         true ->
@@ -1196,6 +1188,24 @@ xa_air_rt_w1d_aes_blk_stubs(A64P) ->
                     [i64],
                     [attrs, noguard, 'no-tc', noinline, 'a64-aead-hw'],
                     [ret, 0]
+                ],
+                [
+                    routine,
+                    "rt_aead_chacha20_block_hw",
+                    [[ctx, i64]],
+                    '->',
+                    [i64],
+                    [attrs, noguard, 'no-tc', noinline, 'a64-aead-hw'],
+                    [ret, 0]
+                ],
+                [
+                    routine,
+                    "rt_aead_chacha20_xor_hw",
+                    [[ctx, i64]],
+                    '->',
+                    [i64],
+                    [attrs, noguard, 'no-tc', noinline, 'a64-aead-hw'],
+                    [ret, 0]
                 ]
             ];
         false ->
@@ -1210,7 +1220,17 @@ xa_air_rt_w1d_aes_blk_stubs(A64P) ->
                     [attrs, noguard, 'no-tc'],
                     [ret, 0]
                 ],
-                [routine, "rt_aead_aes128_ctr_hw", [[ctx, i64]], '->', [i64], [attrs, noguard, 'no-tc'], [ret, 0]]
+                [routine, "rt_aead_aes128_ctr_hw", [[ctx, i64]], '->', [i64], [attrs, noguard, 'no-tc'], [ret, 0]],
+                [
+                    routine,
+                    "rt_aead_chacha20_block_hw",
+                    [[ctx, i64]],
+                    '->',
+                    [i64],
+                    [attrs, noguard, 'no-tc'],
+                    [ret, 0]
+                ],
+                [routine, "rt_aead_chacha20_xor_hw", [[ctx, i64]], '->', [i64], [attrs, noguard, 'no-tc'], [ret, 0]]
             ]
     end.
 
@@ -1232,13 +1252,6 @@ xa_air_rt_w1d_sha1_routines() ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
-
-al_nth(I, L) when is_list(L), I >= 0 ->
-    case I < length(L) of
-        true -> lists:nth(I + 1, L);
-        false -> nil
-    end;
-al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

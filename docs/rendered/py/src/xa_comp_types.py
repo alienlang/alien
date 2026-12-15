@@ -1636,7 +1636,9 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             elif (al_equal(argc, 3) and al_truthy(xa_str_in(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))):
                 return "int"
             elif ((al_equal(argc, 4) and al_equal(hn, "ffi-sha256")) or
-                (al_equal(argc, 6) and al_equal(hn, "ffi-hmac-sha256")) or
+                (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask"))) or
+                (al_equal(argc, 7) and al_equal(hn, "ffi-chacha20-block")) or
+                (al_equal(argc, 9) and al_equal(hn, "ffi-chacha20-xor")) or
                 (al_equal(argc, 12) and
                     al_truthy(xa_str_in(
                         hn,

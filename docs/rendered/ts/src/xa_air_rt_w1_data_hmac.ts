@@ -30,7 +30,11 @@ export function xaAirRtW1dHmacData(): unknown {
       "rt_d_sha256_slice_bad_arg",
       "string",
       "bytes-sha256-slice: invalid offset, length, or total size\n"
-    ]
+    ],
+    [sym("data"), "rt_d_cc_bad_key", "string", "bytes-chacha20: key must be 32 bytes\n"],
+    [sym("data"), "rt_d_cc_bad_nonce", "string", "bytes-chacha20: nonce must be 12 bytes\n"],
+    [sym("data"), "rt_d_cc_bad_ctr", "string", "bytes-chacha20: counter out of u32 range\n"],
+    [sym("data"), "rt_d_cc_ctr_ovf", "string", "bytes-chacha20: counter overflow\n"]
   ];
 }
 
@@ -2140,11 +2144,12 @@ function xaAirRtW1dSslotQuicOps(): unknown {
         ],
         [
           sym("call-void"),
-          "rt_w1d_chacha20_block_sw",
+          "rt_w1d_chacha20_block_hw",
           sym("hpp"),
           [sym("+"), sym("samplep"), 4n],
           sym("ctr"),
-          sym("blk")
+          [sym("ptr->i64"), sym("blk")],
+          sym("fl")
         ],
         [
           sym("store"),

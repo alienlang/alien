@@ -114,12 +114,12 @@
 ;; Known right operand value recorded by the last compare, or nil.
 (def xcb-flags-k (fl) (if (fx> (len fl) 3) (at fl 3) nil))
 
-;; Upper bound of b when it is a public scalar known to lie in [0, 2^16), else nil.
+;; Upper bound of b when it is a public scalar known to lie in [0, 2^31], else nil.
 (def xcb-small-k (b)
   (if (and (not (xct-s b)) (null (xct-rs b)) (null (xct-so b)))
     (cond
       ((xct-known-p b) (xct-ko b))
-      ((and (xct-nn b) (numberp (xct-max-of b)) (fx<= (xct-max-of b) 65535)) (xct-max-of b))
+      ((and (xct-nn b) (numberp (xct-max-of b)) (fx<= (xct-max-of b) 2147483648)) (xct-max-of b))
       ((xct-hz b) 65535)
       (t nil))
     nil))
@@ -129,8 +129,9 @@
 ;; when x = orig << 3 for a non-negative fixnum pure scalar orig (0 <= orig < 2^60, so orig << 3 cannot wrap), every
 ;; public pure scalar register or active slot holding orig lies in [0, 2^16) too.
 (def xcb-ub-refine (st sp fl (holds bool))
-  (let ((x (at fl 2)))
-    (if (or (not holds) (at fl 0) (not (pairp x)) (null (xcb-flags-k fl)))
+  (let ((x (at fl 2))
+        (k (xcb-flags-k fl)))
+    (if (or (not holds) (at fl 0) (not (pairp x)) (null k) (fx> k 65535))
       st
       (let* ((st1 (xcb-vn-map st sp (car x)
                               (lambda (v) (if (and (xct-nn v) (not (xct-s v))) (put (put (xct-with-nn v) 3 t) 4 t) v))))
@@ -631,12 +632,12 @@
           (xct-with-rs r (xct-rs a) nso))))))
 
 ;; Register-register / register-immediate ALU op result and flags source: (values av src).
-(def xcb-alu ((op i64) a b)
+(def xcb-alu ((op i64) a b (untag-p bool))
   (cond
     ((fx= op 266) (values (xct-and (xct-addsub a b nil) (xct-const 4294967295)) nil))
     ((or (fx= op 23) (fx= op 11)) (let ((r (xct-addsub a b nil))) (values r (xcb-arith-src r))))
     ((or (fx= op 24) (fx= op 12)) (let ((r (xct-addsub a b t))) (values r (xcb-arith-src r))))
-    ((or (fx= op 26) (fx= op 31)) (let ((r (xct-and a b))) (values r (xcb-logic-src r))))
+    ((or (fx= op 26) (fx= op 31)) (let ((r (xct-and-raw a b untag-p))) (values r (xcb-logic-src r))))
     ((or (fx= op 25) (fx= op 32)) (let ((r (xct-or a b))) (values r (xcb-logic-src r))))
     ((or (fx= op 27) (fx= op 33)) (let ((r (xct-xor a b))) (values r (xcb-logic-src r))))
     (t (values (xct-mul a b) nil))))
@@ -664,7 +665,7 @@
               (b (if ri (xct-const s2) (xcb-reg st s2))))
          (if (and same (or (fx= op 27) (fx= op 24)))
            (values c (xcb-set-flags (xcb-set-vn st d (xct-const 0) (xcb-fresh idx)) nil (list "eq")) 0 nil)
-           (bind (r0 src) (xcb-alu op a b)
+           (bind (r0 src) (xcb-alu op a b (and (fx= op 31) (fx= s2 -8)))
              (let* ((k (cond ((fx= op 11) s2) ((fx= op 12) (xcb-fx-sub 0 s2)) (t nil)))
                     (r (if (null k) r0 (xcb-so-imm (xcb-imm-add a k) a k)))
                     (rsp-ovf (and (fx= d 4) (null (xct-so r))
@@ -1125,7 +1126,7 @@
     (t
      (bind (c2 av) (xcb-load c st (nth 1 ins) (nth 2 ins) (nth 4 ins) 8 nil idx)
        (let ((b (xcb-reg st (nth 3 ins))))
-         (bind (r src) (xcb-alu (nth 5 ins) av b)
+         (bind (r src) (xcb-alu (nth 5 ins) av b nil)
            (bind (c3 st3) (xcb-store c2 st (nth 1 ins) (nth 2 ins) (nth 4 ins) 8 r idx)
              (values c3 (xcb-set-flags st3 (or (xct-s av) (xct-s b)) src) 0 nil))))))))
 
@@ -1419,7 +1420,7 @@
          ((fx= op 15)
           (let* ((r (nth 1 ins))
                  (lbl (nth 2 ins))
-                 (st1 (xcb-set-vn st r (xct-ptr-av (cat "g:" (str lbl)) "obj") (xcb-fresh idx))))
+                 (st1 (xcb-set-vn st r (xcb-gptr-av lbl) (xcb-fresh idx))))
             (values c (if (xcb-fn-has-jtbl-p c lbl) (xcb-mark-jtb st1 r lbl) st1) 0 nil)))
          ((fx= op 16) (values c (xcb-set-vn st (nth 1 ins) (xct-cell-load-av c (nth 2 ins)) (xcb-fresh idx)) 0 nil))
          (t (bind (s fx) (xct-rg-read-loop c (list (cat "g:" (str (nth 2 ins)))) nil nil t)
@@ -1679,15 +1680,14 @@
        (xct-sec))
       (t nil))))
 
-;; A runtime helper that writes through its first argument (xcb-rt-write-av) or through raw boxed pointers
-;; (`zc-ffi-hash`, `zc-ffi-aead`) taints active caller stack slots; proven-disjoint ZC spans restore saved AArch64 LR
-;; and record sticky `unkptr`/`unkstk`, otherwise record `unkwr`/`unkptr`/`unkst` (plus `xcb-unk-store` on TCB args).
+;; Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
+;; (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
 (def xcb-rt-unk-write ((c xai-cfg-map) st (name str) (args list) (where str))
   (let ((kind (xct-rt-kind name))
         (v (xcb-rt-write-av name args))
         (a0 (xct-arg args 0)))
     (cond
-      ((or (equal kind "zc-ffi-hash") (equal kind "zc-ffi-aead"))
+      ((or (equal kind "zc-ffi-hash") (equal kind "zc-ffi-cc7") (equal kind "zc-ffi-cc9") (equal kind "zc-ffi-aead"))
        (let* ((d (xct-mk t 0 0 nil nil (xct-unk-rs) nil))
               (sp (xcb-cur-sp c st))
               (has-tc (xav-list-any-p (lambda (a) -> bool (xca-tc-p a)) args))
@@ -1829,11 +1829,7 @@
                    (back (if (null clr-sl) back0 (put back0 "lr-slot" clr-sl)))
                    (regs (put (if tail-p back (put back spk (xcb-reg st spk))) "sbfree" (get-or (at st 0) "sbfree" (xcb-sbfree0))))
                    (fr (xcb-sbfree-ids ex))
-                   (rvn (xcb-fresh idx))
-                   (edz2 (xcb-di-drop-pfx ex-diz cpfx))
-                   (loc0 (if (and (not tail-p) (mapp edz2) (fx> (map-len edz2) 0))
-                           (put (put (map) 0 rvn) (cat "diz:" rvn) edz2)
-                           (map))))
+                   (loc0 (xcb-call-loc0 c2 st lbl tail-p idx ex-diz cpfx)))
               (values c2 (xcb-after-call c2 (xcb-sbfree-add (vec regs (vec t nil nil) (xcb-dangle-map (at st-live 2) fr) loc0) fr))))))))))
 
 ;; Caller slots after a module call: when `unkwr`, `unkst`, or `unkstk` is sticky, join active caller slots with
@@ -1991,12 +1987,14 @@
          (need-nn (null uns-u)))
     (if (or (null u) (fx<= u 0))
       st
-      (xcb-vn-map st sp (car x)
-                  (lambda (v)
-                    (if (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v)))
-                      (let ((old (xct-uub v)))
-                        (put (xct-with-nn v) 12 (if (and (numberp old) (fx< old u)) old u)))
-                      v))))))
+      (xcb-record-au-di st
+        (xcb-vn-map st sp (car x)
+                    (lambda (v)
+                      (if (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v)))
+                        (let ((old (xct-uub v)))
+                          (put (xct-with-nn v) 12 (if (and (numberp old) (fx< old u)) old u)))
+                        v)))
+        (car x) u need-nn))))
 
 ;; (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity, upper-bound
 ;; facts, signed upper bounds, and callee return-0 definite-init (`diz`) facts on `== 0` / `!= 0` edges.
@@ -2014,8 +2012,8 @@
                                               sp (or (equal cc "b") (equal cc "be")) fl)
                               sp fl (or (equal cc "l") (equal cc "le")))
                sp fl cc t)))
-    (cons (if (and ztest (equal cc "ne")) (xcb-apply-diz f0 (car x)) f0)
-          (if (and ztest (equal cc "e")) (xcb-apply-diz t0 (car x)) t0))))
+    (cons (if (and ztest (equal cc "ne")) (xcb-apply-diz f0 sp (car x)) f0)
+          (if (and ztest (equal cc "e")) (xcb-apply-diz t0 sp (car x)) t0))))
 
 ;; Compare right-operand bound recorded in the flags: 2 for a public non-negative fixnum scalar, t for a public
 ;; non-negative scalar, else nil.
@@ -2717,13 +2715,14 @@
       (if (null okl)
         (values nil lerr nil)
         (bind (okf fns lnames errf) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
-          (let* ((pos-ln (if (and okf (xcb-mir-pos-order-ok-p mir lnames)) lnames nil))
-                 (exact-ok (xcb-mir-all-untagged-in-fns-p mir (if okf fns (map)))))
+          (let* ((pos-ln (if (and okf (xcb-mir-pos-order-ok-p mir lnames fns)) lnames nil))
+                 (exact-ok (if (not (null pos-ln)) (xcb-mir-all-untagged-in-fns-p mir fns) (not (xcb-mir-has-untagged-gen-p mir)))))
           (bind (mfns mnames labels) (xcb-index-mir mir (if okf fns (map)) pos-ln exact-ok (map) (map) nil)
             (bind (by-air rerr) (if (and okf (not (null lnames))) (xct-resolve-name-ex lnames want exact-p) (values nil nil))
-            (bind (lbl berr) (xcb-pick-mir-lbl mfns mnames labels by-air want exact-p exact-ok)
-            (bind (f ferr) (if (and okf (not (null lnames)) (not (null lbl))) (xcb-mir-air-fn fns by-air (get mfns lbl) lbl exact-ok) (values nil nil))
-            (let ((kinds (if (null f) (xcb-raw-kinds idxs) (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f))))))
+            (bind (lbl berr) (xcb-pick-mir-lbl (if okf fns (map)) mfns mnames labels by-air want exact-p exact-ok)
+            (bind (f ferr) (if (and okf (not (null lnames)) (not (null lbl))) (xcb-mir-air-fn fns mnames by-air (get mfns lbl) lbl) (values nil nil))
+            (let* ((kinds (if (null f) (xcb-raw-kinds idxs) (reverse (xav-list-fold (lambda ((acc list) p) -> list (cons (xct-param-kind p) acc)) nil (nth 2 f)))))
+                   (serr (xct-span-bind-err want kinds idxs ovr)))
               (cond
                 ((not (null berr)) (values nil berr nil))
                 ((not (null ferr)) (values nil ferr nil))
@@ -2732,22 +2731,27 @@
                       (not (fx= (xav-list-len labels) (xav-list-len lnames))))
                  (values nil (cat "AIR-L/MIR function count mismatch (" (str (xav-list-len lnames)) " vs " (str (xav-list-len labels))
                                   "): cannot map " want " to its MIR label") nil))
+                ((and okf (not (null lnames)) (null f))
+                 (values nil (cat want ": cannot bind MIR label " lbl " to a validated AIR-L signature") nil))
                 ((and (not (null f)) (xcb-mixed-overflow-p (nth 2 f) (xcb-nreg arch) 0 0))
                  (values nil (cat want ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)") nil))
-                ((and (xav-list-any-p (lambda (i) -> bool (fx>= i (xcb-nreg arch))) idxs) (or (null f) (not (xcb-gpr-params-p (nth 2 f)))))
+                ((and (null f) (xav-list-any-p (lambda (i) -> bool (fx>= i (xcb-nreg arch))) idxs))
                  (values nil (cat want ": secret parameter index >= " (str (xcb-nreg arch))
                                   " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)") nil))
                 ((xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)
                  (values nil (cat want ": secret parameter index out of range") nil))
+                ((not (null serr)) (values nil serr nil))
                 (t
                  (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "afns" (if okf fns (map)))
                                                                                         "mfns" mfns) "mnames" mnames) "mlbls" mlbls) "rt" rt-tbls) "gs" (map))
                                                            "rec-fns" (xcb-precompute-rec-fns mfns (equal arch "a64"))) arch)))
                        (ps (if (null f) nil (nth 2 f))))
                    (bind (c1a avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
-                     (let* ((c1 (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)))
-                            (est (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
-                            (viols (reverse (get (xcb-rounds c1 lbl (xcb-seed-tc-args est avs 0 (xcb-nreg arch)) 0) "viol"))))
+                     (let* ((gpr-ovf (and (not (null f)) (xcb-gpr-params-p ps)))
+                            (c1 (if gpr-ovf (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)) c1a))
+                            (est0 (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
+                            (est (if gpr-ovf (xcb-seed-tc-args est0 avs 0 (xcb-nreg arch)) est0))
+                            (viols (reverse (get (xcb-rounds c1 lbl est 0) "viol"))))
                        (values (null viols) (if (null viols) "OK" (car viols)) viols)))))))))))))))))
 
 ;; Level B entry point over a dump's MIR list: (values ok-p message violations).
@@ -2898,7 +2902,7 @@
     "none"
     (string-join (reverse (xav-list-fold (lambda ((acc xai-str-list) (i i64)) -> xai-str-list
                                            (let ((k (get ovr i)))
-                                             (cons (cat "#" (str i) ":" (cond ((null k) "auto") ((stringp k) k) (t "struct"))) acc)))
+                                             (cons (cat "#" (str i) ":" (cond ((null k) "auto") ((stringp k) k) ((and (pairp k) (eq (car k) 'span)) (cat (nth 1 k) "=" (str (nth 2 k)))) (t "struct"))) acc)))
                                          nil idxs))
                  ",")))
 

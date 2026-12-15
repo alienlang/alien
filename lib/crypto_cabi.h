@@ -23,17 +23,18 @@
  *   or error clearing, then future calls run on the TC-free fast path. `alien_lib_init()`
  *   pre-warms linked hardware capability probes before publishing ready state so no
  *   subsequent fast-path call invokes `getenv` or `getauxval`.
- * - All 8 entry points are thread-safe once initialized (or concurrently during lazy
+ * - All 11 entry points are thread-safe once initialized (or concurrently during lazy
  *   initialization) provided callers supply disjoint per-thread output buffers.
  *
  * Return codes (signed int64_t):
- * - >= 0 : success; exact byte count written to `dst` / `out`
- *          (`src_len` for AEAD seal/open, `32` for SHA-256 and HMAC-SHA256).
+ * - >= 0 : success; exact byte count written to `dst` / `out` / `mask_out`
+ *          (`src_len` for AEAD seal/open and ChaCha20 XOR, `64` for ChaCha20 block,
+ *          `5` for ChaCha20 QUIC HP mask, `32` for SHA-256 and HMAC-SHA256).
  * - -1   : ALIEN_CRYPTO_ERR_ARG -- invalid argument: negative length, length > 1 GiB,
  *          NULL pointer for a required or non-empty buffer, invalid key/nonce/tag length,
  *          insufficient output capacity, 64-bit unsigned pointer wraparound, AArch64 TBI
  *          56-bit virtual-address wraparound after masking bits [63:56], or forbidden
- *          buffer overlap. Zero bytes are written to `dst`, `tag_out`, or `out`.
+ *          buffer overlap. Zero bytes are written to `dst`, `tag_out`, `out`, or `mask_out`.
  * - -2   : ALIEN_CRYPTO_ERR_AUTH -- constant-time authentication tag verification failed
  *          on `open`. `dst[0..src_len)` is guaranteed zeroed before returning (hardware
  *          paths wipe via release stores + memory fence in `rt_zc_zero_bytes`; portable
@@ -84,8 +85,11 @@ extern "C" {
 #define ALIEN_CRYPTO_MAX_BUF         ((int64_t)1073741824LL)
 #define ALIEN_CRYPTO_AES128_KEY_LEN  ((int64_t)16)
 #define ALIEN_CRYPTO_AES256_KEY_LEN  ((int64_t)32)
-#define ALIEN_CRYPTO_CHACHA_KEY_LEN  ((int64_t)32)
-#define ALIEN_CRYPTO_NONCE_LEN       ((int64_t)12)
+#define ALIEN_CRYPTO_CHACHA_KEY_LEN    ((int64_t)32)
+#define ALIEN_CRYPTO_CHACHA_BLOCK_LEN  ((int64_t)64)
+#define ALIEN_CRYPTO_HP_SAMPLE_LEN     ((int64_t)16)
+#define ALIEN_CRYPTO_HP_MASK_LEN       ((int64_t)5)
+#define ALIEN_CRYPTO_NONCE_LEN         ((int64_t)12)
 #define ALIEN_CRYPTO_TAG_LEN         ((int64_t)16)
 #define ALIEN_CRYPTO_SHA256_LEN      ((int64_t)32)
 
@@ -213,6 +217,44 @@ int64_t alien_hmac_sha256(
     const uint8_t *key, int64_t key_len,
     const uint8_t *msg, int64_t msg_len,
     uint8_t *out, int64_t out_cap);
+
+/*
+ * RFC 8439 ChaCha20 single 64-byte keystream block.
+ * Requires `key_len == 32`, `nonce_len == 12`, `0 <= counter <= 0xFFFFFFFF`, `out != NULL`, `out_cap >= 64`.
+ * `out[0..64)` must not overlap `key[0..32)` or `nonce[0..12)`.
+ * Writes 64 keystream bytes to `out` and returns `64`, or `ALIEN_CRYPTO_ERR_ARG` (`-1`).
+ */
+int64_t alien_chacha20_block(
+    const uint8_t *key, int64_t key_len,
+    int64_t counter,
+    const uint8_t *nonce, int64_t nonce_len,
+    uint8_t *out, int64_t out_cap);
+
+/*
+ * RFC 9001 Section 5.4.4 QUIC ChaCha20 header-protection mask.
+ * Requires `key_len == 32`, `sample_len == 16`, `mask_out != NULL`, `mask_cap >= 5`.
+ * `mask_out[0..5)` must not overlap `key[0..32)` or `sample[0..16)`.
+ * Writes 5 mask bytes to `mask_out` and returns `5`, or `ALIEN_CRYPTO_ERR_ARG` (`-1`).
+ */
+int64_t alien_chacha20_hp_mask(
+    const uint8_t *key, int64_t key_len,
+    const uint8_t *sample, int64_t sample_len,
+    uint8_t *mask_out, int64_t mask_cap);
+
+/*
+ * RFC 8439 ChaCha20 stream XOR encryption / decryption.
+ * Requires `key_len == 32`, `nonce_len == 12`, `0 <= counter <= 0xFFFFFFFF`, `dst_cap >= src_len`,
+ * and `counter + ceil(src_len / 64) <= 2^32`. Allows exact `dst == src` in-place operation and
+ * aliasing among read-only inputs (`key`, `nonce`, `src`); rejects partial `dst`/`src` overlap
+ * and any overlap of `dst[0..src_len)` with `key` or `nonce`.
+ * Returns `src_len` on success, or `ALIEN_CRYPTO_ERR_ARG` (`-1`).
+ */
+int64_t alien_chacha20_xor(
+    const uint8_t *key, int64_t key_len,
+    int64_t counter,
+    const uint8_t *nonce, int64_t nonce_len,
+    const uint8_t *src, int64_t src_len,
+    uint8_t *dst, int64_t dst_cap);
 
 #endif /* !ALIEN_CRYPTO_NO_EXPORT_DECLS && !ALIEN_FFI_EXPORTS_H */
 

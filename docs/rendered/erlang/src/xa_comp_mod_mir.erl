@@ -2133,7 +2133,14 @@ xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
         true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_sha1_data(), nil, Visited, nil, al_car(S6), al_cdr(S6));
         false -> S6
     end,
-    S8 = case maps:is_key("rt_d_hmac_sha256_bad_st", Visited) of
+    S8 = case (maps:is_key("rt_d_hmac_sha256_bad_st", Visited) orelse
+        maps:is_key("rt_d_sha256_mid_bad_blk", Visited) orelse
+        maps:is_key("rt_d_sha256_mid_bad_arg", Visited) orelse
+        maps:is_key("rt_d_sha256_slice_bad_arg", Visited) orelse
+        maps:is_key("rt_d_cc_bad_key", Visited) orelse
+        maps:is_key("rt_d_cc_bad_nonce", Visited) orelse
+        maps:is_key("rt_d_cc_bad_ctr", Visited) orelse
+        maps:is_key("rt_d_cc_ctr_ovf", Visited)) of
         true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), nil, Visited, nil, al_car(S7), al_cdr(S7));
         false -> S7
     end,
