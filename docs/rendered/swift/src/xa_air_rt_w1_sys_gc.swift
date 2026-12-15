@@ -1019,8 +1019,13 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                     ["ret", 0]
                 ],
                 [
-                    "let",
-                    [["tcb", "i64", ["tc-load", "base"]], ["cur", "i64", ["-", "ne", "ns"]], ["nne", "i64", "ne"]],
+                    "let*",
+                    [
+                        ["tcb", "i64", ["tc-load", "base"]],
+                        ["hwm", "i64", ["load", "i64", ["i64->ptr", ["+", "tcb", 73760]], 0]],
+                        ["cur", "i64", ["-", "ne", "ns"]],
+                        ["nne", "i64", "ne"]
+                    ],
                     [
                         "if",
                         ["==", ["load", "i64", ["i64->ptr", ["+", "tcb", 73768]], 0], 0],
@@ -1030,8 +1035,19 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                         "if",
                         ["and", ["u<", "cur", "step"], [">", "cur", 0]],
                         [
-                            "let",
-                            [["tgt", "i64", "cur"]],
+                            "let*",
+                            [
+                                [
+                                    "warm",
+                                    "i64",
+                                    ["if", ["and", ["u>", "hwm", "ne"], ["u<=", "hwm", "re"]], ["-", "hwm", "ns"], "cur"]
+                                ],
+                                [
+                                    "tgt",
+                                    "i64",
+                                    ["if", ["or", ["u>=", "cur", 8388608], ["u>", ["-", "need", "ns"], 8388608]], "step", "warm"]
+                                ]
+                            ],
                             [
                                 "while",
                                 ["and", ["u<", "tgt", "step"], ["u<", ["+", "ns", "tgt"], "need"]],
@@ -1060,7 +1076,6 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                         [
                             "let*",
                             [
-                                ["hwm", "i64", ["load", "i64", ["i64->ptr", ["+", "tcb", 73760]], 0]],
                                 ["pf_lo0", "i64", ["+", "need", 262144]],
                                 ["pf_lo", "i64", ["if", ["u>", "hwm", "pf_lo0"], "hwm", "pf_lo0"]],
                                 [
@@ -1192,7 +1207,12 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                         "progn",
                         ["store-rel", "i64", "rbp_a", 0, 0],
                         ["store-rel", "i64", "rep_a", 0, 0],
-                        ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73768]], 0, 0],
+                        [
+                            "let",
+                            [["tc", "i64", ["tc-load", "base"]]],
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 73760]], 0, 0],
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0]
+                        ],
                         ["sys-void", "munmap", "rb", ["-", "re", "rb"]]
                     ],
                     ["sys-void", "munmap", "ns", ["-", "ne", "ns"]]
