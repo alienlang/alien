@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -548,17 +548,50 @@ pub fn xa_air_l_r1w_built_p(op: Val, b: Val, j: Val, fn_: Val, preds: Val) -> Va
     }
 }
 
-/// True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-/// backend fuses into a one-operand multiply that carries no fixnum proof.
-pub fn xa_air_l_r1w_mulh_next_p(insts: Val, j: Val) -> Val {
-    if (al_wrap((j + 1)) < insts.len()) {
+/// True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+/// `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+// local
+fn xa_air_l_r1w_mulh_pair_p(nb: Val, a: Val) -> Val {
+    if al_truthy(&(xa_air_l_r1w_eq2(xa_air_inst_op(nb).to_string(), "l.mulh", "l.umulh"))) {
         {
-            let nx = al_vec_ref(insts, al_wrap((j + 1)));
-            if al_truthy(&(xa_air_l_r1w_eq2(xa_air_inst_op(nx).to_string(), "l.mulh", "l.umulh"))) {
-                (xa_air_inst_args(nx) == xa_air_inst_args(al_vec_ref(insts, j)))
-            } else {
-                None
-            }
+            let na = xa_air_inst_args(nb);
+            (
+                pairp(a) &&
+                (
+                    pairp(tail(a)) &&
+                    (
+                        pairp(na) &&
+                        (
+                            pairp(tail(na)) &&
+                            (
+                                ((nth(0, na) == nth(0, a)) && (nth(1, na) == nth(1, a))) ||
+                                ((nth(0, na) == nth(1, a)) && (nth(1, na) == nth(0, a)))
+                            )
+                        )
+                    )
+                )
+            )
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+/// operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
+pub fn xa_air_l_r1w_mulh_next_p(insts: Val, j: Val) -> Val {
+    let ins = al_vec_ref(insts, j);
+    if (xa_air_inst_op(ins).to_string() == "l.mul") {
+        {
+            let a = xa_air_inst_args(ins);
+            al_or(
+                if (al_wrap((j + 1)) < insts.len()) {
+                    xa_air_l_r1w_mulh_pair_p(al_vec_ref(insts, al_wrap((j + 1))), a)
+                } else {
+                    None
+                },
+                || (if (j > 0) { xa_air_l_r1w_mulh_pair_p(al_vec_ref(insts, al_wrap((j - 1))), a) } else { None })
+            )
         }
     } else {
         None

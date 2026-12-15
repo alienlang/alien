@@ -6794,7 +6794,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (op == int64_t{21}) {
       return ((ret_mask & rb) == int64_t{0});
     } else if (op == int64_t{9}) {
-      return ((xa_be_x64_lv_call_use_mask(al_nth(int64_t{1}, ins), call_arity_m) & rb) == int64_t{0});
+      if (al_equal(al_nth(int64_t{1}, ins), "rt_x64_wr_slow")) {
+        if (r == int64_t{10}) {
+          return nullptr;
+        } else if (r == int64_t{11}) {
+          return true;
+        } else {
+          return xa_be_x64_ovf_dead_p(
+            r,
+            al_tail(xs),
+            lt_m,
+            call_arity_m,
+            ret_mask,
+            al_fx_sub(fuel, int64_t{1})
+          );
+        }
+      } else {
+        return ((xa_be_x64_lv_call_use_mask(al_nth(int64_t{1}, ins), call_arity_m) & rb) == int64_t{0});
+      }
     } else if (((op == int64_t{7}) || (op == int64_t{8})) && al_has(lt_m, al_nth(int64_t{1}, ins))) {
       return xa_be_x64_ovf_dead_p(
         r,

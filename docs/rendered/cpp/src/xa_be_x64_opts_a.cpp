@@ -525,6 +525,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto arity = al_if(al_is_null(call_arity_m), [&]() { return nullptr; }, [&]() { return al_get(call_arity_m, tgt); });
   if (al_equal(tgt, "rt_tail_guard_chk") || al_equal(tgt, "rt_tail_guard")) {
     return int64_t{65535};
+  } else if (al_equal(tgt, "rt_x64_wr_slow")) {
+    return int64_t{1040};
   } else if (al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_call_clo_vec")) {
     return int64_t{13556};
   } else if (!al_is_null(arity)) {
@@ -648,6 +650,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto tgt = al_head(al_tail(ins));
         if (al_equal(tgt, "rt_tail_guard_chk")) {
           return int64_t{65535};
+        } else if (al_equal(tgt, "rt_x64_wr_slow")) {
+          return ((live & int64_t{62463}) | int64_t{1040});
         } else {
           return ((live & int64_t{61496}) | (int64_t{49160} | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)));
         }
@@ -1148,6 +1152,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           const auto tgt = al_head(al_tail(ins));
           if (al_equal(tgt, "rt_tail_guard_chk")) {
             return xa_be_x64_lv_body_ud(rem, int64_t{65535}, (k | int64_t{65536}), call_arity_m);
+          } else if (al_equal(tgt, "rt_x64_wr_slow")) {
+            return xa_be_x64_lv_body_ud(
+              rem,
+              ((u & int64_t{62463}) | int64_t{1040}),
+              (k | int64_t{68608}),
+              call_arity_m
+            );
           } else {
             return xa_be_x64_lv_body_ud(
               rem,

@@ -5461,7 +5461,17 @@ xa_be_x64_ovf_dead_p(R, Xs, LtM, CallArityM, RetMask, Fuel) ->
                 false -> case (Op =:= 21) of
                     true -> ((RetMask band Rb) =:= 0);
                     false -> case (Op =:= 9) of
-                        true -> ((xa_be_x64_lv_call_use_mask(al_nth(1, Ins), CallArityM) band Rb) =:= 0);
+                        true -> case (al_nth(1, Ins) =:= "rt_x64_wr_slow") of
+                            true ->
+                                case (R =:= 10) of
+                                    true -> nil;
+                                    false -> case (R =:= 11) of
+                                        true -> true;
+                                        false -> xa_be_x64_ovf_dead_p(R, al_cdr(Xs), LtM, CallArityM, RetMask, al_wrap((Fuel - 1)))
+                                    end
+                                end;
+                            false -> ((xa_be_x64_lv_call_use_mask(al_nth(1, Ins), CallArityM) band Rb) =:= 0)
+                        end;
                         false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso maps:is_key(al_nth(1, Ins), LtM)) of
                             true -> xa_be_x64_ovf_dead_p(
                                 R,

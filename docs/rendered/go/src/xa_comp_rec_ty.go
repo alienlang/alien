@@ -6081,6 +6081,7 @@ func xaAirR1RwInsts(insts []any, i int64, n int64, b int64, blocks []any, ctx an
 			s3eM := alVecRef(ctx, 3)
 			idom := alVecRef(ctx, 4)
 			nb := alVecRef(ctx, 6)
+			ffiP := alVecRef(ctx, 13)
 			s0 := xaAirR1Shl3Var(a0, defM, swM)
 			s1 := xaAirR1Shl3Var(a1, defM, swM)
 			d1 := func() any {
@@ -6088,7 +6089,11 @@ func xaAirR1RwInsts(insts []any, i int64, n int64, b int64, blocks []any, ctx an
 					(s1 == nil) &&
 					alEq(xaAirVOpTag(a1), alSym("var")) &&
 					alHas(m8M, xaAirVOpArg1(a1))) {
-					return xaAirR1AnyDomS3(alGet(s3eM, xaAirVOpArg1(a1)), b, i, defM, idom, nb)
+					if alTruthy(ffiP) {
+						return xaAirR1DomS3(xaAirVOpArg1(a1), b, i, nil, ctx)
+					} else {
+						return xaAirR1AnyDomS3(alGet(s3eM, xaAirVOpArg1(a1)), b, i, defM, idom, nb)
+					}
 				} else {
 					return nil
 				}
@@ -6098,7 +6103,11 @@ func xaAirR1RwInsts(insts []any, i int64, n int64, b int64, blocks []any, ctx an
 					(s0 == nil) &&
 					alEq(xaAirVOpTag(a0), alSym("var")) &&
 					alHas(m8M, xaAirVOpArg1(a0))) {
-					return xaAirR1AnyDomS3(alGet(s3eM, xaAirVOpArg1(a0)), b, i, defM, idom, nb)
+					if alTruthy(ffiP) {
+						return xaAirR1DomS3(xaAirVOpArg1(a0), b, i, nil, ctx)
+					} else {
+						return xaAirR1AnyDomS3(alGet(s3eM, xaAirVOpArg1(a0)), b, i, defM, idom, nb)
+					}
 				} else {
 					return nil
 				}
@@ -6260,19 +6269,27 @@ func xaAirOptR1Sar3Once(fn any) any {
 	lenM := xaAirBpObjlenDefBlk(blocks, 0, nb, vt, map[any]any{})
 	predCnt := xaAirOptLDpPredCounts(blocks, 0, nb, blkidx, map[any]any{})
 	ultM := xaAirR1CollectUlt(blocks, 0, nb, blkidx, predCnt, lenM, map[any]any{})
-	lto := xaAirR1CollectLt(
-		blocks,
-		0,
-		nb,
-		blkidx,
-		predCnt,
-		nth(0, sc),
-		vt,
-		alTail(p2),
-		sw2b,
-		map[any]any{},
-		map[any]any{},
-	)
+	caps := xaAirFnCaps(fn)
+	ffiP := (numberp(caps) && (!((caps & 512) == 0)))
+	lto := func() any {
+		if alTruthy(ffiP) {
+			return alCons(map[any]any{}, map[any]any{})
+		} else {
+			return xaAirR1CollectLt(
+				blocks,
+				0,
+				nb,
+				blkidx,
+				predCnt,
+				nth(0, sc),
+				vt,
+				alTail(p2),
+				sw2b,
+				map[any]any{},
+				map[any]any{},
+			)
+		}
+	}()
 	ur := xaAirR1UcntBlks(blocks, 0, nb, map[any]any{}, map[any]any{})
 	ctx := []any{
 		nth(0, sc),
@@ -6288,6 +6305,7 @@ func xaAirOptR1Sar3Once(fn any) any {
 		nth(3, sc),
 		alHead(lto),
 		alTail(lto),
+		ffiP,
 	}
 	res := xaAirR1RwBlks(blocks, 0, nb, ctx, vt, map[any]any{}, map[any]any{}, nil, nil)
 	if (!(alTruthy(nth(2, res)))) {
@@ -6316,17 +6334,22 @@ func xaAirR2S3fInBlkP(es any, db any) any {
 
 // Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
 // local
-func xaAirR2S3fCount(blocks []any, b int64, nb int64, defM any, swM any, m8M any, s3eM any, defbM any, postP any, cntM any) any {
+func xaAirR2S3fCount(blocks []any, b int64, nb int64, defM any, swM any, m8M any, s3eM any, defbM any, postP any, allowLh any, cntM any) any {
 	if (b >= nb) {
 		return cntM
 	} else {
 		blk := alVecRef(blocks, b)
 		at := xaAirBlkAttrs(blk)
 		iv := xaAirBlkInsts(blk)
-		isLh := alOr(
-			xaAirOptLicmTagP(at, "loop-header"),
+		isLh := alAnd(
+			allowLh,
 			func() any {
-				return xaAirOptLicmTagP(at, "lv-bce-fh")
+				return alOr(
+					xaAirOptLicmTagP(at, "loop-header"),
+					func() any {
+						return xaAirOptLicmTagP(at, "lv-bce-fh")
+					},
+				)
 			},
 		)
 		return xaAirR2S3fCount(
@@ -6339,6 +6362,7 @@ func xaAirR2S3fCount(blocks []any, b int64, nb int64, defM any, swM any, m8M any
 			s3eM,
 			defbM,
 			postP,
+			allowLh,
 			xaAirR2S3fCinsts(iv, 0, alLen(iv), b, isLh, defM, swM, m8M, s3eM, defbM, postP, cntM),
 		)
 	}
@@ -6578,16 +6602,19 @@ func xaAirR2S3FactorFn(fn any, postP any) any {
 	inM := xaAirR1CollectIn(blocks, 0, nb, xaAirFnBlkidx(fn), map[any]any{})
 	p1 := xaAirR1PropBlks(blocks, 0, nb, map[any]any{}, map[any]any{}, vt)
 	sw1b := xaAirR1PropBparams(blocks, 0, nb, inM, alHead(p1))
+	caps := xaAirFnCaps(fn)
+	allowLh := ((!numberp(caps)) || ((caps & 512) == 0))
 	cntM := xaAirR2S3fCount(
 		blocks,
 		0,
 		nb,
 		nth(0, sc),
-		sw1b,
+		func() any { if alTruthy(allowLh) { return sw1b }; return alHead(p1) }(),
 		alTail(p1),
 		nth(2, sc),
 		nth(1, sc),
 		postP,
+		allowLh,
 		map[any]any{},
 	)
 	wantM := xaAirR2S3fWant(mapKeys(cntM), cntM, vt, map[any]any{}, map[any]any{})

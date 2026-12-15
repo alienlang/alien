@@ -519,7 +519,15 @@ def xa_be_x64_sh_reg_killed_p(iv, i, r, f):
                 return None
             else:
                 return xa_be_x64_sh_reg_killed_p(iv, al_wrap((i - 1)), r, f)
-        elif (al_num_eq(op, 9) or al_num_eq(op, 59)):
+        elif al_num_eq(op, 9):
+            if al_equal(nth(1, ins), "rt_x64_wr_slow"):
+                if (al_num_eq(r, 10) or al_num_eq(r, 11)):
+                    return True
+                else:
+                    return xa_be_x64_sh_reg_killed_p(iv, al_wrap((i - 1)), r, f)
+            else:
+                return True
+        elif al_num_eq(op, 59):
             return True
         elif (al_num_eq(op, 76) and al_num_eq(nth(2, ins), r)):
             return True

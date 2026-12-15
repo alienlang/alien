@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 51 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -210,20 +210,34 @@ export namespace acr_ets_wheel {
     return al_wrap(((m & 4294967295n) - 4n));
   }
 
-  /** Return the exact expiration tick stored for node nid. */
-  export function wheelNodeExp(w: readonly bigint[], nid: bigint): bigint {
-    return al_vec_ref(w, nodeBase(nid));
+  /** True iff nid is an allocated node index in [0, plen). */
+  // local
+  function validNidP(w: readonly bigint[], nid: bigint): boolean {
+    return (al_bool((nid >= 0n)) && al_bool((nid < al_vec_ref(w, wOffPlen()))));
   }
 
-  /** Return the hash-table slot back-pointer stored for node nid. */
+  /** Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated. */
+  export function wheelNodeExp(w: readonly bigint[], nid: bigint): bigint {
+    if (al_truthy(validNidP(w, nid))) {
+      return al_vec_ref(w, nodeBase(nid));
+    } else {
+      return 0n;
+    }
+  }
+
+  /** Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated. */
   export function wheelNodeHt(w: readonly bigint[], nid: bigint): bigint {
-    return metaHt(al_vec_ref(w, al_wrap((nodeBase(nid) + 3n))));
+    if (al_truthy(validNidP(w, nid))) {
+      return metaHt(al_vec_ref(w, al_wrap((nodeBase(nid) + 3n))));
+    } else {
+      return -1n;
+    }
   }
 
   /** Update only the hash-table slot back-pointer of node nid after a shift or rehash. */
   /** @unique w: !i64-vec, -> !i64-vec */
   export function wheelSetHt(w: bigint[], nid: bigint, newHt: bigint): bigint[] {
-    if ((nid < 0n)) {
+    if ((!(al_truthy(validNidP(w, nid))))) {
       return w;
     } else {
       const off = al_wrap((nodeBase(nid) + 3n));
@@ -396,7 +410,11 @@ export namespace acr_ets_wheel {
   export function wheelSchedule(w: bigint[], oldNid: bigint, ht: bigint, exp: bigint): bigint[] {
     const cur = al_vec_ref(w, wOffCur());
     const bkt = bucketFor(cur, exp);
-    const obkt = ((oldNid >= 0n) ? metaBkt(al_vec_ref(w, al_wrap((nodeBase(oldNid) + 3n)))) : wBktNone());
+    const obkt = (
+      al_truthy(validNidP(w, oldNid))
+        ? metaBkt(al_vec_ref(w, al_wrap((nodeBase(oldNid) + 3n))))
+        : wBktNone()
+    );
     if ((obkt < 161n)) {
       const w1: bigint[] = wheelUnlink(w, oldNid); // !unique
       const w2: bigint[] = wheelLink(w1, oldNid, bkt, ht, exp); // !unique
@@ -415,10 +433,10 @@ export namespace acr_ets_wheel {
     }
   }
 
-  /** Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes). */
+  /** Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes). */
   /** @unique w: !i64-vec, -> !i64-vec */
   export function wheelCancel(w: bigint[], nid: bigint): bigint[] {
-    if ((nid < 0n)) {
+    if ((!(al_truthy(validNidP(w, nid))))) {
       return w;
     } else {
       const bkt = metaBkt(al_vec_ref(w, al_wrap((nodeBase(nid) + 3n))));
