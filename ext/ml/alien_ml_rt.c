@@ -4949,7 +4949,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "fa4_fwd_b256_launches=%" PRIu64 " fa4_fwd_cg2_launches=%" PRIu64 " "
                  "fa4_fwd_fp8_cg2_launches=%" PRIu64 " "
                  "gqa16_tc_launches=%" PRIu64 " flash_bwd_v2_ready=%d flash_bwd_v2_launches=%" PRIu64 " "
-                 "flash_det_bwd_launches=%" PRIu64 " xform_det_embed_launches=%" PRIu64 " "
+                 "flash_det_bwd_launches=%" PRIu64 " xform_det_embed_launches=%" PRIu64 " sk_swiglu_avail=%d "
                  "vram_free=%zu vram_total=%zu cp_ac=%d nccl_pg_mask=%u capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  "dist_colls=%" PRIu64 " dist_coll_ns=%" PRIu64 " dist_fx_inline=%" PRIu64 " dist_fx_hdr=%" PRIu64
                  " dist_fx_trusted=%" PRIu64 " dist_fx_audit_notes=%" PRIu64 " dist_fx_lane_audits=%" PRIu64
@@ -4991,7 +4991,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cu.splitk.gqa16_launches,
                  (st->cu.flash.bwd_v2_fn[0] != NULL && st->cu.flash.bwd_v2_fn[1] != NULL) ? 1 : 0,
                  st->cu.flash.bwd_v2_launches,
-                 st->cu.flash.det_launches, st->cu.xform_det_launches,
+                 st->cu.flash.det_launches, st->cu.xform_det_launches, rt_sk_swiglu_avail(st),
                  vram_free, vram_total, cp_ac_mode, nccl_pg_mask, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
                  g_fx.colls, g_fx.coll_ns, g_fx.n_inline, g_fx.n_hdr, g_fx.n_trusted, g_fx.n_audit_notes,
