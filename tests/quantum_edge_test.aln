@@ -287,13 +287,21 @@
     (and (planes-bits-eq? (sv/qsv-re a) (sv/qsv-re b) 0 (f64-vec-len (sv/qsv-re a)))
          (planes-bits-eq? (sv/qsv-im a) (sv/qsv-im b) 0 (f64-vec-len (sv/qsv-im a))))))
 
-;; Regression: the 8-block parallel engine keeps the serial -0.0 imaginary lanes of boundary Ry gates with cos(theta/2) < 0
-;; on a real (+0.0 imaginary) state, for a single boundary Ry and for the fused 3-boundary Ry triple.
+;; Regression: the 8-block parallel engine keeps exact serial signed-zero bits on both planes for boundary Ry
+;; gates with cos(theta/2) < 0 (single and fused 3-boundary) and for theta = 0.0 on states with -0.0 amplitudes.
 (def- check-qsv-par-negzero ((lim sv/QuantumLimits)) -> bool
-  (let ((s0 (must (sv/qsv-zero 14 lim)))
-        (g1 (vec (sv/qgate-h 0) (sv/qgate-ry 13 4.0)))
-        (g3 (vec (sv/qgate-h 0) (sv/qgate-ry 11 4.0) (sv/qgate-ry 12 4.0) (sv/qgate-ry 13 -4.0))))
-    (and (par-serial-bits-eq? s0 g1) (par-serial-bits-eq? s0 g3))))
+  (let* ((s0 (must (sv/qsv-zero 14 lim)))
+         (d14 (fxshl 1 14))
+         (nz-re (f64-vec-set (f64-vec-set (f64-vec-make d14 -0.0) 0 0.6) 1 0.8))
+         (s-nz (must (sv/qsv-from-vecs 14 nz-re (f64-vec-make d14 -0.0) lim)))
+         (g1 (vec (sv/qgate-h 0) (sv/qgate-ry 13 4.0)))
+         (g3 (vec (sv/qgate-h 0) (sv/qgate-ry 11 4.0) (sv/qgate-ry 12 4.0) (sv/qgate-ry 13 -4.0)))
+         (g0-1 (vec (sv/qgate-ry 11 0.0)))
+         (g0-3 (vec (sv/qgate-ry 11 0.0) (sv/qgate-ry 12 0.0) (sv/qgate-ry 13 0.0)))
+         (g0-org (vec (sv/qgate-h 13) (sv/qgate-ry 12 4.0) (sv/qgate-cz 11 12) (sv/qgate-ry 12 0.0))))
+    (and (par-serial-bits-eq? s0 g1) (par-serial-bits-eq? s0 g3)
+         (par-serial-bits-eq? s-nz g0-1) (par-serial-bits-eq? s-nz g0-3)
+         (par-serial-bits-eq? s0 g0-org))))
 
 ;; Entry helper running forged-struct checks plus n-trials randomized hostile/wide-int trials.
 (def- run-edge ((n-trials i64)) -> str
