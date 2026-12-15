@@ -5360,8 +5360,13 @@ xcb_admit_mir_labels(Mir, Arch) ->
 %% Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 %% AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 %% "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-% -spec xcb_check_mir(any(), list(), string(), list(), xct_amap(), list(), list(), string()) -> any().
-xcb_check_mir(Lmod, Mir, Want, Idxs, Ovr, Declass, RtTbls, Arch) ->
+% -spec xcb_check_mir(any(), list(), any(), list(), xct_amap(), list(), list(), string()) -> any().
+xcb_check_mir(Lmod, Mir, Want0, Idxs, Ovr, Declass, RtTbls, Arch) ->
+    ExactP = (is_list(Want0) andalso Want0 =/= []),
+    Want = case (is_list(Want0) andalso Want0 =/= []) of
+        true -> al_cdr(Want0);
+        false -> Want0
+    end,
     {values, Okl, Lerr, Mlbls} = xcb_admit_mir_labels(Mir, Arch),
     case (Okl =:= nil orelse Okl =:= []) of
         true -> {values, nil, Lerr, nil};
@@ -5386,11 +5391,11 @@ xcb_check_mir(Lmod, Mir, Want, Idxs, Ovr, Declass, RtTbls, Arch) ->
             ),
             {values, ByAir, Rerr} = case (al_truthy(Okf) andalso
                 (not (Lnames =:= nil orelse Lnames =:= [])) andalso
-                (not maps:is_key(Want, Mfns))) of
-                true -> xct_resolve_name(Lnames, Want);
+                (al_truthy(ExactP) orelse (not maps:is_key(Want, Mfns)))) of
+                true -> xct_resolve_name_ex(Lnames, Want, ExactP);
                 false -> {values, nil, nil}
             end,
-            Lbl = case maps:is_key(Want, Mfns) of
+            Lbl = case ((not al_truthy(ExactP)) andalso maps:is_key(Want, Mfns)) of
                 true -> Want;
                 false -> case (ByAir =:= nil orelse ByAir =:= []) of
                     true -> nil;
@@ -5589,14 +5594,23 @@ xcb_split_dump(Form) ->
 
 %% Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 %% type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-% -spec xcb_check_form(any(), string(), string(), string(), list(), list()) -> any().
+% -spec xcb_check_form(any(), any(), string(), string(), list(), list()) -> any().
 xcb_check_form(Form, Spec, Tag, Level, Declass, RtTbls) ->
     xcb_check_form_pre(Form, Spec, Tag, Level, Declass, RtTbls, nil, nil).
 
 %% Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-% -spec xcb_check_form_pre(any(), string(), string(), string(), list(), list(), boolean(), any()) -> any().
-xcb_check_form_pre(Form, Spec, Tag, Level, Declass, RtTbls, AirVerifiedP, AirErr) ->
+% -spec xcb_check_form_pre(any(), any(), string(), string(), list(), list(), boolean(), any()) -> any().
+xcb_check_form_pre(Form, Spec0, Tag, Level, Declass, RtTbls, AirVerifiedP, AirErr) ->
+    ExactP = (is_list(Spec0) andalso Spec0 =/= []),
+    Spec = case (is_list(Spec0) andalso Spec0 =/= []) of
+        true -> al_cdr(Spec0);
+        false -> Spec0
+    end,
     {values, Oks, Fname, Idxs, Ovr, Serr} = xct_parse_spec(Spec),
+    Want = case al_truthy(ExactP) of
+        true -> al_cons(exact, Fname);
+        false -> Fname
+    end,
     {values, Okd, Lmod, Mir, Derr, Arch} = xcb_split_dump(Form),
     {values, Okv, Verr, _Nfv} = case al_truthy(AirVerifiedP) of
         true -> {values, (AirErr =:= nil orelse AirErr =:= []), case (AirErr =:= nil orelse AirErr =:= []) of
@@ -5617,11 +5631,11 @@ end, 0};
                 false -> case al_truthy(xcb_level_missing(Level, Lmod, Mir)) of
                     true -> {values, nil, [("CT-CHECK FAIL [" ++ Tag ++ "] " ++ Spec ++ " " ++ xcb_level_missing(Level, Lmod, Mir))]};
                     false -> {values, Oka, Msga, Va, Namea} = case ((not (Level =:= "b")) andalso (not (Lmod =:= nil orelse Lmod =:= []))) of
-                        true -> xct_check_air(Lmod, Fname, Idxs, Ovr, Declass);
+                        true -> xct_check_air(Lmod, Want, Idxs, Ovr, Declass);
                         false -> {values, true, "skipped", nil, Fname}
                     end,
                     {values, Okb, Msgb, Vb} = case ((not (Level =:= "a")) andalso (not (Mir =:= nil orelse Mir =:= []))) of
-                        true -> xcb_check_mir(Lmod, Mir, Fname, Idxs, Ovr, Declass, RtTbls, Arch);
+                        true -> xcb_check_mir(Lmod, Mir, Want, Idxs, Ovr, Declass, RtTbls, Arch);
                         false -> {values, true, "skipped", nil}
                     end,
                     Ok = case al_truthy(Oka) of true -> Okb; false -> nil end,

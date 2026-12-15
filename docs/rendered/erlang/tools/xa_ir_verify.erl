@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 18 effectful]
+% [Alien pure view (erlang) | 44 fns, 0 structs | 18 effectful]
 % effects: sys-exec=1
 -module(alien_mod).
 -export([xav_self_test_usage/0, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_target_triple/1, xav_parse_args_loop/2, xav_finish/4, xav_sym_name/1, xav_mod_names/3, xav_names_missing_p/2, xav_file_imports_p/1, xav_sibling_cli/1, xav_lib_dir/1, xav_resolve_file_cfg/2, xav_file_label/1, xav_run_file_mode/3, xav_run_file_modes/3, xav_run_ct_mode/2, xav_dump_root_isa_kind/1, xav_verify_dump_form_bound_rt/4, xav_verify_air_file_bound_rt/4, xa_cli_main/0]).
@@ -686,46 +686,238 @@ xav_ct_merge_segs(Segs, Acc) ->
         end
     end.
 
-%% Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+%% Advance `i` past ASCII whitespace in `s`.
+% local
+% -spec xav_ct_skip_ws(string(), integer()) -> integer().
+xav_ct_skip_ws(S, I) ->
+    case ((I < al_len(S)) andalso al_truthy(xav_is_ws(al_at(S, I)))) of
+        true -> xav_ct_skip_ws(S, al_wrap((I + 1)));
+        false -> I
+    end.
+
+%% Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil.
 % local
 % -spec xav_ct_def_name(string()) -> any().
 xav_ct_def_name(Ln) ->
-    K = case al_truthy(xav_str_starts_with_p(Ln, "(def ")) of
+    K0 = case al_truthy(xav_str_starts_with_p(Ln, "(def ")) of
         true -> 5;
         false -> case al_truthy(xav_str_starts_with_p(Ln, "(def- ")) of
             true -> 6;
             false -> -1
         end
     end,
-    case ((K < 0) orelse (K >= al_len(Ln)) orelse (al_at(Ln, K) =:= 40)) of
+    case (K0 < 0) of
         true -> nil;
         false ->
-            E = xav_ct_tok_end(Ln, K),
-            case (E > K) of
-                true -> al_sub(Ln, K, E);
-                false -> nil
+            K = xav_ct_skip_ws(Ln, K0),
+            case ((K >= al_len(Ln)) orelse (al_at(Ln, K) =:= 40)) of
+                true -> nil;
+                false -> case (al_at(Ln, K) =:= 124) of
+                    true -> Pt = xav_ct_pipe_tok(Ln, al_wrap((K + 1)), al_len(Ln), ""),
+                    case (is_list(al_cdr(Pt)) andalso (al_len(al_cdr(Pt)) > 0)) of
+                        true -> string:lowercase(al_cdr(Pt));
+                        false -> nil
+                    end;
+                    false -> E = xav_ct_tok_end(Ln, K),
+                    case (E > K) of
+                        true -> string:lowercase(al_sub(Ln, K, E));
+                        false -> nil
+                    end
+                end
             end
     end.
 
-%% End of the symbol token of s starting at i (stops at whitespace or a paren).
+%% End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment).
 % local
 % -spec xav_ct_tok_end(string(), integer()) -> integer().
 xav_ct_tok_end(S, I) ->
-    case ((I >= al_len(S)) orelse
-        al_truthy(xav_is_ws(al_at(S, I))) orelse
-        (al_at(S, I) =:= 40) orelse
-        (al_at(S, I) =:= 41)) of
+    case ((I >= al_len(S)) orelse al_truthy(xav_ct_tok_sep_p(al_at(S, I))) orelse (al_at(S, I) =:= 59)) of
         true -> I;
         false -> xav_ct_tok_end(S, al_wrap((I + 1)))
     end.
 
-%% Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
-%% follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-%% "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
-%% empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+%% True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader).
 % local
-% -spec xav_ct_annots(xai_str_list(), integer(), integer(), string(), boolean(), xai_str_list(), xai_str_list(), integer()) -> any().
-xav_ct_annots(Lines, No, At, Pend, Dc, Specs, Decl, Orph) ->
+% -spec xav_ct_tok_sep_p(integer()) -> boolean().
+xav_ct_tok_sep_p(C) ->
+    case xav_is_ws(C) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((C =:= 40) orelse
+                (C =:= 41) orelse
+                (C =:= 39) orelse
+                (C =:= 96) orelse
+                (C =:= 44) orelse
+                (C =:= 34))
+    end.
+
+%% End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+%% `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
+% local
+% -spec xav_ct_pipe_tok(string(), integer(), integer(), string()) -> {integer(), any()}.
+xav_ct_pipe_tok(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> [N];
+        false -> case ((al_at(S, I) =:= 92) andalso (al_wrap((I + 1)) < N)) of
+            true -> Nc = al_at(S, al_wrap((I + 1))),
+            case ((Nc =:= 92) orelse (Nc =:= 124)) of
+                true -> xav_ct_pipe_tok(S, al_wrap((I + 2)), N, (Acc ++ al_sub(S, al_wrap((I + 1)), al_wrap((I + 2)))));
+                false -> [N]
+            end;
+            false -> case (al_at(S, I) =:= 124) of
+                true -> al_cons(al_wrap((I + 1)), Acc);
+                false -> xav_ct_pipe_tok(S, al_wrap((I + 1)), N, (Acc ++ al_sub(S, I, al_wrap((I + 1)))))
+            end
+        end
+    end.
+
+%% Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+%% module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+% local
+% -spec xav_ct_scan_line(string(), integer(), integer(), string(), integer(), integer(), integer(), boolean()) -> list(any()).
+xav_ct_scan_line(S, I, N, Mod, Md, Delim, Wm, Tstart) ->
+    case (I >= N) of
+        true -> [Mod, Md, Delim, Wm];
+        false ->
+            C = al_at(S, I),
+            case (not (Delim =:= 0)) of
+                true -> case (C =:= 92) of
+                    true -> xav_ct_scan_line(S, al_wrap((I + 2)), N, Mod, Md, Delim, Wm, nil);
+                    false -> case (C =:= Delim) of
+                        true -> xav_ct_scan_line(S, al_wrap((I + 1)), N, Mod, Md, 0, Wm, true);
+                        false -> xav_ct_scan_line(S, al_wrap((I + 1)), N, Mod, Md, Delim, Wm, nil)
+                    end
+                end;
+                false -> case (C =:= 59) of
+                    true -> [Mod, Md, 0, Wm];
+                    false -> case (C =:= 34) of
+                        true -> xav_ct_scan_line(
+                            S,
+                            al_wrap((I + 1)),
+                            N,
+                            Mod,
+                            Md,
+                            34,
+                            case (Wm =:= 1) of
+                                true -> 0;
+                                false -> Wm
+                            end,
+                            nil
+                        );
+                        false -> case ((C =:= 44) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)) of
+                            true -> xav_ct_scan_line(
+                                S,
+                                al_wrap((I + 2)),
+                                N,
+                                Mod,
+                                Md,
+                                0,
+                                case (Wm =:= 1) of
+                                    true -> 0;
+                                    false -> Wm
+                                end,
+                                true
+                            );
+                            false -> case ((C =:= 124) andalso al_truthy(Tstart) andalso (Wm =:= 1) andalso (Md =:= 1)) of
+                                true -> Pt = xav_ct_pipe_tok(S, al_wrap((I + 1)), N, ""),
+                                case is_list(al_cdr(Pt)) of
+                                    true ->
+                                        xav_ct_scan_line(
+                                            S,
+                                            al_car(Pt),
+                                            N,
+                                            "",
+                                            1,
+                                            0,
+                                            case (string:lowercase(al_cdr(Pt)) =:= "module") of
+                                                true -> 2;
+                                                false -> 0
+                                            end,
+                                            true
+                                        );
+                                    false -> xav_ct_scan_line(S, al_wrap((I + 1)), N, "__xa_ct_unsupported_mod", 1, 124, 0, nil)
+                                end;
+                                false -> case ((C =:= 124) andalso al_truthy(Tstart) andalso (Wm =:= 2) andalso (Md =:= 1)) of
+                                    true -> Pt_1 = xav_ct_pipe_tok(S, al_wrap((I + 1)), N, ""),
+                                    case is_list(al_cdr(Pt_1)) of
+                                        true -> xav_ct_scan_line(S, al_car(Pt_1), N, string:lowercase(al_cdr(Pt_1)), 1, 0, 0, true);
+                                        false -> xav_ct_scan_line(S, al_wrap((I + 1)), N, "__xa_ct_unsupported_mod", 1, 124, 0, nil)
+                                    end;
+                                    false -> case ((C =:= 124) andalso al_truthy(Tstart)) of
+                                        true -> xav_ct_scan_line(
+                                            S,
+                                            al_wrap((I + 1)),
+                                            N,
+                                            Mod,
+                                            Md,
+                                            124,
+                                            case (Wm =:= 1) of
+                                                true -> 0;
+                                                false -> Wm
+                                            end,
+                                            nil
+                                        );
+                                        false -> case (C =:= 40) of
+                                            true -> case (Md > 0) of
+                                                true -> xav_ct_scan_line(S, al_wrap((I + 1)), N, Mod, al_wrap((Md + 1)), 0, 0, true);
+                                                false -> xav_ct_scan_line(S, al_wrap((I + 1)), N, "", 1, 0, 1, true)
+                                            end;
+                                            false -> case (C =:= 41) of
+                                                true -> case (Md > 1) of
+                                                    true -> xav_ct_scan_line(S, al_wrap((I + 1)), N, Mod, al_wrap((Md - 1)), 0, 0, true);
+                                                    false -> xav_ct_scan_line(S, al_wrap((I + 1)), N, "", 0, 0, 0, true)
+                                                end;
+                                                false -> case al_truthy(xav_is_ws(C)) of
+                                                    true -> xav_ct_scan_line(S, al_wrap((I + 1)), N, Mod, Md, 0, Wm, true);
+                                                    false -> case ((Wm =:= 1) andalso (Md =:= 1)) of
+                                                        true -> E = xav_ct_tok_end(S, I),
+                                                        Tok = string:lowercase(al_sub(S, I, E)),
+                                                        xav_ct_scan_line(
+                                                            S,
+                                                            E,
+                                                            N,
+                                                            "",
+                                                            1,
+                                                            0,
+                                                            case (Tok =:= "module") of
+                                                                true -> 2;
+                                                                false -> 0
+                                                            end,
+                                                            case (E < N) of true -> xav_ct_tok_sep_p(al_at(S, E)); false -> nil end
+                                                        );
+                                                        false -> case ((Wm =:= 2) andalso (Md =:= 1)) of
+                                                            true -> E_1 = xav_ct_tok_end(S, I),
+                                                            Tok_1 = string:lowercase(al_sub(S, I, E_1)),
+                                                            xav_ct_scan_line(
+                                                                S,
+                                                                E_1,
+                                                                N,
+                                                                Tok_1,
+                                                                1,
+                                                                0,
+                                                                0,
+                                                                case (E_1 < N) of true -> xav_ct_tok_sep_p(al_at(S, E_1)); false -> nil end
+                                                            );
+                                                            false -> xav_ct_scan_line(S, al_wrap((I + 1)), N, Mod, Md, 0, Wm, xav_ct_tok_sep_p(C))
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+%% follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+% local
+% -spec xav_ct_annots(xai_str_list(), integer(), integer(), string(), boolean(), list(), list(), integer(), string(), integer(), integer(), integer()) -> any().
+xav_ct_annots(Lines, No, At, Pend, Dc, Specs, Decl, Orph, Mod, Md, Delim, Wm) ->
     OpenP = case Dc of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (al_len(Pend) > 0) end,
     case (Lines =:= nil orelse Lines =:= []) of
         true ->
@@ -734,38 +926,54 @@ xav_ct_annots(Lines, No, At, Pend, Dc, Specs, Decl, Orph) ->
     false -> Orph
 end};
         false ->
-            Ln = xav_trim(al_car(Lines)),
+            Raw = al_car(Lines),
+            Ln = xav_trim(Raw),
             N1 = al_wrap((No + 1)),
-            case al_truthy(xav_str_starts_with_p(Ln, ";; ct-check:")) of
-                true -> P = xav_trim(al_sub(Ln, 12, al_len(Ln))),
-                case ((al_len(P) =:= 0) orelse (al_len(Pend) > 0)) of
-                    true -> {values, nil, nil, al_wrap((0 - N1))};
-                    false -> xav_ct_annots(al_cdr(Lines), N1, N1, P, Dc, Specs, Decl, Orph)
-                end;
-                false -> case (Ln =:= ";; ct-declassify") of
-                    true -> xav_ct_annots(al_cdr(Lines), N1, N1, Pend, true, Specs, Decl, Orph);
-                    false -> case al_truthy(xav_str_starts_with_p(Ln, ";")) of
-                        true -> xav_ct_annots(al_cdr(Lines), N1, At, Pend, Dc, Specs, Decl, Orph);
-                        false -> Nm = xav_ct_def_name(Ln),
-                        xav_ct_annots(
-                            al_cdr(Lines),
-                            N1,
-                            0,
-                            "",
-                            nil,
-                            case (is_list(Nm) andalso (al_len(Pend) > 0)) of
-                                true -> al_cons((Nm ++ ":" ++ Pend), Specs);
-                                false -> Specs
+            case ((No =:= 0) andalso al_truthy(xav_str_starts_with_p(Raw, "#!"))) of
+                true -> xav_ct_annots(al_cdr(Lines), N1, At, Pend, Dc, Specs, Decl, Orph, Mod, Md, Delim, Wm);
+                false -> case ((Delim =:= 0) andalso al_truthy(xav_str_starts_with_p(Ln, ";; ct-check:"))) of
+                    true -> P = xav_trim(al_sub(Ln, 12, al_len(Ln))),
+                    case ((al_len(P) =:= 0) orelse (al_len(Pend) > 0)) of
+                        true -> {values, nil, nil, al_wrap((0 - N1))};
+                        false -> xav_ct_annots(al_cdr(Lines), N1, N1, P, Dc, Specs, Decl, Orph, Mod, Md, 0, Wm)
+                    end;
+                    false -> case ((Delim =:= 0) andalso (Ln =:= ";; ct-declassify")) of
+                        true -> xav_ct_annots(al_cdr(Lines), N1, N1, Pend, true, Specs, Decl, Orph, Mod, Md, 0, Wm);
+                        false -> case ((Delim =:= 0) andalso al_truthy(xav_str_starts_with_p(Ln, ";"))) of
+                            true -> xav_ct_annots(al_cdr(Lines), N1, At, Pend, Dc, Specs, Decl, Orph, Mod, Md, 0, Wm);
+                            false -> Nm0 = case (Delim =:= 0) of
+                                true -> xav_ct_def_name(Ln);
+                                false -> nil
                             end,
-                            case (is_list(Nm) andalso al_truthy(Dc)) of
-                                true -> al_cons(Nm, Decl);
-                                false -> Decl
+                            Qnm = case (is_list(Nm0) andalso (Md > 0) andalso (al_len(Mod) > 0)) of
+                                true -> (Mod ++ "/" ++ Nm0);
+                                false -> Nm0
                             end,
-                            case ((Orph =:= 0) andalso (Nm =:= nil orelse Nm =:= []) andalso al_truthy(OpenP)) of
-                                true -> At;
-                                false -> Orph
-                            end
-                        )
+                            St = xav_ct_scan_line(Raw, 0, al_len(Raw), Mod, Md, Delim, Wm, true),
+                            xav_ct_annots(
+                                al_cdr(Lines),
+                                N1,
+                                0,
+                                "",
+                                nil,
+                                case (is_list(Qnm) andalso (al_len(Pend) > 0)) of
+                                    true -> al_cons(al_cons(exact, (Qnm ++ ":" ++ Pend)), Specs);
+                                    false -> Specs
+                                end,
+                                case (is_list(Qnm) andalso al_truthy(Dc)) of
+                                    true -> al_cons(al_cons(exact, Qnm), Decl);
+                                    false -> Decl
+                                end,
+                                case ((Orph =:= 0) andalso (Qnm =:= nil orelse Qnm =:= []) andalso al_truthy(OpenP)) of
+                                    true -> At;
+                                    false -> Orph
+                                end,
+                                al_nth(0, St),
+                                al_nth(1, St),
+                                al_nth(2, St),
+                                al_nth(3, St)
+                            )
+                        end
                     end
                 end
             end
@@ -789,7 +997,7 @@ xav_ct_add_annots(Cfg) ->
     false -> Rf
 end)));
                 false ->
-                    {values, Specs, Decl, Orph} = xav_ct_annots(xav_split_lines(al_at(Rf, 1)), 0, 0, "", nil, nil, nil, 0),
+                    {values, Specs, Decl, Orph} = xav_ct_annots(xav_split_lines(al_at(Rf, 1)), 0, 0, "", nil, nil, nil, 0, "", 0, 0, 0),
                     case (Orph < 0) of
                         true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(al_wrap((0 - Orph))) ++ ": empty ';; ct-check:' annotation or a second " ++ "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')"));
                         false -> case (Orph > 0) of

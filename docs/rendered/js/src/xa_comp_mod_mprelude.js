@@ -3040,7 +3040,7 @@ function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const mod1r = xaScanTopLoopPre(pforms, mod0);
   const mod1 = xaRstlLowerCmod(mod1r);
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
-  const mod1s = xaAirShakeModU(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd, modInfo);
+  const mod1s = xaAirShakeModU(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd, (al_eq(shk, sym("keep-mod")) ? [null, null, xaAirShakeInfoExp(modInfo)] : modInfo));
   const _dead = xaAirCheckDroppedUserFnsU(mod1u, mod1s, xaAirShakeInfoExp(modInfo));
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
   const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) : null);
@@ -3862,7 +3862,7 @@ function xaDumpAirA64FnsEvLoop(funcs, fnLblMap, dataMap, cmod, target, svM, nhr,
  */
 /** @caps (!jit !io !try) */
 function xaDumpAirA64MirSexpCore(forms, o2) {
-  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2, null, null, true);
+  const cmod0 = xaAirPrepCmodOpts(forms, "all", sym("keep-mod"), null, true, o2, null, null, true);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);

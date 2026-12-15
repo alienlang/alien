@@ -3544,7 +3544,13 @@ func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 a
 	mod1r := xaScanTopLoopPre(pforms, mod0)
 	mod1 := xaRstlLowerCmod(mod1r)
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
-	mod1s := xaAirShakeModU(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd, modInfo)
+	mod1s := xaAirShakeModU(
+		mod1u,
+		shk,
+		xaAirMtStdRoots(mtOpts, mod1, stdRoots),
+		hasUserStd,
+		func() any { if alEq(shk, alSym("keep-mod")) { return []any{nil, nil, xaAirShakeInfoExp(modInfo)} }; return modInfo }(),
+	)
 	_dead := xaAirCheckDroppedUserFnsU(mod1u, mod1s, xaAirShakeInfoExp(modInfo))
 	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
 	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
@@ -4434,7 +4440,7 @@ func xaDumpAirA64FnsEvLoop(funcs any, fnLblMap any, dataMap any, cmod any, targe
 // chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // !caps: (!jit !io !try)
 func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
-	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2, nil, nil, true)
+	cmod0 := xaAirPrepCmodOpts(forms, "all", alSym("keep-mod"), nil, true, o2, nil, nil, true)
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})

@@ -4704,19 +4704,23 @@ pub fn xcb_admit_mir_labels(mir: Val, arch: String) -> Val {
 /// Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 /// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 /// "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>, rt_tbls: Vec<Val>, arch: String) -> Val {
+pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want0: Val, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>, rt_tbls: Vec<Val>, arch: String) -> Val {
+    let exact_p = pairp(want0);
+    let want = (if pairp(want0) { tail(want0) } else { want0 });
     let (okl, lerr, mlbls) = xcb_admit_mir_labels(mir, arch);
     if okl.is_none() {
         (None, lerr, None)
     } else {
         let (okf, fns, lnames, errf) = xct_index_funcs((if pairp(lmod) { tail(lmod) } else { None }), HashMap::new(), None);
         let (mfns, mnames, labels) = xcb_index_mir(mir, (if al_truthy(&(okf)) { lnames } else { None }), HashMap::new(), HashMap::new(), None);
-        let (by_air, rerr) = if (al_truthy(&(okf)) && (!lnames.is_none()) && (!mfns.contains_key(want))) {
-    xct_resolve_name(lnames, want)
+        let (by_air, rerr) = if (al_truthy(&(okf)) &&
+        (!lnames.is_none()) &&
+        (al_truthy(&(exact_p)) || (!mfns.contains_key(want)))) {
+    xct_resolve_name_ex(lnames, want, exact_p)
 } else {
     (None, None)
 };
-        let lbl = (if mfns.contains_key(want) { want } else { (if by_air.is_none() { None } else { xav_list_fold(
+        let lbl = (if ((!al_truthy(&(exact_p))) && mfns.contains_key(want)) { want } else { (if by_air.is_none() { None } else { xav_list_fold(
             (|acc, l| -> Val {
                 if (mnames.get(l) == by_air) {
                     l
@@ -4911,13 +4915,16 @@ pub fn xcb_split_dump(form: Val) -> Val {
 
 /// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 /// type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>) -> Val {
+pub fn xcb_check_form(form: Val, spec: Val, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>) -> Val {
     xcb_check_form_pre(form, spec, tag, level, declass, rt_tbls, None, None)
 }
 
 /// Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-pub fn xcb_check_form_pre(form: Val, spec: String, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>, air_verified_p: bool, air_err: Val) -> Val {
+pub fn xcb_check_form_pre(form: Val, spec0: Val, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>, air_verified_p: bool, air_err: Val) -> Val {
+    let exact_p = pairp(spec0);
+    let spec = (if pairp(spec0) { tail(spec0) } else { spec0 });
     let (oks, fname, idxs, ovr, serr) = xct_parse_spec(spec);
+    let want = (if al_truthy(&(exact_p)) { cons(sym("exact"), fname) } else { fname });
     let (okd, lmod, mir, derr, arch) = xcb_split_dump(form);
     let (okv, verr, _nfv) = (if al_truthy(&(air_verified_p)) { (air_err.is_none(), (if air_err.is_none() { "OK" } else { air_err }), 0) } else { (if (al_truthy(&(okd)) && (!lmod.is_none())) { xav_air_verify_mod_opts(lmod, None) } else { (true, "OK", 0) }) });
     if oks.is_none() {
@@ -4930,12 +4937,12 @@ pub fn xcb_check_form_pre(form: Val, spec: String, tag: String, level: String, d
         (None, vec![concat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcb_level_missing(level, lmod, mir))])
     } else {
         let (oka, msga, va, namea) = if ((!(level == "b")) && (!lmod.is_none())) {
-    xct_check_air(lmod, fname, idxs, ovr, declass)
+    xct_check_air(lmod, want, idxs, ovr, declass)
 } else {
     (true, "skipped", None, fname)
 };
         let (okb, msgb, vb) = if ((!(level == "a")) && (!mir.is_none())) {
-    xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls, arch)
+    xcb_check_mir(lmod, mir, want, idxs, ovr, declass, rt_tbls, arch)
 } else {
     (true, "skipped", None)
 };

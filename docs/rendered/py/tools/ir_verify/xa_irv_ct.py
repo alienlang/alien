@@ -4081,7 +4081,9 @@ def xcb_admit_mir_labels(mir, arch: str):
 # Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 # AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 # "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap, declass: list[Any], rt_tbls: list[Any], arch: str):
+def xcb_check_mir(lmod, mir: list[Any], want0, idxs: list[Any], ovr: XctAmap, declass: list[Any], rt_tbls: list[Any], arch: str):
+    exact_p = pairp(want0)
+    want = (tail(want0) if pairp(want0) else want0)
     okl, lerr, mlbls = xcb_admit_mir_labels(mir, arch)
     if (okl is None):
         return (None, lerr, None)
@@ -4089,11 +4091,11 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         okf, fns, lnames, errf = xct_index_funcs((tail(lmod) if pairp(lmod) else None), {}, None)
         mfns, mnames, labels = xcb_index_mir(mir, (lnames if al_truthy(okf) else None), {}, {}, None)
         by_air, rerr = (
-    xct_resolve_name(lnames, want)
-    if (al_truthy(okf) and (not (lnames is None)) and (not (want in mfns)))
+    xct_resolve_name_ex(lnames, want, exact_p)
+    if (al_truthy(okf) and (not (lnames is None)) and (al_truthy(exact_p) or (not (want in mfns))))
     else (None, None)
 )
-        lbl = (want if (want in mfns) else (None if (by_air is None) else xav_list_fold((lambda acc, l: (l if al_equal(mnames.get(l), by_air) else acc)), None, labels)))
+        lbl = (want if ((not al_truthy(exact_p)) and (want in mfns)) else (None if (by_air is None) else xav_list_fold((lambda acc, l: (l if al_equal(mnames.get(l), by_air) else acc)), None, labels)))
         f = (None if (by_air is None) else fns.get(by_air))
         kinds = (
             xcb_raw_kinds(idxs)
@@ -4219,12 +4221,15 @@ def xcb_split_dump(form):
 
 # Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 # type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-def xcb_check_form(form, spec: str, tag: str, level: str, declass: list[Any], rt_tbls: list[Any]):
+def xcb_check_form(form, spec, tag: str, level: str, declass: list[Any], rt_tbls: list[Any]):
     return xcb_check_form_pre(form, spec, tag, level, declass, rt_tbls, None, None)
 
 # Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-def xcb_check_form_pre(form, spec: str, tag: str, level: str, declass: list[Any], rt_tbls: list[Any], air_verified_p: bool, air_err):
+def xcb_check_form_pre(form, spec0, tag: str, level: str, declass: list[Any], rt_tbls: list[Any], air_verified_p: bool, air_err):
+    exact_p = pairp(spec0)
+    spec = (tail(spec0) if pairp(spec0) else spec0)
     oks, fname, idxs, ovr, serr = xct_parse_spec(spec)
+    want = (cons(sym("exact"), fname) if al_truthy(exact_p) else fname)
     okd, lmod, mir, derr, arch = xcb_split_dump(form)
     okv, verr, _nfv = ((al_bool((air_err is None)), ("OK" if (air_err is None) else air_err), 0) if al_truthy(air_verified_p) else (xav_air_verify_mod_opts(lmod, None) if (al_truthy(okd) and (not (lmod is None))) else (True, "OK", 0)))
     if (oks is None):
@@ -4237,12 +4242,12 @@ def xcb_check_form_pre(form, spec: str, tag: str, level: str, declass: list[Any]
         return (None, [("CT-CHECK FAIL [" + tag + "] " + spec + " " + xcb_level_missing(level, lmod, mir))])
     else:
         oka, msga, va, namea = (
-    xct_check_air(lmod, fname, idxs, ovr, declass)
+    xct_check_air(lmod, want, idxs, ovr, declass)
     if ((not al_equal(level, "b")) and (not (lmod is None)))
     else (True, "skipped", None, fname)
 )
         okb, msgb, vb = (
-    xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls, arch)
+    xcb_check_mir(lmod, mir, want, idxs, ovr, declass, rt_tbls, arch)
     if ((not al_equal(level, "a")) and (not (mir is None)))
     else (True, "skipped", None)
 )
