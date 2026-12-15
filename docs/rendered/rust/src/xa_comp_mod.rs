@@ -2501,7 +2501,9 @@ fn xa_air_m4b_sexp_mv_esc_p(stk: Val, m0: Val) -> bool {
                 xa_air_m4b_sexp_mv_esc_p((if pairp(tl) { cons(head(tl), xa_air_m4b_push_case_bodies(tail(tl), rem)) } else { rem }), m0)
             } else if al_eq(hd, sym("lambda")) {
                 let lb = (if pairp(tl) { tail(tl) } else { None });
-                if al_truthy(&(xa_air_m4b_sexp_has_mv_prod_p(xa_air_m4b_push_all(lb, None)))) {
+                let lbstk = xa_air_m4b_push_all(lb, None);
+                if (al_truthy(&(xa_air_m4b_sexp_has_mv_prod_p(lbstk))) ||
+                    al_truthy(&(xa_air_m4b_sexp_calls_mvm_p(lbstk, m0)))) {
                     true
                 } else {
                     xa_air_m4b_sexp_mv_esc_p(xa_air_m4b_push_all(lb, rem), m0)
@@ -2841,17 +2843,15 @@ fn xa_air_m4b_safe_tail_bi_p(nm: String, rt_m: Val) -> bool {
     )
 }
 
-/// Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`.
+/// Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 // local
 fn xa_air_m4b_bvar_name(b: Val) -> Val {
     if stringp(b) {
         b
     } else if symbolp(b) {
         b.to_string()
-    } else if (pairp(b) && stringp(head(b))) {
-        head(b)
-    } else if (pairp(b) && symbolp(head(b))) {
-        head(b).to_string()
+    } else if pairp(b) {
+        xa_air_m4b_bvar_name(head(b))
     } else {
         None
     }

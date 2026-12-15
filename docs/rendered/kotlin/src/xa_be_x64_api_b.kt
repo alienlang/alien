@@ -1096,7 +1096,7 @@ private fun xaAirIpaSvnmInstsMvP(insts: Any?, i: Long, n: Long): Boolean {
     }
 }
 
-// True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+// True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 private fun xaAirIpaSvnmBlksMvP(blks: Any?, b: Long, nb: Long): Boolean {
     if (b >= nb) {
         return null
@@ -1104,7 +1104,7 @@ private fun xaAirIpaSvnmBlksMvP(blks: Any?, b: Long, nb: Long): Boolean {
         val blk = blks[b.toInt()]
         val tm = xaAirBlkTerm(blk)
         val top = if (tm == null) "" else xaAirTermOp(tm).toString()
-        if (top == "ret" && xaListLen(xaAirTermArgs(tm)) > 1L) {
+        if ((top == "ret" || top == "h.catch-ret") && xaListLen(xaAirTermArgs(tm)) > 1L) {
             return true
         } else {
             val ins = xaAirBlkInsts(blk)
