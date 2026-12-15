@@ -9523,7 +9523,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// dst=pix_u8 (!u8-vec, pixels|cc|80B state at doff), raw=s (str), roff=send, prev=all_vtabs (u8-vec), poff=vtabs_off.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1r5_vp8l_dec_ext_routine() {
-  return sexp(al_sym("routine"), "rt_w1r5_vp8l_dec_ext", sexp(
+  return al_quasiquote(sexp(al_sym("routine"), "rt_w1r5_vp8l_dec_ext", sexp(
     sexp(al_sym("flt_v"), al_sym("val")),
     sexp(al_sym("bpp_v"), al_sym("val")),
     sexp(al_sym("dst"), al_sym("val")),
@@ -9937,7 +9937,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("impl"),
       sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
       sexp(al_sym("windows"), sexp(al_sym("progn"))),
-      sexp(al_sym("aarch64"), sexp(al_sym("progn"))),
+      sexp(
+        al_sym("aarch64"),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("!="),
+            sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{4}),
+            int64_t{0}
+          ),
+          al_unquote(xa_r5a_vp8l_port_body())
+        )
+      ),
       sexp(
         al_sym("portable"),
         sexp(
@@ -10000,7 +10011,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     sexp(al_sym("ret"), al_sym("out"))
-  ))));
+  )))));
 }
 
 /// Checked in-place VP8L inverse transform on !u8-vec (flt=18, bpp=op 0..14): reuses rt_r5_vp8l_xform_hw directly.

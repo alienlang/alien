@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -56,6 +56,9 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alList(xs ...any) []any { return xs }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // Shared NEON BT.601 RGB->YCbCr 4-pixel helper (R=v3, G=v4, B=v5 8h -> Y=v28, Cb=v29, Cr=v30 8h).
 // Hoisted constants: v20=19595, v21=38470, v22=7471, v23=-27439, v24=32768, v25=8421375, v26=-11059, v27=-21709, v31=-5329.
@@ -1260,7 +1263,6 @@ func xaR5aColorIr(lbl any) any {
 }
 
 // Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
-// Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
 // local
 func xaR5aJprogIdctOnto(acc any) any {
 	a0 := func() any {
@@ -1467,5 +1469,298 @@ func xaA64R5MediaLeafIr(fname any, lbl any) any {
 	} else {
 		return nil
 	}
+}
+
+// AArch64 VP8L pixel-stream decoder (`xa-r5a-vp8l-port-body`, inlined into `rt_w1r5_vp8l_dec_ext`).
+// Reloads >= 57 valid LSB-first bits of the VP8L stream at bit position q into bw.
+// local
+func xaR5aVp8lReload() any {
+	return []any{
+		alSym("set!"),
+		alSym("bw"),
+		[]any{
+			alSym("shr"),
+			[]any{
+				alSym("load"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), alSym("rp")},
+				[]any{alSym("shr"), alSym("q"), 3},
+			},
+			[]any{alSym("and"), alSym("q"), 7},
+		},
+	}
+}
+
+// Looks up the 10-bit primary entry at table offset off into e, resolving a len==15 secondary link; e=0 on miss.
+// local
+func xaR5aVp8lLook(off any, isB any) any {
+	return alQuasiquote(alList(alSym("progn"), alList(alSym("set!"), alSym("e"), alList(alSym("zext"), alSym("i64"), alList(alSym("load"), alSym("i32"), alList(alSym("i64->ptr"), alSym("vt")), alList(alSym("+"), alUnquote(off), alList(alSym("shl"), alList(alSym("and"), alSym("bw"), 1023), 2))))), alList(alSym("if"), alList(alSym("=="), alList(alSym("and"), alUnquote(func() any { if alTruthy(isB) { return []any{alSym("shr"), alSym("e"), 8} }; return alSym("e") }()), 15), 15), alList(alSym("let*"), alList(alList(alSym("sb"), alSym("i64"), alUnquote(func() any { if alTruthy(isB) { return []any{alSym("and"), alSym("e"), 7} }; return []any{alSym("and"), []any{alSym("shr"), alSym("e"), 4}, 7} }())), alList(alSym("ix"), alSym("i64"), alList(alSym("+"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), alUnquote(func() any { if alTruthy(isB) { return 12 }; return 8 }())), 65535), alList(alSym("and"), alList(alSym("shr"), alSym("bw"), 10), alList(alSym("-"), alList(alSym("shl"), 1, alSym("sb")), 1))))), alList(alSym("if"), alList(alSym("or"), alList(alSym("<"), alSym("sb"), 1), alList(alSym(">"), alSym("sb"), 5), alList(alSym("u>="), alSym("ix"), alSym("sec_len"))), alList(alSym("set!"), alSym("e"), 0), alList(alSym("set!"), alSym("e"), alList(alSym("zext"), alSym("i64"), alList(alSym("load"), alSym("i32"), alList(alSym("i64->ptr"), alSym("secp")), alList(alSym("shl"), alSym("ix"), 2)))))))))
+}
+
+// Consumes the low `ln` bits of bw (advancing q by ln).
+// local
+func xaR5aVp8lEat(ln any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("k"), alSym("i64"), alUnquote(ln))), alList(alSym("set!"), alSym("q"), alList(alSym("+"), alSym("q"), alSym("k"))), alList(alSym("set!"), alSym("bw"), alList(alSym("shr"), alSym("bw"), alSym("k")))))
+}
+
+// Reads RFC 9649 prefix symbol `code` (0..39) extra bits into v (unsigned < 4 guard; reloads bw at q first when rl).
+// local
+func xaR5aVp8lPrefix(code any, v any, rl any) any {
+	return alQuasiquote(alList(alSym("if"), alList(alSym("u<"), alUnquote(code), 4), alList(alSym("set!"), alUnquote(v), alList(alSym("+"), alUnquote(code), 1)), alList(alSym("let"), alList(alList(alSym("eb"), alSym("i64"), alList(alSym("shr"), alList(alSym("-"), alUnquote(code), 2), 1))), alUnquote(func() any { if alTruthy(rl) { return xaR5aVp8lReload() }; return []any{alSym("progn")} }()), alList(alSym("set!"), alUnquote(v), alList(alSym("+"), alList(alSym("+"), alList(alSym("shl"), alList(alSym("+"), 2, alList(alSym("and"), alUnquote(code), 1)), alSym("eb")), alList(alSym("and"), alSym("bw"), alList(alSym("-"), alList(alSym("shl"), 1, alSym("eb")), 1))), 1)), alUnquote(xaR5aVp8lEat(alSym("eb"))))))
+}
+
+// Stores literal ARGB px at pixel i, updates the color cache, and commits p=q, i+=1.
+// local
+func xaR5aVp8lEmit() any {
+	return []any{
+		alSym("progn"),
+		[]any{
+			alSym("store"),
+			alSym("i32"),
+			[]any{alSym("i64->ptr"), alSym("dp")},
+			[]any{alSym("shl"), alSym("i"), 2},
+			[]any{alSym("trunc"), alSym("i32"), alSym("px")},
+		},
+		[]any{
+			alSym("if"),
+			[]any{alSym(">"), alSym("cb"), 0},
+			[]any{
+				alSym("store"),
+				alSym("i32"),
+				[]any{alSym("i64->ptr"), alSym("ccp")},
+				[]any{
+					alSym("shl"),
+					[]any{
+						alSym("shr"),
+						[]any{alSym("and"), []any{alSym("*"), alSym("px"), 506832829}, 4294967295},
+						alSym("ccsh"),
+					},
+					2,
+				},
+				[]any{alSym("trunc"), alSym("i32"), alSym("px")},
+			},
+		},
+		[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+		[]any{alSym("set!"), alSym("p"), alSym("q")},
+	}
+}
+
+// Copies ml pixels from distance dist (with color-cache inserts), or sets status -10 on invalid back-reference.
+// local
+func xaR5aVp8lLz77() any {
+	return []any{
+		alSym("if"),
+		[]any{
+			alSym("or"),
+			[]any{alSym("u>"), alSym("dist"), alSym("i")},
+			[]any{alSym("u>"), alSym("ml"), []any{alSym("-"), alSym("n"), alSym("i")}},
+		},
+		[]any{alSym("set!"), alSym("st"), -10},
+		[]any{
+			alSym("let"),
+			[]any{[]any{alSym("k"), alSym("i64"), 0}},
+			[]any{
+				alSym("while"),
+				[]any{alSym("<"), alSym("k"), alSym("ml")},
+				[]any{
+					alSym("set!"),
+					alSym("px"),
+					[]any{
+						alSym("zext"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i32"),
+							[]any{alSym("i64->ptr"), alSym("dp")},
+							[]any{
+								alSym("shl"),
+								[]any{alSym("-"), []any{alSym("+"), alSym("i"), alSym("k")}, alSym("dist")},
+								2,
+							},
+						},
+					},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i32"),
+					[]any{alSym("i64->ptr"), alSym("dp")},
+					[]any{alSym("shl"), []any{alSym("+"), alSym("i"), alSym("k")}, 2},
+					[]any{alSym("trunc"), alSym("i32"), alSym("px")},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("cb"), 0},
+					[]any{
+						alSym("store"),
+						alSym("i32"),
+						[]any{alSym("i64->ptr"), alSym("ccp")},
+						[]any{
+							alSym("shl"),
+							[]any{
+								alSym("shr"),
+								[]any{alSym("and"), []any{alSym("*"), alSym("px"), 506832829}, 4294967295},
+								alSym("ccsh"),
+							},
+							2,
+						},
+						[]any{alSym("trunc"), alSym("i32"), alSym("px")},
+					},
+				},
+				[]any{alSym("set!"), alSym("k"), []any{alSym("+"), alSym("k"), 1}},
+			},
+			[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), alSym("ml")}},
+			[]any{alSym("set!"), alSym("p"), alSym("q")},
+		},
+	}
+}
+
+// Handles G symbol sym >= 256 (bw past G code): color-cache hit (sym >= 280) or LZ77 back-reference.
+// local
+func xaR5aVp8lCopy() any {
+	return alQuasiquote(alList(alSym("if"), alList(alSym("u>="), alSym("sym"), 280), alList(alSym("if"), alList(alSym("u>="), alList(alSym("-"), alSym("sym"), 280), alSym("cc_sz")), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alList(alSym("set!"), alSym("px"), alList(alSym("zext"), alSym("i64"), alList(alSym("load"), alSym("i32"), alList(alSym("i64->ptr"), alSym("ccp")), alList(alSym("shl"), alList(alSym("-"), alSym("sym"), 280), 2)))), alUnquote(xaR5aVp8lEmit()))), alList(alSym("let"), alList(alList(alSym("lc"), alSym("i64"), alList(alSym("-"), alSym("sym"), 256)), alList(alSym("ml"), alSym("i64"), 0), alList(alSym("dc"), alSym("i64"), 0), alList(alSym("dv"), alSym("i64"), 0), alList(alSym("dist"), alSym("i64"), 0)), alUnquote(xaR5aVp8lPrefix(alSym("lc"), alSym("ml"), nil)), alUnquote(xaR5aVp8lLook(16384, nil)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alList(alSym("set!"), alSym("dc"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 4), 63)), alUnquote(xaR5aVp8lEat([]any{alSym("and"), alSym("e"), 15})), alList(alSym("if"), alList(alSym("u>="), alSym("dc"), 40), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alUnquote(xaR5aVp8lPrefix(alSym("dc"), alSym("dv"), true)), alList(alSym("if"), alList(alSym(">"), alSym("dv"), 120), alList(alSym("set!"), alSym("dist"), alList(alSym("-"), alSym("dv"), 120)), alList(alSym("let"), alList(alList(alSym("b"), alSym("i64"), alList(alSym("zext"), alSym("i64"), alList(alSym("load"), alSym("i8"), alList(alSym("i64->ptr"), alSym("pp")), alList(alSym("-"), alSym("dv"), 1))))), alList(alSym("set!"), alSym("dist"), alList(alSym("+"), alList(alSym("*"), alList(alSym("shr"), alSym("b"), 4), alSym("w")), alList(alSym("-"), 8, alList(alSym("and"), alSym("b"), 15)))), alList(alSym("if"), alList(alSym("<"), alSym("dist"), 1), alList(alSym("set!"), alSym("dist"), 1)))), alUnquote(xaR5aVp8lLz77()))))))))
+}
+
+// Decodes R (+4096), B (+8192) and A (+12288, after one reload) following literal green g and emits the pixel.
+// local
+func xaR5aVp8lRba() any {
+	return alQuasiquote(alList(alSym("progn"), alUnquote(xaR5aVp8lLook(4096, nil)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("let"), alList(alList(alSym("r"), alSym("i64"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 16), 255))), alUnquote(xaR5aVp8lEat([]any{alSym("and"), alSym("e"), 15})), alUnquote(xaR5aVp8lLook(8192, true)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("let"), alList(alList(alSym("b"), alSym("i64"), alList(alSym("and"), alSym("e"), 255))), alList(alSym("set!"), alSym("q"), alList(alSym("+"), alSym("q"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 8), 15))), alUnquote(xaR5aVp8lReload()), alUnquote(xaR5aVp8lLook(12288, nil)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alList(alSym("set!"), alSym("q"), alList(alSym("+"), alSym("q"), alList(alSym("and"), alSym("e"), 15))), alList(alSym("set!"), alSym("px"), alList(alSym("or"), alList(alSym("and"), alSym("e"), 4278190080), alList(alSym("or"), alList(alSym("shl"), alSym("r"), 16), alList(alSym("or"), alList(alSym("shl"), alSym("g"), 8), alSym("b"))))), alUnquote(xaR5aVp8lEmit())))))))))
+}
+
+// Mode 1 (G-only + const RBA) and mode 2 (four 10-bit channel tables) pixel body.
+// local
+func xaR5aVp8lM12() any {
+	return alQuasiquote(alList(alSym("progn"), alUnquote(xaR5aVp8lLook(0, nil)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alList(alSym("set!"), alSym("sym"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 4), 4095)), alUnquote(xaR5aVp8lEat([]any{alSym("and"), alSym("e"), 15})), alList(alSym("if"), alList(alSym("u>="), alSym("sym"), 256), alUnquote(xaR5aVp8lCopy()), alList(alSym("let"), alList(alList(alSym("g"), alSym("i64"), alSym("sym"))), alList(alSym("if"), alList(alSym("=="), alSym("mode"), 1), alList(alSym("progn"), alList(alSym("set!"), alSym("px"), alList(alSym("or"), alSym("cpx"), alList(alSym("shl"), alSym("g"), 8))), alUnquote(xaR5aVp8lEmit())), alUnquote(xaR5aVp8lRba()))))))))
+}
+
+// Mode 0 (fused G+R at +0, R at +4096, B + const alpha at +8192) pixel body (guards sym >= 256 & primary-only R fusion).
+// local
+func xaR5aVp8lM0() any {
+	return alQuasiquote(alList(alSym("progn"), alList(alSym("set!"), alSym("e"), alList(alSym("zext"), alSym("i64"), alList(alSym("load"), alSym("i32"), alList(alSym("i64->ptr"), alSym("vt")), alList(alSym("shl"), alList(alSym("and"), alSym("bw"), 1023), 2)))), alList(alSym("let"), alList(alList(alSym("g"), alSym("i64"), -1), alList(alSym("r"), alSym("i64"), -1), alList(alSym("sec"), alSym("i64"), 0)), alList(alSym("if"), alList(alSym("and"), alList(alSym("u<"), alSym("e"), 16777216), alList(alSym("=="), alList(alSym("and"), alSym("e"), 15), 15)), alList(alSym("let*"), alList(alList(alSym("sb"), alSym("i64"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 4), 7)), alList(alSym("ix"), alSym("i64"), alList(alSym("+"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 8), 65535), alList(alSym("and"), alList(alSym("shr"), alSym("bw"), 10), alList(alSym("-"), alList(alSym("shl"), 1, alSym("sb")), 1))))), alList(alSym("set!"), alSym("sec"), 1), alList(alSym("if"), alList(alSym("or"), alList(alSym("<"), alSym("sb"), 1), alList(alSym(">"), alSym("sb"), 5), alList(alSym("u>="), alSym("ix"), alSym("sec_len"))), alList(alSym("set!"), alSym("e"), 0), alList(alSym("set!"), alSym("e"), alList(alSym("zext"), alSym("i64"), alList(alSym("load"), alSym("i32"), alList(alSym("i64->ptr"), alSym("secp")), alList(alSym("shl"), alSym("ix"), 2))))))), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("if"), alList(alSym("!="), alList(alSym("and"), alSym("e"), 2147483648), 0), alList(alSym("progn"), alList(alSym("set!"), alSym("sym"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 4), 4095)), alList(alSym("if"), alList(alSym("u<"), alSym("sym"), 256), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alUnquote(xaR5aVp8lEat([]any{alSym("and"), alSym("e"), 15})), alUnquote(xaR5aVp8lCopy())))), alList(alSym("progn"), alList(alSym("set!"), alSym("g"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 8), 255)), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alSym("sec"), 0), alList(alSym("u>="), alSym("e"), 16777216)), alList(alSym("set!"), alSym("r"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 16), 255))), alUnquote(xaR5aVp8lEat([]any{alSym("and"), alSym("e"), 15})), alList(alSym("if"), alList(alSym("<"), alSym("r"), 0), alList(alSym("progn"), alUnquote(xaR5aVp8lLook(4096, nil)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alList(alSym("set!"), alSym("r"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 16), 255)), alUnquote(xaR5aVp8lEat([]any{alSym("and"), alSym("e"), 15})))))), alList(alSym("if"), alList(alSym(">="), alSym("r"), 0), alList(alSym("progn"), alUnquote(xaR5aVp8lLook(8192, true)), alList(alSym("if"), alList(alSym("=="), alSym("e"), 0), alList(alSym("set!"), alSym("st"), 2), alList(alSym("progn"), alList(alSym("set!"), alSym("q"), alList(alSym("+"), alSym("q"), alList(alSym("and"), alList(alSym("shr"), alSym("e"), 8), 15))), alList(alSym("set!"), alSym("px"), alList(alSym("or"), alList(alSym("and"), alSym("e"), 4278190335), alList(alSym("or"), alList(alSym("shl"), alSym("r"), 16), alList(alSym("shl"), alSym("g"), 8)))), alUnquote(xaR5aVp8lEmit())))))))))))
+}
+
+// Selects the prefix group and run end for pixel i, or sets st=1 at image end / st=2 on bad gid.
+// local
+func xaR5aVp8lTile() any {
+	return []any{
+		alSym("if"),
+		[]any{alSym("u>="), alSym("i"), alSym("n")},
+		[]any{alSym("set!"), alSym("st"), 1},
+		[]any{
+			alSym("let*"),
+			[]any{
+				[]any{alSym("y"), alSym("i64"), []any{alSym("udiv"), alSym("i"), alSym("w")}},
+				[]any{
+					alSym("x"),
+					alSym("i64"),
+					[]any{alSym("-"), alSym("i"), []any{alSym("*"), alSym("y"), alSym("w")}},
+				},
+				[]any{alSym("gid"), alSym("i64"), 0},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("sh"), 0},
+				[]any{alSym("set!"), alSym("tend"), alSym("n")},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("xe"),
+							alSym("i64"),
+							[]any{
+								alSym("shl"),
+								[]any{alSym("+"), []any{alSym("shr"), alSym("x"), alSym("sh")}, 1},
+								alSym("sh"),
+							},
+						},
+					},
+					[]any{
+						alSym("set!"),
+						alSym("gid"),
+						[]any{
+							alSym("zext"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i32"),
+								[]any{alSym("i64->ptr"), alSym("pp")},
+								[]any{
+									alSym("+"),
+									alSym("moff"),
+									[]any{
+										alSym("shl"),
+										[]any{
+											alSym("+"),
+											[]any{alSym("*"), []any{alSym("shr"), alSym("y"), alSym("sh")}, alSym("stride")},
+											[]any{alSym("shr"), alSym("x"), alSym("sh")},
+										},
+										2,
+									},
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("set!"),
+						alSym("tend"),
+						[]any{
+							alSym("+"),
+							[]any{alSym("-"), alSym("i"), alSym("x")},
+							[]any{alSym("if"), []any{alSym("u<"), alSym("xe"), alSym("w")}, alSym("xe"), alSym("w")},
+						},
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("u>="), alSym("gid"), alSym("cnt")},
+				[]any{alSym("set!"), alSym("st"), 2},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("set!"),
+						alSym("mode"),
+						[]any{
+							alSym("zext"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i32"),
+								[]any{alSym("i64->ptr"), alSym("pp")},
+								[]any{alSym("+"), 128, []any{alSym("shl"), alSym("gid"), 3}},
+							},
+						},
+					},
+					[]any{
+						alSym("set!"),
+						alSym("cpx"),
+						[]any{
+							alSym("zext"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i32"),
+								[]any{alSym("i64->ptr"), alSym("pp")},
+								[]any{alSym("+"), 132, []any{alSym("shl"), alSym("gid"), 3}},
+							},
+						},
+					},
+					[]any{
+						alSym("set!"),
+						alSym("vt"),
+						[]any{
+							alSym("+"),
+							alSym("pp"),
+							[]any{alSym("+"), alSym("vtabs_off"), []any{alSym("*"), alSym("gid"), 20480}},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Inlined AArch64 VP8L pixel-stream decoder body for `rt_w1r5_vp8l_dec_ext` (zero dead x86-64 template stub).
+func xaR5aVp8lPortBody() any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("stp"), alSym("i64"), alList(alSym("+"), alSym("dp"), alSym("st_off"))), alList(alSym("p"), alSym("i64"), alSym("p0")), alList(alSym("i"), alSym("i64"), alSym("i0")), alList(alSym("n"), alSym("i64"), alSym("n0")), alList(alSym("cb"), alSym("i64"), alSym("cb0")), alList(alSym("w"), alSym("i64"), alSym("w0")), alList(alSym("sh"), alSym("i64"), alSym("sh0")), alList(alSym("stride"), alSym("i64"), alSym("str0")), alList(alSym("sec_len"), alSym("i64"), alList(alSym("shr"), alList(alSym("-"), alSym("plen"), alList(alSym("+"), alSym("vtabs_off"), alList(alSym("*"), alSym("cnt"), 20480))), 2)), alList(alSym("secp"), alSym("i64"), alList(alSym("+"), alSym("pp"), alList(alSym("+"), alSym("vtabs_off"), alList(alSym("*"), alSym("cnt"), 20480)))), alList(alSym("ccp"), alSym("i64"), alList(alSym("+"), alSym("dp"), alList(alSym("shl"), alSym("n"), 2))), alList(alSym("ccsh"), alSym("i64"), alList(alSym("-"), 32, alSym("cb"))), alList(alSym("safe"), alSym("i64"), alList(alSym("shl"), alList(alSym("-"), alSym("send"), 16), 3)), alList(alSym("st"), alSym("i64"), 0), alList(alSym("tend"), alSym("i64"), 0), alList(alSym("mode"), alSym("i64"), 0), alList(alSym("cpx"), alSym("i64"), 0), alList(alSym("vt"), alSym("i64"), 0), alList(alSym("q"), alSym("i64"), 0), alList(alSym("bw"), alSym("i64"), 0), alList(alSym("e"), alSym("i64"), 0), alList(alSym("sym"), alSym("i64"), 0), alList(alSym("px"), alSym("i64"), 0)), alList(alSym("while"), alList(alSym("=="), alSym("st"), 0), alList(alSym("if"), alList(alSym("u>="), alSym("i"), alSym("tend")), alUnquote(xaR5aVp8lTile()), alList(alSym("if"), alList(alSym("u>"), alSym("p"), alSym("safe")), alList(alSym("set!"), alSym("st"), 1), alList(alSym("progn"), alList(alSym("set!"), alSym("q"), alSym("p")), alUnquote(xaR5aVp8lReload()), alList(alSym("if"), alList(alSym("=="), alSym("mode"), 0), alUnquote(xaR5aVp8lM0()), alUnquote(xaR5aVp8lM12())))))), alList(alSym("let"), alList(alList(alSym("y"), alSym("i64"), alList(alSym("udiv"), alSym("i"), alSym("w")))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("stp")), 0, alSym("p")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("stp")), 8, alSym("i")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("stp")), 16, alList(alSym("-"), alSym("i"), alList(alSym("*"), alSym("y"), alSym("w")))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("stp")), 24, alSym("y")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("stp")), 72, alSym("st")))))
 }
 
