@@ -648,7 +648,7 @@
 ;; Regression suite covering packed span 61-bit fixnum safety (vl >= 4096 reject), special-header fallback
 ;; parity (duplicate Location, Content-Encoding: identity, >18-digit CL, 2-header OWS), fast-feed empty CL
 ;; + 1xx cumulative framing accounting + ext-rem=139264, and H2 zero-alloc frame-into!/check-len/decode-into!.
-(def- test-packed-span-fast-feed-and-h2-regressions () -> bool !io
+(def- test-packed-span-fast-feed-and-h2-regressions () -> bool (!io !try)
   (let* ((ok t)
          ;; 1. Empty Content-Length MUST be rejected by fast-feed (falls back to incremental which rejects)
          (bad-cl "HTTP/1.1 200 OK\r\nContent-Length:   \r\n\r\n")
@@ -706,12 +706,19 @@
          (chk-ok (h2/os-net-h2-frame-check-len fbuf 0 21 16384))
          (chk-oob (h2/os-net-h2-frame-check-len fbuf 0 99 16384))
          ((out !u8-vec) (h2/os-net-h2-decode-frame-into! fbuf 0 chk-ok (u8-vec-make 12 0)))
-         (ok (chk (and (fx= chk-ok 12) (fx= chk-oob -1) (u8-vec-eq-range out 0 pay 0 12))
-                  "os-net-h2-encode/check/decode-frame-into! roundtrip & slen>len(src) reject" ok)))
+         (dec-wrap-rej (not (eq (at (xa-try (lambda () -> i64
+                                              (len (h2/os-net-h2-decode-frame-into! (u8-vec-make 21 0) 1152921504606846971 4 (u8-vec-make 8 0))))) 0) 'ok)))
+         (dec-big-rej (not (eq (at (xa-try (lambda () -> i64
+                                             (len (h2/os-net-h2-decode-frame-into! (u8-vec-make 21 0) 0 16777216 (u8-vec-make 12 0))))) 0) 'ok)))
+         (dec-neg-rej (not (eq (at (xa-try (lambda () -> i64
+                                             (len (h2/os-net-h2-decode-frame-into! (u8-vec-make 21 0) -1 4 (u8-vec-make 12 0))))) 0) 'ok)))
+         (ok (chk (and (fx= chk-ok 12) (fx= chk-oob -1) (u8-vec-eq-range out 0 pay 0 12)
+                       dec-wrap-rej dec-big-rej dec-neg-rej)
+                  "os-net-h2-encode/check/decode-frame-into! roundtrip, slen>len(src) & 61-bit/OOB reject" ok)))
     ok))
 
 ;; Entrypoint running all Section 6.4 and Section 13.1 item 4 HTTP/1.1 adapter tests.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !try)
   (let* ((ok (test-request-construction))
          (ok (and ok (test-response-head-rules)))
          (ok (and ok (test-chunked-trailers-and-close)))

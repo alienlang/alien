@@ -1213,6 +1213,46 @@
           (and (not (hlink/hallinkstepout-ok lost-ref))
                (equal (hlink/hallinkstepout-code lost-ref) "ERR_STATE"))))))
 
+;; Build n ascending LAN-bootstrap DoH resolver rows to test V14 count/bitfield overflow protection.
+(def- mk-lan-resolvers-loop ((i i64) (n i64) (acc (list prof/NetResolverSpec))) -> (list prof/NetResolverSpec)
+  (if (fx> i n) (reverse acc)
+    (let ((r (prof/make-netresolverspec i 1 1 0 0 "dns.example.com" 443 "/dns-query"
+               (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 10 0 0 53))))))
+      (mk-lan-resolvers-loop (fx+ i 1) n (cons r acc)))))
+
+;; Build n ascending pinset rows to test V14 pinset count cap inside validate-pinsets.
+(def- mk-pinsets-loop ((i i64) (n i64) (pin32 str) (acc (list prof/NetPinSet))) -> (list prof/NetPinSet)
+  (if (fx> i n) (reverse acc)
+    (mk-pinsets-loop (fx+ i 1) n pin32 (cons (prof/make-netpinset i (list pin32)) acc))))
+
+;; Build n ascending grant rows to test V14 grant count / wire-size bitfield cap inside validate-grants-loop.
+(def- mk-grants-loop ((i i64) (n i64) (acc (list prof/NetGrantSpec))) -> (list prof/NetGrantSpec)
+  (if (fx> i n) (reverse acc)
+    (let* ((did (fx+ 3 (fx/ (fx- i 1) 50)))
+           (g (prof/make-netgrantspec did i 0 1 16 4 1 1 0 0 0 0 0 443 443 4 0 65536 65536 0 63 0 "" "example.com")))
+      (mk-grants-loop (fx+ i 1) n (cons g acc)))))
+
+;; Regression: V14 table-count caps must fire inside single-pass validators before 61-bit bitfield packing can wrap.
+(def- test-group-a-v14-overflow-seal () -> (list (pair str bool)) !io
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (nz32 (cat (bytes-byte 1) (sub z32 1 32)))
+         (doms (list (prof/make-netdomainspec 1 nil t) (prof/make-netdomainspec 2 nil t)
+                     (prof/make-netdomainspec 3 nil t) (prof/make-netdomainspec 4 nil t)
+                     (prof/make-netdomainspec 5 nil t) (prof/make-netdomainspec 6 nil t)
+                     (prof/make-netdomainspec 7 nil t) (prof/make-netdomainspec 8 nil t)))
+         (p41 (prof/make-netpolicy 3 2 0 z32 nz32 doms nil (mk-lan-resolvers-loop 1 41 nil) nil nil nil))
+         (r41 (prof/os-net-policy-validate p41))
+         (p17 (prof/make-netpolicy 3 2 0 z32 nz32 doms nil nil (mk-pinsets-loop 1 17 nz32 nil) nil nil))
+         (r17 (prof/os-net-policy-validate p17))
+         (p257 (prof/make-netpolicy 3 2 0 z32 nz32 doms nil nil nil nil (mk-grants-loop 1 257 nil)))
+         (r257 (prof/os-net-policy-validate p257)))
+    (list
+      (ck "A3: 41 LAN resolvers fail closed with exact V14 (no 61-bit lan-bits<<20 sign wrap)"
+          (and (res/err-p r41) (equal (res/err-err r41) "ERR_ARG: V14 table count exceeds limit")))
+      (ck "A3: 17 pinsets & 257 grants fail closed with exact V14 (no packed wsz overflow)"
+          (and (res/err-p r17) (equal (res/err-err r17) "ERR_ARG: V14 table count exceeds limit")
+               (res/err-p r257) (equal (res/err-err r257) "ERR_ARG: V14 table count exceeds limit"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1222,6 +1262,7 @@
   (let* ((rs (list
                (section "Group A1: AOSN1 v6 wire goldens & codec" (test-group-a-wire))
                (section "Group A2: AOSN1 v6 validators (V16..V24)" (test-group-a-validators))
+               (section "Group A3: AOSN1 V14 single-pass bitfield overflow seal" (test-group-a-v14-overflow-seal))
                (section "Group B1: DNS TTL clamp, policy reload & epoch S1/S3/S4" (test-group-b-ttl-and-epoch))
                (section "Group B2: staggered A+AAAA & ZeroTtlClaims invariants" (test-group-b-staggered-zerottl))
                (section "Group B3: hosted elapsed clock on HostStepRequest & HostStepOpen" (test-group-b-hosted-elapsed))
