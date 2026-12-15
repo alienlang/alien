@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2037,6 +2037,15 @@ func xaObjLmodOptSizeP(lmod any) any {
 	return alAnd(pairp(fns), func() any { return xaAirVHasAttrP(xaAirFnAttrs(alHead(fns)), "opt-size") })
 }
 
+// True when `BTBL2` backtrace metadata should be emitted (omitted only for stripped `--lib -Os` without `-g`).
+// local
+func xaObjKeepBtblP(libP any, lmod any, cmod any, td any) any {
+	return (!(alTruthy(libP) &&
+		alTruthy(xaObjLmodOptSizeP(lmod)) &&
+		(xaCmodXcmdbg(cmod) == nil) &&
+		(func() any { if (pairp(td) && (!alTruthy(xaTgtWasmP(td)))) { return nth(8, td) }; return nil }() == nil)))
+}
+
 // Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
 // local
 func xaObjLifeNamesOpt(libPfx any, ebP any) any {
@@ -2050,7 +2059,7 @@ func xaObjLifeNamesOpt(libPfx any, ebP any) any {
 // Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
-func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, exts any, tgtDesc any, raTgt any, bcloTbl any, bcloRefs0 any, hasFfi any, cmod2 any, uIrs any, expIr any, cbIr any, saP any, cbEnterIr any, entryIr any, extraRoots any, uRefs0 any, objAlts any, linkMode any, keptFns any, keptFlbls any, ebP any) any {
+func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, exts any, tgtDesc any, raTgt any, bcloTbl any, bcloRefs0 any, hasFfi any, cmod2 any, uIrs any, expIr any, cbIr any, saP any, cbEnterIr any, entryIr any, extraRoots any, uRefs0 any, objAlts any, linkMode any, keptFns any, keptFlbls any, ebP any, btblP any) any {
 	_chkChain := func() any { if alEqual(xaAirRtTargetChain("x86-64"), alCons("static", xaAirRtTargetChain("x86-64-linux"))) { return nil }; return func() any { panic("xa-obj-finish-x64-tmpl: x86-64 impl chain diverged") }() }()
 	hyb := xaObjX64CompileRtHybrid(
 		tgtDesc,
@@ -2086,7 +2095,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 		__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
 		return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 	}()
-	udata0 := xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls)
+	udata0 := xaBuildUserDataShakenFnsOpts(modf, codeRefs, keptFns, keptFlbls, btblP)
 	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 	preRefs := xaObjX64CollectRefLbls(udata, codeRefs)
 	trampBase := xaObjX64TrampsShaken(
@@ -2320,6 +2329,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				keptFns,
 				keptFlbls,
 				ebP,
+				xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc),
 			)
 		} else {
 			rtPr := xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, nil, linkMode)
@@ -2362,7 +2372,19 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 					return nil
 				}
 			}()
-			udata0 := func() any { if (!(codeRefsNt == nil)) { return xaBuildUserDataShakenFns(modf, codeRefsNt, keptFns, keptFlbls) }; return xaAirM4bUserDataQs(modf, qsData) }()
+			udata0 := func() any {
+				if (!(codeRefsNt == nil)) {
+					return xaBuildUserDataShakenFnsOpts(
+						modf,
+						codeRefsNt,
+						keptFns,
+						keptFlbls,
+						xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc),
+					)
+				} else {
+					return xaAirM4bUserDataQs(modf, qsData)
+				}
+			}()
 			udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 			preRefs := func() any {
 				__th_1 := xaObjX64CollectRefLbls(udata, map[any]any{})
@@ -2786,7 +2808,16 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 				return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_5)
 			}
 		}()
-		udata0 := xaBeA64X86dataToA64Loop(xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls), nil)
+		udata0 := xaBeA64X86dataToA64Loop(
+			xaBuildUserDataShakenFnsOpts(
+				modf,
+				codeRefs,
+				keptFns,
+				keptFlbls,
+				xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc),
+			),
+			nil,
+		)
 		udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
 		preRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CollectRefLbls(udata, codeRefs) }()
 		shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", preRefs) })

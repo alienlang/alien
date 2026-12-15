@@ -2168,20 +2168,28 @@ def xa_be_a64_emit_alloc(dst_xloc, args, attrs, fill_p, valtbl, loc_map, vmap, f
     else:
         return xa_be_a64_emit_alloc_dyn(dst_xloc, args, fill_p, valtbl, loc_map, vmap, fr, data_map, saves, st, op_sz, op_hdr, sz_imm_p, imm_oob, imm_eff_sz)
 
-# Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+# Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 # local
 def xa_be_a64_emit_alloc_const(dst_xloc, attrs, fr, saves, st, op_hdr, imm_eff_sz):
-    batch_member_p = xa_be_a64_attr_flag_p(attrs, "alloc-batch-member")
-    bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total")
-    ntot = (
-        tail(bt_h)
-        if ((not (bt_h is None)) and
-            numberp(tail(bt_h)) and
-            (tail(bt_h) >= imm_eff_sz) and
-            (tail(bt_h) <= 32768))
-        else imm_eff_sz
-    )
-    return xa_be_a64_emit_alloc_const_fast(dst_xloc, imm_eff_sz, ntot, xa_air_v_op_arg1(op_hdr), batch_member_p, saves, fr, st)
+    if al_truthy(xa_be_a64_attr_flag_p(attrs, "alloc-direct")):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit_imm64(0, imm_eff_sz, __th_1)
+        __th_3 = xa_be_a64_emit([sym("bl"), "rt_alloc"], __th_2)
+        __th_4 = xa_be_a64_emit_imm64(16, xa_air_v_op_arg1(op_hdr), __th_3)
+        __th_5 = xa_be_a64_emit([sym("str-x"), 16, 0, 0], __th_4)
+        return xa_be_a64_store_gpr(dst_xloc, 0, __th_5)
+    else:
+        batch_member_p = xa_be_a64_attr_flag_p(attrs, "alloc-batch-member")
+        bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total")
+        ntot = (
+            tail(bt_h)
+            if ((not (bt_h is None)) and
+                numberp(tail(bt_h)) and
+                (tail(bt_h) >= imm_eff_sz) and
+                (tail(bt_h) <= 32768))
+            else imm_eff_sz
+        )
+        return xa_be_a64_emit_alloc_const_fast(dst_xloc, imm_eff_sz, ntot, xa_air_v_op_arg1(op_hdr), batch_member_p, saves, fr, st)
 
 # Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint
 # saves/restores, then the fill loop (via `xa-be-a64-emit-alloc-fill-loop`) or the plain result store.

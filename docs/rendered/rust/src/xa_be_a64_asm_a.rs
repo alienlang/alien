@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2742,8 +2742,7 @@ fn xa_be_a64_peep_fold_dead_fp_init(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
-/// `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
+/// True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 // local
 fn xa_be_a64_peep_epi_op_p(ins: Val) -> Val {
     let op = head(ins);
@@ -2755,27 +2754,27 @@ fn xa_be_a64_peep_epi_op_p(ins: Val) -> Val {
                 (
                     al_eq(op, sym("ldp-off")) &&
                     (
-                        (nth(3, ins) == 29) &&
+                        ((nth(3, ins) == 29) || (nth(3, ins) == 31)) &&
                         ((nth(1, ins) >= 19) && ((nth(1, ins) <= 28) && ((nth(2, ins) >= 19) && (nth(2, ins) <= 28))))
                     )
                 ) ||
                 (
                     (
                         (al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
-                        ((nth(2, ins) == 29) && ((nth(1, ins) >= 19) && (nth(1, ins) <= 28)))
+                        (((nth(2, ins) == 29) || (nth(2, ins) == 31)) && ((nth(1, ins) >= 19) && (nth(1, ins) <= 28)))
                     ) ||
                     (
                         (
                             al_eq(op, sym("ldp-d-off")) &&
                             (
-                                (nth(3, ins) == 29) &&
+                                ((nth(3, ins) == 29) || (nth(3, ins) == 31)) &&
                                 ((nth(1, ins) >= 8) && ((nth(1, ins) <= 15) && ((nth(2, ins) >= 8) && (nth(2, ins) <= 15))))
                             )
                         ) ||
                         (
                             (
                                 (al_eq(op, sym("ldur-d")) || al_eq(op, sym("ldr-d"))) &&
-                                ((nth(2, ins) == 29) && ((nth(1, ins) >= 8) && (nth(1, ins) <= 15)))
+                                (((nth(2, ins) == 29) || (nth(2, ins) == 31)) && ((nth(1, ins) >= 8) && (nth(1, ins) <= 15)))
                             ) ||
                             (al_eq(op, sym("add-i")) && ((nth(1, ins) == 31) && (nth(2, ins) == 31)))
                         )
@@ -2786,13 +2785,54 @@ fn xa_be_a64_peep_epi_op_p(ins: Val) -> Val {
     )
 }
 
-/// Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`.
+/// True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`).
+// local
+fn xa_be_a64_peep_epi_deep_pair_p(prev: Val, cur: Val) -> Val {
+    let pop = head(prev);
+    let cop = head(cur);
+    (
+        (al_eq(pop, sym("sub-i")) || al_eq(pop, sym("sub-i12"))) &&
+        (
+            (nth(2, prev) == 29) &&
+            (
+                (
+                    al_eq(cop, sym("ldr-x")) &&
+                    (
+                        (nth(3, cur) == 0) &&
+                        (
+                            (nth(1, prev) == nth(2, cur)) &&
+                            (
+                                ((nth(1, cur) == nth(2, cur)) || (nth(2, cur) == 17)) &&
+                                ((nth(1, cur) >= 19) && (nth(1, cur) <= 28))
+                            )
+                        )
+                    )
+                ) ||
+                (
+                    al_eq(cop, sym("ldr-d")) &&
+                    (
+                        (nth(3, cur) == 0) &&
+                        ((nth(2, cur) == 17) && ((nth(1, prev) == 17) && ((nth(1, cur) >= 8) && (nth(1, cur) <= 15))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`.
 // local
 fn xa_be_a64_peep_epi_take(rev_pref: Val, acc: Val, n: Val) -> Val {
-    if (rev_pref.is_none() || (n >= 12) || (!al_truthy(&(xa_be_a64_peep_epi_op_p(head(rev_pref)))))) {
+    if (rev_pref.is_none() || (n >= 20)) {
         vec![n, acc, rev_pref]
-    } else {
+    } else if al_truthy(&(xa_be_a64_peep_epi_op_p(head(rev_pref)))) {
         xa_be_a64_peep_epi_take(tail(rev_pref), cons(head(rev_pref), acc), al_wrap((n + 1)))
+    } else if ((n <= 18) &&
+        pairp(tail(rev_pref)) &&
+        al_truthy(&(xa_be_a64_peep_epi_deep_pair_p(head(tail(rev_pref)), head(rev_pref))))) {
+        xa_be_a64_peep_epi_take(tail(tail(rev_pref)), cons(head(tail(rev_pref)), cons(head(rev_pref), acc)), al_wrap((n + 2)))
+    } else {
+        vec![n, acc, rev_pref]
     }
 }
 

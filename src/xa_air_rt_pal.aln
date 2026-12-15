@@ -2483,73 +2483,82 @@
 ;; Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
 (def- xa-air-rt-pal-lib-exit-trim-routines ()
   '(
-    ;; Cold slow path of `rt_lib_exit_maybe_trim`: evaluates full GC and page-trim criteria, caches `ep` in
-    ;; `TC+70136` even when neither GC nor trim is needed (sound because `f_nur`/`f_old`/`f_alt` cannot grow until
-    ;; a GC increments `ep`), and triggers major GC + `MADV_DONTNEED`/`MADV_FREE_REUSABLE` when transient allocations
-    ;; exceed `max(4 MiB, 2 * gc-bytes-live)` (backing off against retained live data).
+    ;; Clear TC+73800 idle_live when a root drops/replaces a LOS slab (hdr bit 2), a >=64 KiB old-gen object, or
+    ;; an old-gen object overwritten by a non-heap value (ignoring fixnums, nil, perm symbols like `t`, and nursery).
+    (routine "rt_lib_drop_idle_if_ten" ((tc i64) (prev i64) (v i64)) -> ()
+      (attrs noguard)
+      (if (or (== prev v) (== (load i64 (i64->ptr (+ tc 73800)) 0) 0) (u>= (- (and prev 7) 1) 6)) (ret))
+      (let* ((obj i64 (- prev (and prev 7))) (hdr i64 (if (!= obj 0) (load i64 (i64->ptr obj) 0) 0))
+             (os i64 (tc-load old-start)) (oe i64 (tc-load old-end))
+             (in_old b1 (and (!= os 0) (u< (- obj os) (- oe os)))))
+        (if (or (!= (and hdr 4) 0) (and in_old (u>= (shr hdr 8) 65536)))
+          (progn (store i64 (i64->ptr (+ tc 73800)) 0 0) (ret)))
+        (if in_old
+          (let* ((vtg i64 (and v 7)) (vo i64 (if (u< (- vtg 1) 6) (- v vtg) 0))
+                 (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)))
+            (if (or (== vo 0)
+                    (and (or (== ns 0) (u>= (- vo ns) (- ne ns)))
+                         (or (== os 0) (u>= (- vo os) (- oe os)))
+                         (== (and (load i64 (i64->ptr vo) 0) 4) 0)))
+              (store i64 (i64->ptr (+ tc 73800)) 0 0))))))
+
+    ;; Cold slow path of `rt_lib_exit_maybe_trim`: tracks `TC+73800` (`idle_live` across old-gen + LOS, clamped
+    ;; downward), drains `rt_slab_pool` independently of local epoch, and runs major GC + trim past `max(4 MiB, 2*idle_live)`.
     (routine "rt_lib_exit_maybe_trim_slow" () -> ()
       (attrs noguard)
       (impl
-        (static (ret))
-        (windows (ret))
-        (wasm32 (ret))
+        (static (ret)) (windows (ret)) (wasm32 (ret))
         (portable
-          (let* ((tc i64 (tc-load base))
-                 (hp i64 (hp-get))
-                 (ns i64 (tc-load nursery-start))
-                 (ne i64 (tc-load nursery-end))
-                 (os i64 (tc-load old-start))
-                 (oe i64 (tc-load old-end))
-                 (ob i64 (tc-load old-bump))
-                 (as i64 (and (tc-load old-alt-start) -2))
-                 (ae i64 (tc-load old-alt-end))
+          (let* ((tc i64 (tc-load base)) (hp i64 (hp-get))
+                 (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end))
+                 (os i64 (tc-load old-start)) (oe i64 (tc-load old-end)) (ob i64 (tc-load old-bump))
+                 (as i64 (and (tc-load old-alt-start) -2)) (ae i64 (tc-load old-alt-end))
                  (u_nur i64 (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- hp ns) 0))
                  (u_old i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0))
+                 (u_los i64 (call "rt_lib_tc_los_bytes" tc))
+                 (u_ten i64 (if (u> u_old (- 9223372036854775807 u_los)) 9223372036854775807 (+ u_old u_los)))
                  (f_nur i64 (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0))
                  (f_old i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0))
                  (f_alt i64 (if (and (!= as 0) (u> ae as)) (- ae as) 0))
-                 (live0 i64 (tc-load gc-bytes-live))
-                 (thr0 i64 (if (u> live0 4611686018427387903) 4611686018427387903 (shl live0 1)))
+                 (idle0 i64 (load i64 (i64->ptr (+ tc 73800)) 0))
+                 (idle_live i64 (if (u< u_ten idle0) u_ten idle0))
+                 (thr0 i64 (if (u> idle_live 4611686018427387903) 4611686018427387903 (shl idle_live 1)))
                  (thr i64 (if (u> thr0 4194304) thr0 4194304))
-                 (delta_old i64 (if (u> u_old live0) (- u_old live0) 0))
-                 (delta_tot i64 (if (u> u_nur (- 9223372036854775807 delta_old)) 9223372036854775807 (+ u_nur delta_old)))
+                 (delta_ten i64 (if (u> u_ten idle_live) (- u_ten idle_live) 0))
+                 (delta_tot i64 (if (u> u_nur (- 9223372036854775807 delta_ten)) 9223372036854775807 (+ u_nur delta_ten)))
                  (need_gc b1 (and (== (tc-load arena-depth) 0) (u> delta_tot thr)))
                  (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1))
-                 (need_trim b1 (and (!= ep (load i64 (i64->ptr (+ tc 70136)) 0))
+                 (pool_b i64 0))
+            (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 u_ten))
+            (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
+            (let ((loc_trim b1 (and (!= ep (load i64 (i64->ptr (+ tc 70136)) 0))
                                     (or (u> f_nur 4194304) (u> f_old 4194304) (u> f_alt 4194304)))))
-            (if (and (not need_gc) (not need_trim))
-              (progn
-                (store i64 (i64->ptr (+ tc 70136)) 0 ep)
-                (ret)))
+              (if (and (not need_gc) (not loc_trim))
+                (progn
+                  (if (u> pool_b 0) (impl (linux-kernel (call "rt_w1s_slab_pool_op" 2 0 0))))
+                  (store i64 (i64->ptr (+ tc 70136)) 0 ep) (ret))))
             (if need_gc
               (progn
-                (tc-store is-major 1)
-                (call-void "rt_gc_run")))
+                (tc-store is-major 1) (call-void "rt_gc_run")
+                (let* ((l1 i64 (tc-load gc-bytes-live)) (l2 i64 (call "rt_lib_tc_los_bytes" tc)))
+                  (store i64 (i64->ptr (+ tc 73800)) 0
+                    (if (u> l1 (- 9223372036854775807 l2)) 9223372036854775807 (+ l1 l2))))))
             (let ((_n i64 (call "rt_lib_trim_tc_unused" tc (hp-get) 2097152))
                   (ep2 i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
-              (impl
-                (apple
-                  (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
-                    (if (and (!= rlo 0) (u>= rlo (hp-get)) (u< rlo (hl-get)))
-                      (hl-set rlo)))))
-              (store i64 (i64->ptr (+ tc 70136)) 0 ep2)
-              (ret))))))
+              (impl (apple (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
+                             (if (and (!= rlo 0) (u>= rlo (hp-get)) (u< rlo (hl-get))) (hl-set rlo)))))
+              (store i64 (i64->ptr (+ tc 70136)) 0 ep2) (ret))))))
 
-    ;; Frameless fast-path automatic post-call trim on outermost `--lib` C-FFI exit (runs on TC with `[fp-8] == 0`
-    ;; so dead marshaled args are not rooted and the outer catch barrier is still active; AArch64 also clears
-    ;; `TC[200]`/`TC[224]` pre-trim; safe because return unmarshaling only yields scalar C values, never raw Alien heap ptrs).
-    ;; If `ep == TC[70136]` (`need_trim == false`), `u_nur <= 2 MiB`, and `u_old <= 2 MiB` (`u_nur + delta_old <= 4 MiB <= thr`,
-    ;; `need_gc == false`), returns immediately without allocating a stack frame; otherwise tail-calls `rt_lib_exit_maybe_trim_slow`.
+    ;; Frameless fast-path automatic post-call trim on outermost `--lib` C-FFI exit (`[fp-8] == 0`, `TC[200/224] == 0`).
     (routine "rt_lib_exit_maybe_trim" () -> ()
       (attrs noguard)
       (impl
-        (static (ret))
-        (windows (ret))
-        (wasm32 (ret))
+        (static (ret)) (windows (ret)) (wasm32 (ret))
         (portable
-          (let* ((tc i64 (tc-load base))
-                 (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)))
+          (let* ((tc i64 (tc-load base)) (ep i64 (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1)) (pool_b i64 0))
+            (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
             (if (and (== ep (load i64 (i64->ptr (+ tc 70136)) 0))
+                     (== (load i64 (i64->ptr (+ tc 69704)) 0) 0) (== pool_b 0)
                      (u<= (- (hp-get) (tc-load nursery-start)) 2097152)
                      (u<= (- (tc-load old-bump) (tc-load old-start)) 2097152))
               (ret))

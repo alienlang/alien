@@ -4174,7 +4174,7 @@ fn xa_air_rt_w1s_sbin_routines() -> Val {
             "rt_w1s_sbin_sweep",
             vec![vec![sym("tc"), sym("i64")]],
             sym("->"),
-            None,
+            vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
@@ -4183,7 +4183,8 @@ fn xa_air_rt_w1s_sbin_routines() -> Val {
                         sym("tab"),
                         sym("i64"),
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0]
-                    ]
+                    ],
+                    vec![sym("live_los"), sym("i64"), 0]
                 ],
                 vec![
                     sym("if"),
@@ -4212,15 +4213,13 @@ fn xa_air_rt_w1s_sbin_routines() -> Val {
                                     sym("if"),
                                     vec![sym("!="), vec![sym("and"), sym("marked"), 1], 0],
                                     vec![
-                                        sym("progn"),
+                                        sym("let"),
+                                        vec![vec![sym("m"), sym("i64"), vec![sym("and"), sym("marked"), -2]]],
+                                        vec![sym("storex"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], sym("w"), 8, 0, sym("m")],
                                         vec![
-                                            sym("storex"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), sym("ep")],
-                                            sym("w"),
-                                            8,
-                                            0,
-                                            vec![sym("and"), sym("marked"), -2]
+                                            sym("set!"),
+                                            sym("live_los"),
+                                            vec![sym("+"), sym("live_los"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 0]]
                                         ],
                                         vec![sym("set!"), sym("w"), vec![sym("+"), sym("w"), 1]]
                                     ],
@@ -4265,7 +4264,8 @@ fn xa_air_rt_w1s_sbin_routines() -> Val {
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0, 0],
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0, 0]
                     ]
-                ]
+                ],
+                vec![sym("ret"), sym("live_los")]
             ]
         ]
     ]

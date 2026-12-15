@@ -2312,20 +2312,29 @@ pub fn xa_be_a64_emit_alloc(dst_xloc: Val, args: Val, attrs: Val, fill_p: Val, v
     }
 }
 
-/// Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+/// Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 // local
 fn xa_be_a64_emit_alloc_const(dst_xloc: Val, attrs: Val, fr: Val, saves: Val, st: Val, op_hdr: Val, imm_eff_sz: Val) -> Val {
-    let batch_member_p = xa_be_a64_attr_flag_p(attrs, "alloc-batch-member");
-    let bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
-    let ntot = if ((!bt_h.is_none()) &&
-            numberp(tail(bt_h)) &&
-            (tail(bt_h) >= imm_eff_sz) &&
-            (tail(bt_h) <= 32768)) {
-        tail(bt_h)
+    if al_truthy(&(xa_be_a64_attr_flag_p(attrs, "alloc-direct"))) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit_imm64(0, imm_eff_sz, __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("bl"), "rt_alloc"], __th_2);
+        let __th_4 = xa_be_a64_emit_imm64(16, xa_air_v_op_arg1(op_hdr), __th_3);
+        let __th_5 = xa_be_a64_emit(vec![sym("str-x"), 16, 0, 0], __th_4);
+        xa_be_a64_store_gpr(dst_xloc, 0, __th_5)
     } else {
-        imm_eff_sz
-    };
-    xa_be_a64_emit_alloc_const_fast(dst_xloc, imm_eff_sz, ntot, xa_air_v_op_arg1(op_hdr), batch_member_p, saves, fr, st)
+        let batch_member_p = xa_be_a64_attr_flag_p(attrs, "alloc-batch-member");
+        let bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
+        let ntot = if ((!bt_h.is_none()) &&
+                numberp(tail(bt_h)) &&
+                (tail(bt_h) >= imm_eff_sz) &&
+                (tail(bt_h) <= 32768)) {
+            tail(bt_h)
+        } else {
+            imm_eff_sz
+        };
+        xa_be_a64_emit_alloc_const_fast(dst_xloc, imm_eff_sz, ntot, xa_air_v_op_arg1(op_hdr), batch_member_p, saves, fr, st)
+    }
 }
 
 /// Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint

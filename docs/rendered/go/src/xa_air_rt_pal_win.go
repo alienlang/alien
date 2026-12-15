@@ -5642,6 +5642,81 @@ func xaAirRtPalLibTrimRoutines() any {
 	return []any{
 		[]any{
 			alSym("routine"),
+			"rt_lib_tc_los_bytes",
+			[]any{[]any{alSym("tc"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("tab"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("tc"), 0},
+							0,
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69648}},
+								0,
+							},
+						},
+					},
+					[]any{alSym("tot"), alSym("i64"), 0},
+				},
+				[]any{alSym("if"), []any{alSym("=="), alSym("tab"), 0}, []any{alSym("ret"), 0}},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("len"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tab")}, 8},
+						},
+						[]any{alSym("ep"), alSym("i64"), []any{alSym("+"), alSym("tab"), 16}},
+						[]any{alSym("i"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("i"), alSym("len")},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("m"),
+									alSym("i64"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("loadx"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, alSym("i"), 8, 0},
+										-2,
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("m"), 0},
+								[]any{
+									alSym("set!"),
+									alSym("tot"),
+									[]any{
+										alSym("+"),
+										alSym("tot"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("m")}, 0},
+									},
+								},
+							},
+						},
+						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+					},
+				},
+				[]any{alSym("ret"), alSym("tot")},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_lib_trim_tc_unused",
 			[]any{
 				[]any{alSym("tc"), alSym("i64")},
@@ -5854,7 +5929,11 @@ func xaAirRtPalLibTrimRoutines() any {
 						},
 					},
 				},
-				[]any{alSym("ret"), alSym("tot")},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("_dr"), alSym("i64"), []any{alSym("call"), "rt_w1s_slab_pool_op", 2, 0, 0}}},
+					[]any{alSym("ret"), alSym("tot")},
+				},
 			},
 		},
 		[]any{

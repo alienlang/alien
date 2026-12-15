@@ -1202,9 +1202,10 @@
     ;; nurseries (GC64K) and ACR green actors, dead pointer-free leaf slabs return to the bounded process slab pool
     ;; (rt_w1s_slab_pool_put); otherwise they unmap directly. An emptied table unmaps so TC+69648 returns to 0
     ;; (re-enabling fast non-sbin major scans and ACR stack-detach).
-    (routine "rt_w1s_sbin_sweep" ((tc i64)) -> ()
+    (routine "rt_w1s_sbin_sweep" ((tc i64)) -> (i64)
       (attrs noguard)
-      (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0)))
+      (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0))
+            (live_los i64 0))
         (if (!= tab 0)
           (let ((len i64 (load i64 (i64->ptr tab) 8))
                 (ep i64 (+ tab 16))
@@ -1213,8 +1214,9 @@
             (while (< i len)
               (let ((marked i64 (loadx i64 (i64->ptr ep) i 8 0)))
                 (if (!= (and marked 1) 0)
-                  (progn
-                    (storex i64 (i64->ptr ep) w 8 0 (and marked -2))
+                  (let ((m i64 (and marked -2)))
+                    (storex i64 (i64->ptr ep) w 8 0 m)
+                    (set! live_los (+ live_los (load i64 (i64->ptr m) 0)))
                     (set! w (+ w 1)))
                   (call-void "rt_w1s_slab_drop_tc" tc marked)))
               (set! i (+ i 1)))
@@ -1228,7 +1230,8 @@
                 (store i64 (i64->ptr tab) 8 w)
                 (if (!= w len) (call-void "rt_w1s_sbin_reindex" tab w))))
             (store i64 (i64->ptr (+ tc 69704)) 0 0)
-            (store i64 (i64->ptr (+ tc 69712)) 0 0)))))
+            (store i64 (i64->ptr (+ tc 69712)) 0 0)))
+        (ret live_los)))
    ))
 
 ;; Bounded process-wide large-slab reuse pool: unified lock/pop/push/drain, guarded TC drop, bucketing, worker alloc.

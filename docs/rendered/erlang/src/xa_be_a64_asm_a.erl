@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/4, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl_tail/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps_ex/4, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_bump_ref/2, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_kills_fpr_p/2, xa_be_a64_peep_try_fp_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add_ex/3, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_sh_cmp_op/2, xa_be_a64_peep_fold_shift_alu_core/3, xa_be_a64_peep_fold_shift_alu_ex/3, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop_fpd/3, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst_ex_bp/4, xa_be_a64_peep_pair_ldst_ex/3, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2, xa_be_a64_peep_fold_cset_bitop/4, xa_be_a64_peep_fold_cmp_1bit/6, xa_be_a64_peep_fold_tail_diamond/5, xa_be_a64_post_share_idx11_blk/4, xa_be_a64_post_b1_solve/4, xa_be_a64_post_rw_blk_tail_ex/6]).
 
@@ -2696,43 +2696,72 @@ xa_be_a64_peep_fold_dead_fp_init(Xs, Acc) ->
             end
     end.
 
-%% True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
-%% `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
+%% True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 % local
 xa_be_a64_peep_epi_op_p(Ins) ->
     Op = al_car(Ins),
     ((Ins =:= ['mov-rr', 31, 29]) orelse
         (Ins =:= ['ldp-post', 29, 30, 31, 2]) orelse
         ((Op =:= 'ldp-off') andalso
-            (al_nth(3, Ins) =:= 29) andalso
+            ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31)) andalso
             (al_nth(1, Ins) >= 19) andalso
             (al_nth(1, Ins) =< 28) andalso
             (al_nth(2, Ins) >= 19) andalso
             (al_nth(2, Ins) =< 28)) orelse
         (((Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) andalso
-            (al_nth(2, Ins) =:= 29) andalso
+            ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31)) andalso
             (al_nth(1, Ins) >= 19) andalso
             (al_nth(1, Ins) =< 28)) orelse
         ((Op =:= 'ldp-d-off') andalso
-            (al_nth(3, Ins) =:= 29) andalso
+            ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31)) andalso
             (al_nth(1, Ins) >= 8) andalso
             (al_nth(1, Ins) =< 15) andalso
             (al_nth(2, Ins) >= 8) andalso
             (al_nth(2, Ins) =< 15)) orelse
         (((Op =:= 'ldur-d') orelse (Op =:= 'ldr-d')) andalso
-            (al_nth(2, Ins) =:= 29) andalso
+            ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31)) andalso
             (al_nth(1, Ins) >= 8) andalso
             (al_nth(1, Ins) =< 15)) orelse
         ((Op =:= 'add-i') andalso (al_nth(1, Ins) =:= 31) andalso (al_nth(2, Ins) =:= 31))).
 
-%% Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`.
+%% True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`).
+% local
+xa_be_a64_peep_epi_deep_pair_p(Prev, Cur) ->
+    Pop = al_car(Prev),
+    Cop = al_car(Cur),
+    (((Pop =:= 'sub-i') orelse (Pop =:= 'sub-i12')) andalso
+        (al_nth(2, Prev) =:= 29) andalso
+        (((Cop =:= 'ldr-x') andalso
+                (al_nth(3, Cur) =:= 0) andalso
+                (al_nth(1, Prev) =:= al_nth(2, Cur)) andalso
+                ((al_nth(1, Cur) =:= al_nth(2, Cur)) orelse (al_nth(2, Cur) =:= 17)) andalso
+                (al_nth(1, Cur) >= 19) andalso
+                (al_nth(1, Cur) =< 28)) orelse
+            ((Cop =:= 'ldr-d') andalso
+                (al_nth(3, Cur) =:= 0) andalso
+                (al_nth(2, Cur) =:= 17) andalso
+                (al_nth(1, Prev) =:= 17) andalso
+                (al_nth(1, Cur) >= 8) andalso
+                (al_nth(1, Cur) =< 15)))).
+
+%% Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`.
 % local
 xa_be_a64_peep_epi_take(RevPref, Acc, N) ->
-    case ((RevPref =:= nil orelse RevPref =:= []) orelse
-        (N >= 12) orelse
-        (not al_truthy(xa_be_a64_peep_epi_op_p(al_car(RevPref))))) of
+    case ((RevPref =:= nil orelse RevPref =:= []) orelse (N >= 20)) of
         true -> [N, Acc, RevPref];
-        false -> xa_be_a64_peep_epi_take(al_cdr(RevPref), al_cons(al_car(RevPref), Acc), al_wrap((N + 1)))
+        false -> case al_truthy(xa_be_a64_peep_epi_op_p(al_car(RevPref))) of
+            true -> xa_be_a64_peep_epi_take(al_cdr(RevPref), al_cons(al_car(RevPref), Acc), al_wrap((N + 1)));
+            false -> case ((N =< 18) andalso
+                al_pairp(al_cdr(RevPref)) andalso
+                al_truthy(xa_be_a64_peep_epi_deep_pair_p(al_car(al_cdr(RevPref)), al_car(RevPref)))) of
+                true -> xa_be_a64_peep_epi_take(
+                    al_cdr(al_cdr(RevPref)),
+                    [al_car(al_cdr(RevPref)) | al_cons(al_car(RevPref), Acc)],
+                    al_wrap((N + 2))
+                );
+                false -> [N, Acc, RevPref]
+            end
+        end
     end.
 
 %% True when `ins` is a tail-mergeable return or external tail-call terminator.

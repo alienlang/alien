@@ -3657,7 +3657,7 @@ def xa_air_rt_w1s_sbin_routines():
             "rt_w1s_sbin_sweep",
             [[sym("tc"), sym("i64")]],
             sym("->"),
-            None,
+            [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
@@ -3666,7 +3666,8 @@ def xa_air_rt_w1s_sbin_routines():
                         sym("tab"),
                         sym("i64"),
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648]], 0]
-                    ]
+                    ],
+                    [sym("live_los"), sym("i64"), 0]
                 ],
                 [
                     sym("if"),
@@ -3695,15 +3696,13 @@ def xa_air_rt_w1s_sbin_routines():
                                     sym("if"),
                                     [sym("!="), [sym("and"), sym("marked"), 1], 0],
                                     [
-                                        sym("progn"),
+                                        sym("let"),
+                                        [[sym("m"), sym("i64"), [sym("and"), sym("marked"), -2]]],
+                                        [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("w"), 8, 0, sym("m")],
                                         [
-                                            sym("storex"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), sym("ep")],
-                                            sym("w"),
-                                            8,
-                                            0,
-                                            [sym("and"), sym("marked"), -2]
+                                            sym("set!"),
+                                            sym("live_los"),
+                                            [sym("+"), sym("live_los"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0]]
                                         ],
                                         [sym("set!"), sym("w"), [sym("+"), sym("w"), 1]]
                                     ],
@@ -3744,7 +3743,8 @@ def xa_air_rt_w1s_sbin_routines():
                         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0, 0],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0]
                     ]
-                ]
+                ],
+                [sym("ret"), sym("live_los")]
             ]
         ]
     ]

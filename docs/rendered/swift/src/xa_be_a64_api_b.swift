@@ -3725,7 +3725,8 @@ private func xaBeA64PeepStripFtB(_ xs: Any?) -> Any? {
 
 /// Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ cmod: Any?, _ fastRaP: Any?, _ checkP: Any?, _ target: Any?, _ svM: Any?, _ nhr: Any?, _ ipra: Any?, _ evP: Any?) -> Any? {
-    let airLFn0b = (fastRaP != nil ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0))
+    let airLFn0a = (fastRaP != nil ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0))
+    let airLFn0b = (fastRaP != nil ? airLFn0a : xaBeA64MarkOsDirectAllocs(airLFn0a))
     let ipraM = (ipra == nil ? nil : ipra[1])
     let ipraLblM = (ipra == nil ? nil : ipra[2])
     let rm = xaBeA64RaRematNhrIpra(

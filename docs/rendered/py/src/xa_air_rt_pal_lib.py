@@ -2994,7 +2994,12 @@ def xa_air_rt_pal_ffi_handles_rw():
                                     [sym("sb"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704], [sym("shl"), sym("i"), 4]]],
                                     [sym("meta"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8]]
                                 ],
-                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, [None]],
+                                [
+                                    sym("let"),
+                                    [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]]],
+                                    [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, [None]],
+                                    [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                ],
                                 [
                                     sym("store"),
                                     sym("i64"),
@@ -3278,7 +3283,12 @@ def xa_air_rt_pal_ffi_handles_rw():
                                     ]
                                 ]
                             ],
-                            [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                            [
+                                sym("let"),
+                                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]]],
+                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                            ],
                             [sym("ret"), [sym("fix-word"), 8]]
                         ]
                     ]
@@ -3459,7 +3469,12 @@ def xa_air_rt_pal_ffi_handles_ctl():
                                     ]
                                 ]
                             ],
-                            [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                            [
+                                sym("let"),
+                                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]]],
+                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                            ],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8, [sym("and"), sym("meta"), -5]],
                             [
                                 sym("store"),
@@ -3539,7 +3554,12 @@ def xa_air_rt_pal_ffi_handles_ctl():
                                 ],
                                 [sym("ret"), [sym("fix-word"), 0]]
                             ],
-                            [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, [None]],
+                            [
+                                sym("let"),
+                                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]]],
+                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, [None]],
+                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                            ],
                             [
                                 sym("store"),
                                 sym("i64"),
@@ -3637,7 +3657,12 @@ def xa_air_rt_pal_ffi_handles_ctl():
                                 ],
                                 [sym("ret"), [sym("fix-word"), 0]]
                             ],
-                            [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, [None]],
+                            [
+                                sym("let"),
+                                [[sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]]],
+                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("sb")], 0, [None]],
+                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                            ],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8, [sym("and"), sym("meta"), -8]],
                             [
                                 sym("store"),
