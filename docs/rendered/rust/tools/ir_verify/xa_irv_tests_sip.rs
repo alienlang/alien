@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 52 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1048,6 +1048,94 @@ pub fn xav_pol_neg_vscr_ext_cases() -> Vec<Val> {
     ]
 }
 
+/// Assert exact `(gset, xset)` clobber masks for a list of `(rt-name gset xset)` specs.
+// local
+fn xav_rt_clob_specs_err(specs: Vec<Val>, rt_tbls: Vec<Val>) -> Option<String> {
+    if specs.is_none() {
+        None
+    } else {
+        let sp = head(specs);
+        let nm = nth(0, sp);
+        let wg = nth(1, sp);
+        let wx = nth(2, sp);
+        let (gset, _gclr, xset, _xclr) = xav_call_clobber_masks(nm, rt_tbls, HashMap::new());
+        if ((gset == wg) && (xset == wx)) {
+            xav_rt_clob_specs_err(tail(specs), rt_tbls)
+        } else {
+            concat("rt clobber mask mismatch for ", nm, ": got (", gset.to_string(), ",", xset.to_string(), ") expected (", wg.to_string(), ",", wx.to_string(), ")")
+        }
+    }
+}
+
+/// Direct unit checks pinning x86-64 XMM/GPR runtime clobber masks, trap exclusion of `rt_err_i64_msg`, and AArch64 `rt_b_fx_*` fixnum-return exclusion.
+// local
+fn xav_run_rt_clob_unit_tests() -> (bool, Option<String>) {
+    let rt = xav_make_rt_tables();
+    let err = xav_rt_clob_specs_err(vec![
+        vec!["rt_b_string_eq_at", 4038, 65535],
+        vec!["rt_str_range_eq", 4038, 65535],
+        vec!["rt_b_slice_eq", 4038, 65535],
+        vec!["rt_b_string_find", 4038, 65535],
+        vec!["rt_b_bytes_scan_atom", 4038, 65535],
+        vec!["rt_b_substring", 4038, 65535],
+        vec!["rt_b_i64_vec_make", 4038, 65535],
+        vec!["rt_b_i64_vec_sum", 4038, 65535],
+        vec!["rt_b_i32_vec_sum", 4038, 65535],
+        vec!["rt_b_map_get_sym_raw", 4038, 65535],
+        vec!["rt_map_get_str_range", 4038, 65535],
+        vec!["rt_alloc", 4038, 65535],
+        vec!["rt_b_cons", 4038, 65535],
+        vec!["rt_b_sys_time_ns", 4038, 65535],
+        vec!["rt_b_equal", 4038, 65535],
+        vec!["rt_equal_bool", 4038, 65535],
+        vec!["rt_b_bytes_find_byte", 4038, 65535],
+        vec!["rt_b_u8_vec_find", 4038, 65535],
+        vec!["rt_b_put", 4038, 65535],
+        vec!["rt_b_f64_vec_sum_u", 4038, 65535],
+        vec!["rt_b_f64_vec_dot_u", 4038, 65535],
+        vec!["rt_b_f64_vec_axpy", 4038, 65535],
+        vec!["rt_b_f64_add", 4038, 32783],
+        vec!["rt_b_f64_floor", 4038, 32783],
+        vec!["rt_b_f64_eq", 4038, 32783],
+        vec!["rt_b_f64_vec_set", 4038, 32783],
+        vec!["rt_fbip_f64_vec_set", 4038, 32783],
+        vec!["rt_b_int", 4038, 32783],
+        vec!["rt_b_sha256", 4038, 32767],
+        vec!["rt_b_hmac_sha256", 4038, 32767],
+        vec!["rt_b_node_connect", 4038, 32767],
+        vec!["rt_cmp", 4038, 3],
+        vec!["rt_cmp_i", 4038, 3],
+        vec!["rt_b_lt", 4038, 3],
+        vec!["rt_b_num_eq", 4038, 3],
+        vec!["rt_b_vec_len", 4038, 0],
+        vec!["rt_b_i64_vec_len", 4038, 0],
+        vec!["rt_b_f64_vec_len", 4038, 0],
+        vec!["rt_b_slice_len", 4038, 0],
+        vec!["rt_sandbox_tick", 4038, 0],
+        vec!["rt_b_string_ref", 4038, 0],
+        vec!["rt_b_car", 0, 0],
+        vec!["rt_b_char_code_at", 70, 0],
+        vec!["rt_b_f64_sqrt", 4038, 15]
+    ], rt);
+    if (!err.is_none()) {
+        (None, err)
+    } else if (al_truthy(&(xav_trap_label_p("rt_err_i64_msg"))) ||
+        (!al_truthy(&(xav_trap_label_p("rt_err_not_num"))))) {
+        (None, "rt_err_i64_msg must not be classified as a noreturn trap")
+    } else if (al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_eq"))) ||
+        al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_lt"))) ||
+        al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_gt"))) ||
+        al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_le"))) ||
+        al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_ge"))) ||
+        al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_bytes_byte"))) ||
+        (!al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_add")))) ||
+        (!al_truthy(&(xav_a64_gc_rt_fix_ret_p("rt_b_fx_sub"))))) {
+        (None, "AArch64 fix-ret table misclassified rt_b_fx_* boolean, rt_b_bytes_byte, or arithmetic routine")
+    } else {
+        (true, None)
+    }
+}
+
 /// Direct unit checks for vector-scratch CFI memory taint (`cfm`), helper arity/use-mask, and unframed end overlap.
 pub fn xav_run_vscr_unit_tests() -> Val {
     let st_cfi = xav_amir_st_cfi(
@@ -1112,7 +1200,7 @@ pub fn xav_run_vscr_unit_tests() -> Val {
     } else if (!(al_truthy(&(xav_str_contains_p(unf_err, "unframed vector scratch buffer overlaps saved rbp/caller frame"))))) {
         (None, concat("vscr unit failed: unframed end overlap check missed: ", unf_err))
     } else {
-        (true, None)
+        xav_run_rt_clob_unit_tests()
     }
 }
 

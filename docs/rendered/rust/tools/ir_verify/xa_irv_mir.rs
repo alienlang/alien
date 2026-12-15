@@ -2346,7 +2346,8 @@ pub fn xav_amir_nhr_unsaved_decl_p(fpm: XaiFpMap) -> bool {
     )
 }
 
-/// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+/// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes
+/// (excludes `rt_w1d_has_nan_mmap`-reaching equality/map helpers which read `r12` via `l.hp.get`).
 pub fn xav_amir_rt_nhr_safe_p(tgt: String, strict_noalloc: XaiStrSet) -> bool {
     if (tgt.len() >= 3) {
         if al_truthy(&(string_eq_at(tgt, 0, "rt_"))) {
@@ -2359,8 +2360,44 @@ pub fn xav_amir_rt_nhr_safe_p(tgt: String, strict_noalloc: XaiStrSet) -> bool {
                         (
                             (!(tgt == "rt_w1d_vec_writable")) &&
                             (
-                                (!(tgt == "rt_x64_wr_slow")) &&
-                                ((!(tgt == "rt_w1d_hash_seed")) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_arena_"))))))
+                                (!(tgt == "rt_w1d_strbuf_writable")) &&
+                                (
+                                    (!(tgt == "rt_x64_wr_slow")) &&
+                                    (
+                                        (!(tgt == "rt_w1d_hash_seed")) &&
+                                        (
+                                            (!(tgt == "rt_b_fx_sub_v")) &&
+                                            (
+                                                (!(tgt == "rt_b_equal")) &&
+                                                (
+                                                    (!(tgt == "rt_equal_bool")) &&
+                                                    (
+                                                        (!(tgt == "rt_b_assoc")) &&
+                                                        (
+                                                            (!(tgt == "rt_b_member")) &&
+                                                            (
+                                                                (!(tgt == "rt_b_map_get")) &&
+                                                                (
+                                                                    (!(tgt == "rt_b_map_has")) &&
+                                                                    (
+                                                                        (!(tgt == "rt_b_map_get_raw")) &&
+                                                                        (
+                                                                            (!(tgt == "rt_b_map_has_raw")) &&
+                                                                            (
+                                                                                (!(tgt == "rt_b_map_get_sym_raw")) &&
+                                                                                ((!(tgt == "rt_b_map_has_sym_raw")) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_arena_"))))))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )

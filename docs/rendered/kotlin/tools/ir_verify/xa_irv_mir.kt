@@ -2246,7 +2246,8 @@ fun xavAmirNhrUnsavedDeclP(fpm: XaiFpMap): Boolean {
             (!(xavAmirNhrExpOff(fpm, 13L) == 0L) && !(xavAmirNhrSavedP(fpm, 13L)))))
 }
 
-// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes
+// (excludes `rt_w1d_has_nan_mmap`-reaching equality/map helpers which read `r12` via `l.hp.get`).
 fun xavAmirRtNhrSafeP(tgt: String, strictNoalloc: XaiStrSet): Boolean {
     return (tgt.length >= 3L &&
         (stringEqAt(tgt, 0L, "rt_")) != null &&
@@ -2254,8 +2255,20 @@ fun xavAmirRtNhrSafeP(tgt: String, strictNoalloc: XaiStrSet): Boolean {
         !(tgt == "rt_rem_slot") &&
         !(tgt == "rt_w1d_in_nursery") &&
         !(tgt == "rt_w1d_vec_writable") &&
+        !(tgt == "rt_w1d_strbuf_writable") &&
         !(tgt == "rt_x64_wr_slow") &&
         !(tgt == "rt_w1d_hash_seed") &&
+        !(tgt == "rt_b_fx_sub_v") &&
+        !(tgt == "rt_b_equal") &&
+        !(tgt == "rt_equal_bool") &&
+        !(tgt == "rt_b_assoc") &&
+        !(tgt == "rt_b_member") &&
+        !(tgt == "rt_b_map_get") &&
+        !(tgt == "rt_b_map_has") &&
+        !(tgt == "rt_b_map_get_raw") &&
+        !(tgt == "rt_b_map_has_raw") &&
+        !(tgt == "rt_b_map_get_sym_raw") &&
+        !(tgt == "rt_b_map_has_sym_raw") &&
         !((stringEqAt(tgt, 0L, "rt_arena_")) != null))
 }
 

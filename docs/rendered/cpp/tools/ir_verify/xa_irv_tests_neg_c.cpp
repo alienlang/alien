@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 23 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6644,7 +6644,131 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   };
 }
 
-/// Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`.
+/// Helper constructing a framed MIR negative fixture that stores `reg` into a GC-traced slot after calling `rt-nm`.
+// local
+[[nodiscard]] AlVal xav_amir_neg_rt_clob(std::string name, std::string fname, std::string rt_nm, int64_t reg) {
+  return xav_amir_neg(
+    name,
+    fname,
+    int64_t{1},
+    true,
+    al_list(int64_t{0}, fname),
+    al_list(int64_t{18}, int64_t{5}),
+    al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+    al_list(int64_t{20}, int64_t{1}),
+    al_list(int64_t{20}, int64_t{7}),
+    al_list(int64_t{4}, reg, int64_t{16}),
+    al_list(int64_t{9}, rt_nm),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-16}, reg),
+    al_list(int64_t{4}, int64_t{7}, int64_t{16}),
+    al_list(int64_t{9}, "rt_alloc"),
+    al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+    al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+    al_list(int64_t{19}, int64_t{5}),
+    al_list(int64_t{21})
+  );
+}
+
+/// Helper constructing a framed NHR negative fixture that borrows `r12` (`0x5A5A5A20`) and calls `rt-nm`.
+// local
+[[nodiscard]] AlVal xav_amir_neg_rt_nhr(std::string name, std::string fname, std::string rt_nm) {
+  return xav_amir_neg(
+    name,
+    fname,
+    int64_t{0},
+    true,
+    al_list(int64_t{0}, fname),
+    al_list(int64_t{18}, int64_t{5}),
+    al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+    al_list(int64_t{20}, int64_t{1515870752}),
+    al_list(int64_t{12}, int64_t{4}, int64_t{24}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{12}),
+    al_list(int64_t{4}, int64_t{12}, int64_t{16}),
+    al_list(int64_t{9}, rt_nm),
+    al_list(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-16}),
+    al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+    al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+    al_list(int64_t{19}, int64_t{5}),
+    al_list(int64_t{21})
+  );
+}
+
+/// Negative x86-64 MIR cases pinning rax-only, CCA-preserve, and NHR runtime clobber removals.
+// local
+[[nodiscard]] AlVal xav_air_neg_rt_preserve_cases() {
+  return al_list(
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-raxonly-vec-len-rcx",
+      "xfn_rtp_01",
+      "rt_b_vec_len",
+      int64_t{1}
+    ),
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-raxonly-i64v-len-rcx",
+      "xfn_rtp_02",
+      "rt_b_i64_vec_len",
+      int64_t{1}
+    ),
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-raxonly-f64v-len-rcx",
+      "xfn_rtp_03",
+      "rt_b_f64_vec_len",
+      int64_t{1}
+    ),
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-raxonly-slice-len-rdi",
+      "xfn_rtp_04",
+      "rt_b_slice_len",
+      int64_t{7}
+    ),
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-raxonly-sb-tick-rcx",
+      "xfn_rtp_05",
+      "rt_sandbox_tick",
+      int64_t{1}
+    ),
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-cca-str-ref-r8",
+      "xfn_rtp_06",
+      "rt_b_string_ref",
+      int64_t{8}
+    ),
+    xav_amir_neg_rt_clob(
+      "air-mir-neg-cca-str-ref-rdi",
+      "xfn_rtp_07",
+      "rt_b_string_ref",
+      int64_t{7}
+    ),
+    xav_amir_neg_rt_clob("air-mir-neg-cca-cmp-r11", "xfn_rtp_08", "rt_cmp", int64_t{11}),
+    xav_amir_neg_rt_clob("air-mir-neg-cca-cmpi-r11", "xfn_rtp_09", "rt_cmp_i", int64_t{11}),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-equal-r12", "xfn_rtp_10", "rt_b_equal"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-equal-bool-r12", "xfn_rtp_11", "rt_equal_bool"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-assoc-r12", "xfn_rtp_12", "rt_b_assoc"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-member-r12", "xfn_rtp_13", "rt_b_member"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-map-get-r12", "xfn_rtp_14", "rt_b_map_get"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-map-has-r12", "xfn_rtp_15", "rt_b_map_has"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-map-get-raw-r12", "xfn_rtp_16", "rt_b_map_get_raw"),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-map-has-raw-r12", "xfn_rtp_17", "rt_b_map_has_raw"),
+    xav_amir_neg_rt_nhr(
+      "air-mir-neg-nhr-map-get-sym-r12",
+      "xfn_rtp_18",
+      "rt_b_map_get_sym_raw"
+    ),
+    xav_amir_neg_rt_nhr(
+      "air-mir-neg-nhr-map-has-sym-r12",
+      "xfn_rtp_19",
+      "rt_b_map_has_sym_raw"
+    ),
+    xav_amir_neg_rt_nhr(
+      "air-mir-neg-nhr-strbuf-wr-r12",
+      "xfn_rtp_20",
+      "rt_w1d_strbuf_writable"
+    ),
+    xav_amir_neg_rt_nhr("air-mir-neg-nhr-fx-sub-v-r12", "xfn_rtp_21", "rt_b_fx_sub_v")
+  );
+}
+
+/// Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
 [[nodiscard]] XaiStrPairList xav_air_neg_expected_soundness() {
   return al_list(
     al_cons("air-mir-neg-rep-movsb-rsi-root", "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
@@ -6672,7 +6796,28 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
     al_cons("air-mir-neg-alloc-clo-arity-neg1-zero", "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers"),
     al_cons("air-mir-neg-fpx-vfmadd231pd-110", "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard"),
     al_cons("air-mir-neg-fpx-vfmadd231sd-161", "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard"),
-    al_cons("air-mir-neg-fpx-vfmadd213pd-175", "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard")
+    al_cons("air-mir-neg-fpx-vfmadd213pd-175", "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard"),
+    al_cons("air-mir-neg-raxonly-vec-len-rcx", "xfn_rtp_01@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-raxonly-i64v-len-rcx", "xfn_rtp_02@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-raxonly-f64v-len-rcx", "xfn_rtp_03@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-raxonly-slice-len-rdi", "xfn_rtp_04@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-raxonly-sb-tick-rcx", "xfn_rtp_05@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-cca-str-ref-r8", "xfn_rtp_06@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-cca-str-ref-rdi", "xfn_rtp_07@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-cca-cmp-r11", "xfn_rtp_08@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-cca-cmpi-r11", "xfn_rtp_09@9: R1 violation: raw/uninit value live in GC-root slot at call rt_alloc"),
+    al_cons("air-mir-neg-nhr-equal-r12", "xfn_rtp_10@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-equal-bool-r12", "xfn_rtp_11@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-assoc-r12", "xfn_rtp_12@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-member-r12", "xfn_rtp_13@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-map-get-r12", "xfn_rtp_14@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-map-has-r12", "xfn_rtp_15@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-map-get-raw-r12", "xfn_rtp_16@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-map-has-raw-r12", "xfn_rtp_17@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-map-get-sym-r12", "xfn_rtp_18@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-map-has-sym-r12", "xfn_rtp_19@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-strbuf-wr-r12", "xfn_rtp_20@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+    al_cons("air-mir-neg-nhr-fx-sub-v-r12", "xfn_rtp_21@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
   );
 }
 
@@ -6745,6 +6890,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       xav_air_neg_soundness_cases(),
       xav_air_neg_vpack_cases(),
       xav_air_neg_clo_fpx_cases(),
+      xav_air_neg_rt_preserve_cases(),
       xav_air_neg_leaf_cases(),
       xav_air_neg_nilm_cases(),
       xav_air_neg_str_eq_cases()

@@ -4473,7 +4473,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(tgt, "rt_b_i32_vec_ref") ||
     al_equal(tgt, "rt_b_char_code") ||
     al_equal(tgt, "rt_b_char_code_at") ||
-    al_equal(tgt, "rt_b_bytes_byte") ||
     al_equal(tgt, "rt_b_bytes_u16_at") ||
     al_equal(tgt, "rt_b_bytes_u32_at") ||
     al_equal(tgt, "rt_b_bytes_find_byte") ||
@@ -4485,7 +4484,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(tgt, "rt_b_bytes_scan_atom") ||
     al_equal(tgt, "rt_b_bytes_crc32c") ||
     al_equal(tgt, "rt_b_string_find") ||
-    al_equal(tgt, "rt_b_string_index_of") ||
     al_equal(tgt, "rt_ext_bytes_len") ||
     al_equal(tgt, "rt_ext_bytes_u8_at") ||
     al_equal(tgt, "rt_ext_bytes_u16_at") ||
@@ -4499,7 +4497,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(tgt, "rt_b_i64_popcnt") ||
     al_equal(tgt, "rt_b_i64_ctz") ||
     al_equal(tgt, "rt_b_i64_clz") ||
-    al_truthy(xav_str_starts_with_p(tgt, "rt_b_fx_")));
+    al_equal(tgt, "rt_b_fx_add") ||
+    al_equal(tgt, "rt_b_fx_sub") ||
+    al_equal(tgt, "rt_b_fx_sub_v") ||
+    al_equal(tgt, "rt_b_fx_mul") ||
+    al_equal(tgt, "rt_b_fx_div") ||
+    al_equal(tgt, "rt_b_fx_mod"));
 }
 
 /// Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.
