@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 41 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 42 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8048,7 +8048,72 @@ function xaAirRtPalLibTrimRoutines() {
     ],
     [
       sym("routine"),
-      "rt_lib_exit_maybe_trim",
+      "rt_lib_thread_trim",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("impl"),
+        [sym("static"), [sym("ret"), 0n]],
+        [sym("win64"), [sym("ret"), 0n]],
+        [sym("wasm32"), [sym("ret"), 0n]],
+        [
+          sym("portable"),
+          [
+            sym("if"),
+            [
+              sym("!="),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n],
+              1n
+            ],
+            [sym("ret"), -1n]
+          ],
+          [
+            sym("let*"),
+            [
+              [
+                sym("key"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0n]
+              ],
+              [sym("tc"), sym("i64"), [sym("call-ext-raw"), "pthread_getspecific", 0n, sym("key")]]
+            ],
+            [sym("if"), [sym("=="), sym("tc"), 0n], [sym("ret"), 0n]],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040n]], 0n], 0n],
+                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70072n]], 0n], 0n]
+              ],
+              [sym("ret"), -1n]
+            ],
+            [
+              sym("let"),
+              [
+                [
+                  sym("hp"),
+                  sym("i64"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70016n]], 0n]
+                ]
+              ],
+              [sym("ret"), [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576n]]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit. */
+// local
+function xaAirRtPalLibExitTrimRoutines() {
+  return [
+    [
+      sym("routine"),
+      "rt_lib_exit_maybe_trim_slow",
       null,
       sym("->"),
       null,
@@ -8209,7 +8274,11 @@ function xaAirRtPalLibTrimRoutines() {
             [
               sym("if"),
               [sym("and"), [sym("not"), sym("need_gc")], [sym("not"), sym("need_trim")]],
-              [sym("ret")]
+              [
+                sym("progn"),
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70136n]], 0n, sym("ep")],
+                [sym("ret")]
+              ]
             ],
             [
               sym("if"),
@@ -8243,58 +8312,51 @@ function xaAirRtPalLibTrimRoutines() {
     ],
     [
       sym("routine"),
-      "rt_lib_thread_trim",
+      "rt_lib_exit_maybe_trim",
       null,
       sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      null,
+      [sym("attrs"), sym("noguard")],
       [
         sym("impl"),
-        [sym("static"), [sym("ret"), 0n]],
-        [sym("win64"), [sym("ret"), 0n]],
-        [sym("wasm32"), [sym("ret"), 0n]],
+        [sym("static"), [sym("ret")]],
+        [sym("win64"), [sym("ret")]],
+        [sym("wasm32"), [sym("ret")]],
         [
           sym("portable"),
           [
-            sym("if"),
-            [
-              sym("!="),
-              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n],
-              1n
-            ],
-            [sym("ret"), -1n]
-          ],
-          [
             sym("let*"),
             [
+              [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
               [
-                sym("key"),
+                sym("ep"),
                 sym("i64"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0n]
-              ],
-              [sym("tc"), sym("i64"), [sym("call-ext-raw"), "pthread_getspecific", 0n, sym("key")]]
+                [
+                  sym("+"),
+                  [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]],
+                  1n
+                ]
+              ]
             ],
-            [sym("if"), [sym("=="), sym("tc"), 0n], [sym("ret"), 0n]],
             [
               sym("if"),
               [
-                sym("or"),
-                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040n]], 0n], 0n],
-                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70072n]], 0n], 0n]
-              ],
-              [sym("ret"), -1n]
-            ],
-            [
-              sym("let"),
-              [
+                sym("and"),
                 [
-                  sym("hp"),
-                  sym("i64"),
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70016n]], 0n]
+                  sym("=="),
+                  sym("ep"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70136n]], 0n]
+                ],
+                [sym("u<="), [sym("-"), [sym("hp-get")], [sym("tc-load"), sym("nursery-start")]], 4194304n],
+                [
+                  sym("u<="),
+                  [sym("-"), [sym("tc-load"), sym("old-bump")], [sym("tc-load"), sym("old-start")]],
+                  4194304n
                 ]
               ],
-              [sym("ret"), [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576n]]
-            ]
+              [sym("ret")]
+            ],
+            [sym("tailcall"), "rt_lib_exit_maybe_trim_slow"]
           ]
         ]
       ]
@@ -8316,6 +8378,7 @@ function xaAirRtPalRoutines() {
     xaAirRtPalMutBytesCore(),
     xaAirRtPalMutBytesWrite(),
     xaAirRtPalLibTrimRoutines(),
+    xaAirRtPalLibExitTrimRoutines(),
     xaAirRtPalLibRoutines()
   ]);
 }

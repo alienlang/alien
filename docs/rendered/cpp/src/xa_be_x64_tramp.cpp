@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -488,18 +488,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp;
-/// skips wrgsbase / arch_prctl when old_gs == tc (already installed).
+/// Emit host gs: restoration sequence (restoring previous TC[70032] via tc in r11 and host old_gs) using
+/// r10 = outer_c_rsp; skips TC[70032] store and wrgsbase / arch_prctl when old_gs == tc (already installed).
 [[nodiscard]] AlVal xa_be_x64_tramp_emit_gs_restore(auto lprctl, auto ldone, auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
-  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{128}), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{71}, int64_t{70032}, int64_t{11}), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, int64_t{112}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{120}), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{22}, int64_t{6}, int64_t{11}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{5}, "e", ldone), _x_th_6);
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, int64_t{112}), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{120}), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{22}, int64_t{6}, int64_t{11}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{5}, "e", ldone), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{2}, int64_t{0}, int64_t{10}, int64_t{128}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{3}, int64_t{11}, int64_t{70032}, int64_t{0}), _x_th_6);
   [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{16}, int64_t{11}, "rt_has_fsgsbase"), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{10}, int64_t{11}, int64_t{0}), _x_th_8);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_8);
   [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{5}, "e", lprctl), _x_th_9);
   [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{178}, int64_t{6}), _x_th_10);
   [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{7}, ldone), _x_th_11);
@@ -508,6 +508,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(int64_t{4}, int64_t{7}, int64_t{4097}), _x_th_14);
   [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(int64_t{53}), _x_th_15);
   return al_cons(al_list(int64_t{0}, ldone), _x_th_16);
+}
+
+/// Emit tail host gs: restoration ending in `ret` (zero `jmp` on the fast FSGSBASE path), restoring TC[70032]
+/// via `tc` (`r11`) only when `old_gs != tc`.
+// local
+[[nodiscard]] AlVal xa_be_x64_tramp_emit_gs_restore_ret(auto lprctl, auto ldone, auto acc) {
+  [[maybe_unused]] const auto _x_th_1 = acc;
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, int64_t{112}), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{120}), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{22}, int64_t{6}, int64_t{11}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{5}, "e", ldone), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{2}, int64_t{0}, int64_t{10}, int64_t{128}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{3}, int64_t{11}, int64_t{70032}, int64_t{0}), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{16}, int64_t{11}, "rt_has_fsgsbase"), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{5}, "e", lprctl), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{178}, int64_t{6}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{0}, ldone), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(sexp(int64_t{21}), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(int64_t{0}, lprctl), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(int64_t{4}, int64_t{0}, int64_t{158}), _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(int64_t{4}, int64_t{7}, int64_t{4097}), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(int64_t{53}), _x_th_16);
+  return al_cons(sexp(int64_t{21}), _x_th_17);
 }
 
 /// Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
@@ -564,8 +588,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0],
-/// inlining the fixnum fast path for i64/int/u64/c-ptr returns.
+/// Emit return-value unmarshaling directly from `rax` into C-side save slot `[outer_c_rsp + 0]`, inlining
+/// register-only fixnum fast paths for `i64`/`int`/`u64`/`c-ptr`/`i32`/`u32`/`bool` (all slow `rt_ffi_val_to_*`
+/// unmarshalers are non-allocating, avoiding any store-to-load stall on `[rbp - 16]`).
 [[nodiscard]] AlVal xa_be_x64_tramp_unmarshal_ret(auto ret_ty, auto outer_off, auto c_sym, auto acc) {
   if (al_equal(ret_ty, "void")) {
     return acc;
@@ -573,67 +598,85 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto l_sl = al_cat(".Ltramp_ri64s_", c_sym);
     const auto l_dn = al_cat(".Ltramp_ri64d_", c_sym);
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{5}, int64_t{-16}), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{7}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{4}, int64_t{10}, int64_t{7}), _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{10}), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{7}), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{7}, l_dn), _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{0}, l_sl), _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_i64"), _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{0}, l_dn), _x_th_11);
-    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_12);
-    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_13);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{13}, int64_t{0}, int64_t{7}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{7}, l_dn), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{0}, l_sl), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{1}, int64_t{7}, int64_t{0}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_i64"), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{0}, l_dn), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_9);
+    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_10);
   } else if (al_equal(ret_ty, "u64") || al_equal(ret_ty, "c-ptr")) {
     const auto l_sl = al_cat(".Ltramp_ru64s_", c_sym);
     const auto l_dn = al_cat(".Ltramp_ru64d_", c_sym);
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{5}, int64_t{-16}), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{7}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{4}, int64_t{10}, int64_t{7}), _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{10}), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{10}, int64_t{7}, int64_t{0}), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "l", l_sl), _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{7}), _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{7}, l_dn), _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{0}, l_sl), _x_th_11);
-    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_u64"), _x_th_12);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{13}, int64_t{0}, int64_t{7}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{28}, int64_t{0}, int64_t{0}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{5}, "l", l_sl), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{36}, int64_t{0}, int64_t{3}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{7}, l_dn), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{0}, l_sl), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{1}, int64_t{7}, int64_t{0}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_u64"), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{0}, l_dn), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_11);
+    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_12);
+  } else if (al_equal(ret_ty, "i32")) {
+    const auto l_sl = al_cat(".Ltramp_ri32s_", c_sym);
+    const auto l_dn = al_cat(".Ltramp_ri32d_", c_sym);
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{13}, int64_t{0}, int64_t{7}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{0}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{36}, int64_t{11}, int64_t{3}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{145}, int64_t{32}, int64_t{1}, int64_t{11}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{22}, int64_t{11}, int64_t{1}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{11}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{7}, l_dn), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{0}, l_sl), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{1}, int64_t{7}, int64_t{0}), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_i32"), _x_th_12);
     [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(int64_t{0}, l_dn), _x_th_13);
     [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_14);
     return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_15);
-  } else if (al_equal(ret_ty, "i32")) {
-    [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{5}, int64_t{-16}), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_i32"), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_3);
-    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_4);
   } else if (al_equal(ret_ty, "u32")) {
+    const auto l_sl = al_cat(".Ltramp_ru32s_", c_sym);
+    const auto l_dn = al_cat(".Ltramp_ru32d_", c_sym);
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{5}, int64_t{-16}), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_u32"), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_3);
-    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{13}, int64_t{0}, int64_t{7}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{0}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{35}, int64_t{11}, int64_t{35}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{5}, "ne", l_sl), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{35}, int64_t{0}, int64_t{3}), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{7}, l_dn), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{0}, l_sl), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{1}, int64_t{7}, int64_t{0}), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_u32"), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{0}, l_dn), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_13);
+    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_14);
   } else if (al_equal(ret_ty, "bool")) {
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{5}, int64_t{-16}), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{10}, int64_t{11}, int64_t{7}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{140}, "ne", int64_t{0}), _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{141}, int64_t{0}), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_5);
-    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{10}, int64_t{0}, int64_t{7}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{140}, "ne", int64_t{0}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{141}, int64_t{0}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_4);
+    return al_cons(al_list(int64_t{3}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_5);
   } else if (al_equal(ret_ty, "f64")) {
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{5}, int64_t{-16}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{1}, int64_t{7}, int64_t{0}), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_f64"), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_3);
     return al_cons(al_list(int64_t{96}, int64_t{10}, int64_t{0}, int64_t{0}), _x_th_4);
   } else if (al_equal(ret_ty, "f32")) {
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{5}, int64_t{-16}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{1}, int64_t{7}, int64_t{0}), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_val_to_f64"), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{117}, int64_t{0}, int64_t{0}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), _x_th_4);
@@ -1472,13 +1515,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8],
-/// stack at [r10+208+so]), inlining the 61-bit/60-bit fixnum fast path for i64/int/u64/c-ptr arguments.
-[[nodiscard]] AlVal xa_be_x64_tramp_marshal_args_sysv(auto params, auto idx, auto gi, auto fi, auto so, auto outer_off, auto c_sym, auto acc) {
+/// Emit SysV FFI v2 argument marshaling tracking `r10` liveness across inline scalar args (reloading `r10`
+/// only after slow-path or heap-allocating calls) and placing the final register arg (`idx < 6`) directly into
+/// its target SysV register to avoid a store-to-load stall before `call alien-fn`.
+// local
+[[nodiscard]] AlVal xa_be_x64_tramp_marshal_args_sysv_go(auto params, auto idx, auto gi, auto fi, auto so, auto outer_off, auto c_sym, auto r10_live_p, auto acc) {
   if (al_is_null(params)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
+    const auto rest = al_tail(params);
+    const auto more_p = al_is_pair(rest);
+    const auto last_reg_p = (al_is_null(rest) && (idx < int64_t{6}));
+    const auto dst_reg = al_if(al_truthy(last_reg_p), [&]() { return al_nth(idx, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9})); }, [&]() { return int64_t{-1}; });
     const auto gc_off = al_fx_sub(int64_t{-16}, al_fx_mul(idx, int64_t{8}));
     const auto is_fp = (al_equal(fty, "f64") || al_equal(fty, "f32"));
     const auto in_stack = (al_truthy(is_fp) ? (fi >= int64_t{8}) : (gi >= int64_t{6}));
@@ -1494,149 +1543,177 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ngi = al_if((al_truthy(is_fp) || al_truthy(in_stack)), [&]() { return gi; }, [&]() { return al_fx_add(gi, int64_t{1}); });
     const auto nfi = al_if(((!al_truthy(is_fp)) || al_truthy(in_stack)), [&]() { return fi; }, [&]() { return al_fx_add(fi, int64_t{1}); });
     const auto nso = al_if(al_truthy(in_stack), [&]() { return al_fx_add(so, int64_t{8}); }, [&]() { return so; });
-    const auto a0 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), acc);
+    const auto a0 = al_if(al_truthy(r10_live_p), [&]() { return acc; }, [&]() { return al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), acc); });
     if (al_equal(fty, "i64") || al_equal(fty, "int")) {
       const auto l_dn = al_cat(".Ltramp_ai64_", al_cat(c_sym, al_cat("_", al_str(idx))));
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{7}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{0}), _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{36}, int64_t{11}, int64_t{3}), _x_th_5);
-      [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{22}, int64_t{7}, int64_t{11}), _x_th_6);
-      [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "e", l_dn), _x_th_7);
-      [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{9}, "rt_ffi_i64_to_val"), _x_th_8);
-      [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{0}, l_dn), _x_th_9);
-      [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_10);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{7}), _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{0}), _x_th_4);
+        [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{36}, int64_t{11}, int64_t{3}), _x_th_5);
+        [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{22}, int64_t{7}, int64_t{11}), _x_th_6);
+        [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "e", l_dn), _x_th_7);
+        return al_cons(al_list(int64_t{9}, "rt_ffi_i64_to_val"), _x_th_8);
+      }();
+      const auto a2 = al_if(al_truthy(more_p), [&]() { return al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), a1); }, [&]() { return a1; });
+      const auto a3 = al_cons(al_list(int64_t{0}, l_dn), a2);
+      const auto a4 = al_if(al_truthy(last_reg_p), [&]() { return al_cons(al_list(int64_t{1}, dst_reg, int64_t{0}), a3); }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a3); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_11
+        true,
+        a4
       );
     } else if (al_equal(fty, "u64") || al_equal(fty, "c-ptr")) {
       const auto l_dn = al_cat(".Ltramp_au64_", al_cat(c_sym, al_cat("_", al_str(idx))));
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{7}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{35}, int64_t{11}, int64_t{60}), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{7}), _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_5);
-      [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_6);
-      [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "e", l_dn), _x_th_7);
-      [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{9}, "rt_ffi_u64_to_val"), _x_th_8);
-      [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{0}, l_dn), _x_th_9);
-      [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_10);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{1}, int64_t{11}, int64_t{7}), _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{35}, int64_t{11}, int64_t{60}), _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{1}, int64_t{0}, int64_t{7}), _x_th_4);
+        [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_5);
+        [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_6);
+        [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "e", l_dn), _x_th_7);
+        return al_cons(al_list(int64_t{9}, "rt_ffi_u64_to_val"), _x_th_8);
+      }();
+      const auto a2 = al_if(al_truthy(more_p), [&]() { return al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), a1); }, [&]() { return a1; });
+      const auto a3 = al_cons(al_list(int64_t{0}, l_dn), a2);
+      const auto a4 = al_if(al_truthy(last_reg_p), [&]() { return al_cons(al_list(int64_t{1}, dst_reg, int64_t{0}), a3); }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a3); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_11
+        true,
+        a4
       );
     } else if (al_equal(fty, "i32")) {
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{145}, int64_t{32}, int64_t{0}, int64_t{0}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto r = al_if(al_truthy(last_reg_p), [&]() { return dst_reg; }, [&]() { return int64_t{0}; });
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, r, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{145}, int64_t{32}, r, r), _x_th_2);
+        return al_cons(al_list(int64_t{34}, r, int64_t{3}), _x_th_3);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return a1; }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_5
+        true,
+        a2
       );
     } else if (al_equal(fty, "u32")) {
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{56}, int64_t{0}, int64_t{0}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto r = al_if(al_truthy(last_reg_p), [&]() { return dst_reg; }, [&]() { return int64_t{0}; });
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, r, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{56}, r, r), _x_th_2);
+        return al_cons(al_list(int64_t{34}, r, int64_t{3}), _x_th_3);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return a1; }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_5
+        true,
+        a2
       );
     } else if (al_equal(fty, "bool")) {
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{38}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{141}, int64_t{0}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{10}, int64_t{0}, int64_t{0}), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{4}, int64_t{11}, int64_t{7}), _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{16}, int64_t{10}, "rt_val_t"), _x_th_5);
-      [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{76}, "ne", int64_t{11}, int64_t{10}), _x_th_6);
-      [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{11}), _x_th_7);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto r = al_if(al_truthy(last_reg_p), [&]() { return dst_reg; }, [&]() { return int64_t{11}; });
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{38}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{28}, int64_t{0}, int64_t{0}), _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{4}, r, int64_t{7}), _x_th_3);
+        [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{16}, int64_t{0}, "rt_val_t"), _x_th_4);
+        return al_cons(al_list(int64_t{76}, "ne", r, int64_t{0}), _x_th_5);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return a1; }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{11}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_8
+        true,
+        a2
       );
     } else if (al_equal(fty, "f64")) {
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{95}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_box_f64"), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_3);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{95}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
+        return al_cons(al_list(int64_t{9}, "rt_ffi_box_f64"), _x_th_2);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return al_cons(al_list(int64_t{1}, dst_reg, int64_t{0}), a1); }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_4
+        nullptr,
+        a2
       );
     } else if (al_equal(fty, "f32")) {
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{114}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{116}, int64_t{0}, int64_t{0}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{9}, "rt_ffi_box_f64"), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{114}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{116}, int64_t{0}, int64_t{0}), _x_th_2);
+        return al_cons(al_list(int64_t{9}, "rt_ffi_box_f64"), _x_th_3);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return al_cons(al_list(int64_t{1}, dst_reg, int64_t{0}), a1); }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_5
+        nullptr,
+        a2
       );
     } else if (al_equal(fty, "c-str")) {
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_cstr_to_val"), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_3);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
+        return al_cons(al_list(int64_t{9}, "rt_ffi_cstr_to_val"), _x_th_2);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return al_cons(al_list(int64_t{1}, dst_reg, int64_t{0}), a1); }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi,
         nfi,
         nso,
         outer_off,
         c_sym,
-        _x_th_4
+        nullptr,
+        a2
       );
     } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes")) {
       const auto len_in_stk = (ngi >= int64_t{6});
@@ -1644,25 +1721,44 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto ngi2 = al_if(al_truthy(len_in_stk), [&]() { return ngi; }, [&]() { return al_fx_add(ngi, int64_t{1}); });
       const auto nso2 = al_if(al_truthy(len_in_stk), [&]() { return al_fx_add(nso, int64_t{8}); }, [&]() { return nso; });
       const auto rt_fn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
-      [[maybe_unused]] const auto _x_th_1 = a0;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, len_off), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{9}, rt_fn), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_sysv(
-        al_tail(params),
+      const auto a1 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a0;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, len_off), _x_th_2);
+        return al_cons(al_list(int64_t{9}, rt_fn), _x_th_3);
+      }();
+      const auto a2 = al_if(al_truthy(last_reg_p), [&]() { return al_cons(al_list(int64_t{1}, dst_reg, int64_t{0}), a1); }, [&]() { return al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), a1); });
+      return xa_be_x64_tramp_marshal_args_sysv_go(
+        rest,
         al_fx_add(idx, int64_t{1}),
         ngi2,
         nfi,
         nso2,
         outer_off,
         c_sym,
-        _x_th_5
+        nullptr,
+        a2
       );
     } else {
       throw std::runtime_error(al_str(al_cat("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: ", fty)));
     }
   }
+}
+
+/// Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8],
+/// stack at [r10+208+so]), inlining the 61-bit/60-bit fixnum fast path for i64/int/u64/c-ptr arguments.
+[[nodiscard]] AlVal xa_be_x64_tramp_marshal_args_sysv(auto params, auto idx, auto gi, auto fi, auto so, auto outer_off, auto c_sym, auto acc) {
+  return xa_be_x64_tramp_marshal_args_sysv_go(
+    params,
+    idx,
+    gi,
+    fi,
+    so,
+    outer_off,
+    c_sym,
+    nullptr,
+    acc
+  );
 }
 
 /// Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`.
@@ -2399,60 +2495,81 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Shared outlined SysV normal-exit helper `__xa_x64_tramp_sysv_exit` (`rdi=&rbp[base-off]`, returns `r10=outer_rsp`).
 /// On outermost fast exit, clears `[rbp-8]=0` (dead marshaled args) and calls `rt_lib_exit_maybe_trim` so transient
 /// >8 MiB C-FFI allocations are reclaimed and `MADV_DONTNEED`-trimmed automatically with zero small-call overhead.
+/// In `%gs:` mode (`not tc-r15-p`), fuses host `%gs:` restoration directly at the tail so normal exit avoids an extra
+/// `call`/`ret` through `__xa_x64_tramp_gs_rest`.
 // local
-[[nodiscard]] AlVal xa_be_x64_tramp_sh_exit(auto acc) {
-  [[maybe_unused]] const auto _x_th_1 = acc;
-  [[maybe_unused]] const auto _x_th_2 = al_cons(sexp(int64_t{0}, "__xa_x64_tramp_sysv_exit"), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{18}, int64_t{7}), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{7}, int64_t{-120}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{136}), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{5}, "ne", ".Ltramp_sh_rex"), _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70064}), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{5}, "e", ".Ltramp_sh_clnf"), _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{163}, int64_t{7}, int64_t{7}), _x_th_10);
-  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{9}, "rt_ffi_cleanup_unwind"), _x_th_11);
-  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{0}, ".Ltramp_sh_clnf"), _x_th_12);
-  [[maybe_unused]] const auto _x_th_14 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexf", _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(int64_t{142}, int64_t{5}, int64_t{-8}, int64_t{0}), _x_th_14);
-  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(int64_t{9}, "rt_lib_exit_maybe_trim"), _x_th_15);
-  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(int64_t{150}, int64_t{208}, int64_t{0}), _x_th_16);
-  [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(int64_t{150}, int64_t{200}, int64_t{0}), _x_th_17);
-  [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(int64_t{150}, int64_t{224}, int64_t{0}), _x_th_18);
-  [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, int64_t{0}), _x_th_19);
-  [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-16}), _x_th_20);
-  [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(int64_t{71}, int64_t{320}, int64_t{11}), _x_th_21);
-  [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-24}), _x_th_22);
-  [[maybe_unused]] const auto _x_th_24 = al_cons(al_list(int64_t{71}, int64_t{504}, int64_t{11}), _x_th_23);
-  [[maybe_unused]] const auto _x_th_25 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-80}), _x_th_24);
-  [[maybe_unused]] const auto _x_th_26 = al_cons(al_list(int64_t{71}, int64_t{65496}, int64_t{11}), _x_th_25);
-  [[maybe_unused]] const auto _x_th_27 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-96}), _x_th_26);
-  [[maybe_unused]] const auto _x_th_28 = al_cons(al_list(int64_t{71}, int64_t{216}, int64_t{11}), _x_th_27);
-  [[maybe_unused]] const auto _x_th_29 = al_cons(al_list(int64_t{71}, int64_t{70016}, int64_t{12}), _x_th_28);
-  [[maybe_unused]] const auto _x_th_30 = al_cons(al_list(int64_t{71}, int64_t{70024}, int64_t{13}), _x_th_29);
-  [[maybe_unused]] const auto _x_th_31 = al_cons(al_list(int64_t{150}, int64_t{70040}, int64_t{0}), _x_th_30);
-  [[maybe_unused]] const auto _x_th_32 = al_cons(al_list(int64_t{19}, int64_t{7}), _x_th_31);
-  [[maybe_unused]] const auto _x_th_33 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{7}, int64_t{-120}), _x_th_32);
-  [[maybe_unused]] const auto _x_th_34 = al_cons(sexp(int64_t{21}), _x_th_33);
-  [[maybe_unused]] const auto _x_th_35 = al_cons(al_list(int64_t{0}, ".Ltramp_sh_rex"), _x_th_34);
-  [[maybe_unused]] const auto _x_th_36 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{7}, int64_t{-112}), _x_th_35);
-  [[maybe_unused]] const auto _x_th_37 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70064}), _x_th_36);
-  [[maybe_unused]] const auto _x_th_38 = al_cons(al_list(int64_t{22}, int64_t{11}, int64_t{7}), _x_th_37);
-  [[maybe_unused]] const auto _x_th_39 = al_cons(al_list(int64_t{5}, "e", ".Ltramp_sh_clnr"), _x_th_38);
-  [[maybe_unused]] const auto _x_th_40 = al_cons(al_list(int64_t{9}, "rt_ffi_cleanup_unwind"), _x_th_39);
-  [[maybe_unused]] const auto _x_th_41 = al_cons(al_list(int64_t{0}, ".Ltramp_sh_clnr"), _x_th_40);
-  [[maybe_unused]] const auto _x_th_42 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, int64_t{0}), _x_th_41);
-  [[maybe_unused]] const auto _x_th_43 = al_cons(sexp(int64_t{9}, "__xa_x64_tramp_tc_rest"), _x_th_42);
-  [[maybe_unused]] const auto _x_th_44 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexr", _x_th_43);
-  [[maybe_unused]] const auto _x_th_45 = al_cons(al_list(int64_t{71}, int64_t{70016}, int64_t{12}), _x_th_44);
-  [[maybe_unused]] const auto _x_th_46 = al_cons(al_list(int64_t{71}, int64_t{70024}, int64_t{13}), _x_th_45);
-  [[maybe_unused]] const auto _x_th_47 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70040}), _x_th_46);
-  [[maybe_unused]] const auto _x_th_48 = al_cons(al_list(int64_t{12}, int64_t{11}, int64_t{1}), _x_th_47);
-  [[maybe_unused]] const auto _x_th_49 = al_cons(al_list(int64_t{71}, int64_t{70040}, int64_t{11}), _x_th_48);
-  [[maybe_unused]] const auto _x_th_50 = al_cons(al_list(int64_t{19}, int64_t{7}), _x_th_49);
-  [[maybe_unused]] const auto _x_th_51 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{7}, int64_t{-120}), _x_th_50);
-  return al_cons(sexp(int64_t{21}), _x_th_51);
+[[nodiscard]] AlVal xa_be_x64_tramp_sh_exit(auto tc_r15_p, auto acc) {
+  const auto a0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(sexp(int64_t{0}, "__xa_x64_tramp_sysv_exit"), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{18}, int64_t{7}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{7}, int64_t{-120}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{10}, int64_t{136}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{5}, "ne", ".Ltramp_sh_rex"), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70064}), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{5}, "e", ".Ltramp_sh_clnf"), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{163}, int64_t{7}, int64_t{7}), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{9}, "rt_ffi_cleanup_unwind"), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{0}, ".Ltramp_sh_clnf"), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexf", _x_th_13);
+    [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(int64_t{142}, int64_t{5}, int64_t{-8}, int64_t{0}), _x_th_14);
+    [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(int64_t{9}, "rt_lib_exit_maybe_trim"), _x_th_15);
+    [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(int64_t{163}, int64_t{0}, int64_t{0}), _x_th_16);
+    [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(int64_t{71}, int64_t{208}, int64_t{0}), _x_th_17);
+    [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(int64_t{71}, int64_t{200}, int64_t{0}), _x_th_18);
+    [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(int64_t{71}, int64_t{224}, int64_t{0}), _x_th_19);
+    [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(int64_t{19}, int64_t{7}), _x_th_20);
+    [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-16}), _x_th_21);
+    [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(int64_t{71}, int64_t{320}, int64_t{11}), _x_th_22);
+    [[maybe_unused]] const auto _x_th_24 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-24}), _x_th_23);
+    [[maybe_unused]] const auto _x_th_25 = al_cons(al_list(int64_t{71}, int64_t{504}, int64_t{11}), _x_th_24);
+    [[maybe_unused]] const auto _x_th_26 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-80}), _x_th_25);
+    [[maybe_unused]] const auto _x_th_27 = al_cons(al_list(int64_t{71}, int64_t{65496}, int64_t{11}), _x_th_26);
+    [[maybe_unused]] const auto _x_th_28 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{7}, int64_t{-96}), _x_th_27);
+    [[maybe_unused]] const auto _x_th_29 = al_cons(al_list(int64_t{71}, int64_t{216}, int64_t{11}), _x_th_28);
+    [[maybe_unused]] const auto _x_th_30 = al_cons(al_list(int64_t{71}, int64_t{70016}, int64_t{12}), _x_th_29);
+    [[maybe_unused]] const auto _x_th_31 = al_cons(al_list(int64_t{71}, int64_t{70024}, int64_t{13}), _x_th_30);
+    [[maybe_unused]] const auto _x_th_32 = al_cons(al_list(int64_t{71}, int64_t{70040}, int64_t{0}), _x_th_31);
+    return al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{7}, int64_t{-120}), _x_th_32);
+  }();
+  const auto a1 = [&]() -> AlVal {
+    if (al_truthy(tc_r15_p)) {
+      return al_cons(sexp(int64_t{21}), a0);
+    } else {
+      return xa_be_x64_tramp_emit_gs_restore_ret(
+        ".Ltramp_sh_ex_gsp",
+        ".Ltramp_sh_ex_gsd",
+        al_cons(sexp(int64_t{0}, ".Ltramp_sh_ex_gs"), a0)
+      );
+    }
+  }();
+  const auto a2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = a1;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{0}, ".Ltramp_sh_rex"), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{7}, int64_t{-112}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70064}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{22}, int64_t{11}, int64_t{7}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{5}, "e", ".Ltramp_sh_clnr"), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{9}, "rt_ffi_cleanup_unwind"), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{0}, ".Ltramp_sh_clnr"), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, int64_t{0}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(sexp(int64_t{9}, "__xa_x64_tramp_tc_rest"), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexr", _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{71}, int64_t{70016}, int64_t{12}), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{71}, int64_t{70024}, int64_t{13}), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70040}), _x_th_13);
+    [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(int64_t{12}, int64_t{11}, int64_t{1}), _x_th_14);
+    [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(int64_t{71}, int64_t{70040}, int64_t{11}), _x_th_15);
+    [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(int64_t{19}, int64_t{7}), _x_th_16);
+    return al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{7}, int64_t{-120}), _x_th_17);
+  }();
+  if (al_truthy(tc_r15_p)) {
+    return al_cons(sexp(int64_t{21}), a2);
+  } else {
+    return al_cons(sexp(int64_t{7}, ".Ltramp_sh_ex_gs"), a2);
+  }
 }
 
 /// Shared outlined SysV fast & reentrant catch helpers `__xa_x64_tramp_sysv_catch_f` / `_catch_r`
@@ -2561,15 +2678,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(tc_r15_p)) {
       return a2;
     } else {
-      return al_cons(sexp(int64_t{21}), xa_be_x64_tramp_emit_gs_restore(
+      return xa_be_x64_tramp_emit_gs_restore_ret(
         ".Ltramp_sh_gsp",
         ".Ltramp_sh_gsd",
         al_cons(sexp(int64_t{0}, "__xa_x64_tramp_gs_rest"), a2)
-      ));
+      );
     }
   }();
   [[maybe_unused]] const auto _x_th_2 = xa_be_x64_tramp_sh_entry(tc_r15_p, _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_tramp_sh_exit(_x_th_2);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_tramp_sh_exit(tc_r15_p, _x_th_2);
   [[maybe_unused]] const auto _x_th_4 = xa_be_x64_tramp_sh_catch(tc_r15_p, _x_th_3);
   return al_reverse(_x_th_4);
 }
@@ -2869,7 +2986,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto a0 = al_cons(al_list(int64_t{9}, "rt_lib_enter"), a0_f);
   const auto a1a = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = a0;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{10}, int64_t{0}, int64_t{0}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{28}, int64_t{0}, int64_t{0}), _x_th_1);
     return al_cons(al_list(int64_t{5}, "e", l_fail), _x_th_2);
   }();
   const auto a1b = [&]() -> AlVal {
@@ -2884,14 +3001,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       [[maybe_unused]] const auto _x_th_1 = a1a;
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{3}, int64_t{4}, int64_t{112}, int64_t{2}), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{3}, int64_t{4}, int64_t{120}, int64_t{0}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{70}, int64_t{11}, int64_t{70032}), _x_th_3);
+      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{0}, int64_t{70032}), _x_th_3);
       [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{4}, int64_t{128}, int64_t{11}), _x_th_4);
       [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{22}, int64_t{2}, int64_t{0}), _x_th_5);
       [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{5}, "e", l_gs_keep), _x_th_6);
-      [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{71}, int64_t{70032}, int64_t{2}), _x_th_7);
+      [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{3}, int64_t{0}, int64_t{70032}, int64_t{2}), _x_th_7);
       [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{0}, l_gs_keep), _x_th_8);
-      [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{70}, int64_t{12}, int64_t{70016}), _x_th_9);
-      [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{70}, int64_t{13}, int64_t{70024}), _x_th_10);
+      [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{2}, int64_t{12}, int64_t{0}, int64_t{70016}), _x_th_9);
+      [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{2}, int64_t{13}, int64_t{0}, int64_t{70024}), _x_th_10);
       [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{4}, int64_t{3}, int64_t{7}), _x_th_11);
       [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(int64_t{4}, int64_t{14}, int64_t{7}), _x_th_12);
       return al_cons(al_list(int64_t{4}, int64_t{15}, int64_t{7}), _x_th_13);
@@ -2918,12 +3035,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     c_sym,
     a4
   );
-  const auto a6 = xa_be_x64_tramp_load_alien_args(int64_t{0}, nparams, a5);
-  const auto a7 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = a6;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{9}, alien_fn), _x_th_1);
-    return al_cons(al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}), _x_th_2);
-  }();
+  const auto a6 = xa_be_x64_tramp_load_alien_args(
+    int64_t{0},
+    al_if(((nparams > int64_t{0}) && (nparams <= int64_t{6})), [&]() { return al_fx_sub(nparams, int64_t{1}); }, [&]() { return nparams; }),
+    a5
+  );
+  const auto a7 = al_cons(al_list(int64_t{9}, alien_fn), a6);
   const auto a8 = xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, a7);
   const auto a11 = xa_be_x64_tramp_sysv_exit_onto_opt(
     c_sym,
@@ -2939,7 +3056,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(tc_r15_p)) {
       return a11;
     } else if (al_truthy(out_p)) {
-      return al_cons(sexp(int64_t{9}, "__xa_x64_tramp_gs_rest"), a11);
+      return a11;
     } else {
       return xa_be_x64_tramp_emit_gs_restore(l_pr_ok, l_dn_ok, a11);
     }
