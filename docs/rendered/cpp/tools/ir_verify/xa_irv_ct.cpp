@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 227 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 231 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -518,6 +518,11 @@ template <typename C> inline std::string al_string_join(const C& xs, const std::
     return out;
   } else { (void)xs; (void)sep; return {}; }
 }
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 inline AlVal al_print(const AlVal&) { return nullptr; }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline AlVal al_parse_lisp(const std::string&) { return {}; }
@@ -593,6 +598,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] XctAmap xcb_entry_vns(int64_t start, int64_t r, int64_t n, XctAmap eq, XctAmap m);
 [[nodiscard]] bool xcb_lbl_p(auto ins);
 [[nodiscard]] std::tuple<AlVal, AlVal> xcb_call_fn(XaiCfgMap c, std::string lbl, auto st0, auto spmod0);
+[[nodiscard]] bool xcb_avx2_268_276_selftest_ok_p(XaiCfgMap c0, auto st0);
 [[nodiscard]] bool xcb_unop_selftest_ok_p();
 [[nodiscard]] bool xcb_coord_step_selftest_ok_p(XaiCfgMap c0, auto st_min, auto st_max7, int64_t fmin);
 [[nodiscard]] AlVal xcb_entry_state(std::vector<AlVal> avs, auto ps);
@@ -3761,6 +3767,50 @@ inline std::string al_read_file(const std::string&) { return {}; }
               );
             }
           );
+        } else if (op == int64_t{270}) {
+          return al_and(
+            (al == int64_t{5}),
+            [&]() -> AlVal {
+              return al_and(
+                xav_reg_ok_p(r2),
+                [&]() -> AlVal {
+                  return al_and(
+                    xav_reg_ok_p(r3),
+                    [&]() -> AlVal {
+                      return al_and(
+                        fixnump(al_nth(int64_t{4}, ins)),
+                        [&]() -> AlVal {
+                          return ((al_nth(int64_t{4}, ins) >= int64_t{0}) && (al_nth(int64_t{4}, ins) <= int64_t{31}));
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        } else if (op == int64_t{276}) {
+          return al_and(
+            (al == int64_t{5}),
+            [&]() -> AlVal {
+              return al_and(
+                xav_reg_ok_p(r2),
+                [&]() -> AlVal {
+                  return al_and(
+                    xav_reg_ok_p(r3),
+                    [&]() -> AlVal {
+                      return al_and(
+                        fixnump(al_nth(int64_t{4}, ins)),
+                        [&]() -> AlVal {
+                          return ((al_nth(int64_t{4}, ins) >= int64_t{0}) && (al_nth(int64_t{4}, ins) <= int64_t{255}));
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
         } else if ((op == int64_t{112}) ||
           (op == int64_t{155}) ||
           (op == int64_t{157}) ||
@@ -3771,7 +3821,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
           (op == int64_t{254}) ||
           (op == int64_t{255}) ||
           (op == int64_t{262}) ||
-          (op == int64_t{265})) {
+          (op == int64_t{265}) ||
+          (op == int64_t{274}) ||
+          (op == int64_t{275})) {
           return al_and(
             (al == int64_t{4}),
             [&]() -> AlVal {
@@ -3847,7 +3899,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
           int64_t{254},
           int64_t{255},
           int64_t{256},
-          int64_t{265}
+          int64_t{265},
+          int64_t{274},
+          int64_t{275}
         )
       ))));
 }
@@ -3860,7 +3914,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto v256 = xcb_simd_vex256_p(op, ins);
   if ((op == int64_t{79}) || (op == int64_t{259})) {
     return std::vector<AlVal>{xcb_reg(st, x2)};
-  } else if (op == int64_t{132}) {
+  } else if ((op == int64_t{132}) || (op == int64_t{271}) || (op == int64_t{272})) {
     return std::vector<AlVal>{xcb_ymm(st, x2)};
   } else if ((op == int64_t{80}) || (op == int64_t{84}) || (op == int64_t{93}) || (op == int64_t{260})) {
     return std::vector<AlVal>{xcb_reg(st, al_fx_add(int64_t{16}, x2))};
@@ -3885,7 +3939,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (op == int64_t{253}) ||
     (op == int64_t{254}) ||
     (op == int64_t{255}) ||
-    (op == int64_t{265})) {
+    (op == int64_t{265}) ||
+    (op == int64_t{274}) ||
+    (op == int64_t{275})) {
     return std::vector<AlVal>{xcb_ymm(st, x2)};
   } else if (op == int64_t{220}) {
     return std::vector<AlVal>{xcb_reg(st, d)};
@@ -3937,7 +3993,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return xcb_set_flags(st, xct_s(r), nullptr);
   } else if ((op == int64_t{80}) || (op == int64_t{260})) {
     return xcb_set(st, x1, al_head(avs));
-  } else if ((op == int64_t{84}) || (op == int64_t{93}) || (op == int64_t{132})) {
+  } else if ((op == int64_t{84}) ||
+    (op == int64_t{93}) ||
+    (op == int64_t{132}) ||
+    (op == int64_t{271}) ||
+    (op == int64_t{272})) {
     return xcb_set(st, x1, r);
   } else if (op == int64_t{94}) {
     return xcb_set(st, d, xct_join(al_head(avs), al_nth(int64_t{1}, avs)));
@@ -4055,7 +4115,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{226},
       int64_t{184},
       int64_t{185},
-      int64_t{262}
+      int64_t{262},
+      int64_t{270}
     )
   ));
 }
@@ -4079,7 +4140,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   ));
 }
 
-/// Three-operand AVX forms (dst, src1, src2).
+/// Three-register AVX/AVX2 forms (dst, src1, src2[, imm]).
 [[nodiscard]] bool xcb_simd_three_p(int64_t op) {
   return al_truthy(xav_list_any_p(
     [=](int64_t x) -> bool {
@@ -4109,7 +4170,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{251},
       int64_t{252},
       int64_t{257},
-      int64_t{264}
+      int64_t{264},
+      int64_t{268},
+      int64_t{269},
+      int64_t{270},
+      int64_t{273},
+      int64_t{276}
     )
   ));
 }
@@ -4176,7 +4242,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
         int64_t{258},
         int64_t{259},
         int64_t{260},
-        int64_t{265}
+        int64_t{265},
+        int64_t{271},
+        int64_t{272},
+        int64_t{274},
+        int64_t{275}
       )
     )));
 }
@@ -5884,7 +5954,244 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_has(xct_rs(rb_flr), "unk") &&
     al_equal(xct_so(rb_ok), int64_t{-32}) &&
     xcb_coord_step_selftest_ok_p(c0, st_min, st_max7, fmin) &&
-    xcb_unop_selftest_ok_p());
+    xcb_unop_selftest_ok_p() &&
+    xcb_avx2_268_276_selftest_ok_p(c0, st_min));
+}
+
+/// True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
+// local
+[[nodiscard]] bool xcb_avx2_all_sec_ymm_p(XaiCfgMap c0, auto st, std::vector<AlVal> xs, int64_t idx) {
+  if (al_list_empty(xs)) {
+    return true;
+  } else {
+    const auto [c1, s1, k1, t1] = xcb_step(c0, st, al_head(xs), idx);
+    return (al_is_null(al_get(c1, "viol")) &&
+      (k1 == int64_t{0}) &&
+      al_is_null(t1) &&
+      al_truthy(xct_s(xcb_reg(s1, int64_t{19}))) &&
+      al_truthy(xct_s(xcb_yh(s1, int64_t{3}))) &&
+      xcb_avx2_all_sec_ymm_p(c0, st, al_tail(xs), al_fx_add(idx, int64_t{1})));
+  }
+}
+
+/// True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public.
+// local
+[[nodiscard]] bool xcb_avx2_all_clear_p(XaiCfgMap c0, auto st, std::vector<AlVal> xs, int64_t idx) {
+  if (al_list_empty(xs)) {
+    return true;
+  } else {
+    const auto [c1, s1, k1, t1] = xcb_step(c0, st, al_head(xs), idx);
+    return (al_is_null(al_get(c1, "viol")) &&
+      (k1 == int64_t{0}) &&
+      al_is_null(t1) &&
+      (!(al_truthy(xct_s(xcb_reg(s1, int64_t{24}))))) &&
+      (!(al_truthy(xct_s(xcb_yh(s1, int64_t{8}))))) &&
+      xcb_avx2_all_clear_p(c0, st, al_tail(xs), al_fx_add(idx, int64_t{1})));
+  }
+}
+
+/// True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+/// unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+// local
+[[nodiscard]] bool xcb_avx2_all_fail_p(XaiCfgMap c0, auto st, std::vector<AlVal> xs, int64_t idx, int64_t want_k, std::string needle) {
+  if (al_list_empty(xs)) {
+    return true;
+  } else {
+    const auto [c1, s1, k1, t1] = xcb_step(c0, st, al_head(xs), idx);
+    const auto vs = al_get(c1, "viol");
+    const auto st_ok = [&]() -> AlVal {
+      if (want_k == int64_t{3}) {
+        return al_eq(s1, st);
+      } else {
+        return al_and(
+          xct_s(xcb_reg(s1, int64_t{24})),
+          [&]() -> AlVal {
+            return xct_s(xcb_yh(s1, int64_t{8}));
+          }
+        );
+      }
+    }();
+    return (al_is_pair(vs) &&
+      (k1 == want_k) &&
+      al_is_null(t1) &&
+      al_truthy(st_ok) &&
+      (al_string_find(al_head(vs), needle, int64_t{0}) >= int64_t{0}) &&
+      xcb_avx2_all_fail_p(c0, st, al_tail(xs), al_fx_add(idx, int64_t{1}), want_k, needle));
+  }
+}
+
+/// Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+/// 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+// local
+[[nodiscard]] bool xcb_avx2_268_276_selftest_ok_p(XaiCfgMap c0, auto st0) {
+  const auto p0 = xct_const(int64_t{0});
+  const auto lo0 = xct_const(int64_t{42});
+  const auto hi0 = xct_const(int64_t{99});
+  const auto lo1 = xct_const(int64_t{77});
+  const auto hi1 = xct_sec();
+  const auto st_sec = xcb_set_ymm(
+    xcb_set_ymm(
+      xcb_set_ymm(xcb_set_ymm(st0, int64_t{0}, lo0, hi0), int64_t{1}, p0, hi1),
+      int64_t{2},
+      p0,
+      p0
+    ),
+    int64_t{3},
+    p0,
+    p0
+  );
+  const auto st_lo = xcb_set_ymm(xcb_set_ymm(st0, int64_t{3}, hi1, p0), int64_t{2}, p0, p0);
+  const auto st_pub = xcb_set(
+    xcb_set_ymm(
+      xcb_set_ymm(
+        xcb_set_ymm(xcb_set_ymm(st0, int64_t{0}, lo1, hi1), int64_t{1}, p0, p0),
+        int64_t{2},
+        p0,
+        p0
+      ),
+      int64_t{8},
+      hi1,
+      hi1
+    ),
+    int64_t{0},
+    hi1
+  );
+  const auto sec_ops = al_list(
+    al_list(int64_t{268}, int64_t{3}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{268}, int64_t{3}, int64_t{2}, int64_t{1}),
+    al_list(int64_t{269}, int64_t{3}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{269}, int64_t{3}, int64_t{2}, int64_t{1}),
+    al_list(int64_t{273}, int64_t{3}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{273}, int64_t{3}, int64_t{2}, int64_t{1}),
+    al_list(int64_t{274}, int64_t{3}, int64_t{1}, int64_t{7}),
+    al_list(int64_t{275}, int64_t{3}, int64_t{1}, int64_t{5}),
+    al_list(int64_t{276}, int64_t{3}, int64_t{1}, int64_t{2}, int64_t{170}),
+    al_list(int64_t{276}, int64_t{3}, int64_t{2}, int64_t{1}, int64_t{170})
+  );
+  const auto pub_clear = al_list(
+    al_list(int64_t{268}, int64_t{8}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{269}, int64_t{8}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{0}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{31}),
+    al_list(int64_t{273}, int64_t{8}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, int64_t{0}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, int64_t{255}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}, int64_t{0}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}, int64_t{255}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{0}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{255})
+  );
+  const auto bad_ops = al_list(
+    al_list(int64_t{268}, int64_t{-1}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{268}, int64_t{16}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{268}, 1.0, int64_t{1}, int64_t{2}),
+    al_list(int64_t{268}, int64_t{8}, int64_t{-1}, int64_t{2}),
+    al_list(int64_t{268}, int64_t{8}, int64_t{1}),
+    al_list(int64_t{268}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{0}),
+    al_list(int64_t{269}, int64_t{8}, nullptr, int64_t{2}),
+    al_list(int64_t{269}, int64_t{8}, int64_t{1}, int64_t{16}),
+    al_list(int64_t{269}, int64_t{8}, int64_t{1}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{16}, int64_t{2}, int64_t{1}),
+    al_list(int64_t{270}, int64_t{8}, 1.0, int64_t{2}, int64_t{1}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{16}, int64_t{1}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{-1}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{32}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, 1.0),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, nullptr),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{1}, int64_t{0}),
+    al_list(int64_t{271}, int64_t{-1}, int64_t{1}),
+    al_list(int64_t{271}, int64_t{16}, int64_t{1}),
+    al_list(int64_t{271}, nullptr, int64_t{1}),
+    al_list(int64_t{271}, int64_t{0}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{272}, int64_t{0}, int64_t{-1}),
+    al_list(int64_t{272}, int64_t{0}, int64_t{16}),
+    al_list(int64_t{272}, int64_t{0}, 1.0),
+    al_list(int64_t{272}, int64_t{0}),
+    al_list(int64_t{273}, int64_t{8}, int64_t{16}, int64_t{2}),
+    al_list(int64_t{273}, int64_t{8}, int64_t{1}),
+    al_list(int64_t{273}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{0}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{16}, int64_t{7}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, int64_t{-1}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, int64_t{256}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, 1.0),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, nullptr),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}),
+    al_list(int64_t{274}, int64_t{8}, int64_t{1}, int64_t{7}, int64_t{0}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{-1}, int64_t{5}),
+    al_list(int64_t{275}, int64_t{8}, 1.0, int64_t{5}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}, int64_t{-1}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}, int64_t{256}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}, 1.0),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}),
+    al_list(int64_t{275}, int64_t{8}, int64_t{1}, int64_t{7}, int64_t{0}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{16}, int64_t{2}, int64_t{170}),
+    al_list(int64_t{276}, int64_t{8}, nullptr, int64_t{2}, int64_t{170}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{16}, int64_t{170}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{-1}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{256}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, 1.0),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, nullptr),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}),
+    al_list(int64_t{276}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{170}, int64_t{0})
+  );
+  const auto [c1, s1, k1, t1] = xcb_step(c0, st_sec, al_list(int64_t{271}, int64_t{0}, int64_t{1}), int64_t{0});
+  const auto [c2, s2, k2, t2] = xcb_step(c0, st_sec, al_list(int64_t{272}, int64_t{0}, int64_t{1}), int64_t{1});
+  const auto [c3, s3, k3, t3] = xcb_step(c0, st_pub, al_list(int64_t{271}, int64_t{0}, int64_t{1}), int64_t{2});
+  const auto [c4, s4, k4, t4] = xcb_step(c0, st_pub, al_list(int64_t{272}, int64_t{0}, int64_t{1}), int64_t{3});
+  return (al_is_null(al_get(c1, "viol")) &&
+    (k1 == int64_t{0}) &&
+    al_is_null(t1) &&
+    al_truthy(xct_s(xcb_reg(s1, int64_t{0}))) &&
+    al_equal(xcb_reg(s1, int64_t{16}), lo0) &&
+    al_equal(xcb_yh(s1, int64_t{0}), hi0) &&
+    al_is_null(al_get(c2, "viol")) &&
+    (k2 == int64_t{0}) &&
+    al_is_null(t2) &&
+    al_truthy(xct_s(xcb_reg(s2, int64_t{0}))) &&
+    al_equal(xcb_reg(s2, int64_t{16}), lo0) &&
+    al_equal(xcb_yh(s2, int64_t{0}), hi0) &&
+    al_is_null(al_get(c3, "viol")) &&
+    (k3 == int64_t{0}) &&
+    al_is_null(t3) &&
+    (!(al_truthy(xct_s(xcb_reg(s3, int64_t{0}))))) &&
+    al_equal(xcb_reg(s3, int64_t{16}), lo1) &&
+    al_equal(xcb_yh(s3, int64_t{0}), hi1) &&
+    al_is_null(al_get(c4, "viol")) &&
+    (k4 == int64_t{0}) &&
+    al_is_null(t4) &&
+    (!(al_truthy(xct_s(xcb_reg(s4, int64_t{0}))))) &&
+    al_equal(xcb_reg(s4, int64_t{16}), lo1) &&
+    al_equal(xcb_yh(s4, int64_t{0}), hi1) &&
+    xcb_avx2_all_sec_ymm_p(c0, st_sec, sec_ops, int64_t{10}) &&
+    xcb_avx2_all_clear_p(c0, st_pub, pub_clear, int64_t{30}) &&
+    xcb_avx2_all_fail_p(
+      c0,
+      st_sec,
+      std::vector<AlVal>{
+        al_list(int64_t{270}, int64_t{8}, int64_t{1}, int64_t{2}, int64_t{1}),
+        al_list(int64_t{270}, int64_t{8}, int64_t{2}, int64_t{1}, int64_t{0}),
+      },
+      int64_t{50},
+      int64_t{0},
+      "floating-point MIR opcode 270"
+    ) &&
+    xcb_avx2_all_fail_p(
+      c0,
+      st_lo,
+      std::vector<AlVal>{al_list(int64_t{270}, int64_t{8}, int64_t{3}, int64_t{2}, int64_t{31})},
+      int64_t{52},
+      int64_t{0},
+      "floating-point MIR opcode 270"
+    ) &&
+    xcb_avx2_all_fail_p(
+      c0,
+      st_pub,
+      bad_ops,
+      int64_t{60},
+      int64_t{3},
+      "invalid x86-64 SIMD operand"
+    ));
 }
 
 /// Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.
