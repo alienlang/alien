@@ -7371,6 +7371,20 @@ fn xa_air_rt_w1d_pvec_p12() -> Val {
                     sym("k_lim")
                 ]
             ]
+        ],
+        vec![
+            sym("aarch64"),
+            vec![
+                sym("tailcall"),
+                "rt_w1x_i32_filter_write_avx",
+                sym("vp"),
+                sym("dst"),
+                sym("lo"),
+                sym("hi"),
+                sym("min_v"),
+                vec![sym("+"), sym("min_v"), sym("span")],
+                sym("k_lim")
+            ]
         ]
     ], vec![
         sym("let"),
@@ -7643,6 +7657,18 @@ fn xa_air_rt_w1d_pvec_p12() -> Val {
                         sym("min_v"),
                         vec![sym("+"), sym("min_v"), sym("span")]
                     ]
+                ]
+            ],
+            vec![
+                sym("aarch64"),
+                vec![
+                    sym("tailcall"),
+                    "rt_w1x_i32_filter_count_avx",
+                    sym("vp"),
+                    sym("lo"),
+                    sym("hi"),
+                    sym("min_v"),
+                    vec![sym("+"), sym("min_v"), sym("span")]
                 ]
             ]
         ],

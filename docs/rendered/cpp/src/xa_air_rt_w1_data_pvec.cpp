@@ -10084,6 +10084,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("k_lim")
           )
         )
+      ),
+      sexp(
+        al_sym("aarch64"),
+        sexp(
+          al_sym("tailcall"),
+          "rt_w1x_i32_filter_write_avx",
+          al_sym("vp"),
+          al_sym("dst"),
+          al_sym("lo"),
+          al_sym("hi"),
+          al_sym("min_v"),
+          sexp(al_sym("+"), al_sym("min_v"), al_sym("span")),
+          al_sym("k_lim")
+        )
       )
     ),
     sexp(
@@ -10383,6 +10397,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("min_v"),
             sexp(al_sym("+"), al_sym("min_v"), al_sym("span"))
           )
+        )
+      ),
+      sexp(
+        al_sym("aarch64"),
+        sexp(
+          al_sym("tailcall"),
+          "rt_w1x_i32_filter_count_avx",
+          al_sym("vp"),
+          al_sym("lo"),
+          al_sym("hi"),
+          al_sym("min_v"),
+          sexp(al_sym("+"), al_sym("min_v"), al_sym("span"))
         )
       )
     ),

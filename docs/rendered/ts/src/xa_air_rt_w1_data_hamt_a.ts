@@ -1,17 +1,187 @@
-// [Alien pure view (ts) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+
+/** Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`. */
+// local
+function xaAirRtW1dCmpBytesSimd(withAvx: unknown): unknown {
+  const body = [
+    [
+      sym("let"),
+      [[sym("i"), sym("i64"), 0n]],
+      [
+        sym("while"),
+        [sym("<="), [sym("+"), sym("i"), 16n], sym("lim")],
+        (
+          al_truthy(withAvx)
+            ? [
+              sym("let"),
+              [
+                [
+                  sym("m"),
+                  sym("i64"),
+                  [
+                    sym("vmask"),
+                    [
+                      sym("veq"),
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("pa"), sym("i")],
+                      [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("pb"), sym("i")]
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("m"), 65535n],
+                [
+                  sym("progn"),
+                  [sym("set!"), sym("i"), [sym("+"), sym("i"), [sym("ctz"), [sym("xor"), sym("m"), 65535n]]]],
+                  [sym("break")]
+                ]
+              ]
+            ]
+            : [
+              sym("if"),
+              [
+                sym("=="),
+                [
+                  sym("vred"),
+                  sym("max"),
+                  [
+                    sym("veq"),
+                    [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("pa"), sym("i")],
+                    [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("pb"), sym("i")]
+                  ]
+                ],
+                0n
+              ],
+              [sym("break")]
+            ]
+        ),
+        [sym("set!"), sym("i"), [sym("+"), sym("i"), 16n]]
+      ],
+      [
+        sym("while"),
+        [sym("<="), [sym("+"), sym("i"), 8n], sym("lim")],
+        [
+          sym("let"),
+          [
+            [sym("wa"), sym("i64"), [sym("load"), sym("i64"), sym("pa"), sym("i")]],
+            [sym("wb"), sym("i64"), [sym("load"), sym("i64"), sym("pb"), sym("i")]]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("wa"), sym("wb")],
+            [
+              sym("progn"),
+              [
+                sym("set!"),
+                sym("i"),
+                [sym("+"), sym("i"), [sym("shr"), [sym("ctz"), [sym("xor"), sym("wa"), sym("wb")]], 3n]]
+              ],
+              [sym("break")]
+            ]
+          ]
+        ],
+        [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
+      ],
+      [
+        sym("while"),
+        [sym("<"), sym("i"), sym("lim")],
+        [
+          sym("let"),
+          [
+            [sym("ca"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("pa"), sym("i")]]],
+            [sym("cb"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("pb"), sym("i")]]]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("ca"), sym("cb")],
+            [sym("ret"), [sym("select"), [sym("<"), sym("ca"), sym("cb")], -1n, 1n]]
+          ]
+        ],
+        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+      ],
+      [sym("ret"), sym("tie")]
+    ]
+  ];
+  return [
+    [
+      sym("let*"),
+      [
+        [
+          sym("tie"),
+          sym("i64"),
+          [
+            sym("select"),
+            [sym("<"), sym("xa-s-len-a"), sym("xa-s-len-b")],
+            -1n,
+            [sym("select"), [sym(">"), sym("xa-s-len-a"), sym("xa-s-len-b")], 1n, 0n]
+          ]
+        ],
+        [
+          sym("lim"),
+          sym("i64"),
+          [
+            sym("select"),
+            [sym("<"), sym("xa-s-len-a"), sym("xa-s-len-b")],
+            sym("xa-s-len-a"),
+            sym("xa-s-len-b")
+          ]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("or"), [sym("=="), sym("lim"), 0n], [sym("=="), sym("xa-s-base-a"), sym("xa-s-base-b")]],
+        [sym("ret"), sym("tie")]
+      ],
+      cons(
+        sym("let"),
+        cons(
+          [
+            [sym("pa"), sym("ptr"), [sym("i64->ptr"), sym("xa-s-base-a")]],
+            [sym("pb"), sym("ptr"), [sym("i64->ptr"), sym("xa-s-base-b")]]
+          ],
+          (
+            al_truthy(withAvx)
+              ? cons(
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [sym(">="), sym("lim"), 32n],
+                    [
+                      sym("!="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
+                      0n
+                    ]
+                  ],
+                  [sym("tailcall"), "rt_w1x_cmp_bytes_avx", sym("pa"), sym("pb"), sym("lim"), sym("tie")]
+                ],
+                body
+              )
+              : body
+          )
+        )
+      )
+    ]
+  ];
+}
 
 /**
- * Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
- * Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
- * one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
- * (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
- * is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
+ * Unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+ * Uses AVX2/SSE2 on x86-64, NEON 16B on AArch64, and the typed Alien-S 8B word loop on portable targets.
  */
 export function xaAirRtW1dCmpBytesRoutine(): unknown {
+  return xaAirRtW1dWithArchArms(xaAirRtW1dCmpBytesPortable(), xaAirRtW1dCmpBytesSimd(true), xaAirRtW1dCmpBytesSimd(null));
+}
+
+/** Typed Alien-S portable body of `rt_w1d_cmp_bytes` (zero SIMD ops, --wasm-no-simd safe). */
+// local
+function xaAirRtW1dCmpBytesPortable(): unknown {
   return xaAirRtSExpand(
     [
       sym("def"),
@@ -129,12 +299,10 @@ export function xaAirRtW1dCmpBytesRoutine(): unknown {
 
 /**
  * Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
- * Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
- * shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
- * On x86-64 it tail-calls the 16-byte SSE2 compare rt_w1x_eq_bytes (same result, same read range).
+ * On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
  */
 export function xaAirRtW1dEqBytesRawRoutine(): unknown {
-  return xaAirRtW1dWithX64Arm(xaAirRtW1dEqBytesRawPortable(), [
+  return xaAirRtW1dWithArchArms(xaAirRtW1dEqBytesRawPortable(), [
     [
       sym("tailcall"),
       "rt_w1x_eq_bytes",
@@ -143,22 +311,28 @@ export function xaAirRtW1dEqBytesRawRoutine(): unknown {
       sym("xa-s-base-b"),
       sym("xa-s-len-b")
     ]
-  ]);
+  ], null);
 }
 
 /**
  * Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
- * `(impl ...)` whose x86-64 arm is `x86-stmts`.
+ * `(impl ...)` with `x86-64` and optional `aarch64` arms.
  */
-export function xaAirRtW1dWithX64Arm(rform: unknown, x86Stmts: unknown): unknown {
+export function xaAirRtW1dWithArchArms(rform: unknown, x86Stmts: unknown, a64Stmts: unknown): unknown {
+  const rest = tail(tail(tail(tail(tail(tail(rform))))));
   return append(
     [nth(0n, rform), nth(1n, rform), nth(2n, rform), nth(3n, rform), nth(4n, rform), nth(5n, rform)],
     [
-      [
-        sym("impl"),
-        cons(sym("x86-64"), x86Stmts),
-        cons(sym("portable"), tail(tail(tail(tail(tail(tail(rform)))))))
-      ]
+      (
+        al_truthy(a64Stmts)
+          ? [
+            sym("impl"),
+            cons(sym("x86-64"), x86Stmts),
+            cons(sym("aarch64"), a64Stmts),
+            cons(sym("portable"), rest)
+          ]
+          : [sym("impl"), cons(sym("x86-64"), x86Stmts), cons(sym("portable"), rest)]
+      )
     ]
   );
 }

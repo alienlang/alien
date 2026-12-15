@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 30 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 32 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6,13 +6,181 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 
-# Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
-# Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
-# one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
-# (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
-# is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
+# Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
+# local
+def xa_air_rt_w1d_cmp_bytes_simd(with_avx):
+    body = [
+        [
+            sym("let"),
+            [[sym("i"), sym("i64"), 0]],
+            [
+                sym("while"),
+                [sym("<="), [sym("+"), sym("i"), 16], sym("lim")],
+                (
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("m"),
+                                sym("i64"),
+                                [
+                                    sym("vmask"),
+                                    [
+                                        sym("veq"),
+                                        [sym("vload"), [sym("vec"), sym("i8"), 16], sym("pa"), sym("i")],
+                                        [sym("vload"), [sym("vec"), sym("i8"), 16], sym("pb"), sym("i")]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("m"), 65535],
+                            [
+                                sym("progn"),
+                                [sym("set!"), sym("i"), [sym("+"), sym("i"), [sym("ctz"), [sym("xor"), sym("m"), 65535]]]],
+                                [sym("break")]
+                            ]
+                        ]
+                    ]
+                    if al_truthy(with_avx)
+                    else [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [
+                                sym("vred"),
+                                sym("max"),
+                                [
+                                    sym("veq"),
+                                    [sym("vload"), [sym("vec"), sym("i8"), 16], sym("pa"), sym("i")],
+                                    [sym("vload"), [sym("vec"), sym("i8"), 16], sym("pb"), sym("i")]
+                                ]
+                            ],
+                            0
+                        ],
+                        [sym("break")]
+                    ]
+                ),
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 16]]
+            ],
+            [
+                sym("while"),
+                [sym("<="), [sym("+"), sym("i"), 8], sym("lim")],
+                [
+                    sym("let"),
+                    [
+                        [sym("wa"), sym("i64"), [sym("load"), sym("i64"), sym("pa"), sym("i")]],
+                        [sym("wb"), sym("i64"), [sym("load"), sym("i64"), sym("pb"), sym("i")]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("wa"), sym("wb")],
+                        [
+                            sym("progn"),
+                            [
+                                sym("set!"),
+                                sym("i"),
+                                [sym("+"), sym("i"), [sym("shr"), [sym("ctz"), [sym("xor"), sym("wa"), sym("wb")]], 3]]
+                            ],
+                            [sym("break")]
+                        ]
+                    ]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
+            ],
+            [
+                sym("while"),
+                [sym("<"), sym("i"), sym("lim")],
+                [
+                    sym("let"),
+                    [
+                        [sym("ca"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("pa"), sym("i")]]],
+                        [sym("cb"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("pb"), sym("i")]]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("ca"), sym("cb")],
+                        [sym("ret"), [sym("select"), [sym("<"), sym("ca"), sym("cb")], -1, 1]]
+                    ]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+            ],
+            [sym("ret"), sym("tie")]
+        ]
+    ]
+    return [
+        [
+            sym("let*"),
+            [
+                [
+                    sym("tie"),
+                    sym("i64"),
+                    [
+                        sym("select"),
+                        [sym("<"), sym("xa-s-len-a"), sym("xa-s-len-b")],
+                        -1,
+                        [sym("select"), [sym(">"), sym("xa-s-len-a"), sym("xa-s-len-b")], 1, 0]
+                    ]
+                ],
+                [
+                    sym("lim"),
+                    sym("i64"),
+                    [
+                        sym("select"),
+                        [sym("<"), sym("xa-s-len-a"), sym("xa-s-len-b")],
+                        sym("xa-s-len-a"),
+                        sym("xa-s-len-b")
+                    ]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("or"), [sym("=="), sym("lim"), 0], [sym("=="), sym("xa-s-base-a"), sym("xa-s-base-b")]],
+                [sym("ret"), sym("tie")]
+            ],
+            cons(
+                sym("let"),
+                cons(
+                    [
+                        [sym("pa"), sym("ptr"), [sym("i64->ptr"), sym("xa-s-base-a")]],
+                        [sym("pb"), sym("ptr"), [sym("i64->ptr"), sym("xa-s-base-b")]]
+                    ],
+                    (
+                        cons(
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">="), sym("lim"), 32],
+                                    [
+                                        sym("!="),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                        0
+                                    ]
+                                ],
+                                [sym("tailcall"), "rt_w1x_cmp_bytes_avx", sym("pa"), sym("pb"), sym("lim"), sym("tie")]
+                            ],
+                            body
+                        )
+                        if al_truthy(with_avx)
+                        else body
+                    )
+                )
+            )
+        ]
+    ]
+
+# Unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+# Uses AVX2/SSE2 on x86-64, NEON 16B on AArch64, and the typed Alien-S 8B word loop on portable targets.
 def xa_air_rt_w1d_cmp_bytes_routine():
+    return xa_air_rt_w1d_with_arch_arms(xa_air_rt_w1d_cmp_bytes_portable(), xa_air_rt_w1d_cmp_bytes_simd(True), xa_air_rt_w1d_cmp_bytes_simd(None))
+
+# Typed Alien-S portable body of `rt_w1d_cmp_bytes` (zero SIMD ops, --wasm-no-simd safe).
+# local
+def xa_air_rt_w1d_cmp_bytes_portable():
     return xa_air_rt_s_expand(
         [
             sym("def"),
@@ -128,11 +296,9 @@ def xa_air_rt_w1d_cmp_bytes_routine():
     )
 
 # Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-# Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
-# shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
-# On x86-64 it tail-calls the 16-byte SSE2 compare rt_w1x_eq_bytes (same result, same read range).
+# On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
 def xa_air_rt_w1d_eq_bytes_raw_routine():
-    return xa_air_rt_w1d_with_x64_arm(xa_air_rt_w1d_eq_bytes_raw_portable(), [
+    return xa_air_rt_w1d_with_arch_arms(xa_air_rt_w1d_eq_bytes_raw_portable(), [
         [
             sym("tailcall"),
             "rt_w1x_eq_bytes",
@@ -141,19 +307,25 @@ def xa_air_rt_w1d_eq_bytes_raw_routine():
             sym("xa-s-base-b"),
             sym("xa-s-len-b")
         ]
-    ])
+    ], None)
 
 # Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
-# `(impl ...)` whose x86-64 arm is `x86-stmts`.
-def xa_air_rt_w1d_with_x64_arm(rform, x86_stmts):
+# `(impl ...)` with `x86-64` and optional `aarch64` arms.
+def xa_air_rt_w1d_with_arch_arms(rform, x86_stmts, a64_stmts):
+    rest = tail(tail(tail(tail(tail(tail(rform))))))
     return append(
         [nth(0, rform), nth(1, rform), nth(2, rform), nth(3, rform), nth(4, rform), nth(5, rform)],
         [
-            [
-                sym("impl"),
-                cons(sym("x86-64"), x86_stmts),
-                cons(sym("portable"), tail(tail(tail(tail(tail(tail(rform)))))))
-            ]
+            (
+                [
+                    sym("impl"),
+                    cons(sym("x86-64"), x86_stmts),
+                    cons(sym("aarch64"), a64_stmts),
+                    cons(sym("portable"), rest)
+                ]
+                if al_truthy(a64_stmts)
+                else [sym("impl"), cons(sym("x86-64"), x86_stmts), cons(sym("portable"), rest)]
+            )
         ]
     )
 
