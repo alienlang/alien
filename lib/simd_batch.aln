@@ -1,0 +1,1263 @@
+;;; lib/simd_batch.aln -- Pure-OSS SWAR/SIMD batch kernels (Bloom64 bitset, saturating u32 sketch, unaligned hash & ASCII scan)
+;;; Usage:
+;;;   (import simd_batch :as sb)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero FFI. Combines Alien's native SIMD builtins
+;;; (`bytes-ascii-downcase`, `bytes-ascii-upcase`, `bytes-find-byte-in`,
+;;; `bytes-crc32c`, `bytes-xxh64`, `i64-popcnt`) with 4x-ILP unrolled 64-bit packed bitsets,
+;;; biased-i32 branchless saturating u32 counters (exact [0, 2^32-1] with zero wraparound),
+;;; and inline unaligned u16/u32/u64 hash and SWAR byte-scan loops.
+
+(module simd_batch
+  (export Bloom64 bloom64-words bloom64-nbits bloom64-k bloom64-seed
+          bloom64-new bloom64-from-words bloom64-add-batch bloom64-add-batch-raw! bloom64-contains?
+          bloom64-contains-batch bloom64-count-batch bloom64-union bloom64-intersect
+          bloom64-union! bloom64-intersect! bloom64-popcount
+          bitset-u8-set-batch! bitset-u8-probe-batch bitset-u8-union! bitset-u8-and! bitset-u8-popcount
+          SatCms32 satcms32-cells satcms32-width satcms32-depth satcms32-seed
+          sat-u32-encode sat-u32-decode sat-u32-add-batch! sat-u32-min-batch! sat-u32-add-scalar-batch!
+          sat-cms-new sat-cms-from-cells sat-cms-add-batch sat-cms-add-batch-raw! sat-cms-query sat-cms-query-batch
+          sat-cms-sum-batch sat-cms-merge
+          ascii-downcase ascii-upcase ascii-ieq? ascii-count-byte ascii-all-printable?
+          hsieh-hash32 murmur3-hash32 murmur3-fmix64-batch! crc32c-batch! xxh64-batch!
+          CivilDateBatch make-civildatebatch civildatebatch-years civildatebatch-months civildatebatch-days
+          days-to-packed-batch packed-to-days-batch days-to-ymd-batch ymd-to-days-batch
+          days-to-packed-batch-into! ymd-to-days-batch-into!)
+
+  (import result :as res)
+
+  ;; Narrow a masked small u64 value (< 2^60) to i64 with zero runtime overhead under --strict-types.
+  (defmacro u64->fx (x)
+    `(let ((__u ,x)) (if (fixnump __u) __u 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Packed 64-Bit-Word Bloom Filter (Bloom64) & u8-vec Bitset Batch Kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compact 64-bit-word Bloom filter storing 64 bits per i64-vec lane (zero pack/unpack overhead).
+  ;; nbits is in [64, 268435456] (multiple of 64); k is in [1, 32].
+  (struct Bloom64 (words i64-vec) (nbits i64) (k i64) (seed i64))
+
+  ;; MurmurHash3 64-bit finalizer (fmix64) on untagged u64 key XOR seed.
+  (defmacro fmix64-u64 (k seed)
+    `(let* ((__h0 (u64-xor ,k ,seed))
+            (__h1 (u64* (u64-xor __h0 (u64-shr __h0 33)) 18397679294719823053))
+            (__h2 (u64* (u64-xor __h1 (u64-shr __h1 33)) 14181476777654086739)))
+       (u64-xor __h2 (u64-shr __h2 33))))
+
+  ;; Barrett reciprocal floor((2^64 - 1) / m) for arbitrary modulus m in [64, 2^28] (always < 2^58, fits in i64 fixnum).
+  (def- bloom-recip ((m i64)) -> i64
+    (u64->fx (u64-div (u64-not (u64 0)) (u64 m))))
+
+  ;; Exact unsigned modulo x % m for 32-bit x and m >= 64 via Barrett reciprocal (1 mulhi + branchless cmov).
+  (defmacro mod-barrett-u64 (x um recip)
+    `(let* ((__x ,x)
+            (__q (u64-mulhi __x ,recip))
+            (__r (u64- __x (u64* __q ,um))))
+       (if (u64>= __r ,um) (u64- __r ,um) __r)))
+
+  ;; Branchless modular step (p + st) % m for p, st in [0, m).
+  (defmacro step-mod-u64 (p st um)
+    `(let ((__s (u64+ ,p ,st)))
+       (if (u64>= __s ,um) (u64- __s ,um) __s)))
+
+  ;; Set one bit at bit index pos (untagged u64) inside packed 64-bit-word !i64-vec b.
+  (defmacro b64-set1! (b pos wmask)
+    `(let* ((__p ,pos)
+            (__m (u64-shl (u64 1) __p))
+            (__w (fxand (u64->fx (u64-and (u64-shr __p 6) 4194303)) ,wmask))
+            (__old (u64 (i64-vec-ref ,b __w))))
+       (i64-vec-set ,b __w (u64->i64 (u64-or __m __old)))))
+
+  ;; Read bit (0 or 1 in LSB of u64) at bit index pos inside packed 64-bit-word i64-vec b.
+  (defmacro b64-bit (b pos wmask)
+    `(let* ((__p ,pos)
+            (__w (fxand (u64->fx (u64-and (u64-shr __p 6) 4194303)) ,wmask)))
+       (u64-shr (u64 (i64-vec-ref ,b __w)) __p)))
+
+  ;; Set 7 probes for power-of-two nbits (mask = nbits - 1, wmask = nwords - 1): 1 AND per probe, zero mulhi.
+  (defmacro b64-set7-pow2! (b h bmask wmask)
+    `(let* ((__h ,h)
+            (__p0 (u64-and __h ,bmask))
+            (__st (u64-or (u64-shr __h 32) 1))
+            ((,b !i64-vec) (b64-set1! ,b __p0 ,wmask))
+            (__p1 (u64-and (u64+ __p0 __st) ,bmask))
+            ((,b !i64-vec) (b64-set1! ,b __p1 ,wmask))
+            (__p2 (u64-and (u64+ __p1 __st) ,bmask))
+            ((,b !i64-vec) (b64-set1! ,b __p2 ,wmask))
+            (__p3 (u64-and (u64+ __p2 __st) ,bmask))
+            ((,b !i64-vec) (b64-set1! ,b __p3 ,wmask))
+            (__p4 (u64-and (u64+ __p3 __st) ,bmask))
+            ((,b !i64-vec) (b64-set1! ,b __p4 ,wmask))
+            (__p5 (u64-and (u64+ __p4 __st) ,bmask))
+            ((,b !i64-vec) (b64-set1! ,b __p5 ,wmask))
+            (__p6 (u64-and (u64+ __p5 __st) ,bmask)))
+       (b64-set1! ,b __p6 ,wmask)))
+
+  ;; 4-then-3 branchless 7-probe query for power-of-two nbits (returns 1 on hit, 0 on miss).
+  (defmacro b64-qry7-pow2 (b h bmask wmask)
+    `(let* ((__h ,h)
+            (__p0 (u64-and __h ,bmask))
+            (__st (u64-or (u64-shr __h 32) 1))
+            (__m0 (b64-bit ,b __p0 ,wmask))
+            (__p1 (u64-and (u64+ __p0 __st) ,bmask))
+            (__m1 (u64-and __m0 (b64-bit ,b __p1 ,wmask)))
+            (__p2 (u64-and (u64+ __p1 __st) ,bmask))
+            (__m2 (u64-and __m1 (b64-bit ,b __p2 ,wmask)))
+            (__p3 (u64-and (u64+ __p2 __st) ,bmask))
+            (__ok (u64-and (u64-and __m2 (b64-bit ,b __p3 ,wmask)) 1)))
+       (if (u64= __ok 0)
+         0
+         (let* ((__p4 (u64-and (u64+ __p3 __st) ,bmask))
+                (__m4 (b64-bit ,b __p4 ,wmask))
+                (__p5 (u64-and (u64+ __p4 __st) ,bmask))
+                (__m5 (u64-and __m4 (b64-bit ,b __p5 ,wmask)))
+                (__p6 (u64-and (u64+ __p5 __st) ,bmask)))
+           (u64->fx (u64-and (u64-and __m5 (b64-bit ,b __p6 ,wmask)) 1))))))
+
+  ;; Set 7 probes for arbitrary nbits m (multiple of 64) using Barrett reciprocal.
+  (defmacro b64-set7-mod! (b h um recip)
+    `(let* ((__h ,h)
+            (__p0 (mod-barrett-u64 (u64-and __h 4294967295) ,um ,recip))
+            (__st (mod-barrett-u64 (u64-or (u64-shr __h 32) 1) ,um ,recip))
+            ((,b !i64-vec) (b64-set1! ,b __p0 4194303))
+            (__p1 (step-mod-u64 __p0 __st ,um))
+            ((,b !i64-vec) (b64-set1! ,b __p1 4194303))
+            (__p2 (step-mod-u64 __p1 __st ,um))
+            ((,b !i64-vec) (b64-set1! ,b __p2 4194303))
+            (__p3 (step-mod-u64 __p2 __st ,um))
+            ((,b !i64-vec) (b64-set1! ,b __p3 4194303))
+            (__p4 (step-mod-u64 __p3 __st ,um))
+            ((,b !i64-vec) (b64-set1! ,b __p4 4194303))
+            (__p5 (step-mod-u64 __p4 __st ,um))
+            ((,b !i64-vec) (b64-set1! ,b __p5 4194303))
+            (__p6 (step-mod-u64 __p5 __st ,um)))
+       (b64-set1! ,b __p6 4194303)))
+
+  ;; 4-then-3 branchless 7-probe query for arbitrary nbits m using Barrett reciprocal.
+  (defmacro b64-qry7-mod (b h um recip)
+    `(let* ((__h ,h)
+            (__p0 (mod-barrett-u64 (u64-and __h 4294967295) ,um ,recip))
+            (__st (mod-barrett-u64 (u64-or (u64-shr __h 32) 1) ,um ,recip))
+            (__m0 (b64-bit ,b __p0 4194303))
+            (__p1 (step-mod-u64 __p0 __st ,um))
+            (__m1 (u64-and __m0 (b64-bit ,b __p1 4194303)))
+            (__p2 (step-mod-u64 __p1 __st ,um))
+            (__m2 (u64-and __m1 (b64-bit ,b __p2 4194303)))
+            (__p3 (step-mod-u64 __p2 __st ,um))
+            (__ok (u64-and (u64-and __m2 (b64-bit ,b __p3 4194303)) 1)))
+       (if (u64= __ok 0)
+         0
+         (let* ((__p4 (step-mod-u64 __p3 __st ,um))
+                (__m4 (b64-bit ,b __p4 4194303))
+                (__p5 (step-mod-u64 __p4 __st ,um))
+                (__m5 (u64-and __m4 (b64-bit ,b __p5 4194303)))
+                (__p6 (step-mod-u64 __p5 __st ,um)))
+           (u64->fx (u64-and (u64-and __m5 (b64-bit ,b __p6 4194303)) 1))))))
+
+  ;; 2x-ILP power-of-two k=7 Bloom64 batch insert (low register pressure, zero hash spills).
+  (def- b64-add7-pow2-loop ((b !i64-vec) (keys i64-vec) (i i64) (n i64) (nbits i64) (seed i64)) -> !i64-vec
+    (let ((bmask (u64 (fx- nbits 1))) (wmask (fx- (fxshr nbits 6) 1)) (us (u64 seed)))
+      (cond
+        ((fx<= (fx+ i 2) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                ((b !i64-vec) (b64-set7-pow2! b h0 bmask wmask))
+                ((b !i64-vec) (b64-set7-pow2! b h1 bmask wmask)))
+           (b64-add7-pow2-loop b keys (fx+ i 2) n nbits seed)))
+        ((fx>= i n) b)
+        (t (b64-add7-pow2-loop (b64-set7-pow2! b (fmix64-u64 (u64 (i64-vec-ref keys i)) us) bmask wmask)
+                               keys (fx+ i 1) n nbits seed)))))
+
+  ;; 4x-ILP general-modulus k=7 Bloom64 batch insert.
+  (def- b64-add7-mod-loop ((b !i64-vec) (keys i64-vec) (i i64) (n i64) (nbits i64) (seed i64) (rfx i64)) -> !i64-vec
+    (let ((um (u64 nbits)) (us (u64 seed)) (recip (u64 rfx)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                ((b !i64-vec) (b64-set7-mod! b h0 um recip))
+                ((b !i64-vec) (b64-set7-mod! b h1 um recip))
+                ((b !i64-vec) (b64-set7-mod! b h2 um recip))
+                ((b !i64-vec) (b64-set7-mod! b h3 um recip)))
+           (b64-add7-mod-loop b keys (fx+ i 4) n nbits seed rfx)))
+        ((fx>= i n) b)
+        (t (b64-add7-mod-loop (b64-set7-mod! b (fmix64-u64 (u64 (i64-vec-ref keys i)) us) um recip)
+                              keys (fx+ i 1) n nbits seed rfx)))))
+
+  ;; Set arbitrary k probes for one hash h in !i64-vec b.
+  (def- b64-set-k-mod ((b !i64-vec) (p i64) (st i64) (m i64) (rem i64)) -> !i64-vec
+    (if (fx<= rem 0) b
+      (let* ((up (u64 p))
+             (np (u64->fx (u64-and (step-mod-u64 up (u64 st) (u64 m)) 268435455))))
+        (b64-set-k-mod (b64-set1! b up 4194303) np st m (fx- rem 1)))))
+
+  ;; Arbitrary-k Bloom64 batch insert loop.
+  (def- b64-add-gen-loop ((b !i64-vec) (keys i64-vec) (i i64) (n i64) (nbits i64) (k i64) (seed i64) (rfx i64)) -> !i64-vec
+    (if (fx>= i n) b
+      (let* ((um (u64 nbits)) (recip (u64 rfx))
+             (h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
+             (p0 (u64->fx (u64-and (mod-barrett-u64 (u64-and h 4294967295) um recip) 268435455)))
+             (st (u64->fx (u64-and (mod-barrett-u64 (u64-or (u64-shr h 32) 1) um recip) 268435455))))
+        (b64-add-gen-loop (b64-set-k-mod b p0 st nbits k) keys (fx+ i 1) n nbits k seed rfx))))
+
+  ;; Probe arbitrary k bits for one hash h in i64-vec b (returns 1 on hit, 0 on miss).
+  (def- b64-qry-k-mod ((b i64-vec) (p i64) (st i64) (m i64) (rem i64)) -> i64
+    (cond
+      ((fx<= rem 0) 1)
+      ((u64= (u64-and (b64-bit b (u64 p) 4194303) 1) 0) 0)
+      (t (b64-qry-k-mod b (u64->fx (u64-and (step-mod-u64 (u64 p) (u64 st) (u64 m)) 268435455)) st m (fx- rem 1)))))
+
+  ;; True iff x is a power of two >= 64.
+  (def- pow2-ge64? ((x i64)) -> bool
+    (and (fx>= x 64) (fx= (fxand x (fx- x 1)) 0)))
+
+  ;; Construct a fresh empty Bloom64 filter with nbits rounded up to a multiple of 64 (in [64, 268435456]).
+  (def bloom64-new ((nbits i64) (k i64) (seed i64)) -> (res/Result Bloom64 str)
+    (cond
+      ((or (fx< nbits 64) (fx> nbits 268435456)) (res/Err "simd_batch: bloom64 nbits out of range [64, 268435456]"))
+      ((or (fx< k 1) (fx> k 32)) (res/Err "simd_batch: bloom64 k out of range [1, 32]"))
+      (t (let* ((m (fxand (fx+ nbits 63) -64))
+                (nw (fxshr m 6)))
+           (res/Ok (make-bloom64 (i64-vec-make nw 0) m k seed))))))
+
+  ;; Checked constructor wrapping existing 64-bit-word storage into a validated Bloom64 filter.
+  (def bloom64-from-words ((words i64-vec) (nbits i64) (k i64) (seed i64)) -> (res/Result Bloom64 str)
+    (cond
+      ((or (fx< nbits 64) (fx> nbits 268435456) (not (fx= (fxand nbits 63) 0)))
+       (res/Err "simd_batch: bloom64 nbits must be a multiple of 64 in [64, 268435456]"))
+      ((not (fx= (i64-vec-len words) (fxshr nbits 6)))
+       (res/Err "simd_batch: bloom64 words length does not match nbits / 64"))
+      ((or (fx< k 1) (fx> k 32))
+       (res/Err "simd_batch: bloom64 k out of range [1, 32]"))
+      (t (res/Ok (make-bloom64 words nbits k seed)))))
+
+  ;; Merge two compatible Bloom64 filters by bitwise OR.
+  (def bloom64-union ((a Bloom64) (b Bloom64)) -> (res/Result Bloom64 str)
+    (let ((m (bloom64-nbits a)) (k (bloom64-k a)) (s (bloom64-seed a)))
+      (if (or (not (fx= m (bloom64-nbits b))) (not (fx= k (bloom64-k b))) (not (fx= s (bloom64-seed b))))
+        (res/Err "simd_batch: bloom64-union incompatible parameters")
+        (let ((wa (bloom64-words a)) (wb (bloom64-words b)))
+          (res/Ok (make-bloom64 (b64-or-loop (i64-vec-make (i64-vec-len wa) 0) wa wb 0 (i64-vec-len wa)) m k s))))))
+
+  ;; Intersect two compatible Bloom64 filters by bitwise AND.
+  (def bloom64-intersect ((a Bloom64) (b Bloom64)) -> (res/Result Bloom64 str)
+    (let ((m (bloom64-nbits a)) (k (bloom64-k a)) (s (bloom64-seed a)))
+      (if (or (not (fx= m (bloom64-nbits b))) (not (fx= k (bloom64-k b))) (not (fx= s (bloom64-seed b))))
+        (res/Err "simd_batch: bloom64-intersect incompatible parameters")
+        (let ((wa (bloom64-words a)) (wb (bloom64-words b)))
+          (res/Ok (make-bloom64 (b64-and-loop (i64-vec-make (i64-vec-len wa) 0) wa wb 0 (i64-vec-len wa)) m k s))))))
+
+  ;; Zero-allocation FBIP batch insert of i64-vec keys directly into an owned 64-bit-word !i64-vec bitset.
+  (def bloom64-add-batch-raw! ((words !i64-vec) (keys i64-vec) (nbits i64) (k i64) (seed i64)) -> !i64-vec
+    (let ((nw (i64-vec-len words)))
+      (cond
+        ((or (fx< nbits 64) (fx> nbits 268435456) (not (fx= (fxand nbits 63) 0)) (not (fx= nw (fxshr nbits 6))))
+         (error "simd_batch: bloom64-add-batch-raw! invalid nbits/words length"))
+        ((or (fx< k 1) (fx> k 32))
+         (error "simd_batch: bloom64-add-batch-raw! k out of range [1, 32]"))
+        ((and (fx= k 7) (pow2-ge64? nbits))
+         (b64-add7-pow2-loop words keys 0 (i64-vec-len keys) nbits seed))
+        ((fx= k 7)
+         (b64-add7-mod-loop words keys 0 (i64-vec-len keys) nbits seed (bloom-recip nbits)))
+        (t (b64-add-gen-loop words keys 0 (i64-vec-len keys) nbits k seed (bloom-recip nbits))))))
+
+  ;; Copy words into a fresh owned !i64-vec (4x unrolled) for functional Bloom64 updates.
+  (def- copy-i64v-loop ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i64-vec) (i64-vec-set dst i (i64-vec-ref src i)))
+              ((d2 !i64-vec) (i64-vec-set d1 (fx+ i 1) (i64-vec-ref src (fx+ i 1))))
+              ((d3 !i64-vec) (i64-vec-set d2 (fx+ i 2) (i64-vec-ref src (fx+ i 2)))))
+         (copy-i64v-loop src (i64-vec-set d3 (fx+ i 3) (i64-vec-ref src (fx+ i 3))) (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (copy-i64v-loop src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n))))
+
+  ;; Functional batch insert returning an updated Bloom64 filter.
+  (def bloom64-add-batch ((bf Bloom64) (keys i64-vec)) -> Bloom64
+    (let* ((w (bloom64-words bf)) (nw (i64-vec-len w))
+           (nbits (bloom64-nbits bf)) (k (bloom64-k bf)) (seed (bloom64-seed bf))
+           ((dst !i64-vec) (copy-i64v-loop w (i64-vec-make nw 0) 0 nw)))
+      (make-bloom64 (bloom64-add-batch-raw! dst keys nbits k seed) nbits k seed)))
+
+  ;; Single-key membership query against Bloom64 (accepts any signed 64-bit int in [-2^63, 2^63-1], matching i64-vec).
+  (def bloom64-contains? ((bf Bloom64) (key int)) -> bool
+    (if (or (< key -9223372036854775808) (> key 9223372036854775807))
+      (error "simd_batch: bloom64-contains? key out of signed 64-bit range")
+      (let* ((b (bloom64-words bf)) (nbits (bloom64-nbits bf)) (k (bloom64-k bf))
+             (h (fmix64-u64 (u64 key) (u64 (bloom64-seed bf)))))
+        (cond
+          ((and (fx= k 7) (pow2-ge64? nbits))
+           (fx= (b64-qry7-pow2 b h (u64 (fx- nbits 1)) (fx- (fxshr nbits 6) 1)) 1))
+          ((fx= k 7)
+           (fx= (b64-qry7-mod b h (u64 nbits) (u64 (bloom-recip nbits))) 1))
+          (t (let* ((um (u64 nbits)) (rc (u64 (bloom-recip nbits)))
+                    (p0 (u64->fx (u64-and (mod-barrett-u64 (u64-and h 4294967295) um rc) 268435455)))
+                    (st (u64->fx (u64-and (mod-barrett-u64 (u64-or (u64-shr h 32) 1) um rc) 268435455))))
+               (fx= (b64-qry-k-mod b p0 st nbits k) 1)))))))
+
+  ;; 4x-ILP power-of-two k=7 Bloom64 hit counter.
+  (def- b64-cnt7-pow2 ((b i64-vec) (keys i64-vec) (i i64) (n i64) (nbits i64) (seed i64) (acc i64)) -> i64
+    (let ((bmask (u64 (fx- nbits 1))) (wmask (fx- (fxshr nbits 6) 1)) (us (u64 seed)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                (s (fx+ (fx+ (b64-qry7-pow2 b h0 bmask wmask) (b64-qry7-pow2 b h1 bmask wmask))
+                        (fx+ (b64-qry7-pow2 b h2 bmask wmask) (b64-qry7-pow2 b h3 bmask wmask)))))
+           (b64-cnt7-pow2 b keys (fx+ i 4) n nbits seed (fx+ acc s))))
+        ((fx>= i n) acc)
+        (t (b64-cnt7-pow2 b keys (fx+ i 1) n nbits seed
+                          (fx+ acc (b64-qry7-pow2 b (fmix64-u64 (u64 (i64-vec-ref keys i)) us) bmask wmask)))))))
+
+  ;; 4x-ILP general-modulus k=7 Bloom64 hit counter.
+  (def- b64-cnt7-mod ((b i64-vec) (keys i64-vec) (i i64) (n i64) (nbits i64) (seed i64) (rfx i64) (acc i64)) -> i64
+    (let ((um (u64 nbits)) (us (u64 seed)) (recip (u64 rfx)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                (s (fx+ (fx+ (b64-qry7-mod b h0 um recip) (b64-qry7-mod b h1 um recip))
+                        (fx+ (b64-qry7-mod b h2 um recip) (b64-qry7-mod b h3 um recip)))))
+           (b64-cnt7-mod b keys (fx+ i 4) n nbits seed rfx (fx+ acc s))))
+        ((fx>= i n) acc)
+        (t (b64-cnt7-mod b keys (fx+ i 1) n nbits seed rfx
+                         (fx+ acc (b64-qry7-mod b (fmix64-u64 (u64 (i64-vec-ref keys i)) us) um recip)))))))
+
+  ;; Arbitrary-k Bloom64 hit counter.
+  (def- b64-cnt-gen ((b i64-vec) (keys i64-vec) (i i64) (n i64) (nbits i64) (k i64) (seed i64) (rfx i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((um (u64 nbits)) (recip (u64 rfx))
+             (h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
+             (p0 (u64->fx (u64-and (mod-barrett-u64 (u64-and h 4294967295) um recip) 268435455)))
+             (st (u64->fx (u64-and (mod-barrett-u64 (u64-or (u64-shr h 32) 1) um recip) 268435455))))
+        (b64-cnt-gen b keys (fx+ i 1) n nbits k seed rfx (fx+ acc (b64-qry-k-mod b p0 st nbits k))))))
+
+  ;; Count how many keys in i64-vec match Bloom64 (zero allocation, 4x-ILP branchless multi-probe).
+  (def bloom64-count-batch ((bf Bloom64) (keys i64-vec)) -> i64
+    (let ((b (bloom64-words bf)) (nbits (bloom64-nbits bf)) (k (bloom64-k bf))
+          (seed (bloom64-seed bf)) (n (i64-vec-len keys)))
+      (cond
+        ((and (fx= k 7) (pow2-ge64? nbits)) (b64-cnt7-pow2 b keys 0 n nbits seed 0))
+        ((fx= k 7) (b64-cnt7-mod b keys 0 n nbits seed (bloom-recip nbits) 0))
+        (t (b64-cnt-gen b keys 0 n nbits k seed (bloom-recip nbits) 0)))))
+
+  ;; Batch membership probe writing 0/1 byte results into !u8-vec out (4x-ILP for k=7 power-of-two).
+  (def- b64-probe7-pow2 ((b i64-vec) (keys i64-vec) (out !u8-vec) (i i64) (n i64) (nbits i64) (seed i64)) -> !u8-vec
+    (let ((bmask (u64 (fx- nbits 1))) (wmask (fx- (fxshr nbits 6) 1)) (us (u64 seed)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                (w (fxor (fxor (b64-qry7-pow2 b h0 bmask wmask) (fxshl (b64-qry7-pow2 b h1 bmask wmask) 8))
+                         (fxor (fxshl (b64-qry7-pow2 b h2 bmask wmask) 16) (fxshl (b64-qry7-pow2 b h3 bmask wmask) 24)))))
+           (b64-probe7-pow2 b keys (u8-vec-set-u32 out i w) (fx+ i 4) n nbits seed)))
+        ((fx>= i n) out)
+        (t (b64-probe7-pow2 b keys (u8-vec-set out i (b64-qry7-pow2 b (fmix64-u64 (u64 (i64-vec-ref keys i)) us) bmask wmask))
+                            (fx+ i 1) n nbits seed)))))
+
+  (def- b64-probe-gen ((b i64-vec) (keys i64-vec) (out !u8-vec) (i i64) (n i64) (nbits i64) (k i64) (seed i64) (rfx i64)) -> !u8-vec
+    (if (fx>= i n) out
+      (let* ((um (u64 nbits)) (recip (u64 rfx))
+             (h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
+             (hit (if (fx= k 7)
+                    (b64-qry7-mod b h um recip)
+                    (b64-qry-k-mod b (u64->fx (u64-and (mod-barrett-u64 (u64-and h 4294967295) um recip) 268435455))
+                                   (u64->fx (u64-and (mod-barrett-u64 (u64-or (u64-shr h 32) 1) um recip) 268435455)) nbits k))))
+        (b64-probe-gen b keys (u8-vec-set out i hit) (fx+ i 1) n nbits k seed rfx))))
+
+  ;; Probe a batch of keys against Bloom64, returning a u8-vec of 0/1 membership bytes.
+  (def bloom64-contains-batch ((bf Bloom64) (keys i64-vec)) -> u8-vec
+    (let ((b (bloom64-words bf)) (nbits (bloom64-nbits bf)) (k (bloom64-k bf))
+          (seed (bloom64-seed bf)) (n (i64-vec-len keys)))
+      (if (and (fx= k 7) (pow2-ge64? nbits))
+        (b64-probe7-pow2 b keys (u8-vec-make n 0) 0 n nbits seed)
+        (b64-probe-gen b keys (u8-vec-make n 0) 0 n nbits k seed (bloom-recip nbits)))))
+
+  ;; 4x-unrolled bitwise OR of two 64-bit-word bitsets into dst.
+  (def- b64-or-loop ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i64-vec) (i64-vec-set dst i (u64->i64 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))))
+              ((d2 !i64-vec) (i64-vec-set d1 (fx+ i 1) (u64->i64 (u64-or (u64 (i64-vec-ref a (fx+ i 1))) (u64 (i64-vec-ref b (fx+ i 1)))))))
+              ((d3 !i64-vec) (i64-vec-set d2 (fx+ i 2) (u64->i64 (u64-or (u64 (i64-vec-ref a (fx+ i 2))) (u64 (i64-vec-ref b (fx+ i 2))))))))
+         (b64-or-loop (i64-vec-set d3 (fx+ i 3) (u64->i64 (u64-or (u64 (i64-vec-ref a (fx+ i 3))) (u64 (i64-vec-ref b (fx+ i 3))))))
+                      a b (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (b64-or-loop (i64-vec-set dst i (u64->i64 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))) a b (fx+ i 1) n))))
+
+  ;; In-place bitwise OR of equal-length 64-bit-word bitsets a and b into dst.
+  (def bloom64-union! ((dst !i64-vec) (a i64-vec) (b i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len a)))
+      (if (or (not (fx= (i64-vec-len b) n)) (not (fx= (i64-vec-len dst) n)))
+        (error "simd_batch: bloom64-union! length mismatch")
+        (b64-or-loop dst a b 0 n))))
+
+  ;; 4x-unrolled bitwise AND of two 64-bit-word bitsets into dst.
+  (def- b64-and-loop ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i64-vec) (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))))
+              ((d2 !i64-vec) (i64-vec-set d1 (fx+ i 1) (u64->i64 (u64-and (u64 (i64-vec-ref a (fx+ i 1))) (u64 (i64-vec-ref b (fx+ i 1)))))))
+              ((d3 !i64-vec) (i64-vec-set d2 (fx+ i 2) (u64->i64 (u64-and (u64 (i64-vec-ref a (fx+ i 2))) (u64 (i64-vec-ref b (fx+ i 2))))))))
+         (b64-and-loop (i64-vec-set d3 (fx+ i 3) (u64->i64 (u64-and (u64 (i64-vec-ref a (fx+ i 3))) (u64 (i64-vec-ref b (fx+ i 3))))))
+                       a b (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (b64-and-loop (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))) a b (fx+ i 1) n))))
+
+  ;; In-place bitwise AND of equal-length 64-bit-word bitsets a and b into dst.
+  (def bloom64-intersect! ((dst !i64-vec) (a i64-vec) (b i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len a)))
+      (if (or (not (fx= (i64-vec-len b) n)) (not (fx= (i64-vec-len dst) n)))
+        (error "simd_batch: bloom64-intersect! length mismatch")
+        (b64-and-loop dst a b 0 n))))
+
+  ;; 4x-unrolled total set-bit count across a 64-bit-word i64-vec bitset via hardware i64-popcnt.
+  (def- b64-pop-loop ((w i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((s (fx+ (fx+ (i64-popcnt (i64-vec-ref w i)) (i64-popcnt (i64-vec-ref w (fx+ i 1))))
+                     (fx+ (i64-popcnt (i64-vec-ref w (fx+ i 2))) (i64-popcnt (i64-vec-ref w (fx+ i 3)))))))
+         (b64-pop-loop w (fx+ i 4) n (fx+ acc s))))
+      ((fx>= i n) acc)
+      (t (b64-pop-loop w (fx+ i 1) n (fx+ acc (i64-popcnt (i64-vec-ref w i)))))))
+
+  ;; Exact population count (number of set bits) in a Bloom64 filter.
+  (def bloom64-popcount ((bf Bloom64)) -> i64
+    (let ((w (bloom64-words bf)))
+      (b64-pop-loop w 0 (i64-vec-len w) 0)))
+
+  ;; --- Packed u8-vec Bitset Batch Helpers ---
+
+  ;; Set a batch of bit indices from i32-vec idxs inside byte-packed !u8-vec bits (out-of-range indices rejected).
+  (def- bu8-set-loop ((bits !u8-vec) (idxs i32-vec) (i i64) (n i64) (nbits i64)) -> !u8-vec
+    (if (fx>= i n) bits
+      (let ((p (i32-vec-ref idxs i)))
+        (if (or (fx< p 0) (fx>= p nbits))
+          (error "simd_batch: bitset-u8-set-batch! bit index out of range")
+          (let* ((bi (fxshr p 3))
+                 (nv (fxor (u8-vec-ref bits bi) (fxshl 1 (fxand p 7)))))
+            (bu8-set-loop (u8-vec-set bits bi nv) idxs (fx+ i 1) n nbits))))))
+
+  (def bitset-u8-set-batch! ((bits !u8-vec) (idxs i32-vec)) -> !u8-vec
+    (let ((nbits (fxshl (u8-vec-len bits) 3)))
+      (bu8-set-loop bits idxs 0 (i32-vec-len idxs) nbits)))
+
+  ;; Probe a batch of bit indices from i32-vec idxs against byte-packed u8-vec bits, returning 0/1 u8-vec.
+  (def- bu8-probe-loop ((bits u8-vec) (idxs i32-vec) (out !u8-vec) (i i64) (n i64) (nbits i64)) -> !u8-vec
+    (if (fx>= i n) out
+      (let ((p (i32-vec-ref idxs i)))
+        (if (or (fx< p 0) (fx>= p nbits))
+          (error "simd_batch: bitset-u8-probe-batch bit index out of range")
+          (let ((hit (fxand (fxshr (u8-vec-ref bits (fxshr p 3)) (fxand p 7)) 1)))
+            (bu8-probe-loop bits idxs (u8-vec-set out i hit) (fx+ i 1) n nbits))))))
+
+  (def bitset-u8-probe-batch ((bits u8-vec) (idxs i32-vec)) -> u8-vec
+    (let ((n (i32-vec-len idxs)))
+      (bu8-probe-loop bits idxs (u8-vec-make n 0) 0 n (fxshl (u8-vec-len bits) 3))))
+
+  ;; Word-at-a-time (4-byte u32) bitwise OR of u8-vec bitsets into dst.
+  (def- bu8-or-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (bu8-or-loop (u8-vec-set-u32 dst i (fxor (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n))
+      ((fx>= i n) dst)
+      (t (bu8-or-loop (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n))))
+
+  (def bitset-u8-union! ((dst !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len a)))
+      (if (or (not (fx= (u8-vec-len b) n)) (not (fx= (u8-vec-len dst) n)))
+        (error "simd_batch: bitset-u8-union! length mismatch")
+        (bu8-or-loop dst a b 0 n))))
+
+  ;; Word-at-a-time (4-byte u32) bitwise AND of u8-vec bitsets into dst.
+  (def- bu8-and-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (bu8-and-loop (u8-vec-set-u32 dst i (fxand (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n))
+      ((fx>= i n) dst)
+      (t (bu8-and-loop (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n))))
+
+  (def bitset-u8-and! ((dst !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len a)))
+      (if (or (not (fx= (u8-vec-len b) n)) (not (fx= (u8-vec-len dst) n)))
+        (error "simd_batch: bitset-u8-and! length mismatch")
+        (bu8-and-loop dst a b 0 n))))
+
+  ;; 4-byte u32-word hardware popcount over a byte-packed u8-vec bitset.
+  (def- bu8-pop-loop ((bits u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (bu8-pop-loop bits (fx+ i 4) n (fx+ acc (i64-popcnt (u8-vec-u32-at bits i)))))
+      ((fx>= i n) acc)
+      (t (bu8-pop-loop bits (fx+ i 1) n (fx+ acc (i64-popcnt (u8-vec-ref bits i)))))))
+
+  (def bitset-u8-popcount ((bits u8-vec)) -> i64
+    (bu8-pop-loop bits 0 (u8-vec-len bits) 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Biased-i32 Saturating u32 Vector Ops & Counter-Sketch (SatCms32)
+  ;; ---------------------------------------------------------------------------
+  ;; Every unsigned u32 value c in [0, 4294967295] is stored in an i32-vec lane biased by
+  ;; -2147483648 (s = c - 2147483648 in [-2147483648, +2147483647]). Signed comparisons and
+  ;; saturating increments clamp at +2147483647 (unsigned 0xFFFFFFFF) with 1 branchless cmov
+  ;; and zero unsigned-wraparound risk.
+
+  ;; Encode an unsigned u32 value in [0, 4294967295] into its biased signed i32 representation (clamped).
+  (def sat-u32-encode ((c i64)) -> i64
+    (cond
+      ((fx<= c 0) -2147483648)
+      ((fx>= c 4294967295) 2147483647)
+      (t (fx- c 2147483648))))
+
+  ;; Decode a biased signed i32 lane back to its exact unsigned u32 value in [0, 4294967295].
+  (def sat-u32-decode ((s i64)) -> i64
+    (fx+ s 2147483648))
+
+  ;; Inline branchless saturating add of biased i32 lane s and nonnegative delta (0 <= delta <= 4294967295).
+  (defmacro sat-add-biased (s delta)
+    `(let ((__sum (fx+ ,s ,delta)))
+       (if (fx> __sum 2147483647) 2147483647 __sum)))
+
+  ;; Inline branchless saturating add of two biased i32 lanes a, b (unsigned sum clamped to 0xFFFFFFFF).
+  (defmacro sat-add2-biased (a b)
+    `(let ((__sum (fx+ ,a (fx+ ,b 2147483648))))
+       (if (fx> __sum 2147483647) 2147483647 __sum)))
+
+  ;; Inline branchless min of two biased i32 lanes (identical to unsigned u32 min).
+  (defmacro sat-min2-biased (a b)
+    `(let ((__a ,a) (__b ,b)) (if (fx< __b __a) __b __a)))
+
+  ;; 4x-unrolled elementwise saturating u32 addition over biased i32-vec lanes.
+  (def- sat-add-loop ((dst !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i32-vec) (i32-vec-set dst i (sat-add2-biased (i32-vec-ref a i) (i32-vec-ref b i))))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (sat-add2-biased (i32-vec-ref a (fx+ i 1)) (i32-vec-ref b (fx+ i 1)))))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (sat-add2-biased (i32-vec-ref a (fx+ i 2)) (i32-vec-ref b (fx+ i 2))))))
+         (sat-add-loop (i32-vec-set d3 (fx+ i 3) (sat-add2-biased (i32-vec-ref a (fx+ i 3)) (i32-vec-ref b (fx+ i 3))))
+                       a b (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (sat-add-loop (i32-vec-set dst i (sat-add2-biased (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n))))
+
+  (def sat-u32-add-batch! ((dst !i32-vec) (a i32-vec) (b i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len a)))
+      (if (or (not (fx= (i32-vec-len b) n)) (not (fx= (i32-vec-len dst) n)))
+        (error "simd_batch: sat-u32-add-batch! length mismatch")
+        (sat-add-loop dst a b 0 n))))
+
+  ;; 4x-unrolled elementwise unsigned u32 min over biased i32-vec lanes.
+  (def- sat-min-loop ((dst !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i32-vec) (i32-vec-set dst i (sat-min2-biased (i32-vec-ref a i) (i32-vec-ref b i))))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (sat-min2-biased (i32-vec-ref a (fx+ i 1)) (i32-vec-ref b (fx+ i 1)))))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (sat-min2-biased (i32-vec-ref a (fx+ i 2)) (i32-vec-ref b (fx+ i 2))))))
+         (sat-min-loop (i32-vec-set d3 (fx+ i 3) (sat-min2-biased (i32-vec-ref a (fx+ i 3)) (i32-vec-ref b (fx+ i 3))))
+                       a b (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (sat-min-loop (i32-vec-set dst i (sat-min2-biased (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n))))
+
+  (def sat-u32-min-batch! ((dst !i32-vec) (a i32-vec) (b i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len a)))
+      (if (or (not (fx= (i32-vec-len b) n)) (not (fx= (i32-vec-len dst) n)))
+        (error "simd_batch: sat-u32-min-batch! length mismatch")
+        (sat-min-loop dst a b 0 n))))
+
+  ;; 4x-unrolled saturating u32 scalar add over biased i32-vec lanes.
+  (def- sat-adds-loop ((dst !i32-vec) (src i32-vec) (delta i64) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i32-vec) (i32-vec-set dst i (sat-add-biased (i32-vec-ref src i) delta)))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (sat-add-biased (i32-vec-ref src (fx+ i 1)) delta)))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (sat-add-biased (i32-vec-ref src (fx+ i 2)) delta))))
+         (sat-adds-loop (i32-vec-set d3 (fx+ i 3) (sat-add-biased (i32-vec-ref src (fx+ i 3)) delta))
+                        src delta (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (sat-adds-loop (i32-vec-set dst i (sat-add-biased (i32-vec-ref src i) delta)) src delta (fx+ i 1) n))))
+
+  (def sat-u32-add-scalar-batch! ((dst !i32-vec) (src i32-vec) (delta i64)) -> !i32-vec
+    (let ((n (i32-vec-len src)))
+      (cond
+        ((not (fx= (i32-vec-len dst) n)) (error "simd_batch: sat-u32-add-scalar-batch! length mismatch"))
+        ((or (fx< delta 0) (fx> delta 4294967295)) (error "simd_batch: sat-u32-add-scalar-batch! delta out of u32 range"))
+        (t (sat-adds-loop dst src delta 0 n)))))
+
+  ;; Saturating u32 Count-Min Sketch (width * depth biased i32 lanes).
+  (struct SatCms32 (cells i32-vec) (width i64) (depth i64) (seed i64))
+
+  ;; Lemire fast-range column index in [0, w) from 32-bit mixed hash x.
+  (defmacro cms-col-u64 (x uw)
+    `(let* ((__x ,x)
+            (__a (u64-and (u64* (u64-xor __x (u64-shr __x 16)) -2048144789) 4294967295))
+            (__b (u64-and (u64* (u64-xor __a (u64-shr __a 13)) -1028477387) 4294967295)))
+       (u64->fx (u64-and (u64-shr (u64* ,uw (u64-xor __b (u64-shr __b 16))) 32) 1048575))))
+
+  ;; 3-row saturating u32 increment for one 64-bit hash h.
+  (defmacro cms-sat-add3! (v h w uw w2 weight)
+    `(let* ((__h ,h)
+            (__x0 (u64-and __h 4294967295))
+            (__st (u64-or (u64-shr __h 32) 1))
+            (__x1 (u64-and (u64+ __x0 __st) 4294967295))
+            (__x2 (u64-and (u64+ __x1 __st) 4294967295))
+            (__c0 (cms-col-u64 __x0 ,uw))
+            (__c1 (fx+ ,w (cms-col-u64 __x1 ,uw)))
+            (__c2 (fx+ ,w2 (cms-col-u64 __x2 ,uw)))
+            (__v0 (sat-add-biased (i32-vec-ref ,v __c0) ,weight))
+            ((,v !i32-vec) (i32-vec-set ,v __c0 __v0))
+            (__v1 (sat-add-biased (i32-vec-ref ,v __c1) ,weight))
+            ((,v !i32-vec) (i32-vec-set ,v __c1 __v1))
+            (__v2 (sat-add-biased (i32-vec-ref ,v __c2) ,weight)))
+       (i32-vec-set ,v __c2 __v2)))
+
+  ;; 3-row branchless unsigned u32 minimum lookup for one 64-bit hash h (returns unsigned u32 in [0, 2^32-1]).
+  (defmacro cms-sat-qry3 (v h w uw w2)
+    `(let* ((__h ,h)
+            (__x0 (u64-and __h 4294967295))
+            (__st (u64-or (u64-shr __h 32) 1))
+            (__x1 (u64-and (u64+ __x0 __st) 4294967295))
+            (__x2 (u64-and (u64+ __x1 __st) 4294967295))
+            (__p0 (i32-vec-ref ,v (cms-col-u64 __x0 ,uw)))
+            (__p1 (i32-vec-ref ,v (fx+ ,w (cms-col-u64 __x1 ,uw))))
+            (__p2 (i32-vec-ref ,v (fx+ ,w2 (cms-col-u64 __x2 ,uw)))))
+       (sat-u32-decode (sat-min2-biased (sat-min2-biased __p0 __p1) __p2))))
+
+  ;; 4x-ILP 3-row saturating u32 CMS batch update loop.
+  (def- cms-sat-add3-loop ((v !i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (seed i64) (weight i64)) -> !i32-vec
+    (let ((uw (u64 w)) (w2 (fxshl w 1)) (us (u64 seed)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                ((v !i32-vec) (cms-sat-add3! v h0 w uw w2 weight))
+                ((v !i32-vec) (cms-sat-add3! v h1 w uw w2 weight))
+                ((v !i32-vec) (cms-sat-add3! v h2 w uw w2 weight))
+                ((v !i32-vec) (cms-sat-add3! v h3 w uw w2 weight)))
+           (cms-sat-add3-loop v keys (fx+ i 4) n w seed weight)))
+        ((fx>= i n) v)
+        (t (cms-sat-add3-loop (cms-sat-add3! v (fmix64-u64 (u64 (i64-vec-ref keys i)) us) w uw w2 weight)
+                              keys (fx+ i 1) n w seed weight)))))
+
+  ;; General-depth row saturating increment helper.
+  (def- cms-sat-add-rows ((v !i32-vec) (row i64) (end i64) (w i64) (x i64) (st i64) (weight i64)) -> !i32-vec
+    (if (fx>= row end) v
+      (let* ((idx (fx+ row (cms-col-u64 (u64 x) (u64 w))))
+             (nv (sat-add-biased (i32-vec-ref v idx) weight)))
+        (cms-sat-add-rows (i32-vec-set v idx nv)
+                          (fx+ row w) end w (fxand (fx+ x st) 4294967295) st weight))))
+
+  (def- cms-sat-add-gen-loop ((v !i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (end i64) (seed i64) (weight i64)) -> !i32-vec
+    (if (fx>= i n) v
+      (let* ((h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
+             (x0 (u64->fx (u64-and h 4294967295)))
+             (st (fxor (u64->fx (u64-shr h 32)) 1)))
+        (cms-sat-add-gen-loop (cms-sat-add-rows v 0 end w x0 st weight)
+                              keys (fx+ i 1) n w end seed weight))))
+
+  ;; General-depth row minimum query helper (returns biased i32 min).
+  (def- cms-sat-qry-rows ((v i32-vec) (row i64) (end i64) (w i64) (x i64) (st i64) (best i64)) -> i64
+    (if (fx>= row end) best
+      (let ((cur (i32-vec-ref v (fx+ row (cms-col-u64 (u64 x) (u64 w))))))
+        (cms-sat-qry-rows v (fx+ row w) end w (fxand (fx+ x st) 4294967295) st (sat-min2-biased best cur)))))
+
+  ;; Construct a fresh empty saturating u32 Count-Min Sketch (width in [1, 1048576], depth in [1, 16]).
+  (def sat-cms-new ((width i64) (depth i64) (seed i64)) -> (res/Result SatCms32 str)
+    (cond
+      ((or (fx< width 1) (fx> width 1048576)) (res/Err "simd_batch: sat-cms width out of range [1, 1048576]"))
+      ((or (fx< depth 1) (fx> depth 16)) (res/Err "simd_batch: sat-cms depth out of range [1, 16]"))
+      ((fx> (fx* width depth) 16777216) (res/Err "simd_batch: sat-cms total cells exceeds 16777216"))
+      (t (res/Ok (make-satcms32 (i32-vec-make (fx* width depth) -2147483648) width depth seed)))))
+
+  ;; Checked constructor wrapping existing biased-i32 cells into a validated SatCms32 sketch.
+  (def sat-cms-from-cells ((cells i32-vec) (width i64) (depth i64) (seed i64)) -> (res/Result SatCms32 str)
+    (cond
+      ((or (fx< width 1) (fx> width 1048576)) (res/Err "simd_batch: sat-cms width out of range [1, 1048576]"))
+      ((or (fx< depth 1) (fx> depth 16)) (res/Err "simd_batch: sat-cms depth out of range [1, 16]"))
+      ((fx> (fx* width depth) 16777216) (res/Err "simd_batch: sat-cms total cells exceeds 16777216"))
+      ((not (fx= (i32-vec-len cells) (fx* width depth))) (res/Err "simd_batch: sat-cms cells length mismatch"))
+      (t (res/Ok (make-satcms32 cells width depth seed)))))
+
+  ;; Zero-allocation FBIP saturating u32 CMS batch update into owned biased !i32-vec cells.
+  (def sat-cms-add-batch-raw! ((cells !i32-vec) (keys i64-vec) (width i64) (depth i64) (seed i64) (weight i64)) -> !i32-vec
+    (let ((nc (i32-vec-len cells)))
+      (cond
+        ((or (fx< width 1) (fx> width 1048576) (fx< depth 1) (fx> depth 16) (not (fx= nc (fx* width depth))))
+         (error "simd_batch: sat-cms-add-batch-raw! invalid width/depth/cells"))
+        ((or (fx< weight 0) (fx> weight 4294967295))
+         (error "simd_batch: sat-cms-add-batch-raw! weight out of u32 range"))
+        ((fx= weight 0) cells)
+        ((fx= depth 3) (cms-sat-add3-loop cells keys 0 (i64-vec-len keys) width seed weight))
+        (t (cms-sat-add-gen-loop cells keys 0 (i64-vec-len keys) width nc seed weight)))))
+
+  ;; Copy i32-vec into fresh owned !i32-vec (4x unrolled).
+  (def- copy-i32v-loop ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i32-vec) (i32-vec-set dst i (i32-vec-ref src i)))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (i32-vec-ref src (fx+ i 1))))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (i32-vec-ref src (fx+ i 2)))))
+         (copy-i32v-loop src (i32-vec-set d3 (fx+ i 3) (i32-vec-ref src (fx+ i 3))) (fx+ i 4) n)))
+      ((fx>= i n) dst)
+      (t (copy-i32v-loop src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n))))
+
+  ;; Functional saturating u32 CMS batch update returning updated SatCms32.
+  (def sat-cms-add-batch ((cms SatCms32) (keys i64-vec) (weight i64)) -> SatCms32
+    (let* ((c (satcms32-cells cms)) (nc (i32-vec-len c))
+           (w (satcms32-width cms)) (d (satcms32-depth cms)) (s (satcms32-seed cms))
+           ((dst !i32-vec) (copy-i32v-loop c (i32-vec-make nc -2147483648) 0 nc)))
+      (make-satcms32 (sat-cms-add-batch-raw! dst keys w d s weight) w d s)))
+
+  ;; Single-key saturating u32 CMS point estimate (accepts any signed 64-bit int in [-2^63, 2^63-1], matching i64-vec).
+  (def sat-cms-query ((cms SatCms32) (key int)) -> i64
+    (if (or (< key -9223372036854775808) (> key 9223372036854775807))
+      (error "simd_batch: sat-cms-query key out of signed 64-bit range")
+      (let* ((v (satcms32-cells cms)) (w (satcms32-width cms)) (d (satcms32-depth cms))
+             (h (fmix64-u64 (u64 key) (u64 (satcms32-seed cms)))))
+        (if (fx= d 3)
+          (cms-sat-qry3 v h w (u64 w) (fxshl w 1))
+          (sat-u32-decode (cms-sat-qry-rows v 0 (fx* w d) w
+                                            (u64->fx (u64-and h 4294967295)) (fxor (u64->fx (u64-shr h 32)) 1) 2147483647))))))
+
+  ;; 4x-ILP 3-row CMS batch point query writing unsigned u32 estimates into !i64-vec out.
+  (def- cms-qry3-loop ((v i32-vec) (keys i64-vec) (out !i64-vec) (i i64) (n i64) (w i64) (seed i64)) -> !i64-vec
+    (let ((uw (u64 w)) (w2 (fxshl w 1)) (us (u64 seed)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                ((o1 !i64-vec) (i64-vec-set out i (cms-sat-qry3 v h0 w uw w2)))
+                ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 1) (cms-sat-qry3 v h1 w uw w2)))
+                ((o3 !i64-vec) (i64-vec-set o2 (fx+ i 2) (cms-sat-qry3 v h2 w uw w2))))
+           (cms-qry3-loop v keys (i64-vec-set o3 (fx+ i 3) (cms-sat-qry3 v h3 w uw w2)) (fx+ i 4) n w seed)))
+        ((fx>= i n) out)
+        (t (cms-qry3-loop v keys (i64-vec-set out i (cms-sat-qry3 v (fmix64-u64 (u64 (i64-vec-ref keys i)) us) w uw w2))
+                          (fx+ i 1) n w seed)))))
+
+  (def- cms-qry-gen-loop ((v i32-vec) (keys i64-vec) (out !i64-vec) (i i64) (n i64) (w i64) (end i64) (seed i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (let* ((h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
+             (est (sat-u32-decode (cms-sat-qry-rows v 0 end w
+                                                    (u64->fx (u64-and h 4294967295)) (fxor (u64->fx (u64-shr h 32)) 1) 2147483647))))
+        (cms-qry-gen-loop v keys (i64-vec-set out i est) (fx+ i 1) n w end seed))))
+
+  ;; Query a batch of keys, returning an i64-vec of exact unsigned u32 estimates in [0, 4294967295].
+  (def sat-cms-query-batch ((cms SatCms32) (keys i64-vec)) -> i64-vec
+    (let ((v (satcms32-cells cms)) (w (satcms32-width cms)) (d (satcms32-depth cms))
+          (s (satcms32-seed cms)) (n (i64-vec-len keys)))
+      (if (fx= d 3)
+        (cms-qry3-loop v keys (i64-vec-make n 0) 0 n w s)
+        (cms-qry-gen-loop v keys (i64-vec-make n 0) 0 n w (fx* w d) s))))
+
+  ;; 4x-ILP 3-row CMS batch estimate sum (zero allocation).
+  (def- cms-sum3-loop ((v i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (seed i64) (acc i64)) -> i64
+    (let ((uw (u64 w)) (w2 (fxshl w 1)) (us (u64 seed)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
+                (s (fx+ (fx+ (cms-sat-qry3 v h0 w uw w2) (cms-sat-qry3 v h1 w uw w2))
+                        (fx+ (cms-sat-qry3 v h2 w uw w2) (cms-sat-qry3 v h3 w uw w2)))))
+           (cms-sum3-loop v keys (fx+ i 4) n w seed (fx+ acc s))))
+        ((fx>= i n) acc)
+        (t (cms-sum3-loop v keys (fx+ i 1) n w seed
+                          (fx+ acc (cms-sat-qry3 v (fmix64-u64 (u64 (i64-vec-ref keys i)) us) w uw w2)))))))
+
+  (def- cms-sum-gen-loop ((v i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (end i64) (seed i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
+             (est (sat-u32-decode (cms-sat-qry-rows v 0 end w
+                                                    (u64->fx (u64-and h 4294967295)) (fxor (u64->fx (u64-shr h 32)) 1) 2147483647))))
+        (cms-sum-gen-loop v keys (fx+ i 1) n w end seed (fx+ acc est)))))
+
+  ;; Sum point estimates across a batch of keys (fits in i64 fixnum since max i64-vec length * 2^32 < 2^57 < 2^60).
+  (def sat-cms-sum-batch ((cms SatCms32) (keys i64-vec)) -> i64
+    (let ((v (satcms32-cells cms)) (w (satcms32-width cms)) (d (satcms32-depth cms))
+          (s (satcms32-seed cms)) (n (i64-vec-len keys)))
+      (if (fx= d 3)
+        (cms-sum3-loop v keys 0 n w s 0)
+        (cms-sum-gen-loop v keys 0 n w (fx* w d) s 0))))
+
+  ;; Merge two compatible SatCms32 sketches via exact saturating u32 addition.
+  (def sat-cms-merge ((a SatCms32) (b SatCms32)) -> (res/Result SatCms32 str)
+    (let ((w (satcms32-width a)) (d (satcms32-depth a)) (s (satcms32-seed a)))
+      (if (or (not (fx= w (satcms32-width b))) (not (fx= d (satcms32-depth b))) (not (fx= s (satcms32-seed b))))
+        (res/Err "simd_batch: sat-cms-merge incompatible dimensions or seed")
+        (let* ((ca (satcms32-cells a)) (cb (satcms32-cells b)) (nc (i32-vec-len ca)))
+          (res/Ok (make-satcms32 (sat-add-loop (i32-vec-make nc -2147483648) ca cb 0 nc) w d s))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Unaligned u16/u32/u64 SWAR/SIMD ASCII Scan & Hash Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; SIMD ASCII lowercase fold (delegates to hardware-accelerated bytes-ascii-downcase).
+  (def ascii-downcase ((s str)) -> str
+    (bytes-ascii-downcase s))
+
+  ;; SIMD ASCII uppercase fold (delegates to hardware-accelerated bytes-ascii-upcase).
+  (def ascii-upcase ((s str)) -> str
+    (bytes-ascii-upcase s))
+
+  ;; Carry-free 8-byte SWAR ASCII lowercase fold on a u64 word (only bytes in 0x41..0x5A get |= 0x20).
+  (defmacro swar-downcase8 (w)
+    `(let* ((__w ,w)
+            (__hi (u64 9259542123273814144))
+            (__x (u64-and __w 9187201950435737471))
+            (__ge-a (u64-and (u64+ __x 4557430888798830399) __hi))
+            (__gt-z (u64-and (u64+ __x 2676586395008836901) __hi))
+            (__up (u64-and (u64-and __ge-a (u64-not __gt-z)) (u64-not __w))))
+       (u64-or __w (u64-shr (u64-and __up __hi) 2))))
+
+  ;; Scalar ASCII lowercase for a single byte.
+  (def- ascii-lc-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fxor b 32) b))
+
+  ;; 2x-unrolled 8-byte SWAR ASCII case-insensitive equality loop (exact fast-path on equal words).
+  (def- ascii-ieq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 16) n)
+       (let ((wa0 (bytes-u64-at a i))
+             (wb0 (bytes-u64-at b i))
+             (wa1 (bytes-u64-at a (fx+ i 8)))
+             (wb1 (bytes-u64-at b (fx+ i 8))))
+         (cond
+           ((and (u64= wa0 wb0) (u64= wa1 wb1))
+            (ascii-ieq-loop a b (fx+ i 16) n))
+           ((not (u64= (u64-and (u64-or (u64-xor wa0 wb0) (u64-xor wa1 wb1)) 16131858542891098079) 0))
+            nil)
+           ((and (u64= (swar-downcase8 wa0) (swar-downcase8 wb0))
+                 (u64= (swar-downcase8 wa1) (swar-downcase8 wb1)))
+            (ascii-ieq-loop a b (fx+ i 16) n))
+           (t nil))))
+      ((fx<= (fx+ i 8) n)
+       (let ((wa (bytes-u64-at a i)) (wb (bytes-u64-at b i)))
+         (cond
+           ((u64= wa wb) (ascii-ieq-loop a b (fx+ i 8) n))
+           ((not (u64= (u64-and (u64-xor wa wb) 16131858542891098079) 0)) nil)
+           ((u64= (swar-downcase8 wa) (swar-downcase8 wb)) (ascii-ieq-loop a b (fx+ i 8) n))
+           (t nil))))
+      ((fx>= i n) t)
+      (t (and (fx= (ascii-lc-byte (byte a i)) (ascii-lc-byte (byte b i)))
+              (ascii-ieq-loop a b (fx+ i 1) n)))))
+
+  ;; Zero-allocation 8-byte SWAR ASCII case-insensitive equality (non-ASCII bytes compare bit-exact).
+  (def ascii-ieq? ((a str) (b str)) -> bool
+    (let ((n (len a)))
+      (and (fx= n (len b)) (ascii-ieq-loop a b 0 n))))
+
+  ;; Count occurrences of byte needle (0..255) strictly inside s[start..end) via bounded SIMD bytes-find-byte-in.
+  (def- count-byte-loop ((s str) (pos i64) (end i64) (needle i64) (acc i64)) -> i64
+    (if (fx>= pos end) acc
+      (let ((hit (bytes-find-byte-in s pos end needle)))
+        (if (fx< hit 0)
+          acc
+          (count-byte-loop s (fx+ hit 1) end needle (fx+ acc 1))))))
+
+  (def ascii-count-byte ((s str) (start i64) (end i64) (needle i64)) -> i64
+    (let* ((n (len s))
+           (a (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
+           (b (cond ((fx< end a) a) ((fx> end n) n) (t end))))
+      (if (or (fx< needle 0) (fx> needle 255) (fx>= a b)) 0
+        (count-byte-loop s a b needle 0))))
+
+  ;; 8-byte carry-free SWAR check that every byte in s is printable ASCII [0x20..0x7E].
+  (def- ascii-print-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((w (bytes-u64-at s i)) (hi (u64 9259542123273814144)))
+         (if (and (u64= (u64-and w hi) 0)
+                  (u64= (u64-and (u64+ w 6944656592455360608) hi) hi)
+                  (u64= (u64-and (u64+ w 72340172838076673) hi) 0))
+           (ascii-print-loop s (fx+ i 8) n)
+           nil)))
+      ((fx>= i n) t)
+      (t (let ((c (byte s i)))
+           (and (fx>= c 32) (fx<= c 126) (ascii-print-loop s (fx+ i 1) n))))))
+
+  (def ascii-all-printable? ((s str)) -> bool
+    (ascii-print-loop s 0 (len s)))
+
+  ;; --- Clean-room implementation of Paul Hsieh's SuperFastHash (inline unaligned bytes-u16-at) ---
+
+  (def- hsieh-loop ((s str) (p i64) (rem4 i64) (h i64)) -> i64
+    (if (fx<= rem4 0) h
+      (let* ((h1 (fxand (fx+ h (bytes-u16-at s p)) 4294967295))
+             (tmp (fxand (fxxor (fxshl (bytes-u16-at s (fx+ p 2)) 11) h1) 4294967295))
+             (h2 (fxand (fxxor (fxshl h1 16) tmp) 4294967295))
+             (h3 (fxand (fx+ h2 (fxshr h2 11)) 4294967295)))
+        (hsieh-loop s (fx+ p 4) (fx- rem4 1) h3))))
+
+  ;; Bit-exact Paul Hsieh SuperFastHash (uint32_t) over s[start .. start+n) with overflow-safe bounds checks.
+  (def hsieh-hash32 ((s str) (start i64) (n i64)) -> i64
+    (let ((slen (len s)))
+      (cond
+        ((or (fx< start 0) (fx< n 0) (fx> start slen) (fx> n (fx- slen start)))
+         (error "simd_batch: hsieh-hash32 slice out of bounds"))
+        ((fx= n 0) 0)
+        (t
+         (let* ((rem (fxand n 3))
+                (n4 (fxshr n 2))
+                (h0 (hsieh-loop s start n4 (fxand n 4294967295)))
+                (p (fx+ start (fxshl n4 2)))
+                (h1 (cond
+                      ((fx= rem 3)
+                       (let* ((a (fxand (fx+ h0 (bytes-u16-at s p)) 4294967295))
+                              (b (fxand (fxxor a (fxshl a 16)) 4294967295))
+                              (sb (byte s (fx+ p 2)))
+                              (s8 (if (fx>= sb 128) (fx- sb 256) sb))
+                              (c (fxand (fxxor b (fxshl s8 18)) 4294967295)))
+                         (fxand (fx+ c (fxshr c 11)) 4294967295)))
+                      ((fx= rem 2)
+                       (let* ((a (fxand (fx+ h0 (bytes-u16-at s p)) 4294967295))
+                              (b (fxand (fxxor a (fxshl a 11)) 4294967295)))
+                         (fxand (fx+ b (fxshr b 17)) 4294967295)))
+                      ((fx= rem 1)
+                       (let* ((sb (byte s p))
+                              (s8 (if (fx>= sb 128) (fx- sb 256) sb))
+                              (a (fxand (fx+ h0 s8) 4294967295))
+                              (b (fxand (fxxor a (fxshl a 10)) 4294967295)))
+                         (fxand (fx+ b (fxshr b 1)) 4294967295)))
+                      (t h0)))
+                (f1 (fxand (fxxor h1 (fxshl h1 3)) 4294967295))
+                (f2 (fxand (fx+ f1 (fxshr f1 5)) 4294967295))
+                (f3 (fxand (fxxor f2 (fxshl f2 4)) 4294967295))
+                (f4 (fxand (fx+ f3 (fxshr f3 17)) 4294967295))
+                (f5 (fxand (fxxor f4 (fxshl f4 25)) 4294967295)))
+           (fxand (fx+ f5 (fxshr f5 6)) 4294967295))))))
+
+  ;; --- MurmurHash3 x86_32 (untagged u64 2x-ILP 8-byte unaligned bytes-u64-at loop) ---
+
+  ;; Signed imm32 MurmurHash3 constants (-862048943 == 0xcc9e2d51, -430675100 == 0xe6546b64 mod 2^32).
+  (defmacro mm3-mix-k (k)
+    `(let* ((__k1 (u64-and (u64* ,k -862048943) 4294967295))
+            (__k2 (u64-or (u64-shl __k1 15) (u64-shr __k1 17))))
+       (u64-and (u64* __k2 461845907) 4294967295)))
+
+  (defmacro mm3-step-h (h km)
+    `(let* ((__h1 (u64-xor ,h ,km))
+            (__h2 (u64-or (u64-shl __h1 13) (u64-shr __h1 19))))
+       (u64-and (u64+ (u64+ __h2 (u64-shl __h2 2)) -430675100) 4294967295)))
+
+  (def- mm3-32-loop ((s str) (p i64) (end i64) (h0 i64)) -> i64
+    (let ((h (u64 h0)))
+      (cond
+        ((fx<= (fx+ p 16) end)
+         (let* ((w0 (bytes-u64-at s p)) (w1 (bytes-u64-at s (fx+ p 8)))
+                (k0 (mm3-mix-k (u64-and w0 4294967295))) (k1 (mm3-mix-k (u64-shr w0 32)))
+                (k2 (mm3-mix-k (u64-and w1 4294967295))) (k3 (mm3-mix-k (u64-shr w1 32)))
+                (h1 (mm3-step-h h k0)) (h2 (mm3-step-h h1 k1))
+                (h3 (mm3-step-h h2 k2)) (h4 (mm3-step-h h3 k3)))
+           (mm3-32-loop s (fx+ p 16) end (u64->fx h4))))
+        ((fx<= (fx+ p 8) end)
+         (let* ((w (bytes-u64-at s p))
+                (ka (mm3-mix-k (u64-and w 4294967295))) (kb (mm3-mix-k (u64-shr w 32))))
+           (mm3-32-loop s (fx+ p 8) end (u64->fx (mm3-step-h (mm3-step-h h ka) kb)))))
+        ((fx>= p end) h0)
+        (t (let ((ka (mm3-mix-k (u64 (bytes-u32-at s p)))))
+             (mm3-32-loop s (fx+ p 4) end (u64->fx (mm3-step-h h ka))))))))
+
+  ;; Bit-exact Austin Appleby MurmurHash3 x86_32 (uint32_t) over s[start .. start+n) with overflow-safe bounds checks.
+  (def murmur3-hash32 ((s str) (start i64) (n i64) (seed i64)) -> i64
+    (let ((slen (len s)))
+      (if (or (fx< start 0) (fx< n 0) (fx> start slen) (fx> n (fx- slen start)))
+        (error "simd_batch: murmur3-hash32 slice out of bounds")
+        (let* ((end4 (fx+ start (fxand n -4)))
+               (h0 (u64 (mm3-32-loop s start end4 (fxand seed 4294967295))))
+               (rem (fxand n 3))
+               (k-tail (cond
+                         ((fx= rem 3) (fxor (bytes-u16-at s end4) (fxshl (byte s (fx+ end4 2)) 16)))
+                         ((fx= rem 2) (bytes-u16-at s end4))
+                         ((fx= rem 1) (byte s end4))
+                         (t 0)))
+               (h1 (if (fx= rem 0) h0 (u64-xor h0 (mm3-mix-k (u64 k-tail)))))
+               (f0 (u64-xor h1 (u64 (fxand n 4294967295))))
+               (f1 (u64-and (u64* (u64-xor f0 (u64-shr f0 16)) 2246822507) 4294967295))
+               (f2 (u64-and (u64* (u64-xor f1 (u64-shr f1 13)) 3266489909) 4294967295)))
+          (u64->fx (u64-xor f2 (u64-shr f2 16)))))))
+
+  ;; --- 4x-ILP Batch Hash Kernels ---
+
+  ;; 4x-ILP MurmurHash3 fmix64 over i64-vec keys into !i64-vec out.
+  (def- fmix64-batch-loop ((keys i64-vec) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (let ((z (u64 0)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) z))
+                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) z))
+                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) z))
+                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) z))
+                ((o1 !i64-vec) (i64-vec-set out i (u64->i64 h0)))
+                ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 1) (u64->i64 h1)))
+                ((o3 !i64-vec) (i64-vec-set o2 (fx+ i 2) (u64->i64 h2))))
+           (fmix64-batch-loop keys (i64-vec-set o3 (fx+ i 3) (u64->i64 h3)) (fx+ i 4) n)))
+        ((fx>= i n) out)
+        (t (fmix64-batch-loop keys (i64-vec-set out i (u64->i64 (fmix64-u64 (u64 (i64-vec-ref keys i)) z))) (fx+ i 1) n)))))
+
+  (def murmur3-fmix64-batch! ((keys i64-vec) (out !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len keys)))
+      (if (not (fx= (i64-vec-len out) n))
+        (error "simd_batch: murmur3-fmix64-batch! length mismatch")
+        (fmix64-batch-loop keys out 0 n))))
+
+  ;; Hardware Castagnoli CRC32C batch over byte spans [offs[i] .. offs[i]+lens[i]) inside s (signed-i32 bits in out).
+  (def- crc32c-batch-loop ((s str) (slen i64) (offs i32-vec) (lens i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) out
+      (let ((off (i32-vec-ref offs i)) (ln (i32-vec-ref lens i)))
+        (if (or (fx< off 0) (fx< ln 0) (fx> off slen) (fx> ln (fx- slen off)))
+          (error "simd_batch: crc32c-batch! span out of bounds")
+          (let* ((c (bytes-crc32c s off ln))
+                 (si (if (fx>= c 2147483648) (fx- c 4294967296) c)))
+            (crc32c-batch-loop s slen offs lens (i32-vec-set out i si) (fx+ i 1) n))))))
+
+  (def crc32c-batch! ((s str) (offs i32-vec) (lens i32-vec) (out !i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len offs)))
+      (if (or (not (fx= (i32-vec-len lens) n)) (not (fx= (i32-vec-len out) n)))
+        (error "simd_batch: crc32c-batch! length mismatch")
+        (crc32c-batch-loop s (len s) offs lens out 0 n))))
+
+  ;; SIMD xxHash64 batch over byte spans [offs[i] .. offs[i]+lens[i]) inside s into !i64-vec out.
+  (def- xxh64-batch-loop ((s str) (slen i64) (offs i32-vec) (lens i32-vec) (seed i64) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (let ((off (i32-vec-ref offs i)) (ln (i32-vec-ref lens i)))
+        (if (or (fx< off 0) (fx< ln 0) (fx> off slen) (fx> ln (fx- slen off)))
+          (error "simd_batch: xxh64-batch! span out of bounds")
+          (let ((h (bytes-xxh64 s off (fx+ off ln) seed)))
+            (xxh64-batch-loop s slen offs lens seed (i64-vec-set out i (u64->i64 (u64 h))) (fx+ i 1) n))))))
+
+  (def xxh64-batch! ((s str) (offs i32-vec) (lens i32-vec) (seed i64) (out !i64-vec)) -> !i64-vec
+    (let ((n (i32-vec-len offs)))
+      (if (or (not (fx= (i32-vec-len lens) n)) (not (fx= (i64-vec-len out) n)))
+        (error "simd_batch: xxh64-batch! length mismatch")
+        (xxh64-batch-loop s (len s) offs lens seed out 0 n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Batch Proleptic Gregorian Civil-Date Kernels (exact bijection: days [-1887938, 72329337] <-> years [-3199, 200000])
+  ;; ---------------------------------------------------------------------------
+  ;; Uses 8-era (3200-year) shifted Neri-Schneider (2023) magic-multiplier division so
+  ;; negative epochs (including [-1000000, +1000000] days and astronomical year 0) stay
+  ;; bit-exact with Howard Hinnant's proleptic Gregorian formulas (and C++20 std::chrono within +-32767 years).
+
+  ;; Columnar batch of proleptic Gregorian civil dates (parallel i32-vec columns).
+  (struct CivilDateBatch (years i32-vec) (months i32-vec) (days i32-vec))
+
+  ;; Inline 8-era Neri-Schneider days -> signed packed (y<<9)|(m<<5)|d for z = day + 1888244 in [306, 74217581].
+  (defmacro batch-d2p-z-m (z)
+    `(let* ((n1# (fx+ (fxshl ,z 2) 3))
+            (c# (fxshr (fx* n1# 30103606) 42))
+            (r# (fxshr (fx- n1# (fx* c# 146097)) 2))
+            (n2# (fx+ (fxshl r# 2) 3))
+            (yoc# (fxshr (fx* n2# 11758980) 34))
+            (doy# (fxshr (fx- n2# (fx* yoc# 1461)) 2))
+            (n3# (fx+ (fx* 2141 doy#) 197913))
+            (mm# (fxshr n3# 16))
+            (d# (fx+ (fxshr (fx* (fxand n3# 65535) 125379) 28) 1))
+            (yy# (fx- (fx+ (fx* c# 100) yoc#) 3200)))
+       (if (fx< mm# 13)
+         (fxor (fxshl yy# 9) (fxor (fxshl mm# 5) d#))
+         (fxor (fxshl (fx+ yy# 1) 9) (fxor (fxshl (fx- mm# 12) 5) d#)))))
+
+  ;; Inline 8-era Hinnant/Neri-Schneider (y, m, d) -> epoch days for y in [-3199, 200000].
+  (defmacro batch-y2d-m (y m d)
+    `(let* ((y# ,y) (m# ,m) (d# ,d)
+            (j# (if (fx<= m# 2) 1 0))
+            (ym# (fx+ (fx- y# j#) 3200))
+            (c# (fxshr (fx* ym# 671089) 26))
+            (leaps# (fx+ (fx- (fxshr ym# 2) c#) (fxshr c# 2)))
+            (mp# (if (fx= j# 1) (fx+ m# 9) (fx- m# 3)))
+            (mdoy# (fxshr (fx* (fx+ (fx* 153 mp#) 2) 13108) 16)))
+       (fx- (fx+ (fx+ (fx* ym# 365) leaps#) (fx+ mdoy# d#)) 1888245)))
+
+  ;; Proleptic Gregorian leap-year check over y in [-3199, 200000] via 3200-year shift (zero division).
+  (def- proleptic-leap? ((y i64)) -> bool
+    (let ((ys (fx+ y 3200)))
+      (and (fx= (fxand ys 3) 0)
+           (let ((c (fxshr (fx* ys 671089) 26)))
+             (or (not (fx= (fx* c 100) ys)) (fx= (fxand c 3) 0))))))
+
+  ;; Exact proleptic Gregorian date validity check over y in [-3199, 200000] (exact inverse of days [-1887938, 72329337]).
+  (def- proleptic-date-ok? ((y i64) (m i64) (d i64)) -> bool
+    (and (fx>= y -3199) (fx<= y 200000) (fx>= m 1) (fx<= m 12) (fx>= d 1)
+         (or (fx<= d 28)
+             (fx<= d (if (fx= m 2) (if (proleptic-leap? y) 29 28) (fx+ 30 (fxand (fxshr 5546 m) 1)))))))
+
+  ;; 4x-unrolled batch days -> packed (y<<9)|(m<<5)|d loop with single-mask 4-lane domain fast-check.
+  (def- batch-d2p-loop ((days i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((z0 (fx+ (i32-vec-ref days i) 1888244))
+              (z1 (fx+ (i32-vec-ref days (fx+ i 1)) 1888244))
+              (z2 (fx+ (i32-vec-ref days (fx+ i 2)) 1888244))
+              (z3 (fx+ (i32-vec-ref days (fx+ i 3)) 1888244))
+              (m4 (fxor (fxor (fx- z0 306) (fx- z1 306)) (fxor (fx- z2 306) (fx- z3 306)))))
+         (if (or (fx= (fxand m4 -67108864) 0)
+                 (and (fx>= z0 306) (fx<= z0 74217581) (fx>= z1 306) (fx<= z1 74217581)
+                      (fx>= z2 306) (fx<= z2 74217581) (fx>= z3 306) (fx<= z3 74217581)))
+           (let* (((o1 !i32-vec) (i32-vec-set out i (batch-d2p-z-m z0)))
+                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (batch-d2p-z-m z1)))
+                  ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (batch-d2p-z-m z2))))
+             (batch-d2p-loop days (i32-vec-set o3 (fx+ i 3) (batch-d2p-z-m z3)) (fx+ i 4) n))
+           (error "simd_batch: batch day out of supported range [-1887938, 72329337]"))))
+      ((fx>= i n) out)
+      (t (let ((z (fx+ (i32-vec-ref days i) 1888244)))
+           (if (or (fx< z 306) (fx> z 74217581))
+             (error "simd_batch: batch day out of supported range [-1887938, 72329337]")
+             (batch-d2p-loop days (i32-vec-set out i (batch-d2p-z-m z)) (fx+ i 1) n))))))
+
+  ;; Zero-allocation FBIP batch conversion of epoch days into preallocated packed !i32-vec out.
+  (def days-to-packed-batch-into! ((days i32-vec) (out !i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len days)))
+      (if (not (fx= (i32-vec-len out) n))
+        (error "simd_batch: days-to-packed-batch-into! length mismatch")
+        (batch-d2p-loop days out 0 n))))
+
+  ;; Validate all days in [-1887938, 72329337] before allocating for non-raising Result API.
+  (def- batch-days-ok? ((days i32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((z0 (fx+ (i32-vec-ref days i) 1888244))
+              (z1 (fx+ (i32-vec-ref days (fx+ i 1)) 1888244))
+              (z2 (fx+ (i32-vec-ref days (fx+ i 2)) 1888244))
+              (z3 (fx+ (i32-vec-ref days (fx+ i 3)) 1888244))
+              (m4 (fxor (fxor (fx- z0 306) (fx- z1 306)) (fxor (fx- z2 306) (fx- z3 306)))))
+         (if (or (fx= (fxand m4 -67108864) 0)
+                 (and (fx>= z0 306) (fx<= z0 74217581) (fx>= z1 306) (fx<= z1 74217581)
+                      (fx>= z2 306) (fx<= z2 74217581) (fx>= z3 306) (fx<= z3 74217581)))
+           (batch-days-ok? days (fx+ i 4) n)
+           nil)))
+      ((fx>= i n) t)
+      (t (let ((z (fx+ (i32-vec-ref days i) 1888244)))
+           (and (fx>= z 306) (fx<= z 74217581) (batch-days-ok? days (fx+ i 1) n))))))
+
+  ;; Convert a batch of epoch days in [-1887938, 72329337] to signed packed (y<<9)|(m<<5)|d lanes.
+  (def days-to-packed-batch ((days i32-vec)) -> (res/Result i32-vec str)
+    (let ((n (i32-vec-len days)))
+      (if (not (batch-days-ok? days 0 n))
+        (res/Err "simd_batch: batch day out of supported range [-1887938, 72329337]")
+        (res/Ok (batch-d2p-loop days (i32-vec-make n 0) 0 n)))))
+
+  ;; Unpack signed packed dates into separate year, month, and day !i32-vec outputs (4x unrolled).
+  (def- unpack-y-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((o1 !i32-vec) (i32-vec-set out i (fxshr (i32-vec-ref pk i) 9)))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxshr (i32-vec-ref pk (fx+ i 1)) 9)))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxshr (i32-vec-ref pk (fx+ i 2)) 9))))
+         (unpack-y-loop pk (i32-vec-set o3 (fx+ i 3) (fxshr (i32-vec-ref pk (fx+ i 3)) 9)) (fx+ i 4) n)))
+      ((fx>= i n) out)
+      (t (unpack-y-loop pk (i32-vec-set out i (fxshr (i32-vec-ref pk i) 9)) (fx+ i 1) n))))
+
+  (def- unpack-m-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((o1 !i32-vec) (i32-vec-set out i (fxand (fxshr (i32-vec-ref pk i) 5) 15)))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxand (fxshr (i32-vec-ref pk (fx+ i 1)) 5) 15)))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxand (fxshr (i32-vec-ref pk (fx+ i 2)) 5) 15))))
+         (unpack-m-loop pk (i32-vec-set o3 (fx+ i 3) (fxand (fxshr (i32-vec-ref pk (fx+ i 3)) 5) 15)) (fx+ i 4) n)))
+      ((fx>= i n) out)
+      (t (unpack-m-loop pk (i32-vec-set out i (fxand (fxshr (i32-vec-ref pk i) 5) 15)) (fx+ i 1) n))))
+
+  (def- unpack-d-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((o1 !i32-vec) (i32-vec-set out i (fxand (i32-vec-ref pk i) 31)))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxand (i32-vec-ref pk (fx+ i 1)) 31)))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxand (i32-vec-ref pk (fx+ i 2)) 31))))
+         (unpack-d-loop pk (i32-vec-set o3 (fx+ i 3) (fxand (i32-vec-ref pk (fx+ i 3)) 31)) (fx+ i 4) n)))
+      ((fx>= i n) out)
+      (t (unpack-d-loop pk (i32-vec-set out i (fxand (i32-vec-ref pk i) 31)) (fx+ i 1) n))))
+
+  ;; Convert a batch of epoch days in [-1887938, 72329337] into separate (years, months, days) i32-vec columns.
+  (def days-to-ymd-batch ((days i32-vec)) -> (res/Result CivilDateBatch str)
+    (match (days-to-packed-batch days)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pk)
+       (let ((n (i32-vec-len pk)))
+         (res/Ok (make-civildatebatch (unpack-y-loop pk (i32-vec-make n 0) 0 n)
+                                      (unpack-m-loop pk (i32-vec-make n 0) 0 n)
+                                      (unpack-d-loop pk (i32-vec-make n 0) 0 n)))))))
+
+  ;; 4x-unrolled batch (ys, ms, ds) -> epoch days loop (caller validated proleptic dates).
+  (def- batch-y2d-loop ((ys i32-vec) (ms i32-vec) (ds i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((d0 (batch-y2d-m (i32-vec-ref ys i) (i32-vec-ref ms i) (i32-vec-ref ds i)))
+              (d1 (batch-y2d-m (i32-vec-ref ys (fx+ i 1)) (i32-vec-ref ms (fx+ i 1)) (i32-vec-ref ds (fx+ i 1))))
+              (d2 (batch-y2d-m (i32-vec-ref ys (fx+ i 2)) (i32-vec-ref ms (fx+ i 2)) (i32-vec-ref ds (fx+ i 2))))
+              (d3 (batch-y2d-m (i32-vec-ref ys (fx+ i 3)) (i32-vec-ref ms (fx+ i 3)) (i32-vec-ref ds (fx+ i 3))))
+              ((o1 !i32-vec) (i32-vec-set out i d0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) d1))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) d2)))
+         (batch-y2d-loop ys ms ds (i32-vec-set o3 (fx+ i 3) d3) (fx+ i 4) n)))
+      ((fx>= i n) out)
+      (t (batch-y2d-loop ys ms ds (i32-vec-set out i (batch-y2d-m (i32-vec-ref ys i) (i32-vec-ref ms i) (i32-vec-ref ds i))) (fx+ i 1) n))))
+
+  ;; Validate all (ys[i], ms[i], ds[i]) proleptic Gregorian dates.
+  (def- batch-ymd-ok? ((ys i32-vec) (ms i32-vec) (ds i32-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (and (proleptic-date-ok? (i32-vec-ref ys i) (i32-vec-ref ms i) (i32-vec-ref ds i))
+           (batch-ymd-ok? ys ms ds (fx+ i 1) n))))
+
+  ;; Zero-allocation FBIP batch conversion of validated (ys, ms, ds) columns into preallocated !i32-vec out.
+  (def ymd-to-days-batch-into! ((ys i32-vec) (ms i32-vec) (ds i32-vec) (out !i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len ys)))
+      (cond
+        ((or (not (fx= (i32-vec-len ms) n)) (not (fx= (i32-vec-len ds) n)) (not (fx= (i32-vec-len out) n)))
+         (error "simd_batch: ymd-to-days-batch-into! length mismatch"))
+        ((not (batch-ymd-ok? ys ms ds 0 n))
+         (error "simd_batch: invalid proleptic Gregorian date in batch"))
+        (t (batch-y2d-loop ys ms ds out 0 n)))))
+
+  ;; Convert separate (years, months, days) i32-vec columns to epoch days with full proleptic Gregorian validation.
+  (def ymd-to-days-batch ((ys i32-vec) (ms i32-vec) (ds i32-vec)) -> (res/Result i32-vec str)
+    (let ((n (i32-vec-len ys)))
+      (cond
+        ((or (not (fx= (i32-vec-len ms) n)) (not (fx= (i32-vec-len ds) n)))
+         (res/Err "simd_batch: ymd-to-days-batch column length mismatch"))
+        ((not (batch-ymd-ok? ys ms ds 0 n))
+         (res/Err "simd_batch: invalid proleptic Gregorian date in batch"))
+        (t (res/Ok (batch-y2d-loop ys ms ds (i32-vec-make n 0) 0 n))))))
+
+  ;; Validate and convert packed signed (y<<9)|(m<<5)|d i32-vec to epoch days (4x unrolled).
+  (def- batch-p2d-ok? ((pk i32-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((p (i32-vec-ref pk i)))
+        (and (proleptic-date-ok? (fxshr p 9) (fxand (fxshr p 5) 15) (fxand p 31))
+             (batch-p2d-ok? pk (fx+ i 1) n)))))
+
+  (def- batch-p2d-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((p0 (i32-vec-ref pk i)) (p1 (i32-vec-ref pk (fx+ i 1)))
+              (p2 (i32-vec-ref pk (fx+ i 2))) (p3 (i32-vec-ref pk (fx+ i 3)))
+              (d0 (batch-y2d-m (fxshr p0 9) (fxand (fxshr p0 5) 15) (fxand p0 31)))
+              (d1 (batch-y2d-m (fxshr p1 9) (fxand (fxshr p1 5) 15) (fxand p1 31)))
+              (d2 (batch-y2d-m (fxshr p2 9) (fxand (fxshr p2 5) 15) (fxand p2 31)))
+              (d3 (batch-y2d-m (fxshr p3 9) (fxand (fxshr p3 5) 15) (fxand p3 31)))
+              ((o1 !i32-vec) (i32-vec-set out i d0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) d1))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) d2)))
+         (batch-p2d-loop pk (i32-vec-set o3 (fx+ i 3) d3) (fx+ i 4) n)))
+      ((fx>= i n) out)
+      (t (let ((p (i32-vec-ref pk i)))
+           (batch-p2d-loop pk (i32-vec-set out i (batch-y2d-m (fxshr p 9) (fxand (fxshr p 5) 15) (fxand p 31))) (fx+ i 1) n)))))
+
+  ;; Convert packed signed (y<<9)|(m<<5)|d i32-vec back to epoch days with full proleptic Gregorian validation.
+  (def packed-to-days-batch ((packed i32-vec)) -> (res/Result i32-vec str)
+    (let ((n (i32-vec-len packed)))
+      (if (not (batch-p2d-ok? packed 0 n))
+        (res/Err "simd_batch: invalid proleptic Gregorian date in packed batch")
+        (res/Ok (batch-p2d-loop packed (i32-vec-make n 0) 0 n))))))
