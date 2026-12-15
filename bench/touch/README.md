@@ -44,9 +44,9 @@ After copying the complete `macos-ios` output to `$work/macos-ios.json`, combine
   --out "$work/results_clean_aot_compile.json"
 ```
 
-Repeat a mode flag to supply per-workload input shards. The merger rejects missing workloads, duplicate records, inconsistent instruction or byte counts, and iOS release rows without a check on the exact timed link. `--allow-legacy` is only for inspecting older data. It warns about provenance differences and omits any unsupported iOS symbol-audit claim.
+Repeat a mode flag to supply per-workload input shards. In strict mode, the merger requires exact canonical runner methodology strings, structured provenance booleans, full sample floors, and an exact-artifact pre-strip iOS symbol audit, and emits a 12-boolean machine-readable `methodology.provenance` summary (covering AOT-only C11, post-timing stripping, in-process non-incremental Gradle Kotlin, exact iOS zero-VM audit, and per-mode `dexdump` availability). `--allow-legacy` is only for inspecting older data: missing structured booleans stay `false` with warnings, derived caveats are appended unconditionally, and unsupported iOS symbol-audit claims are rejected.
 
-The JSON records an archived platform snapshot. In particular, the old Linux C11 wall runs and AOT-only instruction runs use different core source sets. The previously recorded Compose runs did not force Kotlin into the Gradle process, and the archived iOS symbol check did not verify the exact binary later stripped and sized. Do not treat those rows as a fresh run of the current runner or as evidence that those checks passed.
+The checked-in JSON records an archived platform snapshot predating `methodology.provenance`. In particular, the old Linux C11 wall runs and AOT-only instruction runs use different core source sets. The previously recorded Compose runs did not force Kotlin into the Gradle process, and the archived iOS symbol check did not verify the exact binary later stripped and sized. Do not treat those rows as a fresh run of the current runner or as evidence that those checks passed.
 
 To regenerate the size charts from the results, run [`gen_clean_aot_chart.aln`](gen_clean_aot_chart.aln) with `./build/alien-run --lib-dir lib`. The benchmark-doc updater also refreshes and checks both themes.
 
