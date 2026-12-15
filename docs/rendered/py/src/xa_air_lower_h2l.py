@@ -739,44 +739,76 @@ def xa_air_l_r1w_blks(blocks, b, nb, tm, acc, chg):
             acc
         ), (chg if al_truthy(chg) else al_bool((not (ni is None)))))
 
-# Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+# Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 # local
 def xa_air_l_r1w_need_insts(insts, i: int, n: int, mask: int) -> int:
-    if ((i >= n) or al_num_eq(mask, 3)):
+    if ((i >= n) or al_num_eq(mask, 7)):
         return mask
     else:
         ins = al_vec_ref(insts, i)
         o0 = (ins[2] if vecp(ins) else xa_air_inst_op(ins))
         op = (o0 if stringp(o0) else str(o0))
-        m1 = ((mask | 1) if (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf")) else ((mask | 2) if al_equal(op, "l.fix.word") else mask))
+        m1 = ((mask | 1) if (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf")) else ((mask | 2) if al_equal(op, "l.fix.word") else ((mask | 4) if al_equal(op, "l.sar") else mask)))
         return xa_air_l_r1w_need_insts(insts, al_wrap((i + 1)), n, m1)
 
-# True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+# Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
 # local
-def xa_air_l_r1w_needs_p(blocks, b: int, nb: int, mask: int) -> bool:
-    if al_num_eq(mask, 3):
-        return True
-    elif (b >= nb):
-        return None
+def xa_air_l_r1w_needs_mask(blocks, b: int, nb: int, mask: int) -> int:
+    if (al_num_eq(mask, 7) or (b >= nb)):
+        return mask
     else:
         insts = xa_air_blk_insts(al_vec_ref(blocks, b))
-        return xa_air_l_r1w_needs_p(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_need_insts(insts, 0, al_len(insts), mask))
+        return xa_air_l_r1w_needs_mask(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_need_insts(insts, 0, al_len(insts), mask))
 
 # GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
 # Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 # built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 # shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+# Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 def xa_air_l_r1w_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
-    if (al_num_eq(nb, 0) or (not al_truthy(xa_air_l_r1w_needs_p(blocks, 0, nb, 0)))):
+    mask = (0 if al_num_eq(nb, 0) else xa_air_l_r1w_needs_mask(blocks, 0, nb, 0))
+    if ((not al_num_eq((mask & 3), 3)) and (not al_num_eq((mask & 5), 5))):
         return fn
     else:
-        preds0: dict[Any, Any] = map_put({}, xa_air_blk_name(blocks[0]), cons(1, -1))  # !unique
-        preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0)
         fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn))
-        tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, {}, fx_in)
-        nbs = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None))
+        sm_bs = (None if al_num_eq((mask & 4), 0) else xa_air_l_r1w_sarmul_run(blocks, nb, fx_in))
+        bs1 = (blocks if (sm_bs is None) else sm_bs)
+        fn1 = (
+            fn
+            if (sm_bs is None)
+            else xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                bs1,
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                xa_air_fn_attrs(fn)
+            )
+        )
+        fx_in1 = (
+            fx_in
+            if ((sm_bs is None) or (not al_num_eq((mask & 3), 3)))
+            else xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn))
+        )
+        tm = (
+            {}
+            if (not al_num_eq((mask & 3), 3))
+            else (
+                lambda preds0:
+                    (
+                        lambda preds:
+                            xa_air_l_r1w_taint_fix(bs1, nb, fn1, preds, {}, fx_in1)
+                    )(xa_air_l_r1w_preds(bs1, 0, nb, preds0))
+            )(map_put({}, xa_air_blk_name(bs1[0]), cons(1, -1)))
+        )
+        tb = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(bs1, 0, nb, tm, None, None))
+        nbs = (sm_bs if (tb is None) else tb)
         if (nbs is None):
             return fn
         else:
