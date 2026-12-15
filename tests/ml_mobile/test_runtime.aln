@@ -1178,6 +1178,22 @@
                   (ac/v-ok-p (ac/check-package nan-bytes nil)))))
     (cons ok nv)))
 
+;; Build a list of n copies of bool v for sampler mask regression checks.
+(def- rep-bool-list ((n i64) (v bool) (acc (list bool))) -> (list bool)
+  (if (fx<= n 0) acc (rep-bool-list (fx- n 1) v (cons v acc))))
+
+;; Pure regression check for ref_sample: rejects mismatched mask lengths and runs masked V=8192 in O(V).
+(def- check-sampler-hostile () -> i64 !io
+  (let* ((r-short (rs/sample-step (list 1.0 2.0 3.0 4.0) (list t) nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+         (r-long (rs/sample-step (list 1.0 2.0) (list t t t) nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+         (big-l (car (rand-logits 8192 991 nil)))
+         (big-m (rep-bool-list 8192 t nil))
+         (r-big (rs/sample-step big-l big-m nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+         (r-unm (rs/sample-step big-l nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+         (ok (and (fx= (car r-short) 1) (fx= (car r-long) 1)
+                  (fx= (car r-big) 0) (fx= (cdr r-big) (cdr r-unm)))))
+    (if ok 0 (progn (print-err "[FAIL] runtime ref_sample mask-length and O(V) regressions") 1))))
+
 ;; Main test suite runner (supports `--emit DIR` for tests/run_sanitizers_test.aln).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
@@ -1225,7 +1241,7 @@
                   (r-w2 (run-expect-pass "w2-checks" (list bin "w2-checks" q4e-p q6e-p p0-p p2-p)))
                   (r-st (run-expect-pass "state machine" (list bin "state" llama-p nan-p)))
                   (r-neg (run-expect-pass "runtime negatives" (list bin "negatives" btok-p btail-p novf-p govf-p bwkey-p)))
-                  (f-tail (check-tail-mirror btail-p bwkey-p))
+                  (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
                   (r-adm (run-expect-pass "admission" (list bin "admission" llama-p)))
                   (r-hot (if is-linux (run-expect-pass "hot-alloc" (list bin "hot-alloc" llama-p)) (cons t "")))
                   (f-hot-skip (if is-linux 0 (tc/skip "hot-interval zero-alloc: GNU ld --wrap not available on this OS")))
