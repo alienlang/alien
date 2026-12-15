@@ -221,8 +221,7 @@
              ((res/Err e) (res/Err e))
              ((res/Ok st2)
               (if (and (equal id "data")
-                       (or (fx>= (fx+ (wst-doff st2) (wst-dsize st2)) end)
-                           (and (fx= size 4294967295) (fx= (wst-ds64 st) 0))))
+                       (fx>= (fx+ (wst-doff st2) (wst-dsize st2)) end))
                 (res/Ok st2)
                 (walk st2 s next end (fx- budget 1) (fx+ nids 1))))))))))
 
