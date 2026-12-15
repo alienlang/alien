@@ -1085,6 +1085,60 @@
       (ck "S10: loopback-ring cold CTRL-ACK (es=63), step-fast!, commit!, ef=2 fail-closed & sdom=4097 collision reject"
           (and lb-nf-ok ef2-adm-rej ef2-step-rej lb-col-rej)))))
 
+;; Hardening regressions for wire-ring ip_ver/61-bit overflow and loopback-ring quarantine/short-vec/61-bit bounds.
+(def- test-s10-ring-hardening-regressions () -> (list (pair str bool)) (!io !try)
+  (let* ((live-ok (srv/make-srvliveauth 1 1 1 1 0))
+         ;; 1. Wire-ring init rejects IPv4 conn carrying 16-byte ASCII strings (must NOT misclassify as ip_ver=6!)
+         (c-mis (tcp/make-tcpconn 1 1 nil (ta/TCP-ESTABLISHED) 1 1 1 1 0 0 1 1 1 4
+                  "2001:db8::1:2:34" 8080 "2001:db8::1:2:35" 40001 1500 1460
+                  1 1 65535 1000 1 65535 1000 66535 65535 0 65535 65535 0 0 "" nil "" nil
+                  0 0 1000 0 0 1460 65535 0 1000 0 0 nil 0 (l2/l2l3-rate-window-new 1000 10)
+                  nil t nil nil nil nil nil nil 0 t))
+         ((st-mis !i64-vec) (srv/os-net-tcp-srv-wire-ring-init c-mis live-ok))
+         ;; 2. Wire-ring commit! rejects 61-bit rx_bytes overflow fail-closed
+         (c-v4 (tcp/make-tcpconn 1 1 nil (ta/TCP-ESTABLISHED) 1 1 1 1 0 0 1 1 1 4
+                 "10.0.0.2" 8080 (prof/os-net-ipv4-bytes 10 0 0 9) 40001 1500 1460
+                 1 1 65535 1000 1 65535 1000 66535 65535 0 65535 65535 0 0 "" nil "" nil
+                 0 0 1000 0 0 1460 65535 0 1000 0 0 nil 0 (l2/l2l3-rate-window-new 1000 10)
+                 nil t nil nil nil nil nil nil 0 t))
+         (wr-wrap-rej (not (eq (at (xa-try (lambda () -> i64
+                                             (let (((st !i64-vec) (put (srv/os-net-tcp-srv-wire-ring-init c-v4 live-ok) 15 1152921504606846970)))
+                                               (at (srv/os-net-tcp-srv-wire-ring-commit! st 100 0) 15)))) 0) 'ok)))
+         ;; 3. Loopback-ring init preserves non-zero quarantine states (e.g. quar-state=4 must NOT truncate to 0!)
+         (z32 (prof/os-net-zero-digest32))
+         (pol (prof/make-netpolicy 3 2 0 z32 z32 nil nil nil nil nil nil))
+         (st-q4 (cs/make-netbrokerstate 1 1 1000 pol 4 "" nil 1 1 1 1
+                  (put (put (map) 1 (cs/make-netprincipal 1 1 1 t nil t nil nil 0 0 63 nil nil))
+                       2 (cs/make-netprincipal 1 2 1 t nil t nil nil 0 0 63 nil nil))
+                  (map) (map) (map) (map) (map) (map) (map) (map) 0 0 0 0 1 nil nil 0))
+         (q0 (lb/make-loopbackconnqueue 1 1 2 1 2 1 1 1 0 nil nil ""))
+         ((v-q4 !i64-vec) (lb/loopback-ring-init st-q4 q0 1 2 0 0))
+         (q4-rej (and (not (fx= (fxand (at v-q4 0) 3) 0))
+                      (fx< (lb/loopback-ring-admit v-q4 3 1 2 1 2 1 1 16 1000) 0)))
+         ;; 4. Loopback-ring admit rejects short vec (< 8 words) & negative queued_bytes fail-closed (no OOB trap!)
+         (short-v (put (i64-vec-make 2 0) 0 48))
+         (short-rej (fx= (lb/loopback-ring-admit short-v 3 1 2 1 2 1 1 16 1000) -1))
+         (p0-ok (fxor 48 (fxor (fxshl 63 16) (fxshl 63 32))))
+         (idk (fxor 1 (fxor (fxshl 2 12) (fxor (fxshl 1 24) (fxshl 2 40)))))
+         (genk (fxor 1 (fxshl 1 24)))
+         (negq-v (put (put (put (put (i64-vec-make 8 0) 0 p0-ok) 1 -100000) 2 idk) 3 genk))
+         (negq-rej (fx< (lb/loopback-ring-admit negq-v 3 1 2 1 2 1 1 65536 1000) 0))
+         ;; 5. Loopback-ring commit! & step! reject 61-bit delivered_bytes wrap & forged packed-r
+         (wrap-com-rej (not (eq (at (xa-try (lambda () -> i64
+                                              (let (((v !i64-vec) (put (put (i64-vec-make 8 0) 0 p0-ok) 6 1152921504606846970)))
+                                                (at (lb/loopback-ring-commit! v 2048 16) 6)))) 0) 'ok)))
+         (bad-pr-rej (not (eq (at (xa-try (lambda () -> i64
+                                            (let (((v !i64-vec) (put (i64-vec-make 8 0) 0 p0-ok)))
+                                              (at (lb/loopback-ring-commit! v -1 16) 6)))) 0) 'ok)))
+         (wrap-step-rej (not (eq (at (xa-try (lambda () -> i64
+                                               (let (((v !i64-vec) (put (put (put (put (i64-vec-make 8 0) 0 p0-ok) 2 idk) 3 genk) 6 1152921504606846970)))
+                                                 (at (lb/loopback-ring-step! v 3 1 2 1 2 1 1 16 1000) 6)))) 0) 'ok))))
+    (list
+      (ck "S10b: wire-ring init enforces TcpConn ip_ver family & commit! rejects 61-bit rx_bytes wrap"
+          (and (fx= (at st-mis 16) 0) wr-wrap-rej))
+      (ck "S10b: loopback-ring init seals quar-state=4; admit seals short-vec & negative qb; commit!/step! seal 61-bit wrap"
+          (and q4-rej short-rej negq-rej wrap-com-rej bad-pr-rej wrap-step-rej)))))
+
 ;; CLI entrypoint: run all 10 TCP server sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((rs (list (section "S1: live net-mint-listen-cap -> net-listen -> net-accept" (test-s1-live-listen-accept))
@@ -1096,7 +1150,8 @@
                    (section "S7: > 64 KiB stream + rx-consume window-update ACK (N1)" (test-s7-rx-consume-over-64k))
                    (section "S8: R314 adversarial TCP server security regressions" (test-s8-adversarial-regressions))
                    (section "S9: cookie-secret saturation & rejected-SYN rotation regressions" (test-s9-cookie-rotation-regressions))
-                   (section "S10: Wire-ring IPv4/IPv6 & loopback ring regressions" (test-s10-wire-ring-and-loopback-ring-regressions))))
+                   (section "S10: Wire-ring IPv4/IPv6 & loopback ring regressions" (test-s10-wire-ring-and-loopback-ring-regressions))
+                   (section "S10b: Wire-ring & loopback ring hardening regressions" (test-s10-ring-hardening-regressions))))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "=== os_net_tcp_srv test: " (str tot) " checks, " (str fails) " failed ==="))
