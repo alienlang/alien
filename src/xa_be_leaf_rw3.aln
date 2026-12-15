@@ -2120,3 +2120,116 @@
                    (xa-be-leaf-rb-mk bln nil nil (xa-be-leaf-rw-bail-term) (list "cold"))))
              (r4 (put r3 "order" (xa-be-leaf-rw-splice (get r3 "order") dbn (list dbn okn bln)))))
         (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r4 (list 'R9g dbn okn bln dn)))))))
+
+;;; ============================================================================
+;;; R15 Raw-Bool Select Fusion (let-bound compound bool phis in leaf loops)
+;;; ============================================================================
+
+;; (R15) Fuse the raw 0/1 selects R7b leaves for a let-bound compound bool phi. Every form is exact on `i64` / `b1`
+;; values (no analysis needed): `nm = (l.select c (i 1) (i 0))` becomes `(l.zext (type i64) c)`; a range pair
+;; `nm = (l.select c1 y (i 0))` with y the single-use 0/1 of c2 and `{c1, c2} = {x >= lo, x <= hi}` (signed, lo <= hi)
+;; becomes `(l.zext (type i64) (l.ule (l.sub x lo) (hi - lo)))` (the signed interval maps onto [0, hi - lo] under the
+;; wrapping subtraction); and `nm = (l.select (l.eq t (i 0)) a b)` with t the single-use 0/1 of c (and the test read
+;; once) becomes `(l.select c b a)` (ne keeps the arm order). Returns the new ref (analysis dirtied, names from `xa-be-leaf-rw-fresh`) or 'fail.
+(def xa-be-leaf-rw-r15 (ref nm)
+  (let* ((d (xa-be-leaf-rw-def ref nm))
+         (ins (if (and (pairp d) (not (eq (cdr d) 'param))) (cdr d) nil))
+         (sel (and ins (equal (xa-be-leaf-rw-op ins) "l.select") (fx= (xa-list-len (xa-air-inst-args ins)) 3)))
+         (c (if sel (xa-be-leaf-rw-r15-b1 ref (xa-be-leaf-rw-arg ins 0)) nil)))
+    (cond
+      ((null c) 'fail)
+      ((xa-be-leaf-rw-r15-eqz ref c) (xa-be-leaf-rw-r15-swap ref (car d) ins nm (xa-be-leaf-rw-r15-eqz ref c)))
+      ((not (equal (xa-be-leaf-rw-dty ins) "i64")) 'fail)
+      ((and (xa-be-leaf-rw-r15-imm-eq (xa-be-leaf-rw-arg ins 1) 1) (xa-be-leaf-rw-r15-imm-eq (xa-be-leaf-rw-arg ins 2) 0))
+       (xa-be-leaf-rw-r15-set ref (car d) ins nm nil c))
+      ((xa-be-leaf-rw-r15-imm-eq (xa-be-leaf-rw-arg ins 2) 0) (xa-be-leaf-rw-r15-range ref (car d) ins nm c))
+      (t 'fail))))
+;; The `b1` variable name of operand o, else nil.
+(def xa-be-leaf-rw-r15-b1 (ref o)
+  (let ((v (xa-be-leaf-rw-vname o))) (if (and v (equal (xa-be-leaf-rw-ty ref v) "b1")) v nil)))
+;; The `b1` c when `i64` t is `(l.zext (type i64) c)` or `(l.select c (i 1) (i 0))`, else nil.
+(def xa-be-leaf-rw-r15-01 (ref t)
+  (let ((i (if t (xa-be-leaf-rw-dinst ref t) nil)))
+    (cond
+      ((or (null i) (not (equal (xa-be-leaf-rw-dty i) "i64"))) nil)
+      ((and (equal (xa-be-leaf-rw-op i) "l.zext") (xa-be-leaf-rw-r15-zext-b1 ref i)) (xa-be-leaf-rw-r15-zext-b1 ref i))
+      ((and (equal (xa-be-leaf-rw-op i) "l.select") (fx= (xa-list-len (xa-air-inst-args i)) 3)
+            (xa-be-leaf-rw-r15-imm-eq (xa-be-leaf-rw-arg i 1) 1) (xa-be-leaf-rw-r15-imm-eq (xa-be-leaf-rw-arg i 2) 0))
+       (xa-be-leaf-rw-r15-b1 ref (xa-be-leaf-rw-arg i 0)))
+      (t nil))))
+;; The `b1` source of `(l.zext (type i64) c)` instruction i, else nil.
+(def xa-be-leaf-rw-r15-zext-b1 (ref i)
+  (let ((as (xa-air-inst-args i)))
+    (if (and (fx= (xa-list-len as) 2) (pairp (car as)) (eq (car (car as)) 'imm-type) (equal (str (nth 1 (car as))) "i64"))
+      (xa-be-leaf-rw-r15-b1 ref (nth 1 as))
+      nil)))
+;; `(c . eq-p)` when `b1` e is `(l.eq t (i 0))` / `(l.ne t (i 0))` (either order) with t the 0/1 of c, e and t each
+;; read once (so the test and the 0/1 both die once the select reads c), else nil.
+(def xa-be-leaf-rw-r15-eqz (ref e)
+  (let* ((i (xa-be-leaf-rw-dinst ref e)) (op (if i (xa-be-leaf-rw-op i) ""))
+         (ok (and i (or (equal op "l.eq") (equal op "l.ne")) (fx= (xa-list-len (xa-air-inst-args i)) 2)))
+         (a0 (if ok (xa-be-leaf-rw-arg i 0) nil)) (a1 (if ok (xa-be-leaf-rw-arg i 1) nil))
+         (t0 (cond ((not ok) nil) ((xa-be-leaf-rw-r15-imm-eq a1 0) (xa-be-leaf-rw-vname a0)) ((xa-be-leaf-rw-r15-imm-eq a0 0) (xa-be-leaf-rw-vname a1)) (t nil)))
+         (c (if (and t0 (fx= (xa-be-leaf-rw-nuses ref e) 1) (fx= (xa-be-leaf-rw-nuses ref t0) 1)) (xa-be-leaf-rw-r15-01 ref t0) nil)))
+    (if c (cons c (equal op "l.eq")) nil)))
+;; True when operand o is an immediate whose signed 64-bit word is k.
+(def xa-be-leaf-rw-r15-imm-eq (o k) (let ((w (xa-be-leaf-rw-imm-s o))) (and w (= w k))))
+;; Replace the select ins (nm, block bn) by `(l.select c b a)` for an eq test, `(l.select c a b)` for ne.
+(def xa-be-leaf-rw-r15-swap (ref bn ins nm ce)
+  (let ((a (xa-be-leaf-rw-arg ins 1)) (b (xa-be-leaf-rw-arg ins 2)))
+    (xa-be-leaf-rw-dirty
+      (xa-be-leaf-rw-log
+        (xa-be-leaf-rw-repl-inst ref bn ins
+          (xa-air-mk-inst (xa-air-inst-dsts ins) "l.select" (list (list 'var (car ce)) (if (cdr ce) b a) (if (cdr ce) a b))
+            (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+        (list 'R15 bn nm)))))
+;; Replace ins (nm, block bn) by `[pre...] nm = (l.zext (type i64) c)`.
+(def xa-be-leaf-rw-r15-set (ref bn ins nm pre c)
+  (xa-be-leaf-rw-dirty
+    (xa-be-leaf-rw-log
+      (xa-be-leaf-rw-repl-inst-many ref bn ins
+        (xa-append-fast pre (list (xa-air-mk-inst (xa-air-inst-dsts ins) "l.zext" (list (list 'imm-type "i64") (list 'var c)) nil (xa-air-inst-src ins) nil))))
+      (list 'R15 bn nm))))
+;; Range pair: nm = (l.select c1 y (i 0)) with y single-use and the 0/1 of c2, c1 and c2 a lower and an upper signed
+;; bound on the same `i64` x with lo <= hi; unless lo is 0, c1 or c2 must be single-use, so the fold never grows the
+;; clone (the two-instruction `l.sub` / `l.ule` replaces y and a dying compare).
+(def xa-be-leaf-rw-r15-range (ref bn ins nm c1)
+  (let* ((y (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+         (c2 (if (and y (fx= (xa-be-leaf-rw-nuses ref y) 1)) (xa-be-leaf-rw-r15-01 ref y) nil))
+         (b1 (if c2 (xa-be-leaf-rw-r15-bound ref c1) nil)) (b2 (if c2 (xa-be-leaf-rw-r15-bound ref c2) nil))
+         (lo (cond ((or (null b1) (null b2)) nil) ((and (eq (nth 1 b1) 'lo) (eq (nth 1 b2) 'hi)) (nth 2 b1)) ((and (eq (nth 1 b1) 'hi) (eq (nth 1 b2) 'lo)) (nth 2 b2)) (t nil)))
+         (hi (cond ((null lo) nil) ((eq (nth 1 b1) 'hi) (nth 2 b1)) (t (nth 2 b2)))))
+    (if (or (null lo) (not (equal (car b1) (car b2))) (> lo hi)
+            (not (or (= lo 0) (fx= (xa-be-leaf-rw-nuses ref c1) 1) (fx= (xa-be-leaf-rw-nuses ref c2) 1))))
+      'fail
+      (let* ((r (xa-be-leaf-rw-chk-insts ref nm (list 'var (car b1)) lo hi))
+             (is (xa-be-leaf-rw-r15-norm (nth 1 r) nil)))
+        (xa-be-leaf-rw-r15-set (nth 0 r) bn ins nm is (nth 2 r))))))
+;; Word-normalize the immediates of the range-check instructions is (`xa-be-leaf-iv-word`).
+(def xa-be-leaf-rw-r15-norm (is acc)
+  (if (null is)
+    (reverse acc)
+    (let ((i (car is)))
+      (xa-be-leaf-rw-r15-norm (cdr is)
+        (cons (xa-air-mk-inst (xa-air-inst-dsts i) (xa-air-inst-op i) (xa-be-leaf-rw-r15-wargs (xa-air-inst-args i) nil) nil nil nil) acc)))))
+(def xa-be-leaf-rw-r15-wargs (as acc)
+  (cond ((null as) (reverse acc))
+        ((and (pairp (car as)) (eq (car (car as)) 'imm-i)) (xa-be-leaf-rw-r15-wargs (cdr as) (cons (list 'imm-i (car (xa-be-leaf-iv-word (nth 1 (car as))))) acc)))
+        (t (xa-be-leaf-rw-r15-wargs (cdr as) (cons (car as) acc)))))
+;; `(x side k)` for a `b1` signed bound c on `i64` variable x: side 'lo for `x >= k` (`x > k - 1`, `k <= x`, ...), 'hi
+;; for `x <= k`, with k the bound's signed word (an exclusive bound at the end of the signed range fails), else nil.
+(def xa-be-leaf-rw-r15-bound (ref c)
+  (let* ((i (xa-be-leaf-rw-dinst ref c)) (op (if i (xa-be-leaf-rw-op i) ""))
+         (ok (and i (fx= (xa-list-len (xa-air-inst-args i)) 2) (equal (xa-be-leaf-rw-dty i) "b1")))
+         (a0 (if ok (xa-be-leaf-rw-arg i 0) nil)) (a1 (if ok (xa-be-leaf-rw-arg i 1) nil))
+         (xv (cond ((not ok) nil) ((and (xa-be-leaf-rw-imm-s a1) (xa-be-leaf-rw-vname a0)) (xa-be-leaf-rw-vname a0)) ((and (xa-be-leaf-rw-imm-s a0) (xa-be-leaf-rw-vname a1)) (xa-be-leaf-rw-vname a1)) (t nil)))
+         (left (and xv (xa-be-leaf-rw-vname a0) (equal (xa-be-leaf-rw-vname a0) xv)))
+         (k (if xv (if left (xa-be-leaf-rw-imm-s a1) (xa-be-leaf-rw-imm-s a0)) nil))
+         (sop (cond ((null xv) "") (left op) ((equal op "l.ge") "l.le") ((equal op "l.le") "l.ge") ((equal op "l.gt") "l.lt") ((equal op "l.lt") "l.gt") (t ""))))
+    (cond
+      ((or (null xv) (not (equal (xa-be-leaf-rw-ty ref xv) "i64"))) nil)
+      ((equal sop "l.ge") (list xv 'lo k))
+      ((equal sop "l.le") (list xv 'hi k))
+      ((and (equal sop "l.gt") (< k (xa-be-leaf-iv-smax))) (list xv 'lo (+ k 1)))
+      ((and (equal sop "l.lt") (> k (- 0 (xa-be-leaf-iv-smax) 1))) (list xv 'hi (- k 1)))
+      (t nil))))

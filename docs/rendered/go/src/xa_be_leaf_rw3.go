@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5032,6 +5032,309 @@ func xaBeLeafRwR9g(ref any, dn any) any {
 		r3 := xaBeLeafRwPutBlk(r2, xaBeLeafRbMk(bln, nil, nil, xaBeLeafRwBailTerm(), []any{"cold"}))
 		r4 := alPut(r3, "order", xaBeLeafRwSplice(alGet(r3, "order"), dbn, []any{dbn, okn, bln}))
 		return xaBeLeafRwDirty(xaBeLeafRwLog(r4, []any{alSym("r9g"), dbn, okn, bln, dn}))
+	}
+}
+
+// (R15) Fuse the raw 0/1 selects R7b leaves for a let-bound compound bool phi. Every form is exact on `i64` / `b1`
+// values (no analysis needed): `nm = (l.select c (i 1) (i 0))` becomes `(l.zext (type i64) c)`; a range pair
+// `nm = (l.select c1 y (i 0))` with y the single-use 0/1 of c2 and `{c1, c2} = {x >= lo, x <= hi}` (signed, lo <= hi)
+// becomes `(l.zext (type i64) (l.ule (l.sub x lo) (hi - lo)))` (the signed interval maps onto [0, hi - lo] under the
+// wrapping subtraction); and `nm = (l.select (l.eq t (i 0)) a b)` with t the single-use 0/1 of c (and the test read
+// once) becomes `(l.select c b a)` (ne keeps the arm order). Returns the new ref (analysis dirtied, names from `xa-be-leaf-rw-fresh`) or 'fail.
+func xaBeLeafRwR15(ref any, nm any) any {
+	d := xaBeLeafRwDef(ref, nm)
+	ins := func() any { if (pairp(d) && (!(alEq(alTail(d), alSym("param"))))) { return alTail(d) }; return nil }()
+	sel := alAnd(
+		ins,
+		func() any {
+			return (alEqual(xaBeLeafRwOp(ins), "l.select") && (xaListLen(xaAirInstArgs(ins)) == 3))
+		},
+	)
+	c := func() any { if alTruthy(sel) { return xaBeLeafRwR15B1(ref, xaBeLeafRwArg(ins, 0)) }; return nil }()
+	if (c == nil) {
+		return alSym("fail")
+	} else if alTruthy(xaBeLeafRwR15Eqz(ref, c)) {
+		return xaBeLeafRwR15Swap(ref, alHead(d), ins, nm, xaBeLeafRwR15Eqz(ref, c))
+	} else if (!(alEqual(xaBeLeafRwDty(ins), "i64"))) {
+		return alSym("fail")
+	} else if (alTruthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(ins, 1), 1)) &&
+		alTruthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(ins, 2), 0))) {
+		return xaBeLeafRwR15Set(ref, alHead(d), ins, nm, nil, c)
+	} else if alTruthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(ins, 2), 0)) {
+		return xaBeLeafRwR15Range(ref, alHead(d), ins, nm, c)
+	} else {
+		return alSym("fail")
+	}
+}
+
+// The `b1` variable name of operand o, else nil.
+func xaBeLeafRwR15B1(ref any, o any) any {
+	v := xaBeLeafRwVname(o)
+	if (alTruthy(v) && alEqual(xaBeLeafRwTy(ref, v), "b1")) {
+		return v
+	} else {
+		return nil
+	}
+}
+
+// The `b1` c when `i64` t is `(l.zext (type i64) c)` or `(l.select c (i 1) (i 0))`, else nil.
+func xaBeLeafRwR1501(ref any, t any) any {
+	i := func() any { if alTruthy(t) { return xaBeLeafRwDinst(ref, t) }; return nil }()
+	if ((i == nil) || (!(alEqual(xaBeLeafRwDty(i), "i64")))) {
+		return nil
+	} else if (alEqual(xaBeLeafRwOp(i), "l.zext") && alTruthy(xaBeLeafRwR15ZextB1(ref, i))) {
+		return xaBeLeafRwR15ZextB1(ref, i)
+	} else if (alEqual(xaBeLeafRwOp(i), "l.select") &&
+		(xaListLen(xaAirInstArgs(i)) == 3) &&
+		alTruthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(i, 1), 1)) &&
+		alTruthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(i, 2), 0))) {
+		return xaBeLeafRwR15B1(ref, xaBeLeafRwArg(i, 0))
+	} else if alTruthy(t) {
+		return nil
+	} else {
+		return nil
+	}
+}
+
+// The `b1` source of `(l.zext (type i64) c)` instruction i, else nil.
+func xaBeLeafRwR15ZextB1(ref any, i any) any {
+	as := xaAirInstArgs(i)
+	if ((xaListLen(as) == 2) &&
+		pairp(alHead(as)) &&
+		alEq(alHead(alHead(as)), alSym("imm-type")) &&
+		alEqual(alStr(nth(1, alHead(as))), "i64")) {
+		return xaBeLeafRwR15B1(ref, nth(1, as))
+	} else {
+		return nil
+	}
+}
+
+// `(c . eq-p)` when `b1` e is `(l.eq t (i 0))` / `(l.ne t (i 0))` (either order) with t the 0/1 of c, e and t each
+// read once (so the test and the 0/1 both die once the select reads c), else nil.
+func xaBeLeafRwR15Eqz(ref any, e any) any {
+	i := xaBeLeafRwDinst(ref, e)
+	op := func() any { if alTruthy(i) { return xaBeLeafRwOp(i) }; return "" }()
+	ok := alAnd(
+		i,
+		func() any {
+			return ((alEqual(op, "l.eq") || alEqual(op, "l.ne")) && (xaListLen(xaAirInstArgs(i)) == 2))
+		},
+	)
+	a0 := func() any { if alTruthy(ok) { return xaBeLeafRwArg(i, 0) }; return nil }()
+	a1 := func() any { if alTruthy(ok) { return xaBeLeafRwArg(i, 1) }; return nil }()
+	t0 := func() any {
+		if (!alTruthy(ok)) {
+			return nil
+		} else if alTruthy(xaBeLeafRwR15ImmEq(a1, 0)) {
+			return xaBeLeafRwVname(a0)
+		} else if alTruthy(xaBeLeafRwR15ImmEq(a0, 0)) {
+			return xaBeLeafRwVname(a1)
+		} else {
+			return nil
+		}
+	}()
+	c := func() any { if (alTruthy(t0) && (xaBeLeafRwNuses(ref, e) == 1) && (xaBeLeafRwNuses(ref, t0) == 1)) { return xaBeLeafRwR1501(ref, t0) }; return nil }()
+	if alTruthy(c) {
+		return alCons(c, alEqual(op, "l.eq"))
+	} else {
+		return nil
+	}
+}
+
+// True when operand o is an immediate whose signed 64-bit word is k.
+func xaBeLeafRwR15ImmEq(o any, k any) any {
+	w := xaBeLeafRwImmS(o)
+	return alAnd(w, func() any { return (w == k) })
+}
+
+// Replace the select ins (nm, block bn) by `(l.select c b a)` for an eq test, `(l.select c a b)` for ne.
+func xaBeLeafRwR15Swap(ref any, bn any, ins any, nm any, ce any) any {
+	a := xaBeLeafRwArg(ins, 1)
+	b := xaBeLeafRwArg(ins, 2)
+	return xaBeLeafRwDirty(
+		xaBeLeafRwLog(
+			xaBeLeafRwReplInst(
+				ref,
+				bn,
+				ins,
+				xaAirMkInst(
+					xaAirInstDsts(ins),
+					"l.select",
+					[]any{
+						[]any{alSym("var"), alHead(ce)},
+						func() any { if alTruthy(alTail(ce)) { return b }; return a }(),
+						func() any { if alTruthy(alTail(ce)) { return a }; return b }(),
+					},
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				),
+			),
+			[]any{alSym("r15"), bn, nm},
+		),
+	)
+}
+
+// Replace ins (nm, block bn) by `[pre...] nm = (l.zext (type i64) c)`.
+func xaBeLeafRwR15Set(ref any, bn any, ins any, nm any, pre any, c any) any {
+	return xaBeLeafRwDirty(
+		xaBeLeafRwLog(
+			xaBeLeafRwReplInstMany(
+				ref,
+				bn,
+				ins,
+				xaAppendFast(
+					pre,
+					[]any{
+						xaAirMkInst(
+							xaAirInstDsts(ins),
+							"l.zext",
+							[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), c}},
+							nil,
+							xaAirInstSrc(ins),
+							nil,
+						),
+					},
+				),
+			),
+			[]any{alSym("r15"), bn, nm},
+		),
+	)
+}
+
+// Range pair: nm = (l.select c1 y (i 0)) with y single-use and the 0/1 of c2, c1 and c2 a lower and an upper signed
+// bound on the same `i64` x with lo <= hi; unless lo is 0, c1 or c2 must be single-use, so the fold never grows the
+// clone (the two-instruction `l.sub` / `l.ule` replaces y and a dying compare).
+func xaBeLeafRwR15Range(ref any, bn any, ins any, nm any, c1 any) any {
+	y := xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))
+	c2 := func() any { if (alTruthy(y) && (xaBeLeafRwNuses(ref, y) == 1)) { return xaBeLeafRwR1501(ref, y) }; return nil }()
+	b1 := func() any { if alTruthy(c2) { return xaBeLeafRwR15Bound(ref, c1) }; return nil }()
+	b2 := func() any { if alTruthy(c2) { return xaBeLeafRwR15Bound(ref, c2) }; return nil }()
+	lo := func() any {
+		if ((b1 == nil) || (b2 == nil)) {
+			return nil
+		} else if (alEq(nth(1, b1), alSym("lo")) && alEq(nth(1, b2), alSym("hi"))) {
+			return nth(2, b1)
+		} else if (alEq(nth(1, b1), alSym("hi")) && alEq(nth(1, b2), alSym("lo"))) {
+			return nth(2, b2)
+		} else {
+			return nil
+		}
+	}()
+	hi := func() any {
+		if (lo == nil) {
+			return nil
+		} else if alEq(nth(1, b1), alSym("hi")) {
+			return nth(2, b1)
+		} else {
+			return nth(2, b2)
+		}
+	}()
+	if ((lo == nil) ||
+		(!(alEqual(alHead(b1), alHead(b2)))) ||
+		(lo > hi) ||
+		(!((lo == 0) || (xaBeLeafRwNuses(ref, c1) == 1) || (xaBeLeafRwNuses(ref, c2) == 1)))) {
+		return alSym("fail")
+	} else {
+		r := xaBeLeafRwChkInsts(ref, nm, []any{alSym("var"), alHead(b1)}, lo, hi)
+		is := xaBeLeafRwR15Norm(nth(1, r), nil)
+		return xaBeLeafRwR15Set(nth(0, r), bn, ins, nm, is, nth(2, r))
+	}
+}
+
+// Word-normalize the immediates of the range-check instructions is (`xa-be-leaf-iv-word`).
+func xaBeLeafRwR15Norm(is any, acc any) any {
+	if (is == nil) {
+		return reverse(acc)
+	} else {
+		i := alHead(is)
+		return xaBeLeafRwR15Norm(
+			alTail(is),
+			alCons(xaAirMkInst(
+				xaAirInstDsts(i),
+				xaAirInstOp(i),
+				xaBeLeafRwR15Wargs(xaAirInstArgs(i), nil),
+				nil,
+				nil,
+				nil,
+			), acc),
+		)
+	}
+}
+
+func xaBeLeafRwR15Wargs(as any, acc any) any {
+	if (as == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(as)) && alEq(alHead(alHead(as)), alSym("imm-i"))) {
+		return xaBeLeafRwR15Wargs(
+			alTail(as),
+			alCons([]any{alSym("imm-i"), alHead(xaBeLeafIvWord(nth(1, alHead(as))))}, acc),
+		)
+	} else {
+		return xaBeLeafRwR15Wargs(alTail(as), alCons(alHead(as), acc))
+	}
+}
+
+// `(x side k)` for a `b1` signed bound c on `i64` variable x: side 'lo for `x >= k` (`x > k - 1`, `k <= x`, ...), 'hi
+// for `x <= k`, with k the bound's signed word (an exclusive bound at the end of the signed range fails), else nil.
+func xaBeLeafRwR15Bound(ref any, c any) any {
+	i := xaBeLeafRwDinst(ref, c)
+	op := func() any { if alTruthy(i) { return xaBeLeafRwOp(i) }; return "" }()
+	ok := alAnd(
+		i,
+		func() any {
+			return ((xaListLen(xaAirInstArgs(i)) == 2) && alEqual(xaBeLeafRwDty(i), "b1"))
+		},
+	)
+	a0 := func() any { if alTruthy(ok) { return xaBeLeafRwArg(i, 0) }; return nil }()
+	a1 := func() any { if alTruthy(ok) { return xaBeLeafRwArg(i, 1) }; return nil }()
+	xv := func() any {
+		if (!alTruthy(ok)) {
+			return nil
+		} else if (alTruthy(xaBeLeafRwImmS(a1)) && alTruthy(xaBeLeafRwVname(a0))) {
+			return xaBeLeafRwVname(a0)
+		} else if (alTruthy(xaBeLeafRwImmS(a0)) && alTruthy(xaBeLeafRwVname(a1))) {
+			return xaBeLeafRwVname(a1)
+		} else {
+			return nil
+		}
+	}()
+	left := alAnd(
+		xv,
+		func() any {
+			return alAnd(xaBeLeafRwVname(a0), func() any { return alEqual(xaBeLeafRwVname(a0), xv) })
+		},
+	)
+	k := func() any { if alTruthy(xv) { return func() any { if alTruthy(left) { return xaBeLeafRwImmS(a1) }; return xaBeLeafRwImmS(a0) }() }; return nil }()
+	sop := func() any {
+		if (xv == nil) {
+			return ""
+		} else if alTruthy(left) {
+			return op
+		} else if alEqual(op, "l.ge") {
+			return "l.le"
+		} else if alEqual(op, "l.le") {
+			return "l.ge"
+		} else if alEqual(op, "l.gt") {
+			return "l.lt"
+		} else if alEqual(op, "l.lt") {
+			return "l.gt"
+		} else {
+			return ""
+		}
+	}()
+	if ((xv == nil) || (!(alEqual(xaBeLeafRwTy(ref, xv), "i64")))) {
+		return nil
+	} else if alEqual(sop, "l.ge") {
+		return []any{xv, alSym("lo"), k}
+	} else if alEqual(sop, "l.le") {
+		return []any{xv, alSym("hi"), k}
+	} else if (alEqual(sop, "l.gt") && (k < xaBeLeafIvSmax())) {
+		return []any{xv, alSym("lo"), (k + 1)}
+	} else if (alEqual(sop, "l.lt") && (k > (0 - xaBeLeafIvSmax() - 1))) {
+		return []any{xv, alSym("hi"), (k - 1)}
+	} else {
+		return nil
 	}
 }
 

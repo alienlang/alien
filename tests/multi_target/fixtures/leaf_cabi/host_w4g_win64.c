@@ -239,6 +239,15 @@ static void *coff_find(const CoffImg *c, const char *name) {
   }
   return NULL;
 }
+/* Any defined symbol, including a static (local) one such as an `xa_lf_slow_*` wrapper. */
+static void *coff_find_any(const CoffImg *c, const char *name) {
+  for (uint32_t i = 0; i < c->h->nsym; i++) {
+    CoffSym *s = &c->syms[i]; char nb[9];
+    if (s->sec > 0 && !strcmp(coff_symname(c, s, nb), name)) return (void *)(uintptr_t)(c->secbase[s->sec - 1] + s->value);
+    i += s->naux;
+  }
+  return NULL;
+}
 
 typedef MS int64_t (*fn0_t)(void);
 typedef MS int64_t (*fn1_t)(int64_t);
@@ -269,6 +278,7 @@ static int64_t ref_chase(const uint8_t *p, int64_t n) {
   for (int64_t i = 0; i < n; i++) { uint32_t w; memcpy(&w, p + 4 * i, 4); acc = (acc + ((w & 65535u) ^ ((w >> 16) & 4095u))) & 4294967295LL; }
   return acc;
 }
+static int64_t ref_digits(const uint8_t *p, int64_t n) { int64_t c = 0; for (int64_t i = 0; i < n; i++) c += (p[i] >= 48 && p[i] <= 57); return c; }
 static int64_t ref_mix(const uint8_t *p, int64_t n) { uint64_t acc = 0; for (int64_t i = 0; i < n; i++) acc = ((acc << 3) + p[i]) & ((1ULL << 60) - 1); return (int64_t)acc; }
 static int64_t ref_stride(const uint8_t *p, int64_t n) { int64_t acc = 0; for (int64_t i = 0; i < n; i += 3) acc += p[2 * i]; return acc; }
 
@@ -286,6 +296,8 @@ int main(int argc, char **argv) {
   fn10p_t pick = (fn10p_t)coff_find(&img, "w4g_pick"); CHECK(pick);
   fnpw_t wr = (fnpw_t)coff_find(&img, "w4g_wr"); CHECK(wr);
   fnpi_t mix = (fnpi_t)coff_find(&img, "w4g_mix"); CHECK(mix);
+  fnpi_t digits = (fnpi_t)coff_find(&img, "w4g_digits"); CHECK(digits);
+  fnpi_t digits_slow = (fnpi_t)coff_find_any(&img, "xa_lf_slow_w4g_digits"); CHECK(digits_slow);
   for (int i = 0; i < 8192; i++) buf[i] = (uint8_t)(i * 37 + (i >> 3) + 11);
 
   t_last_err = 0x55aa1234u;
@@ -304,6 +316,8 @@ int main(int argc, char **argv) {
   CHECK(pdiff(buf, buf + 100) == 100 && pdiff(buf + 7, buf) == -7);
   for (int32_t n = 0; n <= 4096; n += 97) CHECK(mix(buf, n) == ref_mix(buf, n));
   CHECK(mix(buf, 4097) == -1 && mix(NULL, 3) == -1);
+  for (int32_t n = 0; n <= 8192; n += 89) CHECK(digits(buf, n) == ref_digits(buf, n));
+  CHECK(digits(buf, 8192) == ref_digits(buf, 8192) && digits(buf, 65537) == -1 && digits(NULL, 3) == -1);
   CHECK(pick(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, buf) == (int64_t)(uintptr_t)buf);
   CHECK(pick(buf, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, buf + 5) == buf[5]);
   int32_t w32[4] = {0, 0, 0, 0};
@@ -328,6 +342,11 @@ int main(int argc, char **argv) {
   (void)wr(w32, 1LL << 40); CHECK(w32[1] == -12345);
   CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) > c5);
   (void)c4;
+
+  /* w4g_digits three-way parity: the slow wrapper (TlsGetValue allowed, outside the zero-TLS window) agrees with the
+   * fast entry and the C reference, including the boundary bytes 47, 48, 57 and 58. */
+  for (int32_t n = 0; n <= 8192; n += 89) CHECK(digits_slow(buf, n) == ref_digits(buf, n) && digits(buf, n) == digits_slow(buf, n));
+  CHECK(digits_slow(buf, 65537) == -1 && digits_slow(NULL, 3) == -1);
 
   printf("W4G_WIN64_OK\n");
   return 0;

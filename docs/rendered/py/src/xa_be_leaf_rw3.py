@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4214,4 +4214,246 @@ def xa_be_leaf_rw_r9g(ref, dn):
         r3 = xa_be_leaf_rw_put_blk(r2, xa_be_leaf_rb_mk(bln, None, None, xa_be_leaf_rw_bail_term(), ["cold"]))
         r4 = map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), dbn, [dbn, okn, bln]))
         return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r4, [sym("r9g"), dbn, okn, bln, dn]))
+
+# (R15) Fuse the raw 0/1 selects R7b leaves for a let-bound compound bool phi. Every form is exact on `i64` / `b1`
+# values (no analysis needed): `nm = (l.select c (i 1) (i 0))` becomes `(l.zext (type i64) c)`; a range pair
+# `nm = (l.select c1 y (i 0))` with y the single-use 0/1 of c2 and `{c1, c2} = {x >= lo, x <= hi}` (signed, lo <= hi)
+# becomes `(l.zext (type i64) (l.ule (l.sub x lo) (hi - lo)))` (the signed interval maps onto [0, hi - lo] under the
+# wrapping subtraction); and `nm = (l.select (l.eq t (i 0)) a b)` with t the single-use 0/1 of c (and the test read
+# once) becomes `(l.select c b a)` (ne keeps the arm order). Returns the new ref (analysis dirtied, names from `xa-be-leaf-rw-fresh`) or 'fail.
+def xa_be_leaf_rw_r15(ref, nm):
+    d = xa_be_leaf_rw_def(ref, nm)
+    ins = (tail(d) if (pairp(d) and (not al_eq(tail(d), sym("param")))) else None)
+    sel = (
+        (
+            al_equal(xa_be_leaf_rw_op(ins), "l.select") and
+            al_bool(al_num_eq(xa_list_len(xa_air_inst_args(ins)), 3))
+        )
+        if al_truthy(ins)
+        else None
+    )
+    c = (xa_be_leaf_rw_r15_b1(ref, xa_be_leaf_rw_arg(ins, 0)) if al_truthy(sel) else None)
+    if (c is None):
+        return sym("fail")
+    elif al_truthy(xa_be_leaf_rw_r15_eqz(ref, c)):
+        return xa_be_leaf_rw_r15_swap(ref, head(d), ins, nm, xa_be_leaf_rw_r15_eqz(ref, c))
+    elif (not al_equal(xa_be_leaf_rw_dty(ins), "i64")):
+        return sym("fail")
+    elif (al_truthy(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(ins, 1), 1)) and
+        al_truthy(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(ins, 2), 0))):
+        return xa_be_leaf_rw_r15_set(ref, head(d), ins, nm, None, c)
+    elif al_truthy(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(ins, 2), 0)):
+        return xa_be_leaf_rw_r15_range(ref, head(d), ins, nm, c)
+    else:
+        return sym("fail")
+
+# The `b1` variable name of operand o, else nil.
+def xa_be_leaf_rw_r15_b1(ref, o):
+    v = xa_be_leaf_rw_vname(o)
+    if (al_truthy(v) and al_equal(xa_be_leaf_rw_ty(ref, v), "b1")):
+        return v
+    else:
+        return None
+
+# The `b1` c when `i64` t is `(l.zext (type i64) c)` or `(l.select c (i 1) (i 0))`, else nil.
+def xa_be_leaf_rw_r15_01(ref, t):
+    i = (xa_be_leaf_rw_dinst(ref, t) if al_truthy(t) else None)
+    if ((i is None) or (not al_equal(xa_be_leaf_rw_dty(i), "i64"))):
+        return None
+    elif (al_equal(xa_be_leaf_rw_op(i), "l.zext") and al_truthy(xa_be_leaf_rw_r15_zext_b1(ref, i))):
+        return xa_be_leaf_rw_r15_zext_b1(ref, i)
+    elif (al_equal(xa_be_leaf_rw_op(i), "l.select") and
+        al_num_eq(xa_list_len(xa_air_inst_args(i)), 3) and
+        al_truthy(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(i, 1), 1)) and
+        al_truthy(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(i, 2), 0))):
+        return xa_be_leaf_rw_r15_b1(ref, xa_be_leaf_rw_arg(i, 0))
+    elif al_truthy(t):
+        return None
+    else:
+        return None
+
+# The `b1` source of `(l.zext (type i64) c)` instruction i, else nil.
+def xa_be_leaf_rw_r15_zext_b1(ref, i):
+    as_ = xa_air_inst_args(i)
+    if (al_num_eq(xa_list_len(as_), 2) and
+        pairp(head(as_)) and
+        al_eq(head(head(as_)), sym("imm-type")) and
+        al_equal(str(nth(1, head(as_))), "i64")):
+        return xa_be_leaf_rw_r15_b1(ref, nth(1, as_))
+    else:
+        return None
+
+# `(c . eq-p)` when `b1` e is `(l.eq t (i 0))` / `(l.ne t (i 0))` (either order) with t the 0/1 of c, e and t each
+# read once (so the test and the 0/1 both die once the select reads c), else nil.
+def xa_be_leaf_rw_r15_eqz(ref, e):
+    i = xa_be_leaf_rw_dinst(ref, e)
+    op = (xa_be_leaf_rw_op(i) if al_truthy(i) else "")
+    ok = (
+        (
+            (al_equal(op, "l.eq") or al_equal(op, "l.ne")) and
+            al_bool(al_num_eq(xa_list_len(xa_air_inst_args(i)), 2))
+        )
+        if al_truthy(i)
+        else None
+    )
+    a0 = (xa_be_leaf_rw_arg(i, 0) if al_truthy(ok) else None)
+    a1 = (xa_be_leaf_rw_arg(i, 1) if al_truthy(ok) else None)
+    t0 = (None if (not al_truthy(ok)) else (xa_be_leaf_rw_vname(a0) if al_truthy(xa_be_leaf_rw_r15_imm_eq(a1, 0)) else (xa_be_leaf_rw_vname(a1) if al_truthy(xa_be_leaf_rw_r15_imm_eq(a0, 0)) else None)))
+    c = (
+        xa_be_leaf_rw_r15_01(ref, t0)
+        if (al_truthy(t0) and
+            al_num_eq(xa_be_leaf_rw_nuses(ref, e), 1) and
+            al_num_eq(xa_be_leaf_rw_nuses(ref, t0), 1))
+        else None
+    )
+    if al_truthy(c):
+        return cons(c, al_equal(op, "l.eq"))
+    else:
+        return None
+
+# True when operand o is an immediate whose signed 64-bit word is k.
+def xa_be_leaf_rw_r15_imm_eq(o, k):
+    w = xa_be_leaf_rw_imm_s(o)
+    return (al_bool(al_num_eq(w, k)) if al_truthy(w) else None)
+
+# Replace the select ins (nm, block bn) by `(l.select c b a)` for an eq test, `(l.select c a b)` for ne.
+def xa_be_leaf_rw_r15_swap(ref, bn, ins, nm, ce):
+    a = xa_be_leaf_rw_arg(ins, 1)
+    b = xa_be_leaf_rw_arg(ins, 2)
+    return xa_be_leaf_rw_dirty(
+        xa_be_leaf_rw_log(
+            xa_be_leaf_rw_repl_inst(
+                ref,
+                bn,
+                ins,
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "l.select",
+                    [[sym("var"), head(ce)], (b if al_truthy(tail(ce)) else a), (a if al_truthy(tail(ce)) else b)],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+            ),
+            [sym("r15"), bn, nm]
+        )
+    )
+
+# Replace ins (nm, block bn) by `[pre...] nm = (l.zext (type i64) c)`.
+def xa_be_leaf_rw_r15_set(ref, bn, ins, nm, pre, c):
+    return xa_be_leaf_rw_dirty(
+        xa_be_leaf_rw_log(
+            xa_be_leaf_rw_repl_inst_many(
+                ref,
+                bn,
+                ins,
+                xa_append_fast(
+                    pre,
+                    [
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(ins),
+                            "l.zext",
+                            [[sym("imm-type"), "i64"], [sym("var"), c]],
+                            None,
+                            xa_air_inst_src(ins),
+                            None
+                        )
+                    ]
+                )
+            ),
+            [sym("r15"), bn, nm]
+        )
+    )
+
+# Range pair: nm = (l.select c1 y (i 0)) with y single-use and the 0/1 of c2, c1 and c2 a lower and an upper signed
+# bound on the same `i64` x with lo <= hi; unless lo is 0, c1 or c2 must be single-use, so the fold never grows the
+# clone (the two-instruction `l.sub` / `l.ule` replaces y and a dying compare).
+def xa_be_leaf_rw_r15_range(ref, bn, ins, nm, c1):
+    y = xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(ins, 1))
+    c2 = (
+        xa_be_leaf_rw_r15_01(ref, y)
+        if (al_truthy(y) and al_num_eq(xa_be_leaf_rw_nuses(ref, y), 1))
+        else None
+    )
+    b1 = (xa_be_leaf_rw_r15_bound(ref, c1) if al_truthy(c2) else None)
+    b2 = (xa_be_leaf_rw_r15_bound(ref, c2) if al_truthy(c2) else None)
+    lo = (None if ((b1 is None) or (b2 is None)) else (nth(2, b1) if (al_eq(nth(1, b1), sym("lo")) and al_eq(nth(1, b2), sym("hi"))) else (nth(2, b2) if (al_eq(nth(1, b1), sym("hi")) and al_eq(nth(1, b2), sym("lo"))) else None)))
+    hi = (None if (lo is None) else (nth(2, b1) if al_eq(nth(1, b1), sym("hi")) else nth(2, b2)))
+    if ((lo is None) or
+        (not al_equal(head(b1), head(b2))) or
+        (lo > hi) or
+        (not (al_num_eq(lo, 0) or
+            al_num_eq(xa_be_leaf_rw_nuses(ref, c1), 1) or
+            al_num_eq(xa_be_leaf_rw_nuses(ref, c2), 1)))):
+        return sym("fail")
+    else:
+        r = xa_be_leaf_rw_chk_insts(ref, nm, [sym("var"), head(b1)], lo, hi)
+        is_ = xa_be_leaf_rw_r15_norm(nth(1, r), None)
+        return xa_be_leaf_rw_r15_set(nth(0, r), bn, ins, nm, is_, nth(2, r))
+
+# Word-normalize the immediates of the range-check instructions is (`xa-be-leaf-iv-word`).
+def xa_be_leaf_rw_r15_norm(is_, acc):
+    if (is_ is None):
+        return reverse(acc)
+    else:
+        i = head(is_)
+        return xa_be_leaf_rw_r15_norm(tail(is_), cons(
+            xa_air_mk_inst(
+                xa_air_inst_dsts(i),
+                xa_air_inst_op(i),
+                xa_be_leaf_rw_r15_wargs(xa_air_inst_args(i), None),
+                None,
+                None,
+                None
+            ),
+            acc
+        ))
+
+def xa_be_leaf_rw_r15_wargs(as_, acc):
+    if (as_ is None):
+        return reverse(acc)
+    elif (pairp(head(as_)) and al_eq(head(head(as_)), sym("imm-i"))):
+        return xa_be_leaf_rw_r15_wargs(tail(as_), cons([sym("imm-i"), head(xa_be_leaf_iv_word(nth(1, head(as_))))], acc))
+    else:
+        return xa_be_leaf_rw_r15_wargs(tail(as_), cons(head(as_), acc))
+
+# `(x side k)` for a `b1` signed bound c on `i64` variable x: side 'lo for `x >= k` (`x > k - 1`, `k <= x`, ...), 'hi
+# for `x <= k`, with k the bound's signed word (an exclusive bound at the end of the signed range fails), else nil.
+def xa_be_leaf_rw_r15_bound(ref, c):
+    i = xa_be_leaf_rw_dinst(ref, c)
+    op = (xa_be_leaf_rw_op(i) if al_truthy(i) else "")
+    ok = (
+        (
+            al_bool(al_num_eq(xa_list_len(xa_air_inst_args(i)), 2)) and
+            al_equal(xa_be_leaf_rw_dty(i), "b1")
+        )
+        if al_truthy(i)
+        else None
+    )
+    a0 = (xa_be_leaf_rw_arg(i, 0) if al_truthy(ok) else None)
+    a1 = (xa_be_leaf_rw_arg(i, 1) if al_truthy(ok) else None)
+    xv = (None if (not al_truthy(ok)) else (xa_be_leaf_rw_vname(a0) if (al_truthy(xa_be_leaf_rw_imm_s(a1)) and al_truthy(xa_be_leaf_rw_vname(a0))) else (xa_be_leaf_rw_vname(a1) if (al_truthy(xa_be_leaf_rw_imm_s(a0)) and al_truthy(xa_be_leaf_rw_vname(a1))) else None)))
+    left = (
+        (al_equal(xa_be_leaf_rw_vname(a0), xv) if al_truthy(xa_be_leaf_rw_vname(a0)) else None)
+        if al_truthy(xv)
+        else None
+    )
+    k = (
+        (xa_be_leaf_rw_imm_s(a1) if al_truthy(left) else xa_be_leaf_rw_imm_s(a0))
+        if al_truthy(xv)
+        else None
+    )
+    sop = ("" if (xv is None) else (op if al_truthy(left) else ("l.le" if al_equal(op, "l.ge") else ("l.ge" if al_equal(op, "l.le") else ("l.lt" if al_equal(op, "l.gt") else ("l.gt" if al_equal(op, "l.lt") else ""))))))
+    if ((xv is None) or (not al_equal(xa_be_leaf_rw_ty(ref, xv), "i64"))):
+        return None
+    elif al_equal(sop, "l.ge"):
+        return [xv, sym("lo"), k]
+    elif al_equal(sop, "l.le"):
+        return [xv, sym("hi"), k]
+    elif (al_equal(sop, "l.gt") and (k < xa_be_leaf_iv_smax())):
+        return [xv, sym("lo"), (k + 1)]
+    elif (al_equal(sop, "l.lt") and (k > (0 - xa_be_leaf_iv_smax() - 1))):
+        return [xv, sym("hi"), (k - 1)]
+    else:
+        return None
 

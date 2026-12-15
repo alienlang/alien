@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -267,6 +267,8 @@ func xaBeLeafUbStep(ref any, step any) any {
 		return xaBeLeafRwR13(ref0, a)
 	} else if alEq(rule, alSym("r14")) {
 		return xaBeLeafRwR14(ref0, a)
+	} else if alEq(rule, alSym("r15")) {
+		return xaBeLeafRwR15(ref0, a)
 	} else {
 		return alSym("fail")
 	}
@@ -1128,9 +1130,10 @@ func xaBeLeafUbRounds(s any, r any, cap_2 any, prevIr any) any {
 	}
 }
 
-// Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, the
-// untagging passes (R11p, R12, R13), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`,
-// `u32` stripping / witnessed `nz`, and dead-code removal.
+// Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
+// select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+// variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
+// witnessed `nz`, and dead-code removal.
 func xaBeLeafUbFinish(s any, f any, usedNc any) any {
 	sm := func() any { if ((nth(3, s) > 0) && (xaListLen(alGet(nth(0, s), "order")) > xaBeLeafUbMaxBlks())) { return xaBeLeafUbMerge(s, f, 16) }; return s }()
 	s0 := xaBeLeafUbWarm([]any{xaBeLeafRwDirty(alPut(nth(0, sm), "round", f)), nth(1, sm), nil, nth(3, sm)})
@@ -1141,7 +1144,8 @@ func xaBeLeafUbFinish(s any, f any, usedNc any) any {
 		alSym("r6"),
 		xaBeLeafUbBlksByTop(nth(0, s0r), alGet(nth(0, s0r), "order"), "ret"),
 	)
-	s2 := xaBeLeafUbTry(s1, []any{f, alSym("r6final")})
+	s2r := xaBeLeafUbTry(s1, []any{f, alSym("r6final")})
+	s2 := xaBeLeafUbR15Pass(s2r, f)
 	if alTruthy(alGet(nth(0, s2), "no-untag")) {
 		return xaBeLeafUbFinishTail(s2, f)
 	} else if alTruthy(alGet(nth(0, s2), "no-loopraw")) {
@@ -1165,6 +1169,14 @@ func xaBeLeafUbFinishLoopraw(s2 any, f any, usedNc any) any {
 	} else {
 		return xaBeLeafUbFinishVariants(s2, s1p, f, usedNc)
 	}
+}
+
+// R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
+// budget; the result carries s2's remaining budget unchanged.
+func xaBeLeafUbR15Pass(s2 any, f any) any {
+	cs := xaBeLeafUbInstsWhere(nth(0, s2), alGet(nth(0, s2), "order"), []any{"l.select"}, nil, nil)
+	r := func() any { if (cs == nil) { return s2 }; return xaBeLeafUbTryEach([]any{nth(0, s2), nth(1, s2), nth(2, s2), xaListLen(cs)}, f, alSym("r15"), cs) }()
+	return []any{nth(0, r), nth(1, r), nth(2, r), nth(3, s2)}
 }
 
 // True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14
