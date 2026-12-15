@@ -5357,8 +5357,8 @@ function xaAirRtW1r5JpegEncRowExtRoutine() {
 
 /**
  * Checked fused Baseline JPEG Huffman + AVX2/NEON IDCT MCU-row decoder (flt 16).
- * Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4, 5 = 4:2:2, 6 = Gray. Writes mode-dependent Y/Cb/Cr planes into
- * dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
+ * Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4 (1/1), 5 = 4:2:2, 6 = Gray, 7..9 = 4:4:4 (1/2..1/8). Writes mode-dependent
+ * Y/Cb/Cr planes into dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
  * (+0 pos, +8 bb, +16 bc, +24..+40 dc0..dc2, +48 completed MCU count, +56 status; send passed in +56 temporarily).
  * On markers, EOF, invalid codes, or dequantized AC (or full-IDCT DC) outside [-1024, 1023] (1x1 skips AC; DC-only clamps),
  * HW rolls back entropy/DC state to the failing MCU boundary and reports progress in +48 (partial pixel stores for
@@ -5404,7 +5404,7 @@ function xaAirRtW1r5JpegDecExtRoutine() {
       ],
       [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
     ],
-    [sym("if"), [sym("u>"), sym("mode"), 6n], [sym("tailcall"), "rt_prim_oob_val"]],
+    [sym("if"), [sym("u>"), sym("mode"), 9n], [sym("tailcall"), "rt_prim_oob_val"]],
     [
       sym("let*"),
       [
@@ -5415,7 +5415,12 @@ function xaAirRtW1r5JpegDecExtRoutine() {
             sym("if"),
             [sym("u<="), sym("mode"), 3n],
             [sym("-"), 4n, sym("mode")],
-            [sym("if"), [sym("=="), sym("mode"), 5n], 4n, 3n]
+            [
+              sym("if"),
+              [sym(">="), sym("mode"), 7n],
+              [sym("-"), 9n, sym("mode")],
+              [sym("if"), [sym("=="), sym("mode"), 5n], 4n, 3n]
+            ]
           ]
         ],
         [sym("ms"), sym("i64"), [sym("shl"), 1n, sym("sh")]],
@@ -5428,13 +5433,13 @@ function xaAirRtW1r5JpegDecExtRoutine() {
             [sym("*"), sym("pw"), 24n],
             [
               sym("if"),
-              [sym("u<="), sym("mode"), 3n],
-              [sym("*"), sym("pw"), [sym("*"), 3n, sym("ms")]],
+              [sym("=="), sym("mode"), 5n],
+              [sym("*"), sym("pw"), 16n],
               [
                 sym("if"),
-                [sym("=="), sym("mode"), 4n],
-                [sym("*"), sym("pw"), 24n],
-                [sym("if"), [sym("=="), sym("mode"), 5n], [sym("*"), sym("pw"), 16n], [sym("*"), sym("pw"), 8n]]
+                [sym("=="), sym("mode"), 6n],
+                [sym("*"), sym("pw"), 8n],
+                [sym("*"), sym("pw"), [sym("*"), 3n, sym("ms")]]
               ]
             ]
           ]
