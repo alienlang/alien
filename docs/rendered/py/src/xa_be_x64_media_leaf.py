@@ -2414,6 +2414,7 @@ def xa_r5p_ac_first_onto(acc):
         jcc("ne", "Lr5jp_f0_eb"),
         add_ri(8, 16),
         mov_rm(6, 4, 56),
+        add_ri(6, 1),
         cmp_rr(8, 6),
         jcc("g", "Lr5jp_rb"),
         jmp("Lr5jp_f0_lp"),
