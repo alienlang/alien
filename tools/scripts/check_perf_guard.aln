@@ -16,8 +16,9 @@
 ;;;     leaf C-ABI workloads;
 ;;;   - invariants (budget 0): ELF hygiene, (bad) disassembly, src/ file cap, browser Wasm32 ceiling, Stage-2 fixed point.
 ;;; Rules: compile insns +5%, runtime insns +3%, sizes +2%, memory +5%, any invariant violation. Wall time fails above
-;;; +10% only without perf on quiet cores and on a median of 3 or more samples (startup walls always only warn). Tiers: --quick
-;;; (developers), --full (CI and the commit watchdog), --heavy (with --full: the Stage-2 self-compile).
+;;; +10% only without perf on quiet cores and on a median of 3 or more samples (startup and AlienPic emit walls only
+;;; warn). Tiers: --quick (developers), --full (CI and the commit watchdog, adds the real-world apps), --heavy (with
+;;; --full: the Stage-2 self-compile and the media codec libraries).
 ;;; Host-dependent budgets live in per-host profiles (CPU model and ISA features); sizes and invariants are host
 ;;; independent. --ratchet only tightens. Loosening a budget is a reviewed hand edit of budgets.json with a reason.
 ;;; Exit status: 0 pass (warnings allowed), 1 regression, 2 harness or configuration error.
@@ -49,7 +50,8 @@
   (append (compile-catalog-v1) (append (compile-catalog-v2) (compile-catalog-apps))))
 
 ;; Real-world application and library compiles (ids app_*): AlienDB, AlienDB Mobile, AlienWeb, crypto, ML retrieval and
-;; the media codecs, on x86-64, AArch64 and Wasm32. Tier "heavy1" runs only with --full --heavy, once.
+;; the media codecs, on x86-64, AArch64 and Wasm32, each compiled once per --full run. (Tier "heavy1", for compiles
+;; that should run only with --full --heavy, is supported but currently unused.)
 (def- compile-catalog-apps () -> (list any)
   (let ((ret "examples/ml/typed_retrieval_demo.aln")
         (web "examples/web/starter_api.aln")
@@ -73,8 +75,8 @@
           (vec "app_ml_retrieval_x64" "full1" ret "-O2" "x86-64-linux" "elf" ld)
           (vec "app_ml_retrieval_a64" "full1" ret "-Os" "aarch64-linux" "elf" ld)
           (vec "app_ml_retrieval_wasm32" "full1" ret "-Os" "wasm32" "obj" ld)
-          (vec "app_media_full_x64" "heavy1" mf "-Os" "x86-64-linux" "obj" (media-flags))
-          (vec "app_media_full_a64" "heavy1" mf "-Os" "aarch64-linux" "obj" (media-flags)))))
+          (vec "app_media_full_x64" "full1" mf "-Os" "x86-64-linux" "obj" (media-flags))
+          (vec "app_media_full_a64" "full1" mf "-Os" "aarch64-linux" "obj" (media-flags)))))
 
 ;; The v2 size-matrix compiles: AArch64 -O1/-O2/-Os code size, the media decode bundle (AArch64 -Os, the mobile
 ;; shipping configuration) and the lean live-web browser Wasm32 build.
@@ -126,11 +128,11 @@
   (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "browser_web_wasm32" "app_dbm_wasm32"
         "app_db_offline_wasm32" "app_ml_retrieval_wasm32"))
 
-;; x86-64 ELF outputs whose PT_LOAD segments are budgeted (size.<id>.text, .data, .bss), so code growth cannot hide
-;; behind data or padding changes. The compiler binary is measured the same way (size.compiler.*).
+;; ELF outputs (x86-64 and AArch64) whose PT_LOAD segments are budgeted (size.<id>.text, .data, .bss), so code growth
+;; cannot hide behind data or padding changes. The compiler binary is measured the same way (size.compiler.*).
 (def- segment-outputs () -> (list str)
   (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64" "app_aliendb_x64" "app_web_starter_x64" "app_crypto_x64"
-        "app_ml_retrieval_x64"))
+        "app_ml_retrieval_x64" "app_aliendb_a64" "app_web_starter_a64" "app_crypto_a64" "app_ml_retrieval_a64"))
 
 ;; x86-64 ELF outputs disassembled with objdump for the zero-(bad)-instruction invariant.
 (def- disasm-outputs () -> (list str)
@@ -171,24 +173,29 @@
         (vec "startup_hello" "quick" "hello_elf" nil "plain" nil)
         (vec "startup_eval" "quick" "tool:alien-eval" (list "--eval" "(+ 1 2)") "plain" nil)
         (vec "app_alienpic_aot" "full" "emit_arm64"
-             (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic_a64_aot.o" "alien_touch_aot" "android" "wave3")
+             (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic_a64_aot.r@REP@.o" "alien_touch_aot" "android" "wave3")
              "emit" nil)
-        (vec "app_alienpic_ambc" "full" "emit_bc" (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.ambc")
+        (vec "app_alienpic_ambc" "full" "emit_bc" (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.r@REP@.ambc")
              "emit" nil)))
 
-;; Output file and size metric of an emit entry (an app compiled by its own Alien-written compiler: the AlienPic
-;; AArch64 AOT object and its AMBC bytecode): #(file-name size-id).
-(def- emit-out ((id str)) -> (vec any)
+;; Output file of repetition rep, size metric and 4-byte file magic of an emit entry (an app compiled by its own
+;; Alien-written compiler: the AlienPic AArch64 AOT object and its AMBC bytecode): #(file-name size-id magic).
+(def- emit-out ((id str) (rep i64)) -> (vec any)
   (if (equal id "app_alienpic_aot")
-    (vec "alienpic_a64_aot.o" "size.alienpic_a64_aot.bytes")
-    (vec "alienpic.ambc" "size.app_alienpic_ambc.bytes")))
+    (vec (cat "alienpic_a64_aot.r" (str rep) ".o") "size.alienpic_a64_aot.bytes" "\x7fELF")
+    (vec (cat "alienpic.r" (str rep) ".ambc") "size.app_alienpic_ambc.bytes" "AMBC")))
 
-;; Substitutes @ROOT@ and @WORK@ in emit arguments.
-(def- subst-args ((cfg any) (as (list any)) (acc (list str))) -> (list str)
+;; Expands emit arguments: a leading @ROOT@ or @WORK@ becomes the checkout or work directory, and @REP@ in the rest of
+;; the argument becomes the repetition number (markers inside the expanded directories are never touched).
+(def- subst-args ((cfg any) (as (list any)) (rep i64) (acc (list str))) -> (list str)
   (if (null as)
     (reverse acc)
-    (subst-args cfg (cdr as)
-                (cons (s/replace-all (s/replace-all (car as) "@ROOT@" (get cfg "root")) "@WORK@" (get cfg "work")) acc))))
+    (let* ((a (car as))
+           (x (cond
+                ((s/starts-with a "@ROOT@") (cat (get cfg "root") (s/replace-all (sub a 6 (len a)) "@REP@" (str rep))))
+                ((s/starts-with a "@WORK@") (cat (get cfg "work") (s/replace-all (sub a 6 (len a)) "@REP@" (str rep))))
+                (t (s/replace-all a "@REP@" (str rep))))))
+      (subst-args cfg (cdr as) rep (cons x acc)))))
 
 ;; Output mode of a runtime entry: "result" (a RESULT line with median_us and verify=OK) or "plain" (exit status 0 and
 ;; no RESULT line; startup programs, timed by perf alone).
@@ -849,9 +856,14 @@
 (def- task ((cost i64) (id str) (argv (list str)) (env (list any)) (measured bool)) -> (vec any)
   (vec cost id argv env measured))
 
-;; Estimated cost (microseconds) of a measured task from its wall budget, so long jobs start first.
+;; Estimated cost (microseconds) of a measured task from its wall budget, else from its instruction budget at about 3
+;; instructions per nanosecond (compiles measured once have no wall budget), so long jobs start first.
 (def- est-cost ((prof any) (wall-id str)) -> i64
-  (if (and (mapp prof) (fixnump (get prof wall-id))) (get prof wall-id) 1000000))
+  (let ((ins-id (cat (sub wall-id 0 (fx- (len wall-id) (if (s/ends-with wall-id ".median_us") 10 8))) ".insns")))
+    (cond
+      ((and (mapp prof) (fixnump (get prof wall-id))) (get prof wall-id))
+      ((and (mapp prof) (fixnump (get prof ins-id))) (fx/ (get prof ins-id) 3000))
+      (t 1000000))))
 
 ;; Measured compile tasks for one repetition (ids "c:<id>:<rep>").
 (def- compile-tasks ((cfg any) (rep i64)) -> (list any)
@@ -906,8 +918,8 @@
            (bin (run-bin cfg (at r 2)))
            (env (append (run-env r) (if (member-str (at r 0) (gc-runs)) (list (cons "ALIEN_GC_STATS" "1")) nil))))
       (run-tasks-loop (cdr rs) cfg rep
-                      (cons (task (est-cost (get cfg "prof") (cat (run-base (at r 0)) ".median_us"))
-                                  (cat "r:" (at r 0) ":" (str rep)) (cons bin (subst-args cfg (at r 3) nil)) env t)
+                      (cons (task (est-cost (get cfg "prof") (cat (run-base (at r 0)) (if (equal (run-mode r) "result") ".median_us" ".wall_us")))
+                                  (cat "r:" (at r 0) ":" (str rep)) (cons bin (subst-args cfg (at r 3) rep nil)) env t)
                             acc)))))
 
 ;; The entry of xs whose key (slot 0) is k, or nil.
@@ -1081,14 +1093,24 @@
                 sm)))
     (absorb-rss cfg (put st1 "samples" sm2) id)))
 
-;; Folds an emit run: its output must exist; perf gives compile.<id>.insns and .wall_us; repetition 1 adds the size.
+;; Folds an emit run: every repetition writes its own output, which must start with the format magic and, after
+;; repetition 1, match repetition 1's size; perf gives compile.<id>.insns and .wall_us; repetition 1 adds the size.
 (def- absorb-emit ((cfg any) (st any) (tid str) (mb str) (r any) (id str) (rep i64)) -> any (!fs-ro !try)
-  (let* ((eo (emit-out id))
-         (path (cat (get cfg "work") "/" (at eo 0))))
-    (if (not (nonempty-file-p path))
-      (add-err st (cat id " exited 0 without writing " (at eo 0)))
-      (let ((st1 (absorb-perf cfg st tid mb r)))
-        (if (fx= rep 1) (put st1 "samples" (add-sample (get st1 "samples") (at eo 1) (sh/file-size path))) st1)))))
+  (let* ((eo (emit-out id rep))
+         (path (cat (get cfg "work") "/" (at eo 0)))
+         (p1 (cat (get cfg "work") "/" (at (emit-out id 1) 0)))
+         (head (sub (read-file-or-empty path) 0 4)))
+    (cond
+      ((not (nonempty-file-p path)) (add-err st (cat id " exited 0 without writing " (at eo 0))))
+      ((not (equal head (magic-bytes (at eo 2)))) (add-err st (cat id ": " (at eo 0) " does not start with its format magic")))
+      ((and (fx> rep 1) (not (fx= (sh/file-size path) (sh/file-size p1))))
+       (add-err st (cat id ": repetition " (str rep) " output size differs from repetition 1")))
+      (t (let ((st1 (absorb-perf cfg st tid mb r)))
+           (if (fx= rep 1) (put st1 "samples" (add-sample (get st1 "samples") (at eo 1) (sh/file-size path))) st1))))))
+
+;; The 4 magic bytes named by m ("\x7fELF" is 0x7f followed by ELF).
+(def- magic-bytes ((m str)) -> str
+  (if (equal m "\x7fELF") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 127) "ELF")) m))
 
 ;; Adds the peak-RSS sample of a compile task that ran under the maxrss helper (a missing or zero value is an error).
 (def- absorb-rss ((cfg any) (st any) (id str)) -> any (!fs-ro !try)
@@ -1243,8 +1265,8 @@
          (st2 (absorb-gz cfg st1 (sel-outputs cfg (gz-outputs))))
          (st3 (absorb-segments st2 "compiler" (get cfg "compiler")))
          (st4 (absorb-seg-loop cfg st3 (sel-outputs cfg (segment-outputs))))
-         (st5 st4))
-    (absorb-invariants cfg st5)))
+         )
+    (absorb-invariants cfg st4)))
 
 ;; The members of ids that this run compiled (selected by tier and --only).
 (def- sel-outputs ((cfg any) (ids (list str))) -> (list str)
@@ -1676,7 +1698,7 @@
     acc
     (let* ((id (at (car rs) 0))
            (base (run-base id))
-           (a0 (if (equal (run-mode (car rs)) "emit") (cons (at (emit-out id) 1) acc) acc))
+           (a0 (if (equal (run-mode (car rs)) "emit") (cons (at (emit-out id 1) 1) acc) acc))
            (a1 (cons (cat base (if (member-str (run-mode (car rs)) (list "plain" "emit")) ".wall_us" ".median_us")) a0))
            (a2 (if perf (cons (cat base ".insns") a1) a1))
            (a3 (if (member-str id (gc-runs))
@@ -1697,8 +1719,8 @@
          (dis (if (and (stringp (get cfg "objdump-bin")) (pairp (keep-strs (disasm-outputs) cids nil))) (list "invariant.disasm_bad") nil))
          (brw (if (member-str "browser_web_wasm32" cids) (list "invariant.browser_web_over_1mib") nil))
          (fp (if (get cfg "stage2") (list "invariant.stage2_fixed_point") nil))
-         (aot nil))
-    (append base (append segs (append gz (append rss (append dis (append brw (append fp aot)))))))))
+         )
+    (append base (append segs (append gz (append rss (append dis (append brw fp))))))))
 
 ;; size.<id>.text/.data/.bss ids.
 (def- seg-ids ((ids (list str)) (acc (list str))) -> (list str)
@@ -1893,7 +1915,7 @@
 ;; object, the media decode bundle, the compiler binary and its Stage-2 self-compile.
 (def- app-row-p ((id str)) -> bool
   (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic") (s/contains id "media_os_a64")
-      (s/contains id "stage2_self") (s/starts-with id "size.compiler.")))
+      (s/contains id "stage2") (s/starts-with id "size.compiler.")))
 
 ;; Prints a list of messages with a prefix.
 (def- print-msgs ((pfx str) (ms (list str))) -> i64 !io
@@ -1904,7 +1926,8 @@
   (cat "{\"schema\":\"alien-perf-guard-report/v1\",\"mode\":" (jstr (get cfg "mode"))
        ",\"host\":" (jstr (get cfg "host")) ",\"perf\":" (if (get cfg "perf") "true" "false")
        ",\"status\":" (jstr status)
-       ",\"errors\":" (emit-str-vec (get st "errors") "") ",\"rows\":[" (rows-json rows "") "]}\n"))
+       ",\"errors\":" (emit-str-vec (get st "errors") "") ",\"rows\":["
+       (rows-json (append (filter-rows rows t nil) (filter-rows rows nil nil)) "") "]}\n"))
 
 ;; JSON array body of report rows.
 (def- rows-json ((rows (list any)) (acc str)) -> str
@@ -2171,11 +2194,19 @@
         "a GC count may grow by exactly one collection")
       (st-check (equal (at (make-row (map "schema" "alien-perf-guard/v2") nil "invariant.elf_dynamic" (list 1) t) 5) "FAIL")
         "an invariant without a budget fails on a violation")
+      (st-check (and (tier-on-p "heavy1" "fullh") (not (tier-on-p "heavy1" "full")) (tier-on-p "full1" "fullh")
+                     (not (tier-on-p "full" "quick")) (equal (sel-mode (map "mode" "full" "heavy" t)) "fullh")
+                     (once-wall-p "compile.app_media_full_x64.wall_us") (app-row-p "size.app_crypto_x64.bytes")
+                     (app-row-p "invariant.stage2_fixed_point") (not (app-row-p "runtime.awfy_sieve.insns"))
+                     (equal (subst-args (map "root" "/r" "work" "/w") (list "@ROOT@/a" "@WORK@/b.r@REP@.o") 2 nil) (list "/r/a" "/w/b.r2.o"))
+                     (equal (subst-args (map "root" "/r@WORK@" "work" "/w") (list "@ROOT@/a") 1 nil) (list "/r@WORK@/a"))
+                     (not (member-str "size.alienpic_a64_aot.bytes" (all-host-ids))) (member-str "size.alienpic_a64_aot.bytes" (all-size-ids))
+                     (equal (at (emit-out "app_alienpic_ambc" 3) 0) "alienpic.r3.ambc"))
+        "v2.1 tiers, app grouping, emit arguments and id sets")
       (st-check (equal (clean-env-argv (list (cons "A" "1"))) (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "PATH=/usr/bin:/bin" "A=1"))
         "runtime tasks get a fixed environment")
       (st-check (equal (drop-exempt (map "stage2" nil "gzip-bin" "g" "objdump-bin" "o" "rss-helper" "/x")
-                                    (list "compile.stage2_self.insns" "invariant.stage2_fixed_point" "size.a.gz9"
-                                          "size.app_media_full_x64.bytes")
+                                    (list "compile.stage2_self.insns" "invariant.stage2_fixed_point" "size.a.gz9")
                                     nil)
                        (list "size.a.gz9"))
         "orphan exemptions without --heavy"))))
@@ -2295,10 +2326,10 @@
 (def- wall-warn-only ((cfg any)) -> bool
   (or (get cfg "perf") (not (get cfg "quiet"))))
 
-;; True for wall ids that only ever warn: startup programs finish in about a millisecond, so the no-perf timing shim's
-;; own fork and exec cost (about 25% there) would decide the verdict instead of the program.
+;; True for wall ids that only ever warn: startup programs finish in about a millisecond and the AlienPic emit runs in
+;; about 10 ms, so the no-perf timing shim's own fork and exec cost (about 25% and 3%) would decide the verdict.
 (def- warn-only-wall-p ((id str)) -> bool
-  (and (s/starts-with id "startup.") (s/ends-with id ".wall_us")))
+  (and (or (s/starts-with id "startup.") (s/starts-with id "compile.app_alienpic_")) (s/ends-with id ".wall_us")))
 
 ;; Confirms wall regressions when perf is unavailable: re-runs the regressed metrics' tasks twice more and recomputes.
 (def- confirm-walls ((cfg any) (st any) (rows (list any))) -> any (!io !fs-ro !exec !actors !try)
