@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 227 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 231 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xcb_reg/2, xcb_yh_key/1, xcb_yh/2, xcb_ymm/2, xcb_set_yh/3, xcb_set_ymm/4, xcb_vzeroupper/2, xcb_fn_has_jtbl_p/2, xcb_jtbl_span/2, xcb_jtbl_load_lbl/4, xcb_mark_jtb/3, xcb_mark_jtt/3, xcb_jtb_of/2, xcb_jtt_of/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/4, xcb_sp/1, xcb_cur_sp/2, xcb_active_slot_p/2, xcb_slot/3, xcb_set_slot/4, xcb_set_slot_vn/5, xcb_kill_below_sp/2, xcb_sp_norm/3, xcb_drop_sv/1, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/3, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc_ok_p/1, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_mem_op_err/4, xcb_load/8, xcb_load_sc/9, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/5, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_scaled_idx_nn_p/3, xcb_store/8, xcb_store_sc/9, xcb_store_vn/9, xcb_store_vn_sc/10, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/3, xcb_stack_store/5, xcb_stack_store_vn/6, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/3, xcb_vn_map/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_load_vex256_p/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld_gpr/9, xcb_ld_gpr_sc/10, xcb_ld_xmm_sc/11, xcb_st/8, xcb_st_sc/9, xcb_st_gpr/8, xcb_st_gpr_sc/9, xcb_st_xmm/8, xcb_st_xmm_sc/9, xcb_st_reg/6, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_simd_op_err/2, xcb_simd_vex128_p/2, xcb_simd_vex256_p/2, xcb_simd_read/3, xcb_simd_write/5, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_extra_argc/1, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_fx_add/2, xcb_fx_sub/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_local_tgt_p/2, xcb_rt_target_p/2, xcb_rt_abort_tgt_p/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_uub_refine/5, xcb_edge_states/4, xcb_bnd/1, xcb_fall_facts/4, xcb_jcc_out/8, xcb_jtbl_resolve/2, xcb_jtbl_idxs/1, xcb_jtbl_idxs_for/2, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_loc_eq/4, xcb_loc_eq_loop/7, xcb_eq_rep/2, xcb_eq_inter/3, xcb_eq_inter_loop/6, xcb_ser_eq/1, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/5, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/4, xcb_widen_map/1, xcb_call_key/3, xcb_call_fn/4, xcb_coord_selftest_ok_p/0, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_entry_yh_loop/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_admit_mir_labels/2, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_check_form_pre/8, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
 
@@ -2893,39 +2893,79 @@ xcb_simd_op_err(Op, Ins) ->
                                     end;
                                 false -> nil
                             end;
-                            false -> case ((Op =:= 112) orelse
-                                (Op =:= 155) orelse
-                                (Op =:= 157) orelse
-                                (Op =:= 221) orelse
-                                (Op =:= 223) orelse
-                                (Op =:= 239) orelse
-                                (Op =:= 253) orelse
-                                (Op =:= 254) orelse
-                                (Op =:= 255) orelse
-                                (Op =:= 262) orelse
-                                (Op =:= 265)) of
-                                true -> case (Al =:= 4) of
+                            false -> case (Op =:= 270) of
+                                true -> case (Al =:= 5) of
                                     true ->
                                         case al_truthy(xav_reg_ok_p(R2)) of
                                             true ->
-                                                case al_truthy(fixnump(R3)) of true -> ((R3 >= 0) andalso (R3 =< 255)); false -> nil end;
+                                                case al_truthy(xav_reg_ok_p(R3)) of
+                                                    true ->
+                                                        case al_truthy(fixnump(al_nth(4, Ins))) of
+                                                            true ->
+                                                                ((al_nth(4, Ins) >= 0) andalso (al_nth(4, Ins) =< 31));
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
                                             false -> nil
                                         end;
                                     false -> nil
                                 end;
-                                false -> case ((Op =:= 110) orelse (Op =:= 125)) of
-                                    true -> case ((Al =:= 4) orelse ((Al =:= 5) andalso (al_nth(4, Ins) =:= 0))) of
+                                false -> case (Op =:= 276) of
+                                    true -> case (Al =:= 5) of
                                         true ->
-                                            case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
+                                            case al_truthy(xav_reg_ok_p(R2)) of
+                                                true ->
+                                                    case al_truthy(xav_reg_ok_p(R3)) of
+                                                        true ->
+                                                            case al_truthy(fixnump(al_nth(4, Ins))) of
+                                                                true ->
+                                                                    ((al_nth(4, Ins) >= 0) andalso (al_nth(4, Ins) =< 255));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
-                                    false -> case (al_truthy(xcb_fma_p(Op)) orelse al_truthy(xcb_simd_three_p(Op))) of
+                                    false -> case ((Op =:= 112) orelse
+                                        (Op =:= 155) orelse
+                                        (Op =:= 157) orelse
+                                        (Op =:= 221) orelse
+                                        (Op =:= 223) orelse
+                                        (Op =:= 239) orelse
+                                        (Op =:= 253) orelse
+                                        (Op =:= 254) orelse
+                                        (Op =:= 255) orelse
+                                        (Op =:= 262) orelse
+                                        (Op =:= 265) orelse
+                                        (Op =:= 274) orelse
+                                        (Op =:= 275)) of
                                         true -> case (Al =:= 4) of
                                             true ->
-                                                case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
+                                                case al_truthy(xav_reg_ok_p(R2)) of
+                                                    true ->
+                                                        case al_truthy(fixnump(R3)) of true -> ((R3 >= 0) andalso (R3 =< 255)); false -> nil end;
+                                                    false -> nil
+                                                end;
                                             false -> nil
                                         end;
-                                        false -> case (Al =:= 3) of true -> xav_reg_ok_p(R2); false -> nil end
+                                        false -> case ((Op =:= 110) orelse (Op =:= 125)) of
+                                            true -> case ((Al =:= 4) orelse ((Al =:= 5) andalso (al_nth(4, Ins) =:= 0))) of
+                                                true ->
+                                                    case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
+                                                false -> nil
+                                            end;
+                                            false -> case (al_truthy(xcb_fma_p(Op)) orelse al_truthy(xcb_simd_three_p(Op))) of
+                                                true -> case (Al =:= 4) of
+                                                    true ->
+                                                        case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
+                                                    false -> nil
+                                                end;
+                                                false -> case (Al =:= 3) of true -> xav_reg_ok_p(R2); false -> nil end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -2966,7 +3006,7 @@ xcb_simd_vex256_p(Op, Ins) ->
                 _ ->
                     xav_list_any_p(
                         fun(X) -> (X =:= Op) end,
-                        [133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265]
+                        [133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265, 274, 275]
                     )
             end;
         false -> nil
@@ -2981,7 +3021,7 @@ xcb_simd_read(St, Op, Ins) ->
     V256 = xcb_simd_vex256_p(Op, Ins),
     case ((Op =:= 79) orelse (Op =:= 259)) of
         true -> [xcb_reg(St, X2)];
-        false -> case (Op =:= 132) of
+        false -> case ((Op =:= 132) orelse (Op =:= 271) orelse (Op =:= 272)) of
             true -> [xcb_ymm(St, X2)];
             false -> case ((Op =:= 80) orelse (Op =:= 84) orelse (Op =:= 93) orelse (Op =:= 260)) of
                 true -> [xcb_reg(St, al_wrap((16 + X2)))];
@@ -3011,7 +3051,9 @@ xcb_simd_read(St, Op, Ins) ->
                                     (Op =:= 253) orelse
                                     (Op =:= 254) orelse
                                     (Op =:= 255) orelse
-                                    (Op =:= 265)) of
+                                    (Op =:= 265) orelse
+                                    (Op =:= 274) orelse
+                                    (Op =:= 275)) of
                                     true -> [xcb_ymm(St, X2)];
                                     false -> case (Op =:= 220) of
                                         true -> [xcb_reg(St, D)];
@@ -3054,7 +3096,7 @@ xcb_simd_write(St, Op, Ins, Avs, R) ->
         true -> xcb_set_flags(St, xct_s(R), nil);
         false -> case ((Op =:= 80) orelse (Op =:= 260)) of
             true -> xcb_set(St, X1, al_car(Avs));
-            false -> case ((Op =:= 84) orelse (Op =:= 93) orelse (Op =:= 132)) of
+            false -> case ((Op =:= 84) orelse (Op =:= 93) orelse (Op =:= 132) orelse (Op =:= 271) orelse (Op =:= 272)) of
                 true -> xcb_set(St, X1, R);
                 false -> case (Op =:= 94) of
                     true -> xcb_set(St, D, xct_join(al_car(Avs), al_nth(1, Avs)));
@@ -3163,7 +3205,8 @@ xcb_simd_float_p(Op) ->
             226,
             184,
             185,
-            262
+            262,
+            270
         ]
     ).
 
@@ -3172,7 +3215,7 @@ xcb_simd_float_p(Op) ->
 xcb_fma_p(Op) ->
     xav_list_any_p(fun(X) -> (X =:= Op) end, [110, 125, 161, 162, 175, 176, 215, 216]).
 
-%% Three-operand AVX forms (dst, src1, src2).
+%% Three-register AVX/AVX2 forms (dst, src1, src2[, imm]).
 % -spec xcb_simd_three_p(integer()) -> boolean().
 xcb_simd_three_p(Op) ->
     xav_list_any_p(
@@ -3201,7 +3244,12 @@ xcb_simd_three_p(Op) ->
             251,
             252,
             257,
-            264
+            264,
+            268,
+            269,
+            270,
+            273,
+            276
         ]
     ).
 
@@ -3270,7 +3318,11 @@ xcb_simd_op_p(Op) ->
                             258,
                             259,
                             260,
-                            265
+                            265,
+                            271,
+                            272,
+                            274,
+                            275
                         ]
                     )
             end
@@ -4781,7 +4833,341 @@ xcb_coord_selftest_ok_p() ->
                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                             case al_truthy(xcb_coord_step_selftest_ok_p(C0, StMin, StMax7, Fmin)) of
                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                    xcb_unop_selftest_ok_p();
+                                                                                                                                                                                                                                    case al_truthy(xcb_unop_selftest_ok_p()) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            xcb_avx2_268_276_selftest_ok_p(C0, StMin);
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end;
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
+% local
+% -spec xcb_avx2_all_sec_ymm_p(xai_cfg_map(), any(), list(), integer()) -> boolean().
+xcb_avx2_all_sec_ymm_p(C0, St, Xs, Idx) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            {values, C1, S1, K1, T1} = xcb_step(C0, St, al_car(Xs), Idx),
+            case al_null(maps:get("viol", C1, nil)) of
+                true ->
+                    case (K1 =:= 0) of
+                        true ->
+                            case (T1 =:= nil orelse T1 =:= []) of
+                                true ->
+                                    case al_truthy(xct_s(xcb_reg(S1, 19))) of
+                                        true ->
+                                            case al_truthy(xct_s(xcb_yh(S1, 3))) of
+                                                true ->
+                                                    xcb_avx2_all_sec_ymm_p(C0, St, al_cdr(Xs), al_wrap((Idx + 1)));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public.
+% local
+% -spec xcb_avx2_all_clear_p(xai_cfg_map(), any(), list(), integer()) -> boolean().
+xcb_avx2_all_clear_p(C0, St, Xs, Idx) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            {values, C1, S1, K1, T1} = xcb_step(C0, St, al_car(Xs), Idx),
+            case al_null(maps:get("viol", C1, nil)) of
+                true ->
+                    case (K1 =:= 0) of
+                        true ->
+                            case (T1 =:= nil orelse T1 =:= []) of
+                                true ->
+                                    case (not al_truthy(xct_s(xcb_reg(S1, 24)))) of
+                                        true ->
+                                            case (not al_truthy(xct_s(xcb_yh(S1, 8)))) of
+                                                true ->
+                                                    xcb_avx2_all_clear_p(C0, St, al_cdr(Xs), al_wrap((Idx + 1)));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+%% unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+% local
+% -spec xcb_avx2_all_fail_p(xai_cfg_map(), any(), list(), integer(), integer(), string()) -> boolean().
+xcb_avx2_all_fail_p(C0, St, Xs, Idx, WantK, Needle) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            {values, C1, S1, K1, T1} = xcb_step(C0, St, al_car(Xs), Idx),
+            Vs = maps:get("viol", C1, nil),
+            StOk = case (WantK =:= 3) of
+                true -> (S1 =:= St);
+                false -> case al_truthy(xct_s(xcb_reg(S1, 24))) of true -> xct_s(xcb_yh(S1, 8)); false -> nil end
+            end,
+            case (is_list(Vs) andalso Vs =/= []) of
+                true ->
+                    case (K1 =:= WantK) of
+                        true ->
+                            case (T1 =:= nil orelse T1 =:= []) of
+                                true ->
+                                    case al_truthy(StOk) of
+                                        true ->
+                                            case (string_find(al_car(Vs), Needle, 0) >= 0) of
+                                                true ->
+                                                    xcb_avx2_all_fail_p(C0, St, al_cdr(Xs), al_wrap((Idx + 1)), WantK, Needle);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+%% 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+% local
+% -spec xcb_avx2_268_276_selftest_ok_p(xai_cfg_map(), any()) -> boolean().
+xcb_avx2_268_276_selftest_ok_p(C0, St0) ->
+    P0 = xct_const(0),
+    Lo0 = xct_const(42),
+    Hi0 = xct_const(99),
+    Lo1 = xct_const(77),
+    Hi1 = xct_sec(),
+    StSec = xcb_set_ymm(
+        xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(St0, 0, Lo0, Hi0), 1, P0, Hi1), 2, P0, P0),
+        3,
+        P0,
+        P0
+    ),
+    StLo = xcb_set_ymm(xcb_set_ymm(St0, 3, Hi1, P0), 2, P0, P0),
+    StPub = xcb_set(
+        xcb_set_ymm(
+            xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(St0, 0, Lo1, Hi1), 1, P0, P0), 2, P0, P0),
+            8,
+            Hi1,
+            Hi1
+        ),
+        0,
+        Hi1
+    ),
+    SecOps = [
+        [268, 3, 1, 2],
+        [268, 3, 2, 1],
+        [269, 3, 1, 2],
+        [269, 3, 2, 1],
+        [273, 3, 1, 2],
+        [273, 3, 2, 1],
+        [274, 3, 1, 7],
+        [275, 3, 1, 5],
+        [276, 3, 1, 2, 170],
+        [276, 3, 2, 1, 170]
+    ],
+    PubClear = [
+        [268, 8, 1, 2],
+        [269, 8, 1, 2],
+        [270, 8, 1, 2, 0],
+        [270, 8, 1, 2, 31],
+        [273, 8, 1, 2],
+        [274, 8, 1, 0],
+        [274, 8, 1, 255],
+        [275, 8, 1, 0],
+        [275, 8, 1, 255],
+        [276, 8, 1, 2, 0],
+        [276, 8, 1, 2, 255]
+    ],
+    BadOps = [
+        [268, -1, 1, 2],
+        [268, 16, 1, 2],
+        [268, 1.0, 1, 2],
+        [268, 8, -1, 2],
+        [268, 8, 1],
+        [268, 8, 1, 2, 0],
+        [269, 8, nil, 2],
+        [269, 8, 1, 16],
+        [269, 8, 1],
+        [270, 8, 16, 2, 1],
+        [270, 8, 1.0, 2, 1],
+        [270, 8, 1, 16, 1],
+        [270, 8, 1, 2, -1],
+        [270, 8, 1, 2, 32],
+        [270, 8, 1, 2, 1.0],
+        [270, 8, 1, 2, nil],
+        [270, 8, 1, 2],
+        [270, 8, 1, 2, 1, 0],
+        [271, -1, 1],
+        [271, 16, 1],
+        [271, nil, 1],
+        [271, 0, 1, 2],
+        [272, 0, -1],
+        [272, 0, 16],
+        [272, 0, 1.0],
+        [272, 0],
+        [273, 8, 16, 2],
+        [273, 8, 1],
+        [273, 8, 1, 2, 0],
+        [274, 8, 16, 7],
+        [274, 8, 1, -1],
+        [274, 8, 1, 256],
+        [274, 8, 1, 1.0],
+        [274, 8, 1, nil],
+        [274, 8, 1],
+        [274, 8, 1, 7, 0],
+        [275, 8, -1, 5],
+        [275, 8, 1.0, 5],
+        [275, 8, 1, -1],
+        [275, 8, 1, 256],
+        [275, 8, 1, 1.0],
+        [275, 8, 1],
+        [275, 8, 1, 7, 0],
+        [276, 8, 16, 2, 170],
+        [276, 8, nil, 2, 170],
+        [276, 8, 1, 16, 170],
+        [276, 8, 1, 2, -1],
+        [276, 8, 1, 2, 256],
+        [276, 8, 1, 2, 1.0],
+        [276, 8, 1, 2, nil],
+        [276, 8, 1, 2],
+        [276, 8, 1, 2, 170, 0]
+    ],
+    {values, C1, S1, K1, T1} = xcb_step(C0, StSec, [271, 0, 1], 0),
+    {values, C2, S2, K2, T2} = xcb_step(C0, StSec, [272, 0, 1], 1),
+    {values, C3, S3, K3, T3} = xcb_step(C0, StPub, [271, 0, 1], 2),
+    {values, C4, S4, K4, T4} = xcb_step(C0, StPub, [272, 0, 1], 3),
+    case al_null(maps:get("viol", C1, nil)) of
+        true ->
+            case (K1 =:= 0) of
+                true ->
+                    case (T1 =:= nil orelse T1 =:= []) of
+                        true ->
+                            case al_truthy(xct_s(xcb_reg(S1, 0))) of
+                                true ->
+                                    case (xcb_reg(S1, 16) =:= Lo0) of
+                                        true ->
+                                            case (xcb_yh(S1, 0) =:= Hi0) of
+                                                true ->
+                                                    case al_null(maps:get("viol", C2, nil)) of
+                                                        true ->
+                                                            case (K2 =:= 0) of
+                                                                true ->
+                                                                    case (T2 =:= nil orelse T2 =:= []) of
+                                                                        true ->
+                                                                            case al_truthy(xct_s(xcb_reg(S2, 0))) of
+                                                                                true ->
+                                                                                    case (xcb_reg(S2, 16) =:= Lo0) of
+                                                                                        true ->
+                                                                                            case (xcb_yh(S2, 0) =:= Hi0) of
+                                                                                                true ->
+                                                                                                    case al_null(maps:get("viol", C3, nil)) of
+                                                                                                        true ->
+                                                                                                            case (K3 =:= 0) of
+                                                                                                                true ->
+                                                                                                                    case (T3 =:= nil orelse T3 =:= []) of
+                                                                                                                        true ->
+                                                                                                                            case (not al_truthy(xct_s(xcb_reg(S3, 0)))) of
+                                                                                                                                true ->
+                                                                                                                                    case (xcb_reg(S3, 16) =:= Lo1) of
+                                                                                                                                        true ->
+                                                                                                                                            case (xcb_yh(S3, 0) =:= Hi1) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_null(maps:get("viol", C4, nil)) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case (K4 =:= 0) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case (T4 =:= nil orelse T4 =:= []) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case (not al_truthy(xct_s(xcb_reg(S4, 0)))) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case (xcb_reg(S4, 16) =:= Lo1) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            case (xcb_yh(S4, 0) =:= Hi1) of
+                                                                                                                                                                                                true ->
+                                                                                                                                                                                                    case al_truthy(xcb_avx2_all_sec_ymm_p(C0, StSec, SecOps, 10)) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case al_truthy(xcb_avx2_all_clear_p(C0, StPub, PubClear, 30)) of
+                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                    case al_truthy(xcb_avx2_all_fail_p(
+                                                                                                                                                                                                                        C0,
+                                                                                                                                                                                                                        StSec,
+                                                                                                                                                                                                                        [[270, 8, 1, 2, 1], [270, 8, 2, 1, 0]],
+                                                                                                                                                                                                                        50,
+                                                                                                                                                                                                                        0,
+                                                                                                                                                                                                                        "floating-point MIR opcode 270"
+                                                                                                                                                                                                                    )) of
+                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                            case al_truthy(xcb_avx2_all_fail_p(C0, StLo, [[270, 8, 3, 2, 31]], 52, 0, "floating-point MIR opcode 270")) of
+                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                    xcb_avx2_all_fail_p(C0, StPub, BadOps, 60, 3, "invalid x86-64 SIMD operand");
                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                         false -> nil
