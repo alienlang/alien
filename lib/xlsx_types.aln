@@ -332,6 +332,20 @@
                 (p (f64+ 1.0 (f64* r q1))))
            (scale-pow2 p k)))))
 
+  ;; Computes base^(-n) for positive integer n without overflowing intermediate base^n on subnormal results.
+  (def- pow-neg-int ((base f64) (n i64)) -> f64
+    (let ((p (pow-u64-loop base n 1.0)))
+      (if (xlsx-f64-finite? p)
+        (f64/ 1.0 p)
+        (let ((h (fxshr n 1)))
+          (f64* (f64/ 1.0 (pow-u64-loop base h 1.0))
+                (f64/ 1.0 (pow-u64-loop base (fx- n h) 1.0)))))))
+
+  ;; True iff finite integer ex is odd (every IEEE-754 f64 value with |ex| >= 2^53 is an even integer).
+  (def- odd-int-f64? ((ex f64)) -> bool
+    (let ((ax (xlsx-f64-abs ex)))
+      (and (f64< ax 9007199254740992.0) (fx= (fxand (f64->int ax) 1) 1))))
+
   ;; Pure IEEE-754 power base^exp with exact integer fast path and range-reduced exp(exp * ln(base)).
   (def xlsx-f64-pow ((base f64) (ex f64)) -> f64
     (cond
@@ -343,8 +357,12 @@
        (let ((k (f64->int ex)))
          (if (fx>= k 0)
            (pow-u64-loop base k 1.0)
-           (f64/ 1.0 (pow-u64-loop base (fx- 0 k) 1.0)))))
-      ((f64< base 0.0) (f64/ 0.0 0.0))
+           (pow-neg-int base (fx- 0 k)))))
+      ((f64< base 0.0)
+       (if (not (f64= ex (xlsx-f64-trunc ex)))
+         (f64/ 0.0 0.0)
+         (let ((mag (if (f64= base -1.0) 1.0 (f64-exp-pure (f64* ex (f64-ln-pos (f64- 0.0 base)))))))
+           (if (odd-int-f64? ex) (f64* -1.0 mag) mag))))
       (t (f64-exp-pure (f64* ex (f64-ln-pos base))))))
 
   ;; ---------------------------------------------------------------------------

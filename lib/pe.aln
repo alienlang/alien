@@ -471,8 +471,7 @@
 
   ;; Parse one ILT/IAT thunk array starting at file offset pos under remaining budget rem & StrPool.
   (def- parse-thunks ((s str) (rmap PeRvaMap) (pos i64) (p64 bool) (max-str i64)
-                      (rem i64) (pool w/StrPool) (acc (list PeImportFn)))
-    -> (r/Result (tuple (vec PeImportFn) i64 w/StrPool) str)
+                      (rem i64) (pool w/StrPool) (acc (list PeImportFn))) -> (r/Result (tuple (vec PeImportFn) i64 w/StrPool) str)
     (let ((step (if p64 8 4))
           (n (len s)))
       (if (not (w/fits? pos step n))
@@ -485,19 +484,23 @@
             ((fx<= rem 0) (r/Err "pe: import count exceeds limit"))
             (t
              (let ((by-ord (if p64 (fx>= hi 2147483648) (fx>= lo 2147483648))))
-               (if by-ord
-                 (parse-thunks s rmap (fx+ pos step) p64 max-str (fx- rem 1) pool
-                   (cons (make-peimportfn "" 0 (fxand lo 65535) t) acc))
-                 (let* ((hn-rva (fxand lo 2147483647))
-                        (hn-off (pe-rva-map-lookup rmap hn-rva)))
-                   (if (or (fx< hn-off 0) (not (w/fits? hn-off 3 n)))
-                     (r/Err "pe: import hint/name RVA out of bounds")
-                     (let ((hint (bytes-u16-at s hn-off)))
-                       (match (w/strpool-read-cstr-file pool s (fx+ hn-off 2) n max-str)
-                         ((r/Err e) (r/Err e))
-                         ((r/Ok pr)
-                          (parse-thunks s rmap (fx+ pos step) p64 max-str (fx- rem 1) (cdr pr)
-                            (cons (make-peimportfn (car pr) hint 0 nil) acc)))))))))))))))
+               (cond
+                 (by-ord
+                  (parse-thunks s rmap (fx+ pos step) p64 max-str (fx- rem 1) pool
+                    (cons (make-peimportfn "" 0 (fxand lo 65535) t) acc)))
+                 ((and p64 (or (not (fx= hi 0)) (fx>= lo 2147483648)))
+                  (r/Err "pe: import hint/name RVA out of bounds"))
+                 (t
+                  (let* ((hn-rva (fxand lo 2147483647))
+                         (hn-off (pe-rva-map-lookup rmap hn-rva)))
+                    (if (or (fx< hn-off 0) (not (w/fits? hn-off 3 n)))
+                      (r/Err "pe: import hint/name RVA out of bounds")
+                      (let ((hint (bytes-u16-at s hn-off)))
+                        (match (w/strpool-read-cstr-file pool s (fx+ hn-off 2) n max-str)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok pr)
+                           (parse-thunks s rmap (fx+ pos step) p64 max-str (fx- rem 1) (cdr pr)
+                             (cons (make-peimportfn (car pr) hint 0 nil) acc))))))))))))))))
 
   ;; Parse 20-byte IMAGE_IMPORT_DESCRIPTOR entries starting at pos until the null descriptor.
   (def- parse-import-descs ((s str) (rmap PeRvaMap) (pos i64) (p64 bool) (max-str i64)
