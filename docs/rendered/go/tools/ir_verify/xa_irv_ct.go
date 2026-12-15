@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 227 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2819,6 +2819,40 @@ func xcbSimdOpErr(op int64, ins []any) *string {
 							)
 						},
 					)
+				} else if (op == 270) {
+					return alAnd(
+						(al == 5),
+						func() any {
+							return alAnd(
+								xavRegOkP(r2),
+								func() any {
+									return alAnd(
+										xavRegOkP(r3),
+										func() any {
+											return alAnd(fixnump(nth(4, ins)), func() any { return ((nth(4, ins) >= 0) && (nth(4, ins) <= 31)) })
+										},
+									)
+								},
+							)
+						},
+					)
+				} else if (op == 276) {
+					return alAnd(
+						(al == 5),
+						func() any {
+							return alAnd(
+								xavRegOkP(r2),
+								func() any {
+									return alAnd(
+										xavRegOkP(r3),
+										func() any {
+											return alAnd(fixnump(nth(4, ins)), func() any { return ((nth(4, ins) >= 0) && (nth(4, ins) <= 255)) })
+										},
+									)
+								},
+							)
+						},
+					)
 				} else if ((op == 112) ||
 					(op == 155) ||
 					(op == 157) ||
@@ -2829,7 +2863,9 @@ func xcbSimdOpErr(op int64, ins []any) *string {
 					(op == 254) ||
 					(op == 255) ||
 					(op == 262) ||
-					(op == 265)) {
+					(op == 265) ||
+					(op == 274) ||
+					(op == 275)) {
 					return alAnd(
 						(al == 4),
 						func() any {
@@ -2890,7 +2926,7 @@ func xcbSimdVex256P(op int64, ins []any) bool {
 				func(x int64) bool {
 					return (x == op)
 				},
-				[]any{133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265},
+				[]any{133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265, 274, 275},
 			))))
 }
 
@@ -2902,7 +2938,7 @@ func xcbSimdRead(st any, op int64, ins []any) []any {
 	v256 := xcbSimdVex256P(op, ins)
 	if ((op == 79) || (op == 259)) {
 		return []any{xcbReg(st, x2)}
-	} else if (op == 132) {
+	} else if ((op == 132) || (op == 271) || (op == 272)) {
 		return []any{xcbYmm(st, x2)}
 	} else if ((op == 80) || (op == 84) || (op == 93) || (op == 260)) {
 		return []any{xcbReg(st, alWrap((16 + x2)))}
@@ -2922,7 +2958,14 @@ func xcbSimdRead(st any, op int64, ins []any) []any {
 		(op == 226) ||
 		(op == 256)) {
 		return []any{xcbReg(st, alWrap((16 + x2)))}
-	} else if ((op == 164) || (op == 214) || (op == 253) || (op == 254) || (op == 255) || (op == 265)) {
+	} else if ((op == 164) ||
+		(op == 214) ||
+		(op == 253) ||
+		(op == 254) ||
+		(op == 255) ||
+		(op == 265) ||
+		(op == 274) ||
+		(op == 275)) {
 		return []any{xcbYmm(st, x2)}
 	} else if (op == 220) {
 		return []any{xcbReg(st, d)}
@@ -2956,7 +2999,7 @@ func xcbSimdWrite(st any, op int64, ins []any, avs []any, r any) any {
 		return xcbSetFlags(st, xctS(r), nil)
 	} else if ((op == 80) || (op == 260)) {
 		return xcbSet(st, x1, alHead(avs))
-	} else if ((op == 84) || (op == 93) || (op == 132)) {
+	} else if ((op == 84) || (op == 93) || (op == 132) || (op == 271) || (op == 272)) {
 		return xcbSet(st, x1, r)
 	} else if (op == 94) {
 		return xcbSet(st, d, xctJoin(alHead(avs), nth(1, avs)))
@@ -3056,6 +3099,7 @@ func xcbSimdFloatP(op int64) bool {
 			184,
 			185,
 			262,
+			270,
 		},
 	)
 }
@@ -3070,7 +3114,7 @@ func xcbFmaP(op int64) bool {
 	)
 }
 
-// Three-operand AVX forms (dst, src1, src2).
+// Three-register AVX/AVX2 forms (dst, src1, src2[, imm]).
 func xcbSimdThreeP(op int64) bool {
 	return xavListAnyP(
 		func(x int64) bool {
@@ -3101,6 +3145,11 @@ func xcbSimdThreeP(op int64) bool {
 			252,
 			257,
 			264,
+			268,
+			269,
+			270,
+			273,
+			276,
 		},
 	)
 }
@@ -3168,6 +3217,10 @@ func xcbSimdOpP(op int64) bool {
 				259,
 				260,
 				265,
+				271,
+				272,
+				274,
+				275,
 			},
 		)))
 }
@@ -4634,7 +4687,203 @@ func xcbCoordSelftestOkP() bool {
 		alHas(xctRs(rbFlr), "unk") &&
 		alEqual(xctSo(rbOk), -32) &&
 		alTruthy(xcbCoordStepSelftestOkP(c0, stMin, stMax7, fmin)) &&
-		alTruthy(xcbUnopSelftestOkP()))
+		alTruthy(xcbUnopSelftestOkP()) &&
+		alTruthy(xcbAvx2268276SelftestOkP(c0, stMin)))
+}
+
+// True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
+// local
+func xcbAvx2AllSecYmmP(c0 XaiCfgMap, st any, xs []any, idx int64) bool {
+	if (xs == nil) {
+		return true
+	} else {
+		c1, s1, k1, t1 := xcbStep(c0, st, alHead(xs), idx)
+		return ((alGet(c1, "viol") == nil) &&
+			(k1 == 0) &&
+			(t1 == nil) &&
+			alTruthy(xctS(xcbReg(s1, 19))) &&
+			alTruthy(xctS(xcbYh(s1, 3))) &&
+			alTruthy(xcbAvx2AllSecYmmP(c0, st, alTail(xs), alWrap((idx + 1)))))
+	}
+}
+
+// True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public.
+// local
+func xcbAvx2AllClearP(c0 XaiCfgMap, st any, xs []any, idx int64) bool {
+	if (xs == nil) {
+		return true
+	} else {
+		c1, s1, k1, t1 := xcbStep(c0, st, alHead(xs), idx)
+		return ((alGet(c1, "viol") == nil) &&
+			(k1 == 0) &&
+			(t1 == nil) &&
+			(!(alTruthy(xctS(xcbReg(s1, 24))))) &&
+			(!(alTruthy(xctS(xcbYh(s1, 8))))) &&
+			alTruthy(xcbAvx2AllClearP(c0, st, alTail(xs), alWrap((idx + 1)))))
+	}
+}
+
+// True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+// unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+// local
+func xcbAvx2AllFailP(c0 XaiCfgMap, st any, xs []any, idx int64, wantK int64, needle string) bool {
+	if (xs == nil) {
+		return true
+	} else {
+		c1, s1, k1, t1 := xcbStep(c0, st, alHead(xs), idx)
+		vs := alGet(c1, "viol")
+		stOk := func() any { if (wantK == 3) { return alEq(s1, st) }; return alAnd(xctS(xcbReg(s1, 24)), func() any { return xctS(xcbYh(s1, 8)) }) }()
+		return (pairp(vs) &&
+			(k1 == wantK) &&
+			(t1 == nil) &&
+			alTruthy(stOk) &&
+			(stringFind(alHead(vs), needle, 0) >= 0) &&
+			alTruthy(xcbAvx2AllFailP(c0, st, alTail(xs), alWrap((idx + 1)), wantK, needle)))
+	}
+}
+
+// Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+// 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+// local
+func xcbAvx2268276SelftestOkP(c0 XaiCfgMap, st0 any) bool {
+	p0 := xctConst(0)
+	lo0 := xctConst(42)
+	hi0 := xctConst(99)
+	lo1 := xctConst(77)
+	hi1 := xctSec()
+	stSec := xcbSetYmm(xcbSetYmm(xcbSetYmm(xcbSetYmm(st0, 0, lo0, hi0), 1, p0, hi1), 2, p0, p0), 3, p0, p0)
+	stLo := xcbSetYmm(xcbSetYmm(st0, 3, hi1, p0), 2, p0, p0)
+	stPub := xcbSet(
+		xcbSetYmm(xcbSetYmm(xcbSetYmm(xcbSetYmm(st0, 0, lo1, hi1), 1, p0, p0), 2, p0, p0), 8, hi1, hi1),
+		0,
+		hi1,
+	)
+	secOps := []any{
+		[]any{268, 3, 1, 2},
+		[]any{268, 3, 2, 1},
+		[]any{269, 3, 1, 2},
+		[]any{269, 3, 2, 1},
+		[]any{273, 3, 1, 2},
+		[]any{273, 3, 2, 1},
+		[]any{274, 3, 1, 7},
+		[]any{275, 3, 1, 5},
+		[]any{276, 3, 1, 2, 170},
+		[]any{276, 3, 2, 1, 170},
+	}
+	pubClear := []any{
+		[]any{268, 8, 1, 2},
+		[]any{269, 8, 1, 2},
+		[]any{270, 8, 1, 2, 0},
+		[]any{270, 8, 1, 2, 31},
+		[]any{273, 8, 1, 2},
+		[]any{274, 8, 1, 0},
+		[]any{274, 8, 1, 255},
+		[]any{275, 8, 1, 0},
+		[]any{275, 8, 1, 255},
+		[]any{276, 8, 1, 2, 0},
+		[]any{276, 8, 1, 2, 255},
+	}
+	badOps := []any{
+		[]any{268, -1, 1, 2},
+		[]any{268, 16, 1, 2},
+		[]any{268, 1.0, 1, 2},
+		[]any{268, 8, -1, 2},
+		[]any{268, 8, 1},
+		[]any{268, 8, 1, 2, 0},
+		[]any{269, 8, nil, 2},
+		[]any{269, 8, 1, 16},
+		[]any{269, 8, 1},
+		[]any{270, 8, 16, 2, 1},
+		[]any{270, 8, 1.0, 2, 1},
+		[]any{270, 8, 1, 16, 1},
+		[]any{270, 8, 1, 2, -1},
+		[]any{270, 8, 1, 2, 32},
+		[]any{270, 8, 1, 2, 1.0},
+		[]any{270, 8, 1, 2, nil},
+		[]any{270, 8, 1, 2},
+		[]any{270, 8, 1, 2, 1, 0},
+		[]any{271, -1, 1},
+		[]any{271, 16, 1},
+		[]any{271, nil, 1},
+		[]any{271, 0, 1, 2},
+		[]any{272, 0, -1},
+		[]any{272, 0, 16},
+		[]any{272, 0, 1.0},
+		[]any{272, 0},
+		[]any{273, 8, 16, 2},
+		[]any{273, 8, 1},
+		[]any{273, 8, 1, 2, 0},
+		[]any{274, 8, 16, 7},
+		[]any{274, 8, 1, -1},
+		[]any{274, 8, 1, 256},
+		[]any{274, 8, 1, 1.0},
+		[]any{274, 8, 1, nil},
+		[]any{274, 8, 1},
+		[]any{274, 8, 1, 7, 0},
+		[]any{275, 8, -1, 5},
+		[]any{275, 8, 1.0, 5},
+		[]any{275, 8, 1, -1},
+		[]any{275, 8, 1, 256},
+		[]any{275, 8, 1, 1.0},
+		[]any{275, 8, 1},
+		[]any{275, 8, 1, 7, 0},
+		[]any{276, 8, 16, 2, 170},
+		[]any{276, 8, nil, 2, 170},
+		[]any{276, 8, 1, 16, 170},
+		[]any{276, 8, 1, 2, -1},
+		[]any{276, 8, 1, 2, 256},
+		[]any{276, 8, 1, 2, 1.0},
+		[]any{276, 8, 1, 2, nil},
+		[]any{276, 8, 1, 2},
+		[]any{276, 8, 1, 2, 170, 0},
+	}
+	c1, s1, k1, t1 := xcbStep(c0, stSec, []any{271, 0, 1}, 0)
+	c2, s2, k2, t2 := xcbStep(c0, stSec, []any{272, 0, 1}, 1)
+	c3, s3, k3, t3 := xcbStep(c0, stPub, []any{271, 0, 1}, 2)
+	c4, s4, k4, t4 := xcbStep(c0, stPub, []any{272, 0, 1}, 3)
+	return ((alGet(c1, "viol") == nil) &&
+		(k1 == 0) &&
+		(t1 == nil) &&
+		alTruthy(xctS(xcbReg(s1, 0))) &&
+		alEqual(xcbReg(s1, 16), lo0) &&
+		alEqual(xcbYh(s1, 0), hi0) &&
+		(alGet(c2, "viol") == nil) &&
+		(k2 == 0) &&
+		(t2 == nil) &&
+		alTruthy(xctS(xcbReg(s2, 0))) &&
+		alEqual(xcbReg(s2, 16), lo0) &&
+		alEqual(xcbYh(s2, 0), hi0) &&
+		(alGet(c3, "viol") == nil) &&
+		(k3 == 0) &&
+		(t3 == nil) &&
+		(!(alTruthy(xctS(xcbReg(s3, 0))))) &&
+		alEqual(xcbReg(s3, 16), lo1) &&
+		alEqual(xcbYh(s3, 0), hi1) &&
+		(alGet(c4, "viol") == nil) &&
+		(k4 == 0) &&
+		(t4 == nil) &&
+		(!(alTruthy(xctS(xcbReg(s4, 0))))) &&
+		alEqual(xcbReg(s4, 16), lo1) &&
+		alEqual(xcbYh(s4, 0), hi1) &&
+		alTruthy(xcbAvx2AllSecYmmP(c0, stSec, secOps, 10)) &&
+		alTruthy(xcbAvx2AllClearP(c0, stPub, pubClear, 30)) &&
+		alTruthy(xcbAvx2AllFailP(
+			c0,
+			stSec,
+			[]any{[]any{270, 8, 1, 2, 1}, []any{270, 8, 2, 1, 0}},
+			50,
+			0,
+			"floating-point MIR opcode 270",
+		)) &&
+		alTruthy(xcbAvx2AllFailP(
+			c0,
+			stLo,
+			[]any{[]any{270, 8, 3, 2, 31}},
+			52,
+			0,
+			"floating-point MIR opcode 270",
+		)) &&
+		alTruthy(xcbAvx2AllFailP(c0, stPub, badOps, 60, 3, "invalid x86-64 SIMD operand")))
 }
 
 // Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.

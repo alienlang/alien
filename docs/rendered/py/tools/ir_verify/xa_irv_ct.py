@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 227 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2126,6 +2126,38 @@ def xcb_simd_op_err(op: int, ins: list[Any]) -> str | None:
             else None
         ) if al_num_eq(op, 257) else ((
             (
+                (
+                    (
+                        (al_bool((nth(4, ins) >= 0)) and al_bool((nth(4, ins) <= 31)))
+                        if al_truthy(fixnump(nth(4, ins)))
+                        else None
+                    )
+                    if al_truthy(xav_reg_ok_p(r3))
+                    else None
+                )
+                if al_truthy(xav_reg_ok_p(r2))
+                else None
+            )
+            if al_num_eq(al, 5)
+            else None
+        ) if al_num_eq(op, 270) else ((
+            (
+                (
+                    (
+                        (al_bool((nth(4, ins) >= 0)) and al_bool((nth(4, ins) <= 255)))
+                        if al_truthy(fixnump(nth(4, ins)))
+                        else None
+                    )
+                    if al_truthy(xav_reg_ok_p(r3))
+                    else None
+                )
+                if al_truthy(xav_reg_ok_p(r2))
+                else None
+            )
+            if al_num_eq(al, 5)
+            else None
+        ) if al_num_eq(op, 276) else ((
+            (
                 ((al_bool((r3 >= 0)) and al_bool((r3 <= 255))) if al_truthy(fixnump(r3)) else None)
                 if al_truthy(xav_reg_ok_p(r2))
                 else None
@@ -2142,11 +2174,13 @@ def xcb_simd_op_err(op: int, ins: list[Any]) -> str | None:
             al_num_eq(op, 254) or
             al_num_eq(op, 255) or
             al_num_eq(op, 262) or
-            al_num_eq(op, 265)) else ((
+            al_num_eq(op, 265) or
+            al_num_eq(op, 274) or
+            al_num_eq(op, 275)) else ((
             (xav_reg_ok_p(r3) if al_truthy(xav_reg_ok_p(r2)) else None)
             if (al_num_eq(al, 4) or (al_num_eq(al, 5) and al_equal(nth(4, ins), 0)))
             else None
-        ) if (al_num_eq(op, 110) or al_num_eq(op, 125)) else (((xav_reg_ok_p(r3) if al_truthy(xav_reg_ok_p(r2)) else None) if al_num_eq(al, 4) else None) if (al_truthy(xcb_fma_p(op)) or al_truthy(xcb_simd_three_p(op))) else (xav_reg_ok_p(r2) if al_num_eq(al, 3) else None))))))))
+        ) if (al_num_eq(op, 110) or al_num_eq(op, 125)) else (((xav_reg_ok_p(r3) if al_truthy(xav_reg_ok_p(r2)) else None) if al_num_eq(al, 4) else None) if (al_truthy(xcb_fma_p(op)) or al_truthy(xcb_simd_three_p(op))) else (xav_reg_ok_p(r2) if al_num_eq(al, 3) else None))))))))))
         if al_truthy(xav_reg_ok_p(r1))
         else None
     )
@@ -2196,7 +2230,7 @@ def xcb_simd_vex256_p(op: int, ins: list[Any]) -> bool:
             xcb_simd_three_p(op),
             lambda: xav_list_any_p(
                 (lambda x: al_bool(al_num_eq(x, op))),
-                [133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265]
+                [133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265, 274, 275]
             )
         )
         if (not al_truthy(xcb_simd_vex128_p(op, ins)))
@@ -2211,7 +2245,7 @@ def xcb_simd_read(st, op: int, ins: list[Any]) -> list[Any]:
     v256 = xcb_simd_vex256_p(op, ins)
     if (al_num_eq(op, 79) or al_num_eq(op, 259)):
         return [xcb_reg(st, x2)]
-    elif al_num_eq(op, 132):
+    elif (al_num_eq(op, 132) or al_num_eq(op, 271) or al_num_eq(op, 272)):
         return [xcb_ymm(st, x2)]
     elif (al_num_eq(op, 80) or al_num_eq(op, 84) or al_num_eq(op, 93) or al_num_eq(op, 260)):
         return [xcb_reg(st, al_wrap((16 + x2)))]
@@ -2236,7 +2270,9 @@ def xcb_simd_read(st, op: int, ins: list[Any]) -> list[Any]:
         al_num_eq(op, 253) or
         al_num_eq(op, 254) or
         al_num_eq(op, 255) or
-        al_num_eq(op, 265)):
+        al_num_eq(op, 265) or
+        al_num_eq(op, 274) or
+        al_num_eq(op, 275)):
         return [xcb_ymm(st, x2)]
     elif al_num_eq(op, 220):
         return [xcb_reg(st, d)]
@@ -2266,7 +2302,11 @@ def xcb_simd_write(st, op: int, ins: list[Any], avs: list[Any], r):
         return xcb_set_flags(st, xct_s(r), None)
     elif (al_num_eq(op, 80) or al_num_eq(op, 260)):
         return xcb_set(st, x1, head(avs))
-    elif (al_num_eq(op, 84) or al_num_eq(op, 93) or al_num_eq(op, 132)):
+    elif (al_num_eq(op, 84) or
+        al_num_eq(op, 93) or
+        al_num_eq(op, 132) or
+        al_num_eq(op, 271) or
+        al_num_eq(op, 272)):
         return xcb_set(st, x1, r)
     elif al_num_eq(op, 94):
         return xcb_set(st, d, xct_join(head(avs), nth(1, avs)))
@@ -2357,7 +2397,8 @@ def xcb_simd_float_p(op: int) -> bool:
             226,
             184,
             185,
-            262
+            262,
+            270
         ]
     )
 
@@ -2365,7 +2406,7 @@ def xcb_simd_float_p(op: int) -> bool:
 def xcb_fma_p(op: int) -> bool:
     return xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [110, 125, 161, 162, 175, 176, 215, 216])
 
-# Three-operand AVX forms (dst, src1, src2).
+# Three-register AVX/AVX2 forms (dst, src1, src2[, imm]).
 def xcb_simd_three_p(op: int) -> bool:
     return xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
@@ -2393,7 +2434,12 @@ def xcb_simd_three_p(op: int) -> bool:
             251,
             252,
             257,
-            264
+            264,
+            268,
+            269,
+            270,
+            273,
+            276
         ]
     )
 
@@ -2459,7 +2505,11 @@ def xcb_simd_op_p(op: int) -> bool:
                     258,
                     259,
                     260,
-                    265
+                    265,
+                    271,
+                    272,
+                    274,
+                    275
                 ]
             )
         )
@@ -3591,7 +3641,7 @@ def xcb_coord_selftest_ok_p() -> bool:
                                                                                                         (
                                                                                                             (
                                                                                                                 (
-                                                                                                                    xcb_unop_selftest_ok_p()
+                                                                                                                    (xcb_avx2_268_276_selftest_ok_p(c0, st_min) if al_truthy(xcb_unop_selftest_ok_p()) else None)
                                                                                                                     if al_truthy(xcb_coord_step_selftest_ok_p(c0, st_min, st_max7, fmin))
                                                                                                                     else None
                                                                                                                 )
@@ -3674,6 +3724,309 @@ def xcb_coord_selftest_ok_p() -> bool:
             else None
         )
         if al_equal(xcb_fx_add(fmin, 1), -1152921504606846975)
+        else None
+    )
+
+# True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
+# local
+def xcb_avx2_all_sec_ymm_p(c0: XaiCfgMap, st, xs: list[Any], idx: int) -> bool:
+    if (xs is None):
+        return True
+    else:
+        c1, s1, k1, t1 = xcb_step(c0, st, head(xs), idx)
+        return (
+            (
+                (
+                    (
+                        (
+                            xcb_avx2_all_sec_ymm_p(c0, st, tail(xs), al_wrap((idx + 1)))
+                            if al_truthy(xct_s(xcb_yh(s1, 3)))
+                            else None
+                        )
+                        if al_truthy(xct_s(xcb_reg(s1, 19)))
+                        else None
+                    )
+                    if (t1 is None)
+                    else None
+                )
+                if al_num_eq(k1, 0)
+                else None
+            )
+            if (c1.get("viol") is None)
+            else None
+        )
+
+# True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public.
+# local
+def xcb_avx2_all_clear_p(c0: XaiCfgMap, st, xs: list[Any], idx: int) -> bool:
+    if (xs is None):
+        return True
+    else:
+        c1, s1, k1, t1 = xcb_step(c0, st, head(xs), idx)
+        return (
+            (
+                (
+                    (
+                        (
+                            xcb_avx2_all_clear_p(c0, st, tail(xs), al_wrap((idx + 1)))
+                            if (not al_truthy(xct_s(xcb_yh(s1, 8))))
+                            else None
+                        )
+                        if (not al_truthy(xct_s(xcb_reg(s1, 24))))
+                        else None
+                    )
+                    if (t1 is None)
+                    else None
+                )
+                if al_num_eq(k1, 0)
+                else None
+            )
+            if (c1.get("viol") is None)
+            else None
+        )
+
+# True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+# unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+# local
+def xcb_avx2_all_fail_p(c0: XaiCfgMap, st, xs: list[Any], idx: int, want_k: int, needle: str) -> bool:
+    if (xs is None):
+        return True
+    else:
+        c1, s1, k1, t1 = xcb_step(c0, st, head(xs), idx)
+        vs = c1.get("viol")
+        st_ok = (
+            al_eq(s1, st)
+            if al_num_eq(want_k, 3)
+            else (xct_s(xcb_yh(s1, 8)) if al_truthy(xct_s(xcb_reg(s1, 24))) else None)
+        )
+        return (
+            (
+                (
+                    (
+                        (
+                            xcb_avx2_all_fail_p(c0, st, tail(xs), al_wrap((idx + 1)), want_k, needle)
+                            if (string_find(head(vs), needle, 0) >= 0)
+                            else None
+                        )
+                        if al_truthy(st_ok)
+                        else None
+                    )
+                    if (t1 is None)
+                    else None
+                )
+                if al_num_eq(k1, want_k)
+                else None
+            )
+            if pairp(vs)
+            else None
+        )
+
+# Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+# 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+# local
+def xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0) -> bool:
+    p0 = xct_const(0)
+    lo0 = xct_const(42)
+    hi0 = xct_const(99)
+    lo1 = xct_const(77)
+    hi1 = xct_sec()
+    st_sec = xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(st0, 0, lo0, hi0), 1, p0, hi1), 2, p0, p0), 3, p0, p0)
+    st_lo = xcb_set_ymm(xcb_set_ymm(st0, 3, hi1, p0), 2, p0, p0)
+    st_pub = xcb_set(xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(st0, 0, lo1, hi1), 1, p0, p0), 2, p0, p0), 8, hi1, hi1), 0, hi1)
+    sec_ops = [
+        [268, 3, 1, 2],
+        [268, 3, 2, 1],
+        [269, 3, 1, 2],
+        [269, 3, 2, 1],
+        [273, 3, 1, 2],
+        [273, 3, 2, 1],
+        [274, 3, 1, 7],
+        [275, 3, 1, 5],
+        [276, 3, 1, 2, 170],
+        [276, 3, 2, 1, 170]
+    ]
+    pub_clear = [
+        [268, 8, 1, 2],
+        [269, 8, 1, 2],
+        [270, 8, 1, 2, 0],
+        [270, 8, 1, 2, 31],
+        [273, 8, 1, 2],
+        [274, 8, 1, 0],
+        [274, 8, 1, 255],
+        [275, 8, 1, 0],
+        [275, 8, 1, 255],
+        [276, 8, 1, 2, 0],
+        [276, 8, 1, 2, 255]
+    ]
+    bad_ops = [
+        [268, -1, 1, 2],
+        [268, 16, 1, 2],
+        [268, 1.0, 1, 2],
+        [268, 8, -1, 2],
+        [268, 8, 1],
+        [268, 8, 1, 2, 0],
+        [269, 8, None, 2],
+        [269, 8, 1, 16],
+        [269, 8, 1],
+        [270, 8, 16, 2, 1],
+        [270, 8, 1.0, 2, 1],
+        [270, 8, 1, 16, 1],
+        [270, 8, 1, 2, -1],
+        [270, 8, 1, 2, 32],
+        [270, 8, 1, 2, 1.0],
+        [270, 8, 1, 2, None],
+        [270, 8, 1, 2],
+        [270, 8, 1, 2, 1, 0],
+        [271, -1, 1],
+        [271, 16, 1],
+        [271, None, 1],
+        [271, 0, 1, 2],
+        [272, 0, -1],
+        [272, 0, 16],
+        [272, 0, 1.0],
+        [272, 0],
+        [273, 8, 16, 2],
+        [273, 8, 1],
+        [273, 8, 1, 2, 0],
+        [274, 8, 16, 7],
+        [274, 8, 1, -1],
+        [274, 8, 1, 256],
+        [274, 8, 1, 1.0],
+        [274, 8, 1, None],
+        [274, 8, 1],
+        [274, 8, 1, 7, 0],
+        [275, 8, -1, 5],
+        [275, 8, 1.0, 5],
+        [275, 8, 1, -1],
+        [275, 8, 1, 256],
+        [275, 8, 1, 1.0],
+        [275, 8, 1],
+        [275, 8, 1, 7, 0],
+        [276, 8, 16, 2, 170],
+        [276, 8, None, 2, 170],
+        [276, 8, 1, 16, 170],
+        [276, 8, 1, 2, -1],
+        [276, 8, 1, 2, 256],
+        [276, 8, 1, 2, 1.0],
+        [276, 8, 1, 2, None],
+        [276, 8, 1, 2],
+        [276, 8, 1, 2, 170, 0]
+    ]
+    c1, s1, k1, t1 = xcb_step(c0, st_sec, [271, 0, 1], 0)
+    c2, s2, k2, t2 = xcb_step(c0, st_sec, [272, 0, 1], 1)
+    c3, s3, k3, t3 = xcb_step(c0, st_pub, [271, 0, 1], 2)
+    c4, s4, k4, t4 = xcb_step(c0, st_pub, [272, 0, 1], 3)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    xcb_avx2_all_fail_p(c0, st_pub, bad_ops, 60, 3, "invalid x86-64 SIMD operand")
+                                                                                                                    if al_truthy(xcb_avx2_all_fail_p(c0, st_lo, [[270, 8, 3, 2, 31]], 52, 0, "floating-point MIR opcode 270"))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(xcb_avx2_all_fail_p(c0, st_sec, [[270, 8, 1, 2, 1], [270, 8, 2, 1, 0]], 50, 0, "floating-point MIR opcode 270"))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_truthy(xcb_avx2_all_clear_p(c0, st_pub, pub_clear, 30))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_truthy(xcb_avx2_all_sec_ymm_p(c0, st_sec, sec_ops, 10))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_equal(xcb_yh(s4, 0), hi1)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_equal(xcb_reg(s4, 16), lo1)
+                                                                                                else None
+                                                                                            )
+                                                                                            if (not al_truthy(xct_s(xcb_reg(s4, 0))))
+                                                                                            else None
+                                                                                        )
+                                                                                        if (t4 is None)
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_num_eq(k4, 0)
+                                                                                    else None
+                                                                                )
+                                                                                if (c4.get("viol") is None)
+                                                                                else None
+                                                                            )
+                                                                            if al_equal(xcb_yh(s3, 0), hi1)
+                                                                            else None
+                                                                        )
+                                                                        if al_equal(xcb_reg(s3, 16), lo1)
+                                                                        else None
+                                                                    )
+                                                                    if (not al_truthy(xct_s(xcb_reg(s3, 0))))
+                                                                    else None
+                                                                )
+                                                                if (t3 is None)
+                                                                else None
+                                                            )
+                                                            if al_num_eq(k3, 0)
+                                                            else None
+                                                        )
+                                                        if (c3.get("viol") is None)
+                                                        else None
+                                                    )
+                                                    if al_equal(xcb_yh(s2, 0), hi0)
+                                                    else None
+                                                )
+                                                if al_equal(xcb_reg(s2, 16), lo0)
+                                                else None
+                                            )
+                                            if al_truthy(xct_s(xcb_reg(s2, 0)))
+                                            else None
+                                        )
+                                        if (t2 is None)
+                                        else None
+                                    )
+                                    if al_num_eq(k2, 0)
+                                    else None
+                                )
+                                if (c2.get("viol") is None)
+                                else None
+                            )
+                            if al_equal(xcb_yh(s1, 0), hi0)
+                            else None
+                        )
+                        if al_equal(xcb_reg(s1, 16), lo0)
+                        else None
+                    )
+                    if al_truthy(xct_s(xcb_reg(s1, 0)))
+                    else None
+                )
+                if (t1 is None)
+                else None
+            )
+            if al_num_eq(k1, 0)
+            else None
+        )
+        if (c1.get("viol") is None)
         else None
     )
 
