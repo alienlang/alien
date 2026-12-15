@@ -272,7 +272,8 @@
                 ((r/Ok y1) (f64< (max-rel-err y1 (ref-mv k-r1 x1 0 n (f64-vec-make n 0.0)) 0 n 0.0 0.0) 1e-12)))))))
     (and ok-dense ok-r1)))
 
-;; Verifies that a single off-pivot NaN or Inf entry in an admissible block is never skipped by certify or ACA.
+;; Verifies that a single off-pivot NaN or Inf entry in an admissible block is never skipped by certify or ACA,
+;; including across wide 256-512 column cert-row-id16 + immediate-fixnum 2-row L1D arena boundaries.
 (def- nonfinite-offpivot ((lim p/BemLimits)) -> bool
   (let* ((n 64) (pts (line 0 n (f64-vec-make (fx* 2 n) 0.0)))
          (k-nan (lambda ((i i64) (j i64)) -> f64
@@ -280,9 +281,18 @@
                     (f64/ 1.0 (f64+ 1.0 (f64 (if (fx< i j) (fx- j i) (fx- i j))))))))
          (k-inf (lambda ((i i64) (j i64)) -> f64
                   (if (and (fx= i 0) (fx= j 55)) (f64/ 1.0 0.0)
-                    (f64/ 1.0 (f64+ 1.0 (f64 (if (fx< i j) (fx- j i) (fx- i j)))))))))
+                    (f64/ 1.0 (f64+ 1.0 (f64 (if (fx< i j) (fx- j i) (fx- i j))))))))
+         (n5 512) (pts5 (line 0 n5 (f64-vec-make (fx* 2 n5) 0.0)))
+         (k-256-nan (lambda ((i i64) (j i64)) -> f64
+                      (if (and (fx= i 13) (fx= j 511)) (f64/ 0.0 0.0)
+                        (f64/ 1.0 (f64+ 1.0 (f64 (if (fx< i j) (fx- j i) (fx- i j))))))))
+         (k-256-inf (lambda ((i i64) (j i64)) -> f64
+                      (if (and (fx= i 17) (fx= j 384)) (f64/ 1.0 0.0)
+                        (f64/ 1.0 (f64+ 1.0 (f64 (if (fx< i j) (fx- j i) (fx- i j)))))))))
     (and (err? (h/bem-hmatrix-build-aca pts 2 k-nan 16 16 1.0 1e-8 lim))
-         (err? (h/bem-hmatrix-build-aca pts 2 k-inf 16 16 1.0 1e-8 lim)))))
+         (err? (h/bem-hmatrix-build-aca pts 2 k-inf 16 16 1.0 1e-8 lim))
+         (err? (h/bem-hmatrix-build-aca pts5 2 k-256-nan 16 32 1.0 1e-8 lim))
+         (err? (h/bem-hmatrix-build-aca pts5 2 k-256-inf 16 32 1.0 1e-8 lim)))))
 
 ;; Polymorphic dynamic view used strictly to simulate adversarial forged structs under --strict-types.
 (def- (as-dyn a b) ((x a)) -> b (let ((v (if (fx= 0 1) 0 x))) v))
@@ -372,8 +382,14 @@
 ;; Inverse-square line kernel whose rank-6 ACA fails on wide far blocks (exact dense fallback leaves).
 (def- inv-sq ((i i64) (j i64)) -> f64 (let ((d (f64 (fx- i j)))) (f64/ 1.0 (f64+ 1.0 (f64* d d)))))
 
-;; Builds large dense leaves (a 256x256 root leaf and 1024-point rank-6 dense fallbacks) that must stay off
-;; with-arena: in-arena vectors above a 64 KiB nursery (GC64K, --wasm-compact) are copied on every store.
+;; Rectangular 256+256 geometry producing 32x256 admissible leaves for SVD + GC64K/Wasm32 arena-bound regression.
+(def- rect-svd-pts ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (if (fx< i 256) (f64* 100.0 (f64 i)) (f64+ 100000.0 (f64* 40.0 (f64 (fx- i 256)))))))
+      (rect-svd-pts (fx+ i 1) n (f64-vec-set out (fx* 2 i) x)))))
+
+;; Builds large dense leaves (256x256 root, 1024-point rank-6 dense fallbacks, 32x256 rank-24 SVD) staying off
+;; >16 KiB in-arena vectors (GC64K, --wasm-compact) and verifying fast early-bailout on incompressible 64x64 leaves.
 (def- arena-scale-check ((lim p/BemLimits)) -> bool
   (let* ((x (test-vec 0 256 13 (f64-vec-make 256 0.0)))
          (one (match (h/bem-hmatrix-build-aca (line 0 256 (f64-vec-make 512 0.0)) 2 inv-sq 256 6 1.0 1e-8 lim)
@@ -383,8 +399,19 @@
                             ((r/Ok y) (f64< (max-rel-err y (ref-mv inv-sq x 0 256 (f64-vec-make 256 0.0)) 0 256 0.0 0.0) 1e-12))))))
          (wide (match (h/bem-hmatrix-build-aca (line 0 1024 (f64-vec-make 2048 0.0)) 2 inv-sq 16 6 1.0 1e-8 lim)
                  ((r/Err _e) nil)
-                 ((r/Ok a) (match (h/bem-hmatrix-words a) ((r/Err _e) nil) ((r/Ok w) (> w 0)))))))
-    (and one wide)))
+                 ((r/Ok a) (match (h/bem-hmatrix-words a) ((r/Err _e) nil) ((r/Ok w) (> w 0))))))
+         (k24 (lambda ((i i64) (j i64)) -> f64 (if (fx= (fxmod i 24) (fxmod j 24)) 1.0 0.0)))
+         (svd-rect (match (h/bem-hmatrix-build (rect-svd-pts 0 512 (f64-vec-make 1024 0.0)) 2 k24 32 32 0.05 1e-8 lim)
+                     ((r/Err _e) nil)
+                     ((r/Ok a) (match (h/bem-hmatrix-words a) ((r/Err _e) nil) ((r/Ok w) (> w 0))))))
+         (khash (lambda ((i i64) (j i64)) -> f64
+                  (f64* 0.01 (f64 (fxmod (fx+ (fx* (fx+ i 1) 131) (fx* (fx+ j 1) 257)) 97)))))
+         (incomp (match (h/bem-hmatrix-build-aca (line 0 256 (f64-vec-make 512 0.0)) 2 khash 64 4 1.0 1e-8 lim)
+                   ((r/Err _e) nil)
+                   ((r/Ok a) (match (h/bem-hmatrix-matvec a x)
+                               ((r/Err _e) nil)
+                               ((r/Ok y) (f64< (max-rel-err y (ref-mv khash x 0 256 (f64-vec-make 256 0.0)) 0 256 0.0 0.0) 1e-12)))))))
+    (and one wide svd-rect incomp)))
 
 ;; Verifies tight-budget words enforcement (non-repacked vs repacked bit-exact parity) and HSeal relay-forgery rejection.
 (def- seal-budget-and-relay () -> bool
