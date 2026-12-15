@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 241 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3648,6 +3648,21 @@ function xaBiParseInt(s, i, end, acc, neg) {
   }
 }
 
+/** Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1. */
+/** @param {string} tbl @param {string} k @param {bigint} kl @param {bigint} from @returns {bigint} */
+function xaTblFind(tbl, k, kl, from) {
+  const pos = stringFind(tbl, k, from);
+  if ((pos < 0n)) {
+    return -1n;
+  } else if (((pos > 0n) &&
+    (al_at(tbl, al_wrap((pos - 1n))) === 32n) &&
+    (al_at(tbl, al_wrap((pos + kl))) === 58n))) {
+    return al_wrap((pos + al_wrap((kl + 1n))));
+  } else {
+    return xaTblFind(tbl, k, kl, al_wrap((pos + 1n)));
+  }
+}
+
 /** Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil. */
 // local
 function xaAirLRtBiTbl(hn, tbl) {
@@ -3657,12 +3672,10 @@ function xaAirLRtBiTbl(hn, tbl) {
     (stringFind(hn, ":", 0n) >= 0n))) {
     return null;
   } else {
-    const pat = (" " + (hn + ":"));
-    const pos = stringFind(tbl, pat, 0n);
-    if ((pos < 0n)) {
+    const p0 = xaTblFind(tbl, hn, al_len(hn), 1n);
+    if ((p0 < 0n)) {
       return null;
     } else {
-      const p0 = al_wrap((pos + al_len(pat)));
       const sp = stringFind(tbl, " ", p0);
       const c1 = stringFind(tbl, ":", p0);
       if (((c1 < 0n) || (c1 > sp))) {
