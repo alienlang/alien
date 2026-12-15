@@ -3753,6 +3753,36 @@ pub fn xav_a64_pos_r1074_cases() -> Vec<Val> {
             )
         ],
         vec![
+            "a64-pos-gc-ldur-keep-ci",
+            None,
+            xav_a64_csp_t_dump(
+                "xfn_ldci_p",
+                2,
+                vec![
+                    vec![sym("lbl"), "xfn_ldci_p"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("movz"), 16, 2, 0],
+                    vec![sym("stp-off"), 19, 16, 29, -2],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("and-bm"), 6, 0, 0, 2],
+                    vec![sym("cmp-i"), 6, 0],
+                    vec![sym("ldur-x"), 2, 29, -24],
+                    vec![sym("bcond"), "ne", ".Lno"],
+                    vec![sym("ubfm"), 2, 0, 62, 61],
+                    vec![sym("stur-x"), 2, 29, -24],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("lbl"), ".Lno"],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]
+            )
+        ],
+        vec![
             "a64-pos-r1074-sa-find-k48-x19-bl",
             true,
             vec![
@@ -3938,6 +3968,37 @@ pub fn xav_a64_neg_r1074_cases() -> Vec<Val> {
                     vec![sym("cmp-i"), 1, 0],
                     vec![sym("bcond"), "ne", ".Lno"],
                     vec![sym("ldur-x"), 0, 29, -24],
+                    vec![sym("ubfm"), 2, 0, 62, 61],
+                    vec![sym("stur-x"), 2, 29, -24],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("lbl"), ".Lno"],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]
+            ),
+            "R1 violation"
+        ],
+        vec![
+            "a64-neg-gc-ldur-clob-ci",
+            None,
+            xav_a64_csp_t_dump(
+                "xfn_ldci_n",
+                2,
+                vec![
+                    vec![sym("lbl"), "xfn_ldci_n"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("movz"), 16, 2, 0],
+                    vec![sym("stp-off"), 19, 16, 29, -2],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("and-bm"), 6, 0, 0, 2],
+                    vec![sym("cmp-i"), 6, 0],
+                    vec![sym("ldur-x"), 0, 29, -24],
+                    vec![sym("bcond"), "ne", ".Lno"],
                     vec![sym("ubfm"), 2, 0, 62, 61],
                     vec![sym("stur-x"), 2, 29, -24],
                     vec![sym("bl"), "rt_b_cons"],

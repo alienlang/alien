@@ -610,7 +610,7 @@ xav_a64_csp_in_state(B, Cfg, Outs, Ax, Bstart, V) ->
                         false -> O1
                     end,
                     R = case (Bid >= 0) of
-                        true -> xav_a64_csp_edge_mov_sync(R0, V, Cfg, P);
+                        true -> xav_a64_csp_edge_mov_sync(R0, V, Cfg, P, al_at(Ax, 8));
                         false -> R0
                     end,
                     case (Acc =:= nil orelse Acc =:= []) of

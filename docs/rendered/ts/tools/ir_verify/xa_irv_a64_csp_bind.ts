@@ -1174,7 +1174,7 @@ function xavA64CspStepTag0(st: readonly unknown[], ins: readonly unknown[], d: u
  * (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
  */
 // local
-function xavA64CspEdgeMovSync(st: readonly unknown[], v: readonly unknown[], cfg: readonly unknown[], p: bigint): readonly unknown[] {
+function xavA64CspEdgeMovSync(st: readonly unknown[], v: readonly unknown[], cfg: readonly unknown[], p: bigint, gcs: ReadonlyMap<unknown, unknown>): readonly unknown[] {
   const ps = al_at(al_at(cfg, 0n), p);
   const pe = al_at(al_at(cfg, 1n), p);
   const k = (
@@ -1194,13 +1194,19 @@ function xavA64CspEdgeMovSync(st: readonly unknown[], v: readonly unknown[], cfg
       const srct = al_at(st, src);
       if ((pairp(xavA64CspTnames(dt)) &&
         (!(al_truthy(xavA64CspFrameTokP(srct)) || al_eq(srct, sym("clob")) || al_eq(srct, sym("stale")))))) {
-        return mapPut(st, src, xavListFold(
-          ((t1: any, nm: any): unknown => {
-            return xavA64CspTokAdd(t1, nm);
+        const t1 = xavListFold(
+          ((t0: any, nm: any): unknown => {
+            return xavA64CspTokAdd(t0, nm);
           }),
           srct,
           xavA64CspTnames(dt)
-        ));
+        );
+        const t2 = (
+          (pairp(t1) && al_truthy(xavA64CspTag0P(srct, gcs)) && (!(al_truthy(xavA64CspTag0P(t1, gcs)))))
+            ? cons(sym("f0"), tail(t1))
+            : t1
+        );
+        return mapPut(st, src, t2);
       } else {
         return st;
       }
@@ -3083,14 +3089,15 @@ function xavA64CspTag0PropLoop(af: readonly unknown[], eqv: ReadonlyMap<unknown,
       m,
       al_at(af, 1n)
     );
-    const m2 = xavA64CspTag0Phis(af, eqv, pm, m1, 0n, al_at(af, 6n));
+    const m2 = xavA64CspTag0Phis(af, eqv, pm, m1, 1n, al_at(af, 6n));
     return xavA64CspTag0PropLoop(af, eqv, pm, m2, al_wrap((rounds - 1n)));
   }
 }
 
 /**
- * Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
- * proven tag-000 under `eqv` and `m` as `b1`.
+ * Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
+ * caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
+ * `m` as `tag0`.
  */
 // local
 function xavA64CspTag0Phis(af: readonly unknown[], eqv: ReadonlyMap<unknown, unknown>, pm: ReadonlyMap<unknown, unknown>, m: ReadonlyMap<unknown, unknown>, bi: bigint, nb: bigint): ReadonlyMap<unknown, unknown> {
@@ -3104,8 +3111,8 @@ function xavA64CspTag0Phis(af: readonly unknown[], eqv: ReadonlyMap<unknown, unk
 }
 
 /**
- * Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
- * when all non-self incoming args are tag-000.
+ * Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
+ * when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
  */
 // local
 function xavA64CspTag0BlkPhis(eqv: ReadonlyMap<unknown, unknown>, ies: readonly unknown[], m: ReadonlyMap<unknown, unknown>, ps: readonly unknown[], pi: bigint): ReadonlyMap<unknown, unknown> {
@@ -3117,20 +3124,26 @@ function xavA64CspTag0BlkPhis(eqv: ReadonlyMap<unknown, unknown>, ies: readonly 
       al_eq(al_map_get_or(m, pnm, null), sym("tag0"))
         ? m
         : (() => {
-          const ok = xavListFold(
-            ((acc: boolean, as: any): boolean => {
-              if ((!al_truthy(acc))) {
-                return null;
+          const st = xavListFold(
+            ((acc: any, as: any): unknown => {
+              if ((!al_truthy(head(acc)))) {
+                return acc;
               } else {
                 const a = ((pairp(as) && (pi < xavListLen(as))) ? nth(pi, as) : null);
                 const ar = (symbolp(a) ? xavA64CspRoot(eqv, al_str(a), 16n) : "");
-                return ((symbolp(a) && al_equal(ar, pnm)) ? true : xavA64CspArgTag0P(a, eqv, m));
+                if ((symbolp(a) && al_equal(ar, pnm))) {
+                  return acc;
+                } else if (al_truthy(xavA64CspArgTag0P(a, eqv, m))) {
+                  return cons(true, true);
+                } else {
+                  return cons(null, null);
+                }
               }
             }),
-            true,
+            cons(true, null),
             ies
           );
-          if (al_truthy(ok)) {
+          if ((al_truthy(head(st)) && al_truthy(tail(st)))) {
             return mapPut(m, pnm, sym("tag0"));
           } else {
             return m;
@@ -3160,6 +3173,12 @@ function xavA64CspAirTag0OpP(pi: readonly unknown[], eqv: ReadonlyMap<unknown, u
   const args = nth(2n, pi);
   if (al_truthy(xavA64CspAirTag0P(pi))) {
     return true;
+  } else if ((al_equal(op, "l.select") && pairp(args) && (xavListLen(args) === 3n))) {
+    return (
+      al_truthy(xavA64CspArgTag0P(nth(1n, args), eqv, m))
+        ? xavA64CspArgTag0P(nth(2n, args), eqv, m)
+        : null
+    );
   } else if ((!(pairp(args) && (xavListLen(args) === 2n)))) {
     return null;
   } else if (al_truthy(member(op, ["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"]))) {
@@ -3168,8 +3187,10 @@ function xavA64CspAirTag0OpP(pi: readonly unknown[], eqv: ReadonlyMap<unknown, u
         ? xavA64CspArgTag0P(nth(1n, args), eqv, m)
         : null
     );
-  } else if (al_equal(op, "l.mul")) {
+  } else if (al_truthy(member(op, ["l.mul", "l.and"]))) {
     return al_or(xavA64CspArgTag0P(nth(0n, args), eqv, m), () => xavA64CspArgTag0P(nth(1n, args), eqv, m));
+  } else if (al_equal(op, "l.shl")) {
+    return xavA64CspArgTag0P(nth(0n, args), eqv, m);
   } else {
     return null;
   }

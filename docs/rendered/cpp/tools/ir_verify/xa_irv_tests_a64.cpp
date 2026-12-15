@@ -5277,6 +5277,36 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
       )
     ),
     al_list(
+      "a64-pos-gc-ldur-keep-ci",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_ldci_p",
+        int64_t{2},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_ldci_p"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("and-bm"), int64_t{6}, int64_t{0}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("cmp-i"), int64_t{6}, int64_t{0}),
+          sexp(al_sym("ldur-x"), int64_t{2}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("bcond"), "ne", ".Lno"),
+          sexp(al_sym("ubfm"), int64_t{2}, int64_t{0}, int64_t{62}, int64_t{61}),
+          sexp(al_sym("stur-x"), int64_t{2}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("lbl"), ".Lno"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+    al_list(
       "a64-pos-r1074-sa-find-k48-x19-bl",
       true,
       al_list(
@@ -5474,6 +5504,37 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
           sexp(al_sym("cmp-i"), int64_t{1}, int64_t{0}),
           sexp(al_sym("bcond"), "ne", ".Lno"),
           sexp(al_sym("ldur-x"), int64_t{0}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("ubfm"), int64_t{2}, int64_t{0}, int64_t{62}, int64_t{61}),
+          sexp(al_sym("stur-x"), int64_t{2}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("bl"), "rt_b_cons"),
+          sexp(al_sym("lbl"), ".Lno"),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "R1 violation"
+    ),
+    al_list(
+      "a64-neg-gc-ldur-clob-ci",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_ldci_n",
+        int64_t{2},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_ldci_n"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("and-bm"), int64_t{6}, int64_t{0}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("cmp-i"), int64_t{6}, int64_t{0}),
+          sexp(al_sym("ldur-x"), int64_t{0}, int64_t{29}, int64_t{-24}),
+          sexp(al_sym("bcond"), "ne", ".Lno"),
           sexp(al_sym("ubfm"), int64_t{2}, int64_t{0}, int64_t{62}, int64_t{61}),
           sexp(al_sym("stur-x"), int64_t{2}, int64_t{29}, int64_t{-24}),
           sexp(al_sym("bl"), "rt_b_cons"),

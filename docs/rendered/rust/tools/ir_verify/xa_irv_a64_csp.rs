@@ -2584,18 +2584,27 @@ fn xav_a64_csp_rename(st: Vec<Val>, pairs: Vec<Val>, gcs: HashMap<Val, Val>) -> 
             map_put(m, k, rn(t1))
         }), HashMap::new(), al_at(st, 64)));
         al_map_fold((|s2: Vec<Val>, k: i64, nm| -> Vec<Val> {
-            if (k >= 0) {
-                map_put(s2, k, xav_a64_csp_tok_add(al_at(s2, k), nm))
+            let cur = (if (k >= 0) { al_at(s2, k) } else { al_map_get_or(al_at(s2, 64), k, sym("unk")) });
+            let t1 = xav_a64_csp_tok_add(cur, nm);
+            let t2 = if (pairp(t1) &&
+                    al_truthy(&(xav_a64_csp_tag0_p(cur, gcs))) &&
+                    (!(al_truthy(&(xav_a64_csp_tag0_p(t1, gcs)))))) {
+                cons(sym("f0"), tail(t1))
             } else {
-                map_put(s2, 64, map_put(al_at(s2, 64), k, xav_a64_csp_tok_add(al_map_get_or(al_at(s2, 64), k, sym("unk")), nm)))
+                t1
+            };
+            if (k >= 0) {
+                map_put(s2, k, t2)
+            } else {
+                map_put(s2, 64, map_put(al_at(s2, 64), k, t2))
             }
         }), s1, hits)
     }
 }
 
 /// Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-/// and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-/// dropped); any other token unchanged.
+/// and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+/// of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 // local
 fn xav_a64_csp_ren_tok(x: Val, gm: HashMap<Val, Val>, tm: HashMap<Val, Val>, tos: HashMap<Val, Val>, gcs: HashMap<Val, Val>) -> Val {
     let ns = xav_a64_csp_tnames(x);
@@ -2604,13 +2613,20 @@ fn xav_a64_csp_ren_tok(x: Val, gm: HashMap<Val, Val>, tm: HashMap<Val, Val>, tos
     } else if ns.is_none() {
         x
     } else {
-        let r = xav_a64_csp_tmk(head(x), xav_list_fold(
+        let r0 = xav_a64_csp_tmk(head(x), xav_list_fold(
             (|acc: Vec<Val>, nm| -> Vec<Val> {
                 append(al_map_get_or(gm, nm, None), (if tos.contains_key(nm) { acc } else { cons(nm, acc) }))
             }),
             None,
             ns
         ));
+        let r = if (pairp(r0) &&
+                al_truthy(&(xav_a64_csp_tag0_p(x, gcs))) &&
+                (!(al_truthy(&(xav_a64_csp_tag0_p(r0, gcs)))))) {
+            cons(sym("f0"), tail(r0))
+        } else {
+            r0
+        };
         if ((!(al_eq(r, sym("unk")))) &&
             ((!(al_truthy(&(xav_a64_csp_dp_join_p(x, gcs))))) ||
                 al_truthy(&(xav_a64_csp_dp_join_p(r, gcs))))) {

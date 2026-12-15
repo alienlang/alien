@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 218 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 222 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_hoist_loop_consts/1, xa_be_a64_own_chain/3, xa_be_a64_own_step/3, xa_be_a64_own_match/7, xa_be_a64_own_used/4, xa_be_a64_own_runs/9, xa_be_a64_own_new_run/11, xa_be_a64_own_all_lbls_p/3, xa_be_a64_own_br_owner/4, xa_be_a64_own_last_br_blk/5, xa_be_a64_own_uniq_br/6, xa_be_a64_ev_scratch_only_p/1, xa_be_a64_own_op_count/5, xa_be_a64_own_unused/4, xa_be_a64_own_source/4, xa_be_a64_own_same_tail/4, xa_be_a64_own_same_imm/4, xa_be_a64_own_nth_op/5, xa_be_a64_own_last_op/4, xa_be_a64_own_last_writes/4, xa_be_a64_own_last_nonmov_writes/4, xa_be_a64_own_run_end/3, xa_be_a64_own_next_fwd/5, xa_be_a64_own_uniq/4, xa_be_a64_ev_split/7, xa_be_a64_ev_strip_em/2, xa_be_a64_ev_payload/5, xa_be_a64_ev_find/4, xa_be_a64_ev_reg_op_p/1, xa_be_a64_ev_sw_prefix/4, xa_be_a64_ev_exit_in_p/3, xa_be_a64_ev_first_owned/3, xa_be_a64_ev_sw_loop/8, xa_be_a64_ev_same_op/5, xa_be_a64_ev_key/2, xa_be_a64_ev_hot_key/2, xa_be_a64_ev_fill/5, xa_be_a64_ev_br_p/1, xa_be_a64_ev_cold_lbl/4, xa_be_a64_ev_stubs/6, xa_be_a64_ev_br_owners/3, xa_be_a64_ev_call_own/6, xa_be_a64_ev_prev_blk_call/6, xa_be_a64_ev_prev_blk_call_k/6, xa_be_a64_ev_reown_range/4, xa_be_a64_ev_reown_stubs/6, xa_be_a64_ev_reown_stub_lbl/6, xa_be_a64_ev_run_start/3, xa_be_a64_ev_next_call/5, xa_be_a64_ev_prev_call/5, xa_be_a64_ev_reown/4, xa_be_a64_ev_blk_lbls/3, xa_be_a64_ev_force_lbls/4, xa_be_a64_ev_late_pro/3, xa_be_a64_ev_fill_fwd/3, xa_be_a64_ev_mono/6, xa_be_a64_ev_dup_p/1, xa_be_a64_ev_mark_dups/2, xa_be_a64_ev_sw_push/1, xa_be_a64_ev_stub_after_p/3, xa_be_a64_ev_after_runs/3, xa_be_a64_ev_runs_after/3, xa_be_a64_ev_pos_key/1, xa_be_a64_ev_pos_runs/7, xa_be_a64_ev_run_close/4, xa_be_a64_ev_main_run/3, xa_be_a64_ev_call_run/2, xa_be_a64_ev_best_run/5, xa_be_a64_ev_run_score/3, xa_be_a64_ev_prev_owned/3, xa_be_a64_ev_next_owned/4, xa_be_a64_ev_dup_apply/9, xa_be_a64_ev_copy_like_p/4, xa_be_a64_ev_ops_of/4, xa_be_a64_ev_ops_prefix_p/2, xa_be_a64_ev_br_in_p/3, xa_be_a64_ev_dup_ext/5, xa_be_a64_ev_dup_overlay/7, xa_be_a64_ev_dup_check/5, xa_be_a64_ev_owner_at/4, xa_be_a64_ev_final_owners/4, xa_be_a64_ev_cold_set/4, xa_be_a64_ev_br_tgt/1, xa_be_a64_ev_hot_br_map/5, xa_be_a64_ev_owners_has_p/3, xa_be_a64_ev_fix_cold_owners/7, xa_be_a64_ev_prefix_twins/7, xa_be_a64_ev_twins_loop/8, xa_be_a64_ev_twin_at/5, xa_be_a64_ev_twin_p/2, xa_be_a64_ev_twin_ops_p/3, xa_be_a64_ev_hot_keys/5, xa_be_a64_ev_prefix_dups/9, xa_be_a64_ev_region_end/4, xa_be_a64_ev_same_run/4, xa_be_a64_ev_pro_before_p/3, xa_be_a64_ev_run_of_idx/2, xa_be_a64_ev_run_first/2, xa_be_a64_ev_runs/6, xa_be_a64_ev_air_ins/3, xa_be_a64_ev_call_match_p/4, xa_be_a64_ev_mflags/3, xa_be_a64_ev_path/2, xa_be_a64_ev_keys/5, xa_be_a64_ev_has_cold_p/3, xa_be_a64_ev_two_p/4, xa_be_a64_ev_rng_text/5, xa_be_a64_ev_seq/7, xa_be_a64_ev_empties/5, xa_be_a64_ev_close/5, xa_be_a64_ev_seq_rest/5, xa_be_a64_ev_seq_text/4, xa_be_a64_ev_sel_runs/3, xa_be_a64_ev_calls/12, xa_be_a64_ev_sites/6, xa_be_a64_ev_ordinary/2, xa_be_a64_ev_first_def/4, xa_be_a64_ev_last_def/4, xa_be_a64_ev_last_def_bl/4, xa_be_a64_ev_ra_reg/2, xa_be_a64_ev_loc_p/2, xa_be_a64_ev_anchor/6, xa_be_a64_ev_lbls_only_p/3, xa_be_a64_ev_spill_def/3, xa_be_a64_ev_last_store/3, xa_be_a64_ev_last_nonaddr/3, xa_be_a64_ev_owner_reg/3, xa_be_a64_ev_run_of/2, xa_be_a64_ev_claim_key/3, xa_be_a64_ev_last_free/4, xa_be_a64_ev_prev_run/4, xa_be_a64_ev_next_run/3, xa_be_a64_ev_writes_p/2, xa_be_a64_ev_dst_regs/1, xa_be_a64_ev_gprs_below_29/2, xa_be_a64_ev_anchor_reg/2, xa_be_a64_ev_dst_reg/1, xa_be_a64_ev_call_op_p/1, xa_be_a64_ev_call_anchors/4, xa_be_a64_ev_defs/6, xa_be_a64_ev_defs_loop/9, xa_be_a64_ev_dup_texts/2, xa_be_a64_ev_dup_anchors/6, xa_be_a64_ev_hot_call/3, xa_be_a64_ev_recv_csel/4, xa_be_a64_ev_mv_defs/10, xa_be_a64_ev_param_defs/4, xa_be_a64_ev_param_defs_loop/3, xa_be_a64_ev_fused_next_p/7, xa_be_a64_ev_has_call_p/3, xa_be_a64_ev_fused_prev/5, xa_be_a64_ev_run_at/3, xa_be_a64_ev_copy_src/1, xa_be_a64_ev_term_p/3, xa_be_a64_csp_bind_ev/3]).
 
@@ -2687,10 +2687,95 @@ xa_be_a64_ev_stub_ret_p(Ir, Os) ->
         end
     end.
 
+%% True when an unmatched stub body starting at `ir`/`os` pushes the frame (`stp-pre 29 30 31 -2`) and ends in a
+%% call-free unconditional branch `b`/`b-far` (an out-of-line shrink-wrap prologue bridge).
+% local
+xa_be_a64_ev_stub_pro_p(Ir, Os) ->
+    case (is_list(Ir) andalso Ir =/= []) of
+        true ->
+            case (is_list(Os) andalso Os =/= []) of
+                true ->
+                    case al_null(al_car(Os)) of
+                        true ->
+                            case (al_car(Ir) =:= ['stp-pre', 29, 30, 31, -2]) of
+                                true ->
+                                    xa_be_a64_ev_stub_pro_tail_p(al_cdr(Ir), al_cdr(Os));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tail of xa-be-a64-ev-stub-pro-p: all unmatched, no labels or calls, ending in `b`/`b-far`.
+% local
+xa_be_a64_ev_stub_pro_tail_p(Ir, Os) ->
+    case ((Ir =:= nil orelse Ir =:= []) orelse
+        (Os =:= nil orelse Os =:= []) orelse
+        (not al_null(al_car(Os)))) of
+        true -> nil;
+        false -> case (al_car(al_car(Ir)) =:= lbl) of
+            true -> nil;
+            false -> case al_truthy(member(al_car(al_car(Ir)), [bl, blr])) of
+                true -> nil;
+                false -> case al_truthy(member(al_car(al_car(Ir)), [b, 'b-far'])) of
+                    true -> true;
+                    false -> case al_truthy(member(al_car(al_car(Ir)), [brk, ret, br])) of
+                        true -> nil;
+                        false -> xa_be_a64_ev_stub_pro_tail_p(al_cdr(Ir), al_cdr(Os))
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when some remaining `(lbl _)` in `ir`/`os` already has a non-nil AIR owner (more hot blocks follow).
+% local
+xa_be_a64_ev_has_hot_lbl_p(Ir, Os) ->
+    case ((Ir =:= nil orelse Ir =:= []) orelse (Os =:= nil orelse Os =:= [])) of
+        true -> nil;
+        false -> case ((al_car(al_car(Ir)) =:= lbl) andalso (not al_null(al_car(Os)))) of
+            true -> true;
+            false -> xa_be_a64_ev_has_hot_lbl_p(al_cdr(Ir), al_cdr(Os))
+        end
+    end.
+
+%% True when an unmatched stub body starting at `ir` holds only noreturn trap calls followed by `brk` and ends in
+%% `brk` (an appended shrink-wrap cold trap stub).
+% local
+xa_be_a64_ev_stub_trap_p(Ir) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Ir)) =:= lbl) of
+            true -> nil;
+            false -> case (al_car(al_car(Ir)) =:= brk) of
+                true -> true;
+                false -> case (al_car(al_car(Ir)) =:= blr) of
+                    true -> nil;
+                    false -> case (al_car(al_car(Ir)) =:= bl) of
+                        true -> case al_truthy(xa_be_a64_csp_ev_noreturn_p(al_nth(1, al_car(Ir)))) of
+                            true ->
+                                (al_pairp(al_cdr(Ir)) andalso (al_car(al_car(al_cdr(Ir))) =:= brk));
+                            false -> nil
+                        end;
+                        false -> case al_truthy(member(al_car(al_car(Ir)), [ret, b, 'b-far', br])) of
+                            true -> nil;
+                            false -> xa_be_a64_ev_stub_trap_p(al_cdr(Ir))
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 %% cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 %% label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
-%% shrink-wrap exit stubs); `cold-p`: the cold tail began, `stub`: the current stub owner, on `acc`.
+%% shrink-wrap exit stubs), and any unmatched out-of-line shrink-wrap prologue bridge, call-free exit stub, or tail trap
+%% stub gets its prologue/cold owner even before any cold range; `cold-p`: the cold tail began, `stub`: the current stub
+%% owner, on `acc`.
 xa_be_a64_ev_stubs(Ir, Os, ColdP, Stub, Acc, Bo) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse (Os =:= nil orelse Os =:= [])) of
         true -> lists:reverse(Acc);
@@ -2708,15 +2793,32 @@ xa_be_a64_ev_stubs(Ir, Os, ColdP, Stub, Acc, Bo) ->
             end,
             S1 = case (not (O =:= nil orelse O =:= [])) of
                 true -> nil;
-                false -> case (al_truthy(C1) andalso al_truthy(LblP)) of
-                    true -> case ((is_tuple(Bw) andalso element(1, Bw) =:= al_vec) andalso
-                        (not al_truthy(al_at(Bw, 2))) andalso
-                        (al_at(Bw, 0) >= 0) andalso
-                        (not al_truthy(xa_be_a64_ev_stub_ret_p(al_cdr(Ir), al_cdr(Os))))) of
-                        true -> al_vec([al_at(Bw, 0), al_at(Bw, 1), true]);
-                        false -> al_vec([-1, -1, true])
-                    end;
-                    false -> Stub
+                false -> case (al_truthy(LblP) andalso al_truthy(xa_be_a64_ev_stub_pro_p(al_cdr(Ir), al_cdr(Os)))) of
+                    true -> al_vec([-1, -1, nil, 0]);
+                    false -> case (al_truthy(C1) andalso al_truthy(LblP)) of
+                        true -> case ((is_tuple(Bw) andalso element(1, Bw) =:= al_vec) andalso
+                            (not al_truthy(al_at(Bw, 2))) andalso
+                            (al_at(Bw, 0) >= 0) andalso
+                            (not al_truthy(xa_be_a64_ev_stub_ret_p(al_cdr(Ir), al_cdr(Os))))) of
+                            true -> al_vec([al_at(Bw, 0), al_at(Bw, 1), true]);
+                            false -> al_vec([-1, -1, true])
+                        end;
+                        false -> case (al_truthy(LblP) andalso
+                            al_truthy(xa_be_a64_ev_stub_trap_p(al_cdr(Ir))) andalso
+                            (not al_truthy(xa_be_a64_ev_has_hot_lbl_p(al_cdr(Ir), al_cdr(Os))))) of
+                            true -> al_vec([-1, -1, true]);
+                            false -> case (al_truthy(LblP) andalso al_truthy(xa_be_a64_ev_stub_ret_p(al_cdr(Ir), al_cdr(Os)))) of
+                                true -> case al_truthy(xa_be_a64_ev_has_hot_lbl_p(al_cdr(Ir), al_cdr(Os))) of
+                                    true -> al_vec([-1, -1, nil, 0]);
+                                    false -> al_vec([-1, -1, true])
+                                end;
+                                false -> case al_truthy(LblP) of
+                                    true -> nil;
+                                    false -> Stub
+                                end
+                            end
+                        end
+                    end
                 end
             end,
             xa_be_a64_ev_stubs(

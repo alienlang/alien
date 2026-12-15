@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2853,10 +2853,94 @@ function xaBeA64EvStubRetP(ir: unknown, os: unknown): unknown {
 }
 
 /**
+ * True when an unmatched stub body starting at `ir`/`os` pushes the frame (`stp-pre 29 30 31 -2`) and ends in a
+ * call-free unconditional branch `b`/`b-far` (an out-of-line shrink-wrap prologue bridge).
+ */
+// local
+function xaBeA64EvStubProP(ir: unknown, os: unknown): unknown {
+  return (
+    pairp(ir)
+      ? (
+        pairp(os)
+          ? (
+            (head(os) === null)
+              ? (
+                al_equal(head(ir), [sym("stp-pre"), 29n, 30n, 31n, -2n])
+                  ? xaBeA64EvStubProTailP(tail(ir), tail(os))
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Tail of xa-be-a64-ev-stub-pro-p: all unmatched, no labels or calls, ending in `b`/`b-far`. */
+// local
+function xaBeA64EvStubProTailP(ir: unknown, os: unknown): unknown {
+  if (((ir === null) || (os === null) || (!(head(os) === null)))) {
+    return null;
+  } else if (al_eq(head(head(ir)), sym("lbl"))) {
+    return null;
+  } else if (al_truthy(member(head(head(ir)), [sym("bl"), sym("blr")]))) {
+    return null;
+  } else if (al_truthy(member(head(head(ir)), [sym("b"), sym("b-far")]))) {
+    return true;
+  } else if (al_truthy(member(head(head(ir)), [sym("brk"), sym("ret"), sym("br")]))) {
+    return null;
+  } else {
+    return xaBeA64EvStubProTailP(tail(ir), tail(os));
+  }
+}
+
+/** True when some remaining `(lbl _)` in `ir`/`os` already has a non-nil AIR owner (more hot blocks follow). */
+// local
+function xaBeA64EvHasHotLblP(ir: unknown, os: unknown): unknown {
+  if (((ir === null) || (os === null))) {
+    return null;
+  } else if ((al_eq(head(head(ir)), sym("lbl")) && (!(head(os) === null)))) {
+    return true;
+  } else {
+    return xaBeA64EvHasHotLblP(tail(ir), tail(os));
+  }
+}
+
+/**
+ * True when an unmatched stub body starting at `ir` holds only noreturn trap calls followed by `brk` and ends in
+ * `brk` (an appended shrink-wrap cold trap stub).
+ */
+// local
+function xaBeA64EvStubTrapP(ir: unknown): unknown {
+  if ((ir === null)) {
+    return null;
+  } else if (al_eq(head(head(ir)), sym("lbl"))) {
+    return null;
+  } else if (al_eq(head(head(ir)), sym("brk"))) {
+    return true;
+  } else if (al_eq(head(head(ir)), sym("blr"))) {
+    return null;
+  } else if (al_eq(head(head(ir)), sym("bl"))) {
+    return (
+      al_truthy(xaBeA64CspEvNoreturnP(nth(1n, head(ir))))
+        ? (pairp(tail(ir)) && al_eq(head(head(tail(ir))), sym("brk")))
+        : null
+    );
+  } else if (al_truthy(member(head(head(ir)), [sym("ret"), sym("b"), sym("b-far"), sym("br")]))) {
+    return null;
+  } else {
+    return xaBeA64EvStubTrapP(tail(ir));
+  }
+}
+
+/**
  * Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
  * cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
  * label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
- * shrink-wrap exit stubs); `cold-p`: the cold tail began, `stub`: the current stub owner, on `acc`.
+ * shrink-wrap exit stubs), and any unmatched out-of-line shrink-wrap prologue bridge, call-free exit stub, or tail trap
+ * stub gets its prologue/cold owner even before any cold range; `cold-p`: the cold tail began, `stub`: the current stub
+ * owner, on `acc`.
  */
 export function xaBeA64EvStubs(ir: unknown, os: unknown, coldP: unknown, stub: unknown, acc: unknown, bo: unknown): unknown {
   if (((ir === null) || (os === null))) {
@@ -2866,14 +2950,16 @@ export function xaBeA64EvStubs(ir: unknown, os: unknown, coldP: unknown, stub: u
     const lblP = al_eq(head(head(ir)), sym("lbl"));
     const c1 = (al_truthy(coldP) ? coldP : (vecp(o) ? al_at(o, 2n) : null));
     const bw = (al_truthy(lblP) ? (bo.get(nth(1n, head(ir))) ?? null) : null);
-    const s1 = ((!(o === null)) ? null : ((al_truthy(c1) && al_truthy(lblP)) ? (
+    const s1 = ((!(o === null)) ? null : ((al_truthy(lblP) && al_truthy(xaBeA64EvStubProP(tail(ir), tail(os)))) ? [-1n, -1n, null, 0n] : ((al_truthy(c1) && al_truthy(lblP)) ? (
       (vecp(bw) &&
         (!(al_truthy(al_at(bw, 2n)))) &&
         (al_at(bw, 0n) >= 0n) &&
         (!(al_truthy(xaBeA64EvStubRetP(tail(ir), tail(os))))))
         ? [al_at(bw, 0n), al_at(bw, 1n), true]
         : [-1n, -1n, true]
-    ) : stub));
+    ) : ((al_truthy(lblP) &&
+      al_truthy(xaBeA64EvStubTrapP(tail(ir))) &&
+      (!(al_truthy(xaBeA64EvHasHotLblP(tail(ir), tail(os)))))) ? [-1n, -1n, true] : ((al_truthy(lblP) && al_truthy(xaBeA64EvStubRetP(tail(ir), tail(os)))) ? (al_truthy(xaBeA64EvHasHotLblP(tail(ir), tail(os))) ? [-1n, -1n, null, 0n] : [-1n, -1n, true]) : (al_truthy(lblP) ? null : stub))))));
     return xaBeA64EvStubs(tail(ir), tail(os), c1, s1, cons(((vecp(s1) && (o === null)) ? s1 : o), acc), bo);
   }
 }

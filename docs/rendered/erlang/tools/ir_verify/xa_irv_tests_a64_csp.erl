@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 70 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 75 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -166,7 +166,7 @@ xav_a64_csp_f_call(Fname, Ins) ->
 % local
 % -spec xav_a64_csp_pos_cases() -> list().
 xav_a64_csp_pos_cases() ->
-    (xav_a64_csp_pos_r1074_cases() ++ ([
+    (xav_a64_csp_pos_r1074_cases() ++ (xav_a64_csp_pos_tag0_cases() ++ ([
     ["a64-csp-pos-trap-user", nil, xav_a64_csp_t_dump("xfn_csp3", 5, xav_a64_csp_f_trapu("xfn_csp3"))],
     [
         "a64-csp-pos-trap-user-far-scrub",
@@ -543,7 +543,7 @@ xav_a64_csp_pos_cases() ->
             ]
         )
     ]
-] ++ xav_a64_pos_r703_cases())).
+] ++ xav_a64_pos_r703_cases()))).
 
 %% Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
 % local
@@ -4863,11 +4863,285 @@ xav_a64_csp_neg_r1074_cases() ->
         ]
     ].
 
+%% Build an A-CSP dump testing `l.select` tag0 propagation and `f0` preservation across a loop phi merge: `w0`/`w1`/`w2`
+%% are `(fix)` params (`w0` in `x19`), `brc` selects `w1`/`w2` (or an unproven heap `val` when `bad-p`), and a loop
+%% back-edge passes `w0` into `mr` via `mov-rr 1 19` before a cold `rt_b_cons` safepoint.
+% local
+% -spec xav_a64_csp_tag0_sel_dump(string(), boolean()) -> list().
+xav_a64_csp_tag0_sel_dump(Fname, BadP) ->
+    W2p = case al_truthy(BadP) of
+        true -> [w2, val];
+        false -> [w2, val, [fix]]
+    end,
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-tag0-sel",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[w0, val, [fix]], [w1, val, [fix]], W2p, [c, b1]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[w0, val, [fix]], [w1, val, [fix]], W2p, [c, b1]],
+                    [attrs, 'loop-header'],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], w0, w1]],
+                    [br, c, b1, b2]
+                ],
+                [block, b1, nil, [jump, mrg, w0]],
+                [block, b2, nil, ['=', [brc, val], ['l.select', c, w1, w2]], [jump, mrg, brc]],
+                [
+                    block,
+                    mrg,
+                    [[mr, val]],
+                    [attrs, cold],
+                    ['=', [r2, val], ['call.rt', [sym, rt_b_cons], r, mr]],
+                    [br, c, done, [entry, w0, w1, w2, c]]
+                ],
+                [block, done, nil, [ret, mr]]
+            ]
+        ],
+        [
+            [
+                Fname,
+                4,
+                64,
+                true,
+                [
+                    [lbl, Fname],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 64],
+                    [movz, 16, 4, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    ['stp-off', 21, 20, 29, -4],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -40],
+                    ['stur-x', 23, 29, -48],
+                    ['mov-rr', 19, 0],
+                    ['mov-rr', 20, 1],
+                    ['mov-rr', 21, 2],
+                    ['mov-rr', 23, 3],
+                    [lbl, ".Lent"],
+                    ['mov-rr', 0, 19],
+                    ['mov-rr', 1, 20],
+                    [bl, "rt_b_cons"],
+                    ['stur-x', 0, 29, -40],
+                    [cbnz, 23, ".Lb1"],
+                    ['cmp-i', 23, 0],
+                    [csel, 1, 20, 21, "eq"],
+                    [b, ".Lmrg"],
+                    [lbl, ".Lb1"],
+                    ['mov-rr', 1, 19],
+                    [lbl, ".Lmrg"],
+                    ['ldur-x', 0, 29, -40],
+                    ['stur-x', 1, 29, -56],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 1, 29, -56],
+                    [cbnz, 23, ".Ldone"],
+                    [b, ".Lent"],
+                    [lbl, ".Ldone"],
+                    ['mov-rr', 0, 1],
+                    ['ldur-x', 23, 29, -48],
+                    ['ldp-off', 21, 20, 29, -4],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        4,
+                        8,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 14, 19],
+                            [0, 1, main, 19, 20],
+                            [2, 0, main, 20, 22],
+                            [2, 1, main, 22, 23],
+                            [1, 0, main, 23, 25],
+                            [3, 0, main, 25, 30],
+                            [3, 1, main, 30, 32],
+                            [4, 0, main, 32, 40]
+                        ],
+                        [
+                            def,
+                            ["w0", [[main, -2, 0]], "x19"],
+                            ["w1", [[main, -2, 0]], "x20"],
+                            ["w2", [[main, -2, 0]], "x21"],
+                            ["c", [[main, -2, 0]], "x23"],
+                            ["mr", [[main, -2, 0]], "x1"],
+                            ["r", [[main, 17, 0]], "x0"],
+                            ["brc", [[main, 21, 0]], "x1"],
+                            ["r2", [[main, 28, 0]], "x0"]
+                        ],
+                        [use],
+                        [calls, [17, [air, 0, 0, main], 1], [28, [air, 3, 0, main], 1]],
+                        [site, 28, [plan, ["x1", raw, -56]]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val, val, b1], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1], [2, val, gpr, 2], [3, b1, gpr, 3]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build an A-CSP dump testing `l.shl` of a `tag0` masked `i64` by 1 stored into a GC slot (positive), vs shifting an
+%% unproven raw `i64` by 1 into a GC slot (negative when `bad-p`).
+% local
+% -spec xav_a64_csp_tag0_shl_dump(string(), boolean()) -> list().
+xav_a64_csp_tag0_shl_dump(Fname, BadP) ->
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-tag0-shl",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[a, val], [x, i64]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[a, val], [x, i64]],
+                    case al_truthy(BadP) of
+                        true -> ['=', [m, i64], ['l.and', x, [i, 2097145]]];
+                        false -> ['=', [m, i64], ['l.and', x, [i, 2097144]]]
+                    end,
+                    ['=', [s, i64], ['l.shl', m, [i, 1]]],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                    [ret, r]
+                ]
+            ]
+        ],
+        [
+            [
+                Fname,
+                2,
+                32,
+                true,
+                [
+                    [lbl, Fname],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    case al_truthy(BadP) of
+                        true -> ['and-bm', 2, 1, 0, 10];
+                        false -> ['and-bm', 2, 1, 61, 17]
+                    end,
+                    [ubfm, 2, 2, 63, 62],
+                    ['stur-x', 2, 29, -24],
+                    ['mov-rr', 1, 0],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        7,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 8, 9],
+                            [0, 1, main, 9, 11],
+                            [0, 2, main, 11, 13],
+                            [0, 3, main, 13, 17]
+                        ],
+                        [
+                            def,
+                            ["a", [[main, -2, 0]], "x0"],
+                            ["x", [[main, -2, 0]], "x1"],
+                            ["m", [[main, 8, 0]], "x2"],
+                            ["s", [[main, 9, 0]], "x2"],
+                            ["r", [[main, 12, 0]], "x0"]
+                        ],
+                        [use],
+                        [calls, [12, [air, 0, 2, main], 1]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, i64], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, i64, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Positive A-CSP fixtures for `l.select`/`l.shl` tag0 propagation and `f0` preservation on loop-phi edge renames.
+% local
+% -spec xav_a64_csp_pos_tag0_cases() -> list().
+xav_a64_csp_pos_tag0_cases() ->
+    [
+        ["a64-csp-pos-tag0-lselect-phi", nil, xav_a64_csp_tag0_sel_dump("xfn_t0sel_p", nil)],
+        ["a64-csp-pos-tag0-lshl-masked", nil, xav_a64_csp_tag0_shl_dump("xfn_t0shl_p", nil)]
+    ].
+
+%% Negative A-CSP fixtures proving unproven `l.select` heap-val arms and unmasked `l.shl` raw i64s are still rejected.
+% local
+% -spec xav_a64_csp_neg_tag0_cases() -> list().
+xav_a64_csp_neg_tag0_cases() ->
+    [
+        [
+            "a64-csp-neg-tag0-lselect-heap-arm",
+            nil,
+            xav_a64_csp_tag0_sel_dump("xfn_t0sel_n", true),
+            "val mr live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-csp-neg-tag0-lshl-raw-gcslot",
+            nil,
+            xav_a64_csp_tag0_shl_dump("xfn_t0shl_n", true),
+            "stores the raw i64 value s into a GC slot"
+        ]
+    ].
+
 %% All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ xav_a64_neg_x27_pin_cases()))))))))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ xav_a64_neg_x27_pin_cases())))))))))))).
 
 %% `xs` without its first `k` elements.
 % local
@@ -5531,6 +5805,13 @@ xav_a64_csp_fused_sel_chain_src() ->
 xav_a64_csp_simd_vmov_src() ->
     ("(struct Pose (x f64) (y f64) (th f64))\n" ++ "(def fcos-w (x)\n" ++ "  (if (f64> x 100.0) (fcos-w (f64- x 1.0)) (f64- 1.0 (f64* 0.5 (f64* x x)))))\n" ++ "(def fsin-w (x)\n" ++ "  (if (f64> x 100.0) (fsin-w (f64- x 1.0)) (f64- x (f64* 0.16666666666666666 (f64* x (f64* x x))))))\n" ++ "(def- wrap ((x f64)) -> f64 (if (f64> x 3.14) (wrap (f64- x 6.28)) x))\n" ++ "(def- compose ((a Pose) (b Pose)) -> Pose\n" ++ "  (let* ((u (wrap (Pose-th a))) (v (wrap (Pose-th b)))\n" ++ "         (c (fcos-w u)) (s (fsin-w u)) (x (Pose-x b)) (y (Pose-y b)))\n" ++ "    (make-Pose (f64+ (Pose-x a) (f64- (f64* c x) (f64* s y)))\n" ++ "               (f64+ (Pose-y a) (f64+ (f64* s x) (f64* c y))) (wrap (f64+ u v)))))\n" ++ "(def se2-compose ((a Pose) (b Pose)) -> Pose (compose a b))\n" ++ "(def main () -> i64\n" ++ "  (let* ((r1 (se2-compose (make-Pose 1.5 -2.0 0.25) (make-Pose 3.0 4.0 0.5)))\n" ++ "         (r2 (se2-compose r1 (make-Pose -1.0 2.5 -0.3))))\n" ++ "    (if (f64> (Pose-x r2) 0.0) 1 0)))\n" ++ "(main)\n").
 
+%% Kernel exercising -O2 multi-bridge shrink-wrapping (`(pro)` prologue bridges + leaf exit stub + cold
+%% `rt_b_i64_vec_ref` safepoints in a 4-wide OR-accumulation loop) under [A-CSP] `--strict-binding`.
+% local
+% -spec xav_a64_csp_sw_lanes_src() -> string().
+xav_a64_csp_sw_lanes_src() ->
+    ("(def- lanes-ok? ((v i64-vec) (i i64) (n i64) (acc i64)) -> bool\n" ++ "  (if (fx>= i n)\n" ++ "    (fx= (fxand acc -4294967296) 0)\n" ++ "    (let ((x0 (i64-vec-ref v i)) (x1 (i64-vec-ref v (fx+ i 1)))\n" ++ "          (x2 (i64-vec-ref v (fx+ i 2))) (x3 (i64-vec-ref v (fx+ i 3))))\n" ++ "      (if (and (fixnump x0) (fixnump x1) (fixnump x2) (fixnump x3))\n" ++ "        (lanes-ok? v (fx+ i 4) n (fxor acc (fxor (fxor x0 x1) (fxor x2 x3))))\n" ++ "        nil))))\n" ++ "(def check-lanes-a ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 1 0))\n" ++ "(def check-lanes-b ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 2 0))\n" ++ "(def main () -> i64 (let ((v (i64-vec-make 64 7))) (fx+ (check-lanes-a v 2) (check-lanes-b v 2))))\n" ++ "(main)\n").
+
 %% Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 % !caps: (!fs !exec !try)
 % -spec xav_a64_csp_real_cases(string(), string()) -> any().
@@ -5541,6 +5822,7 @@ xav_a64_csp_real_cases(Comp, Td) ->
     Fd = xav_a64_csp_real_dump(Comp, Td, "a64_csp_r5ub_shift", xav_a64_csp_r5ub_shift_src(), true),
     Fe = xav_a64_csp_real_dump(Comp, Td, "a64_csp_fused_sel", xav_a64_csp_fused_sel_chain_src(), true),
     Ff = xav_a64_csp_real_dump(Comp, Td, "a64_csp_simd_vmov", xav_a64_csp_simd_vmov_src(), true),
+    Fg = xav_a64_csp_real_dump(Comp, Td, "a64_csp_sw_lanes", xav_a64_csp_sw_lanes_src(), true),
     case is_list(Fa) of
         true -> Fa;
         false -> case is_list(Fb) of
@@ -5553,24 +5835,27 @@ xav_a64_csp_real_cases(Comp, Td) ->
                         true -> Fe;
                         false -> case is_list(Ff) of
                             true -> Ff;
-                            false -> Pick = xav_a64_csp_pick_site(al_nth(4, Fa), 0),
-                            Pfar = xav_a64_csp_pick_far(al_nth(4, Fb), 0),
-                            case (Pick =:= nil orelse Pick =:= []) of
-                                true -> "real csp dump has no val cold-safepoint site";
-                                false -> case (Pfar =:= nil orelse Pfar =:= []) of
-                                    true -> "far-offset csp dump has no save slot below x29 - 256";
-                                    false -> Far = xav_a64_csp_far_muts(Fb, Pfar),
-                                    [
-                                        [["a64-csp-real-pos", nil, Fa] | [["a64-csp-real-ptw-rng-o2", nil, Fc] | [["a64-csp-real-r5ub-shift-o2", nil, Fd] | [["a64-csp-real-fused-sel-chain-o2", nil, Fe] | al_cons(["a64-csp-real-simd-vmov-o2", nil, Ff], al_nth(0, Far))]]]],
-                                        (xav_a64_csp_site_muts(Fa, Pick) ++ (xav_a64_csp_capture_mut(Fa, Pick) ++ (xav_a64_csp_bind_muts(Fa, al_nth(0, Pick)) ++ al_nth(1, Far)))),
+                            false -> case is_list(Fg) of
+                                true -> Fg;
+                                false -> Pick = xav_a64_csp_pick_site(al_nth(4, Fa), 0),
+                                Pfar = xav_a64_csp_pick_far(al_nth(4, Fb), 0),
+                                case (Pick =:= nil orelse Pick =:= []) of
+                                    true -> "real csp dump has no val cold-safepoint site";
+                                    false -> case (Pfar =:= nil orelse Pfar =:= []) of
+                                        true -> "far-offset csp dump has no save slot below x29 - 256";
+                                        false -> Far = xav_a64_csp_far_muts(Fb, Pfar),
                                         [
+                                            [["a64-csp-real-pos", nil, Fa] | [["a64-csp-real-ptw-rng-o2", nil, Fc] | [["a64-csp-real-r5ub-shift-o2", nil, Fd] | [["a64-csp-real-fused-sel-chain-o2", nil, Fe] | [["a64-csp-real-simd-vmov-o2", nil, Ff] | al_cons(["a64-csp-real-sw-lanes-o2", nil, Fg], al_nth(0, Far))]]]]],
+                                            (xav_a64_csp_site_muts(Fa, Pick) ++ (xav_a64_csp_capture_mut(Fa, Pick) ++ (xav_a64_csp_bind_muts(Fa, al_nth(0, Pick)) ++ al_nth(1, Far)))),
                                             [
-                                                "a64-csp-real-neg-v1-root",
-                                                al_cons('xa-air-a64-mir-dump', al_cdr(xav_a64_csp_take_n(Fa, 5))),
-                                                "requires --legacy-dump"
+                                                [
+                                                    "a64-csp-real-neg-v1-root",
+                                                    al_cons('xa-air-a64-mir-dump', al_cdr(xav_a64_csp_take_n(Fa, 5))),
+                                                    "requires --legacy-dump"
+                                                ]
                                             ]
                                         ]
-                                    ]
+                                    end
                                 end
                             end
                         end

@@ -4747,7 +4747,18 @@ private func xavA64GcStepLdx(_ ins: [Any], _ st0: [Any]) -> [Any] {
                     let em = om[128, default: 0]
                     return (ek < 52 && !((em & xavBit(ek)) == 0))
                 }())))
-        let s1 = xavA64GcUpdGpr(st0, rd, tagP, nil, pfP, nil, nil, 0, -2)
+        let keepCi = (rd >= 0 && rd < 31 && !(rd == st0[13]) && (st0[12] & xavBit(rd)) == 0)
+        let s1 = xavA64GcUpdGpr(
+            st0,
+            rd,
+            tagP,
+            nil,
+            pfP,
+            nil,
+            nil,
+            (keepCi != nil ? st0[12] : 0),
+            (keepCi != nil ? st0[13] : -2)
+        )
         let s2 = ({
             if (isFp != nil && w < 16 && sk == 4 && rd >= 0 && rd < 31) {
                 return s1.merging([15: s1[15].merging([600 + rd: 1]) { _, new in new }]) { _, new in new }
