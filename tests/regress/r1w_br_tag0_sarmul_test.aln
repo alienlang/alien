@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for runtime br-tag0 refinement ((x & 7) == 0 / ((a | b) & 7) == 0) + clear-only sarmul folding
+;; and 2-dst overflow ops (l.mul.ovf / l.add.ovf / l.sub.ovf) in xa-air-l-r1w-fx-def-p / xa-air-l-r1w-sarmul-run.
+
+;; ML-KEM Montgomery reduction on untyped `vec-ref` fixnums: `a` and `b` enter as `val`, pass runtime tag0 guard
+;; `((a | b) & 7) == 0`, multiply to `w`, then `(fxand (fx* w 62209) 65535)` folds `sar $3 + imul $0x79808` -> `imul $62209`.
+(def mont-vec-loop ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((a (vec-ref v (fxand i 63)))
+           (b (vec-ref v (fxand (fx+ i 1) 63)))
+           (w (fx* a b))
+           (t1 (fxand (fx* w 62209) 65535))
+           (u (fx- (fxxor t1 32768) 32768))
+           (r (fxshr (fx- w (fx* u 3329)) 16)))
+      (mont-vec-loop v (fx+ i 1) n (fxand (fx+ acc r) 1073741823)))))
+
+;; GC-stress test: `t1` is cleared by `fxand 65535` before `(fx* t1 3329)` flows into `cons` under `--gc-size 65536`.
+(def mont-gc-loop ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((a (vec-ref v (fxand i 63)))
+           (b (vec-ref v (fxand (fx+ i 1) 63)))
+           (w (fx* a b))
+           (t1 (fxand (fx* w 62209) 65535))
+           (p (cons (fx* t1 3329) nil)))
+      (mont-gc-loop v (fx+ i 1) n (fxand (fx+ acc (car p)) 1073741823)))))
+
+;; Shared `fxor` DAG tested against 7 (regression pin for O(V) `seen` guard in `xa-air-l-r1w-br-add`).
+(def or-dag-check ((x i64) (y i64)) -> i64
+  (let* ((o1 (fxor x y)) (o2 (fxor o1 x)) (o3 (fxor o2 o1)) (o4 (fxor o3 o2))
+         (o5 (fxor o4 o3)) (o6 (fxor o5 o4)) (o7 (fxor o6 o5)) (o8 (fxor o7 o6))
+         (o9 (fxor o8 o7)) (o10 (fxor o9 o8)) (o11 (fxor o10 o9)) (o12 (fxor o11 o10)))
+    (if (fx= (fxand o12 7) 0) (fxand (fx* o12 62209) 65535) 0)))
+
+(def- fill-v ((v !vec) (i i64)) -> !vec
+  (if (fx>= i 64) v (fill-v (put v i (fx+ 100 (fx* i 17))) (fx+ i 1))))
+
+(def main ()
+  (let ((v (fill-v (vec-make 64 0) 0)))
+    (list (mont-vec-loop v 0 4000 0) (mont-gc-loop v 0 2000 0) (or-dag-check 16 24))))

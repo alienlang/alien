@@ -1196,7 +1196,7 @@ func xaAirLR1wFn(fn any) any {
 		return fn
 	} else {
 		fxIn := xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-		smBs := func() any { if ((mask & 4) == 0) { return nil }; return xaAirLR1wSarmulRun(blocks, nb, fxIn) }()
+		smBs := func() any { if ((mask & 4) == 0) { return nil }; return xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)) }()
 		bs1 := func() any { if (smBs == nil) { return blocks }; return smBs }()
 		fn1 := func() any {
 			if (smBs == nil) {

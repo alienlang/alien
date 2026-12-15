@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 281 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5690,7 +5690,10 @@ func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
 		pairp(ds),
 		func() any {
 			return alAnd(
-				(alTail(ds) == nil),
+				((alTail(ds) == nil) ||
+					alEqual(op, "l.mul.ovf") ||
+					alEqual(op, "l.add.ovf") ||
+					alEqual(op, "l.sub.ovf")),
 				func() any {
 					return alAnd(
 						pairp(as),
@@ -5748,14 +5751,19 @@ func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
 											)
 										},
 									)
-								} else if alEqual(op, "l.mul") {
+								} else if (alEqual(op, "l.mul") || alEqual(op, "l.mul.ovf")) {
 									return alAnd(
 										(!(alTruthy(xaAirLR1wMulhNextP(insts, j)))),
 										func() any {
 											return alOr(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
 										},
 									)
-								} else if (alEqual(op, "l.add") || alEqual(op, "l.sub") || alEqual(op, "l.or") || alEqual(op, "l.xor")) {
+								} else if (alEqual(op, "l.add") ||
+									alEqual(op, "l.add.ovf") ||
+									alEqual(op, "l.sub") ||
+									alEqual(op, "l.sub.ovf") ||
+									alEqual(op, "l.or") ||
+									alEqual(op, "l.xor")) {
 									return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
 								} else if alEqual(op, "l.select") {
 									return alAnd(
@@ -5846,9 +5854,101 @@ func xaAirLR1wFxBind(ps any, vs any, srcFx any, dstFx any) any {
 	}
 }
 
-// Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
+// Tail-recursively add worklist `wl` vars (and `l.or`/`l.val.bits` sources in `dm`) to `fx`, visiting each var at most once.
 // local
-func xaAirLR1wFxEdges(args any, srcFx any, blocks any, blkidx any, inM any, chg any) any {
+func xaAirLR1wBrAdd(wl any, dm any, fx_2 any, seen any) any {
+	if ((wl == nil) || (alLen(fx_2) >= 512)) {
+		return fx_2
+	} else {
+		op := alHead(wl)
+		rest := alTail(wl)
+		if (!(alEq(xaAirVOpTag(op), alSym("var")))) {
+			return xaAirLR1wBrAdd(rest, dm, fx_2, seen)
+		} else {
+			nm := xaAirVOpArg1(op)
+			if alHas(seen, nm) {
+				return xaAirLR1wBrAdd(rest, dm, fx_2, seen)
+			} else {
+				seen1 := alPut(seen, nm, true)
+				fx1 := alPut(fx_2, nm, true)
+				ins := alGet(dm, nm)
+				if (ins == nil) {
+					return xaAirLR1wBrAdd(rest, dm, fx1, seen1)
+				} else {
+					o := alStr(xaAirInstOp(ins))
+					as := xaAirInstArgs(ins)
+					if (alEqual(o, "l.val.bits") && pairp(as)) {
+						return xaAirLR1wBrAdd(alCons(alHead(as), rest), dm, fx1, seen1)
+					} else if (alEqual(o, "l.or") && pairp(as) && pairp(alTail(as))) {
+						return xaAirLR1wBrAdd(alCons(nth(0, as), alCons(nth(1, as), rest)), dm, fx1, seen1)
+					} else {
+						return xaAirLR1wBrAdd(rest, dm, fx1, seen1)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Build single-block `dst -> ins` map `dm` for `insts[j..n)` (used only for `br` tag0 refinement).
+// local
+func xaAirLR1wBrDm(insts any, j any, n any, dm any) any {
+	if (j >= n) {
+		return dm
+	} else {
+		ins := alVecRef(insts, j)
+		ds := xaAirInstDsts(ins)
+		return xaAirLR1wBrDm(
+			insts,
+			alWrap((j + 1)),
+			n,
+			func() any { if (pairp(ds) && (alTail(ds) == nil)) { return alPut(dm, xaAirVDstName(alHead(ds)), ins) }; return dm }(),
+		)
+	}
+}
+
+// If `tm` is `(br cond t-tgt f-tgt)` testing `(x & 7) == 0` (`l.eq 0` or `l.ne 0`), return `(cons t0-idx refined-fx)`.
+// local
+func xaAirLR1wBrT0(is any, tm any, efx any) any {
+	ta := xaAirTermArgs(tm)
+	if (!(alEqual(alStr(xaAirTermOp(tm)), "br") &&
+		(xaListLen(ta) == 3) &&
+		alEq(xaAirVOpTag(alHead(ta)), alSym("var")))) {
+		return nil
+	} else {
+		dm := xaAirLR1wBrDm(is, 0, alLen(is), map[any]any{})
+		ci := alGet(dm, xaAirVOpArg1(alHead(ta)))
+		co := func() any { if (ci == nil) { return "" }; return alStr(xaAirInstOp(ci)) }()
+		ca := func() any { if (ci == nil) { return nil }; return xaAirInstArgs(ci) }()
+		z0 := (pairp(ca) &&
+			pairp(alTail(ca)) &&
+			alEq(xaAirVOpTag(nth(1, ca)), alSym("imm-i")) &&
+			(xaAirVOpArg1(nth(1, ca)) == 0) &&
+			alEq(xaAirVOpTag(nth(0, ca)), alSym("var")))
+		ai := func() any { if (alTruthy(z0) && (alEqual(co, "l.eq") || alEqual(co, "l.ne"))) { return alGet(dm, xaAirVOpArg1(nth(0, ca))) }; return nil }()
+		aa := func() any { if ((!(ai == nil)) && alEqual(alStr(xaAirInstOp(ai)), "l.and")) { return xaAirInstArgs(ai) }; return nil }()
+		x := func() any {
+			if (!(pairp(aa) && pairp(alTail(aa)))) {
+				return nil
+			} else if (alEq(xaAirVOpTag(nth(1, aa)), alSym("imm-i")) && (xaAirVOpArg1(nth(1, aa)) == 7)) {
+				return nth(0, aa)
+			} else if (alEq(xaAirVOpTag(nth(0, aa)), alSym("imm-i")) && (xaAirVOpArg1(nth(0, aa)) == 7)) {
+				return nth(1, aa)
+			} else {
+				return nil
+			}
+		}()
+		if (x == nil) {
+			return nil
+		} else {
+			return alCons(func() any { if alEqual(co, "l.eq") { return 1 }; return 2 }(), xaAirLR1wBrAdd([]any{x}, dm, efx, map[any]any{}))
+		}
+	}
+}
+
+// Propagate exit `src-fx` (and optional `br` tag0 refinement `bt0 = (idx . rfx)`) across terminator edges `args[idx..]`.
+// local
+func xaAirLR1wFxEdges(args any, idx any, srcFx any, bt0 any, blocks any, blkidx any, inM any, chg any) any {
 	if (args == nil) {
 		return alCons(inM, chg)
 	} else {
@@ -5866,18 +5966,37 @@ func xaAirLR1wFxEdges(args any, srcFx any, blocks any, blkidx any, inM any, chg 
 		if ((!numberp(bi)) ||
 			(bi == 0) ||
 			alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blocks, bi)), "handler"))) {
-			return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, inM, chg)
+			return xaAirLR1wFxEdges(alTail(args), alWrap((idx + 1)), srcFx, bt0, blocks, blkidx, inM, chg)
 		} else {
-			efx := xaAirLR1wFxBind(xaAirBlkParams(alVecRef(blocks, bi)), nth(2, br), srcFx, srcFx)
+			sfx := func() any { if ((!(bt0 == nil)) && (idx == alHead(bt0))) { return alTail(bt0) }; return srcFx }()
+			efx := xaAirLR1wFxBind(xaAirBlkParams(alVecRef(blocks, bi)), nth(2, br), sfx, sfx)
 			old := alGet(inM, bi)
 			if (old == nil) {
-				return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, alPut(inM, bi, efx), true)
+				return xaAirLR1wFxEdges(
+					alTail(args),
+					alWrap((idx + 1)),
+					srcFx,
+					bt0,
+					blocks,
+					blkidx,
+					alPut(inM, bi, efx),
+					true,
+				)
 			} else {
 				jn := xaAirLR1wFxInter(mapKeys(old), efx, map[any]any{})
 				if (alLen(jn) == alLen(old)) {
-					return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, inM, chg)
+					return xaAirLR1wFxEdges(alTail(args), alWrap((idx + 1)), srcFx, bt0, blocks, blkidx, inM, chg)
 				} else {
-					return xaAirLR1wFxEdges(alTail(args), srcFx, blocks, blkidx, alPut(inM, bi, jn), true)
+					return xaAirLR1wFxEdges(
+						alTail(args),
+						alWrap((idx + 1)),
+						srcFx,
+						bt0,
+						blocks,
+						blkidx,
+						alPut(inM, bi, jn),
+						true,
+					)
 				}
 			}
 		}
@@ -5886,44 +6005,50 @@ func xaAirLR1wFxEdges(args any, srcFx any, blocks any, blkidx any, inM any, chg 
 
 // One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
 // local
-func xaAirLR1wFxPass(blocks any, b any, nb any, blkidx any, inM any, chg any) any {
+func xaAirLR1wFxPass(blocks any, b any, nb any, blkidx any, rt0P any, inM any, chg any) any {
 	if (b >= nb) {
 		return alCons(inM, chg)
 	} else {
 		bfx := alGet(inM, b)
 		if (bfx == nil) {
-			return xaAirLR1wFxPass(blocks, alWrap((b + 1)), nb, blkidx, inM, chg)
+			return xaAirLR1wFxPass(blocks, alWrap((b + 1)), nb, blkidx, rt0P, inM, chg)
 		} else {
 			blk := alVecRef(blocks, b)
 			is := xaAirBlkInsts(blk)
 			tm := xaAirBlkTerm(blk)
 			efx := xaAirLR1wFxInsts(is, 0, alLen(is), bfx)
-			r := func() any { if (tm == nil) { return alCons(inM, chg) }; return xaAirLR1wFxEdges(xaAirTermArgs(tm), efx, blocks, blkidx, inM, chg) }()
-			return xaAirLR1wFxPass(blocks, alWrap((b + 1)), nb, blkidx, alHead(r), alTail(r))
+			bt0 := func() any { if (alTruthy(rt0P) && (!(tm == nil))) { return xaAirLR1wBrT0(is, tm, efx) }; return nil }()
+			r := func() any { if (tm == nil) { return alCons(inM, chg) }; return xaAirLR1wFxEdges(xaAirTermArgs(tm), 0, efx, bt0, blocks, blkidx, inM, chg) }()
+			return xaAirLR1wFxPass(blocks, alWrap((b + 1)), nb, blkidx, rt0P, alHead(r), alTail(r))
 		}
 	}
 }
 
-// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
-func xaAirLR1wFxFix(blocks any, nb any, blkidx any, inM any, rem any) any {
-	if ((rem <= 0) || (nb > 128)) {
+// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
+func xaAirLR1wFxFix(blocks any, nb any, blkidx any, rt0P any, inM any, rem any) any {
+	if ((rem <= 0) || (nb > 384)) {
 		return map[any]any{}
 	} else {
-		r := xaAirLR1wFxPass(blocks, 0, nb, blkidx, inM, nil)
+		r := xaAirLR1wFxPass(blocks, 0, nb, blkidx, rt0P, inM, nil)
 		if (alTail(r) == nil) {
 			return alHead(r)
 		} else {
-			return xaAirLR1wFxFix(blocks, nb, blkidx, alHead(r), alWrap((rem - 1)))
+			return xaAirLR1wFxFix(blocks, nb, blkidx, rt0P, alHead(r), alWrap((rem - 1)))
 		}
+	}
+}
+
+// Run `xa-air-l-r1w-fx-fix` with optional runtime `br` tag0 refinement (`rt0-p = nil` is MIR-verifier-proven `fx`).
+func xaAirLR1wFxRunEx(blocks any, nb any, blkidx any, rt0P any) any {
+	if (nb > 384) {
+		return map[any]any{}
+	} else {
+		return xaAirLR1wFxFix(blocks, nb, blkidx, rt0P, xaAirLR1wFxSeed(blocks, 0, nb, map[any]any{}), 12)
 	}
 }
 
 // Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
 func xaAirLR1wFxRun(blocks any, nb any, blkidx any) any {
-	if (nb > 128) {
-		return map[any]any{}
-	} else {
-		return xaAirLR1wFxFix(blocks, nb, blkidx, xaAirLR1wFxSeed(blocks, 0, nb, map[any]any{}), 12)
-	}
+	return xaAirLR1wFxRunEx(blocks, nb, blkidx, nil)
 }
 

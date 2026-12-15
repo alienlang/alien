@@ -910,7 +910,11 @@ pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
         fn_
     } else {
         let fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn_));
-        let sm_bs = (if ((mask & 4) == 0) { None } else { xa_air_l_r1w_sarmul_run(blocks, nb, fx_in) });
+        let sm_bs = if ((mask & 4) == 0) {
+            None
+        } else {
+            xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn_))
+        };
         let bs1 = (if sm_bs.is_none() { blocks } else { sm_bs });
         let fn1 = if sm_bs.is_none() {
             fn_

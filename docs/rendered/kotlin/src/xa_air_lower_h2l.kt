@@ -869,7 +869,7 @@ fun xaAirLR1wFn(fn: Any?): Any? {
         return fn
     } else {
         val fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-        val smBs = if ((mask and 4L) == 0L) null else xaAirLR1wSarmulRun(blocks, nb, fxIn)
+        val smBs = if ((mask and 4L) == 0L) null else xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn))
         val bs1 = if (smBs == null) blocks else smBs
         val fn1 = run {
             if (smBs == null) {
