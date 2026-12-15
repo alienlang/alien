@@ -1411,7 +1411,7 @@
          (nb (vec-len (at cfg 0)))
          (facts (map-fold (lambda ((m map) (j i64) r) -> map (put m j (xav-a64-csp-call-fact af r))) (map) cm))
          (eqv (xav-a64-csp-eqv af al))
-         (gcs (xav-a64-csp-gc-names eqv af (at prep 7)))
+         (gcs (xav-a64-csp-gc-names eqv af (at prep 7) (if (fx> (vec-len prep) 8) (at prep 8) (map))))
          (consts (if (vecp af) (xav-a64-csp-consts af) (map)))
          (cdm0 (xav-a64-csp-canon-defs (if (has dm -2) (del dm -2) dm) eqv))
          (cdm (if (vecp af) (xav-a64-csp-dup-val-defs af v ov eqv cdm0 0 n) cdm0))
@@ -1474,35 +1474,204 @@
       (xav-a64-csp-call-tag0 eqv (cdr dsts) (fx+ i 1) cm
         (if hit (put m (xav-a64-csp-root eqv (car d) 16) 'tag0) m)))))
 
+;; Extract integer `K` from an AIR `(i K)` immediate form, or nil.
+(def- xav-a64-csp-air-imm (x)
+  (if (and (pairp x) (equal (xav-a64-csp-head x) "i") (pairp (cdr x)) (fixnump (nth 1 x))) (nth 1 x) nil))
+
+;; Collect `canonical-root -> vec-len` for `(= (v val) (h.const (data D)))` in `af` whose `D` is a verified fixnum vector.
+(def- xav-a64-csp-fixvec-vals ((af vec) (eqv map) (fix-vecs map)) -> map
+  (xav-list-fold
+    (lambda ((m map) b) -> map
+      (xav-list-fold
+        (lambda ((m2 map) (pi list)) -> map
+          (let ((ds (nth 0 pi)) (args (nth 2 pi)))
+            (if (and (equal (nth 1 pi) "h.const") (pairp ds) (null (cdr ds)) (pairp (car ds))
+                     (pairp args) (pairp (nth 0 args)) (equal (xav-a64-csp-head (nth 0 args)) "data")
+                     (pairp (cdr (nth 0 args))))
+              (let ((dn (xav-a64-csp-atom (nth 1 (nth 0 args)))))
+                (if (has fix-vecs dn) (put m2 (xav-a64-csp-root eqv (car (car ds)) 16) (get fix-vecs dn)) m2))
+              m2)))
+        m (at b 3)))
+    (map) (at af 1)))
+
+;; Map `ssa-name -> pi` for every single-destination instruction in `af`.
+(def- xav-a64-csp-air-def-map ((af vec)) -> map
+  (xav-list-fold
+    (lambda ((m map) b) -> map
+      (xav-list-fold
+        (lambda ((m2 map) (pi list)) -> map
+          (let ((ds (nth 0 pi)))
+            (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))) (put m2 (car (car ds)) pi) m2)))
+        m (at b 3)))
+    (map) (at af 1)))
+
+;; True when `arg` is `(l.load (type i64) v (i 3))` loading the element count of constant vector `vroot`.
+(def- xav-a64-csp-fixvec-raw-len-p (arg (vroot str) (eqv map) (defs map)) -> bool
+  (if (not (symbolp arg))
+    nil
+    (let ((pi (get-or defs (str arg) nil)))
+      (and (pairp pi) (equal (nth 1 pi) "l.load") (fx= (xav-list-len (nth 2 pi)) 3)
+           (equal (nth 0 (nth 2 pi)) '(type i64)) (symbolp (nth 1 (nth 2 pi)))
+           (equal (xav-a64-csp-root eqv (str (nth 1 (nth 2 pi))) 16) vroot)
+           (equal (nth 2 (nth 2 pi)) '(i 3))))))
+
+;; True when `blen` is a proven upper bound (`<= L` or `<= 8*L` when `scale8`) on the element/byte length of `vroot`.
+(def- xav-a64-csp-fixvec-len-ok-p (blen (vroot str) (vlen i64) (scale8 bool) (eqv map) (defs map)) -> bool
+  (let ((imm (xav-a64-csp-air-imm blen)))
+    (cond
+      ((fixnump imm) (and (fx>= imm 0) (fx<= imm (if scale8 (fx* vlen 8) vlen))))
+      ((not (symbolp blen)) nil)
+      ((not scale8) (xav-a64-csp-fixvec-raw-len-p blen vroot eqv defs))
+      (t
+       (let ((pi (get-or defs (str blen) nil)))
+         (and (pairp pi) (equal (nth 1 pi) "l.shl") (fx= (xav-list-len (nth 2 pi)) 2)
+              (equal (nth 1 (nth 2 pi)) '(i 3))
+              (xav-a64-csp-fixvec-raw-len-p (nth 0 (nth 2 pi)) vroot eqv defs)))))))
+
+;; True when `bidx` (checked by `l.ult`) equals `idx-r + d` (`d >= 0`).
+(def- xav-a64-csp-fixvec-idx-ok-p (bidx (idx-r str) (d i64) (eqv map) (defs map)) -> bool
+  (if (not (symbolp bidx))
+    nil
+    (let ((bn (str bidx)))
+      (if (fx= d 0)
+        (equal (xav-a64-csp-root eqv bn 16) idx-r)
+        (let ((pi (get-or defs bn nil)))
+          (and (pairp pi) (equal (nth 1 pi) "l.add") (fx= (xav-list-len (nth 2 pi)) 2)
+               (let ((a0 (nth 0 (nth 2 pi))) (a1 (nth 1 (nth 2 pi))))
+                 (or (and (symbolp a0) (equal (xav-a64-csp-root eqv (str a0) 16) idx-r) (equal (xav-a64-csp-air-imm a1) d))
+                     (and (symbolp a1) (equal (xav-a64-csp-root eqv (str a1) 16) idx-r) (equal (xav-a64-csp-air-imm a0) d))))))))))
+
+;; Syntactically proven tag-000 root map over `af` (`l.fix.word (attr tag0 t)`, `l.shl >= 3`, `l.and mult-8`, integer
+;; `h.const`, verified-GFP/runtime fixnum calls, propagated through integer ops and phis via `xav-a64-csp-tag0-prop`),
+;; never trusting unverified `(fix)` block-parameter annotations.
+(def- xav-a64-csp-syn-tag0-map ((af vec) (eqv map) (air-fix map)) -> map
+  (xav-a64-csp-tag0-prop af eqv
+    (xav-list-fold
+      (lambda ((m map) b) -> map
+        (xav-list-fold
+          (lambda ((m2 map) (pi list)) -> map
+            (let ((op (nth 1 pi)) (dsts (nth 0 pi)))
+              (cond
+                ((and (pairp dsts) (pairp (car dsts))
+                      (or (and (equal op "l.fix.word") (xav-air-clauses-has-attr-p (nth 3 pi) "tag0"))
+                          (xav-a64-csp-air-tag0-p pi)
+                          (and (equal op "h.const") (pairp (nth 2 pi)) (fixnump (xav-a64-csp-air-imm (nth 0 (nth 2 pi)))))))
+                 (put m2 (xav-a64-csp-root eqv (car (car dsts)) 16) 'tag0))
+                ((and (pairp dsts) (member op '("call" "call.u")))
+                 (let ((cm (get-or air-fix (xav-a64-csp-callee (nth 2 pi)) 0)))
+                   (if (fx> cm 0) (xav-a64-csp-call-tag0 eqv dsts 0 cm m2) m2)))
+                ((and (pairp dsts) (equal op "call.rt") (xav-a64-gc-rt-fix-ret-p (xav-a64-csp-callee (nth 2 pi))))
+                 (xav-a64-csp-call-tag0 eqv dsts 0 1 m2))
+                (t m2))))
+          m (at b 3)))
+      (map) (at af 1))
+    3))
+
+;; True when `(l.loadx (type val) v idx (i sc) (i off))` in block `bid` is strictly guarded by a single predecessor's
+;; unsigned `l.ult` bounds check on verified all-fixnum constant vector `vroot` (`vlen` elements) and 8-byte aligned.
+(def- xav-a64-csp-fixvec-loadx-ok-p ((af vec) (bid i64) (args list) (vroot str) (vlen i64) (eqv map) (defs map) (syn map)) -> bool
+  (let* ((ps (xav-a64-csp-air-preds (at af 7) bid 0 (at af 6) nil))
+         (sc (xav-a64-csp-air-imm (nth 3 args)))
+         (off (xav-a64-csp-air-imm (nth 4 args))))
+    (if (not (and (pairp ps) (null (cdr ps)) (symbolp (nth 2 args)) (fixnump sc) (fixnump off)))
+      nil
+      (let* ((p (car ps))
+             (term (at (at (at af 10) p) 4))
+             (es (at (at af 7) p)))
+        (if (not (and (pairp term) (equal (nth 1 term) "br") (fx= (xav-list-len es) 2)
+                      (fx= (car (nth 0 es)) bid) (not (fx= (car (nth 1 es)) bid))
+                      (pairp (nth 2 term)) (symbolp (nth 0 (nth 2 term)))))
+          nil
+          (let ((cpi (get-or defs (str (nth 0 (nth 2 term))) nil))
+                (idx-r (xav-a64-csp-root eqv (str (nth 2 args)) 16)))
+            (if (not (and (pairp cpi) (equal (nth 1 cpi) "l.ult") (fx= (xav-list-len (nth 2 cpi)) 2)))
+              nil
+              (let ((bidx (nth 0 (nth 2 cpi))) (blen (nth 1 (nth 2 cpi))))
+                (cond
+                  ((and (fx= sc 1) (fx>= off 11) (fx= (fxand (fx- off 11) 7) 0) (eq (get-or syn idx-r nil) 'tag0))
+                   (and (xav-a64-csp-fixvec-len-ok-p blen vroot vlen t eqv defs)
+                        (xav-a64-csp-fixvec-idx-ok-p bidx idx-r (fx- off 11) eqv defs)))
+                  ((and (fx= sc 8) (fx= off 11))
+                   (and (xav-a64-csp-fixvec-len-ok-p blen vroot vlen nil eqv defs)
+                        (xav-a64-csp-fixvec-idx-ok-p bidx idx-r 0 eqv defs)))
+                  (t nil))))))))))
+
+;; Mark verified element reads (`call.rt rt_b_vec_ref`, in-bounds `l.load`, or `l.ult`-guarded aligned `l.loadx`) from
+;; immutable all-fixnum `(data ... vec #(...))` constant vectors as `'tag0` in `m`, then re-run phi propagation.
+(def- xav-a64-csp-fixvec-tag0 ((af vec) (eqv map) (air-fix map) (fix-vecs map) (m map)) -> map
+  (if (fx= (map-len fix-vecs) 0)
+    m
+    (let ((fvv (xav-a64-csp-fixvec-vals af eqv fix-vecs)))
+      (if (fx= (map-len fvv) 0)
+        m
+        (let* ((defs (xav-a64-csp-air-def-map af))
+               (syn (xav-a64-csp-syn-tag0-map af eqv air-fix))
+               (m1 (xav-list-fold
+                     (lambda ((acc map) b) -> map
+                       (let ((bid (at b 0)))
+                         (xav-list-fold
+                           (lambda ((m2 map) (pi list)) -> map
+                             (let ((ds (nth 0 pi)) (op (nth 1 pi)) (args (nth 2 pi)))
+                               (if (not (and (pairp ds) (null (cdr ds)) (pairp (car ds)) (equal (cdr (car ds)) "val")))
+                                 m2
+                                 (let ((dr (xav-a64-csp-root eqv (car (car ds)) 16)))
+                                   (cond
+                                     ((and (equal op "call.rt") (equal (xav-a64-csp-callee args) "rt_b_vec_ref")
+                                           (fx= (xav-list-len args) 3) (symbolp (nth 1 args))
+                                           (has fvv (xav-a64-csp-root eqv (str (nth 1 args)) 16)))
+                                      (put m2 dr 'tag0))
+                                     ((and (equal op "l.load") (fx= (xav-list-len args) 3)
+                                           (equal (nth 0 args) '(type val)) (symbolp (nth 1 args)))
+                                      (let* ((vr (xav-a64-csp-root eqv (str (nth 1 args)) 16))
+                                             (off (xav-a64-csp-air-imm (nth 2 args))))
+                                        (if (and (has fvv vr) (fixnump off) (fx>= off 11)
+                                                 (fx= (fxand (fx- off 11) 7) 0)
+                                                 (fx< (fxshr (fx- off 11) 3) (get fvv vr)))
+                                          (put m2 dr 'tag0)
+                                          m2)))
+                                     ((and (equal op "l.loadx") (fx= (xav-list-len args) 5)
+                                           (equal (nth 0 args) '(type val)) (symbolp (nth 1 args)))
+                                      (let ((vr (xav-a64-csp-root eqv (str (nth 1 args)) 16)))
+                                        (if (and (has fvv vr)
+                                                 (xav-a64-csp-fixvec-loadx-ok-p af bid args vr (get fvv vr) eqv defs syn))
+                                          (put m2 dr 'tag0)
+                                          m2)))
+                                     (t m2))))))
+                           acc (at b 3))))
+                     m (at af 1))))
+          (if (eq m1 m) m (xav-a64-csp-tag0-prop af eqv m1 3)))))))
+
 ;; GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
 ;; value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
-;; `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), or a declared fixnum (xav-a64-csp-fix-names).
-(def- xav-a64-csp-gc-names ((eqv map) af (air-fix map)) -> map
+;; `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), a verified constant fixnum-vector element
+;; read (`fix-vecs`), or a declared fixnum (xav-a64-csp-fix-names).
+(def- xav-a64-csp-gc-names ((eqv map) af (air-fix map) (fix-vecs map)) -> map
   (if (vecp af)
-    (xav-a64-csp-tag0-prop af eqv
-      (xav-a64-csp-entry-fix-names af eqv 0 16
-        (xav-list-fold
-          (lambda ((m map) b) -> map
-            (xav-list-fold
-              (lambda ((m2 map) (pi list)) -> map
-                (let ((op (nth 1 pi)) (dsts (nth 0 pi)))
-                  (cond
-                    ((and (pairp dsts) (pairp (car dsts))
-                          (or (and (equal op "l.fix.word") (xav-air-clauses-has-attr-p (nth 3 pi) "tag0"))
-                              (xav-a64-csp-air-tag0-p pi)))
-                     (put m2 (xav-a64-csp-root eqv (car (car dsts)) 16) 'tag0))
-                    ((and (pairp dsts) (member op '("call" "call.u")))
-                     (let ((cm (get-or air-fix (xav-a64-csp-callee (nth 2 pi)) 0)))
-                       (if (fx> cm 0) (xav-a64-csp-call-tag0 eqv dsts 0 cm m2) m2)))
-                    ((and (pairp dsts) (equal op "call.rt") (xav-a64-gc-rt-fix-ret-p (xav-a64-csp-callee (nth 2 pi))))
-                     (xav-a64-csp-call-tag0 eqv dsts 0 1 m2))
-                    (t m2))))
-              m (at b 3)))
-          (map-fold (lambda ((m map) (nm str) x) -> map (put m (xav-a64-csp-root eqv nm 16) 'tag0))
-            (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m)) (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))
-            (at af 11))
-          (at af 1)))
-      3)
+    (xav-a64-csp-fixvec-tag0 af eqv air-fix fix-vecs
+      (xav-a64-csp-tag0-prop af eqv
+        (xav-a64-csp-entry-fix-names af eqv 0 16
+          (xav-list-fold
+            (lambda ((m map) b) -> map
+              (xav-list-fold
+                (lambda ((m2 map) (pi list)) -> map
+                  (let ((op (nth 1 pi)) (dsts (nth 0 pi)))
+                    (cond
+                      ((and (pairp dsts) (pairp (car dsts))
+                            (or (and (equal op "l.fix.word") (xav-air-clauses-has-attr-p (nth 3 pi) "tag0"))
+                                (xav-a64-csp-air-tag0-p pi)))
+                       (put m2 (xav-a64-csp-root eqv (car (car dsts)) 16) 'tag0))
+                      ((and (pairp dsts) (member op '("call" "call.u")))
+                       (let ((cm (get-or air-fix (xav-a64-csp-callee (nth 2 pi)) 0)))
+                         (if (fx> cm 0) (xav-a64-csp-call-tag0 eqv dsts 0 cm m2) m2)))
+                      ((and (pairp dsts) (equal op "call.rt") (xav-a64-gc-rt-fix-ret-p (xav-a64-csp-callee (nth 2 pi))))
+                       (xav-a64-csp-call-tag0 eqv dsts 0 1 m2))
+                      (t m2))))
+                m (at b 3)))
+            (map-fold (lambda ((m map) (nm str) x) -> map (put m (xav-a64-csp-root eqv nm 16) 'tag0))
+              (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m)) (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))
+              (at af 11))
+            (at af 1)))
+        3))
     (map)))
 
 ;; Token names a GC slot may hold: the identity-class root (xav-a64-csp-eqv) of every `val`-typed value (an
