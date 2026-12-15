@@ -1847,7 +1847,10 @@ function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLb
   }
 }
 
-/** True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof. */
+/**
+ * True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+ * SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
+ */
 // local
 /** @param {readonly unknown[]} insts @returns {boolean} */
 function xavAmirHasFpxOpP(insts) {
@@ -1856,14 +1859,32 @@ function xavAmirHasFpxOpP(insts) {
   } else if (al_truthy((() => {
     const op = head(head(insts));
     return (
-      al_bool((op === 215n)) ||
+      al_bool((op === 110n)) ||
       (
-        al_bool((op === 216n)) ||
+        al_bool((op === 125n)) ||
         (
-          al_bool((op === 225n)) ||
+          al_bool((op === 161n)) ||
           (
-            al_bool((op === 226n)) ||
-            (al_bool((op === 262n)) || (al_bool((op === 264n)) || al_bool((op === 265n))))
+            al_bool((op === 162n)) ||
+            (
+              al_bool((op === 175n)) ||
+              (
+                al_bool((op === 176n)) ||
+                (
+                  al_bool((op === 215n)) ||
+                  (
+                    al_bool((op === 216n)) ||
+                    (
+                      al_bool((op === 225n)) ||
+                      (
+                        al_bool((op === 226n)) ||
+                        (al_bool((op === 262n)) || (al_bool((op === 264n)) || al_bool((op === 265n))))
+                      )
+                    )
+                  )
+                )
+              )
+            )
           )
         )
       )
@@ -2277,7 +2298,7 @@ function xavAmirFpxWl(wl, iv, n, l2i, jtIdxs, states) {
     } else if (((op === 5n) || (op === 6n))) {
       const ccs = xavI1(ins);
       const k = xavLblKey(xavI2(ins));
-      const gbit = ((cc0 > 0n) ? al_wrap((1n << (al_wrap((cc0 - 1n)) & 63n))) : 0n);
+      const gbit = ((cc0 === 4n) ? 9n : ((cc0 > 0n) ? al_wrap((1n << (al_wrap((cc0 - 1n)) & 63n))) : 0n));
       const stT = (
         (al_equal(ccs, "ne") && (gbit > 0n))
           ? [(al_at(st1, 0n) | gbit), al_at(st1, 1n), al_at(st1, 2n), 0n]
@@ -2300,7 +2321,10 @@ function xavAmirFpxWl(wl, iv, n, l2i, jtIdxs, states) {
   }
 }
 
-/** Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard. */
+/**
+ * Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+ * and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
+ */
 // local
 /** @param {readonly unknown[]} iv @param {readonly unknown[]} states @param {bigint} i @param {bigint} n @param {string} fnName @returns {(string | null)} */
 function xavAmirFpxCheckSites(iv, states, i, n, fnName) {
@@ -2308,7 +2332,14 @@ function xavAmirFpxCheckSites(iv, states, i, n, fnName) {
     return null;
   } else {
     const op = head(al_at(iv, i));
-    const need = (((op === 215n) || (op === 216n)) ? 1n : (((op === 225n) || (op === 226n)) ? 2n : ((op === 262n) ? 4n : (((op === 264n) || (op === 265n)) ? 8n : 0n))));
+    const need = (((op === 110n) ||
+      (op === 125n) ||
+      (op === 161n) ||
+      (op === 162n) ||
+      (op === 175n) ||
+      (op === 176n) ||
+      (op === 215n) ||
+      (op === 216n)) ? 1n : (((op === 225n) || (op === 226n)) ? 2n : ((op === 262n) ? 4n : (((op === 264n) || (op === 265n)) ? 8n : 0n))));
     if ((need === 0n)) {
       return xavAmirFpxCheckSites(iv, states, al_wrap((i + 1n)), n, fnName);
     } else {

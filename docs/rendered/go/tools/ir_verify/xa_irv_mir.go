@@ -1417,14 +1417,21 @@ func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localL
 	}
 }
 
-// True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 // local
 func xavAmirHasFpxOpP(insts []any) bool {
 	if (insts == nil) {
 		return nil
 	} else if alTruthy(func() any {
 		op := alHead(alHead(insts))
-		return ((op == 215) ||
+		return ((op == 110) ||
+			(op == 125) ||
+			(op == 161) ||
+			(op == 162) ||
+			(op == 175) ||
+			(op == 176) ||
+			(op == 215) ||
 			(op == 216) ||
 			(op == 225) ||
 			(op == 226) ||
@@ -1741,7 +1748,15 @@ func xavAmirFpxWl(wl []any, iv []any, n int64, l2i map[any]any, jtIdxs []any, st
 		} else if ((op == 5) || (op == 6)) {
 			ccs := xavI1(ins)
 			k := xavLblKey(xavI2(ins))
-			gbit := func() any { if (cc0 > 0) { return alWrap(alShl(1, alWrap((cc0 - 1)))) }; return 0 }()
+			gbit := func() any {
+				if (cc0 == 4) {
+					return 9
+				} else if (cc0 > 0) {
+					return alWrap(alShl(1, alWrap((cc0 - 1))))
+				} else {
+					return 0
+				}
+			}()
 			stT := func() any { if (alEqual(ccs, "ne") && (gbit > 0)) { return []any{(alAt(st1, 0) | gbit), alAt(st1, 1), alAt(st1, 2), 0} }; return st1 }()
 			stF := func() any { if (alEqual(ccs, "e") && (gbit > 0)) { return []any{(alAt(st1, 0) | gbit), alAt(st1, 1), alAt(st1, 2), 0} }; return st1 }()
 			r1 := xavAmirFpxProp(alWrap((i + 1)), stF, states, rem)
@@ -1756,7 +1771,8 @@ func xavAmirFpxWl(wl []any, iv []any, n int64, l2i map[any]any, jtIdxs []any, st
 	}
 }
 
-// Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 // local
 func xavAmirFpxCheckSites(iv []any, states []any, i int64, n int64, fnName string) *string {
 	if (i >= n) {
@@ -1764,7 +1780,14 @@ func xavAmirFpxCheckSites(iv []any, states []any, i int64, n int64, fnName strin
 	} else {
 		op := alHead(alAt(iv, i))
 		need := func() any {
-			if ((op == 215) || (op == 216)) {
+			if ((op == 110) ||
+				(op == 125) ||
+				(op == 161) ||
+				(op == 162) ||
+				(op == 175) ||
+				(op == 176) ||
+				(op == 215) ||
+				(op == 216)) {
 				return 1
 			} else if ((op == 225) || (op == 226)) {
 				return 2

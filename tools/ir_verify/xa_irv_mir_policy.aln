@@ -2517,10 +2517,11 @@
 ;; allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
 ;; slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
 ;; (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
-;; in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
-;; call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
-;; address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
-;; define (but in Tier A another unit's export) fail closed.
+;; in rsi must be a non-negative same-block constant covering them (`-1` is the variadic sentinel in `rt_call_clo`,
+;; which skips the fixed-arity check and passes raw `argc`/`argv` in `rdi`/`rsi`): a guarded closure call trusts the
+;; arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry address is
+;; xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not define (but
+;; in Tier A another unit's export) fail closed.
 (def- xav-amir-alloc-clo-err ((st xai-amir-st) (imap xai-inst-vec) (idx i64) (rt-tbls any)) -> str
   (if (not (xav-cfi-has-p (at st 14) 32 7))
     ""
@@ -2529,13 +2530,14 @@
            (amap (xav-rt-tbl rt-tbls 7 (map)))
            (k (cond ((not (stringp lbl)) 0) ((has ext lbl) (get ext lbl)) (t 0)))
            (need (if (and (stringp lbl) (has amap lbl)) (xav-amir-arity-need (get amap lbl)) 0))
-           (arity (if (fx> need 0) (xav-amir-const-src imap (fx- idx 1) 6 64) 0))
+           (arity (xav-amir-const-src imap (fx- idx 1) 6 64))
            (nenv (if (fx> k 0) (xav-amir-const-src imap (fx- idx 1) 2 64) 0)))
       (cond
         ((not (stringp lbl)) "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry")
         ((and (not (has amap lbl)) (or (xav-rt-strict-unpriv-p rt-tbls) (xav-amir-fn-same-unit-p lbl)))
          (cat "rt_alloc_clo of " lbl ", a closure body this dump does not define (its captured slots are unknown)"))
-        ((and (fx> need 0) (or (not (fixnump arity)) (and (fx>= arity 0) (fx< arity need))))
+        ((or (and (fx> need 0) (or (not (fixnump arity)) (fx< arity need)))
+             (and (fixnump arity) (fx< arity 0)))
          (cat "rt_alloc_clo of " lbl " declares arity " (if (fixnump arity) (str arity) "<no same-block constant>")
               " in rsi, but its body reads " (str need) " argument registers"))
         ((fx= k 0) "")

@@ -2309,7 +2309,10 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                                                     false -> 0
                                                 end) of
                                                     true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": stack pointer sp raised above frame base")};
-                                                    false -> {values, true, Nsp_1, Fr, Fps, Fpo, ""}
+                                                    false -> case (not al_truthy(xav_a64_off_ok_p(Nsp_1))) of
+                                                        true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": stack pointer sp out of frame bounds")};
+                                                        false -> {values, true, Nsp_1, Fr, Fps, Fpo, ""}
+                                                    end
                                                 end
                                             end
                                     end;
@@ -2317,11 +2320,18 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                                         true -> case ((xav_i2(Ins) =:= 31) andalso maps:is_key(xav_i3(Ins), Consts)) of
                                             true ->
                                                 Mag_1 = maps:get(xav_i3(Ins), Consts, nil),
-                                                Nsp_2 = case (Op =:= 'sub-ext') of
-                                                    true -> al_wrap((Sp - Mag_1));
-                                                    false -> al_wrap((Sp + Mag_1))
+                                                Nsp_2 = case ((Mag_1 > 0) andalso al_truthy(xav_a64_off_ok_p(Mag_1))) of
+                                                    true ->
+                                                        xav_a64_off_add(
+                                                            Sp,
+                                                            case (Op =:= 'sub-ext') of
+                                                                true -> al_wrap((0 - Mag_1));
+                                                                false -> Mag_1
+                                                            end
+                                                        );
+                                                    false -> nil
                                                 end,
-                                                case ((Mag_1 > 0) andalso
+                                                case (al_truthy(fixnump(Nsp_2)) andalso
                                                     ((Nsp_2 band 15) =:= 0) andalso
                                                     (Nsp_2 =< case (al_truthy(Fr) orelse al_truthy(Fps)) of
                                                         true -> Fpo;
@@ -2513,10 +2523,17 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff, T2InB) ->
                                         false -> Mag
                                     end,
                                     case ((Rn_1 =:= 28) orelse maps:is_key(Rn_1, TcIn)) of
-                                        true -> {values, al_put(Tc0, Rd, al_wrap((case (Rn_1 =:= 28) of
-    true -> 0;
-    false -> maps:get(Rn_1, TcIn, nil)
-end + Delta))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
+                                        true -> No = xav_a64_off_add(
+                                            case (Rn_1 =:= 28) of
+                                                true -> 0;
+                                                false -> maps:get(Rn_1, TcIn, nil)
+                                            end,
+                                            Delta
+                                        ),
+                                        case al_truthy(fixnump(No)) of
+                                            true -> {values, al_put(Tc0, Rd, No), Stk0, Unk0, Ctop0, Ccand0, Crec0};
+                                            false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
+                                        end;
                                         false -> case ((al_truthy(Framed) andalso (Rn_1 =:= 29)) orelse (Rn_1 =:= 31) orelse maps:is_key(Rn_1, StkIn)) of
                                             true -> Bo = case (Rn_1 =:= 29) of
                                                 true -> FpOff;
@@ -2525,7 +2542,11 @@ end + Delta))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                                                     false -> maps:get(Rn_1, StkIn, nil)
                                                 end
                                             end,
-                                            {values, Tc0, al_put(Stk0, Rd, al_wrap((Bo + Delta))), Unk0, Ctop0, Ccand0, Crec0};
+                                            No_1 = xav_a64_off_add(Bo, Delta),
+                                            case al_truthy(fixnump(No_1)) of
+                                                true -> {values, Tc0, al_put(Stk0, Rd, No_1), Unk0, Ctop0, Ccand0, Crec0};
+                                                false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
+                                            end;
                                             false -> case ((Op =:= 'add-i') andalso
                                                 (Delta =:= 32) andalso
                                                 (Rn_1 < 31) andalso
@@ -2546,7 +2567,15 @@ end + Delta))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                                         true -> Rn_2 = xav_i2(Ins),
                                         Rm = xav_i3(Ins),
                                         IsSub = ((Op =:= 'sub-r') orelse (Op =:= 'sub-ext')),
-                                        HasC = (maps:is_key(Rm, Consts) andalso (maps:get(Rm, Consts, nil) >= 0)),
+                                        HasC = case maps:is_key(Rm, Consts) of
+                                            true ->
+                                                case (maps:get(Rm, Consts, nil) >= 0) of
+                                                    true ->
+                                                        xav_a64_off_ok_p(maps:get(Rm, Consts, nil));
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end,
                                         Delta_1 = case al_truthy(HasC) of
                                             true ->
                                                 case al_truthy(IsSub) of
@@ -2561,28 +2590,38 @@ end + Delta))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
 end),
                                         RmPtr = ((Rm < 31) andalso (not ((Pm band xav_bit(Rm)) =:= 0))),
                                         case ((not al_truthy(RmPtr)) andalso ((Rn_2 =:= 28) orelse maps:is_key(Rn_2, TcIn))) of
-                                            true -> case al_truthy(HasC) of
+                                            true -> No_2 = case al_truthy(HasC) of
                                                 true ->
-                                                    {values, al_put(Tc0, Rd, al_wrap((case (Rn_2 =:= 28) of
-    true -> 0;
-    false -> maps:get(Rn_2, TcIn, nil)
-end + Delta_1))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
+                                                    xav_a64_off_add(
+                                                        case (Rn_2 =:= 28) of
+                                                            true -> 0;
+                                                            false -> maps:get(Rn_2, TcIn, nil)
+                                                        end,
+                                                        Delta_1
+                                                    );
+                                                false -> nil
+                                            end,
+                                            case al_truthy(fixnump(No_2)) of
+                                                true -> {values, al_put(Tc0, Rd, No_2), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                                                 false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
                                             end;
                                             false -> case ((not al_truthy(RmPtr)) andalso
                                                 ((al_truthy(Framed) andalso (Rn_2 =:= 29)) orelse
                                                     (((Op =:= 'add-ext') orelse (Op =:= 'sub-ext')) andalso (Rn_2 =:= 31)) orelse
                                                     maps:is_key(Rn_2, StkIn))) of
-                                                true -> case al_truthy(HasC) of
-                                                    true ->
-                                                        Bo_1 = case (Rn_2 =:= 29) of
-                                                            true -> FpOff;
-                                                            false -> case (Rn_2 =:= 31) of
-                                                                true -> SpOff;
-                                                                false -> maps:get(Rn_2, StkIn, nil)
-                                                            end
-                                                        end,
-                                                        {values, Tc0, al_put(Stk0, Rd, al_wrap((Bo_1 + Delta_1))), Unk0, Ctop0, Ccand0, Crec0};
+                                                true -> Bo_1 = case (Rn_2 =:= 29) of
+                                                    true -> FpOff;
+                                                    false -> case (Rn_2 =:= 31) of
+                                                        true -> SpOff;
+                                                        false -> maps:get(Rn_2, StkIn, nil)
+                                                    end
+                                                end,
+                                                No_3 = case al_truthy(HasC) of
+                                                    true -> xav_a64_off_add(Bo_1, Delta_1);
+                                                    false -> nil
+                                                end,
+                                                case al_truthy(fixnump(No_3)) of
+                                                    true -> {values, Tc0, al_put(Stk0, Rd, No_3), Unk0, Ctop0, Ccand0, Crec0};
                                                     false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
                                                 end;
                                                 false -> case (not ((xav_a64_gpr_val_read_mask(Ins) band Pm) =:= 0)) of

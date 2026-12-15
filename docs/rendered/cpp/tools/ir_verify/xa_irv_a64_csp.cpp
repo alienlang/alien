@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3345,20 +3345,75 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
-/// multiple of 8 stay `tag0`, others become fresh.
+/// Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+/// bits stay zero, else `fresh`.
 // local
-[[nodiscard]] AlVal xav_a64_csp_tadd(auto a, int64_t k, AlVal fresh) {
+[[nodiscard]] AlVal xav_a64_csp_kadd_tok(int64_t a, int64_t b, bool sub_p, auto fresh) {
+  if (al_truthy(xav_a64_k48_p(a)) && al_truthy(xav_a64_k48_p(b))) {
+    const auto nv = al_if(sub_p, [&]() { return al_fx_sub(a, b); }, [&]() { return al_fx_add(a, b); });
+    if (al_truthy(xav_a64_k48_p(nv))) {
+      return al_cons(al_sym("k"), nv);
+    } else if ((nv & int64_t{7}) == int64_t{0}) {
+      return al_sym("tag0");
+    } else {
+      return fresh;
+    }
+  } else if (((a & int64_t{7}) == int64_t{0}) && ((b & int64_t{7}) == int64_t{0})) {
+    return al_sym("tag0");
+  } else {
+    return fresh;
+  }
+}
+
+/// Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+/// or result leaves `[-2^48, 2^48 - 1]`.
+// local
+[[nodiscard]] std::optional<int64_t> xav_a64_csp_lsl_k48(int64_t a, int64_t b, int64_t sh, bool sub_p) {
+  if (!(al_truthy(xav_a64_k48_p(a)) &&
+    al_truthy(xav_a64_k48_p(b)) &&
+    (sh >= int64_t{0}) &&
+    (sh <= int64_t{48}))) {
+    return std::nullopt;
+  } else {
+    const auto lim = al_if((sh == int64_t{0}), [&]() { return int64_t{281474976710656LL}; }, [&]() { return al_shr(int64_t{281474976710656LL}, sh); });
+    if ((b >= al_fx_sub(int64_t{0}, lim)) && (b < lim)) {
+      const auto term = al_shl(b, sh);
+      const auto nv = al_if(sub_p, [&]() { return al_fx_sub(a, term); }, [&]() { return al_fx_add(a, term); });
+      if (al_truthy(xav_a64_k48_p(nv))) {
+        return nv;
+      } else {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
+  }
+}
+
+/// Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+/// wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
+// local
+[[nodiscard]] AlVal xav_a64_csp_tadd(auto a, int64_t k, auto fresh) {
   if (al_is_pair(a) && al_eq(al_head(a), al_sym("f"))) {
-    return al_cons(al_sym("f"), al_fx_add(al_tail(a), k));
+    const auto no = xav_a64_off_add(al_tail(a), k);
+    if (al_truthy(fixnump(no))) {
+      return al_cons(al_sym("f"), no);
+    } else {
+      return al_sym("fpu");
+    }
   } else if (al_eq(a, al_sym("fpu"))) {
     return al_sym("fpu");
   } else if (al_is_pair(a) && al_eq(al_head(a), al_sym("tc"))) {
-    return al_cons(al_sym("tc"), al_fx_add(al_tail(a), k));
+    const auto no = xav_a64_off_add(al_tail(a), k);
+    if (al_truthy(fixnump(no))) {
+      return al_cons(al_sym("tc"), no);
+    } else {
+      return al_sym("tcu");
+    }
   } else if (al_eq(a, al_sym("tcu"))) {
     return al_sym("tcu");
   } else if (al_is_pair(a) && al_eq(al_head(a), al_sym("k"))) {
-    return al_cons(al_sym("k"), al_fx_add(al_tail(a), k));
+    return xav_a64_csp_kadd_tok(al_tail(a), k, false, fresh);
   } else if (al_eq(a, al_sym("tag0")) && ((k & int64_t{7}) == int64_t{0})) {
     return al_sym("tag0");
   } else {
@@ -3366,10 +3421,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
-/// frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
+/// Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+/// with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
 // local
-[[nodiscard]] AlVal xav_a64_csp_tadd_r(auto a, auto b, bool sub_p, AlVal fresh, AlMap gcs) {
+[[nodiscard]] AlVal xav_a64_csp_tadd_r(auto a, auto b, bool sub_p, auto fresh, AlMap gcs) {
   const auto kc = [=](auto x) -> bool {
     return (al_is_pair(x) && al_eq(al_head(x), al_sym("k")));
   };
@@ -3396,7 +3451,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (xav_a64_csp_frame_tok_p(b) ? al_sym("fpu") : al_sym("tcu"))
     );
   } else if (al_truthy(kc(a)) && al_truthy(kc(b))) {
-    return al_cons(al_sym("k"), al_if(sub_p, [&]() { return al_fx_sub(al_tail(a), al_tail(b)); }, [&]() { return al_fx_add(al_tail(a), al_tail(b)); }));
+    return xav_a64_csp_kadd_tok(al_tail(a), al_tail(b), sub_p, fresh);
   } else if (xav_a64_csp_frame_tok_p(a) || xav_a64_csp_frame_tok_p(b)) {
     return al_sym("fpu");
   } else if (al_truthy(xav_a64_csp_tc_tok_p(a)) || al_truthy(xav_a64_csp_tc_tok_p(b))) {
@@ -3924,11 +3979,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_eq(al_head(a), al_sym("k")) &&
         al_is_pair(b) &&
         al_eq(al_head(b), al_sym("k")) &&
-        (sh < int64_t{60})) {
+        al_truthy(fixnump(xav_a64_csp_lsl_k48(al_tail(a), al_tail(b), sh, al_eq(op, al_sym("sub-r-lsl")))))) {
         return xav_a64_csp_gset(
           st,
           d,
-          al_cons(al_sym("k"), al_if(al_eq(op, al_sym("add-r-lsl")), [&]() { return al_fx_add(al_tail(a), al_shl(al_tail(b), sh)); }, [&]() { return al_fx_sub(al_tail(a), al_shl(al_tail(b), sh)); }))
+          al_cons(al_sym("k"), xav_a64_csp_lsl_k48(al_tail(a), al_tail(b), sh, al_eq(op, al_sym("sub-r-lsl"))))
         );
       } else if (((sh >= int64_t{3}) || al_truthy(xav_a64_csp_tag0_p(b, al_at_c<6>(cx)))) &&
         (al_eq(op, al_sym("and-r-lsl")) || al_truthy(xav_a64_csp_tag0_p(a, al_at_c<6>(cx))))) {
@@ -3963,10 +4018,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return xav_a64_csp_gset(st, d, al_sym("tag0"));
     } else if (al_is_pair(c) &&
       al_eq(al_head(c), al_sym("k")) &&
+      al_truthy(fixnump(al_tail(c))) &&
       al_equal(xav_i3(ins), int64_t{0}) &&
       al_truthy(fixnump(xav_i4(ins))) &&
       (xav_i4(ins) >= int64_t{0}) &&
-      (xav_i4(ins) < int64_t{60})) {
+      (xav_i4(ins) < int64_t{59})) {
       const auto m = al_fx_sub(al_shl(int64_t{1}, al_fx_add(xav_i4(ins), int64_t{1})), int64_t{1});
       return xav_a64_csp_gset(
         st,

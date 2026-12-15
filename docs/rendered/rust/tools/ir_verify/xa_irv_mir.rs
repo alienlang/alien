@@ -1515,7 +1515,8 @@ pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String,
     }
 }
 
-/// True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+/// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+/// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 // local
 fn xav_amir_has_fpx_op_p(insts: Vec<Val>) -> bool {
     if insts.is_none() {
@@ -1523,8 +1524,26 @@ fn xav_amir_has_fpx_op_p(insts: Vec<Val>) -> bool {
     } else if al_truthy(&({
         let op = head(head(insts));
         (
-            (op == 215) ||
-            ((op == 216) || ((op == 225) || ((op == 226) || ((op == 262) || ((op == 264) || (op == 265))))))
+            (op == 110) ||
+            (
+                (op == 125) ||
+                (
+                    (op == 161) ||
+                    (
+                        (op == 162) ||
+                        (
+                            (op == 175) ||
+                            (
+                                (op == 176) ||
+                                (
+                                    (op == 215) ||
+                                    ((op == 216) || ((op == 225) || ((op == 226) || ((op == 262) || ((op == 264) || (op == 265))))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
         )
     })) {
         true
@@ -1807,7 +1826,7 @@ fn xav_amir_fpx_wl(wl: Vec<Val>, iv: Vec<Val>, n: i64, l2i: HashMap<Val, Val>, j
         } else if ((op == 5) || (op == 6)) {
             let ccs = xav_i1(ins);
             let k = xav_lbl_key(xav_i2(ins));
-            let gbit = (if (cc0 > 0) { al_wrap((1 << (al_wrap((cc0 - 1)) & 63))) } else { 0 });
+            let gbit = (if (cc0 == 4) { 9 } else { (if (cc0 > 0) { al_wrap((1 << (al_wrap((cc0 - 1)) & 63))) } else { 0 }) });
             let st_t = if ((ccs == "ne") && (gbit > 0)) {
                 vec![(al_at(st1, 0) | gbit), al_at(st1, 1), al_at(st1, 2), 0]
             } else {
@@ -1830,14 +1849,22 @@ fn xav_amir_fpx_wl(wl: Vec<Val>, iv: Vec<Val>, n: i64, l2i: HashMap<Val, Val>, j
     }
 }
 
-/// Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+/// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+/// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 // local
 fn xav_amir_fpx_check_sites(iv: Vec<Val>, states: Vec<Val>, i: i64, n: i64, fn_name: String) -> Option<String> {
     if (i >= n) {
         None
     } else {
         let op = head(al_at(iv, i));
-        let need = (if ((op == 215) || (op == 216)) { 1 } else { (if ((op == 225) || (op == 226)) { 2 } else { (if (op == 262) { 4 } else { (if ((op == 264) || (op == 265)) { 8 } else { 0 }) }) }) });
+        let need = (if ((op == 110) ||
+            (op == 125) ||
+            (op == 161) ||
+            (op == 162) ||
+            (op == 175) ||
+            (op == 176) ||
+            (op == 215) ||
+            (op == 216)) { 1 } else { (if ((op == 225) || (op == 226)) { 2 } else { (if (op == 262) { 4 } else { (if ((op == 264) || (op == 265)) { 8 } else { 0 }) }) }) });
         if (need == 0) {
             xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
         } else {

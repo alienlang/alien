@@ -1104,13 +1104,26 @@ func xavAmirCheckBoundsLoop<V>(_ insts: [Any], _ idx: Int64, _ fnName: String, _
     }
 }
 
-/// True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+/// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+/// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 private func xavAmirHasFpxOpP(_ insts: [Any]) -> Bool {
     if insts == nil {
         return nil
     } else if ({
         let op = insts.0.0
-        return (op == 215 || op == 216 || op == 225 || op == 226 || op == 262 || op == 264 || op == 265)
+        return (op == 110 ||
+            op == 125 ||
+            op == 161 ||
+            op == 162 ||
+            op == 175 ||
+            op == 176 ||
+            op == 215 ||
+            op == 216 ||
+            op == 225 ||
+            op == 226 ||
+            op == 262 ||
+            op == 264 ||
+            op == 265)
     }()) {
         return true
     } else {
@@ -1378,7 +1391,15 @@ private func xavAmirFpxWl(_ wl: [Any], _ iv: [Any], _ n: Int64, _ l2i: [AnyHasha
         } else if (op == 5 || op == 6) {
             let ccs = xavI1(ins)
             let k = xavLblKey(xavI2(ins))
-            let gbit = (cc0 > 0 ? 1 << (cc0 - 1) : 0)
+            let gbit = ({
+                if cc0 == 4 {
+                    return 9
+                } else if cc0 > 0 {
+                    return 1 << (cc0 - 1)
+                } else {
+                    return 0
+                }
+            }())
             let stT = ((ccs == "ne" && gbit > 0) ? [st1[0] | gbit, st1[1], st1[2], 0] : st1)
             let stF = ((ccs == "e" && gbit > 0) ? [st1[0] | gbit, st1[1], st1[2], 0] : st1)
             let r1 = xavAmirFpxProp(i + 1, stF, states, rem)
@@ -1393,14 +1414,22 @@ private func xavAmirFpxWl(_ wl: [Any], _ iv: [Any], _ n: Int64, _ l2i: [AnyHasha
     }
 }
 
-/// Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+/// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+/// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 private func xavAmirFpxCheckSites(_ iv: [Any], _ states: [Any], _ i: Int64, _ n: Int64, _ fnName: String) -> String? {
     if i >= n {
         return nil
     } else {
         let op = iv[Int(i)].0
         let need = ({
-            if (op == 215 || op == 216) {
+            if (op == 110 ||
+                op == 125 ||
+                op == 161 ||
+                op == 162 ||
+                op == 175 ||
+                op == 176 ||
+                op == 215 ||
+                op == 216) {
                 return 1
             } else if (op == 225 || op == 226) {
                 return 2

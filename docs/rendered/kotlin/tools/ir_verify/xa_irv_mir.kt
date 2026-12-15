@@ -1307,7 +1307,8 @@ fun <V> xavAmirCheckBoundsLoop(insts: List<Any?>, idx: Long, fnName: String, loc
     }
 }
 
-// True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 private fun xavAmirHasFpxOpP(insts: List<Any?>): Boolean {
     when {
         insts == null -> {
@@ -1315,7 +1316,19 @@ private fun xavAmirHasFpxOpP(insts: List<Any?>): Boolean {
         }
         run {
             val op = insts.first.first
-            (op == 215L || op == 216L || op == 225L || op == 226L || op == 262L || op == 264L || op == 265L)
+            (op == 110L ||
+                op == 125L ||
+                op == 161L ||
+                op == 162L ||
+                op == 175L ||
+                op == 176L ||
+                op == 215L ||
+                op == 216L ||
+                op == 225L ||
+                op == 226L ||
+                op == 262L ||
+                op == 264L ||
+                op == 265L)
         } -> {
             return true
         }
@@ -1614,7 +1627,19 @@ private fun xavAmirFpxWl(wl: List<Any?>, iv: List<Any?>, n: Long, l2i: Map<Any?,
             (op == 5L || op == 6L) -> {
                 val ccs = xavI1(ins)
                 val k = xavLblKey(xavI2(ins))
-                val gbit = if (cc0 > 0L) 1L shl (cc0 - 1L) else 0L
+                val gbit = run {
+                    when {
+                        cc0 == 4L -> {
+                            9L
+                        }
+                        cc0 > 0L -> {
+                            1L shl (cc0 - 1L)
+                        }
+                        else -> {
+                            0L
+                        }
+                    }
+                }
                 val stT = if (ccs == "ne" && gbit > 0L) listOf(st1[0] or gbit, st1[1], st1[2], 0L) else st1
                 val stF = if (ccs == "e" && gbit > 0L) listOf(st1[0] or gbit, st1[1], st1[2], 0L) else st1
                 val r1 = xavAmirFpxProp(i + 1L, stF, states, rem)
@@ -1632,7 +1657,8 @@ private fun xavAmirFpxWl(wl: List<Any?>, iv: List<Any?>, n: Long, l2i: Map<Any?,
     }
 }
 
-// Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 private fun xavAmirFpxCheckSites(iv: List<Any?>, states: List<Any?>, i: Long, n: Long, fnName: String): String? {
     if (i >= n) {
         return null
@@ -1640,7 +1666,14 @@ private fun xavAmirFpxCheckSites(iv: List<Any?>, states: List<Any?>, i: Long, n:
         val op = iv[i.toInt()].first
         val need = run {
             when {
-                (op == 215L || op == 216L) -> {
+                (op == 110L ||
+                    op == 125L ||
+                    op == 161L ||
+                    op == 162L ||
+                    op == 175L ||
+                    op == 176L ||
+                    op == 215L ||
+                    op == 216L) -> {
                     1L
                 }
                 (op == 225L || op == 226L) -> {

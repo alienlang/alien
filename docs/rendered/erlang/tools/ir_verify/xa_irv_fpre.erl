@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_fp_decode_one/4, xav_fpre_verify_image_form/4, xav_fpre_verify_image_files/4, xav_fpre_decoder_unit_tests/0]).
 
@@ -571,27 +571,171 @@ xav_fp_in_data_objs_p(Ranges, Va) ->
         end
     end.
 
+%% True when `va` lies strictly inside `[lo, hi)` of some verified static string payload span in `ranges`.
+% local
+% -spec xav_fp_in_xstr_payload_p(list(), integer()) -> boolean().
+xav_fp_in_xstr_payload_p(Ranges, Va) ->
+    case (Ranges =:= nil orelse Ranges =:= []) of
+        true -> nil;
+        false -> case ((Va >= al_car(al_car(Ranges))) andalso (Va < al_cdr(al_car(Ranges)))) of
+            true -> true;
+            false -> xav_fp_in_xstr_payload_p(al_cdr(Ranges), Va)
+        end
+    end.
+
+%% Collect declared jump-table label names from `USER-MIR` function entries `(flbl ngc ... insts jts ...)`.
+% local
+% -spec xav_fp_collect_jtbls(any(), map()) -> map().
+xav_fp_collect_jtbls(Umir, M) ->
+    case (not (is_list(Umir) andalso Umir =/= [])) of
+        true -> M;
+        false ->
+            Fe = al_car(Umir),
+            Jts = case ((is_list(Fe) andalso Fe =/= []) andalso (xav_list_len(Fe) >= 6)) of
+                true -> al_nth(5, Fe);
+                false -> nil
+            end,
+            xav_fp_collect_jtbls(al_cdr(Umir), xav_fp_jtbl_names(Jts, M))
+    end.
+
+%% Insert each jump-table label `(car jt)` from `jts` into set map `m`.
+% local
+% -spec xav_fp_jtbl_names(any(), map()) -> map().
+xav_fp_jtbl_names(Jts, M) ->
+    case (not (is_list(Jts) andalso Jts =/= [])) of
+        true -> M;
+        false ->
+            Jt = al_car(Jts),
+            xav_fp_jtbl_names(
+                al_cdr(Jts),
+                case ((is_list(Jt) andalso Jt =/= []) andalso is_list(al_car(Jt))) of
+                    true -> al_put(M, al_car(Jt), true);
+                    false -> M
+                end
+            )
+    end.
+
+%% True when ELF bytes `[p, end)` are all NUL (`0`).
+% local
+% -spec xav_fp_zero_bytes_p(string(), integer(), integer()) -> boolean().
+xav_fp_zero_bytes_p(Elf, P, End) ->
+    case (P >= End) of
+        true -> true;
+        false -> case (not (al_at(Elf, P) =:= 0)) of
+            true -> nil;
+            false -> xav_fp_zero_bytes_p(Elf, al_wrap((P + 1)), End)
+        end
+    end.
+
+%% Collect verified static string payload spans `[base+16, base+sz)` from user file-backed `data-objs` (`xstr_*`,
+%% not in `jtbl-set`, exact static HDR_STR `(sz<<8)|16` header, exact `slen` length word, and zero NUL+pad tail).
+% local
+% -spec xav_fp_xstr_payload_ranges(list(), string(), integer(), integer(), integer(), integer(), map(), list()) -> list().
+xav_fp_xstr_payload_ranges(Dobjs, Elf, DataOff, Dv, UdataLo, FbEnd, JtblSet, Acc) ->
+    case (Dobjs =:= nil orelse Dobjs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            O = al_car(Dobjs),
+            Nm = al_nth(0, O),
+            Base = al_nth(1, O),
+            Sz = al_nth(2, O),
+            En = al_wrap((Base + Sz)),
+            case (al_truthy(xav_str_starts_with_p(Nm, "xstr_")) andalso
+                (not maps:is_key(Nm, JtblSet)) andalso
+                (Base >= UdataLo) andalso
+                (En =< FbEnd) andalso
+                (Sz >= 24) andalso
+                ((Base band 7) =:= 0) andalso
+                ((Sz band 7) =:= 0)) of
+                true ->
+                    Foff = al_wrap((DataOff + al_wrap((Base - Dv)))),
+                    Hdr = xav_fp_u64(Elf, Foff),
+                    Slen = xav_fp_u64(Elf, al_wrap((Foff + 8))),
+                    WantHdr = (al_wrap((Sz bsl 8)) bor 16),
+                    Ok = case al_truthy(fixnump(Hdr)) of
+                        true ->
+                            case (Hdr =:= WantHdr) of
+                                true ->
+                                    case al_truthy(fixnump(Slen)) of
+                                        true ->
+                                            case (Slen >= 0) of
+                                                true ->
+                                                    case (Slen =< al_wrap((Sz - 17))) of
+                                                        true ->
+                                                            case ((al_wrap((al_wrap((17 + Slen)) + 7)) band -8) =:= Sz) of
+                                                                true ->
+                                                                    xav_fp_zero_bytes_p(Elf, al_wrap((Foff + al_wrap((16 + Slen)))), al_wrap((Foff + Sz)));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    xav_fp_xstr_payload_ranges(
+                        al_cdr(Dobjs),
+                        Elf,
+                        DataOff,
+                        Dv,
+                        UdataLo,
+                        FbEnd,
+                        JtblSet,
+                        case al_truthy(Ok) of
+                            true -> al_cons(al_cons(al_wrap((Base + 16)), En), Acc);
+                            false -> Acc
+                        end
+                    );
+                false -> xav_fp_xstr_payload_ranges(al_cdr(Dobjs), Elf, DataOff, Dv, UdataLo, FbEnd, JtblSet, Acc)
+            end
+    end.
+
+%% Drop `scan-s` entries whose data-word VA lies inside a verified `xstr_*` string literal payload (`xstr-ranges`).
+% local
+% -spec xav_fp_filter_non_xstr_s(list(), list(), list()) -> list().
+xav_fp_filter_non_xstr_s(ScanS, XstrRanges, Acc) ->
+    case (ScanS =:= nil orelse ScanS =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(ScanS),
+            xav_fp_filter_non_xstr_s(
+                al_cdr(ScanS),
+                XstrRanges,
+                case al_truthy(xav_fp_in_xstr_payload_p(XstrRanges, al_nth(0, D))) of
+                    true -> Acc;
+                    false -> al_cons(D, Acc)
+                end
+            )
+    end.
+
 %% Scan every 8-aligned word of `[data-off, data-off + (data-filesz & ~7))`, returning `#(err scan-list)`.
 % local
-% -spec xav_fp_scan_s_loop(string(), integer(), integer(), integer(), integer(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), list()) -> list().
-xav_fp_scan_s_loop(Elf, Doff, Dv, J, End, Iv, Niv, Vbase, TextEnd, GFma, GF16, GS41, G512, Acc) ->
+% -spec xav_fp_scan_s_loop(string(), integer(), integer(), integer(), integer(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), list(), list()) -> list().
+xav_fp_scan_s_loop(Elf, Doff, Dv, J, End, Iv, Niv, Vbase, TextEnd, GFma, GF16, GS41, G512, XstrRanges, Acc) ->
     case (J >= End) of
         true -> al_vec(["", lists:reverse(Acc)]);
         false ->
+            Dva = al_wrap((Dv + J)),
             W = xav_fp_u64(Elf, al_wrap((Doff + J))),
-            case (al_truthy(xav_fp_in_flag_p(W, GFma)) orelse
-                al_truthy(xav_fp_in_flag_p(W, GF16)) orelse
-                ((GS41 > 0) andalso al_truthy(xav_fp_in_flag_p(W, GS41))) orelse
-                ((G512 > 0) andalso al_truthy(xav_fp_in_flag_p(W, G512)))) of
-                true -> al_vec([("data word at " ++ al_str(al_wrap((Dv + J))) ++ " names a guard flag address"), nil]);
-                false -> case ((W >= Vbase) andalso (W < al_wrap((Vbase + 192)))) of
-                    true -> al_vec([("data word at " ++ al_str(al_wrap((Dv + J))) ++ " points into ELF header prefix"), nil]);
+            InXstr = xav_fp_in_xstr_payload_p(XstrRanges, Dva),
+            case ((not al_truthy(InXstr)) andalso
+                (al_truthy(xav_fp_in_flag_p(W, GFma)) orelse
+                    al_truthy(xav_fp_in_flag_p(W, GF16)) orelse
+                    ((GS41 > 0) andalso al_truthy(xav_fp_in_flag_p(W, GS41))) orelse
+                    ((G512 > 0) andalso al_truthy(xav_fp_in_flag_p(W, G512))))) of
+                true -> al_vec([("data word at " ++ al_str(Dva) ++ " names a guard flag address"), nil]);
+                false -> case ((not al_truthy(InXstr)) andalso (W >= Vbase) andalso (W < al_wrap((Vbase + 192)))) of
+                    true -> al_vec([("data word at " ++ al_str(Dva) ++ " points into ELF header prefix"), nil]);
                     false -> case ((W >= al_wrap((Vbase + 192))) andalso (W < al_wrap((Vbase + TextEnd)))) of
                         true -> It = xav_fp_find_item(Iv, 0, Niv, W),
-                        case (It =:= nil orelse It =:= []) of
-                            true -> al_vec([("data word at " ++ al_str(al_wrap((Dv + J))) ++ " points into an alignment gap"), nil]);
-                            false ->
-                                xav_fp_scan_s_loop(
+                        case ((It =:= nil orelse It =:= []) andalso (not al_truthy(InXstr))) of
+                            true -> al_vec([("data word at " ++ al_str(Dva) ++ " points into an alignment gap"), nil]);
+                            false -> case (It =:= nil orelse It =:= []) of
+                                true -> xav_fp_scan_s_loop(
                                     Elf,
                                     Doff,
                                     Dv,
@@ -605,8 +749,27 @@ xav_fp_scan_s_loop(Elf, Doff, Dv, J, End, Iv, Niv, Vbase, TextEnd, GFma, GF16, G
                                     GF16,
                                     GS41,
                                     G512,
-                                    al_cons([al_wrap((Dv + J)), al_at(It, 0), W], Acc)
+                                    XstrRanges,
+                                    Acc
+                                );
+                                false -> xav_fp_scan_s_loop(
+                                    Elf,
+                                    Doff,
+                                    Dv,
+                                    al_wrap((J + 8)),
+                                    End,
+                                    Iv,
+                                    Niv,
+                                    Vbase,
+                                    TextEnd,
+                                    GFma,
+                                    GF16,
+                                    GS41,
+                                    G512,
+                                    XstrRanges,
+                                    al_cons([Dva, al_at(It, 0), W], Acc)
                                 )
+                            end
                         end;
                         false -> xav_fp_scan_s_loop(
                             Elf,
@@ -622,6 +785,7 @@ xav_fp_scan_s_loop(Elf, Doff, Dv, J, End, Iv, Niv, Vbase, TextEnd, GFma, GF16, G
                             GF16,
                             GS41,
                             G512,
+                            XstrRanges,
                             Acc
                         )
                     end
@@ -1051,12 +1215,12 @@ xav_fp_check_user_reenc(Iv, I, N, Elf, Vbase, ReencM) ->
     end.
 
 %% Decode ModRM + optional SIB + displacement starting at `p` (after opcode byte).
-%% Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp)`.
+%% Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp sib-base sib-idx)`.
 % local
-% -spec xav_fp_dec_modrm(string(), integer(), integer(), integer(), integer()) -> list().
-xav_fp_dec_modrm(S, P, End, RexR, RexB) ->
+% -spec xav_fp_dec_modrm(string(), integer(), integer(), integer(), integer(), integer()) -> list().
+xav_fp_dec_modrm(S, P, End, RexR, RexX, RexB) ->
     case (P >= End) of
-        true -> al_vec([-1, 0, 0, 0, nil, 0, nil, 0]);
+        true -> al_vec([-1, 0, 0, 0, nil, 0, nil, 0, -1, -1]);
         false ->
             Mrm = al_at(S, P),
             Mod = (Mrm bsr 6),
@@ -1065,11 +1229,11 @@ xav_fp_dec_modrm(S, P, End, RexR, RexB) ->
             Rm = (RmLo bor al_wrap((RexB bsl 3))),
             P1 = al_wrap((P + 1)),
             case (Mod =:= 3) of
-                true -> al_vec([P1, 3, Reg, Rm, nil, 0, nil, 0]);
+                true -> al_vec([P1, 3, Reg, Rm, nil, 0, nil, 0, -1, -1]);
                 false -> case ((Mod =:= 0) andalso (RmLo =:= 5)) of
                     true -> case (al_wrap((P1 + 4)) > End) of
-                        true -> al_vec([-1, 0, 0, 0, nil, 0, nil, 0]);
-                        false -> al_vec([al_wrap((P1 + 4)), 0, Reg, Rm, true, xav_fp_i32(S, P1), nil, 0])
+                        true -> al_vec([-1, 0, 0, 0, nil, 0, nil, 0, -1, -1]);
+                        false -> al_vec([al_wrap((P1 + 4)), 0, Reg, Rm, true, xav_fp_i32(S, P1), nil, 0, -1, -1])
                     end;
                     false -> HasSib = (RmLo =:= 4),
                     Sib = case (al_truthy(HasSib) andalso (P1 < End)) of
@@ -1083,6 +1247,21 @@ xav_fp_dec_modrm(S, P, End, RexR, RexB) ->
                     BaseLo = case al_truthy(HasSib) of
                         true -> (Sib band 7);
                         false -> RmLo
+                    end,
+                    SibBase = case (not al_truthy(HasSib)) of
+                        true -> Rm;
+                        false -> case ((Mod =:= 0) andalso (BaseLo =:= 5)) of
+                            true -> -1;
+                            false -> (BaseLo bor al_wrap((RexB bsl 3)))
+                        end
+                    end,
+                    IdxRaw = case al_truthy(HasSib) of
+                        true -> (((Sib bsr 3) band 7) bor al_wrap((RexX bsl 3)));
+                        false -> 4
+                    end,
+                    SibIdx = case (IdxRaw =:= 4) of
+                        true -> -1;
+                        false -> IdxRaw
                     end,
                     DispLen = case (Mod =:= 1) of
                         true -> 1;
@@ -1105,8 +1284,8 @@ xav_fp_dec_modrm(S, P, End, RexR, RexB) ->
                         false -> 0
                     end,
                     case ((al_truthy(HasSib) andalso (P1 >= End)) orelse (P3 > End)) of
-                        true -> al_vec([-1, 0, 0, 0, nil, 0, nil, 0]);
-                        false -> al_vec([P3, Mod, Reg, Rm, nil, 0, RbpP, RbpD])
+                        true -> al_vec([-1, 0, 0, 0, nil, 0, nil, 0, -1, -1]);
+                        false -> al_vec([P3, Mod, Reg, Rm, nil, 0, RbpP, RbpD, SibBase, SibIdx])
                     end
                 end
             end
@@ -1130,31 +1309,37 @@ xav_fp_vex_m1_imm8_p(Op) ->
         (Op =:= 197) orelse
         (Op =:= 198)).
 
-%% True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
-%% `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
-%% vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+%% True when VEX.128 (`L=0`) map/opcode is a scalar BMI1/BMI2 GPR instruction (not an AVX/AVX2 vector op).
+%% BMI1/BMI2 map 2: 0xF2 andn, 0xF3 blsr/blsmsk/blsi, 0xF5 bzhi/pext/pdep, 0xF6 mulx, 0xF7 bextr/shlx/sarx/shrx; map 3: 0xF0 rorx.
 % local
-% -spec xav_fp_avx2_int_op_p(integer(), integer()) -> boolean().
-xav_fp_avx2_int_op_p(MapSel, Op) ->
-    (((MapSel =:= 2) andalso (Op =:= 89)) orelse
-        ((MapSel =:= 3) andalso ((Op =:= 56) orelse (Op =:= 57))) orelse
-        ((MapSel =:= 1) andalso
-            ((Op =:= 251) orelse
-                (Op =:= 219) orelse
-                (Op =:= 244) orelse
-                (Op =:= 108) orelse
-                (Op =:= 115) orelse
-                (Op =:= 112) orelse
-                (Op =:= 212) orelse
-                (Op =:= 239) orelse
-                (Op =:= 235) orelse
-                (Op =:= 116) orelse
-                (Op =:= 100) orelse
-                (Op =:= 102) orelse
-                (Op =:= 111) orelse
-                (Op =:= 127)))).
+% -spec xav_fp_vex_bmi_op_p(integer(), integer()) -> boolean().
+xav_fp_vex_bmi_op_p(MapSel, Op) ->
+    (((MapSel =:= 2) andalso
+            ((Op =:= 242) orelse (Op =:= 243) orelse (Op =:= 245) orelse (Op =:= 246) orelse (Op =:= 247))) orelse
+        ((MapSel =:= 3) andalso (Op =:= 240))).
+
+%% True when VEX/EVEX map/opcode can write its memory operand (`mod != 3`), conservatively covering all vector/lane stores.
+% local
+% -spec xav_fp_vex_wr_op_p(integer(), integer()) -> boolean().
+xav_fp_vex_wr_op_p(MapSel, Op) ->
+    (((MapSel =:= 1) andalso
+            ((Op =:= 17) orelse
+                (Op =:= 19) orelse
+                (Op =:= 23) orelse
+                (Op =:= 41) orelse
+                (Op =:= 43) orelse
+                (Op =:= 126) orelse
+                (Op =:= 127) orelse
+                (Op =:= 174) orelse
+                (Op =:= 214) orelse
+                (Op =:= 231))) orelse
+        ((MapSel =:= 2) andalso ((Op =:= 46) orelse (Op =:= 47) orelse (Op =:= 142))) orelse
+        ((MapSel =:= 3) andalso
+            (((Op >= 20) andalso (Op =< 23)) orelse (Op =:= 25) orelse (Op =:= 29) orelse (Op =:= 57)))).
 
 %% Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
+%% Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
+%% every other VEX instruction (all 256-bit AVX/AVX2 FP/int, 128-bit VEX AVX/AVX2, vzeroupper/vzeroall) -> `'avx2`.
 % local
 % -spec xav_fp_dec_vex(string(), integer(), integer(), integer(), integer()) -> list().
 xav_fp_dec_vex(S, P0, P, End, Pc) ->
@@ -1176,6 +1361,10 @@ xav_fp_dec_vex(S, P0, P, End, Pc) ->
                 true -> 1;
                 false -> 0
             end,
+            RexX = case (al_truthy(Vex3) andalso ((B1 band 64) =:= 0)) of
+                true -> 1;
+                false -> 0
+            end,
             RexB = case (al_truthy(Vex3) andalso ((B1 band 32) =:= 0)) of
                 true -> 1;
                 false -> 0
@@ -1189,8 +1378,8 @@ end))) band 4) =:= 0)),
             case ((MapSel < 1) orelse (MapSel > 3)) of
                 true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
                 false -> case ((MapSel =:= 1) andalso (Op =:= 119)) of
-                    true -> al_vec([al_wrap((PMrm - P0)), other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
-                    false -> Mr = xav_fp_dec_modrm(S, PMrm, End, RexR, RexB),
+                    true -> al_vec([al_wrap((PMrm - P0)), other, 0, 0, nil, 0, nil, avx2, ['kill-all']]);
+                    false -> Mr = xav_fp_dec_modrm(S, PMrm, End, RexR, RexX, RexB),
                     PImm = al_at(Mr, 0),
                     HasImm = case (MapSel =:= 3) of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1203,19 +1392,15 @@ end))) band 4) =:= 0)),
                     end,
                     Fpx = case ((MapSel =:= 2) andalso al_truthy(xav_fp_fma3_op_p(Op))) of
                         true -> fma;
-                        false -> case (al_truthy(VexL) andalso al_truthy(xav_fp_avx2_int_op_p(MapSel, Op))) of
-                            true -> avx2;
-                            false -> case (al_truthy(Vex3) andalso (MapSel =:= 1) andalso ((Op =:= 110) orelse (Op =:= 126))) of
+                        false -> case (((MapSel =:= 2) andalso (Op =:= 19)) orelse ((MapSel =:= 3) andalso (Op =:= 29))) of
+                            true -> f16c;
+                            false -> case (al_truthy(VexL) orelse (not al_truthy(xav_fp_vex_bmi_op_p(MapSel, Op)))) of
                                 true -> avx2;
-                                false -> case (((MapSel =:= 2) andalso (Op =:= 19)) orelse ((MapSel =:= 3) andalso (Op =:= 29))) of
-                                    true -> f16c;
-                                    false -> nil
-                                end
+                                false -> nil
                             end
                         end
                     end,
-                    WrP = ((MapSel =:= 1) andalso
-                        ((Op =:= 17) orelse (Op =:= 127) orelse (Op =:= 41) orelse (Op =:= 214))),
+                    WrP = xav_fp_vex_wr_op_p(MapSel, Op),
                     RipP = al_at(Mr, 4),
                     RipA = case al_truthy(RipP) of
                         true -> al_wrap((al_wrap((Pc + al_wrap((PEnd - P0)))) + al_at(Mr, 5)));
@@ -1251,6 +1436,10 @@ xav_fp_dec_evex(S, P0, P, End, Pc) ->
                 true -> 1;
                 false -> 0
             end,
+            RexX = case ((E0 band 64) =:= 0) of
+                true -> 1;
+                false -> 0
+            end,
             RexB = case ((E0 band 32) =:= 0) of
                 true -> 1;
                 false -> 0
@@ -1263,7 +1452,7 @@ xav_fp_dec_evex(S, P0, P, End, Pc) ->
                 (MapSel > 3)) of
                 true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
                 false ->
-                    Mr = xav_fp_dec_modrm(S, PMrm, End, RexR, RexB),
+                    Mr = xav_fp_dec_modrm(S, PMrm, End, RexR, RexX, RexB),
                     PImm = al_at(Mr, 0),
                     HasImm = case (MapSel =:= 3) of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1275,8 +1464,7 @@ xav_fp_dec_evex(S, P0, P, End, Pc) ->
                         false -> PImm
                     end,
                     Fpx = avx512,
-                    WrP = ((MapSel =:= 1) andalso
-                        ((Op =:= 17) orelse (Op =:= 127) orelse (Op =:= 41) orelse (Op =:= 214))),
+                    WrP = xav_fp_vex_wr_op_p(MapSel, Op),
                     RipP = al_at(Mr, 4),
                     RipA = case al_truthy(RipP) of
                         true -> al_wrap((al_wrap((Pc + al_wrap((PEnd - P0)))) + al_at(Mr, 5)));
@@ -1338,8 +1526,8 @@ xav_fp_0f_modrm_ok_p(Op) ->
 
 %% Decode a 2-byte `0F <op2>` instruction starting at `p2` (byte after `0F`), fail-closed on unknown opcodes.
 % local
-% -spec xav_fp_dec_0f(string(), integer(), integer(), integer(), integer(), integer(), integer()) -> list().
-xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexB) ->
+% -spec xav_fp_dec_0f(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> list().
+xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexX, RexB) ->
     case (P2 >= End) of
         true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
         false ->
@@ -1399,7 +1587,7 @@ xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexB) ->
                                     true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
                                     false ->
                                         Op3 = al_at(S, P3),
-                                        Mr = xav_fp_dec_modrm(S, al_wrap((P3 + 1)), End, RexR, RexB),
+                                        Mr = xav_fp_dec_modrm(S, al_wrap((P3 + 1)), End, RexR, RexX, RexB),
                                         Pe = case (Op =:= 58) of
                                             true -> al_wrap((al_at(Mr, 0) + 1));
                                             false -> al_at(Mr, 0)
@@ -1432,7 +1620,7 @@ xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexB) ->
                                 end;
                                 false -> case (not al_truthy(xav_fp_0f_modrm_ok_p(Op))) of
                                     true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
-                                    false -> Mr_1 = xav_fp_dec_modrm(S, P3, End, RexR, RexB),
+                                    false -> Mr_1 = xav_fp_dec_modrm(S, P3, End, RexR, RexX, RexB),
                                     PImm = al_at(Mr_1, 0),
                                     HasI8 = ((Op =:= 112) orelse
                                         (Op =:= 113) orelse
@@ -1450,13 +1638,23 @@ xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexB) ->
                                         false -> PImm
                                     end,
                                     WrP = ((Op =:= 17) orelse
+                                        (Op =:= 19) orelse
+                                        (Op =:= 23) orelse
                                         (Op =:= 41) orelse
+                                        (Op =:= 43) orelse
+                                        (Op =:= 126) orelse
                                         (Op =:= 127) orelse
+                                        (Op =:= 171) orelse
+                                        (Op =:= 174) orelse
                                         (Op =:= 176) orelse
                                         (Op =:= 177) orelse
+                                        (Op =:= 179) orelse
+                                        (Op =:= 186) orelse
+                                        (Op =:= 187) orelse
                                         (Op =:= 192) orelse
                                         (Op =:= 193) orelse
                                         (Op =:= 214) orelse
+                                        (Op =:= 231) orelse
                                         ((Op >= 144) andalso (Op =< 159))),
                                     RipP = al_at(Mr_1, 4),
                                     RipA = case al_truthy(RipP) of
@@ -1629,8 +1827,8 @@ xav_fp_8bit_op_p(Op) ->
 
 %% Compute strict-allowlist `reg-op` for a validated 1-byte ModRM instruction (conservative on 8-bit reg writes & FS/GS).
 % local
-% -spec xav_fp_1b_rop(integer(), integer(), integer(), integer(), integer(), integer(), boolean(), boolean(), boolean(), any(), integer(), boolean(), integer(), boolean(), integer()) -> list().
-xav_fp_1b_rop(Op, Mod, Reg, Rm, RegLo, RexW, P66, Pseg, RipP, Rk, RipA, RbpP, RbpD, WrP, Iv) ->
+% -spec xav_fp_1b_rop(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), boolean(), boolean(), boolean(), any(), integer(), boolean(), integer(), boolean(), integer()) -> list().
+xav_fp_1b_rop(Op, Mod, Reg, Rm, SibB, SibI, RegLo, RexW, P66, Pseg, RipP, Rk, RipA, RbpP, RbpD, WrP, Iv) ->
     Is8 = xav_fp_8bit_op_p(Op),
     WSz = case al_truthy(Is8) of
         true -> 1;
@@ -1676,7 +1874,7 @@ xav_fp_1b_rop(Op, Mod, Reg, Rm, RegLo, RexW, P66, Pseg, RipP, Rk, RipA, RbpP, Rb
                                 false -> case (al_truthy(RipP) andalso (Op =:= 141)) of
                                     true -> ['lea-rip', Reg];
                                     false -> case ((Op =:= 141) andalso (not (Mod =:= 3))) of
-                                        true -> ['lea-reg', Reg, Rm];
+                                        true -> ['lea-reg', Reg, SibB, SibI];
                                         false -> case ((Op =:= 137) andalso (RexW =:= 1) andalso (Mod =:= 3)) of
                                             true -> ['mov-rr', Rm, Reg];
                                             false -> case ((Op =:= 139) andalso (RexW =:= 1) andalso (Mod =:= 3)) of
@@ -1745,9 +1943,9 @@ xav_fp_1b_rop(Op, Mod, Reg, Rm, RegLo, RexW, P66, Pseg, RipP, Rk, RipA, RbpP, Rb
 
 %% Decode a 1-byte x86-64 opcode with ModRM (strict allowlist; fails closed on unknown opcodes).
 % local
-% -spec xav_fp_dec_1b_modrm(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), boolean(), boolean(), boolean()) -> list().
-xav_fp_dec_1b_modrm(S, P0, Op, P, End, Pc, RexW, RexR, RexB, P66, Plock, Pseg) ->
-    Mr = xav_fp_dec_modrm(S, P, End, RexR, RexB),
+% -spec xav_fp_dec_1b_modrm(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), boolean(), boolean(), boolean()) -> list().
+xav_fp_dec_1b_modrm(S, P0, Op, P, End, Pc, RexW, RexR, RexX, RexB, P66, Plock, Pseg) ->
+    Mr = xav_fp_dec_modrm(S, P, End, RexR, RexX, RexB),
     PImm = al_at(Mr, 0),
     Mod = al_at(Mr, 1),
     Reg = al_at(Mr, 2),
@@ -1755,6 +1953,8 @@ xav_fp_dec_1b_modrm(S, P0, Op, P, End, Pc, RexW, RexR, RexB, P66, Plock, Pseg) -
     RipP = al_at(Mr, 4),
     RbpP = al_at(Mr, 6),
     RbpD = al_at(Mr, 7),
+    SibB = al_at(Mr, 8),
+    SibI = al_at(Mr, 9),
     RegLo = (Reg band 7),
     case ((PImm < 0) orelse (not al_truthy(xav_fp_1b_modrm_ok_p(Op, RegLo)))) of
         true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
@@ -1887,7 +2087,25 @@ xav_fp_dec_1b_modrm(S, P0, Op, P, End, Pc, RexW, RexR, RexB, P66, Plock, Pseg) -
                             false -> other
                         end
                     end,
-                    Rop = xav_fp_1b_rop(Op, Mod, Reg, Rm, RegLo, RexW, P66, Pseg, RipP, Rk, RipA, RbpP, RbpD, WrP, Iv),
+                    Rop = xav_fp_1b_rop(
+                        Op,
+                        Mod,
+                        Reg,
+                        Rm,
+                        SibB,
+                        SibI,
+                        RegLo,
+                        RexW,
+                        P66,
+                        Pseg,
+                        RipP,
+                        Rk,
+                        RipA,
+                        RbpP,
+                        RbpD,
+                        WrP,
+                        Iv
+                    ),
                     al_vec([Ln, Kind, 0, 0, Rk, RipA, Imms, nil, Rop])
             end
     end.
@@ -1928,6 +2146,10 @@ xav_fp_dec_pfx(S, P0, P, End, Pc, P66, Pf2, Pf3, Plock, Pseg) ->
                                             true -> ((B bsr 2) band 1);
                                             false -> 0
                                         end,
+                                        RexX = case al_truthy(HasRex) of
+                                            true -> ((B bsr 1) band 1);
+                                            false -> 0
+                                        end,
                                         RexB = case al_truthy(HasRex) of
                                             true -> (B band 1);
                                             false -> 0
@@ -1942,7 +2164,7 @@ xav_fp_dec_pfx(S, P0, P, End, Pc, P66, Pf2, Pf3, Plock, Pseg) ->
                                                 Op = al_at(S, P1),
                                                 P2 = al_wrap((P1 + 1)),
                                                 case (Op =:= 15) of
-                                                    true -> xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexB);
+                                                    true -> xav_fp_dec_0f(S, P0, P2, End, Pc, RexR, RexX, RexB);
                                                     false -> case (Op =:= 232) of
                                                         true -> case (al_wrap((P2 + 4)) > End) of
                                                             true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
@@ -2126,7 +2348,7 @@ xav_fp_dec_pfx(S, P0, P, End, Pc, P66, Pf2, Pf3, Plock, Pseg) ->
                                                                                                                         true -> al_vec([-1, other, 0, 0, nil, 0, nil, nil, ['kill-all']]);
                                                                                                                         false -> al_vec([al_wrap((al_wrap((P2 + 2)) - P0)), ret, 0, 0, nil, 0, nil, nil, [nop]])
                                                                                                                     end;
-                                                                                                                    false -> xav_fp_dec_1b_modrm(S, P0, Op, P2, End, Pc, RexW, RexR, RexB, P66, Plock, Pseg)
+                                                                                                                    false -> xav_fp_dec_1b_modrm(S, P0, Op, P2, End, Pc, RexW, RexR, RexX, RexB, P66, Plock, Pseg)
                                                                                                                 end
                                                                                                             end
                                                                                                         end
@@ -2312,7 +2534,7 @@ xav_fp_known_stub_p(Nm) ->
         ((al_len(Nm) >= 12) andalso (al_sub(Nm, 0, 12) =:= "rt_err_i64_r"))).
 
 %% Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
-%% allowed to execute non-FMA3/non-F16C AVX2 integer instructions (`'avx2`), never `'fma` or `'f16c`.
+%% allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
 % local
 % -spec xav_fp_hw_avx2_stub_p(string()) -> boolean().
 xav_fp_hw_avx2_stub_p(Nm) ->
@@ -2323,14 +2545,38 @@ xav_fp_hw_avx2_stub_p(Nm) ->
         (Nm =:= "rt_aead_chacha20_avx512") orelse
         (Nm =:= "rt_argon2_fill_block_avx2") orelse
         (Nm =:= "rt_argon2_fill_block_avx512") orelse
+        (Nm =:= "rt_sha512_blocks_hw") orelse
         (Nm =:= "rt_sha512_blocks_avx512") orelse
         (Nm =:= "rt_keccak1x_avx512") orelse
         (Nm =:= "rt_keccak1x_absorb_avx512") orelse
         (Nm =:= "rt_keccak4x_hw") orelse
         (Nm =:= "rt_ntt_avx2") orelse
         (Nm =:= "rt_pqmul_avx2") orelse
+        (Nm =:= "rt_ecc_lookup_hw") orelse
+        (Nm =:= "rt_p384_lookup_hw") orelse
+        (Nm =:= "rt_mont_gather_hw") orelse
         (Nm =:= "rt_adler32_hw") orelse
         (Nm =:= "rt_crc32_ieee_hw")).
+
+%% Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
+%% gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
+% local
+% -spec xav_fp_hw_avx2_rt_p(string()) -> boolean().
+xav_fp_hw_avx2_rt_p(Nm) ->
+    ((Nm =:= "rt_adler32_hw") orelse
+        (Nm =:= "rt_crc32_ieee_hw") orelse
+        (Nm =:= "rt_r4_byte_op_hw") orelse
+        (Nm =:= "rt_r4_swizzle4_hw") orelse
+        (Nm =:= "rt_r4_deinterleave_hw") orelse
+        (Nm =:= "rt_r4_interleave_hw") orelse
+        (Nm =:= "rt_r4_macc_u8_hw") orelse
+        (Nm =:= "rt_r4_resample_h_hw") orelse
+        (Nm =:= "rt_r4_resample_v16_hw") orelse
+        (Nm =:= "rt_r5_png_unfilter_hw") orelse
+        (Nm =:= "rt_r5_vp8l_xform_hw") orelse
+        (Nm =:= "rt_r5_idct8x8_hw") orelse
+        (Nm =:= "rt_r5_fdct8x8_hw") orelse
+        (Nm =:= "rt_r5_vp8_lpf_hw")).
 
 %% Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 % local
@@ -2612,14 +2858,17 @@ xav_fp_check_item_insts(Insts, O2i, I, N, It, Iv, Niv, DetSt, DetEn, SseSt, Vbas
                                                                 nil,
                                                                 nil
                                                             ]);
-                                                            false -> case ((Kd =:= call) andalso (not (Tgt =:= Ist)) andalso (not (al_at(It, 1) =:= stub))) of
+                                                            false -> case ((Kd =:= call) andalso
+                                                                (not (Tgt =:= Ist)) andalso
+                                                                (not (al_at(It, 1) =:= stub)) andalso
+                                                                (not ((al_at(It, 1) =:= rt) andalso al_truthy(xav_fp_hw_avx2_rt_p(Nm))))) of
                                                                 true -> al_vec([
                                                                     (Nm ++ "@" ++ al_str(Pc) ++ ": call targets nonzero interior offset of self"),
                                                                     nil,
                                                                     nil,
                                                                     nil
                                                                 ]);
-                                                                false -> case (Kd =:= call) of
+                                                                false -> case ((Kd =:= call) andalso (Tgt =:= Ist)) of
                                                                     true -> xav_fp_check_item_insts(
                                                                         Insts,
                                                                         O2i,
@@ -3147,9 +3396,10 @@ xav_fp_seed_entries(Nm, Pcs, O2i, States, Wl) ->
     end.
 
 %% Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
+%% `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
 % local
-% -spec xav_fp_check_item_fpx(list(), list(), integer(), integer(), string(), boolean(), boolean()) -> list().
-xav_fp_check_item_fpx(Insts, States, I, N, Nm, UFma, HwStub) ->
+% -spec xav_fp_check_item_fpx(list(), list(), integer(), integer(), string(), boolean(), integer()) -> list().
+xav_fp_check_item_fpx(Insts, States, I, N, Nm, UFma, HwMode) ->
     case (I >= N) of
         true -> al_vec(["", UFma]);
         false ->
@@ -3170,14 +3420,17 @@ xav_fp_check_item_fpx(Insts, States, I, N, Nm, UFma, HwStub) ->
                         (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
                         nil
                     ]);
-                    false -> case ((Fpx =:= avx512) andalso (not al_truthy(HwStub)) andalso ((Gm band 8) =:= 0)) of
+                    false -> case ((Fpx =:= avx512) andalso (not (HwMode =:= 2)) andalso ((Gm band 8) =:= 0)) of
                         true -> al_vec([
                             (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
                             nil
                         ]);
-                        false -> case (((Fpx =:= fma) orelse (Fpx =:= avx2)) andalso ((Gm band 1) =:= 0)) of
-                            true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwStub);
-                            false -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, UFma, HwStub)
+                        false -> case ((Fpx =:= fma) andalso ((Gm band 1) =:= 0)) of
+                            true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwMode);
+                            false -> case ((Fpx =:= avx2) andalso (HwMode =:= 0) andalso ((Gm band 1) =:= 0)) of
+                                true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwMode);
+                                false -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, UFma, HwMode)
+                            end
                         end
                     end
                 end
@@ -3777,9 +4030,14 @@ xav_fp_cptr_step(Nm, KdItem, Ins, Cm, Vbase, TextEnd) ->
                             false -> case (Tag =:= 'lea-rip') of
                                 true -> al_cons("", maps:remove(al_nth(1, Rop), Cm));
                                 false -> case (Tag =:= 'lea-reg') of
-                                    true -> case maps:is_key(al_nth(2, Rop), Cm) of
-                                        true -> al_cons((Nm ++ "@" ++ al_str(Pc) ++ ": code-pointer arithmetic via lea on r" ++ al_str(al_nth(2, Rop))), Cm);
-                                        false -> al_cons("", maps:remove(al_nth(1, Rop), Cm))
+                                    true -> B = al_nth(2, Rop),
+                                    Ix = al_nth(3, Rop),
+                                    case ((B >= 0) andalso maps:is_key(B, Cm)) of
+                                        true -> al_cons((Nm ++ "@" ++ al_str(Pc) ++ ": code-pointer arithmetic via lea on r" ++ al_str(B)), Cm);
+                                        false -> case ((Ix >= 0) andalso maps:is_key(Ix, Cm)) of
+                                            true -> al_cons((Nm ++ "@" ++ al_str(Pc) ++ ": code-pointer arithmetic via lea index r" ++ al_str(Ix)), Cm);
+                                            false -> al_cons("", maps:remove(al_nth(1, Rop), Cm))
+                                        end
                                     end;
                                     false -> case (Tag =:= 'mov-rr') of
                                         true -> Dst = al_nth(1, Rop),
@@ -4067,8 +4325,14 @@ xav_fp_run_guards(Iv, I, N, InstsV, O2iV, EntM, GFma, GF16, GS41, G512, CallOkM,
                 true -> al_vec([al_at(R1, 0), StatesV, P0]);
                 false ->
                     Sts1 = xav_fp_guard_wl(al_at(R1, 2), InsV, Ni, O2i, al_at(R1, 1), GFma, GF16, GS41, G512, CallOkM),
-                    HwAvx2 = case (al_at(It, 1) =:= stub) of true -> xav_fp_hw_avx2_stub_p(Nm); false -> nil end,
-                    Fr = xav_fp_check_item_fpx(InsV, Sts1, 0, Ni, Nm, nil, HwAvx2),
+                    HwMode = case ((al_at(It, 1) =:= stub) andalso al_truthy(xav_fp_hw_avx2_stub_p(Nm))) of
+                        true -> 2;
+                        false -> case ((al_at(It, 1) =:= rt) andalso al_truthy(xav_fp_hw_avx2_rt_p(Nm))) of
+                            true -> 1;
+                            false -> 0
+                        end
+                    end,
+                    Fr = xav_fp_check_item_fpx(InsV, Sts1, 0, Ni, Nm, nil, HwMode),
                     case (not (al_at(Fr, 0) =:= "")) of
                         true -> al_vec([al_at(Fr, 0), StatesV, P0]);
                         false ->
@@ -4085,7 +4349,7 @@ xav_fp_run_guards(Iv, I, N, InstsV, O2iV, EntM, GFma, GF16, GS41, G512, CallOkM,
                                 G512,
                                 CallOkM,
                                 vec_set(StatesV, I, Sts1),
-                                case (al_truthy(al_at(Fr, 1)) andalso (not al_truthy(HwAvx2))) of
+                                case al_truthy(al_at(Fr, 1)) of
                                     true -> al_put(P0, Nm, true);
                                     false -> P0
                                 end
@@ -4424,6 +4688,17 @@ xav_fpre_verify_image_body(Elf, Form0, Comp, Td, Iv, Niv, Vbase, TextEnd, DataOf
                                     false ->
                                         S41O = maps:get("rt_has_sse41", al_at(Do, 1), nil),
                                         A512O = maps:get("rt_has_avx512vl_dq", al_at(Do, 1), nil),
+                                        JtblSet = xav_fp_collect_jtbls(al_nth(4, Form0), #{}),
+                                        XstrRanges = xav_fp_xstr_payload_ranges(
+                                            DobjsCl,
+                                            Elf,
+                                            DataOff,
+                                            Dv,
+                                            al_wrap((Dv + al_nth(1, G))),
+                                            al_wrap((Dv + DataFilesz)),
+                                            JtblSet,
+                                            nil
+                                        ),
                                         xav_fpre_verify_image_tail(
                                             Elf,
                                             Form0,
@@ -4448,6 +4723,7 @@ xav_fpre_verify_image_body(Elf, Form0, Comp, Td, Iv, Niv, Vbase, TextEnd, DataOf
                                             end,
                                             SseSt,
                                             al_at(Do, 2),
+                                            XstrRanges,
                                             DrefsCl,
                                             RootsCl,
                                             al_nth(4, G),
@@ -4464,8 +4740,8 @@ xav_fpre_verify_image_body(Elf, Form0, Comp, Td, Iv, Niv, Vbase, TextEnd, DataOf
 
 %% Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d).
 % local
-% -spec xav_fpre_verify_image_tail(string(), any(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), list(), integer(), integer(), integer(), integer(), integer(), list(), any(), any(), list(), list(), map()) -> string().
-xav_fpre_verify_image_tail(Elf, Form0, Iv, Niv, Vbase, TextEnd, DataOff, Dv, DataFilesz, RwEnd, DetIt, GFma, GF16, GS41, G512, SseSt, Dranges, DrefsCl, RootsCl, CoreR, ErrR, FpreM) ->
+% -spec xav_fpre_verify_image_tail(string(), any(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), list(), integer(), integer(), integer(), integer(), integer(), list(), list(), any(), any(), list(), list(), map()) -> string().
+xav_fpre_verify_image_tail(Elf, Form0, Iv, Niv, Vbase, TextEnd, DataOff, Dv, DataFilesz, RwEnd, DetIt, GFma, GF16, GS41, G512, SseSt, Dranges, XstrRanges, DrefsCl, RootsCl, CoreR, ErrR, FpreM) ->
     Sr = xav_fp_scan_s_loop(
         Elf,
         DataOff,
@@ -4480,6 +4756,7 @@ xav_fpre_verify_image_tail(Elf, Form0, Iv, Niv, Vbase, TextEnd, DataOff, Dv, Dat
         GF16,
         GS41,
         G512,
+        XstrRanges,
         nil
     ),
     case (not (al_at(Sr, 0) =:= "")) of
@@ -4489,9 +4766,10 @@ xav_fpre_verify_image_tail(Elf, Form0, Iv, Niv, Vbase, TextEnd, DataOff, Dv, Dat
             case (not (DrefsCl =:= ScanS)) of
                 true -> "recorded drefs differ from authoritative image data-word scan S";
                 false ->
+                    CodeS = xav_fp_filter_non_xstr_s(ScanS, XstrRanges, nil),
                     DetSt = al_at(DetIt, 2),
                     DetEn = al_at(DetIt, 3),
-                    Se = xav_fp_s_entries(ScanS, Iv, Niv, DetSt, DetEn, #{}),
+                    Se = xav_fp_s_entries(CodeS, Iv, Niv, DetSt, DetEn, #{}),
                     case (not (al_at(Se, 0) =:= "")) of
                         true -> al_at(Se, 0);
                         false ->
@@ -4572,7 +4850,7 @@ xav_fpre_verify_image_tail(Elf, Form0, Iv, Niv, Vbase, TextEnd, DataOff, Dv, Dat
                                                         Niv,
                                                         nil
                                                     ),
-                                                    xav_fp_check_rules(Iv, al_at(Da, 3), al_at(Da, 4), Pp, ScanS, RootsM, FpreM, 0, Niv)
+                                                    xav_fp_check_rules(Iv, al_at(Da, 3), al_at(Da, 4), Pp, CodeS, RootsM, FpreM, 0, Niv)
                                             end
                                     end
                             end
@@ -4785,8 +5063,10 @@ xav_fpre_decoder_unit_tests() ->
     CS41Bad = (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GF16) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ S41Ret),
     C512Ok = (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), G512) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 98, 242, 245, 40, 64, 194], nil) ++ VprolqRet),
     C512Bad = (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GFma) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ VpmullqRet),
+    CLeaSib = (xav_fp_u_bytes([72, 141, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), Tgt) ++ xav_fp_u_bytes([72, 141, 68, 28, 40, 255, 224], nil)),
     Cases = [
         ["ptrarith", "xa_init_program", stub, CPtra, "code-pointer arithmetic"],
+        ["leasib", "xa_init_program", stub, CLeaSib, "code-pointer arithmetic via lea index"],
         ["detarith", "xa_init_program", stub, CDeta, "code-pointer arithmetic"],
         ["stk", "xa_init_program", stub, CStk, "code-pointer"],
         ["pushret", "xa_init_program", stub, CPret, "code-pointer pushed to stack"],
@@ -4834,6 +5114,50 @@ xav_fpre_decoder_unit_tests() ->
             "UNGUARDED"
         ],
         [
+            "avx2-vpsadbw-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 101, 246, 254, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmaddubsw-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 101, 4, 220, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmaddwd-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 101, 245, 221, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpshufb-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 226, 125, 0, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpermq-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 227, 253, 0, 193, 0, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vperm2i128-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 227, 125, 70, 193, 1, 195], nil),
+            "UNGUARDED"
+        ],
+        ["avx-vaddpd-unguarded", "xfn_u", user, xav_fp_u_bytes([197, 245, 88, 194, 195], nil), "UNGUARDED"],
+        ["avx-vzeroupper-unguarded", "xfn_u", user, xav_fp_u_bytes([197, 248, 119, 195], nil), "UNGUARDED"],
+        [
             "avx-vmovq-unguarded",
             "xfn_u",
             user,
@@ -4846,6 +5170,21 @@ xav_fpre_decoder_unit_tests() ->
             user,
             (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GFma) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195], nil)),
             "GUARDED"
+        ],
+        [
+            "hw-rt-adler32-avx2-ok",
+            "rt_adler32_hw",
+            rt,
+            xav_fp_u_bytes([196, 225, 101, 246, 254, 195], nil),
+            "GUARDED"
+        ],
+        ["hw-rt-adler32-fma-still-p0", "rt_adler32_hw", rt, FmaRet, "UNGUARDED"],
+        [
+            "hw-rt-adler32-avx512-reject",
+            "rt_adler32_hw",
+            rt,
+            VpmullqRet,
+            "unguarded AVX-512 EVEX instruction"
         ],
         ["highbyte", "rt_unit", rt, CHb1, "UNGUARDED"],
         ["highbyte2", "rt_unit", rt, CHb2, "UNGUARDED"]

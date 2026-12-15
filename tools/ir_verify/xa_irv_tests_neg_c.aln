@@ -1584,7 +1584,39 @@
              (= (r (vec f64 2)) (v.pack a b a))
              (ret r)))))))
 
-;; Expected rejection reasons for `xav-air-neg-soundness-cases` and `xav-air-neg-vpack-cases`.
+;; Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes.
+(def- xav-air-neg-clo-fpx-cases () -> list
+  (list
+    ;; `rt_alloc_clo` with `arity = -1` (variadic sentinel in `rt_call_clo`) on a 6-arg body MUST reject.
+    (cons "air-mir-neg-alloc-clo-arity-neg1"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_clo_n1_body" 0 32 t
+            (list (list 0 "xfn_clo_n1_body") (list 1 0 7) (list 23 0 6) (list 23 0 2)
+                  (list 23 0 1) (list 23 0 8) (list 23 0 9) (list 21)))
+          (list "xfn_clo_n1_main" 0 32 t
+            (list (list 0 "xfn_clo_n1_main") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                  (list 15 7 "xfn_clo_n1_body") (list 4 6 -1) (list 4 2 0) (list 4 1 7)
+                  (list 9 "rt_alloc_clo") (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Even on a 0-arg body, explicit negative `arity = -1` in `rsi` MUST reject.
+    (cons "air-mir-neg-alloc-clo-arity-neg1-zero"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_clo_n2_body" 0 32 t
+            (list (list 0 "xfn_clo_n2_body") (list 4 0 7) (list 21)))
+          (list "xfn_clo_n2_main" 0 32 t
+            (list (list 0 "xfn_clo_n2_main") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                  (list 15 7 "xfn_clo_n2_body") (list 4 6 -1) (list 4 2 0) (list 4 1 7)
+                  (list 9 "rt_alloc_clo") (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Unguarded FMA3 numeric MIR opcodes `110` (`vfmadd231pd`), `161` (`vfmadd231sd`), and `175` (`vfmadd213pd`) MUST reject.
+    (xav-amir-neg "air-mir-neg-fpx-vfmadd231pd-110" "xfn_fpx_n1" 0 t
+      (list 0 "xfn_fpx_n1") (list 110 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vfmadd231sd-161" "xfn_fpx_n2" 0 t
+      (list 0 "xfn_fpx_n2") (list 161 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vfmadd213pd-175" "xfn_fpx_n3" 0 t
+      (list 0 "xfn_fpx_n3") (list 175 0 1 2) (list 4 0 7) (list 21))))
+
+;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`.
 (def xav-air-neg-expected-soundness () -> xai-str-pair-list
   (list
     (cons "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
@@ -1607,7 +1639,12 @@
     (cons "air-neg-vpack-wide4-scalar-ops" "f/entry: v.pack requires two (vec f64 2) operands")
     (cons "air-neg-vpack-mixed-lanes" "f/entry: v.pack (vec f64 2) requires two f64 or two (vec f64 2) operands")
     (cons "air-neg-vpack-dst-mty-mismatch" "f/entry: v.pack needs one destination matching its (type T)")
-    (cons "air-neg-vpack-missing-lead-type" "f/entry: v.pack needs a leading (type (vec f64 2|4))")))
+    (cons "air-neg-vpack-missing-lead-type" "f/entry: v.pack needs a leading (type (vec f64 2|4))")
+    (cons "air-mir-neg-alloc-clo-arity-neg1" "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers")
+    (cons "air-mir-neg-alloc-clo-arity-neg1-zero" "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers")
+    (cons "air-mir-neg-fpx-vfmadd231pd-110" "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard")
+    (cons "air-mir-neg-fpx-vfmadd231sd-161" "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard")
+    (cons "air-mir-neg-fpx-vfmadd213pd-175" "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard")))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
@@ -1631,4 +1668,4 @@
       (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
       (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50)
       (xav-air-neg-group-51) (xav-air-neg-u64-cases) (xav-air-neg-soundness-cases)
-      (xav-air-neg-vpack-cases) (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases)) nil))
+      (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases) (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases)) nil))

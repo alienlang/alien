@@ -2074,6 +2074,8 @@ private func xavA64StepFrame(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ fnName
                 return (nil, sp, fr, fps, fpo, fnName + "@" + String(idx) + ": unaligned stack pointer sp (" + String(nsp) + ")")
             } else if nsp > (((fr != nil || fps != nil) ? fpo : 0)) {
                 return (nil, sp, fr, fps, fpo, fnName + "@" + String(idx) + ": stack pointer sp raised above frame base")
+            } else if !(xavA64OffOkP(nsp) != nil) {
+                return (nil, sp, fr, fps, fpo, fnName + "@" + String(idx) + ": stack pointer sp out of frame bounds")
             } else {
                 return (true, nsp, fr, fps, fpo, "")
             }
@@ -2081,8 +2083,8 @@ private func xavA64StepFrame(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ fnName
     } else if ((op == "sub-ext" || op == "add-ext") && xavI1(ins) == 31) {
         if (xavI2(ins) == 31 && (consts.index(forKey: xavI3(ins)) != nil)) {
             let mag = consts[xavI3(ins)]
-            let nsp = (op == "sub-ext" ? sp - mag : sp + mag)
-            if (mag > 0 && (nsp & 15) == 0 && nsp <= (((fr != nil || fps != nil) ? fpo : 0))) {
+            let nsp = ((mag > 0 && xavA64OffOkP(mag) != nil) ? xavA64OffAdd(sp, (op == "sub-ext" ? 0 - mag : mag)) : nil)
+            if (fixnump(nsp) != nil && (nsp & 15) == 0 && nsp <= (((fr != nil || fps != nil) ? fpo : 0))) {
                 return (true, nsp, fr, fps, fpo, "")
             } else {
                 return (nil, sp, fr, fps, fpo, fnName + "@" + String(idx) + ": unaligned or out-of-range sp ext adjustment")
@@ -2223,7 +2225,12 @@ private func xavA64StepPtrs(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ framed:
             let mag = ((op == "add-i12" || op == "sub-i12") ? xavI3(ins) * 4096 : xavI3(ins))
             let delta = ((op == "sub-i" || op == "sub-i12") ? 0 - mag : mag)
             if (rn == 28 || (tcIn.index(forKey: rn) != nil)) {
-                return (tc0.merging([rd: ((rn == 28 ? 0 : tcIn[rn])) + delta]) { _, new in new }, stk0, unk0, ctop0, ccand0, crec0)
+                let no = xavA64OffAdd((rn == 28 ? 0 : tcIn[rn]), delta)
+                if fixnump(no) != nil {
+                    return (tc0.merging([rd: no]) { _, new in new }, stk0, unk0, ctop0, ccand0, crec0)
+                } else {
+                    return (tc0, stk0, unk0 | rbit, ctop0, ccand0, crec0)
+                }
             } else if ((framed && rn == 29) || rn == 31 || (stkIn.index(forKey: rn) != nil)) {
                 let bo = ({
                     if rn == 29 {
@@ -2234,7 +2241,12 @@ private func xavA64StepPtrs(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ framed:
                         return stkIn[rn]
                     }
                 }())
-                return (tc0, stk0.merging([rd: bo + delta]) { _, new in new }, unk0, ctop0, ccand0, crec0)
+                let no = xavA64OffAdd(bo, delta)
+                if fixnump(no) != nil {
+                    return (tc0, stk0.merging([rd: no]) { _, new in new }, unk0, ctop0, ccand0, crec0)
+                } else {
+                    return (tc0, stk0, unk0 | rbit, ctop0, ccand0, crec0)
+                }
             } else if (op == "add-i" && delta == 32 && rn < 31 && !((st[27] & xavBit(rn)) == 0)) {
                 return (tc0, stk0, unk0 | rbit, ctop0, ccand0 | rbit, crec0)
             } else if (rn == 29 ||
@@ -2248,13 +2260,14 @@ private func xavA64StepPtrs(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ framed:
             let rn = xavI2(ins)
             let rm = xavI3(ins)
             let isSub = (op == "sub-r" || op == "sub-ext")
-            let hasC = ((consts.index(forKey: rm) != nil) && consts[rm] >= 0)
+            let hasC = ((consts.index(forKey: rm) != nil) && consts[rm] >= 0 && xavA64OffOkP(consts[rm]) != nil)
             let delta = (hasC != nil ? (isSub != nil ? 0 - consts[rm] : consts[rm]) : 0)
             let pm = xavA64AllPtrMask(st) | (((op == "add-ext" || op == "sub-ext") ? xavBit(31) : 0))
             let rmPtr = (rm < 31 && !((pm & xavBit(rm)) == 0))
             if (!(rmPtr != nil) && (rn == 28 || (tcIn.index(forKey: rn) != nil))) {
-                if hasC != nil {
-                    return (tc0.merging([rd: ((rn == 28 ? 0 : tcIn[rn])) + delta]) { _, new in new }, stk0, unk0, ctop0, ccand0, crec0)
+                let no = (hasC != nil ? xavA64OffAdd((rn == 28 ? 0 : tcIn[rn]), delta) : nil)
+                if fixnump(no) != nil {
+                    return (tc0.merging([rd: no]) { _, new in new }, stk0, unk0, ctop0, ccand0, crec0)
                 } else {
                     return (tc0, stk0, unk0 | rbit, ctop0, ccand0, crec0)
                 }
@@ -2262,17 +2275,18 @@ private func xavA64StepPtrs(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ framed:
                 ((framed && rn == 29) ||
                     ((op == "add-ext" || op == "sub-ext") && rn == 31) ||
                     (stkIn.index(forKey: rn) != nil))) {
-                if hasC != nil {
-                    let bo = ({
-                        if rn == 29 {
-                            return fpOff
-                        } else if rn == 31 {
-                            return spOff
-                        } else {
-                            return stkIn[rn]
-                        }
-                    }())
-                    return (tc0, stk0.merging([rd: bo + delta]) { _, new in new }, unk0, ctop0, ccand0, crec0)
+                let bo = ({
+                    if rn == 29 {
+                        return fpOff
+                    } else if rn == 31 {
+                        return spOff
+                    } else {
+                        return stkIn[rn]
+                    }
+                }())
+                let no = (hasC != nil ? xavA64OffAdd(bo, delta) : nil)
+                if fixnump(no) != nil {
+                    return (tc0, stk0.merging([rd: no]) { _, new in new }, unk0, ctop0, ccand0, crec0)
                 } else {
                     return (tc0, stk0, unk0 | rbit, ctop0, ccand0, crec0)
                 }
