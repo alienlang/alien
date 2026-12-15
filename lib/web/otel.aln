@@ -64,13 +64,23 @@
     (and (fx>= (lower-hex-val (byte hdr 0)) 0) (fx>= (lower-hex-val (byte hdr 1)) 0)
          (not (equal (sub hdr 0 2) "ff"))))
 
+  ;; True iff every byte in s[i..end) is a visible ASCII character (0x21..0x7E), rejecting CTLs, CR/LF, NUL, and spaces.
+  (def- tp-tail-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 33) (fx<= b 126))
+          (tp-tail-ok-p s (fx+ i 1) end)
+          nil))))
+
   ;; True iff the header length fits its version: exactly 55 bytes for version 00; for a future version (01..fe) per
-  ;; W3C Trace Context Level 1 section 4.3, at least 55 bytes with any extra fields introduced by '-' at byte 55.
+  ;; W3C Trace Context Level 1 section 4.3, either 55 bytes or >= 57 bytes with '-' at byte 55 followed by visible ASCII.
   (def- tp-length-ok-p ((hdr str) (ver str)) -> bool
     (let ((n (len hdr)))
       (if (equal ver "00")
         (fx= n 55)
-        (or (fx= n 55) (and (fx> n 55) (fx= (byte hdr 55) 45))))))
+        (or (fx= n 55)
+            (and (fx>= n 57) (fx= (byte hdr 55) 45) (tp-tail-ok-p hdr 56 n))))))
 
   ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>"), rejecting all-zero IDs, ff, uppercase, and
   ;; bad lengths. A future version (01..fe) is parsed by its version-00 prefix and keeps only the sampled flag bit.

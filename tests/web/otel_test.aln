@@ -208,6 +208,16 @@
       (chk "w4-tp-flags-upper-rejected" (not (tp-ok (cat "00" ids "0A"))))
       (chk "w4-tp-v01-zero-trace-rejected"
         (not (tp-ok "01-00000000000000000000000000000000-00f067aa0ba902b7-01-x")))
+      (chk "w4-tp-v01-trailing-dash-rejected"
+        (not (tp-ok (cat "01" ids "01-"))))
+      (chk "w4-tp-v01-crlf-tail-rejected"
+        (not (tp-ok (cat "01" ids "01-x\r\nEvil: 1"))))
+      (chk "w4-tp-v01-ctl-and-space-tail-rejected"
+        (and (not (tp-ok (cat "01" ids "01-x" (bytes-byte 0))))
+             (not (tp-ok (cat "01" ids "01-x y")))
+             (not (tp-ok (cat "01" ids "01-x" (bytes-byte 127))))
+             (not (tp-ok (cat "01" ids "01-x" (bytes-byte 128))))
+             (tp-ok (cat "01" ids "01-x"))))
       (chk "w4-tp-mw-future-version-propagated"
         (and (not (null out)) (fx= (len out) 55) (equal (sub out 0 36) (cat "00" (sub ids 0 34)))
              (equal (sub out 52 55) "-01"))))))
