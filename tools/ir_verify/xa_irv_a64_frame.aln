@@ -1527,12 +1527,33 @@
   (or (and (pairp a) (equal (xav-air-id (car a)) "i") (pairp (cdr a)) (equal (nth 1 a) 0))
       (let ((sn (xav-air-id a))) (and (stringp sn) (has acc sn)))))
 
-;; True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums.
-(def xav-a64-gc-lsel-fix-p (dst rhs (acc xai-str-set)) -> bool
+;; True when `l.select` arm `a` is guaranteed tag-000 assuming SSA var `gv` (if non-nil) is tag-000, unfolding nested
+;; `l.select` definitions in `defs` up to `fuel` levels.
+(def- xav-a64-gc-lsel-arm-fix-if-p (a gv (defs map) (acc xai-str-set) (fuel i64)) -> bool
+  (cond
+    ((xav-a64-gc-lsel-arm-fix-p a acc) t)
+    ((and (stringp gv) (equal (xav-air-id a) gv)) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((sn (xav-air-id a))
+            (d (if (stringp sn) (get-or defs sn nil) nil)))
+       (and (pairp d) (equal (xav-air-id (car d)) "l.select") (fx= (xav-list-len d) 4)
+            (xav-a64-gc-lsel-arm-fix-if-p (nth 2 d) gv defs acc (fx- fuel 1))
+            (xav-a64-gc-lsel-arm-fix-if-p (nth 3 d) gv defs acc (fx- fuel 1)))))))
+
+;; True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose result is proven tag-000 (both arms in
+;; `acc`, or `cond` tests `(V & 7) == 0` / `!= 0` and the guarded arm yields only `V` or fixnums while the other is in `acc`).
+(def xav-a64-gc-lsel-fix-p (dst rhs (acc xai-str-set) (defs map)) -> bool
   (and (pairp dst) (pairp (cdr dst)) (equal (xav-air-id (nth 1 dst)) "val")
        (pairp rhs) (equal (xav-air-id (car rhs)) "l.select") (fx= (xav-list-len rhs) 4)
-       (xav-a64-gc-lsel-arm-fix-p (nth 2 rhs) acc)
-       (xav-a64-gc-lsel-arm-fix-p (nth 3 rhs) acc)))
+       (let ((a1 (nth 2 rhs)) (a2 (nth 3 rhs)) (cn (xav-air-id (nth 1 rhs))))
+         (or (and (xav-a64-gc-lsel-arm-fix-p a1 acc) (xav-a64-gc-lsel-arm-fix-p a2 acc))
+             (and (stringp cn) (xav-a64-gc-lsel-arm-fix-p a2 acc)
+                  (let ((gv (xav-a64-gc-match-fix-guard defs cn "l.eq")))
+                    (and (stringp gv) (xav-a64-gc-lsel-arm-fix-if-p a1 gv defs acc 8))))
+             (and (stringp cn) (xav-a64-gc-lsel-arm-fix-p a1 acc)
+                  (let ((gv (xav-a64-gc-match-fix-guard defs cn "l.ne")))
+                    (and (stringp gv) (xav-a64-gc-lsel-arm-fix-if-p a2 gv defs acc 8))))))))
 
 ;; True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause.
 (def- xav-a64-gc-any-handler-p (blks) -> bool
@@ -1618,7 +1639,7 @@
               nil)))))))
 
 ;; Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`.
-(def- xav-a64-gc-blk-defs (insts (m map)) -> map
+(def xav-a64-gc-blk-defs (insts (m map)) -> map
   (if (or (not (pairp insts)) (null (cdr insts)))
     m
     (let* ((it (car insts))
@@ -1666,3 +1687,150 @@
       (if (and (stringp entry) (fx= (get-or pc entry 0) 0))
         (xav-a64-gc-entry-guards-loop bm pc entry (map) 16 acc)
         acc))))
+
+;; Extract integer `K` from an AIR `(i K)` immediate form, or nil.
+(def xav-a64-gc-air-imm (x) -> (? i64)
+  (if (and (pairp x) (equal (xav-air-id (car x)) "i") (pairp (cdr x)) (fixnump (nth 1 x))) (nth 1 x) nil))
+
+;; Collect function-wide `dnm -> rhs` map across all blocks in `blks` (SSA guarantees unique defs).
+(def xav-a64-gc-fn-defs (blks (m map)) -> map
+  (if (not (pairp blks))
+    m
+    (let ((b (car blks)))
+      (xav-a64-gc-fn-defs (cdr blks)
+        (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+          (xav-a64-gc-blk-defs (cdr (cdr (cdr b))) m)
+          m)))))
+
+;; True when AIR-L operand `a` is syntactically proven tag-000 under `acc` and block-local guard set `bg`.
+(def xav-a64-gc-arg-tag0-p (a (acc xai-str-set) (bg xai-str-set)) -> bool
+  (let ((k (xav-a64-gc-air-imm a)))
+    (cond
+      ((fixnump k) (fx= (fxand k 7) 0))
+      (t
+       (let ((sn (xav-air-id a)))
+         (and (stringp sn) (or (has acc sn) (has bg sn))))))))
+
+;; True when single-dst AIR-L instruction `(= dst rhs clauses...)` syntactically guarantees a tag-000 word (never
+;; trusting unverified `(facts fix)` clauses or unguarded `h.refine`).
+(def xav-a64-gc-inst-tag0-p (dst rhs clauses (cm i64) (acc xai-str-set) (defs map) (bg xai-str-set)) -> bool
+  (let* ((rop (if (pairp rhs) (xav-air-id (car rhs)) ""))
+         (args (if (pairp rhs) (cdr rhs) nil)))
+    (cond
+      ((not (fx= (fxand cm 1) 0)) t)
+      ((and (equal rop "call.rt") (pairp args) (pairp (car args))
+            (equal (xav-air-id (car (car args))) "sym"))
+       (let ((rn (xav-air-id (nth 1 (car args)))))
+         (and (stringp rn) (xav-a64-gc-rt-fix-ret-p rn))))
+      ((and (equal rop "h.const") (pairp args)) (fixnump (xav-a64-gc-air-imm (car args))))
+      ((and (equal rop "l.const") (pairp args))
+       (let ((k (xav-a64-gc-air-imm (car args)))) (and (fixnump k) (fx= (fxand k 7) 0))))
+      ((and (equal rop "l.fix.word") (pairp args))
+       (or (not (xav-air-clauses-has-attr-p clauses "tag0"))
+           (xav-a64-gc-arg-tag0-p (car args) acc bg)))
+      ((and (or (equal rop "h.refine") (equal rop "l.copy") (equal rop "h.copy")
+                (equal rop "l.val.bits") (equal rop "l.neg"))
+            (pairp args))
+       (xav-a64-gc-arg-tag0-p (car args) acc bg))
+      ((and (equal rop "l.select") (fx= (xav-list-len args) 3))
+       (let ((bacc (if (fx= (map-len bg) 0) acc (map-fold (lambda ((m xai-str-set) (k str) _v) -> xai-str-set (put m k t)) acc bg))))
+         (or (xav-a64-gc-lsel-fix-p dst rhs bacc defs)
+             (and (xav-a64-gc-arg-tag0-p (nth 1 args) acc bg)
+                  (xav-a64-gc-arg-tag0-p (nth 2 args) acc bg)))))
+      ((and (equal rop "l.shl") (fx= (xav-list-len args) 2))
+       (or (xav-a64-gc-arg-tag0-p (nth 0 args) acc bg)
+           (let ((k (xav-a64-gc-air-imm (nth 1 args)))) (and (fixnump k) (fx>= k 3) (fx< k 64)))))
+      ((and (or (equal rop "l.and") (equal rop "l.mul") (equal rop "l.mul.ovf")) (fx= (xav-list-len args) 2))
+       (or (xav-a64-gc-arg-tag0-p (nth 0 args) acc bg) (xav-a64-gc-arg-tag0-p (nth 1 args) acc bg)))
+      ((and (or (equal rop "l.add") (equal rop "l.sub") (equal rop "l.add.ovf") (equal rop "l.sub.ovf")
+                (equal rop "l.or") (equal rop "l.xor"))
+            (fx= (xav-list-len args) 2))
+       (and (xav-a64-gc-arg-tag0-p (nth 0 args) acc bg) (xav-a64-gc-arg-tag0-p (nth 1 args) acc bg)))
+      (t nil))))
+
+;; Extract outgoing `(bname (pbn gv . args))` entries from terminator `tm` of block `pbn`, tagging `br` edges with `(V & 7) == 0` guard vars.
+(def xav-a64-gc-guarded-term-edges ((pbn str) tm (defs map)) -> list
+  (if (not (pairp tm))
+    nil
+    (let ((op (xav-air-id (car tm))) (args (cdr tm)))
+      (cond
+        ((and (equal op "br") (fx= (xav-list-len args) 3))
+         (let* ((cn (xav-air-id (nth 0 args)))
+                (g0 (if (stringp cn) (xav-a64-gc-match-fix-guard defs cn "l.eq") nil))
+                (g1 (if (stringp cn) (xav-a64-gc-match-fix-guard defs cn "l.ne") nil)))
+           (bind (ok1 r1 _e1) (xav-air-parse-blk-ref (nth 1 args))
+             (bind (ok2 r2 _e2) (xav-air-parse-blk-ref (nth 2 args))
+               (append (if ok1 (list (cons (car r1) (cons pbn (cons g0 (cdr r1))))) nil)
+                       (if ok2 (list (cons (car r2) (cons pbn (cons g1 (cdr r2))))) nil))))))
+        (t
+         (xav-list-fold (lambda ((a list) r) -> list (cons (cons (car r) (cons pbn (cons nil (cdr r)))) a))
+           nil (xav-a64-gc-bparam-term-edges tm)))))))
+
+;; Set intersection of two string sets `a` and `b`.
+(def- xav-a64-gc-set-inter ((a xai-str-set) (b xai-str-set)) -> xai-str-set
+  (cond
+    ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+    (t (map-fold (lambda ((m xai-str-set) (k str) _v) -> xai-str-set (if (has b k) (put m k t) m)) (map) a))))
+
+;; Meet incoming `(pbn gv . args)` edges `es` over current block-guard map `gm`, returning `(values has-vis inter-set)`.
+(def- xav-a64-gc-meet-edges (es (gm map) (has-v bool) (acc xai-str-set)) -> (values bool xai-str-set)
+  (if (not (pairp es))
+    (values has-v acc)
+    (let* ((e (car es)) (pbn (car e)) (gv (car (cdr e))))
+      (if (not (has gm pbn))
+        (xav-a64-gc-meet-edges (cdr es) gm has-v acc)
+        (let* ((ps (get gm pbn))
+               (es1 (if (stringp gv) (put ps gv t) ps)))
+          (if (not has-v)
+            (xav-a64-gc-meet-edges (cdr es) gm t es1)
+            (xav-a64-gc-meet-edges (cdr es) gm t (xav-a64-gc-set-inter acc es1))))))))
+
+;; One forward dataflow meet pass computing per-block dominating tag-000 guard sets `gm` (`bname -> xai-str-set`).
+(def- xav-a64-gc-blk-guards-pass (blks (jmap map) (bad xai-str-set) (gm map) (chg bool)) -> (values map bool)
+  (if (not (pairp blks))
+    (values gm chg)
+    (let ((b (car blks)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+        (let ((bn (xav-air-id (nth 1 b))))
+          (if (or (not (stringp bn)) (has bad bn))
+            (xav-a64-gc-blk-guards-pass (cdr blks) jmap bad gm chg)
+            (bind (hv ns) (xav-a64-gc-meet-edges (get-or jmap bn nil) gm nil (map))
+              (if (not hv)
+                (xav-a64-gc-blk-guards-pass (cdr blks) jmap bad gm chg)
+                (let* ((had (has gm bn))
+                       (old (if had (get gm bn) (map)))
+                       (diff (or (not had) (not (fx= (map-len old) (map-len ns))))))
+                  (xav-a64-gc-blk-guards-pass (cdr blks) jmap bad (if diff (put gm bn ns) gm) (or chg diff)))))))
+        (xav-a64-gc-blk-guards-pass (cdr blks) jmap bad gm chg)))))
+
+;; Iterate forward dataflow meet to fixpoint, returning `bname -> xai-str-set` of tag-000 vars proven on every path from entry.
+(def- xav-a64-gc-blk-guards-loop (blks (jmap map) (bad xai-str-set) (gm map) (rem i64)) -> map
+  (if (fx<= rem 0)
+    (map)
+    (bind (gm1 chg) (xav-a64-gc-blk-guards-pass blks jmap bad gm nil)
+      (if (not chg) gm1 (xav-a64-gc-blk-guards-loop blks jmap bad gm1 (fx- rem 1))))))
+
+;; Compute per-block dominating tag-000 guard map `bname -> xai-str-set` over `blks` (entry and `bad` blocks pinned to `{}`).
+(def xav-a64-gc-blk-guards (blks (jmap map) (bad xai-str-set)) -> map
+  (let* ((gm0 (map-fold (lambda ((m map) (k str) _v) -> map (put m k (map))) (map) bad))
+         (nb (xav-list-len blks)))
+    (xav-a64-gc-blk-guards-loop blks jmap bad gm0 (fx+ (fx* nb 2) 8))))
+
+;; Seed optimistic candidate set of reachable non-entry non-handler `val`/`i64` block params with >= 1 incoming edge for GFP.
+(def xav-a64-gc-seed-bparams (blks (jmap map) (bad xai-str-set) (gm map) (acc xai-str-set)) -> xai-str-set
+  (if (not (pairp blks))
+    acc
+    (let ((b (car blks)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4) (pairp (nth 2 b)))
+        (let* ((bn (xav-air-id (nth 1 b)))
+               (ok (and (stringp bn) (not (has bad bn)) (has gm bn) (pairp (get-or jmap bn nil))))
+               (a1 (if ok
+                     (xav-list-fold
+                       (lambda ((m xai-str-set) p) -> xai-str-set
+                         (let ((nm (if (pairp p) (xav-air-id (car p)) nil))
+                               (ty (if (and (pairp p) (pairp (cdr p))) (xav-air-id (nth 1 p)) nil)))
+                           (if (and (stringp nm) (or (equal ty "val") (equal ty "i64"))) (put m nm t) m)))
+                       acc (nth 2 b))
+                     acc)))
+          (xav-a64-gc-seed-bparams (cdr blks) jmap bad gm a1))
+        (xav-a64-gc-seed-bparams (cdr blks) jmap bad gm acc)))))

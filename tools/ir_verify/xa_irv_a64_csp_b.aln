@@ -1474,9 +1474,70 @@
       (xav-a64-csp-call-tag0 eqv (cdr dsts) (fx+ i 1) cm
         (if hit (put m (xav-a64-csp-root eqv (car d) 16) 'tag0) m)))))
 
+;; Extract integer `K` from an AIR `(i K)` immediate form, or nil.
+(def- xav-a64-csp-air-imm (x)
+  (if (and (pairp x) (equal (xav-air-id (car x)) "i") (pairp (cdr x)) (fixnump (nth 1 x))) (nth 1 x) nil))
+
+;; Map every single-destination SSA variable name in `af` to its parsed instruction `pi` (SSA guarantees uniqueness).
+(def- xav-a64-csp-af-defs ((af vec)) -> map
+  (xav-list-fold
+    (lambda ((m map) b) -> map
+      (xav-list-fold
+        (lambda ((m2 map) (pi list)) -> map
+          (let ((ds (nth 0 pi)))
+            (if (and (pairp ds) (null (cdr ds)) (pairp (car ds))) (put m2 (car (car ds)) pi) m2)))
+        m (at b 3)))
+    (map) (at af 1)))
+
+;; If SSA condition `cn` in `defs` is `(want-op (l.and (l.val.bits X) (i 7)) (i 0))` (operands in either order, with or
+;; without `l.val.bits`), return `X`'s canonical `eqv` root, else nil.
+(def- xav-a64-csp-br-tag0-root ((defs map) (eqv map) (cn str) (want-op str)) -> (? str)
+  (let ((p1 (get-or defs cn nil)))
+    (if (not (and (pairp p1) (equal (nth 1 p1) want-op) (fx= (xav-list-len (nth 2 p1)) 2)))
+      nil
+      (let* ((a0 (nth 0 (nth 2 p1))) (a1 (nth 1 (nth 2 p1)))
+             (tv (cond ((and (symbolp a0) (equal (xav-a64-csp-air-imm a1) 0)) (str a0))
+                       ((and (symbolp a1) (equal (xav-a64-csp-air-imm a0) 0)) (str a1))
+                       (t nil)))
+             (p2 (if (stringp tv) (get-or defs tv nil) nil)))
+        (if (not (and (pairp p2) (equal (nth 1 p2) "l.and") (fx= (xav-list-len (nth 2 p2)) 2)))
+          nil
+          (let* ((b0 (nth 0 (nth 2 p2))) (b1 (nth 1 (nth 2 p2)))
+                 (bv (cond ((and (symbolp b0) (equal (xav-a64-csp-air-imm b1) 7)) (str b0))
+                           ((and (symbolp b1) (equal (xav-a64-csp-air-imm b0) 7)) (str b1))
+                           (t nil)))
+                 (p3 (if (stringp bv) (get-or defs bv nil) nil)))
+            (if (not (stringp bv))
+              nil
+              (let ((xv (if (and (pairp p3) (equal (nth 1 p3) "l.val.bits") (fx= (xav-list-len (nth 2 p3)) 1)
+                                 (symbolp (nth 0 (nth 2 p3))))
+                          (str (nth 0 (nth 2 p3))) bv)))
+                (xav-a64-csp-root eqv xv 16)))))))))
+
+;; Build incoming-edge map `target-bid -> list of (edge-tag0-root-or-nil . edge-arg-list)` over blocks `[u, nb)` of `af`.
+(def- xav-a64-csp-in-edges-tag0 ((af vec) (eqv map) (defs map) (u i64) (nb i64) (pm map)) -> map
+  (if (fx>= u nb)
+    pm
+    (let* ((es (at (at af 7) u))
+           (term (at (at (at af 10) u) 4))
+           (pm1
+             (if (and (pairp term) (equal (nth 1 term) "br") (fx= (xav-list-len es) 2)
+                      (pairp (nth 2 term)) (symbolp (nth 0 (nth 2 term))))
+               (let* ((cn (str (nth 0 (nth 2 term))))
+                      (e0 (nth 0 es)) (e1 (nth 1 es))
+                      (g0 (xav-a64-csp-br-tag0-root defs eqv cn "l.eq"))
+                      (g1 (xav-a64-csp-br-tag0-root defs eqv cn "l.ne"))
+                      (p0 (put pm (car e0) (cons (cons g0 (cdr e0)) (get-or pm (car e0) nil)))))
+                 (put p0 (car e1) (cons (cons g1 (cdr e1)) (get-or p0 (car e1) nil))))
+               (xav-list-fold
+                 (lambda ((m map) e) -> map (put m (car e) (cons (cons nil (cdr e)) (get-or m (car e) nil))))
+                 pm es))))
+      (xav-a64-csp-in-edges-tag0 af eqv defs (fx+ u 1) nb pm1))))
+
 ;; GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
-;; value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
-;; `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), or a declared fixnum (xav-a64-csp-fix-names).
+;; value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`), and the root of every tag-000 class
+;; (`l.fix.word (attr tag0 t)`, `l.shl >= 3`, `l.and mult-8`, GFP/runtime fixnum call results, entry dominator trap
+;; guards, and integer/phi propagation; never trusting unverified `(facts fix)` or unchecked `h.const` bindings).
 (def- xav-a64-csp-gc-names ((eqv map) af (air-fix map)) -> map
   (if (vecp af)
     (xav-a64-csp-tag0-prop af eqv
@@ -1499,10 +1560,11 @@
                     (t m2))))
               m (at b 3)))
           (map-fold (lambda ((m map) (nm str) x) -> map (put m (xav-a64-csp-root eqv nm 16) 'tag0))
-            (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m)) (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))
+            (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m))
+              (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))
             (at af 11))
           (at af 1)))
-      3)
+      8)
     (map)))
 
 ;; Token names a GC slot may hold: the identity-class root (xav-a64-csp-eqv) of every `val`-typed value (an
