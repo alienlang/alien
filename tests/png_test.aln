@@ -1220,14 +1220,20 @@
                    ((res/Err _) nil))))
     (and ok-rgb ok-rgba ok-rgba16 ok-oob ok-16 ok-16a)))
 
-;; Verifies png-decode-pixels-u8 handles non-direct scanlines exceeding the 64 MiB string cap via 32 KiB pages.
+;; Verifies >64 MiB u8-vec routing in png-decode-pixels-u8: direct 8-bit and non-interlaced pal8 decode directly
+;; to filter-type validation, while non-fast-path buffers (such as Gray8+tRNS) fail closed before string conversion.
 (def- test-png-decode-u8-over-64m () -> bool
   (let* ((w 8192)
          (h 8192)
          (raw-len (fx* h (fx+ 1 w)))
          (raw (u8-vec-set (u8-vec-make raw-len 0) 0 99))
-         (sp (pf/make-pngspec w h 8 3 0 3 8 'rgb (u8-vec-make 768 0) 256 nil (u8-vec-make 0 0) -1 -1 -1)))
-    (err-eq? (pf/png-decode-pixels-u8 sp raw raw-len) "png: invalid scanline filter type")))
+         (emp (u8-vec-make 0 0))
+         (sp-pal (pf/make-pngspec w h 8 3 0 3 8 'rgb (u8-vec-make 768 0) 256 nil emp -1 -1 -1))
+         (sp-g8 (pf/make-pngspec w h 8 0 0 1 8 'gray emp 0 nil emp -1 -1 -1))
+         (sp-trns (pf/make-pngspec w h 8 0 0 2 8 'gray-alpha emp 0 t emp 0 -1 -1)))
+    (and (err-eq? (pf/png-decode-pixels-u8 sp-pal raw raw-len) "png: invalid scanline filter type")
+         (err-eq? (pf/png-decode-pixels-u8 sp-g8 raw raw-len) "png: invalid scanline filter type")
+         (err-eq? (pf/png-decode-pixels-u8 sp-trns raw raw-len) "png: decoded scanline buffer exceeds 64 MiB"))))
 
 ;; Applies PNG forward filter ft (0..4) to unfiltered row cur[0..rb) given prev[0..rb) and bpp, pushing [ft | filtered] to sb.
 (def- push-filtered-row ((cur u8-vec) (prev u8-vec) (has-prev bool) (rb i64) (bpp i64) (ft i64)
@@ -1605,6 +1611,262 @@
          (check-enc-rt 96 72 1 2)
          (check-enc-rt 96 72 3 3))))
 
+;; Verifies hoisted tRNS and sub-byte row unpackers: RGB8 out-of-range key (300,0,0) vs pixel (44,1,0),
+;; asymmetric 16-bit big-endian Gray16/RGB16 tRNS keys, Adam7 RGB8+tRNS, and 4-bit palette pn > 16 and OOB tail.
+(def- test-trns-and-subbyte-unpackers () -> bool
+  (let* (;; RGB8+tRNS with out-of-range key (300, 0, 0): must NOT match pixel (44, 1, 0) whose LE RGB24 is 300.
+         (rgb8-k300 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 1 8 2 0))
+                         (mk-chunk "tRNS" (bytes-of (list 1 44 0 0 0 0) (strbuf-new 6)))
+                         (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 44 1 0 10 20 30) (strbuf-new 7))))
+                         (mk-chunk "IEND" "")))
+         (im-k300 (png/pngdecoded-image (ok-dec (png/png-decode rgb8-k300) "rgb8-k300")))
+         ;; Gray16+tRNS with asymmetric key 0x1234: pixel 0 = 0x1234 (alpha 0), pixel 1 = 0x3412 (alpha 65535).
+         (g16-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 1 16 0 0))
+                       (mk-chunk "tRNS" (bytes-of (list 18 52) (strbuf-new 2)))
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 18 52 52 18) (strbuf-new 5))))
+                       (mk-chunk "IEND" "")))
+         (im-g16 (png/pngdecoded-image (ok-dec (png/png-decode g16-png) "g16-trns")))
+         ;; RGB16+tRNS with asymmetric key (0x0102, 0x0304, 0x0506): pixel 0 matches, pixel 1 byte-swapped does not.
+         (r16-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 1 16 2 0))
+                       (mk-chunk "tRNS" (bytes-of (list 1 2 3 4 5 6) (strbuf-new 6)))
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 1 2 3 4 5 6 2 1 4 3 6 5) (strbuf-new 13))))
+                       (mk-chunk "IEND" "")))
+         (im-r16 (png/pngdecoded-image (ok-dec (png/png-decode r16-png) "r16-trns")))
+         ;; Adam7 3x3 RGB8+tRNS key (1, 2, 3): pass 0 (0,0)=(1,2,3); pass 3 (2,0)=(4,5,6); pass 4 (0,2)=(1,2,3),(2,2)=(7,8,9);
+         ;; pass 5 (1,0)=(4,5,6),(1,2)=(1,2,3); pass 6 (0,1)=(7,8,9),(1,1)=(1,2,3),(2,1)=(4,5,6).
+         (a7-raw (bytes-of (list 0 1 2 3
+                                 0 4 5 6
+                                 0 1 2 3 7 8 9
+                                 0 4 5 6 0 1 2 3
+                                 0 7 8 9 1 2 3 4 5 6) (strbuf-new 33)))
+         (a7-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 3 8 2 1))
+                      (mk-chunk "tRNS" (bytes-of (list 0 1 0 2 0 3) (strbuf-new 6)))
+                      (mk-chunk "IDAT" (z/zlib-compress a7-raw))
+                      (mk-chunk "IEND" "")))
+         (im-a7 (png/pngdecoded-image (ok-dec (png/png-decode a7-png) "a7-rgb8-trns")))
+         ;; 4-bit palette+tRNS with 20 PLTE entries (> 16) on odd width 3: pixel 0=0 (a=0), pixel 1=15 (a=200), pixel 2=1 (a=200).
+         (plte20 (mk-pal-rgb (strbuf-new 60) 0 20))
+         (trns20 (bytes-from-tvec (u8-vec-set (u8-vec-make 20 200) 0 0) 0 20))
+         (p4-big (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 1 4 3 0))
+                      (mk-chunk "PLTE" plte20) (mk-chunk "tRNS" trns20)
+                      (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 15 16) (strbuf-new 3))))
+                      (mk-chunk "IEND" "")))
+         (im-p4 (png/pngdecoded-image (ok-dec (png/png-decode p4-big) "p4-pn20")))
+         ;; 4-bit palette+tRNS with 3 PLTE entries and OOB index 3 on last pixel of odd width 3.
+         (p4-oob (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 1 4 3 0))
+                      (mk-chunk "PLTE" (sub plte20 0 9)) (mk-chunk "tRNS" (bytes-of (list 0 128 255) (strbuf-new 3)))
+                      (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 18 48) (strbuf-new 3))))
+                      (mk-chunk "IEND" ""))))
+    (and (fx= (img/image-sample-at im-k300 0 0 0) 44)
+         (fx= (img/image-sample-at im-k300 0 0 3) 255)
+         (fx= (img/image-sample-at im-g16 0 0 0) 4660)
+         (fx= (img/image-sample-at im-g16 0 0 1) 0)
+         (fx= (img/image-sample-at im-g16 1 0 0) 13330)
+         (fx= (img/image-sample-at im-g16 1 0 1) 65535)
+         (fx= (img/image-sample-at im-r16 0 0 0) 258)
+         (fx= (img/image-sample-at im-r16 0 0 3) 0)
+         (fx= (img/image-sample-at im-r16 1 0 0) 513)
+         (fx= (img/image-sample-at im-r16 1 0 3) 65535)
+         (fx= (img/image-sample-at im-a7 0 0 3) 0)
+         (fx= (img/image-sample-at im-a7 1 0 3) 255)
+         (fx= (img/image-sample-at im-a7 1 1 3) 0)
+         (fx= (img/image-sample-at im-a7 0 2 3) 0)
+         (fx= (img/image-sample-at im-a7 2 2 3) 255)
+         (fx= (img/image-sample-at im-p4 0 0 3) 0)
+         (fx= (img/image-sample-at im-p4 1 0 0) 105)
+         (fx= (img/image-sample-at im-p4 1 0 3) 200)
+         (fx= (img/image-sample-at im-p4 2 0 0) 7)
+         (err-eq? (png/png-decode p4-oob) "png: palette index out of range"))))
+
+;; Verifies exact 3-byte RGB palette stores (zero 4th-byte overwrite) at final pixel of width-3 2-bit and
+;; across Adam7 3x3 8-bit neighbors on both flat (unpack-plte-row) and paged (unpack-plte8-direct-row) paths.
+(def- test-plte-rgb-final-pixel () -> bool
+  (let* (;; 4-entry non-zero RGB palette for width-3 2-bit RGB (exact 9-byte output buffer; final pixel at offset 6).
+         (plte4-s (bytes-of (list 11 22 33 44 55 66 77 88 99 111 122 133) (strbuf-new 12)))
+         (plte4-v (u8-vec-copy-str (u8-vec-make 12 0) 0 plte4-s))
+         (raw2 (bytes-of (list 0 108) (strbuf-new 2)))
+         (p2-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 1 2 3 0))
+                      (mk-chunk "PLTE" plte4-s) (mk-chunk "IDAT" (z/zlib-compress raw2)) (mk-chunk "IEND" "")))
+         (im-p2 (png/pngdecoded-image (ok-dec (png/png-decode p2-png) "plte2-rgb-w3")))
+         (exp2 (u8-vec-copy-str (u8-vec-make 9 0) 0 (bytes-of (list 44 55 66 77 88 99 111 122 133) (strbuf-new 9))))
+         (sp2 (pf/make-pngspec 3 1 2 3 0 3 8 'rgb plte4-v 4 nil (u8-vec-make 0 0) -1 -1 -1))
+         (p2-pg (vec (u8-vec-copy-str (u8-vec-make 2 0) 0 raw2)))
+         (ok-p2-pg (match (pf/png-decode-pixels sp2 p2-pg)
+                     ((res/Ok sto)
+                      (and (fx= (u8-vec-len (vec-ref sto 0)) 9) (u8-vec-eq-range (vec-ref sto 0) 0 exp2 0 9)))
+                     ((res/Err _) nil)))
+         ;; 9-entry distinct non-zero RGB palette for Adam7 3x3 8-bit RGB (exact 27-byte output; neighbors tested!).
+         ;; Layout by (x,y): (0,0)=0, (1,0)=1, (2,0)=2, (0,1)=3, (1,1)=4, (2,1)=5, (0,2)=6, (1,2)=7, (2,2)=8.
+         ;; Pass 0: (0,0)=0; Pass 3: (2,0)=2; Pass 4: (0,2)=6,(2,2)=8 (final px @24);
+         ;; Pass 5: (1,0)=1 (left of (2,0)), (1,2)=7 (left of (2,2)); Pass 6: (0,1)=3,(1,1)=4,(2,1)=5 (left of (0,2)).
+         (plte9-s (bytes-of (list 11 12 13 21 22 23 31 32 33
+                                  41 42 43 51 52 53 61 62 63
+                                  71 72 73 81 82 83 91 92 93) (strbuf-new 27)))
+         (plte9-v (u8-vec-copy-str (u8-vec-make 27 0) 0 plte9-s))
+         (a7-raw (bytes-of (list 0 0 0 2 0 6 8 0 1 0 7 0 3 4 5) (strbuf-new 15)))
+         (a7-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 3 8 3 1))
+                      (mk-chunk "PLTE" plte9-s) (mk-chunk "IDAT" (z/zlib-compress a7-raw)) (mk-chunk "IEND" "")))
+         (im-a7 (png/pngdecoded-image (ok-dec (png/png-decode a7-png) "plte8-a7-3x3-rgb")))
+         (sp-a7 (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte9-v 9 nil (u8-vec-make 0 0) -1 -1 -1))
+         (a7-pg (vec (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw)))
+         (ok-a7-pg (match (pf/png-decode-pixels sp-a7 a7-pg)
+                     ((res/Ok sto)
+                      (and (fx= (u8-vec-len (vec-ref sto 0)) 27) (u8-vec-eq-range (vec-ref sto 0) 0 plte9-v 0 27)))
+                     ((res/Err _) nil)))
+         ;; Paged 8-bit palette OOB index (9 >= 9) must fail closed on unpack-plte8-direct-row.
+         (a7-oob-pg (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 14 9)))
+         ;; Paged 8-bit palette with has-trns = nil ignores a non-empty trns-alpha field (still writes exact 3-byte RGB).
+         (sp-a7-extra-ta (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte9-v 9 nil (u8-vec-make 9 128) -1 -1 -1))
+         (ok-a7-extra-ta (match (pf/png-decode-pixels sp-a7-extra-ta a7-pg)
+                           ((res/Ok sto)
+                            (and (fx= (u8-vec-len (vec-ref sto 0)) 27) (u8-vec-eq-range (vec-ref sto 0) 0 plte9-v 0 27)))
+                           ((res/Err _) nil))))
+    (and (fx= (u8-vec-len (img/image-bytes im-p2)) 9)
+         (u8-vec-eq-range (img/image-bytes im-p2) 0 exp2 0 9)
+         ok-p2-pg
+         (fx= (u8-vec-len (img/image-bytes im-a7)) 27)
+         (u8-vec-eq-range (img/image-bytes im-a7) 0 plte9-v 0 27)
+         ok-a7-pg
+         ok-a7-extra-ta
+         (err-eq? (pf/png-decode-pixels sp-a7 a7-oob-pg) "png: palette index out of range"))))
+
+;; Concatenates decoded strip chunks into one flat u8-vec for exact byte comparison on reduced-ceiling strip tests.
+(def- join-strips ((strips (vec u8-vec)) (i i64) (n i64) (off i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s (vec-ref strips i))
+           (sl (u8-vec-len s)))
+      (join-strips strips (fx+ i 1) n (fx+ off sl) (u8-vec-copy dst off s 0 sl)))))
+
+;; Builds 3x3 Adam7 filter-0 raw bytes for bpp-byte pixels with distinct byte (1 + px*bpp + k) per pixel/channel.
+(def- mk-a7-3x3-bpp ((bpp i64)) -> (pair str u8-vec)
+  (let* ((tot (fx* 9 bpp))
+         (exp (fill-a7-exp 0 tot (u8-vec-make tot 0)))
+         ((sb0 !strbuf) (strbuf-new (fx+ tot 6)))
+         ;; Pass 0: (0,0)=px0; Pass 3: (2,0)=px2; Pass 4: (0,2)=px6,(2,2)=px8;
+         ;; Pass 5: (1,0)=px1,(1,2)=px7; Pass 6: (0,1)=px3,(1,1)=px4,(2,1)=px5.
+         ((s1 !strbuf) (push-a7-px (strbuf-push-byte! sb0 0) 0 bpp))
+         ((s2 !strbuf) (push-a7-px (strbuf-push-byte! s1 0) 2 bpp))
+         ((s3 !strbuf) (push-a7-px (push-a7-px (strbuf-push-byte! s2 0) 6 bpp) 8 bpp))
+         ((s4 !strbuf) (push-a7-px (strbuf-push-byte! s3 0) 1 bpp))
+         ((s5 !strbuf) (push-a7-px (strbuf-push-byte! s4 0) 7 bpp))
+         ((s6 !strbuf) (push-a7-px (push-a7-px (push-a7-px (strbuf-push-byte! s5 0) 3 bpp) 4 bpp) 5 bpp)))
+    (cons (strbuf-to-str s6) exp)))
+
+;; Fills expected 3x3 direct raster bytes with distinct non-zero values 1..tot.
+(def- fill-a7-exp ((i i64) (n i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= i n) dst (fill-a7-exp (fx+ i 1) n (u8-vec-set dst i (fx+ (fxmod i 251) 1)))))
+
+;; Appends bpp bytes for pixel px matching fill-a7-exp onto sb.
+(def- push-a7-px ((sb !strbuf) (px i64) (bpp i64)) -> !strbuf
+  (push-a7-px-loop sb (fx* px bpp) 0 bpp))
+
+;; Inner byte loop for push-a7-px.
+(def- push-a7-px-loop ((sb !strbuf) (base i64) (k i64) (bpp i64)) -> !strbuf
+  (if (fx>= k bpp) sb (push-a7-px-loop (strbuf-push-byte! sb (fx+ (fxmod (fx+ base k) 251) 1)) base (fx+ k 1) bpp)))
+
+;; Verifies Adam7 direct scatter across bpp 1,2,3,4,6,8 (Gray8/Gray16/GA8/RGB8/RGBA8/RGB16/RGBA16) has exact bytes.
+(def- check-a7-direct-one ((ct i64) (bd i64) (bpp i64)) -> bool
+  (let* ((re (mk-a7-3x3-bpp bpp))
+         (p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 3 bd ct 1))
+                 (mk-chunk "IDAT" (z/zlib-compress (car re))) (mk-chunk "IEND" "")))
+         (im (png/pngdecoded-image (ok-dec (png/png-decode p) "a7-direct")))
+         (got (img/image-bytes im))
+         (exp (cdr re))
+         (tot (fx* 9 bpp)))
+    (and (fx= (u8-vec-len got) tot) (u8-vec-eq-range got 0 exp 0 tot))))
+
+;; Pins 6x1 4-bit palette Adam7 pass-5 multi-byte check-plte-row advance and valid boundary thresholds (0, 1, 256 MiB).
+(def- check-a7-pal4-6x1-bounds ((plte9-v u8-vec) (empty u8-vec)) -> bool
+  (let* ((sp6 (pf/make-pngspec 6 1 4 3 1 3 8 'rgb plte9-v 9 nil empty -1 -1 -1))
+         ;; Pass 0 (x=0)=0, Pass 1 (x=4)=4, Pass 3 (x=2)=2, Pass 5 (x=1,3,5) spans 2 bytes: 0x13, 0x50.
+         (raw6 (bytes-of (list 0 0 0 64 0 32 0 19 80) (strbuf-new 9)))
+         (pg6-ok (vec (u8-vec-copy-str (u8-vec-make 9 0) 0 raw6)))
+         ;; Byte 8 = 0x90 puts OOB nibble 9 (>= pn=9) in the second byte of pass 5.
+         (pg6-oob (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 9 0) 0 raw6) 8 144)))
+         (ok-0-1 (match (pf/png-decode-pixels-with sp6 pg6-ok 0 1)
+                   ((res/Ok sto)
+                    (let ((st (vec-ref sto 1)))
+                      (and (fx= (vec-ref sto 2) 1) (fx= (vec-len st) 1)
+                           (u8-vec-eq-range (vec-ref st 0) 0 plte9-v 0 18))))
+                   ((res/Err _) nil)))
+         (ok-0-cap (match (pf/png-decode-pixels-with sp6 pg6-ok 0 268435456)
+                     ((res/Ok sto)
+                      (let ((st (vec-ref sto 1)))
+                        (and (fx> (vec-ref sto 2) 0) (fx= (vec-len st) 1)
+                             (u8-vec-eq-range (vec-ref st 0) 0 plte9-v 0 18))))
+                     ((res/Err _) nil)))
+         (ok-cap-cap (match (pf/png-decode-pixels-with sp6 pg6-ok 268435456 268435456)
+                       ((res/Ok sto)
+                        (and (fx= (vec-ref sto 2) 0) (u8-vec-eq-range (vec-ref sto 0) 0 plte9-v 0 18)))
+                       ((res/Err _) nil))))
+    (and ok-0-1 ok-0-cap ok-cap-cap
+         (err-eq? (pf/png-decode-pixels-with sp6 pg6-oob 0 1) "png: palette index out of range"))))
+
+;; Verifies Adam7 8-bit/4-bit palette strip routing via png-decode-pixels-with (max-flat = tot - 1):
+;; pins row-valid? and check-pal8-u8/check-plte-row OOB rejection, pn=255 vs 256, pass-5/6, and threshold bounds.
+(def- test-a7-pal8-strip-oob () -> bool
+  (let* ((plte9-s (bytes-of (list 11 12 13 21 22 23 31 32 33
+                                  41 42 43 51 52 53 61 62 63
+                                  71 72 73 81 82 83 91 92 93) (strbuf-new 27)))
+         (plte9-v (u8-vec-copy-str (u8-vec-make 27 0) 0 plte9-s))
+         (empty (u8-vec-make 0 0))
+         (sp9 (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte9-v 9 nil empty -1 -1 -1))
+         (a7-raw (bytes-of (list 0 0 0 2 0 6 8 0 1 0 7 0 3 4 5) (strbuf-new 15)))
+         (a7-u8 (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw))
+         ;; Valid Adam7 8-bit palette strip decode (max-flat = 26 = tot - 1, chunk-target = 9 -> 3 strips, crows = 1).
+         (ok-valid9 (match (pf/png-decode-pixels-with sp9 (vec a7-u8) 26 9)
+                      ((res/Ok sto)
+                       (let ((st (vec-ref sto 1)))
+                         (and (fx= (vec-ref sto 2) 1) (fx= (vec-len st) 3)
+                              (u8-vec-eq-range (join-strips st 0 3 0 (u8-vec-make 27 0)) 0 plte9-v 0 27))))
+                      ((res/Err _) nil)))
+         ;; OOB index == pn (9) in pass 0 (i=0), pass 4 last pixel (i=1=pw-1), pass 5 row 1 (py=1), and pass 6 (streamed).
+         (oob-p0 (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 1 9)))
+         (oob-p4-last (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 6 9)))
+         (oob-p5-y1 (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 10 9)))
+         (oob-p6 (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 14 9)))
+         ;; Exact pn=255 vs pn=256 fast-path boundary in row-valid? with index 255 in pass 4 (i=0, byte 5).
+         (plte256-s (mk-pal-rgb (strbuf-new 768) 0 256))
+         (plte256-v (u8-vec-copy-str (u8-vec-make 768 0) 0 plte256-s))
+         (plte255-v (u8-vec-copy-str (u8-vec-make 765 0) 0 (sub plte256-s 0 765)))
+         (sp255 (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte255-v 255 nil empty -1 -1 -1))
+         (sp256 (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte256-v 256 nil empty -1 -1 -1))
+         (pg-255 (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 5 255)))
+         (ok-256 (match (pf/png-decode-pixels-with sp256 pg-255 26 9)
+                   ((res/Ok sto)
+                    (let ((s2 (vec-ref (vec-ref sto 1) 2)))
+                      (and (fx= (vec-ref sto 2) 1) (fx= (vec-len (vec-ref sto 1)) 3)
+                           (u8-vec-eq-range s2 0 plte256-v 765 3))))
+                   ((res/Err _) nil)))
+         ;; 4-bit palette Adam7 3x3 strip (13 bytes): pass 4 byte 5 = 0x68 (valid 6,8) vs 0x69 (OOB low nibble 9).
+         (sp4 (pf/make-pngspec 3 3 4 3 1 3 8 'rgb plte9-v 9 nil empty -1 -1 -1))
+         (raw4-ok (bytes-of (list 0 0 0 32 0 104 0 16 0 112 0 52 80) (strbuf-new 13)))
+         (pg4-ok (vec (u8-vec-copy-str (u8-vec-make 13 0) 0 raw4-ok)))
+         (pg4-oob (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 13 0) 0 raw4-ok) 5 105)))
+         (ok-4 (match (pf/png-decode-pixels-with sp4 pg4-ok 26 9)
+                 ((res/Ok sto)
+                  (let ((st (vec-ref sto 1)))
+                    (and (fx= (vec-ref sto 2) 1)
+                         (u8-vec-eq-range (join-strips st 0 3 0 (u8-vec-make 27 0)) 0 plte9-v 0 27))))
+                 ((res/Err _) nil)))
+         ;; Direct Adam7 scatter parity across all bpp in {1, 2, 3, 4, 6, 8}.
+         (ok-direct (and (check-a7-direct-one 0 8 1) (check-a7-direct-one 0 16 2) (check-a7-direct-one 4 8 2)
+                         (check-a7-direct-one 2 8 3) (check-a7-direct-one 6 8 4)
+                         (check-a7-direct-one 2 16 6) (check-a7-direct-one 6 16 8))))
+    (and ok-valid9 ok-256 ok-4 ok-direct
+         (check-a7-pal4-6x1-bounds plte9-v empty)
+         (err-eq? (pf/png-decode-pixels-with sp9 oob-p0 26 9) "png: palette index out of range")
+         (err-eq? (pf/png-decode-pixels-with sp9 oob-p4-last 26 9) "png: palette index out of range")
+         (err-eq? (pf/png-decode-pixels-with sp9 oob-p5-y1 26 9) "png: palette index out of range")
+         (err-eq? (pf/png-decode-pixels-with sp9 oob-p6 26 9) "png: palette index out of range")
+         (err-eq? (pf/png-decode-pixels-with sp255 pg-255 26 9) "png: palette index out of range")
+         (err-eq? (pf/png-decode-pixels-with sp4 pg4-oob 26 9) "png: palette index out of range")
+         (err-eq? (pf/png-decode-pixels-with sp9 (vec a7-u8) -1 9) "png: invalid strip threshold")
+         (err-eq? (pf/png-decode-pixels-with sp9 (vec a7-u8) 268435457 9) "png: invalid strip threshold")
+         (err-eq? (pf/png-decode-pixels-with sp9 (vec a7-u8) 26 0) "png: invalid strip threshold")
+         (err-eq? (pf/png-decode-pixels-with sp9 (vec a7-u8) 26 268435457) "png: invalid strip threshold"))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1632,4 +1894,7 @@
     ((not (test-direct16-all-filters-matrix)) "FAIL: test-direct16-all-filters-matrix")
     ((not (test-tiny-3chunk-and-malformed)) "FAIL: test-tiny-3chunk-and-malformed")
     ((not (test-m3b-pal8-and-enc-regressions)) "FAIL: test-m3b-pal8-and-enc-regressions")
+    ((not (test-trns-and-subbyte-unpackers)) "FAIL: test-trns-and-subbyte-unpackers")
+    ((not (test-plte-rgb-final-pixel)) "FAIL: test-plte-rgb-final-pixel")
+    ((not (test-a7-pal8-strip-oob)) "FAIL: test-a7-pal8-strip-oob")
     (t "ALL_TESTS_PASSED")))
