@@ -49,7 +49,8 @@
 (def- compile-catalog () -> (list any)
   (append (compile-catalog-v1) (append (compile-catalog-v2) (compile-catalog-apps))))
 
-;; Real-world application and library compiles (ids app_*): AlienDB, AlienDB Mobile, AlienWeb, crypto, ML retrieval,
+;; Real-world application and library compiles (ids app_*): AlienDB, AlienDB Mobile (native C-ABI core library and
+;; Wasm32 core profile), AlienWeb, crypto, ML retrieval,
 ;; the media codecs, the AlienPic universal touch app and its web DB and playground backend Wasm32 modules, and the
 ;; AlienNet OS networking stack benchmark (TCP, HPACK, QPACK, TLS 1.3), on x86-64, AArch64 and Wasm32, each compiled
 ;; once per --full run. (Tier "heavy1", for compiles
@@ -63,10 +64,13 @@
         (ta "examples/alienpic/mvc/touch_app.aln")
         (osn "bench/os_net/baselines/alien_os_net_bench_bin.aln")
         (st (list "--strict-types" "--lib-dir" "lib"))
+        (dbn (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" "lib"))
         (ld (list "--lib-dir" "lib"))
         (acr (list "--acr" "--strict-types" "--lib-dir" "lib")))
     (list (vec "app_aliendb_x64" "full1" dbb "-O2" "x86-64-linux" "elf" ld)
           (vec "app_aliendb_a64" "full1" dbb "-Os" "aarch64-linux" "elf" ld)
+          (vec "app_dbm_native_x64" "full1" "lib/db_mobile/profile_core_native.aln" "-O2" "x86-64-linux" "obj" dbn)
+          (vec "app_dbm_native_a64" "full1" "lib/db_mobile/profile_core_native.aln" "-Os" "aarch64-linux" "obj" dbn)
           (vec "app_dbm_wasm32" "full1" "lib/db_mobile/profile_core.aln" "-O1" "wasm32" "obj"
                (list "--strict-types" "--strict-c-abi" "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact"
                      "--wasm-min-pages" "16" "--lib-dir" "lib"))
@@ -136,7 +140,8 @@
         "app_aliendb_x64" "app_aliendb_a64" "app_dbm_wasm32" "app_db_offline_wasm32" "app_web_starter_x64"
         "app_web_starter_a64" "app_crypto_x64" "app_crypto_a64" "app_ml_retrieval_x64" "app_ml_retrieval_a64"
         "app_ml_retrieval_wasm32" "app_media_full_x64" "app_media_full_a64" "app_alienpic_touch_x64"
-        "app_alienpic_touch_a64" "app_alienpic_db_wasm32" "app_alienpic_backend_wasm32" "app_os_net_x64" "app_os_net_a64"))
+        "app_alienpic_touch_a64" "app_alienpic_db_wasm32" "app_alienpic_backend_wasm32" "app_os_net_x64" "app_os_net_a64"
+        "app_dbm_native_x64" "app_dbm_native_a64"))
 
 ;; Wasm32 outputs whose gzip -9 size is budgeted as size.<id>.gz9.
 (def- gz-outputs () -> (list str)
@@ -150,7 +155,7 @@
   (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64" "app_aliendb_x64" "app_web_starter_x64" "app_crypto_x64"
         "app_ml_retrieval_x64" "app_aliendb_a64" "app_web_starter_a64" "app_crypto_a64" "app_ml_retrieval_a64"
         "app_media_full_x64" "app_media_full_a64" "media_os_a64" "app_alienpic_touch_x64" "app_alienpic_touch_a64"
-        "app_os_net_x64" "app_os_net_a64"))
+        "app_os_net_x64" "app_os_net_a64" "app_dbm_native_x64" "app_dbm_native_a64"))
 
 ;; x86-64 ELF outputs disassembled with objdump for the zero-(bad)-instruction invariant.
 (def- disasm-outputs () -> (list str)
