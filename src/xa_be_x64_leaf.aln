@@ -2517,7 +2517,8 @@
          ((or (eq tag 'imm-sym) (eq tag 'imm-data))
           (let* ((nm (xa-air-v-op-arg1 o))
                  (s (if (stringp nm) nm (str nm))))
-            (if (or (xa-be-x64-fpx-private-label-p s) (and p (xa-sb-get-val s p)))
+            (if (or (xa-be-x64-fpx-private-label-p s)
+                    (and p (or (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))))
               t
               (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'blk-ref)
@@ -2526,12 +2527,22 @@
               (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem) p)
               (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'sw-arm)
-          (let* ((br (xa-air-v-op-arg2 o))
-                 (a2 (if (and (pairp br) (eq (car br) 'blk-ref)) (xa-air-v-op-arg2 br) nil)))
-            (if (pairp a2)
-              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem) p)
-              (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
+          (let ((br (xa-air-v-op-arg2 o)))
+            (cond
+              ((and (pairp br) (eq (car br) 'blk-ref))
+               (let ((a2 (xa-air-v-op-arg2 br)))
+                 (if (pairp a2)
+                   (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem) p)
+                   (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
+              ((pairp br) (xa-be-x64-fpx-args-priv-p (cons br (cdr args)) rem p))
+              (t (xa-be-x64-fpx-args-priv-p (cdr args) rem p)))))
          (t (xa-be-x64-fpx-args-priv-p (cdr args) rem p)))))))
+
+;; True when `call.rt` or `tailcall.rt` carries a non-`imm-sym` callee (`imm-str`, bare string, or symbol) naming a private `rt_*` or `p` key.
+(def- xa-be-x64-fpx-rt-callee-priv-p (op args p) -> bool
+  (and (or (equal op "call.rt") (equal op "tailcall.rt"))
+       (let ((cn (xa-air-v-callee-name args)))
+         (and (stringp cn) (or (xa-be-x64-fpx-private-label-p cn) (and p (xa-sb-get-val cn p)))))))
 
 ;; True when `op` can trigger FP feature legalization or cached-flag folding.
 (def- xa-be-x64-fpx-op-interesting-p (op0)
@@ -2547,28 +2558,40 @@
                         (and (fx= c2 99) (equal op "l.cpu.has"))
                         (and (fx= c2 115) (equal op "l.sym.addr")))))))))
 
-;; One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+;; One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, `p` key, or list fixture exists.
 (def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64) p) -> bool
   (cond
     ((fx< i ni)
      (let* ((in (vec-ref is i))
-            (op (xa-air-inst-op in)))
-       (if (or (xa-be-x64-fpx-op-interesting-p op) (xa-be-x64-fpx-args-priv-p (xa-air-inst-args in) nil p))
+            (op (xa-air-inst-op in))
+            (as (xa-air-inst-args in)))
+       (if (or (xa-be-x64-fpx-op-interesting-p op)
+               (and (pairp as)
+                    (let ((a0 (car as))) (or (not (pairp a0)) (eq (car a0) 'imm-str)))
+                    (xa-be-x64-fpx-rt-callee-priv-p op as p))
+               (xa-be-x64-fpx-args-priv-p as nil p))
          t
          (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni p))))
     ((fx>= b nb) nil)
     (t
      (let* ((blk (vec-ref bs b))
             (tm (xa-air-blk-term blk)))
-       (if (and (not (null tm)) (xa-be-x64-fpx-args-priv-p (xa-air-term-args tm) nil p))
+       (if (and (not (null tm))
+                (let ((tas (xa-air-term-args tm)))
+                  (or (and (pairp tas)
+                           (let ((a0 (car tas))) (or (not (pairp a0)) (eq (car a0) 'imm-str)))
+                           (xa-be-x64-fpx-rt-callee-priv-p (xa-air-term-op tm) tas p))
+                      (xa-be-x64-fpx-args-priv-p tas nil p))))
          t
          (let ((nis (xa-air-blk-insts blk)))
-           (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis) p)))))))
+           (if (vecp nis)
+             (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis) p)
+             t)))))))
 
 ;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 (def xa-be-x64-legalize-fpx (orig p runtime)
   (let ((bs0 (xa-air-fn-blocks orig)))
-    (if (and (null runtime) (not (xa-be-x64-fpx-user-needs-p bs0 0 (xa-air-v-nblks bs0) nil 0 0 p)))
+    (if (and (null runtime) (vecp bs0) (not (xa-be-x64-fpx-user-needs-p bs0 0 (vec-len bs0) nil 0 0 p)))
       orig
       (let* ((fn (xa-be-x64-fpx-fold orig))
              (bs (xa-air-fn-blocks fn))
