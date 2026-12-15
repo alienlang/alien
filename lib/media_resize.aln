@@ -266,7 +266,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Bilinear horizontal pass for one source row into i32-vec hbuf[hoff..] (ch channels).
-  (def- h-bilin-ch! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hoff i64)
+  (def- h-bilin-ch! ((src &u8-vec) (srow i64) (hbuf !i32-vec) (hoff i64)
                      (x0 i64) (x1 i64) (w0 i64) (w1 i64) (c i64) (ch i64)) -> !i32-vec
     (if (fx>= c ch)
       hbuf
@@ -276,7 +276,7 @@
         (h-bilin-ch! src srow h1 hoff x0 x1 w0 w1 (fx+ c 1) ch))))
 
   ;; Bilinear horizontal pass across all x in 0..dst-w-1 for one source row.
-  (def- h-bilin-row! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
+  (def- h-bilin-row! ((src &u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
                       (x-idx i64-vec) (x-w i64-vec) (x i64) (dst-w i64) (ch i64)) -> !i32-vec
     (if (fx>= x dst-w)
       hbuf
@@ -289,7 +289,7 @@
         (h-bilin-row! src srow h1 hrow x-idx x-w (fx+ x 1) dst-w ch))))
 
   ;; Accumulates weighted source samples across area taps k..ke-1 for one channel c.
-  (def- area-h-sum ((src u8-vec) (srow i64) (x-idx i64-vec) (x-w i64-vec)
+  (def- area-h-sum ((src &u8-vec) (srow i64) (x-idx i64-vec) (x-w i64-vec)
                     (k i64) (ke i64) (c i64) (ch i64) (acc i64)) -> i64
     (if (fx>= k ke)
       acc
@@ -299,7 +299,7 @@
                     (fx+ acc (fx* wt (u8-vec-ref src (fx+ srow (fx+ (fx* ix ch) c)))))))))
 
   ;; Area horizontal pass for one output pixel x across ch channels.
-  (def- h-area-ch! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hoff i64)
+  (def- h-area-ch! ((src &u8-vec) (srow i64) (hbuf !i32-vec) (hoff i64)
                     (x-idx i64-vec) (x-w i64-vec) (ks i64) (ke i64) (src-w i64)
                     (c i64) (ch i64)) -> !i32-vec
     (if (fx>= c ch)
@@ -309,7 +309,7 @@
         (h-area-ch! src srow h1 hoff x-idx x-w ks ke src-w (fx+ c 1) ch))))
 
   ;; Area horizontal pass across all x in 0..dst-w-1 for one source row.
-  (def- h-area-row! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
+  (def- h-area-row! ((src &u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
                      (x-off i64-vec) (x-idx i64-vec) (x-w i64-vec)
                      (x i64) (dst-w i64) (src-w i64) (ch i64)) -> !i32-vec
     (if (fx>= x dst-w)
@@ -321,7 +321,7 @@
         (h-area-row! src srow h1 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w ch))))
 
   ;; Specialized 4-channel (RGBA/BGRA) bilinear horizontal pass via 2x u8-vec-u32-at loads (no inner channel loop).
-  (def- h-bilin-row4! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
+  (def- h-bilin-row4! ((src &u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
                        (x-idx i64-vec) (x-w i64-vec) (x i64) (dst-w i64)) -> !i32-vec
     (if (fx>= x dst-w)
       hbuf
@@ -340,7 +340,7 @@
         (h-bilin-row4! src srow h3 hrow x-idx x-w (fx+ x 1) dst-w))))
 
   ;; Accumulates weighted 4-channel source samples across area taps k..ke-1 in a single walk via u8-vec-u32-at.
-  (def- area-h-sum4 ((src u8-vec) (srow i64) (x-idx i64-vec) (x-w i64-vec)
+  (def- area-h-sum4 ((src &u8-vec) (srow i64) (x-idx i64-vec) (x-w i64-vec)
                      (k i64) (ke i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (values i64 i64 i64 i64)
     (if (fx>= k ke)
       (values a0 a1 a2 a3)
@@ -354,7 +354,7 @@
                      (fx+ a3 (fx* wt (fxshr px 24)))))))
 
   ;; Specialized 4-channel (RGBA/BGRA) area horizontal pass (1 tap walk per pixel instead of 4).
-  (def- h-area-row4! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
+  (def- h-area-row4! ((src &u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
                       (x-off i64-vec) (x-idx i64-vec) (x-w i64-vec)
                       (x i64) (dst-w i64) (src-w i64)) -> !i32-vec
     (if (fx>= x dst-w)
@@ -387,7 +387,7 @@
            (i64-vec-set p3 4 src-w))))))
 
   ;; Runs R4 u8-vec-resample-h across band source rows r = 0..nrows-1 reusing hparams read-only.
-  (def- h-pass-r4! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+  (def- h-pass-r4! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
                      (hparams i64-vec) (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
     (if (fx>= r nrows)
       hbuf
@@ -399,7 +399,7 @@
         (h-pass-r4! plan src src-off src-stride hparams h1 (fx+ r 1) nrows))))
 
   ;; Scalar fallback horizontal pass when any output pixel exceeds 65,536 taps.
-  (def- h-pass-rows-scalar! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+  (def- h-pass-rows-scalar! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
                              (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
     (if (fx>= r nrows)
       hbuf
@@ -422,14 +422,14 @@
         (h-pass-rows-scalar! plan src src-off src-stride h1 (fx+ r 1) nrows))))
 
   ;; Runs horizontal pass over band source rows r = 0..nrows-1 via R4 u8-vec-resample-h (or scalar if >65536 taps).
-  (def- h-pass-rows! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+  (def- h-pass-rows! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
                       (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
     (if (fx<= (axis-taps (resizeplan-mode plan) (resizeplan-src-w plan) (resizeplan-dst-w plan)) 65536)
       (h-pass-r4! plan src src-off src-stride (make-h-params plan) hbuf r nrows)
       (h-pass-rows-scalar! plan src src-off src-stride hbuf r nrows)))
 
   ;; Bilinear vertical pass across all elements i in 0..row-elems-1 (4-element u8-vec-set-u32 fast path + tail).
-  (def- v-bilin-row! ((hbuf i32-vec) (hr0 i64) (hr1 i64) (w0 i64) (w1 i64)
+  (def- v-bilin-row! ((hbuf &i32-vec) (hr0 i64) (hr1 i64) (w0 i64) (w1 i64)
                       (dst !u8-vec) (drow i64) (i i64) (row-elems i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ i 4) row-elems)
@@ -450,7 +450,7 @@
       (t dst)))
 
   ;; Accumulates weighted Q8 horizontal samples across vertical area taps k..ke-1 for 4 consecutive columns i..i+3.
-  (def- area-v-sum4 ((hbuf i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
+  (def- area-v-sum4 ((hbuf &i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
                      (k i64) (ke i64) (i i64)
                      (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (values i64 i64 i64 i64)
     (if (fx>= k ke)
@@ -465,7 +465,7 @@
                      (fx+ a3 (fx* wt (i32-vec-ref hbuf (fx+ hb 3))))))))
 
   ;; Accumulates weighted Q8 horizontal samples across vertical area taps k..ke-1 for column i.
-  (def- area-v-sum ((hbuf i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
+  (def- area-v-sum ((hbuf &i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
                     (k i64) (ke i64) (i i64) (acc i64)) -> i64
     (if (fx>= k ke)
       acc
@@ -475,7 +475,7 @@
                     (fx+ acc (fx* wt (i32-vec-ref hbuf (fx+ (fx* iy row-elems) i))))))))
 
   ;; Area vertical pass across all elements i in 0..row-elems-1 (4-column u8-vec-set-u32 fast path + tail).
-  (def- v-area-row! ((hbuf i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
+  (def- v-area-row! ((hbuf &i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
                      (ks i64) (ke i64) (src-h i64)
                      (dst !u8-vec) (drow i64) (i i64)) -> !u8-vec
     (cond
@@ -514,7 +514,7 @@
            (i64-vec-set p7 8 (fx* 256 src-h)))))))
 
   ;; Scalar fallback vertical pass when any output row exceeds 65,536 taps.
-  (def- v-pass-rows-scalar! ((plan ResizePlan) (hbuf i32-vec) (sy0 i64)
+  (def- v-pass-rows-scalar! ((plan ResizePlan) (hbuf &i32-vec) (sy0 i64)
                              (y0 i64) (y i64) (y1 i64)
                              (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (if (fx>= y y1)
@@ -538,7 +538,7 @@
         (v-pass-rows-scalar! plan hbuf sy0 y0 (fx+ y 1) y1 d1 dst-off dst-stride))))
 
   ;; Runs vertical pass over output rows [y0, y1) via R4 u8-vec-resample-v16 (or scalar if >65536 taps).
-  (def- v-pass-rows! ((plan ResizePlan) (hbuf i32-vec) (sy0 i64)
+  (def- v-pass-rows! ((plan ResizePlan) (hbuf &i32-vec) (sy0 i64)
                       (y0 i64) (y i64) (y1 i64)
                       (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (if (fx<= (axis-taps (resizeplan-mode plan) (resizeplan-src-h plan) (resizeplan-dst-h plan)) 65536)
@@ -566,7 +566,7 @@
                              (fx+ (fxand (fxshr p2# 8) 16711935) (fxand (fxshr p3# 8) 16711935)))))))
 
   ;; Exact 4x4 Area downscale row kernel for ch=4 using SWAR (zero hbuf, zero div).
-  (def- box4x4-row! ((src u8-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+  (def- box4x4-row! ((src &u8-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
                      (dst !u8-vec) (drow i64) (x i64) (dst-w i64)) -> !u8-vec
     (if (fx>= x dst-w)
       dst
@@ -581,7 +581,7 @@
                   (box4x4-row! src o0 o1 o2 o3 d1 drow (fx+ x 1) dst-w)))))))))
 
   ;; Exact 4x4 Area downscale across output rows [y, y1) for ch=4.
-  (def- box4x4-rows! ((src u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+  (def- box4x4-rows! ((src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
                       (dst !u8-vec) (dst-off i64) (dst-stride i64)
                       (y0 i64) (y i64) (y1 i64) (dst-w i64)) -> !u8-vec
     (if (fx>= y y1)
@@ -613,7 +613,7 @@
                (fx+ r1# (fx* 3 r2#)) (fx+ g1# (fx* 3 g2#)))))
 
   ;; Exact 3:2 Bilinear 2-row fused SWAR kernel (reads 3 source rows, writes 2 output rows).
-  (def- bilin32-row-pair! ((src u8-vec) (o0 i64) (o1 i64) (o2 i64)
+  (def- bilin32-row-pair! ((src &u8-vec) (o0 i64) (o1 i64) (o2 i64)
                            (dst !u8-vec) (d0 i64) (d1 i64) (j i64) (pairs i64)) -> !u8-vec
     (if (fx>= j pairs)
       dst
@@ -633,7 +633,7 @@
                 (bilin32-row-pair! src o0 o1 o2 b3 d0 d1 (fx+ j 1) pairs))))))))
 
   ;; Exact 3:2 Bilinear 1-row SWAR kernel for an odd boundary row (w0*row0 + w1*row1, w0/w1 in {1,3}).
-  (def- bilin32-row-one! ((src u8-vec) (o0 i64) (o1 i64) (w0 i64) (w1 i64)
+  (def- bilin32-row-one! ((src &u8-vec) (o0 i64) (o1 i64) (w0 i64) (w1 i64)
                           (dst !u8-vec) (d0 i64) (j i64) (pairs i64)) -> !u8-vec
     (if (fx>= j pairs)
       dst
@@ -648,7 +648,7 @@
               (bilin32-row-one! src o0 o1 w0 w1 b1 d0 (fx+ j 1) pairs)))))))
 
   ;; Exact 3:2 Bilinear downscale across output rows [y, y1) for ch=4 (handles any even/odd band).
-  (def- bilin32-rows! ((src u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+  (def- bilin32-rows! ((src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
                        (dst !u8-vec) (dst-off i64) (dst-stride i64)
                        (y0 i64) (y i64) (y1 i64) (pairs i64)) -> !u8-vec
     (cond
@@ -706,7 +706,7 @@
                (area32-h-swar (fx+ r1# (fxshl r2# 1))) (area32-h-swar (fx+ g1# (fxshl g2# 1))))))
 
   ;; Exact 3:2 Area 2-row fused SWAR kernel (reads 3 source rows, writes 2 output rows, zero hbuf, zero div).
-  (def- area32-row-pair! ((src u8-vec) (o0 i64) (o1 i64) (o2 i64)
+  (def- area32-row-pair! ((src &u8-vec) (o0 i64) (o1 i64) (o2 i64)
                           (dst !u8-vec) (d0 i64) (d1 i64) (j i64) (pairs i64)) -> !u8-vec
     (if (fx>= j pairs)
       dst
@@ -726,7 +726,7 @@
                 (area32-row-pair! src o0 o1 o2 b3 d0 d1 (fx+ j 1) pairs))))))))
 
   ;; Exact 3:2 Area 1-row SWAR kernel for an odd boundary row (2*h-main + h-other).
-  (def- area32-row-one! ((src u8-vec) (om i64) (oo i64)
+  (def- area32-row-one! ((src &u8-vec) (om i64) (oo i64)
                          (dst !u8-vec) (d0 i64) (j i64) (pairs i64)) -> !u8-vec
     (if (fx>= j pairs)
       dst
@@ -741,7 +741,7 @@
               (area32-row-one! src om oo b1 d0 (fx+ j 1) pairs)))))))
 
   ;; Exact 3:2 Area downscale across output rows [y, y1) for ch=4 (handles any even/odd band).
-  (def- area32-rows! ((src u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+  (def- area32-rows! ((src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
                       (dst !u8-vec) (dst-off i64) (dst-stride i64)
                       (y0 i64) (y i64) (y1 i64) (pairs i64)) -> !u8-vec
     (cond
@@ -763,9 +763,53 @@
               ((d1 !u8-vec) (area32-row-one! src om oo dst d0 0 pairs)))
          (area32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 1) y1 pairs)))))
 
+  ;; Bounds reusable horizontal scratch for a step-row strip, including both boundary taps.
+  (def- stream-src-rows ((plan ResizePlan) (step i64) (nrows i64)) -> i64
+    (let* ((sh (resizeplan-src-h plan))
+           (dh (resizeplan-dst-h plan))
+           (bound (fx+ (fx/ (fx+ (fx* step sh) (fx- dh 1)) dh) 2)))
+      (if (fx< bound nrows) bound nrows)))
+
+  ;; Reuses affine Q8 scratch across cache-sized strips; borrowed vertical reads never freeze it.
+  (def- resize-stream-rows! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+                             (hparams i64-vec) (hbuf !i32-vec) (step i64)
+                             (y0 i64) (y i64) (y1 i64)
+                             (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
+    (if (fx>= y y1)
+      dst
+      (let* ((ye (let ((e (fx+ y step))) (if (fx< e y1) e y1)))
+             (mode (resizeplan-mode plan))
+             (sh (resizeplan-src-h plan))
+             (dh (resizeplan-dst-h plan))
+             (ss (resize-band-sy0 mode sh dh y))
+             (se (resize-band-sy1 mode sh dh ye))
+             (so (mg/plane-row-offset src-off src-stride (fx- ss sy0)))
+             (doff (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+             ((h1 !i32-vec) (h-pass-r4! plan src so src-stride hparams hbuf 0 (fx- se ss)))
+             ((d1 !u8-vec) (v-pass-rows! plan h1 ss y y ye dst doff dst-stride)))
+        (resize-stream-rows! plan src src-off src-stride sy0 hparams h1 step
+                            y0 ye y1 d1 dst-off dst-stride))))
+
+  ;; Runs generic separable resize with one reusable strip for large bands, retaining extreme-tap fallback.
+  (def- resize-separable! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
+                           (sy0 i64) (sy1 i64) (y0 i64) (y1 i64)
+                           (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
+    (let* ((nrows (fx- sy1 sy0))
+           (row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
+           (mode (resizeplan-mode plan))
+           (bytes (fx* 4 (fx* nrows row-elems))))
+      (if (and (fx> bytes 1048576) (fx> (fx- y1 y0) 24)
+               (fx<= (axis-taps mode (resizeplan-src-w plan) (resizeplan-dst-w plan)) 65536))
+        (let* ((capacity (stream-src-rows plan 24 nrows))
+               ((scratch !i32-vec) (i32-vec-make (fx* capacity row-elems) 0)))
+          (resize-stream-rows! plan src src-off src-stride sy0 (make-h-params plan) scratch 24
+                              y0 y0 y1 dst dst-off dst-stride))
+        (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
+          (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))))
+
   ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded,
   ;; including full vertical tap-span coverage verification so mismatched bands never trap).
-  (def resize-band-into! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+  (def resize-band-into! ((plan ResizePlan) (src &u8-vec) (src-off i64) (src-stride i64)
                           (sy0 i64) (sy1 i64) (y0 i64) (y1 i64)
                           (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (let* ((nrows (fx- sy1 sy0))
@@ -793,17 +837,14 @@
              ((and (fx= ch 4) (fx= (fxshl src-w 1) (fx* 3 dst-w)) (fx= (fxshl src-h 1) (fx* 3 dst-h))
                    (fx= (fxand src-w 1) 0) (fx= (fxand src-h 1) 0))
               (area32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1)))
-             (t
-              (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
-                (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))))
+             (t (resize-separable! plan src src-off src-stride sy0 sy1 y0 y1 dst dst-off dst-stride))))
           ((ResizeBilinear)
            (if (and (fx= ch 4) (fx= (fxshl src-w 1) (fx* 3 dst-w)) (fx= (fxshl src-h 1) (fx* 3 dst-h)))
              (bilin32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1))
-             (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
-               (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride))))))))
+             (resize-separable! plan src src-off src-stride sy0 sy1 y0 y1 dst dst-off dst-stride)))))))
 
   ;; Runs serial banded resize loop for bands b = 0..bands-1 into affine dst.
-  (def- resize-bands-go! ((plan ResizePlan) (src u8-vec) (soff i64) (sstride i64)
+  (def- resize-bands-go! ((plan ResizePlan) (src &u8-vec) (soff i64) (sstride i64)
                           (bands i64) (b i64) (dst !u8-vec) (dstride i64)) -> !u8-vec
     (if (fx>= b bands)
       dst
