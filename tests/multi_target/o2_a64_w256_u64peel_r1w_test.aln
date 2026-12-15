@@ -744,6 +744,53 @@
         "      (= (c val) (call.rt (sym rt_b_cons) p0 p1)) (= (r val) (call.rt (sym rt_b_cons) v c)) (ret r))"
         "    (block trp () (trap type))))") "\n"))))
 
+;; Build an AIR-L fixture whose `tag0`-dataflow word `a` feeds `mul-lines` and holds `pv` across `rt_b_cons`.
+(def- r1w-mulh-air-src ((mod-nm str) (mul-lines str)) -> str
+  (string-join (list
+    (cat "(air-module " mod-nm)
+    "  (func f_mh ((x val) (y val)) -> (val)"
+    "    (attrs (effects 511))"
+    "    (block entry ((x val) (y val))"
+    "      (= (c val) (h.const (i 2166136261))) (= (cb i64) (l.val.bits c))"
+    "      (= (xb i64) (l.val.bits x)) (= (xs i64) (l.shl xb (i 3))) (= (a i64) (l.xor cb xs))"
+    "      (= (yb0 i64) (l.val.bits y)) (= (yb i64) (l.sar yb0 (i 3)))"
+    mul-lines
+    "      (= (z val) (call.rt (sym rt_b_cons) pv hv2))"
+    "      (= (z2 val) (call.rt (sym rt_b_cons) z pv)) (ret z2))))") "\n"))
+
+;; Fused `l.mul`/`l.mulh`/`l.umulh` R1 regressions (reverse order, commuted args, imm32, chained mul) plus unfused control.
+(def- r1w-mir-cases-mulh () -> list
+  (list
+    (vec "r1_mulh_rev_dec_strips" nil
+      (r1w-mulh-air-src "r1_mh_rev"
+        (cat "      (= (hi i64) (l.mulh a yb)) (= (lo i64) (l.mul a yb))\n"
+             "      (= (pv val) (l.fix.word lo) (attr tag0 t))\n"
+             "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))")) t)
+    (vec "r1_umulh_rev_dec_strips" nil
+      (r1w-mulh-air-src "r1_umh_rev"
+        (cat "      (= (hi i64) (l.umulh a yb)) (= (lo i64) (l.mul a yb))\n"
+             "      (= (pv val) (l.fix.word lo) (attr tag0 t))\n"
+             "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))")) t)
+    (vec "r1_mulh_fwd_comm_strips" nil
+      (r1w-mulh-air-src "r1_mh_comm"
+        (cat "      (= (lo i64) (l.mul a yb)) (= (hi i64) (l.mulh yb a))\n"
+             "      (= (pv val) (l.fix.word lo) (attr tag0 t))\n"
+             "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))")) t)
+    (vec "r1_mulh_rev_imm32_strips" nil
+      (r1w-mulh-air-src "r1_mh_imm"
+        (cat "      (= (hi i64) (l.mulh a (i 16777619))) (= (lo i64) (l.mul a (i 16777619)))\n"
+             "      (= (pv val) (l.fix.word lo) (attr tag0 t))\n"
+             "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))")) t)
+    (vec "r1_mulh_rev_chain_strips" nil
+      (r1w-mulh-air-src "r1_mh_chain"
+        (cat "      (= (hi i64) (l.mulh a yb)) (= (lo i64) (l.mul a yb))\n"
+             "      (= (lo2 i64) (l.mul lo yb)) (= (pv val) (l.fix.word lo2) (attr tag0 t))\n"
+             "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))")) t)
+    (vec "r1_pos_tag0_mul_unfused_no_mask" t
+      (r1w-mulh-air-src "r1_mh_pos"
+        (cat "      (= (lo i64) (l.mul a (i 16777619)))\n"
+             "      (= (pv val) (l.fix.word lo) (attr tag0 t)) (= (hv2 val) (h.const (i 0)))")))))
+
 ;; Privileged 1-fn AIR-L fixture with `(entry xfn_tc0_alias)` targeted by `(sym tc0_alias)` via `tc-op`
 ;; (`tailcall` or `tailcall.u`), containing only the single `tag0` `l.fix.word` so MIR mask count is 0 pre-fix and >= 1 post-fix.
 (def- r1w-alias-mir-src ((tc-op str)) -> str
@@ -998,7 +1045,8 @@
                         (ck (fx= (at iva 0) 0) "C3 alien-ir-verify aarch64" (cat (at iva 1) (at iva 2)))))
                  0))
            (f3 (fx+ (test-r1w-mir-loop (r1w-mir-cases) comp irv dir 0)
-                    (test-r1w-mir-loop (r1w-mir-cases-extra) comp irv dir 0)))
+                    (fx+ (test-r1w-mir-loop (r1w-mir-cases-extra) comp irv dir 0)
+                         (test-r1w-mir-loop (r1w-mir-cases-mulh) comp irv dir 0))))
            (f4 (fx+ (test-r1w-alias-one "tailcall" "r1_self_tailcall_xfn_alias" comp dir)
                     (test-r1w-alias-one "tailcall.u" "r1_self_tailcall_u_xfn_alias" comp dir))))
       (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
