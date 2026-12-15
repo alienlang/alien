@@ -210,6 +210,16 @@
            ((res/Err e) (error e)))
          f)))))
 
+;; Creates a packed Frame whose backing buffer ends exactly (or with slack bytes) after the final active pixel.
+(def- mk-exact-end-frame ((w i64) (h i64) (fmt sym) (ch i64) (off i64) (pad i64) (slack i64)) -> mf/Frame
+  (let* ((stride (fx+ (fx* w ch) pad))
+         (total (fx+ off (fx+ (fx* (fx- h 1) stride) (fx+ (fx* w ch) slack))))
+         (buf (fill-padded-rows (u8-vec-make total 170) w h ch off stride 0 0))
+         (pl (mf/plane-make 0 off stride ch w h ch)))
+    (match (mf/frame-make w h fmt (vec buf) (vec pl) (mf/frame-default-limits))
+      ((res/Err e) (error e))
+      ((res/Ok f) f))))
+
 ;; Fills active pixel bytes in padded buffer using unique deterministic values per (x, y, c).
 (def- fill-padded-rows ((buf !u8-vec) (w i64) (h i64) (ch i64) (off i64) (stride i64) (x i64) (y i64)) -> u8-vec
   (cond
@@ -372,7 +382,7 @@
          (e6 (test-d4-matrix-oris (mk-padded-frame w h 'rgba8 4 0 0) w h 'rgba8 4 "tight" 1 e5)))
     e6))
 
-;; Runs exhaustive D4 parity across odd, tile-crossing, tight, padded, and 2K-aliased-stride shapes.
+;; Runs exhaustive D4 parity across odd, tile-crossing, tight, padded, exact-end, and 1K-aliased-stride shapes.
 (def- test-d4-exhaustive-parity ((errs (list str))) -> (list str)
   (let* ((e1 (test-d4-matrix-shape 1 1 errs))
          (e2 (test-d4-matrix-shape 1 35 e1))
@@ -386,8 +396,13 @@
          ;; 1024-byte-aligned stride triggers the L1D-alias-avoidance tw=16 tile path.
          (e10 (test-d4-matrix-oris (mk-padded-frame 19 17 'gray8 1 9 (fx- 1024 19)) 19 17 'gray8 1 "alias1k" 1 e9))
          (e11 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgb8 3 9 (fx- 1024 57)) 19 17 'rgb8 3 "alias1k" 1 e10))
-         (e12 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgba8 4 9 (fx- 1024 76)) 19 17 'rgba8 4 "alias1k" 1 e11)))
-    e12))
+         (e12 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgba8 4 9 (fx- 1024 76)) 19 17 'rgba8 4 "alias1k" 1 e11))
+         ;; Exact-end padded & offset buffers covering the ch=3 smax == slen-4 / slen-3 fencepost and 1K-alias tight end.
+         (e13 (test-d4-matrix-oris (mk-exact-end-frame 4 4 'rgb8 3 13 11 0) 4 4 'rgb8 3 "end0" 1 e12))
+         (e14 (test-d4-matrix-oris (mk-exact-end-frame 4 4 'rgb8 3 13 11 1) 4 4 'rgb8 3 "end1" 1 e13))
+         (e15 (test-d4-matrix-oris (mk-exact-end-frame 17 13 'rgb8 3 7 0 0) 17 13 'rgb8 3 "offtight" 1 e14))
+         (e16 (test-d4-matrix-oris (mk-exact-end-frame 19 17 'rgb8 3 9 (fx- 1024 57) 0) 19 17 'rgb8 3 "a1kend" 1 e15)))
+    e16))
 
 ;; Tests D4 goldens, 5-format bijection, and frame-orient error guards.
 (def- test-d4-and-frame-orient ((errs (list str))) -> (list str)
