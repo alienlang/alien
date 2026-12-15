@@ -3755,6 +3755,42 @@ static bool rt_cfo_pool_pin(RtCfoCtx *c) {
     return true;
 }
 
+/* CPU_QD_PACK_FILE fmt path offset n k heads sc_slot: single-pass mmap-backed GGUF tensor pack. */
+static bool rt_cfo_qd_pack_file(RtCfoCtx *c) {
+    if (!rt_cfo_argc(c, 8)) return false;
+    int64_t offset = 0, n = 0, k = 0, heads = 0;
+    RtSlot *sc = NULL;
+    if (!rt_cfo_i64(c, 3, 0, &offset) || !rt_cfo_i64(c, 4, 1, &n) ||
+        !rt_cfo_i64(c, 5, 1, &k) || !rt_cfo_i64(c, 6, 0, &heads) ||
+        !rt_cfo_ref(c, 7, &sc))
+        return false;
+    return rt_qd_op_pack_file(c->st, c->toks[1], c->toks[2], offset, n, k, heads, sc,
+                              c->out_h, c->errcode, c->errbuf, c->errsz);
+}
+
+/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M: fused persistent-pool M-token FP32 verification. */
+static bool rt_cfo_llama_verify_f32(RtCfoCtx *c) {
+    if (!rt_cfo_argc(c, 5)) return false;
+    RtSlot *desc = NULL, *meta = NULL, *kv = NULL;
+    int64_t m = 0;
+    if (!rt_cfo_ref(c, 1, &desc) || !rt_cfo_ref(c, 2, &meta) || !rt_cfo_ref(c, 3, &kv) ||
+        !rt_cfo_i64(c, 4, 1, &m))
+        return false;
+    return rt_op_llama_verify_f32(c->st, desc, meta, kv, m, c->out_h, c->errcode, c->errbuf, c->errsz);
+}
+
+/* CPU_LLAMA_SPEC_RUN packed_desc meta k_draft max_new: single-RPC speculative decode loop. */
+static bool rt_cfo_llama_spec_run(RtCfoCtx *c) {
+    if (!rt_cfo_argc(c, 5)) return false;
+    RtSlot *pack = NULL, *meta = NULL;
+    int64_t kd = 0, mn = 0;
+    if (!rt_cfo_ref(c, 1, &pack) || !rt_cfo_ref(c, 2, &meta) ||
+        !rt_cfo_i64(c, 3, 0, &kd) || !rt_cfo_i64(c, 4, 1, &mn))
+        return false;
+    return rt_op_llama_spec_run(c->st, pack, meta, kd, mn,
+                                c->out_h, c->errcode, c->errbuf, c->errsz);
+}
+
 /* Verb table shared by the dispatcher and is_compute_verb. */
 static const char *const rt_cfo_verbs[] = {
     "CPU_RMSNORM_FWD", "CPU_RMSNORM_BWD_DX", "CPU_RMSNORM_BWD_DW",
@@ -3766,7 +3802,7 @@ static const char *const rt_cfo_verbs[] = {
     "CPU_CE_FWD", "CPU_CE_BWD",
     "CPU_LINEAR_BIAS", "CPU_SUM_SQ_F64",
     "CPU_ADAMW_M", "CPU_ADAMW_V", "CPU_ADAMW_PARAM",
-    "CPU_WPACK", "CPU_POOL_PIN"
+    "CPU_WPACK", "CPU_POOL_PIN", "CPU_QD_PACK_FILE", "CPU_LLAMA_VERIFY_F32", "CPU_LLAMA_SPEC_RUN"
 };
 
 /* Returns the verb index, or -1 for non-fused verbs. */
@@ -3820,6 +3856,9 @@ static int rt_cpu_fused_exec(RtState *st, char **toks, int ntoks, bool in_batch,
         case 21: ok = rt_cfo_adam_mv(&c, true); break;
         case 23: ok = rt_cfo_wpack(&c); break;
         case 24: ok = rt_cfo_pool_pin(&c); break;
+        case 25: ok = rt_cfo_qd_pack_file(&c); break;
+        case 26: ok = rt_cfo_llama_verify_f32(&c); break;
+        case 27: ok = rt_cfo_llama_spec_run(&c); break;
         default: ok = rt_cfo_adam_param(&c); break;
     }
     if (!ok) {

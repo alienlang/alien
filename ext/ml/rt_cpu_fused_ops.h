@@ -2337,4 +2337,1810 @@ static int rt_pool_pin_idle(RtState *st, int64_t *out, int cap) {
 #endif
 }
 
+/* ---- Fused persistent-pool multi-token FP32 Llama speculative verification -------------------- */
+
+#define RT_LV_MAX_LAYERS 512
+#define RT_LV_MAX_M 16
+
+#if defined(__clang__)
+#pragma float_control(push)
+#pragma clang fp contract(off)
+#pragma clang fp exceptions(strict)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
+typedef struct {
+    _Alignas(64) _Atomic int arrived;
+    _Alignas(64) _Atomic uint32_t gen;
+    _Alignas(64) _Atomic uint32_t waiters;
+} RtLvBar;
+
+static inline void rt_lv_bar_wait(RtLvBar *b, int nt, uint32_t *local_gen) {
+    if (nt <= 1) return;
+    uint32_t next = *local_gen + 1u;
+    *local_gen = next;
+    if (atomic_fetch_add_explicit(&b->arrived, 1, memory_order_acq_rel) == nt - 1) {
+        atomic_store_explicit(&b->arrived, 0, memory_order_relaxed);
+        atomic_store_explicit(&b->gen, next, memory_order_seq_cst);
+        if (__builtin_expect(atomic_load_explicit(&b->waiters, memory_order_seq_cst) != 0u, 0))
+            rt_pool_futex_wake(&b->gen, INT_MAX);
+    } else {
+        for (int spin = 0; spin < 8192; ++spin) {
+            if (atomic_load_explicit(&b->gen, memory_order_acquire) == next) return;
+            rt_cpu_relax();
+        }
+        atomic_fetch_add_explicit(&b->waiters, 1u, memory_order_seq_cst);
+        uint32_t cur;
+        while ((cur = atomic_load_explicit(&b->gen, memory_order_seq_cst)) != next)
+            rt_pool_futex_wait(&b->gen, cur);
+        atomic_fetch_sub_explicit(&b->waiters, 1u, memory_order_relaxed);
+    }
+}
+
+typedef struct {
+    const float *norm1_w, *norm2_w;
+    const float *wq, *wk, *wv, *wo, *wg, *wu, *wd;
+    float *k_pool, *v_pool;
+    int64_t num_blocks;
+} RtLvLayer;
+
+typedef struct {
+    int n_layers;
+    int64_t M, d, ff, nh, nk, hd, kw, v, n_pos, width, bs;
+    float invd, eps, attn_scale;
+    const float *emb, *final_norm_w, *lm_w;
+    const double *cos_tab, *sin_tab;
+    const int32_t *toks, *poss, *slots, *bt;
+    RtLvLayer layers[RT_LV_MAX_LAYERS];
+} RtLvSpec;
+
+/* Deterministic FP32 logit-row probe reduction bit-identical to rt_op_reduce_axis (sum + max + lowest-index tie). */
+static inline void rt_qd_exact_f32_probe(const float *logits, int64_t v,
+                                         float *out_best_val, int64_t *out_best_idx,
+                                         float *out_sum, bool *out_nonfinite) {
+    float bv = -FLT_MAX;
+    int64_t bi = -1;
+    bool bad = false;
+    for (int64_t i = 0; i < v; ++i) {
+        float val = logits[i];
+        if (rt_qd_nonfinite(val)) {
+            bad = true;
+        } else if (bi < 0 || val > bv || (val == bv && i < bi)) {
+            bv = val;
+            bi = i;
+        }
+    }
+    int64_t a = 0;
+    float acc = 0.0f;
+#if defined(__AVX512F__)
+    if (v >= 16) {
+        __m512 vacc = _mm512_setzero_ps();
+        for (; a + 16 <= v; a += 16) vacc = _mm512_add_ps(vacc, _mm512_loadu_ps(logits + a));
+        acc = _mm512_reduce_add_ps(vacc);
+    }
+#endif
+    for (; a < v; ++a) acc += logits[a];
+    *out_best_val = bv;
+    *out_best_idx = bi;
+    *out_sum = acc;
+    *out_nonfinite = bad;
+}
+
+typedef struct {
+    const RtLvSpec *sp;
+    float *x, *h, *r, *q, *k, *v, *att, *mlp, *logits;
+    float *attn_scratch;
+    double *attn_scratch_f64;
+    RtLvBar bar;
+    _Alignas(64) _Atomic int64_t dyn_qkv;
+    _Alignas(64) _Atomic int64_t dyn_o;
+    _Alignas(64) _Atomic int64_t dyn_mlp;
+    _Alignas(64) _Atomic int64_t dyn_down;
+    _Alignas(64) _Atomic int64_t dyn_lm;
+} RtLvCtx;
+
+/* Overflow-checked arithmetic helpers for CPU_LLAMA_VERIFY_F32 and CPU_LLAMA_SPEC_RUN. */
+static inline bool rt_lv_mul_i64(int64_t a, int64_t b, int64_t *out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool rt_lv_mul_sz(size_t a, size_t b, size_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+static inline bool rt_lv_add_sz(size_t a, size_t b, size_t *out) {
+    return !__builtin_add_overflow(a, b, out);
+}
+static inline bool rt_lv_align64_sz(size_t n, size_t *out) {
+    size_t t = 0;
+    if (__builtin_add_overflow(n, (size_t)63u, &t)) return false;
+    *out = t & ~(size_t)63u;
+    return true;
+}
+
+/* Validates every reachable page in bt[0..max_bi] is in [0, num_blocks) and rejects any writable
+ * physical page [w0..max_bi] that aliases another writable page or an earlier prefix page [0..w0-1].
+ * Runs in strictly O(B) time and O(W) space (zero dependence on total pool capacity P). */
+static bool rt_lv_check_writable_bt(const int32_t *bt, int64_t bs, int64_t start_pos,
+                                    int64_t end_pos_excl, int64_t num_blocks) {
+    if (bs < 1 || num_blocks < 1 || start_pos < 0 || end_pos_excl < start_pos) return false;
+    if (end_pos_excl == 0) return true;
+    int64_t max_bi = (end_pos_excl - 1) / bs;
+    for (int64_t bi = 0; bi <= max_bi; ++bi)
+        if (bt[bi] < 0 || bt[bi] >= num_blocks) return false;
+    if (end_pos_excl == start_pos) return true;
+    int64_t w0 = start_pos / bs;
+    int64_t nw = max_bi - w0 + 1;
+    size_t cap = 16u;
+    while (cap < (size_t)nw * 2u) {
+        if (cap > (SIZE_MAX >> 1)) return false;
+        cap <<= 1;
+    }
+    uint64_t stack_ht[256];
+    uint64_t *ht = cap <= 256u ? stack_ht : (uint64_t *)calloc(cap, sizeof(uint64_t));
+    if (!ht) return false;
+    if (ht == stack_ht) memset(ht, 0, cap * sizeof(uint64_t));
+    size_t mask = cap - 1u;
+    bool ok = true;
+    for (int64_t bi = w0; bi <= max_bi; ++bi) {
+        uint64_t key = (uint64_t)(uint32_t)bt[bi] + 1u;
+        size_t idx = (size_t)(((key ^ (key >> 16)) * 0x45d9f3bu) & mask);
+        for (size_t step = 0; step < cap; ++step) {
+            size_t pos = (idx + step) & mask;
+            uint64_t cur = ht[pos];
+            if (cur == 0u) { ht[pos] = key; break; }
+            if (cur == key) { ok = false; break; }
+        }
+        if (!ok) break;
+    }
+    for (int64_t bi = 0; ok && bi < w0; ++bi) {
+        uint64_t key = (uint64_t)(uint32_t)bt[bi] + 1u;
+        size_t idx = (size_t)(((key ^ (key >> 16)) * 0x45d9f3bu) & mask);
+        for (size_t step = 0; step < cap; ++step) {
+            uint64_t cur = ht[(idx + step) & mask];
+            if (cur == 0u) break;
+            if (cur == key) { ok = false; break; }
+        }
+    }
+    if (ht != stack_ht) free(ht);
+    return ok;
+}
+
+/* Bit-exact single-row f32 RMSNorm matching static_plan.aln norm-op + rt_op_reduce_axis. */
+static inline void rt_lv_rmsnorm_row(const float *x, const float *w, float *out,
+                                     int64_t d, float invd, float eps) {
+    int64_t i = 0;
+    float sum = 0.0f;
+#if defined(__AVX512F__)
+    if (d >= 16) {
+        __m512 vacc = _mm512_setzero_ps();
+        for (; i + 16 <= d; i += 16) {
+            __m512 vx = _mm512_loadu_ps(x + i);
+            vacc = _mm512_add_ps(vacc, _mm512_mul_ps(vx, vx));
+        }
+        sum = _mm512_reduce_add_ps(vacc);
+    }
+#endif
+    for (; i < d; ++i) sum = sum + x[i] * x[i];
+    float sc = 1.0f / sqrtf(sum * invd + eps);
+    int64_t j = 0;
+#if defined(__AVX512F__)
+    __m512 vsc = _mm512_set1_ps(sc);
+    for (; j + 16 <= d; j += 16) {
+        __m512 vx = _mm512_loadu_ps(x + j);
+        _mm512_storeu_ps(out + j, _mm512_mul_ps(_mm512_mul_ps(vx, vsc), _mm512_loadu_ps(w + j)));
+    }
+#endif
+    for (; j < d; ++j) out[j] = (x[j] * sc) * w[j];
+}
+
+/* Exact f64 RoPE rotation for one head [hd] in place (bit-identical to rope-op). */
+static inline void rt_lv_rope_head(float *h, const double *cos_row, const double *sin_row, int64_t hd) {
+    int64_t half = hd / 2;
+    for (int64_t i = 0; i < half; ++i) {
+        double x0 = (double)h[i], x1 = (double)h[half + i];
+        double y0 = x0 * cos_row[i] + x1 * sin_row[i];
+        double y1 = x1 * cos_row[half + i] + x0 * sin_row[half + i];
+        h[i] = (float)y0;
+        h[half + i] = (float)y1;
+    }
+}
+
+/* Executes [u0, u1) 16-column strips of fused Q+K+V via bit-exact rt_gemv_rows_f32_nrange. */
+static void rt_lv_qkv_range(RtLvCtx *c, const RtLvLayer *L, int64_t uq, int64_t uk, int64_t u0, int64_t u1) {
+    const RtLvSpec *sp = c->sp;
+    const int64_t M = sp->M, d = sp->d, kw = sp->kw;
+    for (int64_t u = u0; u < u1; ++u) {
+        if (u < uq) {
+            int64_t c0 = u * 16, c1 = c0 + 16 < d ? c0 + 16 : d;
+            rt_gemv_rows_f32_nrange(c->h, L->wq, c->q, M, d, d, c0, c1);
+        } else if (u < uq + uk) {
+            int64_t c0 = (u - uq) * 16, c1 = c0 + 16 < kw ? c0 + 16 : kw;
+            rt_gemv_rows_f32_nrange(c->h, L->wk, c->k, M, kw, d, c0, c1);
+        } else {
+            int64_t c0 = (u - uq - uk) * 16, c1 = c0 + 16 < kw ? c0 + 16 : kw;
+            rt_gemv_rows_f32_nrange(c->h, L->wv, c->v, M, kw, d, c0, c1);
+        }
+    }
+}
+
+/* Executes [u0, u1) 16-column strips of proj + residual add (dst = res + in @ W^T). */
+static void rt_lv_proj_add_range(const float *in, const float *W, const float *res, float *dst,
+                                 int64_t M, int64_t N, int64_t K, int64_t u0, int64_t u1) {
+    float tmp[RT_LV_MAX_M * 16];
+    for (int64_t u = u0; u < u1; ++u) {
+        int64_t c0 = u * 16, nc = N - c0 < 16 ? N - c0 : 16;
+        rt_gemv_rows_f32_nrange(in, W + c0 * K, tmp, M, nc, K, 0, nc);
+        for (int64_t r = 0; r < M; ++r) {
+            const float *rr = res + r * N + c0;
+            float *dr = dst + r * N + c0;
+            const float *tr = tmp + r * nc;
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            if (nc == 16) {
+                _mm512_storeu_ps(dr, _mm512_add_ps(_mm512_loadu_ps(rr), _mm512_loadu_ps(tr)));
+                j = 16;
+            }
+#endif
+            for (; j < nc; ++j) dr[j] = rr[j] + tr[j];
+        }
+    }
+}
+
+/* Executes [u0, u1) 16-column strips of fused Gate + Up + SwiGLU into mlp[M, ff]. */
+static void rt_lv_swiglu_range(RtLvCtx *c, const RtLvLayer *L, int64_t u0, int64_t u1) {
+    const RtLvSpec *sp = c->sp;
+    const int64_t M = sp->M, ff = sp->ff, d = sp->d;
+    float gtmp[RT_LV_MAX_M * 16], utmp[RT_LV_MAX_M * 16];
+    for (int64_t u = u0; u < u1; ++u) {
+        int64_t c0 = u * 16, nc = ff - c0 < 16 ? ff - c0 : 16;
+        rt_gemv_rows_f32_nrange(c->h, L->wg + c0 * d, gtmp, M, nc, d, 0, nc);
+        rt_gemv_rows_f32_nrange(c->h, L->wu + c0 * d, utmp, M, nc, d, 0, nc);
+        for (int64_t r = 0; r < M; ++r) {
+            float *mr = c->mlp + r * ff + c0;
+            const float *gr = gtmp + r * nc, *ur = utmp + r * nc;
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            if (nc == 16) {
+                __m512 vg = rt_avx512_silu_ps(_mm512_loadu_ps(gr));
+                _mm512_storeu_ps(mr, _mm512_mul_ps(vg, _mm512_loadu_ps(ur)));
+                j = 16;
+            }
+#endif
+            for (; j < nc; ++j) mr[j] = rt_silu_f32(gr[j]) * ur[j];
+        }
+    }
+}
+
+/* Executes [u0, u1) 32-column strips of lm_head and writes exact logits into c->logits[r, c0..c0+nc). */
+static void rt_lv_lm_range(RtLvCtx *c, int64_t u0, int64_t u1) {
+    const RtLvSpec *sp = c->sp;
+    const int64_t M = sp->M, V = sp->v, d = sp->d;
+    float tmp[RT_LV_MAX_M * 32];
+    for (int64_t u = u0; u < u1; ++u) {
+        int64_t c0 = u * 32, nc = V - c0 < 32 ? V - c0 : 32;
+        rt_gemv_rows_f32_nrange(c->h, sp->lm_w + c0 * d, tmp, M, nc, d, 0, nc);
+        for (int64_t r = 0; r < M; ++r)
+            memcpy(c->logits + r * V + c0, tmp + r * nc, (size_t)nc * sizeof(float));
+    }
+}
+
+/* Persistent body of M-token FP32 Llama verification sharing caller's barrier & generation counter. */
+static void rt_lv_worker_body(RtLvCtx *c, int tid, int nt, uint32_t *gen) {
+    const RtLvSpec *sp = c->sp;
+    const int64_t M = sp->M, d = sp->d, ff = sp->ff, nh = sp->nh, nk = sp->nk, hd = sp->hd, bs = sp->bs;
+    const int64_t gqa_ratio = nh / nk;
+    const int64_t uq = (d + 15) / 16, uk = (sp->kw + 15) / 16, qkv_tot = uq + 2 * uk;
+    const int64_t uff = (ff + 15) / 16, ulm = (sp->v + 31) / 32;
+    const size_t kv_stride = (size_t)bs * (size_t)hd;
+    float stack_acc[256];
+    float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
+    double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
+
+    for (int64_t r = tid; r < M; r += nt) {
+        memcpy(c->x + r * d, sp->emb + (int64_t)sp->toks[r] * d, (size_t)d * sizeof(float));
+        rt_lv_rmsnorm_row(c->x + r * d, sp->layers[0].norm1_w, c->h + r * d, d, sp->invd, sp->eps);
+    }
+    if (tid == 0) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+    rt_lv_bar_wait(&c->bar, nt, gen);
+
+    for (int li = 0; li < sp->n_layers; ++li) {
+        const RtLvLayer *L = &sp->layers[li];
+
+        if (nt == 1) {
+            rt_gemv_rows_f32_nrange(c->h, L->wq, c->q, M, d, d, 0, d);
+            rt_gemv_rows_f32_nrange(c->h, L->wk, c->k, M, sp->kw, d, 0, sp->kw);
+            rt_gemv_rows_f32_nrange(c->h, L->wv, c->v, M, sp->kw, d, 0, sp->kw);
+        } else {
+            for (;;) {
+                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, 1, memory_order_relaxed);
+                if (u0 >= qkv_tot) break;
+                rt_lv_qkv_range(c, L, uq, uk, u0, u0 + 1);
+            }
+        }
+        if (tid == 0) atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
+            for (int64_t r = 0; r < M; ++r) {
+                int64_t pos = (int64_t)sp->poss[r];
+                float *kh = c->k + r * sp->kw + kv_h * hd;
+                rt_lv_rope_head(kh, sp->cos_tab + pos * hd, sp->sin_tab + pos * hd, hd);
+                size_t soff = (size_t)sp->slots[2 * r] * (size_t)nk * kv_stride +
+                              (size_t)sp->slots[2 * r + 1] * (size_t)hd;
+                memcpy(L->k_pool + soff + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
+                memcpy(L->v_pool + soff + (size_t)kv_h * kv_stride,
+                       c->v + r * sp->kw + kv_h * hd, (size_t)hd * sizeof(float));
+            }
+        }
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        int64_t attn_tot = M * nk;
+        for (int64_t w = tid; w < attn_tot; w += nt) {
+            int64_t r = w / nk, kv_h = w % nk;
+            int64_t pos = (int64_t)sp->poss[r], k_limit = pos + 1;
+            int64_t qh0 = kv_h * gqa_ratio;
+            const double *cr = sp->cos_tab + pos * hd, *sr = sp->sin_tab + pos * hd;
+            for (int64_t g = 0; g < gqa_ratio; ++g)
+                rt_lv_rope_head(c->q + r * d + (qh0 + g) * hd, cr, sr, hd);
+            int64_t g = 0;
+#if defined(__AVX512F__)
+            if (hd == 32) {
+                for (; g + 2 <= gqa_ratio; g += 2)
+                    rt_paged_attn_gqa2_d32_avx512(c->q + r * d + (qh0 + g) * 32, L->k_pool, L->v_pool, sp->bt,
+                                                  nk, kv_h, bs, k_limit, sp->attn_scale, c->att + r * d + (qh0 + g) * 32);
+            } else if (hd == 64) {
+                for (; g + 4 <= gqa_ratio; g += 4)
+                    rt_paged_attn_gqa4_d64_avx512(c->q + r * d + (qh0 + g) * 64, L->k_pool, L->v_pool, sp->bt,
+                                                  nk, kv_h, bs, k_limit, sp->attn_scale, c->att + r * d + (qh0 + g) * 64);
+            } else if (hd == 128) {
+                for (; g + 4 <= gqa_ratio; g += 4)
+                    rt_paged_attn_gqa4_d128_avx512(c->q + r * d + (qh0 + g) * 128, L->k_pool, L->v_pool, sp->bt,
+                                                   nk, kv_h, bs, k_limit, sp->attn_scale, c->att + r * d + (qh0 + g) * 128);
+            }
+#endif
+            for (; g < gqa_ratio; ++g)
+                rt_paged_attn_head(c->q + r * d + (qh0 + g) * hd, L->k_pool, L->v_pool, sp->bt, nk, kv_h, bs, hd,
+                                   k_limit, sp->attn_scale, att_acc, att_f64, c->att + r * d + (qh0 + g) * hd);
+        }
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        if (nt == 1) {
+            rt_gemv_rows_f32_nrange(c->att, L->wo, c->r, M, d, d, 0, d);
+            int64_t ntot = M * d, j = 0;
+#if defined(__AVX512F__)
+            for (; j + 16 <= ntot; j += 16)
+                _mm512_storeu_ps(c->r + j, _mm512_add_ps(_mm512_loadu_ps(c->x + j), _mm512_loadu_ps(c->r + j)));
+#endif
+            for (; j < ntot; ++j) c->r[j] = c->x[j] + c->r[j];
+        } else {
+            for (;;) {
+                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_o, 1, memory_order_relaxed);
+                if (u0 >= uq) break;
+                rt_lv_proj_add_range(c->att, L->wo, c->x, c->r, M, d, d, u0, u0 + 1);
+            }
+        }
+        if (tid == 0) atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        for (int64_t r = tid; r < M; r += nt)
+            rt_lv_rmsnorm_row(c->r + r * d, L->norm2_w, c->h + r * d, d, sp->invd, sp->eps);
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        if (nt == 1) {
+            rt_lv_swiglu_range(c, L, 0, uff);
+        } else {
+            int64_t mlp_ch = uff >= (int64_t)nt * 8 ? 2 : 1;
+            for (;;) {
+                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, mlp_ch, memory_order_relaxed);
+                if (u0 >= uff) break;
+                rt_lv_swiglu_range(c, L, u0, u0 + mlp_ch < uff ? u0 + mlp_ch : uff);
+            }
+        }
+        if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        if (nt == 1) {
+            rt_gemv_rows_f32_nrange(c->mlp, L->wd, c->x, M, d, ff, 0, d);
+            int64_t ntot = M * d, j = 0;
+#if defined(__AVX512F__)
+            for (; j + 16 <= ntot; j += 16)
+                _mm512_storeu_ps(c->x + j, _mm512_add_ps(_mm512_loadu_ps(c->r + j), _mm512_loadu_ps(c->x + j)));
+#endif
+            for (; j < ntot; ++j) c->x[j] = c->r[j] + c->x[j];
+        } else {
+            for (;;) {
+                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_down, 1, memory_order_relaxed);
+                if (u0 >= uq) break;
+                rt_lv_proj_add_range(c->mlp, L->wd, c->r, c->x, M, d, ff, u0, u0 + 1);
+            }
+        }
+        if (tid == 0) {
+            if (li + 1 < sp->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+            else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
+        }
+        rt_lv_bar_wait(&c->bar, nt, gen);
+
+        const float *nw = li + 1 < sp->n_layers ? sp->layers[li + 1].norm1_w : sp->final_norm_w;
+        for (int64_t r = tid; r < M; r += nt)
+            rt_lv_rmsnorm_row(c->x + r * d, nw, c->h + r * d, d, sp->invd, sp->eps);
+        rt_lv_bar_wait(&c->bar, nt, gen);
+    }
+
+    int64_t lm_chunk = ulm >= (int64_t)nt * 32 ? 4 : 1;
+    for (;;) {
+        int64_t u0 = atomic_fetch_add_explicit(&c->dyn_lm, lm_chunk, memory_order_relaxed);
+        if (u0 >= ulm) break;
+        rt_lv_lm_range(c, u0, u0 + lm_chunk < ulm ? u0 + lm_chunk : ulm);
+    }
+}
+
+/* Standalone pool entry for CPU_LLAMA_VERIFY_F32. */
+static void rt_lv_worker(void *arg, int tid, int nt) {
+    uint32_t gen = 0u;
+    rt_lv_worker_body((RtLvCtx *)arg, tid, nt, &gen);
+}
+
+/* Validates a host f32/f64 weight slot referenced by handle in desc_i64. */
+static const RtSlot *rt_lv_slot(RtState *st, int64_t h_i64, RtDtype dt, int64_t numel) {
+    if (h_i64 <= 0) return NULL;
+    const RtSlot *s = rt_lookup_handle(st, (uint64_t)h_i64);
+    if (!s || s->is_cuda || s->is_mmap || s->is_kv_pool || s->dtype != dt || s->numel != numel || !s->host_ptr)
+        return NULL;
+    return s;
+}
+
+/* Open-addressed stack hash set for O(L) KV-handle duplicate and overlap checks (<= 2048 keys, <= 50% load). */
+#define RT_LV_HSET_CAP 4096u
+#define RT_LV_HSET_MASK (RT_LV_HSET_CAP - 1u)
+typedef struct { uint64_t keys[RT_LV_HSET_CAP]; } RtLvHSet;
+
+static inline uint32_t rt_lv_hset_hash(uint64_t k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33;
+    return (uint32_t)(k & RT_LV_HSET_MASK);
+}
+
+static inline bool rt_lv_hset_contains(const RtLvHSet *hs, uint64_t k) {
+    uint32_t idx = rt_lv_hset_hash(k);
+    for (uint32_t step = 0; step < RT_LV_HSET_CAP; ++step) {
+        uint64_t cur = hs->keys[(idx + step) & RT_LV_HSET_MASK];
+        if (cur == 0u) return false;
+        if (cur == k) return true;
+    }
+    return false;
+}
+
+static inline bool rt_lv_hset_insert(RtLvHSet *hs, uint64_t k) {
+    uint32_t idx = rt_lv_hset_hash(k);
+    for (uint32_t step = 0; step < RT_LV_HSET_CAP; ++step) {
+        uint32_t pos = (idx + step) & RT_LV_HSET_MASK;
+        uint64_t cur = hs->keys[pos];
+        if (cur == 0u) { hs->keys[pos] = k; return true; }
+        if (cur == k) return false;
+    }
+    return false;
+}
+
+/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M: runs M-token causal FP32 Llama verification in one
+ * persistent pool launch and returns f32 [2*M] probes [-argmax_r, sum_r] with exact lowest-index argmax
+ * and finite-check logit sum parity against M x M=1 sequential steps. */
+static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSlot *meta_s,
+                                   const RtSlot *kv_s, int64_t M, uint64_t *out_h,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda) return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED_BACKEND", "CPU_LLAMA_VERIFY_F32 is CPU-only");
+    if (!desc_s || !meta_s || !kv_s || desc_s->is_cuda || meta_s->is_cuda || kv_s->is_cuda ||
+        desc_s->dtype != DT_I64 || meta_s->dtype != DT_I32 || kv_s->dtype != DT_I64 ||
+        !desc_s->host_ptr || !meta_s->host_ptr || !kv_s->host_ptr || M < 1 || M > RT_LV_MAX_M)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid CPU_LLAMA_VERIFY_F32 inputs");
+    if (desc_s->numel < 17)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_VERIFY_F32 descriptor too short");
+    const int64_t *D = (const int64_t *)desc_s->host_ptr;
+    int64_t nl = D[0], d = D[1], ff = D[2], nh = D[3], nk = D[4], hd = D[5];
+    int64_t v = D[6], n_pos = D[7], width = D[8], bs = D[9];
+    int64_t nh_hd = 0, kw = 0, vd = 0, dd = 0, kwd = 0, ffd = 0, np_hd = 0;
+    if (nl < 1 || nl > RT_LV_MAX_LAYERS || desc_s->numel != 17 + 9 * nl || kv_s->numel != 2 * nl ||
+        d < 1 || d > INT32_MAX || ff < 1 || ff > INT32_MAX || nh < 1 || nk < 1 || hd < 2 || hd > INT32_MAX ||
+        (hd & 1) != 0 || (nh % nk) != 0 || !rt_lv_mul_i64(nh, hd, &nh_hd) || d != nh_hd ||
+        !rt_lv_mul_i64(nk, hd, &kw) || !rt_lv_mul_i64(v, d, &vd) || !rt_lv_mul_i64(d, d, &dd) ||
+        !rt_lv_mul_i64(kw, d, &kwd) || !rt_lv_mul_i64(ff, d, &ffd) || !rt_lv_mul_i64(n_pos, hd, &np_hd) ||
+        v < 1 || v > 16777216 || n_pos < 1 || n_pos > INT32_MAX || width < 1 || width > INT32_MAX || bs < 1 || bs > 64)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "invalid CPU_LLAMA_VERIFY_F32 geometry");
+    if (meta_s->numel != 4 * M + width)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_VERIFY_F32 metadata numel mismatch");
+    uint32_t eps_u = (uint32_t)(uint64_t)D[10], sc_u = (uint32_t)(uint64_t)D[11];
+    float eps_f = 0.0f, sc_f = 0.0f;
+    memcpy(&eps_f, &eps_u, 4);
+    memcpy(&sc_f, &sc_u, 4);
+    if (!isfinite(eps_f) || eps_f < 0.0f || !isfinite(sc_f) || !(sc_f > 0.0f))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid eps/scale in CPU_LLAMA_VERIFY_F32");
+
+    RtLvSpec *sp = (RtLvSpec *)malloc(sizeof(*sp));
+    if (!sp) return rt_op_err(errcode, errbuf, errsz, "OOM", "CPU_LLAMA_VERIFY_F32 spec");
+    sp->n_layers = (int)nl; sp->M = M; sp->d = d; sp->ff = ff; sp->nh = nh; sp->nk = nk;
+    sp->hd = hd; sp->kw = kw; sp->v = v; sp->n_pos = n_pos; sp->width = width; sp->bs = bs;
+    sp->invd = 1.0f / (float)d; sp->eps = eps_f; sp->attn_scale = sc_f;
+
+    const RtSlot *semb = rt_lv_slot(st, D[12], DT_F32, vd);
+    const RtSlot *sfn = rt_lv_slot(st, D[13], DT_F32, d);
+    const RtSlot *slm = rt_lv_slot(st, D[14], DT_F32, vd);
+    const RtSlot *scos = rt_lv_slot(st, D[15], DT_F64, np_hd);
+    const RtSlot *ssin = rt_lv_slot(st, D[16], DT_F64, np_hd);
+    if (!semb || !sfn || !slm || !scos || !ssin) {
+        free(sp);
+        return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid model handle in CPU_LLAMA_VERIFY_F32");
+    }
+    sp->emb = (const float *)semb->host_ptr;
+    sp->final_norm_w = (const float *)sfn->host_ptr;
+    sp->lm_w = (const float *)slm->host_ptr;
+    sp->cos_tab = (const double *)scos->host_ptr;
+    sp->sin_tab = (const double *)ssin->host_ptr;
+
+    const int64_t *kv_hs = (const int64_t *)kv_s->host_ptr;
+    RtLvHSet kv_seen;
+    memset(&kv_seen, 0, sizeof(kv_seen));
+    for (int i = 0; i < 2 * nl; ++i) {
+        if (kv_hs[i] <= 0) { free(sp); return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "bad KV handle"); }
+        if (!rt_lv_hset_insert(&kv_seen, (uint64_t)kv_hs[i])) {
+            free(sp);
+            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "duplicate KV pool");
+        }
+    }
+    int64_t min_blocks = INT64_MAX;
+    for (int li = 0; li < nl; ++li) {
+        const int64_t *ld = D + 17 + 9 * li;
+        const RtSlot *n1 = rt_lv_slot(st, ld[0], DT_F32, d);
+        const RtSlot *wq = rt_lv_slot(st, ld[1], DT_F32, dd);
+        const RtSlot *wk = rt_lv_slot(st, ld[2], DT_F32, kwd);
+        const RtSlot *wv = rt_lv_slot(st, ld[3], DT_F32, kwd);
+        const RtSlot *wo = rt_lv_slot(st, ld[4], DT_F32, dd);
+        const RtSlot *n2 = rt_lv_slot(st, ld[5], DT_F32, d);
+        const RtSlot *wg = rt_lv_slot(st, ld[6], DT_F32, ffd);
+        const RtSlot *wu = rt_lv_slot(st, ld[7], DT_F32, ffd);
+        const RtSlot *wd = rt_lv_slot(st, ld[8], DT_F32, ffd);
+        const RtSlot *kp = rt_lookup_handle(st, (uint64_t)kv_hs[2 * li]);
+        const RtSlot *vp = rt_lookup_handle(st, (uint64_t)kv_hs[2 * li + 1]);
+        if (!n1 || !wq || !wk || !wv || !wo || !n2 || !wg || !wu || !wd ||
+            !kp || !vp || kp->is_cuda || vp->is_cuda || !kp->is_kv_pool || !vp->is_kv_pool ||
+            kp->dtype != DT_F32 || vp->dtype != DT_F32 || !kp->host_ptr || !vp->host_ptr ||
+            kp->kv_meta.n_kv_heads != nk || vp->kv_meta.n_kv_heads != nk ||
+            kp->kv_meta.block_size != bs || vp->kv_meta.block_size != bs ||
+            kp->kv_meta.head_dim != hd || vp->kv_meta.head_dim != hd ||
+            kp->kv_meta.num_blocks != vp->kv_meta.num_blocks || kp->kv_meta.num_blocks < 1) {
+            free(sp);
+            return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid layer/KV handle in CPU_LLAMA_VERIFY_F32");
+        }
+        RtLvLayer *L = &sp->layers[li];
+        L->norm1_w = (const float *)n1->host_ptr; L->norm2_w = (const float *)n2->host_ptr;
+        L->wq = (const float *)wq->host_ptr; L->wk = (const float *)wk->host_ptr;
+        L->wv = (const float *)wv->host_ptr; L->wo = (const float *)wo->host_ptr;
+        L->wg = (const float *)wg->host_ptr; L->wu = (const float *)wu->host_ptr; L->wd = (const float *)wd->host_ptr;
+        L->k_pool = (float *)kp->host_ptr; L->v_pool = (float *)vp->host_ptr;
+        L->num_blocks = kp->kv_meta.num_blocks;
+        if (L->num_blocks < min_blocks) min_blocks = L->num_blocks;
+    }
+
+    const int32_t *m = (const int32_t *)meta_s->host_ptr;
+    sp->toks = m; sp->poss = m + M; sp->slots = m + 2 * M; sp->bt = m + 4 * M;
+    int64_t pos0 = (int64_t)sp->poss[0];
+    if (pos0 < 0 || pos0 > n_pos - M || pos0 + M > INT32_MAX || (pos0 + M - 1) / bs >= width) {
+        free(sp);
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 position out of range");
+    }
+    for (int64_t r = 0; r < M; ++r) {
+        int64_t pos = (int64_t)sp->poss[r];
+        if (sp->toks[r] < 0 || sp->toks[r] >= v || pos != pos0 + r ||
+            sp->slots[2 * r] != sp->bt[pos / bs] || sp->slots[2 * r + 1] != (int32_t)(pos % bs)) {
+            free(sp);
+            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 token/slot mismatch");
+        }
+    }
+    if (!rt_lv_check_writable_bt(sp->bt, bs, pos0, pos0 + M, min_blocks)) {
+        free(sp);
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 block out of bounds or aliased");
+    }
+
+    rt_pool_init(&st->pool);
+    double proj_work = (double)M * (double)d * (double)ff;
+    int nt = proj_work < 524288.0 ? 1 : (st->pool.nthreads > 1 ? st->pool.nthreads : 1);
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
+
+    size_t t1 = 0, t2 = 0, sz_md = 0, sz_mk = 0, sz_mf = 0, sz_lg = 0, sz_as = 0, sz_af = 0, tot = 0;
+    bool ws_ok = rt_lv_mul_sz((size_t)M, (size_t)d, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_md) &&
+                 rt_lv_mul_sz((size_t)M, (size_t)kw, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mk) &&
+                 rt_lv_mul_sz((size_t)M, (size_t)ff, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mf) &&
+                 rt_lv_mul_sz((size_t)M, (size_t)v, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_lg) &&
+                 (hd <= 256 || (rt_lv_mul_sz((size_t)nt, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_as))) &&
+                 (hd <= 128 || (rt_lv_mul_sz((size_t)nt, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 8u, &t2) && rt_lv_align64_sz(t2, &sz_af))) &&
+                 rt_lv_mul_sz(5u, sz_md, &tot) && rt_lv_mul_sz(2u, sz_mk, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
+                 rt_lv_add_sz(tot, sz_mf, &tot) && rt_lv_add_sz(tot, sz_lg, &tot) &&
+                 rt_lv_add_sz(tot, sz_as, &tot) && rt_lv_add_sz(tot, sz_af, &tot) &&
+                 tot > 0 && tot <= RT_MAX_SLOT_BYTES;
+    if (!ws_ok) {
+        free(sp);
+        return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_LLAMA_VERIFY_F32 workspace overflow");
+    }
+
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, 2 * M, false, out_h, errbuf, errsz);
+    if (out_slot < 0) { free(sp); return rt_op_err(errcode, NULL, 0, "OOM", ""); }
+
+    void *ws = NULL;
+    if (posix_memalign(&ws, 64, tot) != 0 || !ws) {
+        rt_free_slot_idx(st, out_slot); *out_h = 0; free(sp);
+        return rt_op_err(errcode, errbuf, errsz, "OOM", "CPU_LLAMA_VERIFY_F32 workspace");
+    }
+    uint8_t *p = (uint8_t *)ws;
+    RtLvCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sp = sp;
+    ctx.x = (float *)(void *)p; p += sz_md;
+    ctx.h = (float *)(void *)p; p += sz_md;
+    ctx.r = (float *)(void *)p; p += sz_md;
+    ctx.q = (float *)(void *)p; p += sz_md;
+    ctx.att = (float *)(void *)p; p += sz_md;
+    ctx.k = (float *)(void *)p; p += sz_mk;
+    ctx.v = (float *)(void *)p; p += sz_mk;
+    ctx.mlp = (float *)(void *)p; p += sz_mf;
+    ctx.logits = (float *)(void *)p; p += sz_lg;
+    if (sz_as) { ctx.attn_scratch = (float *)(void *)p; p += sz_as; }
+    if (sz_af) { ctx.attn_scratch_f64 = (double *)(void *)p; p += sz_af; }
+    atomic_init(&ctx.bar.arrived, 0);
+    atomic_init(&ctx.bar.gen, 0u);
+    atomic_init(&ctx.bar.waiters, 0u);
+
+    rt_pool_run(&st->pool, nt, rt_lv_worker, &ctx);
+
+    float *out = (float *)st->slots[out_slot].host_ptr;
+    for (int64_t r = 0; r < M; ++r) {
+        float bv = -FLT_MAX, lsum = 0.0f;
+        int64_t bi = -1;
+        bool bad = false;
+        rt_qd_exact_f32_probe(ctx.logits + r * v, v, &bv, &bi, &lsum, &bad);
+        if (bad || bi < 0 || !isfinite(lsum) || !isfinite(bv)) {
+            out[2 * r] = NAN;
+            out[2 * r + 1] = NAN;
+        } else {
+            out[2 * r] = -(float)bi;
+            out[2 * r + 1] = lsum;
+        }
+    }
+    free(ws);
+    free(sp);
+    return true;
+}
+
+/* ---- In-daemon single-RPC speculative decoding loop (CPU_LLAMA_SPEC_RUN) ---------------------- */
+
+typedef struct {
+    const float *norm1_w, *norm2_w;
+    const uint8_t *qw_q, *qw_k, *qw_v, *qw_o, *qw_g, *qw_u, *qw_d;
+    const void *sc_q, *sc_k, *sc_v, *sc_o, *sc_g, *sc_u, *sc_d;
+    float *k_pool, *v_pool;
+    int64_t num_blocks;
+} RtLsDraftLayer;
+
+typedef struct {
+    int n_layers, mode; /* 1 = ggml_q8_0, 2 = ggml_q4_0, 3 = q4_g32 */
+    int64_t d, ff, nh, nk, hd, kw, v, n_pos, width, bs;
+    float invd, eps, attn_scale;
+    const float *emb, *final_norm_w;
+    int lm_kind; /* 0 = fp32, 1 = q8_0, 2 = f16 */
+    const float *lm_fp, *lm_sc;
+    const uint8_t *lm_qw;
+    const uint16_t *lm_f16;
+    const double *cos_tab, *sin_tab;
+    const int32_t *bt;
+    RtLsDraftLayer layers[RT_LV_MAX_LAYERS];
+} RtLsDraftSpec;
+
+typedef struct {
+    const RtLsDraftSpec *ds;
+    RtQdTier tier;
+    int64_t tok, pos;
+    float *x, *h, *r, *q, *k, *v, *att, *mlp, *u_buf;
+    int8_t *qa_d, *qa_ff;
+    float *da_d, *da_ff;
+    int32_t *corr_d, *corr_ff;
+    float *attn_scratch;
+    double *attn_scratch_f64;
+    float best_val[RT_POOL_MAX_THREADS];
+    int64_t best_idx[RT_POOL_MAX_THREADS];
+    double sum[RT_POOL_MAX_THREADS];
+    bool nonfinite[RT_POOL_MAX_THREADS];
+    bool bad;
+    bool skip_lm;
+    RtLvBar bar;
+    _Alignas(64) _Atomic int64_t dyn_qkv, dyn_o, dyn_mlp, dyn_down, dyn_lm;
+    _Alignas(64) _Atomic bool q_bad;
+} RtLsDraftCtx;
+
+/* Quantized M=1 projection slice helper for CPU_LLAMA_SPEC_RUN draft worker (q4_g32 / ggml_q8_0 / ggml_q4_0). */
+static inline void rt_ls_proj_pair(RtQdTier tier, int mode, const float *in_f32, const int8_t *qa,
+                                   const float *da, const int32_t *corr, const uint8_t *qw, const void *sc,
+                                   int64_t n, int64_t k, int64_t u, float *out32, bool pf_next) {
+    int64_t c0 = u * 32, nc = n - c0 < 32 ? n - c0 : 32;
+    if (mode == 3) {
+#if defined(__AVX512F__)
+        RtQgemmTask qt;
+        memset(&qt, 0, sizeof(qt));
+        qt.a = in_f32; qt.qw = qw + c0 * (k / 2); qt.sw = (const float *)sc + c0 * (k / 32);
+        qt.out = out32; qt.mode = RT_QUANT_Q4_G32; qt.impl = RT_QGEMM_IMPL_AVX512;
+        qt.m = 1; qt.n = nc; qt.k = k; qt.a_k_stride = k; qt.group_size = 32;
+        rt_qgemm_q4_g32_m1_avx512(&qt, 0, nc);
+#else
+        (void)in_f32; (void)qw; (void)sc; (void)out32; (void)nc; (void)k;
+#endif
+        return;
+    }
+    RtQdFmt f = mode == 1 ? RT_QD_Q8_0 : RT_QD_Q4_0;
+    int64_t nb = k / RT_QD_QK;
+#if RT_QD_HAVE_VNNI512
+    if (tier == RT_QD_TIER_VNNI512) {
+        const int64_t pb = rt_qd_panel_block_bytes(f);
+        rt_qd_gemv2_vnni_ex(f, qa, da, corr, qw + u * nb * 2 * pb, (const uint16_t *)sc + u * nb * 2 * RT_QD_NR,
+                            nb, out32, pf_next);
+        return;
+    }
+#endif
+    (void)pf_next;
+    rt_qd_tile(tier, f, qa, k, da, corr, qw, (const uint16_t *)sc, nb, 2 * u, 1, out32);
+}
+
+/* Quantizes a 32-element f32 block for ggml draft mode (no-op for q4_g32). */
+static inline bool rt_ls_rmsnorm_prep(int mode, const float *x, const float *w, float *h, int64_t d,
+                                      float invd, float eps, int8_t *qa, float *da, int32_t *corr, RtQdTier tier) {
+    rt_lv_rmsnorm_row(x, w, h, d, invd, eps);
+    if (mode == 3) return true;
+    return rt_qd_quant_row(h, d / RT_QD_QK, mode == 1 ? 128 : 8, qa, da, corr, tier);
+}
+
+/* Pre-splits f32 activation a[0..k-1] into 16-even / 16-odd per 32-element group for q4_g32 reuse. */
+static inline void rt_ls_q4g32_split_a(const float *a, float *as, int64_t k) {
+#if defined(__AVX512F__)
+    const __m512i pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    for (int64_t g = 0; g < k / 32; ++g) {
+        __m512 a0 = _mm512_loadu_ps(a + g * 32), a1 = _mm512_loadu_ps(a + g * 32 + 16);
+        _mm512_storeu_ps(as + g * 32, _mm512_permutex2var_ps(a0, pe, a1));
+        _mm512_storeu_ps(as + g * 32 + 16, _mm512_permutex2var_ps(a0, po, a1));
+    }
+#else
+    (void)a; (void)as; (void)k;
+#endif
+}
+
+/* Fast q4_g32 M=1 over [c0, c1) using pre-split activation `as`. Uses vpsubd + vcvtdq2ps instead of
+ * port-5-bottlenecked vpermps(lut) on Zen 4, keeping exact (float)(nib - 8) values. */
+static inline void rt_ls_q4g32_presplit(const float *as, const uint8_t *qw, const float *sw,
+                                        float *out, int64_t k, int64_t c0, int64_t c1) {
+#if defined(__AVX512F__)
+    const int64_t ng = k / 32, hk = k / 2;
+    const __m512 vz = _mm512_setzero_ps();
+    const __m512i m4 = _mm512_set1_epi32(0x0F), v8 = _mm512_set1_epi32(8);
+    int64_t n = c0;
+    for (; n + 4 <= c1; n += 4) {
+        const uint8_t *w0 = qw + n * hk, *w1 = w0 + hk, *w2 = w1 + hk, *w3 = w2 + hk;
+        const float *s0 = sw + n * ng, *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+        __m512 acc0 = vz, acc1 = vz, acc2 = vz, acc3 = vz;
+        for (int64_t g = 0; g < ng; ++g) {
+            __m512 ae = _mm512_loadu_ps(as + g * 32), ao = _mm512_loadu_ps(as + g * 32 + 16);
+            __m512i b0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + g * 16)));
+            __m512i b1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w1 + g * 16)));
+            __m512i b2 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w2 + g * 16)));
+            __m512i b3 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w3 + g * 16)));
+            __m512 d0 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b0, m4), v8)),
+                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8))));
+            __m512 d1 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b1, m4), v8)),
+                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b1, 4), v8))));
+            __m512 d2 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b2, m4), v8)),
+                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b2, 4), v8))));
+            __m512 d3 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b3, m4), v8)),
+                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b3, 4), v8))));
+            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(s0[g]), d0, acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_set1_ps(s1[g]), d1, acc1);
+            acc2 = _mm512_fmadd_ps(_mm512_set1_ps(s2[g]), d2, acc2);
+            acc3 = _mm512_fmadd_ps(_mm512_set1_ps(s3[g]), d3, acc3);
+        }
+        out[n + 0] = _mm512_reduce_add_ps(acc0);
+        out[n + 1] = _mm512_reduce_add_ps(acc1);
+        out[n + 2] = _mm512_reduce_add_ps(acc2);
+        out[n + 3] = _mm512_reduce_add_ps(acc3);
+    }
+    for (; n < c1; ++n) {
+        const uint8_t *w0 = qw + n * hk;
+        const float *s0 = sw + n * ng;
+        __m512 acc0 = vz;
+        for (int64_t g = 0; g < ng; ++g) {
+            __m512 ae = _mm512_loadu_ps(as + g * 32), ao = _mm512_loadu_ps(as + g * 32 + 16);
+            __m512i b0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + g * 16)));
+            __m512 d0 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b0, m4), v8)),
+                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8))));
+            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(s0[g]), d0, acc0);
+        }
+        out[n] = _mm512_reduce_add_ps(acc0);
+    }
+#else
+    (void)as; (void)qw; (void)sw; (void)out; (void)k; (void)c0; (void)c1;
+#endif
+}
+
+#if defined(__AVX512F__)
+/* Batched M-row q4_g32 prefill (skip_lm = true) for compact single-thread models (reads weights ONCE). */
+static void rt_ls_draft_prefill_q4_m(RtLsDraftCtx *c, const int32_t *pref, int64_t d_base, int64_t M) {
+    const RtLsDraftSpec *ds = c->ds;
+    const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
+    const int64_t gqa_ratio = nh / nk;
+    const size_t kv_stride = (size_t)bs * (size_t)hd;
+    float stack_acc[256];
+    float *att_acc = c->attn_scratch ? c->attn_scratch : stack_acc;
+    double *att_f64 = c->attn_scratch_f64;
+    for (int64_t r = 0; r < M; ++r) {
+        memcpy(c->x + r * d, ds->emb + (int64_t)pref[r] * d, (size_t)d * sizeof(float));
+        rt_lv_rmsnorm_row(c->x + r * d, ds->layers[0].norm1_w, c->h + r * d, d, ds->invd, ds->eps);
+    }
+    for (int li = 0; li < ds->n_layers; ++li) {
+        const RtLsDraftLayer *L = &ds->layers[li];
+        RtQgemmTask qt;
+        memset(&qt, 0, sizeof(qt));
+        qt.mode = RT_QUANT_Q4_G32; qt.impl = RT_QGEMM_IMPL_AVX512; qt.m = M; qt.group_size = 32;
+        qt.a = c->h; qt.k = d; qt.a_k_stride = d;
+        qt.qw = L->qw_q; qt.sw = (const float *)L->sc_q; qt.out = c->q; qt.n = d;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, d);
+        qt.qw = L->qw_k; qt.sw = (const float *)L->sc_k; qt.out = c->k; qt.n = ds->kw;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, ds->kw);
+        qt.qw = L->qw_v; qt.sw = (const float *)L->sc_v; qt.out = c->v; qt.n = ds->kw;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, ds->kw);
+        for (int64_t r = 0; r < M; ++r) {
+            int64_t pos = d_base + r;
+            const double *cr = ds->cos_tab + pos * hd, *sr = ds->sin_tab + pos * hd;
+            size_t soff = (size_t)ds->bt[pos / bs] * (size_t)nk * kv_stride + (size_t)(pos % bs) * (size_t)hd;
+            for (int64_t kv_h = 0; kv_h < nk; ++kv_h) {
+                float *kh = c->k + r * ds->kw + kv_h * hd;
+                rt_lv_rope_head(kh, cr, sr, hd);
+                memcpy(L->k_pool + soff + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
+                memcpy(L->v_pool + soff + (size_t)kv_h * kv_stride, c->v + r * ds->kw + kv_h * hd, (size_t)hd * sizeof(float));
+            }
+        }
+        if (li + 1 == ds->n_layers) break; /* skip last-layer attention/MLP/lm_head (skip_lm = true)! */
+        for (int64_t r = 0; r < M; ++r) {
+            int64_t pos = d_base + r;
+            const double *cr = ds->cos_tab + pos * hd, *sr = ds->sin_tab + pos * hd;
+            for (int64_t kv_h = 0; kv_h < nk; ++kv_h) {
+                int64_t qh0 = kv_h * gqa_ratio;
+                for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(c->q + r * d + (qh0 + g) * hd, cr, sr, hd);
+                int64_t g = 0;
+                if (hd == 32) {
+                    for (; g + 2 <= gqa_ratio; g += 2)
+                        rt_paged_attn_gqa2_d32_avx512(c->q + r * d + (qh0 + g) * 32, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, pos + 1, ds->attn_scale, c->att + r * d + (qh0 + g) * 32);
+                } else if (hd == 64) {
+                    for (; g + 4 <= gqa_ratio; g += 4)
+                        rt_paged_attn_gqa4_d64_avx512(c->q + r * d + (qh0 + g) * 64, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, pos + 1, ds->attn_scale, c->att + r * d + (qh0 + g) * 64);
+                }
+                for (; g < gqa_ratio; ++g)
+                    rt_paged_attn_head(c->q + r * d + (qh0 + g) * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, hd, pos + 1, ds->attn_scale, att_acc, att_f64, c->att + r * d + (qh0 + g) * hd);
+            }
+        }
+        qt.a = c->att; qt.qw = L->qw_o; qt.sw = (const float *)L->sc_o; qt.out = c->r; qt.n = d; qt.k = d; qt.a_k_stride = d;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, d);
+        for (int64_t j = 0; j < M * d; ++j) c->r[j] = c->x[j] + c->r[j];
+        for (int64_t r = 0; r < M; ++r) rt_lv_rmsnorm_row(c->r + r * d, L->norm2_w, c->h + r * d, d, ds->invd, ds->eps);
+        float *u_full = c->u_buf;
+        qt.a = c->h; qt.qw = L->qw_g; qt.sw = (const float *)L->sc_g; qt.out = c->mlp; qt.n = ff; qt.k = d; qt.a_k_stride = d;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, ff);
+        qt.qw = L->qw_u; qt.sw = (const float *)L->sc_u; qt.out = u_full;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, ff);
+        int64_t mf = M * ff, j = 0;
+        for (; j + 16 <= mf; j += 16)
+            _mm512_storeu_ps(c->mlp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(c->mlp + j)), _mm512_loadu_ps(u_full + j)));
+        for (; j < mf; ++j) c->mlp[j] = rt_silu_f32(c->mlp[j]) * u_full[j];
+        qt.a = c->mlp; qt.qw = L->qw_d; qt.sw = (const float *)L->sc_d; qt.out = c->x; qt.n = d; qt.k = ff; qt.a_k_stride = ff;
+        rt_qgemm_q4_g32_mgt1_avx512(&qt, 0, d);
+        for (int64_t i = 0; i < M * d; ++i) c->x[i] = c->r[i] + c->x[i];
+        for (int64_t r = 0; r < M; ++r) rt_lv_rmsnorm_row(c->x + r * d, ds->layers[li + 1].norm1_w, c->h + r * d, d, ds->invd, ds->eps);
+    }
+}
+#endif
+
+/* Full-range q4_g32 M=1 helper: runs [c0, c1) in ONE call so A is split once per range, not per 32 cols. */
+static inline void rt_ls_q4g32_range(const float *a, const uint8_t *qw, const void *sc,
+                                     float *out, int64_t n, int64_t k, int64_t c0, int64_t c1) {
+#if defined(__AVX512F__)
+    if (c0 >= c1) return;
+    if (k <= 512) {
+        _Alignas(64) float as[512];
+        rt_ls_q4g32_split_a(a, as, k);
+        rt_ls_q4g32_presplit(as, qw, (const float *)sc, out, k, c0, c1);
+        return;
+    }
+    RtQgemmTask qt;
+    memset(&qt, 0, sizeof(qt));
+    qt.a = a; qt.qw = qw; qt.sw = (const float *)sc; qt.out = out;
+    qt.mode = RT_QUANT_Q4_G32; qt.impl = RT_QGEMM_IMPL_AVX512;
+    qt.m = 1; qt.n = n; qt.k = k; qt.a_k_stride = k; qt.group_size = 32;
+    rt_qgemm_q4_g32_m1_avx512(&qt, c0, c1);
+#else
+    (void)a; (void)qw; (void)sc; (void)out; (void)n; (void)k; (void)c0; (void)c1;
+#endif
+}
+
+/* Persistent body of a single draft token step sharing caller's barrier & generation counter. */
+static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar) {
+    const RtLsDraftSpec *ds = c->ds;
+    const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
+    const int64_t gqa_ratio = nh / nk, nb_d = d / RT_QD_QK;
+    const int64_t pq = (d + 31) / 32, pk = (ds->kw + 31) / 32, qkv_tot = pq + 2 * pk;
+    const int64_t pff = (ff + 31) / 32, plm = (ds->v + 31) / 32;
+    const int32_t bias = ds->mode == 1 ? 128 : 8;
+    const size_t kv_stride = (size_t)bs * (size_t)hd;
+    const size_t kv_soff = (size_t)ds->bt[c->pos / bs] * (size_t)nk * kv_stride + (size_t)(c->pos % bs) * (size_t)hd;
+    const double *cr = ds->cos_tab + c->pos * hd, *sr = ds->sin_tab + c->pos * hd;
+    float stack_acc[256], tmp[32], gbuf[32], ubuf[32];
+    float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
+    double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
+
+    if (tid == 0) {
+        c->bad = false;
+        memcpy(c->x, ds->emb + c->tok * d, (size_t)d * sizeof(float));
+        if (!rt_ls_rmsnorm_prep(ds->mode, c->x, ds->layers[0].norm1_w, c->h, d, ds->invd, ds->eps,
+                                c->qa_d, c->da_d, c->corr_d, c->tier))
+            c->bad = true;
+        atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+    }
+    rt_lv_bar_wait(bar, nt, gen);
+    if (c->bad) return;
+
+    for (int li = 0; li < ds->n_layers; ++li) {
+        const RtLsDraftLayer *L = &ds->layers[li];
+        if (ds->mode == 3) {
+            if (d <= 512) {
+                _Alignas(64) float as[512];
+                rt_ls_q4g32_split_a(c->h, as, d);
+                rt_ls_q4g32_presplit(as, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
+                rt_ls_q4g32_presplit(as, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+                rt_ls_q4g32_presplit(as, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+            } else {
+                rt_ls_q4g32_range(c->h, L->qw_q, L->sc_q, c->q, d, d, d * tid / nt, d * (tid + 1) / nt);
+                rt_ls_q4g32_range(c->h, L->qw_k, L->sc_k, c->k, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+                rt_ls_q4g32_range(c->h, L->qw_v, L->sc_v, c->v, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+            }
+        } else {
+            for (;;) {
+                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, 1, memory_order_relaxed);
+                if (u0 >= qkv_tot) break;
+                int64_t u = u0;
+                if (u < pq) {
+                    int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
+                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_q, L->sc_q, d, d, u, tmp, false);
+                    memcpy(c->q + c0, tmp, (size_t)nc * sizeof(float));
+                } else if (u < pq + pk) {
+                    int64_t p = u - pq, c0 = p * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
+                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_k, L->sc_k, ds->kw, d, p, tmp, false);
+                    memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
+                } else {
+                    int64_t p = u - pq - pk, c0 = p * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
+                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_v, L->sc_v, ds->kw, d, p, tmp, false);
+                    memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
+                }
+            }
+        }
+        if (tid == 0) {
+            atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
+            atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        bool inline_aq = ds->mode != 3 && (((gqa_ratio * hd) % RT_QD_QK) == 0);
+        for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
+            float *kh = c->k + kv_h * hd;
+            rt_lv_rope_head(kh, cr, sr, hd);
+            memcpy(L->k_pool + kv_soff + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
+            memcpy(L->v_pool + kv_soff + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
+            if (c->skip_lm && li + 1 == ds->n_layers) continue;
+            int64_t qh0 = kv_h * gqa_ratio;
+            for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(c->q + (qh0 + g) * hd, cr, sr, hd);
+            int64_t g = 0;
+#if defined(__AVX512F__)
+            if (hd == 32) {
+                for (; g + 2 <= gqa_ratio; g += 2)
+                    rt_paged_attn_gqa2_d32_avx512(c->q + (qh0 + g) * 32, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, c->pos + 1, ds->attn_scale, c->att + (qh0 + g) * 32);
+            } else if (hd == 64) {
+                for (; g + 4 <= gqa_ratio; g += 4)
+                    rt_paged_attn_gqa4_d64_avx512(c->q + (qh0 + g) * 64, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, c->pos + 1, ds->attn_scale, c->att + (qh0 + g) * 64);
+            } else if (hd == 128) {
+                for (; g + 4 <= gqa_ratio; g += 4)
+                    rt_paged_attn_gqa4_d128_avx512(c->q + (qh0 + g) * 128, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, c->pos + 1, ds->attn_scale, c->att + (qh0 + g) * 128);
+            }
+#endif
+            for (; g < gqa_ratio; ++g)
+                rt_paged_attn_head(c->q + (qh0 + g) * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, hd, c->pos + 1, ds->attn_scale, att_acc, att_f64, c->att + (qh0 + g) * hd);
+            if (inline_aq) {
+                int64_t b0 = (qh0 * hd) / RT_QD_QK, bn = (gqa_ratio * hd) / RT_QD_QK;
+                for (int64_t bi = 0; bi < bn; ++bi)
+                    if (!rt_qd_quant_block(c->att + (b0 + bi) * RT_QD_QK, bias, c->qa_d + (b0 + bi) * RT_QD_QK, &c->da_d[b0 + bi], &c->corr_d[b0 + bi], c->tier))
+                        atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+            }
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+        if (c->skip_lm && li + 1 == ds->n_layers) return;
+        if (inline_aq) {
+            if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+                if (tid == 0) c->bad = true;
+                rt_lv_bar_wait(bar, nt, gen);
+                return;
+            }
+        } else if (ds->mode != 3) {
+            if (tid == 0 && !rt_qd_quant_row(c->att, nb_d, bias, c->qa_d, c->da_d, c->corr_d, c->tier)) c->bad = true;
+            rt_lv_bar_wait(bar, nt, gen);
+            if (c->bad) return;
+        }
+
+        if (ds->mode == 3) {
+            int64_t c0 = d * tid / nt, c1 = d * (tid + 1) / nt;
+            rt_ls_q4g32_range(c->att, L->qw_o, L->sc_o, c->r, d, d, c0, c1);
+            for (int64_t j = c0; j < c1; ++j) c->r[j] = c->x[j] + c->r[j];
+        } else {
+            for (;;) {
+                int64_t u = atomic_fetch_add_explicit(&c->dyn_o, 1, memory_order_relaxed);
+                if (u >= pq) break;
+                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
+                rt_ls_proj_pair(c->tier, ds->mode, c->att, c->qa_d, c->da_d, c->corr_d, L->qw_o, L->sc_o, d, d, u, tmp, false);
+                for (int64_t j = 0; j < nc; ++j) c->r[c0 + j] = c->x[c0 + j] + tmp[j];
+            }
+        }
+        if (tid == 0) {
+            atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
+            atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        if (tid == 0 && !rt_ls_rmsnorm_prep(ds->mode, c->r, L->norm2_w, c->h, d, ds->invd, ds->eps,
+                                            c->qa_d, c->da_d, c->corr_d, c->tier))
+            c->bad = true;
+        rt_lv_bar_wait(bar, nt, gen);
+        if (c->bad) return;
+
+        if (ds->mode == 3) {
+            int64_t c0 = ff * tid / nt, c1 = ff * (tid + 1) / nt;
+            _Alignas(64) float as[512];
+            if (d <= 512) rt_ls_q4g32_split_a(c->h, as, d);
+            float g_loc[512], u_loc[512];
+            for (int64_t b0 = c0; b0 < c1; b0 += 512) {
+                int64_t b1 = b0 + 512 < c1 ? b0 + 512 : c1, nb_l = b1 - b0;
+                if (d <= 512) {
+                    rt_ls_q4g32_presplit(as, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
+                    rt_ls_q4g32_presplit(as, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
+                } else {
+                    rt_ls_q4g32_range(c->h, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, nb_l, d, 0, nb_l);
+                    rt_ls_q4g32_range(c->h, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, nb_l, d, 0, nb_l);
+                }
+                int64_t j = 0;
+#if defined(__AVX512F__)
+                for (; j + 16 <= nb_l; j += 16)
+                    _mm512_storeu_ps(c->mlp + b0 + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(g_loc + j)), _mm512_loadu_ps(u_loc + j)));
+#endif
+                for (; j < nb_l; ++j) c->mlp[b0 + j] = rt_silu_f32(g_loc[j]) * u_loc[j];
+            }
+        } else {
+            int64_t mlp_ch = pff >= (int64_t)nt * 8 ? 2 : 1;
+            for (;;) {
+                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, mlp_ch, memory_order_relaxed);
+                if (u0 >= pff) break;
+                int64_t u1 = u0 + mlp_ch < pff ? u0 + mlp_ch : pff;
+                for (int64_t u = u0; u < u1; ++u) {
+                    int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
+                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_g, L->sc_g, ff, d, u, gbuf, u + 1 < u1);
+                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_u, L->sc_u, ff, d, u, ubuf, u + 1 < u1);
+                    int64_t j = 0;
+#if defined(__AVX512F__)
+                    for (; j + 16 <= nc; j += 16)
+                        _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j)), _mm512_loadu_ps(ubuf + j)));
+#endif
+                    for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
+                    if (!rt_qd_quant_block(tmp, bias, c->qa_ff + c0, &c->da_ff[u], &c->corr_ff[u], c->tier))
+                        atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+                }
+            }
+        }
+        if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
+        rt_lv_bar_wait(bar, nt, gen);
+        if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+            if (tid == 0) c->bad = true;
+            rt_lv_bar_wait(bar, nt, gen);
+            return;
+        }
+
+        if (ds->mode == 3) {
+            int64_t c0 = d * tid / nt, c1 = d * (tid + 1) / nt;
+            rt_ls_q4g32_range(c->mlp, L->qw_d, L->sc_d, c->x, d, ff, c0, c1);
+            for (int64_t j = c0; j < c1; ++j) c->x[j] = c->r[j] + c->x[j];
+        } else {
+            for (;;) {
+                int64_t u = atomic_fetch_add_explicit(&c->dyn_down, 1, memory_order_relaxed);
+                if (u >= pq) break;
+                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
+                rt_ls_proj_pair(c->tier, ds->mode, c->mlp, c->qa_ff, c->da_ff, c->corr_ff, L->qw_d, L->sc_d, d, ff, u, tmp, false);
+                for (int64_t j = 0; j < nc; ++j) c->x[c0 + j] = c->r[c0 + j] + tmp[j];
+            }
+        }
+        if (tid == 0) {
+            if (li + 1 < ds->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+            else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        if (tid == 0) {
+            if (li + 1 < ds->n_layers) {
+                if (!rt_ls_rmsnorm_prep(ds->mode, c->x, ds->layers[li + 1].norm1_w, c->h, d, ds->invd, ds->eps,
+                                        c->qa_d, c->da_d, c->corr_d, c->tier))
+                    c->bad = true;
+            } else if (!c->skip_lm) {
+                rt_lv_rmsnorm_row(c->x, ds->final_norm_w, c->h, d, ds->invd, ds->eps);
+            }
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+        if (c->bad) return;
+    }
+    if (c->skip_lm) return;
+
+    float bv = -FLT_MAX;
+    int64_t bi = -1;
+    double lsum = 0.0;
+    bool nf = false;
+    int64_t lm_chunk = plm >= (int64_t)nt * 32 ? 4 : 1;
+    for (;;) {
+        int64_t u0 = atomic_fetch_add_explicit(&c->dyn_lm, lm_chunk, memory_order_relaxed);
+        if (u0 >= plm) break;
+        int64_t u1 = u0 + lm_chunk < plm ? u0 + lm_chunk : plm;
+        for (int64_t u = u0; u < u1; ++u) {
+            int64_t c0 = u * 32, nc = ds->v - c0 < 32 ? ds->v - c0 : 32;
+            if (ds->lm_kind == 1) {
+#if defined(__AVX512F__)
+                rt_qgemm_q8_m1_avx512(c->h, (const int8_t *)(ds->lm_qw + c0 * d), ds->lm_sc + c0,
+                                      tmp, d, 0, nc, RT_QGEMM_IMPL_AVX512);
+#endif
+            } else if (ds->lm_kind == 2) {
+                const uint16_t *wb = ds->lm_f16 + c0 * d;
+                int64_t r = 0;
+#if defined(__AVX512F__)
+                for (; r + 2 <= nc; r += 2) {
+                    const uint16_t *r0 = wb + r * d, *r1 = r0 + d;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+                    int64_t j = 0;
+                    for (; j + 32 <= d; j += 32) {
+                        if (j + 128 < d) {
+                            _mm_prefetch((const char *)(r0 + j + 128), _MM_HINT_T0);
+                            _mm_prefetch((const char *)(r1 + j + 128), _MM_HINT_T0);
+                        }
+                        __m512 x0 = _mm512_loadu_ps(c->h + j), x1 = _mm512_loadu_ps(c->h + j + 16);
+                        a0 = _mm512_add_ps(a0, _mm512_mul_ps(x0, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r0 + j)))));
+                        a1 = _mm512_add_ps(a1, _mm512_mul_ps(x1, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r0 + j + 16)))));
+                        b0 = _mm512_add_ps(b0, _mm512_mul_ps(x0, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r1 + j)))));
+                        b1 = _mm512_add_ps(b1, _mm512_mul_ps(x1, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r1 + j + 16)))));
+                    }
+                    float s0 = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+                    float s1 = _mm512_reduce_add_ps(_mm512_add_ps(b0, b1));
+                    for (; j < d; ++j) {
+                        s0 += c->h[j] * rt_qd_f16_to_f32(r0[j]);
+                        s1 += c->h[j] * rt_qd_f16_to_f32(r1[j]);
+                    }
+                    tmp[r] = s0; tmp[r + 1] = s1;
+                }
+#endif
+                for (; r < nc; ++r) {
+                    const uint16_t *rr = wb + r * d;
+                    float s0 = 0.0f;
+                    for (int64_t j = 0; j < d; ++j) s0 += c->h[j] * rt_qd_f16_to_f32(rr[j]);
+                    tmp[r] = s0;
+                }
+            } else {
+                rt_gemv_f32_nrange(c->h, ds->lm_fp + c0 * d, tmp, nc, d, true, 0, nc);
+            }
+            for (int64_t j = 0; j < nc; ++j) {
+                float val = tmp[j];
+                if (rt_qd_nonfinite(val)) nf = true;
+                else {
+                    lsum += (double)val;
+                    if (bi < 0 || val > bv || (val == bv && (c0 + j) < bi)) { bv = val; bi = c0 + j; }
+                }
+            }
+        }
+    }
+    c->best_val[tid] = bv; c->best_idx[tid] = bi; c->sum[tid] = lsum; c->nonfinite[tid] = nf;
+}
+
+/* Persistent single-pool context for the entire CPU_LLAMA_SPEC_RUN loop (1 rt_pool_run total!). */
+typedef struct {
+    RtLsDraftCtx *dctx;
+    RtLvCtx *tctx;
+    RtLvSpec *ts;
+    const int32_t *d_pref, *t_pref, *eos_ids;
+    int64_t pending0, base_pos, d_base, d_plen, t_base, t_plen, n_eos, k_draft, max_new, t_bs;
+    int64_t *emitted;
+    int64_t n_emit, accepted, drafted, rounds, status, finish_code;
+    int64_t d_kv_committed, t_kv_committed;
+    /* Control flags broadcast by tid 0 before each barrier */
+    int phase; /* 0 = done, 1 = draft step, 2 = target verify/prefill */
+    int64_t cur_pos, d_kv_len, t_kv_len, pending, kcur, z_streak, skip, d_feed_len, k_eff;
+    int64_t d_feed[64], props[RT_LV_MAX_M];
+    int32_t t_toks[RT_LV_MAX_M], t_poss[RT_LV_MAX_M], t_slots[2 * RT_LV_MAX_M];
+    bool stop0;
+} RtLsSpecLoop;
+
+/* Helper: reduces per-thread draft argmax on tid 0, returning token id or -1 on non-finite. */
+static inline int64_t rt_ls_reduce_draft(const RtLsDraftCtx *dctx, int nt) {
+    if (dctx->bad) return -1;
+    float bv = -FLT_MAX; int64_t bi = -1; double lsum = 0.0; bool bad = false;
+    for (int t = 0; t < nt; ++t) {
+        if (dctx->nonfinite[t]) bad = true;
+        lsum += dctx->sum[t];
+        if (dctx->best_idx[t] >= 0 && (bi < 0 || dctx->best_val[t] > bv ||
+            (dctx->best_val[t] == bv && dctx->best_idx[t] < bi))) {
+            bv = dctx->best_val[t]; bi = dctx->best_idx[t];
+        }
+    }
+    return (bad || bi < 0 || !isfinite((float)lsum) || !isfinite(bv)) ? -1 : bi;
+}
+
+/* Helper: reduces row r of target logits using exact rt_op_reduce_axis FP32 order, returning token id or -1. */
+static inline int64_t rt_ls_reduce_target(const RtLvCtx *tctx, int nt, int64_t r) {
+    (void)nt;
+    float bv = -FLT_MAX, lsum = 0.0f;
+    int64_t bi = -1;
+    bool bad = false;
+    rt_qd_exact_f32_probe(tctx->logits + r * tctx->sp->v, tctx->sp->v, &bv, &bi, &lsum, &bad);
+    return (bad || bi < 0 || !isfinite(lsum) || !isfinite(bv)) ? -1 : bi;
+}
+
+/* Single persistent pool worker running optional prefills + ALL speculative rounds with zero pool joins! */
+static void rt_ls_spec_worker(void *arg, int tid, int nt) {
+    RtLsSpecLoop *L = (RtLsSpecLoop *)arg;
+    RtLvBar *bar = &L->tctx->bar;
+    uint32_t gen = 0u;
+
+    /* 1. Optional inline target prompt prefill. */
+    if (L->t_plen > 0) {
+        if (tid == 0) {
+            L->ts->M = L->t_plen;
+            for (int64_t r = 0; r < L->t_plen; ++r) {
+                int64_t pos = L->t_base + r;
+                L->t_toks[r] = L->t_pref[r]; L->t_poss[r] = (int32_t)pos;
+                L->t_slots[2 * r] = L->ts->bt[pos / L->t_bs];
+                L->t_slots[2 * r + 1] = (int32_t)(pos % L->t_bs);
+            }
+            L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots;
+        }
+        rt_lv_bar_wait(bar, nt, &gen);
+        rt_lv_worker_body(L->tctx, tid, nt, &gen);
+        rt_lv_bar_wait(bar, nt, &gen);
+        if (tid == 0) {
+            int64_t bi = rt_ls_reduce_target(L->tctx, nt, L->t_plen - 1);
+            if (bi < 0) L->status = 2;
+            else L->pending0 = bi;
+        }
+    }
+    if (tid == 0 && L->status == 0) {
+        L->emitted[L->n_emit++] = L->pending0;
+        for (int64_t e = 0; e < L->n_eos; ++e) if (L->eos_ids[e] == L->pending0) { L->stop0 = true; L->finish_code = 1; }
+        L->cur_pos = L->base_pos; L->t_kv_len = L->base_pos; L->t_kv_committed = L->t_kv_len - L->t_base;
+        L->d_kv_len = L->d_base; L->d_kv_committed = 0; L->pending = L->pending0;
+        L->kcur = L->k_draft; L->z_streak = 0; L->skip = 0;
+        L->d_feed_len = 1; L->d_feed[0] = L->pending0;
+    }
+    rt_lv_bar_wait(bar, nt, &gen);
+    if (L->status != 0 || L->stop0 || L->n_emit >= L->max_new) return;
+
+    /* 2. Optional inline draft prompt prefill (skipped when k_draft == 0 target-only mode). */
+    if (L->k_draft > 0) {
+#if defined(__AVX512F__)
+        if (nt == 1 && L->d_plen >= 2 && L->d_plen <= 16 && L->dctx->ds->mode == 3 && L->dctx->ds->ff <= 1024 && L->dctx->u_buf) {
+            rt_ls_draft_prefill_q4_m(L->dctx, L->d_pref, L->d_base, L->d_plen);
+        } else
+#endif
+        {
+            for (int64_t pi = 0; pi < L->d_plen; ++pi) {
+                if (tid == 0) { L->dctx->tok = L->d_pref[pi]; L->dctx->pos = L->d_base + pi; L->dctx->skip_lm = true; }
+                rt_lv_bar_wait(bar, nt, &gen);
+                rt_ls_draft_body(L->dctx, tid, nt, &gen, bar);
+                rt_lv_bar_wait(bar, nt, &gen);
+                if (L->dctx->bad) { if (tid == 0) L->status = 2; rt_lv_bar_wait(bar, nt, &gen); return; }
+            }
+        }
+        if (tid == 0) {
+            L->d_kv_len = L->base_pos;
+            L->d_kv_committed = L->d_kv_len - L->d_base;
+        }
+        rt_lv_bar_wait(bar, nt, &gen);
+    }
+
+    /* 3. Main speculative decode loop inside ONE persistent rt_pool_run! */
+    for (;;) {
+        if (tid == 0) {
+            if (L->status != 0 || L->stop0 || L->n_emit >= L->max_new) {
+                L->phase = 0;
+            } else {
+                int64_t budget = L->max_new - L->n_emit - 1;
+                L->k_eff = L->kcur < budget ? L->kcur : budget;
+                if (L->k_eff <= 0 || L->skip > 0 || L->d_feed_len >= 64) {
+                    if (L->skip > 0) L->skip--;
+                    L->phase = 2; /* plain 1-token target step */
+                    L->ts->M = 1;
+                    L->t_toks[0] = (int32_t)L->pending; L->t_poss[0] = (int32_t)L->cur_pos;
+                    L->t_slots[0] = L->ts->bt[L->cur_pos / L->t_bs];
+                    L->t_slots[1] = (int32_t)(L->cur_pos % L->t_bs);
+                    L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots;
+                } else {
+                    L->phase = 1; /* draft k_eff + verify M = k_eff + 1 */
+                }
+            }
+        }
+        rt_lv_bar_wait(bar, nt, &gen);
+        if (L->phase == 0) break;
+
+        if (L->phase == 2) {
+            rt_lv_worker_body(L->tctx, tid, nt, &gen);
+            rt_lv_bar_wait(bar, nt, &gen);
+            if (tid == 0) {
+                int64_t bi = rt_ls_reduce_target(L->tctx, nt, 0);
+                if (bi < 0) L->status = 2;
+                else {
+                    L->cur_pos++; L->t_kv_len = L->cur_pos; L->t_kv_committed = L->t_kv_len - L->t_base;
+                    L->rounds++; L->emitted[L->n_emit++] = bi; L->pending = bi;
+                    if (L->d_feed_len < 64) L->d_feed[L->d_feed_len++] = bi;
+                    for (int64_t e = 0; e < L->n_eos; ++e) if (L->eos_ids[e] == bi) { L->stop0 = true; L->finish_code = 1; }
+                }
+            }
+            continue;
+        }
+
+        /* Phase 1a: feed d_feed + propose k_eff tokens. */
+        int64_t fl = L->d_feed_len, ke = L->k_eff, dpos0 = L->d_kv_len;
+        bool d_bad = false;
+        for (int64_t fi = 0; fi < fl; ++fi) {
+            if (tid == 0) { L->dctx->tok = L->d_feed[fi]; L->dctx->pos = dpos0 + fi; L->dctx->skip_lm = (fi + 1 < fl); }
+            rt_lv_bar_wait(bar, nt, &gen);
+            rt_ls_draft_body(L->dctx, tid, nt, &gen, bar);
+            rt_lv_bar_wait(bar, nt, &gen);
+            if (tid == 0) {
+                if (L->dctx->bad) L->status = 2;
+                else if (fi + 1 == fl) {
+                    int64_t bi = rt_ls_reduce_draft(L->dctx, nt);
+                    if (bi < 0) L->status = 2; else L->props[0] = bi;
+                }
+            }
+            rt_lv_bar_wait(bar, nt, &gen);
+            if (L->status != 0) { d_bad = true; break; }
+        }
+        if (d_bad) break;
+        for (int64_t pi = 1; pi < ke; ++pi) {
+            if (tid == 0) { L->dctx->tok = L->props[pi - 1]; L->dctx->pos = dpos0 + fl + pi - 1; L->dctx->skip_lm = false; }
+            rt_lv_bar_wait(bar, nt, &gen);
+            rt_ls_draft_body(L->dctx, tid, nt, &gen, bar);
+            rt_lv_bar_wait(bar, nt, &gen);
+            if (tid == 0) {
+                int64_t bi = rt_ls_reduce_draft(L->dctx, nt);
+                if (bi < 0) L->status = 2; else L->props[pi] = bi;
+            }
+            rt_lv_bar_wait(bar, nt, &gen);
+            if (L->status != 0) { d_bad = true; break; }
+        }
+        if (d_bad) break;
+
+        /* Phase 1b: batched M = k_eff + 1 FP32 target verification! */
+        if (tid == 0) {
+            int64_t M = ke + 1;
+            L->ts->M = M;
+            L->t_toks[0] = (int32_t)L->pending;
+            for (int64_t pi = 0; pi < ke; ++pi) L->t_toks[1 + pi] = (int32_t)L->props[pi];
+            for (int64_t r = 0; r < M; ++r) {
+                int64_t pos = L->cur_pos + r;
+                L->t_poss[r] = (int32_t)pos;
+                L->t_slots[2 * r] = L->ts->bt[pos / L->t_bs];
+                L->t_slots[2 * r + 1] = (int32_t)(pos % L->t_bs);
+            }
+            L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots;
+        }
+        rt_lv_bar_wait(bar, nt, &gen);
+        rt_lv_worker_body(L->tctx, tid, nt, &gen);
+        rt_lv_bar_wait(bar, nt, &gen);
+
+        if (tid == 0) {
+            int64_t M = ke + 1;
+            int64_t a = 0, last_tok = -1, rows_used = 0;
+            bool row_bad = false;
+            /* Inspect only the reachable verification prefix before checking later proposal rows. */
+            for (int64_t r = 0; r < M; ++r) {
+                int64_t tok = rt_ls_reduce_target(L->tctx, nt, r);
+                if (tok < 0) { L->status = 2; row_bad = true; break; }
+                rows_used = r + 1;
+                last_tok = tok;
+                bool agree = (r < ke) && (tok == L->props[r]);
+                L->emitted[L->n_emit++] = tok;
+                for (int64_t e = 0; e < L->n_eos; ++e) if (L->eos_ids[e] == tok) { L->stop0 = true; L->finish_code = 1; }
+                if (agree) a++;
+                if (L->stop0 || L->n_emit >= L->max_new || !agree) break;
+            }
+            if (!row_bad) {
+                L->drafted += ke; L->rounds++; L->accepted += a;
+                /* Commit only reachable input rows actually fed into KV (never an accepted EOS/final output token). */
+                L->t_kv_len = L->cur_pos + rows_used;
+                L->t_kv_committed = L->t_kv_len - L->t_base;
+                L->d_kv_len = L->cur_pos + (rows_used <= ke ? rows_used : ke);
+                L->d_kv_committed = L->d_kv_len - L->d_base;
+                if (!L->stop0 && L->n_emit < L->max_new) {
+                    L->cur_pos += a + 1;
+                    if (a == ke) {
+                        L->d_feed_len = 2; L->d_feed[0] = L->props[ke - 1]; L->d_feed[1] = last_tok;
+                        L->kcur = ke * 2 < L->k_draft ? ke * 2 : L->k_draft;
+                        L->z_streak = 0; L->skip = 0;
+                    } else {
+                        L->d_feed_len = 1; L->d_feed[0] = last_tok;
+                        L->kcur = a + 1 < L->k_draft ? a + 1 : L->k_draft;
+                        L->z_streak = a == 0 ? L->z_streak + 1 : 0;
+                        L->skip = L->z_streak < 2 ? 0 : (L->z_streak == 2 ? 2 : (L->z_streak == 3 ? 4 : 8));
+                    }
+                    L->pending = last_tok;
+                }
+            }
+        }
+    }
+}
+
+/* Validates a draft quantized weight + scale slot pair for mode (1=ggml_q8_0, 2=ggml_q4_0, 3=q4_g32). */
+static bool rt_ls_qslot(RtState *st, int mode, int64_t hw, int64_t hs, int64_t n, int64_t k,
+                        const uint8_t **ow, const void **os) {
+    if (n < 1 || k < 32 || (k % 32) != 0) return false;
+    if (mode == 3) {
+        int64_t w_n = 0, s_n = 0;
+        if (!rt_lv_mul_i64(n, k / 2, &w_n) || !rt_lv_mul_i64(n, k / 32, &s_n)) return false;
+        const RtSlot *sw = rt_lv_slot(st, hw, DT_U8, w_n);
+        const RtSlot *ss = rt_lv_slot(st, hs, DT_F32, s_n);
+        if (!sw || !ss) return false;
+        *ow = (const uint8_t *)sw->host_ptr; *os = ss->host_ptr;
+        return true;
+    }
+    RtQdFmt f = mode == 1 ? RT_QD_Q8_0 : RT_QD_Q4_0;
+    int64_t np = rt_qd_alloc_panels(n), nb = k / RT_QD_QK, nbp = 0, w_n = 0, s_n = 0;
+    if (!rt_lv_mul_i64(np, nb, &nbp) || !rt_lv_mul_i64(nbp, rt_qd_panel_block_bytes(f), &w_n) ||
+        !rt_lv_mul_i64(nbp, (int64_t)RT_QD_NR, &s_n))
+        return false;
+    const RtSlot *sw = rt_lv_slot(st, hw, DT_U8, w_n);
+    const RtSlot *ss = rt_lv_slot(st, hs, DT_F16, s_n);
+    if (!sw || !ss) return false;
+    *ow = (const uint8_t *)sw->host_ptr; *os = ss->host_ptr;
+    return true;
+}
+
+/* CPU_LLAMA_SPEC_RUN packed_desc_i64 meta_i32 k_draft max_new: runs optional inline prompt prefill
+ * plus all speculative decoding rounds in ONE single RPC with O(1) KV rollback and exact greedy parity.
+ * packed_desc_i64 packs [d_desc(19+16*nl), t_desc(17+9*nl), d_kv(2*nl), t_kv(2*nl)] into one upload. */
+static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot *meta_s,
+                                 int64_t k_draft, int64_t max_new, uint64_t *out_h,
+                                 char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda) return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED_BACKEND", "CPU_LLAMA_SPEC_RUN is CPU-only");
+    if (!pack_s || !meta_s || pack_s->is_cuda || meta_s->is_cuda ||
+        pack_s->dtype != DT_I64 || meta_s->dtype != DT_I32 || !pack_s->host_ptr || !meta_s->host_ptr ||
+        k_draft < 0 || k_draft >= RT_LV_MAX_M || max_new < 1 || max_new > 65536)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid CPU_LLAMA_SPEC_RUN args");
+    if (pack_s->numel < 40 || meta_s->numel < 9)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_SPEC_RUN descriptor too short");
+    const int64_t *DD = (const int64_t *)pack_s->host_ptr;
+    int64_t nl = DD[0];
+    if (nl < 1 || nl > RT_LV_MAX_LAYERS || pack_s->numel != 36 + 29 * nl)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_SPEC_RUN packed descriptor size mismatch");
+    const int64_t *TD = DD + 19 + 16 * nl;
+    const int64_t *dkv = TD + 17 + 9 * nl;
+    const int64_t *tkv = dkv + 2 * nl;
+    const int32_t *M0 = (const int32_t *)meta_s->host_ptr;
+    int64_t pending0 = M0[0], base_pos = M0[1], d_base = M0[2], d_plen = M0[3];
+    int64_t t_base = M0[4], t_plen = M0[5], d_w = M0[6], t_w = M0[7], n_eos = M0[8];
+    if (base_pos < 0 || d_base < 0 || d_plen < 0 || d_plen > 64 || d_base + d_plen != base_pos ||
+        (k_draft == 0 && d_plen != 0) ||
+        t_base < 0 || t_plen < 0 || t_plen > 1 || t_base + t_plen != base_pos ||
+        d_w < 1 || t_w < 1 || n_eos < 0 || n_eos > 64 ||
+        meta_s->numel != 9 + d_plen + t_plen + n_eos + d_w + t_w)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_SPEC_RUN metadata mismatch");
+    int64_t d = TD[1], ff = TD[2], nh = TD[3], nk = TD[4], hd = TD[5];
+    int64_t v = TD[6], t_npos = TD[7], t_bs = TD[9];
+    int64_t d_mode = DD[12], d_npos = DD[7], d_bs = DD[9];
+    int64_t nh_hd = 0, kw = 0, vd = 0, dd = 0, kwd = 0, ffd = 0, dn_hd = 0, tn_hd = 0;
+    bool mode_ok = k_draft == 0 ? (d_mode == 0) : (d_mode == 1 || d_mode == 2 || d_mode == 3);
+    if (TD[0] != nl || DD[1] != d || DD[2] != ff || DD[3] != nh || DD[4] != nk || DD[5] != hd || DD[6] != v ||
+        !mode_ok ||
+        d < 32 || d > INT32_MAX || (d % 32) != 0 || ff < 32 || ff > INT32_MAX || (ff % 32) != 0 ||
+        nh < 1 || nk < 1 || (nh % nk) != 0 || hd < 2 || hd > INT32_MAX || (hd & 1) != 0 ||
+        !rt_lv_mul_i64(nh, hd, &nh_hd) || d != nh_hd || !rt_lv_mul_i64(nk, hd, &kw) ||
+        !rt_lv_mul_i64(v, d, &vd) || !rt_lv_mul_i64(d, d, &dd) || !rt_lv_mul_i64(kw, d, &kwd) ||
+        !rt_lv_mul_i64(ff, d, &ffd) || !rt_lv_mul_i64(d_npos, hd, &dn_hd) || !rt_lv_mul_i64(t_npos, hd, &tn_hd) ||
+        v < 1 || v > 16777216 || d_npos < 1 || d_npos > INT32_MAX || t_npos < 1 || t_npos > INT32_MAX ||
+        (t_plen == 0 && (pending0 < 0 || pending0 >= v)) || t_bs < 1 || t_bs > 64 || d_bs < 1 || d_bs > 64)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "invalid CPU_LLAMA_SPEC_RUN geometry");
+#if !defined(__AVX512F__)
+    if (k_draft > 0 && d_mode == 3) return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED", "q4_g32 spec fast path needs AVX-512");
+#endif
+    uint32_t te_u = (uint32_t)(uint64_t)TD[10], tsc_u = (uint32_t)(uint64_t)TD[11];
+    uint32_t de_u = (uint32_t)(uint64_t)DD[10], dsc_u = (uint32_t)(uint64_t)DD[11];
+    float te_f = 0, tsc_f = 0, de_f = 0, dsc_f = 0;
+    memcpy(&te_f, &te_u, 4); memcpy(&tsc_f, &tsc_u, 4); memcpy(&de_f, &de_u, 4); memcpy(&dsc_f, &dsc_u, 4);
+    if (!isfinite(te_f) || te_f < 0.0f || !isfinite(tsc_f) || !(tsc_f > 0.0f) ||
+        (k_draft > 0 && (!isfinite(de_f) || de_f < 0.0f || !isfinite(dsc_f) || !(dsc_f > 0.0f))))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid eps/scale in CPU_LLAMA_SPEC_RUN");
+    /* Exact KV write extent: when max_new == 1 no post-prefill KV row is written; k_draft == 0 writes no draft KV. */
+    int64_t t_end = max_new > 1 ? (base_pos + max_new - 1) : (t_plen > 0 ? base_pos : t_base);
+    int64_t d_end = (k_draft > 0 && max_new > 1) ? (base_pos + max_new - 1) : d_base;
+    if ((t_end > t_base && (t_end - 1 > INT32_MAX || t_end - 1 >= t_npos || (t_end - 1) / t_bs >= t_w)) ||
+        (d_end > d_base && (d_end - 1 > INT32_MAX || d_end - 1 >= d_npos || (d_end - 1) / d_bs >= d_w)))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_SPEC_RUN exceeds context/block table");
+
+    /* Validate all tokens, model/layer/KV handles, and writable block tables BEFORE scratch allocation. */
+    const int32_t *d_pref = M0 + 9;
+    const int32_t *t_pref = M0 + 9 + d_plen;
+    const int32_t *eos_ids = M0 + 9 + d_plen + t_plen;
+    const int32_t *d_bt = M0 + 9 + d_plen + t_plen + n_eos;
+    const int32_t *t_bt = d_bt + d_w;
+    for (int64_t i = 0; i < d_plen; ++i)
+        if (d_pref[i] < 0 || d_pref[i] >= v) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "draft prefix token OOB");
+    for (int64_t i = 0; i < t_plen; ++i)
+        if (t_pref[i] < 0 || t_pref[i] >= v) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "target prefix token OOB");
+
+    const RtSlot *t_emb = rt_lv_slot(st, TD[12], DT_F32, vd), *t_fn = rt_lv_slot(st, TD[13], DT_F32, d);
+    const RtSlot *t_lm = rt_lv_slot(st, TD[14], DT_F32, vd);
+    const RtSlot *t_cos = rt_lv_slot(st, TD[15], DT_F64, tn_hd), *t_sin = rt_lv_slot(st, TD[16], DT_F64, tn_hd);
+    const RtSlot *d_emb = NULL, *d_fn = NULL, *d_cos = NULL, *d_sin = NULL;
+    int d_lm_kind = 0;
+    const float *d_lm_fp = NULL, *d_lm_sc = NULL;
+    const uint8_t *d_lm_qw = NULL;
+    const uint16_t *d_lm_f16 = NULL;
+    bool lm_ok = (k_draft == 0);
+    if (k_draft > 0) {
+        d_emb = rt_lv_slot(st, DD[13], DT_F32, vd);
+        d_fn = rt_lv_slot(st, DD[14], DT_F32, d);
+        d_cos = rt_lv_slot(st, DD[17], DT_F64, dn_hd);
+        d_sin = rt_lv_slot(st, DD[18], DT_F64, dn_hd);
+        if (DD[16] == -1) {
+            const RtSlot *dl16 = rt_lv_slot(st, DD[15], DT_F16, vd);
+            if (dl16) { d_lm_kind = 2; d_lm_f16 = (const uint16_t *)dl16->host_ptr; lm_ok = true; }
+        } else if (DD[16] > 0) {
+#if defined(__AVX512F__)
+            const RtSlot *dlw = rt_lv_slot(st, DD[15], DT_U8, vd), *dls = rt_lv_slot(st, DD[16], DT_F32, v);
+            if (dlw && dls) { d_lm_kind = 1; d_lm_qw = (const uint8_t *)dlw->host_ptr; d_lm_sc = (const float *)dls->host_ptr; lm_ok = true; }
+#endif
+        } else {
+            const RtSlot *dlf = rt_lv_slot(st, DD[15], DT_F32, vd);
+            if (dlf) { d_lm_kind = 0; d_lm_fp = (const float *)dlf->host_ptr; lm_ok = true; }
+        }
+    }
+    if (!t_emb || !t_fn || !t_lm || !t_cos || !t_sin || !lm_ok ||
+        (k_draft > 0 && (!d_emb || !d_fn || !d_cos || !d_sin)))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid model handle in CPU_LLAMA_SPEC_RUN");
+
+    RtLvHSet tkv_seen, dkv_seen;
+    memset(&tkv_seen, 0, sizeof(tkv_seen));
+    for (int i = 0; i < 2 * nl; ++i) {
+        if (tkv[i] <= 0)
+            return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "bad KV handle");
+        if (!rt_lv_hset_insert(&tkv_seen, (uint64_t)tkv[i]))
+            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "duplicate KV pool");
+    }
+    if (k_draft > 0) {
+        memset(&dkv_seen, 0, sizeof(dkv_seen));
+        for (int i = 0; i < 2 * nl; ++i) {
+            if (dkv[i] <= 0)
+                return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "bad KV handle");
+            if (rt_lv_hset_contains(&tkv_seen, (uint64_t)dkv[i]))
+                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "shared draft/target KV pool");
+            if (!rt_lv_hset_insert(&dkv_seen, (uint64_t)dkv[i]))
+                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "duplicate KV pool");
+        }
+    }
+    int64_t t_min_blocks = INT64_MAX, d_min_blocks = INT64_MAX;
+    for (int li = 0; li < nl; ++li) {
+        const int64_t *dl = DD + 19 + 16 * li, *tl = TD + 17 + 9 * li;
+        const RtSlot *tn1 = rt_lv_slot(st, tl[0], DT_F32, d), *tn2 = rt_lv_slot(st, tl[5], DT_F32, d);
+        const RtSlot *twq = rt_lv_slot(st, tl[1], DT_F32, dd), *twk = rt_lv_slot(st, tl[2], DT_F32, kwd);
+        const RtSlot *twv = rt_lv_slot(st, tl[3], DT_F32, kwd), *two = rt_lv_slot(st, tl[4], DT_F32, dd);
+        const RtSlot *twg = rt_lv_slot(st, tl[6], DT_F32, ffd), *twu = rt_lv_slot(st, tl[7], DT_F32, ffd);
+        const RtSlot *twd = rt_lv_slot(st, tl[8], DT_F32, ffd);
+        const RtSlot *tkp = rt_lookup_handle(st, (uint64_t)tkv[2 * li]);
+        const RtSlot *tvp = rt_lookup_handle(st, (uint64_t)tkv[2 * li + 1]);
+        if (!tn1 || !tn2 || !twq || !twk || !twv || !two || !twg || !twu || !twd ||
+            !tkp || !tvp || tkp->is_cuda || tvp->is_cuda || !tkp->is_kv_pool || !tvp->is_kv_pool ||
+            tkp->dtype != DT_F32 || tvp->dtype != DT_F32 || !tkp->host_ptr || !tvp->host_ptr ||
+            tkp->kv_meta.n_kv_heads != nk || tvp->kv_meta.n_kv_heads != nk ||
+            tkp->kv_meta.block_size != t_bs || tvp->kv_meta.block_size != t_bs ||
+            tkp->kv_meta.head_dim != hd || tvp->kv_meta.head_dim != hd ||
+            tkp->kv_meta.num_blocks < 1 || tvp->kv_meta.num_blocks != tkp->kv_meta.num_blocks)
+            return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid layer/KV in CPU_LLAMA_SPEC_RUN");
+        if (tkp->kv_meta.num_blocks < t_min_blocks) t_min_blocks = tkp->kv_meta.num_blocks;
+        if (k_draft > 0) {
+            const uint8_t *tw_dummy = NULL;
+            const void *ts_dummy = NULL;
+            const RtSlot *dn1 = rt_lv_slot(st, dl[0], DT_F32, d), *dn2 = rt_lv_slot(st, dl[9], DT_F32, d);
+            const RtSlot *dkp = rt_lookup_handle(st, (uint64_t)dkv[2 * li]);
+            const RtSlot *dvp = rt_lookup_handle(st, (uint64_t)dkv[2 * li + 1]);
+            if (!dn1 || !dn2 || !dkp || !dvp || dkp->is_cuda || dvp->is_cuda ||
+                !dkp->is_kv_pool || !dvp->is_kv_pool || dkp->dtype != DT_F32 || dvp->dtype != DT_F32 ||
+                !dkp->host_ptr || !dvp->host_ptr ||
+                dkp->kv_meta.n_kv_heads != nk || dvp->kv_meta.n_kv_heads != nk ||
+                dkp->kv_meta.block_size != d_bs || dvp->kv_meta.block_size != d_bs ||
+                dkp->kv_meta.head_dim != hd || dvp->kv_meta.head_dim != hd ||
+                dkp->kv_meta.num_blocks < 1 || dvp->kv_meta.num_blocks != dkp->kv_meta.num_blocks ||
+                !rt_ls_qslot(st, (int)d_mode, dl[1], dl[2], d, d, &tw_dummy, &ts_dummy) ||
+                !rt_ls_qslot(st, (int)d_mode, dl[3], dl[4], kw, d, &tw_dummy, &ts_dummy) ||
+                !rt_ls_qslot(st, (int)d_mode, dl[5], dl[6], kw, d, &tw_dummy, &ts_dummy) ||
+                !rt_ls_qslot(st, (int)d_mode, dl[7], dl[8], d, d, &tw_dummy, &ts_dummy) ||
+                !rt_ls_qslot(st, (int)d_mode, dl[10], dl[11], ff, d, &tw_dummy, &ts_dummy) ||
+                !rt_ls_qslot(st, (int)d_mode, dl[12], dl[13], ff, d, &tw_dummy, &ts_dummy) ||
+                !rt_ls_qslot(st, (int)d_mode, dl[14], dl[15], d, ff, &tw_dummy, &ts_dummy))
+                return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid draft layer/KV in CPU_LLAMA_SPEC_RUN");
+            if (dkp->kv_meta.num_blocks < d_min_blocks) d_min_blocks = dkp->kv_meta.num_blocks;
+        }
+    }
+    if (k_draft > 0 && d_end > d_base && !rt_lv_check_writable_bt(d_bt, d_bs, d_base, d_end, d_min_blocks))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "draft block OOB or aliased");
+    if (t_end > t_base && !rt_lv_check_writable_bt(t_bt, t_bs, t_base, t_end, t_min_blocks))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "target block OOB or aliased");
+
+    rt_pool_init(&st->pool);
+    int64_t max_m = k_draft + 1;
+    if (t_plen > max_m) max_m = t_plen;
+    if (d_plen > max_m) max_m = d_plen;
+    int pool_nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
+    int nt_d = ((double)d * (double)ff < 131072.0) ? 1 : pool_nt;
+    if (nt_d > RT_POOL_MAX_THREADS) nt_d = RT_POOL_MAX_THREADS;
+    int nt_t = nt_d;
+    int nt_max = nt_d;
+    bool need_ubuf = (nt_d == 1 && d_plen >= 2 && d_plen <= 16 && d_mode == 3 && ff <= 1024);
+
+    size_t t1 = 0, t2 = 0, sz_md = 0, sz_mk = 0, sz_mf = 0, sz_lg = 0, sz_ub = 0;
+    size_t sz_qad = 0, sz_dad = 0, sz_qaf = 0, sz_daf = 0, sz_as = 0, sz_af = 0, tot = 0;
+    size_t sz_ds = 0, sz_ts = 0, sz_em = 0, scr_tot = 0;
+    bool ws_ok = rt_lv_mul_sz((size_t)max_m, (size_t)d, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_md) &&
+                 rt_lv_mul_sz((size_t)max_m, (size_t)kw, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mk) &&
+                 rt_lv_mul_sz((size_t)max_m, (size_t)ff, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mf) &&
+                 rt_lv_mul_sz((size_t)max_m, (size_t)v, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_lg) &&
+                 (!need_ubuf || (rt_lv_mul_sz((size_t)d_plen, (size_t)ff, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_ub))) &&
+                 rt_lv_align64_sz((size_t)d, &sz_qad) &&
+                 rt_lv_mul_sz((size_t)(d / 32), 4u, &t1) && rt_lv_align64_sz(t1, &sz_dad) &&
+                 rt_lv_align64_sz((size_t)ff, &sz_qaf) &&
+                 rt_lv_mul_sz((size_t)(ff / 32), 4u, &t1) && rt_lv_align64_sz(t1, &sz_daf) &&
+                 (hd <= 256 || (rt_lv_mul_sz((size_t)nt_max, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_as))) &&
+                 (hd <= 128 || (rt_lv_mul_sz((size_t)nt_max, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 8u, &t2) && rt_lv_align64_sz(t2, &sz_af))) &&
+                 rt_lv_mul_sz(5u, sz_md, &tot) && rt_lv_mul_sz(2u, sz_mk, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
+                 rt_lv_add_sz(tot, sz_mf, &tot) && rt_lv_add_sz(tot, sz_lg, &tot) && rt_lv_add_sz(tot, sz_ub, &tot) &&
+                 rt_lv_add_sz(tot, sz_qad, &tot) && rt_lv_mul_sz(2u, sz_dad, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
+                 rt_lv_add_sz(tot, sz_qaf, &tot) && rt_lv_mul_sz(2u, sz_daf, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
+                 rt_lv_add_sz(tot, sz_as, &tot) && rt_lv_add_sz(tot, sz_af, &tot) &&
+                 rt_lv_align64_sz(sizeof(RtLsDraftSpec), &sz_ds) && rt_lv_align64_sz(sizeof(RtLvSpec), &sz_ts) &&
+                 rt_lv_mul_sz((size_t)max_new, sizeof(int64_t), &t1) && rt_lv_align64_sz(t1, &sz_em) &&
+                 rt_lv_add_sz(sz_ds, sz_ts, &scr_tot) && rt_lv_add_sz(scr_tot, sz_em, &scr_tot) &&
+                 rt_lv_add_sz(scr_tot, tot, &scr_tot) && rt_lv_add_sz(scr_tot, 64u, &scr_tot) &&
+                 scr_tot <= RT_MAX_SLOT_BYTES;
+    if (!ws_ok) return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_LLAMA_SPEC_RUN workspace overflow");
+
+    uint8_t *scr_base = (uint8_t *)rt_qd_scratch(st, scr_tot);
+    if (!scr_base) return rt_op_err(errcode, errbuf, errsz, "OOM", "CPU_LLAMA_SPEC_RUN scratch");
+    RtLsDraftSpec *ds = (RtLsDraftSpec *)(void *)scr_base;
+    RtLvSpec *ts = (RtLvSpec *)(void *)(scr_base + sz_ds);
+    int64_t *emitted = (int64_t *)(void *)(scr_base + sz_ds + sz_ts);
+    uint8_t *p = scr_base + sz_ds + sz_ts + sz_em;
+
+    memset(ds, 0, sizeof(*ds));
+    if (k_draft > 0) {
+        ds->n_layers = (int)nl; ds->mode = (int)d_mode; ds->d = d; ds->ff = ff; ds->nh = nh; ds->nk = nk;
+        ds->hd = hd; ds->kw = kw; ds->v = v; ds->n_pos = d_npos; ds->width = d_w; ds->bs = d_bs;
+        ds->invd = 1.0f / (float)d; ds->eps = de_f; ds->attn_scale = dsc_f;
+        ds->lm_kind = d_lm_kind; ds->lm_fp = d_lm_fp; ds->lm_qw = d_lm_qw; ds->lm_sc = d_lm_sc; ds->lm_f16 = d_lm_f16;
+        ds->emb = (const float *)d_emb->host_ptr; ds->final_norm_w = (const float *)d_fn->host_ptr;
+        ds->cos_tab = (const double *)d_cos->host_ptr; ds->sin_tab = (const double *)d_sin->host_ptr;
+        ds->bt = d_bt;
+    }
+
+    ts->n_layers = (int)nl; ts->M = 1; ts->d = d; ts->ff = ff; ts->nh = nh; ts->nk = nk;
+    ts->hd = hd; ts->kw = kw; ts->v = v; ts->n_pos = t_npos; ts->width = t_w; ts->bs = t_bs;
+    ts->invd = 1.0f / (float)d; ts->eps = te_f; ts->attn_scale = tsc_f;
+    ts->emb = (const float *)t_emb->host_ptr; ts->final_norm_w = (const float *)t_fn->host_ptr;
+    ts->lm_w = (const float *)t_lm->host_ptr;
+    ts->cos_tab = (const double *)t_cos->host_ptr; ts->sin_tab = (const double *)t_sin->host_ptr;
+    ts->bt = t_bt;
+
+    for (int li = 0; li < nl; ++li) {
+        const int64_t *dl = DD + 19 + 16 * li, *tl = TD + 17 + 9 * li;
+        RtLvLayer *TL = &ts->layers[li];
+        if (k_draft > 0) {
+            RtLsDraftLayer *DL = &ds->layers[li];
+            DL->norm1_w = (const float *)rt_lookup_handle(st, (uint64_t)dl[0])->host_ptr;
+            DL->norm2_w = (const float *)rt_lookup_handle(st, (uint64_t)dl[9])->host_ptr;
+            (void)rt_ls_qslot(st, ds->mode, dl[1], dl[2], d, d, &DL->qw_q, &DL->sc_q);
+            (void)rt_ls_qslot(st, ds->mode, dl[3], dl[4], kw, d, &DL->qw_k, &DL->sc_k);
+            (void)rt_ls_qslot(st, ds->mode, dl[5], dl[6], kw, d, &DL->qw_v, &DL->sc_v);
+            (void)rt_ls_qslot(st, ds->mode, dl[7], dl[8], d, d, &DL->qw_o, &DL->sc_o);
+            (void)rt_ls_qslot(st, ds->mode, dl[10], dl[11], ff, d, &DL->qw_g, &DL->sc_g);
+            (void)rt_ls_qslot(st, ds->mode, dl[12], dl[13], ff, d, &DL->qw_u, &DL->sc_u);
+            (void)rt_ls_qslot(st, ds->mode, dl[14], dl[15], d, ff, &DL->qw_d, &DL->sc_d);
+            const RtSlot *dkp = rt_lookup_handle(st, (uint64_t)dkv[2 * li]);
+            const RtSlot *dvp = rt_lookup_handle(st, (uint64_t)dkv[2 * li + 1]);
+            DL->k_pool = (float *)dkp->host_ptr; DL->v_pool = (float *)dvp->host_ptr; DL->num_blocks = dkp->kv_meta.num_blocks;
+        }
+        const RtSlot *tkp = rt_lookup_handle(st, (uint64_t)tkv[2 * li]);
+        const RtSlot *tvp = rt_lookup_handle(st, (uint64_t)tkv[2 * li + 1]);
+        TL->norm1_w = (const float *)rt_lookup_handle(st, (uint64_t)tl[0])->host_ptr;
+        TL->norm2_w = (const float *)rt_lookup_handle(st, (uint64_t)tl[5])->host_ptr;
+        TL->wq = (const float *)rt_lookup_handle(st, (uint64_t)tl[1])->host_ptr;
+        TL->wk = (const float *)rt_lookup_handle(st, (uint64_t)tl[2])->host_ptr;
+        TL->wv = (const float *)rt_lookup_handle(st, (uint64_t)tl[3])->host_ptr;
+        TL->wo = (const float *)rt_lookup_handle(st, (uint64_t)tl[4])->host_ptr;
+        TL->wg = (const float *)rt_lookup_handle(st, (uint64_t)tl[6])->host_ptr;
+        TL->wu = (const float *)rt_lookup_handle(st, (uint64_t)tl[7])->host_ptr;
+        TL->wd = (const float *)rt_lookup_handle(st, (uint64_t)tl[8])->host_ptr;
+        TL->k_pool = (float *)tkp->host_ptr; TL->v_pool = (float *)tvp->host_ptr; TL->num_blocks = tkp->kv_meta.num_blocks;
+    }
+
+    float *buf_x = (float *)(void *)p; p += sz_md;
+    float *buf_h = (float *)(void *)p; p += sz_md;
+    float *buf_r = (float *)(void *)p; p += sz_md;
+    float *buf_q = (float *)(void *)p; p += sz_md;
+    float *buf_att = (float *)(void *)p; p += sz_md;
+    float *buf_k = (float *)(void *)p; p += sz_mk;
+    float *buf_v = (float *)(void *)p; p += sz_mk;
+    float *buf_mlp = (float *)(void *)p; p += sz_mf;
+    float *buf_lg = (float *)(void *)p; p += sz_lg;
+    float *buf_ub = sz_ub ? (float *)(void *)p : NULL; p += sz_ub;
+    int8_t *buf_qad = (int8_t *)p; p += sz_qad;
+    float *buf_dad = (float *)(void *)p; p += sz_dad;
+    int32_t *buf_cod = (int32_t *)(void *)p; p += sz_dad;
+    int8_t *buf_qaf = (int8_t *)p; p += sz_qaf;
+    float *buf_daf = (float *)(void *)p; p += sz_daf;
+    int32_t *buf_cof = (int32_t *)(void *)p; p += sz_daf;
+    float *buf_as = sz_as ? (float *)(void *)p : NULL; p += sz_as;
+    double *buf_af = sz_af ? (double *)(void *)p : NULL; p += sz_af;
+
+    RtLsDraftCtx dctx;
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.ds = ds; dctx.tier = rt_qd_tier();
+    dctx.x = buf_x; dctx.h = buf_h; dctx.r = buf_r; dctx.q = buf_q; dctx.att = buf_att;
+    dctx.k = buf_k; dctx.v = buf_v; dctx.mlp = buf_mlp; dctx.u_buf = buf_ub;
+    dctx.qa_d = buf_qad; dctx.da_d = buf_dad; dctx.corr_d = buf_cod;
+    dctx.qa_ff = buf_qaf; dctx.da_ff = buf_daf; dctx.corr_ff = buf_cof;
+    dctx.attn_scratch = buf_as; dctx.attn_scratch_f64 = buf_af;
+
+    RtLvCtx tctx;
+    memset(&tctx, 0, sizeof(tctx));
+    tctx.sp = ts;
+    tctx.x = buf_x; tctx.h = buf_h; tctx.r = buf_r; tctx.q = buf_q; tctx.att = buf_att;
+    tctx.k = buf_k; tctx.v = buf_v; tctx.mlp = buf_mlp; tctx.logits = buf_lg;
+    tctx.attn_scratch = buf_as; tctx.attn_scratch_f64 = buf_af;
+
+    RtLsSpecLoop loop;
+    memset(&loop, 0, sizeof(loop));
+    loop.dctx = &dctx; loop.tctx = &tctx; loop.ts = ts;
+    loop.d_pref = d_pref; loop.t_pref = t_pref; loop.eos_ids = eos_ids;
+    loop.pending0 = pending0; loop.base_pos = base_pos;
+    loop.d_base = d_base; loop.d_plen = d_plen;
+    loop.t_base = t_base; loop.t_plen = t_plen;
+    loop.n_eos = n_eos; loop.k_draft = k_draft; loop.max_new = max_new; loop.t_bs = t_bs;
+    loop.emitted = emitted;
+    atomic_init(&tctx.bar.arrived, 0);
+    atomic_init(&tctx.bar.gen, 0u);
+    atomic_init(&tctx.bar.waiters, 0u);
+
+    if (nt_t == 1) rt_ls_spec_worker(&loop, 0, 1);
+    else rt_pool_run(&st->pool, nt_t, rt_ls_spec_worker, &loop);
+
+    int64_t out_n = loop.status == 0 ? (8 + loop.n_emit) : 8;
+    int out_slot = rt_alloc_slot_ex(st, DT_I64, out_n, false, out_h, errbuf, errsz);
+    if (out_slot < 0) return rt_op_err(errcode, NULL, 0, "OOM", "");
+    int64_t *o = (int64_t *)st->slots[out_slot].host_ptr;
+    o[0] = loop.status; o[1] = loop.n_emit; o[2] = loop.accepted; o[3] = loop.drafted;
+    o[4] = loop.rounds; o[5] = loop.finish_code;
+    o[6] = loop.d_kv_committed; o[7] = loop.t_kv_committed;
+    if (loop.status == 0) memcpy(o + 8, emitted, (size_t)loop.n_emit * sizeof(int64_t));
+    return true;
+}
+
+#if defined(__clang__)
+#pragma float_control(pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 #endif /* ALIEN_ML_RT_CPU_FUSED_OPS_H */
