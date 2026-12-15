@@ -886,6 +886,32 @@
         "gemm-1x3-k fails closed on OOB")
       t)))
 
+;; Verifies qr-solve preserves small RHS lanes on mixed-scale vectors and mixed-scale diagonal matrices without
+;; flushing normal small entries to zero, while still surviving extreme 1e308 overflow via gentle 2^-64 fallback.
+(def- test-qr-solve-mixed-scale-rhs () -> bool
+  (let* ((eye2 (ok-m (la/mat-eye 2) "qr eye2"))
+         (dmix (ok-m (la/mat-new 2 2 (f64-vec-from-list (list 1.0e200 0.0 0.0 1.0e-200))) "qr dmix"))
+         (d300 (ok-m (la/mat-new 2 2 (f64-vec-from-list (list 1.0e300 0.0 0.0 1.0e-300))) "qr d300"))
+         (ah3 (ok-m (la/mat-new 3 3 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0e308 1.0e308 0.0 1.0e308 0.0))) "qr ah3"))
+         (x1 (ok-v (la/qr-solve eye2 (f64-vec-from-list (list 1.0e200 1.0e-150))) "qr eye 1e200/1e-150"))
+         (x2 (ok-v (la/qr-solve eye2 (f64-vec-from-list (list 1.0e61 1.0e-265))) "qr eye 1e61/1e-265"))
+         (x3 (ok-v (la/qr-solve dmix (f64-vec-from-list (list 2.0e200 3.0e-200))) "qr diag 1e200/1e-200"))
+         (x4 (ok-v (la/qr-solve d300 (f64-vec-from-list (list 2.0e300 3.0e-300))) "qr diag 1e300/1e-300"))
+         (x5 (ok-v (la/qr-solve ah3 (f64-vec-from-list (list 1.0e-200 1.5e308 0.5e308))) "qr ah3 gentle")))
+    (progn
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref x1 0) 1.0e200) 1.0)) 1.0e-12) "qr eye x1[0]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref x1 1) 1.0e-150) 1.0)) 1.0e-12) "qr eye x1[1]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref x2 0) 1.0e61) 1.0)) 1.0e-12) "qr eye x2[0]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref x2 1) 1.0e-265) 1.0)) 1.0e-12) "qr eye x2[1]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x3 0) 2.0)) 1.0e-12) "qr dmix x3[0]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x3 1) 3.0)) 1.0e-12) "qr dmix x3[1]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x4 0) 2.0)) 1.0e-12) "qr d300 x4[0]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x4 1) 3.0)) 1.0e-12) "qr d300 x4[1]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref x5 0) 1.0e-200) 1.0)) 1.0e-12) "qr ah3 x5[0]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x5 1) 0.5)) 1.0e-12) "qr ah3 x5[1]")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x5 2) 1.0)) 1.0e-12) "qr ah3 x5[2]")
+      t)))
+
 ;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -908,6 +934,7 @@
     (test-svd-geometric-spectrum)
     (test-subnormal-lu-and-dynrange-svd)
     (test-svd-extreme-ratio-and-qr-solve-scale)
+    (test-qr-solve-mixed-scale-rhs)
     (test-wasm-no-tail-call-stack)
     (test-svd-small-singular-subspace)
     (test-hypot-ieee-and-61bit-wrap)

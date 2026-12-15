@@ -1200,6 +1200,40 @@
                         ((res/Err _) nil))))))
     (and (case-ok 10.0 0.05 1.0e-6) (case-ok 100.0 0.1 1.0e-12))))
 
+;; Verifies a solver result converged (status 0) and matches expected two-lane solution (w0, w1) within relative tol.
+(def- solved-pair ((r (res/Result sp/SolveResult str)) (w0 f64) (w1 f64) (tol f64)) -> bool
+  (match r
+    ((res/Err _e) nil)
+    ((res/Ok s)
+     (let ((x (sp/solveresult-x s)))
+       (and (fx= (sp/solveresult-status s) 0)
+            (fx= (f64-vec-len x) 2)
+            (if (f64= w0 0.0) (f64= (f64-vec-ref x 0) 0.0) (near-rel (f64-vec-ref x 0) w0 tol))
+            (if (f64= w1 0.0) (f64= (f64-vec-ref x 1) 0.0) (near-rel (f64-vec-ref x 1) w1 tol)))))))
+
+;; Sparse iterative solvers preserve small entries of mixed-scale diagonal matrices and mixed-scale RHS/atol vectors
+;; instead of underflowing them to zero during global power-of-two prescaling.
+(def reg-sparse-iter-mixed-scale () -> bool
+  (let* ((amix (mat (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 0 1))
+                                     (f64-vec-from-list (list 1.0e200 1.0e-150)))))
+         (amix2 (mat (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 0 1))
+                                      (f64-vec-from-list (list 1.0e200 1.0e-200)))))
+         (i2 (mat (sp/csr-identity 2)))
+         (b2 (f64-vec-from-list (list 0.0 3.0e-150)))
+         (bb (f64-vec-from-list (list 2.0e200 3.0e-200)))
+         (bm (f64-vec-from-list (list 1.0e200 1.0e-150)))
+         (z (f64-vec-make 0 0.0))
+         (o-std (sp/solve-opts 1.0e-12 0.0 100 20))
+         (o-atol (sp/solve-opts 0.0 1.0e-160 100 20)))
+    (and (solved-pair (sp/sparse-cg amix b2 z o-std) 0.0 3.0 1.0e-12)
+         (solved-pair (sp/sparse-pcg amix b2 z 'jacobi o-std) 0.0 3.0 1.0e-12)
+         (solved-pair (sp/sparse-pcg amix b2 z 'sgs o-std) 0.0 3.0 1.0e-12)
+         (solved-pair (sp/sparse-bicgstab amix b2 z 'jacobi o-std) 0.0 3.0 1.0e-12)
+         (solved-pair (sp/sparse-gmres amix b2 z 'jacobi o-std) 0.0 3.0 1.0e-12)
+         (solved-pair (sp/sparse-pcg amix2 bb z 'jacobi o-std) 2.0 3.0 1.0e-12)
+         (solved-pair (sp/sparse-cg i2 bm z o-atol) 1.0e200 1.0e-150 1.0e-12)
+         (solved-pair (sp/sparse-gmres i2 bm z 'none o-atol) 1.0e200 1.0e-150 1.0e-12))))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1257,5 +1291,6 @@
                     (tally "ode-fast-pow-extreme" (reg-ode-fast-pow-extreme))
                     (tally "ode-hermite-zero-width" (reg-ode-hermite-zero-width))
                     (tally "ode-large-finite-tiny-atol" (reg-ode-large-finite-tiny-atol))
-                    (tally "ode-3d-fac9-fidelity" (reg-ode-3d-fac9-fidelity)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=56 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ode-3d-fac9-fidelity" (reg-ode-3d-fac9-fidelity))
+                    (tally "sparse-iter-mixed-scale" (reg-sparse-iter-mixed-scale)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=57 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

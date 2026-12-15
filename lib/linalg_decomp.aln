@@ -1441,34 +1441,39 @@
                    (f64* (f64* (f64* (f64* v d1) bi1) d2) bi2))))
         (qr-solve-unscale-x (f64-vec-set xs j xv) f bi1 bi2 (fx+ j 1) n))))
 
-  ;; Solves validated full-column-rank QR least-squares on (maybe column-scaled) matrix a with optional column factors f.
+  ;; Applies Householder Q^T and back-substitution to b scaled by (s1, s2), then unscales by f and (bi1, bi2).
+  (def- qr-solve-with-sf ((raw QrRaw) (b f64-vec) (f (? f64-vec)) (s1 f64) (s2 f64) (bi1 f64) (bi2 f64)) -> f64-vec
+    (let* ((m (qrraw-m raw)) (n (qrraw-n raw)) (bs (lc/scale-f64-vec-2step b s1 s2))
+           ((qb !f64-vec) (qr-apply-reflectors (lc/copy-f64-into bs 0 (f64-vec-make m 0.0) 0 0 m)
+                            (qrraw-v-cols raw) (qrraw-taus raw) 0 n))
+           (xs (lu-bwd-loop (lc/copy-f64-into qb 0 (f64-vec-make n 0.0) 0 0 n) (qrraw-r-cols raw) (fx- n 1))))
+      (if (null f) (lc/scale-f64-vec-2step xs bi1 bi2)
+        (qr-solve-unscale-x (lc/copy-f64-into xs 0 (f64-vec-make n 0.0) 0 0 n) f bi1 bi2 0 n))))
+
+  ;; Solves validated full-column-rank QR least-squares on (maybe column-scaled) a, trying unscaled b first when
+  ;; max|b| >= 1e-280 so mixed-scale RHS lanes are not flushed to zero by global prescaling.
   (def- qr-solve-core ((a lc/Matrix) (b f64-vec) (f (? f64-vec))) -> (res/Result f64-vec str)
     (match (qr-raw a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok raw)
-       (let ((m (qrraw-m raw))
-             (n (qrraw-n raw)))
+       (let ((m (qrraw-m raw)) (n (qrraw-n raw)))
          (cond
            ((not (fx= (f64-vec-len b) m)) (res/Err "linalg: qr-solve RHS length does not match row count"))
            ((fx< m n) (res/Err "linalg: qr-solve requires rows >= cols"))
            ((fx= n 0) (res/Ok (f64-vec-make 0 0.0)))
-           ((qr-rank-deficient-p (qrraw-r-cols raw) 0 n)
-            (res/Err "linalg: matrix is rank-deficient in qr-solve"))
+           ((qr-rank-deficient-p (qrraw-r-cols raw) 0 n) (res/Err "linalg: matrix is rank-deficient in qr-solve"))
            (t
             (let* ((bmax (lc/vec-max-abs b 0 m 0.0))
-                   (bsf (lc/pow2-scale-factors bmax))
-                   (bs (lc/scale-f64-vec-2step b (at bsf 0) (at bsf 1)))
-                   ((qb !f64-vec) (qr-apply-reflectors (lc/copy-f64-into bs 0 (f64-vec-make m 0.0) 0 0 m)
-                                    (qrraw-v-cols raw) (qrraw-taus raw) 0 n))
-                   ((y !f64-vec) (lc/copy-f64-into qb 0 (f64-vec-make n 0.0) 0 0 n))
-                   (xs (lu-bwd-loop y (qrraw-r-cols raw) (fx- n 1)))
-                   (x (if (null f)
-                        (lc/scale-f64-vec-2step xs (at bsf 2) (at bsf 3))
-                        (qr-solve-unscale-x (lc/copy-f64-into xs 0 (f64-vec-make n 0.0) 0 0 n)
-                          f (at bsf 2) (at bsf 3) 0 n))))
-              (if (lc/f64-vec-all-finite-p x)
-                (res/Ok x)
-                (res/Err "linalg: numeric overflow in qr-solve")))))))))
+                   (x0 (if (and (f64> bmax 0.0) (f64< bmax 1.0e-280))
+                         (let ((sf (lc/pow2-scale-factors bmax)))
+                           (qr-solve-with-sf raw b f (at sf 0) (at sf 1) (at sf 2) (at sf 3)))
+                         (let ((xu (qr-solve-with-sf raw b f 1.0 1.0 1.0 1.0)))
+                           (if (lc/f64-vec-all-finite-p xu) xu
+                             (let ((xg (qr-solve-with-sf raw b f 5.421010862427522e-20 1.0 1.8446744073709552e19 1.0)))
+                               (if (lc/f64-vec-all-finite-p xg) xg
+                                 (let ((sf (lc/pow2-scale-factors bmax)))
+                                   (qr-solve-with-sf raw b f (at sf 0) (at sf 1) (at sf 2) (at sf 3))))))))))
+              (if (lc/f64-vec-all-finite-p x0) (res/Ok x0) (res/Err "linalg: numeric overflow in qr-solve")))))))))
 
   ;; Solves full-column-rank linear least-squares min ||A*x - b||_2 via Householder QR (m >= n).
   ;; Applies exact power-of-two per-column prescaling (matching qr) when columns leave [1e-60, 1e60], plus b prescaling.

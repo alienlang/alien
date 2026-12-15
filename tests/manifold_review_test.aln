@@ -45,5 +45,37 @@
       ((r/Err e) (if (equal e "manifold: disconnected LLE graph") "VISIT_DEPTH_OK" (error e)))
       ((r/Ok _) (error "LLE accepted disconnected long chain")))))
 
-;; Runs all three standalone oracles for cross-mode transcript parity.
-(def main () -> str (cat (bh-scale) " " (rho-depth) " " (visit-depth) " ALL_TESTS_PASSED"))
+;; Verifies relative agreement between scalar a and nonzero target b.
+(def- rel-close? ((a f64) (b f64) (tol f64)) -> bool
+  (f64< (num/abs (f64- (f64/ a b) 1.0)) tol))
+
+;; Verifies manifold-geodesics and manifold-isomap preserve distances and kNN topology on tiny (1e-200),
+;; subnormal (1e-320), mixed-scale, and disconnected small-scale point clouds.
+(def geodesic-small-scale () -> str
+  (let* ((lim (m/manifold-default-limits))
+         (x-tiny (f64-vec-from-list (list 1.0e-199 0.0 0.0 0.0 3.0e-200 0.0 1.0e-200 0.0)))
+         (x-sub (f64-vec-from-list (list 1.0e-319 0.0 0.0 0.0 3.0e-320 0.0 1.0e-320 0.0)))
+         (x-mix (f64-vec-from-list (list 0.0 0.0 1.0e-200 0.0 3.0e-200 0.0 1.0 0.0)))
+         (x-disc (f64-vec-from-list (list 0.0 0.0 1.0e-200 0.0 1.0e-195 0.0 1.0001e-195 0.0)))
+         (gt (ok (m/manifold-geodesics x-tiny 4 2 2 lim)))
+         (yt (ok (m/manifold-isomap x-tiny 4 2 2 1 lim)))
+         (gs (ok (m/manifold-geodesics x-sub 4 2 2 lim)))
+         (gm (ok (m/manifold-geodesics x-mix 4 2 1 lim)))
+         (disc-ok (match (m/manifold-geodesics x-disc 4 2 1 lim)
+                    ((r/Err e) (equal e "manifold: disconnected neighbor graph"))
+                    ((r/Ok _) nil))))
+    (if (and (rel-close? (f64-vec-ref gt 1) 1.0e-199 1.0e-12)
+             (rel-close? (f64-vec-ref gt 2) 7.0e-200 1.0e-12)
+             (rel-close? (f64-vec-ref gt 7) 1.0e-200 1.0e-12)
+             (rel-close? (num/abs (f64-vec-ref yt 0)) 6.5e-200 1.0e-12)
+             (rel-close? (num/abs (f64-vec-ref yt 1)) 3.5e-200 1.0e-12)
+             (rel-close? (f64-vec-ref gs 1) 1.0e-319 1.0e-4)
+             (rel-close? (f64-vec-ref gs 7) 1.0e-320 1.0e-3)
+             (rel-close? (f64-vec-ref gm 1) 1.0e-200 1.0e-12)
+             (rel-close? (f64-vec-ref gm 2) 3.0e-200 1.0e-12)
+             (rel-close? (f64-vec-ref gm 3) 1.0 1.0e-12)
+             disc-ok)
+      "GEODESIC_SCALE_OK" (error "manifold small/mixed scale geodesic regression"))))
+
+;; Runs all four standalone oracles for cross-mode transcript parity.
+(def main () -> str (cat (bh-scale) " " (rho-depth) " " (visit-depth) " " (geodesic-small-scale) " ALL_TESTS_PASSED"))
