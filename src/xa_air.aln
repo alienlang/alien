@@ -1266,23 +1266,21 @@
 (def xa-air-v-has-tag-p ((items list) (key str)) -> bool
   (if (null items)
     nil
-    (let ((it (car items)))
-      (cond
-        ((if (pairp it)
-           (or (equal (str (car it)) key)
-               (and (or (string-eq-at key 0 "(") (string-eq-at key 0 "'"))
-                    (equal (str it) key)))
-           (equal (str it) key))
-         t)
-        (t (xa-air-v-has-tag-p (cdr items) key))))))
+    (let* ((it (car items))
+           (h (if (pairp it) (car it) it)))
+      (if (or (equal (if (stringp h) h (str h)) key)
+              (and (pairp it) (or (string-eq-at key 0 "(") (string-eq-at key 0 "'")) (equal (str it) key)))
+        t
+        (xa-air-v-has-tag-p (cdr items) key)))))
 
 ;; Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
 (def xa-air-v-get-tag-val ((items list) (key str))
   (if (null items)
     nil
     (let* ((it (car items))
-           (tail (if (pairp it) (cdr it) nil)))
-      (if (and (pairp tail) (equal (str (car it)) key))
+           (tail (if (pairp it) (cdr it) nil))
+           (h (if (pairp tail) (car it) nil)))
+      (if (and (pairp tail) (equal (if (stringp h) h (str h)) key))
         (cons t (car tail))
         (xa-air-v-get-tag-val (cdr items) key)))))
 

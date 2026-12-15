@@ -3371,15 +3371,17 @@ private func xaAirOptIdomPvLoop(_ predsM: Any?, _ b: Int64, _ nb: Int64, _ pv: [
     }
 }
 
-/// 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
+/// 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
 // !unique: idv: !i64-vec, -> !i64-vec
-private func xaAirOptIdomDInter(_ f1: Int64, _ f2: Int64, _ idv: [Int64], _ rnv: [Int64], _ nb: Int64) -> [Int64] {
+private func xaAirOptIdomDInter2(_ f1: Int64, _ f2: Int64, _ r1: Int64, _ r2: Int64, _ idv: [Int64], _ rnv: [Int64]) -> [Int64] {
     if f1 == f2 {
-        return i64VecSet(idv, nb + 1, f1)
-    } else if rnv[Int(f1)] > rnv[Int(f2)] {
-        return xaAirOptIdomDInter(idv[Int(f1)], f2, idv, rnv, nb)
+        return i64VecSet(idv, Int64(idv.count) - 1, f1)
+    } else if r1 > r2 {
+        let nf1 = idv[Int(f1)]
+        return xaAirOptIdomDInter2(nf1, f2, rnv[Int(nf1)], r2, idv, rnv)
     } else {
-        return xaAirOptIdomDInter(f1, idv[Int(f2)], idv, rnv, nb)
+        let nf2 = idv[Int(f2)]
+        return xaAirOptIdomDInter2(f1, nf2, r1, rnv[Int(nf2)], idv, rnv)
     }
 }
 
@@ -3393,7 +3395,7 @@ private func xaAirOptIdomDMerge(_ ps: Any?, _ cur: Int64, _ idv: [Int64], _ rnv:
         if idv[Int(p)] < 0 {
             return xaAirOptIdomDMerge(ps.1, cur, idv, rnv, nb)
         } else {
-            let v1: [Int64] = xaAirOptIdomDInter(p, cur, idv, rnv, nb) // !unique
+            let v1: [Int64] = xaAirOptIdomDInter2(p, cur, rnv[Int(p)], rnv[Int(cur)], idv, rnv) // !unique
             return xaAirOptIdomDMerge(ps.1, v1[Int(nb + 1)], v1, rnv, nb)
         }
     }

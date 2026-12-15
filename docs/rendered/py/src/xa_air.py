@@ -2156,19 +2156,11 @@ def xa_air_v_has_tag_p(items: list[Any], key: str) -> bool:
         return None
     else:
         it = head(items)
-        if al_truthy((
-            (
-                True
-                if al_equal(str(head(it)), key)
-                else (
-                    al_equal(str(it), key)
-                    if al_truthy(al_or(string_eq_at(key, 0, "("), lambda: string_eq_at(key, 0, "'")))
-                    else None
-                )
-            )
-            if pairp(it)
-            else al_equal(str(it), key)
-        )):
+        h = (head(it) if pairp(it) else it)
+        if (al_equal((h if stringp(h) else str(h)), key) or
+            (pairp(it) and
+                (al_truthy(string_eq_at(key, 0, "(")) or al_truthy(string_eq_at(key, 0, "'"))) and
+                al_equal(str(it), key))):
             return True
         else:
             return xa_air_v_has_tag_p(tail(items), key)
@@ -2180,7 +2172,8 @@ def xa_air_v_get_tag_val(items: list[Any], key: str):
     else:
         it = head(items)
         tail_2 = (tail(it) if pairp(it) else None)
-        if (pairp(tail_2) and al_equal(str(head(it)), key)):
+        h = (head(it) if pairp(tail_2) else None)
+        if (pairp(tail_2) and al_equal((h if stringp(h) else str(h)), key)):
             return cons(True, head(tail_2))
         else:
             return xa_air_v_get_tag_val(tail(items), key)

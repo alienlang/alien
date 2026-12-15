@@ -2697,21 +2697,14 @@ fun xaAirVHasTagP(items: List<Any?>, key: String): Boolean {
         return null
     } else {
         val it = items.first
-        when {
-            (run {
-                if (pairp(it)) {
-                    (it.first.toString() == key ||
-                        (((stringEqAt(key, 0L, "(")) != null || (stringEqAt(key, 0L, "'")) != null) &&
-                            it.toString() == key))
-                } else {
-                    it.toString() == key
-                }
-            }) != null -> {
-                return true
-            }
-            else -> {
-                return xaAirVHasTagP(items.second, key)
-            }
+        val h = if (pairp(it)) it.first else it
+        if ((if (stringp(h)) h else h.toString()) == key ||
+            (pairp(it) &&
+                ((stringEqAt(key, 0L, "(")) != null || (stringEqAt(key, 0L, "'")) != null) &&
+                it.toString() == key)) {
+            return true
+        } else {
+            return xaAirVHasTagP(items.second, key)
         }
     }
 }
@@ -2723,7 +2716,8 @@ fun xaAirVGetTagVal(items: List<Any?>, key: String): Any? {
     } else {
         val it = items.first
         val tail = if (pairp(it)) it.second else null
-        if (pairp(tail) && it.first.toString() == key) {
+        val h = if (pairp(tail)) it.first else null
+        if (pairp(tail) && (if (stringp(h)) h else h.toString()) == key) {
             return Pair(true, tail.first)
         } else {
             return xaAirVGetTagVal(items.second, key)

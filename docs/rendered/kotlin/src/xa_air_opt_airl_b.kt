@@ -164,14 +164,14 @@ fun xaAirOptGvnSpecialKeyP(it: Any?): Any? {
 // Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), matching
 // xa-air-v-has-tag-p without printing list entries.
 fun xaAirOptTagsHasP(items: Any?, key: Any?): Any? {
-    when {
-        !pairp(items) -> {
-            return null
-        }
-        (if (pairp(items.first)) items.first.first else items.first).toString() == key -> {
+    if (!pairp(items)) {
+        return null
+    } else {
+        val it = items.first
+        val h = if (pairp(it)) it.first else it
+        if ((if (stringp(h)) h else h.toString()) == key) {
             return true
-        }
-        else -> {
+        } else {
             return xaAirOptTagsHasP(items.second, key)
         }
     }

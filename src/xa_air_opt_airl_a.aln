@@ -1742,10 +1742,13 @@
            (m1 (xa-air-dbp-inst-tgts-is insts 0 (vec-len insts) m)))
       (xa-air-dbp-inst-tgts-blks blks (fx+ b 1) nb m1))))
 
-;; Scan instructions `i..n-1` for instruction-level `blk-ref` targets.
+;; Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 (def- xa-air-dbp-inst-tgts-is (insts (i i64) (n i64) m)
   (if (fx>= i n) m
-    (xa-air-dbp-inst-tgts-is insts (fx+ i 1) n (xa-air-dbp-inst-tgts-ops (xa-air-inst-args (vec-ref insts i)) m))))
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+      (xa-air-dbp-inst-tgts-is insts (fx+ i 1) n
+        (if (and (fx> (len op) 1) (fx= (char-code-at op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
+          (xa-air-dbp-inst-tgts-ops (xa-air-inst-args ins) m) m)))))
 
 ;; Mark every string/symbol name referenced inside relational `facts` (e.g. `len-of`, `len-lin`) as used.
 (def xa-air-dbp-mark-facts (stk used-m)
@@ -1845,10 +1848,16 @@
              (cons (if (cdr rr) (list 'sw-arm (nth 1 op) (car rr)) op) acc) (or chg (cdr rr)))))
         (t (xa-air-dbp-rw-ops (cdr ops) drop-m (cons op acc) chg))))))
 
+;; True when any non-entry block in `blks[b..nb)` has at least one block parameter.
+(def- xa-air-dbp-has-bp-p (blks (b i64) (nb i64)) -> bool
+  (cond ((fx>= b nb) nil)
+        ((pairp (xa-air-blk-params (vec-ref blks b))) t)
+        (t (xa-air-dbp-has-bp-p blks (fx+ b 1) nb))))
+
 ;; Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers.
 (def xa-air-opt-drop-dead-bp-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-    (if (fx<= nb 1) fn
+    (if (or (fx<= nb 1) (not (xa-air-dbp-has-bp-p blks 1 nb))) fn
       (let* ((blkidx (xa-air-fn-blkidx fn))
              (inst-tgts (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
              (used-m (xa-air-dbp-used-blks blks 0 nb blkidx (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))

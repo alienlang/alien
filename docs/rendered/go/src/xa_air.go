@@ -2551,23 +2551,11 @@ func xaAirVHasTagP(items []any, key string) bool {
 		return nil
 	} else {
 		it := alHead(items)
-		if alTruthy(func() any {
-			if pairp(it) {
-				return alOr(
-					alEqual(alStr(alHead(it)), key),
-					func() any {
-						return alAnd(
-							alOr(stringEqAt(key, 0, "("), func() any { return stringEqAt(key, 0, "'") }),
-							func() any {
-								return alEqual(alStr(it), key)
-							},
-						)
-					},
-				)
-			} else {
-				return alEqual(alStr(it), key)
-			}
-		}()) {
+		h := func() any { if pairp(it) { return alHead(it) }; return it }()
+		if (alEqual(func() any { if stringp(h) { return h }; return alStr(h) }(), key) ||
+			(pairp(it) &&
+				(alTruthy(stringEqAt(key, 0, "(")) || alTruthy(stringEqAt(key, 0, "'"))) &&
+				alEqual(alStr(it), key))) {
 			return true
 		} else {
 			return xaAirVHasTagP(alTail(items), key)
@@ -2582,7 +2570,8 @@ func xaAirVGetTagVal(items []any, key string) any {
 	} else {
 		it := alHead(items)
 		tail := func() any { if pairp(it) { return alTail(it) }; return nil }()
-		if (pairp(tail) && alEqual(alStr(alHead(it)), key)) {
+		h := func() any { if pairp(tail) { return alHead(it) }; return nil }()
+		if (pairp(tail) && alEqual(func() any { if stringp(h) { return h }; return alStr(h) }(), key)) {
 			return alCons(true, alHead(tail))
 		} else {
 			return xaAirVGetTagVal(alTail(items), key)

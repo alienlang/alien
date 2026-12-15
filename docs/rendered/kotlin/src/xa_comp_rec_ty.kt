@@ -4550,73 +4550,89 @@ private fun xaAirR1OpM8P(opnd: Any?, m8M: Any?): Any? {
 }
 
 // Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
-// `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
-private fun xaAirR1ScanBlk(insts: List<Any?>, i: Long, n: Long, b: Long, defM: Any?, dposM: Any?, s3eM: Any?, s3aM: Any?): Any? {
-    if (i >= n) {
-        return listOf(defM, dposM, s3eM, s3aM)
-    } else {
-        val ins = insts[i.toInt()]
-        val ds = xaAirInstDsts(ins)
-        val `as` = xaAirInstArgs(ins)
-        if (!(pairp(ds) && ds.second == null)) {
-            return xaAirR1ScanBlk(insts, i + 1L, n, b, defM, dposM, s3eM, s3aM)
-        } else {
-            val dn = xaAirVDstName(ds.first)
-            val op = xaAirInstOp(ins).toString()
-            val isS3 = (op == "l.sar" &&
-                xaListLen(`as`) == 2L &&
-                xaAirVParamType(ds.first).toString() == "i64" &&
-                xaAirVOpTag(nth(0L, `as`)) == "var" &&
-                xaAirVOpTag(nth(1L, `as`)) == "imm-i" &&
-                xaAirVOpArg1(nth(1L, `as`)) == 3L)
-            val v0 = if (isS3 != null) xaAirVOpArg1(nth(0L, `as`)) else null
-            val s3e1 = if (isS3 != null) (s3eM + (v0 to Pair(listOf(dn, b, i), s3eM[v0]))) else s3eM
-            val ai = if (isS3 != null) defM[v0] else null
-            val aas = run {
-                if (ai != null &&
-                    xaAirInstOp(ai).toString() == "l.add" &&
-                    xaAirVParamType(xaAirInstDsts(ai).first).toString() == "i64") {
-                    xaAirInstArgs(ai)
-                } else {
-                    null
+// Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
+// !unique: defM: !map, dposM: !map, s3eM: !map, s3aM: !map
+private fun xaAirR1ScanU(blocks: List<Any?>, b: Long, nb: Long, insts: Any?, i: Long, ni: Long, defM: Map<Any?, Any?>, dposM: Map<Any?, Any?>, s3eM: Map<Any?, Any?>, s3aM: Map<Any?, Any?>): Any? {
+    when {
+        i < ni -> {
+            val ins = insts[i.toInt()]
+            val ds = xaAirInstDsts(ins)
+            if (!(pairp(ds) && ds.second == null)) {
+                return xaAirR1ScanU(blocks, b, nb, insts, i + 1L, ni, defM, dposM, s3eM, s3aM)
+            } else {
+                val d0 = ds.first
+                val dn = xaAirVDstName(d0)
+                val op0 = xaAirInstOp(ins)
+                val op = if (stringp(op0)) op0 else op0.toString()
+                val `as` = xaAirInstArgs(ins)
+                val isS3 = (op.size == 5L &&
+                    op == "l.sar" &&
+                    pairp(`as`) &&
+                    pairp(`as`.second) &&
+                    cddr(`as`) == null &&
+                    run {
+                        val ty0 = xaAirVParamType(d0)
+                        (if (stringp(ty0)) ty0 else ty0.toString()) == "i64"
+                    } &&
+                    xaAirVOpTag(nth(0L, `as`)) == "var" &&
+                    xaAirVOpTag(nth(1L, `as`)) == "imm-i" &&
+                    xaAirVOpArg1(nth(1L, `as`)) == 3L)
+                val v0 = if (isS3 != null) xaAirVOpArg1(nth(0L, `as`)) else null
+                val ai = if (isS3 != null) defM[v0] else null
+                val aas = run {
+                    if (ai != null &&
+                        run {
+                            val ao = xaAirInstOp(ai)
+                            (if (stringp(ao)) ao else ao.toString()) == "l.add"
+                        } &&
+                        run {
+                            val at0 = xaAirVParamType(xaAirInstDsts(ai).first)
+                            (if (stringp(at0)) at0 else at0.toString()) == "i64"
+                        }) {
+                        xaAirInstArgs(ai)
+                    } else {
+                        null
+                    }
                 }
-            }
-            val s3a1 = run {
-                if (xaListLen(aas) == 2L &&
+                val aok = (pairp(aas) &&
+                    pairp(aas.second) &&
+                    cddr(aas) == null &&
                     xaAirVOpTag(nth(0L, aas)) == "var" &&
                     xaAirVOpTag(nth(1L, aas)) == "imm-i" &&
-                    (xaAirS3FixnumP(xaAirVOpArg1(nth(1L, aas)))) != null &&
-                    (xaAirVOpArg1(nth(1L, aas)) and 7L) == 0L &&
-                    xaAirVOpArg1(nth(1L, aas)) >= -1024L &&
-                    xaAirVOpArg1(nth(1L, aas)) <= 1024L) {
-                    val bv = xaAirVOpArg1(nth(0L, aas))
-                    (s3aM + (bv to Pair(listOf(dn, xaAirVOpArg1(nth(1L, aas)) shr 3L, b, i), s3aM[bv])))
-                } else {
-                    s3aM
-                }
+                    (run {
+                        val k = xaAirVOpArg1(nth(1L, aas))
+                        (xaAirS3FixnumP(k) != null && (k and 7L) == 0L && k >= -1024L && k <= 1024L)
+                    }) != null)
+                val bv = if (aok != null) xaAirVOpArg1(nth(0L, aas)) else null
+                val bk = if (aok != null) xaAirVOpArg1(nth(1L, aas)) shr 3L else 0L
+                val cb = b - 1L
+                return xaAirR1ScanU(
+                    blocks,
+                    b,
+                    nb,
+                    insts,
+                    i + 1L,
+                    ni,
+                    (defM + (dn to ins)),
+                    (dposM + (dn to Pair(cb, i))),
+                    if (isS3 != null) (s3eM + (v0 to Pair(listOf(dn, cb, i), s3eM[v0]))) else s3eM,
+                    if (aok != null) (s3aM + (bv to Pair(listOf(dn, bk, cb, i), s3aM[bv]))) else s3aM
+                )
             }
-            return xaAirR1ScanBlk(
-                insts,
-                i + 1L,
-                n,
-                b,
-                (defM + (dn to ins)),
-                (dposM + (dn to Pair(b, i))),
-                s3e1,
-                s3a1
-            )
+        }
+        b >= nb -> {
+            return listOf(defM, dposM, s3eM, s3aM)
+        }
+        else -> {
+            val nis = xaAirBlkInsts(blocks[b.toInt()])
+            return xaAirR1ScanU(blocks, b + 1L, nb, nis, 0L, nis.size, defM, dposM, s3eM, s3aM)
         }
     }
 }
 
-fun xaAirR1ScanBlks(blocks: List<Any?>, b: Long, nb: Long, defM: Any?, dposM: Any?, s3eM: Any?, s3aM: Any?): Any? {
-    if (b >= nb) {
-        return listOf(defM, dposM, s3eM, s3aM)
-    } else {
-        val insts = xaAirBlkInsts(blocks[b.toInt()])
-        val r = xaAirR1ScanBlk(insts, 0L, insts.size, b, defM, dposM, s3eM, s3aM)
-        return xaAirR1ScanBlks(blocks, b + 1L, nb, nth(0L, r), nth(1L, r), nth(2L, r), nth(3L, r))
-    }
+// !unique: defM: !map, dposM: !map, s3eM: !map, s3aM: !map
+fun xaAirR1ScanBlks(blocks: List<Any?>, b: Long, nb: Long, defM: Map<Any?, Any?>, dposM: Map<Any?, Any?>, s3eM: Map<Any?, Any?>, s3aM: Map<Any?, Any?>): Any? {
+    return xaAirR1ScanU(blocks, b, nb, null, 0L, 0L, defM, dposM, s3eM, s3aM)
 }
 
 // Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction.
