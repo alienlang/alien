@@ -4275,7 +4275,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 /// `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 /// `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
-[[nodiscard]] AlVal xa_be_x64_lv_rewrite_blk(auto rev_insts, auto live, auto out, auto out_lives, auto lbl_to_bid, auto live_in_m, auto call_arity_m, auto ret_mask, auto safe_slot_min, auto nz_r, auto local_slot_m) {
+[[nodiscard]] AlVal xa_be_x64_lv_rewrite_blk(auto rev_insts, int64_t live, auto out, auto out_lives, auto lbl_to_bid, auto live_in_m, auto call_arity_m, int64_t ret_mask, auto safe_slot_min, auto nz_r, auto local_slot_m) {
   if (al_is_null(rev_insts)) {
     return xa_be_x64_lv_finish_blk(nz_r, out, out_lives);
   } else {
@@ -4378,14 +4378,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         local_slot_m
       );
     } else if (al_is_null(out)) {
-      const auto nlive = xa_be_x64_lv_step(
-        ins,
-        al_narrow<int64_t>(live),
-        lbl_to_bid,
-        live_in_m,
-        call_arity_m,
-        al_narrow<int64_t>(ret_mask)
-      );
+      const auto nlive = xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
       return xa_be_x64_lv_rewrite_blk(
         rem,
         nlive,
@@ -4576,14 +4569,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                   (al_nth(int64_t{1}, o0) == al_nth(int64_t{2}, ins))) {
                   return ((l0 & (int64_t{131071} ^ al_shl(int64_t{1}, al_nth(int64_t{2}, ins)))) | int64_t{65536});
                 } else {
-                  return xa_be_x64_lv_step(
-                    ins,
-                    al_narrow<int64_t>(live),
-                    lbl_to_bid,
-                    live_in_m,
-                    call_arity_m,
-                    al_narrow<int64_t>(ret_mask)
-                  );
+                  return xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
                 }
               }();
               return xa_be_x64_lv_rewrite_blk(
@@ -5307,7 +5293,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       lbl_to_bid,
       live_in_m,
       call_arity_m,
-      ret_mask,
+      al_narrow<int64_t>(ret_mask),
       safe_slot_min,
       nz_r,
       local_slot_m

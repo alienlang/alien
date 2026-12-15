@@ -1190,148 +1190,23 @@ func xaBuiltinInfoF32(_ name: Any?) -> Any? {
 
 /// Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 func xaBuiltinInfoFfi(_ name: Any?) -> Any? {
-    if name == "ffi-null-ptr" {
-        return [0, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"]
-    } else if name == "ffi-ptr-null?" {
-        return [1, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"]
-    } else if name == "ffi-ptr-add" {
-        return [2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"]
-    } else if name == "ffi-read-bytes" {
-        return [2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"]
-    } else if name == "ffi-read-bytes-into!" {
-        return [3, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into"]
-    } else if name == "ffi-write-bytes" {
-        return [3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"]
-    } else if name == "ffi-crc32c" {
-        return [2, "rt_ffi_crc32c", "rt_clo_ffi_crc32c"]
-    } else if name == "ffi-xxh64" {
-        return [3, "rt_ffi_xxh64", "rt_clo_ffi_xxh64"]
-    } else if name == "ffi-find-byte" {
-        return [4, "rt_ffi_find_byte", "rt_clo_ffi_find_byte"]
-    } else if name == "ffi-read-str" {
-        return [2, "rt_ffi_read_str", "rt_clo_ffi_read_str"]
-    } else if name == "ffi-read-cstr" {
-        return [2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"]
-    } else if name == "ffi-read-i64" {
-        return [2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"]
-    } else if name == "ffi-read-i64-fx" {
-        return [2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"]
-    } else if name == "ffi-write-i64" {
-        return [3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"]
-    } else if name == "ffi-read-i32" {
-        return [2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"]
-    } else if name == "ffi-read-u32" {
-        return [2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"]
-    } else if name == "ffi-write-i32" {
-        return [3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"]
-    } else if name == "ffi-read-f64" {
-        return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
-    } else if name == "ffi-write-f64" {
-        return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
-    } else if name == "ffi-read-f32" {
-        return [2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"]
-    } else if name == "ffi-write-f32" {
-        return [3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"]
-    } else if name == "ffi-read-u32-be" {
-        return [2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"]
-    } else if name == "ffi-write-u32-be" {
-        return [3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"]
-    } else if name == "ffi-read-u64-be" {
-        return [2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"]
-    } else if name == "ffi-write-u64-be" {
-        return [3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"]
-    } else if name == "ffi-alloc-buf" {
-        return [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
-    } else if name == "ffi-free-buf" {
-        return [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
-    } else if name == "ffi-state-get" {
-        return [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
-    } else if name == "ffi-state-set" {
-        return [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
-    } else if name == "ffi-handle-new" {
-        return [1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"]
-    } else if name == "ffi-handle-get" {
-        return [1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"]
-    } else if name == "ffi-handle-set" {
-        return [2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"]
-    } else if name == "ffi-handle-take" {
-        return [1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"]
-    } else if name == "ffi-handle-put" {
-        return [2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"]
-    } else if name == "ffi-handle-poison" {
-        return [1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"]
-    } else if name == "ffi-handle-free" {
-        return [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
-    } else if name == "ffi-handle-valid-p" {
-        return [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
-    } else if name == "ffi-ext-bytes-wrap" {
-        return [1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"]
-    } else if name == "ffi-secret-alloc" {
-        return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
-    } else if name == "ffi-zeroize!" {
-        return [2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"]
-    } else if name == "ffi-read-u8" {
-        return [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
-    } else if name == "ffi-write-u8" {
-        return [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
-    } else if name == "ffi-memcpy" {
-        return [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
-    } else if name == "ffi-find-json-special" {
-        return [3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"]
-    } else if name == "ffi-skip-json-ws" {
-        return [3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"]
-    } else if name == "ffi-memset" {
-        return [3, "rt_ffi_memset", "rt_clo_ffi_memset"]
-    } else if name == "ffi-span-eq" {
-        return [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
-    } else if name == "ffi-copy-at" {
-        return [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
-    } else if name == "ffi-scan-copy-json-str" {
-        return [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
-    } else if name == "ffi-parse-i64-to" {
-        return [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
-    } else if name == "ffi-parse-f64-to" {
-        return [5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"]
-    } else if name == "ffi-memeq" {
-        return [5, "rt_ffi_memeq", "rt_clo_ffi_memeq"]
-    } else if name == "ffi-read-leb128-to" {
-        return [5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"]
-    } else if name == "ffi-read-zigzag-to" {
-        return [5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"]
-    } else if name == "ffi-read-zigzag-array" {
-        return [5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"]
-    } else if name == "ffi-write-leb128" {
-        return [4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"]
-    } else if name == "ffi-write-zigzag" {
-        return [4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"]
-    } else if name == "ffi-write-i64-dec" {
-        return [4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"]
-    } else if name == "ffi-write-zigzag-from" {
-        return [5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"]
-    } else if name == "ffi-write-zigzag-array" {
-        return [5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"]
-    } else if name == "ffi-read-f64-vec" {
-        return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
-    } else if name == "ffi-read-f64-vec-into!" {
-        return [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
-    } else if name == "ffi-write-f64-vec" {
-        return [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
-    } else if name == "ffi-read-i64-vec" {
-        return [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
-    } else if name == "ffi-write-i64-vec" {
-        return [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
-    } else if name == "ffi-read-i32-vec" {
-        return [2, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec"]
-    } else if name == "ffi-read-i32-vec-into!" {
-        return [3, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into"]
-    } else if name == "ffi-write-i32-vec" {
-        return [3, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec"]
-    } else if name == "ffi-f64-dot-ptr" {
-        return [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"]
-    } else if name == "ffi-f64-dot-norm-ptr" {
-        return [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"]
-    } else {
+    if (!stringp(name) ||
+        Int64(name.count) < 5 ||
+        !((stringEqAt(name, 0, "ffi-")) != nil) ||
+        stringFind(name, " ", 0) >= 0 ||
+        stringFind(name, ":", 0) >= 0) {
         return nil
+    } else {
+        let tbl = " null-ptr:0 ptr-null?:1 ptr-add:2 read-bytes:2 read-bytes-into!:3 write-bytes:3 crc32c:2 xxh64:3 find-byte:4 read-str:2 read-cstr:2 read-i64:2 read-i64-fx:2 write-i64:3 read-i32:2 read-u32:2 write-i32:3 read-f64:2 write-f64:3 read-f32:2 write-f32:3 read-u32-be:2 write-u32-be:3 read-u64-be:2 write-u64-be:3 alloc-buf:1 free-buf:2 state-get:0 state-set:1 handle-new:1 handle-get:1 handle-set:2 handle-take:1 handle-put:2 handle-poison:1 handle-free:1 handle-valid-p:1 ext-bytes-wrap:1 secret-alloc:1 zeroize!:2 read-u8:2 write-u8:3 memcpy:3 find-json-special:3 skip-json-ws:3 memset:3 span-eq:3 copy-at:5 scan-copy-json-str:6 parse-i64-to:5 parse-f64-to:5 memeq:5 read-leb128-to:5 read-zigzag-to:5 read-zigzag-array:5 write-leb128:4 write-zigzag:4 write-i64-dec:4 write-zigzag-from:5 write-zigzag-array:5 read-f64-vec:2 read-f64-vec-into!:3 write-f64-vec:3 read-i64-vec:2 write-i64-vec:3 read-i32-vec:2 read-i32-vec-into!:3 write-i32-vec:3 f64-dot-ptr:3 f64-dot-norm-ptr:3 "
+        let pat = " " + sub(name, 4, Int64(name.count)) + ":"
+        let pos = stringFind(tbl, pat, 0)
+        if pos < 0 {
+            return nil
+        } else {
+            let ar = charCodeAt(tbl, pos + Int64(pat.count)) - 48
+            let st = xaBiStemU(name, 4, Int64(name.count), nil)
+            return [ar, "rt_ffi_" + st, "rt_clo_ffi_" + st]
+        }
     }
 }
 

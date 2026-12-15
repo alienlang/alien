@@ -3087,6 +3087,7 @@ function xaBeX64LvRwOp(ins, op, rem, live, o0, o0Op, l0, out, outLives, lblToBid
  * `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
  * `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
  */
+/** @param {bigint} live @param {bigint} retMask */
 function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM) {
   if ((revInsts === null)) {
     return xaBeX64LvFinishBlk(nzR, out, outLives);
