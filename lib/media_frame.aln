@@ -826,31 +826,31 @@
               ((d1 !u8-vec) (orient-one-tile! src slen s0 sdx sdy ch dst d0 dstride cw rows)))
          (orient-tiles! tw th src slen sbase sdx sdy ch d1 dw dh dstride tx (fx+ ty th))))))
 
+  ;; Computes the source byte offset for destination pixel (dx, dy) via the Lean-proven D4 mapping (P15).
+  (def- orient-src-at ((soff i64) (sstride i64) (sw i64) (sh i64) (ori i64) (ch i64) (dx i64) (dy i64)) -> i64
+    (let ((sx (eg/d4-map-x sw sh ori dx dy))
+          (sy (eg/d4-map-y sw sh ori dx dy)))
+      (fx+ soff (fx+ (fx* sy sstride) (fx* sx ch)))))
+
   ;; Dispatches D4 orientation 1..8 into freshly allocated tightly packed affine dst with zero extra heap allocs.
   (def- orient-dispatch! ((src u8-vec) (soff i64) (sstride i64) (sw i64) (sh i64) (ori i64) (ch i64)
                           (dst !u8-vec) (dw i64) (dh i64) (dstride i64) (nbytes i64)) -> !u8-vec
-    (cond
-      ((fx= ori 1)
-       (if (fx= sstride dstride)
-         (u8-vec-copy dst 0 src soff nbytes)
-         (orient-copy-rows! src soff sstride dst 0 dstride dh)))
-      ((fx= ori 4)
-       (orient-copy-rows! src (fx+ soff (fx* (fx- sh 1) sstride)) (fx- 0 sstride) dst 0 dstride dh))
-      ((fx= ori 2)
-       (orient-rev-rows! src soff sstride ch dst 0 dstride dh))
-      ((fx= ori 3)
-       (orient-rev-rows! src (fx+ soff (fx* (fx- sh 1) sstride)) (fx- 0 sstride) ch dst 0 dstride dh))
-      (t
-       (let* ((slen (u8-vec-len src))
-              (tw (if (fx= (fxand sstride 1023) 0) 16 64))
-              (sbase (cond
-                       ((fx= ori 5) soff)
-                       ((fx= ori 6) (fx+ soff (fx* (fx- sh 1) sstride)))
-                       ((fx= ori 7) (fx+ soff (fx+ (fx* (fx- sh 1) sstride) (fx* (fx- sw 1) ch))))
-                       (t (fx+ soff (fx* (fx- sw 1) ch)))))
-              (sdx (if (or (fx= ori 5) (fx= ori 8)) sstride (fx- 0 sstride)))
-              (sdy (if (or (fx= ori 5) (fx= ori 6)) ch (fx- 0 ch))))
-         (orient-tiles! tw 64 src slen sbase sdx sdy ch dst dw dh dstride 0 0)))))
+    (let* ((sbase (orient-src-at soff sstride sw sh ori ch 0 0))
+           (sdx (fx- (orient-src-at soff sstride sw sh ori ch 1 0) sbase))
+           (sdy (fx- (orient-src-at soff sstride sw sh ori ch 0 1) sbase)))
+      (cond
+        ((fx= ori 1)
+         (if (fx= sstride dstride)
+           (u8-vec-copy dst 0 src sbase nbytes)
+           (orient-copy-rows! src sbase sdy dst 0 dstride dh)))
+        ((fx= ori 4)
+         (orient-copy-rows! src sbase sdy dst 0 dstride dh))
+        ((or (fx= ori 2) (fx= ori 3))
+         (orient-rev-rows! src (fx- sbase (fx* (fx- sw 1) ch)) sdy ch dst 0 dstride dh))
+        (t
+         (let ((slen (u8-vec-len src))
+               (tw (if (fx= (fxand sstride 1023) 0) 16 64)))
+           (orient-tiles! tw 64 src slen sbase sdx sdy ch dst dw dh dstride 0 0))))))
 
   ;; Applies lossless D4 EXIF orientation 1..8 to a packed 8-bit Frame, always returning a fresh tightly packed Frame.
   (def frame-orient ((f Frame) (orientation i64) (fl FrameLimits) (pl PipelineLimits)) -> (res/Result Frame str)
