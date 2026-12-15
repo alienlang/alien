@@ -60,7 +60,7 @@
     "size.app_dbm_native_a64.data": 54088,
     "size.app_dbm_native_a64.text": 1356160,
     "size.app_dbm_native_x64.bss": 800,
-    "size.app_dbm_native_x64.bytes": 3061544,
+    "size.app_dbm_native_x64.bytes": 3061320,
     "size.app_dbm_native_x64.data": 114576,
     "size.app_dbm_native_x64.text": 2432544,
     "size.app_dbm_wasm32.bytes": 640464,
