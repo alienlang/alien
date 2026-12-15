@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 149 fns, 4 structs | 39 effectful]
+% [Alien pure view (erlang) | 150 fns, 4 structs | 39 effectful]
 -module(acr_http_parse).
 -export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, http_intern_method/1, http_no_ctl_p/3, http_trim_left/3, http_trim_right/3, http_common_prefix_len/4, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, try_delta_step/5, repeat_http_request/3, make_prev_req/2, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3, status_no_body_p/1, status_interim_p/1, valid_http_status/1, headers_closes_conn_p/1, hdrs_closes_conn_p/1, canonical_content_type_line/1, format_simple_response/6, format_http_response_parts/5, strip_framing_loop/2, copy_str_headers/3, stream_head_wire/5]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0, deltamemo/0, httprespheaders/0]).
@@ -58,27 +58,27 @@
 ascii_lower(S) ->
     bytes_ascii_downcase(S).
 
-%% Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
+%% Advances index i past leading HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3; any byte above SP stops at once).
 % local
 % -spec trim_left_idx(string(), integer(), integer()) -> integer().
 trim_left_idx(S, I, N) ->
     case ((I >= N) orelse
         al_truthy(begin
             B = al_at(S, I),
-            ((B > 32) orelse (not ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10))))
+            ((B > 32) orelse (not ((B =:= 32) orelse (B =:= 9))))
         end)) of
         true -> I;
         false -> trim_left_idx(S, al_wrap((I + 1)), N)
     end.
 
-%% Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
+%% Retreats index hi past trailing HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3).
 % local
 % -spec trim_right_idx(string(), integer(), integer()) -> integer().
 trim_right_idx(S, Lo, Hi) ->
     case ((Hi =< Lo) orelse
         al_truthy(begin
             B = al_at(S, al_wrap((Hi - 1))),
-            ((B > 32) orelse (not ((B =:= 32) orelse (B =:= 9) orelse (B =:= 13) orelse (B =:= 10))))
+            ((B > 32) orelse (not ((B =:= 32) orelse (B =:= 9))))
         end)) of
         true -> Hi;
         false -> trim_right_idx(S, Lo, al_wrap((Hi - 1)))
@@ -1022,28 +1022,52 @@ header_has_token_ci_loop(Val, Pos, N, TargetLower) ->
 header_has_token_ci_p(Val, TargetLower) ->
     header_has_token_ci_loop(Val, 0, al_len(Val), TargetLower).
 
+%% Returns t if any string element of xs carries exact comma-separated token target-lower (case-insensitive).
+% local
+% -spec header_list_has_token_ci_p(list(string()), string()) -> boolean().
+header_list_has_token_ci_p(Xs, TargetLower) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (is_list(al_car(Xs)) andalso al_truthy(header_has_token_ci_p(al_car(Xs), TargetLower))) of
+            true -> true;
+            false -> header_list_has_token_ci_p(al_cdr(Xs), TargetLower)
+        end
+    end.
+
 %% Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+%% Handles both single-string and list-valued Connection entries so repeated Connection lines never fail open.
 % local
 % -spec should_keep_alive_p(string(), httpheaders()) -> boolean().
 should_keep_alive_p(Version, Headers) ->
     Conn0 = maps:get("connection", Headers, nil),
-    Conn = case is_list(Conn0) of
-        true -> Conn0;
-        false -> ""
-    end,
-    case ((Conn =:= nil orelse Conn =:= []) orelse (al_len(Conn) =:= 0)) of
+    case (Conn0 =:= nil orelse Conn0 =:= []) of
         true -> (not (Version =:= "HTTP/1.0"));
-        false -> case ((Conn =:= "keep-alive") orelse (Conn =:= "Keep-Alive")) of
-            true -> true;
-            false -> case ((Conn =:= "close") orelse (Conn =:= "Close")) of
-                true -> nil;
-                false -> case al_truthy(header_has_token_ci_p(Conn, "close")) of
-                    true -> nil;
-                    false -> case (Version =:= "HTTP/1.0") of
-                        true -> header_has_token_ci_p(Conn, "keep-alive");
-                        false -> true
+        false -> case is_list(Conn0) of
+            true -> case (al_len(Conn0) =:= 0) of
+                true -> (not (Version =:= "HTTP/1.0"));
+                false -> case ((Conn0 =:= "keep-alive") orelse (Conn0 =:= "Keep-Alive")) of
+                    true -> true;
+                    false -> case ((Conn0 =:= "close") orelse (Conn0 =:= "Close")) of
+                        true -> nil;
+                        false -> case al_truthy(header_has_token_ci_p(Conn0, "close")) of
+                            true -> nil;
+                            false -> case (Version =:= "HTTP/1.0") of
+                                true -> header_has_token_ci_p(Conn0, "keep-alive");
+                                false -> true
+                            end
+                        end
                     end
                 end
+            end;
+            false -> case (is_list(Conn0) andalso Conn0 =/= []) of
+                true -> case al_truthy(header_list_has_token_ci_p(Conn0, "close")) of
+                    true -> nil;
+                    false -> case (Version =:= "HTTP/1.0") of
+                        true -> header_list_has_token_ci_p(Conn0, "keep-alive");
+                        false -> true
+                    end
+                end;
+                false -> (not (Version =:= "HTTP/1.0"))
             end
         end
     end.
@@ -3260,11 +3284,11 @@ format_http_response_parts(Status0, Hdrs, Body0, KeepAlive, HeadP) ->
             format_simple_response(
                 StatusLine,
                 begin
-                    _XarT18Tmp536 = canonical_content_type_line(Ct),
-                    case (_XarT18Tmp536 =:= nil orelse _XarT18Tmp536 =:= false) of
+                    _XarT18Tmp538 = canonical_content_type_line(Ct),
+                    case (_XarT18Tmp538 =:= nil orelse _XarT18Tmp538 =:= false) of
                         true -> ("content-type: " ++ sanitize_hdr_str(al_str(Ct)) ++ "\r\n");
                         false ->
-                            Line = _XarT18Tmp536,
+                            Line = _XarT18Tmp538,
                             Line
                     end
                 end,

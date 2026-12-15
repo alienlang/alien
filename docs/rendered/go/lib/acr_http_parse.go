@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 4 structs | 39 effectful]
+// [Alien pure view (go) | 150 fns, 4 structs | 39 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -287,13 +287,13 @@ func asciiLower(s string) string {
 	return bytesAsciiDowncase(s)
 }
 
-// Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
+// Advances index i past leading HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3; any byte above SP stops at once).
 // local
 func trimLeftIdx(s string, i int64, n int64) int64 {
 	if ((i >= n) ||
 		alTruthy(func() any {
 			b := alAt(s, i)
-			return ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
+			return ((b > 32) || (!((b == 32) || (b == 9))))
 		}())) {
 		return i
 	} else {
@@ -301,13 +301,13 @@ func trimLeftIdx(s string, i int64, n int64) int64 {
 	}
 }
 
-// Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
+// Retreats index hi past trailing HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3).
 // local
 func trimRightIdx(s string, lo int64, hi int64) int64 {
 	if ((hi <= lo) ||
 		alTruthy(func() any {
 			b := alAt(s, alWrap((hi - 1)))
-			return ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
+			return ((b > 32) || (!((b == 32) || (b == 9))))
 		}())) {
 		return hi
 	} else {
@@ -1214,23 +1214,49 @@ func headerHasTokenCiP(val string, targetLower string) bool {
 	return headerHasTokenCiLoop(val, 0, alLen(val), targetLower)
 }
 
+// Returns t if any string element of xs carries exact comma-separated token target-lower (case-insensitive).
+// local
+func headerListHasTokenCiP(xs []string, targetLower string) bool {
+	if (xs == nil) {
+		return nil
+	} else if (stringp(alHead(xs)) && alTruthy(headerHasTokenCiP(alHead(xs), targetLower))) {
+		return true
+	} else {
+		return headerListHasTokenCiP(alTail(xs), targetLower)
+	}
+}
+
 // Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+// Handles both single-string and list-valued Connection entries so repeated Connection lines never fail open.
 // local
 func shouldKeepAliveP(version string, headers HttpHeaders) bool {
 	conn0 := alGet(headers, "connection")
-	conn := func() any { if stringp(conn0) { return conn0 }; return "" }()
-	if ((conn == nil) || (alLen(conn) == 0)) {
+	if (conn0 == nil) {
 		return (!(alEqual(version, "HTTP/1.0")))
-	} else if (alEqual(conn, "keep-alive") || alEqual(conn, "Keep-Alive")) {
-		return true
-	} else if (alEqual(conn, "close") || alEqual(conn, "Close")) {
-		return nil
-	} else if alTruthy(headerHasTokenCiP(conn, "close")) {
-		return nil
-	} else if alEqual(version, "HTTP/1.0") {
-		return headerHasTokenCiP(conn, "keep-alive")
+	} else if stringp(conn0) {
+		if (alLen(conn0) == 0) {
+			return (!(alEqual(version, "HTTP/1.0")))
+		} else if (alEqual(conn0, "keep-alive") || alEqual(conn0, "Keep-Alive")) {
+			return true
+		} else if (alEqual(conn0, "close") || alEqual(conn0, "Close")) {
+			return nil
+		} else if alTruthy(headerHasTokenCiP(conn0, "close")) {
+			return nil
+		} else if alEqual(version, "HTTP/1.0") {
+			return headerHasTokenCiP(conn0, "keep-alive")
+		} else {
+			return true
+		}
+	} else if pairp(conn0) {
+		if alTruthy(headerListHasTokenCiP(conn0, "close")) {
+			return nil
+		} else if alEqual(version, "HTTP/1.0") {
+			return headerListHasTokenCiP(conn0, "keep-alive")
+		} else {
+			return true
+		}
 	} else {
-		return true
+		return (!(alEqual(version, "HTTP/1.0")))
 	}
 }
 
@@ -3356,11 +3382,11 @@ func formatHttpResponseParts(status0 int64, hdrs HttpRespHeaders, body0 string, 
 		return formatSimpleResponse(
 			statusLine,
 			func() any {
-				__xar_t18_tmp536 := canonicalContentTypeLine(ct)
-				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp536) {
+				__xar_t18_tmp538 := canonicalContentTypeLine(ct)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp538) {
 					return alCat("content-type: ", sanitizeHdrStr(alStr(ct)), "\r\n")
 				} else {
-					line := __xar_t18_tmp536
+					line := __xar_t18_tmp538
 					return line
 				}
 			}(),

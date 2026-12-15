@@ -813,11 +813,11 @@ function acr_h3__connSpecific(n, v) {
 
 /**
  * True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
- * and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
+ * and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
  */
 // local
-/** @param {readonly [string, string][]} fs @param {readonly string[]} allowed @param {readonly string[]} seen @returns {boolean} */
-function acr_h3__fieldsAllowed(fs, allowed, seen) {
+/** @param {readonly [string, string][]} fs @param {readonly string[]} allowed @param {readonly string[]} seen @param {boolean} allowTe @returns {boolean} */
+function acr_h3__fieldsAllowed(fs, allowed, seen, allowTe) {
   if ((fs === null)) {
     return true;
   } else {
@@ -825,19 +825,19 @@ function acr_h3__fieldsAllowed(fs, allowed, seen) {
     if (al_truthy(acr_h3__connSpecific(n, tail(head(fs))))) {
       return null;
     } else if (al_equal(n, "te")) {
-      if ((!(member("te", seen) === null))) {
+      if (((!al_truthy(allowTe)) || (!(member("te", seen) === null)))) {
         return null;
       } else {
-        return acr_h3__fieldsAllowed(tail(fs), allowed, cons("te", seen));
+        return acr_h3__fieldsAllowed(tail(fs), allowed, cons("te", seen), allowTe);
       }
     } else if (al_truthy(acr_h3__pseudoP(n))) {
       if (((member(n, allowed) === null) || (!(member(n, seen) === null)))) {
         return null;
       } else {
-        return acr_h3__fieldsAllowed(tail(fs), allowed, cons(n, seen));
+        return acr_h3__fieldsAllowed(tail(fs), allowed, cons(n, seen), allowTe);
       }
     } else {
-      return acr_h3__fieldsAllowed(tail(fs), allowed, seen);
+      return acr_h3__fieldsAllowed(tail(fs), allowed, seen, allowTe);
     }
   }
 }
@@ -913,7 +913,7 @@ function acr_h3__requestFieldsOk(fs) {
   return (
     al_truthy(acr_h3__fieldsValid(fs, null))
       ? (
-        al_truthy(acr_h3__fieldsAllowed(fs, [":method", ":scheme", ":authority", ":path"], null))
+        al_truthy(acr_h3__fieldsAllowed(fs, [":method", ":scheme", ":authority", ":path"], null, true))
           ? (
             al_truthy(acr_h3__tokenOk(m, 0n))
               ? (
@@ -945,14 +945,14 @@ function acr_h3__requestFieldsOk(fs) {
   );
 }
 
-/** True for a well-formed response header section: valid names and exactly one :status pseudo-header. */
+/** True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header. */
 // local
 /** @param {readonly [string, string][]} fs @returns {boolean} */
 function acr_h3__responseFieldsOk(fs) {
   return (
     al_truthy(acr_h3__fieldsValid(fs, null))
       ? (
-        al_truthy(acr_h3__fieldsAllowed(fs, [":status"], null))
+        al_truthy(acr_h3__fieldsAllowed(fs, [":status"], null, null))
           ? al_bool((acr_h3__countField(fs, ":status", 0n) === 1n))
           : null
       )
@@ -972,7 +972,7 @@ function acr_h3__trailersFieldsOk(fs) {
       ? (
         al_truthy(acr_h3__fieldsValid(fs, null))
           ? (
-            al_truthy(acr_h3__fieldsAllowed(fs, null, null))
+            al_truthy(acr_h3__fieldsAllowed(fs, null, null, null))
               ? (
                 al_bool((acr_h3__countField(fs, "content-length", 0n) === 0n)) &&
                 (
@@ -1068,11 +1068,12 @@ function acr_h3__parseStatus(s) {
 
 /** Preserve connection-level framing errors without allocating a frame list. */
 class AcrH3__H3Parsed {
-  constructor(code, fields, status, body) {
+  constructor(code, fields, status, body, hasTrailers) {
     this.code = code;
     this.fields = fields;
     this.status = status;
     this.body = body;
+    this.hasTrailers = hasTrailers;
     Object.freeze(this);
   }
 }
@@ -1165,7 +1166,13 @@ function acr_h3__decodeStatic(blk) {
 /** @param {string} wire @param {bigint} off @param {bigint} left @param {bigint} interim @param {boolean} response @param {((a0: string) => [(readonly [string, string][] | null), boolean])} decode @param {readonly [string, string][]} fs @param {bigint} st @param {Strbuf} body @param {boolean} trailers @caps !e @unique body: !strbuf @returns {AcrH3__H3Parsed} */
 function acr_h3__messageLoop(wire, off, left, interim, response, decode, fs, st, body, trailers) {
   if ((off === al_len(wire))) {
-    return acr_h3__makeH3parsed(((st === -2n) ? -1n : 0n), fs, st, ((st < 0n) ? "" : strbufToStr(body)));
+    return acr_h3__makeH3parsed(
+      ((st === -2n) ? -1n : 0n),
+      fs,
+      st,
+      ((st < 0n) ? "" : strbufToStr(body)),
+      trailers
+    );
   } else {
     const size = al_len(wire);
     const typeOk = qw.vlqOk(wire, off, size);
@@ -1178,9 +1185,9 @@ function acr_h3__messageLoop(wire, off, left, interim, response, decode, fs, st,
     const err = acr_h3__messageFrameError(ft, (al_truthy(lenOk) ? al_bool((n <= al_wrap((size - p)))) : null), response);
     const end = ((err === 0n) ? al_wrap((p + n)) : p);
     if ((err > 0n)) {
-      return acr_h3__makeH3parsed(err, null, -1n, "");
+      return acr_h3__makeH3parsed(err, null, -1n, "", null);
     } else if ((rem < 0n)) {
-      return acr_h3__makeH3parsed(0n, null, -1n, "");
+      return acr_h3__makeH3parsed(0n, null, -1n, "", null);
     } else if ((st < 0n)) {
       return acr_h3__messageLoop(wire, end, rem, interim, response, decode, null, st, body, null);
     } else if ((ft === 0n)) {
@@ -1197,7 +1204,7 @@ function acr_h3__messageLoop(wire, off, left, interim, response, decode, fs, st,
         const fields = head(dec);
         const status = (al_truthy(tail(dec)) ? -2n : acr_h3__messageStatus(fields, response));
         if (((status === 1n) && (interim >= acr_h3__interimLimit()))) {
-          return acr_h3__makeH3parsed(0n, null, -1n, "");
+          return acr_h3__makeH3parsed(0n, null, -1n, "", null);
         } else {
           return acr_h3__messageLoop(wire, end, rem, ((status === 1n) ? al_wrap((interim + 1n)) : interim), response, decode, (((status < 0n) || (status === 1n)) ? null : fields), status, body, null);
         }
@@ -1238,7 +1245,7 @@ function acr_h3__parsedRequest(p) {
   }
 }
 
-/** Build a final response; HEAD, 204 and 304 forbid content independently of content-length. */
+/** Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length. */
 // local
 /** @param {AcrH3__H3Parsed} p @param {boolean} head_2 @returns {(AcrH3__H3Response | null)} */
 function acr_h3__parsedResponse(p, head_2) {
@@ -1247,7 +1254,7 @@ function acr_h3__parsedResponse(p, head_2) {
   const st = acr_h3__h3parsedStatus(p);
   const noContent = (al_truthy(head_2) ? head_2 : (al_bool((st === 204n)) || al_bool((st === 304n))));
   if (((fs === null) ||
-    (al_truthy(noContent) && (al_len(body) > 0n)) ||
+    (al_truthy(noContent) && ((al_len(body) > 0n) || al_truthy(acr_h3__h3parsedHasTrailers(p)))) ||
     (!(al_truthy(acr_h3__lengthOk(fs, al_len(body), al_bool((!al_truthy(noContent))))))))) {
     return null;
   } else {
@@ -2707,7 +2714,7 @@ function acr_h3__requestActor(c, sid, owner, handler, qpackOn, init, initFin) {
   const wire = acr_h3__h3bodyWire(rd);
   const parsed = (
     (wire === null)
-      ? acr_h3__makeH3parsed(0n, null, -1n, "")
+      ? acr_h3__makeH3parsed(0n, null, -1n, "", null)
       : acr_h3__parseMessageOpt(wire, sid, owner, null, qpackOn, deadline)
   );
   const code = acr_h3__h3parsedCode(parsed);
@@ -3979,7 +3986,7 @@ function acr_h3__finishResponse(cl, sid, rr, head_2, deadline) {
   const parsed = (
     al_eq(tag, sym("ok"))
       ? acr_h3__parseMessageOpt(rr[1], sid, acr_h3__h3clientCtl(cl), true, qon, deadline)
-      : acr_h3__makeH3parsed(0n, null, -1n, "")
+      : acr_h3__makeH3parsed(0n, null, -1n, "", null)
   );
   const code = acr_h3__h3parsedCode(parsed);
   const pr = acr_h3__parsedResponse(parsed, head_2);

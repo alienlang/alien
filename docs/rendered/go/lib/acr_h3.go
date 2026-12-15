@@ -1033,9 +1033,9 @@ func connSpecific(n string, v string) bool {
 }
 
 // True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
+// and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
 // local
-func fieldsAllowed(fs []struct{ Head string; Tail string }, allowed []string, seen []string) bool {
+func fieldsAllowed(fs []struct{ Head string; Tail string }, allowed []string, seen []string, allowTe bool) bool {
 	if (fs == nil) {
 		return true
 	} else {
@@ -1043,19 +1043,19 @@ func fieldsAllowed(fs []struct{ Head string; Tail string }, allowed []string, se
 		if alTruthy(connSpecific(n, alTail(alHead(fs)))) {
 			return nil
 		} else if alEqual(n, "te") {
-			if (!(member("te", seen) == nil)) {
+			if ((!alTruthy(allowTe)) || (!(member("te", seen) == nil))) {
 				return nil
 			} else {
-				return fieldsAllowed(alTail(fs), allowed, alCons("te", seen))
+				return fieldsAllowed(alTail(fs), allowed, alCons("te", seen), allowTe)
 			}
 		} else if alTruthy(pseudoP(n)) {
 			if ((member(n, allowed) == nil) || (!(member(n, seen) == nil))) {
 				return nil
 			} else {
-				return fieldsAllowed(alTail(fs), allowed, alCons(n, seen))
+				return fieldsAllowed(alTail(fs), allowed, alCons(n, seen), allowTe)
 			}
 		} else {
-			return fieldsAllowed(alTail(fs), allowed, seen)
+			return fieldsAllowed(alTail(fs), allowed, seen, allowTe)
 		}
 	}
 }
@@ -1107,7 +1107,7 @@ func requestFieldsOk(fs []struct{ Head string; Tail string }) bool {
 	sc := h3HeaderGet(fs, ":scheme")
 	p := h3HeaderGet(fs, ":path")
 	return (alTruthy(fieldsValid(fs, nil)) &&
-		alTruthy(fieldsAllowed(fs, []any{":method", ":scheme", ":authority", ":path"}, nil)) &&
+		alTruthy(fieldsAllowed(fs, []any{":method", ":scheme", ":authority", ":path"}, nil, true)) &&
 		alTruthy(tokenOk(m, 0)) &&
 		alTruthy(hostAuthorityOk(fs)) &&
 		alTruthy(func() any {
@@ -1134,11 +1134,11 @@ func requestFieldsOk(fs []struct{ Head string; Tail string }) bool {
 		}()))
 }
 
-// True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+// True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
 // local
 func responseFieldsOk(fs []struct{ Head string; Tail string }) bool {
 	return (alTruthy(fieldsValid(fs, nil)) &&
-		alTruthy(fieldsAllowed(fs, []any{":status"}, nil)) &&
+		alTruthy(fieldsAllowed(fs, []any{":status"}, nil, nil)) &&
 		(countField(fs, ":status", 0) == 1))
 }
 
@@ -1148,7 +1148,7 @@ func responseFieldsOk(fs []struct{ Head string; Tail string }) bool {
 func trailersFieldsOk(fs *[]struct{ Head string; Tail string }) bool {
 	return ((!(fs == nil)) &&
 		alTruthy(fieldsValid(fs, nil)) &&
-		alTruthy(fieldsAllowed(fs, nil, nil)) &&
+		alTruthy(fieldsAllowed(fs, nil, nil, nil)) &&
 		(countField(fs, "content-length", 0) == 0) &&
 		(countField(fs, "host", 0) == 0) &&
 		(countField(fs, "te", 0) == 0))
@@ -1234,10 +1234,11 @@ type H3Parsed struct {
 	Fields []struct{ Head string; Tail string }
 	Status int64
 	Body string
+	HasTrailers bool
 }
 
-func makeH3parsed(code int64, fields []struct{ Head string; Tail string }, status int64, body string) H3Parsed {
-	return H3Parsed{Code: code, Fields: fields, Status: status, Body: body}
+func makeH3parsed(code int64, fields []struct{ Head string; Tail string }, status int64, body string, hasTrailers bool) H3Parsed {
+	return H3Parsed{Code: code, Fields: fields, Status: status, Body: body, HasTrailers: hasTrailers}
 }
 
 // Bound work on frames that make no progress on headers or body bytes.
@@ -1325,6 +1326,7 @@ func messageLoop(wire string, off int64, left int64, interim int64, response boo
 			fs,
 			st,
 			func() any { if (st < 0) { return "" }; return strbufToStr(body) }(),
+			trailers,
 		)
 	} else {
 		size := alLen(wire)
@@ -1338,9 +1340,9 @@ func messageLoop(wire string, off int64, left int64, interim int64, response boo
 		err := messageFrameError(ft, alAnd(lenOk, func() any { return (n <= alWrap((size - p))) }), response)
 		end := func() any { if (err == 0) { return alWrap((p + n)) }; return p }()
 		if (err > 0) {
-			return makeH3parsed(err, nil, -1, "")
+			return makeH3parsed(err, nil, -1, "", nil)
 		} else if (rem < 0) {
-			return makeH3parsed(0, nil, -1, "")
+			return makeH3parsed(0, nil, -1, "", nil)
 		} else if (st < 0) {
 			return messageLoop(wire, end, rem, interim, response, decode, nil, st, body, nil)
 		} else if (ft == 0) {
@@ -1368,7 +1370,7 @@ func messageLoop(wire string, off int64, left int64, interim int64, response boo
 				fields := alHead(dec)
 				status := func() any { if alTruthy(alTail(dec)) { return -2 }; return messageStatus(fields, response) }()
 				if ((status == 1) && (interim >= interimLimit())) {
-					return makeH3parsed(0, nil, -1, "")
+					return makeH3parsed(0, nil, -1, "", nil)
 				} else {
 					return messageLoop(
 						wire,
@@ -1419,7 +1421,7 @@ func parsedRequest(p H3Parsed) *H3Request {
 	}
 }
 
-// Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+// Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
 // local
 func parsedResponse(p H3Parsed, head bool) *H3Response {
 	fs := h3parsedFields(p)
@@ -1427,7 +1429,7 @@ func parsedResponse(p H3Parsed, head bool) *H3Response {
 	st := h3parsedStatus(p)
 	noContent := alOr(head, func() any { return ((st == 204) || (st == 304)) })
 	if ((fs == nil) ||
-		(alTruthy(noContent) && (alLen(body) > 0)) ||
+		(alTruthy(noContent) && ((alLen(body) > 0) || alTruthy(h3parsedHasTrailers(p)))) ||
 		(!(alTruthy(lengthOk(fs, alLen(body), (!alTruthy(noContent))))))) {
 		return nil
 	} else {
@@ -2962,7 +2964,7 @@ func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Re
 		}
 	}()
 	wire := h3bodyWire(rd)
-	parsed := func() any { if (wire == nil) { return makeH3parsed(0, nil, -1, "") }; return parseMessageOpt(wire, sid, owner, nil, qpackOn, deadline) }()
+	parsed := func() any { if (wire == nil) { return makeH3parsed(0, nil, -1, "", nil) }; return parseMessageOpt(wire, sid, owner, nil, qpackOn, deadline) }()
 	code := h3parsedCode(parsed)
 	req := parsedRequest(parsed)
 	_rel := func() any { if (h3bodyHeld(rd) > 0) { return send(owner, H3Charge{Reply: self(), Tag: 0, N: alWrap((0 - h3bodyHeld(rd)))}) }; return nil }()
@@ -4565,7 +4567,7 @@ func finishResponse(cl H3Client, sid int64, rr struct{ Head AlSym; Tail string }
 	c := h3clientConn(cl)
 	qon := h3clientQpack(cl)
 	tag := rr.Head
-	parsed := func() any { if alEq(tag, alSym("ok")) { return parseMessageOpt(rr.Tail, sid, h3clientCtl(cl), true, qon, deadline) }; return makeH3parsed(0, nil, -1, "") }()
+	parsed := func() any { if alEq(tag, alSym("ok")) { return parseMessageOpt(rr.Tail, sid, h3clientCtl(cl), true, qon, deadline) }; return makeH3parsed(0, nil, -1, "", nil) }()
 	code := h3parsedCode(parsed)
 	pr := parsedResponse(parsed, head)
 	if (code > 0) {
