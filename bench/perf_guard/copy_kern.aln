@@ -1,0 +1,143 @@
+#!/usr/bin/env alien-run
+;;; bench/perf_guard/copy_kern.aln -- Deterministic copy-volume kernels for Cachegrind (Ir and D1 misses).
+;;; Built with -O2 --lib-dir lib into a standalone ELF.
+;;; Usage: copy_kern <copy_concat|copy_slice> [outer]
+;;; Designed to run in < 1.0 s under `valgrind --tool=cachegrind --cache-sim=yes` with zero per-process
+;;; hash-seed variance so extra `rep movsb` copy volume blows up D1 misses and Ir deterministically.
+
+;; Builds one deterministic 256-byte seed block for a given salt.
+(def- build-block256 ((salt i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256)
+    (strbuf-to-str sb)
+    (let ((b (fxand (fx+ (fx* i 37) (fx* salt 19)) 255)))
+      (build-block256 salt (fx+ i 1) (strbuf-push-byte! sb b)))))
+
+;; Repeats a 256-byte block k times into a strbuf to form an exact 256*k byte string.
+(def- repeat-block ((blk str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (repeat-block blk (fx- k 1) (strbuf-push-str! sb blk))))
+
+;; Builds a deterministic 64 KiB byte string for a given salt.
+(def- make-buf64k ((salt i64)) -> str
+  (let ((blk (build-block256 salt 0 (strbuf-new 256))))
+    (repeat-block blk 256 (strbuf-new 65536))))
+
+;; Hashes every 512th byte plus endpoints of a string so no copy can be dead-code eliminated.
+(def- hash-str-sampled ((s str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    (let* ((b0 (byte s 0))
+           (bl (byte s (fx- n 1)))
+           (h1 (fxmod (fx+ (fx* acc 131) (fx+ 1 b0)) 2147483647)))
+      (fxmod (fx+ (fx* h1 131) (fx+ 1 bl)) 2147483647))
+    (hash-str-sampled s (fx+ pos 512) n (fxmod (fx+ (fx* acc 131) (fx+ 1 (byte s pos))) 2147483647))))
+
+;; Hashes every 512th byte plus endpoints of a u8-vec so no copy can be dead-code eliminated.
+(def- hash-vec-sampled ((v &u8-vec) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    (let* ((b0 (u8-vec-ref v 0))
+           (bl (u8-vec-ref v (fx- n 1)))
+           (h1 (fxmod (fx+ (fx* acc 131) (fx+ 1 b0)) 2147483647)))
+      (fxmod (fx+ (fx* h1 131) (fx+ 1 bl)) 2147483647))
+    (hash-vec-sampled v (fx+ pos 512) n (fxmod (fx+ (fx* acc 131) (fx+ 1 (u8-vec-ref v pos))) 2147483647))))
+
+;; Concatenates 4 x 64 KiB chunks 16 times (4 MiB total copy volume) in deterministic order.
+(def- concat-loop ((b0 str) (b1 str) (b2 str) (b3 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((k (fxand i 3))
+           (joined (cond
+                     ((fx= k 0) (cat b0 b1 b2 b3))
+                     ((fx= k 1) (cat b1 b2 b3 b0))
+                     ((fx= k 2) (cat b2 b3 b0 b1))
+                     (t (cat b3 b0 b1 b2))))
+           (h (hash-str-sampled joined 0 (len joined) acc)))
+      (concat-loop b0 b1 b2 b3 (fx+ i 1) n h))))
+
+;; Runs one 4 MiB copy_concat round over 64 KiB byte buffers.
+(def- run-copy-concat () -> i64
+  (let ((b0 (make-buf64k 1))
+        (b1 (make-buf64k 2))
+        (b2 (make-buf64k 3))
+        (b3 (make-buf64k 4)))
+    (concat-loop b0 b1 b2 b3 0 16 17)))
+
+;; Initializes a 256 KiB u8-vec with a deterministic repeating 256-byte pattern via u8-vec-copy doubling.
+(def- init-vec256k-seed ((v !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 256)
+    v
+    (init-vec256k-seed (u8-vec-set v i (fxand (fx+ (fx* i 41) 13) 255)) (fx+ i 1))))
+
+;; Doubles the initialized prefix of a u8-vec up to target length n using u8-vec-copy.
+(def- double-fill-vec ((v !u8-vec) (cur i64) (n i64)) -> !u8-vec
+  (if (fx>= cur n)
+    v
+    (let ((chunk (if (fx<= (fxshl cur 1) n) cur (fx- n cur))))
+      (double-fill-vec (u8-vec-copy v cur v 0 chunk) (fx+ cur chunk) n))))
+
+;; Performs 32 deterministic 64 KiB string slices (2 MiB) plus 32 64 KiB u8-vec copies (2 MiB).
+(def- slice-loop ((src-s str) (src-v &u8-vec) (dst-v !u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((off (fxshl (fxand i 3) 14))
+           (sl (sub src-s off (fx+ off 65536)))
+           (h1 (hash-str-sampled sl 0 (len sl) acc))
+           ((d1 !u8-vec) (u8-vec-copy dst-v 0 src-v off 65536))
+           (h2 (hash-vec-sampled d1 0 65536 h1)))
+      (slice-loop src-s src-v d1 (fx+ i 1) n h2))))
+
+;; Runs one 4 MiB copy_slice round across string slices and u8-vec-copy transfers.
+(def- run-copy-slice () -> i64
+  (let* ((src-s (repeat-block (build-block256 9 0 (strbuf-new 256)) 1024 (strbuf-new 262144)))
+         ((v0 !u8-vec) (init-vec256k-seed (u8-vec-make 262144 0) 0))
+         ((src-v !u8-vec) (double-fill-vec v0 256 262144))
+         ((dst-v !u8-vec) (u8-vec-make 65536 0)))
+    (slice-loop src-s src-v dst-v 0 32 29)))
+
+;; Dispatches one workload round; returns negative on unknown workload.
+(def- run-round ((wk str)) -> i64
+  (cond
+    ((equal wk "copy_concat") (run-copy-concat))
+    ((equal wk "copy_slice") (run-copy-slice))
+    (t -1)))
+
+;; Known deterministic checksum per workload (-1 when unknown).
+(def- expected-check ((wk str)) -> i64
+  (cond
+    ((equal wk "copy_concat") 1021002807)
+    ((equal wk "copy_slice") 1571521146)
+    (t -1)))
+
+;; Runs outer timed rounds, recording microseconds per round and checking every checksum.
+(def- measure ((wk str) (i i64) (outer i64) (ts i64-vec) (want i64) (first i64) (ok bool)) -> (values i64-vec i64 bool) !io
+  (if (fx>= i outer)
+    (values ts first ok)
+    (let* ((t0 (sys-time-ns))
+           (c (run-round wk))
+           (t1 (sys-time-ns))
+           (f1 (if (fx= i 0) c first))
+           (ok1 (and ok (fx> want 0) (fx= c f1) (fx= c want))))
+      (measure wk (fx+ i 1) outer (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) want f1 ok1))))
+
+;; Insertion sort of an i64-vec prefix for computing the median.
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (sort-vec (insert-at v (fx- i 1) (i64-vec-ref v i)) (fx+ i 1) n)))
+
+;; Shifts larger elements right and inserts key at its sorted slot.
+(def- insert-at ((v i64-vec) (j i64) (key i64)) -> i64-vec
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (insert-at (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (i64-vec-set v (fx+ j 1) key)))
+
+;; Entry point: runs copy_concat or copy_slice for outer rounds and prints RESULT; exit 0 only when verified.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (wk (if (fx> (len args) 1) (at args 1) "copy_concat"))
+         (outer (if (fx> (len args) 2) (int (at args 2)) 1))
+         (n (if (fx< outer 1) 1 outer))
+         (want (expected-check wk)))
+    (bind ((ts i64-vec) (chk i64) (ok bool)) (measure wk 0 n (i64-vec-make n 0) want -1 (fx>= want 0))
+      (let* ((sv (sort-vec ts 1 n))
+             (med (i64-vec-ref sv (fx/ n 2))))
+        (print (cat "RESULT " wk " median_us=" (str med) " check=" (str chk) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))

@@ -1,0 +1,116 @@
+# Alien Perf-Guard v3.0 Architecture and Contract Design
+
+## 1. Overview and Goals
+
+Alien Perf-Guard v3.0 (`tools/scripts/check_perf_guard.aln` plus modular sub-libraries under `tools/scripts/perf_guard/`) replaces the v2.2 monolith with a fail-closed, multi-target, multi-pillar performance, size, memory, and microarchitectural regression gate.
+
+Design principles:
+- **Zero silent creep and zero silent weakening:** Budgets tighten deterministically via compare-and-swap ratcheting (`--ratchet`), never widen silently, and are checked against a baseline commit via `--check-budget-diff <base-ref>` and a two-gate verdict (`--baseline <report.json>`).
+- **Real runtime residency, not just GC counters:** Measure actual Linux process residency (`VmHWM`, `VmRSS`, `smaps_rollup` `Rss` and `Private_Dirty`) across streaming arenas, 12MP JPEG decode+resize pipelines, `--lib` C-FFI exit/slab-pool trimming, and multi-worker ACR actor churn.
+- **Close the `rep movs` and microarchitectural blind spots:** Collect `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in a single unmultiplexed `perf stat` pass; enforce quiet-core cycles, branch, and `+25%` wall-time backstops; and run a deterministic `valgrind --tool=cachegrind --cache-sim=yes` lane (`Ir` and `D1 misses`) on copy/hot kernels so `rep movsb` copy explosions fail loudly.
+- **Complete cross-target, single-codec, and multi-pillar coverage:** Validate and budget ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), Wasm32 (`.code`, `.data`, `.custom`, `gz9`), and AMBC outputs; enforce 5 isolated single-codec `--lib -Os` tree-shaking builds with zero forbidden cross-codec symbol leaks; and cover every major Alien pillar plus developer-loop latency.
+- **Fast parallel execution:** Replace the coarse 16-job wave barrier with a dynamic up-to-32-core per-CPU pinned actor work queue that launches `stage2_self` at `t = 0` on core 1 while cores 2..32 backfill every other compile in parallel, targeting `<= 30 s` for `--quick` and `<= 3.5 min` for `--full --heavy`.
+
+## 2. Module Layout (Under `tools/size_ratchet.sexp` Caps)
+
+Every module stays well below the 3,000-line `tools-file` cap and 150-line function cap enforced by `tools/size_ratchet.sexp`:
+- `tools/scripts/check_perf_guard.aln`: thin CLI entrypoint, argument parsing, orchestration, and exit-code handling.
+- `tools/scripts/perf_guard/catalog.aln`: declarative catalogs for compiles, cross-targets, isolated codecs, multi-pillar apps, runtime benchmarks, memory/RSS scenarios, cachegrind copy kernels, developer-loop targets, and invariants.
+- `tools/scripts/perf_guard/formats.aln`: pure-Alien structural validators and section extractors for ELF64 (4-bucket `.text`/`.rodata`/`.data`/`.bss` + `.rela` + dirty pages), Mach-O64, COFF/PE64, Wasm32 (`.code`/`.data`/`.custom` + `gz9`), AMBC, single-codec symbol-table leak audit, disassembly hygiene, and source/lib/tools file-cap invariants.
+- `tools/scripts/perf_guard/measure.aln`: dynamic per-CPU actor work queue (up to 32 quiet physical cores), multi-counter PMU runner (`instructions:u,cycles:u,branches:u,branch-misses:u`), `maxrss` wrapper, `env -i` compile and runtime isolation, extended x86/AArch64 `host-id`, cachegrind runner, and developer-loop/unpinned-parallel runners.
+- `tools/scripts/perf_guard/verdict.aln`: `alien-perf-guard/v3` schema loader (backward-compatible v2 reader), hard-coded category ceiling checks, two-gate verdict (`--baseline` per-commit delta + tight cumulative cap + `debts` and `raises` ledgers), `--check-budget-diff <base-ref>`, fail-closed `--strict-new`/`--strict-profile` enforcement, unconditional `sizes` orphan check, and flock-CAS ratcheting (never writing on failed runs).
+- `tools/scripts/perf_guard/report.aln`: report rendering (apps first, microbenchmarks second, `once-wall-p` as `[INFO]`), fractional goal formatting, JSON report v2 with full provenance, stale-report cleanup/error overwrite on exit 2, and `--compare <base.json> <head.json>`.
+- `tools/scripts/perf_guard/selftest.aln`: comprehensive unit and contract tests for parsers, binary formats, verdict rules, budget-diff tampering, cachegrind/RSS parsing, and provenance.
+- `tools/scripts/bisect_perf_guard.aln`: clean `git bisect` helper using `make -B build/alien-compiler` per commit so stale mtimes never hide compiler changes.
+
+## 3. Schema v3 Contract (`bench/perf_guard/budgets.json`)
+
+Schema identifier: `"schema": "alien-perf-guard/v3"` (v1 and v2 files remain readable for backward compatibility).
+
+Top-level keys (unknown keys rejected in v3):
+- `schema`: `"alien-perf-guard/v3"`.
+- `notes`: array of short documentation strings.
+- `tolerance_bp`: integer tolerances per category, hard-capped in code:
+  - `compile_insns`: `<= 500` (default `500`, two-gate cumulative cap tighter when `--baseline` is active)
+  - `runtime_insns`: `<= 300` (default `300`)
+  - `cycles`: `<= 800` (default `800`, quiet-core median)
+  - `branches`: `<= 500` (default `500`)
+  - `branch_misses`: `<= 1500` (default `1500`, with 50,000-miss absolute floor)
+  - `cachegrind`: `<= 300` (default `300`, exact `Ir` and `D1` miss simulation)
+  - `size`: `<= 200` (default `200`, with tight absolute byte overrides for isolated single-codec libs)
+  - `mem`: `<= 1000` (default `500` for runtime RSS/GC, `1000` for compiler peak RSS)
+  - `wall`: `<= 2500` (default `1000` without perf; `+2500` backstop with perf on quiet-core 3-rep medians)
+  - `invariant`: strictly `0`
+- `ratchet_floor_bp`: minimum win in basis points before `--ratchet` lowers a budget (`25` for instructions/cachegrind, `0` for sizes/invariants, `300` for runtime mem, `1000` for compiler RSS/wall).
+- `abs_limit_bytes`: optional map of exact maximum byte growth overrides for tiny/tree-shaken targets (for example, each single-codec `--lib -Os` target caps growth at `+4096 B`, catching any `+8.1 KB` cross-codec leak regardless of percentage).
+- `workloads`: map from workload path to expected SHA-256 hex digest (flags unintentional workload edits).
+- `debts`: array of `{metric, since, owner, reason, expires}` tracking acknowledged temporary over-budget rows.
+- `raises`: array of `{metric, old, new, reason, approver}` documenting reviewed budget raises.
+- `goals`: informational north-star targets.
+- `sizes`: host-independent sizes and invariants (all invariant budgets must be `0`).
+- `profiles`: array of `{host, metrics}` keyed by architecture, CPU model, and ISA feature subset (never hostnames).
+
+## 4. Verdict, Fail-Closed Rules, and `--check-budget-diff`
+
+- **Fail-closed defaults on required runs:**
+  - `make check-perf-guard` and `make check-perf-guard-quick` pass `--strict-profile` (which enables `--strict-new`, requires matching host profile, forbids skipped measurements, and fails on any unbudgeted non-`[INFO]` metric).
+  - Deleting a budget, emptying a host profile, widening `tolerance_bp`, or removing a workload exits non-zero.
+  - `check-orphans` ALWAYS validates `sizes` in unfiltered `--full` runs, even when `perf` is unavailable.
+  - Single-sample `once-wall-p` metrics (`stage2_self`, `full1` compiles) are classified as `[INFO]` instead of `[NEW]`, eliminating alert fatigue.
+- **Two-gate verdict (`--baseline <report.json>`):**
+  - Gate 1 (per-commit delta): compares each measured metric against the baseline report value using tight per-commit delta bounds (`+0.5%` compile insns, `+0.3%` runtime insns, `+0.2%` size or `abs_limit_bytes`, `+5%` RSS). Any jump exceeding Gate 1 fails even if cumulative budget headroom remains.
+  - Gate 2 (cumulative budget): compares against `budgets.json` (plus `debts` tracking for acknowledged temporary overages).
+- **`--check-budget-diff <base-ref>` (`make check-perf-guard-diff`):**
+  - Reads `<base-ref>:bench/perf_guard/budgets.json` via `git show` and compares against the working tree's `bench/perf_guard/budgets.json`.
+  - Hard-fails (exit 1; exit 2 on git/JSON harness errors) if `schema` downgraded, any `tolerance_bp` or `ratchet_floor_bp` value increased, any `sizes`, `abs_limit_bytes`, or profile metric was deleted, any host profile was removed or emptied, any `workloads` entry was deleted or altered, or any metric budget increased, UNLESS `<base-ref>..HEAD` carries an exact per-item trailer (`Perf-Budget-Raise: <key> <old>-><new> <reason>`, `Perf-Budget-Delete: <key> <reason>`, `Perf-Workload-Update: <path> <old-sha>-><new-sha> <reason>`, or `Perf-Profile-Rename: <old-host> -> <new-host> :: <reason>`). Blanket waivers are rejected.
+- **Provenance and stale-report hygiene:**
+  - Report JSON (`"schema": "alien-perf-guard-report/v2"`) includes `run_id`, `git_sha`, `git_dirty`, `compiler_sha256`, `tool_versions`, `host`, `flags`, `expected_count`, `measured_count`, `status`, `errors`, and `rows`.
+  - On exit 2 (harness/config error) with `--json-out <path>`, the guard ALWAYS writes an `"status":"ERROR"` JSON report (never leaving a stale `"status":"PASS"` file behind).
+  - `--ratchet` NEVER writes when `rc != 0` (any regression or harness error blocks ratcheting).
+
+## 5. Runtime Memory, RSS, and Copy-Volume Guards
+
+- **Real Runtime RSS (`bench/perf_guard/mem_rss.aln` + `bench/perf_guard/lib_rss_mod.aln` + `bench/perf_guard/lib_rss_host.c`):**
+  - Reads Linux `/proc/self/status` (`VmHWM:`, `VmRSS:`) and `/proc/self/smaps_rollup` (`Rss:`, `Private_Dirty:`) directly inside the measured process, avoiding Linux 6.16 `ru_maxrss` per-CPU counter rounding.
+  - Scenario 1 (`rss_arena_stream`): 64 MiB streaming loop in 1 MiB `with-arena` chunks, reporting `peak_hwm_kb` and `steady_rss_kb` (catches `39 -> 141 MB` arena balloons).
+  - Scenario 2 (`rss_jpeg_12mp`): real 12MP (`4000x3000`) JPEG decode + resize through a persistent `--lib` C host, reporting `peak_hwm_kb`, `mid_rss_kb`, and `idle_rss_kb` (catches `+118 MB` mid-call LOS and post-call retention leaks).
+  - Scenario 3 (`rss_lib_trim`): `--lib` C-FFI 48 MiB transient + cross-thread `rt_slab_pool` exit trim, reporting `peak_hwm_kb` and `post_exit_rss_kb`.
+  - Scenario 4 (`rss_acr_churn`): multi-worker ACR actor-churn steady-state `VmRSS` (`steady_rss_kb` and `peak_hwm_kb`).
+  - Existing `mem.*.peak_live_bytes` (from `ALIEN_GC_STATS` `TC+168`) stays actively budgeted at `+5%` in Wave 1 so existing memory regression gates never loosen (the counter reflects last-GC survivor bytes without LOS). A separate Wave 2 `src/` topic branch (`perfguard/true-peak-gc-stats`) upgrades `PEAK_LIVE` to a true monotonic high-water mark and adds `PEAK_LOS` and `ARENA_PEAK` telemetry in `src/xa_air_rt_w1_sys_gc_b.aln`.
+- **Copy-Volume Cachegrind Guard (`bench/perf_guard/copy_kern.aln`):**
+  - Runs deterministic `valgrind --tool=cachegrind --cache-sim=yes` with pinned cache geometry (`--I1=32768,8,64 --D1=32768,8,64 --LL=8388608,16,64`) and private per-task `--cachegrind-out-file` on core copy and hot kernels (`copy_concat`, `copy_slice`, `hot_json`), parsing exact `Ir` (`runtime.<id>.cg_ir`) and `D1mr + D1mw` (`runtime.<id>.cg_d1m`).
+  - A 200 MiB `rep movsb` copy regression that moves `instructions:u` by only `+0.68%` explodes `D1 misses` by >300x and fails cleanly.
+  - Hard-fails under `--strict-profile` if `valgrind` is absent (optional skip only without `--strict-profile`).
+
+## 6. Multi-Target Formats, Single-Codec Tree-Shaking, Pillars, and Dev Loop
+
+- **Multi-target formats (`tools/scripts/perf_guard/formats.aln`):**
+  - Cross-target compiles: `aarch64-apple-ios -Os --lib`, `aarch64-apple-darwin -O2`, `aarch64-linux-android -Os --lib`, `x86-64-pc-windows-msvc -O2 --lib`, `wasm32-wasi -O1`.
+  - Pure-Alien structural validators and section extractors for ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), and Wasm32 (`.code`, `.data`, `.custom`, `gz9`).
+- **5 isolated single-codec `--lib -Os` tree-shaking targets (`bench/perf_guard/codecs/`):**
+  - `codec_webp_only_a64`, `codec_jpeg_only_a64`, `codec_png_only_a64`, `codec_gif_only_a64`, `codec_yuv_only_a64` targeting `aarch64-linux-android -Os --lib`.
+  - Budgeted with tight absolute byte growth caps (`+4096 B`, catching `< 8.1 KB` leaks) PLUS `invariant.codec_shake_leaks = 0` auditing symbol tables for forbidden cross-codec `rt_w1r5_*` / `rt_r5_*` symbols.
+- **Multi-pillar coverage:**
+  - `AlienDW` (`bench/dw/bench_dw.aln`), `AlienAudio DSP` (`examples/audio_rt/studio/opus_audition_wasm.aln`), `AlienOS/AlienFS` (`examples/alien_os/fs_wasm.aln`, `bench/alien_os/alienfs_bench.aln`), `AlienGames` (`examples/games/hyperion_3d/hyperion_3d_wasm.aln`), `AlienBrowser Full` and `_slim` (`examples/alien_browser/browser_wasm.aln`, `browser_wasm_slim.aln`), `Alien-ML Mobile` (`lib/ml_mobile/kernels_q8.aln`), `AlienTouch Swift/Kotlin codegen` (`examples/touch/emit_swift.aln`, `emit_kotlin.aln`), `SciComp` (`bench/scicomp/bench_scicomp.aln` + `bench/perf_guard/scicomp.aln`), Wasm32 media (`lib/media_ffi_decode_wasm.aln`, `lib/media_ffi_full_wasm.aln`), all 11/11 AWFY benchmarks, and multi-worker ACR (`ALIEN_ACR_WORKERS=4` in `bench/perf_guard/actors.aln`).
+- **Developer-loop metrics:**
+  - `-O0` compiles (`hello_o0_x64`, `deltablue_o0_x64`).
+  - Warm incremental compile (reusing macro/module cache on `deltablue_o2_x64`).
+  - `alien-ir-verify` timing (`tools.ir_verify_richards`).
+  - Live `AMDP v1` patch-to-apply latency (`bench/perf_guard/amdp_guard.aln`).
+  - Unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`).
+  - Enforced startup latency (`startup.hello`, `startup.eval`).
+
+## 7. Scheduler, Timing Targets, and Verification Acceptance Criteria
+
+- **32-core dynamic per-CPU actor work queue:**
+  - Picks up to 32 quiet physical cores (1 thread per physical core, excluding CPU 0).
+  - Phase 1: unmeasured runtime builds (parallel).
+  - Phase 2: measured compiles sorted longest-first (`stage2_self` launches immediately on core 1 at `t = 0` while cores 2..32 finish all ~55 other compiles in parallel).
+  - Phase 3: measured runtimes, RSS scenarios, cachegrind kernels, and dev-loop probes (cleanly separated from compiles so L3/DRAM contention never pollutes cycles or wall times).
+  - Target wall times: `make check-perf-guard-quick <= 30 s`, `make check-perf-guard` (`--full --heavy`) `<= 3.5 min`.
+- **Mandatory fault-injection acceptance suite (all 5 MUST exit non-zero):**
+  1. `with-arena` RSS balloon injection fails `mem.rss_arena_stream.peak_hwm_kb` / `steady_rss_kb`.
+  2. 12MP JPEG retention leak injection fails `mem.rss_jpeg_12mp.idle_rss_kb`.
+  3. `+8.1 KB` WebP-to-PNG codec leak injection fails `invariant.codec_shake_leaks` and `size.codec_webp_only_a64.bytes`.
+  4. 200 MiB `rep movsb` copy regression injection fails `runtime.copy_concat.cg_d1m` / `cg_ir`.
+  5. Budget tampering (deleting a budget, emptying a host profile, widening `tolerance_bp`, or raising a budget by `+5%`) fails `--check-budget-diff` and `--strict-profile`.

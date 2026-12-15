@@ -1,0 +1,997 @@
+;;; tools/scripts/perf_guard/measure.aln -- Host probing, PMU/Cachegrind parsing, and 32-core dynamic actor pool
+;;;
+;;; Provides host capability probes (perf 4-counter PMU, valgrind cachegrind, x86-64/AArch64 host-id,
+;;; up-to-32 quiet physical CPU selection), multi-counter PMU and Cachegrind parsers, a dynamic per-CPU
+;;; pinned actor work queue with zero wave barriers, solo unpinned execution, clean env -i isolation,
+;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str) to avoid circular dependencies.
+
+(module perf_guard.measure
+  (export perf-ok-p valgrind-ok-p host-id host-id-from
+          quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
+          parse-perf-v3 parse-perf parse-cachegrind perf-events-str
+          run-dynamic-pool run-solo-task run-cachegrind-tasks
+          result-field verified-p gc-field gc-lines
+          scan-uint scan-digits secs-to-us tail-text
+          cold-env warm-env clean-env-argv compile-env-argv
+          build-rss-helper sort-desc add-sample add-err
+          perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; ===========================================================================
+  ;; Pure Scanning, Sorting, and Result/GC Field Parsers
+  ;; ===========================================================================
+
+  ;; True when x is a non-empty string.
+  (def- nonempty-str-p ((x any)) -> bool
+    (and (stringp x) (fx> (len x) 0)))
+
+  ;; True when x is in integer list xs.
+  (def- member-int ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (member-int x (cdr xs)))))
+
+  ;; True when x is in string list xs.
+  (def- member-str ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (member-str x (cdr xs)))))
+
+  ;; First n elements of xs, preserving order.
+  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Sorts #(cost ...) records descending by slot 0, stable for equal costs.
+  (def sort-desc ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs)
+      acc
+      (sort-desc (cdr xs) (insert-desc-stable (car xs) acc))))
+
+  ;; Stable descending insertion by slot 0 so equal-cost tasks keep submission order.
+  (def- insert-desc-stable ((x any) (xs (list any))) -> (list any)
+    (cond
+      ((null xs) (list x))
+      ((fx> (at x 0) (at (car xs) 0)) (cons x xs))
+      (t (cons (car xs) (insert-desc-stable x (cdr xs))))))
+
+  ;; Parses decimal digits starting at i, skipping thousands commas; returns #(value next-index digits).
+  (def scan-uint ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec any)
+    (if (fx>= i (len t0))
+      (vec acc i nd)
+      (let ((c (at t0 i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (scan-uint t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ nd 1)))
+          ((and (fx= c 44) (fx> nd 0))
+           (scan-uint t0 (fx+ i 1) acc nd))
+          (t (vec acc i nd))))))
+
+  ;; Parses plain decimal digits from i (no separators, capped at 18 digits); returns #(value next-index digits).
+  (def scan-digits ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec any)
+    (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57) (fx< nd 18))
+      (scan-digits t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- (at t0 i) 48)) (fx+ nd 1))
+      (vec acc i nd)))
+
+  ;; Parses "<int>[.<frac>]" seconds into whole microseconds (truncated to 6 fraction digits), or -1 on error.
+  (def secs-to-us ((t0 str)) -> i64
+    (let* ((a (scan-uint t0 0 0 0))
+           (i (at a 1)))
+      (cond
+        ((fx= (at a 2) 0) -1)
+        ((and (fx< i (len t0)) (fx= (at t0 i) 46))
+         (fx+ (fx* (at a 0) 1000000) (frac-us t0 (fx+ i 1) 0 0)))
+        (t (fx* (at a 0) 1000000)))))
+
+  ;; Reads up to 6 fractional digits as microseconds (missing trailing digits count as 0).
+  (def- frac-us ((t0 str) (i i64) (k i64) (acc i64)) -> i64
+    (if (fx>= k 6)
+      acc
+      (let ((d (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57))
+                 (fx- (at t0 i) 48)
+                 -1)))
+        (if (fx< d 0)
+          (frac-us t0 i (fx+ k 1) (fx* acc 10))
+          (frac-us t0 (fx+ i 1) (fx+ k 1) (fx+ (fx* acc 10) d))))))
+
+  ;; Last 300 bytes of diagnostic text, trimmed so failure summaries stay compact.
+  (def tail-text ((t0 str)) -> str
+    (s/trim (if (fx> (len t0) 300) (sub t0 (fx- (len t0) 300) (len t0)) t0)))
+
+  ;; Adds sample v to metric id in samples map sm; negative values are ignored.
+  (def add-sample ((sm any) (id str) (v i64)) -> any
+    (if (fx< v 0) sm (put sm id (cons v (if (has sm id) (get sm id) nil)))))
+
+  ;; Prepends an error diagnostic string onto state st's "errors" list.
+  (def add-err ((st any) (msg str)) -> any
+    (put st "errors" (cons msg (get st "errors"))))
+
+  ;; Last line starting with "RESULT " (or "" if none), preventing diagnostics from forging fields.
+  (def- result-line ((ls (list str)) (acc str)) -> str
+    (if (null ls)
+      acc
+      (result-line (cdr ls) (if (s/starts-with (car ls) "RESULT ") (car ls) acc))))
+
+  ;; First position of needle at or after i that starts out or follows a space or newline, or -1.
+  (def- field-pos ((out str) (needle str) (i i64)) -> i64
+    (let ((p (string-find out needle i)))
+      (cond
+        ((fx< p 0) -1)
+        ((or (fx= p 0) (fx= (at out (fx- p 1)) 32) (fx= (at out (fx- p 1)) 10)) p)
+        (t (field-pos out needle (fx+ p 1))))))
+
+  ;; Counts occurrences of needle in t0 at or after i.
+  (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64
+    (let ((p (string-find t0 needle i)))
+      (if (fx< p 0) acc (count-sub t0 needle (fx+ p 1) (fx+ acc 1)))))
+
+  ;; Extracts integer field key=<digits> from the last RESULT line, or -1 if absent or malformed.
+  (def result-field ((out0 str) (key str)) -> i64
+    (let* ((out (result-line (s/split-lines out0) ""))
+           (p (field-pos out (cat key "=") 0)))
+      (if (fx< p 0)
+        -1
+        (let ((a (scan-digits out (fx+ p (fx+ (len key) 1)) 0 0)))
+          (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15)
+                   (or (fx= (at a 1) (len out)) (fx= (at out (at a 1)) 32)))
+            (at a 0)
+            -1)))))
+
+  ;; True when the last RESULT line contains exactly one verify= field and it is verify=OK.
+  (def verified-p ((out0 str)) -> bool
+    (let ((ln (result-line (s/split-lines out0) "")))
+      (and (or (s/ends-with ln " verify=OK") (s/contains ln " verify=OK "))
+           (fx= (count-sub ln " verify=" 0 0) 1))))
+
+  ;; Collects lines starting with "GC_COLLECTIONS=" from ls in order.
+  (def gc-lines ((ls (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((s/starts-with (car ls) "GC_COLLECTIONS=") (gc-lines (cdr ls) (cons (car ls) acc)))
+      (t (gc-lines (cdr ls) acc))))
+
+  ;; Extracts unique integer field key=<digits> from one ALIEN_GC_STATS line, or -1 if absent or duplicated.
+  (def gc-field ((ln str) (key str)) -> i64
+    (let* ((needle (cat key "="))
+           (p (field-pos ln needle 0)))
+      (if (or (fx< p 0) (fx>= (field-pos ln needle (fx+ p 1)) 0))
+        -1
+        (let ((a (scan-digits ln (fx+ p (len needle)) 0 0)))
+          (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15)
+                   (or (fx= (at a 1) (len ln)) (fx= (at ln (at a 1)) 32)))
+            (at a 0)
+            -1)))))
+
+  ;; ===========================================================================
+  ;; Multi-Counter PMU and Cachegrind Parsing
+  ;; ===========================================================================
+
+  ;; Prefix of ln before any '#' perf annotation comment so comment text cannot match event names.
+  (def- before-hash ((ln str)) -> str
+    (let ((p (string-find ln "#" 0)))
+      (if (fx< p 0) ln (sub ln 0 p))))
+
+  ;; True when a perf stat line carries a multiplexing percentage other than 100.00%.
+  (def- scaled-line-p ((ln str)) -> bool
+    (and (s/contains ln "%)") (not (s/contains ln "(100.00%)"))))
+
+  ;; Maps a perf stat line's event portion to counter slot 0..3 (insns, cycles, branches, branch-misses) or -1.
+  (def- perf-event-slot ((ev str)) -> i64
+    (cond
+      ((s/contains ev "instructions") 0)
+      ((s/contains ev "cycles") 1)
+      ((s/contains ev "branch-misses") 3)
+      ((s/contains ev "branches") 2)
+      (t -1)))
+
+  ;; Extracts hybrid PMU unit prefix ("cpu_core", "cpu_atom", "armv8_...") from event token, or "" for plain.
+  (def- perf-pmu-unit ((ev str)) -> str
+    (let* ((ts (s/split-ws (s/trim ev)))
+           (tok (if (and (pairp ts) (pairp (cdr ts))) (nth 1 ts) ""))
+           (sl (s/index-of tok "/")))
+      (if (fx> sl 0) (sub tok 0 sl) "")))
+
+  ;; True when u is present in string list us.
+  (def- str-in-list-p ((u str) (us (list str))) -> bool
+    (cond ((null us) nil) ((equal u (car us)) t) (t (str-in-list-p u (cdr us)))))
+
+  ;; Updates #(v0 v1 v2 v3 b0 b1 b2 b3 u0 u1 u2 u3) for one perf stat counter line on slot k.
+  ;; Sums ONLY distinct non-empty hybrid PMU units (e.g. cpu_core + cpu_atom, armv8_*); rejects plain+hybrid or duplicates.
+  (def- perf-apply-slot ((st (vec any)) (k i64) (ln str) (a (vec any))) -> (vec any)
+    (let* ((bi (fx+ k 4))
+           (ui (fx+ k 8))
+           (cur (at st k))
+           (seen (at st ui))
+           (unit (perf-pmu-unit (before-hash ln))))
+      (cond
+        ((s/contains ln "<not counted>") st)
+        ((or (s/contains ln "<not") (scaled-line-p ln)) (put st bi t))
+        ((fx> (at a 2) 0)
+         (cond
+           ((fx< cur 0) (put (put st k (at a 0)) ui (list unit)))
+           ((and (not (equal unit "")) (not (str-in-list-p "" seen)) (not (str-in-list-p unit seen)))
+            (put (put st k (fx+ cur (at a 0))) ui (cons unit seen)))
+           (t (put st bi t))))
+        (t st))))
+
+  ;; Parses perf stat default-format output into #(insns cycles branches branch_misses elapsed_us).
+  ;; Sums distinct hybrid PMU sub-units; missing, unsupported, duplicate, or scaled (< 100%) counters become -1.
+  (def parse-perf-v3 ((text str)) -> (vec any)
+    (parse-perf-v3-lines (s/split-lines text) (vec -1 -1 -1 -1 nil nil nil nil nil nil nil nil) -1))
+
+  ;; Line loop for parse-perf-v3 accumulating per-counter values/invalid flags and elapsed time.
+  (def- parse-perf-v3-lines ((ls (list str)) (st (vec any)) (us i64)) -> (vec any)
+    (if (null ls)
+      (vec (if (at st 4) -1 (at st 0))
+           (if (at st 5) -1 (at st 1))
+           (if (at st 6) -1 (at st 2))
+           (if (at st 7) -1 (at st 3))
+           us)
+      (let* ((ln (s/trim (car ls)))
+             (a (scan-uint ln 0 0 0))
+             (is-ctr (or (fx> (at a 2) 0) (s/starts-with ln "<not ")))
+             (slot (if is-ctr (perf-event-slot (before-hash ln)) -1)))
+        (cond
+          ((fx>= slot 0)
+           (parse-perf-v3-lines (cdr ls) (perf-apply-slot st slot ln a) us))
+          ((s/contains ln "seconds time elapsed")
+           (parse-perf-v3-lines (cdr ls) st (secs-to-us ln)))
+          (t (parse-perf-v3-lines (cdr ls) st us))))))
+
+  ;; Backward-compatible perf stat parser returning #(insns elapsed_us).
+  (def parse-perf ((text str)) -> (vec any)
+    (let ((r (parse-perf-v3 text)))
+      (vec (at r 0) (at r 4))))
+
+  ;; Strips an optional leading Valgrind "==<pid>==" token from a split whitespace token list.
+  (def- drop-vg-prefix ((ws (list str))) -> (list str)
+    (if (and (pairp ws) (s/starts-with (car ws) "==") (s/ends-with (car ws) "=="))
+      (cdr ws)
+      ws))
+
+  ;; Parses a comma-formatted integer token, returning -1 if the token is not purely digits/commas.
+  (def- parse-commas-uint ((tok str)) -> i64
+    (let ((a (scan-uint tok 0 0 0)))
+      (if (and (fx> (at a 2) 0) (fx= (at a 1) (len tok))) (at a 0) -1)))
+
+  ;; Extracts the integer value after "<label>:" either attached to token 1 or in token 2, or -1.
+  (def- cg-metric-val ((ts (list str)) (tag str) (lbl str)) -> i64
+    (if (or (fx< (len ts) 2) (not (equal (nth 0 ts) tag)))
+      -1
+      (let ((t1 (nth 1 ts)))
+        (cond
+          ((and (equal t1 lbl) (fx>= (len ts) 3)) (parse-commas-uint (nth 2 ts)))
+          ((and (s/starts-with t1 lbl) (fx> (len t1) (len lbl)))
+           (parse-commas-uint (sub t1 (len lbl) (len t1))))
+          (t -1)))))
+
+  ;; Parses Valgrind Cachegrind stderr output into #(ir d1_misses), with -1 for missing counters.
+  (def parse-cachegrind ((stderr-text str)) -> (vec any)
+    (parse-cg-lines (s/split-lines stderr-text) -1 -1))
+
+  ;; Line loop for parse-cachegrind matching "I refs:" and "D1 misses:" across arbitrary whitespace.
+  (def- parse-cg-lines ((ls (list str)) (ir i64) (d1m i64)) -> (vec any)
+    (if (null ls)
+      (vec ir d1m)
+      (let* ((ts (drop-vg-prefix (s/split-ws (car ls))))
+             (v-ir (cg-metric-val ts "I" "refs:"))
+             (v-d1 (cg-metric-val ts "D1" "misses:")))
+        (parse-cg-lines (cdr ls)
+                        (if (fx>= v-ir 0) v-ir ir)
+                        (if (fx>= v-d1 0) v-d1 d1m)))))
+
+  ;; ===========================================================================
+  ;; CPU List Parsing, Host Probing, and Extended host-id
+  ;; ===========================================================================
+
+  ;; Parses a CPU list such as "2-4,7, 9" into a list of CPU numbers.
+  (def parse-cpu-list ((t0 str)) -> (list i64)
+    (cpu-list-parts (s/split-char (s/trim t0) 44) nil))
+
+  ;; Accumulates individual CPUs and inclusive ranges for parse-cpu-list.
+  (def- cpu-list-parts ((parts (list str)) (acc (list i64))) -> (list i64)
+    (if (null parts)
+      (reverse acc)
+      (let* ((p (s/trim (car parts)))
+             (a (scan-uint p 0 0 0))
+             (lo (at a 0)))
+        (cond
+          ((fx= (at a 2) 0) (cpu-list-parts (cdr parts) acc))
+          ((and (fx< (at a 1) (len p)) (fx= (at p (at a 1)) 45))
+           (let ((b (scan-uint p (fx+ (at a 1) 1) 0 0)))
+             (cpu-list-parts (cdr parts) (range-into lo (at b 0) acc))))
+          (t (cpu-list-parts (cdr parts) (cons lo acc)))))))
+
+  ;; Appends lo..hi inclusive onto acc, capped at CPU 4096 to bound untrusted ranges.
+  (def- range-into ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (or (fx> lo hi) (fx> lo 4096))
+      acc
+      (range-into (fx+ lo 1) hi (cons lo acc))))
+
+  ;; True when t0 is a valid comma-separated list of N or N-M (N <= M, <= 4 digits each).
+  (def cpu-syntax-p ((t0 str) (i i64)) -> bool
+    (and (fx>= i 0) (fx> (len t0) 0) (cpu-parts-ok (s/split-char t0 44))))
+
+  ;; Part loop for cpu-syntax-p.
+  (def- cpu-parts-ok ((ps (list str))) -> bool
+    (cond
+      ((null ps) t)
+      ((cpu-part-ok (s/trim (car ps))) (cpu-parts-ok (cdr ps)))
+      (t nil)))
+
+  ;; Validates one N or N-M CPU range token.
+  (def- cpu-part-ok ((p str)) -> bool
+    (let ((a (scan-uint p 0 0 0)))
+      (cond
+        ((or (fx= (at a 2) 0) (fx> (at a 2) 4)) nil)
+        ((fx= (at a 1) (len p)) t)
+        ((not (fx= (at p (at a 1)) 45)) nil)
+        (t (let ((b (scan-uint p (fx+ (at a 1) 1) 0 0)))
+             (and (fx> (at b 2) 0) (fx<= (at b 2) 4)
+                  (fx= (at b 1) (len p)) (fx<= (at a 0) (at b 0))))))))
+
+  ;; Reads a file if present, returning "" when missing.
+  (def- read-file-or-empty ((path str)) -> str (!fs-ro !try)
+    (if (sh/file-p path) (read-file path) ""))
+
+  ;; Returns the value of the first exact "key : value" line in /proc/cpuinfo or /proc/self/status.
+  (def- proc-field ((ls (list str)) (key str)) -> str
+    (if (null ls)
+      ""
+      (let* ((ln (car ls))
+             (p (string-find ln ":" 0)))
+        (if (and (fx>= p 0) (equal (s/trim (sub ln 0 p)) key))
+          (s/trim (sub ln (fx+ p 1) (len ln)))
+          (proc-field (cdr ls) key)))))
+
+  ;; Keeps members of want that appear in have, preserving want order.
+  (def- feature-subset ((want (list str)) (have (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null want) (reverse acc))
+      ((member-str (car want) have) (feature-subset (cdr want) have (cons (car want) acc)))
+      (t (feature-subset (cdr want) have acc))))
+
+  ;; Pure host-id formatter from uname -m architecture and /proc/cpuinfo contents (never includes hostnames).
+  (def host-id-from ((arch str) (info str)) -> str
+    (let ((ls (s/split-lines info)))
+      (if (or (equal arch "aarch64") (equal arch "arm64"))
+        (let* ((impl (proc-field ls "CPU implementer"))
+               (part (proc-field ls "CPU part"))
+               (mname (proc-field ls "model name"))
+               (model (cond
+                        ((or (not (equal impl "")) (not (equal part "")))
+                         (cat "impl=" (if (equal impl "") "unknown" impl)
+                              " part=" (if (equal part "") "unknown" part)))
+                        ((not (equal mname "")) mname)
+                        (t "unknown-cpu")))
+               (feats (s/split-ws (proc-field ls "Features")))
+               (want (list "asimd" "aes" "pmull" "sha2" "crc32" "asimddp" "i8mm" "sve")))
+          (cat arch " | " model " | " (s/join-nonempty (feature-subset want feats nil) ",")))
+        (let* ((model (proc-field ls "model name"))
+               (flags (s/split-ws (proc-field ls "flags")))
+               (want (list "avx2" "avx512f" "avx512vl" "bmi2" "sha_ni" "vaes"
+                           "fma" "pclmulqdq" "vpclmulqdq" "aes" "ssse3" "sse4_2")))
+          (cat arch " | " (if (equal model "") "unknown-cpu" model) " | "
+               (s/join-nonempty (feature-subset want flags nil) ","))))))
+
+  ;; Host profile identifier built from arch, CPU model/implementer+part, and ISA features; never a hostname.
+  (def host-id () -> str (!io !fs-ro !exec !try)
+    (let* ((u (sh/exec-cmd (list "uname" "-m") ""))
+           (arch (if (fx= (at u 0) 0) (s/trim (at u 1)) "unknown"))
+           (info (read-file-or-empty "/proc/cpuinfo")))
+      (host-id-from arch info)))
+
+  ;; SMT siblings of cpu from sysfs topology, falling back to (list cpu) when absent.
+  (def- siblings ((cpu i64)) -> (list i64) (!fs-ro !try)
+    (let ((f (cat "/sys/devices/system/cpu/cpu" (str cpu) "/topology/thread_siblings_list")))
+      (if (sh/file-p f) (parse-cpu-list (read-file f)) (list cpu))))
+
+  ;; Keeps the first CPU of each physical core, dropping duplicates and SMT siblings of earlier picks.
+  (def one-per-core ((cpus (list i64)) (seen (list i64)) (acc (list i64))) -> (list i64) (!fs-ro !try)
+    (cond
+      ((null cpus) (reverse acc))
+      ((member-int (car cpus) seen) (one-per-core (cdr cpus) seen acc))
+      (t (one-per-core (cdr cpus) (append (siblings (car cpus)) (cons (car cpus) seen)) (cons (car cpus) acc)))))
+
+  ;; Per-CPU #(cpu busy total) jiffies from /proc/stat, or nil when unavailable.
+  (def- read-cpu-ticks () -> (list any) (!fs-ro !try)
+    (if (not (sh/file-p "/proc/stat"))
+      nil
+      (cpu-tick-lines (s/split-lines (read-file "/proc/stat")) nil)))
+
+  ;; Extracts "cpuN ..." lines from /proc/stat into #(cpu busy total) records.
+  (def- cpu-tick-lines ((ls (list str)) (acc (list any))) -> (list any)
+    (if (null ls)
+      (reverse acc)
+      (let ((ws (s/split-ws (car ls))))
+        (if (and (pairp ws) (s/starts-with (car ws) "cpu") (fx> (len (car ws)) 3) (fx>= (len ws) 6))
+          (let* ((cpu (at (scan-uint (car ws) 3 0 0) 0))
+                 (nums (int-fields (cdr ws) nil))
+                 (idle (fx+ (nth 3 nums) (nth 4 nums)))
+                 (tot (sum-ints nums 0)))
+            (cpu-tick-lines (cdr ls) (cons (vec cpu (fx- tot idle) tot) acc)))
+          (cpu-tick-lines (cdr ls) acc)))))
+
+  ;; Converts whitespace tokens to non-negative integers.
+  (def- int-fields ((ws (list str)) (acc (list i64))) -> (list i64)
+    (if (null ws)
+      (reverse acc)
+      (int-fields (cdr ws) (cons (at (scan-uint (car ws) 0 0 0) 0) acc))))
+
+  ;; Sums an integer list.
+  (def- sum-ints ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-ints (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Computes map cpu -> busy permille between two /proc/stat snapshots.
+  (def- busy-map ((a (list any)) (b (list any)) (acc any)) -> any
+    (if (or (null a) (null b))
+      acc
+      (let* ((x (car a))
+             (y (car b))
+             (dt (fx- (at y 2) (at x 2)))
+             (db (fx- (at y 1) (at x 1)))
+             (pm (if (fx> dt 0) (fx/ (fx* db 1000) dt) 1000)))
+        (busy-map (cdr a) (cdr b) (put acc (at x 0) pm)))))
+
+  ;; Filters cpus to those allowed by Cpus_allowed_list in /proc/self/status when present.
+  (def- allowed-cpus ((cpus (list any))) -> (list any) (!fs-ro !try)
+    (let* ((st (read-file-or-empty "/proc/self/status"))
+           (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
+           (ok (parse-cpu-list ln)))
+      (if (null ok) cpus (keep-members cpus ok nil))))
+
+  ;; Keeps elements of xs that are present in integer list ys.
+  (def- keep-members ((xs (list any)) (ys (list i64)) (acc (list any))) -> (list any)
+    (cond
+      ((null xs) (reverse acc))
+      ((member-int (car xs) ys) (keep-members (cdr xs) ys (cons (car xs) acc)))
+      (t (keep-members (cdr xs) ys acc))))
+
+  ;; Highest busy permille among cpus in bm (unknown CPUs count as 1000).
+  (def- max-busy ((cpus (list i64)) (bm any) (acc i64)) -> i64
+    (if (null cpus)
+      acc
+      (let ((v (if (has bm (car cpus)) (get bm (car cpus)) 1000)))
+        (max-busy (cdr cpus) bm (if (fx> v acc) v acc)))))
+
+  ;; Builds #(idle-permille cpu) candidates, one per physical core, excluding CPU 0 and its siblings.
+  (def- quiet-cands ((cpus (list any)) (bm any) (seen (list i64)) (acc (list any))) -> (list any) (!fs-ro !try)
+    (if (null cpus)
+      acc
+      (let* ((c (car cpus))
+             (sib (siblings c))
+             (worst (max-busy sib bm 0)))
+        (if (or (fx= c 0) (member-int c seen) (member-int 0 sib))
+          (quiet-cands (cdr cpus) bm seen acc)
+          (quiet-cands (cdr cpus) bm (append sib (cons c seen))
+                       (cons (vec (fx- 1000 worst) c) acc))))))
+
+  ;; True when every #(idle-permille cpu) candidate is at least 90% idle.
+  (def- all-quiet-p ((xs (list any))) -> bool
+    (cond
+      ((null xs) t)
+      ((fx< (at (car xs) 0) 900) nil)
+      (t (all-quiet-p (cdr xs)))))
+
+  ;; Extracts CPU numbers from #(score cpu) records.
+  (def- map-cpus ((xs (list any))) -> (list i64)
+    (if (null xs) nil (cons (at (car xs) 1) (map-cpus (cdr xs)))))
+
+  ;; Clamps requested CPU count to 1..32 (non-positive values default to 32).
+  (def- clamp-max-cpus ((max-n i64)) -> i64
+    (cond
+      ((fx<= max-n 0) 32)
+      ((fx> max-n 32) 32)
+      (t max-n)))
+
+  ;; Samples /proc/stat over 1 s and picks up to min(32, max-n) least-busy physical cores (excluding CPU 0).
+  ;; Returns #(cpus quiet-bool) where quiet-bool is true when all picked cores and their siblings were <= 10% busy.
+  (def quiet-cpus ((max-n i64)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((cap (clamp-max-cpus max-n))
+           (a (read-cpu-ticks))
+           (_s (sh/exec-cmd (list "sleep" "1") ""))
+           (b (read-cpu-ticks))
+           (bm (busy-map a b (make-map)))
+           (cands (quiet-cands (allowed-cpus (map-keys bm)) bm nil nil))
+           (picked (take-n (sort-desc cands nil) cap nil)))
+      (vec (map-cpus picked) (and (pairp picked) (all-quiet-p picked)))))
+
+  ;; Moves CPU 0 to the tail of xs so non-zero physical cores are preferred while still usable as a 4th core.
+  (def- cpu0-last ((xs (list i64)) (non0 (list i64)) (has0 bool)) -> (list i64)
+    (cond
+      ((null xs) (if has0 (append (reverse non0) (list 0)) (reverse non0)))
+      ((fx= (car xs) 0) (cpu0-last (cdr xs) non0 t))
+      (t (cpu0-last (cdr xs) (cons (car xs) non0) has0))))
+
+  ;; Returns all allowed distinct physical cores (non-zero cores first, CPU 0 last if present).
+  (def all-phys-cpus () -> (list i64) (!fs-ro !try)
+    (let* ((st (read-file-or-empty "/proc/self/status"))
+           (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
+           (al (parse-cpu-list ln)))
+      (one-per-core (cpu0-last al nil nil) nil nil)))
+
+  ;; Resolves CPU pinning list as #(cpus quiet-bool); filters explicit --cpus to allowed online physical cores.
+  (def pick-cpus ((cpus-opt any) (max-n i64)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((cap (clamp-max-cpus max-n))
+           (cs (cond
+                 ((stringp cpus-opt) (s/trim cpus-opt))
+                 ((and (mapp cpus-opt) (stringp (get cpus-opt "cpus"))) (s/trim (get cpus-opt "cpus")))
+                 (t ""))))
+      (cond
+        ((not (equal cs ""))
+         (vec (take-n (one-per-core (allowed-cpus (parse-cpu-list cs)) nil nil) cap nil) t))
+        ((not (stringp (sh/which "taskset"))) (vec nil nil))
+        (t (quiet-cpus cap)))))
+
+  ;; Appends C locale variables so external tools format numbers consistently across hosts.
+  (def- c-locale ((env (list any))) -> (list any)
+    (append env (list (cons "LC_ALL" "C") (cons "LANG" "C") (cons "LC_NUMERIC" "C"))))
+
+  ;; Probes perf stat 4-counter PMU support, falling back to instructions:u only; returns #(insns_ok full_pmu_ok).
+  (def perf-ok-p ((perf-bin str) (work str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (if (not (nonempty-str-p perf-bin))
+      (vec nil nil)
+      (let* ((f4 (cat work "/probe_v3.perf"))
+             (ev4 "instructions:u,cycles:u,branches:u,branch-misses:u")
+             (r4 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" ev4 "-o" f4 "--" "true") ""))
+             (p4 (if (and (fx= (at r4 0) 0) (sh/file-p f4))
+                   (parse-perf-v3 (read-file f4))
+                   (vec -1 -1 -1 -1 -1))))
+        (if (and (fx> (at p4 0) 0) (fx> (at p4 1) 0) (fx> (at p4 2) 0) (fx>= (at p4 3) 0))
+          (vec t t)
+          (if (fx> (at p4 0) 0)
+            (vec t nil)
+            (let* ((f1 (cat work "/probe_i.perf"))
+                   (r1 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" "instructions:u" "-o" f1 "--" "true") "")))
+              (if (and (fx= (at r1 0) 0) (sh/file-p f1) (fx> (at (parse-perf (read-file f1)) 0) 0))
+                (vec t nil)
+                (vec nil nil))))))))
+
+  ;; Probes valgrind cachegrind with cache simulation enabled on /bin/true, verifying real Ir/D1 counters.
+  (def valgrind-ok-p ((vg-bin str) (work str)) -> bool (!io !fs-ro !exec !try)
+    (if (not (nonempty-str-p vg-bin))
+      nil
+      (let* ((_w work)
+             (tbin (if (sh/exec-p "/bin/true") "/bin/true" (or (sh/which "true") "/bin/true")))
+             (r (sh/exec-env (c-locale nil)
+                             (list vg-bin "--tool=cachegrind" "--cache-sim=yes"
+                                   "--cachegrind-out-file=/dev/null" tbin)
+                             ""))
+             (cg (if (fx= (at r 0) 0) (parse-cachegrind (at r 2)) (vec -1 -1))))
+        (and (fx= (at r 0) 0) (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))))
+
+  ;; ===========================================================================
+  ;; Environment Isolation, Helpers, and Task File Paths
+  ;; ===========================================================================
+
+  ;; Environment overrides disabling all compiler-side caches for reproducible cold compiles.
+  (def cold-env () -> (list any)
+    (list (cons "NO_CACHE" "1")
+          (cons "ALIEN_NO_MACRO_CACHE" "1")
+          (cons "ALIEN_NO_MOD_CACHE" "1")
+          (cons "ALIEN_NO_DERIVED_CACHE" "1")
+          (cons "ALIEN_SCRIPT_NO_CACHE" "1")))
+
+  ;; Environment overrides pointing all compiler caches into an isolated warm cache directory.
+  (def warm-env ((cache-dir str)) -> (list any)
+    (list (cons "ALIEN_DERIVED_CACHE" cache-dir)
+          (cons "ALIEN_MACRO_CACHE" (cat cache-dir "/macros"))
+          (cons "ALIEN_MOD_CACHE" (cat cache-dir "/mods"))
+          (cons "ALIEN_SCRIPT_CACHE" (cat cache-dir "/scripts"))))
+
+  ;; Converts (key . val) pairs into "KEY=VAL" arguments for /usr/bin/env, skipping nil values.
+  (def- env-assigns ((env (list any)) (acc (list str))) -> (list str)
+    (if (null env)
+      (reverse acc)
+      (let ((p (car env)))
+        (if (and (pairp p) (stringp (car p)) (stringp (cdr p)))
+          (env-assigns (cdr env) (cons (cat (car p) "=" (cdr p)) acc))
+          (env-assigns (cdr env) acc)))))
+
+  ;; Clean /usr/bin/env -i allowlist prefix for runtime tasks (exact parity with v2: LC_ALL=C overrides LC_NUMERIC).
+  (def clean-env-argv ((env (list any))) -> (list str)
+    (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "PATH=/usr/bin:/bin")
+            (env-assigns env nil)))
+
+  ;; Clean /usr/bin/env -i allowlist prefix for compile and tool tasks (adds isolated HOME=/tmp).
+  (def compile-env-argv ((env (list any))) -> (list str)
+    (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "LC_NUMERIC=C" "PATH=/usr/bin:/bin" "HOME=/tmp")
+            (env-assigns env nil)))
+
+  ;; Builds bench/perf_guard/maxrss.c into work/maxrss; returns path, "no-cc", or "failed".
+  (def build-rss-helper ((root str) (work str) (cc any)) -> str (!io !fs-ro !exec !try)
+    (if (not (nonempty-str-p cc))
+      "no-cc"
+      (let* ((bin (cat work "/maxrss"))
+             (r (sh/exec-cmd (append (s/split-ws cc)
+                                     (list "-O2" "-o" bin (cat root "/bench/perf_guard/maxrss.c")))
+                             "")))
+        (if (and (fx= (at r 0) 0) (sh/exec-p bin)) bin "failed"))))
+
+  ;; True when cfg carries a built maxrss helper binary path.
+  (def rss-ok-p ((cfg any)) -> bool
+    (let ((h (get cfg "rss-helper")))
+      (and (nonempty-str-p h) (not (equal h "no-cc")) (not (equal h "failed")))))
+
+  ;; Returns the perf stat -e event list string for cfg (4-counter when full PMU is on, else instructions:u).
+  (def perf-events-str ((cfg any)) -> str
+    (let ((ev (get cfg "perf-events")))
+      (cond
+        ((nonempty-str-p ev) ev)
+        ((get cfg "perf-full") "instructions:u,cycles:u,branches:u,branch-misses:u")
+        (t "instructions:u"))))
+
+  ;; Path of the perf output file for task id inside cfg's work directory.
+  (def perf-file ((cfg any) (id str)) -> str
+    (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".perf"))
+
+  ;; Path of the nanosecond timing shim file for task id inside cfg's work directory.
+  (def ns-file ((cfg any) (id str)) -> str
+    (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".ns"))
+
+  ;; Path of the peak-RSS file written by maxrss for task id inside cfg's work directory.
+  (def rss-file ((cfg any) (id str)) -> str
+    (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".rss"))
+
+  ;; Shell timing shim writing elapsed nanoseconds to $0 while preserving the child exit status.
+  (def- time-shim () -> str
+    "s=$(date +%s%N); \"$@\"; r=$?; e=$(date +%s%N); case \"$s$e\" in *[!0-9]*) ;; *) echo $((e - s)) > \"$0\";; esac; exit $r")
+
+  ;; Shell chdir trampoline entering $1 safely before execing the wrapped command.
+  (def- cd-shim () -> str
+    "case \"$1\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$1\";; esac && shift && exec \"$@\"")
+
+  ;; ===========================================================================
+  ;; 32-Core Dynamic Per-CPU Actor Work Queue, Solo Runner, and Cachegrind
+  ;; ===========================================================================
+
+  ;; Extracts a compact primitive config map for worker actors so spawn avoids copying large catalog maps.
+  (def- worker-cfg ((cfg any)) -> any (!fs-ro !exec !try)
+    (let ((to-bin (if (nonempty-str-p (get cfg "timeout-bin")) (get cfg "timeout-bin") (sh/sys-which "timeout")))
+          (ts-bin (if (nonempty-str-p (get cfg "taskset-bin")) (get cfg "taskset-bin") (sh/which "taskset")))
+          (to-secs (if (and (has cfg "timeout-secs") (fixnump (get cfg "timeout-secs"))) (get cfg "timeout-secs") 1800)))
+      (map "perf" (if (get cfg "perf") t nil)
+           "perf-full" (if (get cfg "perf-full") t nil)
+           "perf-events" (perf-events-str cfg)
+           "perf-bin" (or (get cfg "perf-bin") "")
+           "taskset-bin" (or ts-bin "")
+           "rss-helper" (or (get cfg "rss-helper") "")
+           "timeout-bin" (or to-bin "")
+           "timeout-secs" to-secs)))
+
+  ;; Wraps task #(cost id argv env cwd measured pinned-bool rss-file perf-file ns-file) for worker CPU cpu.
+  (def- wrap-task-argv ((wcfg any) (tk (vec any)) (cpu any)) -> (list str)
+    (let* ((id (at tk 1))
+           (argv0 (at tk 2))
+           (env (at tk 3))
+           (cwd (at tk 4))
+           (measured (at tk 5))
+           (pinned-p (at tk 6))
+           (rf (at tk 7))
+           (pf (at tk 8))
+           (nf (at tk 9))
+           (cmd (if (and (nonempty-str-p rf) (rss-ok-p wcfg))
+                  (append (list (get wcfg "rss-helper") rf) argv0)
+                  argv0))
+           (inner (cond
+                    ((and measured (get wcfg "perf") (nonempty-str-p (get wcfg "perf-bin")) (nonempty-str-p pf))
+                     (append (list (get wcfg "perf-bin") "stat" "-e" (get wcfg "perf-events") "-o" pf "--") cmd))
+                    ((and measured (nonempty-str-p nf))
+                     (append (list "/bin/sh" "-c" (time-shim) nf) cmd))
+                    (t cmd)))
+           (env-pfx (if (s/starts-with id "r:") (clean-env-argv env) (compile-env-argv env)))
+           (clean (append env-pfx inner))
+           (tbin (get wcfg "taskset-bin"))
+           (pinned (cond
+                     ((and (nonempty-str-p pinned-p) (nonempty-str-p tbin))
+                      (append (list tbin "-c" pinned-p) clean))
+                     ((and (eq pinned-p t) (fixnump cpu) (nonempty-str-p tbin))
+                      (append (list tbin "-c" (str cpu)) clean))
+                     (t clean)))
+           (in-dir (if (nonempty-str-p cwd)
+                     (append (list "/bin/sh" "-c" (cd-shim) "_" cwd) pinned)
+                     pinned))
+           (to-bin (get wcfg "timeout-bin"))
+           (to-secs (get wcfg "timeout-secs")))
+      (if (and (nonempty-str-p to-bin) (fixnump to-secs) (fx> to-secs 0))
+        (append (list to-bin "-k" "2" "--" (str to-secs)) in-dir)
+        in-dir)))
+
+  ;; Executes one task vector on the given CPU (or unpinned if nil), returning #(id rc stdout stderr elapsed-ms).
+  (def- exec-task ((wcfg any) (tk (vec any)) (cpu any)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((id (at tk 1))
+           (t0 (sys-time-ns))
+           (res (sh/exec-cmd (wrap-task-argv wcfg tk cpu) ""))
+           (t1 (sys-time-ns))
+           (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+      (vec id (at res 0) (at res 1) (at res 2) dt)))
+
+  ;; Executes one task solo in the current thread without pool contention (used for unpinned parallel compiles).
+  (def run-solo-task ((cfg any) (tk (vec any))) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((wcfg (worker-cfg cfg))
+           (cpus (get cfg "cpus"))
+           (cpu (if (and (at tk 6) (pairp cpus)) (car cpus) nil)))
+      (exec-task wcfg tk cpu)))
+
+  ;; Worker actor loop permanently bound to physical CPU cpu, executing tasks until it receives nil.
+  (def- dyn-worker-loop ((parent any) (wcfg any) (cpu any)) -> bool (!io !fs-ro !exec !actors !try)
+    (let ((tk (recv)))
+      (if (null tk)
+        nil
+        (let* ((id (at tk 1))
+               (t0 (sys-time-ns))
+               (tr (xa-try (lambda () -> (vec any) (exec-task wcfg tk cpu))))
+               (out (if (eq (at tr 0) 'ok)
+                      (at tr 1)
+                      (let* ((t1 (sys-time-ns))
+                             (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+                        (vec id 1 "" (str (at tr 1)) dt)))))
+          (send parent (vec 'pg-done (self) id out))
+          (dyn-worker-loop parent wcfg cpu)))))
+
+  ;; Spawns and monitors nw worker actors paired 1:1 with cpus[0..nw-1], returning their PID list in order.
+  (def- spawn-dyn-workers ((parent any) (wcfg any) (cpus (list any)) (nw i64) (acc (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (if (fx<= nw 0)
+      (reverse acc)
+      (let* ((cpu (if (pairp cpus) (car cpus) nil))
+             (pid (spawn dyn-worker-loop (list parent wcfg cpu))))
+        (progn
+          (monitor pid)
+          (spawn-dyn-workers parent wcfg (if (pairp cpus) (cdr cpus) nil) (fx- nw 1) (cons pid acc))))))
+
+  ;; Builds a HAMT membership map for monitored worker PIDs whose DOWN messages remain unconsumed.
+  (def- init-live-map ((pids (list any)) (acc any)) -> any
+    (if (null pids) acc (init-live-map (cdr pids) (put acc (car pids) t))))
+
+  ;; Dispatches one initial task to each worker; returns #(remaining-tasks pending active-map).
+  (def- dispatch-initial ((pids (list any)) (tasks (list any)) (pending i64) (active any)) -> (vec any) !actors
+    (if (or (null pids) (null tasks))
+      (vec tasks pending active)
+      (let ((wpid (car pids))
+            (tk (car tasks)))
+        (progn
+          (send wpid tk)
+          (dispatch-initial (cdr pids) (cdr tasks) (fx+ pending 1) (put active wpid tk))))))
+
+  ;; Records synthetic crash results for any queued tasks when all monitored workers die unexpectedly.
+  (def- fail-queued ((rem (list any)) (reason any) (results any)) -> any
+    (if (null rem)
+      results
+      (let ((id (at (car rem) 1)))
+        (fail-queued (cdr rem) reason
+                     (put results id (vec id 1 "" (cat "run-dynamic-pool: worker crashed: " (str reason)) 0))))))
+
+  ;; Dynamic coordinator loop: immediately feeds each completing worker the next queued task (zero wave barriers).
+  (def- dyn-coord-loop ((rem (list any)) (pending i64) (results any) (active any) (live any)) -> (pair any any) !actors
+    (if (fx<= pending 0)
+      (cons results live)
+      (let ((ev (recv-match
+                  ((vec 'pg-done wpid tid res) :when (has live wpid) (vec 'done wpid tid res))
+                  ((list 'down wpid reason) :when (has live wpid) (vec 'down wpid reason)))))
+        (if (eq (at ev 0) 'done)
+          (let* ((wpid (at ev 1))
+                 (tid (at ev 2))
+                 (res (at ev 3))
+                 (results1 (put results tid res))
+                 (active1 (if (has active wpid) (del active wpid) active)))
+            (if (null rem)
+              (progn
+                (send wpid nil)
+                (dyn-coord-loop nil (fx- pending 1) results1 active1 live))
+              (let ((ntk (car rem)))
+                (progn
+                  (send wpid ntk)
+                  (dyn-coord-loop (cdr rem) pending results1 (put active1 wpid ntk) live)))))
+          (let* ((wpid (at ev 1))
+                 (reason (at ev 2))
+                 (live1 (del live wpid)))
+            (if (not (has active wpid))
+              (dyn-coord-loop rem pending results active live1)
+              (let* ((tk (get active wpid))
+                     (id (at tk 1))
+                     (err-res (vec id 1 "" (cat "run-dynamic-pool: worker crashed: " (str reason)) 0))
+                     (results1 (put results id err-res))
+                     (active1 (del active wpid))
+                     (pending1 (fx- pending 1)))
+                (if (and (fx<= pending1 0) (pairp rem))
+                  (cons (fail-queued rem reason results1) live1)
+                  (dyn-coord-loop rem pending1 results1 active1 live1)))))))))
+
+  ;; Drains remaining monitor DOWN notices for our workers so none leak into the caller's mailbox.
+  (def- drain-downs ((live any)) -> bool !actors
+    (if (fx<= (map-len live) 0)
+      nil
+      (let ((wpid (recv-match ((list 'down p _) :when (has live p) p))))
+        (drain-downs (del live wpid)))))
+
+  ;; Runs tasks longest-first across up to 32 per-CPU pinned monitored actors with zero wave barriers.
+  ;; Returns map task-id -> #(task-id rc stdout stderr elapsed-ms).
+  (def run-dynamic-pool ((cfg any) (tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
+    (if (null tasks)
+      (make-map)
+      (let* ((sorted (sort-desc tasks nil))
+             (cpus (get cfg "cpus"))
+             (jobs-opt (if (and (has cfg "jobs") (fixnump (get cfg "jobs")) (fx> (get cfg "jobs") 0))
+                         (get cfg "jobs")
+                         32))
+             (raw-n (if (pairp cpus)
+                      (if (fx< (len cpus) jobs-opt) (len cpus) jobs-opt)
+                      jobs-opt))
+             (max-w (cond ((fx< raw-n 1) 1) ((fx> raw-n 32) 32) (t raw-n)))
+             (total (len sorted))
+             (nw (if (fx< max-w total) max-w total))
+             (wcfg (worker-cfg cfg))
+             (pids (spawn-dyn-workers (self) wcfg cpus nw nil))
+             (live0 (init-live-map pids (make-map)))
+             (init (dispatch-initial pids sorted 0 (make-map)))
+             (done (dyn-coord-loop (at init 0) (at init 1) (make-map) (at init 2) live0))
+             (_drain (drain-downs (cdr done))))
+        (car done))))
+
+  ;; Finds the 0-based index of name in an events token list, or -1 if absent.
+  (def- cg-ev-idx ((evts (list str)) (name str) (i i64)) -> i64
+    (cond
+      ((null evts) -1)
+      ((equal (car evts) name) i)
+      (t (cg-ev-idx (cdr evts) name (fx+ i 1)))))
+
+  ;; Parses a private cachegrind.out file's events: and single summary: line into #(ir d1_misses).
+  (def- parse-cg-outfile-lines ((ls (list str)) (i-ir i64) (i-mr i64) (i-mw i64)
+                                 (ir i64) (d1m i64) (nsum i64)) -> (vec any)
+    (if (null ls)
+      (if (fx= nsum 1) (vec ir d1m) (vec -1 -1))
+      (let ((ts (s/split-ws (car ls))))
+        (cond
+          ((and (pairp ts) (equal (car ts) "events:"))
+           (let ((es (cdr ts)))
+             (parse-cg-outfile-lines (cdr ls)
+                                     (cg-ev-idx es "Ir" 0)
+                                     (cg-ev-idx es "D1mr" 0)
+                                     (cg-ev-idx es "D1mw" 0)
+                                     ir d1m nsum)))
+          ((and (pairp ts) (equal (car ts) "summary:"))
+           (let* ((vs (cdr ts))
+                  (n (len vs))
+                  (v-ir (if (and (fx>= i-ir 0) (fx< i-ir n)) (parse-commas-uint (nth i-ir vs)) -1))
+                  (v-mr (if (and (fx>= i-mr 0) (fx< i-mr n)) (parse-commas-uint (nth i-mr vs)) -1))
+                  (v-mw (if (and (fx>= i-mw 0) (fx< i-mw n)) (parse-commas-uint (nth i-mw vs)) -1))
+                  (v-d1 (if (and (fx>= v-mr 0) (fx>= v-mw 0)) (fx+ v-mr v-mw) -1)))
+             (parse-cg-outfile-lines (cdr ls) i-ir i-mr i-mw v-ir v-d1 (fx+ nsum 1))))
+          (t (parse-cg-outfile-lines (cdr ls) i-ir i-mr i-mw ir d1m nsum))))))
+
+  ;; Parses a private --cachegrind-out-file payload into #(ir d1_misses), rejecting missing/multi-summary files.
+  (def- parse-cg-outfile ((text str)) -> (vec any)
+    (parse-cg-outfile-lines (s/split-lines text) -1 -1 -1 -1 -1 0))
+
+  ;; Normalizes a cachegrind task spec (#(id bin args [env [cwd]]) or #(id argv [env [cwd]])) into a pool task.
+  ;; Pins portable cache geometry (--I1/--D1/--LL) and writes a private per-task cachegrind-out-file.
+  (def- cg-to-pool-task ((cfg any) (vg-bin str) (ct (vec any))) -> (vec any)
+    (let* ((id (at ct 0))
+           (by-bin (stringp (at ct 1)))
+           (argv (if by-bin
+                   (cons (at ct 1) (if (fx> (len ct) 2) (at ct 2) nil))
+                   (at ct 1)))
+           (env (if by-bin
+                  (if (fx> (len ct) 3) (at ct 3) nil)
+                  (if (fx> (len ct) 2) (at ct 2) nil)))
+           (cwd (if by-bin
+                  (if (fx> (len ct) 4) (at ct 4) (get cfg "work"))
+                  (if (fx> (len ct) 3) (at ct 3) (get cfg "work"))))
+           (outf (cat (get cfg "work") "/cg_" id ".out"))
+           (vg-argv (append (list vg-bin "--tool=cachegrind" "--cache-sim=yes"
+                                  "--I1=32768,8,64" "--D1=32768,8,64" "--LL=8388608,16,64"
+                                  (cat "--cachegrind-out-file=" outf))
+                            argv)))
+      (vec 1000000 (cat "r:cg_" id) vg-argv env cwd nil t "" "" "")))
+
+  ;; Converts cachegrind task specs into dynamic-pool tasks.
+  (def- cg-pool-tasks ((cfg any) (vg-bin str) (cts (list any)) (acc (list any))) -> (list any)
+    (if (null cts)
+      (reverse acc)
+      (cg-pool-tasks cfg vg-bin (cdr cts) (cons (cg-to-pool-task cfg vg-bin (car cts)) acc))))
+
+  ;; Populates fail-closed error entries when valgrind is unavailable.
+  (def- cg-missing-results ((cts (list any)) (acc any)) -> any
+    (if (null cts)
+      acc
+      (cg-missing-results (cdr cts) (put acc (at (car cts) 0) (vec -1 -1 127 "valgrind not found")))))
+
+  ;; Extracts #(ir d1_misses rc err-tail) for each cachegrind task from its private cachegrind-out-file.
+  (def- cg-parse-results ((wdir str) (cts (list any)) (raw any) (acc any)) -> any (!fs-ro !try)
+    (if (null cts)
+      acc
+      (let* ((id (at (car cts) 0))
+             (r (get raw (cat "r:cg_" id)))
+             (outf (cat wdir "/cg_" id ".out")))
+        (if (null r)
+          (cg-parse-results wdir (cdr cts) raw (put acc id (vec -1 -1 127 "cachegrind: no result")))
+          (let* ((rc (at r 1))
+                 (err (at r 3))
+                 (cg (if (and (fx= rc 0) (sh/file-p outf))
+                       (parse-cg-outfile (read-file outf))
+                       (vec -1 -1)))
+                 (ok (and (fx= rc 0) (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))
+                 (msg (if ok "" (tail-text (cat (at r 2) "\n" err)))))
+            (cg-parse-results wdir (cdr cts) raw (put acc id (vec (at cg 0) (at cg 1) rc msg))))))))
+
+  ;; Runs cachegrind tasks across up to min(8, len(cpus)) pinned workers; returns map id -> #(ir d1_misses rc err-tail).
+  (def run-cachegrind-tasks ((cfg any) (cg-tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
+    (if (null cg-tasks)
+      (make-map)
+      (let ((vg-bin (cond
+                      ((nonempty-str-p (get cfg "valgrind-bin")) (get cfg "valgrind-bin"))
+                      ((nonempty-str-p (get cfg "vg-bin")) (get cfg "vg-bin"))
+                      (t (or (sh/which "valgrind") "")))))
+        (if (not (nonempty-str-p vg-bin))
+          (cg-missing-results cg-tasks (make-map))
+          (let* ((cpus (get cfg "cpus"))
+                 (cg-cpus (if (pairp cpus) (take-n cpus 8 nil) nil))
+                 (jobs0 (if (and (has cfg "jobs") (fixnump (get cfg "jobs"))) (get cfg "jobs") 8))
+                 (cg-jobs (if (fx> jobs0 8) 8 (if (fx< jobs0 1) 1 jobs0)))
+                 (cg-cfg (put (put cfg "cpus" cg-cpus) "jobs" cg-jobs))
+                 (raw (run-dynamic-pool cg-cfg (cg-pool-tasks cfg vg-bin cg-tasks nil))))
+            (cg-parse-results (get cfg "work") cg-tasks raw (make-map)))))))
+
+  ;; ===========================================================================
+  ;; Leaf C-ABI Result Absorption (v3, Bug A Fix)
+  ;; ===========================================================================
+
+  ;; Folds Alien vs C leaf C-ABI results for repetition rep. Handles pa <= pc cleanly (insns = max(0, pa - pc))
+  ;; while also recording alien_insns, add1_ps, mix_ps, ps_per_call, and full-PMU cycles/branches/branch_misses.
+  (def absorb-leaf-v3 ((cfg any) (st any) (res any) (rep i64)) -> any (!fs-ro !try)
+    (let* ((ia (cat "r:leafA:" (str rep)))
+           (ic (cat "r:leafC:" (str rep)))
+           (ra (get res ia))
+           (rc (get res ic)))
+      (cond
+        ((or (null ra) (null rc))
+         (if (get cfg "leaf-bin") (add-err st "runtime leaf_cabi: no result") st))
+        ((or (not (fx= (at ra 1) 0)) (not (fx= (at rc 1) 0))
+             (not (verified-p (at ra 2))) (not (verified-p (at rc 2))))
+         (add-err st (cat "runtime leaf_cabi failed: "
+                          (tail-text (cat (at ra 2) (at ra 3) (at rc 2) (at rc 3))))))
+        (t (let* ((perf-on (if (get cfg "perf") t nil))
+                  (pa (if perf-on
+                        (parse-perf-v3 (read-file-or-empty (perf-file cfg ia)))
+                        (vec -1 -1 -1 -1 -1)))
+                  (pc (if perf-on
+                        (parse-perf-v3 (read-file-or-empty (perf-file cfg ic)))
+                        (vec -1 -1 -1 -1 -1)))
+                  (ia-ins (at pa 0))
+                  (ic-ins (at pc 0))
+                  (delta (if (and (fx> ia-ins 0) (fx> ic-ins 0))
+                           (if (fx> ia-ins ic-ins) (fx- ia-ins ic-ins) 0)
+                           -1))
+                  (p1 (result-field (at ra 2) "add1_ps"))
+                  (p2 (result-field (at ra 2) "mix_ps"))
+                  (ps (if (and (fx>= p1 0) (fx>= p2 0)) (fx/ (fx+ p1 p2) 2) -1))
+                  (st1a (if (and perf-on (fx< delta 0))
+                          (add-err st "runtime leaf_cabi: no valid instruction counts")
+                          st))
+                  (st1 (if (and perf-on (get cfg "perf-full")
+                                (or (fx< (at pa 1) 0) (fx< (at pa 2) 0) (fx< (at pa 3) 0)
+                                    (fx< (at pc 1) 0) (fx< (at pc 2) 0) (fx< (at pc 3) 0)))
+                         (add-err st1a (cat "runtime leaf_cabi: incomplete 4-counter PMU sample (" ia "/" ic ")"))
+                         st1a))
+                  (st2 (if (fx< ps 0)
+                         (add-err st1 "runtime leaf_cabi: no add1_ps/mix_ps in output")
+                         st1))
+                  (sm0 (get st2 "samples"))
+                  (sm1 (add-sample (add-sample sm0 "runtime.leaf_cabi.insns" delta)
+                                   "runtime.leaf_cabi.alien_insns"
+                                   (if (fx> ia-ins 0) ia-ins -1)))
+                  (sm2 (add-sample (add-sample (add-sample sm1 "runtime.leaf_cabi.add1_ps" p1)
+                                               "runtime.leaf_cabi.mix_ps" p2)
+                                   "runtime.leaf_cabi.ps_per_call" ps))
+                  (sm3 (if (and perf-on (get cfg "perf-full"))
+                         (add-sample (add-sample (add-sample sm2 "runtime.leaf_cabi.cycles" (at pa 1))
+                                                 "runtime.leaf_cabi.branches" (at pa 2))
+                                     "runtime.leaf_cabi.branch_misses" (at pa 3))
+                         sm2)))
+             (put st2 "samples" sm3))))))
+)
