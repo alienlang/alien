@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 141 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2599,14 +2599,23 @@ function xaAirDbpInstTgtsBlks(blks, b, nb, m) {
   }
 }
 
-/** Scan instructions `i..n-1` for instruction-level `blk-ref` targets. */
+/** Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them). */
 // local
 /** @param {bigint} i @param {bigint} n */
 function xaAirDbpInstTgtsIs(insts, i, n, m) {
   if ((i >= n)) {
     return m;
   } else {
-    return xaAirDbpInstTgtsIs(insts, al_wrap((i + 1n)), n, xaAirDbpInstTgtsOps(xaAirInstArgs(al_vec_ref(insts, i)), m));
+    const ins = al_vec_ref(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    return xaAirDbpInstTgtsIs(insts, al_wrap((i + 1n)), n, (
+      ((al_len(op) > 1n) &&
+        (al_at(op, 0n) === 104n) &&
+        (al_equal(op, "h.case") || al_equal(op, "h.catch.enter")))
+        ? xaAirDbpInstTgtsOps(xaAirInstArgs(ins), m)
+        : m
+    ));
   }
 }
 
@@ -2782,11 +2791,24 @@ function xaAirDbpRwOps(ops, dropM, acc, chg) {
   }
 }
 
+/** True when any non-entry block in `blks[b..nb)` has at least one block parameter. */
+// local
+/** @param {bigint} b @param {bigint} nb @returns {boolean} */
+function xaAirDbpHasBpP(blks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else if (pairp(xaAirBlkParams(al_vec_ref(blks, b)))) {
+    return true;
+  } else {
+    return xaAirDbpHasBpP(blks, al_wrap((b + 1n)), nb);
+  }
+}
+
 /** Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers. */
 function xaAirOptDropDeadBpFn(fn) {
   const blks = xaAirFnBlocks(fn);
   const nb = al_len(blks);
-  if ((nb <= 1n)) {
+  if (((nb <= 1n) || (!(al_truthy(xaAirDbpHasBpP(blks, 1n, nb)))))) {
     return fn;
   } else {
     const blkidx = xaAirFnBlkidx(fn);

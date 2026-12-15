@@ -4013,210 +4013,316 @@ func xaAirIpaLrMergeSite(_ tgt: Any?, _ args: Any?, _ cands: Any?, _ lm: Any?, _
     }
 }
 
-/// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
+/// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA (dispatched by leading char `c0`/`c2`).
 private func xaAirIpaLrInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ valtbl: Any?, _ cands: Any?, _ lpres: Any?, _ rlenM: Any?, _ rrngM: Any?, _ lm: Any?, _ rm: Any?, _ vrm: Any?, _ vbitsM: Any?, _ addkM: Any?, _ cmpM: Any?, _ nplen: Any?, _ nprng: Any?, _ widenP: Any?, _ chg: Any?) -> Any? {
     if i >= n {
         return [lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, chg]
     } else {
         let ins = insts[Int(i)]
-        let op = String(xaAirInstOp(ins))
-        let args = xaAirInstArgs(ins)
+        let op0 = xaAirInstOp(ins)
+        let op = (stringp(op0) ? op0 : String(op0))
+        let olen = Int64(op.count)
+        let c0 = (olen > 0 ? charCodeAt(op, 0) : 0)
         let dsts = xaAirInstDsts(ins)
         let one = (pairp(dsts) && dsts.1 == nil)
-        let d0 = (one != nil ? xaAirVDstName(dsts.0) : nil)
-        let isCall = ((op == "call" || op == "call.u") && pairp(args) && xaAirVOpTag(args.0) == "imm-sym")
-        let tgt = (isCall != nil ? String(xaAirVOpArg1(args.0)) : nil)
-        let cfn = (tgt == nil ? nil : cands[tgt])
-        let mr = (tgt == nil ? [nplen, nprng, chg] : xaAirIpaLrMergeSite(tgt, args.1, cands, lm, vrm, nplen, nprng, widenP, chg))
-        let lm1 = ({
-            if !(one != nil) {
-                return lm
-            } else if (op == "call.rt" && pairp(args) && xaAirVOpTag(args.0) == "imm-sym") {
-                let rtn = String(xaAirVOpArg1(args.0))
-                if (xaAirIpaLrMakeRtP(rtn) != nil && pairp(args.1)) {
-                    let nr = xaAirIpaLrValRng(nth(1, args), vrm)
-                    if (pairp(nr) && nr.0 != nil && nr.1 != nil && nr.0 == nr.1 && nr.0 >= 0 && nr.0 <= 1048576) {
-                        return lm.merging([d0: ("len", nr.0)]) { _, new in new }
+        if (!(one != nil) && !(c0 == 99)) {
+            return xaAirIpaLrInsts(
+                insts,
+                i + 1,
+                n,
+                valtbl,
+                cands,
+                lpres,
+                rlenM,
+                rrngM,
+                lm,
+                rm,
+                vrm,
+                vbitsM,
+                addkM,
+                cmpM,
+                nplen,
+                nprng,
+                widenP,
+                chg
+            )
+        } else {
+            let args = xaAirInstArgs(ins)
+            let d0 = (one != nil ? xaAirVDstName(dsts.0) : nil)
+            let c2 = (olen > 2 ? charCodeAt(op, 2) : 0)
+            if c0 == 99 {
+                let isCall = ((op == "call" || op == "call.u") && pairp(args) && xaAirVOpTag(args.0) == "imm-sym")
+                let tgt = (isCall != nil ? String(xaAirVOpArg1(args.0)) : nil)
+                let cfn = (tgt == nil ? nil : cands[tgt])
+                let mr = (tgt == nil ? [nplen, nprng, chg] : xaAirIpaLrMergeSite(tgt, args.1, cands, lm, vrm, nplen, nprng, widenP, chg))
+                let lm1 = ({
+                    if !(one != nil) {
+                        return lm
+                    } else if (op == "call.rt" && pairp(args) && xaAirVOpTag(args.0) == "imm-sym") {
+                        let rtn = String(xaAirVOpArg1(args.0))
+                        if (xaAirIpaLrMakeRtP(rtn) != nil && pairp(args.1)) {
+                            let nr = xaAirIpaLrValRng(nth(1, args), vrm)
+                            if (pairp(nr) && nr.0 != nil && nr.1 != nil && nr.0 == nr.1 && nr.0 >= 0 && nr.0 <= 1048576) {
+                                return lm.merging([d0: ("len", nr.0)]) { _, new in new }
+                            } else {
+                                return lm
+                            }
+                        } else if (xaAirIpaLrSetRtP(rtn) != nil && pairp(args.1)) {
+                            let lv = xaAirIpaLrValLen(nth(1, args), lm)
+                            if (lv == "top" || (pairp(lv) && lv.0 == "len")) {
+                                return lm.merging([d0: lv]) { _, new in new }
+                            } else {
+                                return lm
+                            }
+                        } else {
+                            return lm
+                        }
+                    } else if (tgt != nil && (lpres.index(forKey: tgt) != nil) && pairp(args.1)) {
+                        let lv = xaAirIpaLrValLen(nth(1, args), lm)
+                        if (lv == "top" || (pairp(lv) && lv.0 == "len")) {
+                            return lm.merging([d0: lv]) { _, new in new }
+                        } else {
+                            return lm
+                        }
+                    } else if cfn != nil {
+                        let rl = rlenM[tgt]
+                        if (rl == nil || rl == "top") {
+                            return lm.merging([d0: "top"]) { _, new in new }
+                        } else if (pairp(rl) && rl.0 == "len") {
+                            return lm.merging([d0: rl]) { _, new in new }
+                        } else {
+                            return lm
+                        }
                     } else {
                         return lm
                     }
-                } else if (xaAirIpaLrSetRtP(rtn) != nil && pairp(args.1)) {
-                    let lv = xaAirIpaLrValLen(nth(1, args), lm)
-                    if (lv == "top" || (pairp(lv) && lv.0 == "len")) {
-                        return lm.merging([d0: lv]) { _, new in new }
-                    } else {
-                        return lm
-                    }
-                } else {
-                    return lm
-                }
-            } else if (op == "h.refine" && pairp(args)) {
-                let lv = xaAirIpaLrValLen(args.0, lm)
-                if (lv == "top" || (pairp(lv) && lv.0 == "len")) {
-                    return lm.merging([d0: lv]) { _, new in new }
-                } else {
-                    return lm
-                }
-            } else if (tgt != nil && (lpres.index(forKey: tgt) != nil) && pairp(args.1)) {
-                let lv = xaAirIpaLrValLen(nth(1, args), lm)
-                if (lv == "top" || (pairp(lv) && lv.0 == "len")) {
-                    return lm.merging([d0: lv]) { _, new in new }
-                } else {
-                    return lm
-                }
-            } else if cfn != nil {
-                let rl = rlenM[tgt]
-                if (rl == nil || rl == "top") {
-                    return lm.merging([d0: "top"]) { _, new in new }
-                } else if (pairp(rl) && rl.0 == "len") {
-                    return lm.merging([d0: rl]) { _, new in new }
-                } else {
-                    return lm
-                }
-            } else {
-                return lm
-            }
-        }())
-        let vrm1 = ({
-            if !(one != nil) {
-                return vrm
-            } else if (op == "h.const" && pairp(args) && xaAirVOpTag(args.0) == "imm-i") {
-                let k = xaAirVOpArg1(args.0)
-                if (numberp(k) && !f64p(k) && k >= -1152921504606846976 && k <= 1152921504606846975) {
-                    return vrm.merging([d0: (k, k)]) { _, new in new }
-                } else {
-                    return vrm
-                }
-            } else if (op == "l.fix.word" && pairp(args)) {
-                let ir = xaAirIpaLrI64Rng(args.0, rm, addkM)
-                if ir == "bot" {
-                    return vrm.merging([d0: "bot"]) { _, new in new }
-                } else if pairp(ir) {
-                    let lo = (ir.0 == nil ? nil : xaAirDpSarExact(ir.0, 3))
-                    let hi = (ir.1 == nil ? nil : xaAirDpSarExact(ir.1, 3))
-                    let lo1 = ((lo != nil && lo >= -1152921504606846976 && lo <= 1152921504606846975) ? lo : nil)
-                    let hi1 = ((hi != nil && hi >= -1152921504606846976 && hi <= 1152921504606846975) ? hi : nil)
-                    if (xaAirIpaLrRngOkP(lo1, hi1)) != nil {
-                        return vrm.merging([d0: (lo1, hi1)]) { _, new in new }
+                }())
+                let vrm1 = ({
+                    if (one != nil && cfn != nil) {
+                        let rr = rrngM[tgt]
+                        if (rr == nil || rr == "bot") {
+                            return vrm.merging([d0: "bot"]) { _, new in new }
+                        } else if pairp(rr) {
+                            return vrm.merging([d0: rr]) { _, new in new }
+                        } else {
+                            return vrm
+                        }
                     } else {
                         return vrm
                     }
-                } else {
-                    return vrm
-                }
-            } else if (op == "h.refine" && pairp(args)) {
-                let vr = xaAirIpaLrValRng(args.0, vrm)
-                if (vr == "bot" || pairp(vr)) {
-                    return vrm.merging([d0: vr]) { _, new in new }
-                } else {
-                    return vrm
-                }
-            } else if (op == "l.select" && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
-                let vr = xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1, args), vrm), xaAirIpaLrValRng(nth(2, args), vrm), nil)
-                if (vr == "bot" || pairp(vr)) {
-                    return vrm.merging([d0: vr]) { _, new in new }
-                } else {
-                    return vrm
-                }
-            } else if cfn != nil {
-                let rr = rrngM[tgt]
-                if (rr == nil || rr == "bot") {
-                    return vrm.merging([d0: "bot"]) { _, new in new }
-                } else if pairp(rr) {
-                    return vrm.merging([d0: rr]) { _, new in new }
-                } else {
-                    return vrm
-                }
-            } else {
-                return vrm
-            }
-        }())
-        let vbits1 = ({
-            if (one != nil &&
-                op == "l.val.bits" &&
-                pairp(args) &&
-                xaAirVOpTag(args.0) == "var" &&
-                (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(args.0), valtbl), "fix")) != nil) {
-                return vbitsM.merging([d0: xaAirVOpArg1(args.0)]) { _, new in new }
-            } else {
-                return vbitsM
-            }
-        }())
-        let addk1 = ({
-            if (one != nil && (op == "l.add" || op == "l.sub") && pairp(args) && pairp(args.1)) {
-                let a0 = nth(0, args)
-                let a1 = nth(1, args)
-                if (xaAirVOpTag(a0) == "var" &&
-                    xaAirVOpTag(a1) == "imm-i" &&
-                    numberp(xaAirVOpArg1(a1)) &&
-                    !f64p(xaAirVOpArg1(a1))) {
-                    let k = xaAirVOpArg1(a1)
-                    return addkM.merging([d0: (xaAirVOpArg1(a0), (op == "l.add" ? k : 0 - k))]) { _, new in new }
-                } else if (op == "l.add" &&
-                    xaAirVOpTag(a1) == "var" &&
-                    xaAirVOpTag(a0) == "imm-i" &&
-                    numberp(xaAirVOpArg1(a0)) &&
-                    !f64p(xaAirVOpArg1(a0))) {
-                    return addkM.merging([d0: (xaAirVOpArg1(a1), xaAirVOpArg1(a0))]) { _, new in new }
-                } else {
-                    return addkM
-                }
-            } else {
-                return addkM
-            }
-        }())
-        let rm1 = ({
-            if !(one != nil) {
-                return rm
-            } else if (op == "l.val.bits" && pairp(args)) {
-                let vr = xaAirIpaLrValRng(args.0, vrm1)
-                if vr == "bot" {
-                    return rm.merging([d0: "bot"]) { _, new in new }
-                } else if pairp(vr) {
-                    let lo = (vr.0 == nil ? nil : vr.0 * 8)
-                    let hi = (vr.1 == nil ? nil : vr.1 * 8)
-                    if (xaAirIpaLrRngOkP(lo, hi)) != nil {
-                        return rm.merging([d0: (lo, hi)]) { _, new in new }
+                }())
+                return xaAirIpaLrInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    valtbl,
+                    cands,
+                    lpres,
+                    rlenM,
+                    rrngM,
+                    lm1,
+                    rm,
+                    vrm1,
+                    vbitsM,
+                    addkM,
+                    cmpM,
+                    nth(0, mr),
+                    nth(1, mr),
+                    widenP,
+                    nth(2, mr)
+                )
+            } else if c0 == 104 {
+                let lm1 = ({
+                    if (c2 == 114 && op == "h.refine" && pairp(args)) {
+                        let lv = xaAirIpaLrValLen(args.0, lm)
+                        if (lv == "top" || (pairp(lv) && lv.0 == "len")) {
+                            return lm.merging([d0: lv]) { _, new in new }
+                        } else {
+                            return lm
+                        }
+                    } else {
+                        return lm
+                    }
+                }())
+                let vrm1 = ({
+                    if (c2 == 99 && op == "h.const" && pairp(args) && xaAirVOpTag(args.0) == "imm-i") {
+                        let k = xaAirVOpArg1(args.0)
+                        if (numberp(k) && !f64p(k) && k >= -1152921504606846976 && k <= 1152921504606846975) {
+                            return vrm.merging([d0: (k, k)]) { _, new in new }
+                        } else {
+                            return vrm
+                        }
+                    } else if (c2 == 114 && op == "h.refine" && pairp(args)) {
+                        let vr = xaAirIpaLrValRng(args.0, vrm)
+                        if (vr == "bot" || pairp(vr)) {
+                            return vrm.merging([d0: vr]) { _, new in new }
+                        } else {
+                            return vrm
+                        }
+                    } else {
+                        return vrm
+                    }
+                }())
+                return xaAirIpaLrInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    valtbl,
+                    cands,
+                    lpres,
+                    rlenM,
+                    rrngM,
+                    lm1,
+                    rm,
+                    vrm1,
+                    vbitsM,
+                    addkM,
+                    cmpM,
+                    nplen,
+                    nprng,
+                    widenP,
+                    chg
+                )
+            } else if c0 == 108 {
+                let vrm1 = ({
+                    if (c2 == 102 && op == "l.fix.word" && pairp(args)) {
+                        let ir = xaAirIpaLrI64Rng(args.0, rm, addkM)
+                        if ir == "bot" {
+                            return vrm.merging([d0: "bot"]) { _, new in new }
+                        } else if pairp(ir) {
+                            let lo = (ir.0 == nil ? nil : xaAirDpSarExact(ir.0, 3))
+                            let hi = (ir.1 == nil ? nil : xaAirDpSarExact(ir.1, 3))
+                            let lo1 = ((lo != nil && lo >= -1152921504606846976 && lo <= 1152921504606846975) ? lo : nil)
+                            let hi1 = ((hi != nil && hi >= -1152921504606846976 && hi <= 1152921504606846975) ? hi : nil)
+                            if (xaAirIpaLrRngOkP(lo1, hi1)) != nil {
+                                return vrm.merging([d0: (lo1, hi1)]) { _, new in new }
+                            } else {
+                                return vrm
+                            }
+                        } else {
+                            return vrm
+                        }
+                    } else if (c2 == 115 && op == "l.select" && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
+                        let vr = xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1, args), vrm), xaAirIpaLrValRng(nth(2, args), vrm), nil)
+                        if (vr == "bot" || pairp(vr)) {
+                            return vrm.merging([d0: vr]) { _, new in new }
+                        } else {
+                            return vrm
+                        }
+                    } else {
+                        return vrm
+                    }
+                }())
+                let vbits1 = ({
+                    if (c2 == 118 &&
+                        op == "l.val.bits" &&
+                        pairp(args) &&
+                        xaAirVOpTag(args.0) == "var" &&
+                        (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(args.0), valtbl), "fix")) != nil) {
+                        return vbitsM.merging([d0: xaAirVOpArg1(args.0)]) { _, new in new }
+                    } else {
+                        return vbitsM
+                    }
+                }())
+                let addk1 = ({
+                    if ((c2 == 97 || c2 == 115) && (op == "l.add" || op == "l.sub") && pairp(args) && pairp(args.1)) {
+                        let a0 = nth(0, args)
+                        let a1 = nth(1, args)
+                        if (xaAirVOpTag(a0) == "var" &&
+                            xaAirVOpTag(a1) == "imm-i" &&
+                            numberp(xaAirVOpArg1(a1)) &&
+                            !f64p(xaAirVOpArg1(a1))) {
+                            let k = xaAirVOpArg1(a1)
+                            return addkM.merging([d0: (xaAirVOpArg1(a0), (op == "l.add" ? k : 0 - k))]) { _, new in new }
+                        } else if (op == "l.add" &&
+                            xaAirVOpTag(a1) == "var" &&
+                            xaAirVOpTag(a0) == "imm-i" &&
+                            numberp(xaAirVOpArg1(a0)) &&
+                            !f64p(xaAirVOpArg1(a0))) {
+                            return addkM.merging([d0: (xaAirVOpArg1(a1), xaAirVOpArg1(a0))]) { _, new in new }
+                        } else {
+                            return addkM
+                        }
+                    } else {
+                        return addkM
+                    }
+                }())
+                let rm1 = ({
+                    if (c2 == 118 && op == "l.val.bits" && pairp(args)) {
+                        let vr = xaAirIpaLrValRng(args.0, vrm1)
+                        if vr == "bot" {
+                            return rm.merging([d0: "bot"]) { _, new in new }
+                        } else if pairp(vr) {
+                            let lo = (vr.0 == nil ? nil : vr.0 * 8)
+                            let hi = (vr.1 == nil ? nil : vr.1 * 8)
+                            if (xaAirIpaLrRngOkP(lo, hi)) != nil {
+                                return rm.merging([d0: (lo, hi)]) { _, new in new }
+                            } else {
+                                return rm
+                            }
+                        } else {
+                            return rm
+                        }
+                    } else if (c2 == 108 || c2 == 99 || c2 == 112 || c2 == 115 || c2 == 122 || c2 == 97) {
+                        return xaAirIpaLrI64Op(d0, op, args, valtbl, lm, rm, addkM)
                     } else {
                         return rm
                     }
-                } else {
-                    return rm
-                }
+                }())
+                let cmp1 = ({
+                    if (olen == 4 &&
+                        (c2 == 108 || c2 == 103 || c2 == 101 || c2 == 110) &&
+                        pairp(args) &&
+                        pairp(args.1) &&
+                        (op == "l.lt" || op == "l.le" || op == "l.gt" || op == "l.ge" || op == "l.eq" || op == "l.ne")) {
+                        return cmpM.merging([d0: [op, nth(0, args), nth(1, args)]]) { _, new in new }
+                    } else {
+                        return cmpM
+                    }
+                }())
+                return xaAirIpaLrInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    valtbl,
+                    cands,
+                    lpres,
+                    rlenM,
+                    rrngM,
+                    lm,
+                    rm1,
+                    vrm1,
+                    vbits1,
+                    addk1,
+                    cmp1,
+                    nplen,
+                    nprng,
+                    widenP,
+                    chg
+                )
             } else {
-                return xaAirIpaLrI64Op(d0, op, args, valtbl, lm1, rm, addkM)
+                return xaAirIpaLrInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    valtbl,
+                    cands,
+                    lpres,
+                    rlenM,
+                    rrngM,
+                    lm,
+                    rm,
+                    vrm,
+                    vbitsM,
+                    addkM,
+                    cmpM,
+                    nplen,
+                    nprng,
+                    widenP,
+                    chg
+                )
             }
-        }())
-        let cmp1 = ({
-            if (one != nil &&
-                pairp(args) &&
-                pairp(args.1) &&
-                (op == "l.lt" || op == "l.le" || op == "l.gt" || op == "l.ge" || op == "l.eq" || op == "l.ne")) {
-                return cmpM.merging([d0: [op, nth(0, args), nth(1, args)]]) { _, new in new }
-            } else {
-                return cmpM
-            }
-        }())
-        return xaAirIpaLrInsts(
-            insts,
-            i + 1,
-            n,
-            valtbl,
-            cands,
-            lpres,
-            rlenM,
-            rrngM,
-            lm1,
-            rm1,
-            vrm1,
-            vbits1,
-            addk1,
-            cmp1,
-            nth(0, mr),
-            nth(1, mr),
-            widenP,
-            nth(2, mr)
-        )
+        }
     }
 }
 

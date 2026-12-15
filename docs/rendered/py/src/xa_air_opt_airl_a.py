@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2468,13 +2468,22 @@ def xa_air_dbp_inst_tgts_blks(blks, b: int, nb: int, m):
         m1 = xa_air_dbp_inst_tgts_is(insts, 0, al_len(insts), m)
         return xa_air_dbp_inst_tgts_blks(blks, al_wrap((b + 1)), nb, m1)
 
-# Scan instructions `i..n-1` for instruction-level `blk-ref` targets.
+# Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 # local
 def xa_air_dbp_inst_tgts_is(insts, i: int, n: int, m):
     if (i >= n):
         return m
     else:
-        return xa_air_dbp_inst_tgts_is(insts, al_wrap((i + 1)), n, xa_air_dbp_inst_tgts_ops(xa_air_inst_args(al_vec_ref(insts, i)), m))
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        return xa_air_dbp_inst_tgts_is(insts, al_wrap((i + 1)), n, (
+            xa_air_dbp_inst_tgts_ops(xa_air_inst_args(ins), m)
+            if ((al_len(op) > 1) and
+                al_num_eq(al_at(op, 0), 104) and
+                (al_equal(op, "h.case") or al_equal(op, "h.catch.enter")))
+            else m
+        ))
 
 # Mark every string/symbol name referenced inside relational `facts` (e.g. `len-of`, `len-lin`) as used.
 def xa_air_dbp_mark_facts(stk, used_m):
@@ -2621,11 +2630,21 @@ def xa_air_dbp_rw_ops(ops, drop_m, acc, chg):
         else:
             return xa_air_dbp_rw_ops(tail(ops), drop_m, cons(op, acc), chg)
 
+# True when any non-entry block in `blks[b..nb)` has at least one block parameter.
+# local
+def xa_air_dbp_has_bp_p(blks, b: int, nb: int) -> bool:
+    if (b >= nb):
+        return None
+    elif pairp(xa_air_blk_params(al_vec_ref(blks, b))):
+        return True
+    else:
+        return xa_air_dbp_has_bp_p(blks, al_wrap((b + 1)), nb)
+
 # Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers.
 def xa_air_opt_drop_dead_bp_fn(fn):
     blks = xa_air_fn_blocks(fn)
     nb = al_len(blks)
-    if (nb <= 1):
+    if ((nb <= 1) or (not al_truthy(xa_air_dbp_has_bp_p(blks, 1, nb)))):
         return fn
     else:
         blkidx = xa_air_fn_blkidx(fn)

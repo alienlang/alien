@@ -2733,19 +2733,17 @@ xa_air_v_has_tag_p(Items, Key) ->
         true -> nil;
         false ->
             It = al_car(Items),
-            case al_truthy(case (is_list(It) andalso It =/= []) of
-                true ->
-                    case (al_str(al_car(It)) =:= Key) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (al_truthy(string_eq_at(Key, 0, "(")) orelse al_truthy(string_eq_at(Key, 0, "'"))) of
-                                true ->
-                                    (al_str(It) =:= Key);
-                                false -> nil
-                            end
-                    end;
-                false -> (al_str(It) =:= Key)
-            end) of
+            H = case (is_list(It) andalso It =/= []) of
+                true -> al_car(It);
+                false -> It
+            end,
+            case ((case is_list(H) of
+                    true -> H;
+                    false -> al_str(H)
+                end =:= Key) orelse
+                ((is_list(It) andalso It =/= []) andalso
+                    (al_truthy(string_eq_at(Key, 0, "(")) orelse al_truthy(string_eq_at(Key, 0, "'"))) andalso
+                    (al_str(It) =:= Key))) of
                 true -> true;
                 false -> xa_air_v_has_tag_p(al_cdr(Items), Key)
             end
@@ -2762,7 +2760,15 @@ xa_air_v_get_tag_val(Items, Key) ->
                 true -> al_cdr(It);
                 false -> nil
             end,
-            case ((is_list(Tail) andalso Tail =/= []) andalso (al_str(al_car(It)) =:= Key)) of
+            H = case (is_list(Tail) andalso Tail =/= []) of
+                true -> al_car(It);
+                false -> nil
+            end,
+            case ((is_list(Tail) andalso Tail =/= []) andalso
+                (case is_list(H) of
+                    true -> H;
+                    false -> al_str(H)
+                end =:= Key)) of
                 true -> al_cons(true, al_car(Tail));
                 false -> xa_air_v_get_tag_val(al_cdr(Items), Key)
             end
