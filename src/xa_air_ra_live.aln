@@ -2944,7 +2944,7 @@
                      (vcm (if (and (fx= code 1) (has (vec-ref cx 13) (xa-air-ra-iv-class v)))
                             (fxor (xa-air-ra-lx-clob-mask v cx) (vec-ref (vec-ref cx 7) 0))
                             (xa-air-ra-lx-clob-mask v cx)))
-                     (r (xa-air-ra-lx-reloc-pick vc fi v vrs vcm active pm (fxor used (vec-ref cx 10)) t)))
+                     (r (xa-air-ra-lx-reloc-pick vc fi (vec-ref v 2) vrs vcm active pm (fxor used (vec-ref cx 10)) t -1)))
                 (if (fx>= r 0) (list fi ent r) nil)))))))))
 
 ;; Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.

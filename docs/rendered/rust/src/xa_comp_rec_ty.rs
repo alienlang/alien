@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4600,72 +4600,47 @@ pub fn xa_air_r1_prop_bparams(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, sw_m
     }
 }
 
-/// Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
+/// Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`).
 // local
-fn xa_air_r1_ucnt_bargs(as_: Val, ucnt: Val, bm: Val) -> Val {
-    if as_.is_none() {
-        cons(ucnt, bm)
-    } else {
-        let a = head(as_);
-        if al_eq(xa_air_v_op_tag(a), sym("var")) {
-            let v = xa_air_v_op_arg1(a);
-            let c = ucnt.get(v);
-            xa_air_r1_ucnt_bargs(tail(as_), map_put(ucnt, v, (if c.is_none() { 1 } else { 2 })), map_put(bm, v, true))
-        } else {
-            xa_air_r1_ucnt_bargs(tail(as_), ucnt, bm)
-        }
-    }
-}
-
-// local
-fn xa_air_r1_ucnt_ops(as_: Val, ucnt: Val, bm: Val) -> Val {
-    if as_.is_none() {
-        cons(ucnt, bm)
-    } else {
-        let a = head(as_);
+// !unique: ucnt: !map, bm: !map, buse_m: !map
+fn xa_air_r1_ucnt_u(blocks: Vec<Val>, b: i64, nb: i64, cur_b: i64, insts: Val, i: i64, ni: i64, tm: Val, wl: Val, ucnt: HashMap<Val, Val>, bm: HashMap<Val, Val>, buse_m: HashMap<Val, Val>) -> Val {
+    if pairp(wl) {
+        let a = head(wl);
+        let rem = tail(wl);
         let tg = xa_air_v_op_tag(a);
         if al_eq(tg, sym("var")) {
             let v = xa_air_v_op_arg1(a);
             let c = ucnt.get(v);
-            xa_air_r1_ucnt_ops(tail(as_), map_put(ucnt, v, (if c.is_none() { 1 } else { 2 })), map_put(bm, v, true))
+            xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, rem, map_put(ucnt, v, (if c.is_none() { 1 } else { 2 })), map_put(bm, v, true), buse_m)
         } else if al_eq(tg, sym("blk-ref")) {
-            let r = xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(a), ucnt, bm);
-            xa_air_r1_ucnt_ops(tail(as_), head(r), tail(r))
+            let ba = xa_air_v_op_arg2(a);
+            xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, (if rem.is_none() { ba } else { xa_rev_prepend(ba, rem) }), ucnt, bm, buse_m)
         } else if al_eq(tg, sym("sw-arm")) {
             let br = xa_air_v_op_arg2(a);
-            let r = if al_eq(xa_air_v_op_tag(br), sym("blk-ref")) {
-                xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(br), ucnt, bm)
-            } else {
-                cons(ucnt, bm)
-            };
-            xa_air_r1_ucnt_ops(tail(as_), head(r), tail(r))
+            let ba = (if al_eq(xa_air_v_op_tag(br), sym("blk-ref")) { xa_air_v_op_arg2(br) } else { None });
+            xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, (if ba.is_none() { rem } else { (if rem.is_none() { ba } else { xa_rev_prepend(ba, rem) }) }), ucnt, bm, buse_m)
         } else {
-            xa_air_r1_ucnt_ops(tail(as_), ucnt, bm)
+            xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, rem, ucnt, bm, buse_m)
+        }
+    } else if (i < ni) {
+        xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, al_wrap((i + 1)), ni, tm, xa_air_inst_args(al_vec_ref(insts, i)), ucnt, bm, buse_m)
+    } else if (!tm.is_none()) {
+        xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, None, xa_air_term_args(tm), ucnt, bm, buse_m)
+    } else {
+        let bm_out: HashMap<Val, Val> = (if (cur_b >= 0) { map_put(buse_m, cur_b, bm) } else { buse_m }); // !unique
+        if (b >= nb) {
+            cons(ucnt, bm_out)
+        } else {
+            let blk = al_vec_ref(blocks, b);
+            let nis = xa_air_blk_insts(blk);
+            xa_air_r1_ucnt_u(blocks, al_wrap((b + 1)), nb, b, nis, 0, nis.len(), xa_air_blk_term(blk), None, ucnt, HashMap::new(), bm_out)
         }
     }
 }
 
-// local
-fn xa_air_r1_ucnt_insts(insts: Vec<Val>, i: i64, n: i64, ucnt: Val, bm: Val) -> Val {
-    if (i >= n) {
-        cons(ucnt, bm)
-    } else {
-        let r = xa_air_r1_ucnt_ops(xa_air_inst_args(al_vec_ref(insts, i)), ucnt, bm);
-        xa_air_r1_ucnt_insts(insts, al_wrap((i + 1)), n, head(r), tail(r))
-    }
-}
-
-pub fn xa_air_r1_ucnt_blks(blocks: Vec<Val>, b: i64, nb: i64, ucnt: Val, buse_m: Val) -> Val {
-    if (b >= nb) {
-        cons(ucnt, buse_m)
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let insts = xa_air_blk_insts(blk);
-        let tm = xa_air_blk_term(blk);
-        let r0 = xa_air_r1_ucnt_insts(insts, 0, insts.len(), ucnt, HashMap::new());
-        let r1 = (if tm.is_none() { r0 } else { xa_air_r1_ucnt_ops(xa_air_term_args(tm), head(r0), tail(r0)) });
-        xa_air_r1_ucnt_blks(blocks, al_wrap((b + 1)), nb, head(r1), map_put(buse_m, b, tail(r1)))
-    }
+// !unique: ucnt: !map, buse_m: !map
+pub fn xa_air_r1_ucnt_blks(blocks: Vec<Val>, b: i64, nb: i64, ucnt: HashMap<Val, Val>, buse_m: HashMap<Val, Val>) -> Val {
+    xa_air_r1_ucnt_u(blocks, b, nb, -1, None, 0, 0, None, None, ucnt, HashMap::new(), buse_m)
 }
 
 /// Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).

@@ -5919,7 +5919,18 @@ func xaAirRaLxRelocFixed(fi int64, rs any, s int64, cx any, active any, pm any, 
 				vc := alVecRef(alVecRef(cx, 6), code)
 				vrs := alHead(alTail(ent))
 				vcm := func() any { if ((code == 1) && alHas(alVecRef(cx, 13), xaAirRaIvClass(v))) { return (xaAirRaLxClobMask(v, cx) | alVecRef(alVecRef(cx, 7), 0)) }; return xaAirRaLxClobMask(v, cx) }()
-				r := xaAirRaLxRelocPick(vc, fi, v, vrs, vcm, active, pm, (used | alVecRef(cx, 10)), true)
+				r := xaAirRaLxRelocPick(
+					vc,
+					fi,
+					alVecRef(v, 2),
+					vrs,
+					vcm,
+					active,
+					pm,
+					(used | alVecRef(cx, 10)),
+					true,
+					-1,
+				)
 				if (r >= 0) {
 					return []any{fi, ent, r}
 				} else {

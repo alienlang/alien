@@ -5520,7 +5520,9 @@ func xaAirOptDpKeepPtrInv2(ptrM any) any {
 
 // Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 func xaAirOptDpTrackRel(d0 any, dty any, op any, args any, valtbl any, ptrM any) any {
-	if (alEqual(dty, "val") &&
+	pmNonempty := (alLen(ptrM) > 0)
+	if (alTruthy(pmNonempty) &&
+		alEqual(dty, "val") &&
 		alEqual(op, "l.fix.word") &&
 		pairp(args) &&
 		alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
@@ -5539,10 +5541,11 @@ func xaAirOptDpTrackRel(d0 any, dty any, op any, args any, valtbl any, ptrM any)
 		alEq(xaAirVOpTag(alHead(alTail(args))), alSym("var")) &&
 		alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i"))) {
 		v := xaAirVOpArg1(alHead(alTail(args)))
-		rv := xaAirOptDpRefGet(v, ptrM)
+		rv := func() any { if alTruthy(pmNonempty) { return xaAirOptDpRefGet(v, ptrM) }; return v }()
 		off := xaAirVOpArg1(nth(2, args))
 		if (alTruthy(xaAirOptLicmVecLenArgsP(args, valtbl)) ||
-			(alEqual(off, 3) &&
+			(alTruthy(pmNonempty) &&
+				alEqual(off, 3) &&
 				(alHas(ptrM, alCat("s104:", v)) ||
 					alHas(ptrM, alCat("s104:", rv)) ||
 					alHas(ptrM, alCat("pv:", v)) ||
@@ -5552,14 +5555,18 @@ func xaAirOptDpTrackRel(d0 any, dty any, op any, args any, valtbl any, ptrM any)
 		} else {
 			return ptrM
 		}
-	} else if (alEqual(op, "l.val.bits") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+	} else if (alTruthy(pmNonempty) &&
+		alEqual(op, "l.val.bits") &&
+		pairp(args) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
 		h := alGet(ptrM, alCat("lbv:", xaAirVOpArg1(alHead(args))))
 		if (h == nil) {
 			return ptrM
 		} else {
 			return alPut(ptrM, alCat("lb8:", d0), h)
 		}
-	} else if (alEqual(op, "l.shl") &&
+	} else if (alTruthy(pmNonempty) &&
+		alEqual(op, "l.shl") &&
 		pairp(args) &&
 		pairp(alTail(args)) &&
 		alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
@@ -5570,7 +5577,8 @@ func xaAirOptDpTrackRel(d0 any, dty any, op any, args any, valtbl any, ptrM any)
 		} else {
 			return alPut(alPut(ptrM, alCat("ls3:", d0), rv), alCat("lb8:", d0), alCons(rv, 0))
 		}
-	} else if (alEqual(op, "l.sar") &&
+	} else if (alTruthy(pmNonempty) &&
+		alEqual(op, "l.sar") &&
 		pairp(args) &&
 		pairp(alTail(args)) &&
 		alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
@@ -5604,9 +5612,9 @@ func xaAirOptDpTrackRel(d0 any, dty any, op any, args any, valtbl any, ptrM any)
 			bn := alHead(v0)
 			d := func() any { if alTruthy(subP) { return (0 - alTail(v0)) }; return alTail(v0) }()
 			p1 := func() any { if ((d >= 1) && (d <= 64)) { return alPut(ptrM, alCat("ak:", d0), alCons(bn, d)) }; return ptrM }()
-			lv := alGet(ptrM, alCat("lv:", bn))
-			ls3 := alGet(ptrM, alCat("ls3:", bn))
-			ub := alGet(ptrM, alCat("ubv:", bn))
+			lv := func() any { if alTruthy(pmNonempty) { return alGet(ptrM, alCat("lv:", bn)) }; return nil }()
+			ls3 := func() any { if alTruthy(pmNonempty) { return alGet(ptrM, alCat("ls3:", bn)) }; return nil }()
+			ub := func() any { if alTruthy(pmNonempty) { return alGet(ptrM, alCat("ubv:", bn)) }; return nil }()
 			p2 := func() any { if ((!(lv == nil)) && (d >= -64) && (d <= 0)) { return alPut(p1, alCat("lb:", d0), alCons(lv, (0 - d))) }; return p1 }()
 			p3 := func() any { if ((!(ls3 == nil)) && (d >= -512) && (d <= 0) && (alMod(d, 8) == 0)) { return alPut(p2, alCat("lb8:", d0), alCons(ls3, alDiv((0 - d), 8))) }; return p2 }()
 			if ((!(ub == nil)) && (d >= 1) && (d < alTail(ub))) {

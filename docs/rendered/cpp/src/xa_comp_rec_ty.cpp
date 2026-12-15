@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6364,82 +6364,146 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
+/// Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`).
 // local
-[[nodiscard]] AlVal xa_air_r1_ucnt_bargs(auto as, auto ucnt, auto bm) {
-  if (al_is_null(as)) {
-    return al_cons(ucnt, bm);
-  } else {
-    const auto a = al_head(as);
-    if (al_eq(xa_air_v_op_tag(a), al_sym("var"))) {
-      const auto v = xa_air_v_op_arg1(a);
-      const auto c = al_get(ucnt, v);
-      return xa_air_r1_ucnt_bargs(
-        al_tail(as),
-        al_put(ucnt, v, (al_is_null(c) ? int64_t{1} : int64_t{2})),
-        al_put(bm, v, true)
-      );
-    } else {
-      return xa_air_r1_ucnt_bargs(al_tail(as), ucnt, bm);
-    }
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_r1_ucnt_ops(auto as, auto ucnt, auto bm) {
-  if (al_is_null(as)) {
-    return al_cons(ucnt, bm);
-  } else {
-    const auto a = al_head(as);
+// !unique: ucnt: !map, bm: !map, buse_m: !map
+[[nodiscard]] AlVal xa_air_r1_ucnt_u(std::vector<AlVal> blocks, int64_t b, int64_t nb, int64_t cur_b, auto insts, int64_t i, int64_t ni, auto tm, auto wl, AlMap ucnt, AlMap bm, AlMap buse_m) {
+  if (al_is_pair(wl)) {
+    const auto a = al_head(wl);
+    const auto rem = al_tail(wl);
     const auto tg = xa_air_v_op_tag(a);
     if (al_eq(tg, al_sym("var"))) {
       const auto v = xa_air_v_op_arg1(a);
       const auto c = al_get(ucnt, v);
-      return xa_air_r1_ucnt_ops(
-        al_tail(as),
+      return xa_air_r1_ucnt_u(
+        blocks,
+        b,
+        nb,
+        cur_b,
+        insts,
+        i,
+        ni,
+        tm,
+        rem,
         al_put(ucnt, v, (al_is_null(c) ? int64_t{1} : int64_t{2})),
-        al_put(bm, v, true)
+        al_put(bm, v, true),
+        buse_m
       );
     } else if (al_eq(tg, al_sym("blk-ref"))) {
-      const auto r = xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(a), ucnt, bm);
-      return xa_air_r1_ucnt_ops(al_tail(as), al_head(r), al_tail(r));
+      const auto ba = xa_air_v_op_arg2(a);
+      return xa_air_r1_ucnt_u(
+        blocks,
+        b,
+        nb,
+        cur_b,
+        insts,
+        i,
+        ni,
+        tm,
+        al_if(al_is_null(rem), [&]() { return ba; }, [&]() { return xa_rev_prepend(ba, rem); }),
+        ucnt,
+        bm,
+        buse_m
+      );
     } else if (al_eq(tg, al_sym("sw-arm"))) {
       const auto br = xa_air_v_op_arg2(a);
-      const auto r = al_if(al_eq(xa_air_v_op_tag(br), al_sym("blk-ref")), [&]() { return xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(br), ucnt, bm); }, [&]() { return al_cons(ucnt, bm); });
-      return xa_air_r1_ucnt_ops(al_tail(as), al_head(r), al_tail(r));
+      const auto ba = al_if(al_eq(xa_air_v_op_tag(br), al_sym("blk-ref")), [&]() { return xa_air_v_op_arg2(br); }, [&]() { return nullptr; });
+      return xa_air_r1_ucnt_u(
+        blocks,
+        b,
+        nb,
+        cur_b,
+        insts,
+        i,
+        ni,
+        tm,
+        [&]() -> AlVal {
+          if (al_is_null(ba)) {
+            return rem;
+          } else if (al_is_null(rem)) {
+            return ba;
+          } else {
+            return xa_rev_prepend(ba, rem);
+          }
+        }(),
+        ucnt,
+        bm,
+        buse_m
+      );
     } else {
-      return xa_air_r1_ucnt_ops(al_tail(as), ucnt, bm);
+      return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, rem, ucnt, bm, buse_m);
+    }
+  } else if (i < ni) {
+    return xa_air_r1_ucnt_u(
+      blocks,
+      b,
+      nb,
+      cur_b,
+      insts,
+      al_fx_add(i, int64_t{1}),
+      ni,
+      tm,
+      xa_air_inst_args(al_vec_ref(insts, i)),
+      ucnt,
+      bm,
+      buse_m
+    );
+  } else if (!al_is_null(tm)) {
+    return xa_air_r1_ucnt_u(
+      blocks,
+      b,
+      nb,
+      cur_b,
+      insts,
+      i,
+      ni,
+      nullptr,
+      xa_air_term_args(tm),
+      ucnt,
+      bm,
+      buse_m
+    );
+  } else {
+    const AlMap bm_out = al_if((cur_b >= int64_t{0}), [&]() { return al_put(buse_m, cur_b, bm); }, [&]() { return buse_m; }); // !unique
+    if (b >= nb) {
+      return al_cons(ucnt, bm_out);
+    } else {
+      const auto blk = al_vec_ref(blocks, b);
+      const auto nis = xa_air_blk_insts(blk);
+      return xa_air_r1_ucnt_u(
+        blocks,
+        al_fx_add(b, int64_t{1}),
+        nb,
+        b,
+        nis,
+        int64_t{0},
+        al_len(nis),
+        xa_air_blk_term(blk),
+        nullptr,
+        ucnt,
+        {},
+        bm_out
+      );
     }
   }
 }
 
-// local
-[[nodiscard]] AlVal xa_air_r1_ucnt_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto ucnt, auto bm) {
-  if (i >= n) {
-    return al_cons(ucnt, bm);
-  } else {
-    const auto r = xa_air_r1_ucnt_ops(xa_air_inst_args(al_vec_ref(insts, i)), ucnt, bm);
-    return xa_air_r1_ucnt_insts(insts, al_fx_add(i, int64_t{1}), n, al_head(r), al_tail(r));
-  }
-}
-
-[[nodiscard]] AlVal xa_air_r1_ucnt_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto ucnt, auto buse_m) {
-  if (b >= nb) {
-    return al_cons(ucnt, buse_m);
-  } else {
-    const auto blk = al_vec_ref(blocks, b);
-    const auto insts = xa_air_blk_insts(blk);
-    const auto tm = xa_air_blk_term(blk);
-    const auto r0 = xa_air_r1_ucnt_insts(insts, int64_t{0}, al_len(insts), ucnt, AlMap{});
-    const auto r1 = al_if(al_is_null(tm), [&]() { return r0; }, [&]() { return xa_air_r1_ucnt_ops(xa_air_term_args(tm), al_head(r0), al_tail(r0)); });
-    return xa_air_r1_ucnt_blks(
-      blocks,
-      al_fx_add(b, int64_t{1}),
-      nb,
-      al_head(r1),
-      al_put(buse_m, b, al_tail(r1))
-    );
-  }
+// !unique: ucnt: !map, buse_m: !map
+[[nodiscard]] AlVal xa_air_r1_ucnt_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, AlMap ucnt, AlMap buse_m) {
+  return xa_air_r1_ucnt_u(
+    blocks,
+    b,
+    nb,
+    int64_t{-1},
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    nullptr,
+    ucnt,
+    {},
+    buse_m
+  );
 }
 
 /// Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).
@@ -7676,7 +7740,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
-  const auto ur = xa_air_r1_ucnt_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{});
+  const auto ur = xa_air_r1_ucnt_blks(blocks, int64_t{0}, nb, {}, {});
   const auto ctx = std::vector<AlVal>{
     al_nth(int64_t{0}, sc),
     sw2b,

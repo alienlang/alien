@@ -3277,14 +3277,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return nullptr;
       }
     }();
-    const auto ptr_m0 = xa_air_opt_dp_bind_ref_inst(d0, op, args, ref_src, ptr_m0a, valtbl);
+    const auto ptr_m0 = al_if(al_is_null(ref_src), [&]() { return ptr_m0a; }, [&]() { return xa_air_opt_dp_bind_ref_inst(d0, op, args, ref_src, ptr_m0a, valtbl); });
     const auto add_m0 = al_if(((!al_truthy(has_add)) || al_truthy(keep_add)), [&]() { return add_m; }, [&]() { return xa_air_opt_dp_keep_vl(add_m); });
-    const auto srng1 = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng); }, [&]() { return srng; });
-    const auto dp_ex = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1); }, [&]() { return nullptr; });
+    const auto is_i64 = al_and(one, [&]() -> AlVal { return al_equal(dty, "i64"); });
+    const auto srng1 = al_if(al_truthy(is_i64), [&]() { return xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng); }, [&]() { return srng; });
+    const auto dp_ex = al_if(al_truthy(is_i64), [&]() { return xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1); }, [&]() { return nullptr; });
     const auto ptr_m1a = al_if(al_is_null(dp_ex), [&]() { return ptr_m0; }, [&]() { return al_head(dp_ex); });
-    const auto ptr_m1 = al_if(al_truthy(one), [&]() { return xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m1a); }, [&]() { return ptr_m1a; });
+    const auto ptr_m1 = [&]() -> AlVal {
+      if (al_truthy(is_i64) ||
+        (al_truthy(one) && al_equal(dty, "val") && al_equal(op, "l.fix.word"))) {
+        return xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m1a);
+      } else {
+        return ptr_m1a;
+      }
+    }();
     const auto srng2 = al_if(al_is_null(dp_ex), [&]() { return srng1; }, [&]() { return al_tail(dp_ex); });
-    const auto fsub = xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m1, add_m0);
+    const auto fsub = al_if((al_truthy(is_i64) && al_is_null(facts) && al_is_null(attrs)), [&]() { return xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m1, add_m0); }, [&]() { return nullptr; });
     const auto keep_acc = [&]() -> AlVal {
       if (al_truthy(chg)) {
         return al_cons(ins, acc);

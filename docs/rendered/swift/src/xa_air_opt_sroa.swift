@@ -4795,7 +4795,12 @@ func xaAirOptDpKeepPtrInv2(_ ptrM: Any?) -> Any? {
 
 /// Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 func xaAirOptDpTrackRel(_ d0: Any?, _ dty: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _ ptrM: Any?) -> Any? {
-    if (dty == "val" && op == "l.fix.word" && pairp(args) && xaAirVOpTag(args.0) == "var") {
+    let pmNonempty = Int64(ptrM.count) > 0
+    if (pmNonempty != nil &&
+        dty == "val" &&
+        op == "l.fix.word" &&
+        pairp(args) &&
+        xaAirVOpTag(args.0) == "var") {
         let h = ptrM["lb8:" + xaAirVOpArg1(args.0)]
         if h == nil {
             return ptrM
@@ -4811,10 +4816,11 @@ func xaAirOptDpTrackRel(_ d0: Any?, _ dty: Any?, _ op: Any?, _ args: Any?, _ val
         xaAirVOpTag(cadr(args)) == "var" &&
         xaAirVOpTag(nth(2, args)) == "imm-i") {
         let v = xaAirVOpArg1(cadr(args))
-        let rv = xaAirOptDpRefGet(v, ptrM)
+        let rv = (pmNonempty != nil ? xaAirOptDpRefGet(v, ptrM) : v)
         let off = xaAirVOpArg1(nth(2, args))
         if ((xaAirOptLicmVecLenArgsP(args, valtbl)) != nil ||
-            (off == 3 &&
+            (pmNonempty != nil &&
+                off == 3 &&
                 ((ptrM.index(forKey: "s104:" + v) != nil) ||
                     (ptrM.index(forKey: "s104:" + rv) != nil) ||
                     (ptrM.index(forKey: "pv:" + v) != nil) ||
@@ -4824,14 +4830,15 @@ func xaAirOptDpTrackRel(_ d0: Any?, _ dty: Any?, _ op: Any?, _ args: Any?, _ val
         } else {
             return ptrM
         }
-    } else if (op == "l.val.bits" && pairp(args) && xaAirVOpTag(args.0) == "var") {
+    } else if (pmNonempty != nil && op == "l.val.bits" && pairp(args) && xaAirVOpTag(args.0) == "var") {
         let h = ptrM["lbv:" + xaAirVOpArg1(args.0)]
         if h == nil {
             return ptrM
         } else {
             return ptrM.merging(["lb8:" + d0: h]) { _, new in new }
         }
-    } else if (op == "l.shl" &&
+    } else if (pmNonempty != nil &&
+        op == "l.shl" &&
         pairp(args) &&
         pairp(args.1) &&
         xaAirVOpTag(args.0) == "var" &&
@@ -4842,7 +4849,8 @@ func xaAirOptDpTrackRel(_ d0: Any?, _ dty: Any?, _ op: Any?, _ args: Any?, _ val
         } else {
             return (ptrM.merging(["ls3:" + d0: rv]) { _, new in new }).merging(["lb8:" + d0: (rv, 0)]) { _, new in new }
         }
-    } else if (op == "l.sar" &&
+    } else if (pmNonempty != nil &&
+        op == "l.sar" &&
         pairp(args) &&
         pairp(args.1) &&
         xaAirVOpTag(args.0) == "var" &&
@@ -4872,9 +4880,9 @@ func xaAirOptDpTrackRel(_ d0: Any?, _ dty: Any?, _ op: Any?, _ args: Any?, _ val
             let bn = v0.0
             let d = (subP != nil ? 0 - v0.1 : v0.1)
             let p1 = ((d >= 1 && d <= 64) ? ptrM.merging(["ak:" + d0: (bn, d)]) { _, new in new } : ptrM)
-            let lv = ptrM["lv:" + bn]
-            let ls3 = ptrM["ls3:" + bn]
-            let ub = ptrM["ubv:" + bn]
+            let lv = (pmNonempty != nil ? ptrM["lv:" + bn] : nil)
+            let ls3 = (pmNonempty != nil ? ptrM["ls3:" + bn] : nil)
+            let ub = (pmNonempty != nil ? ptrM["ubv:" + bn] : nil)
             let p2 = ((lv != nil && d >= -64 && d <= 0) ? p1.merging(["lb:" + d0: (lv, 0 - d)]) { _, new in new } : p1)
             let p3 = ((ls3 != nil && d >= -512 && d <= 0 && (d % 8) == 0) ? p2.merging(["lb8:" + d0: (ls3, (0 - d) / 8)]) { _, new in new } : p2)
             if (ub != nil && d >= 1 && d < ub.1) {

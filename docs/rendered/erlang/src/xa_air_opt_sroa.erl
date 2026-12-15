@@ -5581,7 +5581,9 @@ xa_air_opt_dp_keep_ptr_inv2(PtrM) ->
 
 %% Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM) ->
-    case ((Dty =:= "val") andalso
+    PmNonempty = (al_len(PtrM) > 0),
+    case (al_truthy(PmNonempty) andalso
+        (Dty =:= "val") andalso
         (Op =:= "l.fix.word") andalso
         (is_list(Args) andalso Args =/= []) andalso
         (xa_air_v_op_tag(al_car(Args)) =:= var)) of
@@ -5599,10 +5601,14 @@ xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM) ->
                 (xa_air_v_op_tag(al_car(al_cdr(Args))) =:= var) andalso
                 (xa_air_v_op_tag(al_nth(2, Args)) =:= 'imm-i')) of
                 true -> V = xa_air_v_op_arg1(al_car(al_cdr(Args))),
-                Rv = xa_air_opt_dp_ref_get(V, PtrM),
+                Rv = case al_truthy(PmNonempty) of
+                    true -> xa_air_opt_dp_ref_get(V, PtrM);
+                    false -> V
+                end,
                 Off = xa_air_v_op_arg1(al_nth(2, Args)),
                 case (al_truthy(xa_air_opt_licm_vec_len_args_p(Args, Valtbl)) orelse
-                    ((Off =:= 3) andalso
+                    (al_truthy(PmNonempty) andalso
+                        (Off =:= 3) andalso
                         (maps:is_key(("s104:" ++ V), PtrM) orelse
                             maps:is_key(("s104:" ++ Rv), PtrM) orelse
                             maps:is_key(("pv:" ++ V), PtrM) orelse
@@ -5612,7 +5618,8 @@ xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM) ->
                     true -> al_put(al_put(PtrM, ("lv:" ++ D0), Rv), ("lb:" ++ D0), al_cons(Rv, 0));
                     false -> PtrM
                 end;
-                false -> case ((Op =:= "l.val.bits") andalso
+                false -> case (al_truthy(PmNonempty) andalso
+                    (Op =:= "l.val.bits") andalso
                     (is_list(Args) andalso Args =/= []) andalso
                     (xa_air_v_op_tag(al_car(Args)) =:= var)) of
                     true -> H_1 = maps:get(("lbv:" ++ xa_air_v_op_arg1(al_car(Args))), PtrM, nil),
@@ -5620,7 +5627,8 @@ xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM) ->
                         true -> PtrM;
                         false -> al_put(PtrM, ("lb8:" ++ D0), H_1)
                     end;
-                    false -> case ((Op =:= "l.shl") andalso
+                    false -> case (al_truthy(PmNonempty) andalso
+                        (Op =:= "l.shl") andalso
                         (is_list(Args) andalso Args =/= []) andalso
                         al_pairp(al_cdr(Args)) andalso
                         (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
@@ -5630,7 +5638,8 @@ xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM) ->
                             true -> PtrM;
                             false -> al_put(al_put(PtrM, ("ls3:" ++ D0), Rv_1), ("lb8:" ++ D0), al_cons(Rv_1, 0))
                         end;
-                        false -> case ((Op =:= "l.sar") andalso
+                        false -> case (al_truthy(PmNonempty) andalso
+                            (Op =:= "l.sar") andalso
                             (is_list(Args) andalso Args =/= []) andalso
                             al_pairp(al_cdr(Args)) andalso
                             (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
@@ -5669,9 +5678,18 @@ xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM) ->
                                             true -> al_put(PtrM, ("ak:" ++ D0), al_cons(Bn, D));
                                             false -> PtrM
                                         end,
-                                        Lv = maps:get(("lv:" ++ Bn), PtrM, nil),
-                                        Ls3 = maps:get(("ls3:" ++ Bn), PtrM, nil),
-                                        Ub = maps:get(("ubv:" ++ Bn), PtrM, nil),
+                                        Lv = case al_truthy(PmNonempty) of
+                                            true -> maps:get(("lv:" ++ Bn), PtrM, nil);
+                                            false -> nil
+                                        end,
+                                        Ls3 = case al_truthy(PmNonempty) of
+                                            true -> maps:get(("ls3:" ++ Bn), PtrM, nil);
+                                            false -> nil
+                                        end,
+                                        Ub = case al_truthy(PmNonempty) of
+                                            true -> maps:get(("ubv:" ++ Bn), PtrM, nil);
+                                            false -> nil
+                                        end,
                                         P2 = case ((not (Lv =:= nil orelse Lv =:= [])) andalso (D >= -64) andalso (D =< 0)) of
                                             true -> al_put(P1, ("lb:" ++ D0), al_cons(Lv, (0 - D)));
                                             false -> P1

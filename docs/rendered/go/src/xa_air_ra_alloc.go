@@ -1929,40 +1929,48 @@ func xaAirRaLxFitsAllP(occ any, rs any) any {
 // First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
 // whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
 // none.
-func xaAirRaLxRelocPick(cands any, q any, v any, vrs any, vcm any, active any, pm any, used any, usedOnly any) any {
+// Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+// When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
+func xaAirRaLxRelocPick(cands any, q int64, vs int64, vrs any, vcm int64, active any, pm any, used int64, usedOnly any, bestU int64) int64 {
 	if (cands == nil) {
-		return -1
+		return bestU
 	} else {
 		r := alHead(cands)
-		if ((!(r == q)) &&
-			((vcm & alWrap(alShl(1, r))) == 0) &&
-			((!alTruthy(usedOnly)) || (!((used & alWrap(alShl(1, r))) == 0))) &&
-			(alVecRef(pm, r) < alVecRef(v, 2)) &&
-			alTruthy(xaAirRaLxFitsAllP(alVecRef(active, r), vrs))) {
-			return r
+		bit := alWrap(alShl(1, r))
+		if ((r == q) || (!((vcm & bit) == 0))) {
+			return xaAirRaLxRelocPick(alTail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
 		} else {
-			return xaAirRaLxRelocPick(alTail(cands), q, v, vrs, vcm, active, pm, used, usedOnly)
+			isU := (!((used & bit) == 0))
+			if alTruthy(isU) {
+				if ((alVecRef(pm, r) < vs) && alTruthy(xaAirRaLxFitsAllP(alVecRef(active, r), vrs))) {
+					return r
+				} else {
+					return xaAirRaLxRelocPick(alTail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
+				}
+			} else if (alTruthy(usedOnly) || (bestU >= 0)) {
+				return xaAirRaLxRelocPick(alTail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
+			} else if ((alVecRef(pm, r) < vs) && alTruthy(xaAirRaLxFitsAllP(alVecRef(active, r), vrs))) {
+				return xaAirRaLxRelocPick(alTail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, r)
+			} else {
+				return xaAirRaLxRelocPick(alTail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
+			}
 		}
 	}
 }
 
 // Read-only relocation target search taking `active` and `pm` directly.
 // local
-func xaAirRaLxRelocTargetU(ent any, q any, cx any, active any, pm any, used int64) int64 {
+func xaAirRaLxRelocTargetU(ent any, q int64, cx any, active any, pm any, used int64) int64 {
 	v := alTail(alTail(ent))
+	vs := alVecRef(v, 2)
 	code := xaAirRaLxCandCode(v, alVecRef(cx, 3))
-	if ((code == nil) || (alVecRef(v, 2) < 0)) {
+	if ((code == nil) || (vs < 0)) {
 		return -1
 	} else {
 		vc := alVecRef(alVecRef(cx, 6), code)
 		vrs := alHead(alTail(ent))
 		vcm := func() any { if ((code == 1) && alHas(alVecRef(cx, 13), xaAirRaIvClass(v))) { return (xaAirRaLxClobMask(v, cx) | alVecRef(alVecRef(cx, 7), 0)) }; return xaAirRaLxClobMask(v, cx) }()
-		r := xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, true)
-		if (r >= 0) {
-			return r
-		} else {
-			return xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, nil)
-		}
+		return xaAirRaLxRelocPick(vc, q, vs, vrs, vcm, active, pm, used, nil, -1)
 	}
 }
 

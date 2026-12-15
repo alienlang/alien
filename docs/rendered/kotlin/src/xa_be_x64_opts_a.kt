@@ -111,7 +111,7 @@ fun xaBeX64LvGet(liveIn: Any?, bid: Any?): Any? {
 // Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 // reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 // dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
-fun xaBeX64LvStep(ins: Any?, live: Any?, lblToBid: Any?, liveInM: Any?, callArityM: Any?, retMask: Any?): Any? {
+fun xaBeX64LvStep(ins: Any?, live: Long, lblToBid: Any?, liveInM: Any?, callArityM: Any?, retMask: Long): Long {
     val op = ins.first
     when (op) {
         0L, 51L, 191L, 267L, 75L, 186L -> {
@@ -319,7 +319,7 @@ fun xaBeX64LvStep(ins: Any?, live: Any?, lblToBid: Any?, liveInM: Any?, callArit
 
 // Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 // Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-fun xaBeX64LvBodyUd(revBody: Any?, u: Any?, k: Any?, callArityM: Any?): Any? {
+fun xaBeX64LvBodyUd(revBody: Any?, u: Long, k: Long, callArityM: Any?): Any? {
     if (revBody == null) {
         return u or (k shl 17L)
     } else {
@@ -530,15 +530,15 @@ fun xaBeX64LvBodyUd(revBody: Any?, u: Any?, k: Any?, callArityM: Any?): Any? {
 // inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 // tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
 // !unique: lblMap: !map
-fun xaBeX64LvSplit(xs: Any?, refM: Any?, coldFirst: Any?, bid: Any?, curLbls: Any?, curRev: Any?, curJcc: Any?, mvP: Any?, blksAcc: Any?, lblMap: Map<Any?, Any?>): Any? {
+fun xaBeX64LvSplit(xs: Any?, refM: Any?, coldFirst: Any?, bid: Long, curLbls: Any?, curRev: Any?, curJcc: Any?, mvP: Any?, blksAcc: Any?, lblMap: Map<Any?, Any?>): Any? {
     if (xs == null) {
         val bFinal = if (curLbls == null && curRev == null) blksAcc else Pair(listOf(bid, reverse(curLbls), curRev, null, curJcc), blksAcc)
         return listOf(reverse(bFinal), lblMap, mvP)
     } else {
         val ins = xs.first
         val op = ins.first
-        when {
-            op == 0L -> {
+        when (op) {
+            0L -> {
                 val lbl = nth(1L, ins)
                 when {
                     (refM != null &&
@@ -578,7 +578,7 @@ fun xaBeX64LvSplit(xs: Any?, refM: Any?, coldFirst: Any?, bid: Any?, curLbls: An
                     }
                 }
             }
-            (op == 7L || op == 8L || op == 21L || op == 60L) -> {
+            7L, 8L, 21L, 60L -> {
                 val nbid = bid + 1L
                 return xaBeX64LvSplit(
                     xs.second,
@@ -593,7 +593,7 @@ fun xaBeX64LvSplit(xs: Any?, refM: Any?, coldFirst: Any?, bid: Any?, curLbls: An
                     lblMap
                 )
             }
-            (op == 5L || op == 6L) -> {
+            5L, 6L -> {
                 return xaBeX64LvSplit(
                     xs.second,
                     refM,
@@ -607,10 +607,8 @@ fun xaBeX64LvSplit(xs: Any?, refM: Any?, coldFirst: Any?, bid: Any?, curLbls: An
                     lblMap
                 )
             }
-            else -> {
-                val mv1 = (mvP != null ||
-                    (op == 71L && (nth(1L, ins) == 216L || nth(1L, ins) == 224L)) ||
-                    (op == 70L && nth(2L, ins) == 224L))
+            71L -> {
+                val mv1 = (mvP != null || nth(1L, ins) == 216L || nth(1L, ins) == 224L)
                 return xaBeX64LvSplit(
                     xs.second,
                     refM,
@@ -620,6 +618,35 @@ fun xaBeX64LvSplit(xs: Any?, refM: Any?, coldFirst: Any?, bid: Any?, curLbls: An
                     Pair(ins, curRev),
                     curJcc,
                     mv1,
+                    blksAcc,
+                    lblMap
+                )
+            }
+            70L -> {
+                val mv1 = (mvP != null || nth(2L, ins) == 224L)
+                return xaBeX64LvSplit(
+                    xs.second,
+                    refM,
+                    coldFirst,
+                    bid,
+                    curLbls,
+                    Pair(ins, curRev),
+                    curJcc,
+                    mv1,
+                    blksAcc,
+                    lblMap
+                )
+            }
+            else -> {
+                return xaBeX64LvSplit(
+                    xs.second,
+                    refM,
+                    coldFirst,
+                    bid,
+                    curLbls,
+                    Pair(ins, curRev),
+                    curJcc,
+                    mvP,
                     blksAcc,
                     lblMap
                 )

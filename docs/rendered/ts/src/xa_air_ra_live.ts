@@ -4351,7 +4351,18 @@ export function xaAirRaLxRelocFixed(fi: bigint, rs: unknown, s: bigint, cx: unkn
             ? (xaAirRaLxClobMask(v, cx) | al_vec_ref(al_vec_ref(cx, 7n), 0n))
             : xaAirRaLxClobMask(v, cx)
         );
-        const r = xaAirRaLxRelocPick(vc, fi, v, vrs, vcm, active, pm, (used | al_vec_ref(cx, 10n)), true);
+        const r = xaAirRaLxRelocPick(
+          vc,
+          fi,
+          al_vec_ref(v, 2n),
+          vrs,
+          vcm,
+          active,
+          pm,
+          (used | al_vec_ref(cx, 10n)),
+          true,
+          -1n
+        );
         if ((r >= 0n)) {
           return [fi, ent, r];
         } else {

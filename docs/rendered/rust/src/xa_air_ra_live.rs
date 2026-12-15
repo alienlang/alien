@@ -4152,7 +4152,7 @@ pub fn xa_air_ra_lx_reloc_fixed(fi: i64, rs: Val, s: i64, cx: Val, active: Val, 
                 } else {
                     xa_air_ra_lx_clob_mask(v, cx)
                 };
-                let r = xa_air_ra_lx_reloc_pick(vc, fi, v, vrs, vcm, active, pm, (used | cx[10]), true);
+                let r = xa_air_ra_lx_reloc_pick(vc, fi, v[2], vrs, vcm, active, pm, (used | cx[10]), true, -1);
                 if (r >= 0) {
                     vec![fi, ent, r]
                 } else {

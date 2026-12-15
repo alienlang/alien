@@ -7016,7 +7016,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
         const auto vc = al_vec_ref(al_at_c<6>(cx), code);
         const auto vrs = al_head(al_tail(ent));
         const auto vcm = al_if(((code == int64_t{1}) && al_has(al_at_c<13>(cx), xa_air_ra_iv_class(v))), [&]() { return (xa_air_ra_lx_clob_mask(v, cx) | al_at_c<0>(al_at_c<7>(cx))); }, [&]() { return xa_air_ra_lx_clob_mask(v, cx); });
-        const auto r = xa_air_ra_lx_reloc_pick(vc, fi, v, vrs, vcm, active, pm, (used | al_at_c<10>(cx)), true);
+        const auto r = xa_air_ra_lx_reloc_pick(
+          vc,
+          fi,
+          al_at_c<2>(v),
+          vrs,
+          vcm,
+          active,
+          pm,
+          (used | al_at_c<10>(cx)),
+          true,
+          int64_t{-1}
+        );
         if (r >= int64_t{0}) {
           return al_list(fi, ent, r);
         } else {

@@ -165,7 +165,7 @@ export function xaBeX64LvGet(liveIn: unknown, bid: unknown): unknown {
  * reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
  * dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
  */
-export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: unknown): unknown {
+export function xaBeX64LvStep(ins: unknown, live: bigint, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: bigint): bigint {
   const op = head(ins);
   switch (op) {
     case 0n:
@@ -592,7 +592,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
  * Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
  * Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
  */
-export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callArityM: unknown): unknown {
+export function xaBeX64LvBodyUd(revBody: unknown, u: bigint, k: bigint, callArityM: unknown): unknown {
   if ((revBody === null)) {
     return (u | al_wrap((k << 17n)));
   } else {
@@ -994,7 +994,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
  * tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
  */
 /** @unique lblMap: !map */
-export function xaBeX64LvSplit(xs: unknown, refM: unknown, coldFirst: unknown, bid: unknown, curLbls: unknown, curRev: unknown, curJcc: unknown, mvP: unknown, blksAcc: unknown, lblMap: ReadonlyMap<unknown, unknown>): unknown {
+export function xaBeX64LvSplit(xs: unknown, refM: unknown, coldFirst: unknown, bid: bigint, curLbls: unknown, curRev: unknown, curJcc: unknown, mvP: unknown, blksAcc: unknown, lblMap: ReadonlyMap<unknown, unknown>): unknown {
   if ((xs === null)) {
     const bFinal = (
       ((curLbls === null) && (curRev === null))
@@ -1005,37 +1005,49 @@ export function xaBeX64LvSplit(xs: unknown, refM: unknown, coldFirst: unknown, b
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if ((op === 0n)) {
-      const lbl = nth(1n, ins);
-      if (((!(refM === null)) &&
-        al_truthy(xaBeX64PeepLocalLblP(lbl)) &&
-        (!refM.has(lbl)) &&
-        (!(al_equal(ins, coldFirst))))) {
-        return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, curRev, curJcc, mvP, blksAcc, lblMap);
-      } else if ((curRev === null)) {
-        return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, cons(ins, curLbls), null, null, mvP, blksAcc, mapPut(lblMap, lbl, bid));
-      } else {
-        const nbid = al_wrap((bid + 1n));
-        return xaBeX64LvSplit(tail(xs), refM, coldFirst, nbid, [ins], null, null, mvP, cons([bid, reverse(curLbls), curRev, true, curJcc], blksAcc), mapPut(lblMap, lbl, nbid));
+    switch (op) {
+      case 0n:
+      {
+        const lbl = nth(1n, ins);
+        if (((!(refM === null)) &&
+          al_truthy(xaBeX64PeepLocalLblP(lbl)) &&
+          (!refM.has(lbl)) &&
+          (!(al_equal(ins, coldFirst))))) {
+          return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, curRev, curJcc, mvP, blksAcc, lblMap);
+        } else if ((curRev === null)) {
+          return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, cons(ins, curLbls), null, null, mvP, blksAcc, mapPut(lblMap, lbl, bid));
+        } else {
+          const nbid = al_wrap((bid + 1n));
+          return xaBeX64LvSplit(tail(xs), refM, coldFirst, nbid, [ins], null, null, mvP, cons([bid, reverse(curLbls), curRev, true, curJcc], blksAcc), mapPut(lblMap, lbl, nbid));
+        }
       }
-    } else if (((op === 7n) || (op === 8n) || (op === 21n) || (op === 60n))) {
-      const nbid = al_wrap((bid + 1n));
-      return xaBeX64LvSplit(tail(xs), refM, coldFirst, nbid, null, null, null, mvP, cons([bid, reverse(curLbls), cons(ins, curRev), null, curJcc], blksAcc), lblMap);
-    } else if (((op === 5n) || (op === 6n))) {
-      return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, cons(ins, curRev), true, mvP, blksAcc, lblMap);
-    } else {
-      const mv1 = (
-        al_truthy(mvP)
-          ? mvP
-          : (
-            (
-              al_bool((op === 71n)) &&
-              (al_bool((nth(1n, ins) === 216n)) || al_bool((nth(1n, ins) === 224n)))
-            ) ||
-            (al_bool((op === 70n)) && al_bool((nth(2n, ins) === 224n)))
-          )
-      );
-      return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, cons(ins, curRev), curJcc, mv1, blksAcc, lblMap);
+      case 7n:
+      case 8n:
+      case 21n:
+      case 60n:
+      {
+        const nbid = al_wrap((bid + 1n));
+        return xaBeX64LvSplit(tail(xs), refM, coldFirst, nbid, null, null, null, mvP, cons([bid, reverse(curLbls), cons(ins, curRev), null, curJcc], blksAcc), lblMap);
+      }
+      case 5n:
+      case 6n:
+      {
+        return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, cons(ins, curRev), true, mvP, blksAcc, lblMap);
+      }
+      case 71n:
+      {
+        const mv1 = (al_truthy(mvP) ? mvP : (al_bool((nth(1n, ins) === 216n)) || al_bool((nth(1n, ins) === 224n))));
+        return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, cons(ins, curRev), curJcc, mv1, blksAcc, lblMap);
+      }
+      case 70n:
+      {
+        const mv1 = (al_truthy(mvP) ? mvP : al_bool((nth(2n, ins) === 224n)));
+        return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, cons(ins, curRev), curJcc, mv1, blksAcc, lblMap);
+      }
+      default:
+      {
+        return xaBeX64LvSplit(tail(xs), refM, coldFirst, bid, curLbls, cons(ins, curRev), curJcc, mvP, blksAcc, lblMap);
+      }
     }
   }
 }

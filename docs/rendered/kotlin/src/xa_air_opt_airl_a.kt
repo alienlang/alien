@@ -1127,6 +1127,9 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
             val ext1 = if (fstore1 == fstoreM) ext else listOf(fit61M, allocM, fstore1)
             val accKeep = xaAirOptLSrAcc(insts, i, ins_2, acc, chg, subChg_2)
             val nchgKeep = (chg != null || subChg_2 != null)
+            val dty0 = if (c0 == 108L) xaAirVParamType(dsts.first) else ""
+            val dty = if (stringp(dty0)) dty0 else dty0.toString()
+            val isI64 = dty == "i64"
             when {
                 c0 == 104L -> {
                     return xaAirOptLSrHigh(
@@ -1192,7 +1195,6 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                     pairp(args) &&
                     pairp(args.second) &&
                     xaAirVOpTag(nth(1L, args)) == "imm-i") -> {
-                    val ndef = (defM + (d0 to listOf("tag", nth(0L, args), xaAirVOpArg1(nth(1L, args)))))
                     return xaAirOptLSrInsts(
                         insts,
                         i + 1L,
@@ -1203,7 +1205,7 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                         ci64M,
                         cb1M,
                         notB1M,
-                        ndef,
+                        (defM + (d0 to listOf("tag", nth(0L, args), xaAirVOpArg1(nth(1L, args))))),
                         subst,
                         ext1,
                         tmpId,
@@ -1211,19 +1213,15 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                         nchgKeep
                     )
                 }
-                (c2 == 108L &&
-                    opstr == "l.load" &&
-                    fstore1 != null &&
-                    xaAirVParamType(dsts.first).toString() == "f64" &&
-                    pairp(args)) -> {
+                (c2 == 108L && opstr == "l.load" && fstore1 != null && dty == "f64" && pairp(args)) -> {
                     return xaAirOptLSrF64Load(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, acc, chg, accKeep, nchgKeep, d0, args, ins_2, fit61M, fstore1
                     )
                 }
                 (c2 == 108L &&
+                    isI64 != null &&
                     opstr == "l.load" &&
-                    (xaAirVTypeIsP(xaAirVParamType(dsts.first), "i64")) != null &&
                     pairp(cddr(args)) &&
                     (xaAirOptLSrLenLoadFit61P(args, valtbl)) != null) -> {
                     return xaAirOptLSrInsts(
@@ -1266,11 +1264,11 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                     )
                 }
                 (c2 == 117L &&
-                    xaAirVParamType(dsts.first).toString() == "i64" &&
+                    isI64 != null &&
                     (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
                     pairp(args) &&
                     pairp(args.second) &&
-                    (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64") -> {
+                    (xaAirVTypeIsP(xaAirVOpType(nth(0L, args), valtbl), "i64")) != null) -> {
                     return xaAirOptLSrUnsignedDivrem(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc,
@@ -1278,28 +1276,27 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                     )
                 }
                 (c2 == 115L &&
-                    xaAirVParamType(dsts.first).toString() == "i64" &&
+                    isI64 != null &&
                     (opstr == "l.sdiv" || opstr == "l.srem") &&
                     pairp(args) &&
                     pairp(args.second) &&
-                    (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64") -> {
+                    (xaAirVTypeIsP(xaAirVOpType(nth(0L, args), valtbl), "i64")) != null) -> {
                     return xaAirOptLSrSignedDivrem(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc,
                         attrs, fit61M, allocM, fstore1
                     )
                 }
-                (xaAirVParamType(dsts.first).toString() == "i64" &&
-                    pairp(args) &&
-                    pairp(args.second) &&
-                    xaAirOptLBinOpP(opstr) != null) -> {
+                (isI64 != null && pairp(args) && pairp(args.second) && xaAirOptLBinOpP(opstr) != null) -> {
                     return xaAirOptLSrBinop(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc,
                         attrs, ins_2, fit61M, allocM, fstore1
                     )
                 }
-                ((opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
+                (olen == 9L &&
+                    (c2 == 97L || c2 == 115L || c2 == 109L) &&
+                    (opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
                     pairp(args) &&
                     pairp(args.second)) -> {
                     return xaAirOptLSrOverflow(
@@ -1315,39 +1312,27 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                         ins_2, fit61M
                     )
                 }
-                (c2 == 115L &&
-                    opstr == "l.select" &&
-                    pairp(args) &&
-                    pairp(args.second) &&
-                    pairp(args.second.second)) -> {
+                (c2 == 115L && opstr == "l.select" && pairp(args) && pairp(args.second) && pairp(cddr(args))) -> {
                     return xaAirOptLSrSelect(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, ins_2, fit61M, allocM,
                         fstore1
                     )
                 }
-                (c2 == 122L &&
-                    opstr == "l.zext" &&
-                    xaAirVParamType(dsts.first).toString() == "i64" &&
-                    pairp(args)) -> {
+                (c2 == 122L && isI64 != null && opstr == "l.zext" && pairp(args)) -> {
                     return xaAirOptLSrZext(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, facts, isrc, attrs,
                         fit61M, allocM, fstore1
                     )
                 }
-                (c2 == 115L &&
-                    opstr == "l.sext" &&
-                    xaAirVParamType(dsts.first).toString() == "i64" &&
-                    pairp(args)) -> {
+                (c2 == 115L && isI64 != null && opstr == "l.sext" && pairp(args)) -> {
                     return xaAirOptLSrSext(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, accKeep, nchgKeep, d0, args, fit61M, allocM, fstore1
                     )
                 }
-                (xaAirVParamType(dsts.first).toString() == "i64" &&
-                    pairp(args) &&
-                    (opstr == "l.ctz" || opstr == "l.not")) -> {
+                (olen == 5L && isI64 != null && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) -> {
                     return xaAirOptLSrInsts(
                         insts,
                         i + 1L,
@@ -1358,7 +1343,7 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                         ci64M,
                         cb1M,
                         notB1M,
-                        (defM + (d0 to listOf(if (opstr == "l.ctz") "ctz" else "not", nth(0L, args)))),
+                        (defM + (d0 to listOf(if (c2 == 99L) "ctz" else "not", nth(0L, args)))),
                         subst,
                         ext1,
                         tmpId,

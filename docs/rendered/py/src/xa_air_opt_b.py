@@ -1976,22 +1976,27 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
                         )
                     )
             )(xa_air_v_callee_name(args)))) else None))
-        ptr_m0 = xa_air_opt_dp_bind_ref_inst(d0, op, args, ref_src, ptr_m0a, valtbl)
-        add_m0 = (add_m if ((not al_truthy(has_add)) or al_truthy(keep_add)) else xa_air_opt_dp_keep_vl(add_m))
-        srng1 = (
-            xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng)
-            if (al_truthy(one) and al_equal(dty, "i64"))
-            else srng
+        ptr_m0 = (
+            ptr_m0a
+            if (ref_src is None)
+            else xa_air_opt_dp_bind_ref_inst(d0, op, args, ref_src, ptr_m0a, valtbl)
         )
-        dp_ex = (
-            xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1)
-            if (al_truthy(one) and al_equal(dty, "i64"))
+        add_m0 = (add_m if ((not al_truthy(has_add)) or al_truthy(keep_add)) else xa_air_opt_dp_keep_vl(add_m))
+        is_i64 = (al_equal(dty, "i64") if al_truthy(one) else None)
+        srng1 = (xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng) if al_truthy(is_i64) else srng)
+        dp_ex = (xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1) if al_truthy(is_i64) else None)
+        ptr_m1a = (ptr_m0 if (dp_ex is None) else head(dp_ex))
+        ptr_m1 = (
+            xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m1a)
+            if (al_truthy(is_i64) or (al_truthy(one) and al_equal(dty, "val") and al_equal(op, "l.fix.word")))
+            else ptr_m1a
+        )
+        srng2 = (srng1 if (dp_ex is None) else tail(dp_ex))
+        fsub = (
+            xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m1, add_m0)
+            if (al_truthy(is_i64) and (facts is None) and (attrs is None))
             else None
         )
-        ptr_m1a = (ptr_m0 if (dp_ex is None) else head(dp_ex))
-        ptr_m1 = (xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m1a) if al_truthy(one) else ptr_m1a)
-        srng2 = (srng1 if (dp_ex is None) else tail(dp_ex))
-        fsub = xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m1, add_m0)
         keep_acc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
         if (not (fsub is None)):
             ft = head(fsub)
