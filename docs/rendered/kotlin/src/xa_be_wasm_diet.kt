@@ -7143,7 +7143,8 @@ private fun xaBeWasmRefineCapsRaw(caps0: Any?, visited: Any?, bodyM: Any?, td: A
             "rt_b_i32_vec_filter_range",
             "rt_b_i32_vec_filter_sel",
             "rt_b_i32_vec_pack_cond",
-            "rt_b_i32_vec_add"
+            "rt_b_i32_vec_add",
+            "rt_ffi_read_i32_vec"
         ),
         visited
     )

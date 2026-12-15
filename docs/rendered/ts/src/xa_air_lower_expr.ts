@@ -809,7 +809,10 @@ export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
       (al_equal(bn, "f32-vec-make") || al_equal(bn, "f32-vec-add") || al_equal(bn, "f32-vec-scale"))))) {
     return "f32-vec";
   } else if ((((argc === 1n) && al_equal(bn, "i32-vec-from-list")) ||
-    ((argc === 2n) && (al_equal(bn, "i32-vec-make") || al_equal(bn, "i32-vec-add"))))) {
+    ((argc === 2n) &&
+      (al_equal(bn, "i32-vec-make") ||
+        al_equal(bn, "i32-vec-add") ||
+        al_equal(bn, "ffi-read-i32-vec"))))) {
     return "i32-vec";
   } else if ((((argc === 1n) && al_equal(bn, "u8-vec-from-list")) ||
     ((argc === 2n) &&
@@ -933,7 +936,9 @@ export function xaAirLUniqUpdIdx(bn: unknown, argc: unknown): unknown {
       al_equal(bn, "u8-vec-set-u56") ||
       al_equal(bn, "u8-vec-copy-str") ||
       al_equal(bn, "map-put") ||
-      al_equal(bn, "ffi-read-f64-vec-into!")))) {
+      al_equal(bn, "ffi-read-f64-vec-into!") ||
+      al_equal(bn, "ffi-read-bytes-into!") ||
+      al_equal(bn, "ffi-read-i32-vec-into!")))) {
     return 0n;
   } else if (((argc === 4n) && al_equal(bn, "u8-vec-fill"))) {
     return 0n;
@@ -1102,6 +1107,18 @@ export function xaAirLFbipUpdLbl(hn: unknown, args: unknown, env: unknown, st: u
   } else if (al_equal(bn, "ffi-read-f64-vec-into!")) {
     if (al_equal(xaAirLUniqExprBase(head(args), env, st), "f64-vec")) {
       return "rt_fbip_ffi_read_f64_vec_into";
+    } else {
+      return null;
+    }
+  } else if (al_equal(bn, "ffi-read-bytes-into!")) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {
+      return "rt_fbip_ffi_read_bytes_into";
+    } else {
+      return null;
+    }
+  } else if (al_equal(bn, "ffi-read-i32-vec-into!")) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "i32-vec")) {
+      return "rt_fbip_ffi_read_i32_vec_into";
     } else {
       return null;
     }

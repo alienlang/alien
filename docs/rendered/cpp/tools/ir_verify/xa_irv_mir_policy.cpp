@@ -1272,6 +1272,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(lbl, "rt_ffi_cleanup_unwind") ||
             al_equal(lbl, "rt_ffi_clear_last_err") ||
             al_equal(lbl, "rt_ffi_copy_at") ||
+            al_equal(lbl, "rt_ffi_crc32c") ||
             al_equal(lbl, "rt_ffi_cstr_to_val"));
         }
         case int64_t{101}:
@@ -1283,6 +1284,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return (al_equal(lbl, "rt_ffi_f64_dot_norm_ptr") ||
             al_equal(lbl, "rt_ffi_f64_dot_ptr") ||
             al_equal(lbl, "rt_ffi_f64_dot_ptr_u") ||
+            al_equal(lbl, "rt_ffi_find_byte") ||
             al_equal(lbl, "rt_ffi_find_json_special") ||
             al_equal(lbl, "rt_ffi_free_buf"));
         }
@@ -1321,12 +1323,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{114}:
         {
           return (al_equal(lbl, "rt_ffi_read_bytes") ||
+            al_equal(lbl, "rt_ffi_read_bytes_into") ||
             al_equal(lbl, "rt_ffi_read_cstr") ||
             al_equal(lbl, "rt_ffi_read_f32") ||
             al_equal(lbl, "rt_ffi_read_f64") ||
             al_equal(lbl, "rt_ffi_read_f64_vec") ||
             al_equal(lbl, "rt_ffi_read_f64_vec_into") ||
             al_equal(lbl, "rt_ffi_read_i32") ||
+            al_equal(lbl, "rt_ffi_read_i32_vec") ||
+            al_equal(lbl, "rt_ffi_read_i32_vec_into") ||
             al_equal(lbl, "rt_ffi_read_i64") ||
             al_equal(lbl, "rt_ffi_read_i64_fx") ||
             al_equal(lbl, "rt_ffi_read_i64_vec") ||
@@ -1372,6 +1377,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(lbl, "rt_ffi_write_f64") ||
             al_equal(lbl, "rt_ffi_write_f64_vec") ||
             al_equal(lbl, "rt_ffi_write_i32") ||
+            al_equal(lbl, "rt_ffi_write_i32_vec") ||
             al_equal(lbl, "rt_ffi_write_i64") ||
             al_equal(lbl, "rt_ffi_write_i64_dec") ||
             al_equal(lbl, "rt_ffi_write_i64_vec") ||
@@ -1382,6 +1388,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(lbl, "rt_ffi_write_zigzag") ||
             al_equal(lbl, "rt_ffi_write_zigzag_array") ||
             al_equal(lbl, "rt_ffi_write_zigzag_from"));
+        }
+        case int64_t{120}:
+        {
+          return al_equal(lbl, "rt_ffi_xxh64");
         }
         case int64_t{122}:
         {
@@ -2631,6 +2641,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return int64_t{0};
           } else if (al_equal(nm, "rt_ffi_cleanup_unwind") || al_equal(nm, "rt_ffi_cstr_to_val")) {
             return int64_t{1};
+          } else if (al_equal(nm, "rt_ffi_crc32c")) {
+            return int64_t{2};
           } else if (al_equal(nm, "rt_ffi_copy_at")) {
             return int64_t{5};
           } else {
@@ -2654,6 +2666,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(nm, "rt_ffi_f64_dot_ptr_u") ||
             al_equal(nm, "rt_ffi_find_json_special")) {
             return int64_t{3};
+          } else if (al_equal(nm, "rt_ffi_find_byte")) {
+            return int64_t{4};
           } else {
             return int64_t{-1};
           }
@@ -2727,6 +2741,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(nm, "rt_ffi_read_f64") ||
             al_equal(nm, "rt_ffi_read_f64_vec") ||
             al_equal(nm, "rt_ffi_read_i32") ||
+            al_equal(nm, "rt_ffi_read_i32_vec") ||
             al_equal(nm, "rt_ffi_read_i64") ||
             al_equal(nm, "rt_ffi_read_i64_fx") ||
             al_equal(nm, "rt_ffi_read_i64_vec") ||
@@ -2736,7 +2751,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(nm, "rt_ffi_read_u64_be") ||
             al_equal(nm, "rt_ffi_read_u8")) {
             return int64_t{2};
-          } else if (al_equal(nm, "rt_ffi_read_f64_vec_into")) {
+          } else if (al_equal(nm, "rt_ffi_read_f64_vec_into") ||
+            al_equal(nm, "rt_ffi_read_bytes_into") ||
+            al_equal(nm, "rt_ffi_read_i32_vec_into")) {
             return int64_t{3};
           } else if (al_equal(nm, "rt_ffi_read_leb128_to") ||
             al_equal(nm, "rt_ffi_read_zigzag_array") ||
@@ -2794,6 +2811,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(nm, "rt_ffi_write_f64") ||
             al_equal(nm, "rt_ffi_write_f64_vec") ||
             al_equal(nm, "rt_ffi_write_i32") ||
+            al_equal(nm, "rt_ffi_write_i32_vec") ||
             al_equal(nm, "rt_ffi_write_i64") ||
             al_equal(nm, "rt_ffi_write_i64_vec") ||
             al_equal(nm, "rt_ffi_write_u32_be") ||
@@ -2806,6 +2824,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return int64_t{4};
           } else if (al_equal(nm, "rt_ffi_write_zigzag_array") || al_equal(nm, "rt_ffi_write_zigzag_from")) {
             return int64_t{5};
+          } else {
+            return int64_t{-1};
+          }
+        }
+        case int64_t{120}:
+        {
+          if (al_equal(nm, "rt_ffi_xxh64")) {
+            return int64_t{3};
           } else {
             return int64_t{-1};
           }

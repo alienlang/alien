@@ -833,7 +833,7 @@ pub fn xa_uq_fresh_prod_type(hn: Val, argc: Val) -> Val {
         ((argc == 2) && al_truthy(&(xa_str_in(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))))) {
         "f32-vec"
     } else if (((argc == 1) && (hn == "i32-vec-from-list")) ||
-        ((argc == 2) && al_truthy(&(xa_str_in(hn, "i32-vec-make", "i32-vec-add"))))) {
+        ((argc == 2) && al_truthy(&(xa_str_in(hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec"))))) {
         "i32-vec"
     } else if (((argc == 1) && (hn == "u8-vec-from-list")) ||
         ((argc == 2) &&
@@ -1001,7 +1001,7 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
         "f64-vec"
     } else if (hn == "f32-vec-set") {
         "f32-vec"
-    } else if (hn == "i32-vec-set") {
+    } else if ((hn == "i32-vec-set") || (hn == "ffi-read-i32-vec-into!")) {
         "i32-vec"
     } else if al_truthy(&(xa_str_in(
         hn,
@@ -1011,7 +1011,8 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
         "u8-vec-set-u56",
         "u8-vec-copy-str",
         "u8-vec-copy-str-2d",
-        "u8-vec-fill"
+        "u8-vec-fill",
+        "ffi-read-bytes-into!"
     ))) {
         "u8-vec"
     } else if (hn == "vec-set") {
@@ -1043,7 +1044,9 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "u8-vec-set-u56") ||
                 (hn == "u8-vec-copy-str") ||
                 (hn == "map-put") ||
-                (hn == "ffi-read-f64-vec-into!"))) ||
+                (hn == "ffi-read-f64-vec-into!") ||
+                (hn == "ffi-read-bytes-into!") ||
+                (hn == "ffi-read-i32-vec-into!"))) ||
         ((argc == 4) && (hn == "u8-vec-fill")) ||
         ((argc == 5) && (hn == "u8-vec-copy-str-2d")) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {
@@ -1611,7 +1614,16 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                     } else if (((argc == 1) && al_truthy(&(xa_uq_ro_1arg_p(bhn)))) ||
                         ((argc == 2) && al_truthy(&(xa_uq_ro_2arg_p(bhn)))) ||
                         ((argc == 3) &&
-                            al_truthy(&(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) ||
+                            al_truthy(&(xa_str_in(
+                                bhn,
+                                "u8-vec-find",
+                                "__xa_raw_f64_struct_p",
+                                "__xa_raw_i64_struct_p",
+                                "ffi-write-bytes",
+                                "ffi-write-f64-vec",
+                                "ffi-write-i64-vec",
+                                "ffi-write-i32-vec"
+                            )))) ||
                         ((argc == 4) &&
                             al_truthy(&(xa_str_in(
                                 bhn,

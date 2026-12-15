@@ -3738,7 +3738,16 @@ def xa_air_ffi_nogc_p(nm):
                                                                                                                         al_equal(nm, "rt_ffi_write_zigzag_from") or
                                                                                                                         (
                                                                                                                             al_equal(nm, "rt_ffi_write_zigzag_array") or
-                                                                                                                            (al_equal(nm, "rt_ffi_write_bytes") or al_equal(nm, "rt_ffi_write_i64_dec"))
+                                                                                                                            (
+                                                                                                                                al_equal(nm, "rt_ffi_write_bytes") or
+                                                                                                                                (
+                                                                                                                                    al_equal(nm, "rt_ffi_write_i64_dec") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(nm, "rt_ffi_crc32c") or
+                                                                                                                                        (al_equal(nm, "rt_ffi_find_byte") or al_equal(nm, "rt_ffi_write_i32_vec"))
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
                                                                                                                         )
                                                                                                                     )
                                                                                                                 )

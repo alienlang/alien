@@ -1058,6 +1058,13 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-write-f64-vec") orelse
                 (S =:= "ffi-read-i64-vec") orelse
                 (S =:= "ffi-write-i64-vec") orelse
+                (S =:= "ffi-read-i32-vec") orelse
+                (S =:= "ffi-read-i32-vec-into!") orelse
+                (S =:= "ffi-write-i32-vec") orelse
+                (S =:= "ffi-read-bytes-into!") orelse
+                (S =:= "ffi-crc32c") orelse
+                (S =:= "ffi-xxh64") orelse
+                (S =:= "ffi-find-byte") orelse
                 (S =:= "ffi-f64-dot-ptr") orelse
                 (S =:= "ffi-f64-dot-norm-ptr") orelse
                 (S =:= "ffi-alloc-buf") orelse

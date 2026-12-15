@@ -4113,7 +4113,10 @@ func xaAirFfiNogcP(_ nm: Any?) -> Any? {
         nm == "rt_ffi_write_zigzag_from" ||
         nm == "rt_ffi_write_zigzag_array" ||
         nm == "rt_ffi_write_bytes" ||
-        nm == "rt_ffi_write_i64_dec")
+        nm == "rt_ffi_write_i64_dec" ||
+        nm == "rt_ffi_crc32c" ||
+        nm == "rt_ffi_find_byte" ||
+        nm == "rt_ffi_write_i32_vec")
 }
 
 /// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.

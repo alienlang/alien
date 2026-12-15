@@ -375,7 +375,10 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_ffi_write_zigzag_from") ||
         (rtn == "rt_ffi_write_zigzag_array") ||
         (rtn == "rt_ffi_write_bytes") ||
-        (rtn == "rt_ffi_write_i64_dec")) {
+        (rtn == "rt_ffi_write_i64_dec") ||
+        (rtn == "rt_ffi_crc32c") ||
+        (rtn == "rt_ffi_find_byte") ||
+        (rtn == "rt_ffi_write_i32_vec")) {
         "fix"
     } else if ((rtn == "rt_ffi_write_i64") ||
         (rtn == "rt_ffi_write_i32") ||
@@ -405,7 +408,10 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_vec_filter_sel") ||
         (rtn == "rt_b_i32_vec_add") ||
         (rtn == "rt_b_i32_vec_pack_cond") ||
-        (rtn == "rt_b_i32_vec_filter_sel")) {
+        (rtn == "rt_b_i32_vec_filter_sel") ||
+        (rtn == "rt_ffi_read_i32_vec") ||
+        (rtn == "rt_ffi_read_i32_vec_into") ||
+        (rtn == "rt_fbip_ffi_read_i32_vec_into")) {
         vec!["kind", "i32-vec"]
     } else if ((rtn == "rt_b_f32_vec_make") ||
         (rtn == "rt_b_f32_vec_from_list") ||
@@ -428,7 +434,10 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_u8_vec_copy_str_2d") ||
         (rtn == "rt_fbip_u8_vec_copy_str_2d") ||
         (rtn == "rt_b_u8_vec_blit_2d") ||
-        (rtn == "rt_fbip_u8_vec_blit_2d")) {
+        (rtn == "rt_fbip_u8_vec_blit_2d") ||
+        (rtn == "rt_ffi_read_bytes") ||
+        (rtn == "rt_ffi_read_bytes_into") ||
+        (rtn == "rt_fbip_ffi_read_bytes_into")) {
         vec!["kind", "u8-vec"]
     } else if ((rtn == "rt_b_make_map") ||
         (rtn == "rt_b_map_put") ||
@@ -2275,7 +2284,19 @@ pub fn xa_air_opt_h_inline_leaf_rt_p(rt_name: Val) -> Val {
                                                                                                                                         (rt_name == "rt_ffi_write_zigzag_from") ||
                                                                                                                                         (
                                                                                                                                             (rt_name == "rt_ffi_write_zigzag_array") ||
-                                                                                                                                            ((rt_name == "rt_ffi_write_bytes") || (rt_name == "rt_ffi_write_i64_dec"))
+                                                                                                                                            (
+                                                                                                                                                (rt_name == "rt_ffi_write_bytes") ||
+                                                                                                                                                (
+                                                                                                                                                    (rt_name == "rt_ffi_write_i64_dec") ||
+                                                                                                                                                    (
+                                                                                                                                                        (rt_name == "rt_ffi_crc32c") ||
+                                                                                                                                                        (
+                                                                                                                                                            (rt_name == "rt_ffi_xxh64") ||
+                                                                                                                                                            ((rt_name == "rt_ffi_find_byte") || (rt_name == "rt_ffi_write_i32_vec"))
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )

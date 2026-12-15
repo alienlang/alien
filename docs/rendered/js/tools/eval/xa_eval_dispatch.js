@@ -301,6 +301,13 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     case sym("ffi-write-f64-vec"):
     case sym("ffi-read-i64-vec"):
     case sym("ffi-write-i64-vec"):
+    case sym("ffi-read-i32-vec"):
+    case sym("ffi-read-i32-vec-into!"):
+    case sym("ffi-write-i32-vec"):
+    case sym("ffi-read-bytes-into!"):
+    case sym("ffi-crc32c"):
+    case sym("ffi-xxh64"):
+    case sym("ffi-find-byte"):
     case sym("ffi-f64-dot-ptr"):
     case sym("ffi-f64-dot-norm-ptr"):
     case sym("ffi-alloc-buf"):
@@ -1853,6 +1860,13 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-write-f64-vec"),
     sym("ffi-read-i64-vec"),
     sym("ffi-write-i64-vec"),
+    sym("ffi-read-i32-vec"),
+    sym("ffi-read-i32-vec-into!"),
+    sym("ffi-write-i32-vec"),
+    sym("ffi-read-bytes-into!"),
+    sym("ffi-crc32c"),
+    sym("ffi-xxh64"),
+    sym("ffi-find-byte"),
     sym("ffi-f64-dot-ptr"),
     sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
@@ -1988,6 +2002,13 @@ function xaeMakePureEnv() {
     sym("ffi-write-f64-vec"),
     sym("ffi-read-i64-vec"),
     sym("ffi-write-i64-vec"),
+    sym("ffi-read-i32-vec"),
+    sym("ffi-read-i32-vec-into!"),
+    sym("ffi-write-i32-vec"),
+    sym("ffi-read-bytes-into!"),
+    sym("ffi-crc32c"),
+    sym("ffi-xxh64"),
+    sym("ffi-find-byte"),
     sym("ffi-f64-dot-ptr"),
     sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),

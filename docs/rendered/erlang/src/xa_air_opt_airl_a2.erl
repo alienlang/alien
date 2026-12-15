@@ -993,7 +993,11 @@ xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
         (Rtn =:= "rt_ffi_write_zigzag_from") orelse
         (Rtn =:= "rt_ffi_write_zigzag_array") orelse
         (Rtn =:= "rt_ffi_write_bytes") orelse
-        (Rtn =:= "rt_ffi_write_i64_dec")).
+        (Rtn =:= "rt_ffi_write_i64_dec") orelse
+        (Rtn =:= "rt_ffi_crc32c") orelse
+        (Rtn =:= "rt_ffi_xxh64") orelse
+        (Rtn =:= "rt_ffi_find_byte") orelse
+        (Rtn =:= "rt_ffi_write_i32_vec")).
 
 %% True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
@@ -1286,6 +1290,10 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                             (Rtn =:= "rt_ffi_write_zigzag") orelse
                             (Rtn =:= "rt_ffi_write_bytes") orelse
                             (Rtn =:= "rt_ffi_write_i64_dec") orelse
+                            (Rtn =:= "rt_ffi_crc32c") orelse
+                            (Rtn =:= "rt_ffi_xxh64") orelse
+                            (Rtn =:= "rt_ffi_find_byte") orelse
+                            (Rtn =:= "rt_ffi_write_i32_vec") orelse
                             (Rtn =:= "rt_ffi_ptr_add")) of
                             true -> al_put(NzM, P1, true);
                             false -> NzM
@@ -1315,6 +1323,9 @@ xa_air_opt_l_sbpos_rt_fix_ret_p(Rtn) ->
         (Rtn =:= "rt_ffi_write_zigzag_array") orelse
         (Rtn =:= "rt_ffi_write_bytes") orelse
         (Rtn =:= "rt_ffi_write_i64_dec") orelse
+        (Rtn =:= "rt_ffi_crc32c") orelse
+        (Rtn =:= "rt_ffi_find_byte") orelse
+        (Rtn =:= "rt_ffi_write_i32_vec") orelse
         (Rtn =:= "rt_ffi_find_json_special") orelse
         (Rtn =:= "rt_ffi_skip_json_ws")).
 

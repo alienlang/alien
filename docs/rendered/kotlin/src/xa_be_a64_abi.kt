@@ -415,7 +415,8 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                         (rtName == "rt_b_map_put" ||
                             rtName == "rt_b_vec_set" ||
                             rtName == "rt_slice_chk" ||
-                            rtName == "rt_crc32c_hw") -> {
+                            rtName == "rt_crc32c_hw" ||
+                            rtName == "rt_ffi_xxh64") -> {
                             return 3L
                         }
                         rtName == "rt_alloc_clo" -> {
@@ -455,7 +456,8 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                             rtName == "rt_b_pmap_vec" ||
                             rtName == "rt_b_slice_eq" ||
                             rtName == "rt_b_sys_exec" ||
-                            rtName == "rt_equal_bool") -> {
+                            rtName == "rt_equal_bool" ||
+                            rtName == "rt_ffi_crc32c") -> {
                             return 2L
                         }
                         (rtName == "rt_b_map_fold" || rtName == "rt_ryu_format") -> {
@@ -586,6 +588,9 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                             rtName == "rt_b_xa_jit_call") -> {
                             return 3L
                         }
+                        rtName == "rt_ffi_find_byte" -> {
+                            return 4L
+                        }
                         else -> {
                             return -1L
                         }
@@ -683,7 +688,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                 rtName == "rt_jit_invoke_tramp" -> {
                     return 7L
                 }
-                rtName == "rt_b_f64_vec_axpy_u" -> {
+                (rtName == "rt_b_f64_vec_axpy_u" || rtName == "rt_ffi_read_i32_vec") -> {
                     return 2L
                 }
                 else -> {
@@ -714,6 +719,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_bytes_patch_u32" ||
                     rtName == "rt_b_map_get_str_sub" ||
                     rtName == "rt_ffi_f64_dot_ptr_u" ||
+                    rtName == "rt_ffi_write_i32_vec" ||
                     rtName == "rt_sha1_blocks_shani") -> {
                     return 3L
                 }
@@ -757,7 +763,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                 rtName == "rt_fbip_f64_vec_axpy_u" -> {
                     return 2L
                 }
-                rtName == "rt_sha256_blocks_shani" -> {
+                (rtName == "rt_sha256_blocks_shani" || rtName == "rt_ffi_read_bytes_into") -> {
                     return 3L
                 }
                 else -> {
@@ -779,10 +785,16 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
             }
         }
         24L -> {
-            if (rtName == "rt_arena_unwind_to_depth") {
-                return 2L
-            } else {
-                return -1L
+            when {
+                rtName == "rt_arena_unwind_to_depth" -> {
+                    return 2L
+                }
+                rtName == "rt_ffi_read_i32_vec_into" -> {
+                    return 3L
+                }
+                else -> {
+                    return -1L
+                }
             }
         }
         25L -> {
@@ -793,7 +805,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
             }
         }
         27L -> {
-            if (rtName == "rt_b_unix_read_line_bounded") {
+            if (rtName == "rt_b_unix_read_line_bounded" || rtName == "rt_fbip_ffi_read_bytes_into") {
                 return 3L
             } else {
                 return -1L
@@ -802,6 +814,13 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
         28L -> {
             if (rtName == "rt_b_bytes_find_html_special") {
                 return 2L
+            } else {
+                return -1L
+            }
+        }
+        29L -> {
+            if (rtName == "rt_fbip_ffi_read_i32_vec_into") {
+                return 3L
             } else {
                 return -1L
             }

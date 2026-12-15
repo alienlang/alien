@@ -4868,7 +4868,10 @@ xa_air_ffi_nogc_p(Nm) ->
         (Nm =:= "rt_ffi_write_zigzag_from") orelse
         (Nm =:= "rt_ffi_write_zigzag_array") orelse
         (Nm =:= "rt_ffi_write_bytes") orelse
-        (Nm =:= "rt_ffi_write_i64_dec")).
+        (Nm =:= "rt_ffi_write_i64_dec") orelse
+        (Nm =:= "rt_ffi_crc32c") orelse
+        (Nm =:= "rt_ffi_find_byte") orelse
+        (Nm =:= "rt_ffi_write_i32_vec")).
 
 %% Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
 xa_air_isa_info(Kind) ->

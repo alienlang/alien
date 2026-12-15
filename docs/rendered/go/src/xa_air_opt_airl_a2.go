@@ -1107,7 +1107,11 @@ func xaAirOptLSbposRtGatedP(rtn any) any {
 		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
 		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
 		alEqual(rtn, "rt_ffi_write_bytes") ||
-		alEqual(rtn, "rt_ffi_write_i64_dec"))
+		alEqual(rtn, "rt_ffi_write_i64_dec") ||
+		alEqual(rtn, "rt_ffi_crc32c") ||
+		alEqual(rtn, "rt_ffi_xxh64") ||
+		alEqual(rtn, "rt_ffi_find_byte") ||
+		alEqual(rtn, "rt_ffi_write_i32_vec"))
 }
 
 // True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
@@ -1379,6 +1383,10 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 		alEqual(rtn, "rt_ffi_write_zigzag") ||
 		alEqual(rtn, "rt_ffi_write_bytes") ||
 		alEqual(rtn, "rt_ffi_write_i64_dec") ||
+		alEqual(rtn, "rt_ffi_crc32c") ||
+		alEqual(rtn, "rt_ffi_xxh64") ||
+		alEqual(rtn, "rt_ffi_find_byte") ||
+		alEqual(rtn, "rt_ffi_write_i32_vec") ||
 		alEqual(rtn, "rt_ffi_ptr_add")) {
 		return alPut(nzM, p1, true)
 	} else {
@@ -1405,6 +1413,9 @@ func xaAirOptLSbposRtFixRetP(rtn any) any {
 		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
 		alEqual(rtn, "rt_ffi_write_bytes") ||
 		alEqual(rtn, "rt_ffi_write_i64_dec") ||
+		alEqual(rtn, "rt_ffi_crc32c") ||
+		alEqual(rtn, "rt_ffi_find_byte") ||
+		alEqual(rtn, "rt_ffi_write_i32_vec") ||
 		alEqual(rtn, "rt_ffi_find_json_special") ||
 		alEqual(rtn, "rt_ffi_skip_json_ws"))
 }
