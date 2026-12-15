@@ -1334,12 +1334,20 @@
   (def- tok-phrases ((cfg FtsConfig) (phrs (list str)) (acc (list CompiledPhrase))) -> (list CompiledPhrase)
     (if (null phrs) (reverse acc) (tok-phrases cfg (cdr phrs) (cons (compile-phrase (fts-tokenize cfg (car phrs))) acc))))
 
+  ;; True when any compiled phrase has zero searchable tokens (matches fts-search-phrase returning nil).
+  (def- any-empty-phrase? ((cps (list CompiledPhrase))) -> bool
+    (cond
+      ((null cps) nil)
+      ((fx= (compiledphrase-m (car cps)) 0) t)
+      (t (any-empty-phrase? (cdr cps)))))
+
   ;; Keep the top-k candidates (score order) that satisfy every phrase constraint.
   (def- filter-all-phrases ((idx FtsIndex) (phrs (list str)) (cands (list (pair i64 f64))) (k i64))
       -> (list (pair i64 f64))
     (if (null phrs)
       (take-k cands k nil)
-      (filter-phrase-cands idx (tok-phrases (ftsindex-cfg idx) phrs nil) cands k nil)))
+      (let ((cps (tok-phrases (ftsindex-cfg idx) phrs nil)))
+        (if (any-empty-phrase? cps) nil (filter-phrase-cands idx cps cands k nil)))))
 
   ;; Take at most k items from xs preserving order.
   (def- take-k ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
