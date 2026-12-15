@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2159,10 +2159,9 @@ pub fn xa_air_rt_compact_nopar_alts() -> Val {
     ]
 }
 
-/// Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
-/// 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
-// local
-fn xa_air_rt_no_flt_elf_alts() -> Val {
+/// Closed-world static-ELF aliases when user code has zero floats and no export can accept a float (`--args` may still
+/// parse a float literal via `rt_f64_parse_str_diet`, so `rt_f64_parse_str` and `rt_f64_box` stay live).
+pub fn xa_air_rt_no_flt_except_parse_alts() -> Val {
     vec![
         cons("rt_w1d_has_nan", "rt_lib_stop_threads_nopar"),
         cons("rt_w1d_eq_self_kind", "rt_lib_stop_threads_nopar"),
@@ -2174,16 +2173,26 @@ fn xa_air_rt_no_flt_elf_alts() -> Val {
         cons("rt_b_f64_mul", "rt_lib_stop_threads_nopar"),
         cons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
         cons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
-        cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
         cons("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
         cons("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
-        cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
-        cons("rt_f64_box", "rt_lib_stop_threads_nopar"),
         cons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),
         cons("rt_w1d_has_nan_eq", "rt_lib_abi_version"),
         cons("rt_w1d_eq_self_fast", "rt_lib_abi_version"),
         cons("rt_w1d_hnode_no_nan", "rt_lib_abi_version")
     ]
+}
+
+/// Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
+/// 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
+// local
+fn xa_air_rt_no_flt_elf_alts() -> Val {
+    cons(
+        cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
+        cons(
+            cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
+            cons(cons("rt_f64_box", "rt_lib_stop_threads_nopar"), xa_air_rt_no_flt_except_parse_alts())
+        )
+    )
 }
 
 /// Closed-world static-ELF aliases for programs with no reachable `future`/`force` (`!fut-p`).
@@ -2260,11 +2269,32 @@ pub fn xa_air_rt_zero_stub_alts() -> Val {
             cons("rt_apply_list", "rt_apply_list_plain"),
             cons("rt_fatal_str", "rt_fatal_str_plain"),
             cons("rt_intern_buf", "rt_intern_t_only"),
+            cons("rt_intern_buf", "rt_st_intern_buf_ptr"),
+            cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
+            cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"),
             cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"),
+            cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
+            cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
+            cons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
+            cons("rt_ryu_format", "rt_w1n_ryu_diet"),
+            cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+            cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+            cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+            cons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"),
+            cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"),
+            cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
+            cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
+            cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"),
+            cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"),
+            cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+            cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+            cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+            cons("rt_err_i64_msg", "rt_err_type"),
             cons("rt_freeze_const_globals", "rt_freeze_soft_init"),
             cons("rt_freeze_const_globals", "rt_freeze_noop"),
             cons("rt_print_profile", "rt_print_profile_empty"),
             cons("rt_cli_emit_result", "rt_cli_emit_result_scalar"),
+            cons("rt_cli_emit_result", "rt_cli_emit_result_nopair"),
             cons("rt_b_parse_lisp", "rt_cli_parse_zero_args"),
             cons("rt_b_parse_lisp", "rt_cli_parse_zero_args_cstr"),
             cons("rt_cli_args_list", "rt_cli_noop_id"),

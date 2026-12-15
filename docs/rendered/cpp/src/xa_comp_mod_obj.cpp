@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 198 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 199 fns, 0 structs | 22 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3319,6 +3319,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_list(al_tail(rr), al_head(rr));
 }
 
+/// Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away.
+// local
+[[nodiscard]] AlVal xa_obj_a64_par_rt_chunk_nosb2(auto task) {
+  const auto base_id = al_nth(int64_t{0}, task);
+  const auto rforms = al_nth(int64_t{1}, task);
+  const auto tgt_desc = al_nth(int64_t{2}, task);
+  const auto sigs = al_nth(int64_t{3}, task);
+  const auto rt_lbl_map = al_nth(int64_t{4}, task);
+  const auto rt_dm = al_nth(int64_t{5}, task);
+  const auto cmodw = xa_be_a64_cmod_chunk_init(al_nth(int64_t{6}, task), base_id);
+  const auto fns = xa_air_opt_no_sb2_fns(xa_air_rt_lower_routines(rforms, tgt_desc, sigs), nullptr);
+  const auto rr = xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmodw, xa_air_ra_target_a64(), nullptr);
+  return al_list(al_tail(rr), al_head(rr));
+}
+
 /// Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
 // local
 [[nodiscard]] AlVal xa_obj_a64_merge_rt_res(auto res_vec, auto idx, auto n, auto cmod, auto new_id, auto irs_acc, auto syms, auto symord, auto strs, auto strord, auto bigs, auto bigord, auto quos, auto data) {
@@ -3362,7 +3377,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
 // local
-[[nodiscard]] AlVal xa_obj_a64_compile_rt_rforms(auto rforms, auto tgt_desc, auto sigs, auto rt_lbl_map, auto rt_dm, auto cmod, auto ra_tgt) {
+[[nodiscard]] AlVal xa_obj_a64_compile_rt_rforms(auto rforms, auto tgt_desc, auto sigs, auto rt_lbl_map, auto rt_dm, auto cmod, auto ra_tgt, auto no_sb2_p) {
   const auto n = xa_list_len(rforms);
   if ((n >= int64_t{48}) && al_is_null(xa_cmod_sandbox_p(cmod))) {
     const auto nworkers = ((n >= int64_t{120}) ? int64_t{8} : int64_t{4});
@@ -3382,7 +3397,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       cmod,
       nullptr
     );
-    const auto res_vec = al_pmap(xa_obj_a64_par_rt_chunk, tasks);
+    const auto res_vec = al_pmap(al_if(al_truthy(no_sb2_p), [&]() { return xa_obj_a64_par_rt_chunk_nosb2; }, [&]() { return xa_obj_a64_par_rt_chunk; }), tasks);
     const auto new_id = (id0 + ((nworkers + int64_t{1}) * id_step));
     return xa_obj_a64_merge_rt_res(
       res_vec,
@@ -3401,14 +3416,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       xa_cmod_xcmdata(cmod)
     );
   } else {
-    return xa_obj_a64_compile_fns(
-      xa_air_rt_lower_routines(rforms, tgt_desc, sigs),
-      rt_lbl_map,
-      rt_dm,
-      cmod,
-      ra_tgt,
-      nullptr
-    );
+    const auto fns0 = xa_air_rt_lower_routines(rforms, tgt_desc, sigs);
+    const auto fns = al_if(al_truthy(no_sb2_p), [&]() { return xa_air_opt_no_sb2_fns(fns0, nullptr); }, [&]() { return fns0; });
+    return xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmod, ra_tgt, nullptr);
   }
 }
 
@@ -3616,7 +3626,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       rt_lbl_map,
       rt_dm,
       cmod2p,
-      ra_tgt
+      ra_tgt,
+      ((!al_truthy(uses_jit_p)) && al_is_null(xa_cmod_sandbox_p(cmod2p)))
     );
     const auto cmod3 = al_head(rr);
     const auto rt_irs = al_tail(rr);

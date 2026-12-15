@@ -1104,17 +1104,12 @@ func xaBeA64CollectUdataLbls(udata any, m any) any {
 	}
 }
 
-// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+// True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`.
 func xaBeA64RtDataKeepLblP(nm any, liveLbls any) any {
 	return alOr(
 		xaSbHasP(nm, liveLbls),
 		func() any {
-			return alOr(
-				xaRtBssBufferP(nm),
-				func() any {
-					return (alEqual(nm, "rt_jit_symtab") || ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_clo_")))
-				},
-			)
+			return (alEqual(nm, "rt_jit_symtab") || ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_clo_")))
 		},
 	)
 }

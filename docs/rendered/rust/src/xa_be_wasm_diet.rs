@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10367,6 +10369,232 @@ fn xa_be_wasm_spec_print_fns(fns: Val, dm: Val, acc: Val) -> Val {
             },
             acc
         ))
+    }
+}
+
+/// True when `fn` mentions any direct `rt_b_str` or `rt_b_equal` call or tail call.
+// local
+fn xa_be_wasm_fn_has_str_p(blks: Val, bi: Val, nb: Val) -> Val {
+    if (bi >= nb) {
+        None
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let tm = xa_air_blk_term(b);
+        let tn = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "tailcall.rt")) {
+            xa_air_v_callee_name(xa_air_term_args(tm))
+        } else {
+            None
+        };
+        let hit = ((tn == "rt_b_str") || (tn == "rt_b_equal"));
+        if (al_truthy(&(hit)) ||
+            al_truthy(&(xa_be_wasm_insts_has_str_eq_p(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)))))) {
+            true
+        } else {
+            xa_be_wasm_fn_has_str_p(blks, al_wrap((bi + 1)), nb)
+        }
+    }
+}
+
+/// True when any instruction in `insts[i..n)` is `(call.rt rt_b_str ...)` or `(call.rt rt_b_equal ...)`.
+// local
+fn xa_be_wasm_insts_has_str_eq_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let cn = if (xa_air_inst_op(ins).to_string() == "call.rt") {
+            xa_air_v_callee_name(xa_air_inst_args(ins))
+        } else {
+            None
+        };
+        if ((cn == "rt_b_str") || (cn == "rt_b_equal")) {
+            true
+        } else {
+            xa_be_wasm_insts_has_str_eq_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Eliminate proven-string `(call.rt rt_b_str v)` via SSA var substitution (`subst`), rewrite integer-proven
+/// `rt_b_str` -> `rt_b_number_to_string`, and rewrite string-string `rt_b_equal` -> `rt_b_str_eq` in `insts[i..n)`.
+// local
+fn xa_be_wasm_spec_str_insts(insts: Val, i: Val, n: Val, sm: Val, gm: Val, fm: Val, fgm: Val, acc: Val, subst: Val) -> Val {
+    if (i >= n) {
+        cons(acc, subst)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let dsts = xa_air_inst_dsts(ins);
+        let nm = (if (op == "call.rt") { xa_air_v_callee_name(args) } else { None });
+        let cargs = (if nm.is_none() { None } else { tail(args) });
+        let src = xa_air_inst_src(ins);
+        let at = xa_air_inst_attrs(ins);
+        if ((nm == "rt_b_str") &&
+            (xa_list_len(cargs) == 1) &&
+            al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) &&
+            pairp(dsts) &&
+            tail(dsts).is_none() &&
+            al_truthy(&(xa_be_wasm_all_str_ops_p(cargs, sm, gm)))) {
+            xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, acc, map_put(subst, head(head(dsts)), head(cargs)))
+        } else if ((nm == "rt_b_str") &&
+            (xa_list_len(cargs) == 1) &&
+            al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) &&
+            (al_truthy(&(fm.get(xa_air_v_op_arg1(head(cargs))))) ||
+                ((!fgm.is_none()) && al_truthy(&(fgm.get(xa_air_v_op_arg1(head(cargs)))))))) {
+            xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
+                xa_air_mk_inst(
+                    dsts,
+                    "call.rt",
+                    cons(vec![sym("imm-sym"), "rt_b_number_to_string"], cargs),
+                    xa_air_inst_facts(ins),
+                    src,
+                    at
+                ),
+                acc
+            ), subst)
+        } else if ((nm == "rt_b_equal") &&
+            (xa_list_len(cargs) == 2) &&
+            al_truthy(&(xa_be_wasm_all_str_ops_p(cargs, sm, gm)))) {
+            xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
+                xa_air_mk_inst(
+                    dsts,
+                    "call.rt",
+                    cons(vec![sym("imm-sym"), "rt_b_str_eq"], cargs),
+                    xa_air_inst_facts(ins),
+                    src,
+                    at
+                ),
+                acc
+            ), subst)
+        } else {
+            xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(ins, acc), subst)
+        }
+    }
+}
+
+/// Rewrite all blocks of one AIR-L function for target-independent string/integer `rt_b_str` and string `rt_b_equal`,
+/// returning `(new-blocks . subst)` where `subst` maps eliminated proven-string `rt_b_str` defs to their argument var.
+// local
+fn xa_be_wasm_spec_str_blks(blks: Val, bi: Val, nb: Val, reach: Val, eff: Val, feff: Val, sm: Val, fm: Val, acc: Val, subst: Val) -> Val {
+    if (bi >= nb) {
+        cons(xa_air_list_to_vec(reverse(acc)), subst)
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        let gm = (if reach.get(bn).is_none() { None } else { xa_be_wasm_blk_gm(bn, eff) });
+        let fgm = (if reach.get(bn).is_none() { None } else { xa_be_wasm_blk_gm(bn, feff) });
+        let insts = xa_air_blk_insts(b);
+        let ir = xa_be_wasm_spec_str_insts(insts, 0, xa_air_v_ninsts(insts), sm, gm, fm, fgm, None, subst);
+        let irev = head(ir);
+        let subst1 = tail(ir);
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let tnm = (if (top == "tailcall.rt") { xa_air_v_callee_name(targs) } else { None });
+        let tcargs = (if tnm.is_none() { None } else { tail(targs) });
+        let tm1 = (if ((tnm == "rt_b_str") &&
+            (xa_list_len(tcargs) == 1) &&
+            al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) &&
+            al_truthy(&(xa_be_wasm_all_str_ops_p(tcargs, sm, gm)))) { xa_air_mk_term("ret", tcargs, xa_air_term_src(tm), xa_air_term_attrs(tm)) } else { (if ((tnm == "rt_b_str") &&
+            (xa_list_len(tcargs) == 1) &&
+            al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) &&
+            (al_truthy(&(fm.get(xa_air_v_op_arg1(head(tcargs))))) ||
+                ((!fgm.is_none()) && al_truthy(&(fgm.get(xa_air_v_op_arg1(head(tcargs)))))))) { xa_air_mk_term(
+            "tailcall.rt",
+            cons(vec![sym("imm-sym"), "rt_b_number_to_string"], tcargs),
+            xa_air_term_src(tm),
+            xa_air_term_attrs(tm)
+        ) } else { (if ((tnm == "rt_b_equal") &&
+            (xa_list_len(tcargs) == 2) &&
+            al_truthy(&(xa_be_wasm_all_str_ops_p(tcargs, sm, gm)))) { xa_air_mk_term(
+            "tailcall.rt",
+            cons(vec![sym("imm-sym"), "rt_b_str_eq"], tcargs),
+            xa_air_term_src(tm),
+            xa_air_term_attrs(tm)
+        ) } else { tm }) }) });
+        xa_be_wasm_spec_str_blks(blks, al_wrap((bi + 1)), nb, reach, eff, feff, sm, fm, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(b),
+                bn,
+                xa_air_blk_params(b),
+                xa_air_list_to_vec(reverse(irev)),
+                tm1,
+                xa_air_blk_attrs(b)
+            ),
+            acc
+        ), subst1)
+    }
+}
+
+/// Chase `subst` var chain starting at `op` to its surviving root operand (bounded by `rem` hops for termination).
+// local
+fn xa_be_wasm_chase_subst(op: Val, subst: Val, rem: Val) -> Val {
+    if ((rem <= 0) || (!(al_eq(xa_air_v_op_tag(op), sym("var"))))) {
+        op
+    } else {
+        let k = xa_air_v_op_arg1(op);
+        if subst.contains_key(k) {
+            xa_be_wasm_chase_subst(subst.get(k), subst, al_wrap((rem - 1)))
+        } else {
+            op
+        }
+    }
+}
+
+/// Flatten every entry in `subst` to a direct 1-hop mapping so arbitrarily deep `(str ...)` chains never hit hop caps.
+// local
+fn xa_be_wasm_flatten_subst_loop(ks: Val, subst: Val, n: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xa_be_wasm_flatten_subst_loop(tail(ks), subst, n, map_put(acc, k, xa_be_wasm_chase_subst(subst.get(k), subst, n)))
+    }
+}
+
+/// Target-independent flow-sensitive AIR-L pass specializing proven integer `(str x)` -> `rt_b_number_to_string`,
+/// eliminating proven string `(str x)` via flattened SSA substitution (or `ret x` for tail calls), and specializing
+/// proven string-string `rt_b_equal` -> `rt_b_str_eq`.
+pub fn xa_be_wasm_spec_str_fn(fn_: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blks);
+    if ((nb <= 0) || (!(al_truthy(&(xa_be_wasm_fn_has_str_p(blks, 0, nb)))))) {
+        fn_
+    } else {
+        let entry = xa_air_blk_name(xa_air_v_blk_at(blks, 0));
+        let p0 = xa_be_wasm_sf_seed_params(xa_air_fn_params(fn_), HashMap::new(), HashMap::new());
+        let p1 = xa_be_wasm_sf_seed_params(xa_air_blk_params(xa_air_v_blk_at(blks, 0)), head(p0), tail(p0));
+        let st = xa_be_wasm_sf_blks(blks, 0, nb, HashMap::new(), head(p1), tail(p1), HashMap::new(), HashMap::new());
+        let reach = xa_be_wasm_cfg_reach(vec![entry], HashMap::new(), nth(3, st));
+        let rcfg = xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), HashMap::new(), HashMap::new(), HashMap::new());
+        let sg = xa_be_wasm_seed_guards(blks, 0, nb, entry, reach, nth(0, rcfg), HashMap::new());
+        let eff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), sg);
+        let fg = xa_be_wasm_seed_fix_guards(blks, 0, nb, entry, reach, nth(0, rcfg), HashMap::new());
+        let feff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), fg);
+        let sm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st));
+        let fm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), feff, nth(1, st));
+        let res = xa_be_wasm_spec_str_blks(blks, 0, nb, reach, eff, feff, sm, fm, None, HashMap::new());
+        let nblks = head(res);
+        let subst0 = tail(res);
+        let ns = subst0.len();
+        if (ns > 0) {
+            let subst = xa_be_wasm_flatten_subst_loop(map_keys(subst0), subst0, ns, HashMap::new());
+            xa_air_opt_rebuild_fn(fn_, xa_air_opt_apply_subst_blks(nblks, 0, nb, subst, None))
+        } else {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                nblks,
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                xa_air_fn_attrs(fn_)
+            )
+        }
     }
 }
 

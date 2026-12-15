@@ -1596,18 +1596,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+/// True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`.
 [[nodiscard]] AlVal xa_be_a64_rt_data_keep_lbl_p(auto nm, auto live_lbls) {
   return al_or(
     xa_sb_has_p(nm, live_lbls),
     [&]() -> AlVal {
-      return al_or(
-        xa_rt_bss_buffer_p(nm),
-        [&]() -> AlVal {
-          return (al_equal(nm, "rt_jit_symtab") ||
-            ((al_len(nm) >= int64_t{7}) && al_equal(al_sub(nm, int64_t{0}, int64_t{7}), "rt_clo_")));
-        }
-      );
+      return (al_equal(nm, "rt_jit_symtab") ||
+        ((al_len(nm) >= int64_t{7}) && al_equal(al_sub(nm, int64_t{0}, int64_t{7}), "rt_clo_")));
     }
   );
 }

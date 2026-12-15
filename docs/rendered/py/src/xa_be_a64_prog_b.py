@@ -814,16 +814,13 @@ def xa_be_a64_collect_udata_lbls(udata, m):
         else:
             return xa_be_a64_collect_udata_lbls(tail(udata), m)
 
-# True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+# True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`.
 def xa_be_a64_rt_data_keep_lbl_p(nm, live_lbls):
     return al_or(
         xa_sb_has_p(nm, live_lbls),
-        lambda: al_or(
-            xa_rt_bss_buffer_p(nm),
-            lambda: (
-                al_equal(nm, "rt_jit_symtab") or
-                (al_bool((al_len(nm) >= 7)) and al_equal(al_sub(nm, 0, 7), "rt_clo_"))
-            )
+        lambda: (
+            al_equal(nm, "rt_jit_symtab") or
+            (al_bool((al_len(nm) >= 7)) and al_equal(al_sub(nm, 0, 7), "rt_clo_"))
         )
     )
 

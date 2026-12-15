@@ -3331,6 +3331,39 @@ def xa_air_rt_w1n_big_part_10():
         ],
         [
             sym("routine"),
+            "rt_w1n_i100_str_init_get",
+            [[sym("w"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("wasm32"),
+                    [
+                        sym("ret"),
+                        [
+                            sym("i64->val"),
+                            [
+                                sym("or"),
+                                [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_w1n_i100_strs"]], [sym("*"), sym("w"), 3]],
+                                2
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [[sym("tbl"), sym("i64"), [sym("call"), "rt_str_cache_ensure"]]],
+                        [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("tbl"), [sym("*"), sym("w"), 3]], 2]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_b_number_to_string",
             [[sym("n"), sym("val")]],
             sym("->"),
@@ -3348,9 +3381,30 @@ def xa_air_rt_w1n_big_part_10():
                             sym("if"),
                             [sym("u<="), sym("w"), 792],
                             [
-                                sym("let"),
-                                [[sym("tbl"), sym("i64"), [sym("val->i64"), [sym("data"), "rt_d_w1n_i100_strs"]]]],
-                                [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("tbl"), [sym("*"), sym("w"), 3]], 2]]]
+                                sym("impl"),
+                                [
+                                    sym("wasm32"),
+                                    [
+                                        sym("let"),
+                                        [[sym("tbl"), sym("i64"), [sym("val->i64"), [sym("data"), "rt_d_w1n_i100_strs"]]]],
+                                        [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("tbl"), [sym("*"), sym("w"), 3]], 2]]]
+                                    ]
+                                ],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("let"),
+                                        [
+                                            [
+                                                sym("tbl"),
+                                                sym("i64"),
+                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_bss_str_cache"]], 0]
+                                            ]
+                                        ],
+                                        [sym("if"), [sym("=="), sym("tbl"), 0], [sym("tailcall"), "rt_w1n_i100_str_init_get", sym("w")]],
+                                        [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("tbl"), [sym("*"), sym("w"), 3]], 2]]]
+                                    ]
+                                ]
                             ]
                         ],
                         [

@@ -719,6 +719,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     al_list(
       al_list(al_sym("lbl"), "rt_has_avx2_fma"),
       al_list(al_sym("u64"), int64_t{1}),
+      al_list(al_sym("lbl"), "rt_bss_str_cache"),
+      al_list(al_sym("u64"), int64_t{0}),
       al_list(al_sym("lbl"), "rt_has_sha_ni"),
       al_list(al_sym("u64"), (al_truthy(apple_p) ? int64_t{1} : int64_t{0})),
       al_list(al_sym("lbl"), "rt_has_sse42"),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 109 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3002,10 +3002,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
-/// 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
-// local
-[[nodiscard]] AlVal xa_air_rt_no_flt_elf_alts() {
+/// Closed-world static-ELF aliases when user code has zero floats and no export can accept a float (`--args` may still
+/// parse a float literal via `rt_f64_parse_str_diet`, so `rt_f64_parse_str` and `rt_f64_box` stay live).
+[[nodiscard]] AlVal xa_air_rt_no_flt_except_parse_alts() {
   return sexp(
     al_cons("rt_w1d_has_nan", "rt_lib_stop_threads_nopar"),
     al_cons("rt_w1d_eq_self_kind", "rt_lib_stop_threads_nopar"),
@@ -3017,16 +3016,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_cons("rt_b_f64_mul", "rt_lib_stop_threads_nopar"),
     al_cons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
     al_cons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
-    al_cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
     al_cons("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
     al_cons("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
-    al_cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
-    al_cons("rt_f64_box", "rt_lib_stop_threads_nopar"),
     al_cons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),
     al_cons("rt_w1d_has_nan_eq", "rt_lib_abi_version"),
     al_cons("rt_w1d_eq_self_fast", "rt_lib_abi_version"),
     al_cons("rt_w1d_hnode_no_nan", "rt_lib_abi_version")
   );
+}
+
+/// Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
+/// 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
+// local
+[[nodiscard]] AlVal xa_air_rt_no_flt_elf_alts() {
+  return al_cons(al_cons("rt_b_f64", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_f64_box", "rt_lib_stop_threads_nopar"), xa_air_rt_no_flt_except_parse_alts())));
 }
 
 /// Closed-world static-ELF aliases for programs with no reachable `future`/`force` (`!fut-p`).
@@ -3103,11 +3106,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_cons("rt_apply_list", "rt_apply_list_plain"),
       al_cons("rt_fatal_str", "rt_fatal_str_plain"),
       al_cons("rt_intern_buf", "rt_intern_t_only"),
+      al_cons("rt_intern_buf", "rt_st_intern_buf_ptr"),
+      al_cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
+      al_cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"),
       al_cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"),
+      al_cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
+      al_cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
+      al_cons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
+      al_cons("rt_ryu_format", "rt_w1n_ryu_diet"),
+      al_cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+      al_cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+      al_cons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"),
+      al_cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"),
+      al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+      al_cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+      al_cons("rt_err_i64_msg", "rt_err_type"),
       al_cons("rt_freeze_const_globals", "rt_freeze_soft_init"),
       al_cons("rt_freeze_const_globals", "rt_freeze_noop"),
       al_cons("rt_print_profile", "rt_print_profile_empty"),
       al_cons("rt_cli_emit_result", "rt_cli_emit_result_scalar"),
+      al_cons("rt_cli_emit_result", "rt_cli_emit_result_nopair"),
       al_cons("rt_b_parse_lisp", "rt_cli_parse_zero_args"),
       al_cons("rt_b_parse_lisp", "rt_cli_parse_zero_args_cstr"),
       al_cons("rt_cli_args_list", "rt_cli_noop_id"),

@@ -689,12 +689,58 @@ fn xa_air_rt_w1d_slice_part_02() -> Val {
                                             sym("off")
                                         ]
                                     ]
-                                ],
-                                vec![sym("tbl"), sym("i64"), vec![sym("val->i64"), vec![sym("data"), "rt_d_byte_strs"]]]
+                                ]
                             ],
                             vec![
-                                sym("ret"),
-                                vec![sym("i64->val"), vec![sym("or"), vec![sym("+"), sym("tbl"), vec![sym("*"), sym("b"), 24]], 2]]
+                                sym("impl"),
+                                vec![
+                                    sym("wasm32"),
+                                    vec![
+                                        sym("ret"),
+                                        vec![
+                                            sym("i64->val"),
+                                            vec![
+                                                sym("or"),
+                                                vec![
+                                                    sym("+"),
+                                                    vec![sym("val->i64"), vec![sym("data"), "rt_d_byte_strs"]],
+                                                    vec![sym("*"), sym("b"), 24]
+                                                ],
+                                                2
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                vec![
+                                    sym("portable"),
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("tbl"),
+                                                sym("i64"),
+                                                vec![
+                                                    sym("load-acq"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_bss_str_cache"]],
+                                                    0
+                                                ]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("tbl"), 0],
+                                            vec![sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]
+                                        ],
+                                        vec![
+                                            sym("ret"),
+                                            vec![
+                                                sym("i64->val"),
+                                                vec![sym("or"), vec![sym("+"), vec![sym("+"), sym("tbl"), 2400], vec![sym("*"), sym("b"), 24]], 2]
+                                            ]
+                                        ]
+                                    ]
+                                ]
                             ]
                         ]
                     ],

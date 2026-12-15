@@ -3920,6 +3920,46 @@ fn xa_air_rt_w1n_big_part_10() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_w1n_i100_str_init_get",
+            vec![vec![sym("w"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("wasm32"),
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("i64->val"),
+                            vec![
+                                sym("or"),
+                                vec![
+                                    sym("+"),
+                                    vec![sym("val->i64"), vec![sym("data"), "rt_d_w1n_i100_strs"]],
+                                    vec![sym("*"), sym("w"), 3]
+                                ],
+                                2
+                            ]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("portable"),
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("tbl"), sym("i64"), vec![sym("call"), "rt_str_cache_ensure"]]],
+                        vec![
+                            sym("ret"),
+                            vec![sym("i64->val"), vec![sym("or"), vec![sym("+"), sym("tbl"), vec![sym("*"), sym("w"), 3]], 2]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_b_number_to_string",
             vec![vec![sym("n"), sym("val")]],
             sym("->"),
@@ -3937,11 +3977,44 @@ fn xa_air_rt_w1n_big_part_10() -> Val {
                             sym("if"),
                             vec![sym("u<="), sym("w"), 792],
                             vec![
-                                sym("let"),
-                                vec![vec![sym("tbl"), sym("i64"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1n_i100_strs"]]]],
+                                sym("impl"),
                                 vec![
-                                    sym("ret"),
-                                    vec![sym("i64->val"), vec![sym("or"), vec![sym("+"), sym("tbl"), vec![sym("*"), sym("w"), 3]], 2]]
+                                    sym("wasm32"),
+                                    vec![
+                                        sym("let"),
+                                        vec![vec![sym("tbl"), sym("i64"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1n_i100_strs"]]]],
+                                        vec![
+                                            sym("ret"),
+                                            vec![sym("i64->val"), vec![sym("or"), vec![sym("+"), sym("tbl"), vec![sym("*"), sym("w"), 3]], 2]]
+                                        ]
+                                    ]
+                                ],
+                                vec![
+                                    sym("portable"),
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("tbl"),
+                                                sym("i64"),
+                                                vec![
+                                                    sym("load-acq"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_bss_str_cache"]],
+                                                    0
+                                                ]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("tbl"), 0],
+                                            vec![sym("tailcall"), "rt_w1n_i100_str_init_get", sym("w")]
+                                        ],
+                                        vec![
+                                            sym("ret"),
+                                            vec![sym("i64->val"), vec![sym("or"), vec![sym("+"), sym("tbl"), vec![sym("*"), sym("w"), 3]], 2]]
+                                        ]
+                                    ]
                                 ]
                             ]
                         ],

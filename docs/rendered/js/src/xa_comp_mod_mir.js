@@ -2418,7 +2418,8 @@ function xaAirM4bRtDataFpxFlags(acc) {
   const __th_2 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_1);
   const __th_3 = xaRtDataQ("rt_has_f16c", 0n, __th_2);
   const __th_4 = xaRtDataQ("rt_has_sse41", 0n, __th_3);
-  return xaRtDataQ("rt_has_avx512vl_dq", 0n, __th_4);
+  const __th_5 = xaRtDataQ("rt_has_avx512vl_dq", 0n, __th_4);
+  return xaRtDataQ("rt_bss_str_cache", 0n, __th_5);
 }
 
 /**

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -52,7 +52,6 @@ function xaAirRtDietRefBitsHi(nm, bits) {
   const b10 = (
     (al_truthy(xaAirRtDietHasSubP(nm, "map")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "hnode")) ||
-      al_truthy(xaAirRtDietHasSubP(nm, "parse_lisp")) ||
       al_truthy(xaAirRtDietHasSubP(nm, "json")))
       ? (b9 | 1024n)
       : b9
@@ -399,6 +398,75 @@ function xaAirRtRefsUseSymP(refs) {
   }
 }
 
+/** True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live). */
+// local
+function xaAirRtRefsUseHotSymP(refs) {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const nm = head(refs);
+    return (
+      stringp(nm) &&
+      (
+        al_equal(nm, "rt_b_string_to_symbol") ||
+        (
+          al_equal(nm, "rt_clo_string_to_symbol") ||
+          (
+            al_equal(nm, "rt_b_sym") ||
+            (
+              al_equal(nm, "rt_clo_sym") ||
+              (
+                al_equal(nm, "rt_b_slice_to_symbol") ||
+                (
+                  al_equal(nm, "rt_clo_slice_to_symbol") ||
+                  (
+                    al_equal(nm, "rt_str_range_to_sym") ||
+                    (al_equal(nm, "rt_b_parse_lisp") || al_equal(nm, "rt_clo_parse_lisp"))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirRtRefsUseHotSymP(tail(refs));
+  }
+}
+
+/** True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle. */
+// local
+function xaAirRtRefsUseEbP(refs) {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const nm = head(refs);
+    return (
+      stringp(nm) &&
+      (
+        al_equal(nm, "rt_ext_bytes_from_str") ||
+        (
+          al_equal(nm, "rt_clo_ext_bytes_from_str") ||
+          (
+            al_equal(nm, "rt_ffi_ext_bytes_wrap") ||
+            (
+              al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") ||
+              (al_equal(nm, "rt_ffi_cmutbytes_to_val") || al_equal(nm, "rt_b_ext_bytes_from_str"))
+            )
+          )
+        )
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirRtRefsUseEbP(tail(refs));
+  }
+}
+
 /** Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`. */
 // local
 function xaAirRtAppendCliZeroAlts(uAll, cmod, cliMainP, allZeroP, hasReplP, scalarP, cliArgsP, ubits, acc) {
@@ -485,6 +553,8 @@ function xaAirRtAppendCliZeroAlts(uAll, cmod, cliMainP, allZeroP, hasReplP, scal
   );
   if (((!al_truthy(cliMainP)) && al_truthy(allZeroP) && al_truthy(scalarP))) {
     return cons(cons("rt_cli_emit_result", "rt_cli_emit_result_scalar"), a1);
+  } else if (((!al_truthy(cliMainP)) && al_truthy(xaAirM4bExportsNoRetPairP(cmod)))) {
+    return cons(cons("rt_cli_emit_result", "rt_cli_emit_result_nopair"), a1);
   } else {
     return a1;
   }
@@ -503,19 +573,64 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
       ? al_bool((!(al_truthy(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)))))
       : null
   );
-  const a0 = xaAirRtStandaloneJitAlts();
-  const a1 = (al_truthy(parP) ? a0 : cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0));
+  const a0 = cons(cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAirRtStandaloneJitAlts());
+  const a1 = (
+    al_truthy(parP)
+      ? a0
+      : xaAppendFast(
+        [
+          cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+          cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+          cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+          cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+          cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet")
+        ],
+        a0
+      )
+  );
   const a2 = ((al_truthy(parP) ||
     al_truthy(xaAirRtRefsUseApplyP(uBoth)) ||
     al_truthy(xaAirRtRefsUseApplyP(extraRoots))) ? a1 : (((!al_truthy(cliMainP)) && al_truthy(allZeroP)) ? cons(cons("rt_apply_list", "rt_apply_list_zero"), a1) : cons(cons("rt_apply_list", "rt_apply_list_plain"), a1)));
-  const a3 = (al_truthy(daemonP) ? a2 : cons(cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2));
+  const a3 = (
+    al_truthy(daemonP)
+      ? a2
+      : cons(
+        cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+        cons(
+          cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+          cons(
+            cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+            cons(cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)
+          )
+        )
+      )
+  );
   const a3b = (
     ((!(cmod === null)) && (xaCmodXcmprof(cmod) === null))
       ? cons(cons("rt_print_profile", "rt_print_profile_empty"), a3)
       : a3
   );
   const a3c = (al_truthy(cloP) ? a3b : cons(cons("rt_err_arity_clo", "rt_err_arity"), a3b));
-  const a3d = (al_truthy(tryP) ? a3c : cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a3c));
+  const a3c1 = (
+    (al_truthy(xaAirRtInListP("rt_err_i64_val", uBoth)) ||
+      al_truthy(xaAirRtInListP("rt_err_i64_val", extraRoots)))
+      ? a3c
+      : cons(cons("rt_err_i64_msg", "rt_err_type"), a3c)
+  );
+  const a3c2 = (
+    al_truthy(arenaP)
+      ? a3c1
+      : xaAppendFast(
+        [
+          cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
+          cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
+          cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
+          cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
+        ],
+        a3c1
+      )
+  );
+  const a3d = (al_truthy(tryP) ? a3c2 : cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a3c2));
   const ubits = xaAirRtDietScanBits(uBoth, 0n);
   const noConsts = (
     al_bool((!(cmod === null))) &&
@@ -524,6 +639,7 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
       (al_bool((xaCmodXcmbigord(cmod) === null)) && al_bool((xaCmodXcmquos(cmod) === null)))
     )
   );
+  const noQs = (al_bool((cmod === null)) || al_bool((xaQsStaticQuos(xaCmodXcmquos(cmod), null) === null)));
   const scalarP = (
     (!al_truthy(parP))
       ? (
@@ -566,15 +682,21 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
       )
       : null
   );
-  const a3f = (
-    al_truthy(noSymP)
-      ? cons(
-        cons("rt_intern_buf", "rt_intern_t_only"),
-        cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e)
-      )
-      : a3e
+  const stSymP = (
+    al_bool((!al_truthy(noSymP))) &&
+    (al_bool((!al_truthy(parP))) && al_bool((!al_truthy(xaAirRtRefsUseHotSymP(uBoth)))))
   );
-  const a3g = ((al_truthy(parP) || (!al_truthy(noConsts))) ? a3f : (al_truthy(scalarP) ? cons(cons("rt_freeze_const_globals", "rt_freeze_noop"), a3f) : cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a3f)));
+  const a3f = (al_truthy(noSymP) ? cons(
+    cons("rt_intern_buf", "rt_intern_t_only"),
+    cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e)
+  ) : (al_truthy(stSymP) ? cons(
+    cons("rt_intern_buf", "rt_st_intern_buf_ptr"),
+    cons(
+      cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
+      cons(cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a3e)
+    )
+  ) : a3e));
+  const a3g = ((al_truthy(parP) || (!al_truthy(noQs))) ? a3f : ((al_truthy(noConsts) && al_truthy(scalarP)) ? cons(cons("rt_freeze_const_globals", "rt_freeze_noop"), a3f) : cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a3f)));
   const bits = (
     ((!al_truthy(cliMainP)) && (!al_truthy(allZeroP)))
       ? xaAirRtDietScanBits(extraRoots, ubits)
@@ -583,9 +705,40 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
   if ((!((bits & 16384n) === 0n))) {
     return a3g;
   } else {
-    const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3g) : a3g);
+    const ebP = al_or(xaAirRtRefsUseEbP(uBoth), () => xaAirRtRefsUseEbP(extraRoots));
+    const a3h = (
+      al_truthy(ebP)
+        ? a3g
+        : cons(
+          cons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"),
+          cons(cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3g)
+        )
+    );
+    const a3i = (
+      ((!al_truthy(parP)) && (!al_truthy(ebP)) && ((bits & 258n) === 0n))
+        ? cons(cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3h)
+        : a3h
+    );
+    const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3i) : ((((ubits & 1n) === 0n) && al_truthy(xaAirM4bExportsNoArgFltP(cmod))) ? cons(
+      cons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
+      xaAppendFast(xaAirRtNoFltExceptParseAlts(), a3i)
+    ) : (((ubits & 1n) === 0n) ? cons(
+      cons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
+      cons(cons("rt_ryu_format", "rt_w1n_ryu_diet"), a3i)
+    ) : a3i)));
     const a5 = (((bits & 2n) === 0n) ? xaAppendFast(xaAirRtNoFutElfAlts(), a4) : a4);
-    const a6 = xaAirRtAppendSubElfAlts(bits, a5);
+    const a5b = (
+      ((bits & 508n) === 0n)
+        ? cons(
+          cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
+          cons(
+            cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
+            cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a5)
+          )
+        )
+        : a5
+    );
+    const a6 = xaAirRtAppendSubElfAlts(bits, a5b);
     if (((!al_truthy(arenaP)) &&
       (!al_truthy(parP)) &&
       (!al_truthy(tryP)) &&
@@ -718,11 +871,14 @@ function xaAirRtCompactObjAltsExt(uRefs, extraRoots, libP, hasFfi, allValP, ffiF
       ? parP
       : al_or(xaAirRtRefsUseArenaP(uRefs), () => xaAirRtRefsUseArenaP(extraRoots))
   );
-  const a0 = xaAppendFast(
-    xaAirRtStandaloneJitAlts(),
+  const a0 = cons(
+    cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
     xaAppendFast(
-      xaAirRtNonjitSbAlts(),
-      [cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+      xaAirRtStandaloneJitAlts(),
+      xaAppendFast(
+        xaAirRtNonjitSbAlts(),
+        [cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+      )
     )
   );
   const a1a = (
@@ -733,6 +889,7 @@ function xaAirRtCompactObjAltsExt(uRefs, extraRoots, libP, hasFfi, allValP, ffiF
           cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
           cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
           cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+          cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
           cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
         ],
         xaAppendFast(xaAirRtCompactNoparAlts(), a0)
@@ -864,8 +1021,33 @@ function xaAirRtCompactObjAltsExt(uRefs, extraRoots, libP, hasFfi, allValP, ffiF
     if (al_truthy(allValP)) {
       return a3;
     } else {
-      const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3) : a3);
-      return xaAirRtAppendSubObjAlts(bits, a4);
+      const ebP = al_or(xaAirRtRefsUseEbP(uRefs), () => xaAirRtRefsUseEbP(extraRoots));
+      const a3b = (
+        al_truthy(ebP)
+          ? a3
+          : cons(
+            cons("rt_ext_bytes_prescan_no_host", "rt_aot_jit_unwind"),
+            cons(cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3)
+          )
+      );
+      const a3c = (
+        ((!al_truthy(parP)) && (!al_truthy(ebP)) && ((bits & 258n) === 0n))
+          ? cons(cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3b)
+          : a3b
+      );
+      const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3c) : a3c);
+      const a4b = (
+        ((bits & 508n) === 0n)
+          ? cons(
+            cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
+            cons(
+              cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
+              cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4)
+            )
+          )
+          : a4
+      );
+      return xaAirRtAppendSubObjAlts(bits, a4b);
     }
   }
 }
@@ -1739,7 +1921,8 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_has_sse42",
     "rt_mmap_tab",
     "rt_uring_tab",
-    "rt_slab_pool"
+    "rt_slab_pool",
+    "rt_bss_str_cache"
   ];
   const all = xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))));
   return xaAirRtJitSymsDedup(xaAirRtJitFilterKeys(all, null), new Map(), null);

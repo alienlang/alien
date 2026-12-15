@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -814,28 +814,174 @@ function xaAirM4bGenericCliRoots() {
   ];
 }
 
-/** Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1. */
+/** True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`). */
 // local
-function xaAirM4bExportsArityLoop(names, cmod, funs, mode) {
+function xaAirM4bScalarGkOkP(gk, mode) {
+  if ((!stringp(gk))) {
+    return null;
+  } else if (al_eq(mode, sym("nopair"))) {
+    return (al_bool((!(al_equal(gk, "pair")))) && al_bool((!(al_equal(gk, "list")))));
+  } else if (al_eq(mode, sym("noflt"))) {
+    return al_bool((!(xaStrIn(
+      gk,
+      "fix",
+      "int",
+      "bigint",
+      "string",
+      "symbol",
+      "pid",
+      "slice",
+      "strbuf",
+      "ext-bytes",
+      "mut-bytes",
+      "closure",
+      "i64-vec",
+      "i32-vec",
+      "u8-vec",
+      "raw-i64-struct"
+    ) === null)));
+  } else {
+    return null;
+  }
+}
+
+/** True when every union member descriptor in `ds` satisfies `mode`. */
+// local
+function xaAirM4bGuardListOkP(ds, mode) {
+  if ((ds === null)) {
+    return true;
+  } else if (al_truthy(xaAirM4bGuardDescOkP(head(ds), mode))) {
+    return xaAirM4bGuardListOkP(tail(ds), mode);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+ * satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+ */
+// local
+function xaAirM4bGuardDescOkP(d, mode) {
+  if (stringp(d)) {
+    return xaAirM4bScalarGkOkP(d, mode);
+  } else if ((!pairp(d))) {
+    return null;
+  } else if (al_eq(head(d), sym("opt"))) {
+    return xaAirM4bGuardDescOkP(nth(1n, d), mode);
+  } else if (al_eq(head(d), sym("or"))) {
+    return (pairp(tail(d)) ? xaAirM4bGuardListOkP(tail(d), mode) : null);
+  } else if ((al_eq(head(d), sym("symlit")) || al_eq(head(d), sym("raw-i64-struct")))) {
+    return true;
+  } else if (al_eq(head(d), sym("tvec"))) {
+    if (al_eq(mode, sym("noflt"))) {
+      return al_bool((!(xaStrIn(nth(1n, d), "i64-vec", "i32-vec", "u8-vec") === null)));
+    } else {
+      return true;
+    }
+  } else if ((al_eq(head(d), sym("rec")) ||
+    al_eq(head(d), sym("pvec")) ||
+    al_eq(head(d), sym("tup")) ||
+    al_eq(head(d), sym("struct")) ||
+    al_eq(head(d), sym("adt")) ||
+    al_eq(head(d), sym("raw-f64-struct")))) {
+    return al_bool((!(al_eq(mode, sym("noflt")))));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+ * When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+ */
+// local
+function xaAirM4bTcEnforcedOkP(tc, cmod, mode, paramP, allowbig) {
+  const sg = xaAirLCmodStructRetGuard(tc, cmod);
+  if (((!(sg === null)) &&
+    ((!al_truthy(paramP)) ||
+      stringp(sg) ||
+      (!(xaAirLCmodStructGuardExpr(sym("p"), tc, cmod) === null))))) {
+    return xaAirM4bGuardDescOkP(sg, mode);
+  } else {
+    const ts = xaAirLCmodTypeSymName(tc, allowbig);
+    const gk = ((ts === null) ? null : xaAirLCmodGuardKindStr(ts));
+    if ((gk === null)) {
+      return null;
+    } else {
+      return xaAirM4bScalarGkOkP(gk, mode);
+    }
+  }
+}
+
+/** True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value. */
+// local
+function xaAirM4bPtsNonFltP(pts, cmod, allowbig) {
+  if ((pts === null)) {
+    return true;
+  } else if (al_truthy(xaAirM4bTcEnforcedOkP(head(pts), cmod, sym("noflt"), true, allowbig))) {
+    return xaAirM4bPtsNonFltP(tail(pts), cmod, allowbig);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+ * arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+ * export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+ */
+// local
+function xaAirM4bExportsArityLoop(names, cmod, funs, ftypes, mode) {
   if ((names === null)) {
-    return al_eq(mode, sym("zero"));
+    return (al_eq(mode, sym("zero")) || (al_eq(mode, sym("nopair")) || al_eq(mode, sym("noargflt"))));
   } else {
     const nm = head(names);
     if ((!(al_truthy(xaAirM4bExportP(cmod, nm))))) {
-      return xaAirM4bExportsArityLoop(tail(names), cmod, funs, mode);
+      return xaAirM4bExportsArityLoop(tail(names), cmod, funs, ftypes, mode);
     } else {
       const rec = xaSbGetVal(nm, funs);
       const ar = (pairp(rec) ? nth(1n, rec) : -1n);
       if (al_eq(mode, sym("zero"))) {
         if ((numberp(ar) && (ar === 0n))) {
-          return xaAirM4bExportsArityLoop(tail(names), cmod, funs, mode);
+          return xaAirM4bExportsArityLoop(tail(names), cmod, funs, ftypes, mode);
         } else {
           return null;
+        }
+      } else if (al_eq(mode, sym("nopair"))) {
+        const thit = ((ftypes === null) ? null : xaSbGet(nm, ftypes));
+        const rt0 = ((pairp(thit) && pairp(tail(thit))) ? tail(tail(thit)) : 0n);
+        const rt = xaAirLCmodGuardRetType(nm, rt0, cmod);
+        const body0 = (pairp(rec) ? nth(3n, rec) : null);
+        const obody1 = ((body0 === null) ? [null] : body0);
+        if (((!(al_equal(rt, 1n) && al_truthy(xaAirLCmodRawI64RefP(nm, obody1, cmod)))) &&
+          al_truthy(xaAirM4bTcEnforcedOkP(rt, cmod, sym("nopair"), null, null)))) {
+          return xaAirM4bExportsArityLoop(tail(names), cmod, funs, ftypes, mode);
+        } else {
+          return null;
+        }
+      } else if (al_eq(mode, sym("noargflt"))) {
+        if ((numberp(ar) && (ar === 0n))) {
+          return xaAirM4bExportsArityLoop(tail(names), cmod, funs, ftypes, mode);
+        } else if (((!numberp(ar)) || (ar < 0n) || (ftypes === null))) {
+          return null;
+        } else {
+          const thit = xaSbGet(nm, ftypes);
+          const pts = ((pairp(thit) && pairp(tail(thit))) ? head(tail(thit)) : null);
+          const rt0 = ((pairp(thit) && pairp(tail(thit))) ? tail(tail(thit)) : 0n);
+          const body0 = (pairp(rec) ? nth(3n, rec) : null);
+          const obody1 = ((body0 === null) ? [null] : body0);
+          const allowbig = xaAirLCmodRawI64CtorP(nm, rt0, obody1, cmod);
+          if (((xaListLen(pts) === ar) && al_truthy(xaAirM4bPtsNonFltP(pts, cmod, allowbig)))) {
+            return xaAirM4bExportsArityLoop(tail(names), cmod, funs, ftypes, mode);
+          } else {
+            return null;
+          }
         }
       } else if ((numberp(ar) && ((ar === 2n) || (ar === -1n)))) {
         return true;
       } else {
-        return xaAirM4bExportsArityLoop(tail(names), cmod, funs, mode);
+        return xaAirM4bExportsArityLoop(tail(names), cmod, funs, ftypes, mode);
       }
     }
   }
@@ -845,7 +991,7 @@ function xaAirM4bExportsArityLoop(names, cmod, funs, mode) {
 function xaAirM4bExportsAllZeroP(cmod) {
   return (
     (!(cmod === null))
-      ? xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), sym("zero"))
+      ? xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), null, sym("zero"))
       : null
   );
 }
@@ -854,7 +1000,37 @@ function xaAirM4bExportsAllZeroP(cmod) {
 function xaAirM4bExportsHasReplStepP(cmod) {
   return (
     (!(cmod === null))
-      ? xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), sym("repl"))
+      ? xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), null, sym("repl"))
+      : null
+  );
+}
+
+/** True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`). */
+function xaAirM4bExportsNoRetPairP(cmod) {
+  const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
+  const ft = (pairp(tt) ? head(tt) : null);
+  return (
+    (!(cmod === null))
+      ? (
+        (!(ft === null))
+          ? xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), ft, sym("nopair"))
+          : null
+      )
+      : null
+  );
+}
+
+/** True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`). */
+function xaAirM4bExportsNoArgFltP(cmod) {
+  const tt = ((cmod === null) ? null : xaCmodTyptbl(cmod));
+  const ft = (pairp(tt) ? head(tt) : null);
+  return (
+    (!(cmod === null))
+      ? (
+        (!(ft === null))
+          ? xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), ft, sym("noargflt"))
+          : null
+      )
       : null
   );
 }
@@ -4889,11 +5065,7 @@ function xaAirM4bOptLFnPostRo(fn, roFns) {
         }
       })();
       const q18 = xaAirOptR1SinkColdFn(q17b);
-      if ((xaAirWproofCallsOf(q18) === null)) {
-        return q18;
-      } else {
-        return xaAirWproofLCheck(q18);
-      }
+      return xaBeWasmSpecStrFn(((xaAirWproofCallsOf(q18) === null) ? q18 : xaAirWproofLCheck(q18)));
     }
   }
 }

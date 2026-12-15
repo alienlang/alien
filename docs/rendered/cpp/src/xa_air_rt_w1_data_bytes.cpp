@@ -967,21 +967,64 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(al_sym("call"), "rt_w1d_val_to_low_u64", al_sym("x"))
             )
           ),
-          sexp(al_sym("b"), al_sym("i64"), sexp(al_sym("and"), al_sym("n"), int64_t{255})),
-          sexp(
-            al_sym("tbl"),
-            al_sym("i64"),
-            sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_byte_strs"))
-          )
+          sexp(al_sym("b"), al_sym("i64"), sexp(al_sym("and"), al_sym("n"), int64_t{255}))
         ),
         sexp(
-          al_sym("ret"),
+          al_sym("impl"),
           sexp(
-            al_sym("i64->val"),
+            al_sym("wasm32"),
             sexp(
-              al_sym("or"),
-              sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("*"), al_sym("b"), int64_t{24})),
-              int64_t{2}
+              al_sym("ret"),
+              sexp(
+                al_sym("i64->val"),
+                sexp(
+                  al_sym("or"),
+                  sexp(
+                    al_sym("+"),
+                    sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_byte_strs")),
+                    sexp(al_sym("*"), al_sym("b"), int64_t{24})
+                  ),
+                  int64_t{2}
+                )
+              )
+            )
+          ),
+          sexp(
+            al_sym("portable"),
+            sexp(
+              al_sym("let"),
+              sexp(
+                sexp(
+                  al_sym("tbl"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("load-acq"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_bss_str_cache")),
+                    int64_t{0}
+                  )
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
+                sexp(al_sym("tailcall"), "rt_w1d_byte_str_init_get", al_sym("b"))
+              ),
+              sexp(
+                al_sym("ret"),
+                sexp(
+                  al_sym("i64->val"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(
+                      al_sym("+"),
+                      sexp(al_sym("+"), al_sym("tbl"), int64_t{2400}),
+                      sexp(al_sym("*"), al_sym("b"), int64_t{24})
+                    ),
+                    int64_t{2}
+                  )
+                )
+              )
             )
           )
         )
@@ -1003,27 +1046,70 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           sexp(al_sym("tailcall"), "rt_w1d_bytes_byte_slow", al_sym("x"))
         ),
         sexp(
-          al_sym("let*"),
+          al_sym("let"),
           sexp(
             sexp(
               al_sym("b"),
               al_sym("i64"),
               sexp(al_sym("and"), sexp(al_sym("sar"), al_sym("w"), int64_t{3}), int64_t{255})
-            ),
-            sexp(
-              al_sym("tbl"),
-              al_sym("i64"),
-              sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_byte_strs"))
             )
           ),
           sexp(
-            al_sym("ret"),
+            al_sym("impl"),
             sexp(
-              al_sym("i64->val"),
+              al_sym("wasm32"),
               sexp(
-                al_sym("or"),
-                sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("*"), al_sym("b"), int64_t{24})),
-                int64_t{2}
+                al_sym("ret"),
+                sexp(
+                  al_sym("i64->val"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(
+                      al_sym("+"),
+                      sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_byte_strs")),
+                      sexp(al_sym("*"), al_sym("b"), int64_t{24})
+                    ),
+                    int64_t{2}
+                  )
+                )
+              )
+            ),
+            sexp(
+              al_sym("portable"),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("tbl"),
+                    al_sym("i64"),
+                    sexp(
+                      al_sym("load-acq"),
+                      al_sym("i64"),
+                      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_bss_str_cache")),
+                      int64_t{0}
+                    )
+                  )
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
+                  sexp(al_sym("tailcall"), "rt_w1d_byte_str_init_get", al_sym("b"))
+                ),
+                sexp(
+                  al_sym("ret"),
+                  sexp(
+                    al_sym("i64->val"),
+                    sexp(
+                      al_sym("or"),
+                      sexp(
+                        al_sym("+"),
+                        sexp(al_sym("+"), al_sym("tbl"), int64_t{2400}),
+                        sexp(al_sym("*"), al_sym("b"), int64_t{24})
+                      ),
+                      int64_t{2}
+                    )
+                  )
+                )
               )
             )
           )

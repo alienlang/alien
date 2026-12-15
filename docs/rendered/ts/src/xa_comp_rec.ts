@@ -4949,29 +4949,34 @@ function xaAirFnsX64TgtP(fns: unknown): unknown {
   }
 }
 
+/** Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization. */
 export function xaAirOptLFnPostRo(fn: unknown, roFns: unknown): unknown {
   const f0 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))));
-  if (((!al_truthy(xaAirOptLoopEnabledP(f0))) || al_truthy(xaAirPtwColdWrapP(f0)))) {
-    return xaAirWproofLCheck(f0);
-  } else {
-    const f1 = xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0));
-    const f2 = xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1));
-    const f2b = (al_eq(f2, f1) ? f2 : xaAirOptR1Sar3Fn(f2));
-    const f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b));
-    const f3b = (al_eq(f3, f2b) ? f3 : xaAirOptR1Sar3Fn(f3));
-    const f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b));
-    const f5 = xaAirOptR1Load2WinFn(f4);
-    const f6 = (al_eq(f5, f4) ? f5 : xaAirOptR1SinkBrFn(f5));
-    const f7 = (() => {
-      const fa = xaAirFnAttrs(f6);
-      if ((al_truthy(xaAirVHasAttrP(fa, "tgt-wasm")) || al_truthy(xaAirVHasAttrP(fa, "opt-size")))) {
-        return f6;
-      } else {
-        return xaAirOptLHoistImm64Fn(f6);
-      }
-    })();
-    return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7));
-  }
+  return xaBeWasmSpecStrFn(
+    (
+      ((!al_truthy(xaAirOptLoopEnabledP(f0))) || al_truthy(xaAirPtwColdWrapP(f0)))
+        ? xaAirWproofLCheck(f0)
+        : (() => {
+          const f1 = xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0));
+          const f2 = xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1));
+          const f2b = (al_eq(f2, f1) ? f2 : xaAirOptR1Sar3Fn(f2));
+          const f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b));
+          const f3b = (al_eq(f3, f2b) ? f3 : xaAirOptR1Sar3Fn(f3));
+          const f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b));
+          const f5 = xaAirOptR1Load2WinFn(f4);
+          const f6 = (al_eq(f5, f4) ? f5 : xaAirOptR1SinkBrFn(f5));
+          const f7 = (() => {
+            const fa = xaAirFnAttrs(f6);
+            if ((al_truthy(xaAirVHasAttrP(fa, "tgt-wasm")) || al_truthy(xaAirVHasAttrP(fa, "opt-size")))) {
+              return f6;
+            } else {
+              return xaAirOptLHoistImm64Fn(f6);
+            }
+          })();
+          return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7));
+        })()
+    )
+  );
 }
 
 export function xaAirOptLFnPost(fn: unknown): unknown {

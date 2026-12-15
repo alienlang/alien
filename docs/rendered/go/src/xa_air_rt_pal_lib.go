@@ -210,6 +210,13 @@ func xaAirRtPalLibLifecycleState() any {
 							0,
 							0,
 						},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_bss_str_cache"}},
+							0,
+							0,
+						},
 					},
 				},
 			},

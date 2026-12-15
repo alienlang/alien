@@ -493,6 +493,150 @@
         "first-class xa-try --lib across ELF64/AArch64/Mach-O/COFF"
         (cat (at l1 2) (at l2 2) (at l3 2) (at l4 2))))))
 
+;; Verify Wave S1 enforced-guard CLI aliases (unguarded `bool` / `vecn` / `--repl-step`), `--out` / `--out-elf-hex`,
+;; mid-block proven-string SSA substitution, and `parse-lisp` sandbox fuel accounting.
+(def- run-s1-guard-and-cli-regressions ((alien str) (comp str) (qemu (? str)) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((bool-flt-src "(def probe ((x bool)) x)\n")
+         (bool-map-src "(def sort-keys ((a bool) (b bool)) -> any (map-keys (put (put (make-map) a 1) b 2)))\n")
+         (bool-ret-src "(def id-bool ((x bool)) -> bool x)\n")
+         (vecn-flt-src "(def swap2 ((p (vec any 2))) -> (vec any 2) (vec (at p 1) (at p 0)))\n")
+         (f1 (->> fail
+               (check-sound-one alien qemu wd "s1_bool_flt" bool-flt-src nil '("--call" "probe" "--args" "(1.5)") "1.5")
+               (check-sound-one alien qemu wd "s1_bool_map_flt" bool-map-src nil
+                 '("--call" "sort-keys" "--args" "(2.5 1.5)") "(1.5 2.5)")
+               (check-sound-one alien qemu wd "s1_bool_ret_fmt" bool-ret-src nil
+                 '("--call" "id-bool" "--args" "(((+ 1 2)))" "--format-program") "(+ 1 2)")
+               (check-sound-one alien qemu wd "s1_vecn_flt" vecn-flt-src nil
+                 '("--call" "swap2" "--args" "(#(2.5 1.5))") "#(1.5 2.5)")))
+         (repl-p (sh/path-join wd "s1_repl_bool.aln"))
+         (repl-bin (sh/path-join wd "s1_repl_bool"))
+         (_wr (write-file repl-p
+                "(def init () -> i64 0)\n(def step ((s bool) (st i64)) -> i64 (if s (+ st 1) st))\n"))
+         (cr (sh/exec-cmd (list alien "-O1" "--file" repl-p "--out-elf" repl-bin) ""))
+         (rr (if (fx= (at cr 0) 0)
+               (sh/exec-cmd (list repl-bin "--repl-init" "init" "--repl-step" "step") "hello\n")
+               (vec 1 "" (at cr 2))))
+         (repl-ok (and (fx= (at rr 0) 0) (not (null (string-find (at rr 1) "===TURN 1===\n1\n===END_TURN 1===" 0)))))
+         (cli-p (sh/path-join wd "s1_cli_io.aln"))
+         (cli-bin (sh/path-join wd "s1_cli_io"))
+         (out-p (sh/path-join wd "s1_out_mode.txt"))
+         (hex-p (sh/path-join wd "s1_hex_out.bin"))
+         (mid-p (sh/path-join wd "s1_mid_str.aln"))
+         (mid-elf (sh/path-join wd "s1_mid_str"))
+         (mid-wasm (sh/path-join wd "s1_mid_str.wasm"))
+         (_wm (write-file mid-p
+                (cat "(def f ((s str)) -> str\n"
+                     "  (let* ((a0 (cat s \"!\")) (a1 (str a0)) (a2 (str a1)) (a3 (str a2)) (a4 (str a3))\n"
+                     "         (a5 (str a4)) (a6 (str a5)) (a7 (str a6)) (a8 (str a7)) (a9 (str a8))\n"
+                     "         (a10 (str a9)) (a11 (str a10)) (a12 (str a11)) (a13 (str a12)) (a14 (str a13))\n"
+                     "         (a15 (str a14)) (a16 (str a15)) (a17 (str a16)) (a18 (str a17)) (a19 (str a18))\n"
+                     "         (a20 (str a19)) (a21 (str a20)) (a22 (str a21)) (a23 (str a22)) (a24 (str a23))\n"
+                     "         (a25 (str a24)) (a26 (str a25)) (a27 (str a26)) (a28 (str a27)) (a29 (str a28))\n"
+                     "         (a30 (str a29)) (a31 (str a30)) (a32 (str a31)) (a33 (str a32)) (a34 (str a33))\n"
+                     "         (a35 (str a34)) (a36 (str a35)) (a37 (str a36)) (a38 (str a37)) (a39 (str a38))\n"
+                     "         (a40 (str a39)) (a41 (str a40)) (a42 (str a41)) (a43 (str a42)) (a44 (str a43))\n"
+                     "         (a45 (str a44)) (a46 (str a45)) (a47 (str a46)) (a48 (str a47)) (a49 (str a48))\n"
+                     "         (a50 (str a49)) (a51 (str a50)) (a52 (str a51)) (a53 (str a52)) (a54 (str a53))\n"
+                     "         (a55 (str a54)) (a56 (str a55)) (a57 (str a56)) (a58 (str a57)) (a59 (str a58))\n"
+                     "         (a60 (str a59)) (a61 (str a60)) (a62 (str a61)) (a63 (str a62)) (a64 (str a63))\n"
+                     "         (a65 (str a64)) (a66 (str a65)) (a67 (str a66)) (a68 (str a67)) (a69 (str a68))\n"
+                     "         (a70 (str a69)))\n"
+                     "    (cat a70 \"?\")))\n"
+                     "(def main () -> str (f \"hi\"))\n")))
+         (cm1 (sh/exec-cmd (list alien "-O1" "--verify-ir" "--file" mid-p "--out-elf" mid-elf) ""))
+         (cm2 (sh/exec-cmd (list alien "-O1" "--verify-ir" "--target" "wasm32-wasi" "--file" mid-p "--out-obj" mid-wasm) ""))
+         (rm1 (if (fx= (at cm1 0) 0) (sh/exec-cmd (list mid-elf "--call" "main") "") (vec 1 "" (at cm1 2))))
+         (sc-p (sh/path-join wd "s1_scalar_str.aln"))
+         (sc-bin (sh/path-join wd "s1_scalar_str"))
+         (sc-out (sh/path-join wd "s1_scalar_out.txt"))
+         (_wsc (write-file sc-p "(def main () -> str (str \"x\"))\n(def hex () -> str \"41424344\")\n"))
+         (csc (sh/exec-cmd (list alien "-O1" "--file" sc-p "--out-elf" sc-bin) ""))
+         (scm (if (fx= (at csc 0) 0)
+                (sh/exec-cmd (list "sh" "-c"
+                               (cat "umask 077 && rm -f \"" sc-out "\" && \"" sc-bin "\" --call main --out \"" sc-out
+                                    "\" && m1=$(stat -c %a \"" sc-out "\") && chmod 755 \"" sc-out "\" && \"" sc-bin
+                                    "\" --call main --out \"" sc-out "\" && m2=$(stat -c %a \"" sc-out
+                                    "\") && echo \"$m1:$m2\""))
+                  "")
+                (vec 1 "" (at csc 2))))
+         (scfp (if (fx= (at csc 0) 0)
+                 (sh/exec-cmd (list sc-bin "--call" "main" "--format-program") "")
+                 (vec 0 "" "")))
+         (scfw (if (fx= (at csc 0) 0)
+                 (sh/exec-cmd (list "sh" "-c"
+                                (cat "\"" sc-bin "\" --call main --out /dev/null && \"" sc-bin
+                                     "\" --call hex --out-elf-hex /dev/null && (trap '' XFSZ && ulimit -f 0 && ! \""
+                                     sc-bin "\" --call main --out \"" sc-out "\" 1>&- 2>/dev/null && ! \"" sc-bin
+                                     "\" --call hex --out-elf-hex \"" sc-out "\" 1>&- 2>/dev/null) && echo ok"))
+                   "")
+                 (vec 1 "" (at csc 2))))
+         (_wc (write-file cli-p
+                (cat "(def main () -> str \"ok\")\n"
+                     "(def num () -> i64 42)\n"
+                     "(def hex4100 () -> str\n"
+                     "  (let ((s \"4142434445464748\"))\n"
+                     "    (let* ((s2 (cat s s)) (s3 (cat s2 s2)) (s4 (cat s3 s3)) (s5 (cat s4 s4))\n"
+                     "           (s6 (cat s5 s5)) (s7 (cat s6 s6)) (s8 (cat s7 s7)) (s9 (cat s8 s8))\n"
+                     "           (s10 (cat s9 s9)))\n"
+                     "      (cat s10 \"deadbeef\"))))\n")))
+         (cc (sh/exec-cmd (list alien "-O1" "--file" cli-p "--out-elf" cli-bin) ""))
+         (mo (if (fx= (at cc 0) 0)
+               (sh/exec-cmd (list "sh" "-c"
+                              (cat "umask 077 && rm -f \"" out-p "\" && \"" cli-bin "\" --call main --out \"" out-p
+                                   "\" && m1=$(stat -c %a \"" out-p "\") && chmod 755 \"" out-p "\" && \"" cli-bin
+                                   "\" --call main --out \"" out-p "\" && m2=$(stat -c %a \"" out-p
+                                   "\") && \"" cli-bin "\" --call main --out /dev/null && \"" cli-bin
+                                   "\" --call hex4100 --out-elf-hex /dev/null && (trap '' XFSZ && ulimit -f 0 && ! \""
+                                   cli-bin "\" --call main --out \"" out-p "\" 1>&- 2>/dev/null) && echo \"$m1:$m2\""))
+                 "")
+               (vec 1 "" (at cc 2))))
+         (hx (if (fx= (at cc 0) 0)
+               (sh/exec-cmd (list "sh" "-c"
+                              (cat "rm -f \"" hex-p "\" && \"" cli-bin "\" --call hex4100 --out-elf-hex \"" hex-p
+                                   "\" && exp=\"" hex-p ".exp\" && printf 'ABCDEFGH' | awk '{for(i=0;i<512;i++)printf \"%s\",$0}' > \"$exp\""
+                                   " && printf '\\336\\255\\276\\357' >> \"$exp\" && cmp -s \"" hex-p "\" \"$exp\" && echo \"$(stat -c %s:%a \"" hex-p "\"):exact\""))
+                 "")
+               (vec 1 "" (at cc 2))))
+         (ehx (if (fx= (at cc 0) 0)
+                (sh/exec-cmd (list cli-bin "--call" "num" "--out-elf-hex" hex-p) "")
+                (vec 0 "" "")))
+         (efp (if (fx= (at cc 0) 0)
+                (sh/exec-cmd (list cli-bin "--call" "num" "--format-program") "")
+                (vec 0 "" "")))
+         (sb-p (sh/path-join wd "s1_sb_fuel.aln"))
+         (_wsb (write-file sb-p
+                 (cat "(def main () !jit\n"
+                      "  (let* ((code '((def run () (list (parse-lisp \"\\\"abc\\\"\") (parse-lisp \"\\\"\\\"\")))))\n"
+                      "         (r (xa-jit-sandbox-stats code \"run\" nil \"none\" 1048576 10000)))\n"
+                      "    (list (at r 0) (at r 1) (at r 2))))\n")))
+         (rsb (sh/exec-cmd (list comp "--jit-aln" sb-p "--call" "main") "")))
+    (->> f1
+      (chk repl-ok "s1_bool_repl_step: bool param-0 accepts str in --repl-step with exact reply 1"
+        (cat (at rr 1) (at rr 2)))
+      (chk (and (fx= (at cm1 0) 0) (fx= (at cm2 0) 0) (fx= (at rm1 0) 0) (equal (s/trim (at rm1 1)) "\"hi!?\""))
+        "s1_mid_str_ssa_subst: 70-deep proven-string (str ...) chain passes --verify-ir and wasm32-wasi"
+        (cat (at cm1 2) (at cm2 2) (at rm1 1) (at rm1 2)))
+      (chk (and (fx= (at scm 0) 0) (equal (s/trim (at scm 1)) "644:644")
+                (not (fx= (at scfp 0) 0)) (not (null (string-find (at scfp 2) "Expected pair" 0)))
+                (fx= (at scfw 0) 0) (equal (s/trim (at scfw 1)) "ok"))
+        "s1_scalar_emitter_contract: scalar --out enforces 0644, --format-program reports Expected pair, failed writes trap"
+        (cat (at scm 1) (at scm 2) (at scfp 1) (at scfp 2) (at scfw 1) (at scfw 2)))
+      (chk (and (fx= (at mo 0) 0) (equal (s/trim (at mo 1)) "644:644"))
+        "s1_out_mode: --out enforces 0644 under umask 077 and clears +x on overwrite"
+        (cat (at mo 1) (at mo 2)))
+      (chk (and (fx= (at hx 0) 0) (equal (s/trim (at hx 1)) "4100:755:exact"))
+        "s1_out_elf_hex_4100: --out-elf-hex bulk-decodes all 4100 B (full 4096 + 4 B tail) byte-for-byte with mode 0755"
+        (cat (at hx 1) (at hx 2)))
+      (chk (and (not (fx= (at ehx 0) 0)) (not (null (string-find (at ehx 2) "Expected string" 0))))
+        "s1_out_elf_hex_err: non-string --out-elf-hex reports Expected string"
+        (cat (at ehx 1) (at ehx 2)))
+      (chk (and (not (fx= (at efp 0) 0)) (not (null (string-find (at efp 2) "Expected pair" 0))))
+        "s1_format_program_err: non-list --format-program reports Expected pair"
+        (cat (at efp 1) (at efp 2)))
+      (chk (and (fx= (at rsb 0) 0) (equal (s/trim (at rsb 1)) "(ok ((\"abc\") (\"\")) 19)"))
+        "s1_parse_lisp_sb_fuel: parse-lisp charges exact sandbox fuel for non-empty and empty string tokens"
+        (cat (at rsb 1) (at rsb 2))))))
+
 ;; Entrypoint: run all P2B native binary-size diet ratchets and soundness checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cwd (sh/cwd))
@@ -508,6 +652,7 @@
           (print "=== P2B Native Binary-Size Diet & Soundness Suite ===")
           (let* ((f1 (run-ratchets repo alien comp irv qemu wd 0))
                  (f2 (run-soundness alien qemu wd f1))
-                 (f3 (run-tramp-and-u8-regressions alien qemu wd f2)))
-            (print (cat "=== p2b_native_diet_test: FAIL=" (str f3) " ==="))
-            (if (fx= f3 0) 0 1)))))))
+                 (f3 (run-tramp-and-u8-regressions alien qemu wd f2))
+                 (f4 (run-s1-guard-and-cli-regressions alien comp qemu wd f3)))
+            (print (cat "=== p2b_native_diet_test: FAIL=" (str f4) " ==="))
+            (if (fx= f4 0) 0 1)))))))

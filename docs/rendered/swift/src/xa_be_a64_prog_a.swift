@@ -264,6 +264,8 @@ private func xaBeA64RtDataHwTailOpts(_ tgtDesc: Any?, _ minos: Any?, _ shaniP: A
         [
             ["lbl", "rt_has_avx2_fma"],
             ["u64", 1],
+            ["lbl", "rt_bss_str_cache"],
+            ["u64", 0],
             ["lbl", "rt_has_sha_ni"],
             ["u64", (appleP != nil ? 1 : 0)],
             ["lbl", "rt_has_sse42"],
