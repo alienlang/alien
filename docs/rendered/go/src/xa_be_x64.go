@@ -1133,13 +1133,23 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_ffi_cbytes_to_val") ||
 			alEqual(rtName, "rt_ffi_cmutbytes_to_val") ||
 			alEqual(rtName, "rt_ffi_handle_set") ||
-			alEqual(rtName, "rt_ffi_handle_put")) {
+			alEqual(rtName, "rt_ffi_handle_put") ||
+			alEqual(rtName, "rt_ffi_crc32c") ||
+			alEqual(rtName, "rt_ffi_read_i32_vec")) {
 			return 2
 		} else if (alEqual(rtName, "rt_fbip_vec_set") ||
 			alEqual(rtName, "rt_fbip_map_put") ||
 			alEqual(rtName, "rt_fbip_ffi_read_f64_vec_into") ||
-			alEqual(rtName, "rt_ffi_f64_dot_ptr_u")) {
+			alEqual(rtName, "rt_ffi_f64_dot_ptr_u") ||
+			alEqual(rtName, "rt_ffi_xxh64") ||
+			alEqual(rtName, "rt_ffi_read_bytes_into") ||
+			alEqual(rtName, "rt_fbip_ffi_read_bytes_into") ||
+			alEqual(rtName, "rt_ffi_read_i32_vec_into") ||
+			alEqual(rtName, "rt_fbip_ffi_read_i32_vec_into") ||
+			alEqual(rtName, "rt_ffi_write_i32_vec")) {
 			return 3
+		} else if alEqual(rtName, "rt_ffi_find_byte") {
+			return 4
 		} else if alEqual(rtName, "rt_fbip_f64_vec_axpy_u") {
 			return 2
 		} else if (alEqual(rtName, "rt_ffi_leb128_dec_bmi2") || alEqual(rtName, "rt_ffi_leb128_enc_bmi2")) {

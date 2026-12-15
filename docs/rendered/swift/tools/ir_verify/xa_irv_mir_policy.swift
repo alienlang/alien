@@ -591,6 +591,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_cleanup_unwind" ||
                 lbl == "rt_ffi_clear_last_err" ||
                 lbl == "rt_ffi_copy_at" ||
+                lbl == "rt_ffi_crc32c" ||
                 lbl == "rt_ffi_cstr_to_val")
         case 101:
             return lbl == "rt_ffi_ext_bytes_wrap"
@@ -598,6 +599,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
             return (lbl == "rt_ffi_f64_dot_norm_ptr" ||
                 lbl == "rt_ffi_f64_dot_ptr" ||
                 lbl == "rt_ffi_f64_dot_ptr_u" ||
+                lbl == "rt_ffi_find_byte" ||
                 lbl == "rt_ffi_find_json_special" ||
                 lbl == "rt_ffi_free_buf")
         case 104:
@@ -622,12 +624,15 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_ptr_null_p")
         case 114:
             return (lbl == "rt_ffi_read_bytes" ||
+                lbl == "rt_ffi_read_bytes_into" ||
                 lbl == "rt_ffi_read_cstr" ||
                 lbl == "rt_ffi_read_f32" ||
                 lbl == "rt_ffi_read_f64" ||
                 lbl == "rt_ffi_read_f64_vec" ||
                 lbl == "rt_ffi_read_f64_vec_into" ||
                 lbl == "rt_ffi_read_i32" ||
+                lbl == "rt_ffi_read_i32_vec" ||
+                lbl == "rt_ffi_read_i32_vec_into" ||
                 lbl == "rt_ffi_read_i64" ||
                 lbl == "rt_ffi_read_i64_fx" ||
                 lbl == "rt_ffi_read_i64_vec" ||
@@ -665,6 +670,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_write_f64" ||
                 lbl == "rt_ffi_write_f64_vec" ||
                 lbl == "rt_ffi_write_i32" ||
+                lbl == "rt_ffi_write_i32_vec" ||
                 lbl == "rt_ffi_write_i64" ||
                 lbl == "rt_ffi_write_i64_dec" ||
                 lbl == "rt_ffi_write_i64_vec" ||
@@ -675,6 +681,8 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_write_zigzag" ||
                 lbl == "rt_ffi_write_zigzag_array" ||
                 lbl == "rt_ffi_write_zigzag_from")
+        case 120:
+            return lbl == "rt_ffi_xxh64"
         case 122:
             return lbl == "rt_ffi_zeroize"
         default:
@@ -1672,6 +1680,8 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 return 0
             } else if (nm == "rt_ffi_cleanup_unwind" || nm == "rt_ffi_cstr_to_val") {
                 return 1
+            } else if nm == "rt_ffi_crc32c" {
+                return 2
             } else if nm == "rt_ffi_copy_at" {
                 return 5
             } else {
@@ -1691,6 +1701,8 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 nm == "rt_ffi_f64_dot_ptr_u" ||
                 nm == "rt_ffi_find_json_special") {
                 return 3
+            } else if nm == "rt_ffi_find_byte" {
+                return 4
             } else {
                 return -1
             }
@@ -1750,6 +1762,7 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 nm == "rt_ffi_read_f64" ||
                 nm == "rt_ffi_read_f64_vec" ||
                 nm == "rt_ffi_read_i32" ||
+                nm == "rt_ffi_read_i32_vec" ||
                 nm == "rt_ffi_read_i64" ||
                 nm == "rt_ffi_read_i64_fx" ||
                 nm == "rt_ffi_read_i64_vec" ||
@@ -1759,7 +1772,9 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 nm == "rt_ffi_read_u64_be" ||
                 nm == "rt_ffi_read_u8") {
                 return 2
-            } else if nm == "rt_ffi_read_f64_vec_into" {
+            } else if (nm == "rt_ffi_read_f64_vec_into" ||
+                nm == "rt_ffi_read_bytes_into" ||
+                nm == "rt_ffi_read_i32_vec_into") {
                 return 3
             } else if (nm == "rt_ffi_read_leb128_to" ||
                 nm == "rt_ffi_read_zigzag_array" ||
@@ -1807,6 +1822,7 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 nm == "rt_ffi_write_f64" ||
                 nm == "rt_ffi_write_f64_vec" ||
                 nm == "rt_ffi_write_i32" ||
+                nm == "rt_ffi_write_i32_vec" ||
                 nm == "rt_ffi_write_i64" ||
                 nm == "rt_ffi_write_i64_vec" ||
                 nm == "rt_ffi_write_u32_be" ||
@@ -1817,6 +1833,12 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 return 4
             } else if (nm == "rt_ffi_write_zigzag_array" || nm == "rt_ffi_write_zigzag_from") {
                 return 5
+            } else {
+                return -1
+            }
+        case 120:
+            if nm == "rt_ffi_xxh64" {
+                return 3
             } else {
                 return -1
             }

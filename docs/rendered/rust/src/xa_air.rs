@@ -4273,7 +4273,13 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
                                                                                                                         (nm == "rt_ffi_write_zigzag_from") ||
                                                                                                                         (
                                                                                                                             (nm == "rt_ffi_write_zigzag_array") ||
-                                                                                                                            ((nm == "rt_ffi_write_bytes") || (nm == "rt_ffi_write_i64_dec"))
+                                                                                                                            (
+                                                                                                                                (nm == "rt_ffi_write_bytes") ||
+                                                                                                                                (
+                                                                                                                                    (nm == "rt_ffi_write_i64_dec") ||
+                                                                                                                                    ((nm == "rt_ffi_crc32c") || ((nm == "rt_ffi_find_byte") || (nm == "rt_ffi_write_i32_vec")))
+                                                                                                                                )
+                                                                                                                            )
                                                                                                                         )
                                                                                                                     )
                                                                                                                 )

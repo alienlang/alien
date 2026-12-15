@@ -3142,6 +3142,10 @@ def xa_air_l_rt_builtin_lo(hn):
         return [5, 5, "rt_ffi_write_zigzag_from", "ffi"]
     elif al_equal(hn, "ffi-write-zigzag-array"):
         return [5, 5, "rt_ffi_write_zigzag_array", "ffi"]
+    elif al_equal(hn, "ffi-f64-dot-ptr"):
+        return [3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
+    elif al_equal(hn, "ffi-f64-dot-norm-ptr"):
+        return [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec"):
         return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec-into!"):
@@ -3152,10 +3156,20 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_ffi_read_i64_vec", "ffi"]
     elif al_equal(hn, "ffi-write-i64-vec"):
         return [3, 3, "rt_ffi_write_i64_vec", "ffi"]
-    elif al_equal(hn, "ffi-f64-dot-ptr"):
-        return [3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
-    elif al_equal(hn, "ffi-f64-dot-norm-ptr"):
-        return [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
+    elif al_equal(hn, "ffi-read-i32-vec"):
+        return [2, 2, "rt_ffi_read_i32_vec", "ffi"]
+    elif al_equal(hn, "ffi-read-i32-vec-into!"):
+        return [3, 3, "rt_ffi_read_i32_vec_into", "ffi"]
+    elif al_equal(hn, "ffi-write-i32-vec"):
+        return [3, 3, "rt_ffi_write_i32_vec", "ffi"]
+    elif al_equal(hn, "ffi-read-bytes-into!"):
+        return [3, 3, "rt_ffi_read_bytes_into", "ffi"]
+    elif al_equal(hn, "ffi-crc32c"):
+        return [2, 2, "rt_ffi_crc32c", "ffi"]
+    elif al_equal(hn, "ffi-xxh64"):
+        return [3, 3, "rt_ffi_xxh64", "ffi"]
+    elif al_equal(hn, "ffi-find-byte"):
+        return [4, 4, "rt_ffi_find_byte", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):

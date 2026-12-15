@@ -1249,125 +1249,146 @@ xa_builtin_info_ffi(Name) ->
                 true -> [2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"];
                 false -> case (Name =:= "ffi-read-bytes") of
                     true -> [2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"];
-                    false -> case (Name =:= "ffi-write-bytes") of
-                        true -> [3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"];
-                        false -> case (Name =:= "ffi-read-str") of
-                            true -> [2, "rt_ffi_read_str", "rt_clo_ffi_read_str"];
-                            false -> case (Name =:= "ffi-read-cstr") of
-                                true -> [2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"];
-                                false -> case (Name =:= "ffi-read-i64") of
-                                    true -> [2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"];
-                                    false -> case (Name =:= "ffi-read-i64-fx") of
-                                        true -> [2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"];
-                                        false -> case (Name =:= "ffi-write-i64") of
-                                            true -> [3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"];
-                                            false -> case (Name =:= "ffi-read-i32") of
-                                                true -> [2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"];
-                                                false -> case (Name =:= "ffi-read-u32") of
-                                                    true -> [2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"];
-                                                    false -> case (Name =:= "ffi-write-i32") of
-                                                        true -> [3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"];
-                                                        false -> case (Name =:= "ffi-read-f64") of
-                                                            true -> [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
-                                                            false -> case (Name =:= "ffi-write-f64") of
-                                                                true -> [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
-                                                                false -> case (Name =:= "ffi-read-f32") of
-                                                                    true -> [2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"];
-                                                                    false -> case (Name =:= "ffi-write-f32") of
-                                                                        true -> [3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"];
-                                                                        false -> case (Name =:= "ffi-read-u32-be") of
-                                                                            true -> [2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"];
-                                                                            false -> case (Name =:= "ffi-write-u32-be") of
-                                                                                true -> [3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"];
-                                                                                false -> case (Name =:= "ffi-read-u64-be") of
-                                                                                    true -> [2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"];
-                                                                                    false -> case (Name =:= "ffi-write-u64-be") of
-                                                                                        true -> [3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"];
-                                                                                        false -> case (Name =:= "ffi-alloc-buf") of
-                                                                                            true -> [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
-                                                                                            false -> case (Name =:= "ffi-free-buf") of
-                                                                                                true -> [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
-                                                                                                false -> case (Name =:= "ffi-state-get") of
-                                                                                                    true -> [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"];
-                                                                                                    false -> case (Name =:= "ffi-state-set") of
-                                                                                                        true -> [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"];
-                                                                                                        false -> case (Name =:= "ffi-handle-new") of
-                                                                                                            true -> [1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"];
-                                                                                                            false -> case (Name =:= "ffi-handle-get") of
-                                                                                                                true -> [1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"];
-                                                                                                                false -> case (Name =:= "ffi-handle-set") of
-                                                                                                                    true -> [2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"];
-                                                                                                                    false -> case (Name =:= "ffi-handle-take") of
-                                                                                                                        true -> [1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"];
-                                                                                                                        false -> case (Name =:= "ffi-handle-put") of
-                                                                                                                            true -> [2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"];
-                                                                                                                            false -> case (Name =:= "ffi-handle-poison") of
-                                                                                                                                true -> [1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"];
-                                                                                                                                false -> case (Name =:= "ffi-handle-free") of
-                                                                                                                                    true -> [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"];
-                                                                                                                                    false -> case (Name =:= "ffi-handle-valid-p") of
-                                                                                                                                        true -> [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"];
-                                                                                                                                        false -> case (Name =:= "ffi-ext-bytes-wrap") of
-                                                                                                                                            true -> [1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"];
-                                                                                                                                            false -> case (Name =:= "ffi-secret-alloc") of
-                                                                                                                                                true -> [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"];
-                                                                                                                                                false -> case (Name =:= "ffi-zeroize!") of
-                                                                                                                                                    true -> [2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"];
-                                                                                                                                                    false -> case (Name =:= "ffi-read-u8") of
-                                                                                                                                                        true -> [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
-                                                                                                                                                        false -> case (Name =:= "ffi-write-u8") of
-                                                                                                                                                            true -> [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
-                                                                                                                                                            false -> case (Name =:= "ffi-memcpy") of
-                                                                                                                                                                true -> [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
-                                                                                                                                                                false -> case (Name =:= "ffi-find-json-special") of
-                                                                                                                                                                    true -> [3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"];
-                                                                                                                                                                    false -> case (Name =:= "ffi-skip-json-ws") of
-                                                                                                                                                                        true -> [3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"];
-                                                                                                                                                                        false -> case (Name =:= "ffi-memset") of
-                                                                                                                                                                            true -> [3, "rt_ffi_memset", "rt_clo_ffi_memset"];
-                                                                                                                                                                            false -> case (Name =:= "ffi-span-eq") of
-                                                                                                                                                                                true -> [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
-                                                                                                                                                                                false -> case (Name =:= "ffi-copy-at") of
-                                                                                                                                                                                    true -> [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
-                                                                                                                                                                                    false -> case (Name =:= "ffi-scan-copy-json-str") of
-                                                                                                                                                                                        true -> [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"];
-                                                                                                                                                                                        false -> case (Name =:= "ffi-parse-i64-to") of
-                                                                                                                                                                                            true -> [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
-                                                                                                                                                                                            false -> case (Name =:= "ffi-parse-f64-to") of
-                                                                                                                                                                                                true -> [5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"];
-                                                                                                                                                                                                false -> case (Name =:= "ffi-memeq") of
-                                                                                                                                                                                                    true -> [5, "rt_ffi_memeq", "rt_clo_ffi_memeq"];
-                                                                                                                                                                                                    false -> case (Name =:= "ffi-read-leb128-to") of
-                                                                                                                                                                                                        true -> [5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"];
-                                                                                                                                                                                                        false -> case (Name =:= "ffi-read-zigzag-to") of
-                                                                                                                                                                                                            true -> [5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"];
-                                                                                                                                                                                                            false -> case (Name =:= "ffi-read-zigzag-array") of
-                                                                                                                                                                                                                true -> [5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"];
-                                                                                                                                                                                                                false -> case (Name =:= "ffi-write-leb128") of
-                                                                                                                                                                                                                    true -> [4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"];
-                                                                                                                                                                                                                    false -> case (Name =:= "ffi-write-zigzag") of
-                                                                                                                                                                                                                        true -> [4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"];
-                                                                                                                                                                                                                        false -> case (Name =:= "ffi-write-i64-dec") of
-                                                                                                                                                                                                                            true -> [4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"];
-                                                                                                                                                                                                                            false -> case (Name =:= "ffi-write-zigzag-from") of
-                                                                                                                                                                                                                                true -> [5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"];
-                                                                                                                                                                                                                                false -> case (Name =:= "ffi-write-zigzag-array") of
-                                                                                                                                                                                                                                    true -> [5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"];
-                                                                                                                                                                                                                                    false -> case (Name =:= "ffi-read-f64-vec") of
-                                                                                                                                                                                                                                        true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
-                                                                                                                                                                                                                                        false -> case (Name =:= "ffi-read-f64-vec-into!") of
-                                                                                                                                                                                                                                            true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
-                                                                                                                                                                                                                                            false -> case (Name =:= "ffi-write-f64-vec") of
-                                                                                                                                                                                                                                                true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
-                                                                                                                                                                                                                                                false -> case (Name =:= "ffi-read-i64-vec") of
-                                                                                                                                                                                                                                                    true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
-                                                                                                                                                                                                                                                    false -> case (Name =:= "ffi-write-i64-vec") of
-                                                                                                                                                                                                                                                        true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
-                                                                                                                                                                                                                                                        false -> case (Name =:= "ffi-f64-dot-ptr") of
-                                                                                                                                                                                                                                                            true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
-                                                                                                                                                                                                                                                            false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
-                                                                                                                                                                                                                                                                true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
-                                                                                                                                                                                                                                                                false -> nil
+                    false -> case (Name =:= "ffi-read-bytes-into!") of
+                        true -> [3, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into"];
+                        false -> case (Name =:= "ffi-write-bytes") of
+                            true -> [3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"];
+                            false -> case (Name =:= "ffi-crc32c") of
+                                true -> [2, "rt_ffi_crc32c", "rt_clo_ffi_crc32c"];
+                                false -> case (Name =:= "ffi-xxh64") of
+                                    true -> [3, "rt_ffi_xxh64", "rt_clo_ffi_xxh64"];
+                                    false -> case (Name =:= "ffi-find-byte") of
+                                        true -> [4, "rt_ffi_find_byte", "rt_clo_ffi_find_byte"];
+                                        false -> case (Name =:= "ffi-read-str") of
+                                            true -> [2, "rt_ffi_read_str", "rt_clo_ffi_read_str"];
+                                            false -> case (Name =:= "ffi-read-cstr") of
+                                                true -> [2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"];
+                                                false -> case (Name =:= "ffi-read-i64") of
+                                                    true -> [2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"];
+                                                    false -> case (Name =:= "ffi-read-i64-fx") of
+                                                        true -> [2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"];
+                                                        false -> case (Name =:= "ffi-write-i64") of
+                                                            true -> [3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"];
+                                                            false -> case (Name =:= "ffi-read-i32") of
+                                                                true -> [2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"];
+                                                                false -> case (Name =:= "ffi-read-u32") of
+                                                                    true -> [2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"];
+                                                                    false -> case (Name =:= "ffi-write-i32") of
+                                                                        true -> [3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"];
+                                                                        false -> case (Name =:= "ffi-read-f64") of
+                                                                            true -> [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
+                                                                            false -> case (Name =:= "ffi-write-f64") of
+                                                                                true -> [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
+                                                                                false -> case (Name =:= "ffi-read-f32") of
+                                                                                    true -> [2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"];
+                                                                                    false -> case (Name =:= "ffi-write-f32") of
+                                                                                        true -> [3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"];
+                                                                                        false -> case (Name =:= "ffi-read-u32-be") of
+                                                                                            true -> [2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"];
+                                                                                            false -> case (Name =:= "ffi-write-u32-be") of
+                                                                                                true -> [3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"];
+                                                                                                false -> case (Name =:= "ffi-read-u64-be") of
+                                                                                                    true -> [2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"];
+                                                                                                    false -> case (Name =:= "ffi-write-u64-be") of
+                                                                                                        true -> [3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"];
+                                                                                                        false -> case (Name =:= "ffi-alloc-buf") of
+                                                                                                            true -> [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
+                                                                                                            false -> case (Name =:= "ffi-free-buf") of
+                                                                                                                true -> [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
+                                                                                                                false -> case (Name =:= "ffi-state-get") of
+                                                                                                                    true -> [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"];
+                                                                                                                    false -> case (Name =:= "ffi-state-set") of
+                                                                                                                        true -> [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"];
+                                                                                                                        false -> case (Name =:= "ffi-handle-new") of
+                                                                                                                            true -> [1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"];
+                                                                                                                            false -> case (Name =:= "ffi-handle-get") of
+                                                                                                                                true -> [1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"];
+                                                                                                                                false -> case (Name =:= "ffi-handle-set") of
+                                                                                                                                    true -> [2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"];
+                                                                                                                                    false -> case (Name =:= "ffi-handle-take") of
+                                                                                                                                        true -> [1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"];
+                                                                                                                                        false -> case (Name =:= "ffi-handle-put") of
+                                                                                                                                            true -> [2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"];
+                                                                                                                                            false -> case (Name =:= "ffi-handle-poison") of
+                                                                                                                                                true -> [1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"];
+                                                                                                                                                false -> case (Name =:= "ffi-handle-free") of
+                                                                                                                                                    true -> [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"];
+                                                                                                                                                    false -> case (Name =:= "ffi-handle-valid-p") of
+                                                                                                                                                        true -> [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"];
+                                                                                                                                                        false -> case (Name =:= "ffi-ext-bytes-wrap") of
+                                                                                                                                                            true -> [1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"];
+                                                                                                                                                            false -> case (Name =:= "ffi-secret-alloc") of
+                                                                                                                                                                true -> [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"];
+                                                                                                                                                                false -> case (Name =:= "ffi-zeroize!") of
+                                                                                                                                                                    true -> [2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"];
+                                                                                                                                                                    false -> case (Name =:= "ffi-read-u8") of
+                                                                                                                                                                        true -> [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
+                                                                                                                                                                        false -> case (Name =:= "ffi-write-u8") of
+                                                                                                                                                                            true -> [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
+                                                                                                                                                                            false -> case (Name =:= "ffi-memcpy") of
+                                                                                                                                                                                true -> [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
+                                                                                                                                                                                false -> case (Name =:= "ffi-find-json-special") of
+                                                                                                                                                                                    true -> [3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"];
+                                                                                                                                                                                    false -> case (Name =:= "ffi-skip-json-ws") of
+                                                                                                                                                                                        true -> [3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"];
+                                                                                                                                                                                        false -> case (Name =:= "ffi-memset") of
+                                                                                                                                                                                            true -> [3, "rt_ffi_memset", "rt_clo_ffi_memset"];
+                                                                                                                                                                                            false -> case (Name =:= "ffi-span-eq") of
+                                                                                                                                                                                                true -> [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
+                                                                                                                                                                                                false -> case (Name =:= "ffi-copy-at") of
+                                                                                                                                                                                                    true -> [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
+                                                                                                                                                                                                    false -> case (Name =:= "ffi-scan-copy-json-str") of
+                                                                                                                                                                                                        true -> [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"];
+                                                                                                                                                                                                        false -> case (Name =:= "ffi-parse-i64-to") of
+                                                                                                                                                                                                            true -> [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
+                                                                                                                                                                                                            false -> case (Name =:= "ffi-parse-f64-to") of
+                                                                                                                                                                                                                true -> [5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"];
+                                                                                                                                                                                                                false -> case (Name =:= "ffi-memeq") of
+                                                                                                                                                                                                                    true -> [5, "rt_ffi_memeq", "rt_clo_ffi_memeq"];
+                                                                                                                                                                                                                    false -> case (Name =:= "ffi-read-leb128-to") of
+                                                                                                                                                                                                                        true -> [5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"];
+                                                                                                                                                                                                                        false -> case (Name =:= "ffi-read-zigzag-to") of
+                                                                                                                                                                                                                            true -> [5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"];
+                                                                                                                                                                                                                            false -> case (Name =:= "ffi-read-zigzag-array") of
+                                                                                                                                                                                                                                true -> [5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"];
+                                                                                                                                                                                                                                false -> case (Name =:= "ffi-write-leb128") of
+                                                                                                                                                                                                                                    true -> [4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"];
+                                                                                                                                                                                                                                    false -> case (Name =:= "ffi-write-zigzag") of
+                                                                                                                                                                                                                                        true -> [4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"];
+                                                                                                                                                                                                                                        false -> case (Name =:= "ffi-write-i64-dec") of
+                                                                                                                                                                                                                                            true -> [4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"];
+                                                                                                                                                                                                                                            false -> case (Name =:= "ffi-write-zigzag-from") of
+                                                                                                                                                                                                                                                true -> [5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"];
+                                                                                                                                                                                                                                                false -> case (Name =:= "ffi-write-zigzag-array") of
+                                                                                                                                                                                                                                                    true -> [5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"];
+                                                                                                                                                                                                                                                    false -> case (Name =:= "ffi-read-f64-vec") of
+                                                                                                                                                                                                                                                        true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
+                                                                                                                                                                                                                                                        false -> case (Name =:= "ffi-read-f64-vec-into!") of
+                                                                                                                                                                                                                                                            true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
+                                                                                                                                                                                                                                                            false -> case (Name =:= "ffi-write-f64-vec") of
+                                                                                                                                                                                                                                                                true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
+                                                                                                                                                                                                                                                                false -> case (Name =:= "ffi-read-i64-vec") of
+                                                                                                                                                                                                                                                                    true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
+                                                                                                                                                                                                                                                                    false -> case (Name =:= "ffi-write-i64-vec") of
+                                                                                                                                                                                                                                                                        true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
+                                                                                                                                                                                                                                                                        false -> case (Name =:= "ffi-read-i32-vec") of
+                                                                                                                                                                                                                                                                            true -> [2, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec"];
+                                                                                                                                                                                                                                                                            false -> case (Name =:= "ffi-read-i32-vec-into!") of
+                                                                                                                                                                                                                                                                                true -> [3, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into"];
+                                                                                                                                                                                                                                                                                false -> case (Name =:= "ffi-write-i32-vec") of
+                                                                                                                                                                                                                                                                                    true -> [3, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec"];
+                                                                                                                                                                                                                                                                                    false -> case (Name =:= "ffi-f64-dot-ptr") of
+                                                                                                                                                                                                                                                                                        true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
+                                                                                                                                                                                                                                                                                        false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
+                                                                                                                                                                                                                                                                                            true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
+                                                                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                end
                                                                                                                                                                                                                                                             end
                                                                                                                                                                                                                                                         end
                                                                                                                                                                                                                                                     end
@@ -4497,7 +4518,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
                     al_truthy(xa_str_in(
                         Hname,
-                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put", "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at", "mut-bytes-u8-at", "mut-bytes-u16-at", "mut-bytes-u32-at"]
+                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-crc32c", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put", "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at", "mut-bytes-u8-at", "mut-bytes-u16-at", "mut-bytes-u32-at"]
                     ))) of
                     true -> 1;
                     false -> 0
@@ -4505,7 +4526,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 false -> case (Argc =:= 3) of
                     true -> case al_truthy(xa_str_in(
                         Hname,
-                        ["string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"]
+                        ["string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec", "ffi-write-i32-vec"]
                     )) of
                         true -> 1;
                         false -> 0
@@ -4513,7 +4534,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                     false -> case (Argc =:= 4) of
                         true -> case al_truthy(xa_str_in(
                             Hname,
-                            ["bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec", "ext-bytes-crc32c", "ext-bytes-cmp-str-range"]
+                            ["bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec", "ffi-find-byte", "ext-bytes-crc32c", "ext-bytes-cmp-str-range"]
                         )) of
                             true -> 1;
                             false -> 0
@@ -4608,8 +4629,9 @@ xa_typ_builtin_ret(Hname, Argc) ->
                     Sr = xa_typ_builtin_ret_str(Hname, Argc),
                     case (not (Sr =:= 0)) of
                         true -> Sr;
-                        false -> case ((Argc =:= 2) andalso
-                            al_truthy(xa_str_in(Hname, ["ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at"]))) of
+                        false -> case (((Argc =:= 2) andalso
+                                al_truthy(xa_str_in(Hname, ["ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at"]))) orelse
+                            ((Argc =:= 3) andalso (Hname =:= "ffi-xxh64"))) of
                             true -> "int";
                             false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hname, ["ext-bytes-from-str", "ffi-ext-bytes-wrap"]))) orelse
                                 ((Argc =:= 3) andalso (Hname =:= "ext-bytes-slice"))) of
@@ -4682,9 +4704,13 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                         ((Argc =:= 7) andalso (Hname =:= "i64-vec-jpeg-fdct8x8"))) of
                                                         true -> "i64-vec";
                                                         false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
-                                                            ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add"]))) orelse
+                                                            ((Argc =:= 2) andalso
+                                                                al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add", "ffi-read-i32-vec"]))) orelse
                                                             ((Argc =:= 3) andalso
-                                                                al_truthy(xa_str_in(Hname, ["i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"]))) orelse
+                                                                al_truthy(xa_str_in(
+                                                                    Hname,
+                                                                    ["i32-vec-set", "ffi-read-i32-vec-into!", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"]
+                                                                ))) orelse
                                                             ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
                                                             ((Argc =:= 5) andalso
                                                                 al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8"]))) orelse
@@ -4700,7 +4726,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                                 ((Argc =:= 3) andalso
                                                                     al_truthy(xa_str_in(
                                                                         Hname,
-                                                                        ["u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "fd-mmap-read-u8"]
+                                                                        ["u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "ffi-read-bytes-into!", "fd-mmap-read-u8"]
                                                                     ))) orelse
                                                                 ((Argc =:= 4) andalso (Hname =:= "u8-vec-fill")) orelse
                                                                 ((Argc =:= 5) andalso

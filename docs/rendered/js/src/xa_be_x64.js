@@ -1295,13 +1295,23 @@ function xaBeX64RtFixedArity2(rtName) {
         al_equal(rtName, "rt_ffi_cbytes_to_val") ||
         al_equal(rtName, "rt_ffi_cmutbytes_to_val") ||
         al_equal(rtName, "rt_ffi_handle_set") ||
-        al_equal(rtName, "rt_ffi_handle_put"))) {
+        al_equal(rtName, "rt_ffi_handle_put") ||
+        al_equal(rtName, "rt_ffi_crc32c") ||
+        al_equal(rtName, "rt_ffi_read_i32_vec"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_fbip_vec_set") ||
         al_equal(rtName, "rt_fbip_map_put") ||
         al_equal(rtName, "rt_fbip_ffi_read_f64_vec_into") ||
-        al_equal(rtName, "rt_ffi_f64_dot_ptr_u"))) {
+        al_equal(rtName, "rt_ffi_f64_dot_ptr_u") ||
+        al_equal(rtName, "rt_ffi_xxh64") ||
+        al_equal(rtName, "rt_ffi_read_bytes_into") ||
+        al_equal(rtName, "rt_fbip_ffi_read_bytes_into") ||
+        al_equal(rtName, "rt_ffi_read_i32_vec_into") ||
+        al_equal(rtName, "rt_fbip_ffi_read_i32_vec_into") ||
+        al_equal(rtName, "rt_ffi_write_i32_vec"))) {
         return 3n;
+      } else if (al_equal(rtName, "rt_ffi_find_byte")) {
+        return 4n;
       } else if (al_equal(rtName, "rt_fbip_f64_vec_axpy_u")) {
         return 2n;
       } else if ((al_equal(rtName, "rt_ffi_leb128_dec_bmi2") || al_equal(rtName, "rt_ffi_leb128_enc_bmi2"))) {

@@ -420,6 +420,34 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
   - **Signature:** `int i64 i64-vec -> i64`
   - **Cap:** `!ffi`
   - **Behavior:** Bulk `memcpy` from `i64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`.
+- **`(ffi-crc32c ptr n)`:**
+  - **Signature:** `int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Zero-copy hardware-accelerated Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`); returns unsigned 32-bit CRC32C matching `(bytes-crc32c (ffi-read-str ptr n) 0 n)`.
+- **`(ffi-xxh64 ptr n seed)`:**
+  - **Signature:** `int i64 int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Zero-copy upstream XXH64 over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`) with 64-bit `seed`; returns exact unsigned 64-bit `int` matching `(bytes-xxh64 (ffi-read-str ptr n) 0 n seed)`.
+- **`(ffi-find-byte ptr start end byte)`:**
+  - **Signature:** `int i64 i64 i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless zero-copy SIMD byte scan over foreign `ptr[start..end)` (`0 <= start <= end <= 256 MiB`, `0 <= byte <= 255`); returns absolute offset in `[start, end)` or `-1`.
+- **`(ffi-read-bytes-into! dst ptr n)`:**
+  - **Signature:** `u8-vec int i64 -> u8-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` of `n` bytes (`0 <= n <= (u8-vec-len dst)`, `n <= 256 MiB`) into `dst[0..n)`. Zero-alloc in-place via FBIP for statically unique `!u8-vec` passing the ownership guard; shared/aliased or first-class calls return a fresh immutable `u8-vec` without mutating `dst`.
+- **`(ffi-read-i32-vec ptr n)`:**
+  - **Signature:** `int i64 -> i32-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` of `n` little-endian `i32`s into a fresh immutable `i32-vec` (`0 <= n <= 64 Mi`); null- and wrap-checked.
+- **`(ffi-read-i32-vec-into! dst ptr n)`:**
+  - **Signature:** `i32-vec int i64 -> i32-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` of `n` `i32`s (`0 <= n <= (i32-vec-len dst)`, `n <= 64 Mi`) into `dst[0..n)`. Zero-alloc in-place via FBIP for statically unique `!i32-vec` passing the ownership guard; shared/aliased or first-class calls return a fresh immutable `i32-vec` without mutating `dst`.
+- **`(ffi-write-i32-vec ptr cap v)`:**
+  - **Signature:** `int i64 i32-vec -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` from `i32-vec` `v` into `ptr[0..cap*4)`; null- and wrap-checked, `(len v) <= cap`. Returns `(len v)`.
 
 ### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
 

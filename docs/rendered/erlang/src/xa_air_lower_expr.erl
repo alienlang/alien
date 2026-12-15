@@ -924,7 +924,8 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
                                 ((Bn =:= "f32-vec-make") orelse (Bn =:= "f32-vec-add") orelse (Bn =:= "f32-vec-scale")))) of
                             true -> "f32-vec";
                             false -> case (((Argc =:= 1) andalso (Bn =:= "i32-vec-from-list")) orelse
-                                ((Argc =:= 2) andalso ((Bn =:= "i32-vec-make") orelse (Bn =:= "i32-vec-add")))) of
+                                ((Argc =:= 2) andalso
+                                    ((Bn =:= "i32-vec-make") orelse (Bn =:= "i32-vec-add") orelse (Bn =:= "ffi-read-i32-vec")))) of
                                 true -> "i32-vec";
                                 false -> case (((Argc =:= 1) andalso (Bn =:= "u8-vec-from-list")) orelse
                                     ((Argc =:= 2) andalso
@@ -1053,7 +1054,9 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
                         (Bn =:= "u8-vec-set-u56") orelse
                         (Bn =:= "u8-vec-copy-str") orelse
                         (Bn =:= "map-put") orelse
-                        (Bn =:= "ffi-read-f64-vec-into!"))) of
+                        (Bn =:= "ffi-read-f64-vec-into!") orelse
+                        (Bn =:= "ffi-read-bytes-into!") orelse
+                        (Bn =:= "ffi-read-i32-vec-into!"))) of
                     true -> 0;
                     false -> case ((Argc =:= 4) andalso (Bn =:= "u8-vec-fill")) of
                         true -> 0;
@@ -1207,21 +1210,33 @@ xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
                                             true -> "rt_fbip_ffi_read_f64_vec_into";
                                             false -> nil
                                         end;
-                                        false -> case (not ((Bn =:= "vec-set") orelse
-                                            (Bn =:= "i64-vec-set") orelse
-                                            (Bn =:= "f64-vec-set") orelse
-                                            (Bn =:= "f32-vec-set") orelse
-                                            (Bn =:= "i32-vec-set") orelse
-                                            (Bn =:= "u8-vec-set") orelse
-                                            (Bn =:= "map-put"))) of
-                                            true -> nil;
-                                            false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
-                                                true -> nil;
-                                                false -> case (Bn =:= "vec-set") of
-                                                    true -> "rt_fbip_vec_set";
-                                                    false -> case (Bn =:= "map-put") of
-                                                        true -> "rt_fbip_map_put";
-                                                        false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                        false -> case (Bn =:= "ffi-read-bytes-into!") of
+                                            true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                                                true -> "rt_fbip_ffi_read_bytes_into";
+                                                false -> nil
+                                            end;
+                                            false -> case (Bn =:= "ffi-read-i32-vec-into!") of
+                                                true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "i32-vec") of
+                                                    true -> "rt_fbip_ffi_read_i32_vec_into";
+                                                    false -> nil
+                                                end;
+                                                false -> case (not ((Bn =:= "vec-set") orelse
+                                                    (Bn =:= "i64-vec-set") orelse
+                                                    (Bn =:= "f64-vec-set") orelse
+                                                    (Bn =:= "f32-vec-set") orelse
+                                                    (Bn =:= "i32-vec-set") orelse
+                                                    (Bn =:= "u8-vec-set") orelse
+                                                    (Bn =:= "map-put"))) of
+                                                    true -> nil;
+                                                    false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                                                        true -> nil;
+                                                        false -> case (Bn =:= "vec-set") of
+                                                            true -> "rt_fbip_vec_set";
+                                                            false -> case (Bn =:= "map-put") of
+                                                                true -> "rt_fbip_map_put";
+                                                                false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end

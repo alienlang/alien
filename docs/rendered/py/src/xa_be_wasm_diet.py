@@ -7553,7 +7553,8 @@ def xa_be_wasm_refine_caps_raw(caps0, visited, body_m, td, bclo_tbl):
         "rt_b_i32_vec_filter_range",
         "rt_b_i32_vec_filter_sel",
         "rt_b_i32_vec_pack_cond",
-        "rt_b_i32_vec_add"
+        "rt_b_i32_vec_add",
+        "rt_ffi_read_i32_vec"
     ], visited)
     c4 = xa_be_wasm_cap_or_rt(c3, "has-i64v", [
         "rt_b_i64_vec_make",

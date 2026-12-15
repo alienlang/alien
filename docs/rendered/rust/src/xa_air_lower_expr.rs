@@ -803,7 +803,7 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
         ((argc == 2) && ((bn == "f32-vec-make") || (bn == "f32-vec-add") || (bn == "f32-vec-scale")))) {
         "f32-vec"
     } else if (((argc == 1) && (bn == "i32-vec-from-list")) ||
-        ((argc == 2) && ((bn == "i32-vec-make") || (bn == "i32-vec-add")))) {
+        ((argc == 2) && ((bn == "i32-vec-make") || (bn == "i32-vec-add") || (bn == "ffi-read-i32-vec")))) {
         "i32-vec"
     } else if (((argc == 1) && (bn == "u8-vec-from-list")) ||
         ((argc == 2) &&
@@ -920,7 +920,9 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
             (bn == "u8-vec-set-u56") ||
             (bn == "u8-vec-copy-str") ||
             (bn == "map-put") ||
-            (bn == "ffi-read-f64-vec-into!"))) {
+            (bn == "ffi-read-f64-vec-into!") ||
+            (bn == "ffi-read-bytes-into!") ||
+            (bn == "ffi-read-i32-vec-into!"))) {
         0
     } else if ((argc == 4) && (bn == "u8-vec-fill")) {
         0
@@ -1081,6 +1083,18 @@ pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     } else if (bn == "ffi-read-f64-vec-into!") {
         if (xa_air_l_uniq_expr_base(head(args), env, st) == "f64-vec") {
             "rt_fbip_ffi_read_f64_vec_into"
+        } else {
+            None
+        }
+    } else if (bn == "ffi-read-bytes-into!") {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
+            "rt_fbip_ffi_read_bytes_into"
+        } else {
+            None
+        }
+    } else if (bn == "ffi-read-i32-vec-into!") {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "i32-vec") {
+            "rt_fbip_ffi_read_i32_vec_into"
         } else {
             None
         }

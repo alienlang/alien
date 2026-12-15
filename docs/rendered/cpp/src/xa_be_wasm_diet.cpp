@@ -11882,7 +11882,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_i32_vec_filter_range",
       "rt_b_i32_vec_filter_sel",
       "rt_b_i32_vec_pack_cond",
-      "rt_b_i32_vec_add"
+      "rt_b_i32_vec_add",
+      "rt_ffi_read_i32_vec"
     ),
     visited
   );

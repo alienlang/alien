@@ -821,7 +821,19 @@ def xa_air_opt_l_sbpos_rt_gated_p(rtn):
                                                                                                                                         al_equal(rtn, "rt_ffi_write_zigzag_from") or
                                                                                                                                         (
                                                                                                                                             al_equal(rtn, "rt_ffi_write_zigzag_array") or
-                                                                                                                                            (al_equal(rtn, "rt_ffi_write_bytes") or al_equal(rtn, "rt_ffi_write_i64_dec"))
+                                                                                                                                            (
+                                                                                                                                                al_equal(rtn, "rt_ffi_write_bytes") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(rtn, "rt_ffi_write_i64_dec") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(rtn, "rt_ffi_crc32c") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(rtn, "rt_ffi_xxh64") or
+                                                                                                                                                            (al_equal(rtn, "rt_ffi_find_byte") or al_equal(rtn, "rt_ffi_write_i32_vec"))
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )
@@ -1222,6 +1234,10 @@ def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
         al_equal(rtn, "rt_ffi_write_zigzag") or
         al_equal(rtn, "rt_ffi_write_bytes") or
         al_equal(rtn, "rt_ffi_write_i64_dec") or
+        al_equal(rtn, "rt_ffi_crc32c") or
+        al_equal(rtn, "rt_ffi_xxh64") or
+        al_equal(rtn, "rt_ffi_find_byte") or
+        al_equal(rtn, "rt_ffi_write_i32_vec") or
         al_equal(rtn, "rt_ffi_ptr_add")):
         return map_put(nz_m, p1, True)
     else:
@@ -1263,7 +1279,16 @@ def xa_air_opt_l_sbpos_rt_fix_ret_p(rtn):
                                                                     al_equal(rtn, "rt_ffi_write_bytes") or
                                                                     (
                                                                         al_equal(rtn, "rt_ffi_write_i64_dec") or
-                                                                        (al_equal(rtn, "rt_ffi_find_json_special") or al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                                                        (
+                                                                            al_equal(rtn, "rt_ffi_crc32c") or
+                                                                            (
+                                                                                al_equal(rtn, "rt_ffi_find_byte") or
+                                                                                (
+                                                                                    al_equal(rtn, "rt_ffi_write_i32_vec") or
+                                                                                    (al_equal(rtn, "rt_ffi_find_json_special") or al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                                                                )
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )

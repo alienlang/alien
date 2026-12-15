@@ -68,6 +68,8 @@
       ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
+      ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
+      ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
       ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
@@ -469,6 +471,8 @@
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
+                 ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
+                 ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
@@ -497,6 +501,8 @@
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
+                 ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
+                 ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr

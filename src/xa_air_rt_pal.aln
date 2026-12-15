@@ -2772,6 +2772,214 @@
             (tailcall "rt_lib_exit_maybe_trim_slow")))))
    ))
 
+;; Zero-copy raw-pointer CRC32C, XXH64, and SIMD byte-search FFI routines.
+(def- xa-air-rt-pal-ffi-buf-scan ()
+  (xa-air-rt-pal-ffi-expand
+    '(
+      ;; (ffi-crc32c p n): zero-copy hardware-accelerated CRC32C over foreign p[0..n) (0 <= n <= 256 MiB).
+      (routine "rt_ffi_crc32c" ((pv val) (nv val)) -> (val)
+        (attrs noguard) __SB__
+        (impl
+          (wasm32 (tailcall "rt_ffi_crc32c_slow" pv nv))
+          (portable
+            (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
+              (if (and (== (and (or wp wn) 7) 0) (> wp 0) (u<= wn 2147483648))
+                (let ((c i64 (call "rt_crc32c_raw" 0 (shr wp 3) (shr wn 3))))
+                  (ret (fix-word (shl (and c 4294967295) 3))))))))
+        (tailcall "rt_ffi_crc32c_slow" pv nv))
+
+      ;; Cold slow path for rt_ffi_crc32c (BigInt ptr/len, NULL, OOB, pointer wrap, wasm32).
+      (routine "rt_ffi_crc32c_slow" ((pv val) (nv val)) -> (val)
+        (attrs noguard)
+        (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv)))
+          (if (== p 0) __NUL__) (if (or (< n 0) (u> n 268435456)) __OOB__)
+          (if (> n 0) (call "rt_ffi_ptr_add_raw" p n))
+          (ret (fix-word (shl (and (call "rt_crc32c_raw" 0 p n) 4294967295) 3)))))
+
+      ;; (ffi-xxh64 p n seed): zero-copy upstream XXH64 over foreign p[0..n) (0 <= n <= 256 MiB), exact uint64 int.
+      (routine "rt_ffi_xxh64" ((pv val) (nv val) (seedv val)) -> (val)
+        (attrs noguard) __SB__
+        (impl
+          (wasm32 (tailcall "rt_ffi_xxh64_slow" pv nv seedv))
+          (portable
+            (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)) (wk i64 (val->i64 seedv)))
+              (if (and (== (and (or (or wp wn) wk) 7) 0) (> wp 0) (u<= wn 2147483648))
+                (let ((h i64 (call "rt_w1d_xxh64_core" (i64->ptr (shr wp 3)) (shr wn 3) (sar wk 3)
+                                   -7046029288634856825 -4417276706812531889)))
+                  (tailcall "rt_w1d_u64_to_val" h))))))
+        (tailcall "rt_ffi_xxh64_slow" pv nv seedv))
+
+      ;; Cold slow path for rt_ffi_xxh64 (BigInt ptr/len/seed, non-int seed, NULL, OOB, pointer wrap, wasm32).
+      (routine "rt_ffi_xxh64_slow" ((pv val) (nv val) (seedv val)) -> (val)
+        (attrs noguard)
+        (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv))
+               (tk i64 (and (val->i64 seedv) 7)))
+          (if (and (!= tk 0) (!= tk 6)) (tailcall "rt_w1d_err_not_num_val"))
+          (let ((k i64 (if (== tk 0) (sar (val->i64 seedv) 3) (call "rt_w1d_val_to_low_u64" seedv))))
+            (if (== p 0) __NUL__) (if (or (< n 0) (u> n 268435456)) __OOB__)
+            (if (> n 0) (call "rt_ffi_ptr_add_raw" p n))
+            (tailcall "rt_w1d_u64_to_val"
+              (call "rt_w1d_xxh64_core" (i64->ptr p) n k -7046029288634856825 -4417276706812531889)))))
+
+      ;; (ffi-find-byte p start end byte): frameless zero-copy SIMD byte scan over foreign p[start..end).
+      (routine "rt_ffi_find_byte" ((pv val) (sv val) (ev val) (bv val)) -> (val)
+        (attrs noguard) __SB__
+        (impl
+          (wasm32 (tailcall "rt_ffi_find_byte_slow" pv sv ev bv))
+          (portable
+            (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)) (wb i64 (val->i64 bv)))
+              (if (and (== (and (or (or wp ws) (or we wb)) 7) 0)
+                       (> wp 0) (>= ws 0) (>= we ws) (u<= we 2147483648) (u<= wb 2040))
+                (let ((lo i64 (shr ws 3)) (hi i64 (shr we 3)))
+                  (if (== lo hi) (ret (fix-word -8)))
+                  (tailcall "rt_w1d_find_byte_short" (i64->ptr (shr wp 3)) lo hi (shr wb 3)))))))
+        (tailcall "rt_ffi_find_byte_slow" pv sv ev bv))
+
+      ;; Cold slow path for rt_ffi_find_byte (BigInt ptr/bounds/byte, NULL, OOB, byte range, wrap, wasm32).
+      (routine "rt_ffi_find_byte_slow" ((pv val) (sv val) (ev val) (bv val)) -> (val)
+        (attrs noguard)
+        (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv))
+               (hi i64 (call "rt_ffi_val_to_i64" ev)) (bi i64 (call "rt_ffi_val_to_i64" bv)))
+          (if (== p 0) __NUL__) (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) __OOB__)
+          (if (or (< bi 0) (> bi 255)) __OVF__) (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
+          (if (== lo hi) (ret (fix-word -8)))
+          (tailcall "rt_w1d_find_byte_short" (i64->ptr p) lo hi bi))))))
+
+;; Build shared + FBIP unique `into!` read routines for a packed vector (`0 <= n <= len(dst)`).
+(def- xa-air-rt-pal-ffi-vec-into-pair (nm fbip-nm sub sh max-n max-wn err-fn)
+  (xa-air-rt-pal-ffi-expand
+    (xa-air-rt-pal-ffi-sub
+      '((routine __NM__ ((dstv val) (pv val) (nv val)) -> (val)
+          (attrs noguard)
+          __SB__
+          (let ((wd i64 (val->i64 dstv)))
+            (if (!= (and wd 7) 5) (tailcall __ERR__ wd))
+            (if (!= (and (load i64 (i64->ptr (- wd 5)) 0) 248) __SUB__) (tailcall __ERR__ wd))
+            (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv))
+                   (dlen i64 (load i64 (i64->ptr (- (val->i64 dstv) 5)) 8)))
+              (if (== p 0) __NUL__) (if (or (< n 0) (u> n dlen) (u> n __MAX__)) __OOB__)
+              (let ((nb i64 (shl n __SH__)) (db i64 (shl dlen __SH__)))
+                (if (> nb 0) (call "rt_ffi_ptr_add_raw" p nb))
+                (let* ((totb i64 (and (+ db 23) -8)) (raw i64 (call "rt_alloc" totb)) (pp ptr (i64->ptr raw)))
+                  (store i64 pp 0 (or (shl totb 8) __SUB__)) (store i64 pp 8 dlen)
+                  (if (> db 0) (store i64 pp (- totb 8) 0))
+                  (if (> nb 0) (impl (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p nb)) (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) nb))))
+                  (if (< nb db) (let ((ov1 i64 (- (val->i64 dstv) 5))) (memcpy (i64->ptr (+ (+ raw 16) nb)) (i64->ptr (+ (+ ov1 16) nb)) (- db nb))))
+                  (ret (i64->val (or raw 5))))))))
+        (routine __FBIP__ ((dstv val) (pv val) (nv val)) -> (val)
+          (attrs noguard)
+          __SB__
+          (let ((wd i64 (val->i64 dstv)))
+            (if (!= (and wd 7) 5) (tailcall __ERR__ wd))
+            (let* ((ov i64 (- wd 5)) (hdr i64 (load i64 (i64->ptr ov) 0)))
+              (if (!= (and hdr 248) __SUB__) (tailcall __ERR__ wd))
+              (let* ((ns i64 (tc-load nursery-start)) (ab i64 (tc-load arena-base))
+                     (ne i64 (tc-load nursery-end)) (lo i64 (select (u< ns ab) ab ns)))
+                (if (and (or (u< ov lo) (u>= ov ne))
+                         (or (!= ab 0) (!= (tc-load arena-depth) 0)
+                             (and (!= (tc-load sandbox) 0) (!= (tc-load sandbox) 3))
+                             (u< ov (tc-load old-start)) (u>= ov (tc-load old-bump))))
+                  (tailcall __NM__ dstv pv nv)))
+              (impl
+                (wasm32 (progn))
+                (portable
+                  (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
+                    (if (and (== (and (or wp wn) 7) 0) (> wp 0) (u<= wn __MAXW__))
+                      (let ((n i64 (shr wn 3)) (dlen i64 (load i64 (i64->ptr ov) 8)))
+                        (if (u<= n dlen)
+                          (let ((nb i64 (shl n __SH__)))
+                            (if (> nb 0) (impl (aarch64 (call "rt_ffi_memcpy_raw" (+ ov 16) (shr wp 3) nb)) (portable (memcpy (i64->ptr (+ ov 16)) (i64->ptr (shr wp 3)) nb))))
+                            (ret dstv))))))))
+              (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv))
+                     (dlen i64 (load i64 (i64->ptr ov) 8)))
+                (if (== p 0) __NUL__) (if (or (< n 0) (u> n dlen) (u> n __MAX__)) __OOB__)
+                (let ((nb i64 (shl n __SH__)))
+                  (if (> nb 0) (progn (call "rt_ffi_ptr_add_raw" p nb) (impl (aarch64 (call "rt_ffi_memcpy_raw" (+ ov 16) p nb)) (portable (memcpy (i64->ptr (+ ov 16)) (i64->ptr p) nb))))))
+                (ret dstv))))))
+      (list (cons '__NM__ nm) (cons '__FBIP__ fbip-nm) (cons '__SUB__ sub) (cons '__SH__ sh)
+            (cons '__MAX__ max-n) (cons '__MAXW__ max-wn) (cons '__ERR__ err-fn)))))
+
+;; Zero-copy FBIP `into!` and batch `i32-vec` FFI read/write routines.
+(def- xa-air-rt-pal-ffi-buf-vecs ()
+  (xa-air-rt-pal-concat
+    (list
+      (xa-air-rt-pal-ffi-vec-into-pair "rt_ffi_read_bytes_into" "rt_fbip_ffi_read_bytes_into"
+        248 0 268435456 2147483648 "rt_w1d_err_not_u8v_val")
+      (xa-air-rt-pal-ffi-vec-into-pair "rt_ffi_read_i32_vec_into" "rt_fbip_ffi_read_i32_vec_into"
+        184 2 67108864 536870912 "rt_w1d_err_not_i32v_val")
+      (xa-air-rt-pal-ffi-expand
+        '(
+          ;; (ffi-read-i32-vec p n): bulk read of n little-endian i32s into a fresh i32-vec (0 <= n <= 67108864).
+          (routine "rt_ffi_read_i32_vec" ((pv val) (nv val)) -> (val)
+            (attrs noguard)
+            __SB__
+            (impl
+              (wasm32 (tailcall "rt_ffi_read_i32_vec_slow" pv nv))
+              (portable
+                (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
+                  (if (and (== (and (or wp wn) 7) 0) (> wp 0) (u<= wn 536870912))
+                    (let* ((p i64 (shr wp 3)) (n i64 (shr wn 3)) (nb i64 (shl n 2))
+                           (totb i64 (and (+ nb 23) -8)) (cur i64 (hp-get)) (nxt i64 (+ cur totb)))
+                      (if (and (u>= nxt cur) (u<= nxt (hl-get)))
+                        (progn
+                          (hp-set nxt)
+                          (let ((pp ptr (i64->ptr cur)))
+                            (store i64 pp 0 (or (shl totb 8) 184)) (store i64 pp 8 n)
+                            (if (> nb 0) (progn (store i64 (i64->ptr nxt) -8 0) (impl (aarch64 (call "rt_ffi_memcpy_raw" (+ cur 16) p nb)) (portable (memcpy (i64->ptr (+ cur 16)) (i64->ptr p) nb)))))
+                            (ret (i64->val (or cur 5)))))))))))
+            (tailcall "rt_ffi_read_i32_vec_slow" pv nv))
+
+          ;; Cold slow path for rt_ffi_read_i32_vec (BigInt, NULL, OOB, pointer wrap, nursery full, wasm32).
+          (routine "rt_ffi_read_i32_vec_slow" ((pv val) (nv val)) -> (val)
+            (attrs noguard)
+            (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv)))
+              (if (== p 0) __NUL__) (if (or (< n 0) (u> n 67108864)) __OOB__)
+              (let ((nb i64 (shl n 2)))
+                (if (> nb 0) (call "rt_ffi_ptr_add_raw" p nb))
+                (let* ((totb i64 (and (+ nb 23) -8)) (raw i64 (call "rt_alloc" totb)) (pp ptr (i64->ptr raw)))
+                  (store i64 pp 0 (or (shl totb 8) 184)) (store i64 pp 8 n)
+                  (if (> nb 0) (progn (store i64 pp (- totb 8) 0) (impl (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p nb)) (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) nb)))))
+                  (ret (i64->val (or raw 5)))))))
+
+          ;; (ffi-write-i32-vec p cap v): bulk write of Alien i32-vec into foreign p[0..cap*4); returns elem count.
+          (routine "rt_ffi_write_i32_vec" ((pv val) (capv val) (v val)) -> (val)
+            (attrs noguard)
+            __SB__
+            (impl
+              (wasm32 (tailcall "rt_ffi_write_i32_vec_slow" pv capv v))
+              (portable
+                (let ((wp i64 (val->i64 pv)) (wc i64 (val->i64 capv)) (wv i64 (val->i64 v)))
+                  (if (and (== (and (or wp wc) 7) 0) (> wp 0) (u<= wc 536870912) (== (and wv 7) 5))
+                    (let* ((ov i64 (- wv 5)) (hdr i64 (load i64 (i64->ptr ov) 0)))
+                      (if (== (and hdr 248) 184)
+                        (let ((n i64 (load i64 (i64->ptr ov) 8)))
+                          (if (u<= n (shr wc 3))
+                            (let ((nb i64 (shl n 2)))
+                              (if (> nb 0)
+                                (impl (aarch64 (call "rt_ffi_memcpy_raw" (shr wp 3) (+ ov 16) nb))
+                                      (portable (memcpy (i64->ptr (shr wp 3)) (i64->ptr (+ ov 16)) nb))))
+                              (ret (fix-word (shl n 3))))))))))))
+            (tailcall "rt_ffi_write_i32_vec_slow" pv capv v))
+
+          ;; Cold slow path for rt_ffi_write_i32_vec (BigInt, cap > 64M, NULL, OOB, type check, wrap, wasm32).
+          (routine "rt_ffi_write_i32_vec_slow" ((pv val) (capv val) (v val)) -> (val)
+            (attrs noguard)
+            (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (cap i64 (call "rt_ffi_val_to_i64" capv))
+                   (w i64 (val->i64 v)))
+              (if (== p 0) __NUL__)
+              (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_i32v_val" w))
+              (let* ((ov i64 (- w 5)) (hdr i64 (load i64 (i64->ptr ov) 0)))
+                (if (!= (and hdr 248) 184) (tailcall "rt_w1d_err_not_i32v_val" w))
+                (let ((n i64 (load i64 (i64->ptr ov) 8)))
+                  (if (or (< cap 0) (u> n cap) (u> n 67108864)) __OOB__)
+                  (let ((nb i64 (shl n 2)))
+                    (if (> nb 0)
+                      (progn
+                        (call "rt_ffi_ptr_add_raw" p nb)
+                        (impl (aarch64 (call "rt_ffi_memcpy_raw" p (+ ov 16) nb))
+                              (portable (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) nb))))))
+                  (ret (fix-word (shl n 3))))))))))))
+
 ;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
 (def xa-air-rt-pal-routines ()
   (xa-air-rt-pal-concat
@@ -2783,6 +2991,8 @@
           (xa-air-rt-pal-compat-routines)
           (xa-air-rt-pal-ffi-routines)
           (xa-air-rt-pal-ffi-scan-routines)
+          (xa-air-rt-pal-ffi-buf-scan)
+          (xa-air-rt-pal-ffi-buf-vecs)
           (xa-air-rt-pal-mut-bytes-core)
           (xa-air-rt-pal-mut-bytes-write)
           (xa-air-rt-pal-lib-trim-routines)

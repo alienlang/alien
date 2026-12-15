@@ -2670,6 +2670,13 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-write-f64-vec") orelse
                     (Nm =:= "ffi-read-i64-vec") orelse
                     (Nm =:= "ffi-write-i64-vec") orelse
+                    (Nm =:= "ffi-read-i32-vec") orelse
+                    (Nm =:= "ffi-read-i32-vec-into!") orelse
+                    (Nm =:= "ffi-write-i32-vec") orelse
+                    (Nm =:= "ffi-read-bytes-into!") orelse
+                    (Nm =:= "ffi-crc32c") orelse
+                    (Nm =:= "ffi-xxh64") orelse
+                    (Nm =:= "ffi-find-byte") orelse
                     (Nm =:= "ffi-f64-dot-ptr") orelse
                     (Nm =:= "ffi-f64-dot-norm-ptr")) of
                     true -> "ffi";

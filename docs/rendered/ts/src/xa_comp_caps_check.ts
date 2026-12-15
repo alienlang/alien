@@ -948,7 +948,8 @@ export function xaUqFreshProdType(hn: unknown, argc: unknown): unknown {
     (al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))))) {
     return "f32-vec";
   } else if (((al_equal(argc, 1n) && al_equal(hn, "i32-vec-from-list")) ||
-    (al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "i32-vec-make", "i32-vec-add"))))) {
+    (al_equal(argc, 2n) &&
+      al_truthy(xaStrIn(hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec"))))) {
     return "i32-vec";
   } else if (((al_equal(argc, 1n) && al_equal(hn, "u8-vec-from-list")) ||
     (al_equal(argc, 2n) &&
@@ -1129,7 +1130,7 @@ export function xaUqUpdResultBase(hn: unknown, vbase: unknown): unknown {
     return "f64-vec";
   } else if (al_equal(hn, "f32-vec-set")) {
     return "f32-vec";
-  } else if (al_equal(hn, "i32-vec-set")) {
+  } else if ((al_equal(hn, "i32-vec-set") || al_equal(hn, "ffi-read-i32-vec-into!"))) {
     return "i32-vec";
   } else if (al_truthy(xaStrIn(
     hn,
@@ -1139,7 +1140,8 @@ export function xaUqUpdResultBase(hn: unknown, vbase: unknown): unknown {
     "u8-vec-set-u56",
     "u8-vec-copy-str",
     "u8-vec-copy-str-2d",
-    "u8-vec-fill"
+    "u8-vec-fill",
+    "ffi-read-bytes-into!"
   ))) {
     return "u8-vec";
   } else if (al_equal(hn, "vec-set")) {
@@ -1173,7 +1175,9 @@ export function xaUqUpdTargetIdx(hn: unknown, argc: unknown): unknown {
         al_equal(hn, "u8-vec-set-u56") ||
         al_equal(hn, "u8-vec-copy-str") ||
         al_equal(hn, "map-put") ||
-        al_equal(hn, "ffi-read-f64-vec-into!"))) ||
+        al_equal(hn, "ffi-read-f64-vec-into!") ||
+        al_equal(hn, "ffi-read-bytes-into!") ||
+        al_equal(hn, "ffi-read-i32-vec-into!"))) ||
     (al_equal(argc, 4n) && al_equal(hn, "u8-vec-fill")) ||
     (al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy-str-2d")) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
@@ -1746,7 +1750,16 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
           } else if (((al_equal(argc, 1n) && al_truthy(xaUqRo1argP(bhn))) ||
             (al_equal(argc, 2n) && al_truthy(xaUqRo2argP(bhn))) ||
             (al_equal(argc, 3n) &&
-              al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
+              al_truthy(xaStrIn(
+                bhn,
+                "u8-vec-find",
+                "__xa_raw_f64_struct_p",
+                "__xa_raw_i64_struct_p",
+                "ffi-write-bytes",
+                "ffi-write-f64-vec",
+                "ffi-write-i64-vec",
+                "ffi-write-i32-vec"
+              ))) ||
             (al_equal(argc, 4n) &&
               al_truthy(xaStrIn(
                 bhn,

@@ -3659,6 +3659,10 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![5, 5, "rt_ffi_write_zigzag_from", "ffi"]
     } else if (hn == "ffi-write-zigzag-array") {
         vec![5, 5, "rt_ffi_write_zigzag_array", "ffi"]
+    } else if (hn == "ffi-f64-dot-ptr") {
+        vec![3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
+    } else if (hn == "ffi-f64-dot-norm-ptr") {
+        vec![3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     } else if (hn == "ffi-read-f64-vec") {
         vec![2, 2, "rt_ffi_read_f64_vec", "ffi"]
     } else if (hn == "ffi-read-f64-vec-into!") {
@@ -3669,10 +3673,20 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![2, 2, "rt_ffi_read_i64_vec", "ffi"]
     } else if (hn == "ffi-write-i64-vec") {
         vec![3, 3, "rt_ffi_write_i64_vec", "ffi"]
-    } else if (hn == "ffi-f64-dot-ptr") {
-        vec![3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
-    } else if (hn == "ffi-f64-dot-norm-ptr") {
-        vec![3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
+    } else if (hn == "ffi-read-i32-vec") {
+        vec![2, 2, "rt_ffi_read_i32_vec", "ffi"]
+    } else if (hn == "ffi-read-i32-vec-into!") {
+        vec![3, 3, "rt_ffi_read_i32_vec_into", "ffi"]
+    } else if (hn == "ffi-write-i32-vec") {
+        vec![3, 3, "rt_ffi_write_i32_vec", "ffi"]
+    } else if (hn == "ffi-read-bytes-into!") {
+        vec![3, 3, "rt_ffi_read_bytes_into", "ffi"]
+    } else if (hn == "ffi-crc32c") {
+        vec![2, 2, "rt_ffi_crc32c", "ffi"]
+    } else if (hn == "ffi-xxh64") {
+        vec![3, 3, "rt_ffi_xxh64", "ffi"]
+    } else if (hn == "ffi-find-byte") {
+        vec![4, 4, "rt_ffi_find_byte", "ffi"]
     } else if (hn == "cli-args") {
         vec![0, 0, "rt_b_cli_args", "io"]
     } else if (hn == "append-file") {

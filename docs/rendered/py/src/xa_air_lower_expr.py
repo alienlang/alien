@@ -725,7 +725,10 @@ def xa_air_l_uniq_fresh_base(bn, argc):
             (al_equal(bn, "f32-vec-make") or al_equal(bn, "f32-vec-add") or al_equal(bn, "f32-vec-scale")))):
         return "f32-vec"
     elif ((al_num_eq(argc, 1) and al_equal(bn, "i32-vec-from-list")) or
-        (al_num_eq(argc, 2) and (al_equal(bn, "i32-vec-make") or al_equal(bn, "i32-vec-add")))):
+        (al_num_eq(argc, 2) and
+            (al_equal(bn, "i32-vec-make") or
+                al_equal(bn, "i32-vec-add") or
+                al_equal(bn, "ffi-read-i32-vec")))):
         return "i32-vec"
     elif ((al_num_eq(argc, 1) and al_equal(bn, "u8-vec-from-list")) or
         (al_num_eq(argc, 2) and
@@ -841,7 +844,9 @@ def xa_air_l_uniq_upd_idx(bn, argc):
             al_equal(bn, "u8-vec-set-u56") or
             al_equal(bn, "u8-vec-copy-str") or
             al_equal(bn, "map-put") or
-            al_equal(bn, "ffi-read-f64-vec-into!"))):
+            al_equal(bn, "ffi-read-f64-vec-into!") or
+            al_equal(bn, "ffi-read-bytes-into!") or
+            al_equal(bn, "ffi-read-i32-vec-into!"))):
         return 0
     elif (al_num_eq(argc, 4) and al_equal(bn, "u8-vec-fill")):
         return 0
@@ -984,6 +989,16 @@ def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     elif al_equal(bn, "ffi-read-f64-vec-into!"):
         if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "f64-vec"):
             return "rt_fbip_ffi_read_f64_vec_into"
+        else:
+            return None
+    elif al_equal(bn, "ffi-read-bytes-into!"):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
+            return "rt_fbip_ffi_read_bytes_into"
+        else:
+            return None
+    elif al_equal(bn, "ffi-read-i32-vec-into!"):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "i32-vec"):
+            return "rt_fbip_ffi_read_i32_vec_into"
         else:
             return None
     elif (not (al_equal(bn, "vec-set") or
