@@ -1572,6 +1572,65 @@
            ((res/Err _) nil)
            ((res/Ok dec) (u8-vec-eq-range dec 0 ok2-src 0 8))))))
 
+;; Verifies GIF89a Disposal-2 (RESTORE_TO_BACKGROUND) clears to transparent [0,0,0,0] when has_transparency=1
+;; and transparent_index == logical_screen_bg_index, and clears to opaque GCT[bg] otherwise.
+(def- gif-disposal2-transparent-bg () -> bool
+  (let* (;; GCT: idx 0 = magenta (255,0,128), idx 1 = red (255,0,0), idx 2 = green (0,255,0), idx 3 = blue (0,0,255); bg_index = 0
+         (gct (ok (crypto/hex-decode "ff0080ff000000ff000000ff")))
+         (hdr (cat "GIF89a" (u16 2) (u16 2) (bytes-byte 129) (bytes-byte 0) (bytes-byte 0) gct))
+         (gce (lambda ((disp i64) (trans i64)) -> str
+                (cat "!" (bytes-byte 249) (bytes-byte 4)
+                     (bytes-byte (fxor (fxshl disp 2) (if (fx>= trans 0) 1 0)))
+                     (u16 5) (bytes-byte (if (fx>= trans 0) trans 0)) (bytes-byte 0))))
+         ;; Case 1: Frame 0 sub-rect (0,0)-(1,1) with disp=2, has_trans=1, trans=0 == bg_index.
+         ;; Initial canvas must be [0,0,0,0], and after Frame 0 disposes, (0,0) must clear to [0,0,0,0]
+         ;; even though Frame 1 has has_trans=0 (trans=-1).
+         (a0 (cat (funcall gce 2 0) "," (u16 0) (u16 0) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 1)) 2)))
+         (a1 (cat (funcall gce 1 -1) "," (u16 1) (u16 1) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 2)) 2)))
+         ;; Case 2: Full-canvas disp=2 with trans=0 == bg_index, then sub-rect disp=3, then sub-rect disp=0.
+         (b0 (cat (funcall gce 2 0) "," (u16 0) (u16 0) (u16 2) (u16 2) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 1 1 1 1)) 2)))
+         (b1 (cat (funcall gce 3 -1) "," (u16 0) (u16 0) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 3)) 2)))
+         (b2 (cat (funcall gce 0 -1) "," (u16 1) (u16 1) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 2)) 2)))
+         ;; Case 3: disp=2 with trans=3 != bg_index (0) -> must clear to opaque GCT[0] = (255,0,128,255).
+         (c0 (cat (funcall gce 2 3) "," (u16 0) (u16 0) (u16 2) (u16 2) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 1 1 1 1)) 2)))
+         (c1 (cat (funcall gce 0 -1) "," (u16 1) (u16 1) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 2)) 2)))
+         ;; Case 4: disp=2 with has_trans=0 (trans=-1) -> must clear to opaque GCT[0] = (255,0,128,255).
+         (d0 (cat (funcall gce 2 -1) "," (u16 0) (u16 0) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 1)) 2)))
+         (d1 (cat (funcall gce 0 -1) "," (u16 1) (u16 1) (u16 1) (u16 1) (bytes-byte 0)
+                  (gif-lzw-blocks (u8-vec-from-list (list 2)) 2)))
+         (fa (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr a0 a1 ";")))))
+         (fb (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr b0 b1 b2 ";")))))
+         (fc (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr c0 c1 ";")))))
+         (fd (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr d0 d1 ";")))))
+         (a-i0 (gif/gifframe-image (nth 0 fa))) (a-i1 (gif/gifframe-image (nth 1 fa)))
+         (b-i1 (gif/gifframe-image (nth 1 fb))) (b-i2 (gif/gifframe-image (nth 2 fb)))
+         (c-i1 (gif/gifframe-image (nth 1 fc)))
+         (d-i1 (gif/gifframe-image (nth 1 fd))))
+    (and ;; Case 1: initial canvas (1,0) is transparent [0,0,0,0]; disposed (0,0) in frame 1 is [0,0,0,0].
+         (fx= (img/image-sample-at a-i0 0 0 0) 255) (fx= (img/image-sample-at a-i0 0 0 3) 255)
+         (fx= (img/image-sample-at a-i0 1 0 0) 0) (fx= (img/image-sample-at a-i0 1 0 3) 0)
+         (fx= (img/image-sample-at a-i1 0 0 0) 0) (fx= (img/image-sample-at a-i1 0 0 1) 0)
+         (fx= (img/image-sample-at a-i1 0 0 2) 0) (fx= (img/image-sample-at a-i1 0 0 3) 0)
+         (fx= (img/image-sample-at a-i1 1 1 1) 255) (fx= (img/image-sample-at a-i1 1 1 3) 255)
+         ;; Case 2: full-canvas disp=2 cleared to [0,0,0,0] before disp=3; disp=3 restores (0,0) to [0,0,0,0].
+         (fx= (img/image-sample-at b-i1 0 0 2) 255) (fx= (img/image-sample-at b-i1 1 0 3) 0)
+         (fx= (img/image-sample-at b-i2 0 0 0) 0) (fx= (img/image-sample-at b-i2 0 0 2) 0)
+         (fx= (img/image-sample-at b-i2 0 0 3) 0) (fx= (img/image-sample-at b-i2 1 1 1) 255)
+         ;; Case 3: trans != bg_index -> opaque GCT[0] = (255,0,128,255).
+         (fx= (img/image-sample-at c-i1 0 0 0) 255) (fx= (img/image-sample-at c-i1 0 0 1) 0)
+         (fx= (img/image-sample-at c-i1 0 0 2) 128) (fx= (img/image-sample-at c-i1 0 0 3) 255)
+         ;; Case 4: has_trans=0 -> opaque GCT[0] = (255,0,128,255).
+         (fx= (img/image-sample-at d-i1 0 0 0) 255) (fx= (img/image-sample-at d-i1 0 0 1) 0)
+         (fx= (img/image-sample-at d-i1 0 0 2) 128) (fx= (img/image-sample-at d-i1 0 0 3) 255))))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -1579,6 +1638,7 @@
         ((not (bmp-direct)) "FAIL: truecolor BMP")
         ((not (gif-interlaced)) "FAIL: GIF interlacing")
         ((not (gif-disposals)) "FAIL: GIF 4 disposal methods")
+        ((not (gif-disposal2-transparent-bg)) "FAIL: GIF89a disposal-2 transparent background")
         ((not (gif-delta)) "FAIL: GIF animation delta")
         ((not (gif-transparent)) "FAIL: GIF transparency")
         ((not (gif-many-frames-stack-safe)) "FAIL: GIF 4000-frame stack safety")
