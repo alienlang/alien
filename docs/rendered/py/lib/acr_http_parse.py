@@ -761,7 +761,7 @@ def acr_http_parse__parse_headers_loop(raw: str, pos: int, n: int, acc: AcrHttpP
             ((al_wrap((eol + 1)) >= n) or (not al_num_eq(al_at(raw, al_wrap((eol + 1))), 10)))):
             return None
         elif al_num_eq(eol, pos):
-            return acr_http_parse__parse_headers_loop(raw, next_pos, n, acc, dups, reject_dup_host)
+            return None
         else:
             colon = bytes_find_byte(raw, pos, 58)
             k = (
@@ -1829,10 +1829,12 @@ def acr_http_parse__delim_dl_loop(s: AcrHttpParse__DlSrc, parts: list[str], tota
         else:
             return acr_http_parse__delim_dl_loop(al_at(rd, 1), cons(d, parts), n, tls_tail(probe, al_wrap((al_len(delim) - 1))), delim, cap, dl)
 
-# Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+# Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
 # !caps: !io
 def acr_http_parse__read_exact_loop_dl(s: AcrHttpParse__DlSrc, buf: str, want: int, dl: int) -> AcrHttpParse__DlRes:
-    if (al_len(buf) >= want):
+    if (want <= 0):
+        return acr_http_parse__make_dlres(sym("ok"), "", buf, s)
+    elif (al_len(buf) >= want):
         return acr_http_parse__make_dlres(sym("ok"), al_sub(buf, 0, want), al_sub(buf, want, al_len(buf)), s)
     else:
         return acr_http_parse__exact_dl_loop(s, [buf], al_len(buf), want, dl)
@@ -2062,9 +2064,13 @@ def acr_http_parse__http_should_keep_alive_p(version: str, headers: AcrHttpParse
 def acr_http_parse__http_head_framing_ok_p(blk: str) -> bool:
     return acr_http_parse__head_framing_ok_p(blk)
 
-# Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+# Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
 def acr_http_parse__http_parse_headers(raw: str, pos: int, n: int) -> AcrHttpParse__HttpHeaders | None:
-    return acr_http_parse__parse_headers_loop(raw, pos, n, {}, None, None)
+    rlen = al_len(raw)
+    if ((pos < 0) or (n < 0) or (n > rlen)):
+        return None
+    else:
+        return acr_http_parse__parse_headers_loop(raw, pos, n, {}, None, None)
 
 # Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
 # !caps: !io
@@ -2582,11 +2588,11 @@ def acr_http_parse__format_http_response_parts(status0: int, hdrs: AcrHttpParse_
     elif (al_num_eq(hlen, 1) and ("content-type" in hdrs)):
         ct = hdrs.get("content-type")
         return acr_http_parse__format_simple_response(status_line, (
-            lambda __xar_t18_tmp535:
+            lambda __xar_t18_tmp536:
                 (
                     ("content-type: " + acr_http_parse__sanitize_hdr_str(str(ct)) + "\r\n")
-                    if (__xar_t18_tmp535 is None)
-                    else (lambda line: line)(__xar_t18_tmp535)
+                    if (__xar_t18_tmp536 is None)
+                    else (lambda line: line)(__xar_t18_tmp536)
                 )
         )(acr_http_parse__canonical_content_type_line(ct)), conn_hdr, body, al_len(body0), no_body)
     else:

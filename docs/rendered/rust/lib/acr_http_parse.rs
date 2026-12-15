@@ -810,7 +810,7 @@ pub mod acr_http_parse {
             if ((eol < n) && ((al_wrap((eol + 1)) >= n) || (!(al_at(raw, al_wrap((eol + 1))) == 10)))) {
                 None
             } else if (eol == pos) {
-                parse_headers_loop(raw, next_pos, n, acc, dups, reject_dup_host)
+                None
             } else {
                 let colon = bytes_find_byte(raw, pos, 58);
                 let k = (if ((colon > pos) && (colon < eol)) { parse_header_name(raw, pos, colon) } else { None });
@@ -2082,10 +2082,12 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+    /// Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
     // !caps: !io
     pub fn read_exact_loop_dl(s: DlSrc, buf: String, want: i64, dl: i64) -> DlRes {
-        if (buf.len() >= want) {
+        if (want <= 0) {
+            make_dlres(sym("ok"), "", buf, s)
+        } else if (buf.len() >= want) {
             make_dlres(
                 sym("ok"),
                 (&buf[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
@@ -2364,9 +2366,14 @@ pub mod acr_http_parse {
         head_framing_ok_p(blk)
     }
 
-    /// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+    /// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
     pub fn http_parse_headers(raw: String, pos: i64, n: i64) -> Option<HttpHeaders> {
-        parse_headers_loop(raw, pos, n, HashMap::new(), None, None)
+        let rlen = raw.len();
+        if ((pos < 0) || (n < 0) || (n > rlen)) {
+            None
+        } else {
+            parse_headers_loop(raw, pos, n, HashMap::new(), None, None)
+        }
     }
 
     /// Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
@@ -2970,11 +2977,11 @@ pub mod acr_http_parse {
         } else if ((hlen == 1) && hdrs.contains_key("content-type")) {
             let ct = hdrs.get("content-type");
             format_simple_response(status_line, {
-                let __xar_t18_tmp535 = canonical_content_type_line(ct);
-                if (__xar_t18_tmp535).is_none() {
+                let __xar_t18_tmp536 = canonical_content_type_line(ct);
+                if (__xar_t18_tmp536).is_none() {
                     concat("content-type: ", sanitize_hdr_str(ct.to_string()), "\r\n")
                 } else {
-                    let line = __xar_t18_tmp535;
+                    let line = __xar_t18_tmp536;
                     line
                 }
             }, conn_hdr, body, body0.len(), no_body)

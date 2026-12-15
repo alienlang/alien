@@ -663,7 +663,7 @@ enum AcrHttpParse {
             if (eol < n && ((eol + 1) >= n || !(byte(raw, eol + 1) == 10))) {
                 return nil
             } else if eol == pos {
-                return parseHeadersLoop(raw, nextPos, n, acc, dups, rejectDupHost)
+                return nil
             } else {
                 let colon = bytesFindByte(raw, pos, 58)
                 let k = ((colon > pos && colon < eol) ? parseHeaderName(raw, pos, colon) : nil)
@@ -1764,10 +1764,12 @@ enum AcrHttpParse {
         }
     }
 
-    /// Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+    /// Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
     // !caps: !io
     static func readExactLoopDl(_ s: DlSrc, _ buf: String, _ want: Int64, _ dl: Int64) -> DlRes {
-        if Int64(buf.count) >= want {
+        if want <= 0 {
+            return DlRes(tag: "ok", data: "", rest: buf, src: s)
+        } else if Int64(buf.count) >= want {
             return DlRes(tag: "ok", data: sub(buf, 0, want), rest: sub(buf, want, Int64(buf.count)), src: s)
         } else {
             return exactDlLoop(s, [buf], Int64(buf.count), want, dl)
@@ -2033,9 +2035,14 @@ enum AcrHttpParse {
         return headFramingOkP(blk)
     }
 
-    /// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+    /// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
     static func httpParseHeaders(_ raw: String, _ pos: Int64, _ n: Int64) -> HttpHeaders? {
-        return parseHeadersLoop(raw, pos, n, [:], nil, nil)
+        let rlen = Int64(raw.count)
+        if (pos < 0 || n < 0 || n > rlen) {
+            return nil
+        } else {
+            return parseHeadersLoop(raw, pos, n, [:], nil, nil)
+        }
     }
 
     /// Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
@@ -2690,11 +2697,11 @@ enum AcrHttpParse {
             return formatSimpleResponse(
                 statusLine,
                 ({
-                    let __xar_t18_tmp535 = canonicalContentTypeLine(ct)
-                    if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp535)) {
+                    let __xar_t18_tmp536 = canonicalContentTypeLine(ct)
+                    if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp536)) {
                         return "content-type: " + sanitizeHdrStr(String(ct)) + "\r\n"
                     } else {
-                        let line = __alienT18Unwrap(__xar_t18_tmp535)
+                        let line = __alienT18Unwrap(__xar_t18_tmp536)
                         return line
                     }
                 }()),
