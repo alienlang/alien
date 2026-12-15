@@ -34,14 +34,15 @@
   (def crc8-table () -> i64-vec
     (crc8-fill (i64-vec-make 256 0) 0))
 
-  ;; Byte loop of CRC-8 over s[i .. n).
+  ;; Byte loop of CRC-8 over s[i .. n), masking the running state to 8 bits so custom tables cannot index out of bounds.
   (def- crc8-loop ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx>= i n) c (crc8-loop tb s (fx+ i 1) n (i64-vec-ref tb (fxxor c (byte s i))))))
+    (if (fx>= i n) (fxand c 255) (crc8-loop tb s (fx+ i 1) n (i64-vec-ref tb (fxxor (fxand c 255) (byte s i))))))
 
-  ;; CRC-8 of s[from .. to) with a prebuilt table (the range is clamped to the string).
+  ;; CRC-8 of s[from .. to) with a prebuilt table (falls back to the standard table if tb has fewer than 256 entries).
   (def crc8-with ((tb i64-vec) (s str) (from i64) (to i64)) -> i64
-    (let ((a (if (fx< from 0) 0 from)) (b (if (fx> to (len s)) (len s) to)))
-      (crc8-loop tb s a b 0)))
+    (let ((a (if (fx< from 0) 0 from)) (b (if (fx> to (len s)) (len s) to))
+          (t0 (if (fx< (i64-vec-len tb) 256) (crc8-table) tb)))
+      (crc8-loop t0 s a b 0)))
 
   ;; CRC-8 of s[from .. to), building its table.
   (def crc8 ((s str) (from i64) (to i64)) -> i64
@@ -231,7 +232,7 @@
   ;; context has no pending tail; returns the context and the first sample not absorbed (callers pack the rest).
   (def md5-update-samples ((m Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> (pair Md5 i64)
     (if (or (fx> (len (md5-tail m)) 0) (not (or (fx= nb 1) (fx= nb 2) (fx= nb 4)))
-            (fx< from 0) (fx> to (len v)) (fx>= to 1073741824))
+            (fx< from 0) (fx< to 0) (fx>= from to) (fx> to (len v)) (fx>= to 1073741824))
       (cons m from)
       (let* ((pn (fxor from (fxshl to 30)))
              (st (cond ((fx= nb 1) (md5-run-s1 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))

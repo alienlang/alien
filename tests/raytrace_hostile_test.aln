@@ -346,6 +346,49 @@
 ;; Entry points
 ;; ---------------------------------------------------------------------------
 
+;; True iff r is an Err whose message equals msg.
+(def- mesh-err-is? ((r (res/Result mc/Mesh str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) ((res/Ok _) nil)))
+
+;; Regressions for raytrace_scene camera origin/span overflow, mesh_ply material_id/header caps, and mesh_stl pre-alloc.
+(def- crafted-camera-mesh-regressions? () -> bool
+  (let* ((cam-hi (rs/camera-look-at (f64-vec-from-list (list 1.0e308 0.0 0.0))
+                                    (f64-vec-from-list (list 1.0e308 0.0 -1.0))
+                                    (f64-vec-from-list (list 0.0 1.0 0.0)) 60.0 1.0))
+         (cam-ovf (rs/camera-look-at-tan (f64-vec-from-list (list 0.0 0.0 0.0))
+                                         (f64-vec-from-list (list 0.0 0.0 -1.0))
+                                         (f64-vec-from-list (list 0.0 1.0 0.0)) 10.0 1.0e308))
+         (cam-ovf2 (rs/camera-look-at-tan (f64-vec-from-list (list 0.0 0.0 0.0))
+                                          (f64-vec-from-list (list 0.0 0.0 -1.0))
+                                          (f64-vec-from-list (list 0.0 1.0 0.0)) 1.0 1.0e308))
+         (v0-hdr "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\n")
+         (ply-neg (cat "ply\nformat ascii 1.0\n"
+                       "element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+                       "element face 1\nproperty list uchar int vertex_indices\nproperty int material_index\n"
+                       "end_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2 -3000000000\n"))
+         (ply-el-256 (cat v0-hdr (rep "element a 0\n" 255 (strbuf-new 3200)) "end_header\n"))
+         (ply-el-257 (cat v0-hdr (rep "element a 0\n" 256 (strbuf-new 3200)) "end_header\n"))
+         (ply-pr-256 (cat v0-hdr (rep "property uchar a\n" 253 (strbuf-new 4500)) "end_header\n"))
+         (ply-pr-257 (cat v0-hdr (rep "property uchar a\n" 254 (strbuf-new 4500)) "end_header\n"))
+         (ply-pr-2x200 (cat v0-hdr (rep "property uchar a\n" 197 (strbuf-new 3500))
+                            "element extra 0\n" (rep "property uchar b\n" 200 (strbuf-new 3600)) "end_header\n"))
+         (stl-bomb (cat "solid\n" (rep "facet " 1000 (strbuf-new 6000)))))
+    (and (match (rs/scene-make (rs/cornell-mesh) (rs/cornell-materials) cam-hi (rs/render-opts 8 8 1 2 1))
+           ((res/Err e) (equal e "raytrace: camera origin above 1e300 overflows the intersection arithmetic"))
+           ((res/Ok _) nil))
+         (not (f64= (f64-vec-ref cam-ovf 0) (f64-vec-ref cam-ovf 0)))
+         (not (f64= (f64-vec-ref cam-ovf 6) (f64-vec-ref cam-ovf 6)))
+         (not (f64= (f64-vec-ref cam-ovf2 0) (f64-vec-ref cam-ovf2 0)))
+         (not (f64= (f64-vec-ref cam-ovf2 6) (f64-vec-ref cam-ovf2 6)))
+         (res/err-p (rs/scene-make (rs/cornell-mesh) (rs/cornell-materials) cam-ovf2 (rs/render-opts 8 8 1 2 1)))
+         (mesh-err-is? (mesh/ply-parse ply-neg) "ply: material_index outside int32 range")
+         (res/ok-p (mesh/ply-parse ply-el-256))
+         (mesh-err-is? (mesh/ply-parse ply-el-257) "ply: too many header elements")
+         (res/ok-p (mesh/ply-parse ply-pr-256))
+         (mesh-err-is? (mesh/ply-parse ply-pr-257) "ply: too many properties in element")
+         (res/ok-p (mesh/ply-parse ply-pr-2x200))
+         (mesh-err-is? (mesh/stl-parse-opts stl-bomb (fuzz-limits)) "stl: malformed ASCII facet"))))
+
 ;; Runs one crafted check under xa-try; t only when it returns t without raising.
 (def- guarded? ((f (fn () bool))) -> bool !try
   (let ((r (xa-try f))) (and (equal (at r 0) 'ok) (eq (at r 1) t))))
@@ -362,6 +405,7 @@
       ((not (guarded? crafted-ply?)) "FAIL: crafted ply")
       ((not (guarded? crafted-geometry?)) "FAIL: crafted geometry")
       ((not (guarded? crafted-api?)) "FAIL: crafted api (out-of-range indices)")
+      ((not (guarded? crafted-camera-mesh-regressions?)) "FAIL: camera/mesh regressions")
       ((not (sweeps? (seeds) 0 (fuzz-limits))) "FAIL: truncation sweeps")
       ((not (run-fuzz? n seed bound)) "FAIL: mutation fuzzer")
       (t "ALL_TESTS_PASSED"))))
