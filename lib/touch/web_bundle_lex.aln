@@ -346,7 +346,7 @@
   (def skip-blk-cmt-info ((src str) (i i64) (had-nl bool)) -> (pair i64 bool)
     (cond
       ((fx< i 0) (cons 0 had-nl))
-      ((>= (fx+ i 1) (len src)) (cons (len src) had-nl))
+      ((fx>= i (fx- (len src) 1)) (cons (len src) had-nl))
       ((and (= (byte src i) 42) (= (byte src (fx+ i 1)) 47)) (cons (fx+ i 2) had-nl))
       ((or (= (byte src i) 10) (= (byte src i) 13)) (skip-blk-cmt-info src (fx+ i 1) t))
       ((and (= (byte src i) 226) (< (fx+ i 2) (len src)) (= (byte src (fx+ i 1)) 128)

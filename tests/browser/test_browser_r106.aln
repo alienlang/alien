@@ -30,6 +30,8 @@
 (import browser.js_es6_desugar :as es6)
 (import browser.web_engine :as we)
 (import browser.web_engine_core :as wec)
+(import web.aml :as waml)
+(import web.types :as wt)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -502,13 +504,59 @@
     (check (and (= c-qk want) (= c-nq dflt) (= c-svg-lo dflt) (= c-svg-cc want) wsm-err wbg-err)
            "legacy-fastpath-quirks-svg-ns-and-selector-work-budget" p)))
 
+;; Build a minimal GET request carrying a single Accept header for web.aml negotiation checks.
+(def mk-accept-req ((acc str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev" (list (cons "accept" acc)) #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Regression: web.aml RFC 9110 Accept parser respects quoted-string parameters and \" / \\ escapes.
+(def test-web-aml-quoted-accept ((p0 i64)) -> i64 !io
+  (let* ((mime "application/vnd.alien.aml+bin")
+         (q-plain (waml/accept-parse-q (mk-accept-req "text/html, application/vnd.alien.aml+bin; q=0.75, */*; q=0.1") mime))
+         (q-plain-zero (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; q=0, application/vnd.alien.aml+bin; q=0.9") mime))
+         (q-plain-max (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin;q=0.9, text/html, application/vnd.alien.aml+bin;q=0.5") mime))
+         (q-plain-case (waml/accept-parse-q (mk-accept-req "text/html, Application/VND.Alien.AML+Bin ; q=0.6") mime))
+         (q-star (waml/accept-parse-q (mk-accept-req "*/*") mime))
+         (q-bypass (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"a,b\"; q=0") mime))
+         (q-latch (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"a,b\"; q=0, application/vnd.alien.aml+bin; q=0.9") mime))
+         (q-smug (waml/accept-parse-q (mk-accept-req "text/html; ext=\"x,application/vnd.alien.aml+bin;y=1\"") mime))
+         (q-semi (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"a;q=0;b\"; q=0.8") mime))
+         (q-escq (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"a\\\"b,c\"; q=0") mime))
+         (q-esc-keep (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"a\\\"b\"; q=0.5") mime))
+         (q-escbs (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"a\\\\\"; q=0") mime))
+         (q-unterm (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"unterm, application/vnd.alien.aml+bin; q=0") mime))
+         (q-unterm-later (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin, text/html; x=\"unterm") mime))
+         (q-trailbs (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin; ext=\"abc\\") mime)))
+    (check (and (= q-plain 750) (= q-plain-zero 0) (= q-plain-max 900) (= q-plain-case 600) (= q-star 0)
+                (= q-bypass 0) (= q-latch 0) (= q-smug 0) (= q-semi 800)
+                (= q-escq 0) (= q-esc-keep 500) (= q-escbs 0) (= q-unterm 0) (= q-unterm-later 0) (= q-trailbs 0))
+           "web-aml-rfc9110-quoted-string-accept-negotiation" p0)))
+
+;; Build a minimal GET request carrying two Accept headers for multi-header negotiation checks.
+(def mk-accept-req2 ((a1 str) (a2 str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev" (list (cons "accept" a1) (cons "accept" a2)) #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Regression: pin plain/quoted wildcard non-matching, quoted case-folding, exact-length, and multi-header fail-closed.
+(def test-web-aml-accept-pins ((p0 i64)) -> i64 !io
+  (let* ((mime "application/vnd.alien.aml+bin")
+         (q-star-long (waml/accept-parse-q (mk-accept-req "*/*;q=0.9, application/vnd.alien.aml+bin;q=0.5") mime))
+         (q-star-quoted (waml/accept-parse-q (mk-accept-req "*/*;q=0.9;x=\"y\", application/vnd.alien.aml+bin;q=0.5") mime))
+         (q-case-quoted (waml/accept-parse-q (mk-accept-req "text/html;x=\"y\", Application/VND.Alien.AML+Bin ; q=0.6") mime))
+         (q-exact-len (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin") mime))
+         (q-max-quoted (waml/accept-parse-q (mk-accept-req "application/vnd.alien.aml+bin;x=\"y\";q=0.8, application/vnd.alien.aml+bin;q=0.3") mime))
+         (q-unterm-2hdr (waml/accept-parse-q (mk-accept-req2 "application/vnd.alien.aml+bin;q=0.5" "text/html;x=\"unterm") mime))
+         (q-unterm-2hdr-first (waml/accept-parse-q (mk-accept-req2 "text/html;x=\"unterm" "application/vnd.alien.aml+bin;q=0.5") mime)))
+    (check (and (= q-star-long 500) (= q-star-quoted 500) (= q-case-quoted 600) (= q-exact-len 1000)
+                (= q-max-quoted 800) (= q-unterm-2hdr 0) (= q-unterm-2hdr-first 0))
+           "web-aml-rfc9110-accept-wildcard-case-exact-and-multi-hdr-pins" p0)))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-a11y 0))
          (p2 (test-find p1))
          (p3 (test-paint p2))
          (p4 (test-js-kinds (test-js p3)))
-         (p5 (test-legacy-fastpath-soundness (test-deep-tree-wasm-seals (test-layout-wasm-seals (test-js-wasm-seals p4))))))
+         (p5 (test-web-aml-accept-pins
+               (test-web-aml-quoted-accept (test-legacy-fastpath-soundness (test-deep-tree-wasm-seals (test-layout-wasm-seals (test-js-wasm-seals p4))))))))
     (if (< p5 0)
       (error "FAIL: test_browser_r106 failed")
       (progn (print (cat "[PASS] test_browser_r106: " (str p5) "/" (str p5) " regression checks PASSED\nALL_TESTS_PASSED\n")) 0))))

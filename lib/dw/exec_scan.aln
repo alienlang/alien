@@ -274,9 +274,10 @@
       (t (coalesce-lp vs (fx+ i 1) n))))
 
   ;; Civil calendar (year, month, day) from days since Unix epoch 1970-01-01 (Howard Hinnant algorithm).
+  ;; Alien fx/ is already Euclidean floor division, so era = z / 146097 keeps doe in [0, 146096] for all negative z.
   (def- days->ymd ((z0 i64)) -> (tuple i64 i64 i64)
     (let* ((z (fx+ z0 719468))
-           (era (fx/ (if (fx>= z 0) z (fx- z 146096)) 146097))
+           (era (fx/ z 146097))
            (doe (fx- z (fx* era 146097)))
            (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
            (y (fx+ yoe (fx* era 400)))
@@ -287,6 +288,7 @@
       (vec (if (fx<= m 2) (fx+ y 1) y) m d)))
 
   ;; IEEE-754 floor/ceil/round on f64 without trapping on NaN, Inf, or values with |x| >= 2^52 (already integral).
+  ;; Compares exact residual (fv - trunc(fv)) against +-0.5 so 0.5 - 1 ULP never double-rounds to 1.0.
   (def- eval-round-f64 ((name str) (fv f64)) -> f64
     (if (or (not (f64= (f64- fv fv) 0.0))
             (not (f64< fv 4503599627370496.0))
@@ -297,7 +299,11 @@
         (cond
           ((equal name "floor") (if (and (f64< fv 0.0) (f64< fv tf)) (f64- tf 1.0) tf))
           ((equal name "ceil") (if (and (f64> fv 0.0) (f64> fv tf)) (f64+ tf 1.0) tf))
-          (t (f64 (f64->int (if (not (f64< fv 0.0)) (f64+ fv 0.5) (f64- fv 0.5)))))))))
+          (t (let ((rem (f64- fv tf)))
+               (cond
+                 ((not (f64< rem 0.5)) (f64+ tf 1.0))
+                 ((not (f64> rem -0.5)) (f64- tf 1.0))
+                 (t tf))))))))
 
   ;; Checked signed 61-bit decimal integer parser over trimmed s[i..end), accumulating negative magnitude.
   (def- cast-i64-digits ((st str) (i i64) (end i64) (acc i64) (neg bool)) -> (res/Result s/DwVal s/DwErr)
