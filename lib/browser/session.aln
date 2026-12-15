@@ -247,13 +247,32 @@
   (def- find-link-url ((bx lay/LayoutBox) (target-nid i64)) -> str
     (find-link-work (list bx) target-nid))
 
+  ;; Convert pixel coordinate to Q4 safely, returning nil when outside 61-bit fixnum range.
+  (def- px-to-q4-opt ((px i64)) -> (? i64)
+    (if (or (fx> px 36028797018963967) (fx< px -36028797018963967)) nil (fxshl px 4)))
+
+  ;; Saturating Q4 scroll offset advance clamped to [0, 2^59 - 1] so extreme dy-px never overflows 61-bit i64.
+  (def- clamp-scroll-q4 ((cur i64) (dy-px i64)) -> i64
+    (let ((max-q4 576460752303423487)
+          (max-px 36028797018963967))
+      (cond
+        ((fx>= dy-px max-px) max-q4)
+        ((fx<= dy-px (fx- 0 max-px)) 0)
+        (t
+         (let ((dq4 (fxshl dy-px 4)))
+           (cond
+             ((and (fx> dq4 0) (fx> cur (fx- max-q4 dq4))) max-q4)
+             ((and (fx< dq4 0) (fx< cur (fx- 0 dq4))) 0)
+             (t (fx+ cur dq4))))))))
+
   ;; Dispatch a pointer click at (x-px, y-px): hits HitIndex in reverse paint order, firing either
   ;; validated link navigation target or transactional AMLV1 handler execution + re-layout.
   (def session-click ((sess BrowserSession) (x-px i64) (y-px i64)) -> (res/Result BrowserSession str)
-    (let ((fr (browsersession-frame sess)) (doc (browsersession-doc sess)) (rb (browsersession-root-box sess)))
-      (if (or (null fr) (null doc))
+    (let ((fr (browsersession-frame sess)) (doc (browsersession-doc sess)) (rb (browsersession-root-box sess))
+          (xq4 (px-to-q4-opt x-px)) (yq4 (px-to-q4-opt y-px)))
+      (if (or (null fr) (null doc) (null xq4) (null yq4))
         (res/Ok sess)
-        (let ((hit (pt/compositor-hit-test fr (* x-px 16) (* y-px 16))))
+        (let ((hit (pt/compositor-hit-test fr xq4 yq4)))
           (if (null hit)
             (res/Ok sess)
             (let ((hk (pt/hitentry-kind hit)) (tgt (pt/hitentry-target-idx hit)))
@@ -300,10 +319,9 @@
                             (relayout-session s1))))))))
                 (t (res/Ok sess)))))))))
 
-  ;; Scroll the viewport vertically by dy-px (clamped >= 0) and re-layout.
+  ;; Scroll the viewport vertically by dy-px (clamped >= 0, saturating without 61-bit overflow) and re-layout.
   (def session-scroll ((sess BrowserSession) (dy-px i64)) -> (res/Result BrowserSession str)
-    (let* ((ny0 (+ (browsersession-scroll-y-q4 sess) (* dy-px 16)))
-           (ny (if (< ny0 0) 0 ny0))
+    (let* ((ny (clamp-scroll-q4 (browsersession-scroll-y-q4 sess) dy-px))
            (s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
                  (browsersession-doc sess) (browsersession-report sess) (browsersession-vm-state sess)
                  (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess) (browsersession-font sess)
