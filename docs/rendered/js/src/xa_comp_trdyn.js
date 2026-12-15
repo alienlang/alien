@@ -2657,80 +2657,49 @@ function xaTrdynOpaqueChk(hn, t0, state) {
  * in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
  */
 function xaTrdynBiOpaque(hn, argVals, state, dyn) {
-  if (al_truthy(xaStrIn(
-    hn,
-    "at",
-    "vec-ref",
-    "elt",
-    "nth",
-    "len",
-    "vec-len",
-    "length",
-    "equal",
-    "eq",
-    "=",
-    "hash",
-    "vec->list",
-    "vec-slice",
-    "vec-sub",
-    "vec-append",
-    "vec-take",
-    "vec-drop",
-    "vec-tail",
-    "vec-copy",
-    "vec-concat",
-    "pvec-ref",
-    "pvec-get",
-    "pvec-get-or",
-    "pvec-len",
-    "slice",
-    "sub",
-    "car",
-    "cdr",
-    "first",
-    "rest",
-    "reverse",
-    "string-length",
-    "aref"
-  ))) {
-    return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 1000n);
-  } else if (al_truthy(xaStrIn(
-    hn,
-    "put",
-    "get",
-    "get-or",
-    "map-get",
-    "map-get-or",
-    "map-put",
-    "has",
-    "map-has",
-    "del",
-    "map-del",
-    "vec-set",
-    "vec-get-or"
-  ))) {
-    return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 2n);
-  } else if (al_truthy(xaStrIn(hn, "vec-push", "pvec-push", "pvec-set"))) {
-    return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 1n);
-  } else if (al_equal(hn, "pmap-vec")) {
-    if ((pairp(argVals) && pairp(tail(argVals)))) {
-      return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1n, argVals), head(dyn)), state);
-    } else {
+  switch (xaKvCode(
+  hn,
+  " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m "
+)) {
+    case 97n:
+    {
+      return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 1000n);
+    }
+    case 98n:
+    {
+      return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 2n);
+    }
+    case 99n:
+    {
+      return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 1n);
+    }
+    case 112n:
+    {
+      if ((pairp(argVals) && pairp(tail(argVals)))) {
+        return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1n, argVals), head(dyn)), state);
+      } else {
+        return true;
+      }
+    }
+    case 102n:
+    {
+      if ((pairp(argVals) &&
+        pairp(tail(argVals)) &&
+        pairp(tail(tail(argVals))) &&
+        pairp(tail(tail(tail(argVals)))))) {
+        return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(3n, argVals), head(dyn)), state);
+      } else {
+        return true;
+      }
+    }
+    case 109n:
+    {
+      return xaTrdynOpaqueKeys(hn, argVals, state, dyn);
+    }
+    default:
+    {
       return true;
     }
-  } else if (al_equal(hn, "pfold")) {
-    if ((pairp(argVals) &&
-      pairp(tail(argVals)) &&
-      pairp(tail(tail(argVals))) &&
-      pairp(tail(tail(tail(argVals)))))) {
-      return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(3n, argVals), head(dyn)), state);
-    } else {
-      return true;
-    }
-  } else if (al_equal(hn, "map")) {
-    return xaTrdynOpaqueKeys(hn, argVals, state, dyn);
-  } else {
-    return true;
   }
 }
 

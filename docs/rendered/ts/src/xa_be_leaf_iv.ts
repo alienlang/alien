@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 267 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -113,10 +113,11 @@ export function xaBeLeafIvFdiv(x: unknown, d: unknown): unknown {
 
 /** Round x up / down to a multiple of 8. */
 export function xaBeLeafIvCeil8(x: unknown): unknown {
-  if ((al_mod(x, 8n) === 0n)) {
+  const r = al_mod(x, 8n);
+  if ((r === 0n)) {
     return x;
   } else {
-    return (x + (8n - al_mod(x, 8n)));
+    return (x + (8n - r));
   }
 }
 
@@ -169,14 +170,41 @@ export function xaBeLeafIvTop(): unknown {
  * cross-view inference), and `Z` rounds both views inward to multiples of 8.
  */
 export function xaBeLeafIvBridge(lo: unknown, hi: unknown, ulo: unknown, uhi: unknown, z: unknown): unknown {
-  const u1lo = ((lo >= 0n) ? xaBeLeafIvMax(ulo, lo) : ulo);
-  const u1hi = ((lo >= 0n) ? xaBeLeafIvMin(uhi, hi) : uhi);
-  const s1lo = ((u1hi <= xaBeLeafIvSmax()) ? xaBeLeafIvMax(lo, u1lo) : lo);
-  const s1hi = ((u1hi <= xaBeLeafIvSmax()) ? xaBeLeafIvMin(hi, u1hi) : hi);
+  const p0 = al_bool((lo >= 0n));
+  const u1lo = (al_truthy(p0) ? ((ulo < lo) ? lo : ulo) : ulo);
+  const u1hi = (al_truthy(p0) ? ((uhi < hi) ? uhi : hi) : uhi);
+  const smax = xaBeLeafIvSmax();
+  const p1 = al_bool((u1hi <= smax));
+  const s1lo = (al_truthy(p1) ? ((lo < u1lo) ? u1lo : lo) : lo);
+  const s1hi = (al_truthy(p1) ? ((hi < u1hi) ? hi : u1hi) : hi);
   if (al_truthy(z)) {
     return [xaBeLeafIvCeil8(s1lo), xaBeLeafIvFloor8(s1hi), xaBeLeafIvCeil8(u1lo), xaBeLeafIvFloor8(u1hi)];
   } else {
     return [s1lo, s1hi, u1lo, u1hi];
+  }
+}
+
+/** Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point). */
+// local
+function xaBeLeafIvNormStep(lo: unknown, hi: unknown, ulo: unknown, uhi: unknown, z: unknown, smax: unknown, pass2: unknown): unknown {
+  const p0 = al_bool((lo >= 0n));
+  const u1lo = (al_truthy(p0) ? ((ulo < lo) ? lo : ulo) : ulo);
+  const u1hi = (al_truthy(p0) ? ((uhi < hi) ? uhi : hi) : uhi);
+  const p1 = al_bool((u1hi <= smax));
+  const s1lo = (al_truthy(p1) ? ((lo < u1lo) ? u1lo : lo) : lo);
+  const s1hi = (al_truthy(p1) ? ((hi < u1hi) ? hi : u1hi) : hi);
+  const r0 = (al_truthy(z) ? xaBeLeafIvCeil8(s1lo) : s1lo);
+  const r1 = (al_truthy(z) ? xaBeLeafIvFloor8(s1hi) : s1hi);
+  const r2 = (al_truthy(z) ? xaBeLeafIvCeil8(u1lo) : u1lo);
+  const r3 = (al_truthy(z) ? xaBeLeafIvFloor8(u1hi) : u1hi);
+  if ((al_truthy(pass2) || ((r0 === lo) && (r1 === hi) && (r2 === ulo) && (r3 === uhi)))) {
+    if (((r0 > r1) || (r2 > r3))) {
+      return sym("bot");
+    } else {
+      return [r0, r1, r2, r3, (al_truthy(z) ? true : null)];
+    }
+  } else {
+    return xaBeLeafIvNormStep(r0, r1, r2, r3, z, smax, true);
   }
 }
 
@@ -185,46 +213,57 @@ export function xaBeLeafIvBridge(lo: unknown, hi: unknown, ulo: unknown, uhi: un
  * (an inverted interval is never stored).
  */
 export function xaBeLeafIvNorm(lo: unknown, hi: unknown, ulo: unknown, uhi: unknown, z: unknown): unknown {
-  const b1 = xaBeLeafIvBridge(xaBeLeafIvMax(lo, xaBeLeafIvSmin()), xaBeLeafIvMin(hi, xaBeLeafIvSmax()), xaBeLeafIvMax(ulo, 0n), xaBeLeafIvMin(uhi, xaBeLeafIvUmax()), z);
-  const b2 = xaBeLeafIvBridge(nth(0n, b1), nth(1n, b1), nth(2n, b1), nth(3n, b1), z);
-  if (((nth(0n, b2) > nth(1n, b2)) || (nth(2n, b2) > nth(3n, b2)))) {
-    return sym("bot");
-  } else {
-    return [nth(0n, b2), nth(1n, b2), nth(2n, b2), nth(3n, b2), (al_truthy(z) ? true : null)];
-  }
+  const smin = xaBeLeafIvSmin();
+  const smax = xaBeLeafIvSmax();
+  const umax = xaBeLeafIvUmax();
+  return xaBeLeafIvNormStep(((lo < smin) ? smin : lo), ((hi < smax) ? hi : smax), ((ulo < 0n) ? 0n : ulo), ((uhi < umax) ? uhi : umax), z, smax, null);
 }
 
 /** An AV from a signed interval only (top unsigned view), or top_s when `ok` is false or the bounds leave the word. */
 export function xaBeLeafIvSv(ok: unknown, lo: unknown, hi: unknown, z: unknown): unknown {
-  if ((al_truthy(ok) && (lo >= xaBeLeafIvSmin()) && (hi <= xaBeLeafIvSmax()) && (lo <= hi))) {
-    return xaBeLeafIvNorm(lo, hi, 0n, xaBeLeafIvUmax(), z);
+  const smin = xaBeLeafIvSmin();
+  const smax = xaBeLeafIvSmax();
+  const umax = xaBeLeafIvUmax();
+  if ((al_truthy(ok) && (lo >= smin) && (hi <= smax) && (lo <= hi))) {
+    return xaBeLeafIvNormStep(lo, hi, 0n, umax, z, smax, null);
   } else {
-    return xaBeLeafIvNorm(xaBeLeafIvSmin(), xaBeLeafIvSmax(), 0n, xaBeLeafIvUmax(), z);
+    return xaBeLeafIvNormStep(smin, smax, 0n, umax, z, smax, null);
   }
 }
 
 /** Combine an S result `sv` and a U result `(uok ulo uhi)` into one AV (each view keeps its own proof). */
 export function xaBeLeafIvSu(sv: unknown, uok: unknown, ulo: unknown, uhi: unknown, z: unknown): unknown {
-  const uOk = (
-    al_truthy(uok)
-      ? (al_bool((ulo >= 0n)) && (al_bool((uhi <= xaBeLeafIvUmax())) && al_bool((ulo <= uhi))))
-      : null
-  );
   if (al_eq(sv, sym("bot"))) {
     return sym("bot");
   } else {
-    return xaBeLeafIvNorm(xaBeLeafIvLo(sv), xaBeLeafIvHi(sv), (al_truthy(uOk) ? ulo : 0n), (al_truthy(uOk) ? uhi : xaBeLeafIvUmax()), z);
+    const umax = xaBeLeafIvUmax();
+    const uOk = (
+      al_truthy(uok)
+        ? (al_bool((ulo >= 0n)) && (al_bool((uhi <= umax)) && al_bool((ulo <= uhi))))
+        : null
+    );
+    return xaBeLeafIvNorm(al_vec_ref(sv, 0n), al_vec_ref(sv, 1n), (al_truthy(uOk) ? ulo : 0n), (al_truthy(uOk) ? uhi : umax), z);
   }
 }
 
 /** Hull (non-loop block-parameter join); 'bot is the identity. */
 export function xaBeLeafIvJoin(a: unknown, b: unknown): unknown {
-  if (al_eq(a, sym("bot"))) {
+  if (al_eq(a, b)) {
+    return a;
+  } else if (al_eq(a, sym("bot"))) {
     return b;
   } else if (al_eq(b, sym("bot"))) {
     return a;
   } else {
-    return xaBeLeafIvNorm(xaBeLeafIvMin(xaBeLeafIvLo(a), xaBeLeafIvLo(b)), xaBeLeafIvMax(xaBeLeafIvHi(a), xaBeLeafIvHi(b)), xaBeLeafIvMin(xaBeLeafIvUlo(a), xaBeLeafIvUlo(b)), xaBeLeafIvMax(xaBeLeafIvUhi(a), xaBeLeafIvUhi(b)), (al_truthy(xaBeLeafIvZ(a)) ? xaBeLeafIvZ(b) : null));
+    const al = al_vec_ref(a, 0n);
+    const bl = al_vec_ref(b, 0n);
+    const ah = al_vec_ref(a, 1n);
+    const bh = al_vec_ref(b, 1n);
+    const aul = al_vec_ref(a, 2n);
+    const bul = al_vec_ref(b, 2n);
+    const auh = al_vec_ref(a, 3n);
+    const buh = al_vec_ref(b, 3n);
+    return xaBeLeafIvNorm(((al < bl) ? al : bl), ((ah < bh) ? bh : ah), ((aul < bul) ? aul : bul), ((auh < buh) ? buh : auh), (al_truthy(al_vec_ref(a, 4n)) ? al_vec_ref(b, 4n) : null));
   }
 }
 
@@ -236,27 +275,39 @@ export function xaBeLeafIvMeet(a: unknown, b: unknown): unknown {
     return b;
   } else if ((b === null)) {
     return a;
+  } else if (al_eq(a, b)) {
+    return a;
   } else {
-    return xaBeLeafIvNorm(xaBeLeafIvMax(xaBeLeafIvLo(a), xaBeLeafIvLo(b)), xaBeLeafIvMin(xaBeLeafIvHi(a), xaBeLeafIvHi(b)), xaBeLeafIvMax(xaBeLeafIvUlo(a), xaBeLeafIvUlo(b)), xaBeLeafIvMin(xaBeLeafIvUhi(a), xaBeLeafIvUhi(b)), al_or(xaBeLeafIvZ(a), () => xaBeLeafIvZ(b)));
+    const al = al_vec_ref(a, 0n);
+    const bl = al_vec_ref(b, 0n);
+    const ah = al_vec_ref(a, 1n);
+    const bh = al_vec_ref(b, 1n);
+    const aul = al_vec_ref(a, 2n);
+    const bul = al_vec_ref(b, 2n);
+    const auh = al_vec_ref(a, 3n);
+    const buh = al_vec_ref(b, 3n);
+    return xaBeLeafIvNorm(((al < bl) ? bl : al), ((ah < bh) ? ah : bh), ((aul < bul) ? bul : aul), ((auh < buh) ? auh : buh), al_or(al_vec_ref(a, 4n), () => al_vec_ref(b, 4n)));
   }
 }
 
 /** Containment `a subset-of b` (every concretization of a is one of b). */
 export function xaBeLeafIvLeq(a: unknown, b: unknown): unknown {
-  if (al_eq(a, sym("bot"))) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if (al_eq(a, sym("bot"))) {
     return true;
   } else if (al_eq(b, sym("bot"))) {
     return null;
   } else {
     return (
-      (xaBeLeafIvLo(a) >= xaBeLeafIvLo(b))
+      (al_vec_ref(a, 0n) >= al_vec_ref(b, 0n))
         ? (
-          (xaBeLeafIvHi(a) <= xaBeLeafIvHi(b))
+          (al_vec_ref(a, 1n) <= al_vec_ref(b, 1n))
             ? (
-              (xaBeLeafIvUlo(a) >= xaBeLeafIvUlo(b))
+              (al_vec_ref(a, 2n) >= al_vec_ref(b, 2n))
                 ? (
-                  (xaBeLeafIvUhi(a) <= xaBeLeafIvUhi(b))
-                    ? ((!al_truthy(xaBeLeafIvZ(b))) ? true : xaBeLeafIvZ(a))
+                  (al_vec_ref(a, 3n) <= al_vec_ref(b, 3n))
+                    ? ((!(al_truthy(al_vec_ref(b, 4n)))) ? true : al_vec_ref(a, 4n))
                     : null
                 )
                 : null
@@ -270,7 +321,25 @@ export function xaBeLeafIvLeq(a: unknown, b: unknown): unknown {
 
 /** Exact equality of two AVs. */
 export function xaBeLeafIvEqv(a: unknown, b: unknown): unknown {
-  return (al_truthy(xaBeLeafIvLeq(a, b)) ? xaBeLeafIvLeq(b, a) : null);
+  if (al_eq(a, b)) {
+    return true;
+  } else if ((al_eq(a, sym("bot")) || al_eq(b, sym("bot")))) {
+    return null;
+  } else {
+    return (
+      al_bool((al_vec_ref(a, 0n) === al_vec_ref(b, 0n))) &&
+      (
+        al_bool((al_vec_ref(a, 1n) === al_vec_ref(b, 1n))) &&
+        (
+          al_bool((al_vec_ref(a, 2n) === al_vec_ref(b, 2n))) &&
+          (
+            al_bool((al_vec_ref(a, 3n) === al_vec_ref(b, 3n))) &&
+            al_eq((al_truthy(al_vec_ref(a, 4n)) ? true : null), (al_truthy(al_vec_ref(b, 4n)) ? true : null))
+          )
+        )
+      )
+    );
+  }
 }
 
 /**

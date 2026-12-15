@@ -541,57 +541,35 @@ func xaTrUniformTy(_ tys: Any?, _ first: Any?) -> Any? {
 
 /// Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 func xaTrBuiltinTy(_ hn: Any?, _ tys: Any?) -> Any? {
-    if (xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")) != nil {
-        return "i64"
-    } else if (xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")) != nil {
-        return "str"
-    } else if hn == "sym" {
-        return "sym"
-    } else if (xaStrIn(
+    switch xaKvCode(
         hn,
-        "null",
-        "pairp",
-        "vecp",
-        "mapp",
-        "numberp",
-        "stringp",
-        "symbolp",
-        "f64p",
-        "not",
-        "equal",
-        "eq",
-        "<",
-        ">",
-        "<=",
-        ">=",
-        "=",
-        "fx<",
-        "fx>",
-        "fx<=",
-        "fx>=",
-        "fx=",
-        "f64<",
-        "f64>",
-        "f64="
-    )) != nil {
+        " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+    ) {
+    case 105:
+        return "i64"
+    case 115:
+        return "str"
+    case 121:
+        return "sym"
+    case 98:
         return "bool"
-    } else if (xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float")) != nil {
+    case 102:
         return "f64"
-    } else if hn == "list" {
+    case 108:
         let u = xaTrUniformTy(tys, nil)
         if u == nil {
             return nil
         } else {
             return ["list", u]
         }
-    } else if hn == "vec" {
+    case 118:
         let u = xaTrUniformTy(tys, nil)
         if u == nil {
             return nil
         } else {
             return ["vec", u]
         }
-    } else if (xaStrIn(hn, "+", "-", "*")) != nil {
+    case 97:
         if (xaTrAllTyP(tys, "i64")) != nil {
             return "i64"
         } else if (xaTrAllTyP(tys, "f64")) != nil {
@@ -599,7 +577,7 @@ func xaTrBuiltinTy(_ hn: Any?, _ tys: Any?) -> Any? {
         } else {
             return nil
         }
-    } else {
+    default:
         return nil
     }
 }

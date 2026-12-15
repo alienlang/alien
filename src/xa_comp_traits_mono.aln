@@ -334,24 +334,16 @@
 
 ;; Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 (def xa-tr-builtin-ty (hn tys)
-  (cond
-    ((xa-str-in hn "len" "fx+" "fx-" "fx*" "fx/" "string-find" "int" "byte") 'i64)
-    ((xa-str-in hn "cat" "str" "sub" "string-downcase" "string-upcase" "format-sexp") 'str)
-    ((equal hn "sym") 'sym)
-    ((xa-str-in hn "null" "pairp" "vecp" "mapp" "numberp" "stringp" "symbolp" "f64p" "not"
-       "equal" "eq" "<" ">" "<=" ">=" "=" "fx<" "fx>" "fx<=" "fx>=" "fx=" "f64<" "f64>" "f64=")
-     'bool)
-    ((xa-str-in hn "f64+" "f64-" "f64*" "f64/" "float") 'f64)
-    ((equal hn "list")
-     (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'list u))))
-    ((equal hn "vec")
-     (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'vec u))))
-    ((xa-str-in hn "+" "-" "*")
-     (cond
-       ((xa-tr-all-ty-p tys "i64") 'i64)
-       ((xa-tr-all-ty-p tys "f64") 'f64)
-       (t nil)))
-    (t nil)))
+  (case (xa-kv-code hn " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a ")
+    (105 'i64)
+    (115 'str)
+    (121 'sym)
+    (98 'bool)
+    (102 'f64)
+    (108 (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'list u))))
+    (118 (let ((u (xa-tr-uniform-ty tys nil))) (if (null u) nil (list 'vec u))))
+    (97 (cond ((xa-tr-all-ty-p tys "i64") 'i64) ((xa-tr-all-ty-p tys "f64") 'f64) (t nil)))
+    (else nil)))
 
 ;; Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
 (def xa-tr-rec-ty (ty tps ctx)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 267 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -78,10 +78,11 @@ pub fn xa_be_leaf_iv_fdiv(x: Val, d: Val) -> Val {
 
 /// Round x up / down to a multiple of 8.
 pub fn xa_be_leaf_iv_ceil8(x: Val) -> Val {
-    if (al_mod(x, 8) == 0) {
+    let r = al_mod(x, 8);
+    if (r == 0) {
         x
     } else {
-        (x + (8 - al_mod(x, 8)))
+        (x + (8 - r))
     }
 }
 
@@ -132,10 +133,13 @@ pub fn xa_be_leaf_iv_top() -> Val {
 /// One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
 /// cross-view inference), and `Z` rounds both views inward to multiples of 8.
 pub fn xa_be_leaf_iv_bridge(lo: Val, hi: Val, ulo: Val, uhi: Val, z: Val) -> Val {
-    let u1lo = (if (lo >= 0) { xa_be_leaf_iv_max(ulo, lo) } else { ulo });
-    let u1hi = (if (lo >= 0) { xa_be_leaf_iv_min(uhi, hi) } else { uhi });
-    let s1lo = (if (u1hi <= xa_be_leaf_iv_smax()) { xa_be_leaf_iv_max(lo, u1lo) } else { lo });
-    let s1hi = (if (u1hi <= xa_be_leaf_iv_smax()) { xa_be_leaf_iv_min(hi, u1hi) } else { hi });
+    let p0 = (lo >= 0);
+    let u1lo = (if al_truthy(&(p0)) { (if (ulo < lo) { lo } else { ulo }) } else { ulo });
+    let u1hi = (if al_truthy(&(p0)) { (if (uhi < hi) { uhi } else { hi }) } else { uhi });
+    let smax = xa_be_leaf_iv_smax();
+    let p1 = (u1hi <= smax);
+    let s1lo = (if al_truthy(&(p1)) { (if (lo < u1lo) { u1lo } else { lo }) } else { lo });
+    let s1hi = (if al_truthy(&(p1)) { (if (hi < u1hi) { hi } else { u1hi }) } else { hi });
     if al_truthy(&(z)) {
         vec![
             xa_be_leaf_iv_ceil8(s1lo),
@@ -148,49 +152,80 @@ pub fn xa_be_leaf_iv_bridge(lo: Val, hi: Val, ulo: Val, uhi: Val, z: Val) -> Val
     }
 }
 
+/// Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
+// local
+fn xa_be_leaf_iv_norm_step(lo: Val, hi: Val, ulo: Val, uhi: Val, z: Val, smax: Val, pass2: Val) -> Val {
+    let p0 = (lo >= 0);
+    let u1lo = (if al_truthy(&(p0)) { (if (ulo < lo) { lo } else { ulo }) } else { ulo });
+    let u1hi = (if al_truthy(&(p0)) { (if (uhi < hi) { uhi } else { hi }) } else { uhi });
+    let p1 = (u1hi <= smax);
+    let s1lo = (if al_truthy(&(p1)) { (if (lo < u1lo) { u1lo } else { lo }) } else { lo });
+    let s1hi = (if al_truthy(&(p1)) { (if (hi < u1hi) { hi } else { u1hi }) } else { hi });
+    let r0 = (if al_truthy(&(z)) { xa_be_leaf_iv_ceil8(s1lo) } else { s1lo });
+    let r1 = (if al_truthy(&(z)) { xa_be_leaf_iv_floor8(s1hi) } else { s1hi });
+    let r2 = (if al_truthy(&(z)) { xa_be_leaf_iv_ceil8(u1lo) } else { u1lo });
+    let r3 = (if al_truthy(&(z)) { xa_be_leaf_iv_floor8(u1hi) } else { u1hi });
+    if (al_truthy(&(pass2)) || ((r0 == lo) && (r1 == hi) && (r2 == ulo) && (r3 == uhi))) {
+        if ((r0 > r1) || (r2 > r3)) {
+            sym("bot")
+        } else {
+            vec![r0, r1, r2, r3, (if al_truthy(&(z)) { true } else { None })]
+        }
+    } else {
+        xa_be_leaf_iv_norm_step(r0, r1, r2, r3, z, smax, true)
+    }
+}
+
 /// Normalize raw bounds into an AV: clamp to the word ranges, bridge twice, and return 'bot when any view is empty
 /// (an inverted interval is never stored).
 pub fn xa_be_leaf_iv_norm(lo: Val, hi: Val, ulo: Val, uhi: Val, z: Val) -> Val {
-    let b1 = xa_be_leaf_iv_bridge(xa_be_leaf_iv_max(lo, xa_be_leaf_iv_smin()), xa_be_leaf_iv_min(hi, xa_be_leaf_iv_smax()), xa_be_leaf_iv_max(ulo, 0), xa_be_leaf_iv_min(uhi, xa_be_leaf_iv_umax()), z);
-    let b2 = xa_be_leaf_iv_bridge(nth(0, b1), nth(1, b1), nth(2, b1), nth(3, b1), z);
-    if ((nth(0, b2) > nth(1, b2)) || (nth(2, b2) > nth(3, b2))) {
-        sym("bot")
-    } else {
-        vec![nth(0, b2), nth(1, b2), nth(2, b2), nth(3, b2), (if al_truthy(&(z)) { true } else { None })]
-    }
+    let smin = xa_be_leaf_iv_smin();
+    let smax = xa_be_leaf_iv_smax();
+    let umax = xa_be_leaf_iv_umax();
+    xa_be_leaf_iv_norm_step((if (lo < smin) { smin } else { lo }), (if (hi < smax) { hi } else { smax }), (if (ulo < 0) { 0 } else { ulo }), (if (uhi < umax) { uhi } else { umax }), z, smax, None)
 }
 
 /// An AV from a signed interval only (top unsigned view), or top_s when `ok` is false or the bounds leave the word.
 pub fn xa_be_leaf_iv_sv(ok: Val, lo: Val, hi: Val, z: Val) -> Val {
-    if (al_truthy(&(ok)) && (lo >= xa_be_leaf_iv_smin()) && (hi <= xa_be_leaf_iv_smax()) && (lo <= hi)) {
-        xa_be_leaf_iv_norm(lo, hi, 0, xa_be_leaf_iv_umax(), z)
+    let smin = xa_be_leaf_iv_smin();
+    let smax = xa_be_leaf_iv_smax();
+    let umax = xa_be_leaf_iv_umax();
+    if (al_truthy(&(ok)) && (lo >= smin) && (hi <= smax) && (lo <= hi)) {
+        xa_be_leaf_iv_norm_step(lo, hi, 0, umax, z, smax, None)
     } else {
-        xa_be_leaf_iv_norm(xa_be_leaf_iv_smin(), xa_be_leaf_iv_smax(), 0, xa_be_leaf_iv_umax(), z)
+        xa_be_leaf_iv_norm_step(smin, smax, 0, umax, z, smax, None)
     }
 }
 
 /// Combine an S result `sv` and a U result `(uok ulo uhi)` into one AV (each view keeps its own proof).
 pub fn xa_be_leaf_iv_su(sv: Val, uok: Val, ulo: Val, uhi: Val, z: Val) -> Val {
-    let u_ok = if al_truthy(&(uok)) {
-        ((ulo >= 0) && ((uhi <= xa_be_leaf_iv_umax()) && (ulo <= uhi)))
-    } else {
-        None
-    };
     if al_eq(sv, sym("bot")) {
         sym("bot")
     } else {
-        xa_be_leaf_iv_norm(xa_be_leaf_iv_lo(sv), xa_be_leaf_iv_hi(sv), (if al_truthy(&(u_ok)) { ulo } else { 0 }), (if al_truthy(&(u_ok)) { uhi } else { xa_be_leaf_iv_umax() }), z)
+        let umax = xa_be_leaf_iv_umax();
+        let u_ok = (if al_truthy(&(uok)) { ((ulo >= 0) && ((uhi <= umax) && (ulo <= uhi))) } else { None });
+        xa_be_leaf_iv_norm(sv[0], sv[1], (if al_truthy(&(u_ok)) { ulo } else { 0 }), (if al_truthy(&(u_ok)) { uhi } else { umax }), z)
     }
 }
 
 /// Hull (non-loop block-parameter join); 'bot is the identity.
 pub fn xa_be_leaf_iv_join(a: Val, b: Val) -> Val {
-    if al_eq(a, sym("bot")) {
+    if al_eq(a, b) {
+        a
+    } else if al_eq(a, sym("bot")) {
         b
     } else if al_eq(b, sym("bot")) {
         a
     } else {
-        xa_be_leaf_iv_norm(xa_be_leaf_iv_min(xa_be_leaf_iv_lo(a), xa_be_leaf_iv_lo(b)), xa_be_leaf_iv_max(xa_be_leaf_iv_hi(a), xa_be_leaf_iv_hi(b)), xa_be_leaf_iv_min(xa_be_leaf_iv_ulo(a), xa_be_leaf_iv_ulo(b)), xa_be_leaf_iv_max(xa_be_leaf_iv_uhi(a), xa_be_leaf_iv_uhi(b)), (if al_truthy(&(xa_be_leaf_iv_z(a))) { xa_be_leaf_iv_z(b) } else { None }))
+        let al = a[0];
+        let bl = b[0];
+        let ah = a[1];
+        let bh = b[1];
+        let aul = a[2];
+        let bul = b[2];
+        let auh = a[3];
+        let buh = b[3];
+        xa_be_leaf_iv_norm((if (al < bl) { al } else { bl }), (if (ah < bh) { bh } else { ah }), (if (aul < bul) { aul } else { bul }), (if (auh < buh) { buh } else { auh }), (if al_truthy(&(a[4])) { b[4] } else { None }))
     }
 }
 
@@ -202,26 +237,34 @@ pub fn xa_be_leaf_iv_meet(a: Val, b: Val) -> Val {
         b
     } else if b.is_none() {
         a
+    } else if al_eq(a, b) {
+        a
     } else {
-        xa_be_leaf_iv_norm(xa_be_leaf_iv_max(xa_be_leaf_iv_lo(a), xa_be_leaf_iv_lo(b)), xa_be_leaf_iv_min(xa_be_leaf_iv_hi(a), xa_be_leaf_iv_hi(b)), xa_be_leaf_iv_max(xa_be_leaf_iv_ulo(a), xa_be_leaf_iv_ulo(b)), xa_be_leaf_iv_min(xa_be_leaf_iv_uhi(a), xa_be_leaf_iv_uhi(b)), al_or(xa_be_leaf_iv_z(a), || xa_be_leaf_iv_z(b)))
+        let al = a[0];
+        let bl = b[0];
+        let ah = a[1];
+        let bh = b[1];
+        let aul = a[2];
+        let bul = b[2];
+        let auh = a[3];
+        let buh = b[3];
+        xa_be_leaf_iv_norm((if (al < bl) { bl } else { al }), (if (ah < bh) { ah } else { bh }), (if (aul < bul) { bul } else { aul }), (if (auh < buh) { auh } else { buh }), al_or(a[4], || b[4]))
     }
 }
 
 /// Containment `a subset-of b` (every concretization of a is one of b).
 pub fn xa_be_leaf_iv_leq(a: Val, b: Val) -> Val {
-    if al_eq(a, sym("bot")) {
+    if al_eq(a, b) {
+        true
+    } else if al_eq(a, sym("bot")) {
         true
     } else if al_eq(b, sym("bot")) {
         None
     } else {
-        if (xa_be_leaf_iv_lo(a) >= xa_be_leaf_iv_lo(b)) {
-            if (xa_be_leaf_iv_hi(a) <= xa_be_leaf_iv_hi(b)) {
-                if (xa_be_leaf_iv_ulo(a) >= xa_be_leaf_iv_ulo(b)) {
-                    if (xa_be_leaf_iv_uhi(a) <= xa_be_leaf_iv_uhi(b)) {
-                        (if (!al_truthy(&(xa_be_leaf_iv_z(b)))) { true } else { xa_be_leaf_iv_z(a) })
-                    } else {
-                        None
-                    }
+        if (a[0] >= b[0]) {
+            if (a[1] <= b[1]) {
+                if (a[2] >= b[2]) {
+                    (if (a[3] <= b[3]) { (if (!al_truthy(&(b[4]))) { true } else { a[4] }) } else { None })
                 } else {
                     None
                 }
@@ -236,7 +279,25 @@ pub fn xa_be_leaf_iv_leq(a: Val, b: Val) -> Val {
 
 /// Exact equality of two AVs.
 pub fn xa_be_leaf_iv_eqv(a: Val, b: Val) -> Val {
-    (if al_truthy(&(xa_be_leaf_iv_leq(a, b))) { xa_be_leaf_iv_leq(b, a) } else { None })
+    if al_eq(a, b) {
+        true
+    } else if (al_eq(a, sym("bot")) || al_eq(b, sym("bot"))) {
+        None
+    } else {
+        (
+            (a[0] == b[0]) &&
+            (
+                (a[1] == b[1]) &&
+                (
+                    (a[2] == b[2]) &&
+                    (
+                        (a[3] == b[3]) &&
+                        al_eq((if al_truthy(&(a[4])) { true } else { None }), (if al_truthy(&(b[4])) { true } else { None }))
+                    )
+                )
+            )
+        )
+    }
 }
 
 /// Raw `i64` immediate k normalized to its 64-bit machine word FIRST (Sol R4-1): `u = k mod 2^64`,

@@ -2719,33 +2719,27 @@ fun xaTrdynOpaqueChk(hn: Any?, t0: Any?, state: Any?): Any? {
 // dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 // in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 fun xaTrdynBiOpaque(hn: Any?, argVals: Any?, state: Any?, dyn: Any?): Any? {
-    when {
-        (xaStrIn(
-            hn, "at", "vec-ref", "elt", "nth", "len", "vec-len", "length", "equal",
-            "eq", "=", "hash", "vec->list", "vec-slice", "vec-sub", "vec-append",
-            "vec-take", "vec-drop", "vec-tail", "vec-copy", "vec-concat", "pvec-ref",
-            "pvec-get", "pvec-get-or", "pvec-len", "slice", "sub", "car", "cdr",
-            "first", "rest", "reverse", "string-length", "aref"
-        )) != null -> {
+    when (xaKvCode(
+        hn,
+        " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m "
+    )) {
+        97L -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 1000L)
         }
-        (xaStrIn(
-            hn, "put", "get", "get-or", "map-get", "map-get-or", "map-put", "has",
-            "map-has", "del", "map-del", "vec-set", "vec-get-or"
-        )) != null -> {
+        98L -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 2L)
         }
-        (xaStrIn(hn, "vec-push", "pvec-push", "pvec-set")) != null -> {
+        99L -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 1L)
         }
-        hn == "pmap-vec" -> {
+        112L -> {
             if (pairp(argVals) && pairp(argVals.second)) {
                 return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1L, argVals), dyn.first), state)
             } else {
                 return true
             }
         }
-        hn == "pfold" -> {
+        102L -> {
             if (pairp(argVals) &&
                 pairp(argVals.second) &&
                 pairp(argVals.second.second) &&
@@ -2755,7 +2749,7 @@ fun xaTrdynBiOpaque(hn: Any?, argVals: Any?, state: Any?, dyn: Any?): Any? {
                 return true
             }
         }
-        hn == "map" -> {
+        109L -> {
             return xaTrdynOpaqueKeys(hn, argVals, state, dyn)
         }
         else -> {

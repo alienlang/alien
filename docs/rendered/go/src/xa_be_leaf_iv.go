@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 267 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -229,10 +229,11 @@ func xaBeLeafIvFdiv(x any, d any) any {
 
 // Round x up / down to a multiple of 8.
 func xaBeLeafIvCeil8(x any) any {
-	if (alMod(x, 8) == 0) {
+	r := alMod(x, 8)
+	if (r == 0) {
 		return x
 	} else {
-		return (x + (8 - alMod(x, 8)))
+		return (x + (8 - r))
 	}
 }
 
@@ -283,10 +284,13 @@ func xaBeLeafIvTop() any {
 // One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
 // cross-view inference), and `Z` rounds both views inward to multiples of 8.
 func xaBeLeafIvBridge(lo any, hi any, ulo any, uhi any, z any) any {
-	u1lo := func() any { if (lo >= 0) { return xaBeLeafIvMax(ulo, lo) }; return ulo }()
-	u1hi := func() any { if (lo >= 0) { return xaBeLeafIvMin(uhi, hi) }; return uhi }()
-	s1lo := func() any { if (u1hi <= xaBeLeafIvSmax()) { return xaBeLeafIvMax(lo, u1lo) }; return lo }()
-	s1hi := func() any { if (u1hi <= xaBeLeafIvSmax()) { return xaBeLeafIvMin(hi, u1hi) }; return hi }()
+	p0 := (lo >= 0)
+	u1lo := func() any { if alTruthy(p0) { return func() any { if (ulo < lo) { return lo }; return ulo }() }; return ulo }()
+	u1hi := func() any { if alTruthy(p0) { return func() any { if (uhi < hi) { return uhi }; return hi }() }; return uhi }()
+	smax := xaBeLeafIvSmax()
+	p1 := (u1hi <= smax)
+	s1lo := func() any { if alTruthy(p1) { return func() any { if (lo < u1lo) { return u1lo }; return lo }() }; return lo }()
+	s1hi := func() any { if alTruthy(p1) { return func() any { if (hi < u1hi) { return hi }; return u1hi }() }; return hi }()
 	if alTruthy(z) {
 		return []any{
 			xaBeLeafIvCeil8(s1lo),
@@ -299,50 +303,71 @@ func xaBeLeafIvBridge(lo any, hi any, ulo any, uhi any, z any) any {
 	}
 }
 
+// Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
+// local
+func xaBeLeafIvNormStep(lo any, hi any, ulo any, uhi any, z any, smax any, pass2 any) any {
+	p0 := (lo >= 0)
+	u1lo := func() any { if alTruthy(p0) { return func() any { if (ulo < lo) { return lo }; return ulo }() }; return ulo }()
+	u1hi := func() any { if alTruthy(p0) { return func() any { if (uhi < hi) { return uhi }; return hi }() }; return uhi }()
+	p1 := (u1hi <= smax)
+	s1lo := func() any { if alTruthy(p1) { return func() any { if (lo < u1lo) { return u1lo }; return lo }() }; return lo }()
+	s1hi := func() any { if alTruthy(p1) { return func() any { if (hi < u1hi) { return hi }; return u1hi }() }; return hi }()
+	r0 := func() any { if alTruthy(z) { return xaBeLeafIvCeil8(s1lo) }; return s1lo }()
+	r1 := func() any { if alTruthy(z) { return xaBeLeafIvFloor8(s1hi) }; return s1hi }()
+	r2 := func() any { if alTruthy(z) { return xaBeLeafIvCeil8(u1lo) }; return u1lo }()
+	r3 := func() any { if alTruthy(z) { return xaBeLeafIvFloor8(u1hi) }; return u1hi }()
+	if (alTruthy(pass2) || ((r0 == lo) && (r1 == hi) && (r2 == ulo) && (r3 == uhi))) {
+		if ((r0 > r1) || (r2 > r3)) {
+			return alSym("bot")
+		} else {
+			return []any{r0, r1, r2, r3, func() any { if alTruthy(z) { return true }; return nil }()}
+		}
+	} else {
+		return xaBeLeafIvNormStep(r0, r1, r2, r3, z, smax, true)
+	}
+}
+
 // Normalize raw bounds into an AV: clamp to the word ranges, bridge twice, and return 'bot when any view is empty
 // (an inverted interval is never stored).
 func xaBeLeafIvNorm(lo any, hi any, ulo any, uhi any, z any) any {
-	b1 := xaBeLeafIvBridge(
-		xaBeLeafIvMax(lo, xaBeLeafIvSmin()),
-		xaBeLeafIvMin(hi, xaBeLeafIvSmax()),
-		xaBeLeafIvMax(ulo, 0),
-		xaBeLeafIvMin(uhi, xaBeLeafIvUmax()),
+	smin := xaBeLeafIvSmin()
+	smax := xaBeLeafIvSmax()
+	umax := xaBeLeafIvUmax()
+	return xaBeLeafIvNormStep(
+		func() any { if (lo < smin) { return smin }; return lo }(),
+		func() any { if (hi < smax) { return hi }; return smax }(),
+		func() any { if (ulo < 0) { return 0 }; return ulo }(),
+		func() any { if (uhi < umax) { return uhi }; return umax }(),
 		z,
+		smax,
+		nil,
 	)
-	b2 := xaBeLeafIvBridge(nth(0, b1), nth(1, b1), nth(2, b1), nth(3, b1), z)
-	if ((nth(0, b2) > nth(1, b2)) || (nth(2, b2) > nth(3, b2))) {
-		return alSym("bot")
-	} else {
-		return []any{
-			nth(0, b2),
-			nth(1, b2),
-			nth(2, b2),
-			nth(3, b2),
-			func() any { if alTruthy(z) { return true }; return nil }(),
-		}
-	}
 }
 
 // An AV from a signed interval only (top unsigned view), or top_s when `ok` is false or the bounds leave the word.
 func xaBeLeafIvSv(ok any, lo any, hi any, z any) any {
-	if (alTruthy(ok) && (lo >= xaBeLeafIvSmin()) && (hi <= xaBeLeafIvSmax()) && (lo <= hi)) {
-		return xaBeLeafIvNorm(lo, hi, 0, xaBeLeafIvUmax(), z)
+	smin := xaBeLeafIvSmin()
+	smax := xaBeLeafIvSmax()
+	umax := xaBeLeafIvUmax()
+	if (alTruthy(ok) && (lo >= smin) && (hi <= smax) && (lo <= hi)) {
+		return xaBeLeafIvNormStep(lo, hi, 0, umax, z, smax, nil)
 	} else {
-		return xaBeLeafIvNorm(xaBeLeafIvSmin(), xaBeLeafIvSmax(), 0, xaBeLeafIvUmax(), z)
+		return xaBeLeafIvNormStep(smin, smax, 0, umax, z, smax, nil)
 	}
 }
 
 // Combine an S result `sv` and a U result `(uok ulo uhi)` into one AV (each view keeps its own proof).
 func xaBeLeafIvSu(sv any, uok any, ulo any, uhi any, z any) any {
-	uOk := alAnd(uok, func() any { return ((ulo >= 0) && (uhi <= xaBeLeafIvUmax()) && (ulo <= uhi)) })
 	if alEq(sv, alSym("bot")) {
 		return alSym("bot")
 	} else {
+		umax := xaBeLeafIvUmax()
+		uOk := alAnd(uok, func() any { return ((ulo >= 0) && (uhi <= umax) && (ulo <= uhi)) })
 		return xaBeLeafIvNorm(
-			xaBeLeafIvLo(sv),
-			xaBeLeafIvHi(sv),
+			alVecRef(sv, 0),
+			alVecRef(sv, 1),
 			func() any { if alTruthy(uOk) { return ulo }; return 0 }(),
-			func() any { if alTruthy(uOk) { return uhi }; return xaBeLeafIvUmax() }(),
+			func() any { if alTruthy(uOk) { return uhi }; return umax }(),
 			z,
 		)
 	}
@@ -350,17 +375,27 @@ func xaBeLeafIvSu(sv any, uok any, ulo any, uhi any, z any) any {
 
 // Hull (non-loop block-parameter join); 'bot is the identity.
 func xaBeLeafIvJoin(a any, b any) any {
-	if alEq(a, alSym("bot")) {
+	if alEq(a, b) {
+		return a
+	} else if alEq(a, alSym("bot")) {
 		return b
 	} else if alEq(b, alSym("bot")) {
 		return a
 	} else {
+		al := alVecRef(a, 0)
+		bl := alVecRef(b, 0)
+		ah := alVecRef(a, 1)
+		bh := alVecRef(b, 1)
+		aul := alVecRef(a, 2)
+		bul := alVecRef(b, 2)
+		auh := alVecRef(a, 3)
+		buh := alVecRef(b, 3)
 		return xaBeLeafIvNorm(
-			xaBeLeafIvMin(xaBeLeafIvLo(a), xaBeLeafIvLo(b)),
-			xaBeLeafIvMax(xaBeLeafIvHi(a), xaBeLeafIvHi(b)),
-			xaBeLeafIvMin(xaBeLeafIvUlo(a), xaBeLeafIvUlo(b)),
-			xaBeLeafIvMax(xaBeLeafIvUhi(a), xaBeLeafIvUhi(b)),
-			alAnd(xaBeLeafIvZ(a), func() any { return xaBeLeafIvZ(b) }),
+			func() any { if (al < bl) { return al }; return bl }(),
+			func() any { if (ah < bh) { return bh }; return ah }(),
+			func() any { if (aul < bul) { return aul }; return bul }(),
+			func() any { if (auh < buh) { return buh }; return auh }(),
+			alAnd(alVecRef(a, 4), func() any { return alVecRef(b, 4) }),
 		)
 	}
 }
@@ -373,37 +408,49 @@ func xaBeLeafIvMeet(a any, b any) any {
 		return b
 	} else if (b == nil) {
 		return a
+	} else if alEq(a, b) {
+		return a
 	} else {
+		al := alVecRef(a, 0)
+		bl := alVecRef(b, 0)
+		ah := alVecRef(a, 1)
+		bh := alVecRef(b, 1)
+		aul := alVecRef(a, 2)
+		bul := alVecRef(b, 2)
+		auh := alVecRef(a, 3)
+		buh := alVecRef(b, 3)
 		return xaBeLeafIvNorm(
-			xaBeLeafIvMax(xaBeLeafIvLo(a), xaBeLeafIvLo(b)),
-			xaBeLeafIvMin(xaBeLeafIvHi(a), xaBeLeafIvHi(b)),
-			xaBeLeafIvMax(xaBeLeafIvUlo(a), xaBeLeafIvUlo(b)),
-			xaBeLeafIvMin(xaBeLeafIvUhi(a), xaBeLeafIvUhi(b)),
-			alOr(xaBeLeafIvZ(a), func() any { return xaBeLeafIvZ(b) }),
+			func() any { if (al < bl) { return bl }; return al }(),
+			func() any { if (ah < bh) { return ah }; return bh }(),
+			func() any { if (aul < bul) { return bul }; return aul }(),
+			func() any { if (auh < buh) { return auh }; return buh }(),
+			alOr(alVecRef(a, 4), func() any { return alVecRef(b, 4) }),
 		)
 	}
 }
 
 // Containment `a subset-of b` (every concretization of a is one of b).
 func xaBeLeafIvLeq(a any, b any) any {
-	if alEq(a, alSym("bot")) {
+	if alEq(a, b) {
+		return true
+	} else if alEq(a, alSym("bot")) {
 		return true
 	} else if alEq(b, alSym("bot")) {
 		return nil
 	} else {
 		return alAnd(
-			(xaBeLeafIvLo(a) >= xaBeLeafIvLo(b)),
+			(alVecRef(a, 0) >= alVecRef(b, 0)),
 			func() any {
 				return alAnd(
-					(xaBeLeafIvHi(a) <= xaBeLeafIvHi(b)),
+					(alVecRef(a, 1) <= alVecRef(b, 1)),
 					func() any {
 						return alAnd(
-							(xaBeLeafIvUlo(a) >= xaBeLeafIvUlo(b)),
+							(alVecRef(a, 2) >= alVecRef(b, 2)),
 							func() any {
 								return alAnd(
-									(xaBeLeafIvUhi(a) <= xaBeLeafIvUhi(b)),
+									(alVecRef(a, 3) <= alVecRef(b, 3)),
 									func() any {
-										return alOr((!alTruthy(xaBeLeafIvZ(b))), func() any { return xaBeLeafIvZ(a) })
+										return alOr((!(alTruthy(alVecRef(b, 4)))), func() any { return alVecRef(a, 4) })
 									},
 								)
 							},
@@ -417,7 +464,17 @@ func xaBeLeafIvLeq(a any, b any) any {
 
 // Exact equality of two AVs.
 func xaBeLeafIvEqv(a any, b any) any {
-	return alAnd(xaBeLeafIvLeq(a, b), func() any { return xaBeLeafIvLeq(b, a) })
+	if alEq(a, b) {
+		return true
+	} else if (alEq(a, alSym("bot")) || alEq(b, alSym("bot"))) {
+		return nil
+	} else {
+		return ((alVecRef(a, 0) == alVecRef(b, 0)) &&
+			(alVecRef(a, 1) == alVecRef(b, 1)) &&
+			(alVecRef(a, 2) == alVecRef(b, 2)) &&
+			(alVecRef(a, 3) == alVecRef(b, 3)) &&
+			alEq(func() any { if alTruthy(alVecRef(a, 4)) { return true }; return nil }(), func() any { if alTruthy(alVecRef(b, 4)) { return true }; return nil }()))
+	}
 }
 
 // Raw `i64` immediate k normalized to its 64-bit machine word FIRST (Sol R4-1): `u = k mod 2^64`,
