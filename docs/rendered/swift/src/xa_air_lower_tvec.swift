@@ -4541,12 +4541,8 @@ private func xaAirLR1wFxDefP(_ insts: Any?, _ j: Any?, _ fx_2: Any?) -> Any? {
             } else if op == "l.mul" {
                 return (!((xaAirLR1wMulhNextP(insts, j)) != nil) &&
                     ((xaAirLR1wFxArgP(a0, fx_2)) != nil || (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil))
-            } else if (op == "l.add" || op == "l.or" || op == "l.xor") {
+            } else if (op == "l.add" || op == "l.sub" || op == "l.or" || op == "l.xor") {
                 return ((xaAirLR1wFxArgP(a0, fx_2)) != nil && (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil)
-            } else if op == "l.sub" {
-                return (!(xaAirVOpTag(a0) == "imm-i" && xaAirVOpArg1(a0) == 0) &&
-                    (xaAirLR1wFxArgP(a0, fx_2)) != nil &&
-                    (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil)
             } else if op == "l.select" {
                 return (pairp(cddr(`as`)) &&
                     (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil &&
@@ -4557,12 +4553,12 @@ private func xaAirLR1wFxDefP(_ insts: Any?, _ j: Any?, _ fx_2: Any?) -> Any? {
         }()) != nil)
 }
 
-/// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+/// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 func xaAirLR1wFxStep(_ insts: Any?, _ j: Any?, _ fx_2: Any?) -> Any? {
     let ins = insts[Int(j)]
     if xaAirLR1wFxCallP(ins) != nil {
         return [:]
-    } else if (Int64(fx_2.count) < 64 && (xaAirLR1wFxDefP(insts, j, fx_2)) != nil) {
+    } else if (Int64(fx_2.count) < 512 && (xaAirLR1wFxDefP(insts, j, fx_2)) != nil) {
         return fx_2.merging([xaAirVDstName(xaAirInstDsts(ins).0): true]) { _, new in new }
     } else {
         return fx_2

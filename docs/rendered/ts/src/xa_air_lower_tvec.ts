@@ -5057,14 +5057,11 @@ function xaAirLR1wFxDefP(insts: unknown, j: unknown, fx_2: unknown): unknown {
                       ? al_or(xaAirLR1wFxArgP(a0, fx_2), () => xaAirLR1wFxArgP(nth(1n, as), fx_2))
                       : null
                   );
-                } else if ((al_equal(op, "l.add") || al_equal(op, "l.or") || al_equal(op, "l.xor"))) {
+                } else if ((al_equal(op, "l.add") ||
+                  al_equal(op, "l.sub") ||
+                  al_equal(op, "l.or") ||
+                  al_equal(op, "l.xor"))) {
                   return (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null);
-                } else if (al_equal(op, "l.sub")) {
-                  return (
-                    (!(al_eq(xaAirVOpTag(a0), sym("imm-i")) && (xaAirVOpArg1(a0) === 0n)))
-                      ? (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null)
-                      : null
-                  );
                 } else if (al_equal(op, "l.select")) {
                   return (
                     pairp(tail(tail(as)))
@@ -5083,12 +5080,12 @@ function xaAirLR1wFxDefP(insts: unknown, j: unknown, fx_2: unknown): unknown {
   );
 }
 
-/** Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins. */
+/** Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins. */
 export function xaAirLR1wFxStep(insts: unknown, j: unknown, fx_2: unknown): unknown {
   const ins = al_vec_ref(insts, j);
   if (al_truthy(xaAirLR1wFxCallP(ins))) {
     return new Map();
-  } else if (((al_len(fx_2) < 64n) && al_truthy(xaAirLR1wFxDefP(insts, j, fx_2)))) {
+  } else if (((al_len(fx_2) < 512n) && al_truthy(xaAirLR1wFxDefP(insts, j, fx_2)))) {
     return mapPut(fx_2, xaAirVDstName(head(xaAirInstDsts(ins))), true);
   } else {
     return fx_2;

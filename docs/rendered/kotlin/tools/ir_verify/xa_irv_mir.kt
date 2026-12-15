@@ -2060,6 +2060,9 @@ fun xavAmirStepAux(ins: List<Any?>, prevIns: Any?, prevAux: Long, st: XaiAmirSt,
             (op == 76L && xavAmirFxHasP(aux, xavI2(ins)) && xavAmirFxHasP(aux, xavI3(ins))) -> {
                 fx0 or xavBitm(xavI2(ins))
             }
+            (op == 61L && xavAmirFxHasP(aux, xavI1(ins))) -> {
+                fx0 or xavBitm(xavI1(ins))
+            }
             (op == 14L && (xavI3(ins) and 7L) == 0L && xavAmirFxHasP(aux, xavI2(ins))) -> {
                 fx0 or xavBitm(xavI1(ins))
             }
