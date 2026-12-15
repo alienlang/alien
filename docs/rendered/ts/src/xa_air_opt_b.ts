@@ -315,7 +315,7 @@ function xaAirOptDceLiveOps(wl: unknown, live: ReadonlyMap<unknown, unknown>): R
  */
 // local
 /** @unique live: !map */
-function xaAirOptDceLiveSweep(blocks: unknown, todo: unknown, live: ReadonlyMap<unknown, unknown>, edits: unknown, b: unknown, insts: unknown, i: unknown, acc: unknown, changed: unknown, dstTail: unknown): unknown {
+function xaAirOptDceLiveSweep(blocks: readonly unknown[], todo: unknown, live: ReadonlyMap<unknown, unknown>, edits: unknown, b: bigint, insts: unknown, i: bigint, acc: unknown, changed: unknown, dstTail: unknown): unknown {
   if ((i >= 0n)) {
     const ins = al_vec_ref(insts, i);
     const first = al_eq(dstTail, sym("start"));

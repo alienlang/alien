@@ -609,6 +609,7 @@ xa_air_ra_liv_wl_loop(Q, InWl, Blks, Nblks, UseVec, DefVec, ParamVec, EcVec, Pv,
     end.
 
 %% Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
+% -spec xa_air_ra_liv_bm_scan_uses(any(), integer(), integer()) -> integer().
 xa_air_ra_liv_bm_scan_uses(Opnds, DefBm, UseBm) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> UseBm;
@@ -628,6 +629,7 @@ xa_air_ra_liv_bm_scan_uses(Opnds, DefBm, UseBm) ->
     end.
 
 %% Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
+% -spec xa_air_ra_liv_bm_scan_defs(any(), integer()) -> integer().
 xa_air_ra_liv_bm_scan_defs(Opnds, DefBm) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> DefBm;
@@ -640,6 +642,7 @@ xa_air_ra_liv_bm_scan_defs(Opnds, DefBm) ->
     end.
 
 %% Scans one block's instructions into `(use-bm def-bm has-arena)` bitmasks, returning `nil` if any vreg ID >= 60.
+% -spec xa_air_ra_liv_bm_blk_ud_insts(list(), integer(), integer(), integer(), integer(), any()) -> any().
 xa_air_ra_liv_bm_blk_ud_insts(Minsts, I, N, UseBm, DefBm, HasA) ->
     case (I >= N) of
         true -> [UseBm, DefBm, HasA];
@@ -663,6 +666,7 @@ xa_air_ra_liv_bm_blk_ud_insts(Minsts, I, N, UseBm, DefBm, HasA) ->
     end.
 
 %% Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path.
+% -spec xa_air_ra_liv_bm_ec_srcs(any(), integer()) -> integer().
 xa_air_ra_liv_bm_ec_srcs(Pairs, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Acc;
@@ -792,7 +796,7 @@ xa_air_ra_liv_st_wl(Bs, Nblks) ->
 %% scratch slot `st[3n]`.
 % local
 % !unique: St: !i64-vec, -> !i64-vec
-% -spec xa_air_ra_liv_bm_out(any(), any(), any(), any(), any(), list(integer())) -> list(integer()).
+% -spec xa_air_ra_liv_bm_out(any(), integer(), list(), any(), integer(), list(integer())) -> list(integer()).
 xa_air_ra_liv_bm_out(Succs, N, ParamVec, EcMap, Acc, St) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> i64_vec_set(St, al_wrap((3 * N)), Acc);
@@ -1023,6 +1027,7 @@ xa_air_ra_liv_vregs_lim_ok_p(Vregs, I, N, Lim) ->
 
 %% 2-word (120-bit) bitmask liveness helpers for functions with 61..120 vregs.
 %% Scans instruction use operands into a 2-word `(lo . hi)` use bitmask, skipping vregs already defined in the block.
+% -spec xa_air_ra_liv_bm2_scan_uses(any(), integer(), integer(), integer(), integer()) -> any().
 xa_air_ra_liv_bm2_scan_uses(Opnds, D0, D1, U0, U1) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> al_cons(U0, U1);
@@ -1058,6 +1063,7 @@ xa_air_ra_liv_bm2_scan_uses(Opnds, D0, D1, U0, U1) ->
     end.
 
 %% Scans instruction def operands into a 2-word `(lo . hi)` def bitmask.
+% -spec xa_air_ra_liv_bm2_scan_defs(any(), integer(), integer()) -> any().
 xa_air_ra_liv_bm2_scan_defs(Opnds, D0, D1) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> al_cons(D0, D1);
@@ -1077,6 +1083,7 @@ xa_air_ra_liv_bm2_scan_defs(Opnds, D0, D1) ->
     end.
 
 %% Computes 2-word `(use-pair def-pair has-arena)` for one block's instructions.
+% -spec xa_air_ra_liv_bm2_blk_ud(list(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xa_air_ra_liv_bm2_blk_ud(Minsts, I, N, U0, U1, D0, D1, HasA) ->
     case (I >= N) of
         true -> [al_cons(U0, U1), al_cons(D0, D1), HasA];
@@ -1110,6 +1117,7 @@ xa_air_ra_liv_bm2_blk_ud(Minsts, I, N, U0, U1, D0, D1, HasA) ->
     end.
 
 %% Encodes a list of vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
+% -spec xa_air_ra_bm2_from_list(any(), integer(), integer()) -> any().
 xa_air_ra_bm2_from_list(Xs, W0, W1) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(W0, W1);
@@ -1125,6 +1133,7 @@ xa_air_ra_bm2_from_list(Xs, W0, W1) ->
     end.
 
 %% Encodes edge-copy source vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
+% -spec xa_air_ra_liv_bm2_ec_srcs(any(), integer(), integer()) -> any().
 xa_air_ra_liv_bm2_ec_srcs(Pairs, W0, W1) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> al_cons(W0, W1);
@@ -1223,7 +1232,7 @@ xa_air_ra_liv_bm2_precompute(Blks, I, Nblks, UseAcc, DefAcc, ParamAcc, EcAcc, Ha
 %% slots `st[5n]`, `st[5n+1]`.
 % local
 % !unique: St: !i64-vec, -> !i64-vec
-% -spec xa_air_ra_liv_bm2_out(any(), any(), any(), any(), any(), any(), list(integer())) -> list(integer()).
+% -spec xa_air_ra_liv_bm2_out(any(), integer(), list(), any(), integer(), integer(), list(integer())) -> list(integer()).
 xa_air_ra_liv_bm2_out(Succs, N, ParamVec, EcMap, A0, A1, St) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> i64_vec_set(i64_vec_set(St, al_wrap((5 * N)), A0), al_wrap((al_wrap((5 * N)) + 1)), A1);
@@ -1425,6 +1434,7 @@ xa_air_ra_liv_bm2_decode(St, Base, I, N, Acc) ->
 
 %% 4-word (240-bit) bitmask liveness helpers for functions with 121..240 vregs (zero inner loops).
 %% Scans use operands into a 4-word `(vec u0 u1 u2 u3)` bitmask, skipping vregs already defined in the block.
+% -spec xa_air_ra_liv_bm4_scan_uses(any(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> any().
 xa_air_ra_liv_bm4_scan_uses(Opnds, D0, D1, D2, D3, U0, U1, U2, U3) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> al_vec([U0, U1, U2, U3]);
@@ -1504,6 +1514,7 @@ xa_air_ra_liv_bm4_scan_uses(Opnds, D0, D1, D2, D3, U0, U1, U2, U3) ->
     end.
 
 %% Scans def operands into a 4-word `(vec d0 d1 d2 d3)` bitmask.
+% -spec xa_air_ra_liv_bm4_scan_defs(any(), integer(), integer(), integer(), integer()) -> any().
 xa_air_ra_liv_bm4_scan_defs(Opnds, D0, D1, D2, D3) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> al_vec([D0, D1, D2, D3]);
@@ -1544,6 +1555,7 @@ xa_air_ra_liv_bm4_scan_defs(Opnds, D0, D1, D2, D3) ->
     end.
 
 %% Computes 4-word `(use-vec def-vec has-arena)` for one block's instructions.
+% -spec xa_air_ra_liv_bm4_blk_ud(list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xa_air_ra_liv_bm4_blk_ud(Minsts, I, N, U0, U1, U2, U3, D0, D1, D2, D3, HasA) ->
     case (I >= N) of
         true -> [al_vec([U0, U1, U2, U3]), al_vec([D0, D1, D2, D3]), HasA];
@@ -1581,6 +1593,7 @@ xa_air_ra_liv_bm4_blk_ud(Minsts, I, N, U0, U1, U2, U3, D0, D1, D2, D3, HasA) ->
     end.
 
 %% Encodes integer IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
+% -spec xa_air_ra_bm4_from_list(any(), integer(), integer(), integer(), integer()) -> any().
 xa_air_ra_bm4_from_list(Xs, W0, W1, W2, W3) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_vec([W0, W1, W2, W3]);
@@ -1621,6 +1634,7 @@ xa_air_ra_bm4_from_list(Xs, W0, W1, W2, W3) ->
     end.
 
 %% Encodes edge-copy source vreg IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
+% -spec xa_air_ra_liv_bm4_ec_srcs(any(), integer(), integer(), integer(), integer()) -> any().
 xa_air_ra_liv_bm4_ec_srcs(Pairs, W0, W1, W2, W3) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> al_vec([W0, W1, W2, W3]);
@@ -1750,7 +1764,7 @@ xa_air_ra_liv_bm4_precompute(Blks, I, Nblks, UseAcc, DefAcc, ParamAcc, EcAcc, Ha
 %% `st[9n..9n+3]`.
 % local
 % !unique: St: !i64-vec, -> !i64-vec
-% -spec xa_air_ra_liv_bm4_out(any(), any(), any(), any(), any(), any(), any(), any(), list(integer())) -> list(integer()).
+% -spec xa_air_ra_liv_bm4_out(any(), integer(), list(), any(), integer(), integer(), integer(), integer(), list(integer())) -> list(integer()).
 xa_air_ra_liv_bm4_out(Succs, N, ParamVec, EcMap, A0, A1, A2, A3, St) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true ->
@@ -5229,6 +5243,7 @@ xa_air_ra_cc_roots(Cand, CandL, Dlist, N) ->
     end.
 
 %% Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half).
+% -spec xa_air_ra_st_level(list(), integer(), integer(), integer(), any()) -> any().
 xa_air_ra_st_level(V, Half, I, N, Acc) ->
     case (al_wrap((I + Half)) >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -5243,6 +5258,7 @@ xa_air_ra_st_level(V, Half, I, N, Acc) ->
     end.
 
 %% Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty.
+% -spec xa_air_ra_st_build_loop(list(), integer(), any()) -> any().
 xa_air_ra_st_build_loop(Prev, Half, Acc) ->
     case (Half >= al_len(Prev)) of
         true -> lists:reverse(Acc);
@@ -5256,6 +5272,7 @@ xa_air_ra_st_build(V) ->
     xa_air_list_to_vec(xa_air_ra_st_build_loop(V, 1, [V])).
 
 %% floor(log2 n) for n >= 1.
+% -spec xa_air_ra_ilog2(integer(), integer()) -> integer().
 xa_air_ra_ilog2(N, Acc) ->
     case (N =< 1) of
         true -> Acc;
@@ -5264,6 +5281,7 @@ xa_air_ra_ilog2(N, Acc) ->
 
 %% OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows,
 %% fast-pathing lengths 1 and 2 without computing ilog2.
+% -spec xa_air_ra_st_query(list(), integer(), integer()) -> integer().
 xa_air_ra_st_query(St, Lo, Hi) ->
     D = al_wrap((Hi - Lo)),
     case (D =:= 1) of
@@ -5337,16 +5355,28 @@ xa_air_ra_xq_pos_masks(Ipv, K, N, CspV, PosMask, Caller, Acc) ->
     end.
 
 %% Fills the next-position table in place for positions `p..maxp`: `nv[p]` is the index of the first interesting
-%% position of `ipv` above `p`.
+%% position of `ipv` above `p`, caching `np = ipv[k]` (or `maxp + 1` when `k >= n`) in an unboxed `i64`.
 % local
 % !unique: Nv: !i64-vec, -> !i64-vec
-% -spec xa_air_ra_xq_next_fill(list(integer()), any(), any(), any(), any(), any()) -> list(integer()).
-xa_air_ra_xq_next_fill(Nv, Ipv, N, K, P, Maxp) ->
+% -spec xa_air_ra_xq_next_fill(list(integer()), list(), integer(), integer(), integer(), integer(), integer()) -> list(integer()).
+xa_air_ra_xq_next_fill(Nv, Ipv, N, K, Np, P, Maxp) ->
     case (P > Maxp) of
         true -> Nv;
-        false -> case ((K < N) andalso (al_at(Ipv, K) =< P)) of
-            true -> xa_air_ra_xq_next_fill(Nv, Ipv, N, al_wrap((K + 1)), P, Maxp);
-            false -> xa_air_ra_xq_next_fill(i64_vec_set(Nv, P, K), Ipv, N, K, al_wrap((P + 1)), Maxp)
+        false -> case (Np =< P) of
+            true -> K1 = al_wrap((K + 1)),
+            xa_air_ra_xq_next_fill(
+                Nv,
+                Ipv,
+                N,
+                K1,
+                case (K1 < N) of
+                    true -> al_at(Ipv, K1);
+                    false -> al_wrap((Maxp + 1))
+                end,
+                P,
+                Maxp
+            );
+            false -> xa_air_ra_xq_next_fill(i64_vec_set(Nv, P, K), Ipv, N, K, Np, al_wrap((P + 1)), Maxp)
         end
     end.
 
@@ -5364,6 +5394,10 @@ xa_air_ra_xq_context(Xpc, ClobMap, Target, Maxp) ->
     end,
     CspV = al_at(ClobMap, 1),
     Caller = xa_air_ra_tgt_caller_mask(Target),
+    Np0 = case (0 < N) of
+        true -> al_at(Ipv, 0);
+        false -> al_wrap((Maxp + 1))
+    end,
     NextV = xa_air_ra_xq_next_fill(
         al_vec(lists:duplicate(case (Maxp < 0) of
             true -> 0;
@@ -5372,6 +5406,7 @@ xa_air_ra_xq_context(Xpc, ClobMap, Target, Maxp) ->
         Ipv,
         N,
         0,
+        Np0,
         0,
         Maxp
     ),
@@ -5397,6 +5432,7 @@ xa_air_ra_xq_context(Xpc, ClobMap, Target, Maxp) ->
     end.
 
 %% Queries the packed `(mask << 4) | kind` sparse table over ascending live ranges, accumulating OR in `acc`.
+% -spec xa_air_ra_xq_ranges_packed(any(), list(integer()), list(), integer()) -> any().
 xa_air_ra_xq_ranges_packed(Rs, Nv, Pt, Acc) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true ->
@@ -5427,6 +5463,7 @@ xa_air_ra_xq_ranges_packed(Rs, Nv, Pt, Acc) ->
 
 %% Queries the kinds and clobber mask strictly inside the live ranges; returns `(bits . mask)` or nil.
 %% When `mt` is nil, `kt` is a single packed `(mask << 4) | kind` sparse table.
+% -spec xa_air_ra_xq_ranges(any(), list(integer()), list(), any(), integer(), integer()) -> any().
 xa_air_ra_xq_ranges(Rs, Nv, Kt, Mt, Bits, Mask) ->
     case (Mt =:= nil orelse Mt =:= []) of
         true -> case ((is_list(Rs) andalso Rs =/= []) andalso al_null(al_cdr(Rs))) of
@@ -5497,6 +5534,7 @@ xa_air_ra_xq_csps(Rs, Cv, Acc) ->
     end.
 
 %% Prepends the positions `cv[k..]` below `hi`.
+% -spec xa_air_ra_xq_csps_scan(list(), integer(), integer(), any()) -> any().
 xa_air_ra_xq_csps_scan(Cv, K, Hi, Acc) ->
     case ((K >= al_len(Cv)) orelse (al_at(Cv, K) >= Hi)) of
         true -> Acc;

@@ -815,7 +815,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 // local
 // !unique: live: !map
-[[nodiscard]] AlVal xa_air_opt_dce_live_sweep(auto blocks, auto todo, AlMap live, auto edits, auto b, auto insts, auto i, auto acc, auto changed, auto dst_tail) {
+[[nodiscard]] AlVal xa_air_opt_dce_live_sweep(std::vector<AlVal> blocks, auto todo, AlMap live, auto edits, int64_t b, auto insts, int64_t i, auto acc, auto changed, auto dst_tail) {
   if (i >= int64_t{0}) {
     const auto ins = al_vec_ref(insts, i);
     const auto first = al_eq(dst_tail, al_sym("start"));
@@ -919,7 +919,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_air_opt_dce_live_blks(auto rev_rpo, auto blocks) {
   return xa_air_opt_dce_live_sweep(
-    blocks,
+    al_narrow<std::vector<AlVal>>(blocks),
     rev_rpo,
     {},
     AlMap{},

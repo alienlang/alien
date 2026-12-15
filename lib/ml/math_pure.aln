@@ -401,7 +401,7 @@
             (r# ,(if (eq xt 'none)
                    `(f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#))
                    `(f64+ (f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#)) ,xt)))
-            (j# (fxshl (fxand (u64->fx (u64-and ki# 127)) 127) 4))
+            (j# (fxshl (u64->fx (u64-and ki# 127)) 4))
             (,s (bits->f64 (u64+ (bytes-u64-at tab# (fx+ j# 8)) (u64-shl (u64-shr ki# 7) 52))))
             (r2# (f64* r# r#))
             (,tmp (f64+ (f64+ (f64+ (tab-f64 tab# j#) r#)
@@ -463,9 +463,9 @@
       (t (f64+ x x))))
 
   ;; e^x with IEEE-754 special cases: NaN propagates, +inf above 709.7827, +0.0 below -745.1332. For |x| < 670
-  ;; (x^2 < 448900), s * tmp stays normal so the entire hot range runs in one branch-free straight-line block.
+  ;; (checked in 1 unsigned 32-bit compare, avoiding a 4-cycle x*x mul), s * tmp stays normal in one straight-line block.
   (def- exp-k ((x f64)) -> f64
-    (if (f64< (f64* x x) 448900.0) (exp-fast x none) (exp-slow x)))
+    (if (u64< (u64-and (u64-shr (f64->bits x) 32) 2147483647) 1082454016) (exp-fast x none) (exp-slow x)))
 
   ;; Fast straight-line 2^(x + xt) for |x| < 968 (top in [-968, 968]) with fused exponent scaling.
   (defmacro exp2-fast (x xt)
@@ -545,15 +545,16 @@
                                         (f64* r4# (f64+ (log-c tab# 7) (f64* (log-c tab# 8) r#)))))))))
        (f64+ hi# (f64+ lo# p#))))
 
+  ;; Cold subnormal helper for log-slow, kept separate so log-slow stays out of line from log-k.
+  (def- log-subnormal ((x f64)) -> f64
+    (let* ((b (f64->bits (f64* x 18014398509481984.0)))
+           (hi32 (u64->fx (u64-shr b 32))))
+      (log-normal b hi32 -54)))
+
   ;; Cold path of ln(x) for subnormals (normalized in one 2^54 multiply), +-0, +inf, negatives and NaN.
   (def- log-slow ((x f64)) -> f64
     (cond
-      ((f64> x 0.0)
-       (if (f64< x (f64/ 1.0 0.0))
-         (let* ((b (f64->bits (f64* x 18014398509481984.0)))
-                (hi32 (u64->fx (u64-shr b 32))))
-           (log-normal b hi32 -54))
-         x))
+      ((f64> x 0.0) (if (f64< x (f64/ 1.0 0.0)) (log-subnormal x) x))
       ((f64= x 0.0) (f64/ -1.0 0.0))
       ((f64= x x) (f64/ 0.0 0.0))
       (t (f64+ x x))))

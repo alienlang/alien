@@ -528,7 +528,7 @@ func xaAirRaLivWlLoop(_ q: Any?, _ inWl: Any?, _ blks: Any?, _ nblks: Any?, _ us
 }
 
 /// Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
-func xaAirRaLivBmScanUses(_ opnds: Any?, _ defBm: Any?, _ useBm: Any?) -> Any? {
+func xaAirRaLivBmScanUses(_ opnds: Any?, _ defBm: Int64, _ useBm: Int64) -> Int64 {
     if opnds == nil {
         return useBm
     } else if useBm < 0 {
@@ -549,7 +549,7 @@ func xaAirRaLivBmScanUses(_ opnds: Any?, _ defBm: Any?, _ useBm: Any?) -> Any? {
 }
 
 /// Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
-func xaAirRaLivBmScanDefs(_ opnds: Any?, _ defBm: Any?) -> Any? {
+func xaAirRaLivBmScanDefs(_ opnds: Any?, _ defBm: Int64) -> Int64 {
     if opnds == nil {
         return defBm
     } else {
@@ -563,7 +563,7 @@ func xaAirRaLivBmScanDefs(_ opnds: Any?, _ defBm: Any?) -> Any? {
 }
 
 /// Scans one block's instructions into `(use-bm def-bm has-arena)` bitmasks, returning `nil` if any vreg ID >= 60.
-func xaAirRaLivBmBlkUdInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ useBm: Any?, _ defBm: Any?, _ hasA: Any?) -> Any? {
+func xaAirRaLivBmBlkUdInsts(_ minsts: [Any], _ i: Int64, _ n: Int64, _ useBm: Int64, _ defBm: Int64, _ hasA: Any?) -> Any? {
     if i >= n {
         return [useBm, defBm, hasA]
     } else {
@@ -584,7 +584,7 @@ func xaAirRaLivBmBlkUdInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ useBm: Any?,
 }
 
 /// Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path.
-func xaAirRaLivBmEcSrcs(_ pairs: Any?, _ acc: Any?) -> Any? {
+func xaAirRaLivBmEcSrcs(_ pairs: Any?, _ acc: Int64) -> Int64 {
     if pairs == nil {
         return acc
     } else {
@@ -700,7 +700,7 @@ func xaAirRaLivStWl(_ bs: Any?, _ nblks: Any?) -> Any? {
 /// 60-bit live-out of a block: ORs `(live-in(S) & ~params(S)) | ec-srcs(B->S)` over its successors `succs` into the
 /// scratch slot `st[3n]`.
 // !unique: st: !i64-vec, -> !i64-vec
-private func xaAirRaLivBmOut(_ succs: Any?, _ n: Any?, _ paramVec: Any?, _ ecMap: Any?, _ acc: Any?, _ st: [Int64]) -> [Int64] {
+private func xaAirRaLivBmOut(_ succs: Any?, _ n: Int64, _ paramVec: [Any], _ ecMap: Any?, _ acc: Int64, _ st: [Int64]) -> [Int64] {
     if succs == nil {
         return i64VecSet(st, 3 * n, acc)
     } else {
@@ -910,7 +910,7 @@ func xaAirRaLivVregsLimOkP(_ vregs: Any?, _ i: Any?, _ n: Any?, _ lim: Any?) -> 
 
 /// 2-word (120-bit) bitmask liveness helpers for functions with 61..120 vregs.
 /// Scans instruction use operands into a 2-word `(lo . hi)` use bitmask, skipping vregs already defined in the block.
-func xaAirRaLivBm2ScanUses(_ opnds: Any?, _ d0: Any?, _ d1: Any?, _ u0: Any?, _ u1: Any?) -> Any? {
+func xaAirRaLivBm2ScanUses(_ opnds: Any?, _ d0: Int64, _ d1: Int64, _ u0: Int64, _ u1: Int64) -> Any? {
     if opnds == nil {
         return (u0, u1)
     } else {
@@ -928,7 +928,7 @@ func xaAirRaLivBm2ScanUses(_ opnds: Any?, _ d0: Any?, _ d1: Any?, _ u0: Any?, _ 
 }
 
 /// Scans instruction def operands into a 2-word `(lo . hi)` def bitmask.
-func xaAirRaLivBm2ScanDefs(_ opnds: Any?, _ d0: Any?, _ d1: Any?) -> Any? {
+func xaAirRaLivBm2ScanDefs(_ opnds: Any?, _ d0: Int64, _ d1: Int64) -> Any? {
     if opnds == nil {
         return (d0, d1)
     } else {
@@ -944,7 +944,7 @@ func xaAirRaLivBm2ScanDefs(_ opnds: Any?, _ d0: Any?, _ d1: Any?) -> Any? {
 }
 
 /// Computes 2-word `(use-pair def-pair has-arena)` for one block's instructions.
-func xaAirRaLivBm2BlkUd(_ minsts: Any?, _ i: Any?, _ n: Any?, _ u0: Any?, _ u1: Any?, _ d0: Any?, _ d1: Any?, _ hasA: Any?) -> Any? {
+func xaAirRaLivBm2BlkUd(_ minsts: [Any], _ i: Int64, _ n: Int64, _ u0: Int64, _ u1: Int64, _ d0: Int64, _ d1: Int64, _ hasA: Any?) -> Any? {
     if i >= n {
         return [(u0, u1), (d0, d1), hasA]
     } else {
@@ -965,7 +965,7 @@ func xaAirRaLivBm2BlkUd(_ minsts: Any?, _ i: Any?, _ n: Any?, _ u0: Any?, _ u1: 
 }
 
 /// Encodes a list of vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
-func xaAirRaBm2FromList(_ xs: Any?, _ w0: Any?, _ w1: Any?) -> Any? {
+func xaAirRaBm2FromList(_ xs: Any?, _ w0: Int64, _ w1: Int64) -> Any? {
     if xs == nil {
         return (w0, w1)
     } else {
@@ -981,7 +981,7 @@ func xaAirRaBm2FromList(_ xs: Any?, _ w0: Any?, _ w1: Any?) -> Any? {
 }
 
 /// Encodes edge-copy source vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
-func xaAirRaLivBm2EcSrcs(_ pairs: Any?, _ w0: Any?, _ w1: Any?) -> Any? {
+func xaAirRaLivBm2EcSrcs(_ pairs: Any?, _ w0: Int64, _ w1: Int64) -> Any? {
     if pairs == nil {
         return (w0, w1)
     } else {
@@ -1063,7 +1063,7 @@ func xaAirRaLivBm2Precompute(_ blks: Any?, _ i: Any?, _ nblks: Any?, _ useAcc: A
 /// 120-bit live-out of a block over its successors `succs` (live-in words `st[2s]`, `st[2s+1]`) into the scratch
 /// slots `st[5n]`, `st[5n+1]`.
 // !unique: st: !i64-vec, -> !i64-vec
-private func xaAirRaLivBm2Out(_ succs: Any?, _ n: Any?, _ paramVec: Any?, _ ecMap: Any?, _ a0: Any?, _ a1: Any?, _ st: [Int64]) -> [Int64] {
+private func xaAirRaLivBm2Out(_ succs: Any?, _ n: Int64, _ paramVec: [Any], _ ecMap: Any?, _ a0: Int64, _ a1: Int64, _ st: [Int64]) -> [Int64] {
     if succs == nil {
         return i64VecSet(i64VecSet(st, 5 * n, a0), (5 * n) + 1, a1)
     } else {
@@ -1237,7 +1237,7 @@ func xaAirRaLivBm2Decode(_ st: Any?, _ base: Any?, _ i: Any?, _ n: Any?, _ acc: 
 
 /// 4-word (240-bit) bitmask liveness helpers for functions with 121..240 vregs (zero inner loops).
 /// Scans use operands into a 4-word `(vec u0 u1 u2 u3)` bitmask, skipping vregs already defined in the block.
-func xaAirRaLivBm4ScanUses(_ opnds: Any?, _ d0: Any?, _ d1: Any?, _ d2: Any?, _ d3: Any?, _ u0: Any?, _ u1: Any?, _ u2: Any?, _ u3: Any?) -> Any? {
+func xaAirRaLivBm4ScanUses(_ opnds: Any?, _ d0: Int64, _ d1: Int64, _ d2: Int64, _ d3: Int64, _ u0: Int64, _ u1: Int64, _ u2: Int64, _ u3: Int64) -> Any? {
     if opnds == nil {
         return [u0, u1, u2, u3]
     } else {
@@ -1263,7 +1263,7 @@ func xaAirRaLivBm4ScanUses(_ opnds: Any?, _ d0: Any?, _ d1: Any?, _ d2: Any?, _ 
 }
 
 /// Scans def operands into a 4-word `(vec d0 d1 d2 d3)` bitmask.
-func xaAirRaLivBm4ScanDefs(_ opnds: Any?, _ d0: Any?, _ d1: Any?, _ d2: Any?, _ d3: Any?) -> Any? {
+func xaAirRaLivBm4ScanDefs(_ opnds: Any?, _ d0: Int64, _ d1: Int64, _ d2: Int64, _ d3: Int64) -> Any? {
     if opnds == nil {
         return [d0, d1, d2, d3]
     } else {
@@ -1285,7 +1285,7 @@ func xaAirRaLivBm4ScanDefs(_ opnds: Any?, _ d0: Any?, _ d1: Any?, _ d2: Any?, _ 
 }
 
 /// Computes 4-word `(use-vec def-vec has-arena)` for one block's instructions.
-func xaAirRaLivBm4BlkUd(_ minsts: Any?, _ i: Any?, _ n: Any?, _ u0: Any?, _ u1: Any?, _ u2: Any?, _ u3: Any?, _ d0: Any?, _ d1: Any?, _ d2: Any?, _ d3: Any?, _ hasA: Any?) -> Any? {
+func xaAirRaLivBm4BlkUd(_ minsts: [Any], _ i: Int64, _ n: Int64, _ u0: Int64, _ u1: Int64, _ u2: Int64, _ u3: Int64, _ d0: Int64, _ d1: Int64, _ d2: Int64, _ d3: Int64, _ hasA: Any?) -> Any? {
     if i >= n {
         return [[u0, u1, u2, u3], [d0, d1, d2, d3], hasA]
     } else {
@@ -1306,7 +1306,7 @@ func xaAirRaLivBm4BlkUd(_ minsts: Any?, _ i: Any?, _ n: Any?, _ u0: Any?, _ u1: 
 }
 
 /// Encodes integer IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
-func xaAirRaBm4FromList(_ xs: Any?, _ w0: Any?, _ w1: Any?, _ w2: Any?, _ w3: Any?) -> Any? {
+func xaAirRaBm4FromList(_ xs: Any?, _ w0: Int64, _ w1: Int64, _ w2: Int64, _ w3: Int64) -> Any? {
     if xs == nil {
         return [w0, w1, w2, w3]
     } else {
@@ -1328,7 +1328,7 @@ func xaAirRaBm4FromList(_ xs: Any?, _ w0: Any?, _ w1: Any?, _ w2: Any?, _ w3: An
 }
 
 /// Encodes edge-copy source vreg IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
-func xaAirRaLivBm4EcSrcs(_ pairs: Any?, _ w0: Any?, _ w1: Any?, _ w2: Any?, _ w3: Any?) -> Any? {
+func xaAirRaLivBm4EcSrcs(_ pairs: Any?, _ w0: Int64, _ w1: Int64, _ w2: Int64, _ w3: Int64) -> Any? {
     if pairs == nil {
         return [w0, w1, w2, w3]
     } else {
@@ -1416,7 +1416,7 @@ func xaAirRaLivBm4Precompute(_ blks: Any?, _ i: Any?, _ nblks: Any?, _ useAcc: A
 /// 240-bit live-out of a block over its successors `succs` (live-in words `st[4s..4s+3]`) into the scratch slots
 /// `st[9n..9n+3]`.
 // !unique: st: !i64-vec, -> !i64-vec
-private func xaAirRaLivBm4Out(_ succs: Any?, _ n: Any?, _ paramVec: Any?, _ ecMap: Any?, _ a0: Any?, _ a1: Any?, _ a2: Any?, _ a3: Any?, _ st: [Int64]) -> [Int64] {
+private func xaAirRaLivBm4Out(_ succs: Any?, _ n: Int64, _ paramVec: [Any], _ ecMap: Any?, _ a0: Int64, _ a1: Int64, _ a2: Int64, _ a3: Int64, _ st: [Int64]) -> [Int64] {
     if succs == nil {
         let x = 9 * n
         return i64VecSet(i64VecSet(i64VecSet(i64VecSet(st, x, a0), x + 1, a1), x + 2, a2), x + 3, a3)
@@ -4359,7 +4359,7 @@ func xaAirRaCcRoots(_ cand: Any?, _ candL: Any?, _ dlist: Any?, _ n: Any?) -> An
 }
 
 /// Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half).
-func xaAirRaStLevel(_ v: Any?, _ half: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+func xaAirRaStLevel(_ v: [Any], _ half: Int64, _ i: Int64, _ n: Int64, _ acc: Any?) -> Any? {
     if (i + half) >= n {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4368,7 +4368,7 @@ func xaAirRaStLevel(_ v: Any?, _ half: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) 
 }
 
 /// Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty.
-func xaAirRaStBuildLoop(_ prev: Any?, _ half: Any?, _ acc: Any?) -> Any? {
+func xaAirRaStBuildLoop(_ prev: [Any], _ half: Int64, _ acc: Any?) -> Any? {
     if half >= Int64(prev.count) {
         return reverse(acc)
     } else {
@@ -4383,7 +4383,7 @@ func xaAirRaStBuild(_ v: Any?) -> Any? {
 }
 
 /// floor(log2 n) for n >= 1.
-func xaAirRaIlog2(_ n: Any?, _ acc: Any?) -> Any? {
+func xaAirRaIlog2(_ n: Int64, _ acc: Int64) -> Int64 {
     if n <= 1 {
         return acc
     } else {
@@ -4393,7 +4393,7 @@ func xaAirRaIlog2(_ n: Any?, _ acc: Any?) -> Any? {
 
 /// OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows,
 /// fast-pathing lengths 1 and 2 without computing ilog2.
-func xaAirRaStQuery(_ st: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
+func xaAirRaStQuery(_ st: [Any], _ lo: Int64, _ hi: Int64) -> Int64 {
     let d = hi - lo
     if d == 1 {
         return st[0][Int(lo)]
@@ -4434,15 +4434,16 @@ func xaAirRaXqPosMasks(_ ipv: Any?, _ k: Any?, _ n: Any?, _ cspV: Any?, _ posMas
 }
 
 /// Fills the next-position table in place for positions `p..maxp`: `nv[p]` is the index of the first interesting
-/// position of `ipv` above `p`.
+/// position of `ipv` above `p`, caching `np = ipv[k]` (or `maxp + 1` when `k >= n`) in an unboxed `i64`.
 // !unique: nv: !i64-vec, -> !i64-vec
-private func xaAirRaXqNextFill(_ nv: [Int64], _ ipv: Any?, _ n: Any?, _ k: Any?, _ p: Any?, _ maxp: Any?) -> [Int64] {
+private func xaAirRaXqNextFill(_ nv: [Int64], _ ipv: [Any], _ n: Int64, _ k: Int64, _ np: Int64, _ p: Int64, _ maxp: Int64) -> [Int64] {
     if p > maxp {
         return nv
-    } else if (k < n && ipv[Int(k)] <= p) {
-        return xaAirRaXqNextFill(nv, ipv, n, k + 1, p, maxp)
+    } else if np <= p {
+        let k1 = k + 1
+        return xaAirRaXqNextFill(nv, ipv, n, k1, (k1 < n ? ipv[Int(k1)] : maxp + 1), p, maxp)
     } else {
-        return xaAirRaXqNextFill(i64VecSet(nv, p, k), ipv, n, k, p + 1, maxp)
+        return xaAirRaXqNextFill(i64VecSet(nv, p, k), ipv, n, k, np, p + 1, maxp)
     }
 }
 
@@ -4457,11 +4458,13 @@ func xaAirRaXqContext(_ xpc: Any?, _ clobMap: Any?, _ target: Any?, _ maxp: Any?
     let posMask = (Int64(expM.count) == 0 ? nil : xaAirRaLxPosMasks(mapKeys(expM), expM, xaAirRaTgtRegIdxMap(target), [:]))
     let cspV = clobMap[1]
     let caller = xaAirRaTgtCallerMask(target)
+    let np0 = (0 < n ? ipv[0] : maxp + 1)
     let nextV = xaAirRaXqNextFill(
         [Int64](repeating: 0, count: Int((maxp < 0 ? 0 : maxp + 1))),
         ipv,
         n,
         0,
+        np0,
         0,
         maxp
     )
@@ -4487,7 +4490,7 @@ func xaAirRaXqContext(_ xpc: Any?, _ clobMap: Any?, _ target: Any?, _ maxp: Any?
 }
 
 /// Queries the packed `(mask << 4) | kind` sparse table over ascending live ranges, accumulating OR in `acc`.
-func xaAirRaXqRangesPacked(_ rs: Any?, _ nv: Any?, _ pt: Any?, _ acc: Any?) -> Any? {
+func xaAirRaXqRangesPacked(_ rs: Any?, _ nv: [Int64], _ pt: [Any], _ acc: Int64) -> Any? {
     if rs == nil {
         if acc == 0 {
             return nil
@@ -4510,7 +4513,7 @@ func xaAirRaXqRangesPacked(_ rs: Any?, _ nv: Any?, _ pt: Any?, _ acc: Any?) -> A
 
 /// Queries the kinds and clobber mask strictly inside the live ranges; returns `(bits . mask)` or nil.
 /// When `mt` is nil, `kt` is a single packed `(mask << 4) | kind` sparse table.
-func xaAirRaXqRanges(_ rs: Any?, _ nv: Any?, _ kt: Any?, _ mt: Any?, _ bits: Any?, _ mask: Any?) -> Any? {
+func xaAirRaXqRanges(_ rs: Any?, _ nv: [Int64], _ kt: [Any], _ mt: Any?, _ bits: Int64, _ mask: Int64) -> Any? {
     if mt == nil {
         if (pairp(rs) && rs.1 == nil) {
             let r0 = rs.0
@@ -4579,7 +4582,7 @@ func xaAirRaXqCsps(_ rs: Any?, _ cv: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Prepends the positions `cv[k..]` below `hi`.
-func xaAirRaXqCspsScan(_ cv: Any?, _ k: Any?, _ hi: Any?, _ acc: Any?) -> Any? {
+func xaAirRaXqCspsScan(_ cv: [Any], _ k: Int64, _ hi: Int64, _ acc: Any?) -> Any? {
     if (k >= Int64(cv.count) || cv[Int(k)] >= hi) {
         return acc
     } else {

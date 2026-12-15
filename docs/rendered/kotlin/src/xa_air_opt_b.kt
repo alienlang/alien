@@ -288,7 +288,7 @@ private fun xaAirOptDceLiveOps(wl: Any?, live: Map<Any?, Any?>): Map<Any?, Any?>
 // Sweep one block backwards, retaining a unique mark set across both instructions and block boundaries.
 // In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 // !unique: live: !map
-private fun xaAirOptDceLiveSweep(blocks: Any?, todo: Any?, live: Map<Any?, Any?>, edits: Any?, b: Any?, insts: Any?, i: Any?, acc: Any?, changed: Any?, dstTail: Any?): Any? {
+private fun xaAirOptDceLiveSweep(blocks: List<Any?>, todo: Any?, live: Map<Any?, Any?>, edits: Any?, b: Long, insts: Any?, i: Long, acc: Any?, changed: Any?, dstTail: Any?): Any? {
     if (i >= 0L) {
         val ins = insts[i.toInt()]
         val first = dstTail == "start"
