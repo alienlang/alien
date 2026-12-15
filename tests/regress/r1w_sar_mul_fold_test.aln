@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for xa-air-l-r1w-sarmul-run: folding proven-tag0 (l.sar w 3) + (l.mul sr 8*c) -> (l.mul w c)
+;; across inline immediates, hoisted 64-bit constants (_lhk_/_c64_), constants shrinking from imm64 to imm32,
+;; shared constants with non-mul uses, negative multipliers, and GC allocation pressure.
+
+(def- bloom-mix-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((h1 (fx* (fxxor h (fxshr h 17)) 2654435761))
+           (h2 (fx* (fxxor h1 (fxshr h1 13)) 2246822519))
+           (h2b (fxxor (fxshr h2 0) (fxshl (fxshr h2 3) 3)))
+           (h3 (fxand (fx* (fx+ (fxxor h2 h2b) 1) 1000000007) 1073741823)))
+      (bloom-mix-go (fx+ i 1) n h3 (fxand (fx+ acc (fxand h3 255)) 1073741823)))))
+
+(def- shared-const-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((h1 (fx* (fx+ h i) 2246822519))
+           (h2 (fx+ h1 17974580152))
+           (h3 (fx* (fx- h2 3) -3))
+           (h4 (fx* (fxxor h3 (fxshr h3 11)) -1000000007)))
+      (shared-const-go (fx+ i 1) n (fxand h4 1073741823) (fxand (fx+ acc (fxand h4 1023)) 1073741823)))))
+
+(def- gc-stress-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((h1 (fx* (fxxor h (fxshr h 15)) 2246822519))
+           (p (cons h1 (cons (fx* (fx+ h1 7) 1000000007) nil)))
+           (v (fx+ (car p) (car (cdr p)))))
+      (gc-stress-go (fx+ i 1) n (fxand v 1073741823) (fxand (fx+ acc (fxand v 63)) 1073741823)))))
+
+(def main ()
+  (list (bloom-mix-go 0 2000 2166136261 0) (shared-const-go 0 2000 1234567 0) (gc-stress-go 0 2000 987654321 0)))

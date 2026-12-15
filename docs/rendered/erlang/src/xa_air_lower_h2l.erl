@@ -844,11 +844,11 @@ xa_air_l_r1w_blks(Blocks, B, Nb, Tm, Acc, Chg) ->
             )
     end.
 
-%% Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+%% Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 % local
 % -spec xa_air_l_r1w_need_insts(any(), integer(), integer(), integer()) -> integer().
 xa_air_l_r1w_need_insts(Insts, I, N, Mask) ->
-    case ((I >= N) orelse (Mask =:= 3)) of
+    case ((I >= N) orelse (Mask =:= 7)) of
         true -> Mask;
         false ->
             Ins = al_at(Insts, I),
@@ -864,47 +864,88 @@ xa_air_l_r1w_need_insts(Insts, I, N, Mask) ->
                 true -> (Mask bor 1);
                 false -> case (Op =:= "l.fix.word") of
                     true -> (Mask bor 2);
-                    false -> Mask
+                    false -> case (Op =:= "l.sar") of
+                        true -> (Mask bor 4);
+                        false -> Mask
+                    end
                 end
             end,
             xa_air_l_r1w_need_insts(Insts, al_wrap((I + 1)), N, M1)
     end.
 
-%% True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+%% Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
 % local
-% -spec xa_air_l_r1w_needs_p(any(), integer(), integer(), integer()) -> boolean().
-xa_air_l_r1w_needs_p(Blocks, B, Nb, Mask) ->
-    case (Mask =:= 3) of
-        true -> true;
-        false -> case (B >= Nb) of
-            true -> nil;
-            false -> Insts = xa_air_blk_insts(al_at(Blocks, B)),
-            xa_air_l_r1w_needs_p(
-                Blocks,
-                al_wrap((B + 1)),
-                Nb,
-                xa_air_l_r1w_need_insts(Insts, 0, al_len(Insts), Mask)
-            )
-        end
+% -spec xa_air_l_r1w_needs_mask(any(), integer(), integer(), integer()) -> integer().
+xa_air_l_r1w_needs_mask(Blocks, B, Nb, Mask) ->
+    case ((Mask =:= 7) orelse (B >= Nb)) of
+        true -> Mask;
+        false -> Insts = xa_air_blk_insts(al_at(Blocks, B)),
+        xa_air_l_r1w_needs_mask(
+            Blocks,
+            al_wrap((B + 1)),
+            Nb,
+            xa_air_l_r1w_need_insts(Insts, 0, al_len(Insts), Mask)
+        )
     end.
 
 %% GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
 %% Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 %% built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 %% shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+%% Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 xa_air_l_r1w_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = xa_air_v_nblks(Blocks),
-    case ((Nb =:= 0) orelse (not al_truthy(xa_air_l_r1w_needs_p(Blocks, 0, Nb, 0)))) of
+    Mask = case (Nb =:= 0) of
+        true -> 0;
+        false -> xa_air_l_r1w_needs_mask(Blocks, 0, Nb, 0)
+    end,
+    case ((not ((Mask band 3) =:= 3)) andalso (not ((Mask band 5) =:= 5))) of
         true -> Fn;
         false ->
-            Preds0 = al_put(#{}, xa_air_blk_name(al_at(Blocks, 0)), al_cons(1, -1)),
-            Preds = xa_air_l_r1w_preds(Blocks, 0, Nb, Preds0),
             FxIn = xa_air_l_r1w_fx_run(Blocks, Nb, xa_air_fn_blkidx(Fn)),
-            Tm = xa_air_l_r1w_taint_fix(Blocks, Nb, Fn, Preds, #{}, FxIn),
-            Nbs = case (al_len(Tm) =:= 0) of
+            SmBs = case ((Mask band 4) =:= 0) of
                 true -> nil;
-                false -> xa_air_l_r1w_blks(Blocks, 0, Nb, Tm, nil, nil)
+                false -> xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn)
+            end,
+            Bs1 = case (SmBs =:= nil orelse SmBs =:= []) of
+                true -> Blocks;
+                false -> SmBs
+            end,
+            Fn1 = case (SmBs =:= nil orelse SmBs =:= []) of
+                true -> Fn;
+                false ->
+                    xa_air_mk_fn(
+                        xa_air_fn_name(Fn),
+                        xa_air_fn_params(Fn),
+                        xa_air_fn_rets(Fn),
+                        xa_air_fn_effects(Fn),
+                        xa_air_fn_caps(Fn),
+                        Bs1,
+                        xa_air_fn_valtbl(Fn),
+                        xa_air_fn_valord(Fn),
+                        xa_air_fn_blkidx(Fn),
+                        xa_air_fn_attrs(Fn)
+                    )
+            end,
+            FxIn1 = case ((SmBs =:= nil orelse SmBs =:= []) orelse (not ((Mask band 3) =:= 3))) of
+                true -> FxIn;
+                false -> xa_air_l_r1w_fx_run(Bs1, Nb, xa_air_fn_blkidx(Fn))
+            end,
+            Tm = case (not ((Mask band 3) =:= 3)) of
+                true -> #{};
+                false ->
+                    Preds0 = al_put(#{}, xa_air_blk_name(al_at(Bs1, 0)), al_cons(1, -1)),
+                    Preds = xa_air_l_r1w_preds(Bs1, 0, Nb, Preds0),
+                    xa_air_l_r1w_taint_fix(Bs1, Nb, Fn1, Preds, #{}, FxIn1)
+            end,
+            Tb = case (al_len(Tm) =:= 0) of
+                true -> nil;
+                false -> xa_air_l_r1w_blks(Bs1, 0, Nb, Tm, nil, nil)
+            end,
+            Nbs = case (Tb =:= nil orelse Tb =:= []) of
+                true -> SmBs;
+                false -> Tb
             end,
             case (Nbs =:= nil orelse Nbs =:= []) of
                 true -> Fn;

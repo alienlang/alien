@@ -927,30 +927,28 @@ export function xaAirLR1wBlks(blocks: unknown, b: unknown, nb: unknown, tm: unkn
   }
 }
 
-/** Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink. */
+/** Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`. */
 // local
 function xaAirLR1wNeedInsts(insts: unknown, i: bigint, n: bigint, mask: bigint): bigint {
-  if (((i >= n) || (mask === 3n))) {
+  if (((i >= n) || (mask === 7n))) {
     return mask;
   } else {
     const ins = al_vec_ref(insts, i);
     const o0 = (vecp(ins) ? al_vec_ref(ins, 2n) : xaAirInstOp(ins));
     const op = (stringp(o0) ? o0 : al_str(o0));
-    const m1 = ((al_equal(op, "l.mul") || al_equal(op, "l.mul.ovf")) ? (mask | 1n) : (al_equal(op, "l.fix.word") ? (mask | 2n) : mask));
+    const m1 = ((al_equal(op, "l.mul") || al_equal(op, "l.mul.ovf")) ? (mask | 1n) : (al_equal(op, "l.fix.word") ? (mask | 2n) : (al_equal(op, "l.sar") ? (mask | 4n) : mask)));
     return xaAirLR1wNeedInsts(insts, al_wrap((i + 1n)), n, m1);
   }
 }
 
-/** True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target. */
+/** Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar). */
 // local
-function xaAirLR1wNeedsP(blocks: unknown, b: bigint, nb: bigint, mask: bigint): boolean {
-  if ((mask === 3n)) {
-    return true;
-  } else if ((b >= nb)) {
-    return null;
+function xaAirLR1wNeedsMask(blocks: unknown, b: bigint, nb: bigint, mask: bigint): bigint {
+  if (((mask === 7n) || (b >= nb))) {
+    return mask;
   } else {
     const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
-    return xaAirLR1wNeedsP(blocks, al_wrap((b + 1n)), nb, xaAirLR1wNeedInsts(insts, 0n, al_len(insts), mask));
+    return xaAirLR1wNeedsMask(blocks, al_wrap((b + 1n)), nb, xaAirLR1wNeedInsts(insts, 0n, al_len(insts), mask));
   }
 }
 
@@ -959,18 +957,50 @@ function xaAirLR1wNeedsP(blocks: unknown, b: bigint, nb: bigint, mask: bigint): 
  * Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
  * built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
  * shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+ * Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
  */
 export function xaAirLR1wFn(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);
-  if (((nb === 0n) || (!(al_truthy(xaAirLR1wNeedsP(blocks, 0n, nb, 0n)))))) {
+  const mask = ((nb === 0n) ? 0n : xaAirLR1wNeedsMask(blocks, 0n, nb, 0n));
+  if (((!((mask & 3n) === 3n)) && (!((mask & 5n) === 5n)))) {
     return fn;
   } else {
-    const preds0: ReadonlyMap<unknown, unknown> = mapPut(new Map(), xaAirBlkName(al_vec_ref(blocks, 0n)), cons(1n, -1n)); // !unique
-    const preds = xaAirLR1wPreds(blocks, 0n, nb, preds0);
     const fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn));
-    const tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, new Map(), fxIn);
-    const nbs = ((al_len(tm) === 0n) ? null : xaAirLR1wBlks(blocks, 0n, nb, tm, null, null));
+    const smBs = (((mask & 4n) === 0n) ? null : xaAirLR1wSarmulRun(blocks, nb, fxIn));
+    const bs1 = ((smBs === null) ? blocks : smBs);
+    const fn1 = (
+      (smBs === null)
+        ? fn
+        : xaAirMkFn(
+          xaAirFnName(fn),
+          xaAirFnParams(fn),
+          xaAirFnRets(fn),
+          xaAirFnEffects(fn),
+          xaAirFnCaps(fn),
+          bs1,
+          xaAirFnValtbl(fn),
+          xaAirFnValord(fn),
+          xaAirFnBlkidx(fn),
+          xaAirFnAttrs(fn)
+        )
+    );
+    const fxIn1 = (
+      ((smBs === null) || (!((mask & 3n) === 3n)))
+        ? fxIn
+        : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn))
+    );
+    const tm = (
+      (!((mask & 3n) === 3n))
+        ? new Map()
+        : (() => {
+          const preds0: ReadonlyMap<unknown, unknown> = mapPut(new Map(), xaAirBlkName(al_vec_ref(bs1, 0n)), cons(1n, -1n)); // !unique
+          const preds = xaAirLR1wPreds(bs1, 0n, nb, preds0);
+          return xaAirLR1wTaintFix(bs1, nb, fn1, preds, new Map(), fxIn1);
+        })()
+    );
+    const tb = ((al_len(tm) === 0n) ? null : xaAirLR1wBlks(bs1, 0n, nb, tm, null, null));
+    const nbs = ((tb === null) ? smBs : tb);
     if ((nbs === null)) {
       return fn;
     } else {
