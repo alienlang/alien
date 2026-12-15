@@ -1649,6 +1649,109 @@
   (require-tools (list "/usr/bin/perf" "/usr/bin/true" "env"))
   (perf-step-insns (list "/usr/bin/true") (cat work-dir "/perf_preflight.csv") "counter preflight"))
 
+;; Serialize Linux wall-time benchmark output JSON in canonical schema.
+(def- format-linux-wall-json ((quick bool) (skip-gradle bool) (dexdump-ok bool)
+                              (clang-ver str) (swift-ver str) (kt-ver str) (gradle-ver str)
+                              (w-rows (list str)) (g-rows (list str))) -> str
+  (cat "{\n"
+       "  \"platform\": \"linux-x86_64\",\n"
+       "  \"quick\": " (if quick "true" "false") ",\n"
+       "  \"c11_aot_only\": true,\n"
+       "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+       "  \"strip_outside_timing\": true,\n"
+       "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
+       (if skip-gradle ""
+         "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
+       "  \"methodology\": \"Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
+       "  \"toolchains\": {\n"
+       "    \"clang\": " (json-str clang-ver) ",\n"
+       "    \"swiftc\": " (json-str swift-ver) ",\n"
+       "    \"kotlinc\": " (json-str kt-ver) ",\n"
+       "    \"gradle\": " (json-str gradle-ver) ",\n"
+       "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
+       "  },\n"
+       "  \"workloads\": [\n" (join-sep w-rows ",\n") "\n  ],\n"
+       "  \"android_gradle_compose\": [\n" (join-sep g-rows ",\n") "\n  ]\n"
+       "}\n"))
+
+;; Serialize Linux perf stat + stripped ELF size output JSON in canonical schema.
+(def- format-linux-perf-json ((quick bool) (dexdump-ok bool)
+                              (clang-ver str) (swift-ver str) (kt-ver str)
+                              (p-rows (list str))) -> str
+  (cat "{\n"
+       "  \"platform\": \"linux-x86_64\",\n"
+       "  \"quick\": " (if quick "true" "false") ",\n"
+       "  \"c11_aot_only\": true,\n"
+       "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+       "  \"strip_outside_timing\": true,\n"
+       "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
+       "  \"methodology\": \"Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
+       "  \"toolchains\": {\n"
+       "    \"clang\": " (json-str clang-ver) ",\n"
+       "    \"swiftc\": " (json-str swift-ver) ",\n"
+       "    \"kotlinc\": " (json-str kt-ver) ",\n"
+       "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), JDK 21\"\n"
+       "  },\n"
+       "  \"workloads\": [\n" (join-sep p-rows ",\n") "\n  ]\n"
+       "}\n"))
+
+;; Serialize macOS iphoneos ARM64 output JSON in canonical schema.
+(def- format-macos-ios-json ((quick bool) (cpu-brand str) (xcode-ver str)
+                             (swift-ver str) (clang-ver str) (w-rows (list str))
+                             (hw-src str) (st-hw-onone BenchStat) (st-hw-o BenchStat)
+                             (st-hw-osz BenchStat) (hw-osz-text i64)) -> str
+  (cat "{\n"
+       "  \"platform\": \"macos-arm64-iphoneos\",\n"
+       "  \"quick\": " (if quick "true" "false") ",\n"
+       "  \"c11_aot_only\": true,\n"
+       "  \"c11_core_source_count\": " (str (len (core-ios-uikit-aot-srcs))) ",\n"
+       "  \"strip_outside_timing\": true,\n"
+       "  \"zero_vm_symbols_audit_scope\": \"final-timed-release-links-before-strip\",\n"
+       "  \"cpu\": " (json-str cpu-brand) ",\n"
+       "  \"methodology\": \"Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip on the final timed release link via xcrun nm -U). Stripping occurs outside timing. Raw, __TEXT/__text (xcrun size -m), and gzip -9 -n sizes are measured on that stripped Mach-O executable (excluding demo assets).\",\n"
+       "  \"toolchains\": {\n"
+       "    \"xcode\": " (json-str xcode-ver) ",\n"
+       "    \"swiftc\": " (json-str swift-ver) ",\n"
+       "    \"clang\": " (json-str clang-ver) "\n"
+       "  },\n"
+       "  \"workloads\": [\n" (join-sep w-rows ",\n") "\n  ],\n"
+       "  \"handwritten_swiftui_pulse_feed\": {\n"
+       "    \"source\": " (json-str hw-src) ",\n"
+       "    \"swiftc_onone\": " (stat-json st-hw-onone) ",\n"
+       "    \"swiftc_o\": " (stat-json st-hw-o) ",\n"
+       "    \"swiftc_osize_stripped\": " (stat-with-text-json st-hw-osz hw-osz-text) "\n"
+       "  }\n"
+       "}\n"))
+
+;; Serialize standalone Android SDK 35 Compose Gradle output JSON in canonical schema.
+(def- format-linux-gradle-json ((quick bool) (dexdump-ok bool) (gradle-ver str)
+                                (g-rows (list str))) -> str
+  (cat "{\n"
+       "  \"platform\": \"linux-x86_64-android-gradle\",\n"
+       "  \"quick\": " (if quick "true" "false") ",\n"
+       "  \"gradle_kotlin_in_process\": true,\n"
+       "  \"gradle_kotlin_incremental\": false,\n"
+       "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
+       "  \"methodology\": \"Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.\",\n"
+       "  \"toolchains\": {\n"
+       "    \"gradle\": " (json-str gradle-ver) ",\n"
+       "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
+       "  },\n"
+       "  \"android_gradle_compose\": [\n" (join-sep g-rows ",\n") "\n  ]\n"
+       "}\n"))
+
+;; Emit all 4 real runner JSON serializer documents with synthetic placeholders for parity tests.
+(def- emit-sample-json () -> i64 (!io)
+  (let ((z (make-benchstat 1 0 1 1 1 0 1 1)))
+    (print
+      (cat "{\n"
+           "  \"linux\": " (format-linux-wall-json nil t t "clang" "swiftc" "kotlinc" "skipped" nil nil) ",\n"
+           "  \"linux_perf\": " (format-linux-perf-json nil t "clang" "swiftc" "kotlinc" nil) ",\n"
+           "  \"linux_gradle\": " (format-linux-gradle-json nil t "Gradle" nil) ",\n"
+           "  \"macos_ios\": " (format-macos-ios-json nil "cpu" "xcode" "swiftc" "clang" nil "hw" z z z 1)
+           "}\n"))
+    0))
+
 ;; Execute full Linux x86-64 clean AOT wall-time + stripped-size suite.
 (def- run-linux ((opts CliOpts)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((work-dir (cliopts-work-dir opts))
@@ -1680,26 +1783,9 @@
          (g-rows (if (cliopts-skip-gradle opts)
                    nil
                    (bench-linux-gradle work-dir bdir gradle sdk-dir dexdump "" (cliopts-quick opts))))
-         (json (cat "{\n"
-                    "  \"platform\": \"linux-x86_64\",\n"
-                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
-                    "  \"c11_aot_only\": true,\n"
-                    "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
-                    "  \"strip_outside_timing\": true,\n"
-                    "  \"dexdump_available\": " (if (equal dexdump "") "false" "true") ",\n"
-                    (if (cliopts-skip-gradle opts) ""
-                      "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
-                    "  \"methodology\": \"Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
-                    "  \"toolchains\": {\n"
-                    "    \"clang\": " (json-str clang-ver) ",\n"
-                    "    \"swiftc\": " (json-str swift-ver) ",\n"
-                    "    \"kotlinc\": " (json-str kt-ver) ",\n"
-                    "    \"gradle\": " (json-str gradle-ver) ",\n"
-                    "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
-                    "  },\n"
-                    "  \"workloads\": [\n" (join-sep w-rows ",\n") "\n  ],\n"
-                    "  \"android_gradle_compose\": [\n" (join-sep g-rows ",\n") "\n  ]\n"
-                    "}\n")))
+         (json (format-linux-wall-json (cliopts-quick opts) (cliopts-skip-gradle opts)
+                                       (not (equal dexdump "")) clang-ver swift-ver kt-ver
+                                       gradle-ver w-rows g-rows)))
     (write-file (cliopts-out-path opts) json)
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
@@ -1729,22 +1815,8 @@
          (_ (build-linux-c11-libs work-dir clang))
          (p-rows (bench-linux-perf-list ws work-dir bdir swiftc kotlinc kt-stdlib
                                         d8 android-jar dexdump clang (cliopts-quick opts) nil))
-         (json (cat "{\n"
-                    "  \"platform\": \"linux-x86_64\",\n"
-                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
-                    "  \"c11_aot_only\": true,\n"
-                    "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
-                    "  \"strip_outside_timing\": true,\n"
-                    "  \"dexdump_available\": " (if (equal dexdump "") "false" "true") ",\n"
-                    "  \"methodology\": \"Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
-                    "  \"toolchains\": {\n"
-                    "    \"clang\": " (json-str clang-ver) ",\n"
-                    "    \"swiftc\": " (json-str swift-ver) ",\n"
-                    "    \"kotlinc\": " (json-str kt-ver) ",\n"
-                    "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), JDK 21\"\n"
-                    "  },\n"
-                    "  \"workloads\": [\n" (join-sep p-rows ",\n") "\n  ]\n"
-                    "}\n")))
+         (json (format-linux-perf-json (cliopts-quick opts) (not (equal dexdump ""))
+                                       clang-ver swift-ver kt-ver p-rows)))
     (write-file (cliopts-out-path opts) json)
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
@@ -2051,28 +2123,9 @@
                         " (raw=" (str (sizeinfo-raw-bytes sz-hw-osz))
                         " .text=" (str (sizeinfo-text-bytes sz-hw-osz))
                         " gz9=" (str (sizeinfo-gzip9-bytes sz-hw-osz)) ")")))
-         (json (cat "{\n"
-                    "  \"platform\": \"macos-arm64-iphoneos\",\n"
-                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
-                    "  \"c11_aot_only\": true,\n"
-                    "  \"c11_core_source_count\": " (str (len (core-ios-uikit-aot-srcs))) ",\n"
-                    "  \"strip_outside_timing\": true,\n"
-                    "  \"zero_vm_symbols_audit_scope\": \"final-timed-release-links-before-strip\",\n"
-                    "  \"cpu\": " (json-str cpu-brand) ",\n"
-                    "  \"methodology\": \"Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip on the final timed release link via xcrun nm -U). Stripping occurs outside timing. Raw, __TEXT/__text (xcrun size -m), and gzip -9 -n sizes are measured on that stripped Mach-O executable (excluding demo assets).\",\n"
-                    "  \"toolchains\": {\n"
-                    "    \"xcode\": " (json-str xcode-ver) ",\n"
-                    "    \"swiftc\": " (json-str swift-ver) ",\n"
-                    "    \"clang\": " (json-str clang-ver) "\n"
-                    "  },\n"
-                    "  \"workloads\": [\n" (join-sep w-rows ",\n") "\n  ],\n"
-                    "  \"handwritten_swiftui_pulse_feed\": {\n"
-                    "    \"source\": " (json-str hw-src) ",\n"
-                    "    \"swiftc_onone\": " (stat-json st-hw-onone) ",\n"
-                    "    \"swiftc_o\": " (stat-json st-hw-o) ",\n"
-                    "    \"swiftc_osize_stripped\": " (stat-with-text-json st-hw-osz (sizeinfo-text-bytes sz-hw-osz)) "\n"
-                    "  }\n"
-                    "}\n")))
+         (json (format-macos-ios-json (cliopts-quick opts) cpu-brand xcode-ver swift-ver clang-ver
+                                      w-rows hw-src st-hw-onone st-hw-o st-hw-osz
+                                      (sizeinfo-text-bytes sz-hw-osz))))
     (write-file (cliopts-out-path opts) json)
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
@@ -2094,19 +2147,7 @@
          (bdir (ensure-linux-bins work-dir (cliopts-bin-dir opts)))
          (_ (print "=== Clean AOT Compile-Time + Perf Stat Benchmark (Android SDK 35 Gradle Compose + R8) ==="))
          (g-rows (bench-linux-gradle work-dir bdir gradle sdk-dir dexdump (cliopts-workload-filter opts) (cliopts-quick opts)))
-         (json (cat "{\n"
-                    "  \"platform\": \"linux-x86_64-android-gradle\",\n"
-                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
-                    "  \"gradle_kotlin_in_process\": true,\n"
-                    "  \"gradle_kotlin_incremental\": false,\n"
-                    "  \"dexdump_available\": " (if (equal dexdump "") "false" "true") ",\n"
-                    "  \"methodology\": \"Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.\",\n"
-                    "  \"toolchains\": {\n"
-                    "    \"gradle\": " (json-str gradle-ver) ",\n"
-                    "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
-                    "  },\n"
-                    "  \"android_gradle_compose\": [\n" (join-sep g-rows ",\n") "\n  ]\n"
-                    "}\n")))
+         (json (format-linux-gradle-json (cliopts-quick opts) (not (equal dexdump "")) gradle-ver g-rows)))
     (write-file (cliopts-out-path opts) json)
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
@@ -2289,7 +2330,10 @@
            ((equal mode "linux-gradle") (run-linux-gradle opts))
            (t (run-macos-ios opts))))))))
 
-;; CLI entry point, including a fast parser regression test.
+;; CLI entry point, including a fast parser regression test and sample JSON serializer emitter.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let ((args (cdr (sys-argv))))
-    (if (equal args (list "--self-check")) (self-check) (cli-run args))))
+    (cond
+      ((equal args (list "--self-check")) (self-check))
+      ((equal args (list "--emit-sample-json")) (emit-sample-json))
+      (t (cli-run args)))))
