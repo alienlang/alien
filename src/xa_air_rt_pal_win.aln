@@ -1394,9 +1394,9 @@
             (set! i (+ i 1))))
         (ret tot)))
 
-    ;; Trim unallocated `--lib` TC pages past `keep_floor` in active nursery & old-gen plus all of inactive `old-alt`,
-    ;; and drain idle cached large leaf slabs from `rt_slab_pool` on Linux/Android.
-    (routine "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (keep_floor i64)) -> (i64)
+    ;; Trim unallocated `--lib` TC pages past `old_floor` in old-gen & `nur_floor` in active nursery plus all of
+    ;; inactive `old-alt`, and drain idle cached large leaf slabs from `rt_slab_pool` on Linux/Android.
+    (routine "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (old_floor i64) (nur_floor i64)) -> (i64)
       (attrs noguard no-tc)
       (if (== tc 0) (ret 0))
       (let ((tot i64 0)
@@ -1408,10 +1408,10 @@
           (if (and (!= as 0) (u> ae as))
             (set! tot (+ tot (call "rt_pal_trim_region" tc 73792 as ae)))))
         (if (and (!= os 0) (u>= ob os) (u<= ob oe))
-          (let* ((ofl i64 (+ os keep_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob)))
+          (let* ((ofl i64 (+ os old_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob)))
             (if (u> oe olo) (set! tot (+ tot (call "rt_pal_trim_region" tc 73784 olo oe))))))
         (if (and (!= ns 0) (u>= hp ns) (u<= hp ne))
-          (let* ((nfl i64 (+ ns keep_floor)) (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp))
+          (let* ((nfl i64 (+ ns nur_floor)) (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp))
                  (nslot i64 (if (== adep 0) 73776 0)))
             (if (u> ne nlo) (set! tot (+ tot (call "rt_pal_trim_region" tc nslot nlo ne))))))
         (let ((_dr i64 (call "rt_w1s_slab_pool_op" 2 0 0))) (ret tot))))
@@ -1428,7 +1428,7 @@
             (if (== tc 0) (ret 0))
             (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)) (ret -1))
             (let* ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0))
-                   (advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576)))
+                   (advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576 1048576)))
               (impl
                 (apple
                   (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))

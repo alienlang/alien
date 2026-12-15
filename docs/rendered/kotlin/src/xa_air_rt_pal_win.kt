@@ -4253,7 +4253,12 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
         listOf(
             "routine",
             "rt_lib_trim_tc_unused",
-            listOf(listOf("tc", "i64"), listOf("hp", "i64"), listOf("keep_floor", "i64")),
+            listOf(
+                listOf("tc", "i64"),
+                listOf("hp", "i64"),
+                listOf("old_floor", "i64"),
+                listOf("nur_floor", "i64")
+            ),
             "->",
             listOf("i64"),
             listOf("attrs", "noguard", "no-tc"),
@@ -4290,7 +4295,7 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                     listOf(
                         "let*",
                         listOf(
-                            listOf("ofl", "i64", listOf("+", "os", "keep_floor")),
+                            listOf("ofl", "i64", listOf("+", "os", "old_floor")),
                             listOf(
                                 "olo",
                                 "i64",
@@ -4314,7 +4319,7 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                     listOf(
                         "let*",
                         listOf(
-                            listOf("nfl", "i64", listOf("+", "ns", "keep_floor")),
+                            listOf("nfl", "i64", listOf("+", "ns", "nur_floor")),
                             listOf(
                                 "nlo",
                                 "i64",
@@ -4387,7 +4392,11 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                             "let*",
                             listOf(
                                 listOf("hp", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70016L)), 0L)),
-                                listOf("advised", "i64", listOf("call", "rt_lib_trim_tc_unused", "tc", "hp", 1048576L))
+                                listOf(
+                                    "advised",
+                                    "i64",
+                                    listOf("call", "rt_lib_trim_tc_unused", "tc", "hp", 1048576L, 1048576L)
+                                )
                             ),
                             listOf(
                                 "impl",
