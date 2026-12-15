@@ -268984,7 +268984,7 @@ fI U2 ^ !fI0 xA8w
           (114 ;; 'r': exact 8B-aligned rt_* .data globals
            (if (or (fx< n 8) (not (fx= (at lbl 1) 116)) (not (fx= (at lbl 2) 95)))
              nil
-             (fx> (xa-kv-code lbl " rt_actor_lock:1 rt_actor_buckets:1 rt_arena_epoch_gen:1 rt_cli_argc:1 rt_cli_argv:1 rt_cli_envp:1 rt_conn_pend:1 rt_cpend_next:1 rt_const_frozen:1 rt_cli_call_args:1 rt_dead_thr_head:1 rt_dead_thr_lock:1 rt_ext_bytes_state:1 rt_ext_bytes_reg_ptr:1 rt_ext_bytes_default_reg:1 rt_ffi_state_root:1 rt_ffi_handle_next_gen:1 rt_hs_next:1 rt_hs_slots:1 rt_hash_seed:1 rt_has_sse42:1 rt_has_sha_ni:1 rt_has_avx2_fma:1 rt_jit_symtab:1 rt_listen_fd:1 rt_listen_port:1 rt_mmap_tab:1 rt_mon_fl_lock:1 rt_mon_freelist:1 rt_msg_slab_cnt:1 rt_msg_slab_head:1 rt_msg_slab_lock:1 rt_mut_bytes_gen:1 rt_main_stk_limit:1 rt_media_hw_flags:1 rt_multicore_active:1 rt_node_id:1 rt_nur_rsv_end:1 rt_nur_rsv_base:1 rt_next_local_id:1 rt_opt_sbworker:1 rt_perm_end:1 rt_perm_ptr:1 rt_proc_tab:1 rt_peer_lock:1 rt_perm_lock:1 rt_pool_lock:1 rt_proc_lock:1 rt_pool_inited:1 rt_pool_l0_gen:1 rt_pool_l0_job:1 rt_pool_l1_job:1 rt_peer_buckets:1 rt_pool_l0_done:1 rt_pool_l0_lock:1 rt_pool_l1_done:1 rt_pool_l1_lock:1 rt_pool_fut_head:1 rt_pool_fut_lock:1 rt_pool_fut_ring:1 rt_pool_fut_tail:1 rt_pool_nworkers:1 rt_pool_wake_seq:1 rt_pool_l0_scratch:1 rt_pool_l1_helpers:1 rt_proc_generation:1 rt_pool_l0_inline_job:1 rt_pool_l1_inline_job:1 rt_remote_pend:1 rt_rl_stdin_poison:1 rt_shm_tab:1 rt_sym_lock:1 rt_semi_size:1 rt_slab_pool:1 rt_str_empty:1 rt_sym_buckets:1 rt_shm_generation:1 rt_static_roots_end:1 rt_static_roots_start:1 rt_tcp_conn_cnt:1 rt_uring_tab:1 rt_ux_fd_lock:1 rt_unix_fd_tab:1 rt_user_cli_list:1 rt_ux_fd_generation:1 rt_val_t:1 rt_val_empty_str:1 rt_weak_swept:1 rt_xf_blk_cnt:1 rt_xf_blk_head:1 rt_xf_blk_lock:1 ") 0)))
+             (xa-set-has lbl " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_end rt_perm_ptr rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock ")))
           (else nil))))))
 
 ;; Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller).
@@ -303468,7 +303468,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 (def xa-be-a64-ast-sv-builtin-p (bn)
-  (fx> (xa-kv-code bn " +:1 -:1 *:1 /:1 mod:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fxand:1 fxor:1 fxxor:1 fxshl:1 fxshr:1 fx=:1 fx<:1 fx<=:1 fx>:1 fx>=:1 =:1 <:1 <=:1 >:1 >=:1 eq:1 equal:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 mapp:1 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 cons:1 list:1 vec:1 len:1 length:1 at:1 put:1 get:1 get-or:1 has:1 del:1 cat:1 sub:1 byte:1 char-code:1 char-code-at:1 substring:1 reverse:1 string-append:1 string-downcase:1 bytes-concat:1 bytes-skip-ws:1 bytes-scan-atom:1 bytes-find-byte:1 bytes-find-html-special:1 str-range-to-sym:1 str-range-to-str:1 slice:1 vec-ref:1 vec-len:1 map:1 make-map:1 map-get:1 map-put:1 map-get-or:1 map-has:1 map-del:1 map-keys:1 map-len:1 int:1 str:1 sym:1 format-sexp:1 string-to-symbol:1 symbol-to-string:1 string-to-number:1 number-to-string:1 error:1 string-ref:1 append:1 assoc:1 nth:1 elt:1 member:1 ") 0))
+  (xa-set-has bn " + - * / mod fx+ fx- fx* fx/ fxmod fxand fxor fxxor fxshl fxshr fx= fx< fx<= fx> fx>= = < <= > >= eq equal null not pairp symbolp stringp numberp f64p vecp mapp car cdr cadr cddr caar cdar cons list vec len length at put get get-or has del cat sub byte char-code char-code-at substring reverse string-append string-downcase bytes-concat bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-find-html-special str-range-to-sym str-range-to-str slice vec-ref vec-len map make-map map-get map-put map-get-or map-has map-del map-keys map-len int str sym format-sexp string-to-symbol symbol-to-string string-to-number number-to-string error string-ref append assoc nth elt member "))
 
 ;; Push tail expression of every `cond` clause onto the AST single-value scan stack.
 (def xa-be-a64-ast-sv-push-cond (cls env stk)
@@ -307768,11 +307768,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Format a user-facing diagnostic for an unsupported syscall on wasm32.
 (def xa-be-wasm-unsup-sys-msg (nm wasi)
-  (if (or (equal nm "openat") (equal nm "open") (equal nm "statx") (equal nm "newfstatat")
-          (equal nm "fstat") (equal nm "stat") (equal nm "lstat") (equal nm "unlinkat")
-          (equal nm "unlink") (equal nm "mkdirat") (equal nm "mkdir") (equal nm "renameat")
-          (equal nm "rename") (equal nm "getdents64") (equal nm "readlinkat") (equal nm "getcwd")
-          (equal nm "ftruncate") (equal nm "fallocate") (equal nm "lseek"))
+  (if (xa-set-has nm " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek ")
     (cat "unsupported on " (if wasi "wasm32-wasi" "wasm32") ": filesystem access ("
          (cond ((equal nm "openat") "open") ((equal nm "statx") "stat") (t nm)) ")")
     (cat "unsupported on wasm32: syscall " nm)))
@@ -318654,19 +318650,7 @@ fI U2 ^ !fI0 xA8w
 ;; True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
 ;; zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
 (def- xa-be-wasm-fast-builtin-p (s)
-  (or (equal s "rt_wasm_memory_size") (equal s "rt_wasm_memory_grow") (equal s "rt_wasm_host_write")
-      (equal s "rt_wasm_host_read") (equal s "rt_wasm_host_exit") (equal s "rt_wasm_clock_ns")
-      (equal s "rt_wasm_wall_ns") (equal s "rt_wasm_stack_trap") (equal s "rt_wasm_oob_trap")
-      (equal s "rt_wasm_sync_memlim") (equal s "rt_wasm_host_return") (equal s "rt_wasm_reset_state")
-      (equal s "rt_wasm_leaf_cold") (equal s "rt_wasm_msg_i64ovf")
-      (equal s "rt_wasm_restore_state") (equal s "rt_wasm_image_end") (equal s "rt_wasm_mmap_base")
-      (equal s "rt_wasm_mm_brk") (equal s "rt_wasm_mm_free") (equal s "rt_wasm_ffi_base")
-      (equal s "rt_wasm_ffi_extent") (equal s "rt_wasm_ffi_free_head") (equal s "rt_wasm_ffi_limit")
-      (equal s "rt_wasm_msg_oob") (equal s "rt_wasm_msg_stk") (equal s "rt_wasm_sp_nl")
-      (equal s "rt_wasm_tail_argv") (equal s "rt_wasm_scratch_cells") (equal s "rt_wasm_static_str_t")
-      (equal s "rt_wasm_static_sym_t") (equal s "rt_semi_size") (equal s "rt_hash_seed")
-      (equal s "rt_val_empty_str") (equal s "rt_str_empty") (equal s "rt_val_t")
-      (equal s "rt_main_stk_limit")))
+  (xa-set-has s " rt_wasm_memory_size rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "))
 
 ;; True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 (def- xa-be-wasm-all-fast-ok-p (ks own-alias)
@@ -327565,6 +327549,25 @@ fI U2 ^ !fI0 xA8w
   (let ((p0 (xa-kv-pos k tbl)))
     (if (fx< p0 0) -1 (xa-kv-uint-loop tbl p0 0))))
 
+;; Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+(def- xa-set-find (k tbl (kl i64) (tl i64) (p i64))
+  (let ((i (string-find tbl k p)))
+    (cond
+      ((fx< i 0) nil)
+      ((and (fx> i 0) (fx= (char-code-at tbl (fx- i 1)) 32)
+            (fx< (fx+ i kl) tl) (fx= (char-code-at tbl (fx+ i kl)) 32))
+       t)
+      (t (xa-set-find k tbl kl tl (fx+ i 1))))))
+
+;; Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+(def xa-set-has (k tbl)
+  (if (not (stringp k))
+    nil
+    (let ((kl (len k)))
+      (if (or (fx= kl 0) (fx>= (string-find k " " 0) 0))
+        nil
+        (xa-set-find k tbl kl (len tbl) 1)))))
+
 ;; Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 (def- xa-bi-tbl (name tbl)
   (if (or (not (stringp name)) (fx= (len name) 0) (fx>= (string-find name " " 0) 0) (fx>= (string-find name ":" 0) 0))
@@ -334403,7 +334406,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Rejects special forms and macro/definition heads as `->>` pipeline steps (preserving One Reader parity).
 (def xa-mac-thread-bad-head-p (hn)
-  (fx> (xa-kv-code hn " quote:1 __xa_vec_lit:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 struct:1 defstruct:1 data:1 module:1 import:1 export:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 quasiquote:1 unquote:1 unquote-splicing:1 defmacro:1 if-some:1 when-some:1 if-match:1 when-match:1 pack-dyn:1 newtype:1 ") 0))
+  (xa-set-has hn " quote __xa_vec_lit if cond case match recv-match let let* par-let mv-let bind lambda progn and or def defun def- defun-local struct defstruct data module import export setq defvar while with-arena catch-return return-val values future map ->> quasiquote unquote unquote-splicing defmacro if-some when-some if-match when-match pack-dyn newtype "))
 
 ;; Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.
 (def xa-chk-shape-thread-steps (steps)
@@ -414240,10 +414243,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Builtins that store an argument inside the container they build or update.
 (def xa-bor-store-ctor-p (fname)
-  (and (stringp fname)
-    (xa-str-in fname "cons" "list" "list*" "vec" "map" "make-map" "pvec" "pvec-conj" "pvec-set" "append" "put"
-      "map-put" "vec-set" "vec-set!" "vec-push" "vec-make" "__xa_par_vec" "make-vec" "hash-set" "send" "spawn"
-      "atom" "reset!" "box" "set-box!")))
+  (xa-set-has fname " cons list list* vec map make-map pvec pvec-conj pvec-set append put map-put vec-set vec-set! vec-push vec-make __xa_par_vec make-vec hash-set send spawn atom reset! box set-box! "))
 
 ;; Decides a `ubor` value reaching a call argument of `fname` at 1-based index `i` with uniqueness slot `pt`:
 ;; a borrow slot re-lends (accepted, `t`); a result-position form (`return-val`, `values`, `catch-return`)
@@ -432405,11 +432405,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Test whether a compiler runtime flag consumes the following argv element as its value.
 (def xa-cli-val-flag-p (a)
-  (xa-str-in a
-    "--call" "--args" "--arg" "--int-arg" "--file-arg" "--file-arg2"
-    "--aln-file-arg" "--aln-manifest" "--out" "--out-elf" "--out-elf-hex" "--out-elf-raw"
-    "--jit-aln" "--gc-size" "--gc-thresh" "-s" "--bench"
-    "--repl-init" "--repl-step" "--repl-reply" "--turn-sep" "--script-file"))
+  (xa-set-has a " --call --args --arg --int-arg --file-arg --file-arg2 --aln-file-arg --aln-manifest --out --out-elf --out-elf-hex --out-elf-raw --jit-aln --gc-size --gc-thresh -s --bench --repl-init --repl-step --repl-reply --turn-sep --script-file "))
 
 ;; Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
 (def xa-cli-no-typecheck-loop (argv)
@@ -434191,7 +434187,7 @@ fI U2 ^ !fI0 xA8w
 (def- xa-air-m4b-safe-tail-bi-p ((nm str) rt-m) -> bool
   (let ((bi (xa-air-l-rt-builtin nm)))
     (or (and (pairp bi) (let ((rtn (nth 2 bi))) (or (xa-be-x64-peep-rt-sv-p rtn) (has rt-m rtn))))
-        (fx> (xa-kv-code nm " cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 ") 0))))
+        (xa-set-has nm " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "))))
 
 ;; Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 (def- xa-air-m4b-bvar-name (b)
@@ -441222,7 +441218,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 (def xa-umac-reserved-p (hn)
-  (or (fx> (xa-kv-code hn " nil:1 t:1 quote:1 quasiquote:1 dyn:1 pack-dyn:1 unquote:1 unquote-splicing:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 defmacro:1 struct:1 defstruct:1 data:1 type:1 trait:1 impl:1 module:1 import:1 export:1 law:1 bidi-law:1 verify-theorem:1 requires:1 ensures:1 decreases:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 if-some:1 when-some:1 if-match:1 when-match:1 newtype:1 ") 0)
+  (or (xa-set-has hn " nil t quote quasiquote dyn pack-dyn unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda progn and or def defun def- defun-local defmacro struct defstruct data type trait impl module import export law bidi-law verify-theorem requires ensures decreases setq defvar while with-arena catch-return return-val values future map ->> if-some when-some if-match when-match newtype ")
       (and (stringp hn)
            (or (string-eq-at hn 0 "__xa_")
                (string-eq-at hn 0 "__xam_")
@@ -464379,8 +464375,7 @@ fI U2 ^ !fI0 xA8w
 ;; Pure two-argument word builtins (the existing `bytes-u32-at` included) that never allocate and always return a
 ;; fixnum (static type `i64`).
 (def xa-word-pure2-p (hn)
-  (xa-str-in hn "bytes-u16-at" "bytes-u32-at" "bytes-u56-at" "bytes-u16be-at" "bytes-u32be-at" "fxmulhi"
-             "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"))
+  (xa-set-has hn " bytes-u16-at bytes-u32-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at "))
 
 ;; The float string loads: little-endian f64, little-endian f32 widened to f64 and big-endian f64.
 (def xa-word-f64load-p (hn)
@@ -464396,10 +464391,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
 (def xa-word-aead4-p (hn)
-  (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open" "bytes-aes256-gcm-seal" "bytes-aes256-gcm-open"
-                "bytes-aes128-gcm-seal-iv" "bytes-aes128-gcm-open-iv" "bytes-aes256-gcm-seal-iv" "bytes-aes256-gcm-open-iv"
-                "bytes-chacha20-poly1305-seal" "bytes-chacha20-poly1305-open"
-                "bytes-aes256-gcm-siv-seal" "bytes-aes256-gcm-siv-open"))
+  (xa-set-has hn " bytes-aes128-gcm-seal bytes-aes128-gcm-open bytes-aes256-gcm-seal bytes-aes256-gcm-open bytes-aes128-gcm-seal-iv bytes-aes128-gcm-open-iv bytes-aes256-gcm-seal-iv bytes-aes256-gcm-open-iv bytes-chacha20-poly1305-seal bytes-chacha20-poly1305-open bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open "))
 
 ;; The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
 ;; `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
@@ -480189,9 +480181,7 @@ fI U2 ^ !fI0 xA8w
 ;; already resolved there; a refinement keeps the base type at its head).
 (def xa-dwl-f64-type-p (ty)
   (cond
-    ((stringp ty)
-     (or (equal ty "f64") (equal ty "f32") (equal ty "f64x2") (equal ty "f32x4")
-         (equal ty "i64x2") (equal ty "i32x4") (equal ty "i16x8") (equal ty "i8x16")))
+    ((stringp ty) (xa-set-has ty " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 "))
     ((symbolp ty) (xa-dwl-f64-type-p (symbol-to-string ty)))
     ((pairp ty) (xa-dwl-f64-type-p (car ty)))
     (t nil)))

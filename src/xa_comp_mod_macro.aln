@@ -165,7 +165,7 @@
 
 ;; Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 (def xa-umac-reserved-p (hn)
-  (or (fx> (xa-kv-code hn " nil:1 t:1 quote:1 quasiquote:1 dyn:1 pack-dyn:1 unquote:1 unquote-splicing:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 defmacro:1 struct:1 defstruct:1 data:1 type:1 trait:1 impl:1 module:1 import:1 export:1 law:1 bidi-law:1 verify-theorem:1 requires:1 ensures:1 decreases:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 if-some:1 when-some:1 if-match:1 when-match:1 newtype:1 ") 0)
+  (or (xa-set-has hn " nil t quote quasiquote dyn pack-dyn unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda progn and or def defun def- defun-local defmacro struct defstruct data type trait impl module import export law bidi-law verify-theorem requires ensures decreases setq defvar while with-arena catch-return return-val values future map ->> if-some when-some if-match when-match newtype ")
       (and (stringp hn)
            (or (string-eq-at hn 0 "__xa_")
                (string-eq-at hn 0 "__xam_")
