@@ -466,26 +466,21 @@ def xa_air_blk_insts(b):
     if vecp(b):
         return b[4]
     else:
-        return nth(3, (tail(b) if pairp(b) else None))
+        return nth(4, b)
 
 # Extracts the terminating air-term record that ends a basic block.
 def xa_air_blk_term(b):
     if vecp(b):
         return b[5]
     else:
-        t1 = (tail(b) if pairp(b) else None)
-        t2 = (tail(t1) if pairp(t1) else None)
-        return nth(3, t2)
+        return nth(5, b)
 
 # Extracts the block-level attribute list from an air-blk record.
 def xa_air_blk_attrs(b):
     if vecp(b):
         return b[6]
     else:
-        t1 = (tail(b) if pairp(b) else None)
-        t2 = (tail(t1) if pairp(t1) else None)
-        t3 = (tail(t2) if pairp(t2) else None)
-        return nth(3, t3)
+        return nth(6, b)
 
 # Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
 def xa_air_mk_inst(dsts, op, args, facts, src, attrs):
@@ -517,26 +512,21 @@ def xa_air_inst_facts(ins):
     if vecp(ins):
         return ins[4]
     else:
-        return nth(3, (tail(ins) if pairp(ins) else None))
+        return nth(4, ins)
 
 # Extracts the optional source-location span tag from an air-inst record.
 def xa_air_inst_src(ins):
     if vecp(ins):
         return ins[5]
     else:
-        t1 = (tail(ins) if pairp(ins) else None)
-        t2 = (tail(t1) if pairp(t1) else None)
-        return nth(3, t2)
+        return nth(5, ins)
 
 # Extracts the trailing (key value) attribute alist from an air-inst record.
 def xa_air_inst_attrs(ins):
     if vecp(ins):
         return ins[6]
     else:
-        t1 = (tail(ins) if pairp(ins) else None)
-        t2 = (tail(t1) if pairp(t1) else None)
-        t3 = (tail(t2) if pairp(t2) else None)
-        return nth(3, t3)
+        return nth(6, ins)
 
 # Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).
 def xa_air_mk_term(op, args, src, attrs):

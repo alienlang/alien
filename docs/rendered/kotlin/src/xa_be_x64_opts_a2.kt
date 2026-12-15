@@ -4152,150 +4152,206 @@ private fun xaBeX64LvMarkBadLoop(cur: Any?, hi: Any?, badM: Any?): Any? {
 // Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
 // unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
 // without poisoning GPR emergency-scratch elimination on that slot.
-private fun xaBeX64LvLsScan(xs: Any?, gcLo: Any?, safeMin: Any?, defdM: Any?, readM: Any?, badM: Any?): Any? {
+// !unique: defdM: !map, readM: !map
+private fun xaBeX64LvLsScan(xs: Any?, gcLo: Any?, safeMin: Any?, defdM: Map<Any?, Any?>, readM: Map<Any?, Any?>, badM: Any?): Any? {
     if (xs == null) {
         return xaBeX64LvLsFilter(mapKeys(readM), badM, emptyMap())
     } else {
         val ins = xs.first
         val op = ins.first
         val r1 = xs.second
-        when {
-            (op == 0L ||
-                op == 5L ||
-                op == 6L ||
-                op == 7L ||
-                op == 8L ||
-                op == 9L ||
-                op == 21L ||
-                op == 59L ||
-                op == 60L) -> {
+        when (op) {
+            0L, 5L, 6L, 7L, 8L, 9L, 21L, 59L, 60L -> {
                 return xaBeX64LvLsScan(r1, gcLo, safeMin, emptyMap(), readM, badM)
             }
-            (op == 3L && nth(1L, ins) == 5L) -> {
-                val off = nth(2L, ins)
-                when {
-                    (off <= -1L && off >= -15L) -> {
-                        return null
-                    }
-                    (off < gcLo && off >= safeMin && (off and 7L) == 0L && !badM.containsKey(off)) -> {
-                        return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM + (off to "gpr")), readM, badM)
-                    }
-                    else -> {
-                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
-                    }
-                }
+            18L, 19L, 20L, 51L, 52L, 54L, 55L, 75L, 186L, 191L, 243L, 244L, 267L -> {
+                return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
             }
-            (op == 2L && nth(2L, ins) == 5L) -> {
-                val off = nth(3L, ins)
-                if (off < gcLo &&
-                    off >= safeMin &&
-                    (off and 7L) == 0L &&
-                    defdM[off] == "gpr" &&
-                    !badM.containsKey(off)) {
-                    return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM - off), (readM + (off to true)), badM)
-                } else {
-                    return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM - off), readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
-                }
-            }
-            (op == 96L && nth(1L, ins) == 5L) -> {
-                val off = nth(2L, ins)
-                when {
-                    (off <= -1L && off >= -15L) -> {
-                        return null
-                    }
-                    (off < gcLo && off >= safeMin && (off and 7L) == 0L && !badM.containsKey(off)) -> {
-                        return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM + (off to "xmm")), readM, badM)
-                    }
-                    else -> {
-                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
-                    }
-                }
-            }
-            (op == 95L && nth(2L, ins) == 5L) -> {
-                val off = nth(3L, ins)
-                if (off < gcLo &&
-                    off >= safeMin &&
-                    (off and 7L) == 0L &&
-                    defdM[off] == "xmm" &&
-                    !badM.containsKey(off)) {
-                    return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM - off), readM, badM)
-                } else {
-                    return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM - off), readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
-                }
-            }
-            (op == 14L && nth(2L, ins) == 5L) -> {
-                val off = nth(3L, ins)
-                if (off >= gcLo || off < safeMin) {
+            1L -> {
+                val d = nth(1L, ins)
+                val s = nth(2L, ins)
+                if ((!(d == 5L) && !(s == 5L)) || (d == 5L && s == 4L) || (d == 4L && s == 5L)) {
                     return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
                 } else {
                     return null
                 }
             }
-            (op == 148L && (nth(2L, ins) == 5L || nth(3L, ins) == 5L)) -> {
-                return null
-            }
-            (ins == listOf(18L, 5L) ||
-                ins == listOf(19L, 5L) ||
-                ins == listOf(1L, 5L, 4L) ||
-                ins == listOf(1L, 4L, 5L)) -> {
-                return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
-            }
-            ((op == 38L || op == 135L || op == 143L || op == 245L || op == 261L) && nth(2L, ins) == 5L) -> {
-                return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3L, ins), 8L, badM))
-            }
-            ((op == 39L || op == 136L || op == 142L || op == 144L) && nth(1L, ins) == 5L) -> {
-                val off = nth(2L, ins)
-                if (off <= -1L && off >= -15L) {
+            4L, 10L, 11L, 12L, 13L, 15L, 16L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 70L, 80L, 84L, 93L, 132L, 137L, 138L, 141L, 183L, 207L, 266L, 271L, 272L -> {
+                if (nth(1L, ins) == 5L) {
                     return null
                 } else {
-                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
                 }
             }
-            ((op == 81L ||
-                    op == 97L ||
-                    op == 106L ||
-                    op == 111L ||
-                    op == 114L ||
-                    op == 121L ||
-                    op == 126L ||
-                    op == 127L ||
-                    op == 134L ||
-                    op == 171L) &&
-                nth(2L, ins) == 5L) -> {
-                return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3L, ins), 32L, badM))
-            }
-            ((op == 98L || op == 107L || op == 115L || op == 122L || op == 128L || op == 151L) &&
-                nth(1L, ins) == 5L) -> {
-                val off = nth(2L, ins)
-                if (off <= -1L && off >= -39L) {
+            17L, 71L, 79L, 92L -> {
+                if (nth(2L, ins) == 5L) {
                     return null
                 } else {
-                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 32L, badM))
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
                 }
             }
-            ((op == 40L ||
-                    op == 42L ||
-                    op == 44L ||
-                    op == 120L ||
-                    op == 187L ||
-                    op == 246L ||
-                    op == 247L ||
-                    op == 196L ||
-                    op == 197L ||
-                    op == 210L) &&
-                (nth(2L, ins) == 5L || nth(3L, ins) == 5L)) -> {
-                return null
+            22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 77L, 78L, 139L, 163L, 189L, 263L -> {
+                if (nth(1L, ins) == 5L || nth(2L, ins) == 5L) {
+                    return null
+                } else {
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                }
             }
-            ((op == 41L || op == 43L || op == 45L || op == 188L || op == 190L || op == 211L || op == 248L) &&
-                (nth(1L, ins) == 5L || nth(2L, ins) == 5L)) -> {
-                return null
+            3L, 96L -> {
+                when {
+                    nth(1L, ins) == 5L -> {
+                        val off = nth(2L, ins)
+                        when {
+                            (off <= -1L && off >= -15L) -> {
+                                return null
+                            }
+                            (off < gcLo && off >= safeMin && (off and 7L) == 0L && !badM.containsKey(off)) -> {
+                                return xaBeX64LvLsScan(
+                                    r1,
+                                    gcLo,
+                                    safeMin,
+                                    (defdM + (off to if (op == 3L) "gpr" else "xmm")),
+                                    readM,
+                                    badM
+                                )
+                            }
+                            else -> {
+                                return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
+                            }
+                        }
+                    }
+                    (op == 3L && nth(3L, ins) == 5L) -> {
+                        return null
+                    }
+                    else -> {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                    }
+                }
             }
-            (!((xaBeX64LvStep(ins, 0L, null, null, null, 0L) and 32L) == 0L) ||
-                (xaBeX64LvStep(ins, 131071L, null, null, null, 65535L) and 32L) == 0L) -> {
-                return null
+            2L, 95L -> {
+                when {
+                    nth(2L, ins) == 5L -> {
+                        val off = nth(3L, ins)
+                        val want = if (op == 2L) "gpr" else "xmm"
+                        if (off < gcLo &&
+                            off >= safeMin &&
+                            (off and 7L) == 0L &&
+                            defdM[off] == want &&
+                            !badM.containsKey(off)) {
+                            return xaBeX64LvLsScan(
+                                r1,
+                                gcLo,
+                                safeMin,
+                                (defdM - off),
+                                if (op == 2L) (readM + (off to true)) else readM,
+                                badM
+                            )
+                        } else {
+                            return xaBeX64LvLsScan(r1, gcLo, safeMin, (defdM - off), readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
+                        }
+                    }
+                    (op == 2L && nth(1L, ins) == 5L) -> {
+                        return null
+                    }
+                    else -> {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                    }
+                }
+            }
+            14L -> {
+                when {
+                    nth(2L, ins) == 5L -> {
+                        val off = nth(3L, ins)
+                        if (off >= gcLo || off < safeMin) {
+                            return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                        } else {
+                            return null
+                        }
+                    }
+                    nth(1L, ins) == 5L -> {
+                        return null
+                    }
+                    else -> {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                    }
+                }
+            }
+            38L, 135L, 143L, 245L, 261L -> {
+                when {
+                    nth(2L, ins) == 5L -> {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3L, ins), 8L, badM))
+                    }
+                    nth(1L, ins) == 5L -> {
+                        return null
+                    }
+                    else -> {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                    }
+                }
+            }
+            39L, 136L, 142L, 144L -> {
+                when {
+                    nth(1L, ins) == 5L -> {
+                        val off = nth(2L, ins)
+                        if (off <= -1L && off >= -15L) {
+                            return null
+                        } else {
+                            return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8L, badM))
+                        }
+                    }
+                    (!(op == 142L) && nth(3L, ins) == 5L) -> {
+                        return null
+                    }
+                    else -> {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                    }
+                }
+            }
+            81L, 97L, 106L, 111L, 114L, 121L, 126L, 127L, 134L, 171L -> {
+                return xaBeX64LvLsScan(
+                    r1,
+                    gcLo,
+                    safeMin,
+                    defdM,
+                    readM,
+                    if (nth(2L, ins) == 5L) xaBeX64LvMarkBadSpan(nth(3L, ins), 32L, badM) else badM
+                )
+            }
+            98L, 107L, 115L, 122L, 128L, 151L -> {
+                if (nth(1L, ins) == 5L) {
+                    val off = nth(2L, ins)
+                    if (off <= -1L && off >= -39L) {
+                        return null
+                    } else {
+                        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 32L, badM))
+                    }
+                } else {
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                }
+            }
+            40L, 42L, 44L, 120L, 148L, 187L, 196L, 197L, 210L, 246L, 247L -> {
+                if (nth(2L, ins) == 5L ||
+                    nth(3L, ins) == 5L ||
+                    (!(op == 196L || op == 197L || op == 210L) && nth(1L, ins) == 5L)) {
+                    return null
+                } else {
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                }
+            }
+            41L, 43L, 45L, 188L, 190L, 211L, 248L -> {
+                if (nth(1L, ins) == 5L || nth(2L, ins) == 5L || (!(op == 211L) && nth(3L, ins) == 5L)) {
+                    return null
+                } else {
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                }
             }
             else -> {
-                return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                if (!((xaBeX64LvStep(ins, 0L, null, null, null, 0L) and 32L) == 0L) ||
+                    (xaBeX64LvStep(ins, 131071L, null, null, null, 65535L) and 32L) == 0L) {
+                    return null
+                } else {
+                    return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+                }
             }
         }
     }

@@ -524,7 +524,7 @@ pub fn xa_air_blk_insts(b: Val) -> Val {
     if vecp(b) {
         b[4]
     } else {
-        nth(3, (if pairp(b) { tail(b) } else { None }))
+        nth(4, b)
     }
 }
 
@@ -533,9 +533,7 @@ pub fn xa_air_blk_term(b: Val) -> Val {
     if vecp(b) {
         b[5]
     } else {
-        let t1 = (if pairp(b) { tail(b) } else { None });
-        let t2 = (if pairp(t1) { tail(t1) } else { None });
-        nth(3, t2)
+        nth(5, b)
     }
 }
 
@@ -544,10 +542,7 @@ pub fn xa_air_blk_attrs(b: Val) -> Val {
     if vecp(b) {
         b[6]
     } else {
-        let t1 = (if pairp(b) { tail(b) } else { None });
-        let t2 = (if pairp(t1) { tail(t1) } else { None });
-        let t3 = (if pairp(t2) { tail(t2) } else { None });
-        nth(3, t3)
+        nth(6, b)
     }
 }
 
@@ -588,7 +583,7 @@ pub fn xa_air_inst_facts(ins: Val) -> Val {
     if vecp(ins) {
         ins[4]
     } else {
-        nth(3, (if pairp(ins) { tail(ins) } else { None }))
+        nth(4, ins)
     }
 }
 
@@ -597,9 +592,7 @@ pub fn xa_air_inst_src(ins: Val) -> Val {
     if vecp(ins) {
         ins[5]
     } else {
-        let t1 = (if pairp(ins) { tail(ins) } else { None });
-        let t2 = (if pairp(t1) { tail(t1) } else { None });
-        nth(3, t2)
+        nth(5, ins)
     }
 }
 
@@ -608,10 +601,7 @@ pub fn xa_air_inst_attrs(ins: Val) -> Val {
     if vecp(ins) {
         ins[6]
     } else {
-        let t1 = (if pairp(ins) { tail(ins) } else { None });
-        let t2 = (if pairp(t1) { tail(t1) } else { None });
-        let t3 = (if pairp(t2) { tail(t2) } else { None });
-        nth(3, t3)
+        nth(6, ins)
     }
 }
 
