@@ -2381,7 +2381,10 @@ def xav_fp_hw_avx2_stub_p(nm: str) -> bool:
                                                                     al_equal(nm, "rt_p384_lookup_hw") or
                                                                     (
                                                                         al_equal(nm, "rt_mont_gather_hw") or
-                                                                        (al_equal(nm, "rt_adler32_hw") or al_equal(nm, "rt_crc32_ieee_hw"))
+                                                                        (
+                                                                            al_equal(nm, "rt_adler32_hw") or
+                                                                            (al_equal(nm, "rt_crc32_ieee_hw") or al_equal(nm, "rt_crc32c_hw"))
+                                                                        )
                                                                     )
                                                                 )
                                                             )

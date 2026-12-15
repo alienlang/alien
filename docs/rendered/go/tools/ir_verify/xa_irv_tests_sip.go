@@ -647,6 +647,41 @@ func xavPolPosVscrExtCases() []any {
 				},
 			),
 		},
+		[]any{
+			"str-eq-pos-arity2-rdx-clob",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_streq_p1",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_streq_p1"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_streq_p1h"},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_b_str_eq"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_streq_p1h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_streq_p1h"}, []any{70, 2, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+		},
 	}
 }
 
@@ -1104,6 +1139,63 @@ func xavPolNegVscrExtCases() []any {
 			),
 			"R1 violation: raw/uninit value live in GC-root slot",
 		},
+		[]any{
+			"str-eq-neg-rsi-clob",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_streq_n1",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_streq_n1"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_streq_n1h"},
+							[]any{4, 7, 7},
+							[]any{9, "rt_b_str_eq"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_streq_n1h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_streq_n1h"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"call-clobbered register passed in rsi to rt_b_str_eq",
+		},
+		[]any{
+			"str-eq-neg-rdi-raw",
+			true,
+			xavPolDump(
+				"xfn_streq_n2",
+				0,
+				[]any{
+					[]any{0, "xfn_streq_n2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 2},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_str_eq"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw/unboxed value passed in rdi to rt_b_str_eq",
+		},
 	}
 }
 
@@ -1163,8 +1255,10 @@ func xavRunVscrUnitTests() any {
 		(xavAmirRtArity("rt_fma_soft_v4f32") == 1) &&
 		(xavAmirRtArity("rt_f16_narrow_v") == 1) &&
 		(xavAmirRtArity("rt_f16_widen_v") == 2) &&
+		(xavAmirRtArity("rt_b_str_eq") == 2) &&
 		(xavAmirRtUseMask("rt_fma_soft_v2f64") == 128) &&
-		(xavAmirRtUseMask("rt_f16_widen_v") == 192))) {
+		(xavAmirRtUseMask("rt_f16_widen_v") == 192) &&
+		(xavAmirRtUseMask("rt_b_str_eq") == 192))) {
 		return alValues(nil, "vscr unit failed: vector scratch helper arity/use-mask mismatch")
 	} else if (!(alTruthy(xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame")))) {
 		return alValues(nil, alCat("vscr unit failed: unframed end overlap check missed: ", unfErr))

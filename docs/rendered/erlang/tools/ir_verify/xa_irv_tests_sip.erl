@@ -466,6 +466,35 @@ xav_pol_pos_vscr_ext_cases() ->
                     [21]
                 ]
             )
+        ],
+        [
+            "str-eq-pos-arity2-rdx-clob",
+            true,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_streq_p1",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_streq_p1"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [9, "xfn_streq_p1h"],
+                            [4, 7, 7],
+                            [4, 6, 7],
+                            [9, "rt_b_str_eq"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    ["xfn_streq_p1h", 0, 80, true, [[0, "xfn_streq_p1h"], [70, 2, 0], [4, 0, 7], [21]]]
+                ]
+            )
         ]
     ].
 
@@ -917,6 +946,57 @@ xav_pol_neg_vscr_ext_cases() ->
                 ]
             ),
             "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "str-eq-neg-rsi-clob",
+            true,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_streq_n1",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_streq_n1"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [9, "xfn_streq_n1h"],
+                            [4, 7, 7],
+                            [9, "rt_b_str_eq"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    ["xfn_streq_n1h", 0, 80, true, [[0, "xfn_streq_n1h"], [70, 6, 0], [4, 0, 7], [21]]]
+                ]
+            ),
+            "call-clobbered register passed in rsi to rt_b_str_eq"
+        ],
+        [
+            "str-eq-neg-rdi-raw",
+            true,
+            xav_pol_dump(
+                "xfn_streq_n2",
+                0,
+                [
+                    [0, "xfn_streq_n2"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [4, 7, 2],
+                    [4, 6, 7],
+                    [9, "rt_b_str_eq"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "raw/unboxed value passed in rdi to rt_b_str_eq"
         ]
     ].
 
@@ -937,8 +1017,10 @@ xav_run_vscr_unit_tests() ->
             (xav_amir_rt_arity("rt_fma_soft_v4f32") =:= 1) andalso
             (xav_amir_rt_arity("rt_f16_narrow_v") =:= 1) andalso
             (xav_amir_rt_arity("rt_f16_widen_v") =:= 2) andalso
+            (xav_amir_rt_arity("rt_b_str_eq") =:= 2) andalso
             (xav_amir_rt_use_mask("rt_fma_soft_v2f64") =:= 128) andalso
-            (xav_amir_rt_use_mask("rt_f16_widen_v") =:= 192))) of
+            (xav_amir_rt_use_mask("rt_f16_widen_v") =:= 192) andalso
+            (xav_amir_rt_use_mask("rt_b_str_eq") =:= 192))) of
             true -> {values, nil, "vscr unit failed: vector scratch helper arity/use-mask mismatch"};
             false -> case (not al_truthy(xav_str_contains_p(UnfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame"))) of
                 true -> {values, nil, ("vscr unit failed: unframed end overlap check missed: " ++ UnfErr)};
