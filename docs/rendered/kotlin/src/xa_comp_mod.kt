@@ -2647,7 +2647,8 @@ private fun xaAirM4bSexpMvEscP(stk: Any?, m0: Any?): Boolean {
                     }
                     hd == "lambda" -> {
                         val lb = if (pairp(tl)) tl.second else null
-                        if (xaAirM4bSexpHasMvProdP(xaAirM4bPushAll(lb, null))) {
+                        val lbstk = xaAirM4bPushAll(lb, null)
+                        if (xaAirM4bSexpHasMvProdP(lbstk) || xaAirM4bSexpCallsMvmP(lbstk, m0)) {
                             return true
                         } else {
                             return xaAirM4bSexpMvEscP(xaAirM4bPushAll(lb, rem), m0)
@@ -2882,7 +2883,7 @@ private fun xaAirM4bSafeTailBiP(nm: String, rtM: Any?): Boolean {
         nm == "f32-vec-ref")
 }
 
-// Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`.
+// Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 private fun xaAirM4bBvarName(b: Any?): Any? {
     when {
         stringp(b) -> {
@@ -2891,11 +2892,8 @@ private fun xaAirM4bBvarName(b: Any?): Any? {
         symbolp(b) -> {
             return b.toString()
         }
-        (pairp(b) && stringp(b.first)) -> {
-            return b.first
-        }
-        (pairp(b) && symbolp(b.first)) -> {
-            return b.first.toString()
+        pairp(b) -> {
+            return xaAirM4bBvarName(b.first)
         }
         else -> {
             return null

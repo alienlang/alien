@@ -1018,7 +1018,7 @@ xa_air_ipa_svnm_insts_mv_p(Insts, I, N) ->
             end
     end.
 
-%% True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+%% True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 % local
 % -spec xa_air_ipa_svnm_blks_mv_p(any(), integer(), integer()) -> boolean().
 xa_air_ipa_svnm_blks_mv_p(Blks, B, Nb) ->
@@ -1031,7 +1031,8 @@ xa_air_ipa_svnm_blks_mv_p(Blks, B, Nb) ->
                 true -> "";
                 false -> al_str(xa_air_term_op(Tm))
             end,
-            case ((Top =:= "ret") andalso (xa_list_len(xa_air_term_args(Tm)) > 1)) of
+            case (((Top =:= "ret") orelse (Top =:= "h.catch-ret")) andalso
+                (xa_list_len(xa_air_term_args(Tm)) > 1)) of
                 true -> true;
                 false ->
                     Ins = xa_air_blk_insts(Blk),
