@@ -2695,6 +2695,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(al_sym("tailcall"), "rt_w1x_i64_sum_avx", al_sym("p"), al_sym("n"))
           )
+        ),
+        sexp(
+          al_sym("aarch64"),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym(">="), al_sym("n"), int64_t{8}),
+            sexp(al_sym("tailcall"), "rt_w1x_i64_sum_avx", al_sym("p"), al_sym("n"))
+          )
         )
       ),
       sexp(
@@ -4325,6 +4333,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(sexp(al_sym("v"), al_sym("val"))),
     al_sym("->"),
     sexp(al_sym("val")),
+    sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
       al_sym("let"),
       sexp(
@@ -4661,6 +4670,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("let"),
         sexp(
@@ -6625,17 +6635,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(sexp(al_sym("v"), al_sym("val"))),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("w"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("v")))),
         sexp(
           al_sym("if"),
           sexp(al_sym("!="), sexp(al_sym("and"), al_sym("w"), int64_t{7}), int64_t{5}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_err_not_f32v", al_sym("w")),
-            sexp(al_sym("ret"), sexp(nullptr))
-          )
+          sexp(al_sym("tailcall"), "rt_w1d_err_not_f32v_val", al_sym("w"))
         ),
         sexp(
           al_sym("let"),
@@ -6651,11 +6658,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               int64_t{88}
             ),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_err_not_f32v", al_sym("w")),
-              sexp(al_sym("ret"), sexp(nullptr))
-            )
+            sexp(al_sym("tailcall"), "rt_w1d_err_not_f32v_val", al_sym("w"))
           ),
           sexp(
             al_sym("let"),
@@ -7186,6 +7189,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("let"),
         sexp(
@@ -7212,11 +7216,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               int64_t{88}
             )
           ),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_err_not_f32v", al_sym("wa")),
-            sexp(al_sym("ret"), sexp(nullptr))
-          )
+          sexp(al_sym("tailcall"), "rt_w1d_err_not_f32v_val", al_sym("wa"))
         ),
         sexp(
           al_sym("if"),
@@ -7238,11 +7238,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               int64_t{88}
             )
           ),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_err_not_f32v", al_sym("wb")),
-            sexp(al_sym("ret"), sexp(nullptr))
-          )
+          sexp(al_sym("tailcall"), "rt_w1d_err_not_f32v_val", al_sym("wb"))
         ),
         sexp(
           al_sym("let*"),
@@ -7271,11 +7267,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(
             al_sym("if"),
             sexp(al_sym("!="), al_sym("na"), al_sym("nb")),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_prim_oob"),
-              sexp(al_sym("ret"), sexp(nullptr))
-            )
+            sexp(al_sym("tailcall"), "rt_prim_oob_val")
           ),
           sexp(
             al_sym("if"),
@@ -7908,17 +7900,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(sexp(al_sym("v"), al_sym("val"))),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("w"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("v")))),
         sexp(
           al_sym("if"),
           sexp(al_sym("!="), sexp(al_sym("and"), al_sym("w"), int64_t{7}), int64_t{5}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_err_not_i32v", al_sym("w")),
-            sexp(al_sym("ret"), sexp(nullptr))
-          )
+          sexp(al_sym("tailcall"), "rt_w1d_err_not_i32v_val", al_sym("w"))
         ),
         sexp(
           al_sym("let"),
@@ -7934,11 +7923,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               int64_t{184}
             ),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_err_not_i32v", al_sym("w")),
-              sexp(al_sym("ret"), sexp(nullptr))
-            )
+            sexp(al_sym("tailcall"), "rt_w1d_err_not_i32v_val", al_sym("w"))
           ),
           sexp(
             al_sym("let"),
@@ -8478,6 +8463,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
     al_sym("->"),
     sexp(al_sym("val")),
+    sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
       al_sym("let"),
       sexp(
@@ -8504,11 +8490,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             int64_t{184}
           )
         ),
-        sexp(
-          al_sym("progn"),
-          sexp(al_sym("call-void"), "rt_err_not_i32v", al_sym("wa")),
-          sexp(al_sym("ret"), sexp(nullptr))
-        )
+        sexp(al_sym("tailcall"), "rt_w1d_err_not_i32v_val", al_sym("wa"))
       ),
       sexp(
         al_sym("if"),
@@ -8530,11 +8512,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             int64_t{184}
           )
         ),
-        sexp(
-          al_sym("progn"),
-          sexp(al_sym("call-void"), "rt_err_not_i32v", al_sym("wb")),
-          sexp(al_sym("ret"), sexp(nullptr))
-        )
+        sexp(al_sym("tailcall"), "rt_w1d_err_not_i32v_val", al_sym("wb"))
       ),
       sexp(
         al_sym("let*"),
@@ -8563,11 +8541,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(
           al_sym("if"),
           sexp(al_sym("!="), al_sym("na"), al_sym("nb")),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_prim_oob"),
-            sexp(al_sym("ret"), sexp(nullptr))
-          )
+          sexp(al_sym("tailcall"), "rt_prim_oob_val")
         ),
         sexp(
           al_sym("if"),

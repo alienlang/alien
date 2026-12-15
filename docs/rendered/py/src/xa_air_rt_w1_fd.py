@@ -1284,6 +1284,7 @@ def xa_air_rt_w1f_crc32c_routines():
             ],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [[sym("bw"), sym("i64"), [sym("val->i64"), sym("buf_v")]]],
@@ -1304,7 +1305,7 @@ def xa_air_rt_w1f_crc32c_routines():
                         [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7], 0],
                         [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7], 0]
                     ],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_err_not_num_val"]
                 ],
                 [
                     sym("let"),
@@ -1334,7 +1335,7 @@ def xa_air_rt_w1f_crc32c_routines():
                                 [sym("<"), sym("blen"), 0],
                                 [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("vlen")]
                             ],
-                            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
+                            [sym("tailcall"), "rt_prim_oob_val"]
                         ],
                         [
                             sym("let"),
@@ -1365,14 +1366,11 @@ def xa_air_rt_w1f_crc32c_routines():
             ],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [[sym("sw"), sym("i64"), [sym("val->i64"), sym("s_v")]]],
-                [
-                    sym("if"),
-                    [sym("!="), [sym("and"), sym("sw"), 7], 2],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [None]]]
-                ],
+                [sym("if"), [sym("!="), [sym("and"), sym("sw"), 7], 2], [sym("tailcall"), "rt_err_not_str_val"]],
                 [
                     sym("if"),
                     [
@@ -1381,7 +1379,7 @@ def xa_air_rt_w1f_crc32c_routines():
                         [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7], 0],
                         [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7], 0]
                     ],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_err_not_num_val"]
                 ],
                 [
                     sym("let*"),
@@ -1400,7 +1398,7 @@ def xa_air_rt_w1f_crc32c_routines():
                             [sym("<"), sym("blen"), 0],
                             [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("slen")]
                         ],
-                        [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
+                        [sym("tailcall"), "rt_prim_oob_val"]
                     ],
                     [
                         sym("let"),
