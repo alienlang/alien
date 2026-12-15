@@ -907,10 +907,60 @@
       (irvr-missing-loop (cdr pairs) descs names
                          (if (and (irvr-has descs (cdr p)) (not (irvr-has names (car p)))) (cons (car p) acc) acc)))))
 
+;; Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+(def- irvr-bi-stem ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (char-code-at s (fx+ i 1)) 62))
+         (irvr-bi-stem s (fx+ i 2) n (cons "_to_" acc)))
+        ((fx= c 45) (irvr-bi-stem s (fx+ i 1) n (cons "_" acc)))
+        ((fx= c 33) (irvr-bi-stem s (fx+ i 1) n acc))
+        ((fx= c 63) (irvr-bi-stem s (fx+ i 1) n (cons "_p" acc)))
+        (t (irvr-bi-stem s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+;; Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+(def- irvr-bi-tbl-pairs ((tbl str) (pos i64) (acc (list any))) -> (list any)
+  (let* ((n (len tbl))
+         (sp (string-find tbl " " pos)))
+    (cond
+      ((fx>= pos n) acc)
+      ((fx= sp pos) (irvr-bi-tbl-pairs tbl (fx+ pos 1) acc))
+      (t
+       (let* ((end (if (fx< sp 0) n sp))
+              (c1 (string-find tbl ":" pos)))
+         (if (or (fx< c1 0) (fx>= c1 end))
+           (irvr-bi-tbl-pairs tbl (fx+ end 1) acc)
+           (let* ((nm (sub tbl pos c1))
+                  (c2 (string-find tbl ":" (fx+ c1 1)))
+                  (clo
+                    (if (or (fx< c2 0) (fx>= c2 end))
+                      (cat "rt_clo_" (irvr-bi-stem nm 0 (len nm) nil))
+                      (let ((c3 (string-find tbl ":" (fx+ c2 1))))
+                        (if (or (fx< c3 0) (fx>= c3 end))
+                          (cat "rt_clo_" (sub tbl (fx+ c2 1) end))
+                          (sub tbl (fx+ c3 1) end))))))
+             (irvr-bi-tbl-pairs tbl (fx+ end 1)
+               (if (s/starts-with clo "rt_clo_") (cons (cons nm clo) acc) acc)))))))))
+
+;; True for an `(xa-bi-tbl name "<tbl>")` table lookup form.
+(def- irvr-bi-tbl-p (x) -> bool
+  (and (pairp x) (eq (car x) 'xa-bi-tbl) (fx= (length x) 3) (stringp (nth 2 x))))
+
+;; Collect `(name . closure-label)` pairs from all `xa-bi-tbl` strings `tbls`.
+(def- irvr-bi-tbls-pairs ((tbls (list any)) (acc (list any))) -> (list any)
+  (if (null tbls)
+    acc
+    (irvr-bi-tbls-pairs (cdr tbls) (irvr-bi-tbl-pairs (car tbls) 0 acc))))
+
 ;; Builtins whose closure label xa-air-rt-bclo-table defines but the verifier's h.clo.new list omits.
 (def- irvr-clo-missing () -> (list str) (!fs-ro !try)
-  (let* ((pairs (irvr-collect (irvr-forms "src/xa_comp_mac.aln") irvr-bi-clause-p
-                              (lambda (x) (cons (nth 2 (car x)) (nth 3 (cadr x)))) nil))
+  (let* ((mac-forms (irvr-forms "src/xa_comp_mac.aln"))
+         (tbls (irvr-collect mac-forms irvr-bi-tbl-p (lambda (x) (nth 2 x)) nil))
+         (pairs (irvr-bi-tbls-pairs tbls
+                  (irvr-collect mac-forms irvr-bi-clause-p
+                                (lambda (x) (cons (nth 2 (car x)) (nth 3 (cadr x)))) nil)))
          (descs (irvr-collect (irvr-defs-named (irvr-forms "src/xa_air_rt_link.aln")
                                                (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b") nil)
                               irvr-desc-p (lambda (x) (cat "rt_clo_" (car x))) nil))
