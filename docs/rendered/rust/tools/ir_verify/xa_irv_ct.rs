@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 227 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2413,6 +2413,38 @@ pub fn xcb_simd_op_err(op: i64, ins: Vec<Val>) -> Option<String> {
             }
         } else {
             None
+        } } else { (if (op == 270) { if (al == 5) {
+            if al_truthy(&(xav_reg_ok_p(r2))) {
+                if al_truthy(&(xav_reg_ok_p(r3))) {
+                    if al_truthy(&(fixnump(nth(4, ins)))) {
+                        ((nth(4, ins) >= 0) && (nth(4, ins) <= 31))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        } } else { (if (op == 276) { if (al == 5) {
+            if al_truthy(&(xav_reg_ok_p(r2))) {
+                if al_truthy(&(xav_reg_ok_p(r3))) {
+                    if al_truthy(&(fixnump(nth(4, ins)))) {
+                        ((nth(4, ins) >= 0) && (nth(4, ins) <= 255))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         } } else { (if ((op == 112) ||
             (op == 155) ||
             (op == 157) ||
@@ -2423,7 +2455,9 @@ pub fn xcb_simd_op_err(op: i64, ins: Vec<Val>) -> Option<String> {
             (op == 254) ||
             (op == 255) ||
             (op == 262) ||
-            (op == 265)) { if (al == 4) {
+            (op == 265) ||
+            (op == 274) ||
+            (op == 275)) { if (al == 4) {
             if al_truthy(&(xav_reg_ok_p(r2))) {
                 (if al_truthy(&(fixnump(r3))) { ((r3 >= 0) && (r3 <= 255)) } else { None })
             } else {
@@ -2439,7 +2473,7 @@ pub fn xcb_simd_op_err(op: i64, ins: Vec<Val>) -> Option<String> {
             (if al_truthy(&(xav_reg_ok_p(r2))) { xav_reg_ok_p(r3) } else { None })
         } else {
             None
-        } } else { (if (al == 3) { xav_reg_ok_p(r2) } else { None }) }) }) }) }) }) }) })
+        } } else { (if (al == 3) { xav_reg_ok_p(r2) } else { None }) }) }) }) }) }) }) }) }) })
     } else {
         None
     };
@@ -2491,7 +2525,7 @@ pub fn xcb_simd_vex256_p(op: i64, ins: Vec<Val>) -> bool {
                 (|x: i64| -> bool {
                     (x == op)
                 }),
-                vec![133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265]
+                vec![133, 164, 165, 166, 167, 173, 214, 253, 254, 255, 256, 265, 274, 275]
             )
         )
     } else {
@@ -2507,7 +2541,7 @@ pub fn xcb_simd_read(st: Val, op: i64, ins: Vec<Val>) -> Vec<Val> {
     let v256 = xcb_simd_vex256_p(op, ins);
     if ((op == 79) || (op == 259)) {
         vec![xcb_reg(st, x2)]
-    } else if (op == 132) {
+    } else if ((op == 132) || (op == 271) || (op == 272)) {
         vec![xcb_ymm(st, x2)]
     } else if ((op == 80) || (op == 84) || (op == 93) || (op == 260)) {
         vec![xcb_reg(st, al_wrap((16 + x2)))]
@@ -2527,7 +2561,14 @@ pub fn xcb_simd_read(st: Val, op: i64, ins: Vec<Val>) -> Vec<Val> {
         (op == 226) ||
         (op == 256)) {
         vec![xcb_reg(st, al_wrap((16 + x2)))]
-    } else if ((op == 164) || (op == 214) || (op == 253) || (op == 254) || (op == 255) || (op == 265)) {
+    } else if ((op == 164) ||
+        (op == 214) ||
+        (op == 253) ||
+        (op == 254) ||
+        (op == 255) ||
+        (op == 265) ||
+        (op == 274) ||
+        (op == 275)) {
         vec![xcb_ymm(st, x2)]
     } else if (op == 220) {
         vec![xcb_reg(st, d)]
@@ -2561,7 +2602,7 @@ pub fn xcb_simd_write(st: Val, op: i64, ins: Vec<Val>, avs: Vec<Val>, r: Val) ->
         xcb_set_flags(st, xct_s(r), None)
     } else if ((op == 80) || (op == 260)) {
         xcb_set(st, x1, head(avs))
-    } else if ((op == 84) || (op == 93) || (op == 132)) {
+    } else if ((op == 84) || (op == 93) || (op == 132) || (op == 271) || (op == 272)) {
         xcb_set(st, x1, r)
     } else if (op == 94) {
         xcb_set(st, d, xct_join(head(avs), nth(1, avs)))
@@ -2662,7 +2703,8 @@ pub fn xcb_simd_float_p(op: i64) -> bool {
             226,
             184,
             185,
-            262
+            262,
+            270
         ]
     )
 }
@@ -2677,7 +2719,7 @@ pub fn xcb_fma_p(op: i64) -> bool {
     )
 }
 
-/// Three-operand AVX forms (dst, src1, src2).
+/// Three-register AVX/AVX2 forms (dst, src1, src2[, imm]).
 pub fn xcb_simd_three_p(op: i64) -> bool {
     xav_list_any_p(
         (|x: i64| -> bool {
@@ -2707,7 +2749,12 @@ pub fn xcb_simd_three_p(op: i64) -> bool {
             251,
             252,
             257,
-            264
+            264,
+            268,
+            269,
+            270,
+            273,
+            276
         ]
     )
 }
@@ -2776,7 +2823,11 @@ pub fn xcb_simd_op_p(op: i64) -> bool {
                     258,
                     259,
                     260,
-                    265
+                    265,
+                    271,
+                    272,
+                    274,
+                    275
                 ]
             )
         )
@@ -4172,7 +4223,321 @@ pub fn xcb_coord_selftest_ok_p() -> bool {
                                                                                                         if xct_rs(rb_flr).contains_key("unk") {
                                                                                                             if (xct_so(rb_ok) == -32) {
                                                                                                                 if al_truthy(&(xcb_coord_step_selftest_ok_p(c0, st_min, st_max7, fmin))) {
-                                                                                                                    xcb_unop_selftest_ok_p()
+                                                                                                                    if al_truthy(&(xcb_unop_selftest_ok_p())) {
+                                                                                                                        xcb_avx2_268_276_selftest_ok_p(c0, st_min)
+                                                                                                                    } else {
+                                                                                                                        None
+                                                                                                                    }
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
+// local
+fn xcb_avx2_all_sec_ymm_p(c0: XaiCfgMap, st: Val, xs: Vec<Val>, idx: i64) -> bool {
+    if xs.is_none() {
+        true
+    } else {
+        let (c1, s1, k1, t1) = xcb_step(c0, st, head(xs), idx);
+        if c1.get("viol").is_none() {
+            if (k1 == 0) {
+                if t1.is_none() {
+                    if al_truthy(&(xct_s(xcb_reg(s1, 19)))) {
+                        if al_truthy(&(xct_s(xcb_yh(s1, 3)))) {
+                            xcb_avx2_all_sec_ymm_p(c0, st, tail(xs), al_wrap((idx + 1)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public.
+// local
+fn xcb_avx2_all_clear_p(c0: XaiCfgMap, st: Val, xs: Vec<Val>, idx: i64) -> bool {
+    if xs.is_none() {
+        true
+    } else {
+        let (c1, s1, k1, t1) = xcb_step(c0, st, head(xs), idx);
+        if c1.get("viol").is_none() {
+            if (k1 == 0) {
+                if t1.is_none() {
+                    if (!(al_truthy(&(xct_s(xcb_reg(s1, 24)))))) {
+                        if (!(al_truthy(&(xct_s(xcb_yh(s1, 8)))))) {
+                            xcb_avx2_all_clear_p(c0, st, tail(xs), al_wrap((idx + 1)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+/// unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+// local
+fn xcb_avx2_all_fail_p(c0: XaiCfgMap, st: Val, xs: Vec<Val>, idx: i64, want_k: i64, needle: String) -> bool {
+    if xs.is_none() {
+        true
+    } else {
+        let (c1, s1, k1, t1) = xcb_step(c0, st, head(xs), idx);
+        let vs = c1.get("viol");
+        let st_ok = if (want_k == 3) {
+            al_eq(s1, st)
+        } else {
+            (if al_truthy(&(xct_s(xcb_reg(s1, 24)))) { xct_s(xcb_yh(s1, 8)) } else { None })
+        };
+        if pairp(vs) {
+            if (k1 == want_k) {
+                if t1.is_none() {
+                    if al_truthy(&(st_ok)) {
+                        if (string_find(head(vs), needle, 0) >= 0) {
+                            xcb_avx2_all_fail_p(c0, st, tail(xs), al_wrap((idx + 1)), want_k, needle)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+/// 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+// local
+fn xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0: Val) -> bool {
+    let p0 = xct_const(0);
+    let lo0 = xct_const(42);
+    let hi0 = xct_const(99);
+    let lo1 = xct_const(77);
+    let hi1 = xct_sec();
+    let st_sec = xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(st0, 0, lo0, hi0), 1, p0, hi1), 2, p0, p0), 3, p0, p0);
+    let st_lo = xcb_set_ymm(xcb_set_ymm(st0, 3, hi1, p0), 2, p0, p0);
+    let st_pub = xcb_set(xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(xcb_set_ymm(st0, 0, lo1, hi1), 1, p0, p0), 2, p0, p0), 8, hi1, hi1), 0, hi1);
+    let sec_ops = vec![
+        vec![268, 3, 1, 2],
+        vec![268, 3, 2, 1],
+        vec![269, 3, 1, 2],
+        vec![269, 3, 2, 1],
+        vec![273, 3, 1, 2],
+        vec![273, 3, 2, 1],
+        vec![274, 3, 1, 7],
+        vec![275, 3, 1, 5],
+        vec![276, 3, 1, 2, 170],
+        vec![276, 3, 2, 1, 170]
+    ];
+    let pub_clear = vec![
+        vec![268, 8, 1, 2],
+        vec![269, 8, 1, 2],
+        vec![270, 8, 1, 2, 0],
+        vec![270, 8, 1, 2, 31],
+        vec![273, 8, 1, 2],
+        vec![274, 8, 1, 0],
+        vec![274, 8, 1, 255],
+        vec![275, 8, 1, 0],
+        vec![275, 8, 1, 255],
+        vec![276, 8, 1, 2, 0],
+        vec![276, 8, 1, 2, 255]
+    ];
+    let bad_ops = vec![
+        vec![268, -1, 1, 2],
+        vec![268, 16, 1, 2],
+        vec![268, 1.0, 1, 2],
+        vec![268, 8, -1, 2],
+        vec![268, 8, 1],
+        vec![268, 8, 1, 2, 0],
+        vec![269, 8, None, 2],
+        vec![269, 8, 1, 16],
+        vec![269, 8, 1],
+        vec![270, 8, 16, 2, 1],
+        vec![270, 8, 1.0, 2, 1],
+        vec![270, 8, 1, 16, 1],
+        vec![270, 8, 1, 2, -1],
+        vec![270, 8, 1, 2, 32],
+        vec![270, 8, 1, 2, 1.0],
+        vec![270, 8, 1, 2, None],
+        vec![270, 8, 1, 2],
+        vec![270, 8, 1, 2, 1, 0],
+        vec![271, -1, 1],
+        vec![271, 16, 1],
+        vec![271, None, 1],
+        vec![271, 0, 1, 2],
+        vec![272, 0, -1],
+        vec![272, 0, 16],
+        vec![272, 0, 1.0],
+        vec![272, 0],
+        vec![273, 8, 16, 2],
+        vec![273, 8, 1],
+        vec![273, 8, 1, 2, 0],
+        vec![274, 8, 16, 7],
+        vec![274, 8, 1, -1],
+        vec![274, 8, 1, 256],
+        vec![274, 8, 1, 1.0],
+        vec![274, 8, 1, None],
+        vec![274, 8, 1],
+        vec![274, 8, 1, 7, 0],
+        vec![275, 8, -1, 5],
+        vec![275, 8, 1.0, 5],
+        vec![275, 8, 1, -1],
+        vec![275, 8, 1, 256],
+        vec![275, 8, 1, 1.0],
+        vec![275, 8, 1],
+        vec![275, 8, 1, 7, 0],
+        vec![276, 8, 16, 2, 170],
+        vec![276, 8, None, 2, 170],
+        vec![276, 8, 1, 16, 170],
+        vec![276, 8, 1, 2, -1],
+        vec![276, 8, 1, 2, 256],
+        vec![276, 8, 1, 2, 1.0],
+        vec![276, 8, 1, 2, None],
+        vec![276, 8, 1, 2],
+        vec![276, 8, 1, 2, 170, 0]
+    ];
+    let (c1, s1, k1, t1) = xcb_step(c0, st_sec, vec![271, 0, 1], 0);
+    let (c2, s2, k2, t2) = xcb_step(c0, st_sec, vec![272, 0, 1], 1);
+    let (c3, s3, k3, t3) = xcb_step(c0, st_pub, vec![271, 0, 1], 2);
+    let (c4, s4, k4, t4) = xcb_step(c0, st_pub, vec![272, 0, 1], 3);
+    if c1.get("viol").is_none() {
+        if (k1 == 0) {
+            if t1.is_none() {
+                if al_truthy(&(xct_s(xcb_reg(s1, 0)))) {
+                    if (xcb_reg(s1, 16) == lo0) {
+                        if (xcb_yh(s1, 0) == hi0) {
+                            if c2.get("viol").is_none() {
+                                if (k2 == 0) {
+                                    if t2.is_none() {
+                                        if al_truthy(&(xct_s(xcb_reg(s2, 0)))) {
+                                            if (xcb_reg(s2, 16) == lo0) {
+                                                if (xcb_yh(s2, 0) == hi0) {
+                                                    if c3.get("viol").is_none() {
+                                                        if (k3 == 0) {
+                                                            if t3.is_none() {
+                                                                if (!(al_truthy(&(xct_s(xcb_reg(s3, 0)))))) {
+                                                                    if (xcb_reg(s3, 16) == lo1) {
+                                                                        if (xcb_yh(s3, 0) == hi1) {
+                                                                            if c4.get("viol").is_none() {
+                                                                                if (k4 == 0) {
+                                                                                    if t4.is_none() {
+                                                                                        if (!(al_truthy(&(xct_s(xcb_reg(s4, 0)))))) {
+                                                                                            if (xcb_reg(s4, 16) == lo1) {
+                                                                                                if (xcb_yh(s4, 0) == hi1) {
+                                                                                                    if al_truthy(&(xcb_avx2_all_sec_ymm_p(c0, st_sec, sec_ops, 10))) {
+                                                                                                        if al_truthy(&(xcb_avx2_all_clear_p(c0, st_pub, pub_clear, 30))) {
+                                                                                                            if al_truthy(&(xcb_avx2_all_fail_p(c0, st_sec, vec![vec![270, 8, 1, 2, 1], vec![270, 8, 2, 1, 0]], 50, 0, "floating-point MIR opcode 270"))) {
+                                                                                                                if al_truthy(&(xcb_avx2_all_fail_p(c0, st_lo, vec![vec![270, 8, 3, 2, 31]], 52, 0, "floating-point MIR opcode 270"))) {
+                                                                                                                    xcb_avx2_all_fail_p(c0, st_pub, bad_ops, 60, 3, "invalid x86-64 SIMD operand")
                                                                                                                 } else {
                                                                                                                     None
                                                                                                                 }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 227 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 231 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2488,6 +2488,38 @@ export function xcbSimdOpErr(op: bigint, ins: readonly unknown[]): string | null
               : null
           )
           : null
+      ) : ((op === 270n) ? (
+        (al === 5n)
+          ? (
+            al_truthy(xavRegOkP(r2))
+              ? (
+                al_truthy(xavRegOkP(r3))
+                  ? (
+                    al_truthy(fixnump(nth(4n, ins)))
+                      ? (al_bool((nth(4n, ins) >= 0n)) && al_bool((nth(4n, ins) <= 31n)))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      ) : ((op === 276n) ? (
+        (al === 5n)
+          ? (
+            al_truthy(xavRegOkP(r2))
+              ? (
+                al_truthy(xavRegOkP(r3))
+                  ? (
+                    al_truthy(fixnump(nth(4n, ins)))
+                      ? (al_bool((nth(4n, ins) >= 0n)) && al_bool((nth(4n, ins) <= 255n)))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
       ) : (((op === 112n) ||
         (op === 155n) ||
         (op === 157n) ||
@@ -2498,7 +2530,9 @@ export function xcbSimdOpErr(op: bigint, ins: readonly unknown[]): string | null
         (op === 254n) ||
         (op === 255n) ||
         (op === 262n) ||
-        (op === 265n)) ? (
+        (op === 265n) ||
+        (op === 274n) ||
+        (op === 275n)) ? (
         (al === 4n)
           ? (
             al_truthy(xavRegOkP(r2))
@@ -2510,7 +2544,7 @@ export function xcbSimdOpErr(op: bigint, ins: readonly unknown[]): string | null
         ((al === 4n) || ((al === 5n) && al_equal(nth(4n, ins), 0n)))
           ? (al_truthy(xavRegOkP(r2)) ? xavRegOkP(r3) : null)
           : null
-      ) : ((al_truthy(xcbFmaP(op)) || al_truthy(xcbSimdThreeP(op))) ? ((al === 4n) ? (al_truthy(xavRegOkP(r2)) ? xavRegOkP(r3) : null) : null) : ((al === 3n) ? xavRegOkP(r2) : null))))))))
+      ) : ((al_truthy(xcbFmaP(op)) || al_truthy(xcbSimdThreeP(op))) ? ((al === 4n) ? (al_truthy(xavRegOkP(r2)) ? xavRegOkP(r3) : null) : null) : ((al === 3n) ? xavRegOkP(r2) : null))))))))))
       : null
   );
   if (al_truthy(ok)) {
@@ -2565,7 +2599,7 @@ export function xcbSimdVex256P(op: bigint, ins: readonly unknown[]): boolean {
           ((x: bigint): boolean => {
             return al_bool((x === op));
           }),
-          [133n, 164n, 165n, 166n, 167n, 173n, 214n, 253n, 254n, 255n, 256n, 265n]
+          [133n, 164n, 165n, 166n, 167n, 173n, 214n, 253n, 254n, 255n, 256n, 265n, 274n, 275n]
         )
       )
       : null
@@ -2580,7 +2614,7 @@ export function xcbSimdRead(st: unknown, op: bigint, ins: readonly unknown[]): r
   const v256 = xcbSimdVex256P(op, ins);
   if (((op === 79n) || (op === 259n))) {
     return [xcbReg(st, x2)];
-  } else if ((op === 132n)) {
+  } else if (((op === 132n) || (op === 271n) || (op === 272n))) {
     return [xcbYmm(st, x2)];
   } else if (((op === 80n) || (op === 84n) || (op === 93n) || (op === 260n))) {
     return [xcbReg(st, al_wrap((16n + x2)))];
@@ -2605,7 +2639,9 @@ export function xcbSimdRead(st: unknown, op: bigint, ins: readonly unknown[]): r
     (op === 253n) ||
     (op === 254n) ||
     (op === 255n) ||
-    (op === 265n))) {
+    (op === 265n) ||
+    (op === 274n) ||
+    (op === 275n))) {
     return [xcbYmm(st, x2)];
   } else if ((op === 220n)) {
     return [xcbReg(st, d)];
@@ -2641,7 +2677,7 @@ export function xcbSimdWrite(st: unknown, op: bigint, ins: readonly unknown[], a
     return xcbSetFlags(st, xctS(r), null);
   } else if (((op === 80n) || (op === 260n))) {
     return xcbSet(st, x1, head(avs));
-  } else if (((op === 84n) || (op === 93n) || (op === 132n))) {
+  } else if (((op === 84n) || (op === 93n) || (op === 132n) || (op === 271n) || (op === 272n))) {
     return xcbSet(st, x1, r);
   } else if ((op === 94n)) {
     return xcbSet(st, d, xctJoin(head(avs), nth(1n, avs)));
@@ -2739,7 +2775,8 @@ export function xcbSimdFloatP(op: bigint): boolean {
       226n,
       184n,
       185n,
-      262n
+      262n,
+      270n
     ]
   );
 }
@@ -2754,7 +2791,7 @@ export function xcbFmaP(op: bigint): boolean {
   );
 }
 
-/** Three-operand AVX forms (dst, src1, src2). */
+/** Three-register AVX/AVX2 forms (dst, src1, src2[, imm]). */
 export function xcbSimdThreeP(op: bigint): boolean {
   return xavListAnyP(
     ((x: bigint): boolean => {
@@ -2784,7 +2821,12 @@ export function xcbSimdThreeP(op: bigint): boolean {
       251n,
       252n,
       257n,
-      264n
+      264n,
+      268n,
+      269n,
+      270n,
+      273n,
+      276n
     ]
   );
 }
@@ -2853,7 +2895,11 @@ export function xcbSimdOpP(op: bigint): boolean {
           258n,
           259n,
           260n,
-          265n
+          265n,
+          271n,
+          272n,
+          274n,
+          275n
         ]
       )
     )
@@ -4298,7 +4344,325 @@ export function xcbCoordSelftestOkP(): boolean {
                                                                                                         xctRs(rbFlr).has("unk")
                                                                                                           ? (
                                                                                                             al_equal(xctSo(rbOk), -32n)
-                                                                                                              ? (al_truthy(xcbCoordStepSelftestOkP(c0, stMin, stMax7, fmin)) ? xcbUnopSelftestOkP() : null)
+                                                                                                              ? (
+                                                                                                                al_truthy(xcbCoordStepSelftestOkP(c0, stMin, stMax7, fmin))
+                                                                                                                  ? (al_truthy(xcbUnopSelftestOkP()) ? xcbAvx2268276SelftestOkP(c0, stMin) : null)
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3]. */
+// local
+function xcbAvx2AllSecYmmP(c0: XaiCfgMap, st: unknown, xs: readonly unknown[], idx: bigint): boolean {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const [c1, s1, k1, t1] = xcbStep(c0, st, head(xs), idx);
+    return (
+      ((c1.get("viol") ?? null) === null)
+        ? (
+          (k1 === 0n)
+            ? (
+              (t1 === null)
+                ? (
+                  al_truthy(xctS(xcbReg(s1, 19n)))
+                    ? (
+                      al_truthy(xctS(xcbYh(s1, 3n)))
+                        ? xcbAvx2AllSecYmmP(c0, st, tail(xs), al_wrap((idx + 1n)))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public. */
+// local
+function xcbAvx2AllClearP(c0: XaiCfgMap, st: unknown, xs: readonly unknown[], idx: bigint): boolean {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const [c1, s1, k1, t1] = xcbStep(c0, st, head(xs), idx);
+    return (
+      ((c1.get("viol") ?? null) === null)
+        ? (
+          (k1 === 0n)
+            ? (
+              (t1 === null)
+                ? (
+                  (!(al_truthy(xctS(xcbReg(s1, 24n)))))
+                    ? (
+                      (!(al_truthy(xctS(xcbYh(s1, 8n)))))
+                        ? xcbAvx2AllClearP(c0, st, tail(xs), al_wrap((idx + 1n)))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+ * unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+ */
+// local
+function xcbAvx2AllFailP(c0: XaiCfgMap, st: unknown, xs: readonly unknown[], idx: bigint, wantK: bigint, needle: string): boolean {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const [c1, s1, k1, t1] = xcbStep(c0, st, head(xs), idx);
+    const vs = (c1.get("viol") ?? null);
+    const stOk = (
+      (wantK === 3n)
+        ? al_eq(s1, st)
+        : (al_truthy(xctS(xcbReg(s1, 24n))) ? xctS(xcbYh(s1, 8n)) : null)
+    );
+    return (
+      pairp(vs)
+        ? (
+          (k1 === wantK)
+            ? (
+              (t1 === null)
+                ? (
+                  al_truthy(stOk)
+                    ? (
+                      (stringFind(head(vs), needle, 0n) >= 0n)
+                        ? xcbAvx2AllFailP(c0, st, tail(xs), al_wrap((idx + 1n)), wantK, needle)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+ * 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+ */
+// local
+function xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: unknown): boolean {
+  const p0 = xctConst(0n);
+  const lo0 = xctConst(42n);
+  const hi0 = xctConst(99n);
+  const lo1 = xctConst(77n);
+  const hi1 = xctSec();
+  const stSec = xcbSetYmm(xcbSetYmm(xcbSetYmm(xcbSetYmm(st0, 0n, lo0, hi0), 1n, p0, hi1), 2n, p0, p0), 3n, p0, p0);
+  const stLo = xcbSetYmm(xcbSetYmm(st0, 3n, hi1, p0), 2n, p0, p0);
+  const stPub = xcbSet(xcbSetYmm(xcbSetYmm(xcbSetYmm(xcbSetYmm(st0, 0n, lo1, hi1), 1n, p0, p0), 2n, p0, p0), 8n, hi1, hi1), 0n, hi1);
+  const secOps = [
+    [268n, 3n, 1n, 2n],
+    [268n, 3n, 2n, 1n],
+    [269n, 3n, 1n, 2n],
+    [269n, 3n, 2n, 1n],
+    [273n, 3n, 1n, 2n],
+    [273n, 3n, 2n, 1n],
+    [274n, 3n, 1n, 7n],
+    [275n, 3n, 1n, 5n],
+    [276n, 3n, 1n, 2n, 170n],
+    [276n, 3n, 2n, 1n, 170n]
+  ];
+  const pubClear = [
+    [268n, 8n, 1n, 2n],
+    [269n, 8n, 1n, 2n],
+    [270n, 8n, 1n, 2n, 0n],
+    [270n, 8n, 1n, 2n, 31n],
+    [273n, 8n, 1n, 2n],
+    [274n, 8n, 1n, 0n],
+    [274n, 8n, 1n, 255n],
+    [275n, 8n, 1n, 0n],
+    [275n, 8n, 1n, 255n],
+    [276n, 8n, 1n, 2n, 0n],
+    [276n, 8n, 1n, 2n, 255n]
+  ];
+  const badOps = [
+    [268n, -1n, 1n, 2n],
+    [268n, 16n, 1n, 2n],
+    [268n, 1.0, 1n, 2n],
+    [268n, 8n, -1n, 2n],
+    [268n, 8n, 1n],
+    [268n, 8n, 1n, 2n, 0n],
+    [269n, 8n, null, 2n],
+    [269n, 8n, 1n, 16n],
+    [269n, 8n, 1n],
+    [270n, 8n, 16n, 2n, 1n],
+    [270n, 8n, 1.0, 2n, 1n],
+    [270n, 8n, 1n, 16n, 1n],
+    [270n, 8n, 1n, 2n, -1n],
+    [270n, 8n, 1n, 2n, 32n],
+    [270n, 8n, 1n, 2n, 1.0],
+    [270n, 8n, 1n, 2n, null],
+    [270n, 8n, 1n, 2n],
+    [270n, 8n, 1n, 2n, 1n, 0n],
+    [271n, -1n, 1n],
+    [271n, 16n, 1n],
+    [271n, null, 1n],
+    [271n, 0n, 1n, 2n],
+    [272n, 0n, -1n],
+    [272n, 0n, 16n],
+    [272n, 0n, 1.0],
+    [272n, 0n],
+    [273n, 8n, 16n, 2n],
+    [273n, 8n, 1n],
+    [273n, 8n, 1n, 2n, 0n],
+    [274n, 8n, 16n, 7n],
+    [274n, 8n, 1n, -1n],
+    [274n, 8n, 1n, 256n],
+    [274n, 8n, 1n, 1.0],
+    [274n, 8n, 1n, null],
+    [274n, 8n, 1n],
+    [274n, 8n, 1n, 7n, 0n],
+    [275n, 8n, -1n, 5n],
+    [275n, 8n, 1.0, 5n],
+    [275n, 8n, 1n, -1n],
+    [275n, 8n, 1n, 256n],
+    [275n, 8n, 1n, 1.0],
+    [275n, 8n, 1n],
+    [275n, 8n, 1n, 7n, 0n],
+    [276n, 8n, 16n, 2n, 170n],
+    [276n, 8n, null, 2n, 170n],
+    [276n, 8n, 1n, 16n, 170n],
+    [276n, 8n, 1n, 2n, -1n],
+    [276n, 8n, 1n, 2n, 256n],
+    [276n, 8n, 1n, 2n, 1.0],
+    [276n, 8n, 1n, 2n, null],
+    [276n, 8n, 1n, 2n],
+    [276n, 8n, 1n, 2n, 170n, 0n]
+  ];
+  const [c1, s1, k1, t1] = xcbStep(c0, stSec, [271n, 0n, 1n], 0n);
+  const [c2, s2, k2, t2] = xcbStep(c0, stSec, [272n, 0n, 1n], 1n);
+  const [c3, s3, k3, t3] = xcbStep(c0, stPub, [271n, 0n, 1n], 2n);
+  const [c4, s4, k4, t4] = xcbStep(c0, stPub, [272n, 0n, 1n], 3n);
+  return (
+    ((c1.get("viol") ?? null) === null)
+      ? (
+        (k1 === 0n)
+          ? (
+            (t1 === null)
+              ? (
+                al_truthy(xctS(xcbReg(s1, 0n)))
+                  ? (
+                    al_equal(xcbReg(s1, 16n), lo0)
+                      ? (
+                        al_equal(xcbYh(s1, 0n), hi0)
+                          ? (
+                            ((c2.get("viol") ?? null) === null)
+                              ? (
+                                (k2 === 0n)
+                                  ? (
+                                    (t2 === null)
+                                      ? (
+                                        al_truthy(xctS(xcbReg(s2, 0n)))
+                                          ? (
+                                            al_equal(xcbReg(s2, 16n), lo0)
+                                              ? (
+                                                al_equal(xcbYh(s2, 0n), hi0)
+                                                  ? (
+                                                    ((c3.get("viol") ?? null) === null)
+                                                      ? (
+                                                        (k3 === 0n)
+                                                          ? (
+                                                            (t3 === null)
+                                                              ? (
+                                                                (!(al_truthy(xctS(xcbReg(s3, 0n)))))
+                                                                  ? (
+                                                                    al_equal(xcbReg(s3, 16n), lo1)
+                                                                      ? (
+                                                                        al_equal(xcbYh(s3, 0n), hi1)
+                                                                          ? (
+                                                                            ((c4.get("viol") ?? null) === null)
+                                                                              ? (
+                                                                                (k4 === 0n)
+                                                                                  ? (
+                                                                                    (t4 === null)
+                                                                                      ? (
+                                                                                        (!(al_truthy(xctS(xcbReg(s4, 0n)))))
+                                                                                          ? (
+                                                                                            al_equal(xcbReg(s4, 16n), lo1)
+                                                                                              ? (
+                                                                                                al_equal(xcbYh(s4, 0n), hi1)
+                                                                                                  ? (
+                                                                                                    al_truthy(xcbAvx2AllSecYmmP(c0, stSec, secOps, 10n))
+                                                                                                      ? (
+                                                                                                        al_truthy(xcbAvx2AllClearP(c0, stPub, pubClear, 30n))
+                                                                                                          ? (
+                                                                                                            al_truthy(xcbAvx2AllFailP(c0, stSec, [[270n, 8n, 1n, 2n, 1n], [270n, 8n, 2n, 1n, 0n]], 50n, 0n, "floating-point MIR opcode 270"))
+                                                                                                              ? (
+                                                                                                                al_truthy(xcbAvx2AllFailP(c0, stLo, [[270n, 8n, 3n, 2n, 31n]], 52n, 0n, "floating-point MIR opcode 270"))
+                                                                                                                  ? xcbAvx2AllFailP(c0, stPub, badOps, 60n, 3n, "invalid x86-64 SIMD operand")
+                                                                                                                  : null
+                                                                                                              )
                                                                                                               : null
                                                                                                           )
                                                                                                           : null
