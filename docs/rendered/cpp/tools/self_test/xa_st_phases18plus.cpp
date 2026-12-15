@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 136 fns, 0 structs | 68 effectful]
+// [Alien pure view (cpp) | 138 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 
 #include <any>
@@ -2271,6 +2271,45 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
 /// ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 /// since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 /// must all accept it: a builtin that is missing from one of them fails this test.
+/// Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
+// local
+[[nodiscard]] AlVal xat_p19_tbl_entries(auto tbl, auto pos, auto acc) {
+  const auto sp = al_string_find(tbl, " ", pos);
+  if ((sp < int64_t{0}) || (al_fx_add(sp, int64_t{1}) >= al_len(tbl))) {
+    return acc;
+  } else {
+    const auto c = al_string_find(tbl, ":", al_fx_add(sp, int64_t{1}));
+    if (c < int64_t{0}) {
+      return acc;
+    } else {
+      const auto nm = al_sub(tbl, al_fx_add(sp, int64_t{1}), c);
+      return xat_p19_tbl_entries(
+        tbl,
+        c,
+        al_if(((al_len(nm) >= int64_t{2}) && al_equal(al_sub(nm, int64_t{0}, int64_t{2}), "__")), [&]() { return acc; }, [&]() { return al_cons(nm, acc); })
+      );
+    }
+  }
+}
+
+/// Scan `(xa-bi-tbl name "...")` flat tables in `txt[pos..lim)` for non-internal builtin names.
+// local
+[[nodiscard]] AlVal xat_p19_collect_tbls(auto txt, auto pos, auto lim, auto acc) {
+  const auto p = al_string_find(txt, "(xa-bi-tbl name \"", pos);
+  if ((p < int64_t{0}) || (p >= lim)) {
+    return al_reverse(acc);
+  } else {
+    const auto s = al_fx_add(p, int64_t{17});
+    const auto q = al_string_find(txt, "\"", s);
+    return xat_p19_collect_tbls(
+      txt,
+      al_fx_add(q, int64_t{1}),
+      lim,
+      xat_p19_tbl_entries(al_sub(txt, s, q), int64_t{0}, acc)
+    );
+  }
+}
+
 /// Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 [[nodiscard]] AlVal xat_p19_collect_names(auto txt, auto pos, auto lim, auto acc) {
   const auto p = al_string_find(txt, "(equal name \"", pos);
@@ -2428,7 +2467,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   const auto a = al_string_find(anal, "(def xa-builtin-info-a", int64_t{0});
   const auto z = al_string_find(anal, "(def xa-builtin-arity-range", int64_t{0});
   const auto names = xat_p19_drop_ffi(
-    al_append(xat_p19_collect_names(anal, a, z, nullptr), xat_p19_collect_std(emb, int64_t{0}, nullptr)),
+    al_append(xat_p19_collect_names(anal, a, z, nullptr), al_append(xat_p19_collect_tbls(anal, a, z, nullptr), xat_p19_collect_std(emb, int64_t{0}, nullptr))),
     nullptr
   );
   const auto n = al_len(names);

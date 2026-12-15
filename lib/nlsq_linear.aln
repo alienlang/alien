@@ -2,31 +2,32 @@
 (module nlsq_linear
   (export normal-gradient normal-hessian normal-gradient-into! normal-hessian-into!
           normal-max-elems cholesky-step cholesky-step-ws! chol-factor-ws!
-          predicted-decrease predicted-decrease-b cost-half-norm2 norm-inf)
+          predicted-decrease predicted-decrease-b predicted-decrease-gram-b cost-half-norm2 norm-inf)
   (import result :as res)
   (import linalg_core :as lc)
 
   ;; Exposes the existing checked Cholesky kernel's capacity to the solver preflight.
   (def normal-max-elems () -> i64 (lc/mat-max-elems))
 
-  ;; Unrolled 4-way 0.5*||r||^2 keeping the reference per-term (0.5*v)*v rounding and left-to-right sums (subnormal-exact).
-  (def- cost-norm2-loop ((r &f64-vec) (i i64) (m i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) m)
-       (let* ((v0 (f64-vec-ref r i)) (v1 (f64-vec-ref r (fx+ i 1)))
-              (v2 (f64-vec-ref r (fx+ i 2))) (v3 (f64-vec-ref r (fx+ i 3)))
-              (s1 (f64+ acc (f64* (f64* 0.5 v0) v0))) (s2 (f64+ s1 (f64* (f64* 0.5 v1) v1)))
-              (s3 (f64+ s2 (f64* (f64* 0.5 v2) v2))) (s4 (f64+ s3 (f64* (f64* 0.5 v3) v3))))
-         (cost-norm2-loop r (fx+ i 4) m s4)))
-      ((fx< i m)
-       (let ((v (f64-vec-ref r i))) (cost-norm2-loop r (fx+ i 1) m (f64+ acc (f64* (f64* 0.5 v) v)))))
-      (t acc)))
+  ;; Single-row tail for 0.5*||r||^2 keeping exact (0.5*v)*v subnormal rounding and left-to-right IEEE sum.
+  (def- cost-norm2-1 ((r &f64-vec) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (let ((v (f64-vec-ref r i))) (cost-norm2-1 r (fx+ i 1) m (f64+ acc (f64* (f64* 0.5 v) v))))))
+
+  ;; Single-latch 4-way #505-BCE 0.5*||r||^2 with dominating highest-index read (0 inner bounds checks, bit-exact!).
+  (def- cost-norm2-loop ((r &f64-vec) (i i64) (end4 i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i end4) (cost-norm2-1 r i m acc)
+      (let* ((v3 (f64-vec-ref r (fx+ i 3))) (v2 (f64-vec-ref r (fx+ i 2)))
+             (v1 (f64-vec-ref r (fx+ i 1))) (v0 (f64-vec-ref r i))
+             (s1 (f64+ acc (f64* (f64* 0.5 v0) v0))) (s2 (f64+ s1 (f64* (f64* 0.5 v1) v1)))
+             (s3 (f64+ s2 (f64* (f64* 0.5 v2) v2))))
+        (cost-norm2-loop r (fx+ i 4) end4 m (f64+ s3 (f64* (f64* 0.5 v3) v3))))))
 
   ;; Deterministic half squared residual norm 0.5*||r||^2, identical across x86 SSE2/AVX2, AArch64, and Wasm32 (NaN on OOB m).
   (def cost-half-norm2 ((r &f64-vec) (m i64)) -> f64
     (if (or (fx< m 0) (fx> m (f64-vec-len r)))
       (f64/ 0.0 0.0)
-      (cost-norm2-loop r 0 m 0.0)))
+      (cost-norm2-loop r 0 (fxand m -4) m 0.0)))
 
   ;; Unrolled 4-way strided dot product preserving exact left-to-right IEEE summation order.
   (def- column-dot ((a &f64-vec) (b &f64-vec) (ia i64) (ib i64) (sa i64) (sb i64) (m i64) (acc f64)) -> f64
@@ -45,17 +46,33 @@
          (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))))
       (t acc)))
 
-  ;; Single-pass 4-column BCE-clean gradient J^T*r writing into caller-owned out (4 independent accumulators).
-  (def- grad4-loop! ((jac &f64-vec) (r &f64-vec) (i i64) (m i64) (g0 f64) (g1 f64) (g2 f64) (g3 f64)
+  ;; 1-row tail for 4-column gradient J^T*r.
+  (def- grad4-tail! ((jac &f64-vec) (r &f64-vec) (i i64) (m i64) (g0 f64) (g1 f64) (g2 f64) (g3 f64)
                      (out !f64-vec)) -> !f64-vec
     (if (fx>= i m)
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 3 g3) 2 g2) 1 g1) 0 g0)
       (let ((ri (f64-vec-ref r i)) (o (fx* i 4)))
-        (grad4-loop! jac r (fx+ i 1) m
+        (grad4-tail! jac r (fx+ i 1) m
           (f64+ g0 (f64* (f64-vec-ref jac o) ri))
           (f64+ g1 (f64* (f64-vec-ref jac (fx+ o 1)) ri))
           (f64+ g2 (f64* (f64-vec-ref jac (fx+ o 2)) ri))
           (f64+ g3 (f64* (f64-vec-ref jac (fx+ o 3)) ri)) out))))
+
+  ;; Single-latch 2-row unrolled 4-column BCE-clean gradient J^T*r with dominating highest-index reads.
+  (def- grad4-loop! ((jac &f64-vec) (r &f64-vec) (i i64) (end2 i64) (m i64) (g0 f64) (g1 f64) (g2 f64) (g3 f64)
+                     (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end2)
+      (grad4-tail! jac r i m g0 g1 g2 g3 out)
+      (let* ((o (fxshl i 2))
+             (r1 (f64-vec-ref r (fx+ i 1))) (r0 (f64-vec-ref r i))
+             (b3 (f64-vec-ref jac (fx+ o 7))) (b2 (f64-vec-ref jac (fx+ o 6)))
+             (b1 (f64-vec-ref jac (fx+ o 5))) (b0 (f64-vec-ref jac (fx+ o 4)))
+             (a0 (f64+ g0 (f64* (f64-vec-ref jac o) r0)))
+             (a1 (f64+ g1 (f64* (f64-vec-ref jac (fx+ o 1)) r0)))
+             (a2 (f64+ g2 (f64* (f64-vec-ref jac (fx+ o 2)) r0)))
+             (a3 (f64+ g3 (f64* (f64-vec-ref jac (fx+ o 3)) r0))))
+        (grad4-loop! jac r (fx+ i 2) end2 m
+          (f64+ a0 (f64* b0 r1)) (f64+ a1 (f64* b1 r1)) (f64+ a2 (f64* b2 r1)) (f64+ a3 (f64* b3 r1)) out))))
 
   ;; General-width J^T*r writing into caller-owned out.
   (def- gradient-gen! ((jac &f64-vec) (r &f64-vec) (i i64) (n i64) (m i64) (out !f64-vec)) -> !f64-vec
@@ -67,7 +84,7 @@
     (if (fx= n 4)
       (if (or (fx< m 0) (fx> m (f64-vec-len r)) (fx> m (fxshr (f64-vec-len jac) 2)) (fx< (f64-vec-len out) 4))
         out
-        (grad4-loop! jac r 0 m 0.0 0.0 0.0 0.0 out))
+        (grad4-loop! jac r 0 (fxand m -2) m 0.0 0.0 0.0 0.0 out))
       (let ((mn (lc/checked-mul-max m n (f64-vec-len jac))))
         (if (or (fx<= n 0) (fx< m 0) (fx< mn 0) (fx< (f64-vec-len r) m) (fx< (f64-vec-len out) n))
           out
@@ -80,11 +97,11 @@
         ((or (fx<= n 0) (fx> n (normal-max-elems)) (fx< m 0) (fx< mn 0) (fx< (f64-vec-len r) m))
          (f64-vec-make 0 0.0))
         ((fx= n 4)
-         (grad4-loop! jac r 0 m 0.0 0.0 0.0 0.0 (f64-vec-make 4 0.0)))
+         (grad4-loop! jac r 0 (fxand m -2) m 0.0 0.0 0.0 0.0 (f64-vec-make 4 0.0)))
         (t (gradient-gen! jac r 0 n m (f64-vec-make n 0.0))))))
 
-  ;; Single-pass 10-accumulator BCE-clean 4x4 Gram J^T*J (zero bounds checks, zero XMM spills, mirrored).
-  (def- gram4-loop! ((jac &f64-vec) (o i64) (end i64) (g00 f64) (g01 f64) (g02 f64) (g03 f64)
+  ;; 1-row tail for 4x4 Gram J^T*J.
+  (def- gram4-tail! ((jac &f64-vec) (o i64) (end i64) (g00 f64) (g01 f64) (g02 f64) (g03 f64)
                      (g11 f64) (g12 f64) (g13 f64) (g22 f64) (g23 f64) (g33 f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= o end)
       (let* (((o0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 g00) 1 g01) 2 g02) 3 g03))
@@ -93,10 +110,30 @@
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o2 12 g03) 13 g13) 14 g23) 15 g33))
       (let ((j0 (f64-vec-ref jac o)) (j1 (f64-vec-ref jac (fx+ o 1)))
             (j2 (f64-vec-ref jac (fx+ o 2))) (j3 (f64-vec-ref jac (fx+ o 3))))
-        (gram4-loop! jac (fx+ o 4) end
+        (gram4-tail! jac (fx+ o 4) end
           (f64+ g00 (f64* j0 j0)) (f64+ g01 (f64* j0 j1)) (f64+ g02 (f64* j0 j2)) (f64+ g03 (f64* j0 j3))
           (f64+ g11 (f64* j1 j1)) (f64+ g12 (f64* j1 j2)) (f64+ g13 (f64* j1 j3))
           (f64+ g22 (f64* j2 j2)) (f64+ g23 (f64* j2 j3)) (f64+ g33 (f64* j3 j3)) out))))
+
+  ;; Single-latch 2-row unrolled 10-accumulator 4x4 Gram J^T*J with dominating highest-index read.
+  (def- gram4-loop! ((jac &f64-vec) (o i64) (end8 i64) (end i64) (g00 f64) (g01 f64) (g02 f64) (g03 f64)
+                     (g11 f64) (g12 f64) (g13 f64) (g22 f64) (g23 f64) (g33 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= o end8)
+      (gram4-tail! jac o end g00 g01 g02 g03 g11 g12 g13 g22 g23 g33 out)
+      (let* ((b3 (f64-vec-ref jac (fx+ o 7)))
+             (a0 (f64-vec-ref jac o)) (a1 (f64-vec-ref jac (fx+ o 1)))
+             (a2 (f64-vec-ref jac (fx+ o 2))) (a3 (f64-vec-ref jac (fx+ o 3)))
+             (h00 (f64+ g00 (f64* a0 a0))) (h01 (f64+ g01 (f64* a0 a1)))
+             (h02 (f64+ g02 (f64* a0 a2))) (h03 (f64+ g03 (f64* a0 a3)))
+             (h11 (f64+ g11 (f64* a1 a1))) (h12 (f64+ g12 (f64* a1 a2)))
+             (h13 (f64+ g13 (f64* a1 a3))) (h22 (f64+ g22 (f64* a2 a2)))
+             (h23 (f64+ g23 (f64* a2 a3))) (h33 (f64+ g33 (f64* a3 a3)))
+             (b0 (f64-vec-ref jac (fx+ o 4))) (b1 (f64-vec-ref jac (fx+ o 5)))
+             (b2 (f64-vec-ref jac (fx+ o 6))))
+        (gram4-loop! jac (fx+ o 8) end8 end
+          (f64+ h00 (f64* b0 b0)) (f64+ h01 (f64* b0 b1)) (f64+ h02 (f64* b0 b2)) (f64+ h03 (f64* b0 b3))
+          (f64+ h11 (f64* b1 b1)) (f64+ h12 (f64* b1 b2)) (f64+ h13 (f64* b1 b3))
+          (f64+ h22 (f64* b2 b2)) (f64+ h23 (f64* b2 b3)) (f64+ h33 (f64* b3 b3)) out))))
 
   ;; Forms one triangle and mirrors it with exactly the same computed value into caller-owned out.
   (def- gram-gen! ((jac &f64-vec) (i i64) (j i64) (n i64) (m i64) (out !f64-vec)) -> !f64-vec
@@ -112,7 +149,8 @@
     (if (fx= n 4)
       (if (or (fx< m 0) (fx> m (fxshr (f64-vec-len j) 2)) (fx< (f64-vec-len out) 16))
         out
-        (gram4-loop! j 0 (fx* m 4) 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 out))
+        (let ((end (fx* m 4)))
+          (gram4-loop! j 0 (fxand end -8) end 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 out)))
       (let ((nn (lc/checked-mul-max n n (f64-vec-len out)))
             (mn (lc/checked-mul-max m n (f64-vec-len j))))
         (if (or (fx<= n 0) (fx< m 0) (fx< nn 0) (fx< mn 0))
@@ -126,7 +164,8 @@
       (cond
         ((or (fx<= n 0) (fx< m 0) (fx< nn 0) (fx< mn 0)) (f64-vec-make 0 0.0))
         ((fx= n 4)
-         (gram4-loop! j 0 (fx* m 4) 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 16 0.0)))
+         (let ((end (fx* m 4)))
+           (gram4-loop! j 0 (fxand end -8) end 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 16 0.0))))
         (t (gram-gen! j 0 0 n m (f64-vec-make nn 0.0))))))
 
   ;; Non-inlined register-resident 4x4 damped active-set Cholesky solve (0.0-seeded sums as in chol-factor-loop!/fwd-sub/bwd-sub-ws!).
@@ -311,6 +350,28 @@
         (if (or (fx<= n 0) (fx< m 0) (fx< mn 0) (fx< (f64-vec-len p) n) (fx< (f64-vec-len g) n))
           (f64/ 0.0 0.0)
           (f64- (f64- 0.0 (column-dot p g 0 0 1 1 n 0.0)) (f64* 0.5 (image-norm jac p 0 m n 0.0)))))))
+
+  ;; Fast Gram-matrix predicted decrease -g^T*p - 0.5*p^T*G*p for n=4 when well-conditioned, falling back to exact ||J*p||^2.
+  (def predicted-decrease-gram-b ((jac &f64-vec) (gram &f64-vec) (p &f64-vec) (g &f64-vec) (m i64) (n i64)) -> f64
+    (if (and (fx= n 4) (fx>= m 0) (fx<= m (fxshr (f64-vec-len jac) 2))
+             (fx= (f64-vec-len gram) 16) (fx>= (f64-vec-len p) 4) (fx>= (f64-vec-len g) 4))
+      (let* ((p0 (f64-vec-ref p 0)) (p1 (f64-vec-ref p 1)) (p2 (f64-vec-ref p 2)) (p3 (f64-vec-ref p 3))
+             (gp (f64+ (f64+ (f64+ (f64* p0 (f64-vec-ref g 0)) (f64* p1 (f64-vec-ref g 1)))
+                             (f64* p2 (f64-vec-ref g 2))) (f64* p3 (f64-vec-ref g 3))))
+             (g00 (f64-vec-ref gram 0)) (g11 (f64-vec-ref gram 5))
+             (g22 (f64-vec-ref gram 10)) (g33 (f64-vec-ref gram 15))
+             (diag (f64+ (f64+ (f64* g00 (f64* p0 p0)) (f64* g11 (f64* p1 p1)))
+                         (f64+ (f64* g22 (f64* p2 p2)) (f64* g33 (f64* p3 p3)))))
+             (off (f64+ (f64+ (f64+ (f64* (f64-vec-ref gram 1) (f64* p0 p1)) (f64* (f64-vec-ref gram 2) (f64* p0 p2)))
+                              (f64+ (f64* (f64-vec-ref gram 3) (f64* p0 p3)) (f64* (f64-vec-ref gram 6) (f64* p1 p2))))
+                        (f64+ (f64* (f64-vec-ref gram 7) (f64* p1 p3)) (f64* (f64-vec-ref gram 11) (f64* p2 p3)))))
+             (q (f64+ diag (f64+ off off)))
+             (tr (f64+ (f64+ g00 g11) (f64+ g22 g33)))
+             (p2n (f64+ (f64+ (f64* p0 p0) (f64* p1 p1)) (f64+ (f64* p2 p2) (f64* p3 p3)))))
+        (if (and (f64= (f64- q q) 0.0) (f64> q (f64* 1.0e-8 (f64* tr p2n))))
+          (f64- (f64- 0.0 gp) (f64* 0.5 q))
+          (pred-dec-4 jac p g m 0)))
+      (predicted-decrease-b jac p g m n)))
 
   ;; Predicted decrease equals -g^T*p - 0.5*||J*p||^2 for the actual projected displacement (NaN on invalid shape).
   (def predicted-decrease ((jac f64-vec) (p f64-vec) (g f64-vec) (m i64) (n i64)) -> f64

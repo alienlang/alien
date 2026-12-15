@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_eb_lifecycle_wrappers/1, xa_be_x64_emit_lib_lifecycle_wrappers_opt/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_emit_pthread_start_tramp_r15/1, xa_be_x64_emit_tc_r15_run_init/0, xa_be_x64_emit_posix_r15_lib_helpers/0, xa_be_x64_emit_win64_lib_helpers/0, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_tramp_shared_helpers/1, xa_be_x64_tramp_sysv_entry_onto_opt/6, xa_be_x64_tramp_sysv_exit_onto_opt/8, xa_be_x64_tramp_sysv_catch_onto_opt/7, xa_be_x64_emit_export_c_tramp_sysv_v2_opt/7, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td_opt/5, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_pp_sld_lv_ctx/3, xa_be_x64_pp_sld_trap_call_p/1, xa_be_x64_pp_sld_dead_p/5, xa_be_x64_pp_sld_dead_lbl_p/6, xa_be_x64_pp_sink_ld32_cmp_ex/3, xa_be_x64_lc_rw_def/1, xa_be_x64_pp_lc_fma/3, xa_be_x64_pp_lc_stlf/3]).
 
@@ -200,9 +200,8 @@ xa_be_x64_tramp_load_alien_args(Idx, N, Acc) ->
             end
     end.
 
-%% Emit return-value unmarshaling directly from `rax` into C-side save slot `[outer_c_rsp + 0]`, inlining
-%% register-only fixnum fast paths for `i64`/`int`/`u64`/`c-ptr`/`i32`/`u32`/`bool` (all slow `rt_ffi_val_to_*`
-%% unmarshalers are non-allocating, avoiding any store-to-load stall on `[rbp - 16]`).
+%% Emit return-value unmarshaling directly from `rax` into `[outer_c_rsp + 0]`, inlining register-only fixnum fast
+%% paths for scalar returns (non-allocating `rt_ffi_val_to_*` slow fallbacks).
 xa_be_x64_tramp_unmarshal_ret(RetTy, OuterOff, CSym, Acc) ->
     case (RetTy =:= "void") of
         true -> Acc;
@@ -1923,7 +1922,9 @@ xa_be_x64_tramp_sh_catch_barrier(TcR15P, Acc) ->
     ).
 
 %% Shared outlined SysV entry helper `__xa_x64_tramp_sysv_entry` (`rdi=&rbp[base-off]`, `rsi=l_catch_f`,
-%% `rdx=l_catch_r`, `r10=outer_rsp`, `rbp=tramp_rbp`, `rsp=tramp_rsp-8`).
+%% `rdx=l_catch_r`, `r10=outer_rsp`, `rbp=tramp_rbp`, `rsp=tramp_rsp-8`). Outermost non-reentrant host entries skip
+%% the 4-slot TC save (TC[320]=3, TC[504]=TC[73808], TC[65496]=0, TC[216]=0 on catch) and catch-return barrier
+%% (TC[208] is already 0, which rt_unwind_return dispatches directly to rt_bad_ret).
 % local
 xa_be_x64_tramp_sh_entry(TcR15P, Acc) ->
     A0 = begin
@@ -1935,20 +1936,9 @@ xa_be_x64_tramp_sh_entry(TcR15P, Acc) ->
         )
     end,
     A1 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_clrf", A0),
-    A2 = begin
-        _Th1_1 = A1,
-        xa_be_x64_tramp_emit_const(
-            "70 11 320;3 7 -16 11;70 11 504;3 7 -24 11;70 11 65496;3 7 -80 11;70 11 216;3 7 -96 11;71 344 5;71 352 8;71 360 6",
-            _Th1_1
-        )
-    end,
-    A3 = case al_truthy(TcR15P) of
-        true -> al_cons([14, 9, 15, 8704], A2);
-        false -> [[11, 9, 8704] | al_cons([70, 9, 0], A2)]
-    end,
     A4 = begin
-        _Th1_2 = A3,
-        _Th2_1 = xa_be_x64_tramp_emit_const("142 9 0 0;3 9 8 5;3 9 16 8;15 0 rt_bad_ret;3 9 24 0;71 208 9", _Th1_2),
+        _Th1_1 = A1,
+        _Th2_1 = xa_be_x64_tramp_emit_const("71 344 5;71 352 8;71 360 6", _Th1_1),
         _Th3 = al_cons([21], _Th2_1),
         _Th4 = xa_be_x64_tramp_emit_const("0 .Ltramp_sh_rin;142 10 136 1;11 0 1;71 70040 0", _Th3),
         _Th5 = al_cons([9, "__xa_x64_tramp_tc_save"], _Th4),
@@ -1959,10 +1949,8 @@ xa_be_x64_tramp_sh_entry(TcR15P, Acc) ->
     al_cons([21], xa_be_x64_tramp_sh_catch_barrier(TcR15P, A4)).
 
 %% Shared outlined SysV normal-exit helper `__xa_x64_tramp_sysv_exit` (`rdi=&rbp[base-off]`, returns `r10=outer_rsp`).
-%% On outermost fast exit, clears `[rbp-8]=0` (dead marshaled args) and calls `rt_lib_exit_maybe_trim` so transient
-%% >8 MiB C-FFI allocations are reclaimed and `MADV_DONTNEED`-trimmed automatically with zero small-call overhead.
-%% In `%gs:` mode (`not tc-r15-p`), fuses host `%gs:` restoration directly at the tail so normal exit avoids an extra
-%% `call`/`ret` through `__xa_x64_tramp_gs_rest`.
+%% Inlines the fast trim guard before `rt_lib_exit_maybe_trim` and skips 4-slot TC restoration on outermost host exit;
+%% `%gs:` mode fuses host `%gs:` restoration at the tail. Single stack layout (`push rdi` / `pop rdi`) for exact CFI.
 % local
 xa_be_x64_tramp_sh_exit(TcR15P, Acc) ->
     A0 = begin
@@ -1974,7 +1962,7 @@ xa_be_x64_tramp_sh_exit(TcR15P, Acc) ->
         ),
         _Th4 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexf", _Th3),
         xa_be_x64_tramp_emit_const(
-            "142 5 -8 0;9 rt_lib_exit_maybe_trim;163 0 0;71 208 0;71 200 0;71 224 0;19 7;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;71 70040 0;2 10 7 -120",
+            "70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 144;70 11 152;23 0 11;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;1 0 12;70 11 16;24 0 11;10 0 2097152;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 2097152;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;142 5 -8 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120",
             _Th4
         )
     end,
@@ -2021,7 +2009,7 @@ xa_be_x64_tramp_sh_catch(TcR15P, Acc) ->
     Af = begin
         _Th1_1 = Af1,
         _Th2_1 = xa_be_x64_tramp_emit_const(
-            "1 7 0;9 rt_ffi_set_last_err_val;2 7 4 0;2 7 7 -80;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;2 7 4 0;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120",
+            "1 7 0;9 rt_ffi_set_last_err_val;163 7 7;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;150 216 0;150 320 3;70 11 73808;71 504 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120",
             _Th1_1
         ),
         al_cons([21], _Th2_1)
@@ -2265,7 +2253,150 @@ xa_be_x64_tramp_sysv_catch_onto_opt(CSym, TcOffs, BaseOff, OuterOff, TcR15P, Out
             al_cons([0, LEpiEr], _Th4_3)
     end.
 
+%% Return t when `params`/`ret-ty` qualify for the inline scalar register-direct Tier-0 fast path (0..6 GPR scalar params,
+%% scalar/void return).
+% local
+xa_be_x64_tramp_fast_sig_p(Params, RetTy, N) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true ->
+            ((RetTy =:= "i64") orelse
+                (RetTy =:= "int") orelse
+                (RetTy =:= "u64") orelse
+                (RetTy =:= "c-ptr") orelse
+                (RetTy =:= "i32") orelse
+                (RetTy =:= "u32") orelse
+                (RetTy =:= "bool") orelse
+                (RetTy =:= "void"));
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            case (N < 6) of
+                true ->
+                    case ((Fty =:= "i64") orelse
+                        (Fty =:= "int") orelse
+                        (Fty =:= "u64") orelse
+                        (Fty =:= "c-ptr") orelse
+                        (Fty =:= "i32") orelse
+                        (Fty =:= "u32") orelse
+                        (Fty =:= "bool")) of
+                        true ->
+                            xa_be_x64_tramp_fast_sig_p(al_cdr(Params), RetTy, al_wrap((N + 1)));
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Emit non-destructive in-place fixnum range checks for 0..6 scalar GPR args (branching to `l-sl` on overflow
+%% before modifying any incoming C argument register).
+% local
+xa_be_x64_tramp_fast_chk_args(Params, Idx, LSl, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            Reg = al_nth(Idx, [7, 6, 2, 1, 8, 9]),
+            xa_be_x64_tramp_fast_chk_args(
+                al_cdr(Params),
+                al_wrap((Idx + 1)),
+                LSl,
+                case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
+                    true -> _Th1 = Acc,
+                    _Th2 = al_cons([1, 11, Reg], _Th1),
+                    _Th3 = al_cons([35, 11, 60], _Th2),
+                    _Th4 = al_cons([28, 11, 11], _Th3),
+                    al_cons([5, "ne", LSl], _Th4);
+                    false -> case ((Fty =:= "i64") orelse (Fty =:= "int")) of
+                        true -> _Th1_1 = Acc,
+                        _Th2_1 = al_cons([1, 11, Reg], _Th1_1),
+                        _Th3_1 = al_cons([34, 11, 3], _Th2_1),
+                        _Th4_1 = al_cons([36, 11, 3], _Th3_1),
+                        _Th5 = al_cons([22, Reg, 11], _Th4_1),
+                        al_cons([5, "ne", LSl], _Th5);
+                        false -> Acc
+                    end
+                end
+            )
+    end.
+
+%% Tag 0..6 validated scalar GPR args in-place in SysV registers `rdi..r9` (zero stack spills/reloads).
+% local
+xa_be_x64_tramp_fast_tag_args(Params, Idx, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            Reg = al_nth(Idx, [7, 6, 2, 1, 8, 9]),
+            xa_be_x64_tramp_fast_tag_args(
+                al_cdr(Params),
+                al_wrap((Idx + 1)),
+                case ((Fty =:= "i64") orelse (Fty =:= "int") orelse (Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
+                    true -> al_cons([34, Reg, 3], Acc);
+                    false -> case (Fty =:= "i32") of
+                        true -> _Th1 = Acc,
+                        _Th2 = al_cons([145, 32, Reg, Reg], _Th1),
+                        al_cons([34, Reg, 3], _Th2);
+                        false -> case (Fty =:= "u32") of
+                            true -> _Th1_1 = Acc,
+                            _Th2_1 = al_cons([56, Reg, Reg], _Th1_1),
+                            al_cons([34, Reg, 3], _Th2_1);
+                            false -> case (Fty =:= "bool") of
+                                true -> _Th1_2 = Acc,
+                                _Th2_2 = al_cons([31, Reg, 255], _Th1_2),
+                                _Th3 = al_cons([28, Reg, Reg], _Th2_2),
+                                _Th4 = al_cons([4, 11, 7], _Th3),
+                                _Th5 = al_cons([16, 10, "rt_val_t"], _Th4),
+                                _Th6 = al_cons([76, "ne", 11, 10], _Th5),
+                                al_cons([1, Reg, 11], _Th6);
+                                false -> Acc
+                            end
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Return t when `params` contains any 64-bit integer/pointer type that can overflow 61/60-bit fixnum range.
+% local
+xa_be_x64_tramp_has_ovf_arg_p(Params) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> nil;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            case (Fty =:= "i64") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Fty =:= "int") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (Fty =:= "u64") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (Fty =:= "c-ptr") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            xa_be_x64_tramp_has_ovf_arg_p(al_cdr(Params))
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Load 0..6 saved C GPR args from `[r10 + i*8]` directly into `rdi..r9` onto reversed `acc`.
+% local
+xa_be_x64_tramp_fast_load_cargs(I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_be_x64_tramp_fast_load_cargs(
+                al_wrap((I + 1)),
+                N,
+                al_cons([2, al_nth(I, [7, 6, 2, 1, 8, 9]), 10, al_wrap((I * 8))], Acc)
+            )
+    end.
+
 %% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`).
+%% Single unified frame (`rbp+216`) for exact DWARF CFI across all normal/catch paths; 0..6 scalar GPR exports skip
+%% GC-slot nil-fills and stack marshaling on the fixnum fast path, falling back to cold `.Ltramp_msl` on BigInt overflow.
 xa_be_x64_emit_export_c_tramp_sysv_v2_opt(CSym, AlienFn, Params, RetTy, TcR15P, OnErr, OutP) ->
     Nparams = xa_list_len(Params),
     ArgCnts = xa_be_x64_count_param_tys(Params, 0, 0),
@@ -2289,6 +2420,9 @@ xa_be_x64_emit_export_c_tramp_sysv_v2_opt(CSym, AlienFn, Params, RetTy, TcR15P, 
     LPrEr = (".Ltramp_prer_" ++ CSym),
     LDnEr = (".Ltramp_dner_" ++ CSym),
     LGsKeep = (".Ltramp_gsk_" ++ CSym),
+    LMsl = (".Ltramp_msl_" ++ CSym),
+    LGo = (".Ltramp_go_" ++ CSym),
+    ScFastP = case al_truthy(OutP) of true -> xa_be_x64_tramp_fast_sig_p(Params, RetTy, 0); false -> nil end,
     A0Pre = begin
         _Th1 = [[0, CSym]],
         _Th2 = al_cons([18, 3], _Th1),
@@ -2336,21 +2470,40 @@ xa_be_x64_emit_export_c_tramp_sysv_v2_opt(CSym, AlienFn, Params, RetTy, TcR15P, 
     A1 = begin
         _Th1_4 = A1b,
         _Th2_3 = xa_be_x64_tramp_emit_const("1 10 4;20 0;1 5 4", _Th1_4),
-        _Th3_2 = al_cons([20, MSlots], _Th2_3),
+        _Th3_2 = al_cons([
+    20,
+    case al_truthy(ScFastP) of
+        true -> 0;
+        false -> MSlots
+    end
+], _Th2_3),
         _Th4_2 = al_cons([12, 4, FrameSz], _Th3_2),
         al_cons([3, 5, OuterOff, 10], _Th4_2)
     end,
-    A2 = xa_be_x64_tramp_nil_slots(0, MSlots, A1),
+    A2 = case al_truthy(ScFastP) of
+        true -> A1;
+        false -> xa_be_x64_tramp_nil_slots(0, MSlots, A1)
+    end,
     A4 = xa_be_x64_tramp_sysv_entry_onto_opt(CSym, TcOffs, BaseOff, TcR15P, OutP, A2),
-    A5 = xa_be_x64_tramp_marshal_args_sysv(Params, 0, 0, 0, 0, OuterOff, CSym, A4),
-    A6 = xa_be_x64_tramp_load_alien_args(
-        0,
-        case ((Nparams > 0) andalso (Nparams =< 6)) of
-            true -> al_wrap((Nparams - 1));
-            false -> Nparams
-        end,
-        A5
-    ),
+    A6 = case al_truthy(ScFastP) of
+        true ->
+            _Th1_5 = A4,
+            _Th2_4 = al_cons([2, 10, 5, OuterOff], _Th1_5),
+            _Th3_3 = xa_be_x64_tramp_fast_load_cargs(0, Nparams, _Th2_4),
+            _Th4_3 = xa_be_x64_tramp_fast_chk_args(Params, 0, LMsl, _Th3_3),
+            _Th5_2 = xa_be_x64_tramp_fast_tag_args(Params, 0, _Th4_3),
+            al_cons([0, LGo], _Th5_2);
+        false ->
+            A5 = xa_be_x64_tramp_marshal_args_sysv(Params, 0, 0, 0, 0, OuterOff, CSym, A4),
+            xa_be_x64_tramp_load_alien_args(
+                0,
+                case ((Nparams > 0) andalso (Nparams =< 6)) of
+                    true -> al_wrap((Nparams - 1));
+                    false -> Nparams
+                end,
+                A5
+            )
+    end,
     A7 = al_cons([9, AlienFn], A6),
     A8 = xa_be_x64_tramp_unmarshal_ret(RetTy, OuterOff, CSym, A7),
     A11 = xa_be_x64_tramp_sysv_exit_onto_opt(CSym, TcOffs, BaseOff, OuterOff, Nparams, TcR15P, OutP, A8),
@@ -2371,18 +2524,30 @@ xa_be_x64_emit_export_c_tramp_sysv_v2_opt(CSym, AlienFn, Params, RetTy, TcR15P, 
             end
         end
     end,
+    LEp = (".Ltramp_ep_" ++ CSym),
     A14 = begin
-        _Th1_5 = A13,
-        _Th2_4 = xa_be_x64_tramp_emit_const("1 4 10;11 4 152", _Th1_5),
-        _Th3_3 = al_cons([19, 15], _Th2_4),
-        _Th4_3 = al_cons([19, 14], _Th3_3),
-        _Th5_2 = al_cons([19, 13], _Th4_3),
-        _Th6_1 = al_cons([19, 12], _Th5_2),
-        _Th7_1 = al_cons([19, 5], _Th6_1),
-        _Th8 = al_cons([19, 3], _Th7_1),
-        al_cons([21], _Th8)
+        _Th1_6 = A13,
+        _Th2_5 = al_cons([1, 4, 10], _Th1_6),
+        _Th3_4 = al_cons([0, LEp], _Th2_5),
+        _Th4_4 = al_cons([11, 4, 152], _Th3_4),
+        _Th5_3 = al_cons([19, 15], _Th4_4),
+        _Th6_1 = al_cons([19, 14], _Th5_3),
+        _Th7_1 = al_cons([19, 13], _Th6_1),
+        _Th8 = al_cons([19, 12], _Th7_1),
+        _Th9 = al_cons([19, 5], _Th8),
+        _Th10 = al_cons([19, 3], _Th9),
+        al_cons([21], _Th10)
     end,
-    A17 = xa_be_x64_tramp_sysv_catch_onto_opt(CSym, TcOffs, BaseOff, OuterOff, TcR15P, OutP, A14),
+    A15 = case (al_truthy(ScFastP) andalso al_truthy(xa_be_x64_tramp_has_ovf_arg_p(Params))) of
+        true ->
+            _Th1_7 = [[142, 5, -8, MSlots] | al_cons([0, LMsl], A14)],
+            _Th2_6 = xa_be_x64_tramp_nil_slots(0, MSlots, _Th1_7),
+            _Th3_5 = xa_be_x64_tramp_marshal_args_sysv(Params, 0, 0, 0, 0, OuterOff, CSym, _Th2_6),
+            _Th4_5 = xa_be_x64_tramp_load_alien_args(0, al_wrap((Nparams - 1)), _Th3_5),
+            al_cons([7, LGo], _Th4_5);
+        false -> A14
+    end,
+    A17 = xa_be_x64_tramp_sysv_catch_onto_opt(CSym, TcOffs, BaseOff, OuterOff, TcR15P, OutP, A15),
     A18 = case al_truthy(TcR15P) of
         true -> A17;
         false -> case al_truthy(OutP) of
@@ -2391,30 +2556,15 @@ xa_be_x64_emit_export_c_tramp_sysv_v2_opt(CSym, AlienFn, Params, RetTy, TcR15P, 
         end
     end,
     A19 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, A18),
-    A20 = begin
-        _Th1_6 = A19,
-        _Th2_5 = xa_be_x64_tramp_emit_const("1 4 10;11 4 152", _Th1_6),
-        _Th3_4 = al_cons([19, 15], _Th2_5),
-        _Th4_4 = al_cons([19, 14], _Th3_4),
-        _Th5_3 = al_cons([19, 13], _Th4_4),
-        _Th6_2 = al_cons([19, 12], _Th5_3),
-        _Th7_2 = al_cons([19, 5], _Th6_2),
-        _Th8_1 = al_cons([19, 3], _Th7_2),
-        al_cons([21], _Th8_1)
+    _Th1_9 = begin
+        _Th1_8 = A19,
+        _Th2_7 = al_cons([1, 4, 10], _Th1_8),
+        al_cons([7, LEp], _Th2_7)
     end,
-    A22 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, al_cons([0, LFail], A20)),
-    A23 = begin
-        _Th1_7 = A22,
-        _Th2_6 = al_cons([11, 4, 152], _Th1_7),
-        _Th3_5 = al_cons([19, 15], _Th2_6),
-        _Th4_5 = al_cons([19, 14], _Th3_5),
-        _Th5_4 = al_cons([19, 13], _Th4_5),
-        _Th6_3 = al_cons([19, 12], _Th5_4),
-        _Th7_3 = al_cons([19, 5], _Th6_3),
-        _Th8_2 = al_cons([19, 3], _Th7_3),
-        al_cons([21], _Th8_2)
-    end,
-    lists:reverse(A23).
+    _Th2_8 = al_cons([0, LFail], _Th1_9),
+    _Th3_6 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, _Th2_8),
+    _Th4_6 = al_cons([7, LEp], _Th3_6),
+    lists:reverse(_Th4_6).
 
 %% Emit self-contained SysV x86-64 FFI v2 export-c / callback trampoline with explicit `:on-error` sentinel.
 xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, TcR15P, OnErr) ->

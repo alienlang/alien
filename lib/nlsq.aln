@@ -335,7 +335,7 @@
              (if (not (finite-b? y 0 n))
                (lm-jac-loop f jac o n m has-b 2 x r j cost calls yes no damping nu g gram active lb1 d1 p)
                (let* (((p1 !f64-vec) (displacement-into! x y 0 n p))
-                      (pred (lin/predicted-decrease-b j p1 g m n)))
+                      (pred (lin/predicted-decrease-gram-b j gram p1 g m n)))
                  (if (not (and (f64= (f64- pred pred) 0.0) (f64> pred 0.0)))
                    (lm-jac-loop f jac o n m has-b 2 x r j cost calls yes no damping nu g gram active lb1 d1 p1)
                    (let* ((calls1 (fx+ calls 1)) (r1 (f y)))

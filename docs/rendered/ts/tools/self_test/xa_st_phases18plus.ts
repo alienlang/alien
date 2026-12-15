@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 136 fns, 0 structs | 68 effectful]
+// [Alien pure view (ts) | 138 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1586,8 +1586,38 @@ export function xatP19RunCalls(comp: unknown, bp1: unknown, bp2: unknown, lp: un
  * ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
  * since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
  * must all accept it: a builtin that is missing from one of them fails this test.
- * Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
+ * Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
  */
+// local
+function xatP19TblEntries(tbl: unknown, pos: unknown, acc: unknown): unknown {
+  const sp = stringFind(tbl, " ", pos);
+  if (((sp < 0n) || (al_wrap((sp + 1n)) >= al_len(tbl)))) {
+    return acc;
+  } else {
+    const c = stringFind(tbl, ":", al_wrap((sp + 1n)));
+    if ((c < 0n)) {
+      return acc;
+    } else {
+      const nm = al_sub(tbl, al_wrap((sp + 1n)), c);
+      return xatP19TblEntries(tbl, c, (((al_len(nm) >= 2n) && al_equal(al_sub(nm, 0n, 2n), "__")) ? acc : cons(nm, acc)));
+    }
+  }
+}
+
+/** Scan `(xa-bi-tbl name "...")` flat tables in `txt[pos..lim)` for non-internal builtin names. */
+// local
+function xatP19CollectTbls(txt: unknown, pos: unknown, lim: unknown, acc: unknown): unknown {
+  const p = stringFind(txt, "(xa-bi-tbl name \"", pos);
+  if (((p < 0n) || (p >= lim))) {
+    return reverse(acc);
+  } else {
+    const s = al_wrap((p + 17n));
+    const q = stringFind(txt, "\"", s);
+    return xatP19CollectTbls(txt, al_wrap((q + 1n)), lim, xatP19TblEntries(al_sub(txt, s, q), 0n, acc));
+  }
+}
+
+/** Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`. */
 export function xatP19CollectNames(txt: unknown, pos: unknown, lim: unknown, acc: unknown): unknown {
   const p = stringFind(txt, "(equal name \"", pos);
   if (((p < 0n) || (p >= lim))) {
@@ -1698,7 +1728,10 @@ export function xatP19BuiltinParity(cfg: unknown, cliBin: unknown, comp: unknown
   const emb = readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"));
   const a = stringFind(anal, "(def xa-builtin-info-a", 0n);
   const z = stringFind(anal, "(def xa-builtin-arity-range", 0n);
-  const names = xatP19DropFfi(append(xatP19CollectNames(anal, a, z, null), xatP19CollectStd(emb, 0n, null)), null);
+  const names = xatP19DropFfi(append(
+    xatP19CollectNames(anal, a, z, null),
+    append(xatP19CollectTbls(anal, a, z, null), xatP19CollectStd(emb, 0n, null))
+  ), null);
   const n = al_len(names);
   const sbnames = xatP19DropJit(names, null);
   const nsb = al_len(sbnames);
