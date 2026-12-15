@@ -522,6 +522,132 @@
          (equal (ld/ldpcdecode-bits q2) (ld/ldpcdecode-bits r2))
          (equal (ld/ldpcdecode-posterior q2) (ld/ldpcdecode-posterior r2)))))
 
+;; Verify two LdpcDecode results match on convergence, iteration count, hard bits, and every IEEE-754 posterior bit.
+(def- ldpc-dec-bits-eq? ((a ld/LdpcDecode) (b ld/LdpcDecode)) -> bool
+  (and (equal (ld/ldpcdecode-syndrome-zero a) (ld/ldpcdecode-syndrome-zero b))
+       (= (ld/ldpcdecode-iterations a) (ld/ldpcdecode-iterations b))
+       (equal (ld/ldpcdecode-bits a) (ld/ldpcdecode-bits b))
+       (equal (floats (ld/ldpcdecode-posterior a) 0 (strbuf-new (fx* (len (ld/ldpcdecode-posterior a)) 8)))
+              (floats (ld/ldpcdecode-posterior b) 0 (strbuf-new (fx* (len (ld/ldpcdecode-posterior b)) 8))))))
+
+;; Fill a lifted (3,6) QC-6 matrix of m rows, 2*m cols; swap-odd=t swaps lanes 0/1 on odd rows to force c32 reference.
+(def- qc6-lifted-cols ((out !i64-vec) (r i64) (m i64) (s1 i64) (s2 i64) (swap-odd bool)) -> i64-vec
+  (if (fx>= r m) out
+    (let* ((o (fx* r 6))
+           (c0 (fxmod r m)) (c1 (fx+ m c0))
+           (c2 (fxmod (fx+ r s1) m)) (c3 (fx+ m c2))
+           (c4 (fxmod (fx+ r s2) m)) (c5 (fx+ m c4))
+           (sw (and swap-odd (fx= (fxand r 1) 1)))
+           (k0 (if sw c1 c0)) (k1 (if sw c0 c1))
+           ((o1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out o k0) (fx+ o 1) k1) (fx+ o 2) c2)))
+      (qc6-lifted-cols (i64-vec-set (i64-vec-set (i64-vec-set o1 (fx+ o 3) c3) (fx+ o 4) c4) (fx+ o 5) c5)
+                       (fx+ r 1) m s1 s2 swap-odd))))
+
+;; Build deterministic mixed-sign LLRs for a 2*m-column paired QC code, optionally injecting >50.0 clipping and -0.0 lanes.
+(def- qc6-test-llr ((out !f64-vec) (i i64) (n i64) (clip-p bool) (flip-p bool)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((nz (f64* -1.0 0.0))
+           (h (fxand (fxshr (fx* (fx+ i 17) 2654435761) 16) 255))
+           (v (cond
+                ((fx= i 13) nz)
+                ((and clip-p (fx= i 45)) 60.0)
+                ((and clip-p flip-p (fx= i 99)) -75.0)
+                ((and flip-p (fx< h 28)) -1.5)
+                (t 3.5))))
+      (qc6-test-llr (f64-vec-set out i v) (fx+ i 1) n clip-p flip-p))))
+
+;; Prepend one empty row (duplicate leading 0) to CSR offsets [0, 0, 6, 12, ..., 6*m] to cover decode-general QC arena.
+(def- qc6-empty-row-offs ((out !i64-vec) (i i64) (m i64)) -> i64-vec
+  (if (fx> i m) out (qc6-empty-row-offs (i64-vec-set out (fx+ i 1) (fx* i 6)) (fx+ i 1) m)))
+
+;; Verify QC-6 decode (m=512, m=64, m=640), c32 parity, empty-row QC, beta edges (0, 0.125, 50),
+;; iter-0 -0.0 preservation, and caller-scoped nested with-arena parity bit-for-bit on every posterior bit.
+(def- ldpc-qc6-arena-parity? ((lim rs/EccLimits)) -> bool
+  (let* ((m 512) (n 1024) (offs (qc6-offs (i64-vec-make (fx+ m 1) 0) 0 m))
+         (cols-qc (qc6-lifted-cols (i64-vec-make (fx* m 6) 0) 0 m 137 293 nil))
+         (cols-ref (qc6-lifted-cols (i64-vec-make (fx* m 6) 0) 0 m 137 293 t))
+         (llr-in (qc6-test-llr (f64-vec-make n 0.0) 0 n nil t))
+         (llr-cl (qc6-test-llr (f64-vec-make n 0.0) 0 n t t))
+         (llr-z0 (qc6-test-llr (f64-vec-make n 0.0) 0 n nil nil))
+         (llr-zc (qc6-test-llr (f64-vec-make n 0.0) 0 n t nil))
+         (q1 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-in 8 0.75 0.125 lim)))
+         (r1 (must (ld/ecc-ldpc-decode-nms offs cols-ref llr-in 8 0.75 0.125 lim)))
+         (q2 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-in 4 0.8 0.0 lim)))
+         (r2 (must (ld/ecc-ldpc-decode-nms offs cols-ref llr-in 4 0.8 0.0 lim)))
+         (q3 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-in 4 1.0 50.0 lim)))
+         (r3 (must (ld/ecc-ldpc-decode-nms offs cols-ref llr-in 4 1.0 50.0 lim)))
+         (q4 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-cl 8 0.75 0.125 lim)))
+         (r4 (must (ld/ecc-ldpc-decode-nms offs cols-ref llr-cl 8 0.75 0.125 lim)))
+         (qz0 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-z0 8 0.75 0.125 lim)))
+         (qzc (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-zc 8 0.75 0.125 lim)))
+         (qnest (with-arena (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-in 8 0.75 0.125 lim))))
+         (ms 64) (ns 128) (os (qc6-offs (i64-vec-make (fx+ ms 1) 0) 0 ms))
+         (os-emp (qc6-empty-row-offs (i64-vec-make (fx+ ms 2) 0) 0 ms))
+         (cs-qc (qc6-lifted-cols (i64-vec-make (fx* ms 6) 0) 0 ms 11 29 nil))
+         (cs-ref (qc6-lifted-cols (i64-vec-make (fx* ms 6) 0) 0 ms 11 29 t))
+         (llr-s (qc6-test-llr (f64-vec-make ns 0.0) 0 ns nil t))
+         (qs (must (ld/ecc-ldpc-decode-nms os cs-qc llr-s 6 0.75 0.125 lim)))
+         (qse (must (ld/ecc-ldpc-decode-nms os-emp cs-qc llr-s 6 0.75 0.125 lim)))
+         (rs (must (ld/ecc-ldpc-decode-nms os cs-ref llr-s 6 0.75 0.125 lim)))
+         (m2 640) (n2 1280) (offs2 (qc6-offs (i64-vec-make (fx+ m2 1) 0) 0 m2))
+         (cols-big-qc (qc6-lifted-cols (i64-vec-make (fx* m2 6) 0) 0 m2 137 293 nil))
+         (cols-big-ref (qc6-lifted-cols (i64-vec-make (fx* m2 6) 0) 0 m2 137 293 t))
+         (llr-big (qc6-test-llr (f64-vec-make n2 0.0) 0 n2 nil t))
+         (qb (must (ld/ecc-ldpc-decode-nms offs2 cols-big-qc llr-big 6 0.75 0.125 lim)))
+         (rb (must (ld/ecc-ldpc-decode-nms offs2 cols-big-ref llr-big 6 0.75 0.125 lim))))
+    (and (> (ld/ldpcdecode-iterations q1) 0)
+         (ldpc-dec-bits-eq? q1 r1)
+         (ldpc-dec-bits-eq? q2 r2)
+         (ldpc-dec-bits-eq? q3 r3)
+         (ldpc-dec-bits-eq? q4 r4)
+         (ldpc-dec-bits-eq? qnest r1)
+         (ldpc-dec-bits-eq? qs rs)
+         (ldpc-dec-bits-eq? qse rs)
+         (ldpc-dec-bits-eq? qb rb)
+         (ld/ldpcdecode-syndrome-zero qz0) (= (ld/ldpcdecode-iterations qz0) 0)
+         (fx= (b (ld/ldpcdecode-bits qz0) 13) 0)
+         (= (u64-shr (f64->bits (f64-vec-ref (ld/ldpcdecode-posterior qz0) 13)) 63) 1)
+         (= (u64-shr (f64->bits (f64-vec-ref (ld/ldpcdecode-posterior qzc) 13)) 63) 1)
+         (f64= (f64-vec-ref (ld/ldpcdecode-posterior qzc) 45) 50.0))))
+
+;; Saturated +/-60 channel (clipped to +/-50) with two weak lanes, so iter >= 1 extrinsics exceed the 50 - beta cap.
+(def- qc6-sat-llr ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((h (fxand (fxshr (fx* (fx+ i 17) 2654435761) 16) 255))
+           (v (cond ((fx= i 5) 0.5) ((fx= i 9) -0.75) ((fx< h 28) -60.0) (t 60.0))))
+      (qc6-sat-llr (f64-vec-set out i v) (fx+ i 1) n))))
+
+;; Build a 10-segment (80-row, 160-col) QC-6 matrix (8 rows/seg with distinct circulant shifts) to exercise grow-segs (>7 segs).
+(def- qc6-multiseg-cols ((out !i64-vec) (r i64) (m i64) (swap-odd bool)) -> i64-vec
+  (if (fx>= r m) out
+    (let* ((o (fx* r 6)) (seg (fx/ r 8)) (off (fxand r 7))
+           (s1 (fx+ 11 (fx* seg 5))) (s2 (fx+ 37 (fx* seg 3)))
+           (c0 (fxmod (fx+ (fx* seg 8) off) m)) (c1 (fx+ m c0))
+           (c2 (fxmod (fx+ s1 off) m)) (c3 (fx+ m c2))
+           (c4 (fxmod (fx+ s2 off) m)) (c5 (fx+ m c4))
+           (sw (and swap-odd (fx= (fxand r 1) 1)))
+           (k0 (if sw c1 c0)) (k1 (if sw c0 c1))
+           ((o1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out o k0) (fx+ o 1) k1) (fx+ o 2) c2)))
+      (qc6-multiseg-cols (i64-vec-set (i64-vec-set (i64-vec-set o1 (fx+ o 3) c3) (fx+ o 4) c4) (fx+ o 5) c5)
+                         (fx+ r 1) m swap-odd))))
+
+;; Pin the hoisted check-node cap (50 - beta on shifted magnitudes) and >7-segment grow-segs parity against c32.
+(def- ldpc-qc6-cap-parity? ((lim rs/EccLimits)) -> bool
+  (let* ((m 64) (n 128) (offs (qc6-offs (i64-vec-make (fx+ m 1) 0) 0 m))
+         (cq (qc6-lifted-cols (i64-vec-make (fx* m 6) 0) 0 m 11 29 nil))
+         (cr (qc6-lifted-cols (i64-vec-make (fx* m 6) 0) 0 m 11 29 t))
+         (llr (qc6-sat-llr (f64-vec-make n 0.0) 0 n))
+         (mm 80) (nm 160) (om (qc6-offs (i64-vec-make (fx+ mm 1) 0) 0 mm))
+         (cmq (qc6-multiseg-cols (i64-vec-make (fx* mm 6) 0) 0 mm nil))
+         (cmr (qc6-multiseg-cols (i64-vec-make (fx* mm 6) 0) 0 mm t))
+         (llrm (qc6-test-llr (f64-vec-make nm 0.0) 0 nm nil t)))
+    (and (ldpc-dec-bits-eq? (must (ld/ecc-ldpc-decode-nms offs cq llr 3 1.0 0.125 lim))
+                            (must (ld/ecc-ldpc-decode-nms offs cr llr 3 1.0 0.125 lim)))
+         (ldpc-dec-bits-eq? (must (ld/ecc-ldpc-decode-nms offs cq llr 6 0.75 3.75 lim))
+                            (must (ld/ecc-ldpc-decode-nms offs cr llr 6 0.75 3.75 lim)))
+         (ldpc-dec-bits-eq? (must (ld/ecc-ldpc-decode-nms om cmq llrm 6 0.75 0.125 lim))
+                            (must (ld/ecc-ldpc-decode-nms om cmr llrm 6 0.75 0.125 lim))))))
+
 ;; Verify NASA K=7 retains shifted penalties and per-step normalization on near-ties (regression for M2).
 (def- viterbi-k7-neartie? ((lim rs/EccLimits)) -> bool
   (let* ((g (i64-vec-from-list '(121 91)))
@@ -546,6 +672,8 @@
       (check (ldpc-qc6-row-order? lim) "LDPC QC-6 row-order scatter parity")
       (check (ldpc-neg-zero? lim) "LDPC -0.0 posterior sign preservation")
       (check (ldpc-qc6-chunked-parity? lim) "LDPC QC-6 multi-chunk AVX2 scatter bit-exact parity")
+      (check (ldpc-qc6-arena-parity? lim) "LDPC QC-6 parity across sizes, beta edges, and caller with-arena")
+      (check (ldpc-qc6-cap-parity? lim) "LDPC QC-6 saturated 50 - beta cap and >7-segment grow-segs parity")
       (check (viterbi-k7-neartie? lim) "Viterbi NASA K=7 exact normalized near-tie parity")
       (check (equal numeric "polar-normalize=t viterbi-normalize=t polar-sc-sign=t") numeric)
       (cat "RS=740 STRIPES=2002 LDPC=336 VITERBI=64 POLAR=6 CRC=2 ECC_SHA256="
