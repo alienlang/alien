@@ -81,10 +81,17 @@
          (clean-r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib"
                                      "bench/touch/gen_clean_aot_chart.aln" "--check") ""))
          (fixtures (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
-                                      "bench/touch/bench_clean_aot_compile.aln" "--self-check") "")))
-    (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0) (= (at fixtures 0) 0))
-      (progn (print "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475)") 0)
+                                      "bench/touch/bench_clean_aot_compile.aln" "--self-check") ""))
+         (merge-fx (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--strict-types"
+                                      "bench/touch/merge_clean_aot_compile.aln" "--self-check") ""))
+         (edit-fx (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--strict-types"
+                                     "bench/touch/bench_clean_aot_edit.aln" "--self-check") "")))
+    (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0)
+             (= (at fixtures 0) 0) (= (at merge-fx 0) 0) (= (at edit-fx 0) 0))
+      (progn (print "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475), clean-AOT self-checks OK") 0)
       (progn (print-err (cat "[FAIL] test_touch_bench_charts: svgs=" (str ok-svgs)
                              " no_stale=" (str ok-no-stale) " th475=" (str ok-th) " fp=" (str ok-fp)
                              " check_rc=" (str (at chk-r 0)) " clean_aot_check_rc=" (str (at clean-r 0))
-                             " parser_fixtures_rc=" (str (at fixtures 0)))) 1))))
+                             " parser_fixtures_rc=" (str (at fixtures 0))
+                             " merge_fixtures_rc=" (str (at merge-fx 0))
+                             " edit_fixtures_rc=" (str (at edit-fx 0)))) 1))))
