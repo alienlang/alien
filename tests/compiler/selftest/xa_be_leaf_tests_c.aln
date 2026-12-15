@@ -2918,6 +2918,45 @@
       (list "w4j-r10s-dup-arg-rp-conflict-fails" (xa-be-leaf-stc-w4j-r10s-m 'dup 'unsigned 'signed nil) 'fail)
       (list "w4j-r10s-dup-arg-same-rp-merges" (and (mapp dup) (get dup "w")) 'unsigned))))
 
+;; Counted loop whose header parameters a, b, c rotate on every back edge (`(jump h i2 b c a)`), seeded 1, 2, 3; with
+;; four carriers the rotation is a 4-cycle through d.
+(def xa-be-leaf-stc-w4j-rot-src (four-p)
+  (xa-be-leaf-fx-mod
+    (list
+      "  (func rot ((n val)) -> (i64)"
+      "    (attrs (effects read write alloc move hp trap div noreturn))"
+      "    (block entry ((n val))"
+      "      (= (nw i64) (l.val.bits n))"
+      (if four-p "      (jump h (i 0) (i 1) (i 2) (i 3) (i 4)))" "      (jump h (i 0) (i 1) (i 2) (i 3)))")
+      (if four-p "    (block h ((i i64) (a i64) (b i64) (c i64) (d i64))" "    (block h ((i i64) (a i64) (b i64) (c i64))")
+      "      (attrs loop-header)"
+      "      (= (k b1) (l.ge i (i 100)))"
+      "      (br k x body))"
+      "    (block body ()"
+      "      (= (i2 i64) (l.add i (i 1)))"
+      (if four-p "      (jump h i2 b c d a))" "      (jump h i2 b c a))")
+      "    (block x ()"
+      "      (= (s i64) (l.add a b))"
+      "      (= (s2 i64) (l.add s c))"
+      "      (ret s2)))")))
+;; True when name k at block x of the rotation fixture covers every seed 1..hi ('fail when the analysis fails).
+(def xa-be-leaf-stc-w4j-rot-av (four-p k hi)
+  (let ((st (xa-be-leaf-stc-w4j-rot-an four-p)))
+    (if (eq st 'fail) 'fail (let ((v (xa-be-leaf-st-av st "x" k))) (and (<= (nth 0 v) 1) (>= (nth 1 v) hi))))))
+(def xa-be-leaf-stc-w4j-rot-an (four-p) (xa-be-leaf-st-an (xa-be-leaf-stc-w4j-rot-src four-p) '(("n" . "tagged-61-signed"))))
+;; Rotated loop carriers: a latch forwarding header parameters in rotated order has no state of its own that changes,
+;; so the analysis must re-queue the header from the edge arguments; the checked post-fixpoint then holds and every
+;; carrier covers all seeds.
+(def xa-be-leaf-stc-w4j-rot-cases ()
+  (list
+    (list "w4j-rot3-analysis-succeeds" (not (eq (xa-be-leaf-stc-w4j-rot-an nil) 'fail)) t)
+    (list "w4j-rot3-a-covers-1-3" (xa-be-leaf-stc-w4j-rot-av nil "a" 3) t)
+    (list "w4j-rot3-b-covers-1-3" (xa-be-leaf-stc-w4j-rot-av nil "b" 3) t)
+    (list "w4j-rot3-c-covers-1-3" (xa-be-leaf-stc-w4j-rot-av nil "c" 3) t)
+    (list "w4j-rot4-analysis-succeeds" (not (eq (xa-be-leaf-stc-w4j-rot-an t) 'fail)) t)
+    (list "w4j-rot4-a-covers-1-4" (xa-be-leaf-stc-w4j-rot-av t "a" 4) t)
+    (list "w4j-rot4-c-covers-1-4" (xa-be-leaf-stc-w4j-rot-av t "c" 4) t)))
+
 ;; Part C self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-partc-selftest ()
   (cat "OK " (str (xa-be-leaf-st-loop "xa-be-leaf-partc-selftest"
@@ -2946,5 +2985,5 @@
                                                                 (xa-append-fast (xa-be-leaf-stc-w4e-iv-cases)
                                                                   (xa-append-fast (xa-be-leaf-stc-w4e-rw-cases)
                                                                     (xa-append-fast (xa-be-leaf-stc-w4e-mir-cases)
-                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-be-leaf-stc-w4j-u64rd-cases)))))))))))))))))))))))))))))))))
+                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-be-leaf-stc-w4j-rot-cases))))))))))))))))))))))))))))))))))
                     0))))

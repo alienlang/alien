@@ -55,6 +55,18 @@ D2(u64, w4e_u64_rd_phi, void *, u64)
 D1(u64, w4e_u64_rd, void *)
 u64 w4e_u64_rd_neg(void *, u64);
 u64 w4e_u64_rd_s(void *);
+D2(i64, w4e_rot_loop, void *, i32)
+D2(i64, w4e_rot_acc, void *, i32)
+static i64 ref_rot_loop(const u8 *p, i64 n) {
+  i64 a = 1, b = 2, c = 3, acc = 0;
+  for (i64 i = 0; i < n; i++) { i64 t = a; a = b; b = c; c = t; acc += p[i]; }
+  return acc + 100 * a + 10 * b + c;
+}
+static i64 ref_rot_acc(const u8 *p, i64 n) {
+  i64 a = 1, b = 0;
+  for (i64 i = 0; i < n; i++) { i64 t = a + p[i]; a = b; b = t; }
+  return 3 * a + b;
+}
 
 #define CHECK(e) do { if (!(e)) return __LINE__; } while (0)
 #define PAR_FAST(fn, ...) do { \
@@ -208,6 +220,19 @@ int main(void) {
     CHECK(w4e_u64_rd_s(&pos) == 77 && alien_last_error() == 0 && w4e_u64_rd_s(0) == 0);
     CHECK(w4e_u64_rd_s(&neg) == 0 && alien_last_error() != 0);
     (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
+  }
+
+  /* 14-15. Rotated loop carriers (Tier 1): exact against the C reference for every rotation phase and both arms. */
+  {
+    static u8 rb[4100];
+    for (int i = 0; i < 4100; i++) rb[i] = (u8)(i * 37 + (i >> 3) + 11);
+    for (i32 n = 0; n <= 4096; n += (n < 16 ? 1 : 97)) {
+      PAR_FAST(w4e_rot_loop, rb, n); CHECK(w4e_rot_loop(rb, n) == ref_rot_loop(rb, n));
+      PAR_FAST(w4e_rot_acc, rb, n); CHECK(w4e_rot_acc(rb, n) == ref_rot_acc(rb, n));
+    }
+    PAR_FAST(w4e_rot_loop, rb, 4096); CHECK(w4e_rot_loop(rb, 4096) == ref_rot_loop(rb, 4096));
+    PAR_FAST(w4e_rot_loop, rb, 4097); PAR_FAST(w4e_rot_loop, (void *)0, 3); PAR_FAST(w4e_rot_acc, rb, -1);
+    CHECK(w4e_rot_loop(rb, 4097) == -1 && w4e_rot_acc((void *)0, 3) == -1);
   }
 
   say("W4E_OK\n", 7);

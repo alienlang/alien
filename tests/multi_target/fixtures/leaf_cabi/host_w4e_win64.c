@@ -341,6 +341,22 @@ int main(int argc, char **argv) {
   CHECK(rds(&neg) == 0 && lasterr() != NULL);
   CHECK(rds(&pos) == 77 && lasterr() == NULL && rds(NULL) == 0);
 
+  /* Rotated loop carriers: Tier-1 fast paths with zero TlsGetValue calls, exact against the C reference. */
+  typedef MS int64_t (*fnpi32_t)(void *, int32_t);
+  fnpi32_t rotl = (fnpi32_t)coff_find(&img, "w4e_rot_loop");
+  fnpi32_t rota = (fnpi32_t)coff_find(&img, "w4e_rot_acc");
+  CHECK(rotl && rota);
+  static uint8_t rb[4100];
+  for (int i = 0; i < 4100; i++) rb[i] = (uint8_t)(i * 37 + (i >> 3) + 11);
+  int64_t c3 = __atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED);
+  for (int32_t n = 0; n <= 4096; n += (n < 16 ? 1 : 97)) {
+    int64_t a = 1, b = 2, c = 3, acc = 0, x = 1, y = 0;
+    for (int32_t i = 0; i < n; i++) { int64_t t = a; a = b; b = c; c = t; acc += rb[i]; int64_t u = x + rb[i]; x = y; y = u; }
+    CHECK(rotl(rb, n) == acc + 100 * a + 10 * b + c && rota(rb, n) == 3 * x + y);
+  }
+  CHECK(rotl(rb, 4097) == -1 && rotl(NULL, 3) == -1 && rota(rb, -1) == -1);
+  CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) == c3);
+
   printf("W4E_WIN64_OK\n");
   return 0;
 }

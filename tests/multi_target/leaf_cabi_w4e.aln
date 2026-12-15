@@ -59,7 +59,9 @@
       "--globalize-symbol=xa_lf_slow_w4e_r8nc_fast_write"
       "--globalize-symbol=xa_lf_slow_w4e_aligned_tier1"
       "--globalize-symbol=xa_lf_slow_w4e_u64_rd_phi"
-      "--globalize-symbol=xa_lf_slow_w4e_u64_rd"))
+      "--globalize-symbol=xa_lf_slow_w4e_u64_rd"
+      "--globalize-symbol=xa_lf_slow_w4e_rot_loop"
+      "--globalize-symbol=xa_lf_slow_w4e_rot_acc"))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
   (def w4e-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
@@ -75,7 +77,7 @@
            (rx (if (w4e-ok-p lr) (w4e-run-cmd (list exe)) lr))
            (ok (and (w4e-ok-p lr) (w4e-ok-p rx) (s/contains (at rx 1) "W4E_OK"))))
       (if (not ok) (print (cat "    w4e-" tag ": rc=" (str (at rx 0)) " " (s/trim (w4e-out rx)))) nil)
-      (w4e-chk st (cat "W4E live " tag ": --verify-ir + R5u64a, R5s SRA, SR-lin+rule(g), R3-eq, R7b, R9g, R8nc, R3 u64 join, 16B align parity") ok)))
+      (w4e-chk st (cat "W4E live " tag ": --verify-ir + R5u64a, R5s SRA, SR-lin+rule(g), R3-eq, R7b, R9g, R8nc, R3 u64 join, rotated carriers, 16B align parity") ok)))
 
   ;; Live freestanding AArch64 parity arm under qemu-aarch64.
   (def w4e-live-a64 (st alien dir) (!io !fs-ro !exec)
