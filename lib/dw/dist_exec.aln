@@ -129,16 +129,20 @@
   (def dw-dist-q1-one-shard ((sh DwDistNodeShard) (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-a f64)) -> DwDistQ1Res
     (dist-q1-one-node sh ts-lo ts-hi reg-eq min-a))
 
-  ;; Execute Q1 on one distributed worker node shard (with zone-map prune & full-inclusion skip!).
+  ;; Execute Q1 on one distributed worker node shard (with zone-map prune, full-inclusion skip & shape guards!).
   (def- dist-q1-one-node ((sh DwDistNodeShard) (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-a f64)) -> DwDistQ1Res
-    (let ((mn (dwdistnodeshard-min-ts sh))
-          (mx (dwdistnodeshard-max-ts sh))
-          (n (i64-vec-len (dwdistnodeshard-ts sh))))
-      (if (or (fx= n 0) (fx< mx ts-lo) (fx> mn ts-hi))
+    (let* ((mn (dwdistnodeshard-min-ts sh))
+           (mx (dwdistnodeshard-max-ts sh))
+           (ts (dwdistnodeshard-ts sh))
+           (reg (dwdistnodeshard-reg sh))
+           (amt (dwdistnodeshard-amt sh))
+           (qty (dwdistnodeshard-qty sh))
+           (n (i64-vec-len ts)))
+      (if (or (fx= n 0) (fx> ts-lo ts-hi) (fx< mx ts-lo) (fx> mn ts-hi)
+              (fx< (i32-vec-len reg) n) (fx< (f64-vec-len amt) n) (fx< (i32-vec-len qty) n))
         (make-dwdistq1res 0 0.0 0 0 1)
         (let* ((ts-full (and (fx>= mn ts-lo) (fx<= mx ts-hi)))
-               (r (dist-q1-node-chunks (dwdistnodeshard-ts sh) (dwdistnodeshard-reg sh)
-                                       (dwdistnodeshard-amt sh) (dwdistnodeshard-qty sh)
+               (r (dist-q1-node-chunks ts reg amt qty
                                        0 n ts-full ts-lo ts-hi reg-eq min-a 0 0.0 0)))
           (make-dwdistq1res (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) 1 0)))))
 
@@ -422,13 +426,17 @@
       ((WorkerStop rp)
        (let ((_s (send rp 1))) 0))))
 
+  ;; Overflow-free exact partition offset floor(w * tot / np) for w in [0..np], tot >= 0, np >= 1.
+  (def- synth-part-off ((w i64) (tot i64) (np i64)) -> i64
+    (fx+ (fx* w (fx/ tot np)) (fx/ (fx* w (fxmod tot np)) np)))
+
   ;; Spawn np persistent worker node actors; each reports `(has, min-uid, max-uid, pos-amt)` back on ready!
   (def- spawn-synth-workers ((w i64) (np i64) (tot i64) (ready-pid (pid (tuple i64 i64 i64 i64)))
                              (acc (pvec (pid DistWorkerCmd)))) -> (pvec (pid DistWorkerCmd)) !actors
     (if (fx>= w np)
       acc
-      (let* ((lo (fx/ (fx* w tot) np))
-             (hi (fx/ (fx* (fx+ w 1) tot) np))
+      (let* ((lo (synth-part-off w tot np))
+             (hi (synth-part-off (fx+ w 1) tot np))
              (wpid (spawn (lambda ((cfg (tuple i64 i64 i64))) -> i64
                             (let* ((nid (vec-ref cfg 0))
                                    (b (vec-ref cfg 1))
@@ -443,7 +451,7 @@
                                           (uid-to-i32-lp (vec-ref vs 1) 0 n (i32-vec-make n 0))
                                           (i32-vec-make 0 0)))
                                    (sh (make-dwdistnodeshard nid (vec-ref vs 0) (vec-ref vs 1) (vec-ref vs 2)
-                                         (vec-ref vs 3) (vec-ref vs 4) b (fx+ b (fx- n 1)) mnu mxu))
+                                         (vec-ref vs 3) (vec-ref vs 4) b (if (fx> n 0) (fx+ b (fx- n 1)) b) mnu mxu))
                                    (_r (send ready-pid (vec (if (fx> n 0) 1 0) mnu mxu pos-i))))
                               (dist-worker-loop sh u32)))
                           (list (vec w lo (fx- hi lo))))))
@@ -467,10 +475,15 @@
                  (nhi (if (or (fx= has 0) (fx> zhi hi)) zhi hi)))
             (collect-bounds (fx- rem 1) 1 nlo nhi np))))))
 
-  ;; Start a P-node persistent distributed cluster holding `tot-rows` (>= 0) partitioned across P worker actors!
+  ;; Effective valid worker count bounded by both n-nodes and actual workers vector length.
+  (def- cluster-eff-nodes ((cl DwDistCluster)) -> i64
+    (let ((n (dwdistcluster-n-nodes cl)) (wl (pvec-len (dwdistcluster-workers cl))))
+      (cond ((fx<= n 0) 0) ((fx> n wl) wl) (t n))))
+
+  ;; Start a P-node persistent distributed cluster holding `tot-rows` (clamped to 0..16,777,216) across 1..64 worker actors!
   (def dw-dist-cluster-start-synth ((n-nodes i64) (tot-rows i64)) -> DwDistCluster !actors
-    (let* ((np (if (fx< n-nodes 1) 1 n-nodes))
-           (tot (if (fx< tot-rows 0) 0 tot-rows))
+    (let* ((np (cond ((fx< n-nodes 1) 1) ((fx> n-nodes 64) 64) (t n-nodes)))
+           (tot (cond ((fx< tot-rows 0) 0) ((fx> tot-rows 16777216) 16777216) (t tot-rows)))
            (me (self))
            (ws (spawn-synth-workers 0 np tot me (pvec-empty)))
            (kb (collect-bounds np 0 0 0 1)))
@@ -479,7 +492,7 @@
   ;; Gracefully shut down all persistent worker node actors in cluster.
   (def dw-dist-cluster-stop ((cl DwDistCluster)) -> bool !actors
     (let* ((ws (dwdistcluster-workers cl))
-           (np (dwdistcluster-n-nodes cl))
+           (np (cluster-eff-nodes cl))
            (me (self))
            (_s (bcast-stop ws 0 np me))
            (_a (await-acks np)))
@@ -514,10 +527,12 @@
   ;; Execute distributed zone-map-pruned Q1 scan across all P persistent worker nodes!
   (def dw-dist-cluster-q1 ((cl DwDistCluster) (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-a f64))
                           -> DwDistQ1Res !actors
-    (let* ((np (dwdistcluster-n-nodes cl))
-           (me (self))
-           (_b (bcast-q1 (dwdistcluster-workers cl) 0 np ts-lo ts-hi reg-eq min-a me)))
-      (collect-q1 np (make-dwdistq1res 0 0.0 0 0 0))))
+    (let ((np (cluster-eff-nodes cl)))
+      (if (fx<= np 0)
+        (make-dwdistq1res 0 0.0 0 0 0)
+        (let* ((me (self))
+               (_b (bcast-q1 (dwdistcluster-workers cl) 0 np ts-lo ts-hi reg-eq min-a me)))
+          (collect-q1 np (make-dwdistq1res 0 0.0 0 0 0))))))
 
   ;; Bitwise OR u8-vec src into affine dst (self-tail leaf returning !u8-vec, 0 mutual recursion -> O(1) stack).
   (def- or-u8-dense-red ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
@@ -596,7 +611,7 @@
   ;; Tier 1 (overflow-safe span <= 524,288): Range-partitioned dense vector shuffle + AVX2 `f64-vec-add` reducers!
   ;; Tier 2 (arbitrary sparse keys): Radix-hash `i64-vec-radix-part8` shuffle + `i64-vec-hash-sum` reducers!
   (def dw-dist-cluster-shuffle-topn ((cl DwDistCluster) (top-n i64)) -> (list (pair i64 f64)) !actors
-    (let ((np (dwdistcluster-n-nodes cl))
+    (let ((np (cluster-eff-nodes cl))
           (pos-only (dwdistcluster-all-pos cl)))
       (cond
         ((or (fx<= np 0) (fx<= top-n 0)) nil)
