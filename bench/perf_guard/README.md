@@ -53,6 +53,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - The selector `--only app_alienpic` picks all of them (the AOT size id keeps its older name, `size.alienpic_a64_aot.bytes`).
   - AlienDB:
     - `app_aliendb_x64` and `app_aliendb_a64` (`bench/db/bench_aliendb.aln`, `-O2` and `-Os`).
+    - `app_dbm_native_x64` (`-O2`) and `app_dbm_native_a64` (`-Os`): the AlienDB Mobile native C-ABI core library, `lib/db_mobile/profile_core_native.aln` (`--lib --strict-types --strict-c-abi`), measured by allocated section.
     - `app_dbm_wasm32`: the AlienDB Mobile core profile, `lib/db_mobile/profile_core.aln`, Wasm32 `--lib`.
     - `app_db_offline_wasm32`: `examples/db/offline_wasm_app.aln`.
   - AlienWeb: `app_web_starter_x64` and `app_web_starter_a64` (`examples/web/starter_api.aln`, `--acr`).
@@ -72,7 +73,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - x86-64 `hello`, `mini`, `richards`, `deltablue`, and `pc_lib` at `-O1/-O2/-Os`.
     - AArch64 `mini`, `deltablue` and `pc_lib` at `-O1/-O2/-Os` each, and the media bundle at `-Os`.
     - Wasm32 `hello`, `queens`, `deltablue` and the browser bundle.
-  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, AlienNet, AlienPic touch, crypto, ML), and the media library objects. Executables are measured by PT_LOAD segment; relocatable objects by allocated section (executable, other file-backed, SHT_NOBITS).
+  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, AlienNet, AlienPic touch, crypto, ML), and the media and AlienDB Mobile native library objects. Executables are measured by PT_LOAD segment; relocatable objects by allocated section (executable, other file-backed, SHT_NOBITS).
   - `size.<id>.bytes` also covers every real-world app output (see above).
   - `size.<id>.gz9` (`gzip -9 -n`) for the Wasm32 outputs. These live in the host profile (keyed by CPU, not by gzip build), because the compressed size follows the gzip build.
   - `size.alienpic_a64_aot.bytes`: the AlienPic AArch64 object from the mobile AOT path (`examples/touch/emit_arm64.aln`; see the real-world section).
