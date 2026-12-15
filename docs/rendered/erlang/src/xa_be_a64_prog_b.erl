@@ -935,16 +935,12 @@ xa_be_a64_collect_udata_lbls(Udata, M) ->
             end
     end.
 
-%% True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+%% True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`.
 xa_be_a64_rt_data_keep_lbl_p(Nm, LiveLbls) ->
     case xa_sb_has_p(Nm, LiveLbls) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case xa_rt_bss_buffer_p(Nm) of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    ((Nm =:= "rt_jit_symtab") orelse ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "rt_clo_")))
-            end
+            ((Nm =:= "rt_jit_symtab") orelse ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "rt_clo_")))
     end.
 
 %% Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.

@@ -870,17 +870,60 @@ func xaAirRtW1dSlicePart02() any {
 										},
 									},
 								},
-								[]any{
-									alSym("tbl"),
-									alSym("i64"),
-									[]any{alSym("val->i64"), []any{alSym("data"), "rt_d_byte_strs"}},
-								},
 							},
 							[]any{
-								alSym("ret"),
+								alSym("impl"),
 								[]any{
-									alSym("i64->val"),
-									[]any{alSym("or"), []any{alSym("+"), alSym("tbl"), []any{alSym("*"), alSym("b"), 24}}, 2},
+									alSym("wasm32"),
+									[]any{
+										alSym("ret"),
+										[]any{
+											alSym("i64->val"),
+											[]any{
+												alSym("or"),
+												[]any{
+													alSym("+"),
+													[]any{alSym("val->i64"), []any{alSym("data"), "rt_d_byte_strs"}},
+													[]any{alSym("*"), alSym("b"), 24},
+												},
+												2,
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("portable"),
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("tbl"),
+												alSym("i64"),
+												[]any{
+													alSym("load-acq"),
+													alSym("i64"),
+													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_bss_str_cache"}},
+													0,
+												},
+											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("tbl"), 0},
+											[]any{alSym("tailcall"), "rt_w1d_byte_str_init_get", alSym("b")},
+										},
+										[]any{
+											alSym("ret"),
+											[]any{
+												alSym("i64->val"),
+												[]any{
+													alSym("or"),
+													[]any{alSym("+"), []any{alSym("+"), alSym("tbl"), 2400}, []any{alSym("*"), alSym("b"), 24}},
+													2,
+												},
+											},
+										},
+									},
 								},
 							},
 						},

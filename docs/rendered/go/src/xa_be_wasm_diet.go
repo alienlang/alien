@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -131,6 +131,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
 // Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
@@ -12235,6 +12236,280 @@ func xaBeWasmSpecPrintFns(fns any, dm any, acc any) any {
 				}
 			}(), acc),
 		)
+	}
+}
+
+// True when `fn` mentions any direct `rt_b_str` or `rt_b_equal` call or tail call.
+// local
+func xaBeWasmFnHasStrP(blks any, bi any, nb any) any {
+	if (bi >= nb) {
+		return nil
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		tm := xaAirBlkTerm(b)
+		tn := func() any { if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "tailcall.rt")) { return xaAirVCalleeName(xaAirTermArgs(tm)) }; return nil }()
+		hit := (alEqual(tn, "rt_b_str") || alEqual(tn, "rt_b_equal"))
+		if (alTruthy(hit) ||
+			alTruthy(xaBeWasmInstsHasStrEqP(xaAirBlkInsts(b), 0, xaAirVNinsts(xaAirBlkInsts(b))))) {
+			return true
+		} else {
+			return xaBeWasmFnHasStrP(blks, alWrap((bi + 1)), nb)
+		}
+	}
+}
+
+// True when any instruction in `insts[i..n)` is `(call.rt rt_b_str ...)` or `(call.rt rt_b_equal ...)`.
+// local
+func xaBeWasmInstsHasStrEqP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		cn := func() any { if alEqual(alStr(xaAirInstOp(ins)), "call.rt") { return xaAirVCalleeName(xaAirInstArgs(ins)) }; return nil }()
+		if (alEqual(cn, "rt_b_str") || alEqual(cn, "rt_b_equal")) {
+			return true
+		} else {
+			return xaBeWasmInstsHasStrEqP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Eliminate proven-string `(call.rt rt_b_str v)` via SSA var substitution (`subst`), rewrite integer-proven
+// `rt_b_str` -> `rt_b_number_to_string`, and rewrite string-string `rt_b_equal` -> `rt_b_str_eq` in `insts[i..n)`.
+// local
+func xaBeWasmSpecStrInsts(insts any, i any, n any, sm any, gm any, fm any, fgm any, acc any, subst any) any {
+	if (i >= n) {
+		return alCons(acc, subst)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		nm := func() any { if alEqual(op, "call.rt") { return xaAirVCalleeName(args) }; return nil }()
+		cargs := func() any { if (nm == nil) { return nil }; return alTail(args) }()
+		src := xaAirInstSrc(ins)
+		at := xaAirInstAttrs(ins)
+		if (alEqual(nm, "rt_b_str") &&
+			(xaListLen(cargs) == 1) &&
+			alEq(xaAirVOpTag(alHead(cargs)), alSym("var")) &&
+			pairp(dsts) &&
+			(alTail(dsts) == nil) &&
+			alTruthy(xaBeWasmAllStrOpsP(cargs, sm, gm))) {
+			return xaBeWasmSpecStrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				sm,
+				gm,
+				fm,
+				fgm,
+				acc,
+				alPut(subst, alHead(alHead(dsts)), alHead(cargs)),
+			)
+		} else if (alEqual(nm, "rt_b_str") &&
+			(xaListLen(cargs) == 1) &&
+			alEq(xaAirVOpTag(alHead(cargs)), alSym("var")) &&
+			(alTruthy(alGet(fm, xaAirVOpArg1(alHead(cargs)))) ||
+				((!(fgm == nil)) && alTruthy(alGet(fgm, xaAirVOpArg1(alHead(cargs))))))) {
+			return xaBeWasmSpecStrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				sm,
+				gm,
+				fm,
+				fgm,
+				alCons(xaAirMkInst(
+					dsts,
+					"call.rt",
+					alCons([]any{alSym("imm-sym"), "rt_b_number_to_string"}, cargs),
+					xaAirInstFacts(ins),
+					src,
+					at,
+				), acc),
+				subst,
+			)
+		} else if (alEqual(nm, "rt_b_equal") &&
+			(xaListLen(cargs) == 2) &&
+			alTruthy(xaBeWasmAllStrOpsP(cargs, sm, gm))) {
+			return xaBeWasmSpecStrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				sm,
+				gm,
+				fm,
+				fgm,
+				alCons(xaAirMkInst(
+					dsts,
+					"call.rt",
+					alCons([]any{alSym("imm-sym"), "rt_b_str_eq"}, cargs),
+					xaAirInstFacts(ins),
+					src,
+					at,
+				), acc),
+				subst,
+			)
+		} else {
+			return xaBeWasmSpecStrInsts(insts, alWrap((i + 1)), n, sm, gm, fm, fgm, alCons(ins, acc), subst)
+		}
+	}
+}
+
+// Rewrite all blocks of one AIR-L function for target-independent string/integer `rt_b_str` and string `rt_b_equal`,
+// returning `(new-blocks . subst)` where `subst` maps eliminated proven-string `rt_b_str` defs to their argument var.
+// local
+func xaBeWasmSpecStrBlks(blks any, bi any, nb any, reach any, eff any, feff any, sm any, fm any, acc any, subst any) any {
+	if (bi >= nb) {
+		return alCons(xaAirListToVec(reverse(acc)), subst)
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		bn := xaAirBlkName(b)
+		gm := func() any { if (alGet(reach, bn) == nil) { return nil }; return xaBeWasmBlkGm(bn, eff) }()
+		fgm := func() any { if (alGet(reach, bn) == nil) { return nil }; return xaBeWasmBlkGm(bn, feff) }()
+		insts := xaAirBlkInsts(b)
+		ir := xaBeWasmSpecStrInsts(insts, 0, xaAirVNinsts(insts), sm, gm, fm, fgm, nil, subst)
+		irev := alHead(ir)
+		subst1 := alTail(ir)
+		tm := xaAirBlkTerm(b)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		tnm := func() any { if alEqual(top, "tailcall.rt") { return xaAirVCalleeName(targs) }; return nil }()
+		tcargs := func() any { if (tnm == nil) { return nil }; return alTail(targs) }()
+		tm1 := func() any {
+			if (alEqual(tnm, "rt_b_str") &&
+				(xaListLen(tcargs) == 1) &&
+				alEq(xaAirVOpTag(alHead(tcargs)), alSym("var")) &&
+				alTruthy(xaBeWasmAllStrOpsP(tcargs, sm, gm))) {
+				return xaAirMkTerm("ret", tcargs, xaAirTermSrc(tm), xaAirTermAttrs(tm))
+			} else if (alEqual(tnm, "rt_b_str") &&
+				(xaListLen(tcargs) == 1) &&
+				alEq(xaAirVOpTag(alHead(tcargs)), alSym("var")) &&
+				(alTruthy(alGet(fm, xaAirVOpArg1(alHead(tcargs)))) ||
+					((!(fgm == nil)) && alTruthy(alGet(fgm, xaAirVOpArg1(alHead(tcargs))))))) {
+				return xaAirMkTerm(
+					"tailcall.rt",
+					alCons([]any{alSym("imm-sym"), "rt_b_number_to_string"}, tcargs),
+					xaAirTermSrc(tm),
+					xaAirTermAttrs(tm),
+				)
+			} else if (alEqual(tnm, "rt_b_equal") &&
+				(xaListLen(tcargs) == 2) &&
+				alTruthy(xaBeWasmAllStrOpsP(tcargs, sm, gm))) {
+				return xaAirMkTerm(
+					"tailcall.rt",
+					alCons([]any{alSym("imm-sym"), "rt_b_str_eq"}, tcargs),
+					xaAirTermSrc(tm),
+					xaAirTermAttrs(tm),
+				)
+			} else {
+				return tm
+			}
+		}()
+		return xaBeWasmSpecStrBlks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			reach,
+			eff,
+			feff,
+			sm,
+			fm,
+			alCons(xaAirMkBlk(
+				xaAirBlkId(b),
+				bn,
+				xaAirBlkParams(b),
+				xaAirListToVec(reverse(irev)),
+				tm1,
+				xaAirBlkAttrs(b),
+			), acc),
+			subst1,
+		)
+	}
+}
+
+// Chase `subst` var chain starting at `op` to its surviving root operand (bounded by `rem` hops for termination).
+// local
+func xaBeWasmChaseSubst(op any, subst any, rem any) any {
+	if ((rem <= 0) || (!(alEq(xaAirVOpTag(op), alSym("var"))))) {
+		return op
+	} else {
+		k := xaAirVOpArg1(op)
+		if alHas(subst, k) {
+			return xaBeWasmChaseSubst(alGet(subst, k), subst, alWrap((rem - 1)))
+		} else {
+			return op
+		}
+	}
+}
+
+// Flatten every entry in `subst` to a direct 1-hop mapping so arbitrarily deep `(str ...)` chains never hit hop caps.
+// local
+func xaBeWasmFlattenSubstLoop(ks any, subst any, n any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return xaBeWasmFlattenSubstLoop(
+			alTail(ks),
+			subst,
+			n,
+			alPut(acc, k, xaBeWasmChaseSubst(alGet(subst, k), subst, n)),
+		)
+	}
+}
+
+// Target-independent flow-sensitive AIR-L pass specializing proven integer `(str x)` -> `rt_b_number_to_string`,
+// eliminating proven string `(str x)` via flattened SSA substitution (or `ret x` for tail calls), and specializing
+// proven string-string `rt_b_equal` -> `rt_b_str_eq`.
+func xaBeWasmSpecStrFn(fn any) any {
+	blks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blks)
+	if ((nb <= 0) || (!(alTruthy(xaBeWasmFnHasStrP(blks, 0, nb))))) {
+		return fn
+	} else {
+		entry := xaAirBlkName(xaAirVBlkAt(blks, 0))
+		p0 := xaBeWasmSfSeedParams(xaAirFnParams(fn), map[any]any{}, map[any]any{})
+		p1 := xaBeWasmSfSeedParams(xaAirBlkParams(xaAirVBlkAt(blks, 0)), alHead(p0), alTail(p0))
+		st := xaBeWasmSfBlks(blks, 0, nb, map[any]any{}, alHead(p1), alTail(p1), map[any]any{}, map[any]any{})
+		reach := xaBeWasmCfgReach([]any{entry}, map[any]any{}, nth(3, st))
+		rcfg := xaBeWasmBuildReachCfg(
+			blks,
+			0,
+			nb,
+			reach,
+			nth(3, st),
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+		)
+		sg := xaBeWasmSeedGuards(blks, 0, nb, entry, reach, nth(0, rcfg), map[any]any{})
+		eff := xaBeWasmComputeEff(blks, nb, entry, reach, nth(1, rcfg), sg)
+		fg := xaBeWasmSeedFixGuards(blks, 0, nb, entry, reach, nth(0, rcfg), map[any]any{})
+		feff := xaBeWasmComputeEff(blks, nb, entry, reach, nth(1, rcfg), fg)
+		sm := xaBeWasmBparamStrs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st))
+		fm := xaBeWasmBparamStrs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), feff, nth(1, st))
+		res := xaBeWasmSpecStrBlks(blks, 0, nb, reach, eff, feff, sm, fm, nil, map[any]any{})
+		nblks := alHead(res)
+		subst0 := alTail(res)
+		ns := alLen(subst0)
+		if (ns > 0) {
+			subst := xaBeWasmFlattenSubstLoop(mapKeys(subst0), subst0, ns, map[any]any{})
+			return xaAirOptRebuildFn(fn, xaAirOptApplySubstBlks(nblks, 0, nb, subst, nil))
+		} else {
+			return xaAirMkFn(
+				xaAirFnName(fn),
+				xaAirFnParams(fn),
+				xaAirFnRets(fn),
+				xaAirFnEffects(fn),
+				xaAirFnCaps(fn),
+				nblks,
+				xaAirFnValtbl(fn),
+				xaAirFnValord(fn),
+				xaAirFnBlkidx(fn),
+				xaAirFnAttrs(fn),
+			)
+		}
 	}
 }
 

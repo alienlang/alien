@@ -113,7 +113,8 @@ private func xaAirRtPalLibLifecycleState() -> Any? {
                         ],
                         ["store", "i64", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]], 0, 0],
                         ["store", "i64", ["i64->ptr", ["sym-addr", "rt_perm_ptr"]], 0, 0],
-                        ["store", "i64", ["i64->ptr", ["sym-addr", "rt_perm_end"]], 0, 0]
+                        ["store", "i64", ["i64->ptr", ["sym-addr", "rt_perm_end"]], 0, 0],
+                        ["store", "i64", ["i64->ptr", ["sym-addr", "rt_bss_str_cache"]], 0, 0]
                     ]
                 ]
             ]

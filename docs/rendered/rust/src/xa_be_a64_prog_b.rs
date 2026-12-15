@@ -773,18 +773,15 @@ fn xa_be_a64_collect_udata_lbls(udata: Val, m: Val) -> Val {
     }
 }
 
-/// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+/// True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`.
 pub fn xa_be_a64_rt_data_keep_lbl_p(nm: Val, live_lbls: Val) -> Val {
     al_or(
         xa_sb_has_p(nm, live_lbls),
-        || al_or(
-            xa_rt_bss_buffer_p(nm),
-            || (
-                (nm == "rt_jit_symtab") ||
-                (
-                    (nm.len() >= 7) &&
-                    ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")
-                )
+        || (
+            (nm == "rt_jit_symtab") ||
+            (
+                (nm.len() >= 7) &&
+                ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")
             )
         )
     )

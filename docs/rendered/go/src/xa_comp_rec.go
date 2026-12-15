@@ -5773,29 +5773,34 @@ func xaAirFnsX64TgtP(fns any) any {
 	}
 }
 
+// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 func xaAirOptLFnPostRo(fn any, roFns any) any {
 	f0 := xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
-	if ((!alTruthy(xaAirOptLoopEnabledP(f0))) || alTruthy(xaAirPtwColdWrapP(f0))) {
-		return xaAirWproofLCheck(f0)
-	} else {
-		f1 := xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0))
-		f2 := xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1))
-		f2b := func() any { if alEq(f2, f1) { return f2 }; return xaAirOptR1Sar3Fn(f2) }()
-		f3 := xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
-		f3b := func() any { if alEq(f3, f2b) { return f3 }; return xaAirOptR1Sar3Fn(f3) }()
-		f4 := xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
-		f5 := xaAirOptR1Load2WinFn(f4)
-		f6 := func() any { if alEq(f5, f4) { return f5 }; return xaAirOptR1SinkBrFn(f5) }()
-		f7 := func() any {
-			fa := xaAirFnAttrs(f6)
-			if (alTruthy(xaAirVHasAttrP(fa, "tgt-wasm")) || alTruthy(xaAirVHasAttrP(fa, "opt-size"))) {
-				return f6
+	return xaBeWasmSpecStrFn(
+		func() any {
+			if ((!alTruthy(xaAirOptLoopEnabledP(f0))) || alTruthy(xaAirPtwColdWrapP(f0))) {
+				return xaAirWproofLCheck(f0)
 			} else {
-				return xaAirOptLHoistImm64Fn(f6)
+				f1 := xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0))
+				f2 := xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1))
+				f2b := func() any { if alEq(f2, f1) { return f2 }; return xaAirOptR1Sar3Fn(f2) }()
+				f3 := xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
+				f3b := func() any { if alEq(f3, f2b) { return f3 }; return xaAirOptR1Sar3Fn(f3) }()
+				f4 := xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
+				f5 := xaAirOptR1Load2WinFn(f4)
+				f6 := func() any { if alEq(f5, f4) { return f5 }; return xaAirOptR1SinkBrFn(f5) }()
+				f7 := func() any {
+					fa := xaAirFnAttrs(f6)
+					if (alTruthy(xaAirVHasAttrP(fa, "tgt-wasm")) || alTruthy(xaAirVHasAttrP(fa, "opt-size"))) {
+						return f6
+					} else {
+						return xaAirOptLHoistImm64Fn(f6)
+					}
+				}()
+				return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7))
 			}
-		}()
-		return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7))
-	}
+		}(),
+	)
 }
 
 func xaAirOptLFnPost(fn any) any {

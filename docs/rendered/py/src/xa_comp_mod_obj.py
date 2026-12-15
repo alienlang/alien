@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 199 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2063,6 +2063,20 @@ def xa_obj_a64_par_rt_chunk(task):
     rr = xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmodw, xa_air_ra_target_a64(), None)
     return [tail(rr), head(rr)]
 
+# Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away.
+# local
+def xa_obj_a64_par_rt_chunk_nosb2(task):
+    base_id = nth(0, task)
+    rforms = nth(1, task)
+    tgt_desc = nth(2, task)
+    sigs = nth(3, task)
+    rt_lbl_map = nth(4, task)
+    rt_dm = nth(5, task)
+    cmodw = xa_be_a64_cmod_chunk_init(nth(6, task), base_id)
+    fns = xa_air_opt_no_sb2_fns(xa_air_rt_lower_routines(rforms, tgt_desc, sigs), None)
+    rr = xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmodw, xa_air_ra_target_a64(), None)
+    return [tail(rr), head(rr)]
+
 # Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
 # local
 def xa_obj_a64_merge_rt_res(res_vec, idx, n, cmod, new_id, irs_acc, syms, symord, strs, strord, bigs, bigord, quos, data):
@@ -2081,7 +2095,7 @@ def xa_obj_a64_merge_rt_res(res_vec, idx, n, cmod, new_id, irs_acc, syms, symord
 
 # Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
 # local
-def xa_obj_a64_compile_rt_rforms(rforms, tgt_desc, sigs, rt_lbl_map, rt_dm, cmod, ra_tgt):
+def xa_obj_a64_compile_rt_rforms(rforms, tgt_desc, sigs, rt_lbl_map, rt_dm, cmod, ra_tgt, no_sb2_p):
     n = xa_list_len(rforms)
     if ((n >= 48) and (xa_cmod_sandbox_p(cmod) is None)):
         nworkers = (8 if (n >= 120) else 4)
@@ -2101,11 +2115,13 @@ def xa_obj_a64_compile_rt_rforms(rforms, tgt_desc, sigs, rt_lbl_map, rt_dm, cmod
             cmod,
             None
         )
-        res_vec = pmap_vec(xa_obj_a64_par_rt_chunk, tasks)
+        res_vec = pmap_vec((xa_obj_a64_par_rt_chunk_nosb2 if al_truthy(no_sb2_p) else xa_obj_a64_par_rt_chunk), tasks)
         new_id = (id0 + ((nworkers + 1) * id_step))
         return xa_obj_a64_merge_rt_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
     else:
-        return xa_obj_a64_compile_fns(xa_air_rt_lower_routines(rforms, tgt_desc, sigs), rt_lbl_map, rt_dm, cmod, ra_tgt, None)
+        fns0 = xa_air_rt_lower_routines(rforms, tgt_desc, sigs)
+        fns = (xa_air_opt_no_sb2_fns(fns0, None) if al_truthy(no_sb2_p) else fns0)
+        return xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmod, ra_tgt, None)
 
 # Emit AArch64 compact forwarding stubs using O(1) kept-routine map `names-m`.
 # local
@@ -2246,7 +2262,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         rt_dm = xa_be_x64_build_data_map_loop(rt_mod_data, {})
         cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2)
         pswap = xa_obj_a64_apple_pthread_swap_rforms((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), rt_rforms0, rt_names_m)
-        rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt)
+        rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt, (al_bool((not al_truthy(uses_jit_p))) and al_bool((xa_cmod_sandbox_p(cmod2p) is None))))
         cmod3 = head(rr)
         rt_irs = tail(rr)
         ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map)

@@ -2662,6 +2662,7 @@
          (f4 (xa-air-opt-l-o2-post-pre f3)))
     (if wasm-p f4 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f4)))))
 
+;; Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 (def xa-air-opt-l-fn (fn0)
   (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
 

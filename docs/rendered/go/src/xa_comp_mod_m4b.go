@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1013,28 +1013,168 @@ func xaAirM4bGenericCliRoots() any {
 	}
 }
 
-// Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+// True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
 // local
-func xaAirM4bExportsArityLoop(names any, cmod any, funs any, mode any) any {
+func xaAirM4bScalarGkOkP(gk any, mode any) any {
+	if (!stringp(gk)) {
+		return nil
+	} else if alEq(mode, alSym("nopair")) {
+		return ((!(alEqual(gk, "pair"))) && (!(alEqual(gk, "list"))))
+	} else if alEq(mode, alSym("noflt")) {
+		return (!(xaStrIn(
+			gk,
+			"fix",
+			"int",
+			"bigint",
+			"string",
+			"symbol",
+			"pid",
+			"slice",
+			"strbuf",
+			"ext-bytes",
+			"mut-bytes",
+			"closure",
+			"i64-vec",
+			"i32-vec",
+			"u8-vec",
+			"raw-i64-struct",
+		) == nil))
+	} else {
+		return nil
+	}
+}
+
+// True when every union member descriptor in `ds` satisfies `mode`.
+// local
+func xaAirM4bGuardListOkP(ds any, mode any) any {
+	if (ds == nil) {
+		return true
+	} else if alTruthy(xaAirM4bGuardDescOkP(alHead(ds), mode)) {
+		return xaAirM4bGuardListOkP(alTail(ds), mode)
+	} else {
+		return nil
+	}
+}
+
+// True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+// satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+// local
+func xaAirM4bGuardDescOkP(d any, mode any) any {
+	if stringp(d) {
+		return xaAirM4bScalarGkOkP(d, mode)
+	} else if (!pairp(d)) {
+		return nil
+	} else if alEq(alHead(d), alSym("opt")) {
+		return xaAirM4bGuardDescOkP(nth(1, d), mode)
+	} else if alEq(alHead(d), alSym("or")) {
+		return alAnd(pairp(alTail(d)), func() any { return xaAirM4bGuardListOkP(alTail(d), mode) })
+	} else if (alEq(alHead(d), alSym("symlit")) || alEq(alHead(d), alSym("raw-i64-struct"))) {
+		return true
+	} else if alEq(alHead(d), alSym("tvec")) {
+		if alEq(mode, alSym("noflt")) {
+			return (!(xaStrIn(nth(1, d), "i64-vec", "i32-vec", "u8-vec") == nil))
+		} else {
+			return true
+		}
+	} else if (alEq(alHead(d), alSym("rec")) ||
+		alEq(alHead(d), alSym("pvec")) ||
+		alEq(alHead(d), alSym("tup")) ||
+		alEq(alHead(d), alSym("struct")) ||
+		alEq(alHead(d), alSym("adt")) ||
+		alEq(alHead(d), alSym("raw-f64-struct"))) {
+		return (!(alEq(mode, alSym("noflt"))))
+	} else {
+		return nil
+	}
+}
+
+// True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+// When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+// local
+func xaAirM4bTcEnforcedOkP(tc any, cmod any, mode any, paramP any, allowbig any) any {
+	sg := xaAirLCmodStructRetGuard(tc, cmod)
+	if ((!(sg == nil)) &&
+		((!alTruthy(paramP)) ||
+			stringp(sg) ||
+			(!(xaAirLCmodStructGuardExpr(alSym("p"), tc, cmod) == nil)))) {
+		return xaAirM4bGuardDescOkP(sg, mode)
+	} else {
+		ts := xaAirLCmodTypeSymName(tc, allowbig)
+		gk := func() any { if (ts == nil) { return nil }; return xaAirLCmodGuardKindStr(ts) }()
+		if (gk == nil) {
+			return nil
+		} else {
+			return xaAirM4bScalarGkOkP(gk, mode)
+		}
+	}
+}
+
+// True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value.
+// local
+func xaAirM4bPtsNonFltP(pts any, cmod any, allowbig any) any {
+	if (pts == nil) {
+		return true
+	} else if alTruthy(xaAirM4bTcEnforcedOkP(alHead(pts), cmod, alSym("noflt"), true, allowbig)) {
+		return xaAirM4bPtsNonFltP(alTail(pts), cmod, allowbig)
+	} else {
+		return nil
+	}
+}
+
+// Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+// arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+// export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+// local
+func xaAirM4bExportsArityLoop(names any, cmod any, funs any, ftypes any, mode any) any {
 	if (names == nil) {
-		return alEq(mode, alSym("zero"))
+		return (alEq(mode, alSym("zero")) || alEq(mode, alSym("nopair")) || alEq(mode, alSym("noargflt")))
 	} else {
 		nm := alHead(names)
 		if (!(alTruthy(xaAirM4bExportP(cmod, nm)))) {
-			return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, mode)
+			return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, ftypes, mode)
 		} else {
 			rec := xaSbGetVal(nm, funs)
 			ar := func() any { if pairp(rec) { return nth(1, rec) }; return -1 }()
 			if alEq(mode, alSym("zero")) {
 				if (numberp(ar) && (ar == 0)) {
-					return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, mode)
+					return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, ftypes, mode)
 				} else {
 					return nil
+				}
+			} else if alEq(mode, alSym("nopair")) {
+				thit := func() any { if (ftypes == nil) { return nil }; return xaSbGet(nm, ftypes) }()
+				rt0 := func() any { if (pairp(thit) && pairp(alTail(thit))) { return alTail(alTail(thit)) }; return 0 }()
+				rt := xaAirLCmodGuardRetType(nm, rt0, cmod)
+				body0 := func() any { if pairp(rec) { return nth(3, rec) }; return nil }()
+				obody1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
+				if ((!(alEqual(rt, 1) && alTruthy(xaAirLCmodRawI64RefP(nm, obody1, cmod)))) &&
+					alTruthy(xaAirM4bTcEnforcedOkP(rt, cmod, alSym("nopair"), nil, nil))) {
+					return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, ftypes, mode)
+				} else {
+					return nil
+				}
+			} else if alEq(mode, alSym("noargflt")) {
+				if (numberp(ar) && (ar == 0)) {
+					return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, ftypes, mode)
+				} else if ((!numberp(ar)) || (ar < 0) || (ftypes == nil)) {
+					return nil
+				} else {
+					thit := xaSbGet(nm, ftypes)
+					pts := func() any { if (pairp(thit) && pairp(alTail(thit))) { return alHead(alTail(thit)) }; return nil }()
+					rt0 := func() any { if (pairp(thit) && pairp(alTail(thit))) { return alTail(alTail(thit)) }; return 0 }()
+					body0 := func() any { if pairp(rec) { return nth(3, rec) }; return nil }()
+					obody1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
+					allowbig := xaAirLCmodRawI64CtorP(nm, rt0, obody1, cmod)
+					if ((xaListLen(pts) == ar) && alTruthy(xaAirM4bPtsNonFltP(pts, cmod, allowbig))) {
+						return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, ftypes, mode)
+					} else {
+						return nil
+					}
 				}
 			} else if (numberp(ar) && ((ar == 2) || (ar == -1))) {
 				return true
 			} else {
-				return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, mode)
+				return xaAirM4bExportsArityLoop(alTail(names), cmod, funs, ftypes, mode)
 			}
 		}
 	}
@@ -1045,7 +1185,7 @@ func xaAirM4bExportsAllZeroP(cmod any) any {
 	return alAnd(
 		(!(cmod == nil)),
 		func() any {
-			return xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), alSym("zero"))
+			return xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), nil, alSym("zero"))
 		},
 	)
 }
@@ -1055,7 +1195,47 @@ func xaAirM4bExportsHasReplStepP(cmod any) any {
 	return alAnd(
 		(!(cmod == nil)),
 		func() any {
-			return xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), alSym("repl"))
+			return xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), nil, alSym("repl"))
+		},
+	)
+}
+
+// True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`).
+func xaAirM4bExportsNoRetPairP(cmod any) any {
+	tt := func() any { if (cmod == nil) { return nil }; return xaCmodTyptbl(cmod) }()
+	ft := func() any { if pairp(tt) { return alHead(tt) }; return nil }()
+	return alAnd(
+		(!(cmod == nil)),
+		func() any {
+			return alAnd(
+				(!(ft == nil)),
+				func() any {
+					return xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), ft, alSym("nopair"))
+				},
+			)
+		},
+	)
+}
+
+// True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`).
+func xaAirM4bExportsNoArgFltP(cmod any) any {
+	tt := func() any { if (cmod == nil) { return nil }; return xaCmodTyptbl(cmod) }()
+	ft := func() any { if pairp(tt) { return alHead(tt) }; return nil }()
+	return alAnd(
+		(!(cmod == nil)),
+		func() any {
+			return alAnd(
+				(!(ft == nil)),
+				func() any {
+					return xaAirM4bExportsArityLoop(
+						xaCmodXcmfunord(cmod),
+						cmod,
+						xaCmodXcmfuns(cmod),
+						ft,
+						alSym("noargflt"),
+					)
+				},
+			)
 		},
 	)
 }
@@ -5754,11 +5934,7 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 				}
 			}()
 			q18 := xaAirOptR1SinkColdFn(q17b)
-			if (xaAirWproofCallsOf(q18) == nil) {
-				return q18
-			} else {
-				return xaAirWproofLCheck(q18)
-			}
+			return xaBeWasmSpecStrFn(func() any { if (xaAirWproofCallsOf(q18) == nil) { return q18 }; return xaAirWproofLCheck(q18) }())
 		}
 	}
 }

@@ -364,6 +364,13 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_perm_end")),
               int64_t{0},
               int64_t{0}
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_bss_str_cache")),
+              int64_t{0},
+              int64_t{0}
             )
           )
         )

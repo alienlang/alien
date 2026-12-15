@@ -305,6 +305,8 @@ function xaBeA64RtDataHwTailOpts(tgtDesc: unknown, minos: unknown, shaniP: unkno
     [
       [sym("lbl"), "rt_has_avx2_fma"],
       [sym("u64"), 1n],
+      [sym("lbl"), "rt_bss_str_cache"],
+      [sym("u64"), 0n],
       [sym("lbl"), "rt_has_sha_ni"],
       [sym("u64"), (al_truthy(appleP) ? 1n : 0n)],
       [sym("lbl"), "rt_has_sse42"],
