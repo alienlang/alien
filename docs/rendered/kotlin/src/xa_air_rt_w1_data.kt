@@ -5538,7 +5538,123 @@ private fun xaAirRtW1dSimdPart07b(): Any? {
             )
         ),
         listOf("portable", listOf("ret", listOf("i64->val", -8L)))
-    )))
+    )), listOf(
+        "routine",
+        "rt_w1x_find_non_ascii_avx",
+        listOf(listOf("sp", "ptr"), listOf("pos", "i64"), listOf("n", "i64")),
+        "->",
+        listOf("val"),
+        listOf("attrs", "noguard"),
+        listOf(
+            "impl",
+            listOf(
+                "x86-64",
+                listOf(
+                    "while",
+                    listOf("<=", listOf("+", "pos", 128L), "n"),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf(
+                                "v01",
+                                listOf("vec", "i8", 32L),
+                                listOf(
+                                    "vor",
+                                    listOf("vload", listOf("vec", "i8", 32L), "sp", "pos"),
+                                    listOf("vload", listOf("vec", "i8", 32L), "sp", listOf("+", "pos", 32L))
+                                )
+                            ),
+                            listOf(
+                                "v23",
+                                listOf("vec", "i8", 32L),
+                                listOf(
+                                    "vor",
+                                    listOf("vload", listOf("vec", "i8", 32L), "sp", listOf("+", "pos", 64L)),
+                                    listOf("vload", listOf("vec", "i8", 32L), "sp", listOf("+", "pos", 96L))
+                                )
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("vmask", listOf("vor", "v01", "v23")), 0L),
+                            listOf(
+                                "progn",
+                                listOf(
+                                    "if",
+                                    listOf("==", listOf("vmask", "v01"), 0L),
+                                    listOf("set!", "pos", listOf("+", "pos", 64L))
+                                ),
+                                listOf("break")
+                            )
+                        )
+                    ),
+                    listOf("set!", "pos", listOf("+", "pos", 128L))
+                ),
+                listOf(
+                    "while",
+                    listOf("<=", listOf("+", "pos", 32L), "n"),
+                    listOf(
+                        "let",
+                        listOf(listOf("m", "i64", listOf("vmask", listOf("vload", listOf("vec", "i8", 32L), "sp", "pos")))),
+                        listOf(
+                            "if",
+                            listOf("!=", "m", 0L),
+                            listOf(
+                                "progn",
+                                listOf("vzeroupper"),
+                                listOf("ret", listOf("fix-word", listOf("shl", listOf("+", "pos", listOf("ctz", "m")), 3L)))
+                            )
+                        )
+                    ),
+                    listOf("set!", "pos", listOf("+", "pos", 32L))
+                ),
+                listOf(
+                    "if",
+                    listOf("<", "pos", "n"),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf("last", "i64", listOf("-", "n", 32L)),
+                            listOf(
+                                "m",
+                                "i64",
+                                listOf(
+                                    "shr",
+                                    listOf("vmask", listOf("vload", listOf("vec", "i8", 32L), "sp", "last")),
+                                    listOf("-", "pos", "last")
+                                )
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", "m", 0L),
+                            listOf(
+                                "progn",
+                                listOf("vzeroupper"),
+                                listOf("ret", listOf("fix-word", listOf("shl", listOf("+", "pos", listOf("ctz", "m")), 3L)))
+                            )
+                        )
+                    )
+                ),
+                listOf("vzeroupper"),
+                listOf("ret", listOf("fix-word", listOf("shl", "n", 3L)))
+            ),
+            listOf(
+                "portable",
+                listOf(
+                    "while",
+                    listOf("<", "pos", "n"),
+                    listOf(
+                        "if",
+                        listOf("u>=", listOf("zext", "i64", listOf("load", "i8", "sp", "pos")), 128L),
+                        listOf("ret", listOf("fix-word", listOf("shl", "pos", 3L)))
+                    ),
+                    listOf("set!", "pos", listOf("+", "pos", 1L))
+                ),
+                listOf("ret", listOf("fix-word", listOf("shl", "n", 3L)))
+            )
+        )
+    ))
 }
 
 // Part 8 of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:

@@ -2481,10 +2481,61 @@ template <typename C> inline auto al_tail(const C& xs) {
 }
 
 /// Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-/// `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+/// `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_slice_part_04a() {
   const auto a64 = xa_air_rt_w1d_eq_a64_parts();
+  const auto eq16 = sexp(
+    al_sym("ret"),
+    sexp(
+      al_sym("select"),
+      sexp(
+        al_sym("=="),
+        sexp(
+          al_sym("and"),
+          sexp(
+            al_sym("vmask"),
+            sexp(
+              al_sym("veq"),
+              sexp(
+                al_sym("vload"),
+                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                al_sym("a"),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("vload"),
+                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                al_sym("b"),
+                int64_t{0}
+              )
+            )
+          ),
+          sexp(
+            al_sym("vmask"),
+            sexp(
+              al_sym("veq"),
+              sexp(
+                al_sym("vload"),
+                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                al_sym("a"),
+                sexp(al_sym("-"), al_sym("n"), int64_t{16})
+              ),
+              sexp(
+                al_sym("vload"),
+                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                al_sym("b"),
+                sexp(al_sym("-"), al_sym("n"), int64_t{16})
+              )
+            )
+          )
+        ),
+        int64_t{65535}
+      ),
+      sexp(al_sym("true")),
+      sexp(nullptr)
+    )
+  );
   return xa_air_rt_pal_ffi_sub(
     sexp(
       sexp(
@@ -2583,7 +2634,15 @@ template <typename C> inline auto al_tail(const C& xs) {
                 )
               ),
               sexp(al_sym("if"), sexp(al_sym("<"), al_sym("n"), int64_t{16}), al_sym("__short_eq__")),
-              sexp(al_sym("impl"), al_sym("__x64__"), al_sym("__a64__")),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("<="), al_sym("n"), int64_t{32}),
+                sexp(
+                  al_sym("impl"),
+                  sexp(al_sym("x86-64"), al_sym("__eq16__")),
+                  sexp(al_sym("aarch64"), al_sym("__a64_16__"))
+                )
+              ),
               sexp(
                 al_sym("tailcall"),
                 "rt_w1d_eq_bytes_val",
@@ -2599,12 +2658,8 @@ template <typename C> inline auto al_tail(const C& xs) {
     ),
     al_list(
       al_cons(al_sym("__short_eq__"), al_cons(al_sym("progn"), xa_air_rt_w1d_short_eq(al_sym("n")))),
-      al_cons(al_sym("__x64__"), al_cons(al_sym("x86-64"), xa_air_rt_w1d_eq_x64_16())),
-      al_cons(al_sym("__a64__"), al_list(
-        al_sym("aarch64"),
-        al_list(al_sym("if"), sexp(al_sym("<="), al_sym("n"), int64_t{32}), al_head(a64)),
-        al_tail(a64)
-      ))
+      al_cons(al_sym("__eq16__"), eq16),
+      al_cons(al_sym("__a64_16__"), al_head(a64))
     )
   );
 }

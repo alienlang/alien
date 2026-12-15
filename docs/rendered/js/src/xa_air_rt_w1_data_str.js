@@ -1434,11 +1434,42 @@ function xaAirRtW1dSlicePart03() {
 
 /**
  * Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
- * `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+ * `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
  */
 // local
 function xaAirRtW1dSlicePart04a() {
   const a64 = xaAirRtW1dEqA64Parts();
+  const eq16 = [
+    sym("ret"),
+    [
+      sym("select"),
+      [
+        sym("=="),
+        [
+          sym("and"),
+          [
+            sym("vmask"),
+            [
+              sym("veq"),
+              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 0n],
+              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 0n]
+            ]
+          ],
+          [
+            sym("vmask"),
+            [
+              sym("veq"),
+              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), [sym("-"), sym("n"), 16n]],
+              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), [sym("-"), sym("n"), 16n]]
+            ]
+          ]
+        ],
+        65535n
+      ],
+      [sym("true")],
+      [null]
+    ]
+  ];
   return xaAirRtPalFfiSub(
     [
       [
@@ -1495,7 +1526,11 @@ function xaAirRtW1dSlicePart04a() {
                 [sym("b"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("wsub"), 14n]]]
               ],
               [sym("if"), [sym("<"), sym("n"), 16n], sym("__short_eq__")],
-              [sym("impl"), sym("__x64__"), sym("__a64__")],
+              [
+                sym("if"),
+                [sym("<="), sym("n"), 32n],
+                [sym("impl"), [sym("x86-64"), sym("__eq16__")], [sym("aarch64"), sym("__a64_16__")]]
+              ],
               [
                 sym("tailcall"),
                 "rt_w1d_eq_bytes_val",
@@ -1511,11 +1546,8 @@ function xaAirRtW1dSlicePart04a() {
     ],
     [
       cons(sym("__short_eq__"), cons(sym("progn"), xaAirRtW1dShortEq(sym("n")))),
-      cons(sym("__x64__"), cons(sym("x86-64"), xaAirRtW1dEqX6416())),
-      cons(
-        sym("__a64__"),
-        [sym("aarch64"), [sym("if"), [sym("<="), sym("n"), 32n], head(a64)], tail(a64)]
-      )
+      cons(sym("__eq16__"), eq16),
+      cons(sym("__a64_16__"), head(a64))
     ]
   );
 }
