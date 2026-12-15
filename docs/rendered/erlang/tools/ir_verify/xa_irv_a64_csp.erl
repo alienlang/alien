@@ -2625,15 +2625,26 @@ xav_a64_csp_rename(St, Pairs, Gcs) ->
             ),
             Rn = fun(X_2) -> xav_a64_csp_ren_tok(X_2, al_at(Ent, 0), al_at(Ent, 1), al_at(Ent, 2), Gcs) end,
             S1 = al_put(xav_a64_csp_st_map_regs(St, 0, Rn), 64, al_map_fold(fun(M_2, K_1, T1_1) -> al_put(M_2, K_1, Rn(T1_1)) end, #{}, al_at(St, 64))),
-            al_map_fold(fun(S2, K_2, Nm) -> case (K_2 >= 0) of
-        true -> al_put(S2, K_2, xav_a64_csp_tok_add(al_at(S2, K_2), Nm));
-        false -> al_put(S2, 64, al_put(al_at(S2, 64), K_2, xav_a64_csp_tok_add(al_map_get_or(al_at(S2, 64), K_2, unk), Nm)))
+            al_map_fold(fun(S2, K_2, Nm) -> Cur = case (K_2 >= 0) of
+        true -> al_at(S2, K_2);
+        false -> al_map_get_or(al_at(S2, 64), K_2, unk)
+    end,
+    T1_2 = xav_a64_csp_tok_add(Cur, Nm),
+    T2 = case ((is_list(T1_2) andalso T1_2 =/= []) andalso
+        al_truthy(xav_a64_csp_tag0_p(Cur, Gcs)) andalso
+        (not al_truthy(xav_a64_csp_tag0_p(T1_2, Gcs)))) of
+        true -> al_cons(f0, al_cdr(T1_2));
+        false -> T1_2
+    end,
+    case (K_2 >= 0) of
+        true -> al_put(S2, K_2, T2);
+        false -> al_put(S2, 64, al_put(al_at(S2, 64), K_2, T2))
     end end, S1, Hits)
     end.
 
 %% Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-%% and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-%% dropped); any other token unchanged.
+%% and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+%% of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 % local
 % -spec xav_a64_csp_ren_tok(any(), map(), map(), map(), map()) -> any().
 xav_a64_csp_ren_tok(X, Gm, Tm, Tos, Gcs) ->
@@ -2642,7 +2653,7 @@ xav_a64_csp_ren_tok(X, Gm, Tm, Tos, Gcs) ->
         true -> maps:get(X, Tm, nil);
         false -> case (Ns =:= nil orelse Ns =:= []) of
             true -> X;
-            false -> R = xav_a64_csp_tmk(
+            false -> R0 = xav_a64_csp_tmk(
                 al_car(X),
                 xav_list_fold(
                     fun(Acc, Nm) -> (al_map_get_or(Gm, Nm, nil) ++ case maps:is_key(Nm, Tos) of
@@ -2653,6 +2664,12 @@ xav_a64_csp_ren_tok(X, Gm, Tm, Tos, Gcs) ->
                     Ns
                 )
             ),
+            R = case ((is_list(R0) andalso R0 =/= []) andalso
+                al_truthy(xav_a64_csp_tag0_p(X, Gcs)) andalso
+                (not al_truthy(xav_a64_csp_tag0_p(R0, Gcs)))) of
+                true -> al_cons(f0, al_cdr(R0));
+                false -> R0
+            end,
             case ((not (R =:= unk)) andalso
                 ((not al_truthy(xav_a64_csp_dp_join_p(X, Gcs))) orelse al_truthy(xav_a64_csp_dp_join_p(R, Gcs)))) of
                 true -> R;

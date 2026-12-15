@@ -631,7 +631,7 @@ function xavA64CspInState(b, cfg, outs, ax, bstart, v) {
             ? xavA64CspBadSelClob(o1, xavA64CspRenameChain(o1, ch, al_at(ax, 8n)), v, cfg, p, ch, al_at(ax, 8n))
             : o1
         );
-        const r = ((bid >= 0n) ? xavA64CspEdgeMovSync(r0, v, cfg, p) : r0);
+        const r = ((bid >= 0n) ? xavA64CspEdgeMovSync(r0, v, cfg, p, al_at(ax, 8n)) : r0);
         if ((acc === null)) {
           return r;
         } else {
