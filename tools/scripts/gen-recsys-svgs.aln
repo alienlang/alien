@@ -1192,11 +1192,24 @@
            (parse-cli-args (cdr (cdr args)) check-p (car (cdr args)))))
         (t (list nil nil check-p root (cat "unknown argument '" a "'")))))))
 
+;; Returns t when any SVG filename in names exists under bdir (for fail-closed --check guards).
+(def- any-file-exists-p ((bdir str) (names (list str))) -> bool (!fs-ro)
+  (cond
+    ((null names) nil)
+    ((sh/file-p (sh/path-join bdir (car names))) t)
+    (t (any-file-exists-p bdir (cdr names)))))
+
 ;; Builds 8 Light/Dark 386x416 RecSys panel SVGs from bench/ml/results_a100_recsys.json when present.
-(def- build-recsys-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
-  (let ((jpath (sh/path-join root "bench/ml/results_a100_recsys.json")))
+(def- build-recsys-pairs ((root str) (bdir str) (check-p bool)) -> (list (pair str str)) (!fs-ro)
+  (let ((jpath (sh/path-join root "bench/ml/results_a100_recsys.json"))
+        (svg-names (list "ml-recsys-1-light.svg" "ml-recsys-1-dark.svg"
+                         "ml-recsys-2-light.svg" "ml-recsys-2-dark.svg"
+                         "ml-recsys-3-light.svg" "ml-recsys-3-dark.svg"
+                         "ml-recsys-4-light.svg" "ml-recsys-4-dark.svg")))
     (if (not (sh/file-p jpath))
-      nil
+      (if (and check-p (any-file-exists-p bdir svg-names))
+        (error "missing source JSON bench/ml/results_a100_recsys.json while RecSys SVGs exist")
+        nil)
       (let* ((dec (j/decode (read-file jpath)))
              (doc (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
                     (cdr dec)
@@ -1204,7 +1217,7 @@
              (iarr (get doc "interleaved_plan_results"))
              (farr (get doc "fused_recsys_results"))
              (summ (get doc "summary"))
-             (par-ok (get summ "all_parity_pass"))
+             (par-ok (j/jget-bool summ "all_parity_pass" nil))
              (im (index-rows iarr 0 (len iarr) (map)))
              (fm (index-rows farr 0 (len farr) (map)))
              (rows1 (list (pick fm "dlrm_b4096_infer_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
@@ -1246,19 +1259,19 @@
                         (cat "Live PyTorch parity PASS (" (str n-par) "/" (str n-tot) ")")
                         (cat "Parity check FAILED (" (str n-par) "/" (str n-tot) ")")))
              (p1 (render-panel
-                   "A100-40GB: RecSys Infer (us)"
-                   "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys inference latency in microseconds."
+                   "A100: RecSys Infer (us)"
+                   "Alien-ML vs best-of-6 PyTorch A100 RecSys inference latency in microseconds."
                    rows1
                    (cat (fmt-x (at s1 0)) "-" (fmt-x (at s1 1)) " vs best PyTorch (" (fmt-wtl s1) ")")
                    par-txt))
              (p2 (render-panel
-                   "A100-40GB: RecSys Train (us)"
-                   "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys training step latency in microseconds."
+                   "A100: RecSys Train (us)"
+                   "Alien-ML vs best-of-6 PyTorch A100 RecSys training step latency in microseconds."
                    rows2
                    (cat (fmt-x (at s2 0)) "-" (fmt-x (at s2 1)) " (" (fmt-wtl s2) ")")
                    "*DLRM B=256 Adagrad vs PyTorch eager"))
              (p3 (render-panel
-                   "A100-40GB: 16-Bit Seq Ops (us)"
+                   "A100-80GB: 16-Bit Seq Ops (us)"
                    "Alien-ML static CUDA Graph vs best-of-6 PyTorch 16-bit sequence ops at [65536, 384]."
                    rows3
                    (cat (fmt-x (at s3 0)) "-" (fmt-x (at s3 1)) " vs best PyTorch")
@@ -1294,7 +1307,7 @@
          0))
       (t
        (let* ((bdir (sh/path-join root "docs/assets/bench"))
-              (pairs (append (build-recsys-pairs root bdir)
+              (pairs (append (build-recsys-pairs root bdir check-p)
                              (append (build-tabular-pairs root bdir)
                                      (append (build-cross-pairs root bdir)
                                              (append (build-gbdt-pairs root bdir)
