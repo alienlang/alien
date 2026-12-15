@@ -834,13 +834,26 @@
           (DErr (flac-err-msg (i64-vec-ref o1 0)))
           (run-frames dc0 (cdr recs) o1 out-len)))))
 
+  ;; True iff FLAC channel assignment code a (0..7 independent, 8..10 stereo decorrelation) matches channels.
+  (def- assign-valid? ((a i64) (channels i64)) -> bool
+    (or (and (fx>= a 0) (fx<= a 7) (fx= (fx+ a 1) channels))
+        (and (fx= channels 2) (fx>= a 8) (fx<= a 10))))
+
   ;; Zero-allocation structural check of every closed frame in recs before allocating large sample buffers.
   (def- walk-recs-loop ((s str) (recs (list FrameRec)) (channels i64) (lz u8-vec)) -> bool
     (cond
       ((null recs) t)
       (t (let* ((fr (car recs))
-                (fe (framerec-end fr)))
-           (if (or (fx< fe 2) (fx> fe (len s))
+                (off (framerec-offset fr))
+                (hl (framerec-hlen fr))
+                (fe (framerec-end fr))
+                (bs (framerec-bs fr))
+                (bps (framerec-bps fr))
+                (slen (len s)))
+           (if (or (fx< off 0) (fx< hl 6) (fx> off slen) (fx> hl (fx- slen off))
+                   (fx<= bs 0) (fx> bs 65535) (fx< bps 4) (fx> bps 32)
+                   (not (assign-valid? (framerec-assign fr) channels))
+                   (fx< fe (fx+ (fx+ off hl) 2)) (fx> fe slen)
                    (not (fx= (walk-end s fr channels lz (fx* 8 (fx- fe 2))) fe)))
              nil
              (walk-recs-loop s (cdr recs) channels lz))))))
@@ -865,6 +878,7 @@
              (slen (len s)))
         (if (or (fx< off 0) (fx< hl 6) (fx> off slen) (fx> hl (fx- slen off))
                 (fx<= bs 0) (fx> bs 65535) (fx< bps 4) (fx> bps 32)
+                (not (assign-valid? (framerec-assign fr) channels))
                 (and (fx>= fe 0) (or (fx< fe (fx+ (fx+ off hl) 2)) (fx> fe slen)))
                 (fx< smp first) (fx> (fx- smp first) (fx/ out-len channels))
                 (fx> bs (fx- (fx/ out-len channels) (fx- smp first)))
