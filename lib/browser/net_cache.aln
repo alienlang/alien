@@ -204,7 +204,7 @@
                 (let ((t1 (skip-cc-tail s (fx+ i 8) n)))
                   (if (fx< t1 0) (values 0 t t) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store t))))
                (t
-                (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+                (let ((t1 (skip-cc-tail s i n)))
                   (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store no-cache))))))
             ((and (fx= b0 112) (fx<= (fx+ i 7) n)
                   (let ((end (fx+ i 7)))
@@ -213,7 +213,7 @@
              (let ((t1 (skip-cc-tail s (fx+ i 7) n)))
                (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma t no-cache))))
             (t
-             (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+             (let ((t1 (skip-cc-tail s i n)))
                (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store no-cache)))))))))
 
   ;; Single-pass token-jumping scanner for `no-store` / `private` (fails closed `t` on unterminated quote).
@@ -234,7 +234,7 @@
                   (_cu/ci-match? s i "private" 0 7))
              t)
             (t
-             (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+             (let ((t1 (skip-cc-tail s i n)))
                (if (fx< t1 0) t (scan-cc-no-store? s t1 n)))))))))
 
   ;; Single-pass token-jumping scanner for `no-cache` (honors quoted strings after `=`).
@@ -248,7 +248,7 @@
                      (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
                    (_cu/ci-match? s i "no-cache" 0 8))
             t
-            (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+            (let ((t1 (skip-cc-tail s i n)))
               (if (fx< t1 0) nil (scan-cc-no-cache? s t1 n))))))))
 
   ;; Single-pass token-jumping scanner for minimum valid `max-age=` (returns 0 on absent, invalid, or unterminated quote).
@@ -263,7 +263,7 @@
              ((fx>= nxt n) (if (or (not found) (fx< v best)) v best))
              (t (scan-cc-max-age s nxt n (if (or (not found) (fx< v best)) v best) t)))))
         (t
-         (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+         (let ((t1 (skip-cc-tail s i n)))
            (if (fx< t1 0) 0 (scan-cc-max-age s t1 n best found)))))))
 
   ;; True when Cache-Control header contains `no-store` or `private` directive (or malformed unterminated quoted-string).
