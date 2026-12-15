@@ -962,6 +962,13 @@
           (print (cat "FAIL: " (nth 0 c) " (rc=" (str (at r 0)) "): got " out " expected " (nth 2 c)))
           nil)))))
 
+;; x86-64 redundant setcc-test peephole self-test (`xa-be-x64-tsc-selftest`): true when it prints "OK <n>".
+(def check-x64-tsc (st-comp) (!io !exec)
+  (let* ((r (sh/exec-cmd (list st-comp "--call" "xa-be-x64-tsc-selftest") "")) (out (s/rstrip-nl (cat (at r 1) (at r 2)))))
+    (if (and (fx= (at r 0) 0) (s/contains out "OK "))
+      (progn (print (cat "PASS: xa-be-x64-tsc-selftest " out)) t)
+      (progn (print (cat "FAIL: xa-be-x64-tsc-selftest (rc=" (str (at r 0)) "): " out)) nil))))
+
 ;; Run the complete AIR M2 selftest suite inside work-dir w, returning exit code 0 or 1.
 (def run-m2-in-dir (w comp st-comp alien eval-bin) (!io !fs !exec)
   (if (or (s/contains w "\"") (s/contains w "\\"))
@@ -976,6 +983,7 @@
          (progn
            (print (cat "FAIL: xa-be-x64-selftest (rc=" (str be-rc) "): " be-out))
            1))
+        ((not (check-x64-tsc st-comp)) 1)
         ((not (check-tc-r15-probe-enc comp)) 1)
         ((not (check-emit-air w comp alien eval-bin)) 1)
         ((not (check-emit-air-map-keys w comp alien eval-bin)) 1)

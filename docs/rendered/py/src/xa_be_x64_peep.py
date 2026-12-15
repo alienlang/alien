@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1219,8 +1219,20 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
         ins = xa_be_x64_peep_subst_ins(ins0, copy_m)
         r1 = tail(xs)
         op = head(ins)
-        __xar_case_k = op
-        if al_equal(__xar_case_k, 0):
+        tsc = (
+            xa_be_x64_peep_tsc_rw(r1, nth(3, last_flags), 0, None, None)
+            if (al_num_eq(op, 28) and
+                pairp(last_flags) and
+                al_eq(head(last_flags), sym("setcc")) and
+                al_num_eq(nth(1, ins), nth(2, last_flags)) and
+                al_num_eq(nth(2, ins), nth(2, last_flags)) and
+                al_truthy(xa_be_x64_invertible_cc_p(nth(3, last_flags))))
+            else None
+        )
+        __xar_case_k = (-1 if al_truthy(tsc) else op)
+        if al_equal(__xar_case_k, -1):
+            return xa_be_x64_peep_run_ex(tsc, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+        elif al_equal(__xar_case_k, 0):
             return xa_be_x64_peep_arm_0(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
         elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267):
             return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
@@ -1230,6 +1242,33 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
             return xa_be_x64_peep_arm_2(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
         else:
             return xa_be_x64_peep_run_ex_tail(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+
+# Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
+# `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
+# the test goes (the setcc and its zero-extension then die with d, via liveness). Scans xs (after the test) across the
+# flag-free moves of `xa-be-x64-pp-scg-ok-p`; ends at a flag writer, or at any other instruction where the flags are
+# dead; another flag reader fails, and so does any label before the first rewritten cmov. Returns the rewritten xs, or
+# nil (also when no cmov was rewritten).
+def xa_be_x64_peep_tsc_rw(xs, cc, k: int, seen, acc):
+    ins = (head(xs) if pairp(xs) else None)
+    op = (head(head(xs)) if (pairp(xs) and pairp(head(xs))) else -1)
+    if ((xs is None) or (k > 16)):
+        return None
+    elif (al_num_eq(op, 76) and (al_equal(nth(1, ins), "e") or al_equal(nth(1, ins), "ne"))):
+        return xa_be_x64_peep_tsc_rw(tail(xs), cc, al_wrap((k + 1)), True, cons(
+            [76, (cc if al_equal(nth(1, ins), "ne") else xa_be_x64_invert_cc(cc)), nth(2, ins), nth(3, ins)],
+            acc
+        ))
+    elif al_truthy(member(op, [1, 2, 3, 4, 14, 135, 136, 148])):
+        return xa_be_x64_peep_tsc_rw(tail(xs), cc, al_wrap((k + 1)), seen, cons(ins, acc))
+    elif (not al_truthy(seen)):
+        return None
+    elif al_truthy(member(op, [10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 163])):
+        return xa_rev_prepend(acc, xs)
+    elif al_truthy(xa_be_x64_pp_r2_flags_dead_p(xs, 16)):
+        return xa_rev_prepend(acc, xs)
+    else:
+        return None
 
 # Dispatch remaining (less-common) opcode arms of `xa-be-x64-peep-run-ex` to keep the main dispatcher under 150 LOC.
 def xa_be_x64_peep_run_ex_tail(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc):
@@ -3703,8 +3742,42 @@ def xa_be_x64_pp_try_r2_ex3(ins, r1, lt_m, ref_m, st32_m, lpos_m, cur_i: int, no
         pairp(tail(r1)) and
         al_equal(head(tail(r1)), [28, nth(2, ins), nth(2, ins)])):
         return xa_be_x64_pp_try_setcc_cmov(nth(1, ins), nth(2, ins), tail(tail(r1)), lt_m, no_mv_ret_p)
+    elif (al_num_eq(op, 140) and
+        al_truthy(xa_be_x64_invertible_cc_p(nth(1, ins))) and
+        pairp(r1) and
+        al_equal(head(r1), [141, nth(2, ins)])):
+        return xa_be_x64_pp_try_setcc_gap_cmov(nth(1, ins), nth(2, ins), tail(r1), None, 0, lt_m, no_mv_ret_p)
     else:
         return None
+
+# `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
+# then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
+# flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
+# and the setcc + movzx go too when c is dead after the cmov. Returns `(cons rev-emitted rest)` or nil.
+# local
+def xa_be_x64_pp_try_setcc_gap_cmov(cc, c: int, xs, gap, k: int, lt_m, no_mv_ret_p):
+    if ((xs is None) or (k > 8)):
+        return None
+    elif (al_equal(head(xs), [28, c, c]) and (k > 0)):
+        return xa_be_x64_pp_scm_loop(cc, c, tail(xs), 0, gap, lt_m, no_mv_ret_p)
+    elif al_truthy(xa_be_x64_pp_scg_ok_p(head(xs), c)):
+        return xa_be_x64_pp_try_setcc_gap_cmov(cc, c, tail(xs), cons(head(xs), gap), al_wrap((k + 1)), lt_m, no_mv_ret_p)
+    else:
+        return None
+
+# A flag-free instruction (mov-rr 1, mov-rm 2, mov-mr 3, mov-ri 4 (always `movl $imm`, never `xor`), lea 14, mov-rm32 135,
+# mov-mr32 136, lea-sib 148) none of whose operand fields is the register c (so it neither reads nor writes c).
+# local
+def xa_be_x64_pp_scg_ok_p(ins, c: int):
+    return (
+        (
+            al_bool((not al_truthy(member(c, tail(ins)))))
+            if al_truthy(member(head(ins), [1, 2, 3, 4, 14, 135, 136, 148]))
+            else None
+        )
+        if pairp(ins)
+        else None
+    )
 
 def xa_be_x64_pp_try_r2_ex(ins, r1, lt_m, ref_m, no_mv_ret_p):
     return xa_be_x64_pp_try_r2_ex3(ins, r1, lt_m, ref_m, None, None, 0, no_mv_ret_p)
@@ -4871,7 +4944,8 @@ def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
 def xa_be_x64_pp_try_setcc_cmov(cc, c: int, xs, lt_m, no_mv_ret_p):
     return xa_be_x64_pp_scm_loop(cc, c, xs, 0, None, lt_m, no_mv_ret_p)
 
-# Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+# Inner scanner for `xa-be-x64-pp-try-setcc-cmov`: up to 2 mov-rr / mov-ri (`(4 r k)` always encodes as `movl $k`, never
+# the flag-clobbering `xor`) not touching c before the cmov.
 # local
 def xa_be_x64_pp_scm_loop(cc, c: int, xs, k: int, mid, lt_m, no_mv_ret_p):
     if (xs is None):
