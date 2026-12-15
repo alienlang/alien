@@ -6,36 +6,36 @@
   <text x="16" y="68" font-size="13.5" fill="#8b949e">Matched safe &amp; native baselines, 100% checksum verified</text>
   <text x="16" y="104" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien (-O2, safe)</text>
   <rect x="16" y="111" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="111" width="55" height="16" rx="4" fill="#3fb950"/>
+  <rect x="16" y="111" width="56" height="16" rx="4" fill="#3fb950"/>
   <text x="214" y="124" font-size="14.5" font-weight="700" fill="#f0f6fc">1.00x (baseline)</text>
   <text x="16" y="156" font-size="14.5" font-weight="500" fill="#8b949e">C (clang -O3)</text>
   <rect x="16" y="163" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="163" width="79" height="16" rx="4" fill="#39c5cf"/>
-  <text x="214" y="176" font-size="14.5" font-weight="500" fill="#8b949e">1.45x slower</text>
+  <rect x="16" y="163" width="82" height="16" rx="4" fill="#39c5cf"/>
+  <text x="214" y="176" font-size="14.5" font-weight="500" fill="#8b949e">1.46x slower</text>
   <text x="16" y="208" font-size="14.5" font-weight="500" fill="#8b949e">C++ (clang++ -O3)</text>
   <rect x="16" y="215" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="215" width="83" height="16" rx="4" fill="#58a6ff"/>
+  <rect x="16" y="215" width="86" height="16" rx="4" fill="#58a6ff"/>
   <text x="214" y="228" font-size="14.5" font-weight="500" fill="#8b949e">1.53x slower</text>
   <text x="16" y="260" font-size="14.5" font-weight="500" fill="#8b949e">Rust (rustc -O)</text>
   <rect x="16" y="267" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="267" width="98" height="16" rx="4" fill="#d29922"/>
-  <text x="214" y="280" font-size="14.5" font-weight="500" fill="#8b949e">1.80x slower</text>
+  <rect x="16" y="267" width="104" height="16" rx="4" fill="#d29922"/>
+  <text x="214" y="280" font-size="14.5" font-weight="500" fill="#8b949e">1.86x slower</text>
   <text x="16" y="312" font-size="14.5" font-weight="500" fill="#8b949e">Go (go build)</text>
   <rect x="16" y="319" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="319" width="119" height="16" rx="4" fill="#bc8cff"/>
-  <text x="214" y="332" font-size="14.5" font-weight="500" fill="#8b949e">2.18x slower</text>
+  <rect x="16" y="319" width="124" height="16" rx="4" fill="#bc8cff"/>
+  <text x="214" y="332" font-size="14.5" font-weight="500" fill="#8b949e">2.21x slower</text>
   <text x="16" y="364" font-size="14.5" font-weight="500" fill="#8b949e">OCaml 5.5 Flambda -O3</text>
   <rect x="16" y="371" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="371" width="136" height="16" rx="4" fill="#e07a24"/>
-  <text x="214" y="384" font-size="14.5" font-weight="500" fill="#8b949e">2.50x slower</text>
+  <rect x="16" y="371" width="143" height="16" rx="4" fill="#e07a24"/>
+  <text x="214" y="384" font-size="14.5" font-weight="500" fill="#8b949e">2.54x slower</text>
   <text x="16" y="416" font-size="14.5" font-weight="500" fill="#8b949e">Node.js (V8 JIT)</text>
   <rect x="16" y="423" width="190" height="16" rx="4" fill="#21262d"/>
-  <rect x="16" y="423" width="171" height="16" rx="4" fill="#f78166"/>
-  <text x="214" y="436" font-size="14.5" font-weight="500" fill="#8b949e">3.13x slower</text>
+  <rect x="16" y="423" width="175" height="16" rx="4" fill="#f78166"/>
+  <text x="214" y="436" font-size="14.5" font-weight="500" fill="#8b949e">3.11x slower</text>
   <text x="16" y="468" font-size="14.5" font-weight="500" fill="#8b949e">Bun (JSC JIT)</text>
   <rect x="16" y="475" width="190" height="16" rx="4" fill="#21262d"/>
   <rect x="16" y="475" width="190" height="16" rx="4" fill="#f78166"/>
-  <text x="214" y="488" font-size="14.5" font-weight="500" fill="#8b949e">3.48x slower</text>
-  <text x="16" y="542" font-size="13.0" fill="#8b949e">1.45x C / 1.53x C++ / 1.80x Rust / 2.50x OCaml (full safety)</text>
+  <text x="214" y="488" font-size="14.5" font-weight="500" fill="#8b949e">3.39x slower</text>
+  <text x="16" y="542" font-size="13.0" fill="#8b949e">1.46x C / 1.53x C++ / 1.86x Rust / 2.54x OCaml (full safety)</text>
   <text x="16" y="560" font-size="13.5" fill="#8b949e">Source: bench/awfy/results.json (9 measured rounds)</text>
 </svg>
