@@ -869,7 +869,22 @@
     (and (check ok1 "swing209 n=8 rank-2 mixed-scale Block-Schur cancellation falls back cleanly to LU matching n=9")
          (check ok2 "swing209 n=8 outer 4x4 Block-Schur W11 cancellation falls back cleanly to LU matching n=9"))))
 
-;; Executes all R79/R81/R83/R85/R86/R88/R104/R410/R635/R821/Swing164/Swing183/Swing209 control regressions across native modes and AArch64.
+;; Swing227 review seal: a diagonal SPD R whose subnormal entries overflow 1/d on the inline n=8, m=3 fast path must
+;; still solve through the Cholesky path (as before the fast path) instead of a false "R must be SPD" rejection.
+(def- test-swing227-subnormal-r () -> bool
+  (let* ((l (ss/ctrl-default-limits))
+         (b (f64-vec-from-list (list 1.0e-157 0.0 2.0e-157 0.0 1.0e-157 0.0 3.0e-157 0.0 0.0 0.0 2.0e-157 1.0e-157
+                                     1.0e-157 1.0e-157 0.0 0.0 0.0 2.0e-157 2.0e-157 0.0 1.0e-157 0.0 3.0e-157 0.0)))
+         (d (lqr/ctrl-dare (fill-diag-mat (f64-vec-make 64 0.0) 0 8 0.5) b (fill-diag-mat (f64-vec-make 64 0.0) 0 8 1.0)
+              (f64-vec-from-list (list 1.0e-310 0.0 0.0 0.0 2.0e-310 0.0 0.0 0.0 3.0e-310)) 8 3 l))
+         (dn (lqr/ctrl-dare (fill-diag-mat (f64-vec-make 64 0.0) 0 8 0.5) b (fill-diag-mat (f64-vec-make 64 0.0) 0 8 1.0)
+               (f64-vec-from-list (list 0.0 0.0 0.0 0.0 2.0e-310 0.0 0.0 0.0 3.0e-310)) 8 3 l)))
+    (and (check (match d ((r/Ok x) (and (cn/ctrl-vec-finite? (lqr/dareresult-k x)) (f64< (lqr/dareresult-rho-bound x) 1.0)))
+                  ((r/Err _e) nil))
+           "n=8 m=3 DARE with subnormal diagonal SPD R must solve via the Cholesky path")
+         (check (err? dn) "n=8 m=3 DARE with a zero R diagonal must still be rejected"))))
+
+;; Executes all R79/R81/R83/R85/R86/R88/R104/R410/R635/R821/Swing164/Swing183/Swing209/Swing227 control regressions across native modes and AArch64.
 (def main () -> str
   (test-psd-and-riccati-indef)
   (test-r84-l1-psd-monotonicity)
@@ -893,4 +908,5 @@
   (test-swing209-dare-endgame)
   (test-swing209-tri-sweep-wide)
   (test-swing209-dare-schur-cancel)
+  (test-swing227-subnormal-r)
   "CONTROL_R79_REGRESS_OK")
