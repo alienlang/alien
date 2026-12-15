@@ -62,6 +62,29 @@
              (fv (get root "formal_verification_lean4")))
         (= (j/get-int fv "theorems_verified" -1) 475)))))
 
+;; Extract the quoted literal body following def-fn-name in merge_clean_aot_compile.aln.
+(def- extract-canonical-str ((src str) (fn-name str)) -> str
+  (let ((p0 (find-from src fn-name 0)))
+    (if (< p0 0) ""
+      (let ((q0 (find-from src "\"" p0)))
+        (if (< q0 0) ""
+          (let ((q1 (find-from src "\")" (+ q0 1))))
+            (if (< q1 0) "" (sub src (+ q0 1) q1))))))))
+
+;; Verify all 4 canonical methodology strings in merge_clean_aot_compile.aln appear verbatim in the runner.
+(def- canonical-strings-in-sync? () -> bool !fs-ro
+  (let* ((runner (read-file "bench/touch/bench_clean_aot_compile.aln"))
+         (merger (read-file "bench/touch/merge_clean_aot_compile.aln"))
+         (s1 (extract-canonical-str merger "(def- canonical-linux-wall-methodology"))
+         (s2 (extract-canonical-str merger "(def- canonical-linux-perf-methodology"))
+         (s3 (extract-canonical-str merger "(def- canonical-linux-gradle-methodology"))
+         (s4 (extract-canonical-str merger "(def- canonical-macos-ios-methodology")))
+    (and (> (len s1) 40) (> (len s2) 40) (> (len s3) 40) (> (len s4) 40)
+         (>= (find-from runner s1 0) 0)
+         (>= (find-from runner s2 0) 0)
+         (>= (find-from runner s3 0) 0)
+         (>= (find-from runner s4 0) 0))))
+
 ;; Run all Touch benchmark chart, schema, and clean-AOT parser regression checks.
 (def main () -> i64 (!fs-ro !io !exec)
   (let* ((svgs (list "docs/assets/bench/touch-1-light.svg" "docs/assets/bench/touch-1-dark.svg"
@@ -70,6 +93,7 @@
                      "docs/assets/bench/touch-4-light.svg" "docs/assets/bench/touch-4-dark.svg"
                      "docs/assets/bench/touch-clean-aot-light.svg" "docs/assets/bench/touch-clean-aot-dark.svg"))
          (ok-svgs (check-svg-list svgs))
+         (ok-canon (canonical-strings-in-sync?))
          (rep (read-file "bench/touch/head_to_head_report.json"))
          (ok-no-stale (< (find-from rep "\"verified_theorems\"" 0) 0))
          (ok-th (report-theorems-475? rep))
@@ -86,10 +110,11 @@
                                       "bench/touch/merge_clean_aot_compile.aln" "--self-check") ""))
          (edit-fx (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--strict-types"
                                      "bench/touch/bench_clean_aot_edit.aln" "--self-check") "")))
-    (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0)
+    (if (and ok-svgs ok-canon ok-no-stale ok-th ok-fp (= (at chk-r 0) 0) (= (at clean-r 0) 0)
              (= (at fixtures 0) 0) (= (at merge-fx 0) 0) (= (at edit-fx 0) 0))
       (progn (print "[PASS] test_touch_bench_charts: 10/10 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475), clean-AOT self-checks OK") 0)
       (progn (print-err (cat "[FAIL] test_touch_bench_charts: svgs=" (str ok-svgs)
+                             " canon=" (str ok-canon)
                              " no_stale=" (str ok-no-stale) " th475=" (str ok-th) " fp=" (str ok-fp)
                              " check_rc=" (str (at chk-r 0)) " clean_aot_check_rc=" (str (at clean-r 0))
                              " parser_fixtures_rc=" (str (at fixtures 0))
