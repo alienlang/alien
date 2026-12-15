@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 92 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2608,12 +2608,16 @@ function xaAirM4bTrampDetectF16c(acc) {
   return xaAsm(b, movRi(0n, 1n), movRipr("rt_has_f16c", 0n), label(".Lm4b_cpu_chk_avx2"));
 }
 
-/** Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry (`gs:` only). */
+/** Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf entry (`gs:` and `--lib-tc=r15`). */
 function xaFfiCstrLeafTargetP(td) {
   return (
     (td === null)
       ? true
-      : (al_truthy(xaTgtX64P(td)) ? al_bool((!al_truthy(xaTgtTcR15P(td)))) : null)
+      : (
+        al_truthy(xaTgtX64P(td))
+          ? (al_bool((!al_truthy(xaTgtWin64AbiP(td)))) && al_bool((!al_truthy(xaTgtAndroidP(td)))))
+          : null
+      )
   );
 }
 
@@ -2627,13 +2631,19 @@ function xaFfiCstrRetFixP(retTy) {
   return xaBeX64LeafInP(retTy, ["i64", "int", "u64", "c-ptr", "i32", "u32"]);
 }
 
-/** Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return. */
+/** Check `export-c` signature eligibility: 0..6 SysV GPR slots (`c-str`, `c-bytes` [2 GPRs], scalar ints, `bool`) and scalar/void return. */
 function xaFfiCstrSigOkP(params, retTy, n, hasCstr) {
   if ((params === null)) {
-    return (al_truthy(hasCstr) ? xaFfiCstrRetOkP(retTy) : null);
+    return xaFfiCstrRetOkP(retTy);
   } else {
     const fty = xaBeX64ParamFty(head(params));
-    if ((n >= 6n)) {
+    if (al_equal(fty, "c-bytes")) {
+      return (
+        (al_wrap((n + 2n)) <= 6n)
+          ? xaFfiCstrSigOkP(tail(params), retTy, al_wrap((n + 2n)), true)
+          : null
+      );
+    } else if ((n >= 6n)) {
       return null;
     } else if (al_equal(fty, "c-str")) {
       return xaFfiCstrSigOkP(tail(params), retTy, al_wrap((n + 1n)), true);
@@ -2645,91 +2655,150 @@ function xaFfiCstrSigOkP(params, retTy, n, hasCstr) {
   }
 }
 
-/** Return SysV GPR numbers holding `c-str` parameters at root entry. */
+/** Return Alien parameter GPR numbers holding `c-str`/`c-bytes` parameters at root entry (indexed by Alien param position). */
 // local
-function xaFfiCstrCstrRegs(params, gi, acc) {
+function xaFfiCstrCstrRegs(params, pi, acc) {
   if ((params === null)) {
     return acc;
   } else {
-    return xaFfiCstrCstrRegs(tail(params), al_wrap((gi + 1n)), (
-      al_equal(xaBeX64ParamFty(head(params)), "c-str")
-        ? cons(nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]), acc)
+    const fty = xaBeX64ParamFty(head(params));
+    return xaFfiCstrCstrRegs(tail(params), al_wrap((pi + 1n)), (
+      (al_equal(fty, "c-str") || al_equal(fty, "c-bytes"))
+        ? cons(nth(pi, [7n, 6n, 2n, 1n, 8n, 9n]), acc)
         : acc
     ));
   }
 }
 
-/** Count `c-str` parameters in `params`. */
+/** Count `c-str`/`c-bytes` borrowed parameters in `params`. */
 // local
 function xaFfiCstrCntCstr(params, n) {
   if ((params === null)) {
     return n;
   } else {
-    return xaFfiCstrCntCstr(tail(params), (al_equal(xaBeX64ParamFty(head(params)), "c-str") ? al_wrap((n + 1n)) : n));
+    const fty = xaBeX64ParamFty(head(params));
+    return xaFfiCstrCntCstr(tail(params), ((al_equal(fty, "c-str") || al_equal(fty, "c-bytes")) ? al_wrap((n + 1n)) : n));
   }
+}
+
+/** Count total incoming C SysV GPR registers consumed by `params` (`c-bytes` consumes 2 GPRs). */
+// local
+function xaFfiCstrCntGprs(params, n) {
+  if ((params === null)) {
+    return n;
+  } else {
+    const fty = xaBeX64ParamFty(head(params));
+    return xaFfiCstrCntGprs(tail(params), al_wrap((n + (al_equal(fty, "c-bytes") ? 2n : 1n))));
+  }
+}
+
+/** Check whether `params` has strictly one `c-str` parameter and no other parameters. */
+// local
+function xaFfiCstrOneCstrP(params) {
+  return (
+    pairp(params) &&
+    (al_bool((tail(params) === null)) && al_equal(xaBeX64ParamFty(head(params)), "c-str"))
+  );
 }
 
 /** Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg). */
 // local
-function xaFfiCstrFrameSize(ng, nc) {
-  if (((ng === 1n) && (nc === 1n))) {
+function xaFfiCstrFrameSize(ng, nc, oneCstr) {
+  if (al_truthy(oneCstr)) {
     return 24n;
   } else {
     const raw = al_wrap((al_wrap((ng * 8n)) + al_wrap((nc * 24n))));
-    const rem = (raw & 15n);
+    const raw1 = ((raw === 0n) ? 8n : raw);
+    const rem = (raw1 & 15n);
     if ((rem <= 8n)) {
-      return al_wrap((al_wrap((raw - rem)) + 8n));
+      return al_wrap((al_wrap((raw1 - rem)) + 8n));
     } else {
-      return al_wrap((al_wrap((raw - rem)) + 24n));
+      return al_wrap((al_wrap((raw1 - rem)) + 24n));
     }
   }
 }
 
-/** Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`. */
+/** Emit NULL checks (`test r, r; je l-slow`) for `c-str` and bounds checks for `c-bytes` / fixnum scalars onto reversed `acc`. */
 // local
-function xaFfiCstrNullChks(params, gi, lSlow, acc) {
+function xaFfiCstrArgChks(params, gi, lSlow, cSym, acc) {
   if ((params === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(params));
     const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
-    return xaFfiCstrNullChks(tail(params), al_wrap((gi + 1n)), lSlow, (al_equal(fty, "c-str") ? cons([5n, "e", lSlow], cons([28n, reg, reg], acc)) : acc));
+    if (al_equal(fty, "c-str")) {
+      return xaFfiCstrArgChks(tail(params), al_wrap((gi + 1n)), lSlow, cSym, cons([5n, "e", lSlow], cons([28n, reg, reg], acc)));
+    } else if (al_equal(fty, "c-bytes")) {
+      const nreg = nth(al_wrap((gi + 1n)), [7n, 6n, 2n, 1n, 8n, 9n]);
+      const lOk = (".Lcz_cbok_" + (cSym + ("_" + al_str(gi))));
+      return xaFfiCstrArgChks(tail(params), al_wrap((gi + 2n)), lSlow, cSym, (() => {
+        const __th_1 = acc;
+        const __th_2 = cons([28n, nreg, nreg], __th_1);
+        const __th_3 = cons([5n, "e", lOk], __th_2);
+        const __th_4 = cons([28n, reg, reg], __th_3);
+        const __th_5 = cons([5n, "e", lSlow], __th_4);
+        const __th_6 = cons([14n, 11n, nreg, -1n], __th_5);
+        const __th_7 = cons([10n, 11n, 67108863n], __th_6);
+        const __th_8 = cons([5n, "a", lSlow], __th_7);
+        const __th_9 = cons([1n, 11n, reg], __th_8);
+        const __th_10 = cons([23n, 11n, nreg], __th_9);
+        const __th_11 = cons([22n, 11n, reg], __th_10);
+        const __th_12 = cons([5n, "b", lSlow], __th_11);
+        return cons([0n, lOk], __th_12);
+      })());
+    } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      return xaFfiCstrArgChks(tail(params), al_wrap((gi + 1n)), lSlow, cSym, (() => {
+        const __th_1 = acc;
+        const __th_2 = cons([1n, 11n, reg], __th_1);
+        const __th_3 = cons([35n, 11n, 60n], __th_2);
+        const __th_4 = cons([28n, 11n, 11n], __th_3);
+        return cons([5n, "ne", lSlow], __th_4);
+      })());
+    } else if ((al_equal(fty, "i64") || al_equal(fty, "int"))) {
+      return xaFfiCstrArgChks(tail(params), al_wrap((gi + 1n)), lSlow, cSym, (() => {
+        const __th_1 = acc;
+        const __th_2 = cons([1n, 11n, reg], __th_1);
+        const __th_3 = cons([34n, 11n, 3n], __th_2);
+        const __th_4 = cons([36n, 11n, 3n], __th_3);
+        const __th_5 = cons([22n, reg, 11n], __th_4);
+        return cons([5n, "ne", lSlow], __th_5);
+      })());
+    } else {
+      return xaFfiCstrArgChks(tail(params), al_wrap((gi + 1n)), lSlow, cSym, acc);
+    }
   }
 }
 
 /** Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame). */
 // local
-function xaFfiCstrSaveArgs(ng, nc, i, acc) {
-  if (((ng === 1n) && (nc === 1n))) {
+function xaFfiCstrSaveArgs(ng, oneCstr, i, acc) {
+  if (al_truthy(oneCstr)) {
     return cons([3n, 4n, 16n, 7n], acc);
   } else if ((i >= ng)) {
     return acc;
   } else {
-    return xaFfiCstrSaveArgs(ng, nc, al_wrap((i + 1n)), cons([3n, 4n, al_wrap((i * 8n)), nth(i, [7n, 6n, 2n, 1n, 8n, 9n])], acc));
+    return xaFfiCstrSaveArgs(ng, null, al_wrap((i + 1n)), cons([3n, 4n, al_wrap((i * 8n)), nth(i, [7n, 6n, 2n, 1n, 8n, 9n])], acc));
   }
 }
 
 /** Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`. */
 // local
-function xaFfiCstrRestoreArgs(ng, nc, i, acc) {
-  if (((ng === 1n) && (nc === 1n))) {
+function xaFfiCstrRestoreArgs(ng, oneCstr, i, acc) {
+  if (al_truthy(oneCstr)) {
     return cons([2n, 7n, 4n, 16n], acc);
   } else if ((i >= ng)) {
     return acc;
   } else {
-    return xaFfiCstrRestoreArgs(ng, nc, al_wrap((i + 1n)), cons([2n, nth(i, [7n, 6n, 2n, 1n, 8n, 9n]), 4n, al_wrap((i * 8n))], acc));
+    return xaFfiCstrRestoreArgs(ng, null, al_wrap((i + 1n)), cons([2n, nth(i, [7n, 6n, 2n, 1n, 8n, 9n]), 4n, al_wrap((i * 8n))], acc));
   }
 }
 
-/** Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`. */
+/** Emit borrowed 24-byte stack descriptor stores for each `c-str` (via `rt_lib_cstr_len`) and `c-bytes` (direct `(ptr, len)`) onto reversed `acc`. */
 // local
-function xaFfiCstrEmitDescs(params, gi, ng, nc, doff, lBail, firstP, acc) {
+function xaFfiCstrEmitDescs(params, gi, ng, oneCstr, doff, lBail, firstP, acc) {
   if ((params === null)) {
     return acc;
-  } else if ((!(al_equal(xaBeX64ParamFty(head(params)), "c-str")))) {
-    return xaFfiCstrEmitDescs(tail(params), al_wrap((gi + 1n)), ng, nc, doff, lBail, firstP, acc);
-  } else {
-    const oneCstr = (al_bool((ng === 1n)) && al_bool((nc === 1n)));
+  } else if (al_equal(xaBeX64ParamFty(head(params)), "c-str")) {
     const a0 = ((al_truthy(firstP) && (gi === 0n)) ? acc : cons([2n, 7n, 4n, al_wrap((gi * 8n))], acc));
     const a1 = (() => {
       const __th_1 = a0;
@@ -2744,28 +2813,42 @@ function xaFfiCstrEmitDescs(params, gi, ng, nc, doff, lBail, firstP, acc) {
         ? a1
         : cons([3n, 4n, al_wrap((doff + 16n)), 11n], cons([2n, 11n, 4n, al_wrap((gi * 8n))], a1))
     );
-    return xaFfiCstrEmitDescs(tail(params), al_wrap((gi + 1n)), ng, nc, al_wrap((doff + 24n)), lBail, null, a2);
+    return xaFfiCstrEmitDescs(tail(params), al_wrap((gi + 1n)), ng, oneCstr, al_wrap((doff + 24n)), lBail, null, a2);
+  } else if (al_equal(xaBeX64ParamFty(head(params)), "c-bytes")) {
+    const a1 = (() => {
+      const __th_1 = acc;
+      const __th_2 = cons([142n, 4n, doff, -1n], __th_1);
+      const __th_3 = cons([2n, 11n, 4n, al_wrap((al_wrap((gi + 1n)) * 8n))], __th_2);
+      const __th_4 = cons([3n, 4n, al_wrap((doff + 8n)), 11n], __th_3);
+      const __th_5 = cons([2n, 11n, 4n, al_wrap((gi * 8n))], __th_4);
+      return cons([3n, 4n, al_wrap((doff + 16n)), 11n], __th_5);
+    })();
+    return xaFfiCstrEmitDescs(tail(params), al_wrap((gi + 2n)), ng, oneCstr, al_wrap((doff + 24n)), lBail, firstP, a1);
+  } else {
+    return xaFfiCstrEmitDescs(tail(params), al_wrap((gi + 1n)), ng, oneCstr, doff, lBail, firstP, acc);
   }
 }
 
-/** Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`. */
+/** Load Alien argument registers `rdi..r9` (indexed by Alien param position `pi`, reading C GPR save slot `gi`) onto reversed `acc`. */
 // local
-function xaFfiCstrLoadArgs(params, gi, ng, nc, doff, acc) {
+function xaFfiCstrLoadArgs(params, pi, gi, doff, acc) {
   if ((params === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(params));
-    const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
+    const reg = nth(pi, [7n, 6n, 2n, 1n, 8n, 9n]);
     if (al_equal(fty, "c-str")) {
-      return xaFfiCstrLoadArgs(tail(params), al_wrap((gi + 1n)), ng, nc, al_wrap((doff + 24n)), cons([14n, reg, 4n, al_wrap((doff + 2n))], acc));
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 1n)), al_wrap((doff + 24n)), cons([14n, reg, 4n, al_wrap((doff + 2n))], acc));
+    } else if (al_equal(fty, "c-bytes")) {
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 2n)), al_wrap((doff + 24n)), cons([14n, reg, 4n, al_wrap((doff + 2n))], acc));
     } else if ((al_equal(fty, "i64") || al_equal(fty, "int") || al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
-      return xaFfiCstrLoadArgs(tail(params), al_wrap((gi + 1n)), ng, nc, doff, cons([34n, reg, 3n], cons([2n, reg, 4n, al_wrap((gi * 8n))], acc)));
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 1n)), doff, cons([34n, reg, 3n], cons([2n, reg, 4n, al_wrap((gi * 8n))], acc)));
     } else if (al_equal(fty, "i32")) {
-      return xaFfiCstrLoadArgs(tail(params), al_wrap((gi + 1n)), ng, nc, doff, cons([34n, reg, 3n], cons([145n, 32n, reg, reg], cons([2n, reg, 4n, al_wrap((gi * 8n))], acc))));
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 1n)), doff, cons([34n, reg, 3n], cons([145n, 32n, reg, reg], cons([2n, reg, 4n, al_wrap((gi * 8n))], acc))));
     } else if (al_equal(fty, "u32")) {
-      return xaFfiCstrLoadArgs(tail(params), al_wrap((gi + 1n)), ng, nc, doff, cons([34n, reg, 3n], cons([56n, reg, reg], cons([2n, reg, 4n, al_wrap((gi * 8n))], acc))));
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 1n)), doff, cons([34n, reg, 3n], cons([56n, reg, reg], cons([2n, reg, 4n, al_wrap((gi * 8n))], acc))));
     } else if (al_equal(fty, "bool")) {
-      return xaFfiCstrLoadArgs(tail(params), al_wrap((gi + 1n)), ng, nc, doff, (() => {
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 1n)), doff, (() => {
         const __th_1 = acc;
         const __th_2 = cons([38n, reg, 4n, al_wrap((gi * 8n))], __th_1);
         const __th_3 = cons([141n, reg], __th_2);
@@ -2776,7 +2859,7 @@ function xaFfiCstrLoadArgs(params, gi, ng, nc, doff, acc) {
         return cons([1n, reg, 11n], __th_7);
       })());
     } else {
-      return xaFfiCstrLoadArgs(tail(params), al_wrap((gi + 1n)), ng, nc, doff, acc);
+      return xaFfiCstrLoadArgs(tail(params), al_wrap((pi + 1n)), al_wrap((gi + 1n)), doff, acc);
     }
   }
 }
@@ -2898,16 +2981,16 @@ function xaFfiCstrEmitLenTails(lLen0, lLen1, lLens, lDn, lBail, acc) {
   );
 }
 
-/** Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`. */
+/** Assemble the zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`. */
 // local
-function xaFfiCstrEmitTramp(cSym, flbl, params, retTy, onErr, lCl0, clones) {
+function xaFfiCstrEmitTramp(cSym, flbl, params, retTy, tcR15P, onErr, lCl0, clones) {
   const lSlow = (".Ltramp_slow_" + cSym);
   const lBail = (".Lcz_bail_" + cSym);
-  const slow0 = xaBeX64EmitExportCTrampSysvV2Opt(cSym, flbl, params, retTy, null, onErr, true);
-  const ng = xaListLen(params);
+  const slow0 = xaBeX64EmitExportCTrampSysvV2Opt(cSym, flbl, params, retTy, tcR15P, onErr, true);
+  const ng = xaFfiCstrCntGprs(params, 0n);
   const nc = xaFfiCstrCntCstr(params, 0n);
-  const oneCstr = (al_bool((ng === 1n)) && al_bool((nc === 1n)));
-  const w = xaFfiCstrFrameSize(ng, nc);
+  const oneCstr = xaFfiCstrOneCstrP(params);
+  const w = xaFfiCstrFrameSize(ng, nc, oneCstr);
   const doff0 = (al_truthy(oneCstr) ? 0n : al_wrap((ng * 8n)));
   const lLen0 = (".Lcz_l0_" + cSym);
   const lLen1 = (".Lcz_l1_" + cSym);
@@ -2926,16 +3009,12 @@ function xaFfiCstrEmitTramp(cSym, flbl, params, retTy, onErr, lCl0, clones) {
     ],
     null
   );
-  const g1 = xaFfiCstrNullChks(params, 0n, lSlow, cons([5n, "ne", lSlow], xaBeX64LeafChkArgsTd(params, null, g0)));
-  const g1b = xaFfiCstrSaveArgs(ng, nc, 0n, cons([12n, 4n, w], g1));
-  const g1c = (
-    al_truthy(oneCstr)
-      ? xaFfiCstrEmitLenFast(lLen0, lLen1, lLens, lDn, g1b)
-      : xaFfiCstrEmitDescs(params, 0n, ng, nc, doff0, lBail, true, g1b)
-  );
+  const g1 = xaFfiCstrArgChks(params, 0n, lSlow, cSym, cons([5n, "ne", lSlow], g0));
+  const g1b = xaFfiCstrSaveArgs(ng, oneCstr, 0n, cons([12n, 4n, w], g1));
+  const g1c = (al_truthy(oneCstr) ? xaFfiCstrEmitLenFast(lLen0, lLen1, lLens, lDn, g1b) : ((nc > 0n) ? xaFfiCstrEmitDescs(params, 0n, ng, null, doff0, lBail, true, g1b) : g1b));
   const g2a = (() => {
     const __th_1 = g1c;
-    const __th_2 = xaFfiCstrLoadArgs(params, 0n, ng, nc, doff0, __th_1);
+    const __th_2 = xaFfiCstrLoadArgs(params, 0n, 0n, doff0, __th_1);
     const __th_3 = cons([9n, lCl0], __th_2);
     const __th_4 = cons([10n, 0n, 15n], __th_3);
     const __th_5 = cons([5n, "e", lBail], __th_4);
@@ -2946,7 +3025,7 @@ function xaFfiCstrEmitTramp(cSym, flbl, params, retTy, onErr, lCl0, clones) {
   const g2b = (al_truthy(oneCstr) ? xaFfiCstrEmitLenTails(lLen0, lLen1, lLens, lDn, lBail, g2a) : g2a);
   const g2 = (() => {
     const __th_1 = cons([0n, lBail], g2b);
-    const __th_2 = xaFfiCstrRestoreArgs(ng, nc, 0n, __th_1);
+    const __th_2 = xaFfiCstrRestoreArgs(ng, oneCstr, 0n, __th_1);
     const __th_3 = cons([11n, 4n, w], __th_2);
     return cons([7n, lSlow], __th_3);
   })();
@@ -2957,7 +3036,7 @@ function xaFfiCstrEmitTramp(cSym, flbl, params, retTy, onErr, lCl0, clones) {
   }
 }
 
-/** Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf. */
+/** Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf. */
 function xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td) {
   const s = xaBeX64LeafTrampTry(d, flbl, idx, td);
   if ((!(s === null))) {
@@ -2967,11 +3046,12 @@ function xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td) {
   }
 }
 
-/** Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined. */
+/** Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined. */
 function xaFfiCstrLeafTrampTry(d, flbl, fnLblMap, idx, td) {
   const params = xaFfiExpParams(d);
   const retTy = al_str(xaFfiExpRet(d));
   const cSym = xaFfiExpCSym(d);
+  const tcR15P = ((!(td === null)) ? xaTgtTcR15P(td) : null);
   const hit = (idx.get(flbl) ?? null);
   if ((!(al_truthy(xaFfiCstrLeafTargetP(td)) &&
     pairp(hit) &&
@@ -2984,15 +3064,16 @@ function xaFfiCstrLeafTrampTry(d, flbl, fnLblMap, idx, td) {
       return null;
     } else {
       const order = nth(0n, ar);
-      const onlyBor = al_bool((!(al_truthy(nth(1n, ar)))));
+      const hasBor = al_bool((xaFfiCstrCntCstr(params, 0n) > 0n));
+      const onlyBor = ((!al_truthy(hasBor)) ? sym("raw") : ((!(al_truthy(nth(1n, ar)))) ? true : null));
       const rcalled = nth(2n, ar);
       const clMap = xaFfiCstrClMap(order, cSym, 0n, new Map());
-      const cregs = (al_truthy(rcalled) ? null : xaFfiCstrCstrRegs(params, 0n, null));
+      const cregs = ((al_truthy(rcalled) || (!al_truthy(hasBor))) ? null : xaFfiCstrCstrRegs(params, 0n, null));
       const clones = xaFfiCstrCloneAll(order, idx, clMap, onlyBor, flbl, cregs, cSym, 0n, null);
       if ((clones === null)) {
         return null;
       } else {
-        return xaFfiCstrEmitTramp(cSym, flbl, params, retTy, xaFfiExpOnError(d), (clMap.get(flbl) ?? null), clones);
+        return xaFfiCstrEmitTramp(cSym, flbl, params, retTy, tcR15P, xaFfiExpOnError(d), (clMap.get(flbl) ?? null), clones);
       }
     }
   }

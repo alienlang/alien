@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 196 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 199 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3721,7 +3721,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return xa_ffi_cb_descs_frozen(al_head(xa_ffi_collect_callbacks_full(cmod)), nullptr);
 }
 
-/// Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil.
+/// Map a whitelisted read-only string or shallow borrowed-pointer FFI runtime builtin to its `no-tc` helper, or nil.
 [[nodiscard]] AlVal xa_ffi_cstr_rt_map(auto nm) {
   if (al_equal(nm, "rt_b_string_find")) {
     return "rt_lib_cstr_find";
@@ -3737,12 +3737,28 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "rt_lib_cstr_find_json_special";
   } else if (al_equal(nm, "rt_b_bytes_find_html_special")) {
     return "rt_lib_cstr_find_html_special";
+  } else if (al_equal(nm, "rt_ffi_find_byte")) {
+    return "rt_lib_ffi_find_byte";
+  } else if (al_equal(nm, "rt_ffi_crc32c")) {
+    return "rt_lib_ffi_crc32c";
+  } else if (al_equal(nm, "rt_ffi_memeq")) {
+    return "rt_lib_ffi_memeq";
+  } else if (al_equal(nm, "rt_ffi_memcpy")) {
+    return "rt_lib_ffi_memcpy";
+  } else if (al_equal(nm, "rt_ffi_memset")) {
+    return "rt_lib_ffi_memset";
   } else {
     return nullptr;
   }
 }
 
-/// Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean).
+/// Report whether runtime routine `nm` mutates foreign memory (admitted only when no bailout can follow it).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_rt_mut_p(auto nm) {
+  return (al_equal(nm, "rt_ffi_memcpy") || al_equal(nm, "rt_ffi_memset"));
+}
+
+/// Report whether a whitelisted `rt_*` builtin always returns a tagged fixnum (not a boolean).
 [[nodiscard]] AlVal xa_ffi_cstr_rt_fix_p(auto nm) {
   return xa_be_x64_leaf_in_p(
     nm,
@@ -3752,7 +3768,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       "rt_b_bytes_find_byte_in",
       "rt_b_bytes_skip_ws",
       "rt_b_bytes_find_json_special",
-      "rt_b_bytes_find_html_special"
+      "rt_b_bytes_find_html_special",
+      "rt_ffi_find_byte",
+      "rt_ffi_crc32c",
+      "rt_ffi_memcpy",
+      "rt_ffi_memset"
     )
   );
 }
@@ -3778,6 +3798,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                   "rt_sb_stack_err",
                   "rt_b_char_code_at",
                   "rt_b_string_length",
+                  "rt_ffi_read_u8",
+                  "rt_ffi_sb_cap_val",
                   "rt_add2",
                   "rt_sub2",
                   "rt_mul2",
@@ -3853,9 +3875,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
 }
 
-/// Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
+/// Classify a string or raw borrowed-pointer `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_load_check(auto op, auto args) {
+[[nodiscard]] AlVal xa_ffi_cstr_load_check(auto op, auto args, auto raw_ok_p) {
   const auto has_ty = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
   const auto mty = al_if(al_truthy(has_ty), [&]() { return al_str(xa_air_v_op_arg1(al_head(args))); }, [&]() { return ""; });
   const auto rem = al_if(al_truthy(has_ty), [&]() { return al_tail(args); }, [&]() { return args; });
@@ -3873,6 +3895,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       (d >= int64_t{14}) &&
       (!al_is_null(xa_ffi_cstr_op_var(b)))) {
       return al_cons(al_sym("byte"), b);
+    } else if (al_truthy(raw_ok_p) &&
+      al_equal(mty, "i8") &&
+      al_equal(d, int64_t{0}) &&
+      (!al_is_null(xa_ffi_cstr_op_var(b)))) {
+      return al_cons(al_sym("raw-byte"), nullptr);
     } else {
       return nullptr;
     }
@@ -3886,6 +3913,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       (d >= int64_t{14}) &&
       (!al_is_null(xa_ffi_cstr_op_var(b)))) {
       return al_cons(al_sym("bytex"), b);
+    } else if (al_truthy(raw_ok_p) &&
+      al_equal(mty, "i8") &&
+      al_equal(sc, int64_t{1}) &&
+      al_equal(d, int64_t{0}) &&
+      (!al_is_null(xa_ffi_cstr_op_var(b)))) {
+      return al_cons(al_sym("raw-bytex"), nullptr);
     } else {
       return nullptr;
     }
@@ -3894,10 +3927,21 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
-/// `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
+/// Report whether `op` is a pure non-bailing, non-overflow, non-memory scalar op safe after a mutating FFI helper.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_add_inst_rules(auto op, auto args, auto facts, auto d0, auto fn_lbl_map, auto idx, auto st) {
+[[nodiscard]] AlVal xa_ffi_cstr_post_mut_op_p(auto op) {
+  return al_and(
+    xa_be_x64_leaf_air_op_ok_p(op),
+    [&]() -> AlVal {
+      return (!(al_truthy(xa_be_x64_leaf_in_p(op, sexp("l.add.ovf", "l.sub.ovf", "l.mul.ovf")))));
+    }
+  );
+}
+
+/// Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
+/// `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail saw-mut)`.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_add_inst_rules(auto op, auto args, auto facts, auto d0, auto fn_lbl_map, auto idx, auto raw_ok_p, auto mut_ok_p, auto st) {
   const auto defs = al_nth(int64_t{0}, st);
   const auto fr = al_nth(int64_t{1}, st);
   const auto sr = al_nth(int64_t{2}, st);
@@ -3906,22 +3950,42 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto lbs = al_nth(int64_t{5}, st);
   const auto ucs = al_nth(int64_t{6}, st);
   const auto hb = al_nth(int64_t{7}, st);
+  const auto smut = al_nth(int64_t{8}, st);
   const auto a0 = al_if(al_is_pair(args), [&]() { return al_head(args); }, [&]() { return nullptr; });
-  if (al_equal(op, "h.const")) {
+  if (al_truthy(smut) &&
+    (!(al_equal(op, "h.const") || al_truthy(xa_ffi_cstr_post_mut_op_p(op))))) {
+    return al_sym("fail");
+  } else if (al_equal(op, "h.const")) {
     if (al_is_pair(a0) &&
       (al_eq(al_head(a0), al_sym("imm-i")) ||
         al_eq(al_head(a0), al_sym("imm-nil")) ||
         al_eq(al_head(a0), al_sym("imm-t")))) {
-      return al_list(defs, xa_be_x64_leaf_inst_rule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb);
+      return al_list(
+        defs,
+        xa_be_x64_leaf_inst_rule(op, args, d0, fr),
+        sr,
+        br,
+        lit,
+        lbs,
+        ucs,
+        hb,
+        smut
+      );
     } else if (al_is_pair(a0) &&
       al_eq(al_head(a0), al_sym("imm-data")) &&
       al_truthy(xa_ffi_cstr_facts_str_p(facts)) &&
       (!al_is_null(d0))) {
-      return al_list(defs, fr, al_cons(al_cons(d0, nullptr), sr), br, true, lbs, ucs, hb);
+      return al_list(defs, fr, al_cons(al_cons(d0, nullptr), sr), br, true, lbs, ucs, hb, smut);
     } else {
       return al_sym("fail");
     }
-  } else if (al_truthy(xa_ffi_cstr_air_op_ok_p(op))) {
+  } else if (al_equal(op, "l.tc.load") &&
+    al_is_pair(args) &&
+    al_is_pair(al_tail(args)) &&
+    al_equal(xa_ffi_cstr_op_sym(al_nth(int64_t{1}, args)), "sandbox")) {
+    return al_list(defs, fr, sr, br, lit, lbs, ucs, hb, smut);
+  } else if (al_truthy(xa_ffi_cstr_air_op_ok_p(op)) ||
+    (al_truthy(raw_ok_p) && al_equal(op, "l.i64.to.ptr"))) {
     const auto fr1 = xa_be_x64_leaf_inst_rule(op, args, d0, fr);
     const auto sr1 = [&]() -> AlVal {
       if (al_is_null(d0)) {
@@ -3945,26 +4009,51 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return br;
       }
     }();
-    return al_list(defs, fr1, sr1, br1, lit, lbs, ucs, hb);
+    return al_list(defs, fr1, sr1, br1, lit, lbs, ucs, hb, smut);
   } else if (al_equal(op, "l.load") ||
     al_equal(op, "l.load.zext") ||
     al_equal(op, "l.loadx") ||
     al_equal(op, "l.loadx.zext")) {
-    const auto lc = xa_ffi_cstr_load_check(op, args);
+    const auto lc = xa_ffi_cstr_load_check(op, args, raw_ok_p);
     if (al_is_null(lc)) {
       return al_sym("fail");
     } else {
-      return al_list(defs, fr, sr, br, lit, al_cons(al_tail(lc), lbs), ucs, hb);
+      return al_list(
+        defs,
+        fr,
+        sr,
+        br,
+        lit,
+        al_if(al_is_null(al_tail(lc)), [&]() { return lbs; }, [&]() { return al_cons(al_tail(lc), lbs); }),
+        ucs,
+        hb,
+        smut
+      );
     }
   } else if (al_equal(op, "call.rt")) {
     const auto rt = xa_ffi_cstr_op_sym(a0);
     if (al_is_null(rt)) {
       return al_sym("fail");
     } else if (!al_is_null(xa_ffi_cstr_rt_map(rt))) {
-      const auto fr1 = al_if(((!al_is_null(d0)) && al_truthy(xa_ffi_cstr_rt_fix_p(rt))), [&]() { return al_cons(al_cons(d0, nullptr), fr); }, [&]() { return fr; });
-      return al_list(defs, fr1, sr, br, lit, lbs, ucs, hb);
+      const auto is_mut = xa_ffi_cstr_rt_mut_p(rt);
+      if (al_truthy(is_mut) && ((!al_truthy(mut_ok_p)) || al_truthy(smut))) {
+        return al_sym("fail");
+      } else {
+        const auto fr1 = al_if(((!al_is_null(d0)) && al_truthy(xa_ffi_cstr_rt_fix_p(rt))), [&]() { return al_cons(al_cons(d0, nullptr), fr); }, [&]() { return fr; });
+        return al_list(
+          defs,
+          fr1,
+          sr,
+          br,
+          lit,
+          lbs,
+          ucs,
+          hb,
+          al_or(smut, [&]() -> AlVal { return is_mut; })
+        );
+      }
     } else if (al_truthy(xa_ffi_cstr_rt_bail_p(rt))) {
-      return al_list(defs, fr, sr, br, lit, lbs, ucs, true);
+      return al_list(defs, fr, sr, br, lit, lbs, ucs, true, smut);
     } else {
       return al_sym("fail");
     }
@@ -3985,7 +4074,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         lit,
         lbs,
         al_cons(al_list(clbl, cargs, d0, nullptr), ucs),
-        hb
+        hb,
+        smut
       );
     }
   } else {
@@ -3995,7 +4085,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_scan_insts(auto insts, auto i, auto n, auto fn_lbl_map, auto idx, auto st) {
+[[nodiscard]] AlVal xa_ffi_cstr_scan_insts(auto insts, auto i, auto n, auto fn_lbl_map, auto idx, auto raw_ok_p, auto mut_ok_p, auto st) {
   if (i >= n) {
     return st;
   } else {
@@ -4017,22 +4107,42 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         al_nth(int64_t{4}, st),
         al_nth(int64_t{5}, st),
         al_nth(int64_t{6}, st),
-        al_nth(int64_t{7}, st)
+        al_nth(int64_t{7}, st),
+        al_nth(int64_t{8}, st)
       );
-      const auto st2 = xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, st1);
+      const auto st2 = xa_ffi_cstr_add_inst_rules(
+        op,
+        args,
+        facts,
+        d0,
+        fn_lbl_map,
+        idx,
+        raw_ok_p,
+        mut_ok_p,
+        st1
+      );
       if (al_eq(st2, al_sym("fail"))) {
         return al_sym("fail");
       } else {
-        return xa_ffi_cstr_scan_insts(insts, al_fx_add(i, int64_t{1}), n, fn_lbl_map, idx, st2);
+        return xa_ffi_cstr_scan_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          fn_lbl_map,
+          idx,
+          raw_ok_p,
+          mut_ok_p,
+          st2
+        );
       }
     }
   }
 }
 
 /// Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
-/// `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
+/// `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks has-mut)`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_scan_blks(auto blks, auto b, auto nb, auto entry, auto fn_lbl_map, auto idx, auto acc) {
+[[nodiscard]] AlVal xa_ffi_cstr_scan_blks(auto blks, auto b, auto nb, auto entry, auto fn_lbl_map, auto idx, auto raw_ok_p, auto mut_ok_p, auto acc) {
   if (b >= nb) {
     return acc;
   } else {
@@ -4054,12 +4164,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           xa_air_v_ninsts(insts),
           fn_lbl_map,
           idx,
+          raw_ok_p,
+          mut_ok_p,
           al_list(
             defs1,
             al_nth(int64_t{1}, acc),
             al_nth(int64_t{2}, acc),
             al_nth(int64_t{3}, acc),
             al_nth(int64_t{4}, acc),
+            nullptr,
             nullptr,
             nullptr,
             nullptr
@@ -4074,6 +4187,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return al_sym("fail");
     } else {
       const auto hb = al_nth(int64_t{7}, bst);
+      const auto smut = al_nth(int64_t{8}, bst);
+      const auto hmut = al_or(al_nth(int64_t{12}, acc), [&]() -> AlVal { return smut; });
       const auto is_trap = (al_equal(top, "trap") || al_equal(top, "unreachable"));
       const auto is_bail = al_or(hb, [&]() -> AlVal { return is_trap; });
       const auto bpm = al_if((b == int64_t{0}), [&]() { return bpm0; }, [&]() { return al_put(bpm0, bname, bnames); });
@@ -4085,6 +4200,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto rets = al_nth(int64_t{8}, acc);
       if ((b == int64_t{0}) && al_truthy(is_bail)) {
         return al_sym("fail");
+      } else if (al_truthy(smut) && (al_truthy(is_bail) || (!(al_equal(top, "ret"))))) {
+        return al_sym("fail");
       } else if (al_truthy(is_bail)) {
         return xa_ffi_cstr_scan_blks(
           blks,
@@ -4093,6 +4210,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           entry,
           fn_lbl_map,
           idx,
+          raw_ok_p,
+          mut_ok_p,
           al_list(
             al_nth(int64_t{0}, bst),
             al_nth(int64_t{1}, bst),
@@ -4105,7 +4224,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             rets,
             bpm,
             pns,
-            bblks
+            bblks,
+            hmut
           )
         );
       } else if (al_equal(top, "ret") && (xa_list_len(targs) == int64_t{1})) {
@@ -4116,6 +4236,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           entry,
           fn_lbl_map,
           idx,
+          raw_ok_p,
+          mut_ok_p,
           al_list(
             al_nth(int64_t{0}, bst),
             al_nth(int64_t{1}, bst),
@@ -4128,7 +4250,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             al_cons(al_head(targs), rets),
             bpm,
             pns,
-            bblks
+            bblks,
+            hmut
           )
         );
       } else if (al_equal(top, "jump") &&
@@ -4142,6 +4265,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           entry,
           fn_lbl_map,
           idx,
+          raw_ok_p,
+          mut_ok_p,
           al_list(
             al_nth(int64_t{0}, bst),
             al_nth(int64_t{1}, bst),
@@ -4154,7 +4279,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             rets,
             bpm,
             pns,
-            bblks
+            bblks,
+            hmut
           )
         );
       } else if (al_equal(top, "br") &&
@@ -4170,6 +4296,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           entry,
           fn_lbl_map,
           idx,
+          raw_ok_p,
+          mut_ok_p,
           al_list(
             al_nth(int64_t{0}, bst),
             al_nth(int64_t{1}, bst),
@@ -4182,7 +4310,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             rets,
             bpm,
             pns,
-            bblks
+            bblks,
+            hmut
           )
         );
       } else if (al_equal(top, "tailcall.rt") && al_is_pair(targs)) {
@@ -4190,29 +4319,37 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         if (al_is_null(rt)) {
           return al_sym("fail");
         } else if (!al_is_null(xa_ffi_cstr_rt_map(rt))) {
-          const auto rets1 = al_if(al_truthy(xa_ffi_cstr_rt_fix_p(rt)), [&]() { return rets; }, [&]() { return al_cons(al_list(al_sym("non-fix")), rets); });
-          return xa_ffi_cstr_scan_blks(
-            blks,
-            al_fx_add(b, int64_t{1}),
-            nb,
-            entry,
-            fn_lbl_map,
-            idx,
-            al_list(
-              al_nth(int64_t{0}, bst),
-              al_nth(int64_t{1}, bst),
-              al_nth(int64_t{2}, bst),
-              al_nth(int64_t{3}, bst),
-              al_nth(int64_t{4}, bst),
-              lbs,
-              ucs,
-              edges,
-              rets1,
-              bpm,
-              pns,
-              bblks
-            )
-          );
+          const auto is_mut = xa_ffi_cstr_rt_mut_p(rt);
+          if (al_truthy(is_mut) && (!al_truthy(mut_ok_p))) {
+            return al_sym("fail");
+          } else {
+            const auto rets1 = al_if(al_truthy(xa_ffi_cstr_rt_fix_p(rt)), [&]() { return rets; }, [&]() { return al_cons(al_list(al_sym("non-fix")), rets); });
+            return xa_ffi_cstr_scan_blks(
+              blks,
+              al_fx_add(b, int64_t{1}),
+              nb,
+              entry,
+              fn_lbl_map,
+              idx,
+              raw_ok_p,
+              mut_ok_p,
+              al_list(
+                al_nth(int64_t{0}, bst),
+                al_nth(int64_t{1}, bst),
+                al_nth(int64_t{2}, bst),
+                al_nth(int64_t{3}, bst),
+                al_nth(int64_t{4}, bst),
+                lbs,
+                ucs,
+                edges,
+                rets1,
+                bpm,
+                pns,
+                bblks,
+                al_or(hmut, [&]() -> AlVal { return is_mut; })
+              )
+            );
+          }
         } else if (al_truthy(xa_ffi_cstr_rt_bail_p(rt))) {
           if (b == int64_t{0}) {
             return al_sym("fail");
@@ -4224,6 +4361,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
               entry,
               fn_lbl_map,
               idx,
+              raw_ok_p,
+              mut_ok_p,
               al_list(
                 al_nth(int64_t{0}, bst),
                 al_nth(int64_t{1}, bst),
@@ -4236,7 +4375,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                 rets,
                 bpm,
                 pns,
-                al_put(al_nth(int64_t{11}, acc), bname, true)
+                al_put(al_nth(int64_t{11}, acc), bname, true),
+                hmut
               )
             );
           }
@@ -4258,6 +4398,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             entry,
             fn_lbl_map,
             idx,
+            raw_ok_p,
+            mut_ok_p,
             al_list(
               al_nth(int64_t{0}, bst),
               al_nth(int64_t{1}, bst),
@@ -4270,7 +4412,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
               al_cons(al_list(al_sym("fn-ret"), clbl), rets),
               bpm,
               pns,
-              bblks
+              bblks,
+              hmut
             )
           );
         }
@@ -4574,7 +4717,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Build initial `(list bs-mask str-mask fix-mask)` for root export `params`.
+/// Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed).
 // local
 [[nodiscard]] AlVal xa_ffi_cstr_root_masks(auto params, auto bacc, auto facc) {
   if (al_is_null(params)) {
@@ -4584,7 +4727,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto fty = xa_be_x64_param_fty(al_head(params));
     return xa_ffi_cstr_root_masks(
       al_tail(params),
-      al_cons(al_equal(fty, "c-str"), bacc),
+      al_cons((al_equal(fty, "c-str") || al_equal(fty, "c-bytes")), bacc),
       al_cons(xa_be_x64_leaf_int_fty_p(fty), facc)
     );
   }
@@ -4605,9 +4748,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`.
+/// Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc has-mut)` or `'fail`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_verify_one(auto fn, auto bs_mask, auto str_mask, auto fix_mask, auto fn_lbl_map, auto idx) {
+[[nodiscard]] AlVal xa_ffi_cstr_verify_one(auto fn, auto bs_mask, auto str_mask, auto fix_mask, auto fn_lbl_map, auto idx, auto raw_ok_p, auto mut_ok_p) {
   const auto fps = xa_air_fn_params(fn);
   const auto rets = xa_air_fn_rets(fn);
   const auto blks = xa_air_fn_blocks(fn);
@@ -4632,6 +4775,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         xa_air_blk_name(b0),
         fn_lbl_map,
         idx,
+        raw_ok_p,
+        mut_ok_p,
         al_list(
           defs0,
           xa_ffi_cstr_mask_rules(fps, fix_mask, nullptr),
@@ -4644,7 +4789,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           nullptr,
           AlMap{},
           nullptr,
-          AlMap{}
+          AlMap{},
+          nullptr
         )
       );
     }
@@ -4695,7 +4841,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         al_nth(int64_t{6}, st),
         bsm,
         sm,
-        fm_local
+        fm_local,
+        al_nth(int64_t{12}, st)
       );
     }
   }
@@ -4895,11 +5042,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil.
+/// Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg has-mut)` or nil.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_verify_closure_wl(auto wl, auto fn_lbl_map, auto idx, auto masks, auto summaries, auto order, auto has_lit, auto cg, auto fuel) {
+[[nodiscard]] AlVal xa_ffi_cstr_verify_closure_wl(auto wl, auto fn_lbl_map, auto idx, auto masks, auto summaries, auto order, auto has_lit, auto cg, auto raw_ok_p, auto mut_ok_p, auto has_mut, auto fuel) {
   if (al_is_null(wl)) {
-    return al_list(al_reverse(order), summaries, has_lit, cg);
+    return al_list(al_reverse(order), summaries, has_lit, cg, has_mut);
   } else if ((fuel <= int64_t{0}) || (xa_list_len(order) > int64_t{16})) {
     return nullptr;
   } else {
@@ -4916,7 +5063,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           al_nth(int64_t{1}, ms),
           al_nth(int64_t{2}, ms),
           fn_lbl_map,
-          idx
+          idx,
+          raw_ok_p,
+          mut_ok_p
         );
       }
     }();
@@ -4933,6 +5082,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         order
       );
       const auto lit1 = al_or(has_lit, [&]() -> AlVal { return al_nth(int64_t{2}, res); });
+      const auto mut1 = al_or(has_mut, [&]() -> AlVal { return al_nth(int64_t{7}, res); });
       return xa_ffi_cstr_verify_closure_wl(
         al_nth(int64_t{1}, enq),
         fn_lbl_map,
@@ -4942,15 +5092,30 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         al_nth(int64_t{2}, enq),
         lit1,
         al_put(cg, lbl, al_nth(int64_t{3}, res)),
+        raw_ok_p,
+        nullptr,
+        mut1,
         al_fx_sub(fuel, int64_t{1})
       );
     }
   }
 }
 
+/// Report whether `ret-ty` never bails on return conversion (required for mutating FFI helpers like `ffi-memcpy`).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_ret_nobail_p(auto ret_ty) {
+  return (al_equal(ret_ty, "void") ||
+    al_equal(ret_ty, "i64") ||
+    al_equal(ret_ty, "int") ||
+    al_equal(ret_ty, "bool"));
+}
+
 /// Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil.
 [[nodiscard]] AlVal xa_ffi_cstr_air_closure_ok(auto flbl, auto params, auto ret_ty, auto fn_lbl_map, auto idx) {
   const auto rm = xa_ffi_cstr_root_masks(params, nullptr, nullptr);
+  const auto has_bor = xa_be_x64_leaf_in_p(true, al_nth(int64_t{0}, rm));
+  const auto raw_ok_p = (!al_truthy(has_bor));
+  const auto mut_ok_p = al_and(raw_ok_p, [&]() -> AlVal { return xa_ffi_cstr_ret_nobail_p(ret_ty); });
   const auto r = xa_ffi_cstr_verify_closure_wl(
     al_list(flbl),
     fn_lbl_map,
@@ -4960,6 +5125,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_list(flbl),
     nullptr,
     AlMap{},
+    raw_ok_p,
+    mut_ok_p,
+    nullptr,
     int64_t{64}
   );
   if (al_is_null(r)) {
@@ -4969,13 +5137,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto sums = al_nth(int64_t{1}, r);
     const auto has_lit = al_nth(int64_t{2}, r);
     const auto cg = al_nth(int64_t{3}, r);
+    const auto has_mut = al_nth(int64_t{4}, r);
     const auto rcalled = xa_ffi_cstr_cg_reaches_p(
       xa_ffi_cstr_uc_lbls(al_get(cg, flbl), nullptr),
       flbl,
       cg,
       AlMap{}
     );
-    if (!(al_truthy(xa_ffi_cstr_cg_acyclic_p(order, cg)))) {
+    if (al_truthy(has_mut) && ((!(xa_list_len(order) == int64_t{1})) || al_truthy(rcalled))) {
+      return nullptr;
+    } else if (!(al_truthy(xa_ffi_cstr_cg_acyclic_p(order, cg)))) {
       return nullptr;
     } else if (!al_truthy(xa_ffi_cstr_ret_fix_p(ret_ty))) {
       return al_list(order, has_lit, rcalled);

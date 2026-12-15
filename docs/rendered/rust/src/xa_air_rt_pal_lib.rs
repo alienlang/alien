@@ -909,6 +909,14 @@ fn xa_air_rt_pal_lib_thread_contexts() -> Val {
                     vec![
                         sym("store"),
                         sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73808]],
+                        0,
+                        sym("slim")
+                    ],
+                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70136]], 0, 1],
+                    vec![
+                        sym("store"),
+                        sym("i64"),
                         vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70016]],
                         0,
                         sym("nur")

@@ -1315,6 +1315,20 @@ func xaAirRtPalLibThreadContexts() any {
 					[]any{
 						alSym("store"),
 						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73808}},
+						0,
+						alSym("slim"),
+					},
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
+						0,
+						1,
+					},
+					[]any{
+						alSym("store"),
+						alSym("i64"),
 						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70016}},
 						0,
 						alSym("nur"),

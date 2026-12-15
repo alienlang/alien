@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 196 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 199 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2882,7 +2882,7 @@ export function xaFfiCollectCallbacks(cmod: unknown): unknown {
   return xaFfiCbDescsFrozen(head(xaFfiCollectCallbacksFull(cmod)), null);
 }
 
-/** Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil. */
+/** Map a whitelisted read-only string or shallow borrowed-pointer FFI runtime builtin to its `no-tc` helper, or nil. */
 export function xaFfiCstrRtMap(nm: unknown): unknown {
   if (al_equal(nm, "rt_b_string_find")) {
     return "rt_lib_cstr_find";
@@ -2898,12 +2898,28 @@ export function xaFfiCstrRtMap(nm: unknown): unknown {
     return "rt_lib_cstr_find_json_special";
   } else if (al_equal(nm, "rt_b_bytes_find_html_special")) {
     return "rt_lib_cstr_find_html_special";
+  } else if (al_equal(nm, "rt_ffi_find_byte")) {
+    return "rt_lib_ffi_find_byte";
+  } else if (al_equal(nm, "rt_ffi_crc32c")) {
+    return "rt_lib_ffi_crc32c";
+  } else if (al_equal(nm, "rt_ffi_memeq")) {
+    return "rt_lib_ffi_memeq";
+  } else if (al_equal(nm, "rt_ffi_memcpy")) {
+    return "rt_lib_ffi_memcpy";
+  } else if (al_equal(nm, "rt_ffi_memset")) {
+    return "rt_lib_ffi_memset";
   } else {
     return null;
   }
 }
 
-/** Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean). */
+/** Report whether runtime routine `nm` mutates foreign memory (admitted only when no bailout can follow it). */
+// local
+function xaFfiCstrRtMutP(nm: unknown): unknown {
+  return (al_equal(nm, "rt_ffi_memcpy") || al_equal(nm, "rt_ffi_memset"));
+}
+
+/** Report whether a whitelisted `rt_*` builtin always returns a tagged fixnum (not a boolean). */
 export function xaFfiCstrRtFixP(nm: unknown): unknown {
   return xaBeX64LeafInP(
     nm,
@@ -2913,7 +2929,11 @@ export function xaFfiCstrRtFixP(nm: unknown): unknown {
       "rt_b_bytes_find_byte_in",
       "rt_b_bytes_skip_ws",
       "rt_b_bytes_find_json_special",
-      "rt_b_bytes_find_html_special"
+      "rt_b_bytes_find_html_special",
+      "rt_ffi_find_byte",
+      "rt_ffi_crc32c",
+      "rt_ffi_memcpy",
+      "rt_ffi_memset"
     ]
   );
 }
@@ -2936,6 +2956,8 @@ export function xaFfiCstrRtBailP(nm: unknown): unknown {
               "rt_sb_stack_err",
               "rt_b_char_code_at",
               "rt_b_string_length",
+              "rt_ffi_read_u8",
+              "rt_ffi_sb_cap_val",
               "rt_add2",
               "rt_sub2",
               "rt_mul2",
@@ -3007,9 +3029,9 @@ function xaFfiCstrAirOpOkP(op: unknown): unknown {
   );
 }
 
-/** Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed. */
+/** Classify a string or raw borrowed-pointer `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil. */
 // local
-function xaFfiCstrLoadCheck(op: unknown, args: unknown): unknown {
+function xaFfiCstrLoadCheck(op: unknown, args: unknown, rawOkP: unknown): unknown {
   const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
   const mty = (al_truthy(hasTy) ? al_str(xaAirVOpArg1(head(args))) : "");
   const rem = (al_truthy(hasTy) ? tail(args) : args);
@@ -3024,6 +3046,8 @@ function xaFfiCstrLoadCheck(op: unknown, args: unknown): unknown {
       return cons(sym("len"), b);
     } else if ((al_equal(mty, "i8") && numberp(d) && (d >= 14n) && (!(xaFfiCstrOpVar(b) === null)))) {
       return cons(sym("byte"), b);
+    } else if ((al_truthy(rawOkP) && al_equal(mty, "i8") && al_equal(d, 0n) && (!(xaFfiCstrOpVar(b) === null)))) {
+      return cons(sym("raw-byte"), null);
     } else {
       return null;
     }
@@ -3037,6 +3061,12 @@ function xaFfiCstrLoadCheck(op: unknown, args: unknown): unknown {
       (d >= 14n) &&
       (!(xaFfiCstrOpVar(b) === null)))) {
       return cons(sym("bytex"), b);
+    } else if ((al_truthy(rawOkP) &&
+      al_equal(mty, "i8") &&
+      al_equal(sc, 1n) &&
+      al_equal(d, 0n) &&
+      (!(xaFfiCstrOpVar(b) === null)))) {
+      return cons(sym("raw-bytex"), null);
     } else {
       return null;
     }
@@ -3045,12 +3075,22 @@ function xaFfiCstrLoadCheck(op: unknown, args: unknown): unknown {
   }
 }
 
+/** Report whether `op` is a pure non-bailing, non-overflow, non-memory scalar op safe after a mutating FFI helper. */
+// local
+function xaFfiCstrPostMutOpP(op: unknown): unknown {
+  return (
+    al_truthy(xaBeX64LeafAirOpOkP(op))
+      ? al_bool((!(al_truthy(xaBeX64LeafInP(op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"])))))
+      : null
+  );
+}
+
 /**
  * Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
- * `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
+ * `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail saw-mut)`.
  */
 // local
-function xaFfiCstrAddInstRules(op: unknown, args: unknown, facts: unknown, d0: unknown, fnLblMap: unknown, idx: unknown, st: unknown): unknown {
+function xaFfiCstrAddInstRules(op: unknown, args: unknown, facts: unknown, d0: unknown, fnLblMap: unknown, idx: unknown, rawOkP: unknown, mutOkP: unknown, st: unknown): unknown {
   const defs = nth(0n, st);
   const fr = nth(1n, st);
   const sr = nth(2n, st);
@@ -3059,45 +3099,58 @@ function xaFfiCstrAddInstRules(op: unknown, args: unknown, facts: unknown, d0: u
   const lbs = nth(5n, st);
   const ucs = nth(6n, st);
   const hb = nth(7n, st);
+  const smut = nth(8n, st);
   const a0 = (pairp(args) ? head(args) : null);
-  if (al_equal(op, "h.const")) {
+  if ((al_truthy(smut) && (!(al_equal(op, "h.const") || al_truthy(xaFfiCstrPostMutOpP(op)))))) {
+    return sym("fail");
+  } else if (al_equal(op, "h.const")) {
     if ((pairp(a0) &&
       (al_eq(head(a0), sym("imm-i")) ||
         al_eq(head(a0), sym("imm-nil")) ||
         al_eq(head(a0), sym("imm-t"))))) {
-      return [defs, xaBeX64LeafInstRule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb];
+      return [defs, xaBeX64LeafInstRule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb, smut];
     } else if ((pairp(a0) &&
       al_eq(head(a0), sym("imm-data")) &&
       al_truthy(xaFfiCstrFactsStrP(facts)) &&
       (!(d0 === null)))) {
-      return [defs, fr, cons(cons(d0, null), sr), br, true, lbs, ucs, hb];
+      return [defs, fr, cons(cons(d0, null), sr), br, true, lbs, ucs, hb, smut];
     } else {
       return sym("fail");
     }
-  } else if (al_truthy(xaFfiCstrAirOpOkP(op))) {
+  } else if ((al_equal(op, "l.tc.load") &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    al_equal(xaFfiCstrOpSym(nth(1n, args)), "sandbox"))) {
+    return [defs, fr, sr, br, lit, lbs, ucs, hb, smut];
+  } else if ((al_truthy(xaFfiCstrAirOpOkP(op)) || (al_truthy(rawOkP) && al_equal(op, "l.i64.to.ptr")))) {
     const fr1 = xaBeX64LeafInstRule(op, args, d0, fr);
     const sr1 = ((d0 === null) ? sr : ((al_equal(op, "h.refine") && pairp(a0)) ? cons(cons(d0, [a0]), sr) : ((al_equal(op, "l.select") && (xaListLen(args) === 3n)) ? cons(cons(d0, tail(args)), sr) : sr)));
     const br1 = ((d0 === null) ? br : ((al_equal(op, "h.refine") && pairp(a0)) ? cons(cons(d0, [a0]), br) : ((al_equal(op, "l.select") && (xaListLen(args) === 3n)) ? cons(cons(d0, tail(args)), br) : br)));
-    return [defs, fr1, sr1, br1, lit, lbs, ucs, hb];
+    return [defs, fr1, sr1, br1, lit, lbs, ucs, hb, smut];
   } else if ((al_equal(op, "l.load") ||
     al_equal(op, "l.load.zext") ||
     al_equal(op, "l.loadx") ||
     al_equal(op, "l.loadx.zext"))) {
-    const lc = xaFfiCstrLoadCheck(op, args);
+    const lc = xaFfiCstrLoadCheck(op, args, rawOkP);
     if ((lc === null)) {
       return sym("fail");
     } else {
-      return [defs, fr, sr, br, lit, cons(tail(lc), lbs), ucs, hb];
+      return [defs, fr, sr, br, lit, ((tail(lc) === null) ? lbs : cons(tail(lc), lbs)), ucs, hb, smut];
     }
   } else if (al_equal(op, "call.rt")) {
     const rt = xaFfiCstrOpSym(a0);
     if ((rt === null)) {
       return sym("fail");
     } else if ((!(xaFfiCstrRtMap(rt) === null))) {
-      const fr1 = (((!(d0 === null)) && al_truthy(xaFfiCstrRtFixP(rt))) ? cons(cons(d0, null), fr) : fr);
-      return [defs, fr1, sr, br, lit, lbs, ucs, hb];
+      const isMut = xaFfiCstrRtMutP(rt);
+      if ((al_truthy(isMut) && ((!al_truthy(mutOkP)) || al_truthy(smut)))) {
+        return sym("fail");
+      } else {
+        const fr1 = (((!(d0 === null)) && al_truthy(xaFfiCstrRtFixP(rt))) ? cons(cons(d0, null), fr) : fr);
+        return [defs, fr1, sr, br, lit, lbs, ucs, hb, (al_truthy(smut) ? smut : isMut)];
+      }
     } else if (al_truthy(xaFfiCstrRtBailP(rt))) {
-      return [defs, fr, sr, br, lit, lbs, ucs, true];
+      return [defs, fr, sr, br, lit, lbs, ucs, true, smut];
     } else {
       return sym("fail");
     }
@@ -3110,7 +3163,7 @@ function xaFfiCstrAddInstRules(op: unknown, args: unknown, facts: unknown, d0: u
       return sym("fail");
     } else {
       const fr1 = ((d0 === null) ? fr : cons(cons(d0, [[sym("fn-ret"), clbl]]), fr));
-      return [defs, fr1, sr, br, lit, lbs, cons([clbl, cargs, d0, null], ucs), hb];
+      return [defs, fr1, sr, br, lit, lbs, cons([clbl, cargs, d0, null], ucs), hb, smut];
     }
   } else {
     return sym("fail");
@@ -3119,7 +3172,7 @@ function xaFfiCstrAddInstRules(op: unknown, args: unknown, facts: unknown, d0: u
 
 /** Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`. */
 // local
-function xaFfiCstrScanInsts(insts: unknown, i: unknown, n: unknown, fnLblMap: unknown, idx: unknown, st: unknown): unknown {
+function xaFfiCstrScanInsts(insts: unknown, i: unknown, n: unknown, fnLblMap: unknown, idx: unknown, rawOkP: unknown, mutOkP: unknown, st: unknown): unknown {
   if ((i >= n)) {
     return st;
   } else {
@@ -3133,12 +3186,22 @@ function xaFfiCstrScanInsts(insts: unknown, i: unknown, n: unknown, fnLblMap: un
       return sym("fail");
     } else {
       const d0 = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstName(head(dsts)) : null);
-      const st1 = [ndefs, nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st)];
-      const st2 = xaFfiCstrAddInstRules(op, args, facts, d0, fnLblMap, idx, st1);
+      const st1 = [
+        ndefs,
+        nth(1n, st),
+        nth(2n, st),
+        nth(3n, st),
+        nth(4n, st),
+        nth(5n, st),
+        nth(6n, st),
+        nth(7n, st),
+        nth(8n, st)
+      ];
+      const st2 = xaFfiCstrAddInstRules(op, args, facts, d0, fnLblMap, idx, rawOkP, mutOkP, st1);
       if (al_eq(st2, sym("fail"))) {
         return sym("fail");
       } else {
-        return xaFfiCstrScanInsts(insts, al_wrap((i + 1n)), n, fnLblMap, idx, st2);
+        return xaFfiCstrScanInsts(insts, al_wrap((i + 1n)), n, fnLblMap, idx, rawOkP, mutOkP, st2);
       }
     }
   }
@@ -3146,10 +3209,10 @@ function xaFfiCstrScanInsts(insts: unknown, i: unknown, n: unknown, fnLblMap: un
 
 /**
  * Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
- * `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
+ * `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks has-mut)`.
  */
 // local
-function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknown, fnLblMap: unknown, idx: unknown, acc: unknown): unknown {
+function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknown, fnLblMap: unknown, idx: unknown, rawOkP: unknown, mutOkP: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -3164,7 +3227,7 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
     const bst = (
       (al_truthy(dup) || al_eq(defs1, sym("fail")))
         ? sym("fail")
-        : xaFfiCstrScanInsts(insts, 0n, xaAirVNinsts(insts), fnLblMap, idx, [defs1, nth(1n, acc), nth(2n, acc), nth(3n, acc), nth(4n, acc), null, null, null])
+        : xaFfiCstrScanInsts(insts, 0n, xaAirVNinsts(insts), fnLblMap, idx, rawOkP, mutOkP, [defs1, nth(1n, acc), nth(2n, acc), nth(3n, acc), nth(4n, acc), null, null, null, null])
     );
     const tm = xaAirBlkTerm(blk);
     const top = xaAirTermOp(tm);
@@ -3173,6 +3236,8 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
       return sym("fail");
     } else {
       const hb = nth(7n, bst);
+      const smut = nth(8n, bst);
+      const hmut = al_or(nth(12n, acc), () => smut);
       const isTrap = (al_equal(top, "trap") || al_equal(top, "unreachable"));
       const isBail = (al_truthy(hb) ? hb : isTrap);
       const bpm = ((b === 0n) ? bpm0 : mapPut(bpm0, bname, bnames));
@@ -3184,8 +3249,10 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
       const rets = nth(8n, acc);
       if (((b === 0n) && al_truthy(isBail))) {
         return sym("fail");
+      } else if ((al_truthy(smut) && (al_truthy(isBail) || (!(al_equal(top, "ret")))))) {
+        return sym("fail");
       } else if (al_truthy(isBail)) {
-        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
+        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
           nth(0n, bst),
           nth(1n, bst),
           nth(2n, bst),
@@ -3197,10 +3264,11 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
           rets,
           bpm,
           pns,
-          bblks
+          bblks,
+          hmut
         ]);
       } else if ((al_equal(top, "ret") && (xaListLen(targs) === 1n))) {
-        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
+        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
           nth(0n, bst),
           nth(1n, bst),
           nth(2n, bst),
@@ -3212,13 +3280,14 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
           cons(head(targs), rets),
           bpm,
           pns,
-          bblks
+          bblks,
+          hmut
         ]);
       } else if ((al_equal(top, "jump") &&
         (xaListLen(targs) === 1n) &&
         al_truthy(xaBeX64LeafBrefP(head(targs))) &&
         (!(al_equal(nth(1n, head(targs)), entry))))) {
-        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
+        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
           nth(0n, bst),
           nth(1n, bst),
           nth(2n, bst),
@@ -3230,7 +3299,8 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
           rets,
           bpm,
           pns,
-          bblks
+          bblks,
+          hmut
         ]);
       } else if ((al_equal(top, "br") &&
         (xaListLen(targs) === 3n) &&
@@ -3238,7 +3308,7 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
         al_truthy(xaBeX64LeafBrefP(nth(2n, targs))) &&
         (!(al_equal(nth(1n, nth(1n, targs)), entry))) &&
         (!(al_equal(nth(1n, nth(2n, targs)), entry))))) {
-        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
+        return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
           nth(0n, bst),
           nth(1n, bst),
           nth(2n, bst),
@@ -3253,33 +3323,40 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
           rets,
           bpm,
           pns,
-          bblks
+          bblks,
+          hmut
         ]);
       } else if ((al_equal(top, "tailcall.rt") && pairp(targs))) {
         const rt = xaFfiCstrOpSym(head(targs));
         if ((rt === null)) {
           return sym("fail");
         } else if ((!(xaFfiCstrRtMap(rt) === null))) {
-          const rets1 = (al_truthy(xaFfiCstrRtFixP(rt)) ? rets : cons([sym("non-fix")], rets));
-          return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
-            nth(0n, bst),
-            nth(1n, bst),
-            nth(2n, bst),
-            nth(3n, bst),
-            nth(4n, bst),
-            lbs,
-            ucs,
-            edges,
-            rets1,
-            bpm,
-            pns,
-            bblks
-          ]);
+          const isMut = xaFfiCstrRtMutP(rt);
+          if ((al_truthy(isMut) && (!al_truthy(mutOkP)))) {
+            return sym("fail");
+          } else {
+            const rets1 = (al_truthy(xaFfiCstrRtFixP(rt)) ? rets : cons([sym("non-fix")], rets));
+            return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
+              nth(0n, bst),
+              nth(1n, bst),
+              nth(2n, bst),
+              nth(3n, bst),
+              nth(4n, bst),
+              lbs,
+              ucs,
+              edges,
+              rets1,
+              bpm,
+              pns,
+              bblks,
+              (al_truthy(hmut) ? hmut : isMut)
+            ]);
+          }
         } else if (al_truthy(xaFfiCstrRtBailP(rt))) {
           if ((b === 0n)) {
             return sym("fail");
           } else {
-            return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
+            return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
               nth(0n, bst),
               nth(1n, bst),
               nth(2n, bst),
@@ -3291,7 +3368,8 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
               rets,
               bpm,
               pns,
-              mapPut(nth(11n, acc), bname, true)
+              mapPut(nth(11n, acc), bname, true),
+              hmut
             ]);
           }
         } else {
@@ -3305,7 +3383,7 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
         if (((hit === null) || (!(xaListLen(cargs) === xaListLen(xaAirFnParams(head(hit))))))) {
           return sym("fail");
         } else {
-          return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, [
+          return xaFfiCstrScanBlks(blks, al_wrap((b + 1n)), nb, entry, fnLblMap, idx, rawOkP, mutOkP, [
             nth(0n, bst),
             nth(1n, bst),
             nth(2n, bst),
@@ -3317,7 +3395,8 @@ function xaFfiCstrScanBlks(blks: unknown, b: unknown, nb: unknown, entry: unknow
             cons([sym("fn-ret"), clbl], rets),
             bpm,
             pns,
-            bblks
+            bblks,
+            hmut
           ]);
         }
       } else {
@@ -3568,7 +3647,7 @@ function xaFfiCstrArgsMask(args: unknown, m: unknown, acc: unknown): unknown {
   }
 }
 
-/** Build initial `(list bs-mask str-mask fix-mask)` for root export `params`. */
+/** Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed). */
 // local
 function xaFfiCstrRootMasks(params: unknown, bacc: unknown, facc: unknown): unknown {
   if ((params === null)) {
@@ -3576,7 +3655,7 @@ function xaFfiCstrRootMasks(params: unknown, bacc: unknown, facc: unknown): unkn
     return [bm, bm, reverse(facc)];
   } else {
     const fty = xaBeX64ParamFty(head(params));
-    return xaFfiCstrRootMasks(tail(params), cons(al_equal(fty, "c-str"), bacc), cons(xaBeX64LeafIntFtyP(fty), facc));
+    return xaFfiCstrRootMasks(tail(params), cons((al_equal(fty, "c-str") || al_equal(fty, "c-bytes")), bacc), cons(xaBeX64LeafIntFtyP(fty), facc));
   }
 }
 
@@ -3590,9 +3669,9 @@ function xaFfiCstrMergeMask(a: unknown, b: unknown, orP: unknown, acc: unknown):
   }
 }
 
-/** Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`. */
+/** Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc has-mut)` or `'fail`. */
 // local
-function xaFfiCstrVerifyOne(fn: unknown, bsMask: unknown, strMask: unknown, fixMask: unknown, fnLblMap: unknown, idx: unknown): unknown {
+function xaFfiCstrVerifyOne(fn: unknown, bsMask: unknown, strMask: unknown, fixMask: unknown, fnLblMap: unknown, idx: unknown, rawOkP: unknown, mutOkP: unknown): unknown {
   const fps = xaAirFnParams(fn);
   const rets = xaAirFnRets(fn);
   const blks = xaAirFnBlocks(fn);
@@ -3607,7 +3686,7 @@ function xaFfiCstrVerifyOne(fn: unknown, bsMask: unknown, strMask: unknown, fixM
       (!(xaListLen(fps) === xaListLen(bsMask))) ||
       (!(al_equal(xaBeX64LeafNames(xaAirBlkParams(b0), null), xaBeX64LeafNames(fps, null)))))
       ? sym("fail")
-      : xaFfiCstrScanBlks(blks, 0n, nb, xaAirBlkName(b0), fnLblMap, idx, [
+      : xaFfiCstrScanBlks(blks, 0n, nb, xaAirBlkName(b0), fnLblMap, idx, rawOkP, mutOkP, [
         defs0,
         xaFfiCstrMaskRules(fps, fixMask, null),
         xaFfiCstrMaskRules(fps, strMask, null),
@@ -3619,7 +3698,8 @@ function xaFfiCstrVerifyOne(fn: unknown, bsMask: unknown, strMask: unknown, fixM
         null,
         new Map(),
         null,
-        new Map()
+        new Map(),
+        null
       ])
   );
   const srcs = (
@@ -3657,7 +3737,7 @@ function xaFfiCstrVerifyOne(fn: unknown, bsMask: unknown, strMask: unknown, fixM
     if ((!(al_truthy(xaFfiCstrCheckBlksUses(blks, 0n, nb, bblks, bsm, head(p2), tail(p2)))))) {
       return sym("fail");
     } else {
-      return [fr, nth(8n, st), nth(4n, st), nth(6n, st), bsm, sm, fmLocal];
+      return [fr, nth(8n, st), nth(4n, st), nth(6n, st), bsm, sm, fmLocal, nth(12n, st)];
     }
   }
 }
@@ -3827,11 +3907,11 @@ function xaFfiCstrCgAcyclicP(order: unknown, cg: unknown): unknown {
   }
 }
 
-/** Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil. */
+/** Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg has-mut)` or nil. */
 // local
-function xaFfiCstrVerifyClosureWl(wl: unknown, fnLblMap: unknown, idx: unknown, masks: unknown, summaries: unknown, order: unknown, hasLit: unknown, cg: unknown, fuel: unknown): unknown {
+function xaFfiCstrVerifyClosureWl(wl: unknown, fnLblMap: unknown, idx: unknown, masks: unknown, summaries: unknown, order: unknown, hasLit: unknown, cg: unknown, rawOkP: unknown, mutOkP: unknown, hasMut: unknown, fuel: unknown): unknown {
   if ((wl === null)) {
-    return [reverse(order), summaries, hasLit, cg];
+    return [reverse(order), summaries, hasLit, cg, hasMut];
   } else if (((fuel <= 0n) || (xaListLen(order) > 16n))) {
     return null;
   } else {
@@ -3841,22 +3921,35 @@ function xaFfiCstrVerifyClosureWl(wl: unknown, fnLblMap: unknown, idx: unknown, 
     const res = (
       (hit === null)
         ? sym("fail")
-        : xaFfiCstrVerifyOne(head(hit), nth(0n, ms), nth(1n, ms), nth(2n, ms), fnLblMap, idx)
+        : xaFfiCstrVerifyOne(head(hit), nth(0n, ms), nth(1n, ms), nth(2n, ms), fnLblMap, idx, rawOkP, mutOkP)
     );
     if (al_eq(res, sym("fail"))) {
       return null;
     } else {
       const enq = xaFfiCstrEnqCalls(nth(3n, res), nth(4n, res), nth(5n, res), nth(6n, res), masks, tail(wl), order);
       const lit1 = (al_truthy(hasLit) ? hasLit : nth(2n, res));
-      return xaFfiCstrVerifyClosureWl(nth(1n, enq), fnLblMap, idx, nth(0n, enq), mapPut(summaries, lbl, [nth(0n, res), nth(1n, res)]), nth(2n, enq), lit1, mapPut(cg, lbl, nth(3n, res)), al_wrap((fuel - 1n)));
+      const mut1 = (al_truthy(hasMut) ? hasMut : nth(7n, res));
+      return xaFfiCstrVerifyClosureWl(nth(1n, enq), fnLblMap, idx, nth(0n, enq), mapPut(summaries, lbl, [nth(0n, res), nth(1n, res)]), nth(2n, enq), lit1, mapPut(cg, lbl, nth(3n, res)), rawOkP, null, mut1, al_wrap((fuel - 1n)));
     }
   }
+}
+
+/** Report whether `ret-ty` never bails on return conversion (required for mutating FFI helpers like `ffi-memcpy`). */
+// local
+function xaFfiCstrRetNobailP(retTy: unknown): unknown {
+  return (
+    al_equal(retTy, "void") ||
+    (al_equal(retTy, "i64") || (al_equal(retTy, "int") || al_equal(retTy, "bool")))
+  );
 }
 
 /** Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil. */
 export function xaFfiCstrAirClosureOk(flbl: unknown, params: unknown, retTy: unknown, fnLblMap: unknown, idx: unknown): unknown {
   const rm = xaFfiCstrRootMasks(params, null, null);
-  const r = xaFfiCstrVerifyClosureWl([flbl], fnLblMap, idx, mapPut(new Map(), flbl, rm), new Map(), [flbl], null, new Map(), 64n);
+  const hasBor = xaBeX64LeafInP(true, nth(0n, rm));
+  const rawOkP = al_bool((!al_truthy(hasBor)));
+  const mutOkP = (al_truthy(rawOkP) ? xaFfiCstrRetNobailP(retTy) : null);
+  const r = xaFfiCstrVerifyClosureWl([flbl], fnLblMap, idx, mapPut(new Map(), flbl, rm), new Map(), [flbl], null, new Map(), rawOkP, mutOkP, null, 64n);
   if ((r === null)) {
     return null;
   } else {
@@ -3864,8 +3957,11 @@ export function xaFfiCstrAirClosureOk(flbl: unknown, params: unknown, retTy: unk
     const sums = nth(1n, r);
     const hasLit = nth(2n, r);
     const cg = nth(3n, r);
+    const hasMut = nth(4n, r);
     const rcalled = xaFfiCstrCgReachesP(xaFfiCstrUcLbls((cg.get(flbl) ?? null), null), flbl, cg, new Map());
-    if ((!(al_truthy(xaFfiCstrCgAcyclicP(order, cg))))) {
+    if ((al_truthy(hasMut) && ((!(xaListLen(order) === 1n)) || al_truthy(rcalled)))) {
+      return null;
+    } else if ((!(al_truthy(xaFfiCstrCgAcyclicP(order, cg))))) {
       return null;
     } else if ((!al_truthy(xaFfiCstrRetFixP(retTy)))) {
       return [order, hasLit, rcalled];

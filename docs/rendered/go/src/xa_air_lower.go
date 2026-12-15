@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 240 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3619,68 +3619,6 @@ func xaAirLTernaryHOp(hn any) any {
 	}
 }
 
-// Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
-func xaAirLW13FpBuiltin(hn any) any {
-	if alEqual(hn, "f64-fma") {
-		return []any{3, 3, "rt_b_f64_fma", nil}
-	} else if alEqual(hn, "f32-fma") {
-		return []any{3, 3, "rt_b_f32_fma", nil}
-	} else if alEqual(hn, "f16-bits->f32") {
-		return []any{1, 1, "rt_b_f16_bits_to_f32", nil}
-	} else if alEqual(hn, "f32->f16-bits") {
-		return []any{1, 1, "rt_b_f32_to_f16_bits", nil}
-	} else {
-		return nil
-	}
-}
-
-// Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
-// local
-func xaAirLRtBuiltinEb(hn any) any {
-	if alEqual(hn, "ffi-ext-bytes-wrap") {
-		return []any{1, 1, "rt_ffi_ext_bytes_wrap", "ffi"}
-	} else if alEqual(hn, "ext-bytes-from-str") {
-		return []any{1, 1, "rt_ext_bytes_from_str", nil}
-	} else if alEqual(hn, "ext-bytes-len") {
-		return []any{1, 1, "rt_ext_bytes_len", nil}
-	} else if alEqual(hn, "ext-bytes-u8-at") {
-		return []any{2, 2, "rt_ext_bytes_u8_at", nil}
-	} else if alEqual(hn, "ext-bytes-u16-at") {
-		return []any{2, 2, "rt_ext_bytes_u16_at", nil}
-	} else if alEqual(hn, "ext-bytes-u32-at") {
-		return []any{2, 2, "rt_ext_bytes_u32_at", nil}
-	} else if alEqual(hn, "ext-bytes-i64-at") {
-		return []any{2, 2, "rt_ext_bytes_i64_at", nil}
-	} else if alEqual(hn, "ext-bytes-u64-at") {
-		return []any{2, 2, "rt_ext_bytes_u64_at", nil}
-	} else if alEqual(hn, "ext-bytes-slice") {
-		return []any{3, 3, "rt_ext_bytes_slice", nil}
-	} else if alEqual(hn, "ext-bytes-to-str") {
-		return []any{3, 3, "rt_ext_bytes_to_str", nil}
-	} else if alEqual(hn, "ext-bytes-crc32c") {
-		return []any{4, 4, "rt_ext_bytes_crc32c", nil}
-	} else if alEqual(hn, "ext-bytes-eq") {
-		return []any{2, 2, "rt_ext_bytes_eq", nil}
-	} else if alEqual(hn, "ext-bytes-eq-str-at") {
-		return []any{3, 3, "rt_ext_bytes_eq_str_at", nil}
-	} else if alEqual(hn, "ext-bytes-cmp-str-range") {
-		return []any{4, 4, "rt_ext_bytes_cmp_str_range", nil}
-	} else if alEqual(hn, "ext-bytes-f32-dot-at") {
-		return []any{4, 4, "rt_ext_bytes_f32_dot_at", nil}
-	} else if alEqual(hn, "ext-bytes-f32-l2-at") {
-		return []any{4, 4, "rt_ext_bytes_f32_l2_at", nil}
-	} else if alEqual(hn, "ext-bytes-f32-dot-batch") {
-		return []any{9, 9, "rt_b_ext_bytes_f32_dot_batch", nil}
-	} else if alEqual(hn, "ext-bytes-f32-certify-slab") {
-		return []any{5, 5, "rt_b_ext_bytes_f32_certify_slab", nil}
-	} else if alEqual(hn, "ext-bytes-f32-beam-search") {
-		return []any{4, 4, "rt_b_ext_bytes_f32_beam_search", nil}
-	} else {
-		return nil
-	}
-}
-
-// Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 func xaBiStemU(s string, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return stringJoin(reverse(acc), "")
@@ -3720,21 +3658,19 @@ func xaBiParseInt(s string, i int64, end int64, acc int64, neg int64) int64 {
 	}
 }
 
-// Table-driven AIR-L runtime builtin lookup (includes "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="
-// "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr" "ffi-handle-new" "ffi-handle-get" "ffi-handle-set"
-// "ffi-handle-take" "ffi-handle-put" "ffi-handle-poison" "ffi-handle-free" "ffi-handle-valid-p").
-func xaAirLRtBuiltinLo(hn any) any {
+// Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
+// local
+func xaAirLRtBiTbl(hn any, tbl any) any {
 	if ((!stringp(hn)) ||
 		(alLen(hn) == 0) ||
 		(stringFind(hn, " ", 0) >= 0) ||
 		(stringFind(hn, ":", 0) >= 0)) {
-		return alOr(xaAirLRtBuiltinEb(hn), func() any { return xaAirLW13FpBuiltin(hn) })
+		return nil
 	} else {
-		tbl := " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: "
 		pat := alCat(" ", alCat(hn, ":"))
 		pos := stringFind(tbl, pat, 0)
 		if (pos < 0) {
-			return alOr(xaAirLRtBuiltinEb(hn), func() any { return xaAirLW13FpBuiltin(hn) })
+			return nil
 		} else {
 			p0 := alWrap((pos + alLen(pat)))
 			sp := stringFind(tbl, " ", p0)
@@ -3776,170 +3712,60 @@ func xaAirLRtBuiltinLo(hn any) any {
 	}
 }
 
+// Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
+func xaAirLW13FpBuiltin(hn any) any {
+	return xaAirLRtBiTbl(hn, " f64-fma:3 f32-fma:3 f16-bits->f32:1 f32->f16-bits:1 ")
+}
+
+// Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+// local
+func xaAirLRtBuiltinEb(hn any) any {
+	return xaAirLRtBiTbl(
+		hn,
+		" ffi-ext-bytes-wrap:1:F ext-bytes-from-str:1:1:rt_ext_bytes_from_str: ext-bytes-len:1:1:rt_ext_bytes_len: ext-bytes-u8-at:2:2:rt_ext_bytes_u8_at: ext-bytes-u16-at:2:2:rt_ext_bytes_u16_at: ext-bytes-u32-at:2:2:rt_ext_bytes_u32_at: ext-bytes-i64-at:2:2:rt_ext_bytes_i64_at: ext-bytes-u64-at:2:2:rt_ext_bytes_u64_at: ext-bytes-slice:3:3:rt_ext_bytes_slice: ext-bytes-to-str:3:3:rt_ext_bytes_to_str: ext-bytes-crc32c:4:4:rt_ext_bytes_crc32c: ext-bytes-eq:2:2:rt_ext_bytes_eq: ext-bytes-eq-str-at:3:3:rt_ext_bytes_eq_str_at: ext-bytes-cmp-str-range:4:4:rt_ext_bytes_cmp_str_range: ext-bytes-f32-dot-at:4:4:rt_ext_bytes_f32_dot_at: ext-bytes-f32-l2-at:4:4:rt_ext_bytes_f32_l2_at: ext-bytes-f32-dot-batch:9 ext-bytes-f32-certify-slab:5 ext-bytes-f32-beam-search:4 ",
+	)
+}
+
+// Table-driven AIR-L runtime builtin lookup for first byte `< 109` (`_`..`l`), else nil.
+func xaAirLRtBuiltinLo(hn any) any {
+	return alOr(
+		xaAirLRtBiTbl(
+			hn,
+			" len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: ",
+		),
+		func() any {
+			return alOr(xaAirLRtBuiltinEb(hn), func() any { return xaAirLW13FpBuiltin(hn) })
+		},
+	)
+}
+
 // Returns `(list min-args max-args rt-name cap-or-nil)` for `mut-bytes-*` builtins, else nil.
 // local
 func xaAirLRtBuiltinMb(hn any) any {
-	if alEqual(hn, "mut-bytes-len") {
-		return []any{1, 1, "rt_mut_bytes_len", nil}
-	} else if alEqual(hn, "mut-bytes-u8-at") {
-		return []any{2, 2, "rt_mut_bytes_u8_at", nil}
-	} else if alEqual(hn, "mut-bytes-u16-at") {
-		return []any{2, 2, "rt_mut_bytes_u16_at", nil}
-	} else if alEqual(hn, "mut-bytes-u32-at") {
-		return []any{2, 2, "rt_mut_bytes_u32_at", nil}
-	} else if alEqual(hn, "mut-bytes-i64-at") {
-		return []any{2, 2, "rt_mut_bytes_i64_at", nil}
-	} else if alEqual(hn, "mut-bytes-set-u8!") {
-		return []any{3, 3, "rt_mut_bytes_set_u8", nil}
-	} else if alEqual(hn, "mut-bytes-set-u16!") {
-		return []any{3, 3, "rt_mut_bytes_set_u16", nil}
-	} else if alEqual(hn, "mut-bytes-set-u32!") {
-		return []any{3, 3, "rt_mut_bytes_set_u32", nil}
-	} else if alEqual(hn, "mut-bytes-set-i64!") {
-		return []any{3, 3, "rt_mut_bytes_set_i64", nil}
-	} else if alEqual(hn, "mut-bytes-fill!") {
-		return []any{4, 4, "rt_mut_bytes_fill", nil}
-	} else if alEqual(hn, "mut-bytes-copy-from!") {
-		return []any{5, 5, "rt_mut_bytes_copy_from", nil}
-	} else if alEqual(hn, "mut-bytes-swizzle4!") {
-		return []any{6, 6, "rt_mut_bytes_swizzle4", nil}
-	} else if alEqual(hn, "mut-bytes-color-conv!") {
-		return []any{9, 9, "rt_mut_bytes_color_conv", nil}
-	} else if alEqual(hn, "mut-bytes-png-unfilter-row!") {
-		return []any{9, 9, "rt_mut_bytes_png_unfilter", nil}
-	} else if alEqual(hn, "mut-bytes-yuv420-to-rgba!") {
-		return []any{9, 9, "rt_mut_bytes_yuv420_to_rgba", nil}
-	} else {
-		return nil
-	}
+	return xaAirLRtBiTbl(
+		hn,
+		" mut-bytes-len:1:1:rt_mut_bytes_len: mut-bytes-u8-at:2:2:rt_mut_bytes_u8_at: mut-bytes-u16-at:2:2:rt_mut_bytes_u16_at: mut-bytes-u32-at:2:2:rt_mut_bytes_u32_at: mut-bytes-i64-at:2:2:rt_mut_bytes_i64_at: mut-bytes-set-u8!:3:3:rt_mut_bytes_set_u8: mut-bytes-set-u16!:3:3:rt_mut_bytes_set_u16: mut-bytes-set-u32!:3:3:rt_mut_bytes_set_u32: mut-bytes-set-i64!:3:3:rt_mut_bytes_set_i64: mut-bytes-fill!:4:4:rt_mut_bytes_fill: mut-bytes-copy-from!:5:5:rt_mut_bytes_copy_from: mut-bytes-swizzle4!:6:6:rt_mut_bytes_swizzle4: mut-bytes-color-conv!:9:9:rt_mut_bytes_color_conv: mut-bytes-png-unfilter-row!:9:9:rt_mut_bytes_png_unfilter: mut-bytes-yuv420-to-rgba!:9:9:rt_mut_bytes_yuv420_to_rgba: ",
+	)
 }
 
 // Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 func xaAirLRtBuiltinMid(hn any) any {
 	if alTruthy(stringEqAt(hn, 0, "mut-bytes-")) {
 		return xaAirLRtBuiltinMb(hn)
-	} else if alEqual(hn, "nth") {
-		return []any{2, 2, "rt_b_nth", nil}
-	} else if alEqual(hn, "put") {
-		return []any{3, 3, "rt_b_put", nil}
-	} else if alEqual(hn, "reverse") {
-		return []any{1, 1, "rt_b_reverse", nil}
-	} else if alEqual(hn, "member") {
-		return []any{2, 2, "rt_b_member", nil}
-	} else if alEqual(hn, "make-map") {
-		return []any{0, 0, "rt_b_make_map", nil}
-	} else if alEqual(hn, "map-has") {
-		return []any{2, 2, "rt_b_map_has", nil}
-	} else if alEqual(hn, "map-del") {
-		return []any{2, 2, "rt_b_map_del", nil}
-	} else if alEqual(hn, "map-len") {
-		return []any{1, 1, "rt_b_map_len", nil}
-	} else if alEqual(hn, "map-keys") {
-		return []any{1, 1, "rt_b_map_keys", nil}
-	} else if alEqual(hn, "map-from-pairs") {
-		return []any{1, 1, "rt_b_map_from_pairs", nil}
-	} else if alEqual(hn, "map-merge") {
-		return []any{2, 2, "rt_b_map_merge", nil}
-	} else if alEqual(hn, "map-fold") {
-		return []any{3, 3, "rt_b_map_fold", nil}
-	} else if alEqual(hn, "number-to-string") {
-		return []any{1, 1, "rt_b_number_to_string", nil}
-	} else if alEqual(hn, "numberp") {
-		return []any{1, 1, "rt_b_numberp", nil}
-	} else if alEqual(hn, "parse-lisp") {
-		return []any{1, 1, "rt_b_parse_lisp", nil}
-	} else if alEqual(hn, "print") {
-		return []any{0, -1, "rt_b_print", "io"}
-	} else if alEqual(hn, "print-err") {
-		return []any{0, -1, "rt_b_print_err", "io"}
-	} else if alEqual(hn, "read-line") {
-		return []any{0, 0, "rt_b_read_line", "io"}
-	} else if alEqual(hn, "proc-spawn") {
-		return []any{1, 1, "rt_b_proc_spawn", "exec"}
-	} else if alEqual(hn, "proc-write") {
-		return []any{2, 2, "rt_b_proc_write", "exec"}
-	} else if alEqual(hn, "proc-read-line") {
-		return []any{1, 1, "rt_b_proc_read_line", "exec"}
-	} else if alEqual(hn, "proc-wait") {
-		return []any{1, 1, "rt_b_proc_wait", "exec"}
-	} else if alEqual(hn, "read-file") {
-		return []any{1, 1, "rt_b_read_file", "fs-ro"}
 	} else {
-		return nil
+		return xaAirLRtBiTbl(
+			hn,
+			" nth:2 put:3 reverse:1 member:2 make-map:0 map-has:2 map-del:2 map-len:1 map-keys:1 map-from-pairs:1 map-merge:2 map-fold:3 number-to-string:1 numberp:1 parse-lisp:1 print:0:-1::io print-err:0:-1::io read-line:0:0::io proc-spawn:1:1::exec proc-write:2:2::exec proc-read-line:1:1::exec proc-wait:1:1::exec read-file:1:1::fs-ro ",
+		)
 	}
 }
 
 // Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `>= 115` (`s`..`z`), else nil.
 func xaAirLRtBuiltinHi(hn any) any {
-	if alEqual(hn, "str") {
-		return []any{1, 1, "rt_b_str", nil}
-	} else if alEqual(hn, "sym") {
-		return []any{1, 1, "rt_b_sym", nil}
-	} else if (alEqual(hn, "sub") || alEqual(hn, "substring")) {
-		return []any{3, 3, "rt_b_substring", nil}
-	} else if alEqual(hn, "symbol-to-string") {
-		return []any{1, 1, "rt_b_symbol_to_string", nil}
-	} else if alEqual(hn, "string-downcase") {
-		return []any{1, 1, "rt_b_string_downcase", nil}
-	} else if alEqual(hn, "string-to-symbol") {
-		return []any{1, 1, "rt_b_string_to_symbol", nil}
-	} else if alEqual(hn, "string-to-number") {
-		return []any{1, 1, "rt_b_string_to_number", nil}
-	} else if alEqual(hn, "string-ref") {
-		return []any{2, 2, "rt_b_string_ref", nil}
-	} else if alEqual(hn, "string-find") {
-		return []any{3, 3, "rt_b_string_find", nil}
-	} else if alEqual(hn, "string-eq-at") {
-		return []any{3, 3, "rt_b_string_eq_at", nil}
-	} else if alEqual(hn, "string-join") {
-		return []any{2, 2, "rt_b_string_join", nil}
-	} else if alEqual(hn, "sha256") {
-		return []any{1, 1, "rt_b_sha256", nil}
-	} else if alEqual(hn, "sys-argv") {
-		return []any{0, 0, "rt_b_sys_argv", "io"}
-	} else if alEqual(hn, "sys-time-ns") {
-		return []any{0, 0, "rt_b_sys_time_ns", "io"}
-	} else if alEqual(hn, "sys-wall-seconds") {
-		return []any{0, 0, "rt_b_sys_wall_seconds", "io"}
-	} else if alEqual(hn, "sys-random-bytes") {
-		return []any{1, 1, "rt_b_sys_random_bytes", "fs-ro"}
-	} else if alEqual(hn, "secret-slot-random") {
-		return []any{1, 1, "rt_b_secret_slot_random", "fs-ro"}
-	} else if alEqual(hn, "secret-slot-from-ffi") {
-		return []any{2, 2, "rt_b_secret_slot_from_ffi", "ffi"}
-	} else if alEqual(hn, "sys-fd-read-ptr") {
-		return []any{3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"}
-	} else if alEqual(hn, "sys-fd-read-exact-ptr") {
-		return []any{3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"}
-	} else if alEqual(hn, "sys-fd-write-ptr") {
-		return []any{3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"}
-	} else if alEqual(hn, "sys-fd-read-bytes") {
-		return []any{2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"}
-	} else if alEqual(hn, "sys-fd-write-bytes") {
-		return []any{4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"}
-	} else if alEqual(hn, "write-file") {
-		return []any{2, 2, "rt_b_write_file", "fs-rw"}
-	} else if alEqual(hn, "write-stdout") {
-		return []any{1, 1, "rt_b_write_stdout", "io"}
-	} else if alEqual(hn, "xa-try") {
-		return []any{1, 1, "rt_b_xa_try", "try"}
-	} else if alEqual(hn, "uring-probe") {
-		return []any{0, 0, "rt_b_uring_probe", "fs-ro"}
-	} else if alEqual(hn, "uring-batch-pwrite-sync") {
-		return []any{4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"}
-	} else if alEqual(hn, "uring-batch-pread-u8") {
-		return []any{3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"}
-	} else if alEqual(hn, "uring-open") {
-		return []any{1, 1, "rt_b_uring_open", "fs-ro"}
-	} else if alEqual(hn, "uring-close") {
-		return []any{1, 1, "rt_b_uring_close", "fs-ro"}
-	} else if alEqual(hn, "uring-ring-pwrite-sync") {
-		return []any{5, 5, "rt_b_uring_ring_pwrite_sync", "fs-rw"}
-	} else if alEqual(hn, "uring-ring-pread-u8") {
-		return []any{4, 4, "rt_b_uring_ring_pread_u8", "fs-ro"}
-	} else {
-		return nil
-	}
+	return xaAirLRtBiTbl(
+		hn,
+		" str:1 sym:1 sub:3:3:rt_b_substring: substring:3 symbol-to-string:1 string-downcase:1 string-to-symbol:1 string-to-number:1 string-ref:2 string-find:3 string-eq-at:3 string-join:2 sha256:1 sys-argv:0:0::io sys-time-ns:0:0::io sys-wall-seconds:0:0::io sys-random-bytes:1:1::fs-ro secret-slot-random:1:1::fs-ro secret-slot-from-ffi:2:2::ffi sys-fd-read-ptr:3:3::io+ffi sys-fd-read-exact-ptr:3:3::io+ffi sys-fd-write-ptr:3:3::io+ffi sys-fd-read-bytes:2:2::io+fs-ro sys-fd-write-bytes:4:4::io+fs-rw write-file:2:2::fs-rw write-stdout:1:1::io xa-try:1:1::try uring-probe:0:0::fs-ro uring-batch-pwrite-sync:4:4::fs-rw uring-batch-pread-u8:3:3::fs-ro uring-open:1:1::fs-ro uring-close:1:1::fs-ro uring-ring-pwrite-sync:5:5::fs-rw uring-ring-pread-u8:4:4::fs-ro ",
+	)
 }
 
 // Returns `(list min-args max-args rt-name cap-or-nil)` or nil, dispatched by first character before general fallback.
