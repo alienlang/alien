@@ -7100,7 +7100,22 @@ func xaAirRtW1r5JpegEmitExtRoutine() any {
 								alSym("impl"),
 								[]any{alSym("wasm32"), []any{alSym("progn")}},
 								[]any{alSym("windows"), []any{alSym("progn")}},
-								[]any{alSym("aarch64"), []any{alSym("progn")}},
+								[]any{
+									alSym("aarch64"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 4}, 0},
+										[]any{
+											alSym("call-void"),
+											"rt_r5_jenc_hw",
+											14,
+											alSym("dp"),
+											alSym("rp"),
+											alSym("pp"),
+											alSym("cnt"),
+										},
+									},
+								},
 								[]any{
 									alSym("portable"),
 									[]any{
@@ -7775,18 +7790,7 @@ func xaAirRtW1r5JpegEncRowExtRoutine() any {
 					alSym("aarch64"),
 					[]any{
 						alSym("if"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 4}, 0},
-							[]any{
-								alSym("or"),
-								[]any{alSym("=="), alSym("mode"), 0},
-								[]any{alSym("=="), alSym("mode"), 1},
-								[]any{alSym("=="), alSym("mode"), 11},
-								[]any{alSym("=="), alSym("mode"), 12},
-								[]any{alSym("=="), alSym("mode"), 13},
-							},
-						},
+						[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 4}, 0},
 						[]any{
 							alSym("let"),
 							[]any{
