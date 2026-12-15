@@ -1296,12 +1296,18 @@
       (let ((c (rgb-chan (car as))))
         (if (fx< c 0) -1 (rgb-pack-go (cdr as) (fx- rem 1) (fxor (fxshl acc 8) c))))))
 
+  ;; Decode an `rgb(...)` / `rgba(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1 if malformed or out of bounds.
   (def css-rgb-rgba ((s str) (n i64)) -> i64
-    (let* ((lp (find-b s 0 n 40)) (as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
-      (if (fx< (len as) 3) -1
-        (let ((rgb (rgb-pack-go as 3 0))
-              (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
-          (if (fx< rgb 0) -1 (fxor (fxshl rgb 8) a))))))
+    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (byte s (fx- n 1)) 41)))
+      -1
+      (let ((lp (find-b s 0 n 40)))
+        (if (fx< lp 0)
+          -1
+          (let ((as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
+            (if (fx< (len as) 3) -1
+              (let ((rgb (rgb-pack-go as 3 0))
+                    (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
+                (if (fx< rgb 0) -1 (fxor (fxshl rgb 8) a)))))))))
 
   (def- hsl-pack-go ((ks (list i64)) (h i64) (sa i64) (li i64) (acc i64)) -> i64
     (if (null ks) acc
@@ -1309,19 +1315,25 @@
 
   (def- clamp1000 ((v i64)) -> i64 (cond ((fx< v 0) 0) ((fx> v 1000) 1000) (t v)))
 
+  ;; Decode an `hsl(...)` / `hsla(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1 if malformed or out of bounds.
   (def css-hsl-rgba ((s str) (n i64)) -> i64
-    (let* ((lp (find-b s 0 n 40)) (as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
-      (if (fx< (len as) 3) -1
-        (let* ((hnv (num-milli (at as 0) 0 (len (at as 0))))
-               (snv (num-milli (at as 1) 0 (len (at as 1))))
-               (lnv (num-milli (at as 2) 0 (len (at as 2)))))
-          (if (or (fx= (cdr hnv) 0) (fx= (cdr snv) 0) (fx= (cdr lnv) 0)) -1
-            (let* ((hm (fxmod (fx/ (car hnv) 1000) 360))
-                   (h (if (fx< hm 0) (fx+ hm 360) hm))
-                   (sa (clamp1000 (fx/ (car snv) 100)))
-                   (li (clamp1000 (fx/ (car lnv) 100)))
-                   (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
-              (fxor (fxshl (hsl-pack-go (list 0 8 4) h sa li 0) 8) a)))))))
+    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (byte s (fx- n 1)) 41)))
+      -1
+      (let ((lp (find-b s 0 n 40)))
+        (if (fx< lp 0)
+          -1
+          (let ((as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
+            (if (fx< (len as) 3) -1
+              (let* ((hnv (num-milli (at as 0) 0 (len (at as 0))))
+                     (snv (num-milli (at as 1) 0 (len (at as 1))))
+                     (lnv (num-milli (at as 2) 0 (len (at as 2)))))
+                (if (or (fx= (cdr hnv) 0) (fx= (cdr snv) 0) (fx= (cdr lnv) 0)) -1
+                  (let* ((hm (fxmod (fx/ (car hnv) 1000) 360))
+                         (h (if (fx< hm 0) (fx+ hm 360) hm))
+                         (sa (clamp1000 (fx/ (car snv) 100)))
+                         (li (clamp1000 (fx/ (car lnv) 100)))
+                         (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
+                    (fxor (fxshl (hsl-pack-go (list 0 8 4) h sa li 0) 8) a))))))))))
 
   ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla()), or -1.
   (def css-color-rgba ((raw str)) -> i64
