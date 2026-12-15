@@ -895,7 +895,16 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                                     al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_seal") or
                                     (
                                         al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_open") or
-                                        (al_equal(lbl, "rt_ffi_zc_sha256") or al_equal(lbl, "rt_ffi_zc_hmac_sha256"))
+                                        (
+                                            al_equal(lbl, "rt_ffi_zc_sha256") or
+                                            (
+                                                al_equal(lbl, "rt_ffi_zc_hmac_sha256") or
+                                                (
+                                                    al_equal(lbl, "rt_ffi_zc_chacha20_block") or
+                                                    (al_equal(lbl, "rt_ffi_zc_chacha20_hp_mask") or al_equal(lbl, "rt_ffi_zc_chacha20_xor"))
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1383,6 +1392,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_blake2b") or
             al_equal(nm, "rt_b_bytes_aes128_cbc_mac") or
             al_equal(nm, "rt_b_bytes_aes128_ctr32be") or
+            al_equal(nm, "rt_b_bytes_chacha20_block") or
             al_equal(nm, "rt_b_bytes_modexp_ct")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
@@ -1399,6 +1409,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes256_gcm_open_iv") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") or
+            al_equal(nm, "rt_b_bytes_chacha20_xor") or
             al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") or
             al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") or
             al_equal(nm, "rt_b_bytes_keccak_sponge") or
@@ -2056,6 +2067,9 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
             elif al_equal(nm, "rt_ffi_zc_sha256"):
                 return 4
             elif (al_equal(nm, "rt_ffi_zc_hmac_sha256") or
+                al_equal(nm, "rt_ffi_zc_chacha20_block") or
+                al_equal(nm, "rt_ffi_zc_chacha20_hp_mask") or
+                al_equal(nm, "rt_ffi_zc_chacha20_xor") or
                 al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") or
                 al_equal(nm, "rt_ffi_zc_aes128_gcm_open") or
                 al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") or
@@ -2289,6 +2303,8 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_aead_aes_ecb_hw") or
         al_equal(tgt, "rt_aead_aes128_cbcmac_hw") or
         al_equal(tgt, "rt_aead_aes128_ctr_hw") or
+        al_equal(tgt, "rt_aead_chacha20_block_hw") or
+        al_equal(tgt, "rt_aead_chacha20_xor_hw") or
         al_equal(tgt, "rt_aead_aes128_gcm_hw") or
         al_equal(tgt, "rt_aead_aes256_gcm_hw") or
         al_equal(tgt, "rt_aead_chacha20_avx2")):

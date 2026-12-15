@@ -53,7 +53,6 @@
     StreamResetRes streamresetres-err streamresetres-msg streamresetres-st streamresetres-fl streamresetres-credit
     stream-reset-step flow-credit-streams flow-open-stream
     CreditRes creditres-st creditres-fl creditres-smax creditres-cmax flow-consume-credit)
-  (import acr_tls :as tls)
   (import acr_tls_crypto :as tc)
 
   ;; ==========================================================================
@@ -372,7 +371,7 @@
   (def hp-mask ((hp str) (sample str)) -> str
     (if (or (not (fx= (len hp) 32)) (not (fx= (len sample) 16)))
       ""
-      (sub (tls/chacha20-block hp (bytes-u32-at sample 0) (sub sample 4 16)) 0 5)))
+      (sub (bytes-chacha20-block hp (bytes-u32-at sample 0) (sub sample 4 16)) 0 5)))
 
   ;; Append zero bytes (PADDING frames) until payload has at least n bytes.
   (def pad-min ((payload str) (n i64)) -> str

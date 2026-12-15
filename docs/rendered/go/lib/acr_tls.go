@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 3 structs | 72 effectful]
+// [Alien pure view (go) | 167 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -303,158 +303,6 @@ func x25519Base(k string) string {
 	}
 }
 
-// Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
-// macro
-func chacha20UnrolledXor64(key any, ctr any, nonce any, data any, off any) any {
-	xsym := func(i any) any {
-		return alSym(alCat("x", alStr(i)))
-	}
-	rot32 := func(v any, l any, r any) any {
-		return []any{
-			alSym("fxand"),
-			[]any{alSym("fxor"), []any{alSym("fxshl"), v, l}, []any{alSym("fxshr"), v, r}},
-			4294967295,
-		}
-	}
-	qrStep := func(a any, b any, d any, l any, r any, acc any) any {
-		return alCons([]any{d, rot32(d, l, r)}, alCons([]any{d, []any{alSym("fxxor"), d, a}}, alCons([]any{a, []any{alSym("fxand"), []any{alSym("fx+"), a, b}, 4294967295}}, acc)))
-	}
-	qr := func(ia any, ib any, ic any, id any, acc any) any {
-		a := xsym(ia)
-		b := xsym(ib)
-		c := xsym(ic)
-		d := xsym(id)
-		return qrStep(
-			c,
-			d,
-			b,
-			7,
-			25,
-			qrStep(a, b, d, 8, 24, qrStep(c, d, b, 12, 20, qrStep(a, b, d, 16, 16, acc))),
-		)
-	}
-	dr := func(acc any) any {
-		return qr(
-			3,
-			4,
-			9,
-			14,
-			qr(
-				2,
-				7,
-				8,
-				13,
-				qr(
-					1,
-					6,
-					11,
-					12,
-					qr(0, 5, 10, 15, qr(3, 7, 11, 15, qr(2, 6, 10, 14, qr(1, 5, 9, 13, qr(0, 4, 8, 12, acc))))),
-				),
-			),
-		)
-	}
-	rounds := func(self any, n any, acc any) any {
-		if (n <= 0) {
-			return acc
-		} else {
-			return self(self, (n - 1), dr(acc))
-		}
-	}
-	initBnds := []any{
-		[]any{alSym("k0"), []any{alSym("bytes-u32-at"), key, 0}},
-		[]any{alSym("k1"), []any{alSym("bytes-u32-at"), key, 4}},
-		[]any{alSym("k2"), []any{alSym("bytes-u32-at"), key, 8}},
-		[]any{alSym("k3"), []any{alSym("bytes-u32-at"), key, 12}},
-		[]any{alSym("k4"), []any{alSym("bytes-u32-at"), key, 16}},
-		[]any{alSym("k5"), []any{alSym("bytes-u32-at"), key, 20}},
-		[]any{alSym("k6"), []any{alSym("bytes-u32-at"), key, 24}},
-		[]any{alSym("k7"), []any{alSym("bytes-u32-at"), key, 28}},
-		[]any{alSym("n0"), []any{alSym("bytes-u32-at"), nonce, 0}},
-		[]any{alSym("n1"), []any{alSym("bytes-u32-at"), nonce, 4}},
-		[]any{alSym("n2"), []any{alSym("bytes-u32-at"), nonce, 8}},
-		[]any{alSym("x0"), 1634760805},
-		[]any{alSym("x1"), 857760878},
-		[]any{alSym("x2"), 2036477234},
-		[]any{alSym("x3"), 1797285236},
-		[]any{alSym("x4"), alSym("k0")},
-		[]any{alSym("x5"), alSym("k1")},
-		[]any{alSym("x6"), alSym("k2")},
-		[]any{alSym("x7"), alSym("k3")},
-		[]any{alSym("x8"), alSym("k4")},
-		[]any{alSym("x9"), alSym("k5")},
-		[]any{alSym("x10"), alSym("k6")},
-		[]any{alSym("x11"), alSym("k7")},
-		[]any{alSym("x12"), ctr},
-		[]any{alSym("x13"), alSym("n0")},
-		[]any{alSym("x14"), alSym("n1")},
-		[]any{alSym("x15"), alSym("n2")},
-	}
-	inits := []any{
-		1634760805,
-		857760878,
-		2036477234,
-		1797285236,
-		alSym("k0"),
-		alSym("k1"),
-		alSym("k2"),
-		alSym("k3"),
-		alSym("k4"),
-		alSym("k5"),
-		alSym("k6"),
-		alSym("k7"),
-		ctr,
-		alSym("n0"),
-		alSym("n1"),
-		alSym("n2"),
-	}
-	outWords := func(self any, i any, ys any, acc any) any {
-		if (ys == nil) {
-			return []any{alSym("let*"), reverse(acc), []any{alSym("strbuf-to-str"), alSym("buf")}}
-		} else {
-			pos := func() any { if (i == 0) { return off }; return []any{alSym("fx+"), off, (i * 4)} }()
-			word := []any{
-				alSym("fxxor"),
-				[]any{alSym("fx+"), xsym(i), alHead(ys)},
-				[]any{alSym("bytes-u32-at"), data, pos},
-			}
-			return self(
-				self,
-				(i + 1),
-				alTail(ys),
-				alCons([]any{
-					[]any{alSym("buf"), alSym("!strbuf")},
-					[]any{alSym("strbuf-push-u32!"), alSym("buf"), word},
-				}, acc),
-			)
-		}
-	}
-	allBnds := reverse(rounds(rounds, 10, reverse(initBnds)))
-	return []any{
-		alSym("let*"),
-		allBnds,
-		outWords(
-			outWords,
-			0,
-			inits,
-			[]any{[]any{[]any{alSym("buf"), alSym("!strbuf")}, []any{alSym("strbuf-new"), 64}}},
-		),
-	}
-}
-
-// XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-// are unrolled at compile time into flat locals so the state stays in registers/frame.
-// local
-func chacha20Xor64(key string, ctr int64, nonce string, data string, off int64) string {
-	return chacha20UnrolledXor64(key, ctr, nonce, data, off)
-}
-
-// Produce a block after the caller has checked key, nonce and counter bounds.
-// local
-func chacha20BlockCore(key string, counter int64, nonce string) string {
-	return chacha20Xor64(key, counter, nonce, zeroBytes(64), 0)
-}
-
 // Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 // local
 func chacha20InputsOk(key string, ctr int64, nonce string, n int64) bool {
@@ -465,41 +313,19 @@ func chacha20InputsOk(key string, ctr int64, nonce string, n int64) bool {
 		(n <= ((4294967296 - ctr) * 64)))
 }
 
-// Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+// Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch.
 func chacha20Block(key string, counter int64, nonce string) string {
 	if alTruthy(chacha20InputsOk(key, counter, nonce, 64)) {
-		return chacha20BlockCore(key, counter, nonce)
+		return bytesChacha20Block(key, counter, nonce)
 	} else {
 		panic("Invalid ChaCha20 key, nonce or counter")
 	}
 }
 
-// Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-// Only a final partial block slices its input and keystream.
-// local
-func chacha20Stream(key string, ctr int64, nonce string, data string, off int64, end int64, acc []string) string {
-	rem := alWrap((end - off))
-	if (rem <= 0) {
-		return bytesConcat(reverse(acc))
-	} else if (rem >= 64) {
-		return chacha20Stream(
-			key,
-			alWrap((ctr + 1)),
-			nonce,
-			data,
-			alWrap((off + 64)),
-			end,
-			alCons(chacha20Xor64(key, ctr, nonce, data, off), acc),
-		)
-	} else {
-		return bytesConcat(reverse(alCons(bytesXor(alSub(data, off, end), alSub(chacha20BlockCore(key, ctr, nonce), 0, rem)), acc)))
-	}
-}
-
-// Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+// Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path).
 func chacha20Encrypt(key string, counter int64, nonce string, plaintext string) string {
 	if alTruthy(chacha20InputsOk(key, counter, nonce, alLen(plaintext))) {
-		return chacha20Stream(key, counter, nonce, plaintext, 0, alLen(plaintext), nil)
+		return bytesChacha20Xor(key, counter, nonce, plaintext)
 	} else {
 		panic("Invalid ChaCha20 key, nonce or counter range")
 	}
@@ -3089,7 +2915,15 @@ func tlsReadLoop[R any](conn TLSConnection, deadline int64, pend []string, have 
 		rr := tlsBufRecord(tlsconnectionFd(conn), tlsconnmetaRbuf(m), tlsconnmetaRoff(m), deadline)
 		rec := func() any { if (rr == nil) { return nil }; return alAt(rr, 0) }()
 		riv := func() any { if alTruthy(client) { return tlsconnectionSIv(conn) }; return tlsconnectionCIv(conn) }()
-		dec := func() any { if (rec == nil) { return nil }; return func() any { if (rslot > 0) { return tlsDecryptRecordSlot(rec, tlsconnmetaCipher(m), rslot, riv, seq) }; return tlsDecryptRecord(rec, rkey, riv, seq) }() }()
+		dec := func() any {
+			if (rec == nil) {
+				return nil
+			} else if (rslot > 0) {
+				return tlsDecryptRecordSlot(rec, tlsconnmetaCipher(m), rslot, riv, seq)
+			} else {
+				return tlsDecryptRecord(rec, rkey, riv, seq)
+			}
+		}()
 		if (dec == nil) {
 			return nil
 		} else {

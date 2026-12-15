@@ -1462,6 +1462,9 @@ template <typename A = AlVal>
       al_equal(s, "ffi-chacha20-poly1305-open") ||
       al_equal(s, "ffi-sha256") ||
       al_equal(s, "ffi-hmac-sha256") ||
+      al_equal(s, "ffi-chacha20-block") ||
+      al_equal(s, "ffi-chacha20-hp-mask") ||
+      al_equal(s, "ffi-chacha20-xor") ||
       al_equal(s, "sys-fd-read-ptr") ||
       al_equal(s, "sys-fd-read-exact-ptr") ||
       al_equal(s, "sys-fd-write-ptr") ||

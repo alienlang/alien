@@ -60,12 +60,13 @@
          (r (sh/exec-cmd (list gcc "-std=c11" p "-lcrypto" "-o" o) "")))
     (fx= (at r 0) 0)))
 
-;; All 8 public C-ABI zero-copy crypto symbol names.
+;; All 11 public C-ABI zero-copy crypto symbol names.
 (def- cabi-syms () -> (list str)
   (list "alien_aes128_gcm_seal" "alien_aes128_gcm_open"
         "alien_aes256_gcm_seal" "alien_aes256_gcm_open"
         "alien_chacha20_poly1305_seal" "alien_chacha20_poly1305_open"
-        "alien_sha256" "alien_hmac_sha256"))
+        "alien_sha256" "alien_hmac_sha256"
+        "alien_chacha20_block" "alien_chacha20_hp_mask" "alien_chacha20_xor"))
 
 ;; Extract the disassembly block for `<fname>:` from `dis`.
 (def- fn-dis ((dis str) (fname str)) -> str
@@ -99,9 +100,9 @@
                        (has-sub both "pthread_getspecific") (has-sub both "rt_alloc"))
                    (cat sym ": forbidden TC/alloc ref"))
                   ((not (has-sub f "rt_zc_")) (cat sym ": fast shim does not target rt_zc_*"))
-                  ((and (or (equal sym "alien_sha256") (equal sym "alien_hmac_sha256"))
+                  ((and (or (equal sym "alien_sha256") (equal sym "alien_hmac_sha256") (equal sym "alien_chacha20_hp_mask"))
                         (or (has-sub f "push") (not (has-sub f "jmp"))))
-                   (cat sym ": hash fast shim not frameless jmp"))
+                   (cat sym ": 4/6-arg fast shim not frameless jmp"))
                   (t ""))))
       (if (fx> (len bad) 0) bad (x64-disasm-ok dis (cdr syms))))))
 
@@ -128,7 +129,7 @@
            (f (if macho-p (fn-dis-next dis (cat p sym)) (fn-dis dis (cat "xa_lf_fast_" sym))))
            (s (if macho-p "ok" (fn-dis dis (cat "xa_lf_slow_" sym))))
            (both (cat g "\n" f))
-           (is-hash (or (equal sym "alien_sha256") (equal sym "alien_hmac_sha256")))
+           (is-hash (or (equal sym "alien_sha256") (equal sym "alien_hmac_sha256") (equal sym "alien_chacha20_hp_mask")))
            (bad (cond
                   ((or (fx= (len g) 0) (fx= (len f) 0) (fx= (len s) 0)) (cat sym ": missing 3-symbol layout"))
                   ((or (a64-has-reg both "x28") (a64-has-reg both "w28")
@@ -179,7 +180,9 @@
          (_11 (must-run (list "./build/alien" "-O2" "--lib" "--target" "wasm32" "--wasm-strip" "--strict-types" "--strict-c-abi"
                               "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" w32) "wasm32"))
          (htxt (read-file hdr))
-         (st1 (chk st (and (has-sub htxt "alien_aes128_gcm_seal") (has-sub htxt "alien_hmac_sha256"))
+         (st1 (chk st (and (has-sub htxt "alien_aes128_gcm_seal") (has-sub htxt "alien_hmac_sha256")
+                           (has-sub htxt "alien_chacha20_block") (has-sub htxt "alien_chacha20_hp_mask")
+                           (has-sub htxt "alien_chacha20_xor"))
                 "9-target --lib --verify-ir -g + --emit-header build succeeded" ""))
          ;; Zero-bloat dead-stripping: non-using --lib and SHA-256-only --lib
          (min-s (sh/path-join wd "min.aln"))
@@ -345,6 +348,96 @@
     "  CHK(all_eq(dec, 128, 0xa5) && all_eq(tag, 16, 0xa5), \"error zero writes\");\n"
     "  return 0;\n}\n"))
 
+;; C harness part 2b: OpenSSL 3.5.9 differential + RFC 8439 §2.3.2/§2.4.2 + RFC 9001 A.5 ChaCha20 block/HP/XOR tests.
+(def- x64-host-c-p2b () -> str
+  (cat
+    "static int ossl_cc20(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12], const uint8_t *in, size_t n, uint8_t *out) {\n"
+    "  uint8_t iv[16]; iv[0]=(uint8_t)ctr; iv[1]=(uint8_t)(ctr>>8); iv[2]=(uint8_t)(ctr>>16); iv[3]=(uint8_t)(ctr>>24);\n"
+    "  memcpy(iv + 4, nonce, 12); EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new(); int o = 0;\n"
+    "  int ok = x && EVP_EncryptInit_ex2(x, EVP_chacha20(), key, iv, NULL) && (!n || EVP_EncryptUpdate(x, out, &o, in, (int)n));\n"
+    "  EVP_CIPHER_CTX_free(x); return ok;\n}\n"
+    "static int test_chacha20(void) {\n"
+    "  /* RFC 8439 §2.3.2 block KAT (key=00..1f, ctr=1, nonce=000000090000004a00000000) */\n"
+    "  uint8_t rk[32], rn[12]={0,0,0,9,0,0,0,0x4a,0,0,0,0}, blk[64], rblk[64], z64[64]={0};\n"
+    "  for (int i = 0; i < 32; i++) rk[i] = (uint8_t)i;\n"
+    "  static const uint8_t rfc232_h[8] = {0x10,0xf1,0xe7,0xe4,0xd1,0x3b,0x59,0x15};\n"
+    "  static const uint8_t rfc232_t[4] = {0xa2,0x50,0x3c,0x4e};\n"
+    "  CHK(CALL_P_R15(alien_chacha20_block(rk, 32, 1, rn, 12, blk, 64)) == 64, \"rfc232 rc\");\n"
+    "  CHK(memcmp(blk, rfc232_h, 8) == 0 && memcmp(blk + 60, rfc232_t, 4) == 0, \"rfc232 kat\");\n"
+    "  CHK(ossl_cc20(rk, 1, rn, z64, 64, rblk) && memcmp(blk, rblk, 64) == 0, \"rfc232 ossl\");\n"
+    "  /* RFC 8439 §2.4.2 encryption KAT (nonce=000000000000004a00000000, ctr=1) */\n"
+    "  uint8_t rn2[12]={0,0,0,0,0,0,0,0x4a,0,0,0,0};\n"
+    "  const char *msg242 = \"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.\";\n"
+    "  size_t l242 = strlen(msg242); uint8_t c242[128], r242[128];\n"
+    "  CHK(CALL_P_R15(alien_chacha20_xor(rk, 32, 1, rn2, 12, (const uint8_t*)msg242, (int64_t)l242, c242, 128)) == (int64_t)l242, \"rfc242 rc\");\n"
+    "  CHK(ossl_cc20(rk, 1, rn2, (const uint8_t*)msg242, l242, r242) && memcmp(c242, r242, l242) == 0, \"rfc242 ossl\");\n"
+    "  CHK(c242[0]==0x6e && c242[1]==0x2e && c242[2]==0x35 && c242[3]==0x9a, \"rfc242 head\");\n"
+    "  /* RFC 9001 Appendix A.5 QUIC ChaCha20 HP mask KAT */\n"
+    "  static const uint8_t qhp[32]={0x25,0xa2,0x82,0xb9,0xe8,0x2f,0x06,0xf2,0x1f,0x48,0x89,0x17,0xa4,0xfc,0x8f,0x1b,\n"
+    "                                0x73,0x57,0x36,0x85,0x60,0x85,0x97,0xd0,0xef,0xcb,0x07,0x6b,0x0a,0xb7,0xa7,0xa4};\n"
+    "  static const uint8_t qsmp[16]={0x5e,0x5c,0xd5,0x5c,0x41,0xf6,0x90,0x80,0x57,0x5d,0x79,0x99,0xc2,0x5a,0x5b,0xfb};\n"
+    "  static const uint8_t qwant[5]={0xae,0xfe,0xfe,0x7d,0x03};\n"
+    "  uint8_t qmask[16];\n"
+    "  CHK(CALL_P_R15(alien_chacha20_hp_mask(qhp, 32, qsmp, 16, qmask, 5)) == 5 && memcmp(qmask, qwant, 5) == 0, \"rfc9001 a5\");\n"
+    "  /* Exhaustive length + counter sweep vs OpenSSL 3.5.9 (incl. >=1024 w/ rem>=256 for .Lccx_z4 + near-max counters) */\n"
+    "  static const size_t LENS[] = {0,1,5,15,16,63,64,65,128,255,256,257,511,512,513,1023,1024,1025,1280,1281,1536,1791,2047,2048,8192,16384};\n"
+    "  static const uint32_t CTRS[] = {0u, 1u, 0xfffffffeu, 0xffffffffu};\n"
+    "  static uint8_t pt[16448], ct[16448], ref[16448], ip[16448];\n"
+    "  for (size_t ci = 0; ci < 4; ci++) {\n"
+    "    uint32_t ctr = CTRS[ci];\n"
+    "    CHK(CALL_P_R15(alien_chacha20_block(rk, 32, (int64_t)ctr, rn, 12, blk, 64)) == 64, \"blk ctr\");\n"
+    "    CHK(ossl_cc20(rk, ctr, rn, z64, 64, rblk) && memcmp(blk, rblk, 64) == 0, \"blk ossl\");\n"
+    "    fp_mix(blk, 64);\n"
+    "  }\n"
+    "  for (size_t li = 0; li < sizeof(LENS)/sizeof(LENS[0]); li++) {\n"
+    "    size_t n = LENS[li]; uint32_t ctr = (n <= 64) ? 0xffffffffu : (n <= 128 ? 0xfffffffeu : (uint32_t)(li * 7));\n"
+    "    fill_pat(pt, n, (uint8_t)(li + 11));\n"
+    "    CHK(ossl_cc20(rk, ctr, rn, pt, n, ref), \"ossl xor\");\n"
+    "    CHK(CALL_P_R15(alien_chacha20_xor(rk, 32, (int64_t)ctr, rn, 12, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n)) == (int64_t)n, \"xor rc\");\n"
+    "    CHK(!n || memcmp(ct, ref, n) == 0, \"xor parity\");\n"
+    "    if (li < 14) fp_mix(ct, n);\n"
+    "    if (n) memcpy(ip, pt, n);\n"
+    "    CHK(alien_chacha20_xor(rk, 32, (int64_t)ctr, rn, 12, ip, (int64_t)n, ip, (int64_t)n) == (int64_t)n && (!n || memcmp(ip, ref, n) == 0), \"xor ip\");\n"
+    "  }\n"
+    "  /* Near-max multi-block counters (exercising x4, z16, z16+z4+z1 right up to 0xFFFFFFFF) + exact +1 block overflow */\n"
+    "  { static const struct { uint32_t ctr; size_t len; } NM[] = {{0xfffffffcu, 256}, {0xfffffff0u, 1024}, {0xffffffebu, 1300}};\n"
+    "    for (size_t ni = 0; ni < 3; ni++) {\n"
+    "      fill_pat(pt, NM[ni].len, (uint8_t)(ni + 71));\n"
+    "      CHK(ossl_cc20(rk, NM[ni].ctr, rn, pt, NM[ni].len, ref), \"ossl near-max\");\n"
+    "      CHK(CALL_P_R15(alien_chacha20_xor(rk, 32, (int64_t)NM[ni].ctr, rn, 12, pt, (int64_t)NM[ni].len, ct, (int64_t)NM[ni].len)) == (int64_t)NM[ni].len, \"near-max rc\");\n"
+    "      CHK(memcmp(ct, ref, NM[ni].len) == 0, \"near-max parity\");\n"
+    "    }\n"
+    "    memset(ct, 0xa5, 1345);\n"
+    "    CHK(alien_chacha20_xor(rk, 32, (int64_t)0xffffffebu, rn, 12, pt, 1345, ct, 1345) == ALIEN_CRYPTO_ERR_ARG && all_eq(ct, 1345, 0xa5), \"near-max 1345 ovf\"); }\n"
+    "  /* Negative validation: overflow, negative/u32+1 ctr, overlap, NULL, short cap, wrap */\n"
+    "  memset(ip, 0xa5, 128);\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 0xffffffffLL, rn, 12, pt, 65, ip, 65) == ALIEN_CRYPTO_ERR_ARG, \"xor ovf 65\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 0x100000000LL, rn, 12, pt, 0, ip, 0) == ALIEN_CRYPTO_ERR_ARG, \"xor ctr 2^32\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, -1, rn, 12, pt, 16, ip, 16) == ALIEN_CRYPTO_ERR_ARG, \"xor ctr -1\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, rn, 12, ip, 32, ip + 1, 32) == ALIEN_CRYPTO_ERR_ARG, \"xor part ovl +1\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, rn, 12, ip + 1, 32, ip, 32) == ALIEN_CRYPTO_ERR_ARG, \"xor part ovl -1\");\n"
+    "  CHK(alien_chacha20_xor(ip, 32, 1, rn, 12, pt, 16, ip + 4, 16) == ALIEN_CRYPTO_ERR_ARG, \"xor dst ovl key\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, ip, 12, pt, 16, ip + 4, 16) == ALIEN_CRYPTO_ERR_ARG, \"xor dst ovl nonce\");\n"
+    "  CHK(alien_chacha20_xor(rk, 31, 1, rn, 12, pt, 16, ip, 16) == ALIEN_CRYPTO_ERR_ARG, \"xor bad kl\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, rn, 11, pt, 16, ip, 16) == ALIEN_CRYPTO_ERR_ARG, \"xor bad nl\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, rn, 12, pt, 16, ip, 15) == ALIEN_CRYPTO_ERR_ARG, \"xor short cap\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, rn, 12, NULL, 1, ip, 16) == ALIEN_CRYPTO_ERR_ARG, \"xor null src\");\n"
+    "  CHK(alien_chacha20_xor(rk, 32, 1, rn, 12, pt, ALIEN_CRYPTO_MAX_BUF + 1, ip, ALIEN_CRYPTO_MAX_BUF + 1) == ALIEN_CRYPTO_ERR_ARG, \"xor >1G\");\n"
+    "  CHK(alien_chacha20_block(rk, 32, -1, rn, 12, ip, 64) == ALIEN_CRYPTO_ERR_ARG, \"blk ctr -1\");\n"
+    "  CHK(alien_chacha20_block(rk, 32, 0x100000000LL, rn, 12, ip, 64) == ALIEN_CRYPTO_ERR_ARG, \"blk ctr 2^32\");\n"
+    "  CHK(alien_chacha20_block(rk, 32, 0, rn, 12, ip, 63) == ALIEN_CRYPTO_ERR_ARG, \"blk short cap\");\n"
+    "  CHK(alien_chacha20_block(ip, 32, 0, rn, 12, ip, 64) == ALIEN_CRYPTO_ERR_ARG, \"blk out ovl key\");\n"
+    "  CHK(alien_chacha20_block(rk, 32, 0, ip, 12, ip + 4, 64) == ALIEN_CRYPTO_ERR_ARG, \"blk out ovl nonce\");\n"
+    "  CHK(alien_chacha20_hp_mask(qhp, 31, qsmp, 16, ip, 5) == ALIEN_CRYPTO_ERR_ARG, \"hp bad kl\");\n"
+    "  CHK(alien_chacha20_hp_mask(qhp, 32, qsmp, 15, ip, 5) == ALIEN_CRYPTO_ERR_ARG, \"hp bad sl\");\n"
+    "  CHK(alien_chacha20_hp_mask(qhp, 32, qsmp, 16, ip, 4) == ALIEN_CRYPTO_ERR_ARG, \"hp short cap\");\n"
+    "  CHK(alien_chacha20_hp_mask(qhp, 32, NULL, 16, ip, 5) == ALIEN_CRYPTO_ERR_ARG, \"hp null smp\");\n"
+    "  CHK(alien_chacha20_hp_mask(ip, 32, qsmp, 16, ip + 2, 5) == ALIEN_CRYPTO_ERR_ARG, \"hp ovl key\");\n"
+    "  CHK(alien_chacha20_hp_mask(qhp, 32, ip, 16, ip + 2, 5) == ALIEN_CRYPTO_ERR_ARG, \"hp ovl smp\");\n"
+    "  CHK(all_eq(ip, 128, 0xa5), \"cc20 err zero writes\");\n"
+    "  fp_mix(qmask, 5);\n"
+    "  return 0;\n}\n"))
+
 ;; C harness part 3: SHA-256, HMAC-SHA256, 8-thread concurrent stress, and pre-init lazy call main().
 (def- x64-host-c-p3 () -> str
   (cat
@@ -381,7 +474,7 @@
     "typedef struct { int tid; int fail; } ThrArg;\n"
     "static void *mt_worker(void *arg) {\n"
     "  ThrArg *a = (ThrArg *)arg;\n"
-    "  uint8_t k[32], iv[12], aad[16], pt[300], ct[316], dec[316], tag[16], dig[32];\n"
+    "  uint8_t k[32], iv[12], aad[16], pt[300], ct[316], dec[316], tag[16], dig[32], cblk[64], hpm[5];\n"
     "  for (int i = 0; i < 600; i++) {\n"
     "    size_t n = (size_t)((i * 29 + a->tid * 13) % 289);\n"
     "    fill_pat(k, 32, (uint8_t)(a->tid + i)); fill_pat(iv, 12, (uint8_t)i); fill_pat(aad, 16, (uint8_t)a->tid); fill_pat(pt, n, (uint8_t)i);\n"
@@ -392,6 +485,8 @@
     "    if (alien_chacha20_poly1305_seal(k, 32, iv, 12, aad, 16, pt, (int64_t)n, ct, (int64_t)n, tag, 16) != (int64_t)n) { a->fail = 5; return NULL; }\n"
     "    if (alien_chacha20_poly1305_open(k, 32, iv, 12, aad, 16, ct, (int64_t)n, tag, 16, dec, (int64_t)n) != (int64_t)n || (n && memcmp(dec, pt, n) != 0)) { a->fail = 6; return NULL; }\n"
     "    if (alien_sha256(pt, (int64_t)n, dig, 32) != 32 || alien_hmac_sha256(k, 32, pt, (int64_t)n, dig, 32) != 32) { a->fail = 7; return NULL; }\n"
+    "    if (alien_chacha20_block(k, 32, (int64_t)i, iv, 12, cblk, 64) != 64 || alien_chacha20_hp_mask(k, 32, aad, 16, hpm, 5) != 5) { a->fail = 8; return NULL; }\n"
+    "    if (alien_chacha20_xor(k, 32, (int64_t)i, iv, 12, pt, (int64_t)n, ct, (int64_t)n) != (int64_t)n || alien_chacha20_xor(k, 32, (int64_t)i, iv, 12, ct, (int64_t)n, dec, (int64_t)n) != (int64_t)n || (n && memcmp(dec, pt, n) != 0)) { a->fail = 9; return NULL; }\n"
     "  }\n  return NULL;\n}\n"
     "int main(int argc, char **argv) {\n"
     "  if (argc > 1 && strcmp(argv[1], \"poison-r15\") == 0) g_poison_r15 = 1;\n"
@@ -414,22 +509,26 @@
     "  if (test_aead(\"aes128\", 16, c1, alien_aes128_gcm_seal, alien_aes128_gcm_open)) return 2;\n"
     "  if (test_aead(\"aes256\", 32, c2, alien_aes256_gcm_seal, alien_aes256_gcm_open)) return 3;\n"
     "  if (test_aead(\"chacha\", 32, c3, alien_chacha20_poly1305_seal, alien_chacha20_poly1305_open)) return 4;\n"
+    "  if (test_chacha20()) return 6;\n"
     "  if (test_hashes()) return 5;\n"
     "  pthread_t th[8]; ThrArg ta[8];\n"
     "  for (int i = 0; i < 8; i++) { ta[i].tid = i; ta[i].fail = 0; CHK(pthread_create(&th[i], NULL, mt_worker, &ta[i]) == 0, \"pthread_create\"); }\n"
     "  for (int i = 0; i < 8; i++) { pthread_join(th[i], NULL); CHK(ta[i].fail == 0, \"mt worker\"); }\n"
     "  EVP_CIPHER_free(c1); EVP_CIPHER_free(c2); EVP_CIPHER_free(c3);\n"
     "  CHK(alien_lib_shutdown() == 0, \"alien_lib_shutdown\");\n"
-    "  /* Verify :on-error -3 (ALIEN_CRYPTO_ERR_RUNTIME) on all 8 exports after native shutdown */\n"
+    "  /* Verify :on-error -3 (ALIEN_CRYPTO_ERR_RUNTIME) on all 11 exports after native shutdown */\n"
     "  CHK(alien_aes128_gcm_seal(pk, 16, piv, 12, NULL, 0, ppt, 16, pct, 16, ptag, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown aes128 seal -3\");\n"
     "  CHK(alien_aes128_gcm_open(pk, 16, piv, 12, NULL, 0, pct, 16, ptag, 16, pdec, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown aes128 open -3\");\n"
-    "  uint8_t k32[32] = {1}, dig[32] = {0};\n"
+    "  uint8_t k32[32] = {1}, dig[64] = {0};\n"
     "  CHK(alien_aes256_gcm_seal(k32, 32, piv, 12, NULL, 0, ppt, 16, pct, 16, ptag, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown aes256 seal -3\");\n"
     "  CHK(alien_aes256_gcm_open(k32, 32, piv, 12, NULL, 0, pct, 16, ptag, 16, pdec, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown aes256 open -3\");\n"
     "  CHK(alien_chacha20_poly1305_seal(k32, 32, piv, 12, NULL, 0, ppt, 16, pct, 16, ptag, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown cc seal -3\");\n"
     "  CHK(alien_chacha20_poly1305_open(k32, 32, piv, 12, NULL, 0, pct, 16, ptag, 16, pdec, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown cc open -3\");\n"
     "  CHK(alien_sha256(ppt, 16, dig, 32) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown sha256 -3\");\n"
     "  CHK(alien_hmac_sha256(k32, 32, ppt, 16, dig, 32) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown hmac -3\");\n"
+    "  CHK(alien_chacha20_block(k32, 32, 0, piv, 12, dig, 64) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown cc block -3\");\n"
+    "  CHK(alien_chacha20_hp_mask(k32, 32, ppt, 16, dig, 5) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown cc hp -3\");\n"
+    "  CHK(alien_chacha20_xor(k32, 32, 0, piv, 12, ppt, 16, pct, 16) == ALIEN_CRYPTO_ERR_RUNTIME, \"post-shutdown cc xor -3\");\n"
     "  printf(\"X64_CABI_OK FP=%016llx\\n\", (unsigned long long)g_fp);\n"
     "  return 0;\n}\n"))
 
@@ -448,7 +547,7 @@
       ((not (has-openssl-dev wd gcc)) (progn (print "[SKIP] x86-64 live C-ABI harness: OpenSSL dev not found") (cons st "")))
       (t
         (let* ((cfile (sh/path-join wd "x64_cabi.c"))
-               (_w (write-file cfile (cat (x64-host-c-p1) (x64-host-c-p2) (x64-host-c-p3))))
+               (_w (write-file cfile (cat (x64-host-c-p1) (x64-host-c-p2) (x64-host-c-p2b) (x64-host-c-p3))))
                (a-gs1 (sh/path-join wd "libgs1.a")) (a-gs2 (sh/path-join wd "libgs2.a"))
                (a-r1 (sh/path-join wd "libr1.a"))   (a-r2 (sh/path-join wd "libr2.a"))
                (_1 (must-run (list ar "rcs" a-gs1 (sh/path-join wd "cabi_gs_o1.o")) "ar gs1"))
@@ -463,14 +562,18 @@
                (_b4 (must-run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ilib" cfile a-r2 "-lcrypto" "-pthread" "-o" e-r2) "gcc r2"))
                (o-gs1 (must-run (list e-gs1) "run gs1"))
                (o-gs2 (must-run (list e-gs2) "run gs2"))
+               (o-avx2 (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "2")) (list e-gs2) ""))
+               (o-nozmm (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "3")) (list e-gs2) ""))
                (o-sw (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "1") (cons "ALIEN_NO_SHA_NI" "1")) (list e-gs2) ""))
                (o-r1 (must-run (list e-r1 "poison-r15") "run r1"))
                (o-r2 (must-run (list e-r2 "poison-r15") "run r2"))
                (fp (extract-fp o-gs2))
                (s1 (chk st (and (fx= (len fp) 19) (equal (extract-fp o-gs1) fp)
+                                (fx= (at o-avx2 0) 0) (equal (extract-fp (at o-avx2 1)) fp)
+                                (fx= (at o-nozmm 0) 0) (equal (extract-fp (at o-nozmm 1)) fp)
                                 (fx= (at o-sw 0) 0) (equal (extract-fp (at o-sw 1)) fp))
-                     (cat "x86-64 --lib-tc=gs -O1/-O2/portable vs OpenSSL 3.5.9 + 8-thread MT (" fp ")")
-                     (cat o-gs1 o-gs2 (at o-sw 2))))
+                     (cat "x86-64 --lib-tc=gs -O1/-O2/AVX2/no-ZMM(=3)/portable vs OpenSSL 3.5.9 + 8-thread MT (" fp ")")
+                     (cat o-gs1 o-gs2 (at o-avx2 2) (at o-nozmm 2) (at o-sw 2))))
                (s2 (chk s1 (and (equal (extract-fp o-r1) fp) (equal (extract-fp o-r2) fp))
                      "x86-64 --lib-tc=r15 -O1/-O2 (with poisoned r15) + 8-thread MT matches gs/OpenSSL" (cat o-r1 o-r2)))
                ;; Optional ASan+UBSan pass when invoked with `--asan`
@@ -485,7 +588,7 @@
                            (chk s2 (and (fx= (at rs 0) 0) (equal (extract-fp (at rs 1)) fp))
                              "x86-64 ASan+UBSan C-ABI harness passed" (cat (at rs 1) (at rs 2))))))))
                ;; Fresh-process x86-64 pre-warm check: alien_lib_init() BEFORE any crypto call triggers getenv probes;
-               ;; subsequent fast-path calls across all 8 exports invoke zero getenv probes.
+               ;; subsequent fast-path calls across all 11 exports invoke zero getenv probes.
                (pwc (sh/path-join wd "x64_prewarm.c"))
                (pwe (sh/path-join wd "x64_prewarm"))
                (_wp (write-file pwc
@@ -494,7 +597,7 @@
                            "static volatile uint64_t g_getenv_calls = 0;\n"
                            "char *__wrap_getenv(const char *nm) { g_getenv_calls++; return __real_getenv(nm); }\n"
                            "int main(void) {\n"
-                           "  uint8_t k[32]={1}, iv[12]={2}, pt[17]={3}, ct[17], dec[17], tag[16], dig[32];\n"
+                           "  uint8_t k[32]={1}, iv[12]={2}, pt[17]={3}, ct[17], dec[17], tag[16], dig[64];\n"
                            "  if (g_getenv_calls != 0) return 1;\n"
                            "  if (alien_lib_init() != 0) return 2;\n"
                            "  uint64_t after_init = g_getenv_calls;\n"
@@ -506,9 +609,10 @@
                            "  if (alien_chacha20_poly1305_seal(k,32,iv,12,0,0,pt,17,ct,17,tag,16)!=17) return 8;\n"
                            "  if (alien_chacha20_poly1305_open(k,32,iv,12,0,0,ct,17,tag,16,dec,17)!=17) return 9;\n"
                            "  if (alien_sha256(pt,17,dig,32)!=32 || alien_hmac_sha256(k,32,pt,17,dig,32)!=32) return 10;\n"
+                           "  if (alien_chacha20_block(k,32,1,iv,12,dig,64)!=64 || alien_chacha20_hp_mask(k,32,pt,16,dig,5)!=5 || alien_chacha20_xor(k,32,1,iv,12,pt,17,ct,17)!=17) return 14;\n"
                            "  if (g_getenv_calls != after_init) return 11;\n"
                            "  if (alien_lib_shutdown() != 0) return 12;\n"
-                           "  if (alien_sha256(pt,17,dig,32) != ALIEN_CRYPTO_ERR_RUNTIME) return 13;\n"
+                           "  if (alien_sha256(pt,17,dig,32) != ALIEN_CRYPTO_ERR_RUNTIME || alien_chacha20_block(k,32,0,iv,12,dig,64) != ALIEN_CRYPTO_ERR_RUNTIME || alien_chacha20_hp_mask(k,32,pt,16,dig,5) != ALIEN_CRYPTO_ERR_RUNTIME || alien_chacha20_xor(k,32,0,iv,12,pt,17,ct,17) != ALIEN_CRYPTO_ERR_RUNTIME) return 13;\n"
                            "  puts(\"X64_PREWARM_OK\"); return 0;\n}\n")))
                (_bp (must-run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ilib" "-Wl,--wrap=getenv" pwc a-gs2 "-pthread" "-o" pwe) "gcc prewarm"))
                (opw (must-run (list pwe) "run x64 prewarm"))
@@ -567,21 +671,28 @@
                          "  if (of(k, kl, iv, 12, tbi, 0, ct, 17, tag, 16, dec, 17) != 17 || gs_alien_last_error() != NULL || memcmp(dec, pt, 17) != 0) return 4;\n"
                          "  return 0;\n}\n"
                          "int main(void) {\n"
-                         "  uint8_t m[3]={'a','b','c'}, d1[32], d2[32];\n"
+                         "  uint8_t m[3]={'a','b','c'}, d1[32], d2[32], ck[32]={1}, cn[12]={2}, cs[16]={3}, cb[64], cm[5], cx[17], cd[17];\n"
                          "  if (gs_alien_lib_init()!=0 || r15_alien_lib_init()!=0) return 10;\n"
                          "  if (slow_aead(16, alien_aes128_gcm_seal, alien_aes128_gcm_open)) return 11;\n"
                          "  if (slow_aead(32, alien_aes256_gcm_seal, alien_aes256_gcm_open)) return 12;\n"
                          "  if (slow_aead(32, alien_chacha20_poly1305_seal, alien_chacha20_poly1305_open)) return 13;\n"
                          "  if (gs_boom(1) != -9 || gs_alien_last_error() == NULL) return 14;\n"
                          "  if (alien_sha256(m, 3, d1, 32) != 32 || gs_alien_last_error() != NULL) return 15;\n"
+                         "  if (gs_boom(1) != -9 || gs_alien_last_error() == NULL) return 18;\n"
+                         "  if (alien_chacha20_block(ck, 32, 7, cn, 12, cb, 64) != 64 || gs_alien_last_error() != NULL) return 19;\n"
+                         "  if (gs_boom(1) != -9 || gs_alien_last_error() == NULL) return 20;\n"
+                         "  if (alien_chacha20_hp_mask(ck, 32, cs, 16, cm, 5) != 5 || gs_alien_last_error() != NULL) return 21;\n"
+                         "  if (gs_boom(1) != -9 || gs_alien_last_error() == NULL) return 22;\n"
+                         "  if (alien_chacha20_xor(ck, 32, 7, cn, 12, cs, 16, cx, 16) != 16 || gs_alien_last_error() != NULL) return 23;\n"
+                         "  if (alien_chacha20_xor(ck, 32, 7, cn, 12, cx, 16, cd, 16) != 16 || memcmp(cd, cs, 16) != 0) return 24;\n"
                          "  if (r15_sha256(m, 3, d2, 32) != 32 || memcmp(d1, d2, 32) != 0) return 16;\n"
                          "  if (gs_alien_lib_thread_detach()!=0 || gs_alien_lib_shutdown()!=0 || r15_alien_lib_shutdown()!=0) return 17;\n"
                          "  puts(\"COEXIST_OK\"); return 0;\n}\n")))
              (_bc (must-run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" wd) "-Ilib" cf a-gs a-r15 "-pthread" "-o" ex) "gcc coexist"))
              (rc (must-run (list ex) "run coexist")))
-        (chk s0 (has-sub rc "COEXIST_OK") "post-error 12-arg AEAD slow path (all 6 AEAD + tagged ptr) + gs/r15 coexistence" rc)))))
+        (chk s0 (has-sub rc "COEXIST_OK") "post-error slow path (all 6 AEAD + 3 ChaCha20 + SHA-256) + gs/r15 coexistence" rc)))))
 
-;; Freestanding AArch64 C host calling all 8 public `alien_*` C-ABI symbols (with poisoned x28) under qemu-aarch64.
+;; Freestanding AArch64 C host calling all 11 public `alien_*` C-ABI symbols (with poisoned x28) under qemu-aarch64.
 (def- a64-cabi-host-c () -> str
   (cat
     "#define ALIEN_CRYPTO_NO_LIFECYCLE_DECLS 1\n"
@@ -618,6 +729,15 @@
     "  __asm__ volatile(\"\":\"+r\"(p));\n"
     "  i64 r=f(k,kl,iv,il,a,al,s,sl,t,tl,d,dc);\n"
     "  __asm__ volatile(\"mov %0, x28\":\"=r\"(q)::\"memory\"); return q==0xdeadbeef00000001UL?r:-999;}\n"
+    "__attribute__((noinline)) static i64 p_ccblk(const u8*k,i64 kl,i64 c,const u8*n,i64 nl,u8*o,i64 oc){\n"
+    "  register u64 p __asm__(\"x28\")=0xdeadbeef00000001UL; u64 q=0; __asm__ volatile(\"\":\"+r\"(p));\n"
+    "  i64 r=alien_chacha20_block(k,kl,c,n,nl,o,oc); __asm__ volatile(\"mov %0, x28\":\"=r\"(q)::\"memory\"); return q==0xdeadbeef00000001UL?r:-999;}\n"
+    "__attribute__((noinline)) static i64 p_cchp(const u8*k,i64 kl,const u8*s,i64 sl,u8*m,i64 mc){\n"
+    "  register u64 p __asm__(\"x28\")=0xdeadbeef00000001UL; u64 q=0; __asm__ volatile(\"\":\"+r\"(p));\n"
+    "  i64 r=alien_chacha20_hp_mask(k,kl,s,sl,m,mc); __asm__ volatile(\"mov %0, x28\":\"=r\"(q)::\"memory\"); return q==0xdeadbeef00000001UL?r:-999;}\n"
+    "__attribute__((noinline)) static i64 p_ccxor(const u8*k,i64 kl,i64 c,const u8*n,i64 nl,const u8*s,i64 sl,u8*d,i64 dc){\n"
+    "  register u64 p __asm__(\"x28\")=0xdeadbeef00000001UL; u64 q=0; __asm__ volatile(\"\":\"+r\"(p));\n"
+    "  i64 r=alien_chacha20_xor(k,kl,c,n,nl,s,sl,d,dc); __asm__ volatile(\"mov %0, x28\":\"=r\"(q)::\"memory\"); return q==0xdeadbeef00000001UL?r:-999;}\n"
     "static int run_aead(int klen, sfn sf, ofn of) {\n"
     "  static const u64 LENS[8]={0,1,15,16,17,31,32,33}, ALENS[5]={0,1,16,64,128};\n"
     "  u8 key[32], iv[12], aad[128], pt[64], ct[80], dec[96], tag[16], bt[16];\n"
@@ -658,6 +778,29 @@
     "  if(run_aead(16,alien_aes128_gcm_seal,alien_aes128_gcm_open))return 4;\n"
     "  if(run_aead(32,alien_aes256_gcm_seal,alien_aes256_gcm_open))return 5;\n"
     "  if(run_aead(32,alien_chacha20_poly1305_seal,alien_chacha20_poly1305_open))return 6;\n"
+    "  /* ChaCha20 block, QUIC HP mask (RFC 9001 A.5), and XOR sweep (poisoned x28 + TBI checks) */\n"
+    "  { u8 rk[32], rn[12]={0,0,0,9,0,0,0,0x4a,0,0,0,0}, blk[64], qmask[5];\n"
+    "    for(int i=0;i<32;i++)rk[i]=(u8)i;\n"
+    "    static const u64 CTRS[4]={0,1,0xfffffffeUL,0xffffffffUL};\n"
+    "    for(int ci=0;ci<4;ci++){if(p_ccblk(rk,32,(i64)CTRS[ci],rn,12,blk,64)!=64)return 20; fp_mix(blk,64);}\n"
+    "    static const u64 CL[14]={0,1,5,15,16,63,64,65,128,255,256,257,511,512};\n"
+    "    static u8 cpt[520], cct[520], cip[520];\n"
+    "    for(int li=0;li<14;li++){u64 n=CL[li]; u64 ctr=(n<=64)?0xffffffffUL:(n<=128?0xfffffffeUL:(u64)(li*7));\n"
+    "      fill_pat(cpt,n,(u8)(li+11));\n"
+    "      if(p_ccxor(rk,32,(i64)ctr,rn,12,n?cpt:0,(i64)n,n?cct:0,(i64)n)!=(i64)n)return 21;\n"
+    "      fp_mix(cct,n); mcp(cip,cpt,n);\n"
+    "      if(p_ccxor(rk,32,(i64)ctr,rn,12,cip,(i64)n,cip,(i64)n)!=(i64)n||!meq(cip,cct,n))return 22;}\n"
+    "    static const u8 qhp[32]={0x25,0xa2,0x82,0xb9,0xe8,0x2f,0x06,0xf2,0x1f,0x48,0x89,0x17,0xa4,0xfc,0x8f,0x1b,\n"
+    "                             0x73,0x57,0x36,0x85,0x60,0x85,0x97,0xd0,0xef,0xcb,0x07,0x6b,0x0a,0xb7,0xa7,0xa4};\n"
+    "    static const u8 qsmp[16]={0x5e,0x5c,0xd5,0x5c,0x41,0xf6,0x90,0x80,0x57,0x5d,0x79,0x99,0xc2,0x5a,0x5b,0xfb};\n"
+    "    static const u8 qwant[5]={0xae,0xfe,0xfe,0x7d,0x03};\n"
+    "    if(p_cchp(qhp,32,qsmp,16,qmask,5)!=5||!meq(qmask,qwant,5))return 23;\n"
+    "    if(p_ccxor(rk,32,0xffffffffLL,rn,12,cpt,65,cct,65)!=-1)return 24;\n"
+    "    if(p_ccxor(rk,32,1,rn,12,cip,32,cip+1,32)!=-1)return 25;\n"
+    "    if(p_ccxor(rk,32,1,rn,12,cip,32,(u8*)(((u64)(cip+1))|(0xb4UL<<56)),32)!=-1)return 26;\n"
+    "    if(p_ccblk(rk,32,0,(const u8*)0x00fffffffffffffaUL,12,blk,64)!=-1)return 27;\n"
+    "    if(p_cchp(qhp,32,(const u8*)(((u64)qhp)|(0xb4UL<<56)),16,(u8*)(qhp+2),5)!=-1)return 28;\n"
+    "    fp_mix(qmask,5); }\n"
     "  static const u64 HL[6]={0,1,15,16,32,55}; u8 msg[64], key[32], out[64];\n"
     "  fill_pat(key,32,5);\n"
     "  for(int i=0;i<6;i++){u64 n=HL[i]; fill_pat(msg,n,(u8)(i+21));\n"
@@ -668,7 +811,7 @@
     "  /* TBI: differently-tagged partial overlap rejected */\n"
     "  if(alien_sha256(out,40,(u8*)(((u64)(out+1))|(0xb4UL<<56)),32)!=-1)return 10;\n"
     "  if(alien_lib_shutdown()!=0)return 19;\n"
-    "  /* Verify REAL post-shutdown -3 (ALIEN_CRYPTO_ERR_RUNTIME) return on all 8 exports */\n"
+    "  /* Verify REAL post-shutdown -3 (ALIEN_CRYPTO_ERR_RUNTIME) return on all 11 exports */\n"
     "  if(alien_aes128_gcm_seal(pk,16,piv,12,0,0,ppt,17,pct,17,ptag,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_aes128_gcm_open(pk,16,piv,12,0,0,pct,17,ptag,16,pdec,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_aes256_gcm_seal(pk,32,piv,12,0,0,ppt,17,pct,17,ptag,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
@@ -677,6 +820,9 @@
     "  if(alien_chacha20_poly1305_open(pk,32,piv,12,0,0,pct,17,ptag,16,pdec,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_sha256(msg,16,out,32)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_hmac_sha256(key,32,msg,16,out,32)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_chacha20_block(pk,32,0,piv,12,out,64)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_chacha20_hp_mask(pk,32,ppt,16,out,5)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_chacha20_xor(pk,32,0,piv,12,ppt,17,pct,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  wr(\"A64_CABI_OK FP=\"); wr_hex(g_fp); wr(\"\\n\"); return 0;\n}\n"))
 
 ;; Build and execute the live AArch64 C-ABI harness under qemu-aarch64 (HW + portable + in_asm fast-path check).
@@ -712,11 +858,17 @@
                      (has-sub td "IN: xa_lf_fast_alien_chacha20_poly1305_open\n")
                      (has-sub td "IN: xa_lf_fast_alien_sha256\n")
                      (has-sub td "IN: xa_lf_fast_alien_hmac_sha256\n")
+                     (has-sub td "IN: xa_lf_fast_alien_chacha20_block\n")
+                     (has-sub td "IN: xa_lf_fast_alien_chacha20_hp_mask\n")
+                     (has-sub td "IN: xa_lf_fast_alien_chacha20_xor\n")
                      (has-sub td "IN: rt_zc_aes128_gcm_seal_ctx\n")
+                     (has-sub td "IN: rt_zc_chacha20_block_raw\n")
+                     (has-sub td "IN: rt_zc_chacha20_hp_mask_raw\n")
+                     (has-sub td "IN: rt_zc_chacha20_xor_raw\n")
                      (has-sub td "IN: rt_zc_sha256_raw\n"))
           "qemu-aarch64 -d in_asm proves live execution of xa_lf_fast_alien_* -> rt_zc_*" "")))))
 
-;; Verify Wasm32 general-path execution under Node (all 8 entry points + FP parity + OOB rejection + wipe),
+;; Verify Wasm32 general-path execution under Node (all 11 entry points + FP parity + OOB rejection + wipe),
 ;; direct Alien `!ffi` caller execution, and `--caps none` rejection.
 (def- check-wasm32-and-caps ((wd str) (ref-fp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((cap-src (sh/path-join wd "cap_deny.aln"))
@@ -729,27 +881,44 @@
          (aln-bin (sh/path-join wd "aln_ffi_call"))
          (_wa (write-file aln-src
                 (cat "(def main () -> i64 !ffi\n"
-                     "  (let* ((k (ffi-alloc-buf 16)) (iv (ffi-alloc-buf 12)) (pt (ffi-alloc-buf 16))\n"
+                     "  (let* ((k (ffi-alloc-buf 32)) (iv (ffi-alloc-buf 12)) (pt (ffi-alloc-buf 16))\n"
                      "         (ct (ffi-alloc-buf 16)) (tag (ffi-alloc-buf 16)) (dec (ffi-alloc-buf 16))\n"
-                     "         (dig (ffi-alloc-buf 32))\n"
-                     "         (_1 (ffi-write-bytes k 16 \"0123456789abcdef\"))\n"
+                     "         (dig (ffi-alloc-buf 32)) (blk (ffi-alloc-buf 64)) (msk (ffi-alloc-buf 5))\n"
+                     "         (smp (ffi-alloc-buf 16)) (xout (ffi-alloc-buf 16))\n"
+                     "         (ks32 \"0123456789abcdef0123456789abcdef\")\n"
+                     "         (_1 (ffi-write-bytes k 32 ks32))\n"
                      "         (_2 (ffi-write-bytes iv 12 \"0123456789ab\"))\n"
                      "         (_3 (ffi-write-bytes pt 16 \"hello-alien-cabi\"))\n"
+                     "         (_4 (ffi-write-bytes smp 16 \"0000000001234567\"))\n"
                      "         (r1 (ffi-aes128-gcm-seal k 16 iv 12 0 0 pt 16 ct 16 tag 16))\n"
                      "         (r2 (ffi-aes128-gcm-open k 16 iv 12 0 0 ct 16 tag 16 dec 16))\n"
                      "         (r3 (funcall ffi-sha256 pt 16 dig 32))\n"
                      "         (r4 (ffi-hmac-sha256 k 16 pt 16 dig 32))\n"
                      "         (r5 (funcall ffi-aes128-gcm-seal k 16 iv 12 0 0 pt 16 ct 16 tag 16))\n"
+                     "         (r6 (ffi-chacha20-block k 32 7 iv 12 blk 64))\n"
+                     "         (r7 (funcall ffi-chacha20-block k 32 7 iv 12 blk 64))\n"
+                     "         (r8 (funcall ffi-chacha20-hp-mask k 32 smp 16 msk 5))\n"
+                     "         (r9 (ffi-chacha20-xor k 32 7 iv 12 pt 16 xout 16))\n"
+                     "         (r10 (funcall ffi-chacha20-xor k 32 7 iv 12 pt 16 xout 16))\n"
+                     "         (exp-blk (bytes-chacha20-block ks32 7 \"0123456789ab\"))\n"
+                     "         (exp-xor (bytes-chacha20-xor ks32 7 \"0123456789ab\" \"hello-alien-cabi\"))\n"
+                     "         (exp-msk (sub (bytes-chacha20-block ks32 808464432 \"000001234567\") 0 5))\n"
                      "         (ok (and (= r1 16) (= r2 16) (= r3 32) (= r4 32) (= r5 16)\n"
+                     "                  (= r6 64) (= r7 64) (= r8 5) (= r9 16) (= r10 16)\n"
                      "                  (equal (ffi-read-str dec 16) \"hello-alien-cabi\")\n"
-                     "                  (equal (ffi-read-str dig 32) (hmac-sha256 \"0123456789abcdef\" \"hello-alien-cabi\"))))\n"
-                     "         (_f (progn (ffi-free-buf k 16) (ffi-free-buf iv 12) (ffi-free-buf pt 16)\n"
-                     "                      (ffi-free-buf ct 16) (ffi-free-buf tag 16) (ffi-free-buf dec 16) (ffi-free-buf dig 32))))\n"
+                     "                  (equal (ffi-read-str dig 32) (hmac-sha256 \"0123456789abcdef\" \"hello-alien-cabi\"))\n"
+                     "                  (equal (ffi-read-str blk 64) exp-blk)\n"
+                     "                  (equal (ffi-read-str xout 16) exp-xor)\n"
+                     "                  (equal (ffi-read-str msk 5) exp-msk)))\n"
+                     "         (_f (progn (ffi-free-buf k 32) (ffi-free-buf iv 12) (ffi-free-buf pt 16)\n"
+                     "                      (ffi-free-buf ct 16) (ffi-free-buf tag 16) (ffi-free-buf dec 16)\n"
+                     "                      (ffi-free-buf dig 32) (ffi-free-buf blk 64) (ffi-free-buf msk 5)\n"
+                     "                      (ffi-free-buf smp 16) (ffi-free-buf xout 16))))\n"
                      "    (if ok 42 1)))\n")))
          (_ba (must-run (list "./build/alien" "-O2" "--strict-types" "--verify-ir" "--file" aln-src "--bin" aln-bin) "aln ffi build"))
          (ra (must-run (list aln-bin "--call" "main") "aln ffi run"))
-         (s2a (chk s1 (has-sub ra "42") "direct Alien !ffi builtin + first-class arity-4/12 closure calls match stdlib crypto" ra))
-         ;; M3: Tier-1 xa-jit-sandbox capability violation test for ffi-sha256 & ffi-aes128-gcm-seal
+         (s2a (chk s1 (has-sub ra "42") "direct Alien !ffi builtin + first-class arity-4/6/7/9/12 closure calls match stdlib crypto" ra))
+         ;; M3: Tier-1 xa-jit-sandbox capability violation test for ffi-sha256, ffi-aes128-gcm-seal & ffi-chacha20-*
          (sb-src (sh/path-join wd "sb_deny.aln"))
          (sb-bin (sh/path-join wd "sb_deny"))
          (_ws (write-file sb-src
@@ -767,11 +936,16 @@
                      "  (let* ((b (ffi-alloc-buf 64))\n"
                      "         (r1 (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list ffi-sha256 (list b 16 b 32)) \"none\" 1048576 100000))\n"
                      "         (r2 (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list ffi-aes128-gcm-seal (list b 16 b 12 0 0 b 16 b 16 b 16)) \"all\" 1048576 100000))\n"
+                     "         (r3 (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list ffi-chacha20-block (list b 32 1 b 12 b 64)) \"all\" 1048576 100000))\n"
+                     "         (r4 (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list ffi-chacha20-hp-mask (list b 32 b 16 b 5)) \"all\" 1048576 100000))\n"
+                     "         (r5 (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list ffi-chacha20-xor (list b 32 1 b 12 b 16 b 16)) \"all\" 1048576 100000))\n"
                      "         (_f (ffi-free-buf b 64)))\n"
-                     "    (if (and (equal (at r1 1) \"Capability violation\") (equal (at r2 1) \"Capability violation\")) 77 1)))\n")))
+                     "    (if (and (equal (at r1 1) \"Capability violation\") (equal (at r2 1) \"Capability violation\")\n"
+                     "             (equal (at r3 1) \"Capability violation\") (equal (at r4 1) \"Capability violation\")\n"
+                     "             (equal (at r5 1) \"Capability violation\")) 77 1)))\n")))
          (_bsb (must-run (list "./build/alien" "-O2" "--file" sb-src "--bin" sb-bin) "sb build"))
          (rsb (must-run (list sb-bin "--call" "main") "sb run"))
-         (s2 (chk s2a (has-sub rsb "77") "Tier-1 xa-jit-sandbox raises Capability violation on ffi-sha256 & ffi-aes128-gcm-seal" rsb))
+         (s2 (chk s2a (has-sub rsb "77") "Tier-1 xa-jit-sandbox raises Capability violation on ffi-sha256, ffi-aes128-gcm-seal & ffi-chacha20-*" rsb))
          (node (sh/which "node")))
     (if (null node)
       (progn (print "[SKIP] Wasm32 live Node C-ABI test: node not found") s2)
@@ -783,7 +957,7 @@
                          "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
                          "const ex = instance.exports;\n"
                          "if (ex.alien_lib_init() !== 0) throw new Error('init');\n"
-                         "const base = ex.alien_wasm_alloc(2048);\n"
+                         "const base = ex.alien_wasm_alloc(4096);\n"
                          "if (!base) throw new Error('alloc');\n"
                          "const view = () => new Uint8Array(ex.memory.buffer);\n"
                          "let fp = 0xcbf29ce484222325n;\n"
@@ -810,6 +984,26 @@
                          "  if (sf(k, BigInt(kl), iv, 12n, 0, 0n, dec, 32n, dec + 1, 32n, tag, 16n) !== -1n) throw new Error('ovl');\n"
                          "  if (sf(view().length + 64, BigInt(kl), iv, 12n, 0, 0n, pt, 16n, ct, 16n, tag, 16n) !== -1n) throw new Error('oob');\n"
                          "}\n"
+                         "const rk = base+1024, rn = base+1056, qhp = base+1088, qsmp = base+1120, blk = base+1152;\n"
+                         "{ const m = view(); for (let i = 0; i < 32; i++) m[rk+i] = i;\n"
+                         "  m.set([0,0,0,9,0,0,0,0x4a,0,0,0,0], rn);\n"
+                         "  m.set([0x25,0xa2,0x82,0xb9,0xe8,0x2f,0x06,0xf2,0x1f,0x48,0x89,0x17,0xa4,0xfc,0x8f,0x1b,0x73,0x57,0x36,0x85,0x60,0x85,0x97,0xd0,0xef,0xcb,0x07,0x6b,0x0a,0xb7,0xa7,0xa4], qhp);\n"
+                         "  m.set([0x5e,0x5c,0xd5,0x5c,0x41,0xf6,0x90,0x80,0x57,0x5d,0x79,0x99,0xc2,0x5a,0x5b,0xfb], qsmp); }\n"
+                         "for (const ctr of [0n, 1n, 0xfffffffen, 0xffffffffn]) {\n"
+                         "  if (ex.alien_chacha20_block(rk, 32n, ctr, rn, 12n, blk, 64n) !== 64n) throw new Error('ccblk'); mix(blk, 64);\n"
+                         "}\n"
+                         "const CL = [0,1,5,15,16,63,64,65,128,255,256,257,511,512];\n"
+                         "const cpt = base+1216, cct = base+1216+544;\n"
+                         "for (let li = 0; li < 14; li++) {\n"
+                         "  const n = CL[li], ctr = n <= 64 ? 0xffffffffn : (n <= 128 ? 0xfffffffen : BigInt(li * 7)); pat(cpt, n, li + 11);\n"
+                         "  if (ex.alien_chacha20_xor(rk, 32n, ctr, rn, 12n, n?cpt:0, BigInt(n), n?cct:0, BigInt(n)) !== BigInt(n)) throw new Error('ccxor');\n"
+                         "  mix(cct, n);\n"
+                         "}\n"
+                         "if (ex.alien_chacha20_hp_mask(qhp, 32n, qsmp, 16n, blk, 5n) !== 5n) throw new Error('cchp');\n"
+                         "{ const m = view(); const w = [0xae,0xfe,0xfe,0x7d,0x03]; for (let i = 0; i < 5; i++) if (m[blk+i] !== w[i]) throw new Error('cchp kat'); }\n"
+                         "mix(blk, 5);\n"
+                         "if (ex.alien_chacha20_xor(rk, 32n, 0xffffffffn, rn, 12n, cpt, 65n, cct, 65n) !== -1n) throw new Error('cc ovf');\n"
+                         "if (ex.alien_chacha20_block(view().length + 16, 32n, 0n, rn, 12n, blk, 64n) !== -1n) throw new Error('cc oob');\n"
                          "const HL = [0,1,15,16,32,55]; pat(k, 32, 5);\n"
                          "for (let i = 0; i < 6; i++) {\n"
                          "  const n = HL[i]; pat(pt, n, i + 21);\n"
@@ -825,7 +1019,10 @@
                          "if (ex.alien_sha256(0, 0n, dec, 32n) !== 32n) throw new Error('sha null_0');\n"
                          "if (ex.alien_hmac_sha256(4095, 1n, pt, 16n, dec, 32n) !== -1n) throw new Error('hmac res4095');\n"
                          "if (ex.alien_aes128_gcm_seal(k, 16n, iv, 12n, 0, 0n, 4095, 1n, ct, 1n, tag, 16n) !== -1n) throw new Error('gcm res4095');\n"
-                         "ex.alien_wasm_free(base, 2048);\n"
+                         "if (ex.alien_chacha20_block(4095, 32n, 0n, rn, 12n, blk, 64n) !== -1n) throw new Error('ccblk res4095');\n"
+                         "if (ex.alien_chacha20_hp_mask(qhp, 32n, 4095, 16n, blk, 5n) !== -1n) throw new Error('cchp res4095');\n"
+                         "if (ex.alien_chacha20_xor(rk, 32n, 0n, rn, 12n, 4095, 1n, cct, 1n) !== -1n) throw new Error('ccxor res4095');\n"
+                         "ex.alien_wasm_free(base, 4096);\n"
                          "console.log('WASM32_CABI_OK FP=' + fp.toString(16).padStart(16, '0'));\n")))
              (w32-noeh (sh/path-join wd "cabi_w32_noeh.wasm"))
              (_bnoeh (must-run (list "./build/alien" "--lib" "--target" "wasm32" "--wasm-no-eh" "-O2" "--file" "lib/crypto_cabi.aln" "--lib-dir" "lib" "--out-obj" w32-noeh) "wasm32 no-eh build"))
@@ -835,11 +1032,64 @@
              (wfp2 (extract-fp (at rn2 1)))
              (s3 (chk s2 (and (fx= (at rn 0) 0) (has-sub (at rn 1) "WASM32_CABI_OK")
                               (or (fx= (len ref-fp) 0) (equal wfp ref-fp)))
-                   (cat "Wasm32 --lib EH passes all 8 entry points + reserved-4KiB/OOB rejection + wipe + OpenSSL FP (" wfp ")")
+                   (cat "Wasm32 --lib EH passes all 11 entry points + reserved-4KiB/OOB rejection + wipe + OpenSSL FP (" wfp ")")
                    (cat (at rn 1) (at rn 2)))))
         (chk s3 (and (fx= (at rn2 0) 0) (has-sub (at rn2 1) "WASM32_CABI_OK") (equal wfp2 wfp))
-          (cat "Wasm32 --lib --wasm-no-eh passes all 8 entry points + reserved-4KiB [1,4096) rejection without trap (" wfp2 ")")
+          (cat "Wasm32 --lib --wasm-no-eh passes all 11 entry points + reserved-4KiB [1,4096) rejection without trap (" wfp2 ")")
           (cat (at rn2 1) (at rn2 2)))))))
+
+;; Verify x86-64 ChaCha20 leaves gate legacy `pshufb` on SSSE3 bit 5 (`0x20`) and produce exact parity on pure SSE2 fallback.
+(def- check-x64-cc-sse2-fallback ((wd str) (odx (? str)) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((gcc (sh/which "gcc"))
+        (oc (sh/which "objcopy")))
+    (if (or (null gcc) (null oc))
+      (progn (print "[SKIP] x86-64 ChaCha20 SSSE3/SSE2 fallback check: gcc/objcopy not found") st)
+      (let* ((gs2 (sh/path-join wd "cabi_gs_o2.o"))
+             (gs2g (sh/path-join wd "cabi_gs_o2_ccg.o"))
+             (_g (must-run (list oc "--globalize-symbol=rt_aead_chacha20_block_hw"
+                                 "--globalize-symbol=rt_aead_chacha20_xor_hw" gs2 gs2g) "objcopy cc"))
+             (s0 (if (null odx)
+                   st
+                   (let* ((dis (must-run (list odx "-d" gs2) "od gs2 cc"))
+                          (db (fn-dis dis "rt_aead_chacha20_block_hw"))
+                          (dx (fn-dis dis "rt_aead_chacha20_xor_hw")))
+                     (chk st (and (has-sub db "$0x20,%r10") (has-sub dx "$0x20,%r10"))
+                       "x86-64 ChaCha20 block/xor leaves gate legacy pshufb on SSSE3 bit 5 (0x20)" (cat db "\n" dx)))))
+             (cf (sh/path-join wd "cc_sse2.c"))
+             (ex (sh/path-join wd "cc_sse2"))
+             (_w (write-file cf
+                   (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include \"crypto_cabi.h\"\n"
+                        "typedef struct { const uint8_t *k, *n; uint64_t ctr; uint8_t *out; uint64_t fl; } cc_blk_ctx;\n"
+                        "typedef struct { const uint8_t *k, *n; uint64_t ctr; const uint8_t *in; uint64_t len; uint8_t *out; uint64_t fl; } cc_xor_ctx;\n"
+                        "extern int64_t rt_aead_chacha20_block_hw(const cc_blk_ctx *);\n"
+                        "extern int64_t rt_aead_chacha20_xor_hw(const cc_xor_ctx *);\n"
+                        "static int chk_fl(uint64_t fl, const uint8_t *k, const uint8_t *n, const uint8_t *pt) {\n"
+                        "  uint8_t b0[64], b1[64], c0[300], c1[300];\n"
+                        "  if (alien_chacha20_block(k, 32, 1, n, 12, b0, 64) != 64) return 1;\n"
+                        "  cc_blk_ctx bc = { k, n, 1, b1, fl };\n"
+                        "  if (rt_aead_chacha20_block_hw(&bc) != 1 || memcmp(b0, b1, 64) != 0) return 2;\n"
+                        "  const size_t ls[] = {0, 1, 17, 63, 64, 65, 114, 192, 255, 256, 300};\n"
+                        "  for (size_t i = 0; i < sizeof(ls)/sizeof(ls[0]); i++) {\n"
+                        "    size_t l = ls[i];\n"
+                        "    if (alien_chacha20_xor(k, 32, 7, n, 12, pt, (int64_t)l, c0, (int64_t)l) != (int64_t)l) return 3;\n"
+                        "    cc_xor_ctx xc = { k, n, 7, pt, l, c1, fl };\n"
+                        "    if (rt_aead_chacha20_xor_hw(&xc) != 1 || (l && memcmp(c0, c1, l) != 0)) return 4;\n"
+                        "  }\n  return 0;\n}\n"
+                        "int main(void) {\n"
+                        "  uint8_t k[32], n[12], pt[300];\n"
+                        "  for (int i = 0; i < 32; i++) k[i] = (uint8_t)i;\n"
+                        "  for (int i = 0; i < 12; i++) n[i] = (uint8_t)(i * 3 + 1);\n"
+                        "  for (int i = 0; i < 300; i++) pt[i] = (uint8_t)(i * 7 + 5);\n"
+                        "  if (alien_lib_init() != 0) return 10;\n"
+                        "  if (chk_fl(1, k, n, pt) != 0) return 11;\n"
+                        "  if (__builtin_cpu_supports(\"avx2\") && chk_fl(5, k, n, pt) != 0) return 12;\n"
+                        "  if (__builtin_cpu_supports(\"ssse3\") && chk_fl(33, k, n, pt) != 0) return 13;\n"
+                        "  if (__builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"ssse3\") && chk_fl(37, k, n, pt) != 0) return 14;\n"
+                        "  puts(\"CC_SSE2_OK\"); return 0;\n}\n")))
+             (_b (must-run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ilib" cf gs2g "-pthread" "-o" ex) "gcc cc_sse2"))
+             (out (must-run (list ex) "run cc_sse2")))
+        (chk s0 (has-sub out "CC_SSE2_OK")
+          "x86-64 ChaCha20 block/xor SSE2-only (fl=1), AVX2-no-SSSE3 (fl=5), SSSE3 (fl=33/37) parity passed" out)))))
 
 ;; Entry point: run all Wave 2 C-ABI zero-copy crypto checks in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -851,7 +1101,8 @@
       (error "cabi_zero_copy_test: mktemp-dir failed")
       (let* ((st1 (check-targets-and-disasm wd odx oda (cons 0 0)))
              (xr (check-x64-live wd want-asan st1))
-             (st2 (check-post-err-and-coexist wd (car xr)))
+             (st1b (check-x64-cc-sse2-fallback wd odx (car xr)))
+             (st2 (check-post-err-and-coexist wd st1b))
              (st3 (check-a64-qemu wd (cdr xr) st2))
              (st4 (check-wasm32-and-caps wd (cdr xr) st3))
              (_rm (sh/rm-rf wd)))

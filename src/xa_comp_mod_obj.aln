@@ -981,6 +981,8 @@
                           (xa-sb-has-p "rt_aead_aes_ecb_hw" ref-m)
                           (xa-sb-has-p "rt_aead_aes128_cbcmac_hw" ref-m)
                           (xa-sb-has-p "rt_aead_aes128_ctr_hw" ref-m)
+                          (xa-sb-has-p "rt_aead_chacha20_block_hw" ref-m)
+                          (xa-sb-has-p "rt_aead_chacha20_xor_hw" ref-m)
                           (xa-sb-has-p "rt_aead_aes128_gcm_hw" ref-m)
                           (xa-sb-has-p "rt_aead_aes256_gcm_hw" ref-m)
                           (xa-sb-has-p "rt_aead_chacha20_avx2" ref-m)

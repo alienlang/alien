@@ -3108,11 +3108,47 @@ def xae_parity_shift_shadow_and_u64() -> bool:
                                     (
                                         (
                                             (
-                                                xae_assert_err_msg(
-                                                    "bytes-sha256-slice-arity-caught",
-                                                    "(bytes-sha256-slice 1)",
-                                                    "bytes-sha256-slice expects 4 arguments",
-                                                    xae_make_env()
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                xae_assert_err_msg(
+                                                                    "bytes-chacha20-xor-ctr-ovf",
+                                                                    "(bytes-chacha20-xor \"0123456789abcdef0123456789abcdef\" 4294967295 \"0123456789ab\" \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!\")",
+                                                                    "bytes-chacha20: counter overflow",
+                                                                    xae_make_env()
+                                                                )
+                                                                if al_truthy(xae_assert_err_msg(
+                                                                    "bytes-chacha20-block-bad-key",
+                                                                    "(bytes-chacha20-block \"short\" 0 \"0123456789ab\")",
+                                                                    "bytes-chacha20: key must be 32 bytes",
+                                                                    xae_make_env()
+                                                                ))
+                                                                else None
+                                                            )
+                                                            if al_truthy(xae_assert_run(
+                                                                "bytes-chacha20-xor-roundtrip",
+                                                                "(let* ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\") (pt \"RFC 8439 ChaCha20 eval parity check 0123456789abcdef0123456789abcdef\") (ct (bytes-chacha20-xor k 42 n pt))) (and (not (equal ct pt)) (equal (bytes-chacha20-xor k 42 n ct) pt)))",
+                                                                True,
+                                                                xae_make_env()
+                                                            ))
+                                                            else None
+                                                        )
+                                                        if al_truthy(xae_assert_run(
+                                                            "bytes-chacha20-block-rfc8439",
+                                                            "(let* ((k (bytes-concat (list (bytes-u32 50462976) (bytes-u32 117835012) (bytes-u32 185207048) (bytes-u32 252579084) (bytes-u32 319951120) (bytes-u32 387323156) (bytes-u32 454695192) (bytes-u32 522067228)))) (n (bytes-concat (list (bytes-u32 150994944) (bytes-u32 1241513984) (bytes-u32 0)))) (b (bytes-chacha20-block k 1 n))) (list (len b) (bytes-u32-at b 0) (bytes-u32-at b 60)))",
+                                                            [64, 3840405776, 1312575650],
+                                                            xae_make_env()
+                                                        ))
+                                                        else None
+                                                    )
+                                                    if al_truthy(xae_assert_err_msg(
+                                                        "bytes-sha256-slice-arity-caught",
+                                                        "(bytes-sha256-slice 1)",
+                                                        "bytes-sha256-slice expects 4 arguments",
+                                                        xae_make_env()
+                                                    ))
+                                                    else None
                                                 )
                                                 if al_truthy(xae_assert_err_msg("u64-cmp-bad-arg-caught", "(u64< 1 \"x\")", "Expected integer", xae_make_env()))
                                                 else None

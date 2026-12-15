@@ -495,9 +495,10 @@ func xcaStepBm(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         let n = ((xavStrEndsWithP(s, "0")) != nil ? 0 : 1)
         let mask = xcaBmAv(n, immr, imms)
         let a = xcaRz(st, rn)
+        let ut = (n == 1 && immr == 61 && imms == 60)
         let r = ({
             if (xavStrStartsWithP(s, "and")) != nil {
-                return xctAnd(a, mask)
+                return xctAndRaw(a, mask, ut)
             } else if (xavStrStartsWithP(s, "orr")) != nil {
                 return xctOr(a, mask)
             } else {
@@ -1229,11 +1230,15 @@ func xcaStepPair(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
 }
 
 /// Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-/// writes it, with distinct value numbers for the two loaded words: (values c st).
+/// writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 func xcaLdPair(_ c: XaiCfgMap, _ st: Any?, _ idx: Int64, _ k1: Int64, _ k2: Int64, _ b: Int64, _ off: Int64, _ w: Int64) -> Any? {
     let (c1, st1, x1, y1) = xcaLd(c, st, idx, k1, b, -1, 1, off, w, nil, xcbFresh(idx))
     let (c2, st2, x2, y2) = xcaLd(c1, st, idx, k2, b, -1, 1, off + w, w, nil, xcbFresh(idx) + "p")
-    return (c2, (k1 == 31 ? st2 : xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1))))
+    let so = (w == 8 ? xctSo(xcbReg(st, b)) : nil)
+    let o1 = (so == nil ? nil : xcbFxAdd(so, off))
+    let sv1 = (o1 == nil ? nil : st1[3]["sv" + String(o1)])
+    let st3 = (k1 == 31 ? st2 : xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1)))
+    return (c2, (sv1 == nil ? st3 : [st3[0], st3[1], st3[2], st3[3].merging(["sv" + String(sv1.0): sv1]) { _, new in new }]))
 }
 
 /// PC-relative address materialization and literal-pool style global loads/stores.
@@ -1255,7 +1260,7 @@ func xcaStepAdr(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         return (xctViol(c, xcbWhere(c, idx) + ": invalid AArch64 operand in " + String(op) + " (fail closed)"), st, 3, nil)
     } else {
         let codeP = (xavA64LocalLblP(lbl) != nil || !stringp(lbl))
-        let p = (codeP != nil ? xctPub() : xctPtrAv("g:" + String(lbl), "obj"))
+        let p = (codeP != nil ? xctPub() : xcbGptrAv(lbl))
         if op == "adr-lbl" {
             let st1 = xcaWz(st, r1, p, xcbFresh(idx))
             return (c, ((!(r1 == 31) && (xcbFnHasJtblP(c, lbl)) != nil) ? xcbMarkJtb(st1, r1, lbl) : st1), 0, nil)
@@ -1769,9 +1774,9 @@ func xcaStepCond(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
             } else if sg != nil {
                 return (st, xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))))
             } else if (op == "cbz" && rvn != nil) {
-                return (st, xcbApplyDiz(st, rvn))
+                return (st, xcbApplyDiz(st, sp, rvn))
             } else if (op == "cbnz" && rvn != nil) {
-                return (xcbApplyDiz(st, rvn), st)
+                return (xcbApplyDiz(st, sp, rvn), st)
             } else {
                 return (st, st)
             }

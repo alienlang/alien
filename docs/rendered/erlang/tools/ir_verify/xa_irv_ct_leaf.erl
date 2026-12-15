@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 153 fns, 0 structs | 5 effectful]
 -module(alien_mod).
 -export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_load_ex/5, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_store_ex/6, xcl_store_pol/6, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_mload_ex/5, xcl_saddr_err/2, xcl_addi_v/2, xcl_addi_v_ex/3, xcl_add2_v/2, xcl_lea_v/2, xcl_lea_v_ex/3, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret_trap/3, xcl_ret_ext/3, xcl_ret_base/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_resolve_ex/10, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_audit_ex/10, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/5, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_ptload_ok/9, xcl_syms/11, xcl_elf/1, xcl_report/4, xcl_run_syms/9, xcl_run_elf/2, xcl_run_hex/3]).
 
@@ -388,15 +388,22 @@ xcl_ea(St, Mem) ->
                         end;
                         false -> case (Bv =:= 4) of
                             true -> al_vec([1, 0, 0]);
-                            false -> case ((Bv =:= 0) orelse
-                                (Xv =:= 0) orelse
-                                (Bv =:= 43) orelse
-                                ((xcl_k(Bv) =:= 3) andalso (X >= 0)) orelse
-                                (xcl_k(Xv) =:= 3)) of
-                                true -> al_vec([6, 0, 0]);
-                                false -> case ((xcl_k(Bv) =:= 3) andalso (X < 0)) of
-                                    true -> al_vec([2, D, Bv]);
-                                    false -> al_vec([3, 0, 0])
+                            false -> case ((Bv =:= 83) andalso
+                                (X >= 0) andalso
+                                (not (Xv =:= 0)) andalso
+                                (not (xcl_k(Xv) =:= 3)) andalso
+                                (not (Xv =:= 43))) of
+                                true -> al_vec([2, D, 83]);
+                                false -> case ((Bv =:= 0) orelse
+                                    (Xv =:= 0) orelse
+                                    (Bv =:= 43) orelse
+                                    ((xcl_k(Bv) =:= 3) andalso (X >= 0)) orelse
+                                    (xcl_k(Xv) =:= 3)) of
+                                    true -> al_vec([6, 0, 0]);
+                                    false -> case ((xcl_k(Bv) =:= 3) andalso (X < 0)) of
+                                        true -> al_vec([2, D, Bv]);
+                                        false -> al_vec([3, 0, 0])
+                                    end
                                 end
                             end
                         end
@@ -476,44 +483,71 @@ xcl_load_ex(St, Ea, W, Pubm, Pk) ->
                 Sub = al_at(Ea, 2),
                 case (Sub =:= 3) of
                     true -> 1;
-                    false -> case (Sub =:= 11) of
-                        true -> case (D =:= 0) of
-                            true -> 11;
-                            false -> case (D =:= 208) of
-                                true -> 19;
-                                false -> case (D =:= 344) of
-                                    true -> al_map_get_or(al_at(St, 1), -1, 1);
-                                    false -> case (D =:= 352) of
-                                        true -> al_map_get_or(al_at(St, 1), -2, 1);
-                                        false -> case (D =:= 360) of
-                                            true -> 27;
-                                            false -> case (D =:= 70032) of
-                                                true -> 43;
-                                                false -> 1
-                                            end
-                                        end
-                                    end
+                    false -> case (Sub =:= 67) of
+                        true -> case ((D < 0) orelse (al_wrap((D + W)) > 40)) of
+                            true -> 2;
+                            false -> case ((D < 24) andalso (al_wrap((D + W)) > 16)) of
+                                true -> 2;
+                                false -> case ((D =:= 24) andalso (W =:= 8)) of
+                                    true -> 83;
+                                    false -> 1
                                 end
                             end
                         end;
-                        false -> case al_truthy(xcl_tcb_hi_p(Sub)) of
-                            true -> 1;
-                            false -> case al_truthy(xcl_global_p(Sub)) of
-                                true -> 1;
-                                false -> case ((Sub =:= 35) andalso
-                                    (((Pk =:= 7) andalso (D >= 0) andalso (al_wrap((D + W)) =< 120)) orelse
-                                        ((Pk =:= 8) andalso (D >= 0) andalso (al_wrap((D + W)) =< 136)))) of
-                                    true -> case ((D =:= 0) andalso (W =:= 8)) of
-                                        true -> 19;
-                                        false -> case ((D =:= 48) andalso (W =:= 8)) of
-                                            true -> 27;
-                                            false -> case ((Pk =:= 8) andalso (D =:= 128) andalso (W =:= 8)) of
-                                                true -> 38;
-                                                false -> 1
+                        false -> case (Sub =:= 75) of
+                            true -> case ((D < 0) orelse (al_wrap((D + W)) > 56)) of
+                                true -> 2;
+                                false -> case ((D < 24) andalso (al_wrap((D + W)) > 16)) of
+                                    true -> 2;
+                                    false -> case ((D =:= 40) andalso (W =:= 8)) of
+                                        true -> 83;
+                                        false -> 1
+                                    end
+                                end
+                            end;
+                            false -> case (Sub =:= 83) of
+                                true -> 2;
+                                false -> case (Sub =:= 11) of
+                                    true -> case (D =:= 0) of
+                                        true -> 11;
+                                        false -> case (D =:= 208) of
+                                            true -> 19;
+                                            false -> case (D =:= 344) of
+                                                true -> al_map_get_or(al_at(St, 1), -1, 1);
+                                                false -> case (D =:= 352) of
+                                                    true -> al_map_get_or(al_at(St, 1), -2, 1);
+                                                    false -> case (D =:= 360) of
+                                                        true -> 27;
+                                                        false -> case (D =:= 70032) of
+                                                            true -> 43;
+                                                            false -> 1
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end;
-                                    false -> 2
+                                    false -> case al_truthy(xcl_tcb_hi_p(Sub)) of
+                                        true -> 1;
+                                        false -> case al_truthy(xcl_global_p(Sub)) of
+                                            true -> 1;
+                                            false -> case ((Sub =:= 35) andalso
+                                                (((Pk =:= 7) andalso (D >= 0) andalso (al_wrap((D + W)) =< 120)) orelse
+                                                    ((Pk =:= 8) andalso (D >= 0) andalso (al_wrap((D + W)) =< 136)))) of
+                                                true -> case ((D =:= 0) andalso (W =:= 8)) of
+                                                    true -> 19;
+                                                    false -> case ((D =:= 48) andalso (W =:= 8)) of
+                                                        true -> 27;
+                                                        false -> case ((Pk =:= 8) andalso (D =:= 128) andalso (W =:= 8)) of
+                                                            true -> 38;
+                                                            false -> 1
+                                                        end
+                                                    end
+                                                end;
+                                                false -> 2
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -628,10 +662,30 @@ xcl_store(St, Ea, W, V, Sp) ->
 xcl_store_ex(St, Ea, W, V, Sp, Pk) ->
     xcl_store_pol(St, Ea, W, V, Sp, al_vec([Pk, 0])).
 
+%% ChaCha20 HW leaf policy tag (`'cc-blk` = 40B ctx/outp@24, `'cc-xor` = 56B ctx/outp@40), or nil.
+% local
+xcl_cc_leaf_tag(Pol) ->
+    case ((not (Pol =:= nil orelse Pol =:= [])) andalso (al_len(Pol) > 3)) of
+        true -> al_at(Pol, 3);
+        false -> nil
+    end.
+
+%% Exact byte-range check for ChaCha20 HW leaf ctx loads (`67` = 40 B block ctx, `75` = 56 B xor ctx).
+% local
+% -spec xcl_cc_ctx_load_err(integer(), integer(), integer()) -> string() | nil.
+xcl_cc_ctx_load_err(Sub, D, W) ->
+    case ((Sub =:= 67) andalso ((D < 0) orelse (al_wrap((D + W)) > 40))) of
+        true -> "ChaCha20 block ctx load out of 40B bounds";
+        false -> case ((Sub =:= 75) andalso ((D < 0) orelse (al_wrap((D + W)) > 56))) of
+            true -> "ChaCha20 xor ctx load out of 56B bounds";
+            false -> nil
+        end
+    end.
+
 %% Policy-aware variant of `xcl-store`: enforces strict provenance separation on TCB (`11`), TCB_HI (`51+`),
-%% write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), and CALLER_FP (`59`), clears
-%% stale trap FP/SP (`-1`/`-2`) and invalidated save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]`
-%% pairing, and splits `st[84]` ONLY on `EXACT1 (14)`.
+%% write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), CALLER_FP (`59`),
+%% ChaCha20 ctx (`67`/`75`) and declared `outp` role (`83`), clears stale trap FP/SP (`-1`/`-2`) and invalidated
+%% save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]` pairing, and splits `st[84]` on `EXACT1 (14)`.
 % -spec xcl_store_pol(any(), any(), integer(), integer(), integer(), any()) -> any().
 xcl_store_pol(St, Ea, W, V, Sp, Pol) ->
     K = al_at(Ea, 0),
@@ -640,6 +694,7 @@ xcl_store_pol(St, Ea, W, V, Sp, Pol) ->
         true -> 0;
         false -> al_at(Pol, 0)
     end,
+    Cc = xcl_cc_leaf_tag(Pol),
     SubP = case ((not (Pol =:= nil orelse Pol =:= [])) andalso (al_len(Pol) > 2)) of
         true -> al_at(Pol, 2);
         false -> nil
@@ -668,9 +723,12 @@ xcl_store_pol(St, Ea, W, V, Sp, Pol) ->
 end]
         end;
         false -> case (K =:= 1) of
-            true -> al_cons(xcl_smear(St, Sp, V), case (V =:= 2) of
-    true -> "secret stored to the stack at an unbounded offset";
-    false -> nil
+            true -> al_cons(xcl_smear(St, Sp, V), case (not (Cc =:= nil orelse Cc =:= [])) of
+    true -> "unbounded stack store in ChaCha20 HW leaf";
+    false -> case (V =:= 2) of
+        true -> "secret stored to the stack at an unbounded offset";
+        false -> nil
+    end
 end);
             false -> case ((K =:= 2) andalso (not (al_at(Ea, 2) =:= 3))) of
                 true -> D = al_at(Ea, 1),
@@ -688,102 +746,123 @@ end);
                                 end
                         end
                 end,
-                case ((V =:= 2) orelse al_truthy(xcl_verdict_p(V))) of
-                    true -> al_cons(St, "secret or verdict stored into TCB/context memory");
-                    false -> case (V =:= 15) of
-                        true -> al_cons(St, "clobbered/undefined value stored into TCB/context memory");
-                        false -> case (Sub =:= 11) of
-                            true -> case (D =:= 0) of
-                                true -> al_cons(St, "TCB self-pointer [TCB+0] is read-only");
-                                false -> case (D =:= 208) of
-                                    true -> case ((V =:= 19) orelse (V =:= xcl_pv(0))) of
-                                        true -> [St];
-                                        false -> al_cons(St, "invalid non-CATCH_REC value stored to TCB catch-stack head [TCB+208]")
-                                    end;
-                                    false -> case ((D =:= 344) orelse (D =:= 352)) of
-                                        true -> Ck = case (D =:= 344) of
-                                            true -> -1;
-                                            false -> -2
-                                        end,
-                                        case ((W =:= 8) andalso ((Vk =:= 5) orelse ((Pk =:= 8) andalso (D =:= 344) andalso (V =:= 59)))) of
-                                            true -> [xcl_cput(St, Ck, V)];
-                                            false -> case al_truthy(PubSc) of
-                                                true -> [xcl_cput(St, Ck, 1)];
-                                                false -> al_cons(St, "invalid value stored to TCB trap FP/SP")
-                                            end
-                                        end;
-                                        false -> case ((Pk =:= 8) andalso (SubP =:= entry) andalso (D < 368) andalso (al_wrap((D + W)) > 360)) of
-                                            true -> xcl_shim_p8_tcb360_store(St, D, W, V);
-                                            false -> case (D =:= 360) of
-                                                true -> case al_truthy(xcl_global_p(V)) of
-                                                    true -> Ci = xcl_global_ci(V),
-                                                    [case ((Pk =:= 6) andalso (Ci >= 0)) of
+                case (Sub =:= 83) of
+                    true -> case (D < 0) of
+                        true -> al_cons(St, "negative offset store through ChaCha20 outp forbidden");
+                        false -> case al_truthy(xcl_stk_p(V)) of
+                            true -> al_cons(St, "stack pointer stored outside the frame");
+                            false -> case ((Vk =:= 3) orelse (V =:= 0)) of
+                                true -> al_cons(St, "context/global pointer stored into output buffer");
+                                false -> case (V =:= 15) of
+                                    true -> al_cons(St, "clobbered/undefined value stored into output buffer");
+                                    false -> case al_truthy(xcl_verdict_p(V)) of
+                                        true -> al_cons(St, "verdict value stored into output buffer");
+                                        false -> [St]
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> case ((Sub =:= 67) orelse (Sub =:= 75)) of
+                        true -> al_cons(St, "store into read-only ChaCha20 ctx forbidden");
+                        false -> case ((V =:= 2) orelse al_truthy(xcl_verdict_p(V))) of
+                            true -> al_cons(St, "secret or verdict stored into TCB/context memory");
+                            false -> case (V =:= 15) of
+                                true -> al_cons(St, "clobbered/undefined value stored into TCB/context memory");
+                                false -> case (Sub =:= 11) of
+                                    true -> case (D =:= 0) of
+                                        true -> al_cons(St, "TCB self-pointer [TCB+0] is read-only");
+                                        false -> case (D =:= 208) of
+                                            true -> case ((V =:= 19) orelse (V =:= xcl_pv(0))) of
+                                                true -> [St];
+                                                false -> al_cons(St, "invalid non-CATCH_REC value stored to TCB catch-stack head [TCB+208]")
+                                            end;
+                                            false -> case ((D =:= 344) orelse (D =:= 352)) of
+                                                true -> Ck = case (D =:= 344) of
+                                                    true -> -1;
+                                                    false -> -2
+                                                end,
+                                                case ((W =:= 8) andalso ((Vk =:= 5) orelse ((Pk =:= 8) andalso (D =:= 344) andalso (V =:= 59)))) of
+                                                    true -> [xcl_cput(St, Ck, V)];
+                                                    false -> case al_truthy(PubSc) of
+                                                        true -> [xcl_cput(St, Ck, 1)];
+                                                        false -> al_cons(St, "invalid value stored to TCB trap FP/SP")
+                                                    end
+                                                end;
+                                                false -> case ((Pk =:= 8) andalso (SubP =:= entry) andalso (D < 368) andalso (al_wrap((D + W)) > 360)) of
+                                                    true -> xcl_shim_p8_tcb360_store(St, D, W, V);
+                                                    false -> case (D =:= 360) of
+                                                        true -> case al_truthy(xcl_global_p(V)) of
+                                                            true -> Ci = xcl_global_ci(V),
+                                                            [case ((Pk =:= 6) andalso (Ci >= 0)) of
     true -> xcl_set(St, 86, Ci);
     false -> St
 end];
-                                                    false -> case al_truthy(PubSc) of
-                                                        true -> [St];
-                                                        false -> al_cons(St, "invalid value stored to TCB trap IP [TCB+360]")
-                                                    end
-                                                end;
-                                                false -> case (D =:= 70032) of
-                                                    true -> case ((V =:= 43) orelse al_truthy(PubSc)) of
-                                                        true -> [St];
-                                                        false -> al_cons(St, "invalid value stored to TCB saved gs_base")
-                                                    end;
-                                                    false -> case al_truthy(PubSc) of
-                                                        true -> [St];
-                                                        false -> al_cons(St, "pointer/SP value stored to scalar TCB slot")
+                                                            false -> case al_truthy(PubSc) of
+                                                                true -> [St];
+                                                                false -> al_cons(St, "invalid value stored to TCB trap IP [TCB+360]")
+                                                            end
+                                                        end;
+                                                        false -> case (D =:= 70032) of
+                                                            true -> case ((V =:= 43) orelse al_truthy(PubSc)) of
+                                                                true -> [St];
+                                                                false -> al_cons(St, "invalid value stored to TCB saved gs_base")
+                                                            end;
+                                                            false -> case al_truthy(PubSc) of
+                                                                true -> [St];
+                                                                false -> al_cons(St, "pointer/SP value stored to scalar TCB slot")
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
                                         end
-                                    end
-                                end
-                            end;
-                            false -> case al_truthy(xcl_tcb_hi_p(Sub)) of
-                                true -> case al_truthy(PubSc) of
-                                    true -> [St];
-                                    false -> al_cons(St, "non-scalar value stored to shifted TCB slot")
-                                end;
-                                false -> case (Sub =:= 59) of
-                                    true -> case ((Pk =:= 8) andalso (D =:= -8) andalso (W =:= 8) andalso (V =:= xcl_pv(0))) of
-                                        true -> [St];
-                                        false -> al_cons(St, "invalid store through caller frame pointer")
                                     end;
-                                    false -> case (Sub =:= 19) of
-                                        true -> case ((D =:= 0) andalso ((V =:= 19) orelse (V =:= xcl_pv(0)))) of
+                                    false -> case al_truthy(xcl_tcb_hi_p(Sub)) of
+                                        true -> case al_truthy(PubSc) of
                                             true -> [St];
-                                            false -> case ((D =:= 8) andalso ((Vk =:= 5) orelse ((Pk =:= 8) andalso (V =:= 59)))) of
-                                                true -> [St];
-                                                false -> case ((D =:= 16) andalso (Vk =:= 5)) of
-                                                    true -> [St];
-                                                    false -> case ((D =:= 24) andalso al_truthy(xcl_global_p(V))) of
-                                                        true -> [St];
-                                                        false -> al_cons(St, "invalid offset or value stored to CATCH_REC")
-                                                    end
-                                                end
-                                            end
+                                            false -> al_cons(St, "non-scalar value stored to shifted TCB slot")
                                         end;
-                                        false -> case ((Sub =:= 35) andalso (Pk =:= 8)) of
-                                            true -> xcl_shim_p8_buf_store(St, D, W, V, PubSc, SubP);
-                                            false -> case ((Sub =:= 35) andalso (Pk =:= 7)) of
-                                                true -> case (not ((D >= 0) andalso (al_wrap((D + W)) =< 120))) of
-                                                    true -> al_cons(St, "TC save buffer store outside valid range");
-                                                    false -> case ((D =:= 0) andalso ((V =:= 19) orelse al_truthy(PubSc))) of
+                                        false -> case (Sub =:= 59) of
+                                            true -> case ((Pk =:= 8) andalso (D =:= -8) andalso (W =:= 8) andalso (V =:= xcl_pv(0))) of
+                                                true -> [St];
+                                                false -> al_cons(St, "invalid store through caller frame pointer")
+                                            end;
+                                            false -> case (Sub =:= 19) of
+                                                true -> case ((D =:= 0) andalso ((V =:= 19) orelse (V =:= xcl_pv(0)))) of
+                                                    true -> [St];
+                                                    false -> case ((D =:= 8) andalso ((Vk =:= 5) orelse ((Pk =:= 8) andalso (V =:= 59)))) of
                                                         true -> [St];
-                                                        false -> case ((D =:= 48) andalso (al_truthy(xcl_global_p(V)) orelse al_truthy(PubSc))) of
+                                                        false -> case ((D =:= 16) andalso (Vk =:= 5)) of
                                                             true -> [St];
-                                                            false -> case al_truthy(PubSc) of
+                                                            false -> case ((D =:= 24) andalso al_truthy(xcl_global_p(V))) of
                                                                 true -> [St];
-                                                                false -> al_cons(St, "invalid value stored to TC save buffer")
+                                                                false -> al_cons(St, "invalid offset or value stored to CATCH_REC")
                                                             end
                                                         end
                                                     end
                                                 end;
-                                                false -> case al_truthy(xcl_global_p(Sub)) of
-                                                    true -> al_cons(St, "plain store to GLOBAL memory forbidden");
-                                                    false -> al_cons(St, "store through disallowed context subkind")
+                                                false -> case ((Sub =:= 35) andalso (Pk =:= 8)) of
+                                                    true -> xcl_shim_p8_buf_store(St, D, W, V, PubSc, SubP);
+                                                    false -> case ((Sub =:= 35) andalso (Pk =:= 7)) of
+                                                        true -> case (not ((D >= 0) andalso (al_wrap((D + W)) =< 120))) of
+                                                            true -> al_cons(St, "TC save buffer store outside valid range");
+                                                            false -> case ((D =:= 0) andalso ((V =:= 19) orelse al_truthy(PubSc))) of
+                                                                true -> [St];
+                                                                false -> case ((D =:= 48) andalso (al_truthy(xcl_global_p(V)) orelse al_truthy(PubSc))) of
+                                                                    true -> [St];
+                                                                    false -> case al_truthy(PubSc) of
+                                                                        true -> [St];
+                                                                        false -> al_cons(St, "invalid value stored to TC save buffer")
+                                                                    end
+                                                                end
+                                                            end
+                                                        end;
+                                                        false -> case al_truthy(xcl_global_p(Sub)) of
+                                                            true -> al_cons(St, "plain store to GLOBAL memory forbidden");
+                                                            false -> al_cons(St, "store through disallowed context subkind")
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -793,21 +872,24 @@ end];
                         end
                     end
                 end;
-                false -> case al_truthy(xcl_stk_p(V)) of
-                    true -> al_cons(St, "stack pointer stored outside the frame");
-                    false -> case (((V =:= 2) orelse (V =:= 15) orelse al_truthy(xcl_verdict_p(V))) andalso (K =:= 2)) of
-                        true -> al_cons(St, "secret/clobbered/verdict stored into the public context struct");
-                        false -> case (((V =:= 2) orelse (V =:= 15) orelse al_truthy(xcl_verdict_p(V))) andalso (K =:= 4)) of
-                            true -> al_cons(St, "secret/clobbered/verdict stored to pc-relative global memory");
-                            false -> case (((V =:= 2) orelse (V =:= 15) orelse al_truthy(xcl_verdict_p(V))) andalso (K =:= 6)) of
-                                true -> al_cons(St, "secret/clobbered/verdict stored through a pointer that may alias context or global memory");
-                                false -> case (((Vk =:= 3) orelse (V =:= 0)) andalso ((K =:= 2) orelse (K =:= 4) orelse (K =:= 6))) of
-                                    true -> al_cons(St, "context/global pointer stored into public-read memory");
-                                    false -> case (K =:= 5) of
-                                        true -> al_cons(St, "secret-indexed memory access");
-                                        false -> case (K =:= 7) of
-                                            true -> al_cons(St, "clobbered/undefined register used as memory address");
-                                            false -> [St]
+                false -> case (K =:= 5) of
+                    true -> al_cons(St, "secret-indexed memory access");
+                    false -> case (K =:= 7) of
+                        true -> al_cons(St, "clobbered/undefined register used as memory address");
+                        false -> case (not (Cc =:= nil orelse Cc =:= [])) of
+                            true -> al_cons(St, "ChaCha20 HW leaf store outside declared outp buffer");
+                            false -> case al_truthy(xcl_stk_p(V)) of
+                                true -> al_cons(St, "stack pointer stored outside the frame");
+                                false -> case (((V =:= 2) orelse (V =:= 15) orelse al_truthy(xcl_verdict_p(V))) andalso (K =:= 2)) of
+                                    true -> al_cons(St, "secret/clobbered/verdict stored into the public context struct");
+                                    false -> case (((V =:= 2) orelse (V =:= 15) orelse al_truthy(xcl_verdict_p(V))) andalso (K =:= 4)) of
+                                        true -> al_cons(St, "secret/clobbered/verdict stored to pc-relative global memory");
+                                        false -> case (((V =:= 2) orelse (V =:= 15) orelse al_truthy(xcl_verdict_p(V))) andalso (K =:= 6)) of
+                                            true -> al_cons(St, "secret/clobbered/verdict stored through a pointer that may alias context or global memory");
+                                            false -> case (((Vk =:= 3) orelse (V =:= 0)) andalso ((K =:= 2) orelse (K =:= 4) orelse (K =:= 6))) of
+                                                true -> al_cons(St, "context/global pointer stored into public-read memory");
+                                                false -> [St]
+                                            end
                                         end
                                     end
                                 end
@@ -946,22 +1028,32 @@ xcl_mload_ex(St, Ins, Pubm, Pol, Arch) ->
                             false -> case ((al_at(Ea, 0) =:= 2) andalso (al_at(Ea, 2) =:= 59) andalso (not (al_at(Mem, 4) =:= 0))) of
                                 true -> al_cons(2, "load through caller frame pointer forbidden");
                                 false -> case ((al_at(Ea, 0) =:= 2) andalso
-                                    (al_at(Ea, 2) =:= 35) andalso
-                                    (not al_null(xcl_shim_p8_buf_load_err(St, Pol, al_at(Ea, 1), al_at(Mem, 3))))) of
-                                    true -> al_cons(2, xcl_shim_p8_buf_load_err(St, Pol, al_at(Ea, 1), al_at(Mem, 3)));
-                                    false -> case ((not al_truthy(Pubm)) andalso
-                                        (al_at(Ea, 0) =:= 0) andalso
-                                        (al_wrap((al_at(Ea, 2) + al_at(Mem, 3))) > 0)) of
-                                        true -> case ((not (Pol =:= nil orelse Pol =:= [])) andalso
-                                            (al_at(Ea, 1) =:= al_at(Ea, 2)) andalso
-                                            al_truthy(xcl_shim_stack_arg_ok_p(Arch, Pol, al_at(Ea, 1), al_wrap((al_at(Ea, 2) + al_at(Mem, 3)))))) of
-                                            true -> [1];
-                                            false -> al_cons(2, "stack load above the entry stack pointer")
-                                        end;
-                                        false -> [case al_truthy(Pubm) of
+                                    (not (al_at(Mem, 4) =:= 0)) andalso
+                                    (not al_null(xcl_cc_ctx_load_err(al_at(Ea, 2), al_at(Ea, 1), al_at(Mem, 3))))) of
+                                    true -> al_cons(2, xcl_cc_ctx_load_err(al_at(Ea, 2), al_at(Ea, 1), al_at(Mem, 3)));
+                                    false -> case ((not al_null(xcl_cc_leaf_tag(Pol))) andalso
+                                        (al_at(Ea, 0) =:= 6) andalso
+                                        (not (al_at(Mem, 4) =:= 0))) of
+                                        true -> al_cons(2, "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)");
+                                        false -> case ((al_at(Ea, 0) =:= 2) andalso
+                                            (al_at(Ea, 2) =:= 35) andalso
+                                            (not al_null(xcl_shim_p8_buf_load_err(St, Pol, al_at(Ea, 1), al_at(Mem, 3))))) of
+                                            true -> al_cons(2, xcl_shim_p8_buf_load_err(St, Pol, al_at(Ea, 1), al_at(Mem, 3)));
+                                            false -> case ((not al_truthy(Pubm)) andalso
+                                                (al_at(Ea, 0) =:= 0) andalso
+                                                (al_wrap((al_at(Ea, 2) + al_at(Mem, 3))) > 0)) of
+                                                true -> case ((not (Pol =:= nil orelse Pol =:= [])) andalso
+                                                    (al_at(Ea, 1) =:= al_at(Ea, 2)) andalso
+                                                    al_truthy(xcl_shim_stack_arg_ok_p(Arch, Pol, al_at(Ea, 1), al_wrap((al_at(Ea, 2) + al_at(Mem, 3)))))) of
+                                                    true -> [1];
+                                                    false -> al_cons(2, "stack load above the entry stack pointer")
+                                                end;
+                                                false -> [case al_truthy(Pubm) of
     true -> 1;
     false -> xcl_load_ex(St, Ea, al_at(Mem, 3), Pubm, Pk)
 end]
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1036,11 +1128,14 @@ xcl_addi_v_ex(V, Imm, Pk) ->
                                             true -> 27;
                                             false -> V
                                         end;
-                                        false -> case ((xcl_k(V) =:= 3) orelse (V =:= 0)) of
-                                            true -> 0;
-                                            false -> case ((Imm >= 0) andalso (xcl_ub(V) >= 0)) of
-                                                true -> xcl_pv(al_wrap((xcl_ub(V) + Imm)));
-                                                false -> 1
+                                        false -> case ((V =:= 83) andalso (Imm >= 0)) of
+                                            true -> 83;
+                                            false -> case ((xcl_k(V) =:= 3) orelse (V =:= 0)) of
+                                                true -> 0;
+                                                false -> case ((Imm >= 0) andalso (xcl_ub(V) >= 0)) of
+                                                    true -> xcl_pv(al_wrap((xcl_ub(V) + Imm)));
+                                                    false -> 1
+                                                end
                                             end
                                         end
                                     end
@@ -1193,21 +1288,22 @@ xcl_step_stack(St, Ins, Op, Av) ->
                     al_truthy(xcl_verdict_p(Cv))) of
                     true -> [St | ["secret or clobbered memory access in stos"]];
                     false ->
-                        R = xcl_store(
+                        R = xcl_store_pol(
                             St,
                             case al_truthy(xcl_stk_p(Dv)) of
                                 true -> al_vec([1, 0, 0]);
                                 false -> case (Dv =:= 0) of
                                     true -> al_vec([6, 0, 0]);
-                                    false -> case (Dv =:= 3) of
-                                        true -> al_vec([2, 0, 0]);
+                                    false -> case (xcl_k(Dv) =:= 3) of
+                                        true -> al_vec([2, 0, Dv]);
                                         false -> al_vec([3, 0, 0])
                                     end
                                 end
                             end,
                             1,
                             xcl_rv(St, 0),
-                            xcl_rv(St, Spk)
+                            xcl_rv(St, Spk),
+                            Pol
                         ),
                         al_cons(xcl_set(xcl_set(xcl_set(al_car(R), 7, xcl_norm(Dv)), 1, xcl_pv(0)), 81, -1), case al_null(al_cdr(R)) of
     true -> nil;
@@ -1327,9 +1423,15 @@ xcl_step_a64_ldpstp(St, Ins, Av, Pubm, Pk, Arch, E0) ->
                         true -> "load from write-only CATCH_REC";
                         false -> case ((Ek =:= 2) andalso (al_at(Ea, 2) =:= 59)) of
                             true -> "load through caller frame pointer forbidden";
-                            false -> case ((Ek =:= 2) andalso (al_at(Ea, 2) =:= 35)) of
-                                true -> xcl_shim_p8_buf_load_err(St, Pol_1, al_at(Ea, 1), 16);
-                                false -> nil
+                            false -> case ((Ek =:= 2) andalso (not al_null(xcl_cc_ctx_load_err(al_at(Ea, 2), al_at(Ea, 1), 16)))) of
+                                true -> xcl_cc_ctx_load_err(al_at(Ea, 2), al_at(Ea, 1), 16);
+                                false -> case ((not al_null(xcl_cc_leaf_tag(Pol_1))) andalso (Ek =:= 6)) of
+                                    true -> "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)";
+                                    false -> case ((Ek =:= 2) andalso (al_at(Ea, 2) =:= 35)) of
+                                        true -> xcl_shim_p8_buf_load_err(St, Pol_1, al_at(Ea, 1), 16);
+                                        false -> nil
+                                    end
+                                end
                             end
                         end
                     end,
@@ -1523,7 +1625,8 @@ xcl_step(St, Ins, Av) ->
                         true -> xcl_finish(
                             St,
                             Ins,
-                            case (((Pk =:= 6) orelse (Pk =:= 8)) andalso (al_at(Ins, 9) =:= 1)) of
+                            case (((Pk =:= 6) orelse (Pk =:= 8) orelse (not al_null(xcl_cc_leaf_tag(Pol)))) andalso
+                                (al_at(Ins, 9) =:= 1)) of
                                 true -> 14;
                                 false -> xcl_pv(al_at(Ins, 9))
                             end,
@@ -1906,16 +2009,19 @@ xcl_zref(St, Ins, Taken) ->
 %% Register name of key k for diagnostics.
 % -spec xcl_kname(any(), integer()) -> string().
 xcl_kname(Cx, K) ->
-    case (maps:get("arch", Cx, nil) =:= "aarch64") of
-        true -> case (K >= 32) of
-            true -> ("v" ++ al_str(al_wrap((K - 32))));
-            false -> ("x" ++ al_str(K))
-        end;
-        false -> case (K < 16) of
-            true -> ("r" ++ al_str(K));
-            false -> case (K < 48) of
-                true -> ("xmm" ++ al_str(al_wrap((K - 16))));
-                false -> ("ymm" ++ al_str(al_wrap((K - 48))) ++ ".hi")
+    case (K =:= 80) of
+        true -> "flags";
+        false -> case (maps:get("arch", Cx, nil) =:= "aarch64") of
+            true -> case (K >= 32) of
+                true -> ("v" ++ al_str(al_wrap((K - 32))));
+                false -> ("x" ++ al_str(K))
+            end;
+            false -> case (K < 16) of
+                true -> ("r" ++ al_str(K));
+                false -> case (K < 48) of
+                    true -> ("xmm" ++ al_str(al_wrap((K - 16))));
+                    false -> ("ymm" ++ al_str(al_wrap((K - 48))) ++ ".hi")
+                end
             end
         end
     end.
@@ -2067,6 +2173,7 @@ xcl_mark_exit(Cx, Bit) ->
 xcl_ret(Cx, I, St) ->
     Pol = maps:get("pol", Cx, nil),
     Pk = al_at(Pol, 0),
+    Cc = xcl_cc_leaf_tag(Pol),
     Rv = xcl_rv(St, 0),
     OpenOk = case ((Pk =:= 5) orelse (Pk =:= 6)) of
         true ->
@@ -2082,21 +2189,24 @@ xcl_ret(Cx, I, St) ->
         false -> nil
     end,
     Cx0 = xcl_ret_base(xcl_mark_exit(Cx, 1), I, St),
-    Cx1 = case ((Pk >= 4) andalso (Pk =< 6) andalso (Rv =:= 15)) of
+    Cx1 = case ((((Pk >= 4) andalso (Pk =< 6)) orelse (not (Cc =:= nil orelse Cc =:= []))) andalso (Rv =:= 15)) of
         true -> xcl_err(Cx0, I, "call-clobbered/undefined value returned in rax/x0");
-        false -> case ((Pk >= 4) andalso (Rv =:= 2)) of
+        false -> case (((Pk >= 4) orelse (not (Cc =:= nil orelse Cc =:= []))) andalso (Rv =:= 2)) of
             true -> xcl_err(Cx0, I, "secret value returned in rax/x0");
             false -> case ((Pk >= 4) andalso
                 al_truthy(xcl_verdict_p(Rv)) andalso
                 (not (al_truthy(OpenOk) andalso (Rv =:= 22)))) of
                 true -> xcl_err(Cx0, I, "secret verdict returned in rax/x0 outside open-shim policy");
-                false -> Cx0
+                false -> case ((not (Cc =:= nil orelse Cc =:= [])) andalso (not (Rv =:= 14))) of
+                    true -> xcl_err(Cx0, I, "ChaCha20 HW leaf must return exact public constant 1 in rax/x0");
+                    false -> Cx0
+                end
             end
         end
     end,
     case (Pk =:= 4) of
         true -> xcl_err(Cx1, I, "entry shim must dispatch to slow/fast paths, not ret");
-        false -> case ((Pk =:= 5) andalso (not al_truthy(xcl_shim_aead12_p(Pol)))) of
+        false -> case ((Pk =:= 5) andalso (xcl_shim_nargs(Pol) =< 6)) of
             true -> xcl_err(Cx1, I, "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret");
             false -> case ((Pk =:= 5) andalso (not (xcl_rv(St, 87) =:= 1))) of
                 true -> xcl_err(Cx1, I, "fast AEAD shim returned without calling paired rt_zc_* kernel");
@@ -2484,6 +2594,20 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_aes_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
                 ["rt_aead_aes128_cbcmac_hw", 1, 0, [1, 2, 3, 4, 9]],
                 ["rt_aead_aes128_ctr_hw", 1, 0, [1, 2, 3, 4, 9, 13, 14]],
+                [
+                    "rt_aead_chacha20_block_hw",
+                    1,
+                    0,
+                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 80],
+                    'cc-blk'
+                ],
+                [
+                    "rt_aead_chacha20_xor_hw",
+                    1,
+                    0,
+                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 80],
+                    'cc-xor'
+                ],
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
                 ["rt_aead_chacha20_avx2", 1, 1, 'strict-cc'],
@@ -2503,6 +2627,8 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_aes_ecb_hw", 1, 0],
                 ["rt_aead_aes128_cbcmac_hw", 1, 0],
                 ["rt_aead_aes128_ctr_hw", 1, 0],
+                ["rt_aead_chacha20_block_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], 'cc-blk'],
+                ["rt_aead_chacha20_xor_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], 'cc-xor'],
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
                 ["rt_aead_chacha20_avx2", 1, 1],
@@ -2544,7 +2670,10 @@ xcl_policy_find(Tbl, Name) ->
             true -> Row = cdar(Tbl),
             case al_null(al_cdr(al_cdr(Row))) of
                 true -> al_vec([al_car(Row), al_nth(1, Row)]);
-                false -> al_vec([al_car(Row), al_nth(1, Row), al_nth(2, Row)])
+                false -> case al_null(al_cdr(al_cdr(al_cdr(Row)))) of
+                    true -> al_vec([al_car(Row), al_nth(1, Row), al_nth(2, Row)]);
+                    false -> al_vec([al_car(Row), al_nth(1, Row), al_nth(2, Row), al_nth(3, Row)])
+                end
             end;
             false -> xcl_policy_find(al_cdr(Tbl), Name)
         end
@@ -2564,6 +2693,8 @@ xcl_known_leaves(Arch) ->
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
+                    "rt_aead_chacha20_block_hw",
+                    "rt_aead_chacha20_xor_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
                     "rt_aead_chacha20_avx2",
@@ -2584,6 +2715,8 @@ xcl_known_leaves(Arch) ->
                         "rt_aead_aes_ecb_hw",
                         "rt_aead_aes128_cbcmac_hw",
                         "rt_aead_aes128_ctr_hw",
+                        "rt_aead_chacha20_block_hw",
+                        "rt_aead_chacha20_xor_hw",
                         "rt_aead_aes128_gcm_hw",
                         "rt_aead_aes256_gcm_hw",
                         "rt_aead_chacha20_avx2",
@@ -2740,7 +2873,15 @@ xcl_audit_ex(Code, P, Size, Addr, Arch, Sym, Pol, Asym, Relas, SymShndx) ->
     InitRegs = xav_append_fast(
         CsInit,
         case (Pk =:= 1) of
-            true -> [al_cons(Ctxk, 3)];
+            true -> [
+                al_cons(Ctxk, case (Sym =:= "rt_aead_chacha20_block_hw") of
+                    true -> 67;
+                    false -> case (Sym =:= "rt_aead_chacha20_xor_hw") of
+                        true -> 75;
+                        false -> 3
+                    end
+                end)
+            ];
             false -> case (Pk =:= 7) of
                 true -> [al_cons(28, 11), al_cons(9, 35)];
                 false -> case ((Pk =:= 8) andalso (al_at(Pol, 2) =:= entry)) of
@@ -2844,7 +2985,7 @@ xcl_audit_ex(Code, P, Size, Addr, Arch, Sym, Pol, Asym, Relas, SymShndx) ->
                 true -> nil;
                 false -> (Sym ++ ": entry shim has no reachable slow/fast dispatch exit")
             end;
-            false -> case ((Pk =:= 5) andalso (not al_truthy(xcl_shim_aead12_p(Pol)))) of
+            false -> case ((Pk =:= 5) andalso (xcl_shim_nargs(Pol) =< 6)) of
                 true -> case (not ((Exm band 2) =:= 0)) of
                     true -> nil;
                     false -> (Sym ++ ": fast hash shim has no reachable tail-jump exit to paired rt_zc_* kernel")

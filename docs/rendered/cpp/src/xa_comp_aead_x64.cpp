@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 258 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -360,17 +360,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_aead_zwipe_frame(auto acc, auto off, auto n);
 [[nodiscard]] AlVal xa_aead_cc8_ld(auto acc);
 [[nodiscard]] AlVal xa_aead_cc8_fin(auto acc, auto ks);
-[[nodiscard]] AlVal xa_aead_cc8_aad(auto acc, auto p);
 [[nodiscard]] AlVal xa_aead_cc8_io(auto acc);
 
 /// Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
-// local
 [[nodiscard]] AlVal xa_aead_emit_bytes(auto acc, auto bs) {
   return xa_asm(acc, ascii(xa_md_bytes_loop(bs, nullptr)));
 }
 
 /// Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
-// local
 [[nodiscard]] AlVal xa_aead_store_u32s(auto acc, auto tmp, auto off, auto ws) {
   if (al_is_null(ws)) {
     return acc;
@@ -391,7 +388,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `66 [REX] 0F opc2 ModRM` (e.g., pand=0xDB, por=0xEB).
-// local
 [[nodiscard]] AlVal xa_aead_sse2(auto acc, auto opc2, auto dst, auto src) {
   const auto rex = xa_md_rex(dst, src);
   const auto m = xa_md_modrm(dst, src);
@@ -402,7 +398,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `66 [REX] 0F 38 opc3 ModRM` (aesenc=0xDC, aesenclast=0xDD).
-// local
 [[nodiscard]] AlVal xa_aead_sse38(auto acc, auto opc3, auto dst, auto src) {
   const auto rex = xa_md_rex(dst, src);
   const auto m = xa_md_modrm(dst, src);
@@ -413,7 +408,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `66 [REX] 0F 3A opc3 ModRM imm8` (aeskeygenassist=0xDF, pclmulqdq=0x44).
-// local
 [[nodiscard]] AlVal xa_aead_sse3a_imm(auto acc, auto opc3, auto dst, auto src, auto imm) {
   const auto rex = xa_md_rex(dst, src);
   const auto m = xa_md_modrm(dst, src);
@@ -449,67 +443,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `aesenc dst, src`.
-// local
 [[nodiscard]] AlVal xa_aead_aesenc(auto acc, auto dst, auto src) {
   return xa_aead_sse38(acc, int64_t{220}, dst, src);
 }
 
 /// Emit `aesenclast dst, src`.
-// local
 [[nodiscard]] AlVal xa_aead_aesenclast(auto acc, auto dst, auto src) {
   return xa_aead_sse38(acc, int64_t{221}, dst, src);
 }
 
 /// Emit `aeskeygenassist dst, src, imm8`.
-// local
 [[nodiscard]] AlVal xa_aead_aeskeygen(auto acc, auto dst, auto src, auto imm) {
   return xa_aead_sse3a_imm(acc, int64_t{223}, dst, src, imm);
 }
 
 /// Emit `pclmulqdq dst, src, imm8`.
-// local
 [[nodiscard]] AlVal xa_aead_pclmul(auto acc, auto dst, auto src, auto imm) {
   return xa_aead_sse3a_imm(acc, int64_t{68}, dst, src, imm);
 }
 
 /// Emit `pslldq dst, imm8` (byte shift left).
-// local
 [[nodiscard]] AlVal xa_aead_pslldq(auto acc, auto dst, auto imm) {
   return xa_aead_sse_shift(acc, int64_t{115}, int64_t{7}, dst, imm);
 }
 
-/// Emit `psrldq dst, imm8` (byte shift right).
-// local
-[[nodiscard]] AlVal xa_aead_psrldq(auto acc, auto dst, auto imm) {
-  return xa_aead_sse_shift(acc, int64_t{115}, int64_t{3}, dst, imm);
-}
-
-/// Emit `psllq dst, imm8` (64-bit lane shift left).
-// local
-[[nodiscard]] AlVal xa_aead_psllq(auto acc, auto dst, auto imm) {
-  return xa_aead_sse_shift(acc, int64_t{115}, int64_t{6}, dst, imm);
-}
-
-/// Emit `psrlq dst, imm8` (64-bit lane shift right).
-// local
-[[nodiscard]] AlVal xa_aead_psrlq(auto acc, auto dst, auto imm) {
-  return xa_aead_sse_shift(acc, int64_t{115}, int64_t{2}, dst, imm);
-}
-
-/// Emit `psrad dst, imm8` (32-bit lane arithmetic shift right).
-// local
-[[nodiscard]] AlVal xa_aead_psrad(auto acc, auto dst, auto imm) {
-  return xa_aead_sse_shift(acc, int64_t{114}, int64_t{4}, dst, imm);
-}
-
 /// Emit `pand dst, src`.
-// local
 [[nodiscard]] AlVal xa_aead_pand(auto acc, auto dst, auto src) {
   return xa_aead_sse2(acc, int64_t{219}, dst, src);
 }
 
 /// Emit `por dst, src`.
-// local
 [[nodiscard]] AlVal xa_aead_por(auto acc, auto dst, auto src) {
   return xa_aead_sse2(acc, int64_t{235}, dst, src);
 }
@@ -520,34 +483,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_aead_vex256(acc, int64_t{1}, int64_t{0}, int64_t{112}, dst, src, imm);
 }
 
-/// Emit `vpslld dst, src, imm8` (256-bit AVX2).
-// local
-[[nodiscard]] AlVal xa_aead_vpslld(auto acc, auto dst, auto src, auto imm) {
-  return xa_aead_vex256(acc, int64_t{1}, dst, int64_t{114}, int64_t{6}, src, imm);
-}
-
-/// Emit `vpsrld dst, src, imm8` (256-bit AVX2).
-// local
-[[nodiscard]] AlVal xa_aead_vpsrld(auto acc, auto dst, auto src, auto imm) {
-  return xa_aead_vex256(acc, int64_t{1}, dst, int64_t{114}, int64_t{2}, src, imm);
-}
-
 /// Emit `vpor dst, src1, src2` (256-bit AVX2).
 // local
 [[nodiscard]] AlVal xa_aead_vpor(auto acc, auto dst, auto src1, auto src2) {
   return xa_aead_vex256(acc, int64_t{1}, src1, int64_t{235}, dst, src2, int64_t{-1});
-}
-
-/// Emit `vinserti128 dst, src1, xmm_src2, imm8`.
-// local
-[[nodiscard]] AlVal xa_aead_vinserti128(auto acc, auto dst, auto src1, auto src2, auto imm) {
-  return xa_aead_vex256(acc, int64_t{3}, src1, int64_t{56}, dst, src2, imm);
-}
-
-/// Emit `vextracti128 xmm_dst, ymm_src, imm8`.
-// local
-[[nodiscard]] AlVal xa_aead_vextracti128(auto acc, auto dst, auto src, auto imm) {
-  return xa_aead_vex256(acc, int64_t{3}, int64_t{0}, int64_t{57}, src, dst, imm);
 }
 
 /// Little-endian bytes of the displacement `v` as disp8 (`n` = 1) or disp32 (`n` = 4).
@@ -612,26 +551,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_aead_gm(acc, sexp(int64_t{3}), r, base, disp, nullptr);
 }
 
-/// Emit `adc r64, [base + disp]`.
-// local
-[[nodiscard]] AlVal xa_aead_adcq_m(auto acc, auto r, auto base, auto disp) {
-  return xa_aead_gm(acc, sexp(int64_t{19}), r, base, disp, nullptr);
-}
-
 /// Emit `xor r64, [base + disp]`.
 // local
 [[nodiscard]] AlVal xa_aead_xorq_m(auto acc, auto r, auto base, auto disp) {
   return xa_aead_gm(acc, sexp(int64_t{51}), r, base, disp, nullptr);
 }
 
-/// Emit `imul r64, [base + disp]` (low 64 bits of the product).
-// local
-[[nodiscard]] AlVal xa_aead_imulq_m(auto acc, auto r, auto base, auto disp) {
-  return xa_aead_gm(acc, sexp(int64_t{15}, int64_t{175}), r, base, disp, nullptr);
-}
-
 /// Emit `adc r64, imm8` (sign-extended imm8).
-// local
 [[nodiscard]] AlVal xa_aead_adc_ri8(auto acc, auto r, auto imm) {
   return xa_aead_emit_bytes(
     acc,
@@ -754,7 +680,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `vbroadcasti128 ymm, [base + disp]`.
-// local
 [[nodiscard]] AlVal xa_aead_ybcast_m(auto acc, auto y, auto base, auto disp) {
   return xa_aead_vxm(
     acc,
@@ -918,7 +843,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `vzeroall` (clears every ymm register, including key and keystream material).
-// local
 [[nodiscard]] AlVal xa_aead_vzeroall(auto acc) {
   return xa_aead_emit_bytes(acc, sexp(int64_t{197}, int64_t{252}, int64_t{119}));
 }
@@ -1035,6 +959,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xor_rr(int64_t{1}, int64_t{1}),
     cpuid(),
     mov_rr(int64_t{9}, int64_t{1}),
+    test_ri(int64_t{9}, int64_t{512}),
+    jcc("e", ".Laead_probe_chk_aes"),
+    or_ri(int64_t{8}, int64_t{32}),
+    label(".Laead_probe_chk_aes"),
     mov_rr(int64_t{10}, int64_t{9}),
     and_ri(int64_t{10}, int64_t{33554946}),
     cmp_ri(int64_t{10}, int64_t{33554946}),
@@ -1389,7 +1317,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     movdqa_xx(int64_t{15}, int64_t{14})
   );
   const auto a5 = xa_aead_pslldq(a4, int64_t{15}, int64_t{8});
-  const auto a6 = xa_aead_psrldq(a5, int64_t{14}, int64_t{8});
+  const auto a6 = xa_aead_sse_shift(a5, int64_t{115}, int64_t{3}, int64_t{14}, int64_t{8});
   return xa_aead_ghash_reduce(xa_asm(a6, pxor_xx(int64_t{12}, int64_t{15}), pxor_xx(int64_t{13}, int64_t{14})));
 }
 
@@ -1415,10 +1343,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_aead_ghash_init_h(auto acc) {
   const auto a0 = xa_asm(acc, pshufd_xxi(int64_t{12}, int64_t{8}, int64_t{255}));
-  const auto a1 = xa_aead_psrad(a0, int64_t{12}, int64_t{31});
+  const auto a1 = xa_aead_sse_shift(a0, int64_t{114}, int64_t{4}, int64_t{12}, int64_t{31});
   const auto a2 = xa_asm(a1, movdqa_xx(int64_t{13}, int64_t{8}), movdqa_xx(int64_t{14}, int64_t{8}));
-  const auto a3 = xa_aead_psllq(a2, int64_t{13}, int64_t{1});
-  const auto a4 = xa_aead_psrlq(a3, int64_t{14}, int64_t{63});
+  const auto a3 = xa_aead_sse_shift(a2, int64_t{115}, int64_t{6}, int64_t{13}, int64_t{1});
+  const auto a4 = xa_aead_sse_shift(a3, int64_t{115}, int64_t{2}, int64_t{14}, int64_t{63});
   const auto a5 = xa_aead_pslldq(a4, int64_t{14}, int64_t{8});
   const auto a6 = xa_aead_por(a5, int64_t{13}, int64_t{14});
   const auto a7 = xa_aead_load_xmm128(
@@ -1753,7 +1681,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Fold the two 128-bit lanes of ymm `r` into xmm `r` (VEX.128, temporary xmm15).
 // local
 [[nodiscard]] AlVal xa_aead_yfold_lanes(auto acc, auto r) {
-  return xa_aead_xvpxor(xa_aead_vextracti128(acc, int64_t{15}, r, int64_t{1}), r, r, int64_t{15});
+  return xa_aead_xvpxor(
+    xa_aead_vex256(acc, int64_t{3}, int64_t{0}, int64_t{57}, r, int64_t{15}, int64_t{1}),
+    r,
+    r,
+    int64_t{15}
+  );
 }
 
 /// Emit the aggregated 8-block GHASH of the big-endian block pairs in ymm `c0`..`c3` (memory order) into xmm10:
@@ -2272,7 +2205,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_aead_vaes_ctr(auto acc, auto nr, auto p) {
   const auto a0 = xa_asm(
-    xa_aead_vinserti128(
+    xa_aead_vex256(
       xa_asm(
         acc,
         mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
@@ -2283,7 +2216,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
         jcc("b", al_cat(p, "_bulk4")),
         vzeroupper()
       ),
+      int64_t{3},
       int64_t{11},
+      int64_t{56},
       int64_t{11},
       int64_t{11},
       int64_t{1}
@@ -2470,7 +2405,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   if (al_truthy(red)) {
     return xa_aead_xvpxor(
-      xa_aead_vextracti128(
+      xa_aead_vex256(
         xa_aead_vx(
           xa_aead_ev(
             xa_aead_zreduce(
@@ -2508,8 +2443,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
           int64_t{12},
           int64_t{-1}
         ),
-        int64_t{12},
+        int64_t{3},
+        int64_t{0},
+        int64_t{57},
         int64_t{9},
+        int64_t{12},
         int64_t{1}
       ),
       int64_t{10},
@@ -2700,27 +2638,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     ds,
     int64_t{0}
-  );
-}
-
-/// Load the 4 ciphertext quads at `[rsi]` into zmm4..zmm7.
-// local
-[[nodiscard]] AlVal xa_aead_zld4(auto acc) {
-  return xa_aead_zld(
-    xa_aead_zld(
-      xa_aead_zld(
-        xa_aead_zld(acc, int64_t{4}, int64_t{6}, int64_t{0}),
-        int64_t{5},
-        int64_t{6},
-        int64_t{64}
-      ),
-      int64_t{6},
-      int64_t{6},
-      int64_t{128}
-    ),
-    int64_t{7},
-    int64_t{6},
-    int64_t{192}
   );
 }
 
@@ -3081,14 +2998,44 @@ template <typename C> inline auto al_reverse(const C& xs) {
     jcc("b", al_cat(p, "_zo1"))
   );
   const auto a6 = xa_aead_zstep(
-    xa_aead_zld4(a5),
+    xa_aead_zld(
+      xa_aead_zld(
+        xa_aead_zld(
+          xa_aead_zld(a5, int64_t{4}, int64_t{6}, int64_t{0}),
+          int64_t{5},
+          int64_t{6},
+          int64_t{64}
+        ),
+        int64_t{6},
+        int64_t{6},
+        int64_t{128}
+      ),
+      int64_t{7},
+      int64_t{6},
+      int64_t{192}
+    ),
     nr,
     xa_aead_zghash_part(nullptr, nr, int64_t{1216}, int64_t{704}, true, true, nullptr),
     sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
   );
   const auto a7 = xa_asm(
     xa_aead_zstep(
-      xa_aead_zld4(a6),
+      xa_aead_zld(
+        xa_aead_zld(
+          xa_aead_zld(
+            xa_aead_zld(a6, int64_t{4}, int64_t{6}, int64_t{0}),
+            int64_t{5},
+            int64_t{6},
+            int64_t{64}
+          ),
+          int64_t{6},
+          int64_t{6},
+          int64_t{128}
+        ),
+        int64_t{7},
+        int64_t{6},
+        int64_t{192}
+      ),
       nr,
       xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true),
       sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
@@ -3099,7 +3046,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
     jcc("b", al_cat(p, "_zx"))
   );
   const auto a8 = xa_aead_zstep(
-    xa_aead_zld4(a7),
+    xa_aead_zld(
+      xa_aead_zld(
+        xa_aead_zld(
+          xa_aead_zld(a7, int64_t{4}, int64_t{6}, int64_t{0}),
+          int64_t{5},
+          int64_t{6},
+          int64_t{64}
+        ),
+        int64_t{6},
+        int64_t{6},
+        int64_t{128}
+      ),
+      int64_t{7},
+      int64_t{6},
+      int64_t{192}
+    ),
     nr,
     xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, true, true, true),
     sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
@@ -3505,9 +3467,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
-/// before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-/// zmm loop wiped zmm16..zmm31).
+/// Zero the 1472-byte GCM frame and xmm0..xmm15 (used on SSE/AVX2 paths).
 // local
 [[nodiscard]] AlVal xa_aead_gcm_wipe(auto acc) {
   return xa_aead_zero_xmms(
@@ -3527,18 +3487,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
     jcc("e", al_cat(p, "_wsse"))
   );
   return xa_asm(
-    xa_aead_gcm_wipe(
-      xa_asm(
-        xa_aead_vzeroall(
-          xa_aead_zwipe_frame(
-            xa_aead_zxor(a0, int64_t{0}, int64_t{0}, int64_t{0}),
-            int64_t{0},
-            int64_t{23}
-          )
+    xa_aead_zero_xmms(
+      xa_aead_wipe16(
+        xa_asm(
+          xa_asm(
+            xa_aead_vzeroall(
+              xa_aead_zwipe_frame(
+                xa_aead_zxor(a0, int64_t{0}, int64_t{0}, int64_t{0}),
+                int64_t{0},
+                int64_t{23}
+              )
+            ),
+            jmp(al_cat(p, "_wdone")),
+            label(al_cat(p, "_wsse"))
+          ),
+          pxor_xx(int64_t{1}, int64_t{1})
         ),
-        jmp(al_cat(p, "_wdone")),
-        label(al_cat(p, "_wsse"))
-      )
+        int64_t{0},
+        int64_t{92}
+      ),
+      int64_t{0}
     ),
     label(al_cat(p, "_wdone"))
   );
@@ -3651,11 +3619,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_aead_poly_head(auto acc, auto base, auto disp, auto bmi2) {
   const auto a0 = xa_aead_adc_ri8(
-    xa_aead_adcq_m(
+    xa_aead_gm(
       xa_aead_addq_m(acc, int64_t{14}, base, disp),
+      sexp(int64_t{19}),
       int64_t{3},
       base,
-      (disp + int64_t{8})
+      (disp + int64_t{8}),
+      nullptr
     ),
     int64_t{5},
     int64_t{1}
@@ -3720,11 +3690,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_aead_poly_blk(auto acc, auto base, auto disp, auto bmi2) {
   const auto a0 = xa_aead_adc_ri8(
     xa_asm(
-      xa_aead_imulq_m(
+      xa_aead_gm(
         xa_asm(xa_aead_poly_head(acc, base, disp, bmi2), mov_rr(int64_t{3}, int64_t{5})),
+        sexp(int64_t{15}, int64_t{175}),
         int64_t{3},
         int64_t{4},
-        int64_t{928}
+        int64_t{928},
+        nullptr
       ),
       add_rr(int64_t{9}, int64_t{3}),
       mov_rr(int64_t{3}, int64_t{8})
@@ -3808,7 +3780,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return xa_aead_vprold(acc, b, b, n);
   } else {
     return xa_aead_vpor(
-      xa_aead_vpslld(xa_aead_vpsrld(acc, tmp, b, (int64_t{32} - n)), b, b, n),
+      xa_aead_vex256(
+        xa_aead_vex256(acc, int64_t{1}, tmp, int64_t{114}, int64_t{2}, b, (int64_t{32} - n)),
+        int64_t{1},
+        b,
+        int64_t{114},
+        int64_t{6},
+        b,
+        n
+      ),
       b,
       b,
       tmp
@@ -4383,18 +4363,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{1797285236}
     )
   );
-  const auto a2 = xa_aead_ybcast_m(
+  const auto a2 = xa_aead_vxm(
     xa_aead_ldq(a1, int64_t{0}, int64_t{7}, int64_t{0}),
+    int64_t{1},
+    int64_t{1},
+    int64_t{2},
+    int64_t{0},
+    int64_t{90},
     int64_t{0},
     int64_t{0},
-    int64_t{0}
+    int64_t{0},
+    int64_t{-1}
   );
   const auto a3 = xa_aead_yst(
-    xa_aead_ybcast_m(
+    xa_aead_vxm(
       xa_aead_yst(a2, int64_t{4}, int64_t{32}, int64_t{0}),
+      int64_t{1},
+      int64_t{1},
+      int64_t{2},
+      int64_t{0},
+      int64_t{90},
       int64_t{0},
       int64_t{0},
-      int64_t{16}
+      int64_t{16},
+      int64_t{-1}
     ),
     int64_t{4},
     int64_t{64},
@@ -4413,7 +4405,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto a5 = xa_aead_ypaddd_m(
     xa_aead_store_u32s(
-      xa_aead_ybcast_m(a4, int64_t{0}, int64_t{4}, int64_t{896}),
+      xa_aead_vxm(
+        a4,
+        int64_t{1},
+        int64_t{1},
+        int64_t{2},
+        int64_t{0},
+        int64_t{90},
+        int64_t{0},
+        int64_t{4},
+        int64_t{896},
+        int64_t{-1}
+      ),
       int64_t{0},
       int64_t{320},
       sexp(
@@ -4546,7 +4549,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   return xa_asm(
     xa_aead_ldq(
-      xa_aead_cc8_aad(xa_aead_cc8_poly_key(a0, int64_t{832}), ".Lcc_saad"),
+      xa_aead_cc8_io(
+        xa_aead_poly_buf(
+          xa_aead_ldq(
+            xa_aead_ldq(
+              xa_aead_ldq(
+                xa_aead_cc8_poly_key(a0, int64_t{832}),
+                int64_t{7},
+                int64_t{4},
+                int64_t{912}
+              ),
+              int64_t{1},
+              int64_t{7},
+              int64_t{16}
+            ),
+            int64_t{6},
+            int64_t{7},
+            int64_t{24}
+          ),
+          ".Lcc_saad"
+        )
+      ),
       int64_t{0},
       int64_t{4},
       int64_t{952}
@@ -4554,28 +4577,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("e", ".Lcc_hrest"),
     jmp(".Lcc_tgo")
-  );
-}
-
-/// Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
-/// out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
-// local
-[[nodiscard]] AlVal xa_aead_cc8_aad(auto acc, auto p) {
-  return xa_aead_cc8_io(
-    xa_aead_poly_buf(
-      xa_aead_ldq(
-        xa_aead_ldq(
-          xa_aead_ldq(acc, int64_t{7}, int64_t{4}, int64_t{912}),
-          int64_t{1},
-          int64_t{7},
-          int64_t{16}
-        ),
-        int64_t{6},
-        int64_t{7},
-        int64_t{24}
-      ),
-      p
-    )
   );
 }
 
@@ -4615,8 +4616,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Hash the AAD, then set rsi = in, rdi = out, rcx = ciphertext base, remaining length at `[rsp + 952]`.
+[[nodiscard]] AlVal xa_aead_cc8_aad(auto acc, auto p) {
+  return xa_aead_cc8_io(
+    xa_aead_poly_buf(
+      xa_aead_ldq(
+        xa_aead_ldq(
+          xa_aead_ldq(acc, int64_t{7}, int64_t{4}, int64_t{912}),
+          int64_t{1},
+          int64_t{7},
+          int64_t{16}
+        ),
+        int64_t{6},
+        int64_t{7},
+        int64_t{24}
+      ),
+      p
+    )
+  );
+}
+
 /// Emit `rsi += 512; rdi += 512; [rsp + 952] -= 512`.
-// local
 [[nodiscard]] AlVal xa_aead_cc8_advance(auto acc) {
   return xa_aead_stq(
     xa_asm(
@@ -4649,7 +4669,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
     jcc("b", ".Lcc_tail")
   );
   return xa_asm(
-    xa_aead_cc8_advance(xa_aead_cc8_batch(a2, al_cat(p, "_b1"), true, nullptr, fast)),
+    xa_aead_stq(
+      xa_asm(
+        xa_aead_ldq(
+          xa_asm(
+            xa_aead_cc8_batch(a2, al_cat(p, "_b1"), true, nullptr, fast),
+            add_ri(int64_t{6}, int64_t{512}),
+            add_ri(int64_t{7}, int64_t{512})
+          ),
+          int64_t{0},
+          int64_t{4},
+          int64_t{952}
+        ),
+        sub_ri(int64_t{0}, int64_t{512})
+      ),
+      int64_t{4},
+      int64_t{952},
+      int64_t{0}
+    ),
     jmp(al_cat(p, "_loop"))
   );
 }
@@ -4731,11 +4768,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
     cmovcc("ne", int64_t{14}, int64_t{8}),
     cmovcc("ne", int64_t{3}, int64_t{9})
   );
-  const auto a2 = xa_aead_adcq_m(
+  const auto a2 = xa_aead_gm(
     xa_aead_addq_m(a1, int64_t{14}, int64_t{4}, int64_t{936}),
+    sexp(int64_t{19}),
     int64_t{3},
     int64_t{4},
-    int64_t{944}
+    int64_t{944},
+    nullptr
   );
   const auto a3 = xa_aead_ldq(
     xa_aead_ldq(
@@ -4807,7 +4846,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).
-// local
 [[nodiscard]] AlVal xa_aead_rorx(auto acc, auto dst, auto src, auto imm) {
   return xa_aead_emit_bytes(
     acc,
@@ -4837,37 +4875,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Emit VEX.128 `vpsrlq` (`ext` 2) or `vpsllq` (`ext` 6) `xmm_dst, xmm_src, imm8`.
-// local
-[[nodiscard]] AlVal xa_aead_xshq(auto acc, auto ext, auto dst, auto src, auto imm) {
-  return xa_aead_vx(acc, int64_t{0}, int64_t{1}, int64_t{1}, dst, int64_t{115}, ext, src, imm);
-}
-
-/// Emit VEX.128 `vpaddq xmm_dst, xmm_a, xmm_b`.
-// local
-[[nodiscard]] AlVal xa_aead_xpaddq(auto acc, auto dst, auto a, auto b) {
-  return xa_aead_vx(
-    acc,
-    int64_t{0},
-    int64_t{1},
-    int64_t{1},
-    a,
-    int64_t{212},
-    dst,
-    b,
-    int64_t{-1}
-  );
-}
-
 /// Emit `t ^= rotr(x, r)` on both 64-bit lanes of xmm `x` (temporary `u`).
 // local
 [[nodiscard]] AlVal xa_aead_xrotr_acc(auto acc, auto t, auto u, auto x, auto r) {
   return xa_aead_xvpxor(
     xa_aead_xvpxor(
-      xa_aead_xshq(
-        xa_aead_xshq(acc, int64_t{2}, u, x, r),
-        int64_t{6},
+      xa_aead_vx(
+        xa_aead_vx(acc, int64_t{0}, int64_t{1}, int64_t{1}, u, int64_t{115}, int64_t{2}, x, r),
+        int64_t{0},
+        int64_t{1},
+        int64_t{1},
         int64_t{12},
+        int64_t{115},
+        int64_t{6},
         x,
         (int64_t{64} - r)
       ),
@@ -4885,7 +4905,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_aead_xsigma(auto acc, auto t, auto u, auto x, auto r1, auto r2, auto s) {
   return xa_aead_xrotr_acc(
-    xa_aead_xrotr_acc(xa_aead_xshq(acc, int64_t{2}, t, x, s), t, u, x, r1),
+    xa_aead_xrotr_acc(
+      xa_aead_vx(acc, int64_t{0}, int64_t{1}, int64_t{1}, t, int64_t{115}, int64_t{2}, x, s),
+      t,
+      u,
+      x,
+      r1
+    ),
     t,
     u,
     x,
@@ -4941,11 +4967,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
     int64_t{61},
     int64_t{6}
   );
-  const auto a2 = xa_aead_xpaddq(
-    xa_aead_xpaddq(xa_aead_xpaddq(a1, x0, x0, int64_t{10}), x0, x0, int64_t{9}),
+  const auto a2 = xa_aead_vx(
+    xa_aead_vx(
+      xa_aead_vx(
+        a1,
+        int64_t{0},
+        int64_t{1},
+        int64_t{1},
+        x0,
+        int64_t{212},
+        x0,
+        int64_t{10},
+        int64_t{-1}
+      ),
+      int64_t{0},
+      int64_t{1},
+      int64_t{1},
+      x0,
+      int64_t{212},
+      x0,
+      int64_t{9},
+      int64_t{-1}
+    ),
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
     x0,
+    int64_t{212},
     x0,
-    int64_t{8}
+    int64_t{8},
+    int64_t{-1}
   );
   return xa_aead_vxm(
     xa_aead_vxm(
@@ -6632,9 +6683,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_pq_ntt_gate(auto acc, auto pfx, auto b) {
   const auto a0 = xa_aead_vx(
-    xa_pq_vmovq_rax(
+    xa_aead_emit_bytes(
       xa_asm(acc, mov_ri(int64_t{0}, int64_t{1}), shl_ri(int64_t{0}, b)),
-      int64_t{1}
+      al_list(
+        int64_t{196},
+        int64_t{225},
+        int64_t{249},
+        int64_t{110},
+        (int64_t{192} + (int64_t{8} * int64_t{1}))
+      )
     ),
     int64_t{1},
     int64_t{1},
@@ -6775,33 +6832,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     add_ri(int64_t{0}, int64_t{32}),
     sub_ri(int64_t{10}, int64_t{1}),
     jcc("ne", pfx)
-  );
-}
-
-/// Set ymm9 = 2^b in every qword and clear the ymm8 accumulator.
-// local
-[[nodiscard]] AlVal xa_pq_gate_init(auto acc, auto b) {
-  return xa_pq_v3(
-    xa_aead_vx(
-      xa_pq_vmovq_rax(
-        xa_asm(acc, mov_ri(int64_t{0}, int64_t{1}), shl_ri(int64_t{0}, b)),
-        int64_t{1}
-      ),
-      int64_t{1},
-      int64_t{1},
-      int64_t{2},
-      int64_t{0},
-      int64_t{89},
-      int64_t{9},
-      int64_t{1},
-      int64_t{-1}
-    ),
-    int64_t{1},
-    int64_t{239},
-    int64_t{8},
-    int64_t{8},
-    int64_t{8},
-    int64_t{-1}
   );
 }
 
@@ -7107,7 +7137,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto g0 = xa_pq_gate_loop(
     xa_pq_gate_loop(
-      xa_pq_gate_init(a0, int64_t{29}),
+      xa_pq_v3(
+        xa_aead_vx(
+          xa_pq_vmovq_rax(
+            xa_asm(a0, mov_ri(int64_t{0}, int64_t{1}), shl_ri(int64_t{0}, int64_t{29})),
+            int64_t{1}
+          ),
+          int64_t{1},
+          int64_t{1},
+          int64_t{2},
+          int64_t{0},
+          int64_t{89},
+          int64_t{9},
+          int64_t{1},
+          int64_t{-1}
+        ),
+        int64_t{1},
+        int64_t{239},
+        int64_t{8},
+        int64_t{8},
+        int64_t{8},
+        int64_t{-1}
+      ),
       ".Lpm_ga",
       int64_t{6},
       int64_t{64},
@@ -7149,7 +7200,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto d1 = xa_asm(d0, cmp_ri(int64_t{1}, int64_t{0}), jcc("ne", ".Lpm_dacc"));
   const auto d2 = xa_asm(xa_pq_mul_dsa(d1, ".Lpm_d0", nullptr), jmp(".Lpm_done"), label(".Lpm_dacc"));
   const auto d3 = xa_asm(xa_pq_mul_dsa(d2, ".Lpm_d1", true), jmp(".Lpm_done"), label(".Lpm_kem"));
-  const auto k1 = xa_pq_kem_gate(xa_pq_gate_init(d3, int64_t{15}));
+  const auto k1 = xa_pq_kem_gate(
+    xa_pq_v3(
+      xa_aead_vx(
+        xa_pq_vmovq_rax(
+          xa_asm(d3, mov_ri(int64_t{0}, int64_t{1}), shl_ri(int64_t{0}, int64_t{15})),
+          int64_t{1}
+        ),
+        int64_t{1},
+        int64_t{1},
+        int64_t{2},
+        int64_t{0},
+        int64_t{89},
+        int64_t{9},
+        int64_t{1},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{239},
+      int64_t{8},
+      int64_t{8},
+      int64_t{8},
+      int64_t{-1}
+    )
+  );
   const auto k2 = xa_asm(
     xa_aead_vx(
       k1,
@@ -7334,177 +7408,61 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// True when any runtime symbol name in `names` is present in `rt-names`.
+[[nodiscard]] AlVal xa_aead_any_rt_p(auto names, auto rt_names) {
+  if (al_is_null(names)) {
+    return nullptr;
+  } else if (!(al_is_null(xa_sb_has_p(al_head(names), rt_names)))) {
+    return true;
+  } else {
+    return xa_aead_any_rt_p(al_tail(names), rt_names);
+  }
+}
+
 /// True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 [[nodiscard]] AlVal xa_rt_aead_needed_p(auto rt_names) {
   return al_or(
-    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_ecb_block", rt_names)))),
+    xa_aead_any_rt_p(
+      sexp(
+        "rt_b_bytes_aes128_ecb_block",
+        "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes256_gcm_open",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes128_gcm_open_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_open_iv",
+        "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_bytes_chacha20_poly1305_open",
+        "rt_b_bytes_aes256_gcm_siv_seal",
+        "rt_b_bytes_aes256_gcm_siv_open",
+        "rt_b_secret_slot_aead_seal",
+        "rt_b_secret_slot_aead_open",
+        "rt_b_secret_slot_aead_seal_into",
+        "rt_fbip_secret_slot_aead_seal_into",
+        "rt_b_secret_slot_aead_open_into",
+        "rt_fbip_secret_slot_aead_open_into",
+        "rt_b_secret_slot_tls13_seal",
+        "rt_b_secret_slot_tls13_open",
+        "rt_b_secret_slot_quic_1rtt_seal_into",
+        "rt_fbip_secret_slot_quic_1rtt_seal_into",
+        "rt_b_secret_slot_quic_1rtt_open_into",
+        "rt_fbip_secret_slot_quic_1rtt_open_into",
+        "rt_b_secret_slot_aes128_ecb",
+        "rt_b_secret_slot_hmac_into",
+        "rt_b_secret_slot_hkdf_expand",
+        "rt_b_bytes_sha512",
+        "rt_b_bytes_sha384",
+        "rt_b_i32_vec_argon2_fill_block",
+        "rt_fbip_i32_vec_argon2_fill_block",
+        "rt_w1d_aead_hw_flags",
+        "rt_w1d_pqc_hw_flags"
+      ),
+      rt_names
+    ),
     [&]() -> AlVal {
-      return al_or(
-        (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_seal", rt_names)))),
-        [&]() -> AlVal {
-          return al_or(
-            (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_open", rt_names)))),
-            [&]() -> AlVal {
-              return al_or(
-                (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal", rt_names)))),
-                [&]() -> AlVal {
-                  return al_or(
-                    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open", rt_names)))),
-                    [&]() -> AlVal {
-                      return al_or(
-                        (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_seal_iv", rt_names)))),
-                        [&]() -> AlVal {
-                          return al_or(
-                            (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_open_iv", rt_names)))),
-                            [&]() -> AlVal {
-                              return al_or(
-                                (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal_iv", rt_names)))),
-                                [&]() -> AlVal {
-                                  return al_or(
-                                    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", rt_names)))),
-                                    [&]() -> AlVal {
-                                      return al_or(
-                                        (!(al_is_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names)))),
-                                        [&]() -> AlVal {
-                                          return al_or(
-                                            (!(al_is_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)))),
-                                            [&]() -> AlVal {
-                                              return al_or(
-                                                (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_seal", rt_names)))),
-                                                [&]() -> AlVal {
-                                                  return al_or(
-                                                    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", rt_names)))),
-                                                    [&]() -> AlVal {
-                                                      return al_or(
-                                                        (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_seal", rt_names)))),
-                                                        [&]() -> AlVal {
-                                                          return al_or(
-                                                            (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names)))),
-                                                            [&]() -> AlVal {
-                                                              return al_or(
-                                                                (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_seal_into", rt_names)))),
-                                                                [&]() -> AlVal {
-                                                                  return al_or(
-                                                                    (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", rt_names)))),
-                                                                    [&]() -> AlVal {
-                                                                      return al_or(
-                                                                        (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_open_into", rt_names)))),
-                                                                        [&]() -> AlVal {
-                                                                          return al_or(
-                                                                            (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names)))),
-                                                                            [&]() -> AlVal {
-                                                                              return al_or(
-                                                                                (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_tls13_seal", rt_names)))),
-                                                                                [&]() -> AlVal {
-                                                                                  return al_or(
-                                                                                    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_tls13_open", rt_names)))),
-                                                                                    [&]() -> AlVal {
-                                                                                      return al_or(
-                                                                                        (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_quic_1rtt_seal_into", rt_names)))),
-                                                                                        [&]() -> AlVal {
-                                                                                          return al_or(
-                                                                                            (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_seal_into", rt_names)))),
-                                                                                            [&]() -> AlVal {
-                                                                                              return al_or(
-                                                                                                (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_quic_1rtt_open_into", rt_names)))),
-                                                                                                [&]() -> AlVal {
-                                                                                                  return al_or(
-                                                                                                    (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_open_into", rt_names)))),
-                                                                                                    [&]() -> AlVal {
-                                                                                                      return al_or(
-                                                                                                        (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)))),
-                                                                                                        [&]() -> AlVal {
-                                                                                                          return al_or(
-                                                                                                            (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)))),
-                                                                                                            [&]() -> AlVal {
-                                                                                                              return al_or(
-                                                                                                                (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)))),
-                                                                                                                [&]() -> AlVal {
-                                                                                                                  return al_or(
-                                                                                                                    (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha512", rt_names)))),
-                                                                                                                    [&]() -> AlVal {
-                                                                                                                      return al_or(
-                                                                                                                        (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha384", rt_names)))),
-                                                                                                                        [&]() -> AlVal {
-                                                                                                                          return al_or(
-                                                                                                                            (!(al_is_null(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names)))),
-                                                                                                                            [&]() -> AlVal {
-                                                                                                                              return al_or(
-                                                                                                                                (!(al_is_null(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names)))),
-                                                                                                                                [&]() -> AlVal {
-                                                                                                                                  return al_or(
-                                                                                                                                    (!(al_is_null(xa_sb_has_p("rt_w1d_aead_hw_flags", rt_names)))),
-                                                                                                                                    [&]() -> AlVal {
-                                                                                                                                      return al_or(
-                                                                                                                                        (!(al_is_null(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)))),
-                                                                                                                                        [&]() -> AlVal {
-                                                                                                                                          return xa_rt_aead_simd_needed_p(rt_names);
-                                                                                                                                        }
-                                                                                                                                      );
-                                                                                                                                    }
-                                                                                                                                  );
-                                                                                                                                }
-                                                                                                                              );
-                                                                                                                            }
-                                                                                                                          );
-                                                                                                                        }
-                                                                                                                      );
-                                                                                                                    }
-                                                                                                                  );
-                                                                                                                }
-                                                                                                              );
-                                                                                                            }
-                                                                                                          );
-                                                                                                        }
-                                                                                                      );
-                                                                                                    }
-                                                                                                  );
-                                                                                                }
-                                                                                              );
-                                                                                            }
-                                                                                          );
-                                                                                        }
-                                                                                      );
-                                                                                    }
-                                                                                  );
-                                                                                }
-                                                                              );
-                                                                            }
-                                                                          );
-                                                                        }
-                                                                      );
-                                                                    }
-                                                                  );
-                                                                }
-                                                              );
-                                                            }
-                                                          );
-                                                        }
-                                                      );
-                                                    }
-                                                  );
-                                                }
-                                              );
-                                            }
-                                          );
-                                        }
-                                      );
-                                    }
-                                  );
-                                }
-                              );
-                            }
-                          );
-                        }
-                      );
-                    }
-                  );
-                }
-              );
-            }
-          );
-        }
-      );
+      return xa_rt_aead_simd_needed_p(rt_names);
     }
   );
 }
@@ -7532,7 +7490,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
-// local
 [[nodiscard]] AlVal xa_ecc_adx(auto acc, auto pfx, auto dst, auto src) {
   return xa_aead_emit_bytes(
     acc,
@@ -7912,7 +7869,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-/// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3) — zero adc0 tail.
+/// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
 // local
 [[nodiscard]] AlVal xa_ecc_pstep(auto acc, auto i) {
   const auto t = (int64_t{8} + i);
@@ -7988,19 +7945,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// [rdi] = r8..r15 * 2^-256 mod p, canonical.
-// local
-[[nodiscard]] AlVal xa_ecc_redp256(auto acc) {
-  return xa_ecc_store4(xa_ecc_redp256_reg(acc), int64_t{12});
-}
-
 /// Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 // local
 [[nodiscard]] AlVal xa_ecc_red(auto acc, auto f) {
   if (f == int64_t{0}) {
     return xa_ecc_red25519(acc);
   } else {
-    return xa_ecc_redp256(acc);
+    return xa_ecc_store4(xa_ecc_redp256_reg(acc), int64_t{12});
   }
 }
 
@@ -8479,22 +8430,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Constant-time scalar swap of 32-byte stack slots `[rsp + oa]` and `[rsp + ob]` when `bit-off` low bit is 1.
-// local
-[[nodiscard]] AlVal xa_ecc_cswap_stk(auto acc, auto oa, auto ob, auto bit_off) {
-  return xa_ecc_cswap4(
-    xa_asm(
-      acc,
-      mov_rm(int64_t{0}, int64_t{4}, bit_off),
-      and_ri(int64_t{0}, int64_t{1}),
-      neg_r(int64_t{0})
-    ),
-    oa,
-    ob,
-    int64_t{0}
-  );
-}
-
 /// Fused leaf epilogue: wipe `ny` 32-byte stack slots via legacy SSE2 (zero AVX transition penalty), release `fsz`
 /// bytes, zero scratch GPRs and return 1.
 // local
@@ -8794,20 +8729,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
     mov_mr(int64_t{4}, int64_t{336}, int64_t{2}),
     mov_mr(int64_t{4}, int64_t{344}, int64_t{1})
   );
-  const auto a1 = xa_ecc_cswap_stk(
-    xa_ecc_run_seq(
-      a0,
-      int64_t{0},
-      int64_t{320},
-      int64_t{328},
-      sexp(
-        sexp(al_sym("copy"), int64_t{256}, al_cons(al_sym("q"), int64_t{0})),
-        sexp(al_sym("copy"), int64_t{288}, al_cons(al_sym("q"), int64_t{32}))
-      )
+  const auto a1 = xa_ecc_cswap4(
+    xa_asm(
+      xa_ecc_run_seq(
+        a0,
+        int64_t{0},
+        int64_t{320},
+        int64_t{328},
+        sexp(
+          sexp(al_sym("copy"), int64_t{256}, al_cons(al_sym("q"), int64_t{0})),
+          sexp(al_sym("copy"), int64_t{288}, al_cons(al_sym("q"), int64_t{32}))
+        )
+      ),
+      mov_rm(int64_t{0}, int64_t{4}, int64_t{336}),
+      and_ri(int64_t{0}, int64_t{1}),
+      neg_r(int64_t{0})
     ),
     int64_t{256},
     int64_t{288},
-    int64_t{336}
+    int64_t{0}
   );
   const auto a2 = xa_asm(
     xa_ecc_run_seq(
@@ -8881,22 +8821,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     )
   );
-  const auto a5 = xa_ecc_cswap_stk(
-    xa_ecc_run_seq(
-      xa_asm(a4, label(".Leda_t")),
-      int64_t{0},
-      int64_t{320},
-      int64_t{328},
-      sexp(
-        sexp(al_sym("sub"), int64_t{128}, int64_t{32}, int64_t{0}),
-        sexp(al_sym("add"), int64_t{224}, int64_t{32}, int64_t{0}),
-        sexp(al_sym("sub"), int64_t{160}, int64_t{96}, int64_t{64}),
-        sexp(al_sym("add"), int64_t{192}, int64_t{96}, int64_t{64})
-      )
+  const auto a5 = xa_ecc_cswap4(
+    xa_asm(
+      xa_ecc_run_seq(
+        xa_asm(a4, label(".Leda_t")),
+        int64_t{0},
+        int64_t{320},
+        int64_t{328},
+        sexp(
+          sexp(al_sym("sub"), int64_t{128}, int64_t{32}, int64_t{0}),
+          sexp(al_sym("add"), int64_t{224}, int64_t{32}, int64_t{0}),
+          sexp(al_sym("sub"), int64_t{160}, int64_t{96}, int64_t{64}),
+          sexp(al_sym("add"), int64_t{192}, int64_t{96}, int64_t{64})
+        )
+      ),
+      mov_rm(int64_t{0}, int64_t{4}, int64_t{336}),
+      and_ri(int64_t{0}, int64_t{1}),
+      neg_r(int64_t{0})
     ),
     int64_t{160},
     int64_t{192},
-    int64_t{336}
+    int64_t{0}
   );
   const auto a6 = xa_asm(
     xa_ecc_run_seq(
@@ -9049,7 +8994,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     cmovcc("b", int64_t{10}, int64_t{8})
   );
   const auto a1 = xa_aead_vx(
-    xa_aead_vpsrld(
+    xa_aead_vex256(
       xa_aead_vx(
         xa_aead_vx(
           xa_aead_vx(
@@ -9081,7 +9026,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{8},
         int64_t{-1}
       ),
+      int64_t{1},
       int64_t{9},
+      int64_t{114},
+      int64_t{2},
       int64_t{9},
       int64_t{31}
     ),
@@ -9120,23 +9068,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_ecc_lkp_exit(xa_asm(xa_aead_yst(a5, int64_t{7}, int64_t{64}, int64_t{2}), label(".Llkp_dn")));
 }
 
-/// Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-/// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-// local
-[[nodiscard]] AlVal xa_rt_ecc_probe_onto(auto acc) {
-  return xa_rt_env_cpuid_probe_onto(
-    acc,
-    "rt_ecc_hw_probe",
-    ".Lecp_",
-    sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027818309}),
-    int64_t{524576},
-    int64_t{1},
-    int64_t{3},
-    int64_t{0},
-    int64_t{0}
-  );
-}
-
 /// True when the field VM is present in the shaken runtime routine set `rt-names`.
 [[nodiscard]] AlVal xa_rt_ecc_needed_p(auto rt_names) {
   return (!(al_is_null(xa_sb_has_p("rt_w1d_ecc_hw_flags", rt_names))));
@@ -9157,7 +9088,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       xa_rt_ecc_sq_onto(
                         xa_rt_ecc_mul_onto(
                           xa_rt_ecc_sq_onto(
-                            xa_rt_ecc_mul_onto(xa_rt_ecc_probe_onto(nullptr), "rt_fe25519_mul_hw", int64_t{0}),
+                            xa_rt_ecc_mul_onto(
+                              xa_rt_env_cpuid_probe_onto(
+                                nullptr,
+                                "rt_ecc_hw_probe",
+                                ".Lecp_",
+                                sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027818309}),
+                                int64_t{524576},
+                                int64_t{1},
+                                int64_t{3},
+                                int64_t{0},
+                                int64_t{0}
+                              ),
+                              "rt_fe25519_mul_hw",
+                              int64_t{0}
+                            ),
                             "rt_fe25519_sq_hw",
                             int64_t{0}
                           ),
@@ -9199,12 +9144,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     acc,
     al_cons(pfx, al_cons((int64_t{72} + ((dst >= int64_t{8}) ? int64_t{4} : int64_t{0}) + ((base >= int64_t{8}) ? int64_t{1} : int64_t{0})), al_cons(int64_t{15}, al_cons(int64_t{56}, al_cons(int64_t{246}, xa_aead_memop(dst, base, disp))))))
   );
-}
-
-/// Emit `sbb r64, [base + disp]`.
-// local
-[[nodiscard]] AlVal xa_modexp_sbbq_m(auto acc, auto dst, auto base, auto disp) {
-  return xa_aead_gm(acc, sexp(int64_t{27}), dst, base, disp, nullptr);
 }
 
 /// Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
@@ -9345,11 +9284,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
     label(al_cat(pfx, "ro")),
     mov_rm(int64_t{7}, int64_t{4}, int64_t{8})
   );
-  const auto a1 = xa_aead_imulq_m(
+  const auto a1 = xa_aead_gm(
     xa_aead_ldq(a0, int64_t{2}, int64_t{7}, int64_t{0}),
+    sexp(int64_t{15}, int64_t{175}),
     int64_t{2},
     int64_t{14},
-    int64_t{1040}
+    int64_t{1040},
+    nullptr
   );
   const auto a2 = xa_asm(
     a1,
@@ -9396,14 +9337,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto a6 = xa_aead_stq(
     xa_asm(
-      xa_modexp_sbbq_m(
+      xa_aead_gm(
         xa_asm(
           xa_aead_ldq(a5, int64_t{0}, int64_t{6}, int64_t{0}),
           add_rr(int64_t{9}, int64_t{9})
         ),
+        sexp(int64_t{27}),
         int64_t{0},
         int64_t{8},
-        int64_t{0}
+        int64_t{0},
+        nullptr
       ),
       sbb_rr(int64_t{9}, int64_t{9})
     ),
@@ -9830,14 +9773,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto a4 = xa_aead_stq(
     xa_asm(
-      xa_modexp_sbbq_m(
+      xa_aead_gm(
         xa_asm(
           xa_aead_stq(a3, int64_t{7}, int64_t{0}, int64_t{10}),
           add_rr(int64_t{9}, int64_t{9})
         ),
+        sexp(int64_t{27}),
         int64_t{10},
         int64_t{6},
-        int64_t{0}
+        int64_t{0},
+        nullptr
       ),
       sbb_rr(int64_t{9}, int64_t{9})
     ),
@@ -9904,23 +9849,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-/// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-// local
-[[nodiscard]] AlVal xa_rt_modexp_probe_onto(auto acc) {
-  return xa_rt_env_cpuid_probe_onto(
-    acc,
-    "rt_modexp_hw_probe",
-    ".Lmep_",
-    sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027886925}),
-    int64_t{524576},
-    int64_t{1},
-    int64_t{3},
-    int64_t{0},
-    int64_t{0}
-  );
-}
-
 /// True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
 [[nodiscard]] AlVal xa_rt_modexp_needed_p(auto rt_names) {
   return (!(al_is_null(xa_sb_has_p("rt_w1d_modexp_hw_flags", rt_names))));
@@ -9928,6 +9856,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
 [[nodiscard]] AlVal xa_rt_modexp_x64_ir() {
-  return al_reverse(xa_rt_mont_rmodn_hw_onto(xa_rt_mont_gather_hw_onto(xa_rt_mont_sqr_hw_onto(xa_rt_mont_mul_hw_onto(xa_rt_modexp_probe_onto(nullptr))))));
+  return al_reverse(xa_rt_mont_rmodn_hw_onto(
+    xa_rt_mont_gather_hw_onto(
+      xa_rt_mont_sqr_hw_onto(
+        xa_rt_mont_mul_hw_onto(
+          xa_rt_env_cpuid_probe_onto(
+            nullptr,
+            "rt_modexp_hw_probe",
+            ".Lmep_",
+            sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027886925}),
+            int64_t{524576},
+            int64_t{1},
+            int64_t{3},
+            int64_t{0},
+            int64_t{0}
+          )
+        )
+      )
+    )
+  ));
 }
 

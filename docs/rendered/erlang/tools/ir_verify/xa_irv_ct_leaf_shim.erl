@@ -1,28 +1,31 @@
 % [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xcl_shim_ops/0, xcl_cs_p/1, xcl_cs_id/1, xcl_verdict_p/1, xcl_tcb_hi_p/1, xcl_tcb_hi_with_off/1, xcl_tcb_hi_off/1, xcl_ea_tcb_off/1, xcl_a64_tc_slot_tcb/1, xcl_a64_tcb_to_slot/1, xcl_a64_fast_save_off_p/1, xcl_shim_cs_regs/2, xcl_shim_cs_init/2, xcl_shim_cs_check/3, xcl_shim_tc_helper_track/4, xcl_shim_p8_req_mask/1, xcl_shim_inval_sb_tok/3, xcl_shim_p8_buf_load_err/4, xcl_shim_p8_tcb360_store/4, xcl_shim_p8_buf_store/6, xcl_shim_p8_track/4, xcl_shim_has_call_kind_p/4, xcl_shim_policy/2, xcl_shim_known_names/1, xcl_global_p/1, xcl_global_ci/1, xcl_global_with_ci/1, xcl_addr_sym_map_sec/2, xcl_addr_sym_map/1, xcl_elf_text_relas/4, xcl_shim_check_relas/10, xcl_shim_aead12_p/1, xcl_shim_stack_arg_ok_p/4, xcl_shim_ext_branch_kind/3, xcl_shim_call_kind/3, xcl_shim_tc_reg_err/3, xcl_shim_tc_helper_err/2, xcl_shim_fallthrough_ok_p/1, xcl_shim_step_call/3, xcl_shim_prop_catch/4, xcl_shim_step_op/4, xcl_x86_gs_dec/7, xcl_x86_lock_dec/6]).
+-export([xcl_shim_ops/0, xcl_cs_p/1, xcl_cs_id/1, xcl_verdict_p/1, xcl_tcb_hi_p/1, xcl_tcb_hi_with_off/1, xcl_tcb_hi_off/1, xcl_ea_tcb_off/1, xcl_a64_tc_slot_tcb/1, xcl_a64_tcb_to_slot/1, xcl_a64_fast_save_off_p/1, xcl_shim_cs_regs/2, xcl_shim_cs_init/2, xcl_shim_cs_check/3, xcl_shim_tc_helper_track/4, xcl_shim_p8_req_mask/1, xcl_shim_inval_sb_tok/3, xcl_shim_p8_buf_load_err/4, xcl_shim_p8_tcb360_store/4, xcl_shim_p8_buf_store/6, xcl_shim_p8_track/4, xcl_shim_has_call_kind_p/4, xcl_shim_policy/2, xcl_shim_known_names/1, xcl_global_p/1, xcl_global_ci/1, xcl_global_with_ci/1, xcl_addr_sym_map_sec/2, xcl_addr_sym_map/1, xcl_elf_text_relas/4, xcl_shim_check_relas/10, xcl_shim_nargs/1, xcl_shim_stack_arg_ok_p/4, xcl_shim_ext_branch_kind/3, xcl_shim_call_kind/3, xcl_shim_tc_reg_err/3, xcl_shim_tc_helper_err/2, xcl_shim_fallthrough_ok_p/1, xcl_shim_step_call/3, xcl_shim_prop_catch/4, xcl_shim_step_op/4, xcl_x86_gs_dec/7, xcl_x86_lock_dec/6]).
 
-%% Table of the 8 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export aead12-p).
+%% Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 xcl_shim_ops() ->
     [
-        ["alien_aes128_gcm_seal", "rt_zc_aes128_gcm_seal_ctx", "crypto_cabi/alien-aes128-gcm-seal", true],
-        ["alien_aes128_gcm_open", "rt_zc_aes128_gcm_open_ctx", "crypto_cabi/alien-aes128-gcm-open", true],
-        ["alien_aes256_gcm_seal", "rt_zc_aes256_gcm_seal_ctx", "crypto_cabi/alien-aes256-gcm-seal", true],
-        ["alien_aes256_gcm_open", "rt_zc_aes256_gcm_open_ctx", "crypto_cabi/alien-aes256-gcm-open", true],
+        ["alien_aes128_gcm_seal", "rt_zc_aes128_gcm_seal_ctx", "crypto_cabi/alien-aes128-gcm-seal", 12],
+        ["alien_aes128_gcm_open", "rt_zc_aes128_gcm_open_ctx", "crypto_cabi/alien-aes128-gcm-open", 12],
+        ["alien_aes256_gcm_seal", "rt_zc_aes256_gcm_seal_ctx", "crypto_cabi/alien-aes256-gcm-seal", 12],
+        ["alien_aes256_gcm_open", "rt_zc_aes256_gcm_open_ctx", "crypto_cabi/alien-aes256-gcm-open", 12],
         [
             "alien_chacha20_poly1305_seal",
             "rt_zc_chacha20_poly1305_seal_ctx",
             "crypto_cabi/alien-chacha20-poly1305-seal",
-            true
+            12
         ],
         [
             "alien_chacha20_poly1305_open",
             "rt_zc_chacha20_poly1305_open_ctx",
             "crypto_cabi/alien-chacha20-poly1305-open",
-            true
+            12
         ],
-        ["alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", nil],
-        ["alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", nil]
+        ["alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", 4],
+        ["alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", 6],
+        ["alien_chacha20_block", "rt_zc_chacha20_block_raw", "crypto_cabi/alien-chacha20-block", 7],
+        ["alien_chacha20_hp_mask", "rt_zc_chacha20_hp_mask_raw", "crypto_cabi/alien-chacha20-hp-mask", 6],
+        ["alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9]
     ].
 
 %% Look up an entry in `xcl-shim-ops` by base C symbol name, or nil.
@@ -1157,32 +1160,30 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
             end
     end.
 
-%% True when `pol` describes a 12-argument AEAD fast or slow shim (with caller stack arguments).
-% -spec xcl_shim_aead12_p(any()) -> boolean().
-xcl_shim_aead12_p(Pol) ->
+%% Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+% -spec xcl_shim_nargs(any()) -> integer().
+xcl_shim_nargs(Pol) ->
     Pk = al_at(Pol, 0),
-    case ((Pk =:= 5) orelse (Pk =:= 6)) of
-        true ->
-            case (al_len(Pol) > 2) of
-                true ->
-                    case (not al_null(al_at(Pol, 2))) of true -> al_nth(3, al_at(Pol, 2)); false -> nil end;
-                false -> nil
-            end;
-        false -> nil
+    case (((Pk =:= 5) orelse (Pk =:= 6)) andalso (al_len(Pol) > 2) andalso (not al_null(al_at(Pol, 2)))) of
+        true -> al_nth(3, al_at(Pol, 2));
+        false -> 0
     end.
 
-%% True when an incoming stack-arg read over `[lo, end)` is inside the exact 12-arg caller window.
+%% True when an incoming stack-arg read over `[lo, end)` is inside the exact caller stack-arg window for `pol`.
 % -spec xcl_shim_stack_arg_ok_p(string(), any(), integer(), integer()) -> boolean().
 xcl_shim_stack_arg_ok_p(Arch, Pol, Lo, End) ->
-    case (not al_truthy(xcl_shim_aead12_p(Pol))) of
-        true -> nil;
-        false -> case (Arch =:= "aarch64") of
-            true -> ((Lo >= 0) andalso
-                (End =< 32) andalso
-                ((Lo band 7) =:= 0) andalso
-                ((al_wrap((End - Lo)) =:= 8) orelse (al_wrap((End - Lo)) =:= 16)));
-            false -> ((Lo >= 8) andalso (End =< 56) andalso ((Lo band 7) =:= 0) andalso (al_wrap((End - Lo)) =:= 8))
-        end
+    Na = xcl_shim_nargs(Pol),
+    case (Arch =:= "aarch64") of
+        true -> ((Na > 8) andalso
+            (Lo >= 0) andalso
+            (End =< al_wrap((8 * al_wrap((Na - 8))))) andalso
+            ((Lo band 7) =:= 0) andalso
+            ((al_wrap((End - Lo)) =:= 8) orelse (al_wrap((End - Lo)) =:= 16)));
+        false -> ((Na > 6) andalso
+            (Lo >= 8) andalso
+            (End =< al_wrap((8 + al_wrap((8 * al_wrap((Na - 6))))))) andalso
+            ((Lo band 7) =:= 0) andalso
+            (al_wrap((End - Lo)) =:= 8))
     end.
 
 %% Check whether an external branch (`op` in 3..5) to symbol `tnm` is exact-allowlisted for `pol`.
@@ -1204,7 +1205,7 @@ xcl_shim_ext_branch_kind(Pol, Op, Tnm) ->
             false -> case ((Pk =:= 5) andalso
                 (Op =:= 5) andalso
                 (not (Row =:= nil orelse Row =:= [])) andalso
-                (not al_truthy(al_nth(3, Row))) andalso
+                (al_nth(3, Row) =< 6) andalso
                 (Tnm =:= al_nth(1, Row))) of
                 true -> -2;
                 false -> case (((Pk =:= 6) orelse (Pk =:= 8)) andalso (Tnm =:= "rt_err_catch_depth")) of
@@ -1228,7 +1229,7 @@ xcl_shim_call_kind(Arch, Pol, Tnm) ->
         true -> nil;
         false -> case ((Pk =:= 5) andalso
             (not (Row =:= nil orelse Row =:= [])) andalso
-            al_truthy(al_nth(3, Row)) andalso
+            (al_nth(3, Row) > 6) andalso
             (Tnm =:= al_nth(1, Row))) of
             true -> 'rt-zc';
             false -> case ((Pk =:= 8) andalso (Arch =:= "aarch64")) of
@@ -1451,27 +1452,30 @@ xcl_shim_kill_below_sp(St, SpOk, SpOff) ->
     ),
     al_vec([al_at(St, 0), Cm1]).
 
-%% Exact argument register keys read by a C-ABI export (`alien_sha256`=4, `alien_hmac_sha256`=6, AEAD=6/8 reg args).
+%% Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
 % local
 % -spec xcl_shim_export_arg_regs(boolean(), any()) -> any().
 xcl_shim_export_arg_regs(A64, Pol) ->
-    Base = case ((al_len(Pol) > 2) andalso (not al_null(al_at(Pol, 2)))) of
-        true -> al_nth(0, al_at(Pol, 2));
-        false -> ""
-    end,
-    case (Base =:= "alien_sha256") of
+    Na = xcl_shim_nargs(Pol),
+    case (Na =:= 4) of
         true -> case al_truthy(A64) of
             true -> [0, 1, 2, 3];
             false -> [7, 6, 2, 1]
         end;
-        false -> case (Base =:= "alien_hmac_sha256") of
+        false -> case (Na =:= 6) of
             true -> case al_truthy(A64) of
                 true -> [0, 1, 2, 3, 4, 5];
                 false -> [7, 6, 2, 1, 8, 9]
             end;
-            false -> case al_truthy(A64) of
-                true -> [0, 1, 2, 3, 4, 5, 6, 7];
-                false -> [7, 6, 2, 1, 8, 9]
+            false -> case (Na =:= 7) of
+                true -> case al_truthy(A64) of
+                    true -> [0, 1, 2, 3, 4, 5, 6];
+                    false -> [7, 6, 2, 1, 8, 9]
+                end;
+                false -> case al_truthy(A64) of
+                    true -> [0, 1, 2, 3, 4, 5, 6, 7];
+                    false -> [7, 6, 2, 1, 8, 9]
+                end
             end
         end
     end.
@@ -1582,21 +1586,26 @@ xcl_shim_step_call(St, Ins, Cx) ->
             true -> xcl_splo(Av);
             false -> 1
         end,
-        CtxOk = case (xcl_k(Av) =:= 5) of
+        Csz = al_wrap((8 * xcl_shim_nargs(Pol))),
+        CtxOk = case (Csz > 0) of
             true ->
-                case (xcl_splo(Av) =:= xcl_sphi(Av)) of
+                case (xcl_k(Av) =:= 5) of
                     true ->
-                        case al_truthy(SpOk) of
+                        case (xcl_splo(Av) =:= xcl_sphi(Av)) of
                             true ->
-                                case (Lo >= SpOff) of
+                                case al_truthy(SpOk) of
                                     true ->
-                                        case (al_wrap((Lo + 96)) =< 0) of
+                                        case (Lo >= SpOff) of
                                             true ->
-                                                case ((Lo band 3) =:= 0) of
+                                                case (al_wrap((Lo + Csz)) =< 0) of
                                                     true ->
-                                                        begin
-                                                            Cj = xcl_cjoin_range(StK, xcl_ckey(Lo), xcl_ckey(al_wrap((Lo + 95))), 1),
-                                                            ((not (Cj =:= 2)) andalso (not (Cj =:= 15)) andalso (not al_truthy(xcl_verdict_p(Cj))))
+                                                        case ((Lo band 3) =:= 0) of
+                                                            true ->
+                                                                begin
+                                                                    Cj = xcl_cjoin_range(StK, xcl_ckey(Lo), xcl_ckey(al_wrap((Lo + al_wrap((Csz - 1))))), 1),
+                                                                    ((not (Cj =:= 2)) andalso (not (Cj =:= 15)) andalso (not al_truthy(xcl_verdict_p(Cj))))
+                                                                end;
+                                                            false -> nil
                                                         end;
                                                     false -> nil
                                                 end;
@@ -1612,7 +1621,7 @@ xcl_shim_step_call(St, Ins, Cx) ->
         end,
         E1 = case al_truthy(CtxOk) of
             true -> E0;
-            false -> al_cons("untracked, out-of-frame, or uninitialized/secret 96B ctx passed to rt_zc_*", E0)
+            false -> al_cons(("untracked, out-of-frame, or uninitialized/secret " ++ al_str(Csz) ++ "B ctx passed to rt_zc_*"), E0)
         end,
         Rv = case ((al_len(Pol) > 2) andalso
             (not al_null(al_at(Pol, 2))) andalso

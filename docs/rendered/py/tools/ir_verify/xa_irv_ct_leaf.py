@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -309,6 +309,12 @@ def xcl_ea(st, mem):
             ]
     elif al_num_eq(bv, 4):
         return [1, 0, 0]
+    elif (al_num_eq(bv, 83) and
+        (x >= 0) and
+        (not al_num_eq(xv, 0)) and
+        (not al_num_eq(xcl_k(xv), 3)) and
+        (not al_num_eq(xv, 43))):
+        return [2, d, 83]
     elif (al_num_eq(bv, 0) or
         al_num_eq(xv, 0) or
         al_num_eq(bv, 43) or
@@ -383,6 +389,26 @@ def xcl_load_ex(st, ea, w: int, pubm: bool, pk: int) -> int:
         sub = al_at(ea, 2)
         if al_num_eq(sub, 3):
             return 1
+        elif al_num_eq(sub, 67):
+            if ((d < 0) or (al_wrap((d + w)) > 40)):
+                return 2
+            elif ((d < 24) and (al_wrap((d + w)) > 16)):
+                return 2
+            elif (al_num_eq(d, 24) and al_num_eq(w, 8)):
+                return 83
+            else:
+                return 1
+        elif al_num_eq(sub, 75):
+            if ((d < 0) or (al_wrap((d + w)) > 56)):
+                return 2
+            elif ((d < 24) and (al_wrap((d + w)) > 16)):
+                return 2
+            elif (al_num_eq(d, 40) and al_num_eq(w, 8)):
+                return 83
+            else:
+                return 1
+        elif al_num_eq(sub, 83):
+            return 2
         elif al_num_eq(sub, 11):
             if al_num_eq(d, 0):
                 return 11
@@ -491,14 +517,33 @@ def xcl_store(st, ea, w: int, v: int, sp: int):
 def xcl_store_ex(st, ea, w: int, v: int, sp: int, pk: int):
     return xcl_store_pol(st, ea, w, v, sp, [pk, 0])
 
+# ChaCha20 HW leaf policy tag (`'cc-blk` = 40B ctx/outp@24, `'cc-xor` = 56B ctx/outp@40), or nil.
+# local
+def xcl_cc_leaf_tag(pol):
+    if ((not (pol is None)) and (al_len(pol) > 3)):
+        return al_at(pol, 3)
+    else:
+        return None
+
+# Exact byte-range check for ChaCha20 HW leaf ctx loads (`67` = 40 B block ctx, `75` = 56 B xor ctx).
+# local
+def xcl_cc_ctx_load_err(sub: int, d: int, w: int) -> str | None:
+    if (al_num_eq(sub, 67) and ((d < 0) or (al_wrap((d + w)) > 40))):
+        return "ChaCha20 block ctx load out of 40B bounds"
+    elif (al_num_eq(sub, 75) and ((d < 0) or (al_wrap((d + w)) > 56))):
+        return "ChaCha20 xor ctx load out of 56B bounds"
+    else:
+        return None
+
 # Policy-aware variant of `xcl-store`: enforces strict provenance separation on TCB (`11`), TCB_HI (`51+`),
-# write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), and CALLER_FP (`59`), clears
-# stale trap FP/SP (`-1`/`-2`) and invalidated save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]`
-# pairing, and splits `st[84]` ONLY on `EXACT1 (14)`.
+# write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), CALLER_FP (`59`),
+# ChaCha20 ctx (`67`/`75`) and declared `outp` role (`83`), clears stale trap FP/SP (`-1`/`-2`) and invalidated
+# save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]` pairing, and splits `st[84]` on `EXACT1 (14)`.
 def xcl_store_pol(st, ea, w: int, v: int, sp: int, pol):
     k = al_at(ea, 0)
     vk = xcl_k(v)
     pk = (0 if (pol is None) else al_at(pol, 0))
+    cc = xcl_cc_leaf_tag(pol)
     sub_p = (al_at(pol, 2) if ((not (pol is None)) and (al_len(pol) > 2)) else None)
     if al_num_eq(k, 0):
         lo = al_at(ea, 1)
@@ -525,7 +570,7 @@ def xcl_store_pol(st, ea, w: int, v: int, sp: int, pol):
     elif al_num_eq(k, 1):
         return cons(
             xcl_smear(st, sp, v),
-            ("secret stored to the stack at an unbounded offset" if al_num_eq(v, 2) else None)
+            ("unbounded stack store in ChaCha20 HW leaf" if (not (cc is None)) else ("secret stored to the stack at an unbounded offset" if al_num_eq(v, 2) else None))
         )
     elif (al_num_eq(k, 2) and (not al_num_eq(al_at(ea, 2), 3))):
         d = al_at(ea, 1)
@@ -539,7 +584,22 @@ def xcl_store_pol(st, ea, w: int, v: int, sp: int, pol):
                 else (True if al_num_eq(v, 14) else (True if al_num_eq(v, 38) else xcl_cs_p(v)))
             )
         )
-        if (al_num_eq(v, 2) or al_truthy(xcl_verdict_p(v))):
+        if al_num_eq(sub, 83):
+            if (d < 0):
+                return cons(st, "negative offset store through ChaCha20 outp forbidden")
+            elif al_truthy(xcl_stk_p(v)):
+                return cons(st, "stack pointer stored outside the frame")
+            elif (al_num_eq(vk, 3) or al_num_eq(v, 0)):
+                return cons(st, "context/global pointer stored into output buffer")
+            elif al_num_eq(v, 15):
+                return cons(st, "clobbered/undefined value stored into output buffer")
+            elif al_truthy(xcl_verdict_p(v)):
+                return cons(st, "verdict value stored into output buffer")
+            else:
+                return cons(st, None)
+        elif (al_num_eq(sub, 67) or al_num_eq(sub, 75)):
+            return cons(st, "store into read-only ChaCha20 ctx forbidden")
+        elif (al_num_eq(v, 2) or al_truthy(xcl_verdict_p(v))):
             return cons(st, "secret or verdict stored into TCB/context memory")
         elif al_num_eq(v, 15):
             return cons(st, "clobbered/undefined value stored into TCB/context memory")
@@ -617,6 +677,12 @@ def xcl_store_pol(st, ea, w: int, v: int, sp: int, pol):
             return cons(st, "plain store to GLOBAL memory forbidden")
         else:
             return cons(st, "store through disallowed context subkind")
+    elif al_num_eq(k, 5):
+        return cons(st, "secret-indexed memory access")
+    elif al_num_eq(k, 7):
+        return cons(st, "clobbered/undefined register used as memory address")
+    elif (not (cc is None)):
+        return cons(st, "ChaCha20 HW leaf store outside declared outp buffer")
     elif al_truthy(xcl_stk_p(v)):
         return cons(st, "stack pointer stored outside the frame")
     elif ((al_num_eq(v, 2) or al_num_eq(v, 15) or al_truthy(xcl_verdict_p(v))) and al_num_eq(k, 2)):
@@ -631,10 +697,6 @@ def xcl_store_pol(st, ea, w: int, v: int, sp: int, pol):
     elif ((al_num_eq(vk, 3) or al_num_eq(v, 0)) and
         (al_num_eq(k, 2) or al_num_eq(k, 4) or al_num_eq(k, 6))):
         return cons(st, "context/global pointer stored into public-read memory")
-    elif al_num_eq(k, 5):
-        return cons(st, "secret-indexed memory access")
-    elif al_num_eq(k, 7):
-        return cons(st, "clobbered/undefined register used as memory address")
     else:
         return cons(st, None)
 
@@ -714,6 +776,14 @@ def xcl_mload_ex(st, ins, pubm: bool, pol, arch: str) -> tuple[int, Any]:
             (not al_num_eq(al_at(mem, 4), 0))):
             return cons(2, "load through caller frame pointer forbidden")
         elif (al_num_eq(al_at(ea, 0), 2) and
+            (not al_num_eq(al_at(mem, 4), 0)) and
+            (not (xcl_cc_ctx_load_err(al_at(ea, 2), al_at(ea, 1), al_at(mem, 3)) is None))):
+            return cons(2, xcl_cc_ctx_load_err(al_at(ea, 2), al_at(ea, 1), al_at(mem, 3)))
+        elif ((not (xcl_cc_leaf_tag(pol) is None)) and
+            al_num_eq(al_at(ea, 0), 6) and
+            (not al_num_eq(al_at(mem, 4), 0))):
+            return cons(2, "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)")
+        elif (al_num_eq(al_at(ea, 0), 2) and
             al_num_eq(al_at(ea, 2), 35) and
             (not (xcl_shim_p8_buf_load_err(st, pol, al_at(ea, 1), al_at(mem, 3)) is None))):
             return cons(2, xcl_shim_p8_buf_load_err(st, pol, al_at(ea, 1), al_at(mem, 3)))
@@ -786,6 +856,8 @@ def xcl_addi_v_ex(v: int, imm: int, pk: int) -> int:
             return 27
         else:
             return v
+    elif (al_num_eq(v, 83) and (imm >= 0)):
+        return 83
     elif (al_num_eq(xcl_k(v), 3) or al_num_eq(v, 0)):
         return 0
     elif ((imm >= 0) and (xcl_ub(v) >= 0)):
@@ -882,7 +954,7 @@ def xcl_step_stack(st, ins, op: int, av):
             al_truthy(xcl_verdict_p(cv))):
             return cons(st, ["secret or clobbered memory access in stos"])
         else:
-            r = xcl_store(st, ([1, 0, 0] if al_truthy(xcl_stk_p(dv)) else ([6, 0, 0] if al_num_eq(dv, 0) else ([2, 0, 0] if al_num_eq(dv, 3) else [3, 0, 0]))), 1, xcl_rv(st, 0), xcl_rv(st, spk))
+            r = xcl_store_pol(st, ([1, 0, 0] if al_truthy(xcl_stk_p(dv)) else ([6, 0, 0] if al_num_eq(dv, 0) else ([2, 0, dv] if al_num_eq(xcl_k(dv), 3) else [3, 0, 0]))), 1, xcl_rv(st, 0), xcl_rv(st, spk), pol)
             return cons(
                 xcl_set(xcl_set(xcl_set(head(r), 7, xcl_norm(dv)), 1, xcl_pv(0)), 81, -1),
                 (None if (tail(r) is None) else [tail(r)])
@@ -963,7 +1035,7 @@ def xcl_step_a64_ldpstp(st, ins, av, pubm: bool, pk: int, arch: str, e0):
             else ea
         )
         pol = (al_at(av, 4) if (al_len(av) > 4) else None)
-        bad_c = ("load from write-only CATCH_REC" if (al_num_eq(ek, 2) and al_num_eq(al_at(ea, 2), 19)) else ("load through caller frame pointer forbidden" if (al_num_eq(ek, 2) and al_num_eq(al_at(ea, 2), 59)) else (xcl_shim_p8_buf_load_err(st, pol, al_at(ea, 1), 16) if (al_num_eq(ek, 2) and al_num_eq(al_at(ea, 2), 35)) else None)))
+        bad_c = ("load from write-only CATCH_REC" if (al_num_eq(ek, 2) and al_num_eq(al_at(ea, 2), 19)) else ("load through caller frame pointer forbidden" if (al_num_eq(ek, 2) and al_num_eq(al_at(ea, 2), 59)) else (xcl_cc_ctx_load_err(al_at(ea, 2), al_at(ea, 1), 16) if (al_num_eq(ek, 2) and (not (xcl_cc_ctx_load_err(al_at(ea, 2), al_at(ea, 1), 16) is None))) else ("pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)" if ((not (xcl_cc_leaf_tag(pol) is None)) and al_num_eq(ek, 6)) else (xcl_shim_p8_buf_load_err(st, pol, al_at(ea, 1), 16) if (al_num_eq(ek, 2) and al_num_eq(al_at(ea, 2), 35)) else None)))))
         above = (
             al_bool((not al_truthy(pubm))) and
             (al_bool(al_num_eq(ek, 0)) and al_bool((al_wrap((al_at(ea, 2) + 16)) > 0)))
@@ -1042,7 +1114,8 @@ def xcl_step(st, ins, av):
         elif al_num_eq(op, 2):
             return xcl_finish(st, ins, (
                 14
-                if ((al_num_eq(pk, 6) or al_num_eq(pk, 8)) and al_num_eq(al_at(ins, 9), 1))
+                if ((al_num_eq(pk, 6) or al_num_eq(pk, 8) or (not (xcl_cc_leaf_tag(pol) is None))) and
+                    al_num_eq(al_at(ins, 9), 1))
                 else xcl_pv(al_at(ins, 9))
             ), av, e0)
         elif al_num_eq(op, 1):
@@ -1291,7 +1364,9 @@ def xcl_zref(st, ins, taken: bool):
 
 # Register name of key k for diagnostics.
 def xcl_kname(cx, k: int) -> str:
-    if al_equal(cx.get("arch"), "aarch64"):
+    if al_num_eq(k, 80):
+        return "flags"
+    elif al_equal(cx.get("arch"), "aarch64"):
         if (k >= 32):
             return ("v" + str(al_wrap((k - 32))))
         else:
@@ -1401,6 +1476,7 @@ def xcl_mark_exit(cx, bit: int):
 def xcl_ret(cx, i: int, st):
     pol = cx.get("pol")
     pk = al_at(pol, 0)
+    cc = xcl_cc_leaf_tag(pol)
     rv = xcl_rv(st, 0)
     open_ok = (
         (
@@ -1412,12 +1488,12 @@ def xcl_ret(cx, i: int, st):
         else None
     )
     cx0 = xcl_ret_base(xcl_mark_exit(cx, 1), i, st)
-    cx1 = (xcl_err(cx0, i, "call-clobbered/undefined value returned in rax/x0") if ((pk >= 4) and (pk <= 6) and al_num_eq(rv, 15)) else (xcl_err(cx0, i, "secret value returned in rax/x0") if ((pk >= 4) and al_num_eq(rv, 2)) else (xcl_err(cx0, i, "secret verdict returned in rax/x0 outside open-shim policy") if ((pk >= 4) and
+    cx1 = (xcl_err(cx0, i, "call-clobbered/undefined value returned in rax/x0") if ((((pk >= 4) and (pk <= 6)) or (not (cc is None))) and al_num_eq(rv, 15)) else (xcl_err(cx0, i, "secret value returned in rax/x0") if (((pk >= 4) or (not (cc is None))) and al_num_eq(rv, 2)) else (xcl_err(cx0, i, "secret verdict returned in rax/x0 outside open-shim policy") if ((pk >= 4) and
         al_truthy(xcl_verdict_p(rv)) and
-        (not (al_truthy(open_ok) and al_num_eq(rv, 22)))) else cx0)))
+        (not (al_truthy(open_ok) and al_num_eq(rv, 22)))) else (xcl_err(cx0, i, "ChaCha20 HW leaf must return exact public constant 1 in rax/x0") if ((not (cc is None)) and (not al_num_eq(rv, 14))) else cx0))))
     if al_num_eq(pk, 4):
         return xcl_err(cx1, i, "entry shim must dispatch to slow/fast paths, not ret")
-    elif (al_num_eq(pk, 5) and (not al_truthy(xcl_shim_aead12_p(pol)))):
+    elif (al_num_eq(pk, 5) and (xcl_shim_nargs(pol) <= 6)):
         return xcl_err(cx1, i, "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret")
     elif (al_num_eq(pk, 5) and (not al_num_eq(xcl_rv(st, 87), 1))):
         return xcl_err(cx1, i, "fast AEAD shim returned without calling paired rt_zc_* kernel")
@@ -1633,6 +1709,20 @@ def xcl_policy(arch: str, name: str):
             ["rt_aead_aes_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
             ["rt_aead_aes128_cbcmac_hw", 1, 0, [1, 2, 3, 4, 9]],
             ["rt_aead_aes128_ctr_hw", 1, 0, [1, 2, 3, 4, 9, 13, 14]],
+            [
+                "rt_aead_chacha20_block_hw",
+                1,
+                0,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 80],
+                sym("cc-blk")
+            ],
+            [
+                "rt_aead_chacha20_xor_hw",
+                1,
+                0,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 80],
+                sym("cc-xor")
+            ],
             ["rt_aead_aes128_gcm_hw", 1, 1],
             ["rt_aead_aes256_gcm_hw", 1, 1],
             ["rt_aead_chacha20_avx2", 1, 1, sym("strict-cc")],
@@ -1652,6 +1742,8 @@ def xcl_policy(arch: str, name: str):
             ["rt_aead_aes_ecb_hw", 1, 0],
             ["rt_aead_aes128_cbcmac_hw", 1, 0],
             ["rt_aead_aes128_ctr_hw", 1, 0],
+            ["rt_aead_chacha20_block_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], sym("cc-blk")],
+            ["rt_aead_chacha20_xor_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], sym("cc-xor")],
             ["rt_aead_aes128_gcm_hw", 1, 1],
             ["rt_aead_aes256_gcm_hw", 1, 1],
             ["rt_aead_chacha20_avx2", 1, 1],
@@ -1691,8 +1783,10 @@ def xcl_policy_find(tbl, name: str):
         row = cdar(tbl)
         if (tail(tail(row)) is None):
             return [head(row), nth(1, row)]
-        else:
+        elif (tail(tail(tail(row))) is None):
             return [head(row), nth(1, row), nth(2, row)]
+        else:
+            return [head(row), nth(1, row), nth(2, row), nth(3, row)]
     else:
         return xcl_policy_find(tail(tbl), name)
 
@@ -1708,6 +1802,8 @@ def xcl_known_leaves(arch: str):
                 "rt_aead_aes_ecb_hw",
                 "rt_aead_aes128_cbcmac_hw",
                 "rt_aead_aes128_ctr_hw",
+                "rt_aead_chacha20_block_hw",
+                "rt_aead_chacha20_xor_hw",
                 "rt_aead_aes128_gcm_hw",
                 "rt_aead_aes256_gcm_hw",
                 "rt_aead_chacha20_avx2",
@@ -1728,6 +1824,8 @@ def xcl_known_leaves(arch: str):
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
+                    "rt_aead_chacha20_block_hw",
+                    "rt_aead_chacha20_xor_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
                     "rt_aead_chacha20_avx2",
@@ -1851,7 +1949,12 @@ def xcl_audit_ex(code: str, p: int, size: int, addr: int, arch: str, sym_2: str,
     cs_init = xcl_shim_cs_init(arch, pol)
     init_regs = xav_append_fast(
         cs_init,
-        ([cons(ctxk, 3)] if al_num_eq(pk, 1) else ([cons(28, 11), cons(9, 35)] if al_num_eq(pk, 7) else ([cons(28, 11), cons(9, 35), cons(11, 155), cons(12, 219), cons(29, 59)] if (al_num_eq(pk, 8) and al_eq(al_at(pol, 2), sym("entry"))) else ([cons(28, 11), cons(9, 35), cons(11, 27), cons(12, 27), cons(29, 59)] if al_num_eq(pk, 8) else ([cons(2, 2)] if (al_equal(arch, "x86-64") and
+        ([
+            cons(
+                ctxk,
+                (67 if al_equal(sym_2, "rt_aead_chacha20_block_hw") else (75 if al_equal(sym_2, "rt_aead_chacha20_xor_hw") else 3))
+            )
+        ] if al_num_eq(pk, 1) else ([cons(28, 11), cons(9, 35)] if al_num_eq(pk, 7) else ([cons(28, 11), cons(9, 35), cons(11, 155), cons(12, 219), cons(29, 59)] if (al_num_eq(pk, 8) and al_eq(al_at(pol, 2), sym("entry"))) else ([cons(28, 11), cons(9, 35), cons(11, 27), cons(12, 27), cons(29, 59)] if al_num_eq(pk, 8) else ([cons(2, 2)] if (al_equal(arch, "x86-64") and
             (al_equal(sym_2, "rt_p256_madd_hw") or
                 al_equal(sym_2, "rt_fe25519_ed_add_hw") or
                 al_equal(sym_2, "rt_mont_gather_hw") or
@@ -1924,7 +2027,7 @@ def xcl_audit_ex(code: str, p: int, size: int, addr: int, arch: str, sym_2: str,
         None
         if (not al_num_eq((exm & 2), 0))
         else (sym_2 + ": fast hash shim has no reachable tail-jump exit to paired rt_zc_* kernel")
-    ) if (al_num_eq(pk, 5) and (not al_truthy(xcl_shim_aead12_p(pol)))) else (
+    ) if (al_num_eq(pk, 5) and (xcl_shim_nargs(pol) <= 6)) else (
         None
         if (not al_num_eq((exm & 1), 0))
         else (sym_2 + ": no reachable valid return exit (infinite loop or trap-only leaf)")

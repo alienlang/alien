@@ -2579,18 +2579,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                                     xa_sb_has_p("rt_aead_aes128_ctr_hw", ref_m),
                                     [&]() -> AlVal {
                                       return al_or(
-                                        xa_sb_has_p("rt_aead_aes128_gcm_hw", ref_m),
+                                        xa_sb_has_p("rt_aead_chacha20_block_hw", ref_m),
                                         [&]() -> AlVal {
                                           return al_or(
-                                            xa_sb_has_p("rt_aead_aes256_gcm_hw", ref_m),
+                                            xa_sb_has_p("rt_aead_chacha20_xor_hw", ref_m),
                                             [&]() -> AlVal {
                                               return al_or(
-                                                xa_sb_has_p("rt_aead_chacha20_avx2", ref_m),
+                                                xa_sb_has_p("rt_aead_aes128_gcm_hw", ref_m),
                                                 [&]() -> AlVal {
                                                   return al_or(
-                                                    xa_sb_has_p("rt_aead_aes256_gcm_siv_hw", ref_m),
+                                                    xa_sb_has_p("rt_aead_aes256_gcm_hw", ref_m),
                                                     [&]() -> AlVal {
-                                                      return xa_sb_has_p("rt_argon2_fill_block_avx2", ref_m);
+                                                      return al_or(
+                                                        xa_sb_has_p("rt_aead_chacha20_avx2", ref_m),
+                                                        [&]() -> AlVal {
+                                                          return al_or(
+                                                            xa_sb_has_p("rt_aead_aes256_gcm_siv_hw", ref_m),
+                                                            [&]() -> AlVal {
+                                                              return xa_sb_has_p("rt_argon2_fill_block_avx2", ref_m);
+                                                            }
+                                                          );
+                                                        }
+                                                      );
                                                     }
                                                   );
                                                 }

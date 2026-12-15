@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3211,6 +3211,49 @@ export function xaBeA64LeafEmitTramp3(cSym: unknown, params0: unknown, cl: unkno
   return xaRevPrepend(entry, xaAppendFast(al_vec_ref(cl, 1n), cons([sym("lbl"), slow], tail(general))));
 }
 
+/** Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B). */
+// local
+function xaBeA64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown): unknown {
+  if ((nparams <= 6n)) {
+    return [[sym("lbl"), xaBeLeafFastLbl(cSym)], [sym("b"), rtZcSym]];
+  } else {
+    const fsz = ((nparams === 7n) ? 64n : ((nparams === 9n) ? 80n : 96n));
+    const d = xaBeLeafMkDesc("aarch64", "aapcs64", true, null, null, fsz, null);
+    const pack = ((nparams === 7n) ? [
+      [sym("stp-off"), 0n, 1n, 31n, 0n],
+      [sym("stp-off"), 2n, 3n, 31n, 2n],
+      [sym("stp-off"), 4n, 5n, 31n, 4n],
+      [sym("str-x"), 6n, 31n, 48n]
+    ] : ((nparams === 9n) ? [
+      [sym("stp-off"), 0n, 1n, 31n, 0n],
+      [sym("stp-off"), 2n, 3n, 31n, 2n],
+      [sym("stp-off"), 4n, 5n, 31n, 4n],
+      [sym("stp-off"), 6n, 7n, 31n, 6n],
+      [sym("ldr-x"), 9n, 29n, 16n],
+      [sym("str-x"), 9n, 31n, 64n]
+    ] : [
+      [sym("stp-off"), 0n, 1n, 31n, 0n],
+      [sym("stp-off"), 2n, 3n, 31n, 2n],
+      [sym("stp-off"), 4n, 5n, 31n, 4n],
+      [sym("stp-off"), 6n, 7n, 31n, 6n],
+      [sym("ldp-off"), 9n, 10n, 29n, 2n],
+      [sym("ldp-off"), 11n, 12n, 29n, 4n],
+      [sym("stp-off"), 9n, 10n, 31n, 8n],
+      [sym("stp-off"), 11n, 12n, 31n, 10n]
+    ]));
+    return cons(
+      [sym("lbl"), xaBeLeafFastLbl(cSym)],
+      xaAppendFast(
+        xaBeA64LeafPrologue(d),
+        xaAppendFast(
+          pack,
+          xaAppendFast([[sym("mov-rr"), 0n, 31n], [sym("bl"), rtZcSym]], xaBeA64LeafEpilogue(d, [sym("ret")]))
+        )
+      )
+    );
+  }
+}
+
 /** Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`. */
 // local
 function xaBeA64LeafZcTrampTry(d: unknown, flbl: unknown, idx: unknown, general: unknown): unknown {
@@ -3220,34 +3263,7 @@ function xaBeA64LeafZcTrampTry(d: unknown, flbl: unknown, idx: unknown, general:
   } else {
     const cSym = xaFfiExpCSym(d);
     const slow = xaBeLeafSlowLbl(cSym);
-    const fast = (
-      (tail(m) <= 6n)
-        ? [[sym("lbl"), xaBeLeafFastLbl(cSym)], [sym("b"), head(m)]]
-        : (() => {
-          const fd = xaBeLeafMkDesc("aarch64", "aapcs64", true, null, null, 96n, null);
-          return cons(
-            [sym("lbl"), xaBeLeafFastLbl(cSym)],
-            xaAppendFast(
-              xaBeA64LeafPrologue(fd),
-              xaAppendFast(
-                [
-                  [sym("stp-off"), 0n, 1n, 31n, 0n],
-                  [sym("stp-off"), 2n, 3n, 31n, 2n],
-                  [sym("stp-off"), 4n, 5n, 31n, 4n],
-                  [sym("stp-off"), 6n, 7n, 31n, 6n],
-                  [sym("ldp-off"), 9n, 10n, 29n, 2n],
-                  [sym("ldp-off"), 11n, 12n, 29n, 4n],
-                  [sym("stp-off"), 9n, 10n, 31n, 8n],
-                  [sym("stp-off"), 11n, 12n, 31n, 10n],
-                  [sym("mov-rr"), 0n, 31n],
-                  [sym("bl"), head(m)]
-                ],
-                xaBeA64LeafEpilogue(fd, [sym("ret")])
-              )
-            )
-          );
-        })()
-    );
+    const fast = xaBeA64LeafZcFastBody(cSym, head(m), tail(m));
     return xaRevPrepend(
       xaBeA64LeafEntryGuards(cSym, slow),
       xaAppendFast(fast, cons([sym("lbl"), slow], tail(general)))
