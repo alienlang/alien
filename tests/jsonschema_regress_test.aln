@@ -1080,8 +1080,28 @@
         (ck (equal (jm/jmes-search "`\"a\\\\\"`" doc) (res/Ok (jp/JStr "a\\"))) "JSON backtick literal preserves \\\\ for JSON parser")
         (ck (equal (jm/jmes-search "`\"a\\\\\\`\"`" doc) (res/Ok (jp/JStr "a\\`"))) "JSON backtick literal handles \\\\ + escaped backtick")))))
 
+;; Regression: idn-hostname and idn-email validate ASCII Punycode A-labels (xn--) instead of bypassing IDNA.
+(def case-idn-alabel-validation () -> str
+  (let ((s-host (schema-fmt "{'format': 'idn-hostname'}"))
+        (s-mail (schema-fmt "{'format': 'idn-email'}")))
+    (verdict "idn-alabel-validation"
+      (->> nil
+        (cv s-host "idn-hostname rejects overflowing Punycode A-label" (jp/JStr "xn--99999999999999") nil)
+        (cv s-host "idn-hostname rejects invalid Punycode digit A-label" (jp/JStr "xn--0") nil)
+        (cv s-host "idn-hostname rejects uppercase invalid Punycode A-label" (jp/JStr "XN--0") nil)
+        (cv s-host "idn-hostname rejects double-encoded ACE label" (jp/JStr "xn--xn---epa.test") nil)
+        (cv s-host "idn-hostname rejects truncated Punycode ACE label" (jp/JStr "xn--bcher-kv.example") nil)
+        (cv s-host "idn-hostname rejects non-xn double-hyphen at positions 3-4" (jp/JStr "ab--cd.example") nil)
+        (cv s-host "idn-hostname rejects trailing root dot on valid A-label" (jp/JStr "xn--bcher-kva.") nil)
+        (cv s-host "idn-hostname accepts canonical A-label" (jp/JStr "xn--bcher-kva.example") t)
+        (cv s-host "idn-hostname accepts uppercase canonical A-label" (jp/JStr "XN--BCHER-KVA.EXAMPLE") t)
+        (cv s-host "idn-hostname accepts double-hyphen after position 4" (jp/JStr "abc--def.example") t)
+        (cv s-mail "idn-email rejects invalid Punycode A-label domain" (jp/JStr "user@xn--99999999999999") nil)
+        (cv s-mail "idn-email rejects bad digit A-label domain" (jp/JStr "user@xn--0") nil)
+        (cv s-mail "idn-email accepts canonical A-label domain" (jp/JStr "user@xn--bcher-kva.example") t)))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112) (case-hardening-fast-paths) (case-canonical-key-jbig) (case-swar-and-disc-fast) (case-fast-review-fixes) (case-disc-bailout-parity) (case-const-enum-unique-step-budget) (case-dfa-forged-bounds) (case-utf8-error-clipping) (case-jmes-raw-escapes)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112) (case-hardening-fast-paths) (case-canonical-key-jbig) (case-swar-and-disc-fast) (case-fast-review-fixes) (case-disc-bailout-parity) (case-const-enum-unique-step-budget) (case-dfa-forged-bounds) (case-utf8-error-clipping) (case-jmes-raw-escapes) (case-idn-alabel-validation)
     "ALL_TESTS_PASSED"))
