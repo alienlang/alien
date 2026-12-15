@@ -84,10 +84,10 @@ export namespace acr_quic_cc {
 
   /**
    * Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-   * and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+   * and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
    */
   export function pathNextToken(p: QPath, ip: string, port: bigint): [QPath, string] {
-    const n = al_wrap((qpathSeq(p) + 1n));
+    const n = w.fxSatAdd(w.imax(0n, qpathSeq(p)), 1n);
     const cnt = (w.be32((n >> 32n)) + w.be32(n));
     const tok = al_sub((sha256((qpathSecret(p) + cnt + ip + ":" + al_str(port)))), 0n, 8n);
     return cons(qpathWithSeq(p, n), tok);
@@ -441,31 +441,42 @@ export namespace acr_quic_cc {
     return localCidsLoop(qcidsLocal(cs), null);
   }
 
-  /** Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq. */
+  /** Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem). */
   // local
-  function issueLocalLoop(secret: string, seq: bigint, rem: bigint, loc: readonly QLocalCid[], reg: readonly string[], out: readonly [bigint, [string, string]][]): [readonly QLocalCid[], [readonly string[], readonly [bigint, [string, string]][]]] {
+  function issueLocalLoop(secret: string, seq: bigint, rem: bigint, newLoc: readonly QLocalCid[], reg: readonly string[], out: readonly [bigint, [string, string]][]): [readonly QLocalCid[], [readonly string[], readonly [bigint, [string, string]][]]] {
     if ((rem <= 0n)) {
-      return cons(loc, cons(reg, reverse(out)));
+      return cons(reverse(newLoc), cons(reg, reverse(out)));
     } else {
       const cid = al_sub((sha256((secret + "cid-id:" + al_str(seq)))), 0n, 8n);
       const tok = al_sub((sha256((secret + "cid-rst:" + al_str(seq)))), 0n, 16n);
-      return issueLocalLoop(secret, al_wrap((seq + 1n)), al_wrap((rem - 1n)), append(loc, [makeQlocalcid(seq, cid)]), cons(cid, reg), cons(cons(seq, cons(cid, tok)), out));
+      const loc1 = cons(makeQlocalcid(seq, cid), newLoc);
+      const reg1 = cons(cid, reg);
+      const out1 = cons(cons(seq, cons(cid, tok)), out);
+      if ((rem <= 1n)) {
+        return cons(reverse(loc1), cons(reg1, reverse(out1)));
+      } else {
+        return issueLocalLoop(secret, al_wrap((seq + 1n)), al_wrap((rem - 1n)), loc1, reg1, out1);
+      }
     }
   }
 
-  /** Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)). */
+  /** Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)). */
   export function cidsIssueLocal(cs: QCids, secret: string, count: bigint): [QCids, readonly [bigint, [string, string]][]] {
-    if ((count <= 0n)) {
+    const lmax = w.imax(0n, qcidsLocalMax(cs));
+    const headroom = al_wrap((1152921504606846975n - lmax));
+    const slotRoom = al_wrap((64n - al_len(qcidsLocal(cs))));
+    const n = w.imin(w.imin(count, slotRoom), headroom);
+    if ((n <= 0n)) {
       return cons(cs, null);
     } else {
-      const start = al_wrap((qcidsLocalMax(cs) + 1n));
-      const r = issueLocalLoop(secret, start, count, qcidsLocal(cs), qcidsEpReg(cs), null);
+      const start = al_wrap((lmax + 1n));
+      const r = issueLocalLoop(secret, start, n, null, qcidsEpReg(cs), null);
       const cs1 = makeQcids(
         qcidsActiveSeq(cs),
         qcidsRetireHi(cs),
         qcidsPeer(cs),
-        r[0],
-        al_wrap((qcidsLocalMax(cs) + count)),
+        append(qcidsLocal(cs), r[0]),
+        al_wrap((lmax + n)),
         r[1][0],
         qcidsEpUnreg(cs)
       );

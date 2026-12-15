@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 13 structs | 2 effectful]
+// [Alien pure view (go) | 155 fns, 13 structs | 2 effectful]
 package acr_quic_wire
 
 // Alien semantics helpers used below
@@ -192,22 +192,40 @@ func be64(v int64) string {
 	return alCat(be32(alShr(v, 32)), be32(v))
 }
 
-// Read a big-endian 24-bit integer at offset i.
+// Read a big-endian 24-bit integer at offset i (returns 0 if out of range).
 func rd24(s string, i int64) int64 {
-	return (alWrap(alShl(alAt(s, i), 16)) | (alWrap(alShl(alAt(s, alWrap((i + 1))), 8)) | alAt(s, alWrap((i + 2)))))
+	if ((i < 0) || (i > alWrap((alLen(s) - 3)))) {
+		return 0
+	} else {
+		return (alWrap(alShl(alAt(s, i), 16)) | (alWrap(alShl(alAt(s, alWrap((i + 1))), 8)) | alAt(s, alWrap((i + 2)))))
+	}
 }
 
-// Read a big-endian 32-bit integer at offset i.
+// Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 func rd32(s string, i int64) int64 {
-	return (alWrap(alShl(rd24(s, i), 8)) | alAt(s, alWrap((i + 3))))
+	if ((i < 0) || (i > alWrap((alLen(s) - 4)))) {
+		return 0
+	} else {
+		return (alWrap(alShl(rd24(s, i), 8)) | alAt(s, alWrap((i + 3))))
+	}
 }
 
-// Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-func beInt(s string, i int64, end int64, acc int64) int64 {
+// Inner loop folding validated big-endian byte span s[i..end) into acc.
+// local
+func beIntLoop(s string, i int64, end int64, acc int64) int64 {
 	if (i >= end) {
 		return acc
 	} else {
-		return beInt(s, alWrap((i + 1)), end, (alWrap(alShl(acc, 8)) | alAt(s, i)))
+		return beIntLoop(s, alWrap((i + 1)), end, (alWrap(alShl(acc, 8)) | alAt(s, i)))
+	}
+}
+
+// Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0).
+func beInt(s string, i int64, end int64, acc int64) int64 {
+	if (i < 0) {
+		return acc
+	} else {
+		return beIntLoop(s, i, imin(end, alLen(s)), acc)
 	}
 }
 
@@ -247,10 +265,12 @@ func xorSbLoop(a string, b string, i int64, n int64, sb Strbuf) string {
 	}
 }
 
-// XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
+// XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks.
 func xorBytes(a string, b string) string {
-	n := alLen(a)
-	if (n == 1) {
+	n := imin(alLen(a), alLen(b))
+	if (n <= 0) {
+		return ""
+	} else if (n == 1) {
 		return bytesByte((alAt(a, 0) ^ alAt(b, 0)))
 	} else if (n == 2) {
 		return alCat(bytesByte((alAt(a, 0) ^ alAt(b, 0))), bytesByte((alAt(a, 1) ^ alAt(b, 1))))
@@ -333,17 +353,23 @@ func hexNib(v int64) string {
 	return bytesByte(func() any { if (v < 10) { return alWrap((48 + v)) }; return alWrap((87 + v)) }())
 }
 
-// Hex-encode s from the end so the chunk list comes out in order.
-func hexLoop(s string, i int64, acc []string) string {
+// Inner loop hex-encoding s[0..i] from the end for validated i < len(s).
+// local
+func hexLoopGo(s string, i int64, acc []string) string {
 	if (i < 0) {
 		return bytesConcat(acc)
 	} else {
-		return hexLoop(
+		return hexLoopGo(
 			s,
 			alWrap((i - 1)),
 			alCons(hexNib(alShr(alAt(s, i), 4)), alCons(hexNib((alAt(s, i) & 15)), acc)),
 		)
 	}
+}
+
+// Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order.
+func hexLoop(s string, i int64, acc []string) string {
+	return hexLoopGo(s, imin(i, alWrap((alLen(s) - 1))), acc)
 }
 
 // Decode one hex digit to 0..15, or -1 when invalid.
@@ -425,22 +451,31 @@ func vlq(v int64) string {
 	}
 }
 
-// Encoded size announced by the two high bits of the first byte.
+// Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds).
 func vlqSizeAt(s string, off int64) int64 {
-	return alWrap(alShl(1, alShr(alAt(s, off), 6)))
+	if ((off < 0) || (off >= alLen(s))) {
+		return 0
+	} else {
+		return alWrap(alShl(1, alShr(alAt(s, off), 6)))
+	}
 }
 
-// True when a complete varint fits before end and its value stays within the fixnum ceiling.
+// True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 func vlqOk(s string, off int64, end int64) bool {
+	lim := imin(end, alLen(s))
 	return ((off >= 0) &&
-		(off < end) &&
-		(alWrap((off + vlqSizeAt(s, off))) <= end) &&
+		(off < lim) &&
+		(alWrap((off + vlqSizeAt(s, off))) <= lim) &&
 		((alAt(s, off) < 192) || ((alAt(s, off) & 63) < 16)))
 }
 
-// Value of the varint at off (caller has checked vlq-ok).
+// Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 func vlqAt(s string, off int64) int64 {
-	return beInt(s, alWrap((off + 1)), alWrap((off + vlqSizeAt(s, off))), (alAt(s, off) & 63))
+	if (!(alTruthy(vlqOk(s, off, alLen(s))))) {
+		return 0
+	} else {
+		return beInt(s, alWrap((off + 1)), alWrap((off + vlqSizeAt(s, off))), (alAt(s, off) & 63))
+	}
 }
 
 // Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
@@ -463,13 +498,15 @@ func vlqs(s string, off int64, end int64, n int64, acc []int64) *struct{ Head []
 	}
 }
 
-// Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
+// Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers).
 func pnBytes(pn int64, n int64) string {
-	if (n == 1) {
+	if (n <= 0) {
+		return ""
+	} else if (n == 1) {
 		return bytesByte((pn & 255))
 	} else if (n == 2) {
 		return alCat(bytesByte((alShr(pn, 8) & 255)), bytesByte((pn & 255)))
-	} else if (n == 4) {
+	} else if (n >= 4) {
 		return be32(pn)
 	} else {
 		return alSub(be32(pn), alWrap((4 - n)), 4)
@@ -492,11 +529,15 @@ func encAckRanges(prevLo int64, rs []struct{ Head int64; Tail int64 }, acc []str
 	}
 }
 
-// Encode an ACK frame (type 0x02) from descending ranges.
+// Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty).
 func encAck(delay int64, rs []struct{ Head int64; Tail int64 }) string {
-	hi := alHead(alHead(rs))
-	lo := alTail(alHead(rs))
-	return alCat(b1(2), vlq(hi), vlq(delay), vlq(alWrap((alLen(rs) - 1))), vlq(alWrap((hi - lo))), encAckRanges(lo, alTail(rs), nil))
+	if (rs == nil) {
+		return ""
+	} else {
+		hi := alHead(alHead(rs))
+		lo := alTail(alHead(rs))
+		return alCat(b1(2), vlq(hi), vlq(delay), vlq(alWrap((alLen(rs) - 1))), vlq(alWrap((hi - lo))), encAckRanges(lo, alTail(rs), nil))
+	}
 }
 
 // Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
@@ -505,22 +546,34 @@ func maxStreamCount() int64 {
 	return 288230376151711744
 }
 
-// Count a run of zero bytes (consecutive PADDING frames).
-func zeroRun(s string, i int64, end int64) int64 {
-	if ((i < end) && (alAt(s, i) == 0)) {
-		return zeroRun(s, alWrap((i + 1)), end)
+// Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s).
+// local
+func zeroRunLoop(s string, i int64, lim int64) int64 {
+	if ((i < lim) && (alAt(s, i) == 0)) {
+		return zeroRunLoop(s, alWrap((i + 1)), lim)
 	} else {
 		return i
+	}
+}
+
+// Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)).
+func zeroRun(s string, i int64, end int64) int64 {
+	if (i < 0) {
+		return i
+	} else {
+		return zeroRunLoop(s, i, imin(end, alLen(s)))
 	}
 }
 
 // Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
 // 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
 func streamCountAt(s string, off int64, end int64) *struct{ Head int64; Tail int64 } {
-	if alTruthy(vlqOk(s, off, end)) {
+	lim := imin(end, alLen(s))
+	if alTruthy(vlqOk(s, off, lim)) {
 		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
 	} else if ((off >= 0) &&
-		(alWrap((off + 8)) <= end) &&
+		(off < lim) &&
+		(8 <= alWrap((lim - off))) &&
 		(alAt(s, off) == 208) &&
 		(zeroRun(s, alWrap((off + 1)), alWrap((off + 8))) == alWrap((off + 8)))) {
 		return alCons(vlqCeiling(), alWrap((off + 8)))
@@ -561,14 +614,15 @@ func decAckRanges(s string, p int64, end int64, n int64, prevLo int64, acc []str
 	}
 }
 
-// Decode a varint length followed by that many bytes as (bytes . next), or nil.
+// Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil.
 func decLenbytes(s string, p int64, end int64) *struct{ Head string; Tail int64 } {
-	if (!(alTruthy(vlqOk(s, p, end)))) {
+	lim := imin(end, alLen(s))
+	if (!(alTruthy(vlqOk(s, p, lim)))) {
 		return nil
 	} else {
 		n := vlqAt(s, p)
 		q := alWrap((p + vlqSizeAt(s, p)))
-		if ((n < 0) || (n > alWrap((end - q)))) {
+		if ((n < 0) || (n > alWrap((lim - q)))) {
 			return nil
 		} else {
 			return alCons(alSub(s, q, alWrap((q + n))), alWrap((q + n)))
@@ -576,16 +630,24 @@ func decLenbytes(s string, p int64, end int64) *struct{ Head string; Tail int64 
 	}
 }
 
-// Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
+// Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0).
 func pnNonce(iv string, pn int64) string {
-	w1 := (bytesU32At(iv, 4) ^ swap32(alShr(pn, 32)))
-	w2 := (bytesU32At(iv, 8) ^ swap32(pn))
-	return alCat(alSub(iv, 0, 4), bytesU32(w1), bytesU32(w2))
+	if ((!(alLen(iv) == 12)) || (pn < 0)) {
+		return ""
+	} else {
+		w1 := (bytesU32At(iv, 4) ^ swap32(alShr(pn, 32)))
+		w2 := (bytesU32At(iv, 8) ^ swap32(pn))
+		return alCat(alSub(iv, 0, 4), bytesU32(w1), bytesU32(w2))
+	}
 }
 
-// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B.
 func hpMask(hp string, sample string) string {
-	return alSub(tls.chacha20Block(hp, bytesU32At(sample, 0), alSub(sample, 4, 16)), 0, 5)
+	if ((!(alLen(hp) == 32)) || (!(alLen(sample) == 16))) {
+		return ""
+	} else {
+		return alSub(tls.chacha20Block(hp, bytesU32At(sample, 0), alSub(sample, 4, 16)), 0, 5)
+	}
 }
 
 // Append zero bytes (PADDING frames) until payload has at least n bytes.
@@ -2169,7 +2231,7 @@ func pnDecode(largest int64, truncated int64, nbits int64) int64 {
 func pnWindowAdd(rs []struct{ Head int64; Tail int64 }, floor int64, pn int64) struct{ Head []struct{ Head int64; Tail int64 }; Tail int64 } {
 	all := rangesAddLoop(rs, pn, nil)
 	gone := dropRanges(all, 32)
-	return struct{ Head []struct{ Head int64; Tail int64 }; Tail int64 }{Head: takeRanges(all, 32, nil), Tail: func() any { if (gone == nil) { return floor }; return imax(floor, alWrap((alHead(alHead(gone)) + 1))) }()}
+	return struct{ Head []struct{ Head int64; Tail int64 }; Tail int64 }{Head: takeRanges(all, 32, nil), Tail: func() any { if (gone == nil) { return floor }; return imax(floor, fxSatAdd(alHead(alHead(gone)), 1)) }()}
 }
 
 // True when pn was already received or lies below the replay floor.
@@ -2252,11 +2314,11 @@ func parseHdrRaw(s string, shortDcidLen int64) *HdrRaw {
 	}
 }
 
-// Keys of map m whose value equals target.
+// Keys of map m whose value equals target (skips keys absent from m).
 func mapKeysFor[V any](m map[string]V, ks []string, target V, acc []string) []string {
 	if (ks == nil) {
 		return acc
-	} else if alEqual(m[alHead(ks)], target) {
+	} else if (alHas(m, alHead(ks)) && alEqual(m[alHead(ks)], target)) {
 		return mapKeysFor(m, alTail(ks), target, alCons(alHead(ks), acc))
 	} else {
 		return mapKeysFor(m, alTail(ks), target, acc)
@@ -2326,24 +2388,25 @@ func decAckRaw(s string, p int64, end int64, ecn bool) *struct{ Head struct{ Hea
 
 // Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
 func decStreamRaw(s string, p int64, end int64, ft int64) *struct{ Head struct{ Head struct{ Head int64; Tail int64 }; Tail struct{ Head string; Tail bool } }; Tail int64 } {
-	if (!(alTruthy(vlqOk(s, p, end)))) {
+	lim := imin(end, alLen(s))
+	if (!(alTruthy(vlqOk(s, p, lim)))) {
 		return nil
 	} else {
 		sid := vlqAt(s, p)
 		p1 := alWrap((p + vlqSizeAt(s, p)))
 		hasOff := ((ft & 4) == 4)
 		hasLen := ((ft & 2) == 2)
-		if (alTruthy(hasOff) && (!(alTruthy(vlqOk(s, p1, end))))) {
+		if (alTruthy(hasOff) && (!(alTruthy(vlqOk(s, p1, lim))))) {
 			return nil
 		} else {
 			off := func() any { if alTruthy(hasOff) { return vlqAt(s, p1) }; return 0 }()
 			p2 := func() any { if alTruthy(hasOff) { return alWrap((p1 + vlqSizeAt(s, p1))) }; return p1 }()
-			if (alTruthy(hasLen) && (!(alTruthy(vlqOk(s, p2, end))))) {
+			if (alTruthy(hasLen) && (!(alTruthy(vlqOk(s, p2, lim))))) {
 				return nil
 			} else {
-				n := func() any { if alTruthy(hasLen) { return vlqAt(s, p2) }; return alWrap((end - p2)) }()
+				n := func() any { if alTruthy(hasLen) { return vlqAt(s, p2) }; return alWrap((lim - p2)) }()
 				p3 := func() any { if alTruthy(hasLen) { return alWrap((p2 + vlqSizeAt(s, p2))) }; return p2 }()
-				if ((n < 0) || (n > alWrap((end - p3))) || (off > alWrap((vlqCeiling() - n)))) {
+				if ((n < 0) || (n > alWrap((lim - p3))) || (off > alWrap((vlqCeiling() - n)))) {
 					return nil
 				} else {
 					return alCons(alCons(alCons(sid, off), alCons(alSub(s, p3, alWrap((p3 + n))), ((ft & 1) == 1))), alWrap((p3 + n)))
@@ -2355,11 +2418,12 @@ func decStreamRaw(s string, p int64, end int64, ft int64) *struct{ Head struct{ 
 
 // Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
 func decCloseRaw(s string, p int64, end int64, app bool) *struct{ Head struct{ Head struct{ Head int64; Tail int64 }; Tail string }; Tail int64 } {
-	r := vlqs(s, p, end, func() any { if alTruthy(app) { return 1 }; return 2 }(), nil)
+	lim := imin(end, alLen(s))
+	r := vlqs(s, p, lim, func() any { if alTruthy(app) { return 1 }; return 2 }(), nil)
 	if (r == nil) {
 		return nil
 	} else {
-		rs := decLenbytes(s, alTail(r), end)
+		rs := decLenbytes(s, alTail(r), lim)
 		if (rs == nil) {
 			return nil
 		} else {
@@ -2371,8 +2435,9 @@ func decCloseRaw(s string, p int64, end int64, app bool) *struct{ Head struct{ H
 // Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
 // Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
 func decNewCidRaw(s string, p int64, end int64) *struct{ Head struct{ Head int64; Tail int64 }; Tail struct{ Head struct{ Head string; Tail string }; Tail int64 } } {
-	r := vlqs(s, p, end, 2, nil)
-	if ((r == nil) || (alTail(r) >= end)) {
+	lim := imin(end, alLen(s))
+	r := vlqs(s, p, lim, 2, nil)
+	if ((r == nil) || (alTail(r) >= lim)) {
 		return nil
 	} else {
 		seq := nth(0, alHead(r))
@@ -2382,7 +2447,7 @@ func decNewCidRaw(s string, p int64, end int64) *struct{ Head struct{ Head int64
 		c0 := alWrap((q + 1))
 		c1 := alWrap((c0 + cl))
 		nxt := alWrap((c1 + 16))
-		if ((seq < 1) || (ret < 0) || (ret > seq) || (cl < 1) || (cl > 20) || (nxt > end)) {
+		if ((seq < 1) || (ret < 0) || (ret > seq) || (cl < 1) || (cl > 20) || (nxt > lim)) {
 			return nil
 		} else {
 			return alCons(alCons(seq, ret), alCons(alCons(alSub(s, c0, c1), alSub(s, c1, nxt)), nxt))
@@ -2390,19 +2455,21 @@ func decNewCidRaw(s string, p int64, end int64) *struct{ Head struct{ Head int64
 	}
 }
 
-// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates).
 func streamTotalsMap(m map[int64]QStream, ks []int64, b int64, n int64, off int64) []int64 {
 	if (ks == nil) {
 		return []any{b, n, off}
+	} else if (!(alHas(m, alHead(ks)))) {
+		return streamTotalsMap(m, alTail(ks), b, n, off)
 	} else {
 		st := m[alHead(ks)]
 		ch := qstreamRxChunks(st)
 		return streamTotalsMap(
 			m,
 			alTail(ks),
-			alWrap((b + ckBytes(ch))),
-			alWrap((n + ckCount(ch))),
-			alWrap((off + qstreamRxOff(st))),
+			fxSatAdd(b, ckBytes(ch)),
+			fxSatAdd(n, ckCount(ch)),
+			fxSatAdd(off, qstreamRxOff(st)),
 		)
 	}
 }

@@ -50,10 +50,10 @@ path_clear(P) ->
     make_qpath("", 0, "", 0, 0, 0, "", qpath_secret(P), qpath_seq(P)).
 
 %% Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-%% and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+%% and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
 % -spec path_next_token(qpath(), string(), integer()) -> {qpath(), string()}.
 path_next_token(P, Ip, Port) ->
-    N = al_wrap((qpath_seq(P) + 1)),
+    N = acr_quic_wire:fx_sat_add(acr_quic_wire:imax(0, qpath_seq(P)), 1),
     Cnt = (acr_quic_wire:be32((N bsr 32)) ++ acr_quic_wire:be32(N)),
     Tok = al_sub(sha256((qpath_secret(P) ++ Cnt ++ Ip ++ ":" ++ al_str(Port))), 0, 8),
     al_cons(qpath_with_seq(P, N), Tok).
@@ -462,39 +462,42 @@ local_cids_loop(Xs, Acc) ->
 cids_local_list(Cs) ->
     local_cids_loop(qcids_local(Cs), nil).
 
-%% Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
+%% Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
 % local
 % -spec issue_local_loop(string(), integer(), integer(), list(qlocalcid()), list(string()), list({integer(), {string(), string()}})) -> {list(qlocalcid()), {list(string()), list({integer(), {string(), string()}})}}.
-issue_local_loop(Secret, Seq, Rem, Loc, Reg, Out) ->
+issue_local_loop(Secret, Seq, Rem, NewLoc, Reg, Out) ->
     case (Rem =< 0) of
-        true -> [Loc | al_cons(Reg, lists:reverse(Out))];
+        true -> [lists:reverse(NewLoc) | al_cons(Reg, lists:reverse(Out))];
         false ->
             Cid = al_sub(sha256((Secret ++ "cid-id:" ++ al_str(Seq))), 0, 8),
             Tok = al_sub(sha256((Secret ++ "cid-rst:" ++ al_str(Seq))), 0, 16),
-            issue_local_loop(
-                Secret,
-                al_wrap((Seq + 1)),
-                al_wrap((Rem - 1)),
-                (Loc ++ [make_qlocalcid(Seq, Cid)]),
-                al_cons(Cid, Reg),
-                al_cons([Seq | al_cons(Cid, Tok)], Out)
-            )
+            Loc1 = al_cons(make_qlocalcid(Seq, Cid), NewLoc),
+            Reg1 = al_cons(Cid, Reg),
+            Out1 = al_cons([Seq | al_cons(Cid, Tok)], Out),
+            case (Rem =< 1) of
+                true -> [lists:reverse(Loc1) | al_cons(Reg1, lists:reverse(Out1))];
+                false -> issue_local_loop(Secret, al_wrap((Seq + 1)), al_wrap((Rem - 1)), Loc1, Reg1, Out1)
+            end
     end.
 
-%% Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+%% Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
 % -spec cids_issue_local(qcids(), string(), integer()) -> {qcids(), list({integer(), {string(), string()}})}.
 cids_issue_local(Cs, Secret, Count) ->
-    case (Count =< 0) of
+    Lmax = acr_quic_wire:imax(0, qcids_local_max(Cs)),
+    Headroom = al_wrap((1152921504606846975 - Lmax)),
+    SlotRoom = al_wrap((64 - al_len(qcids_local(Cs)))),
+    N = acr_quic_wire:imin(acr_quic_wire:imin(Count, SlotRoom), Headroom),
+    case (N =< 0) of
         true -> [Cs];
         false ->
-            Start = al_wrap((qcids_local_max(Cs) + 1)),
-            R = issue_local_loop(Secret, Start, Count, qcids_local(Cs), qcids_ep_reg(Cs), nil),
+            Start = al_wrap((Lmax + 1)),
+            R = issue_local_loop(Secret, Start, N, nil, qcids_ep_reg(Cs), nil),
             Cs1 = make_qcids(
                 qcids_active_seq(Cs),
                 qcids_retire_hi(Cs),
                 qcids_peer(Cs),
-                al_car(R),
-                al_wrap((qcids_local_max(Cs) + Count)),
+                (qcids_local(Cs) ++ al_car(R)),
+                al_wrap((Lmax + N)),
                 al_car(al_cdr(R)),
                 qcids_ep_unreg(Cs)
             ),

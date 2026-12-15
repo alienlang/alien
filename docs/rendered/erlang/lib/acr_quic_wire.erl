@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 152 fns, 13 structs | 2 effectful]
+% [Alien pure view (erlang) | 155 fns, 13 structs | 2 effectful]
 -module(acr_quic_wire).
 -export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, fx_sat_add/2, fx_sat_sub/2, fx_sat_mul_pos/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_del_acked/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, stream_tx_done/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
 
@@ -81,22 +81,37 @@ be32(V) ->
 be64(V) ->
     (be32((V bsr 32)) ++ be32(V)).
 
-%% Read a big-endian 24-bit integer at offset i.
+%% Read a big-endian 24-bit integer at offset i (returns 0 if out of range).
 % -spec rd24(string(), integer()) -> integer().
 rd24(S, I) ->
-    (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2))))).
+    case ((I < 0) orelse (I > al_wrap((al_len(S) - 3)))) of
+        true -> 0;
+        false -> (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2)))))
+    end.
 
-%% Read a big-endian 32-bit integer at offset i.
+%% Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 % -spec rd32(string(), integer()) -> integer().
 rd32(S, I) ->
-    (al_wrap((rd24(S, I) bsl 8)) bor al_at(S, al_wrap((I + 3)))).
+    case ((I < 0) orelse (I > al_wrap((al_len(S) - 4)))) of
+        true -> 0;
+        false -> (al_wrap((rd24(S, I) bsl 8)) bor al_at(S, al_wrap((I + 3))))
+    end.
 
-%% Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-% -spec be_int(string(), integer(), integer(), integer()) -> integer().
-be_int(S, I, End, Acc) ->
+%% Inner loop folding validated big-endian byte span s[i..end) into acc.
+% local
+% -spec be_int_loop(string(), integer(), integer(), integer()) -> integer().
+be_int_loop(S, I, End, Acc) ->
     case (I >= End) of
         true -> Acc;
-        false -> be_int(S, al_wrap((I + 1)), End, (al_wrap((Acc bsl 8)) bor al_at(S, I)))
+        false -> be_int_loop(S, al_wrap((I + 1)), End, (al_wrap((Acc bsl 8)) bor al_at(S, I)))
+    end.
+
+%% Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0).
+% -spec be_int(string(), integer(), integer(), integer()) -> integer().
+be_int(S, I, End, Acc) ->
+    case (I < 0) of
+        true -> Acc;
+        false -> be_int_loop(S, I, imin(End, al_len(S)), Acc)
     end.
 
 %% Accumulate n copies of byte b into chunk list acc.
@@ -132,17 +147,20 @@ xor_sb_loop(A, B, I, N, Sb) ->
         false -> xor_sb_loop(A, B, al_wrap((I + 1)), N, strbuf_push_byte_bang(Sb, (al_at(A, I) bxor al_at(B, I))))
     end.
 
-%% XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
+%% XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks.
 % -spec xor_bytes(string(), string()) -> string().
 xor_bytes(A, B) ->
-    N = al_len(A),
-    case (N =:= 1) of
-        true -> bytes_byte((al_at(A, 0) bxor al_at(B, 0)));
-        false -> case (N =:= 2) of
-            true -> (bytes_byte((al_at(A, 0) bxor al_at(B, 0))) ++ bytes_byte((al_at(A, 1) bxor al_at(B, 1))));
-            false -> case (N =:= 4) of
-                true -> bytes_u32((bytes_u32_at(A, 0) bxor bytes_u32_at(B, 0)));
-                false -> xor_sb_loop(A, B, 0, N, strbuf_new(N))
+    N = imin(al_len(A), al_len(B)),
+    case (N =< 0) of
+        true -> "";
+        false -> case (N =:= 1) of
+            true -> bytes_byte((al_at(A, 0) bxor al_at(B, 0)));
+            false -> case (N =:= 2) of
+                true -> (bytes_byte((al_at(A, 0) bxor al_at(B, 0))) ++ bytes_byte((al_at(A, 1) bxor al_at(B, 1))));
+                false -> case (N =:= 4) of
+                    true -> bytes_u32((bytes_u32_at(A, 0) bxor bytes_u32_at(B, 0)));
+                    false -> xor_sb_loop(A, B, 0, N, strbuf_new(N))
+                end
             end
         end
     end.
@@ -221,18 +239,24 @@ hex_nib(V) ->
         end
     ).
 
-%% Hex-encode s from the end so the chunk list comes out in order.
-% -spec hex_loop(string(), integer(), list(string())) -> string().
-hex_loop(S, I, Acc) ->
+%% Inner loop hex-encoding s[0..i] from the end for validated i < len(s).
+% local
+% -spec hex_loop_go(string(), integer(), list(string())) -> string().
+hex_loop_go(S, I, Acc) ->
     case (I < 0) of
         true -> bytes_concat(Acc);
         false ->
-            hex_loop(
+            hex_loop_go(
                 S,
                 al_wrap((I - 1)),
                 [hex_nib((al_at(S, I) bsr 4)) | al_cons(hex_nib((al_at(S, I) band 15)), Acc)]
             )
     end.
+
+%% Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order.
+% -spec hex_loop(string(), integer(), list(string())) -> string().
+hex_loop(S, I, Acc) ->
+    hex_loop_go(S, imin(I, al_wrap((al_len(S) - 1))), Acc).
 
 %% Decode one hex digit to 0..15, or -1 when invalid.
 % local
@@ -312,23 +336,30 @@ vlq(V) ->
         false -> E
     end.
 
-%% Encoded size announced by the two high bits of the first byte.
+%% Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds).
 % -spec vlq_size_at(string(), integer()) -> integer().
 vlq_size_at(S, Off) ->
-    al_wrap((1 bsl ((al_at(S, Off) bsr 6) band 63))).
+    case ((Off < 0) orelse (Off >= al_len(S))) of
+        true -> 0;
+        false -> al_wrap((1 bsl ((al_at(S, Off) bsr 6) band 63)))
+    end.
 
-%% True when a complete varint fits before end and its value stays within the fixnum ceiling.
+%% True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 % -spec vlq_ok(string(), integer(), integer()) -> boolean().
 vlq_ok(S, Off, End) ->
+    Lim = imin(End, al_len(S)),
     ((Off >= 0) andalso
-        (Off < End) andalso
-        (al_wrap((Off + vlq_size_at(S, Off))) =< End) andalso
+        (Off < Lim) andalso
+        (al_wrap((Off + vlq_size_at(S, Off))) =< Lim) andalso
         ((al_at(S, Off) < 192) orelse ((al_at(S, Off) band 63) < 16))).
 
-%% Value of the varint at off (caller has checked vlq-ok).
+%% Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 % -spec vlq_at(string(), integer()) -> integer().
 vlq_at(S, Off) ->
-    be_int(S, al_wrap((Off + 1)), al_wrap((Off + vlq_size_at(S, Off))), (al_at(S, Off) band 63)).
+    case (not al_truthy(vlq_ok(S, Off, al_len(S)))) of
+        true -> 0;
+        false -> be_int(S, al_wrap((Off + 1)), al_wrap((Off + vlq_size_at(S, Off))), (al_at(S, Off) band 63))
+    end.
 
 %% Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 % -spec vlq_decode(string(), integer()) -> {integer(), integer()} | nil.
@@ -349,16 +380,19 @@ vlqs(S, Off, End, N, Acc) ->
         end
     end.
 
-%% Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
+%% Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers).
 % -spec pn_bytes(integer(), integer()) -> string().
 pn_bytes(Pn, N) ->
-    case (N =:= 1) of
-        true -> bytes_byte((Pn band 255));
-        false -> case (N =:= 2) of
-            true -> (bytes_byte(((Pn bsr 8) band 255)) ++ bytes_byte((Pn band 255)));
-            false -> case (N =:= 4) of
-                true -> be32(Pn);
-                false -> al_sub(be32(Pn), al_wrap((4 - N)), 4)
+    case (N =< 0) of
+        true -> "";
+        false -> case (N =:= 1) of
+            true -> bytes_byte((Pn band 255));
+            false -> case (N =:= 2) of
+                true -> (bytes_byte(((Pn bsr 8) band 255)) ++ bytes_byte((Pn band 255)));
+                false -> case (N >= 4) of
+                    true -> be32(Pn);
+                    false -> al_sub(be32(Pn), al_wrap((4 - N)), 4)
+                end
             end
         end
     end.
@@ -379,12 +413,16 @@ enc_ack_ranges(PrevLo, Rs, Acc) ->
             )
     end.
 
-%% Encode an ACK frame (type 0x02) from descending ranges.
+%% Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty).
 % -spec enc_ack(integer(), list({integer(), integer()})) -> string().
 enc_ack(Delay, Rs) ->
-    Hi = al_car(al_car(Rs)),
-    Lo = al_cdr(al_car(Rs)),
-    (b1(2) ++ vlq(Hi) ++ vlq(Delay) ++ vlq(al_wrap((al_len(Rs) - 1))) ++ vlq(al_wrap((Hi - Lo))) ++ enc_ack_ranges(Lo, al_cdr(Rs), nil)).
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> "";
+        false ->
+            Hi = al_car(al_car(Rs)),
+            Lo = al_cdr(al_car(Rs)),
+            (b1(2) ++ vlq(Hi) ++ vlq(Delay) ++ vlq(al_wrap((al_len(Rs) - 1))) ++ vlq(al_wrap((Hi - Lo))) ++ enc_ack_ranges(Lo, al_cdr(Rs), nil))
+    end.
 
 %% Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
 %% received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
@@ -392,22 +430,33 @@ enc_ack(Delay, Rs) ->
 max_stream_count() ->
     288230376151711744.
 
-%% Count a run of zero bytes (consecutive PADDING frames).
+%% Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s).
+% local
+% -spec zero_run_loop(string(), integer(), integer()) -> integer().
+zero_run_loop(S, I, Lim) ->
+    case ((I < Lim) andalso (al_at(S, I) =:= 0)) of
+        true -> zero_run_loop(S, al_wrap((I + 1)), Lim);
+        false -> I
+    end.
+
+%% Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)).
 % -spec zero_run(string(), integer(), integer()) -> integer().
 zero_run(S, I, End) ->
-    case ((I < End) andalso (al_at(S, I) =:= 0)) of
-        true -> zero_run(S, al_wrap((I + 1)), End);
-        false -> I
+    case (I < 0) of
+        true -> I;
+        false -> zero_run_loop(S, I, imin(End, al_len(S)))
     end.
 
 %% Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
 %% 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
 % -spec stream_count_at(string(), integer(), integer()) -> {integer(), integer()} | nil.
 stream_count_at(S, Off, End) ->
-    case al_truthy(vlq_ok(S, Off, End)) of
+    Lim = imin(End, al_len(S)),
+    case al_truthy(vlq_ok(S, Off, Lim)) of
         true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
         false -> case ((Off >= 0) andalso
-            (al_wrap((Off + 8)) =< End) andalso
+            (Off < Lim) andalso
+            (8 =< al_wrap((Lim - Off))) andalso
             (al_at(S, Off) =:= 208) andalso
             (zero_run(S, al_wrap((Off + 1)), al_wrap((Off + 8))) =:= al_wrap((Off + 8)))) of
             true -> al_cons(vlq_ceiling(), al_wrap((Off + 8)));
@@ -447,31 +496,39 @@ dec_ack_ranges(S, P, End, N, PrevLo, Acc) ->
             end
     end.
 
-%% Decode a varint length followed by that many bytes as (bytes . next), or nil.
+%% Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil.
 % -spec dec_lenbytes(string(), integer(), integer()) -> {string(), integer()} | nil.
 dec_lenbytes(S, P, End) ->
-    case (not al_truthy(vlq_ok(S, P, End))) of
+    Lim = imin(End, al_len(S)),
+    case (not al_truthy(vlq_ok(S, P, Lim))) of
         true -> nil;
         false ->
             N = vlq_at(S, P),
             Q = al_wrap((P + vlq_size_at(S, P))),
-            case ((N < 0) orelse (N > al_wrap((End - Q)))) of
+            case ((N < 0) orelse (N > al_wrap((Lim - Q)))) of
                 true -> nil;
                 false -> al_cons(al_sub(S, Q, al_wrap((Q + N))), al_wrap((Q + N)))
             end
     end.
 
-%% Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
+%% Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0).
 % -spec pn_nonce(string(), integer()) -> string().
 pn_nonce(Iv, Pn) ->
-    W1 = (bytes_u32_at(Iv, 4) bxor swap32((Pn bsr 32))),
-    W2 = (bytes_u32_at(Iv, 8) bxor swap32(Pn)),
-    (al_sub(Iv, 0, 4) ++ bytes_u32(W1) ++ bytes_u32(W2)).
+    case ((not (al_len(Iv) =:= 12)) orelse (Pn < 0)) of
+        true -> "";
+        false ->
+            W1 = (bytes_u32_at(Iv, 4) bxor swap32((Pn bsr 32))),
+            W2 = (bytes_u32_at(Iv, 8) bxor swap32(Pn)),
+            (al_sub(Iv, 0, 4) ++ bytes_u32(W1) ++ bytes_u32(W2))
+    end.
 
-%% ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+%% ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B.
 % -spec hp_mask(string(), string()) -> string().
 hp_mask(Hp, Sample) ->
-    al_sub(acr_tls:chacha20_block(Hp, bytes_u32_at(Sample, 0), al_sub(Sample, 4, 16)), 0, 5).
+    case ((not (al_len(Hp) =:= 32)) orelse (not (al_len(Sample) =:= 16))) of
+        true -> "";
+        false -> al_sub(acr_tls:chacha20_block(Hp, bytes_u32_at(Sample, 0), al_sub(Sample, 4, 16)), 0, 5)
+    end.
 
 %% Append zero bytes (PADDING frames) until payload has at least n bytes.
 % -spec pad_min(string(), integer()) -> string().
@@ -1909,7 +1966,7 @@ pn_window_add(Rs, Floor, Pn) ->
     Gone = drop_ranges(All, 32),
     al_cons(take_ranges(All, 32, nil), case (Gone =:= nil orelse Gone =:= []) of
     true -> Floor;
-    false -> imax(Floor, al_wrap((al_car(al_car(Gone)) + 1)))
+    false -> imax(Floor, fx_sat_add(al_car(al_car(Gone)), 1))
 end).
 
 %% True when pn was already received or lies below the replay floor.
@@ -2003,12 +2060,12 @@ parse_hdr_raw(S, ShortDcidLen) ->
         end
     end.
 
-%% Keys of map m whose value equals target.
+%% Keys of map m whose value equals target (skips keys absent from m).
 % -spec map_keys_for(#{string() => V}, list(string()), V, list(string())) -> list(string()).
 map_keys_for(M, Ks, Target, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
-        false -> case (maps:get(al_car(Ks), M, nil) =:= Target) of
+        false -> case (maps:is_key(al_car(Ks), M) andalso (maps:get(al_car(Ks), M, nil) =:= Target)) of
             true -> map_keys_for(M, al_cdr(Ks), Target, al_cons(al_car(Ks), Acc));
             false -> map_keys_for(M, al_cdr(Ks), Target, Acc)
         end
@@ -2082,14 +2139,15 @@ dec_ack_raw(S, P, End, Ecn) ->
 %% Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
 % -spec dec_stream_raw(string(), integer(), integer(), integer()) -> {{{integer(), integer()}, {string(), boolean()}}, integer()} | nil.
 dec_stream_raw(S, P, End, Ft) ->
-    case (not al_truthy(vlq_ok(S, P, End))) of
+    Lim = imin(End, al_len(S)),
+    case (not al_truthy(vlq_ok(S, P, Lim))) of
         true -> nil;
         false ->
             Sid = vlq_at(S, P),
             P1 = al_wrap((P + vlq_size_at(S, P))),
             HasOff = ((Ft band 4) =:= 4),
             HasLen = ((Ft band 2) =:= 2),
-            case (al_truthy(HasOff) andalso (not al_truthy(vlq_ok(S, P1, End)))) of
+            case (al_truthy(HasOff) andalso (not al_truthy(vlq_ok(S, P1, Lim)))) of
                 true -> nil;
                 false ->
                     Off = case al_truthy(HasOff) of
@@ -2100,18 +2158,18 @@ dec_stream_raw(S, P, End, Ft) ->
                         true -> al_wrap((P1 + vlq_size_at(S, P1)));
                         false -> P1
                     end,
-                    case (al_truthy(HasLen) andalso (not al_truthy(vlq_ok(S, P2, End)))) of
+                    case (al_truthy(HasLen) andalso (not al_truthy(vlq_ok(S, P2, Lim)))) of
                         true -> nil;
                         false ->
                             N = case al_truthy(HasLen) of
                                 true -> vlq_at(S, P2);
-                                false -> al_wrap((End - P2))
+                                false -> al_wrap((Lim - P2))
                             end,
                             P3 = case al_truthy(HasLen) of
                                 true -> al_wrap((P2 + vlq_size_at(S, P2)));
                                 false -> P2
                             end,
-                            case ((N < 0) orelse (N > al_wrap((End - P3))) orelse (Off > al_wrap((vlq_ceiling() - N)))) of
+                            case ((N < 0) orelse (N > al_wrap((Lim - P3))) orelse (Off > al_wrap((vlq_ceiling() - N)))) of
                                 true -> nil;
                                 false -> al_cons([al_cons(Sid, Off) | al_cons(al_sub(S, P3, al_wrap((P3 + N))), ((Ft band 1) =:= 1))], al_wrap((P3 + N)))
                             end
@@ -2122,10 +2180,11 @@ dec_stream_raw(S, P, End, Ft) ->
 %% Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
 % -spec dec_close_raw(string(), integer(), integer(), boolean()) -> {{{integer(), integer()}, string()}, integer()} | nil.
 dec_close_raw(S, P, End, App) ->
+    Lim = imin(End, al_len(S)),
     R = vlqs(
         S,
         P,
-        End,
+        Lim,
         case al_truthy(App) of
             true -> 1;
             false -> 2
@@ -2135,7 +2194,7 @@ dec_close_raw(S, P, End, App) ->
     case (R =:= nil orelse R =:= []) of
         true -> nil;
         false ->
-            Rs = dec_lenbytes(S, al_cdr(R), End),
+            Rs = dec_lenbytes(S, al_cdr(R), Lim),
             case (Rs =:= nil orelse Rs =:= []) of
                 true -> nil;
                 false ->
@@ -2150,8 +2209,9 @@ end), al_car(Rs)), al_cdr(Rs))
 %% Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
 % -spec dec_new_cid_raw(string(), integer(), integer()) -> {{integer(), integer()}, {{string(), string()}, integer()}} | nil.
 dec_new_cid_raw(S, P, End) ->
-    R = vlqs(S, P, End, 2, nil),
-    case ((R =:= nil orelse R =:= []) orelse (al_cdr(R) >= End)) of
+    Lim = imin(End, al_len(S)),
+    R = vlqs(S, P, Lim, 2, nil),
+    case ((R =:= nil orelse R =:= []) orelse (al_cdr(R) >= Lim)) of
         true -> nil;
         false ->
             Seq = al_nth(0, al_car(R)),
@@ -2166,27 +2226,29 @@ dec_new_cid_raw(S, P, End) ->
                 (Ret > Seq) orelse
                 (Cl < 1) orelse
                 (Cl > 20) orelse
-                (Nxt > End)) of
+                (Nxt > Lim)) of
                 true -> nil;
                 false -> [al_cons(Seq, Ret) | al_cons(al_cons(al_sub(S, C0, C1), al_sub(S, C1, Nxt)), Nxt)]
             end
     end.
 
-%% Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+%% Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates).
 % -spec stream_totals_map(#{integer() => qstream()}, list(integer()), integer(), integer(), integer()) -> list(integer()).
 stream_totals_map(M, Ks, B, N, Off) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> [B, N, Off];
-        false ->
-            St = maps:get(al_car(Ks), M, nil),
+        false -> case (not maps:is_key(al_car(Ks), M)) of
+            true -> stream_totals_map(M, al_cdr(Ks), B, N, Off);
+            false -> St = maps:get(al_car(Ks), M, nil),
             Ch = qstream_rx_chunks(St),
             stream_totals_map(
                 M,
                 al_cdr(Ks),
-                al_wrap((B + ck_bytes(Ch))),
-                al_wrap((N + ck_count(Ch))),
-                al_wrap((Off + qstream_rx_off(St)))
+                fx_sat_add(B, ck_bytes(Ch)),
+                fx_sat_add(N, ck_count(Ch)),
+                fx_sat_add(Off, qstream_rx_off(St))
             )
+        end
     end.
 
 %% Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
