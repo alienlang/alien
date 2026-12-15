@@ -1444,8 +1444,63 @@ def xa_air_rt_w1d_bytes_part_03():
                                 [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 16]]
                             ]
                         ],
+                        [sym("if"), [sym("=="), sym("pos"), sym("slen")], [sym("ret"), [sym("i64->val"), -8]]],
+                        [
+                            sym("if"),
+                            [sym("<"), [sym("-"), sym("slen"), sym("pos")], 16],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("last"), sym("i64"), [sym("-"), sym("slen"), 16]],
+                                    [
+                                        sym("mt"),
+                                        sym("i64"),
+                                        [
+                                            sym("shr"),
+                                            [
+                                                sym("vmask"),
+                                                [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sp"), sym("last")], sym("vt")]
+                                            ],
+                                            [sym("-"), sym("pos"), sym("last")]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("ret"),
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("mt"), 0],
+                                        [sym("fix-word"), [sym("shl"), [sym("+"), sym("pos"), [sym("ctz"), sym("mt")]], 3]],
+                                        [sym("i64->val"), -8]
+                                    ]
+                                ]
+                            ]
+                        ],
                         [sym("tailcall"), "rt_w1d_find_byte_words", sym("sp"), sym("pos"), sym("slen"), sym("target")]
                     ]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("<"), [sym("-"), sym("slen"), sym("p1")], 8],
+                [
+                    sym("let"),
+                    [[sym("pos"), sym("i64"), sym("p1")]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("pos"), sym("slen")],
+                        [
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("sp"), sym("pos")]],
+                                sym("target")
+                            ],
+                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("pos"), 3]]]
+                        ],
+                        [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 1]]
+                    ],
+                    [sym("ret"), [sym("i64->val"), -8]]
                 ]
             ],
             [sym("tailcall"), "rt_w1d_find_byte_words", sym("sp"), sym("p1"), sym("slen"), sym("target")]
@@ -1484,6 +1539,7 @@ def xa_air_rt_w1d_bytes_part_03():
                     [
                         sym("let"),
                         [[sym("p2"), sym("i64"), [sym("+"), sym("p1"), 16]]],
+                        [sym("if"), [sym("=="), sym("p2"), sym("slen")], [sym("ret"), [sym("i64->val"), -8]]],
                         [
                             sym("if"),
                             [sym("<="), [sym("+"), sym("p2"), 16], sym("slen")],
@@ -1507,6 +1563,11 @@ def xa_air_rt_w1d_bytes_part_03():
                                         sym("ret"),
                                         [sym("fix-word"), [sym("shl"), [sym("+"), sym("p2"), [sym("ctz"), [sym("vmask"), sym("e1")]]], 3]]
                                     ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("+"), sym("p2"), 16], sym("slen")],
+                                    [sym("ret"), [sym("i64->val"), -8]]
                                 ],
                                 [
                                     sym("tailcall"),
