@@ -829,6 +829,7 @@ xa_air_rt_w1f_crc32c_routines() ->
             [[seed_v, val], [buf_v, val], [off_v, val], [len_v, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
                 [[bw, i64, ['val->i64', buf_v]]],
@@ -845,7 +846,7 @@ xa_air_rt_w1f_crc32c_routines() ->
                         ['!=', ['and', ['val->i64', off_v], 7], 0],
                         ['!=', ['and', ['val->i64', len_v], 7], 0]
                     ],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    [tailcall, "rt_err_not_num_val"]
                 ],
                 [
                     'let',
@@ -866,7 +867,7 @@ xa_air_rt_w1f_crc32c_routines() ->
                         [
                             'if',
                             ['or', ['<', off, 0], ['<', blen, 0], ['u>', ['+', off, blen], vlen]],
-                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                            [tailcall, "rt_prim_oob_val"]
                         ],
                         [
                             'let',
@@ -884,10 +885,11 @@ xa_air_rt_w1f_crc32c_routines() ->
             [[seed_v, val], [s_v, val], [off_v, val], [len_v, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
                 [[sw, i64, ['val->i64', s_v]]],
-                ['if', ['!=', ['and', sw, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
+                ['if', ['!=', ['and', sw, 7], 2], [tailcall, "rt_err_not_str_val"]],
                 [
                     'if',
                     [
@@ -896,7 +898,7 @@ xa_air_rt_w1f_crc32c_routines() ->
                         ['!=', ['and', ['val->i64', off_v], 7], 0],
                         ['!=', ['and', ['val->i64', len_v], 7], 0]
                     ],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    [tailcall, "rt_err_not_num_val"]
                 ],
                 [
                     'let*',
@@ -910,7 +912,7 @@ xa_air_rt_w1f_crc32c_routines() ->
                     [
                         'if',
                         ['or', ['<', off, 0], ['<', blen, 0], ['u>', ['+', off, blen], slen]],
-                        [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                        [tailcall, "rt_prim_oob_val"]
                     ],
                     [
                         'let',

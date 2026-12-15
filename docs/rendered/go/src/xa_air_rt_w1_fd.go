@@ -1822,6 +1822,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 			},
 			alSym("->"),
 			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("bw"), alSym("i64"), []any{alSym("val->i64"), alSym("buf_v")}}},
@@ -1842,11 +1843,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("off_v")}, 7}, 0},
 						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("len_v")}, 7}, 0},
 					},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("call-void"), "rt_err_not_num"},
-						[]any{alSym("ret"), []any{nil}},
-					},
+					[]any{alSym("tailcall"), "rt_err_not_num_val"},
 				},
 				[]any{
 					alSym("let"),
@@ -1892,7 +1889,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 								[]any{alSym("<"), alSym("blen"), 0},
 								[]any{alSym("u>"), []any{alSym("+"), alSym("off"), alSym("blen")}, alSym("vlen")},
 							},
-							[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+							[]any{alSym("tailcall"), "rt_prim_oob_val"},
 						},
 						[]any{
 							alSym("let"),
@@ -1938,17 +1935,14 @@ func xaAirRtW1fCrc32cRoutines() any {
 			},
 			alSym("->"),
 			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("sw"), alSym("i64"), []any{alSym("val->i64"), alSym("s_v")}}},
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), []any{alSym("and"), alSym("sw"), 7}, 2},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("call-void"), "rt_err_not_str"},
-						[]any{alSym("ret"), []any{nil}},
-					},
+					[]any{alSym("tailcall"), "rt_err_not_str_val"},
 				},
 				[]any{
 					alSym("if"),
@@ -1958,11 +1952,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("off_v")}, 7}, 0},
 						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("len_v")}, 7}, 0},
 					},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("call-void"), "rt_err_not_num"},
-						[]any{alSym("ret"), []any{nil}},
-					},
+					[]any{alSym("tailcall"), "rt_err_not_num_val"},
 				},
 				[]any{
 					alSym("let*"),
@@ -1993,7 +1983,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 							[]any{alSym("<"), alSym("blen"), 0},
 							[]any{alSym("u>"), []any{alSym("+"), alSym("off"), alSym("blen")}, alSym("slen")},
 						},
-						[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+						[]any{alSym("tailcall"), "rt_prim_oob_val"},
 					},
 					[]any{
 						alSym("let"),
