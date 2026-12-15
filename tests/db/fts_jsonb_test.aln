@@ -1073,6 +1073,20 @@
       0
       (progn (print "FAIL: test-fts-codec-bounds\n") 1))))
 
+;; Regression: stopword-only or punctuation-only phrase clauses in fts-search-bm25 must return nil like fts-search-phrase.
+(def- test-fts-empty-phrase-bm25 () -> i64 !io
+  (let* ((ix (fts/fts-build (fts/fts-config-english) (vec "alpha beta" "alpha gamma")))
+         (r-phr (fts/fts-search-phrase ix "the" 10))
+         (r-sw (fts/fts-search-bm25 ix "\"the\" alpha" 10))
+         (r-pu (fts/fts-search-bm25 ix "\"!!!\" alpha" 10))
+         (r-two (fts/fts-search-bm25 ix "\"the\" \"alpha\"" 10))
+         (r-req (fts/fts-search-bm25 ix "\"the\" +alpha" 10))
+         (r-ok (fts/fts-search-bm25 ix "\"alpha beta\" alpha" 10)))
+    (if (and (null r-phr) (null r-sw) (null r-pu) (null r-two) (null r-req)
+             (fx= (len r-ok) 1) (fx= (car (car r-ok)) 0))
+      0
+      (progn (print "FAIL: test-fts-empty-phrase-bm25\n") 1))))
+
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io
   (let* ((f1 (test-fts-bm25))
@@ -1093,7 +1107,8 @@
          (f16 (test-jsonb-forged-and-nan))
          (f17 (test-fts-forged-index))
          (f18 (test-fts-codec-bounds))
-         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ f17 f18))))))))))
+         (f19 (test-fts-empty-phrase-bm25))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) f19))))))))))
     (progn
       (if (fx= tot 0)
         (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")

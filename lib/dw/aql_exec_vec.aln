@@ -463,6 +463,8 @@
           (s/DwStrDict (c/dw-col-make-str-view (pvec-empty) nil))
           (s/DwStrView (c/dw-col-make-str-view (pvec-empty) nil))
           (s/DwBytes (c/ChunkBytes (i64-vec-make 1 0) "" nil))
+          ((s/DwFixedF32 dim) (c/ChunkFixedF32 dim (f32-vec-make 0 0.0) nil))
+          (s/DwListI64 (c/ChunkListI64 (i64-vec-make 1 0) (i64-vec-make 0 0) nil))
           (_ (c/ChunkI64 (i64-vec-make 0 0) nil)))
         (let ((c0 (pvec-ref (c/dwchunk-cols (pvec-ref chs 0)) ci)))
           (match c0
@@ -474,6 +476,8 @@
             ((c/ChunkBytes _ _ _)
              (let ((sv (c/dw-col-make-str-view (copy-flat-strs chs ci -1 nc 0 0 c0 (pvec-empty)) bm)))
                (match sv ((c/ChunkStrView o b _ _) (c/ChunkBytes o b bm)) (_ sv))))
+            ((c/ChunkFixedF32 dim _ _) (au/dw-flatten-fixed-f32 chs ci dim tot bm))
+            ((c/ChunkListI64 _ _ _) (au/dw-flatten-list-i64 chs ci tot bm))
             (_ (c/dw-col-make-str-view (copy-flat-strs chs ci -1 nc 0 0 c0 (pvec-empty)) bm)))))))
 
   ;; Linear-probe an empty or matching build-HT slot in borrowed (hks, hhead) (self-tail, O(1) Wasm32 stack).
@@ -626,6 +630,8 @@
         ((c/ChunkBytes _ _ _)
          (let ((sv (c/dw-col-make-str-view (gather-opt-strs col idxs 0 n (pvec-empty)) nbm)))
            (match sv ((c/ChunkStrView o b _ _) (c/ChunkBytes o b nbm)) (_ sv))))
+        ((c/ChunkFixedF32 dim d _) (au/dw-gather-fixed-f32-opt dim d idxs n nbm))
+        ((c/ChunkListI64 offs vals _) (au/dw-gather-list-i64-opt offs vals idxs n nbm))
         (_ (c/dw-col-make-str-view (gather-opt-strs col idxs 0 n (pvec-empty)) nbm)))))
 
   (def- gather-cols-lp ((cols (pvec c/DwColChunk)) (idxs i32-vec) (n i64) (has-neg bool)

@@ -31,7 +31,8 @@
     VecEvalFrame VfFilter VfProject VfHashAgg VfJoinR VfJoinFin VfAsofR VfAsofFin
     VfSort VfTopN VfLimit VfDistinct VfSetR VfSetFin VfWindow VfWithBody
     dw-aggs-direct-only-p dw-collect-gcs-lr dw-collect-aggs-lr
-    dw-remap-side-keys dw-remap-join-gcs dw-remap-join-aggs)
+    dw-remap-side-keys dw-remap-join-gcs dw-remap-join-aggs
+    dw-flatten-fixed-f32 dw-flatten-list-i64 dw-gather-fixed-f32-opt dw-gather-list-i64-opt)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -1129,4 +1130,91 @@
         (dw-remap-join-aggs aggs ln lneed rneed (fx+ i 1) n
                             (pvec-push acc (p/make-dwaggspec (p/dwaggspec-op a)
                                                              (remap-join-col (p/dwaggspec-col a) ln lneed rneed)
-                                                             nil (p/dwaggspec-alias a))))))))
+                                                             nil (p/dwaggspec-alias a)))))))
+
+  ;; Copy n f32 lanes from src[so..so+n) into out[doff..doff+n).
+  (def- util-copy-f32 ((src f32-vec) (so i64) (doff i64) (j i64) (n i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= j n) out (util-copy-f32 src so doff (fx+ j 1) n (f32-vec-set out (fx+ doff j) (f32-vec-ref src (fx+ so j))))))
+
+  ;; Copy i64 slice src[s..end) into out starting at d.
+  (def- util-copy-i64 ((src i64-vec) (s i64) (end i64) (d i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= s end) out (util-copy-i64 src (fx+ s 1) end (fx+ d 1) (i64-vec-set out d (i64-vec-ref src s)))))
+
+  ;; Flatten ChunkFixedF32 column ci across chunks[chi..nc) into dst.
+  (def- flat-ff32-lp ((chs (pvec c/DwChunk)) (ci i64) (dim i64) (chi i64) (nc i64) (off i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= chi nc) dst
+      (let* ((ch (pvec-ref chs chi)) (nr (c/dwchunk-rows ch)) (cnt (fx* nr dim)))
+        (match (pvec-ref (c/dwchunk-cols ch) ci)
+          ((c/ChunkFixedF32 _ d _) (flat-ff32-lp chs ci dim (fx+ chi 1) nc (fx+ off cnt) (util-copy-f32 d 0 off 0 cnt dst)))
+          (_ dst)))))
+
+  ;; Flatten ChunkFixedF32 column ci across all chunks into one contiguous DwColChunk of tot rows.
+  (def dw-flatten-fixed-f32 ((chs (pvec c/DwChunk)) (ci i64) (dim i64) (tot i64) (bm (? i64-vec))) -> c/DwColChunk
+    (c/ChunkFixedF32 dim (flat-ff32-lp chs ci dim 0 (pvec-len chs) 0 (f32-vec-make (fx* tot dim) 0.0)) bm))
+
+  ;; Count total flattened i64 elements of ChunkListI64 column ci across chunks[chi..nc).
+  (def- count-flat-li64-lp ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (acc i64)) -> i64
+    (if (fx>= chi nc) acc
+      (let ((ch (pvec-ref chs chi)))
+        (match (pvec-ref (c/dwchunk-cols ch) ci)
+          ((c/ChunkListI64 offs _ _) (count-flat-li64-lp chs ci (fx+ chi 1) nc (fx+ acc (i64-vec-ref offs (c/dwchunk-rows ch)))))
+          (_ (count-flat-li64-lp chs ci (fx+ chi 1) nc acc))))))
+
+  ;; Copy shifted offsets (src[r] + delta) for r in [0..nr) into out starting at row-off.
+  (def- copy-shifted-offs ((src i64-vec) (r i64) (nr i64) (row-off i64) (delta i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= r nr) out
+      (copy-shifted-offs src (fx+ r 1) nr row-off delta (i64-vec-set out (fx+ row-off r) (fx+ (i64-vec-ref src r) delta)))))
+
+  ;; Flatten ChunkListI64 column ci across chunks[chi..nc) into (doffs, dvals).
+  (def- flat-li64-lp ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (roff i64) (voff i64)
+                      (doffs !i64-vec) (dvals !i64-vec) (bm (? i64-vec))) -> c/DwColChunk
+    (if (fx>= chi nc)
+      (c/ChunkListI64 (i64-vec-set doffs roff voff) dvals bm)
+      (let* ((ch (pvec-ref chs chi)) (nr (c/dwchunk-rows ch)))
+        (match (pvec-ref (c/dwchunk-cols ch) ci)
+          ((c/ChunkListI64 offs vals _)
+           (let ((nv (i64-vec-ref offs nr)))
+             (flat-li64-lp chs ci (fx+ chi 1) nc (fx+ roff nr) (fx+ voff nv)
+                           (copy-shifted-offs offs 0 nr roff voff doffs)
+                           (util-copy-i64 vals 0 nv voff dvals) bm)))
+          (_ (c/ChunkListI64 (i64-vec-set doffs roff voff) dvals bm))))))
+
+  ;; Flatten ChunkListI64 column ci across all chunks into one contiguous DwColChunk of tot rows.
+  (def dw-flatten-list-i64 ((chs (pvec c/DwChunk)) (ci i64) (tot i64) (bm (? i64-vec))) -> c/DwColChunk
+    (let* ((nc (pvec-len chs)) (nv (count-flat-li64-lp chs ci 0 nc 0)))
+      (flat-li64-lp chs ci 0 nc 0 0 (i64-vec-make (fx+ tot 1) 0) (i64-vec-make nv 0) bm)))
+
+  ;; Gather ChunkFixedF32 rows at idxs[i..n), leaving zeros for negative (LEFT JOIN NULL) indices.
+  (def- gather-ff32-opt-lp ((dim i64) (d f32-vec) (idxs i32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n) out
+      (let ((r (i32-vec-ref idxs i)))
+        (gather-ff32-opt-lp dim d idxs (fx+ i 1) n
+                            (if (fx>= r 0) (util-copy-f32 d (fx* r dim) (fx* i dim) 0 dim out) out)))))
+
+  ;; Gather ChunkFixedF32 by index vector idxs[0..n) (-1 produces zeroed NULL row).
+  (def dw-gather-fixed-f32-opt ((dim i64) (d f32-vec) (idxs i32-vec) (n i64) (bm (? i64-vec))) -> c/DwColChunk
+    (c/ChunkFixedF32 dim (gather-ff32-opt-lp dim d idxs 0 n (f32-vec-make (fx* n dim) 0.0)) bm))
+
+  ;; Count flattened i64 list elements across non-negative entries of idxs[i..n).
+  (def- count-li64-opt-lp ((offs i64-vec) (idxs i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((r (i32-vec-ref idxs i)))
+        (count-li64-opt-lp offs idxs (fx+ i 1) n
+                           (if (fx>= r 0) (fx+ acc (fx- (i64-vec-ref offs (fx+ r 1)) (i64-vec-ref offs r))) acc)))))
+
+  ;; Gather ChunkListI64 rows at idxs[i..n) (-1 produces empty NULL list slice).
+  (def- gather-li64-opt-lp ((soffs i64-vec) (svals i64-vec) (idxs i32-vec) (i i64) (n i64) (pos i64)
+                            (doffs !i64-vec) (dvals !i64-vec) (bm (? i64-vec))) -> c/DwColChunk
+    (if (fx>= i n)
+      (c/ChunkListI64 (i64-vec-set doffs n pos) dvals bm)
+      (let ((r (i32-vec-ref idxs i)))
+        (if (fx< r 0)
+          (gather-li64-opt-lp soffs svals idxs (fx+ i 1) n pos (i64-vec-set doffs i pos) dvals bm)
+          (let* ((s0 (i64-vec-ref soffs r)) (s1 (i64-vec-ref soffs (fx+ r 1))) (cnt (fx- s1 s0)))
+            (gather-li64-opt-lp soffs svals idxs (fx+ i 1) n (fx+ pos cnt)
+                                (i64-vec-set doffs i pos) (util-copy-i64 svals s0 s1 pos dvals) bm))))))
+
+  ;; Gather ChunkListI64 by index vector idxs[0..n) (-1 produces empty NULL list).
+  (def dw-gather-list-i64-opt ((offs i64-vec) (vals i64-vec) (idxs i32-vec) (n i64) (bm (? i64-vec))) -> c/DwColChunk
+    (let ((nv (count-li64-opt-lp offs idxs 0 n 0)))
+      (gather-li64-opt-lp offs vals idxs 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make nv 0) bm))))
