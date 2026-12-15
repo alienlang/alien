@@ -5,8 +5,9 @@
   (export GifFrame gifframe-p gifframe-image gifframe-delay gifframe-disposal gifframe-left gifframe-top
           gifframe-width gifframe-height
           GifAnimation gifanimation-p gifanimation-frames gifanimation-loop-count
-          gif-decode gif-decode-opts gif-decode-opts-checked
-          gif-decode-frames gif-decode-frames-opts gif-decode-fold)
+          GifDecodeOpts gifdecodeopts-p gifdecodeopts-limits gifdecodeopts-transparent-bg gif-decode-opts-make
+          gif-decode gif-decode-opts gif-decode-opts-checked gif-decode-ex
+          gif-decode-frames gif-decode-frames-opts gif-decode-frames-ex gif-decode-fold gif-decode-fold-ex)
 
   (import result :as res)
   (import image :as img)
@@ -60,11 +61,12 @@
   (def- palette-size ((flags i64)) -> i64
     (if (fx= (fxand flags 128) 0) 0 (fxshl 2 (fxand flags 7))))
 
-  ;; Derives the cumulative streaming-fold canvas byte budget strictly from CodecLimits and input size.
+  ;; Derives the upper-bound streaming-fold canvas byte budget from CodecLimits and input byte count
+  ;; (<= 4,096 B decoded RGBA per byte, clamped to [max-bytes, 64*max-bytes]; tightened by precheck-stream).
   (def- compute-fold-budget ((input-bytes i64) (lim c/CodecLimits)) -> i64
     (let* ((mb (c/codeclimits-max-bytes lim))
            (cap (fx* mb 64))
-           (scaled (fx* input-bytes 256))
+           (scaled (fx* input-bytes 4096))
            (lo (if (fx> scaled mb) scaled mb)))
       (if (fx< lo cap) lo cap)))
 
@@ -464,15 +466,22 @@
         (let ((mb (fx/ (c/codeclimits-max-bytes lim) b))) (if (fx< mb m1) mb m1))
         m1)))
 
-  ;; Zero-allocation full-stream framing, rectangle, palette, budget, and mandatory-trailer pre-check
+  ;; Zero-allocation full-stream framing, rectangle, palette, LZW-entropy budget, and mandatory-trailer pre-check
   ;; before allocating any canvas in gif-decode-frames-opts / gif-decode-fold (blocks <1 KiB 32-64 MiB OOM bombs).
-  (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (max-f i64)) -> (res/Result i64 str)
+  (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (lzw-bytes i64) (max-f i64)) -> (res/Result i64 str)
     (let ((s (header-s h)) (end (header-end h)))
       (if (fx>= p end)
         (res/Err "gif: missing trailer")
         (let ((tag (byte s p)))
           (cond
-            ((fx= tag 59) (if (fx= count 0) (res/Err "gif: no images") (res/Ok count)))
+            ((fx= tag 59)
+             (let* ((mb (c/codeclimits-max-bytes (header-limits h)))
+                    (sc (fx* lzw-bytes 4096))
+                    (eb (if (fx> sc mb) sc mb)))
+               (cond
+                 ((fx= count 0) (res/Err "gif: no images"))
+                 ((fx> count (fx/ eb (header-bytes h))) (res/Err "gif: truncated image or frame budget exhausted"))
+                 (t (res/Ok count)))))
             ((fx= tag 44)
              (if (or (fx>= (fx+ p 10) end) (fx>= count max-f))
                (res/Err "gif: truncated image or frame budget exhausted")
@@ -482,11 +491,15 @@
                  (if (or (fx= w 0) (fx= hh 0) (fx> (fx+ left w) (header-width h)) (fx> (fx+ top hh) (header-height h))
                          (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0)))
                    (res/Err "gif: invalid image rectangle or missing palette")
-                   (let* ((mb (byte s lit)) (span (blocks s (fx+ lit 1) end budget)) (q (car span)))
+                   (let* ((mb (byte s lit)) (start (fx+ lit 1))
+                          (span (blocks s start end budget)) (q (car span)) (rem (cdr span)))
                      (cond
                        ((fx< q 0) (res/Err "gif: truncated or oversized data blocks"))
                        ((or (fx< mb 2) (fx> mb 8)) (res/Err "gif: invalid LZW parameters"))
-                       (t (precheck-stream h q (cdr span) (fx+ count 1) max-f))))))))
+                       (t (let* ((pay (fx- (fx- q start) (fx- budget rem)))
+                                 (cap-pay (fx+ (fxshr (fx+ (fx* (fx* w hh) 3) 1) 1) 4))
+                                 (cred (if (fx< pay cap-pay) pay cap-pay)))
+                            (precheck-stream h q rem (fx+ count 1) (fx+ lzw-bytes cred) max-f)))))))))
             ((fx= tag 33)
              (if (fx>= (fx+ p 1) end)
                (res/Err "gif: truncated extension")
@@ -495,14 +508,14 @@
                    (if (or (fx> (fx+ p 8) end) (fx<= budget 1)
                            (not (fx= (byte s start) 4)) (not (fx= (byte s (fx+ p 7)) 0)))
                      (res/Err "gif: invalid graphic control extension")
-                     (precheck-stream h (fx+ p 8) (fx- budget 2) count max-f))
+                     (precheck-stream h (fx+ p 8) (fx- budget 2) count lzw-bytes max-f))
                    (let ((span (blocks s start end budget)))
                      (if (fx< (car span) 0)
                        (res/Err "gif: truncated or oversized extension")
-                       (precheck-stream h (car span) (cdr span) count max-f)))))))
+                       (precheck-stream h (car span) (cdr span) count lzw-bytes max-f)))))))
             (t (res/Err "gif: unknown block")))))))
 
-  ;; Validates the logical screen and starts decoding with lazy canvas initialization.
+  ;; Validates the logical screen and starts decoding with spec GIF89a lazy canvas initialization.
   (def- (start-decode a) ((data str) (lim c/CodecLimits) (keep i64) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
     (match (read-header data lim)
       ((res/Err e) (res/Err e))
@@ -510,7 +523,7 @@
        (if (fx> keep 0)
          (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
                      0 -1 (res/None) (res/None) keep init fold)
-         (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 (max-anim-frames h keep))
+         (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep))
            ((res/Err e) (res/Err e))
            ((res/Ok _)
             (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
@@ -556,4 +569,54 @@
 
   ;; Decodes the first composited image with default limits.
   (def gif-decode ((data str)) -> (res/Result img/Image str)
-    (gif-decode-opts data (c/codec-default-limits))))
+    (gif-decode-opts data (c/codec-default-limits)))
+
+  ;; Decode options: CodecLimits plus optional web/mobile transparent-canvas compositing mode.
+  (struct GifDecodeOpts (limits c/CodecLimits) (transparent-bg bool))
+
+  ;; Constructs GifDecodeOpts with caller limits and transparent-bg mode (nil = spec GIF89a, t = RGBA 0).
+  (def gif-decode-opts-make ((lim c/CodecLimits) (transparent-bg bool)) -> GifDecodeOpts
+    (make-gifdecodeopts lim transparent-bg))
+
+  ;; Rebuilds Header with transparent RGBA [0,0,0,0] background when web/mobile transparent-bg mode is active.
+  (def- apply-transparent-bg ((h Header) (transparent-bg bool)) -> Header
+    (if (not transparent-bg)
+      h
+      (make-header (header-s h) (header-end h) (header-width h) (header-height h) (header-bytes h)
+                   (header-palette h) (header-ptab h) 0 -1 (header-first h) (header-fold-budget h) (header-limits h))))
+
+  ;; Runs decode with optional web/mobile transparent-bg canvas initialization and disposal-2 clearing.
+  (def- (start-decode-ex a) ((data str) (opts GifDecodeOpts) (keep i64) (init a)
+                             (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+    (let ((lim (gifdecodeopts-limits opts))
+          (tbg (gifdecodeopts-transparent-bg opts)))
+      (match (read-header data lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok h0)
+         (let ((h (apply-transparent-bg h0 tbg)))
+           (if (fx> keep 0)
+             (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
+                         0 -1 (res/None) (res/None) keep init fold)
+             (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep))
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
+                            0 -1 (res/None) (res/None) keep init fold)))))))))
+
+  ;; Folds composited frames with GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
+  (def (gif-decode-fold-ex a) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+    (start-decode-ex data opts 0 init fold))
+
+  ;; Retains frames under GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
+  (def gif-decode-frames-ex ((data str) (opts GifDecodeOpts)) -> (res/Result GifAnimation str)
+    (let (((empty (list GifFrame)) nil))
+      (match (start-decode-ex data opts -1 empty collect)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (res/Ok (make-gifanimation (reverse (car p)) (cdr p)))))))
+
+  ;; Decodes only the first composited image under GifDecodeOpts (limits + optional transparent-bg mode).
+  (def gif-decode-ex ((data str) (opts GifDecodeOpts)) -> (res/Result img/Image str)
+    (let (((empty (list GifFrame)) nil))
+      (match (start-decode-ex data opts 1 empty collect)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (if (null (car p)) (res/Err "gif: no images") (res/Ok (gifframe-image (car (car p))))))))))
