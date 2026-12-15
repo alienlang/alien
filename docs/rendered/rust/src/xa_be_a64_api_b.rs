@@ -3995,7 +3995,8 @@ fn xa_be_a64_peep_strip_ft_b(xs: Val) -> Val {
 /// Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 // local
 fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val, ipra: Val, ev_p: Val) -> Val {
-    let air_l_fn0b = (if al_truthy(&(fast_ra_p)) { air_l_fn0 } else { xa_be_a64_hoist_loop_consts(air_l_fn0) });
+    let air_l_fn0a = (if al_truthy(&(fast_ra_p)) { air_l_fn0 } else { xa_be_a64_hoist_loop_consts(air_l_fn0) });
+    let air_l_fn0b = (if al_truthy(&(fast_ra_p)) { air_l_fn0a } else { xa_be_a64_mark_os_direct_allocs(air_l_fn0a) });
     let ipra_m = (if ipra.is_none() { None } else { ipra[1] });
     let ipra_lbl_m = (if ipra.is_none() { None } else { ipra[2] });
     let rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0b, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0b, cmod, fast_ra_p), ipra_m, xa_be_a64_csp_mode_ok_p(cmod, fast_ra_p, fn_lbl_map));

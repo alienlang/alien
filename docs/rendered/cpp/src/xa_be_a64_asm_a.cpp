@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3629,31 +3629,30 @@ template <typename V = AlVal>
   }
 }
 
-/// True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
-/// `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
+/// True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_epi_op_p(auto ins) {
   const auto op = al_head(ins);
   return (al_equal(ins, sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29})) ||
     al_equal(ins, sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2})) ||
     (al_eq(op, al_sym("ldp-off")) &&
-      (al_nth(int64_t{3}, ins) == int64_t{29}) &&
+      ((al_nth(int64_t{3}, ins) == int64_t{29}) || (al_nth(int64_t{3}, ins) == int64_t{31})) &&
       (al_nth(int64_t{1}, ins) >= int64_t{19}) &&
       (al_nth(int64_t{1}, ins) <= int64_t{28}) &&
       (al_nth(int64_t{2}, ins) >= int64_t{19}) &&
       (al_nth(int64_t{2}, ins) <= int64_t{28})) ||
     ((al_eq(op, al_sym("ldur-x")) || al_eq(op, al_sym("ldr-x"))) &&
-      (al_nth(int64_t{2}, ins) == int64_t{29}) &&
+      ((al_nth(int64_t{2}, ins) == int64_t{29}) || (al_nth(int64_t{2}, ins) == int64_t{31})) &&
       (al_nth(int64_t{1}, ins) >= int64_t{19}) &&
       (al_nth(int64_t{1}, ins) <= int64_t{28})) ||
     (al_eq(op, al_sym("ldp-d-off")) &&
-      (al_nth(int64_t{3}, ins) == int64_t{29}) &&
+      ((al_nth(int64_t{3}, ins) == int64_t{29}) || (al_nth(int64_t{3}, ins) == int64_t{31})) &&
       (al_nth(int64_t{1}, ins) >= int64_t{8}) &&
       (al_nth(int64_t{1}, ins) <= int64_t{15}) &&
       (al_nth(int64_t{2}, ins) >= int64_t{8}) &&
       (al_nth(int64_t{2}, ins) <= int64_t{15})) ||
     ((al_eq(op, al_sym("ldur-d")) || al_eq(op, al_sym("ldr-d"))) &&
-      (al_nth(int64_t{2}, ins) == int64_t{29}) &&
+      ((al_nth(int64_t{2}, ins) == int64_t{29}) || (al_nth(int64_t{2}, ins) == int64_t{31})) &&
       (al_nth(int64_t{1}, ins) >= int64_t{8}) &&
       (al_nth(int64_t{1}, ins) <= int64_t{15})) ||
     (al_eq(op, al_sym("add-i")) &&
@@ -3661,19 +3660,49 @@ template <typename V = AlVal>
       (al_nth(int64_t{2}, ins) == int64_t{31})));
 }
 
-/// Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`.
+/// True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`).
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_epi_deep_pair_p(auto prev, auto cur) {
+  const auto pop = al_head(prev);
+  const auto cop = al_head(cur);
+  return ((al_eq(pop, al_sym("sub-i")) || al_eq(pop, al_sym("sub-i12"))) &&
+    (al_nth(int64_t{2}, prev) == int64_t{29}) &&
+    ((al_eq(cop, al_sym("ldr-x")) &&
+        (al_nth(int64_t{3}, cur) == int64_t{0}) &&
+        (al_nth(int64_t{1}, prev) == al_nth(int64_t{2}, cur)) &&
+        ((al_nth(int64_t{1}, cur) == al_nth(int64_t{2}, cur)) ||
+          (al_nth(int64_t{2}, cur) == int64_t{17})) &&
+        (al_nth(int64_t{1}, cur) >= int64_t{19}) &&
+        (al_nth(int64_t{1}, cur) <= int64_t{28})) ||
+      (al_eq(cop, al_sym("ldr-d")) &&
+        (al_nth(int64_t{3}, cur) == int64_t{0}) &&
+        (al_nth(int64_t{2}, cur) == int64_t{17}) &&
+        (al_nth(int64_t{1}, prev) == int64_t{17}) &&
+        (al_nth(int64_t{1}, cur) >= int64_t{8}) &&
+        (al_nth(int64_t{1}, cur) <= int64_t{15}))));
+}
+
+/// Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_epi_take(auto rev_pref, auto acc, auto n) {
-  if (al_is_null(rev_pref) ||
-    (n >= int64_t{12}) ||
-    (!al_truthy(xa_be_a64_peep_epi_op_p(al_head(rev_pref))))) {
+  if (al_is_null(rev_pref) || (n >= int64_t{20})) {
     return al_list(n, acc, rev_pref);
-  } else {
+  } else if (al_truthy(xa_be_a64_peep_epi_op_p(al_head(rev_pref)))) {
     return xa_be_a64_peep_epi_take(
       al_tail(rev_pref),
       al_cons(al_head(rev_pref), acc),
       al_fx_add(n, int64_t{1})
     );
+  } else if ((n <= int64_t{18}) &&
+    al_is_pair(al_tail(rev_pref)) &&
+    al_truthy(xa_be_a64_peep_epi_deep_pair_p(al_head(al_tail(rev_pref)), al_head(rev_pref)))) {
+    return xa_be_a64_peep_epi_take(
+      al_tail(al_tail(rev_pref)),
+      al_cons(al_head(al_tail(rev_pref)), al_cons(al_head(rev_pref), acc)),
+      al_fx_add(n, int64_t{2})
+    );
+  } else {
+    return al_list(n, acc, rev_pref);
   }
 }
 

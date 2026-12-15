@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4215,10 +4215,7 @@ function xaBeA64PeepFoldDeadFpInit(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/**
- * True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
- * `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
- */
+/** True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP). */
 // local
 function xaBeA64PeepEpiOpP(ins: unknown): unknown {
   const op = head(ins);
@@ -4230,7 +4227,7 @@ function xaBeA64PeepEpiOpP(ins: unknown): unknown {
         (
           al_eq(op, sym("ldp-off")) &&
           (
-            al_bool((nth(3n, ins) === 29n)) &&
+            (al_bool((nth(3n, ins) === 29n)) || al_bool((nth(3n, ins) === 31n))) &&
             (
               al_bool((nth(1n, ins) >= 19n)) &&
               (
@@ -4244,7 +4241,7 @@ function xaBeA64PeepEpiOpP(ins: unknown): unknown {
           (
             (al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
             (
-              al_bool((nth(2n, ins) === 29n)) &&
+              (al_bool((nth(2n, ins) === 29n)) || al_bool((nth(2n, ins) === 31n))) &&
               (al_bool((nth(1n, ins) >= 19n)) && al_bool((nth(1n, ins) <= 28n)))
             )
           ) ||
@@ -4252,7 +4249,7 @@ function xaBeA64PeepEpiOpP(ins: unknown): unknown {
             (
               al_eq(op, sym("ldp-d-off")) &&
               (
-                al_bool((nth(3n, ins) === 29n)) &&
+                (al_bool((nth(3n, ins) === 29n)) || al_bool((nth(3n, ins) === 31n))) &&
                 (
                   al_bool((nth(1n, ins) >= 8n)) &&
                   (
@@ -4266,7 +4263,7 @@ function xaBeA64PeepEpiOpP(ins: unknown): unknown {
               (
                 (al_eq(op, sym("ldur-d")) || al_eq(op, sym("ldr-d"))) &&
                 (
-                  al_bool((nth(2n, ins) === 29n)) &&
+                  (al_bool((nth(2n, ins) === 29n)) || al_bool((nth(2n, ins) === 31n))) &&
                   (al_bool((nth(1n, ins) >= 8n)) && al_bool((nth(1n, ins) <= 15n)))
                 )
               ) ||
@@ -4282,13 +4279,60 @@ function xaBeA64PeepEpiOpP(ins: unknown): unknown {
   );
 }
 
-/** Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`. */
+/** True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`). */
+// local
+function xaBeA64PeepEpiDeepPairP(prev: unknown, cur: unknown): unknown {
+  const pop = head(prev);
+  const cop = head(cur);
+  return (
+    (al_eq(pop, sym("sub-i")) || al_eq(pop, sym("sub-i12"))) &&
+    (
+      al_bool((nth(2n, prev) === 29n)) &&
+      (
+        (
+          al_eq(cop, sym("ldr-x")) &&
+          (
+            al_bool((nth(3n, cur) === 0n)) &&
+            (
+              al_bool((nth(1n, prev) === nth(2n, cur))) &&
+              (
+                (al_bool((nth(1n, cur) === nth(2n, cur))) || al_bool((nth(2n, cur) === 17n))) &&
+                (al_bool((nth(1n, cur) >= 19n)) && al_bool((nth(1n, cur) <= 28n)))
+              )
+            )
+          )
+        ) ||
+        (
+          al_eq(cop, sym("ldr-d")) &&
+          (
+            al_bool((nth(3n, cur) === 0n)) &&
+            (
+              al_bool((nth(2n, cur) === 17n)) &&
+              (
+                al_bool((nth(1n, prev) === 17n)) &&
+                (al_bool((nth(1n, cur) >= 8n)) && al_bool((nth(1n, cur) <= 15n)))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`. */
 // local
 function xaBeA64PeepEpiTake(revPref: unknown, acc: unknown, n: unknown): unknown {
-  if (((revPref === null) || (n >= 12n) || (!al_truthy(xaBeA64PeepEpiOpP(head(revPref)))))) {
+  if (((revPref === null) || (n >= 20n))) {
     return [n, acc, revPref];
-  } else {
+  } else if (al_truthy(xaBeA64PeepEpiOpP(head(revPref)))) {
     return xaBeA64PeepEpiTake(tail(revPref), cons(head(revPref), acc), al_wrap((n + 1n)));
+  } else if (((n <= 18n) &&
+    pairp(tail(revPref)) &&
+    al_truthy(xaBeA64PeepEpiDeepPairP(head(tail(revPref)), head(revPref))))) {
+    return xaBeA64PeepEpiTake(tail(tail(revPref)), cons(head(tail(revPref)), cons(head(revPref), acc)), al_wrap((n + 2n)));
+  } else {
+    return [n, acc, revPref];
   }
 }
 

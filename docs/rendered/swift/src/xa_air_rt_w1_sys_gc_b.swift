@@ -1307,38 +1307,35 @@ private func xaAirRtW1sRtGcRunPathCTrim(_ acrPoolP: Any?) -> Any? {
 
 /// Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
 private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
-    return [
+    return ["let*", [
+        ["tmp_slot", "ptr", ["alloca", 8]],
+        ["to_slot", "i64", ["ptr->i64", "tmp_slot"]],
+        ["nsz_cur", "i64", ["if", ["and", ["!=", "ns", 0], ["u>", "ne", "ns"]], ["-", "ne", "ns"], 0]],
+        ["osz_cur", "i64", ["if", ["and", ["!=", "os", 0], ["u>", "oe", "os"]], ["-", "oe", "os"], 0]]
+    ], ["store", "i64", "tmp_slot", 0, "new_old"], ["call-void", "rt_w1s_gc_scan_all_roots", "tc", "ns", "ne", "os", "oe", "to_slot", 1, 0], [
         "let*",
         [
-            ["tmp_slot", "ptr", ["alloca", 8]],
-            ["to_slot", "i64", ["ptr->i64", "tmp_slot"]],
-            ["nsz_cur", "i64", ["if", ["and", ["!=", "ns", 0], ["u>", "ne", "ns"]], ["-", "ne", "ns"], 0]],
-            ["osz_cur", "i64", ["if", ["and", ["!=", "os", 0], ["u>", "oe", "os"]], ["-", "oe", "os"], 0]]
-        ],
-        ["store", "i64", "tmp_slot", 0, "new_old"],
-        ["call-void", "rt_w1s_gc_scan_all_roots", "tc", "ns", "ne", "os", "oe", "to_slot", 1, 0],
-        [
-            "let*",
             [
-                [
-                    "to_p0",
-                    "i64",
-                    (acrPoolP != nil ? ["load", "i64", ["i64->ptr", "to_slot"], 0] : ["load", "i64", "tmp_slot", 0])
-                ],
-                [
-                    "final_to",
-                    "i64",
-                    [
-                        "if",
-                        ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0], 0],
-                        ["call", "rt_w1s_gc_scan_major_loop", "new_old", "to_p0", "ns", "nsz_cur", "os", "osz_cur"],
-                        ["call", "rt_w1s_gc_scan_major_loop_sbin", "new_old", "to_p0", "ns", "nsz_cur", "os", "osz_cur"]
-                    ]
-                ]
+                "to_p0",
+                "i64",
+                (acrPoolP != nil ? ["load", "i64", ["i64->ptr", "to_slot"], 0] : ["load", "i64", "tmp_slot", 0])
             ],
-            ["call-void", "rt_w1s_gc_sweep_syms_2gen", "tc", "ns", "ne", "os", "oe", 1],
-            ["call-void", "rt_w1s_fut_weak_sweep", "tc", "ns", "ne", "os", "oe", 1],
-            ["call-void", "rt_w1s_sbin_sweep", "tc"],
+            [
+                "final_to",
+                "i64",
+                [
+                    "if",
+                    ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0], 0],
+                    ["call", "rt_w1s_gc_scan_major_loop", "new_old", "to_p0", "ns", "nsz_cur", "os", "osz_cur"],
+                    ["call", "rt_w1s_gc_scan_major_loop_sbin", "new_old", "to_p0", "ns", "nsz_cur", "os", "osz_cur"]
+                ]
+            ]
+        ],
+        ["call-void", "rt_w1s_gc_sweep_syms_2gen", "tc", "ns", "ne", "os", "oe", 1],
+        ["call-void", "rt_w1s_fut_weak_sweep", "tc", "ns", "ne", "os", "oe", 1],
+        [
+            "let",
+            [["live_los", "i64", ["call", "rt_w1s_sbin_sweep", "tc"]]],
             xaAirRtW1sRtGcRunPathCFreeOs(acrPoolP),
             ["tc-store", "old-start", "new_old"],
             ["tc-store", "old-end", ["+", "new_old", "new_sz"]],
@@ -1347,6 +1344,7 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
                 "let*",
                 [
                     ["live_o", "i64", ["-", "final_to", "new_old"]],
+                    ["live_t", "i64", ["+", "live_o", "live_los"]],
                     ["s_need", "i64", ["shl", "live_o", 1]],
                     ["s_cur0", "i64", ["if", ["u<", "nsz", 65536], 65536, "nsz"]],
                     ["s_cur", "i64", ["if", ["u>", "s_cur0", 2147483648], 2147483648, "s_cur0"]]
@@ -1361,173 +1359,178 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
                     ]
                 ],
                 ["tc-store", "semi-size", "s_cur"],
-                ["tc-store", "gc-bytes-live", "live_o"]
-            ],
-            ["tc-store", "remset-count", 0],
-            ["tc-store", "gc-major-cnt", ["+", ["tc-load", "gc-major-cnt"], 1]],
-            [
-                "if",
-                [
-                    "and",
-                    ["!=", "alt_s", 0],
-                    ["==", "ring_keep", 0],
-                    ["!=", "alt_s", "os"],
-                    ["u>", "alt_e", "alt_s"]
-                ],
+                ["tc-store", "gc-bytes-live", "live_o"],
                 [
                     "if",
-                    ["and", ["!=", "ns", 0], ["u>", ["-", "alt_e", "alt_s"], "nsz"]],
-                    [
-                        "progn",
-                        ["call-void", "rt_w1s_nursery_unmap", "ns", "ne"],
-                        ["set!", "ns", "alt_s"],
-                        ["set!", "ne", "alt_e"],
-                        ["tc-store", "nursery-start", "alt_s"],
-                        ["tc-store", "nursery-end", "alt_e"],
-                        ["tc-store", "nursery-size", ["-", "alt_e", "alt_s"]]
-                    ],
-                    ["sys-void", "munmap", "alt_s", ["-", "alt_e", "alt_s"]]
+                    ["u<", "live_t", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "live_t"]
                 ]
+            ]
+        ],
+        ["tc-store", "remset-count", 0],
+        ["tc-store", "gc-major-cnt", ["+", ["tc-load", "gc-major-cnt"], 1]],
+        [
+            "if",
+            [
+                "and",
+                ["!=", "alt_s", 0],
+                ["==", "ring_keep", 0],
+                ["!=", "alt_s", "os"],
+                ["u>", "alt_e", "alt_s"]
             ],
-            ["tc-store", "old-alt-start", 0],
-            ["tc-store", "old-alt-end", 0],
-            alUnquoteSplice(({
-                if acrPoolP != nil {
-                    return [
-                        [
-                            "if",
-                            ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 122888]], 0], 0],
-                            [
-                                "let",
-                                [
-                                    ["pol", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_max"]], 0]],
-                                    [
-                                        "bfl",
-                                        "i64",
-                                        ["and", ["load", "i64", ["i64->ptr", ["+", "tc", 122992]], 0], 4611686018427387904]
-                                    ]
-                                ],
-                                [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", ["+", "tc", 122992]],
-                                    0,
-                                    ["or", ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"], "bfl"]
-                                ]
-                            ]
-                        ],
-                        xaAirRtW1sAcrGrowYoung(0)
-                    ]
-                } else {
-                    return nil
-                }
-            }())),
             [
                 "if",
-                ["!=", "ns", 0],
+                ["and", ["!=", "ns", 0], ["u>", ["-", "alt_e", "alt_s"], "nsz"]],
                 [
                     "progn",
-                    ["set!", "ne", ["call", "rt_w1s_nursery_soft_end", "ns", "ne"]],
+                    ["call-void", "rt_w1s_nursery_unmap", "ns", "ne"],
+                    ["set!", "ns", "alt_s"],
+                    ["set!", "ne", "alt_e"],
+                    ["tc-store", "nursery-start", "alt_s"],
+                    ["tc-store", "nursery-end", "alt_e"],
+                    ["tc-store", "nursery-size", ["-", "alt_e", "alt_s"]]
+                ],
+                ["sys-void", "munmap", "alt_s", ["-", "alt_e", "alt_s"]]
+            ]
+        ],
+        ["tc-store", "old-alt-start", 0],
+        ["tc-store", "old-alt-end", 0],
+        alUnquoteSplice(({
+            if acrPoolP != nil {
+                return [
                     [
                         "if",
-                        ["!=", ["tc-load", "sandbox"], 2],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0]
-                    ],
-                    ["tc-store", "nursery-end", "ne"],
-                    ["hp-set", "ns"],
-                    ["hl-set", "ne"],
-                    [
-                        "if",
-                        ["==", ["tc-load", "sandbox"], 2],
+                        ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 122888]], 0], 0],
                         [
-                            "progn",
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 368]], 0, "ne"],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "ns"],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 416]], 0, "ns"]
+                            "let",
+                            [
+                                ["pol", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_max"]], 0]],
+                                [
+                                    "bfl",
+                                    "i64",
+                                    ["and", ["load", "i64", ["i64->ptr", ["+", "tc", 122992]], 0], 4611686018427387904]
+                                ]
+                            ],
+                            [
+                                "store",
+                                "i64",
+                                ["i64->ptr", ["+", "tc", 122992]],
+                                0,
+                                ["or", ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"], "bfl"]
+                            ]
                         ]
                     ],
-                    ["call-void", "rt_w1s_sync_arenas", "tc", "ns"]
+                    xaAirRtW1sAcrGrowYoung(0)
+                ]
+            } else {
+                return nil
+            }
+        }())),
+        [
+            "if",
+            ["!=", "ns", 0],
+            [
+                "progn",
+                ["set!", "ne", ["call", "rt_w1s_nursery_soft_end", "ns", "ne"]],
+                [
+                    "if",
+                    ["!=", ["tc-load", "sandbox"], 2],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0]
+                ],
+                ["tc-store", "nursery-end", "ne"],
+                ["hp-set", "ns"],
+                ["hl-set", "ne"],
+                [
+                    "if",
+                    ["==", ["tc-load", "sandbox"], 2],
+                    [
+                        "progn",
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 368]], 0, "ne"],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "ns"],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 416]], 0, "ns"]
+                    ]
+                ],
+                ["call-void", "rt_w1s_sync_arenas", "tc", "ns"]
+            ]
+        ],
+        [
+            "let",
+            [["ysz", "i64", ["if", ["!=", "ns", 0], ["-", "ne", "ns"], 0]]],
+            [
+                "if",
+                ["==", "ring_use", 0],
+                xaAirRtW1sRtGcRunPathCTrim(acrPoolP),
+                [
+                    "progn",
+                    [
+                        "tc-store",
+                        "old-end",
+                        [
+                            "+",
+                            "new_old",
+                            ["call", "rt_w1s_old_keep", "new_sz", ["-", "final_to", "new_old"], "extra_need", "ysz"]
+                        ]
+                    ],
+                    [
+                        "if",
+                        ["!=", "ring_keep", 0],
+                        [
+                            "progn",
+                            ["tc-store", "old-alt-start", ["or", "os", 1]],
+                            ["tc-store", "old-alt-end", ["+", "os", "ring_sz"]]
+                        ],
+                        [
+                            "let",
+                            [["rm2", "i64", ["sys", "mmap", 0, "ring_sz", 3, 16418, -1, 0]]],
+                            [
+                                "if",
+                                ["and", [">", "rm2", 0], ["u<=", "rm2", -4096]],
+                                [
+                                    "progn",
+                                    ["tc-store", "old-alt-start", ["or", "rm2", 1]],
+                                    ["tc-store", "old-alt-end", ["+", "rm2", "ring_sz"]]
+                                ],
+                                [
+                                    "let*",
+                                    [
+                                        ["oe0", "i64", ["tc-load", "old-end"]],
+                                        [
+                                            "te",
+                                            "i64",
+                                            [
+                                                "+",
+                                                "new_old",
+                                                [
+                                                    "if",
+                                                    ["==", ["arch-id"], 1],
+                                                    ["and", ["+", ["-", "oe0", "new_old"], 16383], -16384],
+                                                    ["and", ["+", ["-", "oe0", "new_old"], 4095], -4096]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        "if",
+                                        ["u<", "te", ["+", "new_old", "ring_sz"]],
+                                        ["sys-void", "munmap", "te", ["-", ["+", "new_old", "ring_sz"], "te"]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
                 ]
             ],
             [
                 "let",
-                [["ysz", "i64", ["if", ["!=", "ns", 0], ["-", "ne", "ns"], 0]]],
+                [["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]]],
                 [
                     "if",
-                    ["==", "ring_use", 0],
-                    xaAirRtW1sRtGcRunPathCTrim(acrPoolP),
-                    [
-                        "progn",
-                        [
-                            "tc-store",
-                            "old-end",
-                            [
-                                "+",
-                                "new_old",
-                                ["call", "rt_w1s_old_keep", "new_sz", ["-", "final_to", "new_old"], "extra_need", "ysz"]
-                            ]
-                        ],
-                        [
-                            "if",
-                            ["!=", "ring_keep", 0],
-                            [
-                                "progn",
-                                ["tc-store", "old-alt-start", ["or", "os", 1]],
-                                ["tc-store", "old-alt-end", ["+", "os", "ring_sz"]]
-                            ],
-                            [
-                                "let",
-                                [["rm2", "i64", ["sys", "mmap", 0, "ring_sz", 3, 16418, -1, 0]]],
-                                [
-                                    "if",
-                                    ["and", [">", "rm2", 0], ["u<=", "rm2", -4096]],
-                                    [
-                                        "progn",
-                                        ["tc-store", "old-alt-start", ["or", "rm2", 1]],
-                                        ["tc-store", "old-alt-end", ["+", "rm2", "ring_sz"]]
-                                    ],
-                                    [
-                                        "let*",
-                                        [
-                                            ["oe0", "i64", ["tc-load", "old-end"]],
-                                            [
-                                                "te",
-                                                "i64",
-                                                [
-                                                    "+",
-                                                    "new_old",
-                                                    [
-                                                        "if",
-                                                        ["==", ["arch-id"], 1],
-                                                        ["and", ["+", ["-", "oe0", "new_old"], 16383], -16384],
-                                                        ["and", ["+", ["-", "oe0", "new_old"], 4095], -4096]
-                                                    ]
-                                                ]
-                                            ]
-                                        ],
-                                        [
-                                            "if",
-                                            ["u<", "te", ["+", "new_old", "ring_sz"]],
-                                            ["sys-void", "munmap", "te", ["-", ["+", "new_old", "ring_sz"], "te"]]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    "let",
-                    [["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]]],
-                    [
-                        "if",
-                        ["and", [">", "mcap", 0], ["u>", ["+", ["-", "final_to", "new_old"], "extra_need"], "mcap"]],
-                        ["call-void", "rt_gc_oom"]
-                    ]
+                    ["and", [">", "mcap", 0], ["u>", ["+", ["-", "final_to", "new_old"], "extra_need"], "mcap"]],
+                    ["call-void", "rt_gc_oom"]
                 ]
             ]
         ]
-    ]
+    ]]
 }
 
 /// Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).

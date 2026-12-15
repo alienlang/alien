@@ -6060,7 +6060,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
       "rt_w1s_sbin_sweep",
       sexp(sexp(al_sym("tc"), al_sym("i64"))),
       al_sym("->"),
-      nullptr,
+      sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("let"),
@@ -6074,7 +6074,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69648})),
               int64_t{0}
             )
-          )
+          ),
+          sexp(al_sym("live_los"), al_sym("i64"), int64_t{0})
         ),
         sexp(
           al_sym("if"),
@@ -6114,7 +6115,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                   al_sym("if"),
                   sexp(al_sym("!="), sexp(al_sym("and"), al_sym("marked"), int64_t{1}), int64_t{0}),
                   sexp(
-                    al_sym("progn"),
+                    al_sym("let"),
+                    sexp(sexp(al_sym("m"), al_sym("i64"), sexp(al_sym("and"), al_sym("marked"), int64_t{-2}))),
                     sexp(
                       al_sym("storex"),
                       al_sym("i64"),
@@ -6122,7 +6124,16 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                       al_sym("w"),
                       int64_t{8},
                       int64_t{0},
-                      sexp(al_sym("and"), al_sym("marked"), int64_t{-2})
+                      al_sym("m")
+                    ),
+                    sexp(
+                      al_sym("set!"),
+                      al_sym("live_los"),
+                      sexp(
+                        al_sym("+"),
+                        al_sym("live_los"),
+                        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("m")), int64_t{0})
+                      )
                     ),
                     sexp(al_sym("set!"), al_sym("w"), sexp(al_sym("+"), al_sym("w"), int64_t{1}))
                   ),
@@ -6197,7 +6208,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               int64_t{0}
             )
           )
-        )
+        ),
+        sexp(al_sym("ret"), al_sym("live_los"))
       )
     )
   );

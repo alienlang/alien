@@ -1691,30 +1691,39 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
         ),
         listOf("call-void", "rt_w1s_gc_sweep_syms_2gen", "tc", "ns", "ne", "os", "oe", 1L),
         listOf("call-void", "rt_w1s_fut_weak_sweep", "tc", "ns", "ne", "os", "oe", 1L),
-        listOf("call-void", "rt_w1s_sbin_sweep", "tc"),
-        xaAirRtW1sRtGcRunPathCFreeOs(acrPoolP),
-        listOf("tc-store", "old-start", "new_old"),
-        listOf("tc-store", "old-end", listOf("+", "new_old", "new_sz")),
-        listOf("tc-store", "old-bump", "final_to"),
         listOf(
-            "let*",
+            "let",
+            listOf(listOf("live_los", "i64", listOf("call", "rt_w1s_sbin_sweep", "tc"))),
+            xaAirRtW1sRtGcRunPathCFreeOs(acrPoolP),
+            listOf("tc-store", "old-start", "new_old"),
+            listOf("tc-store", "old-end", listOf("+", "new_old", "new_sz")),
+            listOf("tc-store", "old-bump", "final_to"),
             listOf(
-                listOf("live_o", "i64", listOf("-", "final_to", "new_old")),
-                listOf("s_need", "i64", listOf("shl", "live_o", 1L)),
-                listOf("s_cur0", "i64", listOf("if", listOf("u<", "nsz", 65536L), 65536L, "nsz")),
-                listOf("s_cur", "i64", listOf("if", listOf("u>", "s_cur0", 2147483648L), 2147483648L, "s_cur0"))
-            ),
-            listOf(
-                "while",
-                listOf("and", listOf("u<=", "s_cur", "s_need"), listOf("u<", "s_cur", 2147483648L)),
+                "let*",
                 listOf(
-                    "let",
-                    listOf(listOf("sd", "i64", listOf("shl", "s_cur", 1L))),
-                    listOf("set!", "s_cur", listOf("if", listOf("u>", "sd", 2147483648L), 2147483648L, "sd"))
+                    listOf("live_o", "i64", listOf("-", "final_to", "new_old")),
+                    listOf("live_t", "i64", listOf("+", "live_o", "live_los")),
+                    listOf("s_need", "i64", listOf("shl", "live_o", 1L)),
+                    listOf("s_cur0", "i64", listOf("if", listOf("u<", "nsz", 65536L), 65536L, "nsz")),
+                    listOf("s_cur", "i64", listOf("if", listOf("u>", "s_cur0", 2147483648L), 2147483648L, "s_cur0"))
+                ),
+                listOf(
+                    "while",
+                    listOf("and", listOf("u<=", "s_cur", "s_need"), listOf("u<", "s_cur", 2147483648L)),
+                    listOf(
+                        "let",
+                        listOf(listOf("sd", "i64", listOf("shl", "s_cur", 1L))),
+                        listOf("set!", "s_cur", listOf("if", listOf("u>", "sd", 2147483648L), 2147483648L, "sd"))
+                    )
+                ),
+                listOf("tc-store", "semi-size", "s_cur"),
+                listOf("tc-store", "gc-bytes-live", "live_o"),
+                listOf(
+                    "if",
+                    listOf("u<", "live_t", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L)),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L, "live_t")
                 )
-            ),
-            listOf("tc-store", "semi-size", "s_cur"),
-            listOf("tc-store", "gc-bytes-live", "live_o")
+            )
         ),
         listOf("tc-store", "remset-count", 0L),
         listOf("tc-store", "gc-major-cnt", listOf("+", listOf("tc-load", "gc-major-cnt"), 1L)),

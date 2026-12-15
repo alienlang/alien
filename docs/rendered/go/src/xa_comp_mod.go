@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2215,33 +2215,41 @@ func xaAirPoolRawData(xs any) any {
 	}
 }
 
-// Assemble user data, optionally pooling native constants and appending the native backtrace extension.
-// Build user `.data` with optional constant pooling, compact `BTBL2`, and `live-m` filtering of unreferenced `def-` closures.
-func xaBuildUserDataOptsLive(mod any, poolP any, btblP any, liveM any) any {
+// Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+// local
+func xaEmitUserDataPrefix(mod any, poolP any) any {
 	rbigs := reverse(xaCmodXcmbigord(mod))
 	rsyms := reverse(xaCmodXcmsymord(mod))
+	d0 := xaAsm(nil, label("xa_user_globals_start"), label("xa_const_globals_start"))
+	d4 := func() any {
+		__th_1 := d0
+		__th_2 := xaEmitDataBigslots(rbigs, mod, __th_1)
+		__th_3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, __th_2)
+		return xaEmitDataSymslots(rsyms, mod, __th_3)
+	}()
+	d4d := xaEmitDataGlobs(
+		reverse(xaCmodXcmglobord(mod)),
+		mod,
+		xaAsm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")),
+	)
+	d5 := xaAsm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"))
+	__th_1 := d5
+	__th_2 := xaEmitDataSymstrs(rsyms, mod, __th_1)
+	__th_3 := xaEmitDataBigstrs(rbigs, mod, __th_2)
+	__th_4 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, __th_3)
+	return xaRevPrepend(
+		func() any { if alTruthy(poolP) { return xaAirPoolRawData(xaCmodXcmdata(mod)) }; return reverse(xaCmodXcmdata(mod)) }(),
+		__th_4,
+	)
+}
+
+// Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
+func xaBuildUserDataOptsLive(mod any, poolP any, btblP any, liveM any) any {
 	exps := xaHostExportNamesFor(mod)
 	expM := func() any { if (liveM == nil) { return nil }; return xaStrListToSb(exps, map[any]any{}) }()
-	d0 := xaAsm(nil, label("xa_user_globals_start"))
-	d1 := xaAsm(d0, label("xa_const_globals_start"))
-	d2 := xaEmitDataBigslots(rbigs, mod, d1)
-	d3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, d2)
-	d4 := xaEmitDataSymslots(rsyms, mod, d3)
-	d4b := xaAsm(d4, label("xa_const_globals_end"))
-	d4c := xaAsm(d4b, label("xa_mut_globals_start"))
-	d4d := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, d4c)
-	d4e := xaAsm(d4d, label("xa_mut_globals_end"))
-	d5 := xaAsm(d4e, label("xa_user_globals_end"))
-	d6 := xaEmitDataSymstrs(rsyms, mod, d5)
-	d7 := xaEmitDataBigstrs(rbigs, mod, d6)
-	d8 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7)
-	d8b := xaRevPrepend(
-		func() any { if alTruthy(poolP) { return xaAirPoolRawData(xaCmodXcmdata(mod)) }; return reverse(xaCmodXcmdata(mod)) }(),
-		d8,
-	)
+	d8b := xaEmitUserDataPrefix(mod, poolP)
 	d9 := xaEmitDataFnclosSel(xaCmodXcmfunord(mod), mod, expM, liveM, d8b)
-	d10 := xaAsm(d9, label("xa_exports_table"))
-	d11 := xaEmitDataExportsBody(exps, mod, d10)
+	d11 := xaEmitDataExportsBody(exps, mod, xaAsm(d9, label("xa_exports_table")))
 	d12 := func() any { if alTruthy(btblP) { return xaEmitDataBtbl(mod, d11) }; return xaEmitExportsTermOnto(d11) }()
 	__th_1 := d12
 	__th_2 := xaEmitDataProfTable(mod, __th_1)
@@ -2433,9 +2441,27 @@ func xaFilterXcmdataLive(xcmdata any, keptFlbls any) any {
 	}
 }
 
-// Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
-// while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
-func xaBuildUserDataShakenFns(mod any, liveM any, keptFns any, keptFlbls any) any {
+// Keep only export names whose `xclo_<id>` is live in `live-m` (for `rt_clo_name` without `rt_find_export`).
+// local
+func xaFilterLiveCloExps(names any, mod any, liveM any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(names)
+		frec := alTail(xaSbGet(nm, xaCmodXcmfuns(mod)))
+		return xaFilterLiveCloExps(
+			alTail(names),
+			mod,
+			liveM,
+			func() any { if alTruthy(xaSbHasP(xaCloLblOf(alHead(frec), nm, mod), liveM)) { return alCons(nm, acc) }; return acc }(),
+		)
+	}
+}
+
+// Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL2`.
+// Without `rt_find_export`, drops unreachable export entries; with `btbl-p = nil` (`--lib -Os` without `-g`),
+// emits only the 24B zero terminator for `xa_exports_table` (omitting `BTBL2` and dead `xen_*` strings).
+func xaBuildUserDataShakenFnsOpts(mod any, liveM any, keptFns any, keptFlbls any, btblP any) any {
 	xdat := xaFilterXcmdataLive(xaCmodXcmdata(mod), keptFlbls)
 	mod2 := func() any { if (keptFlbls == nil) { return mod }; return xaCmodUpd(mod, _data, xdat) }()
 	if ((liveM == nil) || (!(alTruthy(xaSbHasP("xa_exports_table", liveM))))) {
@@ -2444,38 +2470,40 @@ func xaBuildUserDataShakenFns(mod any, liveM any, keptFns any, keptFlbls any) an
 		return xaBuildUserDataOpts(mod2, true, true)
 	} else {
 		keptOrd := xaFilterKeptFnames(xaCmodXcmfunord(mod2), keptFns, nil)
-		keptExps := xaFilterKeptFnames(xaHostExportNamesFor(mod2), keptFns, nil)
-		xenSet := xaBuildXenSet(keptOrd, mod2, map[any]any{})
-		rbigs := reverse(xaCmodXcmbigord(mod2))
-		rsyms := reverse(xaCmodXcmsymord(mod2))
-		d0 := xaAsm(nil, label("xa_user_globals_start"))
-		d1 := xaAsm(d0, label("xa_const_globals_start"))
-		d2 := xaEmitDataBigslots(rbigs, mod2, d1)
-		d3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod2)), mod2, d2)
-		d4 := xaEmitDataSymslots(rsyms, mod2, d3)
-		d4b := xaAsm(d4, label("xa_const_globals_end"))
-		d4c := xaAsm(d4b, label("xa_mut_globals_start"))
-		d4d := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod2)), mod2, d4c)
-		d4e := xaAsm(d4d, label("xa_mut_globals_end"))
-		d5 := xaAsm(d4e, label("xa_user_globals_end"))
-		d6 := xaEmitDataSymstrs(rsyms, mod2, d5)
-		d7 := xaEmitDataBigstrs(rbigs, mod2, d6)
-		d8 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod2)), mod2, d7)
-		d8b := xaRevPrepend(xaAirPoolRawData(xdat), d8)
-		expM := xaStrListToSb(keptExps, map[any]any{})
-		d9 := xaEmitDataFnclosSel(keptOrd, mod2, expM, liveM, d8b)
-		d10 := xaAsm(d9, label("xa_exports_table"))
-		d11 := xaEmitDataExportsBody(keptExps, mod2, d10)
-		d12 := func() any {
-			__th_1 := d11
-			__th_2 := xaEmitExportsBtbl2TermOnto(__th_1)
-			__th_3 := xaEmitDataBtbl2Body(keptOrd, mod2, __th_2)
-			__th_4 := xaEmitDataLamBtbl2Fwd(reverse(xdat), mod2, xenSet, __th_3)
-			return xaEmitBtbl2EndOnto(__th_4)
+		findP := xaSbHasP("rt_find_export", liveM)
+		keepBt := alOr(findP, func() any { return btblP })
+		keptExps0 := xaFilterKeptFnames(xaHostExportNamesFor(mod2), keptFns, nil)
+		keptExps := func() any {
+			if alTruthy(findP) {
+				return keptExps0
+			} else if alTruthy(keepBt) {
+				return xaFilterLiveCloExps(keptExps0, mod2, liveM, nil)
+			} else {
+				return nil
+			}
 		}()
-		d13 := func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod2, d12) }; return d12 }()
-		return reverse(d13)
+		xenSet := func() any { if alTruthy(keepBt) { return xaBuildXenSet(keptOrd, mod2, map[any]any{}) }; return map[any]any{} }()
+		d8b := xaEmitUserDataPrefix(mod2, true)
+		d9 := func() any { if alTruthy(keepBt) { return xaEmitDataFnclosSel(keptOrd, mod2, xaStrListToSb(keptExps, map[any]any{}), liveM, d8b) }; return xaEmitDataFnclosLive(keptOrd, mod2, liveM, d8b) }()
+		d11 := xaEmitDataExportsBody(keptExps, mod2, xaAsm(d9, label("xa_exports_table")))
+		d12 := func() any {
+			if alTruthy(keepBt) {
+				__th_1 := d11
+				__th_2 := xaEmitExportsBtbl2TermOnto(__th_1)
+				__th_3 := xaEmitDataBtbl2Body(keptOrd, mod2, __th_2)
+				__th_4 := xaEmitDataLamBtbl2Fwd(reverse(xdat), mod2, xenSet, __th_3)
+				return xaEmitBtbl2EndOnto(__th_4)
+			} else {
+				return xaEmitExportsTermOnto(d11)
+			}
+		}()
+		return reverse(func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod2, d12) }; return d12 }())
 	}
+}
+
+// Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
+func xaBuildUserDataShakenFns(mod any, liveM any, keptFns any, keptFlbls any) any {
+	return xaBuildUserDataShakenFnsOpts(mod, liveM, keptFns, keptFlbls, true)
 }
 
 // Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
@@ -2483,22 +2511,7 @@ func xaBuildUserDataShaken(mod any, liveM any) any {
 	if ((liveM == nil) || alTruthy(xaSbHasP("xa_exports_table", liveM))) {
 		return xaBuildUserDataOpts(mod, true, true)
 	} else {
-		rbigs := reverse(xaCmodXcmbigord(mod))
-		rsyms := reverse(xaCmodXcmsymord(mod))
-		d0 := xaAsm(nil, label("xa_user_globals_start"))
-		d1 := xaAsm(d0, label("xa_const_globals_start"))
-		d2 := xaEmitDataBigslots(rbigs, mod, d1)
-		d3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, d2)
-		d4 := xaEmitDataSymslots(rsyms, mod, d3)
-		d4b := xaAsm(d4, label("xa_const_globals_end"))
-		d4c := xaAsm(d4b, label("xa_mut_globals_start"))
-		d4d := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, d4c)
-		d4e := xaAsm(d4d, label("xa_mut_globals_end"))
-		d5 := xaAsm(d4e, label("xa_user_globals_end"))
-		d6 := xaEmitDataSymstrs(rsyms, mod, d5)
-		d7 := xaEmitDataBigstrs(rbigs, mod, d6)
-		d8 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7)
-		d8b := xaRevPrepend(xaAirPoolRawData(xaCmodXcmdata(mod)), d8)
+		d8b := xaEmitUserDataPrefix(mod, true)
 		d9 := xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b)
 		d10 := func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod, d9) }; return d9 }()
 		return reverse(d10)

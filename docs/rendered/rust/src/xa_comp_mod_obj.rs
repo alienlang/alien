@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1731,6 +1731,15 @@ fn xa_obj_lmod_opt_size_p(lmod: Val) -> Val {
     (if pairp(fns) { xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "opt-size") } else { None })
 }
 
+/// True when `BTBL2` backtrace metadata should be emitted (omitted only for stripped `--lib -Os` without `-g`).
+// local
+fn xa_obj_keep_btbl_p(lib_p: Val, lmod: Val, cmod: Val, td: Val) -> Val {
+    (!(al_truthy(&(lib_p)) &&
+        al_truthy(&(xa_obj_lmod_opt_size_p(lmod))) &&
+        xa_cmod_xcmdbg(cmod).is_none() &&
+        (if (pairp(td) && (!al_truthy(&(xa_tgt_wasm_p(td))))) { nth(8, td) } else { None }).is_none()))
+}
+
 /// Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
 // local
 fn xa_obj_life_names_opt(lib_pfx: Val, eb_p: Val) -> Val {
@@ -1744,7 +1753,7 @@ fn xa_obj_life_names_opt(lib_pfx: Val, eb_p: Val) -> Val {
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
-fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, ra_tgt: Val, bclo_tbl: Val, bclo_refs0: Val, has_ffi: Val, cmod2: Val, u_irs: Val, exp_ir: Val, cb_ir: Val, sa_p: Val, cb_enter_ir: Val, entry_ir: Val, extra_roots: Val, u_refs0: Val, obj_alts: Val, link_mode: Val, kept_fns: Val, kept_flbls: Val, eb_p: Val) -> Val {
+fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, ra_tgt: Val, bclo_tbl: Val, bclo_refs0: Val, has_ffi: Val, cmod2: Val, u_irs: Val, exp_ir: Val, cb_ir: Val, sa_p: Val, cb_enter_ir: Val, entry_ir: Val, extra_roots: Val, u_refs0: Val, obj_alts: Val, link_mode: Val, kept_fns: Val, kept_flbls: Val, eb_p: Val, btbl_p: Val) -> Val {
     let _chk_chain = if (xa_air_rt_target_chain("x86-64") == cons("static", xa_air_rt_target_chain("x86-64-linux"))) {
         None
     } else {
@@ -1774,7 +1783,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
         let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
         xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
     };
-    let udata0 = xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls);
+    let udata0 = xa_build_user_data_shaken_fns_opts(modf, code_refs, kept_fns, kept_flbls, btbl_p);
     let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
     let pre_refs = xa_obj_x64_collect_ref_lbls(udata, code_refs);
     let tramp_base = xa_obj_x64_tramps_shaken(None, None, None, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), None, xa_sb_has_p("rt_gc_run", kept_m), xa_rt_ffi_bmi2_needed_p(kept_m), pre_refs, None);
@@ -1998,7 +2007,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             (!al_truthy(&(uses_jit_p))) &&
             (tgt_desc.is_none() || (xa_tgt_name(tgt_desc) == "x86-64-linux")) &&
             al_truthy(&(xa_air_m4b_tmpl_have_p()))) {
-            xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p)
+            xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
         } else {
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode);
             let rt_mod = head(rt_pr);
@@ -2038,7 +2047,13 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 None
             };
             let udata0 = if (!code_refs_nt.is_none()) {
-                xa_build_user_data_shaken_fns(modf, code_refs_nt, kept_fns, kept_flbls)
+                xa_build_user_data_shaken_fns_opts(
+                    modf,
+                    code_refs_nt,
+                    kept_fns,
+                    kept_flbls,
+                    xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc)
+                )
             } else {
                 xa_air_m4b_user_data_qs(modf, qs_data)
             };
@@ -2470,7 +2485,13 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             }
         };
         let udata0 = xa_be_a64_x86data_to_a64_loop(
-            xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls),
+            xa_build_user_data_shaken_fns_opts(
+                modf,
+                code_refs,
+                kept_fns,
+                kept_flbls,
+                xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc)
+            ),
             None
         );
         let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });

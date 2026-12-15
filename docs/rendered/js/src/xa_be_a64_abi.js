@@ -2766,11 +2766,12 @@ function xaBeA64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs) {
     if (((c2 === 99n) && al_equal(opstr, "l.clo.self"))) {
       return xaAirRaMkMinst(opstr, xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null), null, null, 0n);
     } else if (((c2 === 97n) && al_equal(opstr, "l.alloc"))) {
-      const coldConstP = xaBeA64AllocConstFastP(rawArgs);
-      const clobbers = (al_truthy(coldConstP) ? null : ["x0", "x1"]);
+      const dirP = xaBeA64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct");
+      const coldConstP = ((!al_truthy(dirP)) ? xaBeA64AllocConstFastP(rawArgs) : null);
+      const clobbers = (al_truthy(dirP) ? allCallerClobs : (al_truthy(coldConstP) ? null : ["x0", "x1"]));
       const uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null);
       const defs = xaBeA64MirPlainDefs(defVids, vrepM);
-      return xaAirRaMkMinst(opstr, uses, defs, clobbers, 257n);
+      return xaAirRaMkMinst(opstr, uses, defs, clobbers, (al_truthy(dirP) ? 1n : 257n));
     } else if (((c2 === 97n) && al_equal(opstr, "l.alloc.fill"))) {
       const uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null);
       const defs = xaBeA64MirPlainDefs(defVids, vrepM);

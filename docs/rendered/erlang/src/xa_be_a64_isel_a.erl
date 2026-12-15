@@ -3179,28 +3179,38 @@ xa_be_a64_emit_alloc(DstXloc, Args, Attrs, FillP, Valtbl, LocMap, Vmap, Fr, Data
             )
     end.
 
-%% Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+%% Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 % local
 xa_be_a64_emit_alloc_const(DstXloc, Attrs, Fr, Saves, St, OpHdr, ImmEffSz) ->
-    BatchMemberP = xa_be_a64_attr_flag_p(Attrs, "alloc-batch-member"),
-    BtH = xa_air_v_get_attr(Attrs, "alloc-batch-total"),
-    Ntot = case ((not (BtH =:= nil orelse BtH =:= [])) andalso
-        is_number(al_cdr(BtH)) andalso
-        (al_cdr(BtH) >= ImmEffSz) andalso
-        (al_cdr(BtH) =< 32768)) of
-        true -> al_cdr(BtH);
-        false -> ImmEffSz
-    end,
-    xa_be_a64_emit_alloc_const_fast(
-        DstXloc,
-        ImmEffSz,
-        Ntot,
-        xa_air_v_op_arg1(OpHdr),
-        BatchMemberP,
-        Saves,
-        Fr,
-        St
-    ).
+    case al_truthy(xa_be_a64_attr_flag_p(Attrs, "alloc-direct")) of
+        true ->
+            _Th1 = St,
+            _Th2 = xa_be_a64_emit_imm64(0, ImmEffSz, _Th1),
+            _Th3 = xa_be_a64_emit([bl, "rt_alloc"], _Th2),
+            _Th4 = xa_be_a64_emit_imm64(16, xa_air_v_op_arg1(OpHdr), _Th3),
+            _Th5 = xa_be_a64_emit(['str-x', 16, 0, 0], _Th4),
+            xa_be_a64_store_gpr(DstXloc, 0, _Th5);
+        false ->
+            BatchMemberP = xa_be_a64_attr_flag_p(Attrs, "alloc-batch-member"),
+            BtH = xa_air_v_get_attr(Attrs, "alloc-batch-total"),
+            Ntot = case ((not (BtH =:= nil orelse BtH =:= [])) andalso
+                is_number(al_cdr(BtH)) andalso
+                (al_cdr(BtH) >= ImmEffSz) andalso
+                (al_cdr(BtH) =< 32768)) of
+                true -> al_cdr(BtH);
+                false -> ImmEffSz
+            end,
+            xa_be_a64_emit_alloc_const_fast(
+                DstXloc,
+                ImmEffSz,
+                Ntot,
+                xa_air_v_op_arg1(OpHdr),
+                BatchMemberP,
+                Saves,
+                Fr,
+                St
+            )
+    end.
 
 %% Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint
 %% saves/restores, then the fill loop (via `xa-be-a64-emit-alloc-fill-loop`) or the plain result store.

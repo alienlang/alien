@@ -5012,11 +5012,28 @@ fn xa_air_rt_pal_ffi_state() -> Val {
                 ]
             ],
             vec![
-                sym("store"),
-                sym("val"),
-                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]],
-                0,
-                sym("v")
+                sym("let"),
+                vec![
+                    vec![
+                        sym("prev"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]], 0]
+                    ]
+                ],
+                vec![
+                    sym("store"),
+                    sym("val"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]],
+                    0,
+                    sym("v")
+                ],
+                vec![
+                    sym("call-void"),
+                    "rt_lib_drop_idle_if_ten",
+                    vec![sym("tc-load"), sym("base")],
+                    sym("prev"),
+                    vec![sym("val->i64"), sym("v")]
+                ]
             ],
             vec![sym("ret"), sym("v")]
         ]

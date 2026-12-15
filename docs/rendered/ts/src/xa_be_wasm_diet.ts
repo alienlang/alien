@@ -220,9 +220,9 @@ function xaBeWasmDietGcHooks(usesSyms: unknown, rtSet: unknown, compactP: unknow
       "rt_w1s_sbin_sweep",
       [[sym("tc"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
-      [sym("ret")]
+      [sym("ret"), 0n]
     ],
     [
       sym("routine"),

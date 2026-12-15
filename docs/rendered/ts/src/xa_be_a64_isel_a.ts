@@ -2181,17 +2181,26 @@ export function xaBeA64EmitAlloc(dstXloc: unknown, args: unknown, attrs: unknown
   }
 }
 
-/** Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints. */
+/** Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`). */
 // local
 function xaBeA64EmitAllocConst(dstXloc: unknown, attrs: unknown, fr: unknown, saves: unknown, st: unknown, opHdr: unknown, immEffSz: unknown): unknown {
-  const batchMemberP = xaBeA64AttrFlagP(attrs, "alloc-batch-member");
-  const btH = xaAirVGetAttr(attrs, "alloc-batch-total");
-  const ntot = (
-    ((!(btH === null)) && numberp(tail(btH)) && (tail(btH) >= immEffSz) && (tail(btH) <= 32768n))
-      ? tail(btH)
-      : immEffSz
-  );
-  return xaBeA64EmitAllocConstFast(dstXloc, immEffSz, ntot, xaAirVOpArg1(opHdr), batchMemberP, saves, fr, st);
+  if (al_truthy(xaBeA64AttrFlagP(attrs, "alloc-direct"))) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64EmitImm64(0n, immEffSz, __th_1);
+    const __th_3 = xaBeA64Emit([sym("bl"), "rt_alloc"], __th_2);
+    const __th_4 = xaBeA64EmitImm64(16n, xaAirVOpArg1(opHdr), __th_3);
+    const __th_5 = xaBeA64Emit([sym("str-x"), 16n, 0n, 0n], __th_4);
+    return xaBeA64StoreGpr(dstXloc, 0n, __th_5);
+  } else {
+    const batchMemberP = xaBeA64AttrFlagP(attrs, "alloc-batch-member");
+    const btH = xaAirVGetAttr(attrs, "alloc-batch-total");
+    const ntot = (
+      ((!(btH === null)) && numberp(tail(btH)) && (tail(btH) >= immEffSz) && (tail(btH) <= 32768n))
+        ? tail(btH)
+        : immEffSz
+    );
+    return xaBeA64EmitAllocConstFast(dstXloc, immEffSz, ntot, xaAirVOpArg1(opHdr), batchMemberP, saves, fr, st);
+  }
 }
 
 /**

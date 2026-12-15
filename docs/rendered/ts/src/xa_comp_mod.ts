@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 163 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1907,35 +1907,37 @@ export function xaAirPoolRawData(xs: unknown): unknown {
   }
 }
 
-/**
- * Assemble user data, optionally pooling native constants and appending the native backtrace extension.
- * Build user `.data` with optional constant pooling, compact `BTBL2`, and `live-m` filtering of unreferenced `def-` closures.
- */
-export function xaBuildUserDataOptsLive(mod: unknown, poolP: unknown, btblP: unknown, liveM: unknown): unknown {
+/** Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`. */
+// local
+function xaEmitUserDataPrefix(mod: unknown, poolP: unknown): unknown {
   const rbigs = reverse(xaCmodXcmbigord(mod));
   const rsyms = reverse(xaCmodXcmsymord(mod));
+  const d0 = xaAsm(null, label("xa_user_globals_start"), label("xa_const_globals_start"));
+  const d4 = (() => {
+    const __th_1 = d0;
+    const __th_2 = xaEmitDataBigslots(rbigs, mod, __th_1);
+    const __th_3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, __th_2);
+    return xaEmitDataSymslots(rsyms, mod, __th_3);
+  })();
+  const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, xaAsm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")));
+  const d5 = xaAsm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
+  const __th_1 = d5;
+  const __th_2 = xaEmitDataSymstrs(rsyms, mod, __th_1);
+  const __th_3 = xaEmitDataBigstrs(rbigs, mod, __th_2);
+  const __th_4 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, __th_3);
+  return xaRevPrepend(
+    (al_truthy(poolP) ? xaAirPoolRawData(xaCmodXcmdata(mod)) : reverse(xaCmodXcmdata(mod))),
+    __th_4
+  );
+}
+
+/** Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`). */
+export function xaBuildUserDataOptsLive(mod: unknown, poolP: unknown, btblP: unknown, liveM: unknown): unknown {
   const exps = xaHostExportNamesFor(mod);
   const expM = ((liveM === null) ? null : xaStrListToSb(exps, new Map()));
-  const d0 = xaAsm(null, label("xa_user_globals_start"));
-  const d1 = xaAsm(d0, label("xa_const_globals_start"));
-  const d2 = xaEmitDataBigslots(rbigs, mod, d1);
-  const d3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, d2);
-  const d4 = xaEmitDataSymslots(rsyms, mod, d3);
-  const d4b = xaAsm(d4, label("xa_const_globals_end"));
-  const d4c = xaAsm(d4b, label("xa_mut_globals_start"));
-  const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, d4c);
-  const d4e = xaAsm(d4d, label("xa_mut_globals_end"));
-  const d5 = xaAsm(d4e, label("xa_user_globals_end"));
-  const d6 = xaEmitDataSymstrs(rsyms, mod, d5);
-  const d7 = xaEmitDataBigstrs(rbigs, mod, d6);
-  const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7);
-  const d8b = xaRevPrepend(
-    (al_truthy(poolP) ? xaAirPoolRawData(xaCmodXcmdata(mod)) : reverse(xaCmodXcmdata(mod))),
-    d8
-  );
+  const d8b = xaEmitUserDataPrefix(mod, poolP);
   const d9 = xaEmitDataFnclosSel(xaCmodXcmfunord(mod), mod, expM, liveM, d8b);
-  const d10 = xaAsm(d9, label("xa_exports_table"));
-  const d11 = xaEmitDataExportsBody(exps, mod, d10);
+  const d11 = xaEmitDataExportsBody(exps, mod, xaAsm(d9, label("xa_exports_table")));
   const d12 = (al_truthy(btblP) ? xaEmitDataBtbl(mod, d11) : xaEmitExportsTermOnto(d11));
   const __th_1 = d12;
   const __th_2 = xaEmitDataProfTable(mod, __th_1);
@@ -2134,11 +2136,24 @@ export function xaFilterXcmdataLive(xcmdata: unknown, keptFlbls: unknown): unkno
   }
 }
 
+/** Keep only export names whose `xclo_<id>` is live in `live-m` (for `rt_clo_name` without `rt_find_export`). */
+// local
+function xaFilterLiveCloExps(names: unknown, mod: unknown, liveM: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const nm = head(names);
+    const frec = tail(xaSbGet(nm, xaCmodXcmfuns(mod)));
+    return xaFilterLiveCloExps(tail(names), mod, liveM, (al_truthy(xaSbHasP(xaCloLblOf(head(frec), nm, mod), liveM)) ? cons(nm, acc) : acc));
+  }
+}
+
 /**
- * Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
- * while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
+ * Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL2`.
+ * Without `rt_find_export`, drops unreachable export entries; with `btbl-p = nil` (`--lib -Os` without `-g`),
+ * emits only the 24B zero terminator for `xa_exports_table` (omitting `BTBL2` and dead `xen_*` strings).
  */
-export function xaBuildUserDataShakenFns(mod: unknown, liveM: unknown, keptFns: unknown, keptFlbls: unknown): unknown {
+export function xaBuildUserDataShakenFnsOpts(mod: unknown, liveM: unknown, keptFns: unknown, keptFlbls: unknown, btblP: unknown): unknown {
   const xdat = xaFilterXcmdataLive(xaCmodXcmdata(mod), keptFlbls);
   const mod2 = ((keptFlbls === null) ? mod : xaCmodUpd(mod, _data, xdat));
   if (((liveM === null) || (!(al_truthy(xaSbHasP("xa_exports_table", liveM)))))) {
@@ -2147,38 +2162,36 @@ export function xaBuildUserDataShakenFns(mod: unknown, liveM: unknown, keptFns: 
     return xaBuildUserDataOpts(mod2, true, true);
   } else {
     const keptOrd = xaFilterKeptFnames(xaCmodXcmfunord(mod2), keptFns, null);
-    const keptExps = xaFilterKeptFnames(xaHostExportNamesFor(mod2), keptFns, null);
-    const xenSet = xaBuildXenSet(keptOrd, mod2, new Map());
-    const rbigs = reverse(xaCmodXcmbigord(mod2));
-    const rsyms = reverse(xaCmodXcmsymord(mod2));
-    const d0 = xaAsm(null, label("xa_user_globals_start"));
-    const d1 = xaAsm(d0, label("xa_const_globals_start"));
-    const d2 = xaEmitDataBigslots(rbigs, mod2, d1);
-    const d3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod2)), mod2, d2);
-    const d4 = xaEmitDataSymslots(rsyms, mod2, d3);
-    const d4b = xaAsm(d4, label("xa_const_globals_end"));
-    const d4c = xaAsm(d4b, label("xa_mut_globals_start"));
-    const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod2)), mod2, d4c);
-    const d4e = xaAsm(d4d, label("xa_mut_globals_end"));
-    const d5 = xaAsm(d4e, label("xa_user_globals_end"));
-    const d6 = xaEmitDataSymstrs(rsyms, mod2, d5);
-    const d7 = xaEmitDataBigstrs(rbigs, mod2, d6);
-    const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod2)), mod2, d7);
-    const d8b = xaRevPrepend(xaAirPoolRawData(xdat), d8);
-    const expM = xaStrListToSb(keptExps, new Map());
-    const d9 = xaEmitDataFnclosSel(keptOrd, mod2, expM, liveM, d8b);
-    const d10 = xaAsm(d9, label("xa_exports_table"));
-    const d11 = xaEmitDataExportsBody(keptExps, mod2, d10);
-    const d12 = (() => {
-      const __th_1 = d11;
-      const __th_2 = xaEmitExportsBtbl2TermOnto(__th_1);
-      const __th_3 = xaEmitDataBtbl2Body(keptOrd, mod2, __th_2);
-      const __th_4 = xaEmitDataLamBtbl2Fwd(reverse(xdat), mod2, xenSet, __th_3);
-      return xaEmitBtbl2EndOnto(__th_4);
-    })();
-    const d13 = (al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod2, d12) : d12);
-    return reverse(d13);
+    const findP = xaSbHasP("rt_find_export", liveM);
+    const keepBt = (al_truthy(findP) ? findP : btblP);
+    const keptExps0 = xaFilterKeptFnames(xaHostExportNamesFor(mod2), keptFns, null);
+    const keptExps = (al_truthy(findP) ? keptExps0 : (al_truthy(keepBt) ? xaFilterLiveCloExps(keptExps0, mod2, liveM, null) : null));
+    const xenSet = (al_truthy(keepBt) ? xaBuildXenSet(keptOrd, mod2, new Map()) : new Map());
+    const d8b = xaEmitUserDataPrefix(mod2, true);
+    const d9 = (
+      al_truthy(keepBt)
+        ? xaEmitDataFnclosSel(keptOrd, mod2, xaStrListToSb(keptExps, new Map()), liveM, d8b)
+        : xaEmitDataFnclosLive(keptOrd, mod2, liveM, d8b)
+    );
+    const d11 = xaEmitDataExportsBody(keptExps, mod2, xaAsm(d9, label("xa_exports_table")));
+    const d12 = (
+      al_truthy(keepBt)
+        ? (() => {
+          const __th_1 = d11;
+          const __th_2 = xaEmitExportsBtbl2TermOnto(__th_1);
+          const __th_3 = xaEmitDataBtbl2Body(keptOrd, mod2, __th_2);
+          const __th_4 = xaEmitDataLamBtbl2Fwd(reverse(xdat), mod2, xenSet, __th_3);
+          return xaEmitBtbl2EndOnto(__th_4);
+        })()
+        : xaEmitExportsTermOnto(d11)
+    );
+    return reverse((al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod2, d12) : d12));
   }
+}
+
+/** Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled. */
+export function xaBuildUserDataShakenFns(mod: unknown, liveM: unknown, keptFns: unknown, keptFlbls: unknown): unknown {
+  return xaBuildUserDataShakenFnsOpts(mod, liveM, keptFns, keptFlbls, true);
 }
 
 /** Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced. */
@@ -2186,22 +2199,7 @@ export function xaBuildUserDataShaken(mod: unknown, liveM: unknown): unknown {
   if (((liveM === null) || al_truthy(xaSbHasP("xa_exports_table", liveM)))) {
     return xaBuildUserDataOpts(mod, true, true);
   } else {
-    const rbigs = reverse(xaCmodXcmbigord(mod));
-    const rsyms = reverse(xaCmodXcmsymord(mod));
-    const d0 = xaAsm(null, label("xa_user_globals_start"));
-    const d1 = xaAsm(d0, label("xa_const_globals_start"));
-    const d2 = xaEmitDataBigslots(rbigs, mod, d1);
-    const d3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, d2);
-    const d4 = xaEmitDataSymslots(rsyms, mod, d3);
-    const d4b = xaAsm(d4, label("xa_const_globals_end"));
-    const d4c = xaAsm(d4b, label("xa_mut_globals_start"));
-    const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, d4c);
-    const d4e = xaAsm(d4d, label("xa_mut_globals_end"));
-    const d5 = xaAsm(d4e, label("xa_user_globals_end"));
-    const d6 = xaEmitDataSymstrs(rsyms, mod, d5);
-    const d7 = xaEmitDataBigstrs(rbigs, mod, d6);
-    const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7);
-    const d8b = xaRevPrepend(xaAirPoolRawData(xaCmodXcmdata(mod)), d8);
+    const d8b = xaEmitUserDataPrefix(mod, true);
     const d9 = xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b);
     const d10 = (al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod, d9) : d9);
     return reverse(d10);

@@ -128,7 +128,15 @@ private func xaBeWasmDietGcHooks(_ usesSyms: Any?, _ rtSet: Any?, _ compactP: An
             ["attrs", "noguard"],
             ["ret"]
         ],
-        ["routine", "rt_w1s_sbin_sweep", [["tc", "i64"]], "->", nil, ["attrs", "noguard"], ["ret"]],
+        [
+            "routine",
+            "rt_w1s_sbin_sweep",
+            [["tc", "i64"]],
+            "->",
+            ["i64"],
+            ["attrs", "noguard"],
+            ["ret", 0]
+        ],
         [
             "routine",
             "rt_w1s_slab_pool_op",
