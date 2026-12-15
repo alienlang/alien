@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 256 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -506,6 +506,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -4093,6 +4103,25 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }
 }
 
+/// Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
+// local
+[[nodiscard]] AlMap xct_build_declass_map(std::vector<AlVal> xs, AlMap m) {
+  if (al_list_empty(xs)) {
+    return m;
+  } else {
+    const auto d = al_head(xs);
+    if (al_is_pair(d)) {
+      const auto nm = al_tail(d);
+      return xct_build_declass_map(
+        al_tail(xs),
+        al_if(al_eq(al_get(m, nm), true), [&]() { return m; }, [&]() { return al_put(m, nm, al_sym("exact")); })
+      );
+    } else {
+      return xct_build_declass_map(al_tail(xs), al_put(m, d, true));
+    }
+  }
+}
+
 /// Fresh analysis context map shared by both levels.
 [[nodiscard]] XaiCfgMap xct_new_ctx(std::vector<AlVal> declass) {
   const auto c = AlMap{};
@@ -4108,17 +4137,15 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   const auto c_11 = al_put(c_10, "mchg", nullptr);
   const auto c_12 = al_put(c_11, "dhdr", AlMap{});
   const auto c_13 = al_put(c_12, "fld", AlMap{});
-  return al_put(c_13, "declass", xav_build_set_loop(declass, AlMap{}));
+  return al_put(c_13, "declass", xct_build_declass_map(declass, {}));
 }
 
-/// True when fname is named by a --ct-declassify entry (exact or module-suffix match).
+/// True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match).
 [[nodiscard]] bool xct_declass_p(XaiCfgMap c, std::string fname) {
-  return al_truthy(xav_list_any_p(
-    [=](std::string d) -> bool {
-      return xct_name_match_p(fname, d);
-    },
-    al_map_keys(al_get(c, "declass"))
-  ));
+  return al_truthy(al_map_fold([=](bool acc, std::string k, auto v) -> bool {
+    return (acc ||
+      al_truthy((al_eq(v, al_sym("exact")) ? al_equal(fname, k) : xct_name_match_p(fname, k))));
+  }, nullptr, al_get(c, "declass")));
 }
 
 /// Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator.
@@ -4269,33 +4296,51 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }
 }
 
-/// Resolve a requested function name against the ordered names: (values name-or-nil err).
-[[nodiscard]] std::tuple<AlVal, AlVal> xct_resolve_name(std::vector<AlVal> names, std::string want) {
-  const auto hits = xav_list_fold(
-    [=](std::vector<AlVal> acc, auto n) -> std::vector<AlVal> {
-      if (xct_name_match_p(al_narrow<std::string>(n), want)) {
-        return al_cons(n, acc);
-      } else {
-        return acc;
-      }
-    },
-    nullptr,
-    names
-  );
-  if (al_is_null(hits)) {
-    return std::make_tuple(nullptr, al_cat("function not found: ", want));
-  } else if (al_truthy(xav_list_any_p(
-    [=](auto n) -> bool {
-      return al_equal(n, want);
-    },
-    hits
-  ))) {
-    return std::make_tuple(want, nullptr);
-  } else if (al_is_null(al_tail(hits))) {
-    return std::make_tuple(al_head(hits), nullptr);
+/// Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err).
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_resolve_name_ex(std::vector<AlVal> names, std::string want, bool exact_p) {
+  if (exact_p) {
+    if (al_truthy(xav_list_any_p(
+      [=](auto n) -> bool {
+        return al_equal(n, want);
+      },
+      names
+    ))) {
+      return std::make_tuple(want, nullptr);
+    } else {
+      return std::make_tuple(nullptr, al_cat("function not found: ", want));
+    }
   } else {
-    return std::make_tuple(nullptr, al_cat("ambiguous function name ", want, ": ", al_str(hits)));
+    const auto hits = xav_list_fold(
+      [=](std::vector<AlVal> acc, auto n) -> std::vector<AlVal> {
+        if (xct_name_match_p(al_narrow<std::string>(n), want)) {
+          return al_cons(n, acc);
+        } else {
+          return acc;
+        }
+      },
+      nullptr,
+      names
+    );
+    if (al_is_null(hits)) {
+      return std::make_tuple(nullptr, al_cat("function not found: ", want));
+    } else if (al_truthy(xav_list_any_p(
+      [=](auto n) -> bool {
+        return al_equal(n, want);
+      },
+      hits
+    ))) {
+      return std::make_tuple(want, nullptr);
+    } else if (al_is_null(al_tail(hits))) {
+      return std::make_tuple(al_head(hits), nullptr);
+    } else {
+      return std::make_tuple(nullptr, al_cat("ambiguous function name ", want, ": ", al_str(hits)));
+    }
   }
+}
+
+/// Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
+[[nodiscard]] AlVal xct_resolve_name(std::vector<AlVal> names, std::string want) {
+  return xct_resolve_name_ex(names, want, false);
 }
 
 /// Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
@@ -6184,9 +6229,11 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   }
 }
 
-/// Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+/// Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 /// Returns (values ok-p message violations resolved-name).
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xct_check_air(auto lmod, std::string want, std::vector<AlVal> idxs, XctAmap ovr, std::vector<AlVal> declass) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xct_check_air(auto lmod, auto want0, std::vector<AlVal> idxs, XctAmap ovr, std::vector<AlVal> declass) {
+  const auto exact_p = al_is_pair(want0);
+  const auto want = al_if(al_is_pair(want0), [&]() { return al_tail(want0); }, [&]() { return want0; });
   const auto [ok, fns, names, err] = xct_index_funcs(
     al_if(al_is_pair(lmod), [&]() { return al_tail(lmod); }, [&]() { return nullptr; }),
     AlMap{},
@@ -6195,7 +6242,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   if (al_is_null(ok)) {
     return std::make_tuple(nullptr, err, nullptr, nullptr);
   } else {
-    const auto [name, rerr] = xct_resolve_name(names, want);
+    const auto [name, rerr] = xct_resolve_name_ex(names, want, al_truthy(exact_p));
     if (al_is_null(name)) {
       return std::make_tuple(nullptr, rerr, nullptr, nullptr);
     } else {

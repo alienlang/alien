@@ -445872,7 +445872,8 @@ MI U2 ^ !MI0 xA8w
          (mod1r (xa-scan-top-loop-pre pforms mod0))
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
-         (mod1s (xa-air-shake-mod-u mod1u shk (xa-air-mt-std-roots mt-opts mod1 std-roots) has-user-std mod-info))
+         (mod1s (xa-air-shake-mod-u mod1u shk (xa-air-mt-std-roots mt-opts mod1 std-roots) has-user-std
+                  (if (eq shk 'keep-mod) (list nil nil (xa-air-shake-info-exp mod-info)) mod-info)))
          (_dead (xa-air-check-dropped-user-fns-u mod1u mod1s (xa-air-shake-info-exp mod-info)))
          (mod1c (xa-check-caps-mod
                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
@@ -446436,7 +446437,7 @@ MI U2 ^ !MI0 xA8w
 ;; `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
 ;; chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 (def xa-dump-air-a64-mir-sexp-core (forms o2) (!jit !io !try)
-  (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t))
+  (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" 'keep-mod nil t o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))

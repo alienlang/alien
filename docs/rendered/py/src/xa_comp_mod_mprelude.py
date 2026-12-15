@@ -2644,7 +2644,7 @@ def xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace
     mod1r = xa_scan_top_loop_pre(pforms, mod0)
     mod1 = xa_rstl_lower_cmod(mod1r)
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
-    mod1s = xa_air_shake_mod_u(mod1u, shk, xa_air_mt_std_roots(mt_opts, mod1, std_roots), has_user_std, mod_info)
+    mod1s = xa_air_shake_mod_u(mod1u, shk, xa_air_mt_std_roots(mt_opts, mod1, std_roots), has_user_std, ([None, None, xa_air_shake_info_exp(mod_info)] if al_eq(shk, sym("keep-mod")) else mod_info))
     _dead = xa_air_check_dropped_user_fns_u(mod1u, mod1s, xa_air_shake_info_exp(mod_info))
     mod1c = xa_check_caps_mod(
         (
@@ -3358,7 +3358,7 @@ def xa_dump_air_a64_fns_ev_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m,
 # chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 # !caps: (!jit !io !try)
 def xa_dump_air_a64_mir_sexp_core(forms, o2):
-    cmod0 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True)
+    cmod0 = xa_air_prep_cmod_opts(forms, "all", sym("keep-mod"), None, True, o2, None, None, True)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])

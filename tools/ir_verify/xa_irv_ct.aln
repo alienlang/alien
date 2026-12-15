@@ -2501,15 +2501,17 @@
 ;; Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 ;; AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 ;; "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-(def xcb-check-mir (lmod (mir list) (want str) (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str))
-  (bind (okl lerr mlbls) (xcb-admit-mir-labels mir arch)
-    (if (null okl)
-      (values nil lerr nil)
-      (bind (okf fns lnames errf) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
-        (bind (mfns mnames labels) (xcb-index-mir mir (if okf lnames nil) (map) (map) nil)
-          (bind (by-air rerr) (if (and okf (not (null lnames)) (not (has mfns want))) (xct-resolve-name lnames want) (values nil nil))
+(def xcb-check-mir (lmod (mir list) want0 (idxs list) (ovr xct-amap) (declass list) (rt-tbls list) (arch str))
+  (let ((exact-p (pairp want0))
+        (want (if (pairp want0) (cdr want0) want0)))
+    (bind (okl lerr mlbls) (xcb-admit-mir-labels mir arch)
+      (if (null okl)
+        (values nil lerr nil)
+        (bind (okf fns lnames errf) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
+          (bind (mfns mnames labels) (xcb-index-mir mir (if okf lnames nil) (map) (map) nil)
+            (bind (by-air rerr) (if (and okf (not (null lnames)) (or exact-p (not (has mfns want)))) (xct-resolve-name-ex lnames want exact-p) (values nil nil))
             (let* ((lbl (cond
-                          ((has mfns want) want)
+                          ((and (not exact-p) (has mfns want)) want)
                           ((null by-air) nil)
                           (t (xav-list-fold (lambda (acc l) -> any (if (equal (get mnames l) by-air) l acc)) nil labels))))
                    (f (if (null by-air) nil (get fns by-air)))
@@ -2533,7 +2535,7 @@
                      (let* ((c1 (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)))
                             (est (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
                             (viols (reverse (get (xcb-rounds c1 lbl (xcb-seed-tc-args est avs 0 (xcb-nreg arch)) 0) "viol"))))
-                       (values (null viols) (if (null viols) "OK" (car viols)) viols)))))))))))))
+                       (values (null viols) (if (null viols) "OK" (car viols)) viols))))))))))))))
 
 ;; Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
 (def xcb-nreg ((arch str)) -> i64 (if (equal arch "a64") 8 6))
@@ -2614,29 +2616,32 @@
 
 ;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 ;; type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-(def xcb-check-form (form (spec str) (tag str) (level str) (declass list) (rt-tbls list))
+(def xcb-check-form (form spec (tag str) (level str) (declass list) (rt-tbls list))
   (xcb-check-form-pre form spec tag level declass rt-tbls nil nil))
 
 ;; Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-(def xcb-check-form-pre (form (spec str) (tag str) (level str) (declass list) (rt-tbls list) (air-verified-p bool) air-err)
-  (bind (oks fname idxs ovr serr) (xct-parse-spec spec)
-    (bind (okd lmod mir derr arch) (xcb-split-dump form)
-      (bind (okv verr _nfv)
-        (cond
-          (air-verified-p (values (null air-err) (if (null air-err) "OK" air-err) 0))
-          ((and okd (not (null lmod))) (xav-air-verify-mod-opts lmod nil))
-          (t (values t "OK" 0)))
-        (cond
-          ((null oks) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " serr))))
-          ((null okd) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " derr))))
-          ((null okv) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: IR-VERIFY failed: " verr))))
-          ((xcb-level-missing level lmod mir)
-           (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
-          (t
-           (bind (oka msga va namea)
-             (if (and (not (equal level "b")) (not (null lmod))) (xct-check-air lmod fname idxs ovr declass) (values t "skipped" nil fname))
-             (bind (okb msgb vb)
-               (if (and (not (equal level "a")) (not (null mir))) (xcb-check-mir lmod mir fname idxs ovr declass rt-tbls arch) (values t "skipped" nil))
+(def xcb-check-form-pre (form spec0 (tag str) (level str) (declass list) (rt-tbls list) (air-verified-p bool) air-err)
+  (let ((exact-p (pairp spec0))
+        (spec (if (pairp spec0) (cdr spec0) spec0)))
+    (bind (oks fname idxs ovr serr) (xct-parse-spec spec)
+      (let ((want (if exact-p (cons 'exact fname) fname)))
+        (bind (okd lmod mir derr arch) (xcb-split-dump form)
+          (bind (okv verr _nfv)
+            (cond
+              (air-verified-p (values (null air-err) (if (null air-err) "OK" air-err) 0))
+              ((and okd (not (null lmod))) (xav-air-verify-mod-opts lmod nil))
+              (t (values t "OK" 0)))
+            (cond
+              ((null oks) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " serr))))
+              ((null okd) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " derr))))
+              ((null okv) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: IR-VERIFY failed: " verr))))
+              ((xcb-level-missing level lmod mir)
+               (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
+              (t
+               (bind (oka msga va namea)
+                 (if (and (not (equal level "b")) (not (null lmod))) (xct-check-air lmod want idxs ovr declass) (values t "skipped" nil fname))
+                 (bind (okb msgb vb)
+                   (if (and (not (equal level "a")) (not (null mir))) (xcb-check-mir lmod mir want idxs ovr declass rt-tbls arch) (values t "skipped" nil))
                (let* ((ok (and oka okb))
                       (head
                         (cat "CT-CHECK "
@@ -2664,7 +2669,7 @@
                                         (xav-append-fast
                                           (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
                                           (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))
-                                        (if ok nil (xcb-kind-note idxs ovr))))))))))))))
+                                        (if ok nil (xcb-kind-note idxs ovr))))))))))))))))
 
 ;; Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
 (def xcb-opt-of ((tag str)) -> str
