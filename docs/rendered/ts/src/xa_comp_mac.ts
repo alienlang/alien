@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 199 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 201 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -911,6 +911,27 @@ export function xaKvCode(k: unknown, tbl: unknown): bigint {
     return 0n;
   } else {
     return al_at(tbl, p0);
+  }
+}
+
+/** Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`. */
+// local
+function xaKvUintLoop(tbl: unknown, i: bigint, acc: bigint): bigint {
+  const c = al_at(tbl, i);
+  if (((c >= 48n) && (c <= 57n))) {
+    return xaKvUintLoop(tbl, al_wrap((i + 1n)), al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+  } else {
+    return acc;
+  }
+}
+
+/** Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent. */
+export function xaKvUint(k: unknown, tbl: unknown): bigint {
+  const p0 = xaKvPos(k, tbl);
+  if ((p0 < 0n)) {
+    return -1n;
+  } else {
+    return xaKvUintLoop(tbl, p0, 0n);
   }
 }
 
