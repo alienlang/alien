@@ -908,13 +908,14 @@
         (shadow-bands-go! b1 bw cx0 cy0 cx1 cy1 sx sy sw sh hx0 hy0 hx1 hy1
                           (fx- ring 1) nrings blur rgb-hi base-a eff-op rem1))))
 
+  ;; Paints one outset or inset box shadow with 2^30 coordinate guards so tall scrolled boxes render without 61-bit wrap.
   (def- paint-shadow-core! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                             (sh CssShadow) (eff-op i64)
                             (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)
                             (hx0 i64) (hy0 i64) (hx1 i64) (hy1 i64)) -> !u8-vec
     (if (or (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096)
-            (fx<= w 0) (fx> w 1048576) (fx<= h 0) (fx> h 1048576)
-            (fx< x -1048576) (fx> x 1048576) (fx< y -1048576) (fx> y 1048576)
+            (fx<= w 0) (fx> w 1073741824) (fx<= h 0) (fx> h 1073741824)
+            (fx< x -1073741824) (fx> x 1073741824) (fx< y -1073741824) (fx> y 1073741824)
             (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
       buf
       (let* ((cx0 (_cu/clampi rx0 0 bw))
@@ -1054,8 +1055,8 @@
                                (shs (list CssShadow)) (eff-op i64)
                                (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
     (if (or (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096)
-            (fx<= w 0) (fx> w 1048576) (fx<= h 0) (fx> h 1048576)
-            (fx< x -1048576) (fx> x 1048576) (fx< y -1048576) (fx> y 1048576)
+            (fx<= w 0) (fx> w 1073741824) (fx<= h 0) (fx> h 1073741824)
+            (fx< x -1073741824) (fx> x 1073741824) (fx< y -1073741824) (fx> y 1073741824)
             (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
       buf
       (let* ((cx0 (_cu/clampi rx0 0 bw)) (cy0 (_cu/clampi ry0 0 bh))
@@ -1073,17 +1074,27 @@
   ;; Compute clipped pixel work for a shadow box (inset = clipped base rect; outset = all rings) for unified FrameBudget.
   (def v15-shadow-work-px ((x i64) (y i64) (w i64) (h i64) (sh CssShadow)
                            (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> i64
-    (if (cssshadow-inset sh)
-      (let ((x0 (_cu/clampi x cx0 cx1)) (y0 (_cu/clampi y cy0 cy1))
-            (x1 (_cu/clampi (fx+ x w) cx0 cx1)) (y1 (_cu/clampi (fx+ y h) cy0 cy1)))
-        (fx* (_cu/imax 0 (fx- x1 x0)) (_cu/imax 0 (fx- y1 y0))))
-      (let* ((sp (cssshadow-spread sh)) (bl (cssshadow-blur sh))
-             (nr (if (fx= bl 0) 1 (_cu/imin 8 (_cu/imax 2 (fxshr bl 1)))))
-             (sx0 (_cu/clampi (fx- (fx- (fx+ x (cssshadow-ox sh)) sp) bl) cx0 cx1))
-             (sy0 (_cu/clampi (fx- (fx- (fx+ y (cssshadow-oy sh)) sp) bl) cy0 cy1))
-             (sx1 (_cu/clampi (fx+ (fx+ (fx+ x (cssshadow-ox sh)) (fx+ w sp)) bl) cx0 cx1))
-             (sy1 (_cu/clampi (fx+ (fx+ (fx+ y (cssshadow-oy sh)) (fx+ h sp)) bl) cy0 cy1)))
-        (fx* nr (fx* (_cu/imax 0 (fx- sx1 sx0)) (_cu/imax 0 (fx- sy1 sy0)))))))
+    (cond
+      ((or (fx<= w 0) (fx> w 1073741824) (fx<= h 0) (fx> h 1073741824)
+           (fx< x -1073741824) (fx> x 1073741824) (fx< y -1073741824) (fx> y 1073741824)
+           (fx< cx0 -4096) (fx> cx1 4096) (fx< cy0 -4096) (fx> cy1 4096)
+           (fx<= cx1 cx0) (fx<= cy1 cy0))
+       0)
+      ((cssshadow-inset sh)
+       (let ((x0 (_cu/clampi x cx0 cx1)) (y0 (_cu/clampi y cy0 cy1))
+             (x1 (_cu/clampi (fx+ x w) cx0 cx1)) (y1 (_cu/clampi (fx+ y h) cy0 cy1)))
+         (fx* (_cu/imax 0 (fx- x1 x0)) (_cu/imax 0 (fx- y1 y0)))))
+      (t
+       (let* ((sp (_cu/clampi (cssshadow-spread sh) -64 64))
+              (bl (_cu/clampi (cssshadow-blur sh) 0 16))
+              (ox (_cu/clampi (cssshadow-ox sh) -128 128))
+              (oy (_cu/clampi (cssshadow-oy sh) -128 128))
+              (nr (if (fx= bl 0) 1 (_cu/imin 8 (_cu/imax 2 (fxshr bl 1)))))
+              (sx0 (_cu/clampi (fx- (fx- (fx+ x ox) sp) bl) cx0 cx1))
+              (sy0 (_cu/clampi (fx- (fx- (fx+ y oy) sp) bl) cy0 cy1))
+              (sx1 (_cu/clampi (fx+ (fx+ (fx+ x ox) (fx+ w sp)) bl) cx0 cx1))
+              (sy1 (_cu/clampi (fx+ (fx+ (fx+ y oy) (fx+ h sp)) bl) cy0 cy1)))
+         (fx* nr (fx* (_cu/imax 0 (fx- sx1 sx0)) (_cu/imax 0 (fx- sy1 sy0))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Two-Phase Candidate-Relative Floor-Division Transmittance Anti-Clickjacking
