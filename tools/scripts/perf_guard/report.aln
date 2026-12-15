@@ -278,8 +278,8 @@
   (def- vec-to-list-at ((v any) (i i64) (acc (list any))) -> (list any)
     (if (fx< i 0) acc (vec-to-list-at v (fx- i 1) (cons (at v i) acc))))
 
-  ;; Loads a v1 or v2 report JSON into a map id -> value, or a map with "error".
-  ;; Rejects ERROR status and empty row arrays so --compare never passes on harness errors.
+  ;; Loads a v1 or v2 report JSON into a map {"vals": id -> #(value samples), "perf": bool}, or a map with "error".
+  ;; Rejects non-PASS/FAIL status, non-empty errors, empty row arrays, and INFO-only reports.
   (def- load-report-vals ((path str)) -> any (!fs-ro !try)
     (if (not (sh/file-p path))
       (map "error" (cat "report not found: " path))
@@ -293,14 +293,20 @@
               ((not (or (equal (js/jget-str (cdr d) "schema" "") "alien-perf-guard-report/v1")
                         (equal (js/jget-str (cdr d) "schema" "") "alien-perf-guard-report/v2")))
                (map "error" (cat path ": unsupported report schema")))
-              ((equal (js/jget-str (cdr d) "status" "") "ERROR")
-               (map "error" (cat path ": cannot compare report with status ERROR")))
+              ((not (or (equal (js/jget-str (cdr d) "status" "") "PASS")
+                        (equal (js/jget-str (cdr d) "status" "") "FAIL")))
+               (map "error" (cat path ": cannot compare report with status "
+                                 (js/jget-str (cdr d) "status" "<missing>"))))
+              ((and (has (cdr d) "errors")
+                    (or (not (vecp (get (cdr d) "errors"))) (fx> (len (get (cdr d) "errors")) 0)))
+               (map "error" (cat path ": cannot compare report with non-empty or malformed errors")))
               ((not (vecp (get (cdr d) "rows"))) (map "error" (cat path ": missing rows array")))
               ((fx= (len (get (cdr d) "rows")) 0) (map "error" (cat path ": report has zero rows")))
               (t (let ((m (fold-report-rows path (vec-to-list (get (cdr d) "rows")) (make-map) (make-map))))
-                   (if (has m "error")
-                     m
-                     (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)))))))))))
+                   (cond
+                     ((has m "error") m)
+                     ((fx= (map-len m) 0) (map "error" (cat path ": report has zero non-INFO comparable rows")))
+                     (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil))))))))))))
 
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs
   ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
