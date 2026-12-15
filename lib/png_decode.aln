@@ -455,17 +455,22 @@
                 (od (if (fx= bd 16) 16 8))
                 (ocs (out-colorspace ct has-t))
                 (expected (pf/png-expected-bytes w h ct bd im))
-                (direct-stream-ok (and (fx= im 0) (fx= bd 8) (not has-t) (not (fx= ct 3))
-                                       (fx<= (fx* (fx* w h) och) 67108864)))
-                (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (not has-t) (fx= ct 3)
-                                     (fx<= (fx* (fx* w h) 3) 67108864))))
+                (obpp (fx* och (fxshr od 3)))
+                (direct-stream-ok (and (fx= im 0) (or (fx= bd 8) (fx= bd 16)) (not has-t) (not (fx= ct 3))
+                                       (fx<= (fx* (fx* w h) obpp) 67108864)))
+                (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (fx= ct 3)
+                                     (fx<= (fx* (fx* w h) och) 67108864))))
            (match (cond
                     (direct-stream-ok
-                     (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h och))
+                     (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h obpp))
                     (pal8-stream-ok
-                     (let ((ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) nil (pngst-plte-n st) 0
-                                                 (u8-vec-make 1024 255))))
-                       (pz/zlib-inflate-direct-pal8 data (reverse (pngst-idats st)) (pngst-idat-total st) w h ptab)))
+                     (let ((ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-t (pngst-plte-n st) 0
+                                                 (u8-vec-make 1024 (if has-t 0 255)))))
+                       (if has-t
+                         (pz/zlib-inflate-direct-pal8-rgba data (reverse (pngst-idats st)) (pngst-idat-total st)
+                                                           w h ptab (pngst-plte-n st))
+                         (pz/zlib-inflate-direct-pal8 data (reverse (pngst-idats st)) (pngst-idat-total st)
+                                                      w h ptab))))
                     (t (res/Err "")))
              ((res/Ok pix)
               (match (img/image-make-cs w h och od ocs pix)

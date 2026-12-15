@@ -1116,6 +1116,86 @@
     (and (err-eq? (png/png-decode p-eob) "png: zlib: adler-32 mismatch")
          (res/err-p (png/png-decode p-dyn)))))
 
+;; Builds w*h filtered pal8 scanlines cycling filter types 0..4 whose unfiltered indices stay strictly in [0, pn).
+(def- mk-pal8-flt-rows ((w i64) (h i64) (pn i64) (y i64) (x i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= y h) (strbuf-to-str sb))
+    ((fx= x 0)
+     (let* ((ft (fxmod y 5))
+            (b0 (if (or (fx= ft 0) (fx= ft 1)) (fxmod (fx+ y 3) pn) 0))
+            ((s1 !strbuf) (strbuf-push-byte! sb ft)))
+       (mk-pal8-flt-rows w h pn y 1 (strbuf-push-byte! s1 b0))))
+    ((fx>= x w) (mk-pal8-flt-rows w h pn (fx+ y 1) 0 sb))
+    (t
+     (let* ((ft (fxmod y 5))
+            (v
+              (cond
+                ((fx= ft 0) (fxmod (fx+ x (fx* y 5)) pn))
+                ((fx= pn 256) (fxand (fx+ x y) 255))
+                (t 0))))
+       (mk-pal8-flt-rows w h pn y (fx+ x 1) (strbuf-push-byte! sb v))))))
+
+;; Encodes a raw scanline string into a valid pal8 PNG (optional tRNS of length pn) using a pn-entry palette.
+(def- mk-pal8-png-raw ((w i64) (h i64) (pn i64) (has-trns bool) (rows str)) -> str
+  (let* (((pb !strbuf) (strbuf-new (fx* pn 3)))
+         (plte (mk-pal-rgb pb 0 pn))
+         (trns (if has-trns (bytes-from-tvec (u8-vec-set (u8-vec-make pn 200) 0 0) 0 pn) ""))
+         (ihdr (mk-chunk "IHDR" (mk-ihdr w h 8 3 0)))
+         (c-plte (mk-chunk "PLTE" plte))
+         (c-trns (if has-trns (mk-chunk "tRNS" trns) ""))
+         (c-idat (mk-chunk "IDAT" (z/zlib-compress-level rows 1)))
+         (c-iend (mk-chunk "IEND" "")))
+    (cat (png-sig) (cat ihdr (cat c-plte (cat c-trns (cat c-idat c-iend)))))))
+
+;; Builds pn deterministic RGB triples into affine strbuf sb.
+(def- mk-pal-rgb ((sb !strbuf) (i i64) (pn i64)) -> str
+  (if (fx>= i pn)
+    (strbuf-to-str sb)
+    (mk-pal-rgb
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fx* i 7) 255))
+                                            (fxand (fx* i 13) 255))
+                         (fxand (fx* i 29) 255))
+      (fx+ i 1) pn)))
+
+;; Verifies single-pass streaming pal8 (filters 0..4, flush boundaries, tRNS RGBA, OOB reject) and 16-bit streaming.
+(def- test-streaming-pal8-and-16bit () -> bool
+  (let* ((w 512) (h 300)
+         (rows256 (mk-pal8-flt-rows w h 256 0 0 (strbuf-new (fx* h (fx+ w 1)))))
+         (png-rgb (mk-pal8-png-raw w h 256 nil rows256))
+         (png-rgba (mk-pal8-png-raw w h 256 t rows256))
+         (rows16 (mk-pal8-flt-rows w h 16 0 0 (strbuf-new (fx* h (fx+ w 1)))))
+         (png-rgba16 (mk-pal8-png-raw w h 16 t rows16))
+         ;; Inject an OOB palette index (16 >= 16) on row 0 (ft=0) in pal8+tRNS streaming (>64 KiB) -> must Err!
+         (rows-oob (cat (bytes-of (list 0 16) (strbuf-new 2)) (sub rows16 2 (len rows16))))
+         (png-oob (mk-pal8-png-raw w h 16 t rows-oob))
+         ;; Also test 16-bit RGB streaming (>512 KiB: 320x300x6 = 576 KiB) round-trip.
+         (im16 (ok-img (img/image-make 320 300 3 16 (u8-vec-make (fx* 320 (fx* 300 6)) 42)) "mk16"))
+         (png16 (match (png/png-encode-opts im16 1 'adaptive) ((res/Ok s) s) ((res/Err e) (error e))))
+         (ok-rgb (match (png/png-decode-image png-rgb)
+                   ((res/Ok im)
+                    (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) 3)))
+                   ((res/Err _) nil)))
+         (ok-rgba (match (png/png-decode-image png-rgba)
+                    ((res/Ok im)
+                     (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) 4)))
+                    ((res/Err _) nil)))
+         (ok-rgba16 (match (png/png-decode-image png-rgba16)
+                      ((res/Ok im)
+                       (let* ((plte-s (mk-pal-rgb (strbuf-new 48) 0 16))
+                              (plte-v (u8-vec-copy-str (u8-vec-make 48 0) 0 plte-s))
+                              (trns-v (u8-vec-set (u8-vec-make 16 200) 0 0))
+                              (sp (pf/make-pngspec w h 8 3 0 4 8 'rgba plte-v 16 t trns-v 0 0 0)))
+                         (match (pf/png-decode-pixels-str sp rows16)
+                           ((res/Ok sto)
+                            (u8-vec-eq-range (img/image-bytes im) 0 (vec-ref sto 0) 0 (fx* (fx* w h) 4)))
+                           ((res/Err _) nil))))
+                      ((res/Err _) nil)))
+         (ok-oob (err-eq? (png/png-decode png-oob) "png: palette index out of range"))
+         (ok-16 (match (png/png-decode-image png16)
+                  ((res/Ok im) (img/image-equal? im im16))
+                  ((res/Err _) nil))))
+    (and ok-rgb ok-rgba ok-rgba16 ok-oob ok-16)))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1136,4 +1216,5 @@
     ((not (test-empty-and-dup-trns)) "FAIL: test-empty-and-dup-trns")
     ((not (test-png-tiny-idat-bomb)) "FAIL: test-png-tiny-idat-bomb")
     ((not (test-png-pal8-and-dyn-prealloc-bombs)) "FAIL: test-png-pal8-and-dyn-prealloc-bombs")
+    ((not (test-streaming-pal8-and-16bit)) "FAIL: test-streaming-pal8-and-16bit")
     (t "ALL_TESTS_PASSED")))
