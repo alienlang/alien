@@ -5904,20 +5904,25 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 // local
-[[nodiscard]] AlVal xa_air_r1_lh_scan(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto in_m, auto def_m, auto vt) {
+[[nodiscard]] AlVal xa_air_r1_lh_scan(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto in_m, auto def_m, auto vt, auto allow_lv) {
   if (b >= nb) {
     return nullptr;
   } else {
     const auto blk = al_vec_ref(blocks, b);
     const auto ps = xa_air_blk_params(blk);
     const auto es = al_get(in_m, b);
-    const auto is_lv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh");
+    const auto is_lv = al_and(
+      allow_lv,
+      [&]() -> AlVal {
+        return xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh");
+      }
+    );
     if ((b == int64_t{0}) ||
       al_is_null(ps) ||
       al_is_null(es) ||
       al_eq(es, al_sym("sw")) ||
       (!(al_truthy(is_lv) || al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header"))))) {
-      return xa_air_r1_lh_scan(blocks, al_fx_add(b, int64_t{1}), nb, in_m, def_m, vt);
+      return xa_air_r1_lh_scan(blocks, al_fx_add(b, int64_t{1}), nb, in_m, def_m, vt, allow_lv);
     } else {
       const auto hnm = xa_air_blk_name(blk);
       const auto c0 = xa_air_r1_lh_fix_slots(ps, int64_t{0}, vt, AlMap{});
@@ -5938,7 +5943,7 @@ inline std::string al_string_downcase(std::string s) {
         const auto rm = xa_air_r1_lh_build_rmaps(al_map_keys(cm), cm, vt, AlMap{}, AlMap{}, AlMap{});
         return al_list(b, hnm, al_head(rm), al_tail(rm));
       } else {
-        return xa_air_r1_lh_scan(blocks, al_fx_add(b, int64_t{1}), nb, in_m, def_m, vt);
+        return xa_air_r1_lh_scan(blocks, al_fx_add(b, int64_t{1}), nb, in_m, def_m, vt, allow_lv);
       }
     }
   }
@@ -5955,7 +5960,9 @@ inline std::string al_string_downcase(std::string s) {
     const auto vt = xa_air_fn_valtbl(fn);
     const auto in_m = xa_air_r1_collect_in(blocks, int64_t{0}, nb, blkidx, AlMap{});
     const auto def_m = xa_air_r1_defm_blks(blocks, int64_t{0}, nb, AlMap{});
-    const auto hit = xa_air_r1_lh_scan(blocks, int64_t{1}, nb, in_m, def_m, vt);
+    const auto caps = xa_air_fn_caps(fn);
+    const auto allow_lv = ((!al_is_int(caps)) || ((caps & int64_t{512}) == int64_t{0}));
+    const auto hit = xa_air_r1_lh_scan(blocks, int64_t{1}, nb, in_m, def_m, vt, allow_lv);
     if (al_is_null(hit)) {
       return fn;
     } else {

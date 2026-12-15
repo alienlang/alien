@@ -4694,21 +4694,25 @@ xa_air_r1_lh_build_rmaps(Ks, CandM, Vt, Taken, Rmap, Pmap) ->
 
 %% Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 % local
-% -spec xa_air_r1_lh_scan(list(), integer(), integer(), any(), any(), any()) -> any().
-xa_air_r1_lh_scan(Blocks, B, Nb, InM, DefM, Vt) ->
+% -spec xa_air_r1_lh_scan(list(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_r1_lh_scan(Blocks, B, Nb, InM, DefM, Vt, AllowLv) ->
     case (B >= Nb) of
         true -> nil;
         false ->
             Blk = al_at(Blocks, B),
             Ps = xa_air_blk_params(Blk),
             Es = maps:get(B, InM, nil),
-            IsLv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "lv-bce-fh"),
+            IsLv = case al_truthy(AllowLv) of
+                true ->
+                    xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "lv-bce-fh");
+                false -> nil
+            end,
             case ((B =:= 0) orelse
                 (Ps =:= nil orelse Ps =:= []) orelse
                 (Es =:= nil orelse Es =:= []) orelse
                 (Es =:= sw) orelse
                 (not (al_truthy(IsLv) orelse al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "loop-header"))))) of
-                true -> xa_air_r1_lh_scan(Blocks, al_wrap((B + 1)), Nb, InM, DefM, Vt);
+                true -> xa_air_r1_lh_scan(Blocks, al_wrap((B + 1)), Nb, InM, DefM, Vt, AllowLv);
                 false ->
                     Hnm = xa_air_blk_name(Blk),
                     C0 = xa_air_r1_lh_fix_slots(Ps, 0, Vt, #{}),
@@ -4718,7 +4722,7 @@ xa_air_r1_lh_scan(Blocks, B, Nb, InM, DefM, Vt) ->
                         true ->
                             Rm = xa_air_r1_lh_build_rmaps(maps:keys(Cm), Cm, Vt, #{}, #{}, #{}),
                             [B, Hnm, al_car(Rm), al_cdr(Rm)];
-                        false -> xa_air_r1_lh_scan(Blocks, al_wrap((B + 1)), Nb, InM, DefM, Vt)
+                        false -> xa_air_r1_lh_scan(Blocks, al_wrap((B + 1)), Nb, InM, DefM, Vt, AllowLv)
                     end
             end
     end.
@@ -4735,7 +4739,9 @@ xa_air_r1_lh_loop(Fn, Rounds) ->
             Vt = xa_air_fn_valtbl(Fn),
             InM = xa_air_r1_collect_in(Blocks, 0, Nb, Blkidx, #{}),
             DefM = xa_air_r1_defm_blks(Blocks, 0, Nb, #{}),
-            Hit = xa_air_r1_lh_scan(Blocks, 1, Nb, InM, DefM, Vt),
+            Caps = xa_air_fn_caps(Fn),
+            AllowLv = ((not is_number(Caps)) orelse ((Caps band 512) =:= 0)),
+            Hit = xa_air_r1_lh_scan(Blocks, 1, Nb, InM, DefM, Vt, AllowLv),
             case (Hit =:= nil orelse Hit =:= []) of
                 true -> Fn;
                 false ->

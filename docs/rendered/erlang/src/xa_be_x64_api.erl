@@ -576,31 +576,41 @@ xa_be_x64_sh_reg_killed_p(Iv, I, R, F) ->
                         true -> nil;
                         false -> xa_be_x64_sh_reg_killed_p(Iv, al_wrap((I - 1)), R, F)
                     end;
-                    false -> case ((Op =:= 9) orelse (Op =:= 59)) of
-                        true -> true;
-                        false -> case ((Op =:= 76) andalso (al_nth(2, Ins) =:= R)) of
+                    false -> case (Op =:= 9) of
+                        true -> case (al_nth(1, Ins) =:= "rt_x64_wr_slow") of
+                            true ->
+                                case ((R =:= 10) orelse (R =:= 11)) of
+                                    true -> true;
+                                    false -> xa_be_x64_sh_reg_killed_p(Iv, al_wrap((I - 1)), R, F)
+                                end;
+                            false -> true
+                        end;
+                        false -> case (Op =:= 59) of
                             true -> true;
-                            false -> case (((Op =:= 1) orelse
-                                    (Op =:= 2) orelse
-                                    (Op =:= 4) orelse
-                                    (Op =:= 14) orelse
-                                    (Op =:= 11) orelse
-                                    (Op =:= 12) orelse
-                                    (Op =:= 23) orelse
-                                    (Op =:= 24) orelse
-                                    (Op =:= 25) orelse
-                                    (Op =:= 26) orelse
-                                    (Op =:= 27) orelse
-                                    (Op =:= 31) orelse
-                                    (Op =:= 32) orelse
-                                    (Op =:= 33) orelse
-                                    (Op =:= 34) orelse
-                                    (Op =:= 35) orelse
-                                    (Op =:= 36) orelse
-                                    (Op =:= 37)) andalso
-                                (al_nth(1, Ins) =:= R)) of
+                            false -> case ((Op =:= 76) andalso (al_nth(2, Ins) =:= R)) of
                                 true -> true;
-                                false -> xa_be_x64_sh_reg_killed_p(Iv, al_wrap((I - 1)), R, F)
+                                false -> case (((Op =:= 1) orelse
+                                        (Op =:= 2) orelse
+                                        (Op =:= 4) orelse
+                                        (Op =:= 14) orelse
+                                        (Op =:= 11) orelse
+                                        (Op =:= 12) orelse
+                                        (Op =:= 23) orelse
+                                        (Op =:= 24) orelse
+                                        (Op =:= 25) orelse
+                                        (Op =:= 26) orelse
+                                        (Op =:= 27) orelse
+                                        (Op =:= 31) orelse
+                                        (Op =:= 32) orelse
+                                        (Op =:= 33) orelse
+                                        (Op =:= 34) orelse
+                                        (Op =:= 35) orelse
+                                        (Op =:= 36) orelse
+                                        (Op =:= 37)) andalso
+                                    (al_nth(1, Ins) =:= R)) of
+                                    true -> true;
+                                    false -> xa_be_x64_sh_reg_killed_p(Iv, al_wrap((I - 1)), R, F)
+                                end
                             end
                         end
                     end

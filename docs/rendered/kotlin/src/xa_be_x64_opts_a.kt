@@ -38,6 +38,9 @@ fun xaBeX64LvCallUseMask(tgt: Any?, callArityM: Any?): Any? {
         (tgt == "rt_tail_guard_chk" || tgt == "rt_tail_guard") -> {
             return 65535L
         }
+        tgt == "rt_x64_wr_slow" -> {
+            return 1040L
+        }
         (tgt == "rt_call_clo" || tgt == "rt_call_clo_vec") -> {
             return 13556L
         }
@@ -159,10 +162,16 @@ fun xaBeX64LvStep(ins: Any?, live: Any?, lblToBid: Any?, liveInM: Any?, callArit
         }
         9L -> {
             val tgt = cadr(ins)
-            if (tgt == "rt_tail_guard_chk") {
-                return 65535L
-            } else {
-                return (live and 61496L) or (49160L or xaBeX64LvCallUseMask(tgt, callArityM))
+            when {
+                tgt == "rt_tail_guard_chk" -> {
+                    return 65535L
+                }
+                tgt == "rt_x64_wr_slow" -> {
+                    return (live and 62463L) or 1040L
+                }
+                else -> {
+                    return (live and 61496L) or (49160L or xaBeX64LvCallUseMask(tgt, callArityM))
+                }
             }
         }
         59L -> {
@@ -326,15 +335,21 @@ fun xaBeX64LvBodyUd(revBody: Any?, u: Any?, k: Any?, callArityM: Any?): Any? {
             }
             9L -> {
                 val tgt = cadr(ins)
-                if (tgt == "rt_tail_guard_chk") {
-                    return xaBeX64LvBodyUd(rem, 65535L, k or 65536L, callArityM)
-                } else {
-                    return xaBeX64LvBodyUd(
-                        rem,
-                        (u and 61496L) or (49160L or xaBeX64LvCallUseMask(tgt, callArityM)),
-                        k or 69575L,
-                        callArityM
-                    )
+                when {
+                    tgt == "rt_tail_guard_chk" -> {
+                        return xaBeX64LvBodyUd(rem, 65535L, k or 65536L, callArityM)
+                    }
+                    tgt == "rt_x64_wr_slow" -> {
+                        return xaBeX64LvBodyUd(rem, (u and 62463L) or 1040L, k or 68608L, callArityM)
+                    }
+                    else -> {
+                        return xaBeX64LvBodyUd(
+                            rem,
+                            (u and 61496L) or (49160L or xaBeX64LvCallUseMask(tgt, callArityM)),
+                            k or 69575L,
+                            callArityM
+                        )
+                    }
                 }
             }
             59L -> {

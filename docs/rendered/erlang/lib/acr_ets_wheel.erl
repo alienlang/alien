@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
 -module(acr_ets_wheel).
 -export([wheel_new/2, wheel_cur/1, wheel_live/1, wheel_ret0/1, wheel_ret1/1, wheel_exp_cnt/1, wheel_exp_head/1, wheel_can_alloc_p/1, wheel_node_exp/2, wheel_node_ht/2, wheel_set_ht/3, wheel_schedule/4, wheel_cancel/2, wheel_advance/2, wheel_pop_expired/1]).
 
@@ -207,23 +207,36 @@ meta_bkt(M) ->
 meta_ht(M) ->
     al_wrap(((M band 4294967295) - 4)).
 
-%% Return the exact expiration tick stored for node nid.
+%% True iff nid is an allocated node index in [0, plen).
+% local
+% &borrow: W: &i64-vec
+% -spec valid_nid_p(list(integer()), integer()) -> boolean().
+valid_nid_p(W, Nid) ->
+    ((Nid >= 0) andalso (Nid < al_at(W, w_off_plen()))).
+
+%% Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
 % &borrow: W: &i64-vec
 % -spec wheel_node_exp(list(integer()), integer()) -> integer().
 wheel_node_exp(W, Nid) ->
-    al_at(W, node_base(Nid)).
+    case al_truthy(valid_nid_p(W, Nid)) of
+        true -> al_at(W, node_base(Nid));
+        false -> 0
+    end.
 
-%% Return the hash-table slot back-pointer stored for node nid.
+%% Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
 % &borrow: W: &i64-vec
 % -spec wheel_node_ht(list(integer()), integer()) -> integer().
 wheel_node_ht(W, Nid) ->
-    meta_ht(al_at(W, al_wrap((node_base(Nid) + 3)))).
+    case al_truthy(valid_nid_p(W, Nid)) of
+        true -> meta_ht(al_at(W, al_wrap((node_base(Nid) + 3))));
+        false -> -1
+    end.
 
 %% Update only the hash-table slot back-pointer of node nid after a shift or rehash.
 % !unique: W: !i64-vec, -> !i64-vec
 % -spec wheel_set_ht(list(integer()), integer(), integer()) -> list(integer()).
 wheel_set_ht(W, Nid, NewHt) ->
-    case (Nid < 0) of
+    case (not al_truthy(valid_nid_p(W, Nid))) of
         true -> W;
         false ->
             Off = al_wrap((node_base(Nid) + 3)),
@@ -421,7 +434,7 @@ wheel_unlink_exp(W, Nid) ->
 wheel_schedule(W, OldNid, Ht, Exp) ->
     Cur = al_at(W, w_off_cur()),
     Bkt = bucket_for(Cur, Exp),
-    Obkt = case (OldNid >= 0) of
+    Obkt = case al_truthy(valid_nid_p(W, OldNid)) of
         true -> meta_bkt(al_at(W, al_wrap((node_base(OldNid) + 3))));
         false -> w_bkt_none()
     end,
@@ -442,11 +455,11 @@ wheel_schedule(W, OldNid, Ht, Exp) ->
         end
     end.
 
-%% Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
+%% Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
 % !unique: W: !i64-vec, -> !i64-vec
 % -spec wheel_cancel(list(integer()), integer()) -> list(integer()).
 wheel_cancel(W, Nid) ->
-    case (Nid < 0) of
+    case (not al_truthy(valid_nid_p(W, Nid))) of
         true -> W;
         false ->
             Bkt = meta_bkt(al_at(W, al_wrap((node_base(Nid) + 3)))),

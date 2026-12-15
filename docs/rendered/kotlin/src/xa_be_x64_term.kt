@@ -5030,7 +5030,21 @@ private fun xaBeX64OvfDeadP(r: Any?, xs: Any?, ltM: Any?, callArityM: Any?, retM
                 return (retMask and rb) == 0L
             }
             op == 9L -> {
-                return (xaBeX64LvCallUseMask(nth(1L, ins), callArityM) and rb) == 0L
+                if (nth(1L, ins) == "rt_x64_wr_slow") {
+                    when {
+                        r == 10L -> {
+                            return null
+                        }
+                        r == 11L -> {
+                            return true
+                        }
+                        else -> {
+                            return xaBeX64OvfDeadP(r, xs.second, ltM, callArityM, retMask, fuel - 1L)
+                        }
+                    }
+                } else {
+                    return (xaBeX64LvCallUseMask(nth(1L, ins), callArityM) and rb) == 0L
+                }
             }
             ((op == 7L || op == 8L) && ltM.containsKey(nth(1L, ins))) -> {
                 return xaBeX64OvfDeadP(r, ltM[nth(1L, ins)], ltM, callArityM, retMask, fuel - 1L)

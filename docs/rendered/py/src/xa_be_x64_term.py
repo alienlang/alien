@@ -4481,7 +4481,15 @@ def xa_be_x64_ovf_dead_p(r, xs, lt_m, call_arity_m, ret_mask, fuel: int):
         elif al_num_eq(op, 21):
             return al_bool(al_num_eq((ret_mask & rb), 0))
         elif al_num_eq(op, 9):
-            return al_bool(al_num_eq((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb), 0))
+            if al_equal(nth(1, ins), "rt_x64_wr_slow"):
+                if al_num_eq(r, 10):
+                    return None
+                elif al_num_eq(r, 11):
+                    return True
+                else:
+                    return xa_be_x64_ovf_dead_p(r, tail(xs), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
+            else:
+                return al_bool(al_num_eq((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb), 0))
         elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in lt_m)):
             return xa_be_x64_ovf_dead_p(r, lt_m.get(nth(1, ins)), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
         elif (((al_num_eq(op, 4) or al_num_eq(op, 15) or al_num_eq(op, 16) or al_num_eq(op, 70)) and

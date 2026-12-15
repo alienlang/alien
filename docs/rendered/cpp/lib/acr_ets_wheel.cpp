@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 51 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -462,20 +462,34 @@ namespace acr_ets_wheel {
   return al_fx_sub((m & int64_t{4294967295LL}), int64_t{4});
 }
 
-/// Return the exact expiration tick stored for node nid.
-[[nodiscard]] int64_t wheel_node_exp(const std::vector<int64_t>& w, int64_t nid) {
-  return al_vec_ref(w, node_base(nid));
+/// True iff nid is an allocated node index in [0, plen).
+// local
+[[nodiscard]] bool valid_nid_p(const std::vector<int64_t>& w, int64_t nid) {
+  return ((nid >= int64_t{0}) && (nid < al_vec_ref(w, w_off_plen())));
 }
 
-/// Return the hash-table slot back-pointer stored for node nid.
+/// Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
+[[nodiscard]] int64_t wheel_node_exp(const std::vector<int64_t>& w, int64_t nid) {
+  if (valid_nid_p(w, nid)) {
+    return al_vec_ref(w, node_base(nid));
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
 [[nodiscard]] int64_t wheel_node_ht(const std::vector<int64_t>& w, int64_t nid) {
-  return meta_ht(al_vec_ref(w, al_fx_add(node_base(nid), int64_t{3})));
+  if (valid_nid_p(w, nid)) {
+    return meta_ht(al_vec_ref(w, al_fx_add(node_base(nid), int64_t{3})));
+  } else {
+    return int64_t{-1};
+  }
 }
 
 /// Update only the hash-table slot back-pointer of node nid after a shift or rehash.
 // !unique: w: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> wheel_set_ht(std::vector<int64_t> w, int64_t nid, int64_t new_ht) {
-  if (nid < int64_t{0}) {
+  if (!(valid_nid_p(w, nid))) {
     return w;
   } else {
     const auto off = al_fx_add(node_base(nid), int64_t{3});
@@ -637,7 +651,7 @@ namespace acr_ets_wheel {
 [[nodiscard]] std::vector<int64_t> wheel_schedule(std::vector<int64_t> w, int64_t old_nid, int64_t ht, int64_t exp_) {
   const auto cur = al_vec_ref(w, w_off_cur());
   const auto bkt = bucket_for(cur, exp_);
-  const auto obkt = al_if((old_nid >= int64_t{0}), [&]() { return meta_bkt(al_vec_ref(w, al_fx_add(node_base(old_nid), int64_t{3}))); }, [&]() { return w_bkt_none(); });
+  const auto obkt = al_if(valid_nid_p(w, old_nid), [&]() { return meta_bkt(al_vec_ref(w, al_fx_add(node_base(old_nid), int64_t{3}))); }, [&]() { return w_bkt_none(); });
   if (obkt < int64_t{161}) {
     const std::vector<int64_t> w1 = wheel_unlink(w, old_nid); // !unique
     const std::vector<int64_t> w2 = wheel_link(w1, old_nid, bkt, ht, exp_); // !unique
@@ -656,10 +670,10 @@ namespace acr_ets_wheel {
   }
 }
 
-/// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
+/// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
 // !unique: w: !i64-vec, -> !i64-vec
 [[nodiscard]] std::vector<int64_t> wheel_cancel(std::vector<int64_t> w, int64_t nid) {
-  if (nid < int64_t{0}) {
+  if (!(valid_nid_p(w, nid))) {
     return w;
   } else {
     const auto bkt = meta_bkt(al_vec_ref(w, al_fx_add(node_base(nid), int64_t{3})));

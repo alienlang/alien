@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from collections.abc import Sequence
 # Alien semantics helpers used below
@@ -180,18 +180,29 @@ def acr_ets_wheel__meta_bkt(m: int) -> int:
 def acr_ets_wheel__meta_ht(m: int) -> int:
     return al_wrap(((m & 4294967295) - 4))
 
-# Return the exact expiration tick stored for node nid.
-def acr_ets_wheel__wheel_node_exp(w: Sequence[int], nid: int) -> int:
-    return al_vec_ref(w, acr_ets_wheel__node_base(nid))
+# True iff nid is an allocated node index in [0, plen).
+# local
+def acr_ets_wheel__valid_nid_p(w: Sequence[int], nid: int) -> bool:
+    return (al_bool((nid >= 0)) and al_bool((nid < al_vec_ref(w, acr_ets_wheel__w_off_plen()))))
 
-# Return the hash-table slot back-pointer stored for node nid.
+# Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
+def acr_ets_wheel__wheel_node_exp(w: Sequence[int], nid: int) -> int:
+    if al_truthy(acr_ets_wheel__valid_nid_p(w, nid)):
+        return al_vec_ref(w, acr_ets_wheel__node_base(nid))
+    else:
+        return 0
+
+# Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
 def acr_ets_wheel__wheel_node_ht(w: Sequence[int], nid: int) -> int:
-    return acr_ets_wheel__meta_ht(al_vec_ref(w, al_wrap((acr_ets_wheel__node_base(nid) + 3))))
+    if al_truthy(acr_ets_wheel__valid_nid_p(w, nid)):
+        return acr_ets_wheel__meta_ht(al_vec_ref(w, al_wrap((acr_ets_wheel__node_base(nid) + 3))))
+    else:
+        return -1
 
 # Update only the hash-table slot back-pointer of node nid after a shift or rehash.
 # !unique: w: !i64-vec, -> !i64-vec
 def acr_ets_wheel__wheel_set_ht(w: list[int], nid: int, new_ht: int) -> list[int]:
-    if (nid < 0):
+    if (not al_truthy(acr_ets_wheel__valid_nid_p(w, nid))):
         return w
     else:
         off = al_wrap((acr_ets_wheel__node_base(nid) + 3))
@@ -374,7 +385,7 @@ def acr_ets_wheel__wheel_schedule(w: list[int], old_nid: int, ht: int, exp: int)
     bkt = acr_ets_wheel__bucket_for(cur, exp)
     obkt = (
         acr_ets_wheel__meta_bkt(al_vec_ref(w, al_wrap((acr_ets_wheel__node_base(old_nid) + 3))))
-        if (old_nid >= 0)
+        if al_truthy(acr_ets_wheel__valid_nid_p(w, old_nid))
         else acr_ets_wheel__w_bkt_none()
     )
     if (obkt < 161):
@@ -401,10 +412,10 @@ def acr_ets_wheel__wheel_schedule(w: list[int], old_nid: int, ht: int, exp: int)
             nid
         )
 
-# Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
+# Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
 # !unique: w: !i64-vec, -> !i64-vec
 def acr_ets_wheel__wheel_cancel(w: list[int], nid: int) -> list[int]:
-    if (nid < 0):
+    if (not al_truthy(acr_ets_wheel__valid_nid_p(w, nid))):
         return w
     else:
         bkt = acr_ets_wheel__meta_bkt(al_vec_ref(w, al_wrap((acr_ets_wheel__node_base(nid) + 3))))
