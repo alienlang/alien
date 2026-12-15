@@ -3104,6 +3104,8 @@ template <typename V = AlVal>
       xav_amir_fx_has_p(aux, xav_i2(ins)) &&
       xav_amir_fx_has_p(aux, xav_i3(ins))) {
       return (fx0 | xav_bitm(xav_i2(ins)));
+    } else if ((op == int64_t{61}) && xav_amir_fx_has_p(aux, xav_i1(ins))) {
+      return (fx0 | xav_bitm(xav_i1(ins)));
     } else if ((op == int64_t{14}) &&
       ((xav_i3(ins) & int64_t{7}) == int64_t{0}) &&
       xav_amir_fx_has_p(aux, xav_i2(ins))) {
