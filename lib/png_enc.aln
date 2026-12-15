@@ -140,7 +140,7 @@
          (paeth-bpp1 cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n x b)))
       (t cb)))
 
-  ;; Writes filter 4 (Paeth) interior for bpp=3 (has-prev = t) using 3-lane branchless SWAR and inline u8-vec ops.
+  ;; Writes filter 4 (Paeth) interior for bpp=3 (has-prev = t) using flat-span shortcut (x==a && b==c => 0) and 3-lane SWAR.
   (def- paeth-bpp3 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
                     (i i64) (n i64) (a i64) (c i64)) -> !u8-vec
     (if (fx>= i n)
@@ -149,13 +149,16 @@
              (x (fxor (u8-vec-ref cur ci)
                       (fxor (fxshl (u8-vec-ref cur (fx+ ci 1)) 16) (fxshl (u8-vec-ref cur (fx+ ci 2)) 32))))
              (b (fxor (u8-vec-ref prev pi)
-                      (fxor (fxshl (u8-vec-ref prev (fx+ pi 1)) 16) (fxshl (u8-vec-ref prev (fx+ pi 2)) 32))))
-             (d (fxand (fx- (fx+ x 1099528405248) (swar-paeth3 a b c)) 1095233372415))
-             ((c1 !u8-vec) (u8-vec-set cb i (fxand d 255)))
-             ((c2 !u8-vec) (u8-vec-set c1 (fx+ i 1) (fxand (fxshr d 16) 255))))
-        (paeth-bpp3 cur coff prev poff (u8-vec-set c2 (fx+ i 2) (fxshr d 32)) (fx+ i 3) n x b))))
+                      (fxor (fxshl (u8-vec-ref prev (fx+ pi 1)) 16) (fxshl (u8-vec-ref prev (fx+ pi 2)) 32)))))
+        (if (fx= (fxor (fxxor x a) (fxxor b c)) 0)
+          (paeth-bpp3 cur coff prev poff
+                      (u8-vec-set (u8-vec-set (u8-vec-set cb i 0) (fx+ i 1) 0) (fx+ i 2) 0) (fx+ i 3) n x b)
+          (let* ((d (fxand (fx- (fx+ x 1099528405248) (swar-paeth3 a b c)) 1095233372415))
+                 ((c1 !u8-vec) (u8-vec-set cb i (fxand d 255)))
+                 ((c2 !u8-vec) (u8-vec-set c1 (fx+ i 1) (fxand (fxshr d 16) 255))))
+            (paeth-bpp3 cur coff prev poff (u8-vec-set c2 (fx+ i 2) (fxshr d 32)) (fx+ i 3) n x b))))))
 
-  ;; Writes filter 4 (Paeth) interior for bpp=4 (has-prev = t) using 4-lane branchless SWAR and inline u8-vec ops.
+  ;; Writes filter 4 (Paeth) interior for bpp=4 (has-prev = t) using flat-span shortcut (x==a && b==c => 0) and 4-lane SWAR.
   (def- paeth-bpp4 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
                     (i i64) (n i64) (a i64) (c i64)) -> !u8-vec
     (if (fx>= i n)
@@ -164,12 +167,16 @@
              (x (fxor (fxor (u8-vec-ref cur ci) (fxshl (u8-vec-ref cur (fx+ ci 1)) 14))
                       (fxor (fxshl (u8-vec-ref cur (fx+ ci 2)) 28) (fxshl (u8-vec-ref cur (fx+ ci 3)) 42))))
              (b (fxor (fxor (u8-vec-ref prev pi) (fxshl (u8-vec-ref prev (fx+ pi 1)) 14))
-                      (fxor (fxshl (u8-vec-ref prev (fx+ pi 2)) 28) (fxshl (u8-vec-ref prev (fx+ pi 3)) 42))))
-             (d (fxand (fx- (fx+ x 1125968630513920) (swar-paeth4 a b c)) 1121570315550975))
-             ((c1 !u8-vec) (u8-vec-set cb i (fxand d 255)))
-             ((c2 !u8-vec) (u8-vec-set c1 (fx+ i 1) (fxand (fxshr d 14) 255)))
-             ((c3 !u8-vec) (u8-vec-set c2 (fx+ i 2) (fxand (fxshr d 28) 255))))
-        (paeth-bpp4 cur coff prev poff (u8-vec-set c3 (fx+ i 3) (fxshr d 42)) (fx+ i 4) n x b))))
+                      (fxor (fxshl (u8-vec-ref prev (fx+ pi 2)) 28) (fxshl (u8-vec-ref prev (fx+ pi 3)) 42)))))
+        (if (fx= (fxor (fxxor x a) (fxxor b c)) 0)
+          (paeth-bpp4 cur coff prev poff
+                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set cb i 0) (fx+ i 1) 0) (fx+ i 2) 0) (fx+ i 3) 0)
+                      (fx+ i 4) n x b)
+          (let* ((d (fxand (fx- (fx+ x 1125968630513920) (swar-paeth4 a b c)) 1121570315550975))
+                 ((c1 !u8-vec) (u8-vec-set cb i (fxand d 255)))
+                 ((c2 !u8-vec) (u8-vec-set c1 (fx+ i 1) (fxand (fxshr d 14) 255)))
+                 ((c3 !u8-vec) (u8-vec-set c2 (fx+ i 2) (fxand (fxshr d 28) 255))))
+            (paeth-bpp4 cur coff prev poff (u8-vec-set c3 (fx+ i 3) (fxshr d 42)) (fx+ i 4) n x b))))))
 
   ;; Writes filter 4 (Paeth) interior [bpp, n) for generic bpp in {2, 6, 8} (has-prev = t).
   (def- paeth-gen ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
