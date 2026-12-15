@@ -482,6 +482,25 @@
          (r/err-p (mc/mcmc-hmc t0 x0 o 7 0 l))
          (r/err-p (mc/mcmc-hmc-serial t0 (vec x0) o 7 l)))))
 
+;; Ensures HMC handles high dims n >= 32768 and pins the n == 10 fast-path draws bit-for-bit (sha256 of all 6000 lanes).
+(def- hmc-highdim-and-10d-guard? () -> bool
+  (let* ((l (p/prob-limits))
+         (t-flat (lambda ((q f64-vec)) -> (pair f64 f64-vec) (cons 0.0 (f64-vec-make (f64-vec-len q) 0.0))))
+         (o2 (mc/mcmc-hmc-options 0 2 0.1 2 nil))
+         (r32k (mc/mcmc-hmc t-flat (f64-vec-make 32768 0.0) o2 17 0 l))
+         (r40k (mc/mcmc-hmc t-flat (f64-vec-make 40000 0.0) o2 19 0 l))
+         (t10 (lambda ((q f64-vec)) -> (pair f64 f64-vec)
+                (let* ((x0 (f64-vec-ref q 0)) (x9 (f64-vec-ref q 9))
+                       (g (f64-vec-set (f64-vec-set (f64-vec-make 10 0.0) 0 (f64- 0.0 x0)) 9 (f64- 0.0 x9))))
+                  (cons (f64* -0.5 (f64+ (f64* x0 x0) (f64* x9 x9))) g))))
+         (r10 (mc/mcmc-hmc t10 (f64-vec-make 10 0.25) (mc/mcmc-hmc-options 50 600 0.2 5 t) 700 0 l))
+         (ok32k (match r32k ((r/Ok c) (and (fx= (f64-vec-len (mc/mcmcchain-draws c)) 65536) (fx= (mc/mcmcchain-accepted c) 2))) (_ nil)))
+         (ok40k (match r40k ((r/Ok c) (and (fx= (f64-vec-len (mc/mcmcchain-draws c)) 80000) (fx= (mc/mcmcchain-accepted c) 2))) (_ nil)))
+         (ok10 (match r10 ((r/Ok c) (and (fx= (f64-vec-len (mc/mcmcchain-draws c)) 6000) (fx> (mc/mcmcchain-accepted c) 400) (fx= (mc/mcmcchain-divergent c) 0)
+                                         (equal (sha/sha256-hex (bytes-from-tvec (mc/mcmcchain-draws c) 0 6000))
+                                                "1d68a5b0de0c1bfa9ec87ef7c4659f054ed952cff71681ef4bfa5206b0a51448"))) (_ nil))))
+    (and ok32k ok40k ok10)))
+
 ;; Exposes a short local gate while the full oracle suite also checks long sequences and sampling.
 (def main () -> str
   (let ((h (hmm-corpus 0 "ok")))
@@ -492,6 +511,7 @@
             (cond ((not (discrete-fit?)) "categorical EM oracle failed")
               ((not (dense-bw-obs-guard?)) "dense-bw-estep obs-id bounds guard failed")
               ((not (hmc-max-dim-guard?)) "hmc max-dim 33554432 guard failed")
+              ((not (hmc-highdim-and-10d-guard?)) "hmc high-dim >=32768 / 10D guard failed")
               ((not (equal "ok" (sub f 0 2))) f) ((not (equal "ok" (sub long 0 2))) long)
               ((not (equal "ok" (sub mc 0 2))) mc)
               (t (cat "HMM=50 BN=34 HMC=4x3000 " (sub mc 259 (len mc)) " SHA256="
