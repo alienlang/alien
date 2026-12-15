@@ -4044,56 +4044,55 @@ def xa_be_x64_pp_i32_dec_try(xs, lt_m, no_mv_ret_p):
             )
             if (not al_truthy(tr_ok)):
                 return None
-            else:
-                if (pairp(r5) and
-                    pairp(tail(r5)) and
-                    al_equal(head(r5), [10, d, 1]) and
-                    al_num_eq(head(head(tail(r5))), 5) and
-                    (al_equal(nth(1, head(tail(r5))), "e") or al_equal(nth(1, head(tail(r5))), "ne")) and
-                    al_truthy((
-                        lambda j2:
-                            (
-                                lambda r7:
-                                    (
-                                        lambda tl2:
+            elif (pairp(r5) and
+                pairp(tail(r5)) and
+                al_equal(head(r5), [10, d, 1]) and
+                al_num_eq(head(head(tail(r5))), 5) and
+                (al_equal(nth(1, head(tail(r5))), "e") or al_equal(nth(1, head(tail(r5))), "ne")) and
+                al_truthy((
+                    lambda j2:
+                        (
+                            lambda r7:
+                                (
+                                    lambda tl2:
+                                        (
                                             (
                                                 (
                                                     (
                                                         (
                                                             (
-                                                                (
-                                                                    xa_be_x64_pp_r2_flags_dead_lt_p(r7, lt_m, 16)
-                                                                    if al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, r7, lt_m, no_mv_ret_p, 96))
-                                                                    else None
-                                                                )
-                                                                if al_truthy(xa_be_x64_pp_r2_dead_sr_p(d, r7, lt_m, no_mv_ret_p, 96))
+                                                                xa_be_x64_pp_r2_flags_dead_lt_p(r7, lt_m, 16)
+                                                                if al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, r7, lt_m, no_mv_ret_p, 96))
                                                                 else None
                                                             )
-                                                            if al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(tl2, lt_m, 16))
+                                                            if al_truthy(xa_be_x64_pp_r2_dead_sr_p(d, r7, lt_m, no_mv_ret_p, 96))
                                                             else None
                                                         )
-                                                        if al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, tl2, lt_m, no_mv_ret_p, 96))
+                                                        if al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(tl2, lt_m, 16))
                                                         else None
                                                     )
-                                                    if al_truthy(xa_be_x64_pp_r2_dead_sr_p(d, tl2, lt_m, no_mv_ret_p, 96))
+                                                    if al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, tl2, lt_m, no_mv_ret_p, 96))
                                                     else None
                                                 )
-                                                if (not (tl2 is None))
+                                                if al_truthy(xa_be_x64_pp_r2_dead_sr_p(d, tl2, lt_m, no_mv_ret_p, 96))
                                                 else None
                                             )
-                                    )(lt_m.get(nth(2, j2)))
-                            )(tail(tail(r5)))
-                    )(head(tail(r5))))):
-                    return cons(
-                        [[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], st_d, head(tail(r5))],
-                        tail(tail(r5))
-                    )
-                elif (al_truthy(xa_be_x64_pp_r2_dead_sr_p(d, r5, lt_m, no_mv_ret_p, 96)) and
-                    al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, r5, lt_m, no_mv_ret_p, 96)) and
-                    al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(r5, lt_m, 16))):
-                    return cons([[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], st_d], r5)
-                else:
-                    return None
+                                            if (not (tl2 is None))
+                                            else None
+                                        )
+                                )(lt_m.get(nth(2, j2)))
+                        )(tail(tail(r5)))
+                )(head(tail(r5))))):
+                return cons(
+                    [[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], st_d, head(tail(r5))],
+                    tail(tail(r5))
+                )
+            elif (al_truthy(xa_be_x64_pp_r2_dead_sr_p(d, r5, lt_m, no_mv_ret_p, 96)) and
+                al_truthy(xa_be_x64_pp_r2_dead_sr_p(r, r5, lt_m, no_mv_ret_p, 96)) and
+                al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(r5, lt_m, 16))):
+                return cons([[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], st_d], r5)
+            else:
+                return None
         else:
             return None
 
@@ -4451,28 +4450,12 @@ def xa_be_x64_pp_dm120_rw(xs, lt_m, ref_m, has_ind: bool, no_mv_ret_p, lv_ctx, a
         return reverse(acc)
     else:
         ins = head(xs)
+        op = head(ins)
         r1 = tail(xs)
-        inc_hit = xa_be_x64_pp_i32_inc_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p)
-        dec_hit = (xa_be_x64_pp_i32_dec_try(xs, lt_m, no_mv_ret_p) if (inc_hit is None) else None)
-        sc_hit = (
-            xa_be_x64_pp_setcc_z_try(xs, lt_m, no_mv_ret_p, lv_ctx)
-            if ((inc_hit is None) and (dec_hit is None))
-            else None
-        )
-        sh_hit = (
-            xa_be_x64_pp_sink_shl_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx)
-            if ((inc_hit is None) and (dec_hit is None) and (sc_hit is None))
-            else None
-        )
-        if (not (inc_hit is None)):
-            return xa_be_x64_pp_dm120_rw(tail(inc_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(inc_hit), acc))
-        elif (not (dec_hit is None)):
-            return xa_be_x64_pp_dm120_rw(tail(dec_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(dec_hit), acc))
-        elif (not (sc_hit is None)):
-            return xa_be_x64_pp_dm120_rw(tail(sc_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(sc_hit), acc))
-        elif (not (sh_hit is None)):
-            return xa_be_x64_pp_dm120_rw(tail(sh_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(sh_hit), acc))
-        elif (al_num_eq(head(ins), 145) and
+        hit = (xa_be_x64_pp_i32_inc_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p) if al_num_eq(op, 135) else (xa_be_x64_pp_i32_dec_try(xs, lt_m, no_mv_ret_p) if al_num_eq(op, 120) else (xa_be_x64_pp_setcc_z_try(xs, lt_m, no_mv_ret_p, lv_ctx) if ((al_num_eq(op, 10) or al_num_eq(op, 22)) and pairp(r1) and al_num_eq(head(head(r1)), 140)) else (xa_be_x64_pp_sink_shl_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx) if (al_num_eq(op, 1) and pairp(r1) and al_num_eq(head(head(r1)), 34)) else None))))
+        if (not (hit is None)):
+            return xa_be_x64_pp_dm120_rw(tail(hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(hit), acc))
+        elif (al_num_eq(op, 145) and
             al_num_eq(nth(1, ins), 32) and
             al_num_eq(nth(2, ins), nth(3, ins)) and
             pairp(r1) and

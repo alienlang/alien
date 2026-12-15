@@ -4973,16 +4973,16 @@ private fun xaBeX64UpWalk(xs: Any?, smin: Any?, ks: Any?, sm: Any?, acc: Any?): 
                 pairp(r1.second) &&
                 (cadr(r1).first == 5L || cadr(r1).first == 6L) &&
                 (xaBeX64UpCmpIndepP(ins, r1.first)) != null) -> {
-                val ks1 = xaBeX64UpNextKs(r1.first, r1.first.first, smin, ks, acc)
-                val sm1 = xaBeX64UpNextSm(r1.first, r1.first.first, smin, sm)
+                val ks1 = if (smin == 0L) null else xaBeX64UpNextKs(r1.first, r1.first.first, smin, ks, acc)
+                val sm1 = if (smin == 0L) null else xaBeX64UpNextSm(r1.first, r1.first.first, smin, sm)
                 return xaBeX64UpWalk(r1.second.second, smin, ks1, sm1, Pair(cadr(r1), Pair(ins, Pair(r1.first, acc))))
             }
             else -> {
                 return xaBeX64UpWalk(
                     r1,
                     smin,
-                    xaBeX64UpNextKs(ins, op, smin, ks, acc),
-                    xaBeX64UpNextSm(ins, op, smin, sm),
+                    if (smin == 0L) null else xaBeX64UpNextKs(ins, op, smin, ks, acc),
+                    if (smin == 0L) null else xaBeX64UpNextSm(ins, op, smin, sm),
                     Pair(ins, acc)
                 )
             }
