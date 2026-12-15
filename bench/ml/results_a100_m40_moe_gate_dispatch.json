@@ -10,6 +10,7 @@
     "live_a100": "M40_CUDA_MOE_GATE_DISPATCH_PASS (exact FP64 CPU-ref parity incl. E=37 K=8, ties/-Inf/NaN, renorm=0/1, multi-pass aux_s3 N*K>16384)",
     "compute_sanitizer": "memcheck=0, racecheck=0, synccheck=0"
   },
+  "timing_note": "speedup_vs_pytorch compares Alien end-to-end wall-clock PLAN_RUN (cgraph=1) against PyTorch eager wall-clock (primary apples-to-apples metric); gpu_only_speedup_vs_pytorch compares Alien CUDA Graph GPU-only kernel time against PyTorch eager GPU-event time.",
   "shapes": [
     {
       "name": "Mixtral_N4096_D4096_E8_K2",
@@ -18,10 +19,10 @@
       "E": 8,
       "K": 2,
       "alien_us": 248.2,
-      "alien_gpu_only_us": 101.2,
+      "alien_gpu_only_us": 101.24,
       "pytorch_us": 572.6,
       "speedup_vs_pytorch": 2.31,
-      "pytorch_gpu_only_us": 572.0,
+      "pytorch_gpu_only_us": 572.01,
       "gpu_only_speedup_vs_pytorch": 5.65
     },
     {
@@ -31,11 +32,11 @@
       "E": 16,
       "K": 2,
       "alien_us": 115.7,
-      "alien_gpu_only_us": 47.3,
+      "alien_gpu_only_us": 47.35,
       "pytorch_us": 519.7,
       "speedup_vs_pytorch": 4.49,
-      "pytorch_gpu_only_us": 519.1,
-      "gpu_only_speedup_vs_pytorch": 10.97
+      "pytorch_gpu_only_us": 519.13,
+      "gpu_only_speedup_vs_pytorch": 10.96
     },
     {
       "name": "QwenMoE_N4096_D2048_E64_K4",
@@ -44,10 +45,10 @@
       "E": 64,
       "K": 4,
       "alien_us": 237.0,
-      "alien_gpu_only_us": 96.4,
+      "alien_gpu_only_us": 96.45,
       "pytorch_us": 590.9,
       "speedup_vs_pytorch": 2.49,
-      "pytorch_gpu_only_us": 590.2,
+      "pytorch_gpu_only_us": 590.25,
       "gpu_only_speedup_vs_pytorch": 6.12
     }
   ]

@@ -349,6 +349,29 @@
     (vit! sess "VIT_ATTN_BWD" (list (str qb) (str ob) (str db) (str lse) (str dqb) (str work) "1"))
     (near "VIT_ATTN_BWD bf16 vs FP32 reference" (down-bf! sess dqb nq) (down! sess refd) nq 0.03)))
 
+;; Builds [16, 2048] cancellation matrix B: k in [0,510)=0.5, [510,512)=0.75 (+256.5), [1024,1534)=-0.5 (-255.0).
+(def- bf16-cancel-b-lp ((v f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((k (fxmod i 2048))
+           (x (cond ((fx< k 510) 0.5)
+                    ((fx< k 512) 0.75)
+                    ((and (fx>= k 1024) (fx< k 1534)) -0.5)
+                    (t 0.0))))
+      (bf16-cancel-b-lp (f32-vec-set v i x) (fx+ i 1) n))))
+
+;; Verifies BF16-output VIT_GEMM never uses INPLACE BF16 split-K reduction on cancelling partials.
+(def- live-vit-bf16-cancel ((sess rt/RtSession) (ws i64)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((ca32 (must (rt/rt-upload-f32 sess (f32-vec-make (fx* 16 2048) 1.0)) "ca"))
+         (cb32 (must (rt/rt-upload-f32 sess (bf16-cancel-b-lp (f32-vec-make (fx* 16 2048) 0.0) 0 (fx* 16 2048))) "cb"))
+         (cab (must (cg/cg-alloc! sess "bf16" (fx* 16 2048)) "cab"))
+         (cbb (must (cg/cg-alloc! sess "bf16" (fx* 16 2048)) "cbb"))
+         (cdb (must (cg/cg-alloc! sess "bf16" (fx* 16 16)) "cdb")))
+    (must (xf/xf-cast! sess ca32 cab (fx* 16 2048)) "cast-a")
+    (must (xf/xf-cast! sess cb32 cbb (fx* 16 2048)) "cast-b")
+    (vit! sess "VIT_GEMM" (list (str cab) (str cbb) (str cdb) "0" "0" (str ws) "16" "16" "2048" "0" "1" "none"))
+    (near "VIT_GEMM (bf16 split-K FP32 reduction, 256.5 - 255.0 == 1.5)"
+          (down-bf! sess cdb (fx* 16 16)) (f32-vec-make (fx* 16 16) 1.5) (fx* 16 16) 0.01)))
+
 ;; VIT_ADAMW (multi-tensor) is bitwise identical to two XFORM_ADAMW launches; VIT_GEMM matches XFORM_GEMM.
 (def- live-optim-gemm ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
   (let* ((n 4096) (p1 (up! sess n 43 1.0)) (p2 (up! sess n 43 1.0)) (g (up! sess n 47 1.0))
@@ -378,6 +401,7 @@
         (near "VIT_GEMM (bf16xbf16->f32) vs XFORM_GEMM" (down! sess r2) (down! sess r1) (fx* 197 256) 0.001)
         (check "VIT_GEMM rejects mixed bf16->f32 with bias epilogue"
                (rejects sess "VIT_GEMM" (list (str ab) (str bb) (str r2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "bias"))))
+      (live-vit-bf16-cancel sess ws)
       (check "VIT_GEMM rejects an unaligned operand"
              (rejects sess "VIT_GEMM" (list (xf/xf-at a 1) (str b) (str d2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "bias")))
       (check "VIT_GEMM rejects an unaligned workspace"
