@@ -26,7 +26,7 @@
        "       (h (bytes-sha512 \"hello\")))\n"
        "  (print (list (len c) (len h))))\n"))
 
-;; Exercise all 14 template-pinned media HW AVX2 leaves (`adler32-update`, `crc32-ieee-u8-vec`, byte-op, swizzle, PNG/VP8/JPEG/resample).
+;; Exercise all template-pinned media + SIMD batch HW leaves (`adler32-update`, `crc32-ieee-u8-vec`, byte-op, swizzle, PNG/VP8/JPEG/resample, `i32-vec-simd-batch`, `i32-vec-cms3-*`).
 (def- fixture-media-hw () -> str
   (cat "(def run-media ()\n"
        "  (let* ((u (u8-vec-make 64 1)) (u2 (u8-vec-make 64 2)) (u3 (u8-vec-make 256 3))\n"
@@ -38,7 +38,10 @@
        "          (i32-vec-jpeg-idct8x8 i32v 0 8 i32v 0) (i64-vec-jpeg-fdct8x8 i64v 0 u 0 8 i64v i64v)\n"
        "          (u8-vec-vp8-lpf u3 0 16 0 1 1) (u8-vec-macc-u8 u 0 u 0 u2 0 16 0)\n"
        "          (u8-vec-resample-h i32v 0 u 0 i32v i32v i32v 16)\n"
-       "          (u8-vec-resample-v16 u 0 i32v 0 16 i32v i32v 16))))\n"
+       "          (u8-vec-resample-v16 u 0 i32v 0 16 i32v i32v 16)\n"
+       "          (i32-vec-simd-batch 0 i32v i32v i32v 64)\n"
+       "          (i32-vec-cms3-add (i32-vec-make 48 0) i64v 16 0 1)\n"
+       "          (i32-vec-cms3-sum (i32-vec-make 48 0) i64v 16 0))))\n"
        "(print (len (run-media)))\n"))
 
 ;; Exercise a dense 10-arm `(case n ...)` jump table alongside user `f64-fma` (R3 F2 regression fixture).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1560,7 +1560,16 @@ func xavFpDecEvex(s string, p0 int64, p int64, end int64, pc int64) []any {
 				},
 			)
 			pEnd := func() any { if ((pImm >= 0) && alTruthy(hasImm)) { return alWrap((pImm + 1)) }; return pImm }()
-			fpx := alSym("avx512")
+			pp := (e1 & 3)
+			fpx := func() any {
+				if ((mapSel == 2) && (pp == 1) && alTruthy(xavFpFma3OpP(op))) {
+					return alSym("avx512-fma")
+				} else if (((mapSel == 2) && (pp == 1) && (op == 19)) || ((mapSel == 3) && (pp == 1) && (op == 29))) {
+					return alSym("avx512-f16c")
+				} else {
+					return alSym("avx512")
+				}
+			}()
 			wrP := xavFpVexWrOpP(mapSel, op)
 			ripP := alAt(mr, 4)
 			ripA := func() any { if alTruthy(ripP) { return alWrap((alWrap((pc + alWrap((pEnd - p0)))) + alAt(mr, 5))) }; return 0 }()
@@ -2554,6 +2563,13 @@ func xavFpHwAvx2RtP(nm string) bool {
 		alEqual(nm, "rt_r5_vp8_lpf_hw"))
 }
 
+// Template-pinned `rt` SIMD batch HW leaf (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
+// AVX-512F+DQ modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+// local
+func xavFpHwAvx512RtP(nm string) bool {
+	return alEqual(nm, "rt_simd_batch_hw")
+}
+
 // Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 // local
 func xavFpRtsvP(nm string) bool {
@@ -3263,7 +3279,8 @@ func xavFpSeedEntries(nm string, pcs []any, o2i map[any]any, states []any, wl []
 }
 
 // Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
-// `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
+// `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only),
+// 2 self-probed HW `stub` or template-pinned AVX-512 `rt` leaf (`xav-fp-hw-avx512-rt-p`, allows `'avx2`/`'avx512`; never `'fma`/`'f16c`).
 // local
 func xavFpCheckItemFpx(insts []any, states []any, i int64, n int64, nm string, uFma bool, hwMode int64) []any {
 	if (i >= n) {
@@ -3278,6 +3295,16 @@ func xavFpCheckItemFpx(insts []any, states []any, i int64, n int64, nm string, u
 				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded F16C instruction (never excused by fpre)"),
 				nil,
 			}
+		} else if (alEq(fpx, alSym("avx512-f16c")) && ((gm & 8) == 0)) {
+			return []any{
+				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+				nil,
+			}
+		} else if (alEq(fpx, alSym("avx512-f16c")) && ((gm & 2) == 0)) {
+			return []any{
+				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded F16C instruction (never excused by fpre)"),
+				nil,
+			}
 		} else if (alEq(fpx, alSym("sse41")) && ((gm & 4) == 0)) {
 			return []any{
 				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
@@ -3288,7 +3315,12 @@ func xavFpCheckItemFpx(insts []any, states []any, i int64, n int64, nm string, u
 				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
 				nil,
 			}
-		} else if (alEq(fpx, alSym("fma")) && ((gm & 1) == 0)) {
+		} else if (alEq(fpx, alSym("avx512-fma")) && ((gm & 8) == 0)) {
+			return []any{
+				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+				nil,
+			}
+		} else if ((alEq(fpx, alSym("fma")) || alEq(fpx, alSym("avx512-fma"))) && ((gm & 1) == 0)) {
 			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, true, hwMode)
 		} else if (alEq(fpx, alSym("avx2")) && (hwMode == 0) && ((gm & 1) == 0)) {
 			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, true, hwMode)
@@ -4124,7 +4156,8 @@ func xavFpRunGuards(iv []any, i int64, n int64, instsV []any, o2iV []any, entM m
 		} else {
 			sts1 := xavFpGuardWl(alAt(r1, 2), insV, ni, o2i, alAt(r1, 1), gFma, gF16, gS41, g512, callOkM)
 			hwMode := func() any {
-				if (alEq(alAt(it, 1), alSym("stub")) && alTruthy(xavFpHwAvx2StubP(nm))) {
+				if ((alEq(alAt(it, 1), alSym("stub")) && alTruthy(xavFpHwAvx2StubP(nm))) ||
+					(alEq(alAt(it, 1), alSym("rt")) && alTruthy(xavFpHwAvx512RtP(nm)))) {
 					return 2
 				} else if (alEq(alAt(it, 1), alSym("rt")) && alTruthy(xavFpHwAvx2RtP(nm))) {
 					return 1
@@ -4818,6 +4851,10 @@ func xavFpreDecoderUnitTests() string {
 	s41Ret := xavFpUBytes([]any{102, 15, 58, 11, 192, 9, 195}, nil)
 	vpmullqRet := xavFpUBytes([]any{98, 242, 245, 40, 64, 194, 195}, nil)
 	vprolqRet := xavFpUBytes([]any{98, 241, 253, 40, 114, 201, 7, 195}, nil)
+	evexFmaRet := xavFpUBytes([]any{98, 242, 125, 72, 184, 192, 195}, nil)
+	evexPh2psRet := xavFpUBytes([]any{98, 242, 125, 72, 19, 192, 195}, nil)
+	evexPs2phRet := xavFpUBytes([]any{98, 243, 125, 72, 29, 192, 0, 195}, nil)
+	evexPmovusdwRet := xavFpUBytes([]any{98, 242, 126, 72, 19, 192, 195}, nil)
 	tailR11 := alCat(xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), fmaRet)
 	tailRbx := alCat(xavFpUBytes([]any{72, 133, 219, 117, 1, 195}, nil), fmaRet)
 	cPtra := alCat(xavFpUBytes([]any{72, 141, 5}, nil), xavFpURel32(alWrap((st + 7)), tgt), xavFpUBytes([]any{72, 131, 192, 40, 255, 224}, nil))
@@ -5137,6 +5174,84 @@ func xavFpreDecoderUnitTests() string {
 			"rt_adler32_hw",
 			alSym("rt"),
 			vpmullqRet,
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{"hw-rt-simdbatch-avx512-ok", "rt_simd_batch_hw", alSym("rt"), evexPmovusdwRet, "GUARDED"},
+		[]any{
+			"hw-rt-simdbatch-evex-fma-rej",
+			"rt_simd_batch_hw",
+			alSym("rt"),
+			evexFmaRet,
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"hw-rt-simdbatch-evex-fma-only-rej",
+			"rt_simd_batch_hw",
+			alSym("rt"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gFma), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexFmaRet),
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"hw-rt-simdbatch-evex-ph2ps-rej",
+			"rt_simd_batch_hw",
+			alSym("rt"),
+			evexPh2psRet,
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"hw-rt-simdbatch-evex-ph2ps-f16-rej",
+			"rt_simd_batch_hw",
+			alSym("rt"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gF16), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexPh2psRet),
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"hw-rt-simdbatch-evex-ps2ph-f16-rej",
+			"rt_simd_batch_hw",
+			alSym("rt"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gF16), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexPs2phRet),
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"evex-pmovusdw-512-ok",
+			"xfn_u",
+			alSym("user"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), g512), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexPmovusdwRet),
+			"GUARDED",
+		},
+		[]any{
+			"evex-ph2ps-f16-only-rej",
+			"xfn_u",
+			alSym("user"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gF16), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexPh2psRet),
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"evex-ph2ps-512-only-rej",
+			"xfn_u",
+			alSym("user"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), g512), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexPh2psRet),
+			"unguarded F16C instruction",
+		},
+		[]any{
+			"evex-fma-fma-only-rej",
+			"xfn_u",
+			alSym("user"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gFma), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexFmaRet),
+			"unguarded AVX-512 EVEX instruction",
+		},
+		[]any{
+			"evex-fma-512-ok",
+			"xfn_u",
+			alSym("user"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), g512), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), evexFmaRet),
+			"GUARDED",
+		},
+		[]any{
+			"evex-fma-unguarded-rej",
+			"xfn_u",
+			alSym("user"),
+			evexFmaRet,
 			"unguarded AVX-512 EVEX instruction",
 		},
 		[]any{"highbyte", "rt_unit", alSym("rt"), cHb1, "UNGUARDED"},

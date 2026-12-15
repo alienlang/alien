@@ -1887,11 +1887,11 @@ fn xa_air_rt_w1f_media_hw_routines() -> Val {
                                     vec![
                                         sym("if"),
                                         vec![sym("and"), vec![sym("=="), sym("c0"), 50], vec![sym("=="), sym("c1"), 0]],
-                                        vec![sym("set!"), sym("v"), vec![sym("and"), sym("hw"), -21]],
+                                        vec![sym("set!"), sym("v"), vec![sym("and"), sym("hw"), -117]],
                                         vec![
                                             sym("if"),
                                             vec![sym("and"), vec![sym("=="), sym("c0"), 51], vec![sym("=="), sym("c1"), 0]],
-                                            vec![sym("set!"), sym("v"), vec![sym("and"), sym("hw"), -17]],
+                                            vec![sym("set!"), sym("v"), vec![sym("and"), sym("hw"), -113]],
                                             vec![sym("set!"), sym("v"), sym("hw")]
                                         ]
                                     ]

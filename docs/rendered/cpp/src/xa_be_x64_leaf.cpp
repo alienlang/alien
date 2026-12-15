@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 231 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -487,6 +487,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
+}
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
@@ -4663,8 +4668,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
-/// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
-/// `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
+/// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ), bit 5 = AVX-512F (+ OSXSAVE ZMM), bit 6 = AVX-512DQ (+ bit 5).
+/// `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2/VPCLMULQDQ/AVX-512F/DQ; `=3` clears VPCLMULQDQ/AVX-512F/DQ.
 // local
 [[nodiscard]] AlVal xa_rt_media_probe_x64_ir() {
   return al_reverse(xa_asm(
@@ -4718,10 +4723,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("e", int64_t{10}),
     cmp_ri(int64_t{0}, int64_t{51}),
     jcc("ne", int64_t{1}),
-    mov_ri(int64_t{6}, int64_t{-17}),
+    mov_ri(int64_t{6}, int64_t{-113}),
     jmp(int64_t{4}),
     label(int64_t{10}),
-    mov_ri(int64_t{6}, int64_t{-21}),
+    mov_ri(int64_t{6}, int64_t{-117}),
     jmp(int64_t{4}),
     label(int64_t{9}),
     add_ri(int64_t{4}, int64_t{24}),
@@ -4757,6 +4762,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("ne", int64_t{8}),
     xor_rr(int64_t{1}, int64_t{1}),
     xgetbv(),
+    mov_rr(int64_t{10}, int64_t{0}),
     and_ri(int64_t{0}, int64_t{6}),
     cmp_ri(int64_t{0}, int64_t{6}),
     jcc("ne", int64_t{8}),
@@ -4766,6 +4772,16 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     test_ri(int64_t{3}, int64_t{32}),
     jcc("e", int64_t{8}),
     or_ri(int64_t{8}, int64_t{4}),
+    and_ri(int64_t{10}, int64_t{230}),
+    cmp_ri(int64_t{10}, int64_t{230}),
+    jcc("ne", int64_t{11}),
+    test_ri(int64_t{3}, int64_t{65536}),
+    jcc("e", int64_t{11}),
+    or_ri(int64_t{8}, int64_t{32}),
+    test_ri(int64_t{3}, int64_t{131072}),
+    jcc("e", int64_t{11}),
+    or_ri(int64_t{8}, int64_t{64}),
+    label(int64_t{11}),
     test_ri(int64_t{1}, int64_t{1024}),
     jcc("e", int64_t{8}),
     test_ri(int64_t{8}, int64_t{2}),
@@ -5146,6 +5162,1345 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   ));
 }
 
+/// --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
+/// Parse unsigned decimal integer in `s[i..e)`.
+// local
+[[nodiscard]] AlVal xa_sbx_du(auto s, auto i, auto e, auto acc) {
+  if (i >= e) {
+    return acc;
+  } else {
+    return xa_sbx_du(
+      s,
+      al_fx_add(i, int64_t{1}),
+      e,
+      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48}))
+    );
+  }
+}
+
+/// Parse optional-sign decimal integer in `s[i..e)`.
+// local
+[[nodiscard]] AlVal xa_sbx_di(auto s, auto i, auto e) {
+  if ((i < e) && (al_at(s, i) == int64_t{45})) {
+    return al_fx_sub(int64_t{0}, xa_sbx_du(s, al_fx_add(i, int64_t{1}), e, int64_t{0}));
+  } else {
+    return xa_sbx_du(s, i, e, int64_t{0});
+  }
+}
+
+/// Split space-separated signed decimal integers in `s[i..e)` into a list.
+// local
+[[nodiscard]] AlVal xa_sbx_ints(auto s, auto i, auto e, auto acc) {
+  if (i >= e) {
+    return al_reverse(acc);
+  } else {
+    const auto sp = al_string_find(s, " ", i);
+    const auto nx = al_if(((sp < int64_t{0}) || (sp > e)), [&]() { return e; }, [&]() { return sp; });
+    return xa_sbx_ints(s, al_fx_add(nx, int64_t{1}), e, al_cons(xa_sbx_di(s, i, nx), acc));
+  }
+}
+
+/// Emit raw machine-code byte list `bs` onto `acc`.
+// local
+[[nodiscard]] AlVal xa_sbx_raw(auto bs, auto acc) {
+  return xa_asm(acc, ascii(xa_md_bytes_loop(bs, nullptr)));
+}
+
+/// Emit space-separated raw machine-code bytes string `s` onto `acc`.
+// local
+[[nodiscard]] AlVal xa_sbx_raws(auto s, auto acc) {
+  return xa_sbx_raw(xa_sbx_ints(s, int64_t{0}, al_len(s), nullptr), acc);
+}
+
+/// Emit one 512-bit EVEX (`zmm-p`) with opmask `k` or 256-bit VEX register-register instruction.
+// local
+[[nodiscard]] AlVal xa_sbx_rrk(auto zmm_p, auto mm, auto w, auto v, auto opc, auto reg, auto rm, auto imm, auto k, auto acc) {
+  if (al_truthy(zmm_p)) {
+    const auto p0 = ((((reg & int64_t{8}) == int64_t{0}) ? int64_t{128} : int64_t{0}) + (((rm & int64_t{16}) == int64_t{0}) ? int64_t{64} : int64_t{0}) + (((rm & int64_t{8}) == int64_t{0}) ? int64_t{32} : int64_t{0}) + (((reg & int64_t{16}) == int64_t{0}) ? int64_t{16} : int64_t{0}) + mm);
+    const auto p1 = ((w * int64_t{128}) + ((int64_t{15} - (v & int64_t{15})) * int64_t{8}) + int64_t{5});
+    const auto p2 = (int64_t{64} + (((v & int64_t{16}) == int64_t{0}) ? int64_t{8} : int64_t{0}) + k);
+    const auto m = xa_md_modrm(reg, rm);
+    return xa_sbx_raw(
+      al_if((imm < int64_t{0}), [&]() { return al_list(int64_t{98}, p0, p1, p2, opc, m); }, [&]() { return al_list(int64_t{98}, p0, p1, p2, opc, m, imm); }),
+      acc
+    );
+  } else {
+    return xa_md_vex(acc, mm, w, int64_t{1}, v, opc, reg, rm, imm);
+  }
+}
+
+/// Emit one unmasked EVEX/VEX register-register instruction.
+// local
+[[nodiscard]] AlVal xa_sbx_rr(auto zmm_p, auto mm, auto w, auto v, auto opc, auto reg, auto rm, auto imm, auto acc) {
+  return xa_sbx_rrk(zmm_p, mm, w, v, opc, reg, rm, imm, int64_t{0}, acc);
+}
+
+/// Emit a list of EVEX/VEX or raw-byte instruction descriptors onto `acc`.
+// local
+[[nodiscard]] AlVal xa_sbx_rrs(auto zmm_p, auto ops, auto acc) {
+  if (al_is_null(ops)) {
+    return acc;
+  } else {
+    const auto o = al_head(ops);
+    return xa_sbx_rrs(
+      zmm_p,
+      al_tail(ops),
+      [&]() -> AlVal {
+        if (al_is_int(al_head(o))) {
+          return xa_sbx_rrk(
+            zmm_p,
+            al_head(o),
+            al_head(al_tail(o)),
+            al_nth(int64_t{2}, o),
+            al_nth(int64_t{3}, o),
+            al_nth(int64_t{4}, o),
+            al_nth(int64_t{5}, o),
+            al_nth(int64_t{6}, o),
+            al_if((al_len(o) > int64_t{7}), [&]() { return al_nth(int64_t{7}, o); }, [&]() { return int64_t{0}; }),
+            acc
+          );
+        } else {
+          return xa_sbx_raw(al_tail(o), acc);
+        }
+      }()
+    );
+  }
+}
+
+/// Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1).
+// local
+[[nodiscard]] AlVal xa_sbx_rr_str(auto zmm_p, auto s, auto i, auto n, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto sc = al_string_find(s, ";", i);
+    const auto e = al_if((sc < int64_t{0}), [&]() { return n; }, [&]() { return sc; });
+    const auto acc2 = [&]() -> AlVal {
+      if (al_at(s, i) == int64_t{114}) {
+        return xa_sbx_raw(xa_sbx_ints(s, al_fx_add(i, int64_t{2}), e, nullptr), acc);
+      } else {
+        const auto o = xa_sbx_ints(s, i, e, nullptr);
+        const auto ol = al_len(o);
+        return xa_sbx_rrk(
+          zmm_p,
+          al_head(o),
+          al_head(al_tail(o)),
+          al_nth(int64_t{2}, o),
+          al_nth(int64_t{3}, o),
+          al_nth(int64_t{4}, o),
+          al_nth(int64_t{5}, o),
+          al_if((ol > int64_t{6}), [&]() { return al_nth(int64_t{6}, o); }, [&]() { return int64_t{-1}; }),
+          al_if((ol > int64_t{7}), [&]() { return al_nth(int64_t{7}, o); }, [&]() { return int64_t{0}; }),
+          acc
+        );
+      }
+    }();
+    return xa_sbx_rr_str(zmm_p, s, al_fx_add(e, int64_t{1}), n, acc2);
+  }
+}
+
+/// Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`.
+// local
+[[nodiscard]] AlVal xa_sbx_rs(auto zmm_p, auto s, auto acc) {
+  return xa_sbx_rr_str(zmm_p, s, int64_t{0}, al_len(s), acc);
+}
+
+/// Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`.
+// local
+[[nodiscard]] AlVal xa_sbx_mem(auto zmm_p, auto store_p, auto reg, auto base, auto disp64, auto acc) {
+  const auto opc = (al_truthy(store_p) ? int64_t{127} : int64_t{111});
+  const auto m = (((disp64 > int64_t{0}) ? int64_t{64} : int64_t{0}) + (al_mod(reg, int64_t{8}) * int64_t{8}) + al_mod(base, int64_t{8}));
+  const auto t0 = al_if((al_mod(base, int64_t{8}) == int64_t{4}), [&]() { return al_list(opc, m, int64_t{36}); }, [&]() { return al_list(opc, m); });
+  const auto tail = al_if((disp64 > int64_t{0}), [&]() { return al_append(t0, al_list(disp64)); }, [&]() { return t0; });
+  if (al_truthy(zmm_p)) {
+    return xa_sbx_raw(
+      al_append(al_list(
+        int64_t{98},
+        ((((reg & int64_t{8}) == int64_t{0}) ? int64_t{128} : int64_t{0}) + int64_t{64} + (((base & int64_t{8}) == int64_t{0}) ? int64_t{32} : int64_t{0}) + (((reg & int64_t{16}) == int64_t{0}) ? int64_t{16} : int64_t{0}) + int64_t{1}),
+        int64_t{126},
+        int64_t{72}
+      ), tail),
+      acc
+    );
+  } else {
+    return xa_sbx_raw(
+      al_append(al_list(
+        int64_t{196},
+        (((reg >= int64_t{8}) ? int64_t{0} : int64_t{128}) + int64_t{64} + ((base >= int64_t{8}) ? int64_t{0} : int64_t{32}) + int64_t{1}),
+        int64_t{126}
+      ), tail),
+      acc
+    );
+  }
+}
+
+/// Broadcast 32-bit immediate `val` into ZMM/YMM register `dst`.
+// local
+[[nodiscard]] AlVal xa_sbx_bcast(auto zmm_p, auto dst, auto val, auto acc) {
+  const auto a0 = xa_asm(acc, mov_ri(int64_t{0}, val));
+  if (al_truthy(zmm_p)) {
+    return xa_sbx_rr(
+      true,
+      int64_t{2},
+      int64_t{0},
+      int64_t{0},
+      int64_t{124},
+      dst,
+      int64_t{0},
+      int64_t{-1},
+      a0
+    );
+  } else {
+    return xa_md_vex(
+      xa_md_vex(
+        a0,
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{110},
+        dst,
+        int64_t{0},
+        int64_t{-1}
+      ),
+      int64_t{2},
+      int64_t{0},
+      int64_t{1},
+      int64_t{0},
+      int64_t{88},
+      dst,
+      dst,
+      int64_t{-1}
+    );
+  }
+}
+
+/// Broadcast `(reg val ...)` pairs from list `xs`.
+// local
+[[nodiscard]] AlVal xa_sbx_bc_lp(auto zmm_p, auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return acc;
+  } else {
+    return xa_sbx_bc_lp(
+      zmm_p,
+      al_tail(al_tail(xs)),
+      xa_sbx_bcast(zmm_p, al_head(xs), al_head(al_tail(xs)), acc)
+    );
+  }
+}
+
+/// Broadcast space-separated `reg val` pairs from string `s`.
+// local
+[[nodiscard]] AlVal xa_sbx_bcasts(auto zmm_p, auto s, auto acc) {
+  if (al_equal(s, "")) {
+    return acc;
+  } else {
+    return xa_sbx_bc_lp(zmm_p, xa_sbx_ints(s, int64_t{0}, al_len(s), nullptr), acc);
+  }
+}
+
+/// Spill 16 `i32` lookup-table entries onto `[rsp + idx]` for `vpermd` table loads.
+// local
+[[nodiscard]] AlVal xa_sbx_tbl_st(auto vals, auto idx, auto acc) {
+  if (al_is_null(vals)) {
+    return acc;
+  } else {
+    return xa_sbx_tbl_st(
+      al_tail(vals),
+      (idx + int64_t{4}),
+      xa_asm(acc, mov_ri(int64_t{0}, al_head(vals)), mov_mr32(int64_t{4}, idx, int64_t{0}))
+    );
+  }
+}
+
+/// Load 16-lane `i32` `vpermd` table from string `s` into ZMM register `dst`.
+// local
+[[nodiscard]] AlVal xa_sbx_load_tbl(auto dst, auto s, auto acc) {
+  return xa_sbx_mem(
+    true,
+    nullptr,
+    dst,
+    int64_t{4},
+    int64_t{0},
+    xa_sbx_tbl_st(xa_sbx_ints(s, int64_t{0}, al_len(s), nullptr), int64_t{0}, acc)
+  );
+}
+
+/// Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes.
+// local
+[[nodiscard]] AlVal xa_sbx_mulhi(auto zmm_p, auto dst, auto src, auto mulr, auto sh, auto t0, auto t1, auto acc) {
+  if (al_truthy(zmm_p)) {
+    const auto a0 = xa_sbx_rrs(
+      true,
+      al_list(
+        al_list(int64_t{1}, int64_t{0}, int64_t{0}, int64_t{112}, t1, src, int64_t{245}),
+        al_list(int64_t{1}, int64_t{1}, src, int64_t{244}, t0, mulr, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{1}, t1, int64_t{244}, t1, mulr, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{1}, t0, int64_t{115}, int64_t{2}, t0, int64_t{32}),
+        al_list(
+          int64_t{1},
+          int64_t{0},
+          int64_t{0},
+          int64_t{111},
+          t0,
+          t1,
+          int64_t{-1},
+          int64_t{5}
+        )
+      ),
+      acc
+    );
+    if (sh == int64_t{32}) {
+      return xa_sbx_rr(
+        true,
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{111},
+        dst,
+        t0,
+        int64_t{-1},
+        a0
+      );
+    } else {
+      return xa_sbx_rr(
+        true,
+        int64_t{1},
+        int64_t{0},
+        dst,
+        int64_t{114},
+        int64_t{2},
+        t0,
+        (sh - int64_t{32}),
+        a0
+      );
+    }
+  } else {
+    return xa_sbx_rrs(
+      nullptr,
+      al_list(
+        al_list(int64_t{1}, int64_t{0}, int64_t{0}, int64_t{112}, t1, src, int64_t{245}),
+        al_list(int64_t{1}, int64_t{1}, src, int64_t{244}, t0, mulr, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{1}, t1, int64_t{244}, t1, mulr, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{1}, t0, int64_t{115}, int64_t{2}, t0, sh),
+        al_list(int64_t{1}, int64_t{1}, t1, int64_t{115}, int64_t{2}, t1, sh),
+        al_list(int64_t{1}, int64_t{1}, t1, int64_t{115}, int64_t{6}, t1, int64_t{32}),
+        al_list(int64_t{1}, int64_t{0}, t0, int64_t{235}, dst, t1, int64_t{-1})
+      ),
+      acc
+    );
+  }
+}
+
+/// Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`.
+// local
+[[nodiscard]] AlVal xa_sbx_hmax(auto zmm_p, auto vreg, auto l_lp, auto acc) {
+  return xa_asm(
+    xa_sbx_mem(zmm_p, true, vreg, int64_t{4}, int64_t{0}, acc),
+    xor_rr(int64_t{0}, int64_t{0}),
+    mov_ri(int64_t{10}, int64_t{0}),
+    label(l_lp),
+    add_rr(int64_t{10}, int64_t{4}),
+    mov_rm32(int64_t{11}, int64_t{10}, int64_t{0}),
+    sub_rr(int64_t{10}, int64_t{4}),
+    cmp_rr(int64_t{11}, int64_t{0}),
+    cmovcc("a", int64_t{0}, int64_t{11}),
+    add_ri(int64_t{10}, int64_t{4}),
+    cmp_ri(int64_t{10}, (al_truthy(zmm_p) ? int64_t{64} : int64_t{32})),
+    jcc("b", l_lp)
+  );
+}
+
+/// Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
+// local
+[[nodiscard]] AlVal xa_sbx_d2p_fast(auto zmm_p, auto b0, auto b1, auto b2, auto b3, auto b4, auto acc) {
+  const auto a0 = [&]() -> AlVal {
+    if (al_truthy(zmm_p)) {
+      return xa_sbx_raws(
+        "197 196 69 249",
+        xa_sbx_rrs(
+          true,
+          al_list(
+            al_list(int64_t{1}, int64_t{0}, b0, int64_t{254}, b4, int64_t{29}, int64_t{-1}),
+            al_list(int64_t{3}, int64_t{0}, b4, int64_t{30}, int64_t{1}, int64_t{30}, int64_t{6})
+          ),
+          acc
+        )
+      );
+    } else {
+      return acc;
+    }
+  }();
+  const auto a0_2 = xa_sbx_rrs(
+    zmm_p,
+    al_list(
+      al_list(int64_t{1}, int64_t{0}, b0, int64_t{114}, int64_t{6}, b0, int64_t{2}),
+      al_list(int64_t{1}, int64_t{0}, b0, int64_t{254}, b0, int64_t{8}, int64_t{-1})
+    ),
+    a0
+  );
+  const auto a1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = a0_2;
+    [[maybe_unused]] const auto _x_th_2 = xa_sbx_mulhi(zmm_p, b1, b0, int64_t{9}, int64_t{42}, b2, b3, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_sbx_rrs(
+      zmm_p,
+      al_list(
+        al_list(int64_t{2}, int64_t{0}, b1, int64_t{64}, b2, int64_t{10}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{250}, b0, b2, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{235}, b0, int64_t{7}, int64_t{-1})
+      ),
+      _x_th_2
+    );
+    [[maybe_unused]] const auto _x_th_4 = xa_sbx_mulhi(zmm_p, b2, b0, int64_t{11}, int64_t{32}, b3, b4, _x_th_3);
+    return xa_sbx_rrs(
+      zmm_p,
+      al_list(
+        al_list(int64_t{2}, int64_t{0}, b2, int64_t{64}, b3, int64_t{12}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{250}, b0, b3, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{114}, int64_t{2}, b0, int64_t{2})
+      ),
+      _x_th_4
+    );
+  }();
+  if (al_truthy(zmm_p)) {
+    return xa_sbx_rrs(
+      true,
+      al_list(
+        al_list(int64_t{3}, int64_t{0}, b0, int64_t{30}, int64_t{2}, int64_t{15}, int64_t{6}),
+        al_list(int64_t{2}, int64_t{0}, b0, int64_t{64}, b3, int64_t{13}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{254}, b3, int64_t{14}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{114}, int64_t{2}, b3, int64_t{16}),
+        al_list(int64_t{2}, int64_t{0}, b3, int64_t{54}, b4, int64_t{25}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{250}, b0, b4, int64_t{-1}),
+        al_list(int64_t{2}, int64_t{0}, b1, int64_t{64}, b1, int64_t{6}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b1, b2, int64_t{-1}),
+        al_list(
+          int64_t{1},
+          int64_t{0},
+          b1,
+          int64_t{254},
+          b1,
+          int64_t{28},
+          int64_t{-1},
+          int64_t{2}
+        ),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{250}, b1, int64_t{27}, int64_t{-1}),
+        al_list(
+          int64_t{1},
+          int64_t{0},
+          b3,
+          int64_t{250},
+          b3,
+          int64_t{26},
+          int64_t{-1},
+          int64_t{2}
+        ),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{114}, int64_t{6}, b1, int64_t{9}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{114}, int64_t{6}, b3, int64_t{5}),
+        al_list(int64_t{3}, int64_t{0}, b3, int64_t{37}, b0, b1, int64_t{254})
+      ),
+      a1
+    );
+  } else {
+    return xa_sbx_rrs(
+      nullptr,
+      al_list(
+        al_list(int64_t{2}, int64_t{0}, b0, int64_t{64}, b0, int64_t{13}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{254}, b0, int64_t{14}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{114}, int64_t{2}, b0, int64_t{16}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{114}, int64_t{6}, b0, int64_t{16}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{114}, int64_t{2}, b0, int64_t{16}),
+        al_list(int64_t{2}, int64_t{0}, b0, int64_t{64}, b0, int64_t{15}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{114}, int64_t{2}, b0, int64_t{26}),
+        al_list(int64_t{1}, int64_t{0}, b4, int64_t{114}, int64_t{2}, int64_t{7}, int64_t{1}),
+        al_list(int64_t{1}, int64_t{0}, b0, int64_t{254}, b0, b4, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{254}, b4, int64_t{7}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b4, int64_t{114}, int64_t{2}, b4, int64_t{4}),
+        al_list(int64_t{2}, int64_t{0}, b1, int64_t{64}, b1, int64_t{6}, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b1, b2, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b1, b4, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b2, int64_t{114}, int64_t{6}, int64_t{6}, int64_t{5}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{250}, b1, b2, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b2, int64_t{114}, int64_t{6}, b4, int64_t{3}),
+        al_list(int64_t{1}, int64_t{0}, b4, int64_t{114}, int64_t{6}, b4, int64_t{2}),
+        al_list(int64_t{1}, int64_t{0}, b2, int64_t{254}, b2, b4, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{250}, b3, b2, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{114}, int64_t{6}, b1, int64_t{9}),
+        al_list(int64_t{1}, int64_t{0}, b3, int64_t{114}, int64_t{6}, b3, int64_t{5}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{235}, b1, b3, int64_t{-1}),
+        al_list(int64_t{1}, int64_t{0}, b1, int64_t{235}, b0, b0, int64_t{-1})
+      ),
+      a1
+    );
+  }
+}
+
+/// Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`.
+// local
+[[nodiscard]] AlVal xa_sbx_p2d_zmm_step(auto b0, auto b1, auto b2, auto b3, auto b4, auto b5, auto acc) {
+  return xa_sbx_rrs(
+    true,
+    al_list(
+      al_list(int64_t{1}, int64_t{0}, b0, int64_t{219}, b5, int64_t{10}, int64_t{-1}),
+      al_list(int64_t{3}, int64_t{0}, b5, int64_t{30}, int64_t{1}, int64_t{11}, int64_t{0}),
+      al_list(al_sym("r"), int64_t{197}, int64_t{204}, int64_t{69}, int64_t{241}),
+      al_list(int64_t{1}, int64_t{0}, b1, int64_t{114}, int64_t{4}, b0, int64_t{9}),
+      al_list(int64_t{1}, int64_t{0}, b2, int64_t{114}, int64_t{2}, b0, int64_t{5}),
+      al_list(int64_t{1}, int64_t{0}, b2, int64_t{219}, b2, int64_t{6}, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b0, int64_t{219}, b0, int64_t{7}, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b5, int64_t{16}, int64_t{-1}),
+      al_list(int64_t{3}, int64_t{0}, b5, int64_t{30}, int64_t{1}, int64_t{15}, int64_t{6}),
+      al_list(int64_t{2}, int64_t{0}, b2, int64_t{54}, b4, int64_t{17}, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b0, int64_t{250}, b5, int64_t{18}, int64_t{-1}),
+      al_list(int64_t{3}, int64_t{0}, b5, int64_t{30}, int64_t{2}, b4, int64_t{5}),
+      al_list(
+        al_sym("r"),
+        int64_t{197},
+        int64_t{196},
+        int64_t{69},
+        int64_t{249},
+        int64_t{197},
+        int64_t{196},
+        int64_t{69},
+        int64_t{250}
+      ),
+      al_list(int64_t{2}, int64_t{0}, b2, int64_t{54}, b3, int64_t{29}, int64_t{-1}),
+      al_list(int64_t{3}, int64_t{0}, b2, int64_t{30}, int64_t{2}, int64_t{14}, int64_t{1}),
+      al_list(
+        int64_t{1},
+        int64_t{0},
+        b1,
+        int64_t{250},
+        b1,
+        int64_t{18},
+        int64_t{-1},
+        int64_t{2}
+      ),
+      al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b1, int64_t{8}, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b4, int64_t{114}, int64_t{2}, b1, int64_t{2}),
+      al_list(int64_t{2}, int64_t{0}, b4, int64_t{64}, b5, int64_t{9}, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b5, int64_t{114}, int64_t{2}, b5, int64_t{21}),
+      al_list(int64_t{1}, int64_t{0}, b4, int64_t{250}, b4, b5, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b5, int64_t{114}, int64_t{2}, b5, int64_t{2}),
+      al_list(int64_t{1}, int64_t{0}, b4, int64_t{254}, b4, b5, int64_t{-1}),
+      al_list(int64_t{2}, int64_t{0}, b1, int64_t{64}, b1, int64_t{12}, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b1, b4, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b3, int64_t{254}, b3, b0, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b1, int64_t{254}, b0, b3, int64_t{-1}),
+      al_list(int64_t{1}, int64_t{0}, b0, int64_t{250}, b0, int64_t{13}, int64_t{-1})
+    ),
+    acc
+  );
+}
+
+/// Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass).
+// local
+[[nodiscard]] AlVal xa_sbx_p2d_arm(auto zmm_p, auto lb, auto acc) {
+  if (al_truthy(zmm_p)) {
+    const auto a0 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = xa_asm(
+        acc,
+        label((lb + int64_t{5})),
+        cmp_ri(int64_t{7}, int64_t{1}),
+        jcc("ne", (lb + int64_t{10})),
+        mov_rr(int64_t{10}, int64_t{2}),
+        mov_rr(int64_t{11}, int64_t{6}),
+        mov_rr(int64_t{9}, int64_t{8})
+      );
+      [[maybe_unused]] const auto _x_th_2 = xa_sbx_raws("197 196 71 255", _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_sbx_load_tbl(int64_t{17}, "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0", _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_sbx_load_tbl(
+        int64_t{29},
+        "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0",
+        _x_th_3
+      );
+      return xa_sbx_bcasts(
+        true,
+        "6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1",
+        _x_th_4
+      );
+    }();
+    const auto a1 = xa_asm(
+      [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = xa_asm(
+          [&]() -> AlVal {
+            [[maybe_unused]] const auto _x_th_1 = xa_asm(
+              a0,
+              label((lb + int64_t{6})),
+              cmp_ri(int64_t{9}, int64_t{32}),
+              jcc("b", (lb + int64_t{7}))
+            );
+            [[maybe_unused]] const auto _x_th_2 = xa_sbx_raws("197 204 71 246", _x_th_1);
+            [[maybe_unused]] const auto _x_th_3 = xa_sbx_mem(true, nullptr, int64_t{0}, int64_t{10}, int64_t{0}, _x_th_2);
+            [[maybe_unused]] const auto _x_th_4 = xa_sbx_mem(true, nullptr, int64_t{23}, int64_t{10}, int64_t{1}, _x_th_3);
+            [[maybe_unused]] const auto _x_th_5 = xa_sbx_p2d_zmm_step(
+              int64_t{0},
+              int64_t{1},
+              int64_t{2},
+              int64_t{3},
+              int64_t{4},
+              int64_t{5},
+              _x_th_4
+            );
+            [[maybe_unused]] const auto _x_th_6 = xa_sbx_p2d_zmm_step(
+              int64_t{23},
+              int64_t{24},
+              int64_t{25},
+              int64_t{26},
+              int64_t{27},
+              int64_t{28},
+              _x_th_5
+            );
+            return xa_sbx_raws("197 248 152 246", _x_th_6);
+          }(),
+          jcc("ne", int64_t{91}),
+          label(int64_t{92})
+        );
+        [[maybe_unused]] const auto _x_th_2 = xa_sbx_mem(true, true, int64_t{0}, int64_t{11}, int64_t{0}, _x_th_1);
+        return xa_sbx_mem(true, true, int64_t{23}, int64_t{11}, int64_t{1}, _x_th_2);
+      }(),
+      add_ri(int64_t{10}, int64_t{128}),
+      add_ri(int64_t{11}, int64_t{128}),
+      sub_ri(int64_t{9}, int64_t{32}),
+      jcc("ne", (lb + int64_t{6})),
+      label((lb + int64_t{7})),
+      cmp_ri(int64_t{9}, int64_t{0}),
+      jcc("e", (lb + int64_t{8}))
+    );
+    const auto a2 = xa_asm(
+      xa_sbx_raws(
+        "197 248 152 255",
+        xa_asm(
+          xa_sbx_mem(
+            true,
+            true,
+            int64_t{0},
+            int64_t{11},
+            int64_t{0},
+            xa_asm(
+              [&]() -> AlVal {
+                [[maybe_unused]] const auto _x_th_1 = a1;
+                [[maybe_unused]] const auto _x_th_2 = xa_sbx_raws("197 204 71 246", _x_th_1);
+                [[maybe_unused]] const auto _x_th_3 = xa_sbx_mem(true, nullptr, int64_t{0}, int64_t{10}, int64_t{0}, _x_th_2);
+                [[maybe_unused]] const auto _x_th_4 = xa_sbx_p2d_zmm_step(
+                  int64_t{0},
+                  int64_t{1},
+                  int64_t{2},
+                  int64_t{3},
+                  int64_t{4},
+                  int64_t{5},
+                  _x_th_3
+                );
+                return xa_sbx_raws("197 248 152 246", _x_th_4);
+              }(),
+              jcc("ne", int64_t{91}),
+              label(int64_t{93})
+            )
+          ),
+          label((lb + int64_t{8}))
+        )
+      ),
+      jcc("ne", int64_t{98}),
+      jmp(int64_t{99})
+    );
+    return xa_asm(
+      a2,
+      label(int64_t{91}),
+      mov_ri(int64_t{1}, int64_t{32}),
+      cmp_rr(int64_t{9}, int64_t{1}),
+      cmovcc("b", int64_t{1}, int64_t{9}),
+      shl_ri(int64_t{1}, int64_t{2}),
+      mov_rr(int64_t{0}, int64_t{10}),
+      add_rr(int64_t{1}, int64_t{10}),
+      label(int64_t{94}),
+      movsxd_rm32(int64_t{7}, int64_t{0}, int64_t{0}),
+      and_ri(int64_t{7}, int64_t{511}),
+      cmp_ri(int64_t{7}, int64_t{93}),
+      jcc("b", int64_t{95}),
+      cmp_ri(int64_t{7}, int64_t{95}),
+      jcc("a", int64_t{95}),
+      cmp_ri(int64_t{7}, int64_t{93}),
+      jcc("ne", int64_t{98}),
+      movsxd_rm32(int64_t{7}, int64_t{0}, int64_t{0}),
+      sar_ri(int64_t{7}, int64_t{9}),
+      add_ri(int64_t{7}, int64_t{3200}),
+      test_ri(int64_t{7}, int64_t{3}),
+      jcc("ne", int64_t{98}),
+      mov_rr(int64_t{2}, int64_t{7}),
+      shr_ri(int64_t{2}, int64_t{2}),
+      imul_rri(int64_t{2}, int64_t{2}, int64_t{83887}),
+      shr_ri(int64_t{2}, int64_t{21}),
+      mov_rr(int64_t{6}, int64_t{2}),
+      imul_rri(int64_t{6}, int64_t{6}, int64_t{100}),
+      cmp_rr(int64_t{6}, int64_t{7}),
+      jcc("ne", int64_t{95}),
+      test_ri(int64_t{2}, int64_t{3}),
+      jcc("ne", int64_t{98}),
+      label(int64_t{95}),
+      add_ri(int64_t{0}, int64_t{4}),
+      cmp_rr(int64_t{0}, int64_t{1}),
+      jcc("b", int64_t{94}),
+      mov_ri(int64_t{7}, int64_t{1}),
+      cmp_ri(int64_t{9}, int64_t{32}),
+      jcc("ae", int64_t{92}),
+      jmp(int64_t{93})
+    );
+  } else {
+    const auto a0 = xa_sbx_bcasts(
+      nullptr,
+      "6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14",
+      xa_asm(
+        acc,
+        label((lb + int64_t{5})),
+        cmp_ri(int64_t{7}, int64_t{1}),
+        jcc("ne", (lb + int64_t{10})),
+        mov_rr(int64_t{10}, int64_t{2}),
+        mov_rr(int64_t{9}, int64_t{8})
+      )
+    );
+    const auto a1 = xa_asm(
+      xa_sbx_rs(
+        nullptr,
+        "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0",
+        xa_sbx_mem(
+          nullptr,
+          nullptr,
+          int64_t{0},
+          int64_t{10},
+          int64_t{0},
+          xa_asm(a0, label((lb + int64_t{6})))
+        )
+      ),
+      add_ri(int64_t{10}, int64_t{32}),
+      sub_ri(int64_t{9}, int64_t{8}),
+      jcc("ne", (lb + int64_t{6}))
+    );
+    const auto a2 = xa_sbx_bcasts(
+      nullptr,
+      "8 3200 10 153 11 13108 12 365 13 1888245 14 3 15 2",
+      xa_asm(
+        xa_sbx_hmax(
+          nullptr,
+          int64_t{7},
+          (lb + int64_t{8}),
+          xa_asm(
+            xa_sbx_hmax(nullptr, int64_t{6}, (lb + int64_t{7}), a1),
+            mov_ri(int64_t{11}, int64_t{203199}),
+            cmp_rr(int64_t{0}, int64_t{11}),
+            jcc("a", int64_t{98})
+          )
+        ),
+        cmp_ri(int64_t{0}, int64_t{44}),
+        jcc("a", int64_t{98}),
+        mov_rr(int64_t{10}, int64_t{2}),
+        mov_rr(int64_t{11}, int64_t{6}),
+        mov_rr(int64_t{9}, int64_t{8})
+      )
+    );
+    return xa_asm(
+      xa_sbx_mem(
+        nullptr,
+        true,
+        int64_t{0},
+        int64_t{11},
+        int64_t{0},
+        xa_sbx_rs(
+          nullptr,
+          "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 2 250 3 14;1 0 3 114 2 3 31;1 0 1 250 1 3;1 0 1 254 1 8;1 0 4 114 2 1 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 4 250 4 5;1 0 5 114 2 5 2;1 0 4 254 4 5;1 0 2 250 2 14;1 0 5 114 6 3 3;1 0 3 114 6 3 2;1 0 5 254 5 3;1 0 2 254 2 5;2 0 2 64 2 10;1 0 2 254 2 15;2 0 2 64 2 11;1 0 2 114 2 2 16;2 0 1 64 1 12;1 0 1 254 1 4;1 0 2 254 2 0;1 0 1 254 0 2;1 0 0 250 0 13",
+          xa_sbx_mem(
+            nullptr,
+            nullptr,
+            int64_t{0},
+            int64_t{10},
+            int64_t{0},
+            xa_asm(a2, label((lb + int64_t{9})))
+          )
+        )
+      ),
+      add_ri(int64_t{10}, int64_t{32}),
+      add_ri(int64_t{11}, int64_t{32}),
+      sub_ri(int64_t{9}, int64_t{8}),
+      jcc("ne", (lb + int64_t{9})),
+      jmp(int64_t{99})
+    );
+  }
+}
+
+/// Emit one unary or binary lane-wise vector loop arm for `op` in `2..6`.
+// local
+[[nodiscard]] AlVal xa_sbx_op_arm(auto zmm_p, auto l_e, auto l_l, auto l_nx, auto op, auto two_p, auto pre, auto ops, auto acc) {
+  const auto step = (al_truthy(zmm_p) ? int64_t{64} : int64_t{32});
+  const auto lanes = (al_truthy(zmm_p) ? int64_t{16} : int64_t{8});
+  const auto a0 = xa_asm(
+    xa_sbx_bcasts(
+      zmm_p,
+      pre,
+      xa_asm(
+        acc,
+        label(l_e),
+        cmp_ri(int64_t{7}, op),
+        jcc("ne", l_nx),
+        mov_rr(int64_t{10}, int64_t{2}),
+        mov_rr(int64_t{11}, int64_t{6}),
+        mov_rr(int64_t{9}, int64_t{8})
+      )
+    ),
+    label(l_l)
+  );
+  const auto a1 = xa_sbx_mem(zmm_p, nullptr, int64_t{0}, int64_t{10}, int64_t{0}, a0);
+  const auto a1_2 = al_if(al_truthy(two_p), [&]() { return xa_sbx_mem(zmm_p, nullptr, int64_t{1}, int64_t{1}, int64_t{0}, a1); }, [&]() { return a1; });
+  const auto a2 = xa_asm(
+    xa_sbx_mem(
+      zmm_p,
+      true,
+      int64_t{0},
+      int64_t{11},
+      int64_t{0},
+      xa_sbx_rs(zmm_p, ops, a1_2)
+    ),
+    add_ri(int64_t{10}, step)
+  );
+  return xa_asm(
+    al_if(al_truthy(two_p), [&]() { return xa_asm(a2, add_ri(int64_t{1}, step)); }, [&]() { return a2; }),
+    add_ri(int64_t{11}, step),
+    sub_ri(int64_t{9}, lanes),
+    jcc("ne", l_l),
+    jmp(int64_t{99})
+  );
+}
+
+/// Emit all lane-wise vector arms (`op = 0..6`) for either AVX-512 (`zmm-p = t`) or AVX2 (`zmm-p = nil`).
+// local
+[[nodiscard]] AlVal xa_sbx_vec_arms(auto zmm_p, auto lb, auto acc) {
+  const auto a0 = [&]() -> AlVal {
+    if (al_truthy(zmm_p)) {
+      const auto z0 = [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = xa_asm(
+          acc,
+          label(lb),
+          cmp_ri(int64_t{7}, int64_t{0}),
+          jcc("ne", (lb + int64_t{5})),
+          mov_rr(int64_t{10}, int64_t{2}),
+          mov_rr(int64_t{11}, int64_t{6}),
+          mov_rr(int64_t{9}, int64_t{8}),
+          mov_ri(int64_t{0}, int64_t{43690})
+        );
+        [[maybe_unused]] const auto _x_th_2 = xa_sbx_raws("197 248 146 232 197 196 71 255", _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_sbx_load_tbl(
+          int64_t{25},
+          "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0",
+          _x_th_2
+        );
+        return xa_sbx_bcasts(
+          true,
+          "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275",
+          _x_th_3
+        );
+      }();
+      const auto z1 = xa_asm(
+        [&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = xa_asm(
+            z0,
+            label((lb + int64_t{1})),
+            cmp_ri(int64_t{9}, int64_t{32}),
+            jcc("b", (lb + int64_t{3}))
+          );
+          [[maybe_unused]] const auto _x_th_2 = xa_sbx_mem(true, nullptr, int64_t{0}, int64_t{10}, int64_t{0}, _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = xa_sbx_mem(true, nullptr, int64_t{16}, int64_t{10}, int64_t{1}, _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = xa_sbx_d2p_fast(
+            true,
+            int64_t{0},
+            int64_t{1},
+            int64_t{2},
+            int64_t{3},
+            int64_t{4},
+            _x_th_3
+          );
+          [[maybe_unused]] const auto _x_th_5 = xa_sbx_d2p_fast(
+            true,
+            int64_t{16},
+            int64_t{17},
+            int64_t{18},
+            int64_t{19},
+            int64_t{20},
+            _x_th_4
+          );
+          [[maybe_unused]] const auto _x_th_6 = xa_sbx_mem(true, true, int64_t{0}, int64_t{11}, int64_t{0}, _x_th_5);
+          return xa_sbx_mem(true, true, int64_t{16}, int64_t{11}, int64_t{1}, _x_th_6);
+        }(),
+        add_ri(int64_t{10}, int64_t{128}),
+        add_ri(int64_t{11}, int64_t{128}),
+        sub_ri(int64_t{9}, int64_t{32}),
+        jcc("ne", (lb + int64_t{1})),
+        label((lb + int64_t{3})),
+        cmp_ri(int64_t{9}, int64_t{0}),
+        jcc("e", (lb + int64_t{4}))
+      );
+      return xa_asm(
+        xa_sbx_raws(
+          "197 248 152 255",
+          xa_asm(
+            [&]() -> AlVal {
+              [[maybe_unused]] const auto _x_th_1 = z1;
+              [[maybe_unused]] const auto _x_th_2 = xa_sbx_mem(true, nullptr, int64_t{0}, int64_t{10}, int64_t{0}, _x_th_1);
+              [[maybe_unused]] const auto _x_th_3 = xa_sbx_d2p_fast(
+                true,
+                int64_t{0},
+                int64_t{1},
+                int64_t{2},
+                int64_t{3},
+                int64_t{4},
+                _x_th_2
+              );
+              return xa_sbx_mem(true, true, int64_t{0}, int64_t{11}, int64_t{0}, _x_th_3);
+            }(),
+            label((lb + int64_t{4}))
+          )
+        ),
+        jcc("ne", int64_t{98}),
+        jmp(int64_t{99})
+      );
+    } else {
+      const auto y1 = xa_asm(
+        xa_sbx_rs(
+          nullptr,
+          "1 0 0 254 0 1;2 0 2 63 2 0",
+          xa_sbx_mem(
+            nullptr,
+            nullptr,
+            int64_t{0},
+            int64_t{10},
+            int64_t{0},
+            xa_asm(
+              xa_sbx_bcasts(
+                nullptr,
+                "1 1887938 2 0",
+                xa_asm(
+                  acc,
+                  label(lb),
+                  cmp_ri(int64_t{7}, int64_t{0}),
+                  jcc("ne", (lb + int64_t{5})),
+                  mov_rr(int64_t{10}, int64_t{2}),
+                  mov_rr(int64_t{9}, int64_t{8})
+                )
+              ),
+              label((lb + int64_t{1}))
+            )
+          )
+        ),
+        add_ri(int64_t{10}, int64_t{32}),
+        sub_ri(int64_t{9}, int64_t{8}),
+        jcc("ne", (lb + int64_t{1}))
+      );
+      const auto y2 = xa_sbx_bcasts(
+        nullptr,
+        "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345",
+        xa_asm(
+          xa_sbx_hmax(nullptr, int64_t{2}, (lb + int64_t{2}), y1),
+          mov_ri(int64_t{11}, int64_t{74217275}),
+          cmp_rr(int64_t{0}, int64_t{11}),
+          jcc("a", int64_t{98}),
+          mov_rr(int64_t{10}, int64_t{2}),
+          mov_rr(int64_t{11}, int64_t{6}),
+          mov_rr(int64_t{9}, int64_t{8})
+        )
+      );
+      return xa_asm(
+        [&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = xa_asm(y2, label((lb + int64_t{4})));
+          [[maybe_unused]] const auto _x_th_2 = xa_sbx_mem(nullptr, nullptr, int64_t{0}, int64_t{10}, int64_t{0}, _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = xa_sbx_d2p_fast(
+            nullptr,
+            int64_t{0},
+            int64_t{1},
+            int64_t{2},
+            int64_t{3},
+            int64_t{4},
+            _x_th_2
+          );
+          return xa_sbx_mem(nullptr, true, int64_t{0}, int64_t{11}, int64_t{0}, _x_th_3);
+        }(),
+        add_ri(int64_t{10}, int64_t{32}),
+        add_ri(int64_t{11}, int64_t{32}),
+        sub_ri(int64_t{9}, int64_t{8}),
+        jcc("ne", (lb + int64_t{4})),
+        jmp(int64_t{99})
+      );
+    }
+  }();
+  [[maybe_unused]] const auto _x_th_1 = xa_sbx_p2d_arm(zmm_p, lb, a0);
+  [[maybe_unused]] const auto _x_th_2 = xa_sbx_op_arm(
+    zmm_p,
+    (lb + int64_t{10}),
+    (lb + int64_t{11}),
+    (lb + int64_t{12}),
+    int64_t{2},
+    true,
+    "4 -2147483648 5 -1",
+    "1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4",
+    _x_th_1
+  );
+  [[maybe_unused]] const auto _x_th_3 = xa_sbx_op_arm(
+    zmm_p,
+    (lb + int64_t{12}),
+    (lb + int64_t{13}),
+    (lb + int64_t{14}),
+    int64_t{3},
+    true,
+    "",
+    "2 0 0 57 0 1",
+    _x_th_2
+  );
+  [[maybe_unused]] const auto _x_th_4 = xa_sbx_op_arm(
+    zmm_p,
+    (lb + int64_t{14}),
+    (lb + int64_t{15}),
+    (lb + int64_t{16}),
+    int64_t{4},
+    nullptr,
+    "",
+    "1 0 0 114 4 0 9",
+    _x_th_3
+  );
+  [[maybe_unused]] const auto _x_th_5 = xa_sbx_op_arm(
+    zmm_p,
+    (lb + int64_t{16}),
+    (lb + int64_t{17}),
+    (lb + int64_t{18}),
+    int64_t{5},
+    nullptr,
+    "",
+    "1 0 0 114 6 0 23;1 0 0 114 2 0 28",
+    _x_th_4
+  );
+  return xa_sbx_op_arm(
+    zmm_p,
+    (lb + int64_t{18}),
+    (lb + int64_t{19}),
+    int64_t{99},
+    int64_t{6},
+    nullptr,
+    "",
+    "1 0 0 114 6 0 27;1 0 0 114 2 0 27",
+    _x_th_5
+  );
+}
+
+/// Emit AVX-512DQ 8-wide 64-bit `fmix64` + `vpmovqd` split into `ymm0` (lo32) and `ymm1` (hi32 | 1).
+// local
+[[nodiscard]] AlVal xa_sbx_fmix8_zmm(auto acc) {
+  return xa_sbx_rr(
+    nullptr,
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{235},
+    int64_t{1},
+    int64_t{14},
+    int64_t{-1},
+    xa_sbx_rs(
+      true,
+      "1 1 0 239 0 18;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 16;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 17;1 1 4 115 2 0 33;1 1 0 239 0 4;1 1 1 115 2 0 32;r 98 242 126 72 53 192 98 242 126 72 53 201",
+      xa_asm(
+        xa_sbx_mem(true, nullptr, int64_t{0}, int64_t{2}, int64_t{0}, acc),
+        add_ri(int64_t{2}, int64_t{64})
+      )
+    )
+  );
+}
+
+/// Emit 3-row lockstep AVX2 Murmur3 finalizer + Lemire fast-range column indices (`ymm0, ymm2, ymm3`).
+// local
+[[nodiscard]] AlVal xa_sbx_cms_col8x3(auto acc) {
+  [[maybe_unused]] const auto _x_th_1 = xa_sbx_rs(
+    nullptr,
+    "1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 10;2 0 2 64 2 10;2 0 3 64 3 10;1 0 4 114 2 0 13;1 0 5 114 2 2 13;1 0 6 114 2 3 13;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 11;2 0 2 64 2 11;2 0 3 64 3 11;1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6",
+    acc
+  );
+  [[maybe_unused]] const auto _x_th_2 = xa_sbx_mulhi(
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{12},
+    int64_t{32},
+    int64_t{4},
+    int64_t{5},
+    _x_th_1
+  );
+  [[maybe_unused]] const auto _x_th_3 = xa_sbx_mulhi(
+    nullptr,
+    int64_t{2},
+    int64_t{2},
+    int64_t{12},
+    int64_t{32},
+    int64_t{4},
+    int64_t{5},
+    _x_th_2
+  );
+  return xa_sbx_mulhi(
+    nullptr,
+    int64_t{3},
+    int64_t{3},
+    int64_t{12},
+    int64_t{32},
+    int64_t{4},
+    int64_t{5},
+    _x_th_3
+  );
+}
+
+/// Emit x86-64 SysV `rt_simd_batch_hw(rdi=opm, rsi=p0, rdx=p1, rcx=p2, r8=p3, r9=p4) -> rax`.
+// local
+[[nodiscard]] AlVal xa_x64_simd_batch_ir() {
+  const auto a2 = xa_sbx_vec_arms(
+    true,
+    int64_t{45},
+    xa_sbx_vec_arms(
+      nullptr,
+      int64_t{20},
+      xa_asm(
+        nullptr,
+        label("rt_simd_batch_hw"),
+        mov_rr(int64_t{10}, int64_t{7}),
+        shr_ri(int64_t{10}, int64_t{8}),
+        and_ri(int64_t{7}, int64_t{255}),
+        cmp_ri(int64_t{7}, int64_t{7}),
+        jcc("ae", int64_t{70}),
+        sub_ri(int64_t{4}, int64_t{72}),
+        cmp_ri(int64_t{10}, int64_t{3}),
+        jcc("ae", int64_t{45})
+      )
+    )
+  );
+  const auto c0 = xa_md_vex(
+    xa_md_vex(
+      xa_sbx_bcasts(
+        nullptr,
+        "10 -2048144789 11 -1028477387 13 -2147483648 14 1",
+        xa_asm(
+          a2,
+          label(int64_t{70}),
+          push(int64_t{3}),
+          push(int64_t{12}),
+          push(int64_t{13}),
+          push(int64_t{14}),
+          sub_ri(int64_t{4}, int64_t{136}),
+          mov_mr(int64_t{4}, int64_t{112}, int64_t{8}),
+          mov_mr(int64_t{4}, int64_t{120}, int64_t{10}),
+          mov_mr(int64_t{4}, int64_t{128}, int64_t{7}),
+          mov_rr(int64_t{10}, int64_t{1}),
+          shl_ri(int64_t{10}, int64_t{2}),
+          add_rr(int64_t{10}, int64_t{6}),
+          mov_mr(int64_t{4}, int64_t{96}, int64_t{10}),
+          mov_rr(int64_t{10}, int64_t{1}),
+          shl_ri(int64_t{10}, int64_t{3}),
+          add_rr(int64_t{10}, int64_t{6}),
+          mov_mr(int64_t{4}, int64_t{104}, int64_t{10}),
+          mov_ri(int64_t{12}, int64_t{4283543511LL}),
+          shl_ri(int64_t{12}, int64_t{32}),
+          mov_ri(int64_t{0}, int64_t{3981806797LL}),
+          or_rr(int64_t{12}, int64_t{0}),
+          mov_ri(int64_t{13}, int64_t{3301882366LL}),
+          shl_ri(int64_t{13}, int64_t{32}),
+          mov_ri(int64_t{0}, int64_t{444984403}),
+          or_rr(int64_t{13}, int64_t{0})
+        )
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{110},
+      int64_t{12},
+      int64_t{1},
+      int64_t{-1}
+    ),
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{88},
+    int64_t{12},
+    int64_t{12},
+    int64_t{-1}
+  );
+  const auto c1 = xa_sbx_rs(
+    true,
+    "2 1 0 124 16 12;2 1 0 124 17 13;2 1 0 124 18 14",
+    xa_asm(
+      xa_sbx_rr(
+        nullptr,
+        int64_t{1},
+        int64_t{0},
+        int64_t{15},
+        int64_t{239},
+        int64_t{15},
+        int64_t{15},
+        int64_t{-1},
+        xa_asm(
+          c0,
+          cmp_ri(int64_t{7}, int64_t{7}),
+          jcc("ne", int64_t{71}),
+          mov_rm(int64_t{14}, int64_t{9}, int64_t{0}),
+          mov_rm(int64_t{3}, int64_t{9}, int64_t{8}),
+          mov_ri(int64_t{7}, int64_t{2147483647}),
+          jmp(int64_t{72}),
+          label(int64_t{71}),
+          mov_rr(int64_t{14}, int64_t{9})
+        )
+      ),
+      label(int64_t{72}),
+      mov_rm(int64_t{0}, int64_t{4}, int64_t{120}),
+      cmp_ri(int64_t{0}, int64_t{4}),
+      jcc("ne", int64_t{73})
+    )
+  );
+  const auto c2 = xa_asm(
+    xa_sbx_fmix8_zmm(
+      xa_asm(
+        c1,
+        label(int64_t{73}),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{120}),
+        cmp_ri(int64_t{0}, int64_t{4}),
+        jcc("e", int64_t{75}),
+        mov_ri(int64_t{1}, int64_t{0}),
+        label(int64_t{74}),
+        mov_rm(int64_t{0}, int64_t{2}, int64_t{0}),
+        mov_rm(int64_t{9}, int64_t{2}, int64_t{8}),
+        add_ri(int64_t{2}, int64_t{16}),
+        xor_rr(int64_t{0}, int64_t{14}),
+        xor_rr(int64_t{9}, int64_t{14}),
+        mov_rr(int64_t{10}, int64_t{0}),
+        mov_rr(int64_t{11}, int64_t{9}),
+        shr_ri(int64_t{10}, int64_t{33}),
+        shr_ri(int64_t{11}, int64_t{33}),
+        xor_rr(int64_t{0}, int64_t{10}),
+        xor_rr(int64_t{9}, int64_t{11}),
+        imul_rr(int64_t{0}, int64_t{12}),
+        imul_rr(int64_t{9}, int64_t{12}),
+        mov_rr(int64_t{10}, int64_t{0}),
+        mov_rr(int64_t{11}, int64_t{9}),
+        shr_ri(int64_t{10}, int64_t{33}),
+        shr_ri(int64_t{11}, int64_t{33}),
+        xor_rr(int64_t{0}, int64_t{10}),
+        xor_rr(int64_t{9}, int64_t{11}),
+        imul_rr(int64_t{0}, int64_t{13}),
+        imul_rr(int64_t{9}, int64_t{13}),
+        mov_rr(int64_t{10}, int64_t{0}),
+        mov_rr(int64_t{11}, int64_t{9}),
+        shr_ri(int64_t{10}, int64_t{33}),
+        shr_ri(int64_t{11}, int64_t{33}),
+        xor_rr(int64_t{0}, int64_t{10}),
+        xor_rr(int64_t{9}, int64_t{11}),
+        add_rr(int64_t{1}, int64_t{4}),
+        mov_mr32(int64_t{1}, int64_t{0}, int64_t{0}),
+        mov_mr32(int64_t{1}, int64_t{4}, int64_t{9}),
+        shr_ri(int64_t{0}, int64_t{32}),
+        shr_ri(int64_t{9}, int64_t{32}),
+        or_ri(int64_t{0}, int64_t{1}),
+        or_ri(int64_t{9}, int64_t{1}),
+        mov_mr32(int64_t{1}, int64_t{32}, int64_t{0}),
+        mov_mr32(int64_t{1}, int64_t{36}, int64_t{9}),
+        sub_rr(int64_t{1}, int64_t{4}),
+        add_ri(int64_t{1}, int64_t{8}),
+        cmp_ri(int64_t{1}, int64_t{32}),
+        jcc("b", int64_t{74}),
+        vmovdqu_ym(int64_t{0}, int64_t{4}, int64_t{0}),
+        vmovdqu_ym(int64_t{1}, int64_t{4}, int64_t{32}),
+        jmp(int64_t{76}),
+        label(int64_t{75})
+      )
+    ),
+    label(int64_t{76})
+  );
+  const auto c3 = xa_asm(
+    xa_sbx_cms_col8x3(xa_sbx_rs(nullptr, "1 0 0 254 2 1;1 0 2 254 3 1", c2)),
+    mov_rm(int64_t{10}, int64_t{4}, int64_t{96}),
+    mov_rm(int64_t{11}, int64_t{4}, int64_t{104}),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{128}),
+    cmp_ri(int64_t{0}, int64_t{7}),
+    jcc("ne", int64_t{78}),
+    vmovdqu_my(int64_t{4}, int64_t{0}, int64_t{0}),
+    vmovdqu_my(int64_t{4}, int64_t{32}, int64_t{2}),
+    vmovdqu_my(int64_t{4}, int64_t{64}, int64_t{3}),
+    mov_ri(int64_t{1}, int64_t{0}),
+    label(int64_t{77}),
+    add_rr(int64_t{1}, int64_t{4}),
+    mov_rm32(int64_t{0}, int64_t{1}, int64_t{0}),
+    shl_ri(int64_t{0}, int64_t{2}),
+    add_rr(int64_t{0}, int64_t{6}),
+    movsxd_rm32(int64_t{9}, int64_t{0}, int64_t{0}),
+    add_rr(int64_t{9}, int64_t{3}),
+    cmp_rr(int64_t{9}, int64_t{7}),
+    cmovcc("g", int64_t{9}, int64_t{7}),
+    mov_mr32(int64_t{0}, int64_t{0}, int64_t{9}),
+    mov_rm32(int64_t{0}, int64_t{1}, int64_t{32}),
+    shl_ri(int64_t{0}, int64_t{2}),
+    add_rr(int64_t{0}, int64_t{10}),
+    movsxd_rm32(int64_t{9}, int64_t{0}, int64_t{0}),
+    add_rr(int64_t{9}, int64_t{3}),
+    cmp_rr(int64_t{9}, int64_t{7}),
+    cmovcc("g", int64_t{9}, int64_t{7}),
+    mov_mr32(int64_t{0}, int64_t{0}, int64_t{9}),
+    mov_rm32(int64_t{0}, int64_t{1}, int64_t{64}),
+    shl_ri(int64_t{0}, int64_t{2}),
+    add_rr(int64_t{0}, int64_t{11}),
+    movsxd_rm32(int64_t{9}, int64_t{0}, int64_t{0}),
+    add_rr(int64_t{9}, int64_t{3}),
+    cmp_rr(int64_t{9}, int64_t{7}),
+    cmovcc("g", int64_t{9}, int64_t{7}),
+    mov_mr32(int64_t{0}, int64_t{0}, int64_t{9}),
+    sub_rr(int64_t{1}, int64_t{4}),
+    add_ri(int64_t{1}, int64_t{4}),
+    cmp_ri(int64_t{1}, int64_t{32}),
+    jcc("b", int64_t{77}),
+    jmp(int64_t{79}),
+    label(int64_t{78})
+  );
+  return al_reverse(xa_asm(
+    xa_sbx_rs(
+      nullptr,
+      "1 0 7 118 7 7;r 196 226 69 144 36 134;1 0 7 118 7 7;r 196 194 69 144 44 146;1 0 7 118 7 7;r 196 194 69 144 52 155;2 0 4 57 4 5;2 0 4 57 4 6;1 0 4 239 4 13;2 0 0 53 5 4;3 0 0 57 4 6 1;2 0 0 53 6 6;1 0 15 212 15 5;1 0 15 212 15 6",
+      c3
+    ),
+    label(int64_t{79}),
+    sub_ri(int64_t{8}, int64_t{8}),
+    jcc("ne", int64_t{73}),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{128}),
+    cmp_ri(int64_t{0}, int64_t{7}),
+    jcc("ne", int64_t{88}),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{112}),
+    jmp(int64_t{89}),
+    label(int64_t{88}),
+    vmovdqu_my(int64_t{4}, int64_t{0}, int64_t{15}),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{0}),
+    mov_rm(int64_t{9}, int64_t{4}, int64_t{8}),
+    add_rr(int64_t{0}, int64_t{9}),
+    mov_rm(int64_t{9}, int64_t{4}, int64_t{16}),
+    add_rr(int64_t{0}, int64_t{9}),
+    mov_rm(int64_t{9}, int64_t{4}, int64_t{24}),
+    add_rr(int64_t{0}, int64_t{9}),
+    label(int64_t{89}),
+    vzeroupper(),
+    add_ri(int64_t{4}, int64_t{136}),
+    pop(int64_t{14}),
+    pop(int64_t{13}),
+    pop(int64_t{12}),
+    pop(int64_t{3}),
+    ret(),
+    label(int64_t{98}),
+    vzeroupper(),
+    mov_ri(int64_t{0}, int64_t{-1}),
+    add_ri(int64_t{4}, int64_t{72}),
+    ret(),
+    label(int64_t{99}),
+    vzeroupper(),
+    mov_rr(int64_t{0}, int64_t{8}),
+    add_ri(int64_t{4}, int64_t{72}),
+    ret()
+  ));
+}
+
 /// Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 [[nodiscard]] AlVal xa_x64_media_leaf_ir(auto fname) {
   const auto r4 = xa_x64_r4_media_leaf_ir(fname);
@@ -5157,6 +6512,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     return xa_x64_crc32_ieee_ir();
   } else if (al_equal(fname, "rt_adler32_hw")) {
     return xa_rt_adler32_x64_ir();
+  } else if (al_equal(fname, "rt_simd_batch_hw")) {
+    return xa_x64_simd_batch_ir();
   } else {
     throw std::runtime_error(al_str(al_cat("xa-x64-media-leaf-ir: unknown x64-hw-leaf ", fname)));
   }

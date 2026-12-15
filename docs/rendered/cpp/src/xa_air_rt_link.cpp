@@ -1516,7 +1516,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sexp("vecx_sub", int64_t{3}),
       sexp("vecx_take", int64_t{2}),
       sexp("vecx_drop", int64_t{2}),
-      sexp("vecx_tail", int64_t{1})
+      sexp("vecx_tail", int64_t{1}),
+      sexp("i32_vec_simd_batch", int64_t{5}),
+      sexp("i32_vec_cms3_add", int64_t{5}),
+      sexp("i32_vec_cms3_sum", int64_t{4})
     ),
     _x_th_3
   );

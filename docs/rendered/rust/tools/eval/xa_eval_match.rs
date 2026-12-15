@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 22 effectful]
 // effects: sys-exec=1, io=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3189,6 +3189,38 @@ pub fn xae_b_i32_vec_dot(args: Val, genv: Val) -> Val {
     } else {
         xae_i32_dot_loop(a, b, 0, a.len(), 0)
     }
+}
+
+/// Builtin handler for i32-vec-simd-batch delegating to the host SIMD/portable batch primitive.
+pub fn xae_b_i32_vec_simd_batch(args: Val, genv: Val) -> Val {
+    xae_arity_exact(args, 5, "i32-vec-simd-batch");
+    let op = xae_expect_cidx(nth(0, args), "i32-vec-simd-batch");
+    let n = xae_expect_cidx(nth(4, args), "i32-vec-simd-batch");
+    let dst = xae_expect_i32vec(nth(1, args), "i32-vec-simd-batch");
+    let a = xae_expect_i32vec(nth(2, args), "i32-vec-simd-batch");
+    let b = xae_expect_i32vec(nth(3, args), "i32-vec-simd-batch");
+    i32_vec_simd_batch(op, dst, a, b, n)
+}
+
+/// Builtin handler for i32-vec-cms3-add delegating to the host 3-row saturating CMS batch-add primitive.
+pub fn xae_b_i32_vec_cms3_add(args: Val, genv: Val) -> Val {
+    xae_arity_exact(args, 5, "i32-vec-cms3-add");
+    let c = xae_expect_i32vec(nth(0, args), "i32-vec-cms3-add");
+    let k = xae_expect_i64vec(nth(1, args), "i32-vec-cms3-add");
+    let w = xae_expect_cidx(nth(2, args), "i32-vec-cms3-add");
+    let s = xae_expect_cidx(nth(3, args), "i32-vec-cms3-add");
+    let wt = xae_expect_cidx(nth(4, args), "i32-vec-cms3-add");
+    i32_vec_cms3_add(c, k, w, s, wt)
+}
+
+/// Builtin handler for i32-vec-cms3-sum delegating to the host 3-row saturating CMS batch-query-sum primitive.
+pub fn xae_b_i32_vec_cms3_sum(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "i32-vec-cms3-sum");
+    let c = xae_expect_i32vec(nth(0, args), "i32-vec-cms3-sum");
+    let k = xae_expect_i64vec(nth(1, args), "i32-vec-cms3-sum");
+    let w = xae_expect_cidx(nth(2, args), "i32-vec-cms3-sum");
+    let s = xae_expect_cidx(nth(3, args), "i32-vec-cms3-sum");
+    i32_vec_cms3_sum(c, k, w, s)
 }
 
 /// Builtin handler for u8-vec-make enforcing size 0..268435456 and byte fill value in 0..255.

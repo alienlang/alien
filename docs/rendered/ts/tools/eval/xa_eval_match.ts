@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 221 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 224 fns, 0 structs | 22 effectful]
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3407,6 +3407,38 @@ export function xaeBI32VecDot(args: unknown, genv: unknown): unknown {
 }
 
 xaeDefB(xaeBI32VecSum, "i32-vec-sum", i32VecSum, i32vec);
+
+/** Builtin handler for i32-vec-simd-batch delegating to the host SIMD/portable batch primitive. */
+export function xaeBI32VecSimdBatch(args: unknown, genv: unknown): unknown {
+  xaeArityExact(args, 5n, "i32-vec-simd-batch");
+  const op = xaeExpectCidx(nth(0n, args), "i32-vec-simd-batch");
+  const n = xaeExpectCidx(nth(4n, args), "i32-vec-simd-batch");
+  const dst = xaeExpectI32vec(nth(1n, args), "i32-vec-simd-batch");
+  const a = xaeExpectI32vec(nth(2n, args), "i32-vec-simd-batch");
+  const b = xaeExpectI32vec(nth(3n, args), "i32-vec-simd-batch");
+  return i32VecSimdBatch(op, dst, a, b, n);
+}
+
+/** Builtin handler for i32-vec-cms3-add delegating to the host 3-row saturating CMS batch-add primitive. */
+export function xaeBI32VecCms3Add(args: unknown, genv: unknown): unknown {
+  xaeArityExact(args, 5n, "i32-vec-cms3-add");
+  const c = xaeExpectI32vec(nth(0n, args), "i32-vec-cms3-add");
+  const k = xaeExpectI64vec(nth(1n, args), "i32-vec-cms3-add");
+  const w = xaeExpectCidx(nth(2n, args), "i32-vec-cms3-add");
+  const s = xaeExpectCidx(nth(3n, args), "i32-vec-cms3-add");
+  const wt = xaeExpectCidx(nth(4n, args), "i32-vec-cms3-add");
+  return i32VecCms3Add(c, k, w, s, wt);
+}
+
+/** Builtin handler for i32-vec-cms3-sum delegating to the host 3-row saturating CMS batch-query-sum primitive. */
+export function xaeBI32VecCms3Sum(args: unknown, genv: unknown): unknown {
+  xaeArity4(args, "i32-vec-cms3-sum");
+  const c = xaeExpectI32vec(nth(0n, args), "i32-vec-cms3-sum");
+  const k = xaeExpectI64vec(nth(1n, args), "i32-vec-cms3-sum");
+  const w = xaeExpectCidx(nth(2n, args), "i32-vec-cms3-sum");
+  const s = xaeExpectCidx(nth(3n, args), "i32-vec-cms3-sum");
+  return i32VecCms3Sum(c, k, w, s);
+}
 
 xaeDefB(xaeBU8Vecp, "u8-vecp", u8Vecp, any);
 

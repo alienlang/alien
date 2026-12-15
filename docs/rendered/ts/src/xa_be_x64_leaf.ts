@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 231 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3383,8 +3383,8 @@ function xaMdVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unk
 
 /**
  * Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
- * bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
- * `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
+ * bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ), bit 5 = AVX-512F (+ OSXSAVE ZMM), bit 6 = AVX-512DQ (+ bit 5).
+ * `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2/VPCLMULQDQ/AVX-512F/DQ; `=3` clears VPCLMULQDQ/AVX-512F/DQ.
  */
 // local
 function xaRtMediaProbeX64Ir(): unknown {
@@ -3440,10 +3440,10 @@ function xaRtMediaProbeX64Ir(): unknown {
       jcc("e", 10n),
       cmpRi(0n, 51n),
       jcc("ne", 1n),
-      movRi(6n, -17n),
+      movRi(6n, -113n),
       jmp(4n),
       label(10n),
-      movRi(6n, -21n),
+      movRi(6n, -117n),
       jmp(4n),
       label(9n),
       addRi(4n, 24n),
@@ -3479,6 +3479,7 @@ function xaRtMediaProbeX64Ir(): unknown {
       jcc("ne", 8n),
       xorRr(1n, 1n),
       xgetbv(),
+      movRr(10n, 0n),
       andRi(0n, 6n),
       cmpRi(0n, 6n),
       jcc("ne", 8n),
@@ -3488,6 +3489,16 @@ function xaRtMediaProbeX64Ir(): unknown {
       testRi(3n, 32n),
       jcc("e", 8n),
       orRi(8n, 4n),
+      andRi(10n, 230n),
+      cmpRi(10n, 230n),
+      jcc("ne", 11n),
+      testRi(3n, 65536n),
+      jcc("e", 11n),
+      orRi(8n, 32n),
+      testRi(3n, 131072n),
+      jcc("e", 11n),
+      orRi(8n, 64n),
+      label(11n),
       testRi(1n, 1024n),
       jcc("e", 8n),
       testRi(8n, 2n),
@@ -3641,6 +3652,795 @@ function xaRtAdler32X64Ir(): unknown {
   return reverse(xaAsm(a1, label(9n), shlRi(9n, 16n), orRr(9n, 8n), movRr(0n, 9n), addRi(4n, 40n), ret()));
 }
 
+/**
+ * --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
+ * Parse unsigned decimal integer in `s[i..e)`.
+ */
+// local
+function xaSbxDu(s: unknown, i: unknown, e: unknown, acc: unknown): unknown {
+  if ((i >= e)) {
+    return acc;
+  } else {
+    return xaSbxDu(s, al_wrap((i + 1n)), e, al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))));
+  }
+}
+
+/** Parse optional-sign decimal integer in `s[i..e)`. */
+// local
+function xaSbxDi(s: unknown, i: unknown, e: unknown): unknown {
+  if (((i < e) && (al_at(s, i) === 45n))) {
+    return al_wrap((0n - xaSbxDu(s, al_wrap((i + 1n)), e, 0n)));
+  } else {
+    return xaSbxDu(s, i, e, 0n);
+  }
+}
+
+/** Split space-separated signed decimal integers in `s[i..e)` into a list. */
+// local
+function xaSbxInts(s: unknown, i: unknown, e: unknown, acc: unknown): unknown {
+  if ((i >= e)) {
+    return reverse(acc);
+  } else {
+    const sp = stringFind(s, " ", i);
+    const nx = (((sp < 0n) || (sp > e)) ? e : sp);
+    return xaSbxInts(s, al_wrap((nx + 1n)), e, cons(xaSbxDi(s, i, nx), acc));
+  }
+}
+
+/** Emit raw machine-code byte list `bs` onto `acc`. */
+// local
+function xaSbxRaw(bs: unknown, acc: unknown): unknown {
+  return xaAsm(acc, ascii(xaMdBytesLoop(bs, null)));
+}
+
+/** Emit space-separated raw machine-code bytes string `s` onto `acc`. */
+// local
+function xaSbxRaws(s: unknown, acc: unknown): unknown {
+  return xaSbxRaw(xaSbxInts(s, 0n, al_len(s), null), acc);
+}
+
+/** Emit one 512-bit EVEX (`zmm-p`) with opmask `k` or 256-bit VEX register-register instruction. */
+// local
+function xaSbxRrk(zmmP: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown, k: unknown, acc: unknown): unknown {
+  if (al_truthy(zmmP)) {
+    const p0 = ((((reg & 8n) === 0n) ? 128n : 0n) + (((rm & 16n) === 0n) ? 64n : 0n) + (((rm & 8n) === 0n) ? 32n : 0n) + (((reg & 16n) === 0n) ? 16n : 0n) + mm);
+    const p1 = ((w * 128n) + ((15n - (v & 15n)) * 8n) + 5n);
+    const p2 = (64n + (((v & 16n) === 0n) ? 8n : 0n) + k);
+    const m = xaMdModrm(reg, rm);
+    return xaSbxRaw(((imm < 0n) ? [98n, p0, p1, p2, opc, m] : [98n, p0, p1, p2, opc, m, imm]), acc);
+  } else {
+    return xaMdVex(acc, mm, w, 1n, v, opc, reg, rm, imm);
+  }
+}
+
+/** Emit one unmasked EVEX/VEX register-register instruction. */
+// local
+function xaSbxRr(zmmP: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown, acc: unknown): unknown {
+  return xaSbxRrk(zmmP, mm, w, v, opc, reg, rm, imm, 0n, acc);
+}
+
+/** Emit a list of EVEX/VEX or raw-byte instruction descriptors onto `acc`. */
+// local
+function xaSbxRrs(zmmP: unknown, ops: unknown, acc: unknown): unknown {
+  if ((ops === null)) {
+    return acc;
+  } else {
+    const o = head(ops);
+    return xaSbxRrs(zmmP, tail(ops), (
+      numberp(head(o))
+        ? xaSbxRrk(zmmP, head(o), head(tail(o)), nth(2n, o), nth(3n, o), nth(4n, o), nth(5n, o), nth(6n, o), ((al_len(o) > 7n) ? nth(7n, o) : 0n), acc)
+        : xaSbxRaw(tail(o), acc)
+    ));
+  }
+}
+
+/** Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1). */
+// local
+function xaSbxRrStr(zmmP: unknown, s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const sc = stringFind(s, ";", i);
+    const e = ((sc < 0n) ? n : sc);
+    const acc2 = (
+      (al_at(s, i) === 114n)
+        ? xaSbxRaw(xaSbxInts(s, al_wrap((i + 2n)), e, null), acc)
+        : (() => {
+          const o = xaSbxInts(s, i, e, null);
+          const ol = al_len(o);
+          return xaSbxRrk(zmmP, head(o), head(tail(o)), nth(2n, o), nth(3n, o), nth(4n, o), nth(5n, o), ((ol > 6n) ? nth(6n, o) : -1n), ((ol > 7n) ? nth(7n, o) : 0n), acc);
+        })()
+    );
+    return xaSbxRrStr(zmmP, s, al_wrap((e + 1n)), n, acc2);
+  }
+}
+
+/** Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`. */
+// local
+function xaSbxRs(zmmP: unknown, s: unknown, acc: unknown): unknown {
+  return xaSbxRrStr(zmmP, s, 0n, al_len(s), acc);
+}
+
+/** Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`. */
+// local
+function xaSbxMem(zmmP: unknown, storeP: unknown, reg: unknown, base: unknown, disp64: unknown, acc: unknown): unknown {
+  const opc = (al_truthy(storeP) ? 127n : 111n);
+  const m = (((disp64 > 0n) ? 64n : 0n) + (al_mod(reg, 8n) * 8n) + al_mod(base, 8n));
+  const t0 = ((al_mod(base, 8n) === 4n) ? [opc, m, 36n] : [opc, m]);
+  const tail_2 = ((disp64 > 0n) ? append(t0, [disp64]) : t0);
+  if (al_truthy(zmmP)) {
+    return xaSbxRaw(append(
+      [
+        98n,
+        ((((reg & 8n) === 0n) ? 128n : 0n) + 64n + (((base & 8n) === 0n) ? 32n : 0n) + (((reg & 16n) === 0n) ? 16n : 0n) + 1n),
+        126n,
+        72n
+      ],
+      tail_2
+    ), acc);
+  } else {
+    return xaSbxRaw(append([196n, (((reg >= 8n) ? 0n : 128n) + 64n + ((base >= 8n) ? 0n : 32n) + 1n), 126n], tail_2), acc);
+  }
+}
+
+/** Broadcast 32-bit immediate `val` into ZMM/YMM register `dst`. */
+// local
+function xaSbxBcast(zmmP: unknown, dst: unknown, val: unknown, acc: unknown): unknown {
+  const a0 = xaAsm(acc, movRi(0n, val));
+  if (al_truthy(zmmP)) {
+    return xaSbxRr(true, 2n, 0n, 0n, 124n, dst, 0n, -1n, a0);
+  } else {
+    return xaMdVex(xaMdVex(a0, 1n, 0n, 0n, 0n, 110n, dst, 0n, -1n), 2n, 0n, 1n, 0n, 88n, dst, dst, -1n);
+  }
+}
+
+/** Broadcast `(reg val ...)` pairs from list `xs`. */
+// local
+function xaSbxBcLp(zmmP: unknown, xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaSbxBcLp(zmmP, tail(tail(xs)), xaSbxBcast(zmmP, head(xs), head(tail(xs)), acc));
+  }
+}
+
+/** Broadcast space-separated `reg val` pairs from string `s`. */
+// local
+function xaSbxBcasts(zmmP: unknown, s: unknown, acc: unknown): unknown {
+  if (al_equal(s, "")) {
+    return acc;
+  } else {
+    return xaSbxBcLp(zmmP, xaSbxInts(s, 0n, al_len(s), null), acc);
+  }
+}
+
+/** Spill 16 `i32` lookup-table entries onto `[rsp + idx]` for `vpermd` table loads. */
+// local
+function xaSbxTblSt(vals: unknown, idx: unknown, acc: unknown): unknown {
+  if ((vals === null)) {
+    return acc;
+  } else {
+    return xaSbxTblSt(tail(vals), (idx + 4n), xaAsm(acc, movRi(0n, head(vals)), movMr32(4n, idx, 0n)));
+  }
+}
+
+/** Load 16-lane `i32` `vpermd` table from string `s` into ZMM register `dst`. */
+// local
+function xaSbxLoadTbl(dst: unknown, s: unknown, acc: unknown): unknown {
+  return xaSbxMem(true, null, dst, 4n, 0n, xaSbxTblSt(xaSbxInts(s, 0n, al_len(s), null), 0n, acc));
+}
+
+/** Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes. */
+// local
+function xaSbxMulhi(zmmP: unknown, dst: unknown, src: unknown, mulr: unknown, sh: unknown, t0: unknown, t1: unknown, acc: unknown): unknown {
+  if (al_truthy(zmmP)) {
+    const a0 = xaSbxRrs(true, [
+      [1n, 0n, 0n, 112n, t1, src, 245n],
+      [1n, 1n, src, 244n, t0, mulr, -1n],
+      [1n, 1n, t1, 244n, t1, mulr, -1n],
+      [1n, 1n, t0, 115n, 2n, t0, 32n],
+      [1n, 0n, 0n, 111n, t0, t1, -1n, 5n]
+    ], acc);
+    if ((sh === 32n)) {
+      return xaSbxRr(true, 1n, 0n, 0n, 111n, dst, t0, -1n, a0);
+    } else {
+      return xaSbxRr(true, 1n, 0n, dst, 114n, 2n, t0, (sh - 32n), a0);
+    }
+  } else {
+    return xaSbxRrs(null, [
+      [1n, 0n, 0n, 112n, t1, src, 245n],
+      [1n, 1n, src, 244n, t0, mulr, -1n],
+      [1n, 1n, t1, 244n, t1, mulr, -1n],
+      [1n, 1n, t0, 115n, 2n, t0, sh],
+      [1n, 1n, t1, 115n, 2n, t1, sh],
+      [1n, 1n, t1, 115n, 6n, t1, 32n],
+      [1n, 0n, t0, 235n, dst, t1, -1n]
+    ], acc);
+  }
+}
+
+/** Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`. */
+// local
+function xaSbxHmax(zmmP: unknown, vreg: unknown, lLp: unknown, acc: unknown): unknown {
+  return xaAsm(
+    xaSbxMem(zmmP, true, vreg, 4n, 0n, acc),
+    xorRr(0n, 0n),
+    movRi(10n, 0n),
+    label(lLp),
+    addRr(10n, 4n),
+    movRm32(11n, 10n, 0n),
+    subRr(10n, 4n),
+    cmpRr(11n, 0n),
+    cmovcc("a", 0n, 11n),
+    addRi(10n, 4n),
+    cmpRi(10n, (al_truthy(zmmP) ? 64n : 32n)),
+    jcc("b", lLp)
+  );
+}
+
+/** Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting). */
+// local
+function xaSbxD2pFast(zmmP: unknown, b0: unknown, b1: unknown, b2: unknown, b3: unknown, b4: unknown, acc: unknown): unknown {
+  const a0 = (
+    al_truthy(zmmP)
+      ? xaSbxRaws("197 196 69 249", xaSbxRrs(true, [[1n, 0n, b0, 254n, b4, 29n, -1n], [3n, 0n, b4, 30n, 1n, 30n, 6n]], acc))
+      : acc
+  );
+  const a0_2 = xaSbxRrs(zmmP, [[1n, 0n, b0, 114n, 6n, b0, 2n], [1n, 0n, b0, 254n, b0, 8n, -1n]], a0);
+  const a1 = (() => {
+    const __th_1 = a0_2;
+    const __th_2 = xaSbxMulhi(zmmP, b1, b0, 9n, 42n, b2, b3, __th_1);
+    const __th_3 = xaSbxRrs(zmmP, [[2n, 0n, b1, 64n, b2, 10n, -1n], [1n, 0n, b0, 250n, b0, b2, -1n], [1n, 0n, b0, 235n, b0, 7n, -1n]], __th_2);
+    const __th_4 = xaSbxMulhi(zmmP, b2, b0, 11n, 32n, b3, b4, __th_3);
+    return xaSbxRrs(zmmP, [[2n, 0n, b2, 64n, b3, 12n, -1n], [1n, 0n, b0, 250n, b0, b3, -1n], [1n, 0n, b0, 114n, 2n, b0, 2n]], __th_4);
+  })();
+  if (al_truthy(zmmP)) {
+    return xaSbxRrs(true, [
+      [3n, 0n, b0, 30n, 2n, 15n, 6n],
+      [2n, 0n, b0, 64n, b3, 13n, -1n],
+      [1n, 0n, b3, 254n, b3, 14n, -1n],
+      [1n, 0n, b3, 114n, 2n, b3, 16n],
+      [2n, 0n, b3, 54n, b4, 25n, -1n],
+      [1n, 0n, b0, 250n, b0, b4, -1n],
+      [2n, 0n, b1, 64n, b1, 6n, -1n],
+      [1n, 0n, b1, 254n, b1, b2, -1n],
+      [1n, 0n, b1, 254n, b1, 28n, -1n, 2n],
+      [1n, 0n, b1, 250n, b1, 27n, -1n],
+      [1n, 0n, b3, 250n, b3, 26n, -1n, 2n],
+      [1n, 0n, b1, 114n, 6n, b1, 9n],
+      [1n, 0n, b3, 114n, 6n, b3, 5n],
+      [3n, 0n, b3, 37n, b0, b1, 254n]
+    ], a1);
+  } else {
+    return xaSbxRrs(null, [
+      [2n, 0n, b0, 64n, b0, 13n, -1n],
+      [1n, 0n, b0, 254n, b0, 14n, -1n],
+      [1n, 0n, b3, 114n, 2n, b0, 16n],
+      [1n, 0n, b0, 114n, 6n, b0, 16n],
+      [1n, 0n, b0, 114n, 2n, b0, 16n],
+      [2n, 0n, b0, 64n, b0, 15n, -1n],
+      [1n, 0n, b0, 114n, 2n, b0, 26n],
+      [1n, 0n, b4, 114n, 2n, 7n, 1n],
+      [1n, 0n, b0, 254n, b0, b4, -1n],
+      [1n, 0n, b3, 254n, b4, 7n, -1n],
+      [1n, 0n, b4, 114n, 2n, b4, 4n],
+      [2n, 0n, b1, 64n, b1, 6n, -1n],
+      [1n, 0n, b1, 254n, b1, b2, -1n],
+      [1n, 0n, b1, 254n, b1, b4, -1n],
+      [1n, 0n, b2, 114n, 6n, 6n, 5n],
+      [1n, 0n, b1, 250n, b1, b2, -1n],
+      [1n, 0n, b2, 114n, 6n, b4, 3n],
+      [1n, 0n, b4, 114n, 6n, b4, 2n],
+      [1n, 0n, b2, 254n, b2, b4, -1n],
+      [1n, 0n, b3, 250n, b3, b2, -1n],
+      [1n, 0n, b1, 114n, 6n, b1, 9n],
+      [1n, 0n, b3, 114n, 6n, b3, 5n],
+      [1n, 0n, b1, 235n, b1, b3, -1n],
+      [1n, 0n, b1, 235n, b0, b0, -1n]
+    ], a1);
+  }
+}
+
+/** Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`. */
+// local
+function xaSbxP2dZmmStep(b0: unknown, b1: unknown, b2: unknown, b3: unknown, b4: unknown, b5: unknown, acc: unknown): unknown {
+  return xaSbxRrs(true, [
+    [1n, 0n, b0, 219n, b5, 10n, -1n],
+    [3n, 0n, b5, 30n, 1n, 11n, 0n],
+    [sym("r"), 197n, 204n, 69n, 241n],
+    [1n, 0n, b1, 114n, 4n, b0, 9n],
+    [1n, 0n, b2, 114n, 2n, b0, 5n],
+    [1n, 0n, b2, 219n, b2, 6n, -1n],
+    [1n, 0n, b0, 219n, b0, 7n, -1n],
+    [1n, 0n, b1, 254n, b5, 16n, -1n],
+    [3n, 0n, b5, 30n, 1n, 15n, 6n],
+    [2n, 0n, b2, 54n, b4, 17n, -1n],
+    [1n, 0n, b0, 250n, b5, 18n, -1n],
+    [3n, 0n, b5, 30n, 2n, b4, 5n],
+    [sym("r"), 197n, 196n, 69n, 249n, 197n, 196n, 69n, 250n],
+    [2n, 0n, b2, 54n, b3, 29n, -1n],
+    [3n, 0n, b2, 30n, 2n, 14n, 1n],
+    [1n, 0n, b1, 250n, b1, 18n, -1n, 2n],
+    [1n, 0n, b1, 254n, b1, 8n, -1n],
+    [1n, 0n, b4, 114n, 2n, b1, 2n],
+    [2n, 0n, b4, 64n, b5, 9n, -1n],
+    [1n, 0n, b5, 114n, 2n, b5, 21n],
+    [1n, 0n, b4, 250n, b4, b5, -1n],
+    [1n, 0n, b5, 114n, 2n, b5, 2n],
+    [1n, 0n, b4, 254n, b4, b5, -1n],
+    [2n, 0n, b1, 64n, b1, 12n, -1n],
+    [1n, 0n, b1, 254n, b1, b4, -1n],
+    [1n, 0n, b3, 254n, b3, b0, -1n],
+    [1n, 0n, b1, 254n, b0, b3, -1n],
+    [1n, 0n, b0, 250n, b0, 13n, -1n]
+  ], acc);
+}
+
+/** Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass). */
+// local
+function xaSbxP2dArm(zmmP: unknown, lb: unknown, acc: unknown): unknown {
+  if (al_truthy(zmmP)) {
+    const a0 = (() => {
+      const __th_1 = xaAsm(
+        acc,
+        label((lb + 5n)),
+        cmpRi(7n, 1n),
+        jcc("ne", (lb + 10n)),
+        movRr(10n, 2n),
+        movRr(11n, 6n),
+        movRr(9n, 8n)
+      );
+      const __th_2 = xaSbxRaws("197 196 71 255", __th_1);
+      const __th_3 = xaSbxLoadTbl(17n, "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0", __th_2);
+      const __th_4 = xaSbxLoadTbl(29n, "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0", __th_3);
+      return xaSbxBcasts(true, "6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1", __th_4);
+    })();
+    const a1 = xaAsm(
+      (() => {
+        const __th_1 = xaAsm(
+          (() => {
+            const __th_1 = xaAsm(a0, label((lb + 6n)), cmpRi(9n, 32n), jcc("b", (lb + 7n)));
+            const __th_2 = xaSbxRaws("197 204 71 246", __th_1);
+            const __th_3 = xaSbxMem(true, null, 0n, 10n, 0n, __th_2);
+            const __th_4 = xaSbxMem(true, null, 23n, 10n, 1n, __th_3);
+            const __th_5 = xaSbxP2dZmmStep(0n, 1n, 2n, 3n, 4n, 5n, __th_4);
+            const __th_6 = xaSbxP2dZmmStep(23n, 24n, 25n, 26n, 27n, 28n, __th_5);
+            return xaSbxRaws("197 248 152 246", __th_6);
+          })(),
+          jcc("ne", 91n),
+          label(92n)
+        );
+        const __th_2 = xaSbxMem(true, true, 0n, 11n, 0n, __th_1);
+        return xaSbxMem(true, true, 23n, 11n, 1n, __th_2);
+      })(),
+      addRi(10n, 128n),
+      addRi(11n, 128n),
+      subRi(9n, 32n),
+      jcc("ne", (lb + 6n)),
+      label((lb + 7n)),
+      cmpRi(9n, 0n),
+      jcc("e", (lb + 8n))
+    );
+    const a2 = xaAsm(
+      xaSbxRaws("197 248 152 255", xaAsm(
+        xaSbxMem(true, true, 0n, 11n, 0n, xaAsm(
+          (() => {
+            const __th_1 = a1;
+            const __th_2 = xaSbxRaws("197 204 71 246", __th_1);
+            const __th_3 = xaSbxMem(true, null, 0n, 10n, 0n, __th_2);
+            const __th_4 = xaSbxP2dZmmStep(0n, 1n, 2n, 3n, 4n, 5n, __th_3);
+            return xaSbxRaws("197 248 152 246", __th_4);
+          })(),
+          jcc("ne", 91n),
+          label(93n)
+        )),
+        label((lb + 8n))
+      )),
+      jcc("ne", 98n),
+      jmp(99n)
+    );
+    return xaAsm(
+      a2,
+      label(91n),
+      movRi(1n, 32n),
+      cmpRr(9n, 1n),
+      cmovcc("b", 1n, 9n),
+      shlRi(1n, 2n),
+      movRr(0n, 10n),
+      addRr(1n, 10n),
+      label(94n),
+      movsxdRm32(7n, 0n, 0n),
+      andRi(7n, 511n),
+      cmpRi(7n, 93n),
+      jcc("b", 95n),
+      cmpRi(7n, 95n),
+      jcc("a", 95n),
+      cmpRi(7n, 93n),
+      jcc("ne", 98n),
+      movsxdRm32(7n, 0n, 0n),
+      sarRi(7n, 9n),
+      addRi(7n, 3200n),
+      testRi(7n, 3n),
+      jcc("ne", 98n),
+      movRr(2n, 7n),
+      shrRi(2n, 2n),
+      imulRri(2n, 2n, 83887n),
+      shrRi(2n, 21n),
+      movRr(6n, 2n),
+      imulRri(6n, 6n, 100n),
+      cmpRr(6n, 7n),
+      jcc("ne", 95n),
+      testRi(2n, 3n),
+      jcc("ne", 98n),
+      label(95n),
+      addRi(0n, 4n),
+      cmpRr(0n, 1n),
+      jcc("b", 94n),
+      movRi(7n, 1n),
+      cmpRi(9n, 32n),
+      jcc("ae", 92n),
+      jmp(93n)
+    );
+  } else {
+    const a0 = xaSbxBcasts(null, "6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14", xaAsm(acc, label((lb + 5n)), cmpRi(7n, 1n), jcc("ne", (lb + 10n)), movRr(10n, 2n), movRr(9n, 8n)));
+    const a1 = xaAsm(
+      xaSbxRs(null, "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0", xaSbxMem(null, null, 0n, 10n, 0n, xaAsm(a0, label((lb + 6n))))),
+      addRi(10n, 32n),
+      subRi(9n, 8n),
+      jcc("ne", (lb + 6n))
+    );
+    const a2 = xaSbxBcasts(null, "8 3200 10 153 11 13108 12 365 13 1888245 14 3 15 2", xaAsm(
+      xaSbxHmax(null, 7n, (lb + 8n), xaAsm(xaSbxHmax(null, 6n, (lb + 7n), a1), movRi(11n, 203199n), cmpRr(0n, 11n), jcc("a", 98n))),
+      cmpRi(0n, 44n),
+      jcc("a", 98n),
+      movRr(10n, 2n),
+      movRr(11n, 6n),
+      movRr(9n, 8n)
+    ));
+    return xaAsm(
+      xaSbxMem(null, true, 0n, 11n, 0n, xaSbxRs(null, "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 2 250 3 14;1 0 3 114 2 3 31;1 0 1 250 1 3;1 0 1 254 1 8;1 0 4 114 2 1 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 4 250 4 5;1 0 5 114 2 5 2;1 0 4 254 4 5;1 0 2 250 2 14;1 0 5 114 6 3 3;1 0 3 114 6 3 2;1 0 5 254 5 3;1 0 2 254 2 5;2 0 2 64 2 10;1 0 2 254 2 15;2 0 2 64 2 11;1 0 2 114 2 2 16;2 0 1 64 1 12;1 0 1 254 1 4;1 0 2 254 2 0;1 0 1 254 0 2;1 0 0 250 0 13", xaSbxMem(null, null, 0n, 10n, 0n, xaAsm(a2, label((lb + 9n)))))),
+      addRi(10n, 32n),
+      addRi(11n, 32n),
+      subRi(9n, 8n),
+      jcc("ne", (lb + 9n)),
+      jmp(99n)
+    );
+  }
+}
+
+/** Emit one unary or binary lane-wise vector loop arm for `op` in `2..6`. */
+// local
+function xaSbxOpArm(zmmP: unknown, lE: unknown, lL: unknown, lNx: unknown, op: unknown, twoP: unknown, pre: unknown, ops: unknown, acc: unknown): unknown {
+  const step = (al_truthy(zmmP) ? 64n : 32n);
+  const lanes = (al_truthy(zmmP) ? 16n : 8n);
+  const a0 = xaAsm(
+    xaSbxBcasts(zmmP, pre, xaAsm(acc, label(lE), cmpRi(7n, op), jcc("ne", lNx), movRr(10n, 2n), movRr(11n, 6n), movRr(9n, 8n))),
+    label(lL)
+  );
+  const a1 = xaSbxMem(zmmP, null, 0n, 10n, 0n, a0);
+  const a1_2 = (al_truthy(twoP) ? xaSbxMem(zmmP, null, 1n, 1n, 0n, a1) : a1);
+  const a2 = xaAsm(xaSbxMem(zmmP, true, 0n, 11n, 0n, xaSbxRs(zmmP, ops, a1_2)), addRi(10n, step));
+  return xaAsm(
+    (al_truthy(twoP) ? xaAsm(a2, addRi(1n, step)) : a2),
+    addRi(11n, step),
+    subRi(9n, lanes),
+    jcc("ne", lL),
+    jmp(99n)
+  );
+}
+
+/** Emit all lane-wise vector arms (`op = 0..6`) for either AVX-512 (`zmm-p = t`) or AVX2 (`zmm-p = nil`). */
+// local
+function xaSbxVecArms(zmmP: unknown, lb: unknown, acc: unknown): unknown {
+  const a0 = (
+    al_truthy(zmmP)
+      ? (() => {
+        const z0 = (() => {
+          const __th_1 = xaAsm(
+            acc,
+            label(lb),
+            cmpRi(7n, 0n),
+            jcc("ne", (lb + 5n)),
+            movRr(10n, 2n),
+            movRr(11n, 6n),
+            movRr(9n, 8n),
+            movRi(0n, 43690n)
+          );
+          const __th_2 = xaSbxRaws("197 248 146 232 197 196 71 255", __th_1);
+          const __th_3 = xaSbxLoadTbl(25n, "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0", __th_2);
+          return xaSbxBcasts(true, "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275", __th_3);
+        })();
+        const z1 = xaAsm(
+          (() => {
+            const __th_1 = xaAsm(z0, label((lb + 1n)), cmpRi(9n, 32n), jcc("b", (lb + 3n)));
+            const __th_2 = xaSbxMem(true, null, 0n, 10n, 0n, __th_1);
+            const __th_3 = xaSbxMem(true, null, 16n, 10n, 1n, __th_2);
+            const __th_4 = xaSbxD2pFast(true, 0n, 1n, 2n, 3n, 4n, __th_3);
+            const __th_5 = xaSbxD2pFast(true, 16n, 17n, 18n, 19n, 20n, __th_4);
+            const __th_6 = xaSbxMem(true, true, 0n, 11n, 0n, __th_5);
+            return xaSbxMem(true, true, 16n, 11n, 1n, __th_6);
+          })(),
+          addRi(10n, 128n),
+          addRi(11n, 128n),
+          subRi(9n, 32n),
+          jcc("ne", (lb + 1n)),
+          label((lb + 3n)),
+          cmpRi(9n, 0n),
+          jcc("e", (lb + 4n))
+        );
+        return xaAsm(
+          xaSbxRaws("197 248 152 255", xaAsm(
+            (() => {
+              const __th_1 = z1;
+              const __th_2 = xaSbxMem(true, null, 0n, 10n, 0n, __th_1);
+              const __th_3 = xaSbxD2pFast(true, 0n, 1n, 2n, 3n, 4n, __th_2);
+              return xaSbxMem(true, true, 0n, 11n, 0n, __th_3);
+            })(),
+            label((lb + 4n))
+          )),
+          jcc("ne", 98n),
+          jmp(99n)
+        );
+      })()
+      : (() => {
+        const y1 = xaAsm(
+          xaSbxRs(null, "1 0 0 254 0 1;2 0 2 63 2 0", xaSbxMem(null, null, 0n, 10n, 0n, xaAsm(
+            xaSbxBcasts(null, "1 1887938 2 0", xaAsm(acc, label(lb), cmpRi(7n, 0n), jcc("ne", (lb + 5n)), movRr(10n, 2n), movRr(9n, 8n))),
+            label((lb + 1n))
+          ))),
+          addRi(10n, 32n),
+          subRi(9n, 8n),
+          jcc("ne", (lb + 1n))
+        );
+        const y2 = xaSbxBcasts(null, "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345", xaAsm(
+          xaSbxHmax(null, 2n, (lb + 2n), y1),
+          movRi(11n, 74217275n),
+          cmpRr(0n, 11n),
+          jcc("a", 98n),
+          movRr(10n, 2n),
+          movRr(11n, 6n),
+          movRr(9n, 8n)
+        ));
+        return xaAsm(
+          (() => {
+            const __th_1 = xaAsm(y2, label((lb + 4n)));
+            const __th_2 = xaSbxMem(null, null, 0n, 10n, 0n, __th_1);
+            const __th_3 = xaSbxD2pFast(null, 0n, 1n, 2n, 3n, 4n, __th_2);
+            return xaSbxMem(null, true, 0n, 11n, 0n, __th_3);
+          })(),
+          addRi(10n, 32n),
+          addRi(11n, 32n),
+          subRi(9n, 8n),
+          jcc("ne", (lb + 4n)),
+          jmp(99n)
+        );
+      })()
+  );
+  const __th_1 = xaSbxP2dArm(zmmP, lb, a0);
+  const __th_2 = xaSbxOpArm(zmmP, (lb + 10n), (lb + 11n), (lb + 12n), 2n, true, "4 -2147483648 5 -1", "1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4", __th_1);
+  const __th_3 = xaSbxOpArm(zmmP, (lb + 12n), (lb + 13n), (lb + 14n), 3n, true, "", "2 0 0 57 0 1", __th_2);
+  const __th_4 = xaSbxOpArm(zmmP, (lb + 14n), (lb + 15n), (lb + 16n), 4n, null, "", "1 0 0 114 4 0 9", __th_3);
+  const __th_5 = xaSbxOpArm(zmmP, (lb + 16n), (lb + 17n), (lb + 18n), 5n, null, "", "1 0 0 114 6 0 23;1 0 0 114 2 0 28", __th_4);
+  return xaSbxOpArm(zmmP, (lb + 18n), (lb + 19n), 99n, 6n, null, "", "1 0 0 114 6 0 27;1 0 0 114 2 0 27", __th_5);
+}
+
+/** Emit AVX-512DQ 8-wide 64-bit `fmix64` + `vpmovqd` split into `ymm0` (lo32) and `ymm1` (hi32 | 1). */
+// local
+function xaSbxFmix8Zmm(acc: unknown): unknown {
+  return xaSbxRr(null, 1n, 0n, 1n, 235n, 1n, 14n, -1n, xaSbxRs(true, "1 1 0 239 0 18;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 16;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 17;1 1 4 115 2 0 33;1 1 0 239 0 4;1 1 1 115 2 0 32;r 98 242 126 72 53 192 98 242 126 72 53 201", xaAsm(xaSbxMem(true, null, 0n, 2n, 0n, acc), addRi(2n, 64n))));
+}
+
+/** Emit 3-row lockstep AVX2 Murmur3 finalizer + Lemire fast-range column indices (`ymm0, ymm2, ymm3`). */
+// local
+function xaSbxCmsCol8x3(acc: unknown): unknown {
+  const __th_1 = xaSbxRs(null, "1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 10;2 0 2 64 2 10;2 0 3 64 3 10;1 0 4 114 2 0 13;1 0 5 114 2 2 13;1 0 6 114 2 3 13;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 11;2 0 2 64 2 11;2 0 3 64 3 11;1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6", acc);
+  const __th_2 = xaSbxMulhi(null, 0n, 0n, 12n, 32n, 4n, 5n, __th_1);
+  const __th_3 = xaSbxMulhi(null, 2n, 2n, 12n, 32n, 4n, 5n, __th_2);
+  return xaSbxMulhi(null, 3n, 3n, 12n, 32n, 4n, 5n, __th_3);
+}
+
+/** Emit x86-64 SysV `rt_simd_batch_hw(rdi=opm, rsi=p0, rdx=p1, rcx=p2, r8=p3, r9=p4) -> rax`. */
+// local
+function xaX64SimdBatchIr(): unknown {
+  const a2 = xaSbxVecArms(true, 45n, xaSbxVecArms(null, 20n, xaAsm(
+    null,
+    label("rt_simd_batch_hw"),
+    movRr(10n, 7n),
+    shrRi(10n, 8n),
+    andRi(7n, 255n),
+    cmpRi(7n, 7n),
+    jcc("ae", 70n),
+    subRi(4n, 72n),
+    cmpRi(10n, 3n),
+    jcc("ae", 45n)
+  )));
+  const c0 = xaMdVex(xaMdVex(xaSbxBcasts(null, "10 -2048144789 11 -1028477387 13 -2147483648 14 1", xaAsm(
+    a2,
+    label(70n),
+    push(3n),
+    push(12n),
+    push(13n),
+    push(14n),
+    subRi(4n, 136n),
+    movMr(4n, 112n, 8n),
+    movMr(4n, 120n, 10n),
+    movMr(4n, 128n, 7n),
+    movRr(10n, 1n),
+    shlRi(10n, 2n),
+    addRr(10n, 6n),
+    movMr(4n, 96n, 10n),
+    movRr(10n, 1n),
+    shlRi(10n, 3n),
+    addRr(10n, 6n),
+    movMr(4n, 104n, 10n),
+    movRi(12n, 4283543511n),
+    shlRi(12n, 32n),
+    movRi(0n, 3981806797n),
+    orRr(12n, 0n),
+    movRi(13n, 3301882366n),
+    shlRi(13n, 32n),
+    movRi(0n, 444984403n),
+    orRr(13n, 0n)
+  )), 1n, 0n, 0n, 0n, 110n, 12n, 1n, -1n), 2n, 0n, 1n, 0n, 88n, 12n, 12n, -1n);
+  const c1 = xaSbxRs(true, "2 1 0 124 16 12;2 1 0 124 17 13;2 1 0 124 18 14", xaAsm(
+    xaSbxRr(null, 1n, 0n, 15n, 239n, 15n, 15n, -1n, xaAsm(
+      c0,
+      cmpRi(7n, 7n),
+      jcc("ne", 71n),
+      movRm(14n, 9n, 0n),
+      movRm(3n, 9n, 8n),
+      movRi(7n, 2147483647n),
+      jmp(72n),
+      label(71n),
+      movRr(14n, 9n)
+    )),
+    label(72n),
+    movRm(0n, 4n, 120n),
+    cmpRi(0n, 4n),
+    jcc("ne", 73n)
+  ));
+  const c2 = xaAsm(
+    xaSbxFmix8Zmm(xaAsm(
+      c1,
+      label(73n),
+      movRm(0n, 4n, 120n),
+      cmpRi(0n, 4n),
+      jcc("e", 75n),
+      movRi(1n, 0n),
+      label(74n),
+      movRm(0n, 2n, 0n),
+      movRm(9n, 2n, 8n),
+      addRi(2n, 16n),
+      xorRr(0n, 14n),
+      xorRr(9n, 14n),
+      movRr(10n, 0n),
+      movRr(11n, 9n),
+      shrRi(10n, 33n),
+      shrRi(11n, 33n),
+      xorRr(0n, 10n),
+      xorRr(9n, 11n),
+      imulRr(0n, 12n),
+      imulRr(9n, 12n),
+      movRr(10n, 0n),
+      movRr(11n, 9n),
+      shrRi(10n, 33n),
+      shrRi(11n, 33n),
+      xorRr(0n, 10n),
+      xorRr(9n, 11n),
+      imulRr(0n, 13n),
+      imulRr(9n, 13n),
+      movRr(10n, 0n),
+      movRr(11n, 9n),
+      shrRi(10n, 33n),
+      shrRi(11n, 33n),
+      xorRr(0n, 10n),
+      xorRr(9n, 11n),
+      addRr(1n, 4n),
+      movMr32(1n, 0n, 0n),
+      movMr32(1n, 4n, 9n),
+      shrRi(0n, 32n),
+      shrRi(9n, 32n),
+      orRi(0n, 1n),
+      orRi(9n, 1n),
+      movMr32(1n, 32n, 0n),
+      movMr32(1n, 36n, 9n),
+      subRr(1n, 4n),
+      addRi(1n, 8n),
+      cmpRi(1n, 32n),
+      jcc("b", 74n),
+      vmovdquYm(0n, 4n, 0n),
+      vmovdquYm(1n, 4n, 32n),
+      jmp(76n),
+      label(75n)
+    )),
+    label(76n)
+  );
+  const c3 = xaAsm(
+    xaSbxCmsCol8x3(xaSbxRs(null, "1 0 0 254 2 1;1 0 2 254 3 1", c2)),
+    movRm(10n, 4n, 96n),
+    movRm(11n, 4n, 104n),
+    movRm(0n, 4n, 128n),
+    cmpRi(0n, 7n),
+    jcc("ne", 78n),
+    vmovdquMy(4n, 0n, 0n),
+    vmovdquMy(4n, 32n, 2n),
+    vmovdquMy(4n, 64n, 3n),
+    movRi(1n, 0n),
+    label(77n),
+    addRr(1n, 4n),
+    movRm32(0n, 1n, 0n),
+    shlRi(0n, 2n),
+    addRr(0n, 6n),
+    movsxdRm32(9n, 0n, 0n),
+    addRr(9n, 3n),
+    cmpRr(9n, 7n),
+    cmovcc("g", 9n, 7n),
+    movMr32(0n, 0n, 9n),
+    movRm32(0n, 1n, 32n),
+    shlRi(0n, 2n),
+    addRr(0n, 10n),
+    movsxdRm32(9n, 0n, 0n),
+    addRr(9n, 3n),
+    cmpRr(9n, 7n),
+    cmovcc("g", 9n, 7n),
+    movMr32(0n, 0n, 9n),
+    movRm32(0n, 1n, 64n),
+    shlRi(0n, 2n),
+    addRr(0n, 11n),
+    movsxdRm32(9n, 0n, 0n),
+    addRr(9n, 3n),
+    cmpRr(9n, 7n),
+    cmovcc("g", 9n, 7n),
+    movMr32(0n, 0n, 9n),
+    subRr(1n, 4n),
+    addRi(1n, 4n),
+    cmpRi(1n, 32n),
+    jcc("b", 77n),
+    jmp(79n),
+    label(78n)
+  );
+  return reverse(
+    xaAsm(
+      xaSbxRs(null, "1 0 7 118 7 7;r 196 226 69 144 36 134;1 0 7 118 7 7;r 196 194 69 144 44 146;1 0 7 118 7 7;r 196 194 69 144 52 155;2 0 4 57 4 5;2 0 4 57 4 6;1 0 4 239 4 13;2 0 0 53 5 4;3 0 0 57 4 6 1;2 0 0 53 6 6;1 0 15 212 15 5;1 0 15 212 15 6", c3),
+      label(79n),
+      subRi(8n, 8n),
+      jcc("ne", 73n),
+      movRm(0n, 4n, 128n),
+      cmpRi(0n, 7n),
+      jcc("ne", 88n),
+      movRm(0n, 4n, 112n),
+      jmp(89n),
+      label(88n),
+      vmovdquMy(4n, 0n, 15n),
+      movRm(0n, 4n, 0n),
+      movRm(9n, 4n, 8n),
+      addRr(0n, 9n),
+      movRm(9n, 4n, 16n),
+      addRr(0n, 9n),
+      movRm(9n, 4n, 24n),
+      addRr(0n, 9n),
+      label(89n),
+      vzeroupper(),
+      addRi(4n, 136n),
+      pop(14n),
+      pop(13n),
+      pop(12n),
+      pop(3n),
+      ret(),
+      label(98n),
+      vzeroupper(),
+      movRi(0n, -1n),
+      addRi(4n, 72n),
+      ret(),
+      label(99n),
+      vzeroupper(),
+      movRr(0n, 8n),
+      addRi(4n, 72n),
+      ret()
+    )
+  );
+}
+
 /** Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name. */
 export function xaX64MediaLeafIr(fname: unknown): unknown {
   const r4 = xaX64R4MediaLeafIr(fname);
@@ -3652,6 +4452,8 @@ export function xaX64MediaLeafIr(fname: unknown): unknown {
     return xaX64Crc32IeeeIr();
   } else if (al_equal(fname, "rt_adler32_hw")) {
     return xaRtAdler32X64Ir();
+  } else if (al_equal(fname, "rt_simd_batch_hw")) {
+    return xaX64SimdBatchIr();
   } else {
     throw new Error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " + fname));
   }

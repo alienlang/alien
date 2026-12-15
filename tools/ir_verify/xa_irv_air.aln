@@ -1012,7 +1012,7 @@
     "ffi-write-f32" "ffi-write-f64" "ffi-write-f64-vec" "ffi-write-i32-vec" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-u32-be" "ffi-write-u64-be" "ffi-write-u8" "ffi-crc32c" "ffi-xxh64" "ffi-find-byte" "ffi-zeroize!" "force" "format-program"
     "format-sexp" "funcall" "functionp" "futurep" "fx*" "fx+" "fx-" "fx/" "fx<" "fx<=" "fx=" "fx>" "fx>=" "fxand"
     "fxmod" "fxmulhi" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256" "i32-vec-add" "i32-vec-dot" "i32-vec-from-list"
-    "i32-vec-jpeg-idct8x8" "i32-vec-len" "i32-vec-make" "i32-vec-ref" "i32-vec-set" "i32-vec-sum" "i32-vec-vp8l-xform" "i32-vecp"
+    "i32-vec-cms3-add" "i32-vec-cms3-sum" "i32-vec-jpeg-idct8x8" "i32-vec-len" "i32-vec-make" "i32-vec-ref" "i32-vec-set" "i32-vec-simd-batch" "i32-vec-sum" "i32-vec-vp8l-xform" "i32-vecp"
     "i64-clz" "i64-ctz" "i64-popcnt" "i64-vec-from-list" "i64-vec-jpeg-fdct8x8"
     "i64-vec-len" "i64-vec-make" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp" "int" "integerp" "len" "length"
     "list"
@@ -1053,7 +1053,7 @@
     "u64-add-carry" "u64-sub-borrow" "u64-and" "u64-or" "u64-xor" "u64-shl" "u64-shr" "u64-sar"
     "u64-rotl" "u64-rotr" "u64=" "u64<" "u64<=" "u64>" "u64>="
     "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
-    "i32-vec-jpeg-idct8x8" "i32-vec-vp8l-xform" "i64-vec-jpeg-fdct8x8" "u8-vec-png-unfilter-row" "u8-vec-vp8-lpf"
+    "i32-vec-cms3-add" "i32-vec-cms3-sum" "i32-vec-jpeg-idct8x8" "i32-vec-simd-batch" "i32-vec-vp8l-xform" "i64-vec-jpeg-fdct8x8" "u8-vec-png-unfilter-row" "u8-vec-vp8-lpf"
     "ext-bytes-f32-dot-at" "ext-bytes-f32-dot-batch" "ext-bytes-f32-l2-at"
     "uring-close" "uring-open"
     "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take")

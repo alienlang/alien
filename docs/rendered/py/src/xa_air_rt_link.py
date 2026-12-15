@@ -888,7 +888,10 @@ def xa_air_rt_bclo_table_b(m1):
         ["vecx_sub", 3],
         ["vecx_take", 2],
         ["vecx_drop", 2],
-        ["vecx_tail", 1]
+        ["vecx_tail", 1],
+        ["i32_vec_simd_batch", 5],
+        ["i32_vec_cms3_add", 5],
+        ["i32_vec_cms3_sum", 4]
     ], __th_3)
     return xa_air_rt_bclo_add_specs(xa_word_u64_bclo_specs(), __th_4)
 

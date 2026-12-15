@@ -1091,7 +1091,8 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 	} else if ((argc == 9) && alEqual(bn, "u8-vec-png-unfilter-row")) {
 		return 2
 	} else if (((argc == 8) && alEqual(bn, "u8-vec-byte-op")) ||
-		((argc == 6) && (alEqual(bn, "i32-vec-vp8l-xform") || alEqual(bn, "u8-vec-vp8-lpf")))) {
+		((argc == 6) && (alEqual(bn, "i32-vec-vp8l-xform") || alEqual(bn, "u8-vec-vp8-lpf"))) ||
+		((argc == 5) && alEqual(bn, "i32-vec-simd-batch"))) {
 		return 1
 	} else if (((argc == 8) &&
 			(alEqual(bn, "u8-vec-blit-2d") ||
@@ -1108,7 +1109,10 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 				alEqual(bn, "i32-vec-argon2-fill-block") ||
 				alEqual(bn, "i64-vec-jpeg-fdct8x8"))) ||
 		((argc == 6) && (alEqual(bn, "u8-vec-lut256") || alEqual(bn, "u8-vec-swizzle4"))) ||
-		((argc == 5) && (alEqual(bn, "u8-vec-copy") || alEqual(bn, "i32-vec-jpeg-idct8x8")))) {
+		((argc == 5) &&
+			(alEqual(bn, "u8-vec-copy") ||
+				alEqual(bn, "i32-vec-jpeg-idct8x8") ||
+				alEqual(bn, "i32-vec-cms3-add")))) {
 		return 0
 	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
 		return 6
@@ -1136,7 +1140,9 @@ func xaAirLRoUpdBase(bn any) any {
 		alEqual(bn, "u8-vec-resample-h") ||
 		alEqual(bn, "i32-vec-argon2-fill-block") ||
 		alEqual(bn, "i32-vec-vp8l-xform") ||
-		alEqual(bn, "i32-vec-jpeg-idct8x8")) {
+		alEqual(bn, "i32-vec-jpeg-idct8x8") ||
+		alEqual(bn, "i32-vec-simd-batch") ||
+		alEqual(bn, "i32-vec-cms3-add")) {
 		return "i32-vec"
 	} else if (alEqual(bn, "u8-vec-blit-2d") ||
 		alEqual(bn, "u8-vec-copy") ||

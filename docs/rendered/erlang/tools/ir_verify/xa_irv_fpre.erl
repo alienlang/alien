@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 140 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_fp_decode_one/4, xav_fpre_verify_image_form/4, xav_fpre_verify_image_files/4, xav_fpre_decoder_unit_tests/0]).
 
@@ -1463,7 +1463,15 @@ xav_fp_dec_evex(S, P0, P, End, Pc) ->
                         true -> al_wrap((PImm + 1));
                         false -> PImm
                     end,
-                    Fpx = avx512,
+                    Pp = (E1 band 3),
+                    Fpx = case ((MapSel =:= 2) andalso (Pp =:= 1) andalso al_truthy(xav_fp_fma3_op_p(Op))) of
+                        true -> 'avx512-fma';
+                        false -> case (((MapSel =:= 2) andalso (Pp =:= 1) andalso (Op =:= 19)) orelse
+                            ((MapSel =:= 3) andalso (Pp =:= 1) andalso (Op =:= 29))) of
+                            true -> 'avx512-f16c';
+                            false -> avx512
+                        end
+                    end,
                     WrP = xav_fp_vex_wr_op_p(MapSel, Op),
                     RipP = al_at(Mr, 4),
                     RipA = case al_truthy(RipP) of
@@ -2579,6 +2587,13 @@ xav_fp_hw_avx2_rt_p(Nm) ->
         (Nm =:= "rt_r5_fdct8x8_hw") orelse
         (Nm =:= "rt_r5_vp8_lpf_hw")).
 
+%% Template-pinned `rt` SIMD batch HW leaf (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
+%% AVX-512F+DQ modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+% local
+% -spec xav_fp_hw_avx512_rt_p(string()) -> boolean().
+xav_fp_hw_avx512_rt_p(Nm) ->
+    (Nm =:= "rt_simd_batch_hw").
+
 %% Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 % local
 % -spec xav_fp_rtsv_p(string()) -> boolean().
@@ -3397,7 +3412,8 @@ xav_fp_seed_entries(Nm, Pcs, O2i, States, Wl) ->
     end.
 
 %% Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
-%% `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
+%% `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only),
+%% 2 self-probed HW `stub` or template-pinned AVX-512 `rt` leaf (`xav-fp-hw-avx512-rt-p`, allows `'avx2`/`'avx512`; never `'fma`/`'f16c`).
 % local
 % -spec xav_fp_check_item_fpx(list(), list(), integer(), integer(), string(), boolean(), integer()) -> list().
 xav_fp_check_item_fpx(Insts, States, I, N, Nm, UFma, HwMode) ->
@@ -3416,21 +3432,39 @@ xav_fp_check_item_fpx(Insts, States, I, N, Nm, UFma, HwMode) ->
                     (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded F16C instruction (never excused by fpre)"),
                     nil
                 ]);
-                false -> case ((Fpx =:= sse41) andalso ((Gm band 4) =:= 0)) of
+                false -> case ((Fpx =:= 'avx512-f16c') andalso ((Gm band 8) =:= 0)) of
                     true -> al_vec([
-                        (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
+                        (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
                         nil
                     ]);
-                    false -> case ((Fpx =:= avx512) andalso (not (HwMode =:= 2)) andalso ((Gm band 8) =:= 0)) of
+                    false -> case ((Fpx =:= 'avx512-f16c') andalso ((Gm band 2) =:= 0)) of
                         true -> al_vec([
-                            (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+                            (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded F16C instruction (never excused by fpre)"),
                             nil
                         ]);
-                        false -> case ((Fpx =:= fma) andalso ((Gm band 1) =:= 0)) of
-                            true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwMode);
-                            false -> case ((Fpx =:= avx2) andalso (HwMode =:= 0) andalso ((Gm band 1) =:= 0)) of
-                                true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwMode);
-                                false -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, UFma, HwMode)
+                        false -> case ((Fpx =:= sse41) andalso ((Gm band 4) =:= 0)) of
+                            true -> al_vec([
+                                (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
+                                nil
+                            ]);
+                            false -> case ((Fpx =:= avx512) andalso (not (HwMode =:= 2)) andalso ((Gm band 8) =:= 0)) of
+                                true -> al_vec([
+                                    (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+                                    nil
+                                ]);
+                                false -> case ((Fpx =:= 'avx512-fma') andalso ((Gm band 8) =:= 0)) of
+                                    true -> al_vec([
+                                        (Nm ++ "@" ++ al_str(al_at(Ins, 0)) ++ ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+                                        nil
+                                    ]);
+                                    false -> case (((Fpx =:= fma) orelse (Fpx =:= 'avx512-fma')) andalso ((Gm band 1) =:= 0)) of
+                                        true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwMode);
+                                        false -> case ((Fpx =:= avx2) andalso (HwMode =:= 0) andalso ((Gm band 1) =:= 0)) of
+                                            true -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, true, HwMode);
+                                            false -> xav_fp_check_item_fpx(Insts, States, al_wrap((I + 1)), N, Nm, UFma, HwMode)
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -4326,7 +4360,8 @@ xav_fp_run_guards(Iv, I, N, InstsV, O2iV, EntM, GFma, GF16, GS41, G512, CallOkM,
                 true -> al_vec([al_at(R1, 0), StatesV, P0]);
                 false ->
                     Sts1 = xav_fp_guard_wl(al_at(R1, 2), InsV, Ni, O2i, al_at(R1, 1), GFma, GF16, GS41, G512, CallOkM),
-                    HwMode = case ((al_at(It, 1) =:= stub) andalso al_truthy(xav_fp_hw_avx2_stub_p(Nm))) of
+                    HwMode = case (((al_at(It, 1) =:= stub) andalso al_truthy(xav_fp_hw_avx2_stub_p(Nm))) orelse
+                        ((al_at(It, 1) =:= rt) andalso al_truthy(xav_fp_hw_avx512_rt_p(Nm)))) of
                         true -> 2;
                         false -> case ((al_at(It, 1) =:= rt) andalso al_truthy(xav_fp_hw_avx2_rt_p(Nm))) of
                             true -> 1;
@@ -5047,6 +5082,10 @@ xav_fpre_decoder_unit_tests() ->
     S41Ret = xav_fp_u_bytes([102, 15, 58, 11, 192, 9, 195], nil),
     VpmullqRet = xav_fp_u_bytes([98, 242, 245, 40, 64, 194, 195], nil),
     VprolqRet = xav_fp_u_bytes([98, 241, 253, 40, 114, 201, 7, 195], nil),
+    EvexFmaRet = xav_fp_u_bytes([98, 242, 125, 72, 184, 192, 195], nil),
+    EvexPh2psRet = xav_fp_u_bytes([98, 242, 125, 72, 19, 192, 195], nil),
+    EvexPs2phRet = xav_fp_u_bytes([98, 243, 125, 72, 29, 192, 0, 195], nil),
+    EvexPmovusdwRet = xav_fp_u_bytes([98, 242, 126, 72, 19, 192, 195], nil),
     TailR11 = (xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ FmaRet),
     TailRbx = (xav_fp_u_bytes([72, 133, 219, 117, 1, 195], nil) ++ FmaRet),
     CPtra = (xav_fp_u_bytes([72, 141, 5], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), Tgt) ++ xav_fp_u_bytes([72, 131, 192, 40, 255, 224], nil)),
@@ -5278,6 +5317,78 @@ xav_fpre_decoder_unit_tests() ->
             VpmullqRet,
             "unguarded AVX-512 EVEX instruction"
         ],
+        ["hw-rt-simdbatch-avx512-ok", "rt_simd_batch_hw", rt, EvexPmovusdwRet, "GUARDED"],
+        [
+            "hw-rt-simdbatch-evex-fma-rej",
+            "rt_simd_batch_hw",
+            rt,
+            EvexFmaRet,
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-fma-only-rej",
+            "rt_simd_batch_hw",
+            rt,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GFma) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexFmaRet),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-ph2ps-rej",
+            "rt_simd_batch_hw",
+            rt,
+            EvexPh2psRet,
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-ph2ps-f16-rej",
+            "rt_simd_batch_hw",
+            rt,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GF16) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexPh2psRet),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-ps2ph-f16-rej",
+            "rt_simd_batch_hw",
+            rt,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GF16) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexPs2phRet),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "evex-pmovusdw-512-ok",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), G512) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexPmovusdwRet),
+            "GUARDED"
+        ],
+        [
+            "evex-ph2ps-f16-only-rej",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GF16) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexPh2psRet),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "evex-ph2ps-512-only-rej",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), G512) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexPh2psRet),
+            "unguarded F16C instruction"
+        ],
+        [
+            "evex-fma-fma-only-rej",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GFma) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexFmaRet),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "evex-fma-512-ok",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), G512) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195], nil) ++ EvexFmaRet),
+            "GUARDED"
+        ],
+        ["evex-fma-unguarded-rej", "xfn_u", user, EvexFmaRet, "unguarded AVX-512 EVEX instruction"],
         ["highbyte", "rt_unit", rt, CHb1, "UNGUARDED"],
         ["highbyte2", "rt_unit", rt, CHb2, "UNGUARDED"]
     ],

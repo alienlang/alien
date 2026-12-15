@@ -827,7 +827,8 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
     } else if ((argc == 9) && (bn == "u8-vec-png-unfilter-row")) {
         2
     } else if (((argc == 8) && (bn == "u8-vec-byte-op")) ||
-        ((argc == 6) && ((bn == "i32-vec-vp8l-xform") || (bn == "u8-vec-vp8-lpf")))) {
+        ((argc == 6) && ((bn == "i32-vec-vp8l-xform") || (bn == "u8-vec-vp8-lpf"))) ||
+        ((argc == 5) && (bn == "i32-vec-simd-batch"))) {
         1
     } else if (((argc == 8) &&
             ((bn == "u8-vec-blit-2d") ||
@@ -844,7 +845,8 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
                 (bn == "i32-vec-argon2-fill-block") ||
                 (bn == "i64-vec-jpeg-fdct8x8"))) ||
         ((argc == 6) && ((bn == "u8-vec-lut256") || (bn == "u8-vec-swizzle4"))) ||
-        ((argc == 5) && ((bn == "u8-vec-copy") || (bn == "i32-vec-jpeg-idct8x8")))) {
+        ((argc == 5) &&
+            ((bn == "u8-vec-copy") || (bn == "i32-vec-jpeg-idct8x8") || (bn == "i32-vec-cms3-add")))) {
         0
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
@@ -871,7 +873,9 @@ pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
         (bn == "u8-vec-resample-h") ||
         (bn == "i32-vec-argon2-fill-block") ||
         (bn == "i32-vec-vp8l-xform") ||
-        (bn == "i32-vec-jpeg-idct8x8")) {
+        (bn == "i32-vec-jpeg-idct8x8") ||
+        (bn == "i32-vec-simd-batch") ||
+        (bn == "i32-vec-cms3-add")) {
         "i32-vec"
     } else if ((bn == "u8-vec-blit-2d") ||
         (bn == "u8-vec-copy") ||
