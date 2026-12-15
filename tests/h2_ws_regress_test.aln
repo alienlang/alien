@@ -1268,6 +1268,45 @@
       (ck "repro: local SETTINGS_INITIAL_WINDOW_SIZE increase clamps stream recv-window at 2^31 - 1"
           (fx= rw 2147483647) tl))))
 
+;; Regression: WebSocket handshake and frame encoders accept exact 64 MiB and reject 64 MiB + 1 via Err.
+(def- t-ws-output-ceiling ((tl Tally)) -> Tally
+  (let* ((big32 (rep-str-sb "aaaaaaaaaaaaaaaa" 2097152 (strbuf-new 33554432)))
+         (k "dGhlIHNhbXBsZSBub25jZQ==")
+         (acc (ws/ws-accept-key k))
+         (c (ws/ws-conn-new nil (ws/ws-limits-client) "0123456789abcdef"))
+         (s (ws/ws-conn-new t (ws/ws-limits-default) "")))
+    (->> tl
+      (ck "ws-handshake-request accepts exact 64 MiB wire output"
+          (match (ws/ws-handshake-request "example.com" "/ws" k (list (cons "X-A" big32) (cons "X-B" (sub big32 0 33554266))))
+            ((res/Ok w) (fx= (len w) 67108864))
+            (_ nil)))
+      (ck "ws-handshake-request rejects 64 MiB + 1 wire output"
+          (res/err-p (ws/ws-handshake-request "example.com" "/ws" k (list (cons "X-A" big32) (cons "X-B" (sub big32 0 33554267))))))
+      (ck "ws-handshake-response accepts exact 64 MiB wire output"
+          (match (ws/ws-handshake-response acc (list (cons "X-A" big32) (cons "X-B" (sub big32 0 33554289))))
+            ((res/Ok w) (fx= (len w) 67108864))
+            (_ nil)))
+      (ck "ws-handshake-response rejects 64 MiB + 1 wire output"
+          (res/err-p (ws/ws-handshake-response acc (list (cons "X-A" big32) (cons "X-B" (sub big32 0 33554290))))))
+      (ck "ws-send (client) accepts exact 64 MiB frame (14 B hdr + 67108850 B payload)"
+          (match (ws/ws-send c 2 (cat big32 (sub big32 0 33554418)))
+            ((res/Ok pr) (fx= (len (cdr pr)) 67108864))
+            (_ nil)))
+      (ck "ws-send (client) rejects 64 MiB + 1 frame (14 B hdr + 67108851 B payload)"
+          (res/err-p (ws/ws-send c 2 (cat big32 (sub big32 0 33554419)))))
+      (ck "ws-send (server) accepts exact 64 MiB frame (10 B hdr + 67108854 B payload)"
+          (match (ws/ws-send s 2 (cat big32 (sub big32 0 33554422)))
+            ((res/Ok pr) (fx= (len (cdr pr)) 67108864))
+            (_ nil)))
+      (ck "ws-send (server) rejects 64 MiB + 1 frame (10 B hdr + 67108855 B payload)"
+          (res/err-p (ws/ws-send s 2 (cat big32 (sub big32 0 33554423)))))
+      (ck "ws-send-fragments accepts exact 64 MiB wire output"
+          (match (ws/ws-send-fragments c 2 (list big32 (sub big32 0 33554404)))
+            ((res/Ok pr) (fx= (len (cdr pr)) 67108864))
+            (_ nil)))
+      (ck "ws-send-fragments rejects 64 MiB + 1 wire output"
+          (res/err-p (ws/ws-send-fragments c 2 (list big32 (sub big32 0 33554405))))))))
+
 ;; Runs every group and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1293,7 +1332,8 @@
               (t-ws-u8-hardening)
               (t-hpack-fastpath-edge)
               (t-forged-limits-hardening)
-              (t-h2-recv-window-ceiling))))
+              (t-h2-recv-window-ceiling)
+              (t-ws-output-ceiling))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
