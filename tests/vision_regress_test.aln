@@ -17,6 +17,7 @@
 (import vision :as vis)
 (import vision_core :as vc0)
 (import vision_conv :as vc)
+(import vision_geom :as vg)
 
 ;; Raises immediately if ok is false.
 (def- assert! ((ok bool) (msg str)) -> bool
@@ -304,6 +305,28 @@
     (assert! (strips-cover? r2 0 0 1152921504606846975) "61-bit strip-ranges MAX_FIXNUM exact cover")
     t))
 
+;; Verifies exact large-hue modulo in hsv-to-rgb-px and bounds-guarded strip concatenation in vision_core.
+(def- test-hsv-large-hue-and-strip-bounds () -> bool
+  (bind ((r1 i64) (g1 i64) (b1 i64)) (vg/hsv-to-rgb-px 1152921504606846976.0 0.5 1.0)
+    (bind ((r2 i64) (g2 i64) (b2 i64)) (vg/hsv-to-rgb-px 2305843009213693952.0 0.5 1.0)
+      (bind ((r3 i64) (g3 i64) (b3 i64)) (vg/hsv-to-rgb-px 1.0e18 0.5 1.0)
+        (bind ((r4 i64) (g4 i64) (b4 i64)) (vg/hsv-to-rgb-px -72057594037927928.0 0.5 1.0)
+          (bind ((r5 i64) (g5 i64) (b5 i64)) (vg/hsv-to-rgb-px -1.0e308 0.5 1.0)
+            (let ((u-neg (vc0/concat-u8-strips (vec (u8-vec-make 4 7)) -1))
+                  (u-sh (vc0/concat-u8-strips (vec (u8-vec-make 4 7)) 2))
+                  (f-neg (vc0/concat-f64-strips (vec (f64-vec-make 4 1.5)) -1))
+                  (f-sh (vc0/concat-f64-strips (vec (f64-vec-make 4 1.5)) 2)))
+              (assert! (and (fx= r1 128) (fx= g1 255) (fx= b1 162)) "hsv 2^60 exact mod 360 = 136 deg")
+              (assert! (and (fx= r2 195) (fx= g2 128) (fx= b2 255)) "hsv 2^61 exact mod 360 = 272 deg")
+              (assert! (and (fx= r3 213) (fx= g3 128) (fx= b3 255)) "hsv 1e18 exact mod 360 = 280 deg")
+              (assert! (and (fx= r4 145) (fx= g4 255) (fx= b4 128)) "hsv -(2^56-8) exact mod 360 = 112 deg")
+              (assert! (and (fx= r5 247) (fx= g5 255) (fx= b5 128)) "hsv -1e308 exact mod 360 = 64 deg")
+              (assert! (fx= (u8-vec-len u-neg) 0) "concat-u8-strips negative total safe")
+              (assert! (and (fx= (u8-vec-len u-sh) 2) (fx= (u8-vec-ref u-sh 1) 7)) "concat-u8-strips short total clamped")
+              (assert! (fx= (f64-vec-len f-neg) 0) "concat-f64-strips negative total safe")
+              (assert! (and (fx= (f64-vec-len f-sh) 2) (f64= (f64-vec-ref f-sh 1) 1.5)) "concat-f64-strips short total clamped")
+              t)))))))
+
 ;; Pure entry point running all adversarial-review regressions.
 (def main () -> str
   (test-h1)
@@ -313,4 +336,5 @@
   (test-persp-and-bilateral)
   (test-wasm-no-tail-call-stack)
   (test-strip-ranges-61bit)
+  (test-hsv-large-hue-and-strip-bounds)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")

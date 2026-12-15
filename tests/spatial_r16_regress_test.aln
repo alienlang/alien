@@ -5,6 +5,7 @@
 (import spatial_sort :as ss)
 (import spatial_rtree :as sr)
 (import spatial_bool_snap :as sn)
+(import spatial_bool_val :as sbv)
 (import result :as r)
 
 ;; Type-erasing cast used only to forge an invalid SpatialLimits struct.
@@ -547,6 +548,30 @@
                            ((r/Err _) nil)))))))
     (and c1-ok c2-ok c3-ok knn-ok)))
 
+;; Verifies str-pack-order-* rejects non-positive slice/fanout or short buffers without hanging/crashing,
+;; and spatial_bool_val exports guard short coordinate buffers, overflowing vertex counts, and pair caps.
+(def- check-sort-and-val-guards () -> bool
+  (let* ((boxes (fv (list 0.0 0.0 1.0 1.0  2.0 0.0 3.0 1.0  4.0 0.0 5.0 1.0)))
+         (sqA (fv (list 0.0 0.0 2.0 0.0 2.0 2.0 0.0 2.0)))
+         (sqB (fv (list 1.0 1.0 3.0 1.0 3.0 3.0 1.0 3.0)))
+         (ec (sbv/pack-ring-edges-xy sqB 4 0 4 (sbv/pack-ring-edges-xy sqA 4 0 0 (f64-vec-make 32 0.0) 8) 8))
+         (b0 (bind ((ok bool) (ids i32-vec)) (ss/str-pack-order-boxes boxes 3 0 2)
+               (and (not ok) (fx= (len ids) 0))))
+         (b1 (bind ((ok bool) (ids i32-vec)) (ss/str-pack-order-boxes boxes 3 2 0)
+               (and (not ok) (fx= (len ids) 0))))
+         (a0 (fx= (len (ss/str-pack-order-aos (f64-vec-make 0 0.0) 10 4 4)) 0))
+         (a1 (fx= (len (ss/str-pack-order-aos boxes -1 4 4)) 0))
+         (a2 (fx= (len (ss/str-pack-order-aos boxes 3 0 2)) 0))
+         (v0 (f64= (sbv/ring-validate-single (f64-vec-make 0 0.0) 10 100) 0.0))
+         (v1 (not (sbv/ring-self-free? (f64-vec-make 0 0.0) 10)))
+         (v2 (not (sbv/ring-self-free? (f64-vec-make 4 0.0) -1)))
+         (v3 (fx= (i32-vec-ref (sbv/collect-bipartite-pairs (f64-vec-make 0 0.0) 4 4 16) 0) -1))
+         (v4 (f64= (f64-vec-ref (sbv/ring-scan-into sqA 576460752303423488 (f64-vec-make 6 0.0)) 5) -1.0))
+         (v5 (and (fx= (i32-vec-ref (sbv/collect-bipartite-pairs ec 4 4 1073741824) 0) 2)
+                  (fx= (i32-vec-ref (sbv/collect-bipartite-pairs ec 4 4 0) 0) -1)
+                  (fx= (i32-vec-ref (sbv/collect-bipartite-pairs ec 0 4 16) 0) 0))))
+    (and b0 b1 a0 a1 a2 v0 v1 v2 v3 v4 v5)))
+
 ;; Runs every check and prints the package-runner marker.
 (def main () -> str
   (let ((h1 (check-h1))
@@ -554,7 +579,7 @@
         (m1 (check-m1))
         (m2 (and (check-m2) (check-m3) (check-sort-tiers) (check-rtree-edge-and-parity)
                  (check-bool-edge-cases) (check-sub-ulp-endpoint-regress)
-                 (check-near-coincident-and-knn-zero))))
+                 (check-near-coincident-and-knn-zero) (check-sort-and-val-guards))))
     (if (and h1 h2 m1 m2)
       "SPATIAL_R16_OK checks=4 ALL_TESTS_PASSED"
       (cat "SPATIAL_R16_FAIL " (str (list h1 h2 m1 m2))))))
