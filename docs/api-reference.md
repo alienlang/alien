@@ -495,19 +495,19 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
-- **[`read-file`](../src/xa_air_rt_w1_sys_io.aln#L583):**
+- **[`read-file`](../src/xa_air_rt_w1_sys_io.aln#L615):**
   - **Signature:** `(read-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`).
-- **[`write-file`](../src/xa_air_rt_w1_sys_io.aln#L646):**
+- **[`write-file`](../src/xa_air_rt_w1_sys_io.aln#L654):**
   - **Signature:** `(write-file path str)`
   - **Cap:** `!fs`
   - **Description:** Write string `str` to `path` (creates/truncates file), returning `t`.
-- **[`append-file`](../src/xa_air_rt_w1_sys_io.aln#L671):**
+- **[`append-file`](../src/xa_air_rt_w1_sys_io.aln#L658):**
   - **Signature:** `(append-file path str)`
   - **Cap:** `!fs`
   - **Description:** Append string `str` to `path` (`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`.
-- **[`read-line`](../src/xa_air_rt_w1_sys_io.aln#L882):**
+- **[`read-line`](../src/xa_air_rt_w1_sys_io.aln#L759):**
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
@@ -519,7 +519,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L1132):**
+- **[`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L868):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
@@ -1808,55 +1808,55 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Description:** Constant-time elliptic-curve field VM running words `lo..(hi & 4095)-1` of `code` over `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector, scrubbing dead callee stack frames via `store-rel` + `fence` on exit; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), and [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln)). Supports 4-lane 256-bit slots for `GF(2^255 - 19)` (`f = 0`) and Montgomery `GF(p256)` (`f = 1`, `R = 2^256 mod p256`, including op `16` `comb`: `e = 0` fixed-base comb `rt_w1d_ecc_p256_comb` and `e != 0` fused 4-bit odd-signed-window variable-base scalar multiply `rt_w1d_ecc_p256_vmul` reading `q0..q7` at lanes `100 + 12*m` and odd 5-limb scalar at `d`), plus 6-lane 384-bit Montgomery `GF(p384)` slots (`R = 2^384 mod p384`, ops `17..25`, reserved `f = 0`): `17` `p384-mul` (`d = a * b * R^-1`), `18` `p384-sqr` (`b >= 1` repeated squarings), `19` `p384-add`, `20` `p384-sub`, `21` `p384-pack` (8 radix-2^48 lanes at `a` to 6 raw 64-bit lanes at `d`), `22` `p384-unpack` (6 raw 64-bit lanes at `a` to 8 radix-2^48 lanes at `d`), `23` `p384-cmov` (`c` 6-lane slots when `st[b] & 1 == 1`), `24` `p384-mulp` (constant-time signed 5-bit Booth Jacobian scalar multiply writing 18 lanes `(X, Y, Z)` at `d` from 6-lane little-endian scalar `a` and 12-lane affine Montgomery point `b`), and `25` `p384-isz` (1-lane zero test of 6-lane slot `a` into `st[d]`). P-256 and P-384 field operands must already be in canonical Montgomery form (`< p256` / `< p384`), and all P-384 ops `17..25` require `f = 0`.
   - **Hardware Dispatch:** x86-64 BMI2+ADX (plus AVX2 masked table scan for P-256/P-384 lookups; `mulx`/`adcx`/`adox` with GPR/YMM/flag/stack scrub, `--ct-leaf` audited) unless `ALIEN_NO_HW_ECC=1`; portable 64-bit runtime elsewhere.
 
-- **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L195):**
+- **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L203):**
   - **Signature:** `(bytes-aes256-gcm-siv-seal key nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** RFC 8452 nonce-misuse-resistant AES-256-GCM-SIV (32-byte key, 12-byte nonce) returning `ciphertext || tag(16)`. On x86-64 with AVX-512 VAES + VPCLMULQDQ, dispatches to the 16-block ZMM leaf `rt_aead_aes256_gcm_siv_hw` (`src/xa_comp_aead_simd_x64.aln`, `--ct-leaf` audited) with a portable constant-time fallback.
-- **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L217):**
+- **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L213):**
   - **Signature:** `(bytes-aes256-gcm-siv-open key nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** RFC 8452 AES-256-GCM-SIV authenticated decryption returning plaintext on success or `nil` on tag mismatch or short input, wiping failed output in constant time.
-- **[`secret-slot-from-bytes`](../src/xa_air_rt_w1_data_siv.aln#L471):**
+- **[`secret-slot-from-bytes`](../src/xa_air_rt_w1_data_siv.aln#L432):**
   - **Signature:** `(secret-slot-from-bytes s)`
   - **Cap:** `pure`
   - **Description:** Copy a `1..96`-byte key string into a non-moving `512 KiB` (`4,096 x 128 B`, `MADV_DONTDUMP` + `MADV_WIPEONFORK`) slab slot protected by a CAS spinlock, returning an opaque generation-checked fixnum handle.
-- **[`secret-slot-from-ffi`](../src/xa_air_rt_w1_data_siv.aln#L482):**
+- **[`secret-slot-from-ffi`](../src/xa_air_rt_w1_data_siv.aln#L443):**
   - **Signature:** `(secret-slot-from-ffi p n)`
   - **Cap:** `!ffi`
   - **Description:** Copy `1..96` bytes directly from validated foreign pointer `p` into a non-moving `MADV_DONTDUMP` + `MADV_WIPEONFORK` `SecretSlot` with zero GC heap string copy, returning its opaque generation-checked fixnum handle.
-- **[`secret-slot-random`](../src/xa_air_rt_w1_data_siv.aln#L497):**
+- **[`secret-slot-random`](../src/xa_air_rt_w1_data_siv.aln#L458):**
   - **Signature:** `(secret-slot-random n)`
   - **Cap:** `!fs-ro`
   - **Description:** Draw `1..96` bytes directly from the OS CSPRNG into a fresh `SecretSlot` without creating a GC-managed string, returning its opaque fixnum handle.
-- **[`secret-slot-len`](../src/xa_air_rt_w1_data_siv.aln#L516):**
+- **[`secret-slot-len`](../src/xa_air_rt_w1_data_siv.aln#L477):**
   - **Signature:** `(secret-slot-len h)`
   - **Cap:** `pure`
   - **Description:** Return the byte length (`1..96`) of live `SecretSlot` handle `h` (traps if wiped or invalid).
-- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L566)):
+- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L527)):
   - **Signature:** `(secret-slot-wipe! h)`
   - **Cap:** `pure`
   - **Description:** Scrub `SecretSlot` `h` via a DSE-immune `store-rel` + `fence` wipe and bump its generation counter, returning `t` if wiped or `nil` if already wiped/invalid.
-- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L839):**
+- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L786):**
   - **Signature:** `(secret-slot-aead-seal alg h nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** Seal `pt` using the key stored in `SecretSlot` `h` (supporting AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, and AES-256-GCM-SIV; AES-GCM uses the lazily mapped `MADV_DONTDUMP`/`MADV_WIPEONFORK` expanded key/GHASH cache) without copying the key onto the GC heap.
-- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L861):**
+- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L796):**
   - **Signature:** `(secret-slot-aead-open alg h nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** Open `ct-tag` using the key stored in `SecretSlot` `h` without copying the key onto the GC heap, returning plaintext or `nil` on authentication failure.
-- **[`secret-slot-aead-seal-into`](../src/xa_air_rt_w1_data_siv.aln#L943):**
+- **[`secret-slot-aead-seal-into`](../src/xa_air_rt_w1_data_siv.aln#L868):**
   - **Signature:** `(secret-slot-aead-seal-into dst alg h nonce aad src src-len)`
   - **Cap:** `pure`
   - **Description:** FBIP in-place AEAD seal of `src[0..src-len)` into `dst[0..src-len+16)` (mutating uniquely owned `!u8-vec` `dst` with zero heap allocation or copying shared `u8-vec` `dst`), safe for `src == dst`.
-- **[`secret-slot-aead-open-into`](../src/xa_air_rt_w1_data_siv.aln#L953):**
+- **[`secret-slot-aead-open-into`](../src/xa_air_rt_w1_data_siv.aln#L878):**
   - **Signature:** `(secret-slot-aead-open-into dst alg h nonce aad src src-len)`
   - **Cap:** `pure`
   - **Description:** FBIP in-place AEAD open of `src[0..src-len)` into `dst[0..src-len-16)`, returning `dst` (bindable via `((res (? !u8-vec)) ...)` to preserve linear ownership) on valid tag or zeroing `dst[0..src-len-16)` via a DSE-immune wipe and returning `nil` on authentication failure.
-- **[`secret-slot-tls13-seal`](../src/xa_air_rt_w1_data_siv.aln#L1145):**
+- **[`secret-slot-tls13-seal`](../src/xa_air_rt_w1_data_siv.aln#L998):**
   - **Signature:** `(secret-slot-tls13-seal suite pair-h seq ict body)`
   - **Cap:** `pure`
   - **Description:** Seal one RFC 8446 TLS 1.3 record (`len(body) + 22` bytes, outer header + AEAD ciphertext + 16-byte tag) directly from a live paired traffic-secret `SecretSlot` (`tx_secret || rx_secret`, `suite` 1 = AES-128-GCM/SHA-256, 2 = AES-256-GCM/SHA-384, 3 = ChaCha20-Poly1305/SHA-256, `0 <= len(body) <= 16384`). Caches the derived epoch TX key, 12-byte base IV, and pre-expanded AES-GCM round-key/GHASH tables inside the `MADV_DONTDUMP`/`MADV_WIPEONFORK` cache (atomically wiped by `secret-slot-wipe! pair-h`), streaming `body` directly into the single output record buffer with zero intermediate plaintext copy on x86-64 HW AES-GCM.
-- **[`secret-slot-tls13-open`](../src/xa_air_rt_w1_data_siv.aln#L1176):**
+- **[`secret-slot-tls13-open`](../src/xa_air_rt_w1_data_siv.aln#L1022):**
   - **Signature:** `(secret-slot-tls13-open suite pair-h seq rec)`
   - **Cap:** `pure`
   - **Description:** Decrypt and authenticate one 5-byte-framed RFC 8446 TLS 1.3 ApplicationData record using the RX half of live paired traffic-secret `SecretSlot` `pair-h` and cached epoch RX key/IV/AES-GCM schedule, stripping RFC 8446 Section 5.4 trailing zero padding in-place with zero extra plaintext copy and returning `(cons ict body)` on tag match (with `ict == 0` and `body == ""` for illegal all-zero inner plaintext) or wiping the output buffer and returning `nil` on framing/authentication failure.
@@ -1868,23 +1868,23 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(secret-slot-quic-1rtt-open-into dst suite keys-h largest-pn pn-off pkt pkt-len)`
   - **Cap:** `pure`
   - **Description:** Zero-allocation RFC 9001 Section 5 and RFC 9000 Appendix A.3 QUIC v1 packet unprotection into `!u8-vec` `dst` (safe for `dst == pkt` in-place or a separate destination buffer, leaving borrowed `pkt` untouched on failure; `-1 <= largest-pn < 2^62`, `pkt-len < 2^32`). Removes header protection from `pkt[0..pkt-len)`, reconstructs the full 62-bit packet number from `largest-pn`, verifies the 16-byte authentication tag in constant time, and decrypts into `dst[hdr-len..pkt-len-16)`. On success writes the unmasked header to `dst[0..hdr-len)` and a 16-byte little-endian metadata trailer `(u64le full_pn, u32le hdr_len, u32le pt_len)` to `dst[pkt-len-16..pkt-len)` and returns `dst`; on authentication failure, truncated wire packet, or out-of-range reconstructed PN (`>= 2^62`), performs a DSE-immune zero wipe of `dst[0..pkt-len)` and returns `nil`.
-- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L1223):**
+- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L1059):**
   - **Signature:** `(secret-slot-hmac-into alg h msg)`
   - **Cap:** `pure`
   - **Description:** Compute HMAC over `msg` keyed by `SecretSlot` `h` and write the output directly into a fresh `SecretSlot` handle (zero GC key or MAC copy).
-- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L1242):**
+- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L1078):**
   - **Signature:** `(secret-slot-hkdf-expand alg prk-h info out-len)`
   - **Cap:** `pure`
   - **Description:** Derive `1..96` bytes via HKDF-Expand from PRK `SecretSlot` `prk-h` directly into a fresh `SecretSlot` handle (zero GC copy).
-- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L1278):**
+- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L1114):**
   - **Signature:** `(secret-slot-hkdf-iv12 alg prk-h info)`
   - **Cap:** `pure`
   - **Description:** Derive a 12-byte non-secret IV string via HKDF-Expand from PRK `SecretSlot` `prk-h` without exposing `prk-h` to the GC heap.
-- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L1301):**
+- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L1137):**
   - **Signature:** `(secret-slot-aes128-ecb h blk16)`
   - **Cap:** `pure`
   - **Description:** Encrypt one 16-byte block (QUIC header protection) directly from `SecretSlot` `h` without copying the key onto the GC heap.
-- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L1339):**
+- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L1175):**
   - **Signature:** `(secret-slot-ct-eq h1 h2)`
   - **Cap:** `pure`
   - **Description:** Constant-time full-length equality comparison between two live `SecretSlot` handles.
@@ -1979,17 +1979,17 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](ALIEN-U64-DESIGN.md)). Inside straight-line code, joins, and loops, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
 
-- **`u64`** ([`rt_b_u64`](../src/xa_air_rt_w1_data.aln#L941)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
-- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/xa_air_rt_w1_data.aln#L945)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
-- **`u64-not`** ([`rt_b_u64_not`](../src/xa_air_rt_w1_data.aln#L949)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/xa_air_rt_w1_data.aln#L953)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
-- **`u64+`** ([`rt_b_u64_add`](../src/xa_air_rt_w1_data.aln#L957)) / **`u64-`** ([`rt_b_u64_sub`](../src/xa_air_rt_w1_data.aln#L962)) / **`u64*`** ([`rt_b_u64_mul`](../src/xa_air_rt_w1_data.aln#L967)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
-- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/xa_air_rt_w1_data.aln#L972)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
-- **`u64-div`** ([`rt_b_u64_div`](../src/xa_air_rt_w1_data.aln#L977)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/xa_air_rt_w1_data.aln#L983)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
-- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/xa_air_rt_w1_data.aln#L989)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/xa_air_rt_w1_data.aln#L994)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
-- **`u64-and`** ([`rt_b_u64_and`](../src/xa_air_rt_w1_data.aln#L1003)) / **`u64-or`** ([`rt_b_u64_or`](../src/xa_air_rt_w1_data.aln#L1008)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/xa_air_rt_w1_data.aln#L1013)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
-- **`u64-shl`** ([`rt_b_u64_shl`](../src/xa_air_rt_w1_data.aln#L1018)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/xa_air_rt_w1_data.aln#L1023)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/xa_air_rt_w1_data.aln#L1028)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
-- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/xa_air_rt_w1_data.aln#L1033)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/xa_air_rt_w1_data.aln#L1038)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
-- **`u64=`** ([`rt_b_u64_eq`](../src/xa_air_rt_w1_data.aln#L1043)) / **`u64<`** ([`rt_b_u64_lt`](../src/xa_air_rt_w1_data.aln#L1048)) / **`u64<=`** ([`rt_b_u64_le`](../src/xa_air_rt_w1_data.aln#L1053)) / **`u64>`** ([`rt_b_u64_gt`](../src/xa_air_rt_w1_data.aln#L1058)) / **`u64>=`** ([`rt_b_u64_ge`](../src/xa_air_rt_w1_data.aln#L1063)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
+- **`u64`** ([`rt_b_u64`](../src/xa_air_rt_w1_data.aln#L750)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
+- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/xa_air_rt_w1_data.aln#L751)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
+- **`u64-not`** ([`rt_b_u64_not`](../src/xa_air_rt_w1_data.aln#L752)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/xa_air_rt_w1_data.aln#L753)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
+- **`u64+`** ([`rt_b_u64_add`](../src/xa_air_rt_w1_data.aln#L754)) / **`u64-`** ([`rt_b_u64_sub`](../src/xa_air_rt_w1_data.aln#L754)) / **`u64*`** ([`rt_b_u64_mul`](../src/xa_air_rt_w1_data.aln#L754)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
+- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/xa_air_rt_w1_data.aln#L754)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
+- **`u64-div`** ([`rt_b_u64_div`](../src/xa_air_rt_w1_data.aln#L755)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/xa_air_rt_w1_data.aln#L755)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
+- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/xa_air_rt_w1_data.aln#L755)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/xa_air_rt_w1_data.aln#L756)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
+- **`u64-and`** ([`rt_b_u64_and`](../src/xa_air_rt_w1_data.aln#L756)) / **`u64-or`** ([`rt_b_u64_or`](../src/xa_air_rt_w1_data.aln#L756)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/xa_air_rt_w1_data.aln#L757)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
+- **`u64-shl`** ([`rt_b_u64_shl`](../src/xa_air_rt_w1_data.aln#L757)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/xa_air_rt_w1_data.aln#L757)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/xa_air_rt_w1_data.aln#L757)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
+- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/xa_air_rt_w1_data.aln#L758)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/xa_air_rt_w1_data.aln#L758)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
+- **`u64=`** ([`rt_b_u64_eq`](../src/xa_air_rt_w1_data.aln#L758)) / **`u64<`** ([`rt_b_u64_lt`](../src/xa_air_rt_w1_data.aln#L759)) / **`u64<=`** ([`rt_b_u64_le`](../src/xa_air_rt_w1_data.aln#L759)) / **`u64>`** ([`rt_b_u64_gt`](../src/xa_air_rt_w1_data.aln#L759)) / **`u64>=`** ([`rt_b_u64_ge`](../src/xa_air_rt_w1_data.aln#L759)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
 
 ---
 
@@ -2171,39 +2171,39 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-random-bytes n)`
   - **Cap:** `!fs-ro`
   - **Description:** Return `n` (`0 <= n <= 256`) cryptographically secure random bytes from the OS CSPRNG (`getrandom` / `arc4random_buf` / `BCryptGenRandom`), retrying short reads/`EINTR` and failing closed on errors.
-- **[`sys-stat`](../src/xa_air_rt_w1_sys_io.aln#L1058):**
+- **[`sys-stat`](../src/xa_air_rt_w1_sys_io.aln#L851):**
   - **Signature:** `(sys-stat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-lstat`](../src/xa_air_rt_w1_sys_io.aln#L1089):**
+- **[`sys-lstat`](../src/xa_air_rt_w1_sys_io.aln#L856):**
   - **Signature:** `(sys-lstat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L1115):**
+- **[`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L857):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
   - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
-- **[`sys-getcwd`](../src/xa_air_rt_w1_sys_io.aln#L1124):**
+- **[`sys-getcwd`](../src/xa_air_rt_w1_sys_io.aln#L863):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L1282):**
+- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L957):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
-- **[`sys-mkdir`](../src/xa_air_rt_w1_sys_io.aln#L1260):**
+- **[`sys-mkdir`](../src/xa_air_rt_w1_sys_io.aln#L937):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/xa_air_rt_w1_sys_io.aln#L1270):**
+- **[`sys-rename`](../src/xa_air_rt_w1_sys_io.aln#L945):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L1277):**
+- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L952):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
-- **[`sys-exec`](../src/xa_air_rt_w1_sys_io.aln#L274):**
+- **[`sys-exec`](../src/xa_air_rt_w1_sys_io.aln#L280):**
   - **Signature:** `(sys-exec argv-list stdin-str)`
   - **Cap:** `!exec`
   - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`) feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
@@ -2224,11 +2224,11 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).
-- **[`mmap-file`](../src/xa_air_rt_w1_sys_io.aln#L704):**
+- **[`mmap-file`](../src/xa_air_rt_w1_sys_io.aln#L665):**
   - **Signature:** `(mmap-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`.
-- **[`xa-write-elf-raw`](../src/xa_air_rt_w1_sys_io.aln#L989):**
+- **[`xa-write-elf-raw`](../src/xa_air_rt_w1_sys_io.aln#L816):**
   - **Signature:** `(xa-write-elf-raw path bytes)`
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
@@ -2403,35 +2403,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L1534):**
+- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L1216):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L1604):**
+- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L1254):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L1582):**
+- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L1239):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L1772):**
+- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L1362):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1774):**
+- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1364):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1785):**
+- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1375):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1811):**
+- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1401):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1860):**
+- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1450):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.

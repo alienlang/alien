@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 224 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -188,101 +188,64 @@ function xaX64MirUnknownErr(op) {
   throw new Error(("Unknown x86-64 MIR opcode: " + al_str(op)));
 }
 
-/** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
-/** @param {string} op @returns {bigint} */
-function xaOpIdA(op) {
-  if (al_equal(op, "add-ri")) {
-    return 11n;
-  } else if (al_equal(op, "add32-ri")) {
-    return 266n;
-  } else if (al_equal(op, "add-rr")) {
-    return 23n;
-  } else if (al_equal(op, "and-ri")) {
-    return 31n;
-  } else if (al_equal(op, "and-rr")) {
-    return 26n;
-  } else if (al_equal(op, "adc-rr")) {
-    return 29n;
-  } else if (al_equal(op, "ascii")) {
-    return 48n;
-  } else if (al_equal(op, "align8")) {
-    return 50n;
-  } else if (al_equal(op, "align16")) {
-    return 51n;
-  } else if (al_equal(op, "align32")) {
-    return 191n;
-  } else if (al_equal(op, "align64")) {
-    return 267n;
-  } else if (al_equal(op, "addsd-xx")) {
-    return 86n;
-  } else if (al_equal(op, "addpd-xx")) {
-    return 99n;
-  } else if (al_equal(op, "addss-xx")) {
-    return 118n;
-  } else if (al_equal(op, "addps-xx")) {
-    return 169n;
+/** Parse unsigned decimal integer in `s[i..end)`. */
+// local
+function xaOpIdUint(s, i, end, acc) {
+  if ((i >= end)) {
+    return acc;
+  } else {
+    return xaOpIdUint(s, al_wrap((i + 1n)), end, al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))));
+  }
+}
+
+/** Look up `op` in `|op:id|` flat string table, returning opcode id or -1 if absent. */
+// local
+/** @param {string} op @param {string} tbl @returns {bigint} */
+function xaOpIdStrGet(op, tbl) {
+  if (((stringFind(op, "|", 0n) >= 0n) || (stringFind(op, ":", 0n) >= 0n))) {
+    return -1n;
+  } else {
+    const pos = stringFind(tbl, ("|" + op + ":"), 0n);
+    if ((pos < 0n)) {
+      return -1n;
+    } else {
+      const a0 = al_wrap((pos + al_wrap((al_len(op) + 2n))));
+      const e0 = stringFind(tbl, "|", a0);
+      return xaOpIdUint(tbl, a0, e0, 0n);
+    }
+  }
+}
+
+/** Look up `op` in flat string table `tbl` or trap via `xa-op-id-bad`. */
+// local
+/** @param {string} op @param {string} tbl @returns {bigint} */
+function xaOpIdStr(op, tbl) {
+  const id = xaOpIdStrGet(op, tbl);
+  if ((id >= 0n)) {
+    return id;
   } else {
     return xaOpIdBad(op);
   }
+}
+
+/** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
+/** @param {string} op @returns {bigint} */
+function xaOpIdA(op) {
+  return xaOpIdStr(op, "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|");
 }
 
 /** Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdC(op) {
-  if (al_equal(op, "cmp-ri")) {
-    return 10n;
-  } else if (al_equal(op, "cmp-rr")) {
-    return 22n;
-  } else if (al_equal(op, "call")) {
-    return 9n;
-  } else if (al_equal(op, "call-r")) {
-    return 59n;
-  } else if (al_equal(op, "cpuid")) {
-    return 103n;
-  } else if (al_equal(op, "cqo")) {
-    return 52n;
-  } else if (al_equal(op, "cmovcc")) {
-    return 76n;
-  } else if (al_equal(op, "cvtsi2sd-xr")) {
-    return 92n;
-  } else if (al_equal(op, "cvttsd2si-rx")) {
-    return 93n;
-  } else if (al_equal(op, "cvtss2sd-xx")) {
-    return 116n;
-  } else if (al_equal(op, "cvtsd2ss-xx")) {
-    return 117n;
-  } else if (al_equal(op, "cmpps-xxi")) {
-    return 223n;
-  } else {
-    return xaOpIdBad(op);
-  }
+  return xaOpIdStr(op, "|cmp-ri:10|cmp-rr:22|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|");
 }
 
 /** Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdM(op) {
-  if (al_equal(op, "mov-rr")) {
-    return 1n;
-  } else if (al_equal(op, "mov-rm")) {
-    return 2n;
-  } else if (al_equal(op, "mov-mr")) {
-    return 3n;
-  } else if (al_equal(op, "mov-ri")) {
-    return 4n;
-  } else if (al_equal(op, "mov-rrip")) {
-    return 16n;
-  } else if (al_equal(op, "mov-ripr")) {
-    return 17n;
-  } else if (al_equal(op, "mov-mr8")) {
-    return 39n;
-  } else if (al_equal(op, "movzx-rm8")) {
-    return 38n;
-  } else if (al_equal(op, "movzx-rx8")) {
-    return 40n;
-  } else if (al_equal(op, "mov-xr8")) {
-    return 41n;
-  } else if (al_equal(op, "mov-rx32")) {
-    return 42n;
+  const id = xaOpIdStrGet(op, "|mov-rr:1|mov-rm:2|mov-mr:3|mov-ri:4|mov-rrip:16|mov-ripr:17|mov-mr8:39|movzx-rm8:38|movzx-rx8:40|mov-xr8:41|mov-rx32:42|");
+  if ((id >= 0n)) {
+    return id;
   } else {
     return xaOpIdM2(op);
   }
@@ -291,262 +254,27 @@ function xaOpIdM(op) {
 /** Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdM2(op) {
-  if (al_equal(op, "mov-xr32")) {
-    return 43n;
-  } else if (al_equal(op, "mov-rx64")) {
-    return 44n;
-  } else if (al_equal(op, "mov-xr64")) {
-    return 45n;
-  } else if (al_equal(op, "mov-rr32")) {
-    return 56n;
-  } else if (al_equal(op, "mov-rgs")) {
-    return 70n;
-  } else if (al_equal(op, "mov-gsr")) {
-    return 71n;
-  } else if (al_equal(op, "mul-r")) {
-    return 63n;
-  } else if (al_equal(op, "movq-xr")) {
-    return 79n;
-  } else if (al_equal(op, "movq-rx")) {
-    return 80n;
-  } else if (al_equal(op, "movdqu-xm")) {
-    return 81n;
-  } else if (al_equal(op, "mulsd-xx")) {
-    return 88n;
-  } else if (al_equal(op, "minsd-xx")) {
-    return 184n;
-  } else if (al_equal(op, "maxsd-xx")) {
-    return 185n;
-  } else if (al_equal(op, "minps-xx")) {
-    return 200n;
-  } else if (al_equal(op, "minpd-xx")) {
-    return 201n;
-  } else if (al_equal(op, "maxps-xx")) {
-    return 202n;
-  } else if (al_equal(op, "maxpd-xx")) {
-    return 203n;
-  } else if (al_equal(op, "mulpd-xx")) {
-    return 100n;
-  } else if (al_equal(op, "movsd-xx")) {
-    return 94n;
-  } else if (al_equal(op, "movsd-xm")) {
-    return 95n;
-  } else if (al_equal(op, "movsd-mx")) {
-    return 96n;
-  } else if (al_equal(op, "movupd-xm")) {
-    return 97n;
-  } else if (al_equal(op, "movupd-mx")) {
-    return 98n;
-  } else if (al_equal(op, "movss-xm")) {
-    return 114n;
-  } else if (al_equal(op, "movss-mx")) {
-    return 115n;
-  } else if (al_equal(op, "mulss-xx")) {
-    return 119n;
-  } else if (al_equal(op, "mulps-xx")) {
-    return 170n;
-  } else if (al_equal(op, "movsxd-rx32")) {
-    return 120n;
-  } else if (al_equal(op, "mov-rm32")) {
-    return 135n;
-  } else if (al_equal(op, "movsxd-rm32")) {
-    return 261n;
-  } else if (al_equal(op, "bt-rr")) {
-    return 263n;
-  } else if (al_equal(op, "mov-mr32")) {
-    return 136n;
-  } else if (al_equal(op, "movzx-rb")) {
-    return 141n;
-  } else if (al_equal(op, "mov-mi64")) {
-    return 142n;
-  } else if (al_equal(op, "movsx-rm16")) {
-    return 143n;
-  } else if (al_equal(op, "movzx-rm16")) {
-    return 245n;
-  } else if (al_equal(op, "movzx-rx16")) {
-    return 246n;
-  } else if (al_equal(op, "mov-rx32-1")) {
-    return 247n;
-  } else if (al_equal(op, "mov-xr32-1")) {
-    return 248n;
-  } else if (al_equal(op, "mov-mr16")) {
-    return 144n;
-  } else if (al_equal(op, "movsx-rr")) {
-    return 145n;
-  } else if (al_equal(op, "mov-gsi64")) {
-    return 150n;
-  } else if (al_equal(op, "movdqu-mx")) {
-    return 151n;
-  } else if (al_equal(op, "movdqa-xx")) {
-    return 152n;
-  } else if (al_equal(op, "movdqu-xrip")) {
-    return 180n;
-  } else {
-    return xaOpIdBad(op);
-  }
+  return xaOpIdStr(op, "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|");
 }
 
 /** Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdP(op) {
-  if (al_equal(op, "push")) {
-    return 18n;
-  } else if (al_equal(op, "pop")) {
-    return 19n;
-  } else if (al_equal(op, "push-i")) {
-    return 20n;
-  } else if (al_equal(op, "popcnt-rr")) {
-    return 69n;
-  } else if (al_equal(op, "pause")) {
-    return 75n;
-  } else if (al_equal(op, "pcmpeqb-xx")) {
-    return 82n;
-  } else if (al_equal(op, "por-xx")) {
-    return 83n;
-  } else if (al_equal(op, "pmovmskb-rx")) {
-    return 84n;
-  } else if (al_equal(op, "punpcklqdq-xx")) {
-    return 85n;
-  } else if (al_equal(op, "punpckhqdq-xx")) {
-    return 153n;
-  } else if (al_equal(op, "paddd-xx")) {
-    return 154n;
-  } else if (al_equal(op, "paddb-xx")) {
-    return 179n;
-  } else if (al_equal(op, "pcmpgtb-xx")) {
-    return 181n;
-  } else if (al_equal(op, "paddq-xx")) {
-    return 192n;
-  } else if (al_equal(op, "psubq-xx")) {
-    return 193n;
-  } else if (al_equal(op, "pand-xx")) {
-    return 195n;
-  } else if (al_equal(op, "psubd-xx")) {
-    return 199n;
-  } else if (al_equal(op, "pcmpgtd-xx")) {
-    return 204n;
-  } else if (al_equal(op, "pmuludq-xx")) {
-    return 205n;
-  } else if (al_equal(op, "punpckldq-xx")) {
-    return 206n;
-  } else if (al_equal(op, "pshufd-xxi")) {
-    return 155n;
-  } else if (al_equal(op, "pshufb-xx")) {
-    return 156n;
-  } else if (al_equal(op, "palignr-xxi")) {
-    return 157n;
-  } else if (al_equal(op, "pxor-xx")) {
-    return 168n;
-  } else if (al_equal(op, "pmaddwd-xx")) {
-    return 217n;
-  } else if (al_equal(op, "punpcklbw-xx")) {
-    return 218n;
-  } else if (al_equal(op, "punpckhbw-xx")) {
-    return 219n;
-  } else if (al_equal(op, "psraw-xi")) {
-    return 220n;
-  } else if (al_equal(op, "packssdw-xx")) {
-    return 222n;
-  } else if (al_equal(op, "pandn-xx")) {
-    return 224n;
-  } else {
-    return xaOpIdBad(op);
-  }
+  return xaOpIdStr(op, "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|");
 }
 
 /** Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdS(op) {
-  if (al_equal(op, "sub-ri")) {
-    return 12n;
-  } else if (al_equal(op, "sub-rr")) {
-    return 24n;
-  } else if (al_equal(op, "sbb-rr")) {
-    return 30n;
-  } else if (al_equal(op, "shl-ri")) {
-    return 34n;
-  } else if (al_equal(op, "shr-ri")) {
-    return 35n;
-  } else if (al_equal(op, "sar-ri")) {
-    return 36n;
-  } else if (al_equal(op, "syscall")) {
-    return 53n;
-  } else if (al_equal(op, "shl-rcl")) {
-    return 57n;
-  } else if (al_equal(op, "shr-rcl")) {
-    return 58n;
-  } else if (al_equal(op, "sar-rcl")) {
-    return 67n;
-  } else if (al_equal(op, "subsd-xx")) {
-    return 87n;
-  } else if (al_equal(op, "subpd-xx")) {
-    return 194n;
-  } else if (al_equal(op, "subps-xx")) {
-    return 198n;
-  } else if (al_equal(op, "sqrtsd-xx")) {
-    return 90n;
-  } else if (al_equal(op, "sqrtpd-xx")) {
-    return 209n;
-  } else if (al_equal(op, "setcc")) {
-    return 140n;
-  } else if (al_equal(op, "sha256rnds2-xx")) {
-    return 158n;
-  } else if (al_equal(op, "sha256msg1-xx")) {
-    return 159n;
-  } else if (al_equal(op, "sha256msg2-xx")) {
-    return 160n;
-  } else if (al_equal(op, "sha1rnds4-xxi")) {
-    return 239n;
-  } else if (al_equal(op, "sha1nexte-xx")) {
-    return 240n;
-  } else if (al_equal(op, "sha1msg1-xx")) {
-    return 241n;
-  } else if (al_equal(op, "sha1msg2-xx")) {
-    return 242n;
-  } else if (al_equal(op, "shufps-xxi")) {
-    return 221n;
-  } else {
-    return xaOpIdBad(op);
-  }
+  return xaOpIdStr(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|");
 }
 
 /** Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdV(op) {
-  if (al_equal(op, "vzeroupper")) {
-    return 105n;
-  } else if (al_equal(op, "vmovupd-ym")) {
-    return 106n;
-  } else if (al_equal(op, "vmovupd-my")) {
-    return 107n;
-  } else if (al_equal(op, "vaddpd-yyy")) {
-    return 108n;
-  } else if (al_equal(op, "vmulpd-yyy")) {
-    return 109n;
-  } else if (al_equal(op, "vfmadd231pd-yyy")) {
-    return 110n;
-  } else if (al_equal(op, "vfmadd231sd-xxx")) {
-    return 161n;
-  } else if (al_equal(op, "vbroadcastsd-ym")) {
-    return 111n;
-  } else if (al_equal(op, "vextractf128-xyi")) {
-    return 112n;
-  } else if (al_equal(op, "vpxor-yyy")) {
-    return 113n;
-  } else if (al_equal(op, "vsubpd-yyy")) {
-    return 212n;
-  } else if (al_equal(op, "vdivpd-yyy")) {
-    return 213n;
-  } else if (al_equal(op, "vsqrtpd-yy")) {
-    return 214n;
-  } else if (al_equal(op, "vfnmadd231sd-xxx")) {
-    return 215n;
-  } else if (al_equal(op, "vfnmadd231ss-xxx")) {
-    return 216n;
-  } else if (al_equal(op, "vcvtph2ps-xx")) {
-    return 225n;
-  } else if (al_equal(op, "vcvtps2ph-xxi")) {
-    return 226n;
+  const id = xaOpIdStrGet(op, "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|");
+  if ((id >= 0n)) {
+    return id;
   } else {
     return xaOpIdV2(op);
   }
@@ -555,104 +283,10 @@ function xaOpIdV(op) {
 /** Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdV2(op) {
-  if (al_equal(op, "vmovups-ym")) {
-    return 121n;
-  } else if (al_equal(op, "vmovups-my")) {
-    return 122n;
-  } else if (al_equal(op, "vaddps-yyy")) {
-    return 123n;
-  } else if (al_equal(op, "vmulps-yyy")) {
-    return 124n;
-  } else if (al_equal(op, "vfmadd231ps-yyy")) {
-    return 125n;
-  } else if (al_equal(op, "vfmadd231ss-xxx")) {
-    return 162n;
-  } else if (al_equal(op, "vbroadcastss-ym")) {
-    return 126n;
-  } else if (al_equal(op, "vmovdqu-ym")) {
-    return 127n;
-  } else if (al_equal(op, "vmovdqu-my")) {
-    return 128n;
-  } else if (al_equal(op, "vpaddd-yyy")) {
-    return 129n;
-  } else if (al_equal(op, "vpmulld-yyy")) {
-    return 130n;
-  } else if (al_equal(op, "vpcmpeqb-yyy")) {
-    return 131n;
-  } else if (al_equal(op, "vpmovmskb-ry")) {
-    return 132n;
-  } else if (al_equal(op, "vpbroadcastb-yx")) {
-    return 133n;
-  } else if (al_equal(op, "vcvtps2pd-ym")) {
-    return 134n;
-  } else if (al_equal(op, "vmovapd-yy")) {
-    return 164n;
-  } else if (al_equal(op, "vbroadcastsd-yx")) {
-    return 165n;
-  } else if (al_equal(op, "vbroadcastss-yx")) {
-    return 166n;
-  } else if (al_equal(op, "vcvtps2pd-yx")) {
-    return 167n;
-  } else if (al_equal(op, "vpmovsxdq-ym")) {
-    return 171n;
-  } else if (al_equal(op, "vpaddq-yyy")) {
-    return 172n;
-  } else if (al_equal(op, "vpmovsxdq-yx")) {
-    return 173n;
-  } else if (al_equal(op, "vpor-yyy")) {
-    return 174n;
-  } else if (al_equal(op, "vfmadd213pd-yyy")) {
-    return 175n;
-  } else if (al_equal(op, "vfmadd213ps-yyy")) {
-    return 176n;
-  } else if (al_equal(op, "vpsubq-yyy")) {
-    return 249n;
-  } else if (al_equal(op, "vpand-yyy")) {
-    return 250n;
-  } else if (al_equal(op, "vpmuludq-yyy")) {
-    return 251n;
-  } else if (al_equal(op, "vpunpcklqdq-yyy")) {
-    return 252n;
-  } else if (al_equal(op, "vpsrlq-yyi")) {
-    return 253n;
-  } else if (al_equal(op, "vpsllq-yyi")) {
-    return 254n;
-  } else if (al_equal(op, "vpshufd-yyi")) {
-    return 255n;
-  } else if (al_equal(op, "vpbroadcastq-yx")) {
-    return 256n;
-  } else if (al_equal(op, "vinserti128-yyxi")) {
-    return 257n;
-  } else if (al_equal(op, "vextracti128-xyi")) {
-    return 258n;
-  } else if (al_equal(op, "vmovq-xr")) {
-    return 259n;
-  } else if (al_equal(op, "vmovq-rx")) {
-    return 260n;
-  } else if (al_equal(op, "vpmullq-yyy")) {
-    return 264n;
-  } else if (al_equal(op, "vprolq-yyi")) {
-    return 265n;
-  } else if (al_equal(op, "vpcmpgtb-yyy")) {
-    return 268n;
-  } else if (al_equal(op, "vpcmpgtd-yyy")) {
-    return 269n;
-  } else if (al_equal(op, "vcmppd-yyyi")) {
-    return 270n;
-  } else if (al_equal(op, "vmovmskps-ry")) {
-    return 271n;
-  } else if (al_equal(op, "vmovmskpd-ry")) {
-    return 272n;
-  } else if (al_equal(op, "vpsubd-yyy")) {
-    return 273n;
-  } else if (al_equal(op, "vpsrld-yyi")) {
-    return 274n;
-  } else if (al_equal(op, "vpslld-yyi")) {
-    return 275n;
-  } else if (al_equal(op, "vpblendd-yyyi")) {
+  if (al_equal(op, "vpblendd-yyyi")) {
     return 276n;
   } else {
-    return xaOpIdBad(op);
+    return xaOpIdStr(op, "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|");
   }
 }
 
@@ -671,17 +305,7 @@ function xaOpId(op) {
       }
       case 98n:
       {
-        if (al_equal(op, "bsf-rr")) {
-          return 78n;
-        } else if (al_equal(op, "bsr-rr")) {
-          return 139n;
-        } else if (al_equal(op, "bswap32")) {
-          return 138n;
-        } else if (al_equal(op, "bswap64")) {
-          return 207n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|");
       }
       case 99n:
       {
@@ -689,17 +313,7 @@ function xaOpId(op) {
       }
       case 100n:
       {
-        if (al_equal(op, "div-r")) {
-          return 65n;
-        } else if (al_equal(op, "div-r32")) {
-          return 238n;
-        } else if (al_equal(op, "divsd-xx")) {
-          return 89n;
-        } else if (al_equal(op, "divpd-xx")) {
-          return 208n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|div-r:65|div-r32:238|divsd-xx:89|divpd-xx:208|");
       }
       case 102n:
       {
@@ -719,59 +333,15 @@ function xaOpId(op) {
       }
       case 105n:
       {
-        if (al_equal(op, "imul-rr")) {
-          return 37n;
-        } else if (al_equal(op, "imul-r")) {
-          return 64n;
-        } else if (al_equal(op, "idiv-r")) {
-          return 66n;
-        } else if (al_equal(op, "imul-rri")) {
-          return 77n;
-        } else if (al_equal(op, "in-al-dx")) {
-          return 227n;
-        } else if (al_equal(op, "in-ax-dx")) {
-          return 228n;
-        } else if (al_equal(op, "in-eax-dx")) {
-          return 229n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|");
       }
       case 106n:
       {
-        if (al_equal(op, "jcc")) {
-          return 5n;
-        } else if (al_equal(op, "jcc-s")) {
-          return 6n;
-        } else if (al_equal(op, "jmp")) {
-          return 7n;
-        } else if (al_equal(op, "jmp-s")) {
-          return 8n;
-        } else if (al_equal(op, "jmp-r")) {
-          return 60n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|");
       }
       case 108n:
       {
-        if (al_equal(op, "label")) {
-          return 0n;
-        } else if (al_equal(op, "lea-rm")) {
-          return 14n;
-        } else if (al_equal(op, "lea-rip")) {
-          return 15n;
-        } else if (al_equal(op, "lea-sib")) {
-          return 148n;
-        } else if (al_equal(op, "lock-xadd-mr")) {
-          return 72n;
-        } else if (al_equal(op, "lock-xchg-mr")) {
-          return 73n;
-        } else if (al_equal(op, "lock-cmpxchg-mr")) {
-          return 74n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|");
       }
       case 109n:
       {
@@ -789,19 +359,7 @@ function xaOpId(op) {
       }
       case 111n:
       {
-        if (al_equal(op, "or-rr")) {
-          return 25n;
-        } else if (al_equal(op, "or-ri")) {
-          return 32n;
-        } else if (al_equal(op, "out-dx-al")) {
-          return 230n;
-        } else if (al_equal(op, "out-dx-ax")) {
-          return 231n;
-        } else if (al_equal(op, "out-dx-eax")) {
-          return 232n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|or-rr:25|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|");
       }
       case 112n:
       {
@@ -819,35 +377,7 @@ function xaOpId(op) {
       }
       case 114n:
       {
-        if (al_equal(op, "ret")) {
-          return 21n;
-        } else if (al_equal(op, "rep-movsb")) {
-          return 54n;
-        } else if (al_equal(op, "rep-movsq")) {
-          return 55n;
-        } else if (al_equal(op, "rep-stosb")) {
-          return 243n;
-        } else if (al_equal(op, "rep-stosq")) {
-          return 244n;
-        } else if (al_equal(op, "rdtsc")) {
-          return 68n;
-        } else if (al_equal(op, "ror-ri32")) {
-          return 137n;
-        } else if (al_equal(op, "ror-ri64")) {
-          return 183n;
-        } else if (al_equal(op, "rdgsbase")) {
-          return 177n;
-        } else if (al_equal(op, "rdmsr")) {
-          return 233n;
-        } else if (al_equal(op, "rdrand-r")) {
-          return 235n;
-        } else if (al_equal(op, "rdseed-r")) {
-          return 236n;
-        } else if (al_equal(op, "roundsd-xxi")) {
-          return 262n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|ret:21|rep-movsb:54|rep-movsq:55|rep-stosb:243|rep-stosq:244|rdtsc:68|ror-ri32:137|ror-ri64:183|rdgsbase:177|rdmsr:233|rdrand-r:235|rdseed-r:236|roundsd-xxi:262|");
       }
       case 115n:
       {
@@ -891,17 +421,7 @@ function xaOpId(op) {
       }
       case 120n:
       {
-        if (al_equal(op, "xor-rr")) {
-          return 27n;
-        } else if (al_equal(op, "xor-rr32")) {
-          return 163n;
-        } else if (al_equal(op, "xor-ri")) {
-          return 33n;
-        } else if (al_equal(op, "xgetbv")) {
-          return 104n;
-        } else {
-          return xaOpIdBad(op);
-        }
+        return xaOpIdStr(op, "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|");
       }
       case 122n:
       {
