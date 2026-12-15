@@ -940,6 +940,75 @@
   (cond ((null xs) nil) ((live-exact-unshadowed? (car xs) pat prot) t)
         (t (live-exact-unsh-list? (cdr xs) pat prot))))
 
+;; Looks up an expected provenance RHS for binding vname in prov; returns nil if absent.
+(def- prov-lookup ((prov (list any)) (vname str)) -> any
+  (cond
+    ((null prov) nil)
+    ((equal (car (car prov)) vname) (car prov))
+    (t (prov-lookup (cdr prov) vname))))
+
+;; Removes binding vname from provenance checklist prov once its exact RHS is verified.
+(def- prov-drop ((prov (list any)) (vname str)) -> (list any)
+  (cond
+    ((null prov) nil)
+    ((equal (car (car prov)) vname) (cdr prov))
+    (t (cons (car prov) (prov-drop (cdr prov) vname)))))
+
+;; True iff pat appears live, unshadowed, and only after every (var rhs) in prov was bound verbatim in enclosing let*.
+(def- live-exact-prov? ((e any) (pat any) (prot (list str)) (prov (list any))) -> bool
+  (cond
+    ((null prov) (live-exact-unshadowed? e pat prot))
+    ((not (pairp e)) nil)
+    (t (let ((hd (car e)) (tl (cdr e)))
+         (cond
+           ((and (stringp hd) (equal hd "let*")) (live-exact-prov-binds? (car tl) (cdr tl) pat prot prov))
+           ((and (stringp hd) (equal hd "let"))
+            (and (not (binds-shadow-prot? (car tl) prot)) (live-exact-prov-seq? (cdr tl) pat prot prov)))
+           ((and (stringp hd) (equal hd "cond")) (live-exact-prov-cond? tl pat prot prov))
+           ((and (stringp hd) (equal hd "if"))
+            (let* ((test (car tl)) (ct (const-truth test))
+                   (t-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                   (e-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+              (cond
+                ((eq ct 'true) (live-exact-prov? t-br pat prot prov))
+                ((eq ct 'false) (live-exact-prov? e-br pat prot prov))
+                (t (or (live-exact-prov? t-br pat prot prov) (live-exact-prov? e-br pat prot prov))))))
+           ((and (stringp hd) (equal hd "progn")) (live-exact-prov-seq? tl pat prot prov))
+           (t nil))))))
+
+;; Sequential let* helper for live-exact-prov?: validates exact provenance RHS and promotes verified locals to prot.
+(def- live-exact-prov-binds? ((binds (list any)) (body (list any)) (pat any) (prot (list str)) (prov (list any))) -> bool
+  (if (null binds)
+    (live-exact-prov-seq? body pat prot prov)
+    (let* ((b (car binds)) (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (hit (prov-lookup prov vname)))
+      (cond
+        ((and (not (equal vname "_")) (null prov) (live-exact-unshadowed? rhs pat prot) (var-reaches-live? rest body vname)) t)
+        ((str-in-list? vname prot) nil)
+        ((not (null hit))
+         (if (equal rhs (car (cdr hit)))
+           (live-exact-prov-binds? rest body pat (cons vname prot) (prov-drop prov vname))
+           nil))
+        (t (live-exact-prov-binds? rest body pat prot prov))))))
+
+;; Cond helper for live-exact-prov?.
+(def- live-exact-prov-cond? ((clauses (list any)) (pat any) (prot (list str)) (prov (list any))) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (live-exact-prov-cond? (cdr clauses) pat prot prov))
+        ((eq ct 'true) (live-exact-prov-seq? body pat prot prov))
+        (t (or (live-exact-prov-seq? body pat prot prov) (live-exact-prov-cond? (cdr clauses) pat prot prov)))))))
+
+;; Sequence helper for live-exact-prov?.
+(def- live-exact-prov-seq? ((xs (list any)) (pat any) (prot (list str)) (prov (list any))) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-exact-prov? (car xs) pat prot prov))
+        (t (live-exact-prov-seq? (cdr xs) pat prot prov))))
+
 ;; True iff exact predicate call pat (or (not pat)) is the sole controlling test of a live branch with distinct arms.
 (def- exact-guard-branch? ((e any) (pat any)) -> bool
   (if (not (pairp e))
@@ -1159,20 +1228,44 @@
              (list "media_frame:frame-orient:d4-dst-h"
                    (live-exact-unshadowed? f-fori (list "eg/d4-dst-h" "sw" "sh" "orientation") (list "orientation")))
              (list "media_frame:frame-orient:orient-buf!"
-                   (live-exact-unshadowed? f-fori
+                   (live-exact-prov? f-fori
                      (list "d4/orient-buf!" "sbuf" (list "plane-offset" "p0") (list "plane-row-stride" "p0")
                            "sw" "sh" "orientation" "ch" (list "u8-vec-make" "nbytes" "0")
                            "dw" "dh" "dstride" "nbytes")
-                     (list "orientation")))
+                     (list "f" "orientation" "fl")
+                     (list (list "fmt" (list "frame-format" "f"))
+                           (list "ch" (list "format-packed-channels" "fmt"))
+                           (list "sw" (list "frame-width" "f"))
+                           (list "sh" (list "frame-height" "f"))
+                           (list "dw" (list "eg/d4-dst-w" "sw" "sh" "orientation"))
+                           (list "dh" (list "eg/d4-dst-h" "sw" "sh" "orientation"))
+                           (list "nbytes" (list "mg/check-dims-bytes" "dw" "dh" "ch" "8"
+                                                (list "framelimits-max-width" "fl")
+                                                (list "framelimits-max-height" "fl")
+                                                (list "framelimits-max-pixels" "fl")
+                                                (list "framelimits-max-bytes" "fl")))
+                           (list "p0" (list "at" (list "frame-planes" "f") "0"))
+                           (list "sbuf" (list "at" (list "frame-buffers" "f") (list "plane-slot" "p0")))
+                           (list "dstride" (list "fx*" "dw" "ch")))))
              (list "image:apply-orientation:d4-dst-w"
                    (live-exact-unshadowed? f-iori (list "eg/d4-dst-w" "sw" "sh" "orient") (list "orient")))
              (list "image:apply-orientation:d4-dst-h"
                    (live-exact-unshadowed? f-iori (list "eg/d4-dst-h" "sw" "sh" "orient") (list "orient")))
              (list "image:image-apply-orientation:orient-buf!"
-                   (live-exact-unshadowed? f-iori
+                   (live-exact-prov? f-iori
                      (list "d4/orient-buf!" (list "image-bytes" "img") "0" "srow" "sw" "sh" "orient" "bpp"
                            (list "u8-vec-make" "nbytes" "0") "dw" "dh" "drow" "nbytes")
-                     (list "img" "orient")))
+                     (list "img" "orient")
+                     (list (list "sw" (list "image-width" "img"))
+                           (list "sh" (list "image-height" "img"))
+                           (list "ch" (list "image-channels" "img"))
+                           (list "depth" (list "image-depth" "img"))
+                           (list "dw" (list "eg/d4-dst-w" "sw" "sh" "orient"))
+                           (list "dh" (list "eg/d4-dst-h" "sw" "sh" "orient"))
+                           (list "bpp" (list "fx*" "ch" (list "fxshr" "depth" "3")))
+                           (list "srow" (list "fx*" "sw" "bpp"))
+                           (list "drow" (list "fx*" "dw" "bpp"))
+                           (list "nbytes" (list "fx*" "dh" "drow")))))
              (list "image:orient-flat-row!:d4-map-x"
                    (live-exact-unshadowed? f-irow (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy") d4-ori))
              (list "image:orient-flat-row!:d4-map-y"
@@ -1493,7 +1586,19 @@
          ;; 32) D4 shared kernel coordinate shadowing: (let ((dx 0)) (eg/d4-map-x sw sh ori dx dy))
          (d432 (replace-once d4 "(sx (eg/d4-map-x sw sh ori dx dy))"
                              "(sx (let ((dx 0)) (eg/d4-map-x sw sh ori dx dy)))"))
-         (miss32 (check-w11-caller-links et d432 mf im io ve vb)))
+         (miss32 (check-w11-caller-links et d432 mf im io ve vb))
+         ;; 57) D4 image caller argument shadowing: (let ((bpp 1)) (d4/orient-buf! ...))
+         (im57 (replace-once im "(d4/orient-buf! (image-bytes img) 0 srow sw sh orient bpp"
+                             "(let ((bpp 1)) (d4/orient-buf! (image-bytes img) 0 srow sw sh orient bpp"))
+         (im57b (replace-once im57 "(u8-vec-make nbytes 0) dw dh drow nbytes)"
+                              "(u8-vec-make nbytes 0) dw dh drow nbytes))"))
+         (miss57 (check-w11-caller-links et d4 mf im57b io ve vb))
+         ;; 58) D4 frame caller argument shadowing: (let ((ch 4)) (d4/orient-buf! ...))
+         (mf58 (replace-once mf "(d4/orient-buf! sbuf (plane-offset p0) (plane-row-stride p0)"
+                             "(let ((ch 4)) (d4/orient-buf! sbuf (plane-offset p0) (plane-row-stride p0)"))
+         (mf58b (replace-once mf58 "dw dh dstride nbytes))"
+                              "dw dh dstride nbytes)))"))
+         (miss58 (check-w11-caller-links et d4 mf58b im io ve vb)))
     (cond
       ((not (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss26))
        (progn (print-err "[FAIL] media proof self-test: removed exif-ifd-hdr-ok on str path was accepted") 1))
@@ -1509,6 +1614,10 @@
        (progn (print-err "[FAIL] media proof self-test: conditional bypass of exif-ifd-hdr-ok on u8-vec path was accepted") 1))
       ((not (str-in-list? "media_d4_buf:orient-src-at:d4-map-x" miss32))
        (progn (print-err "[FAIL] media proof self-test: shadowed D4 coordinate dx was accepted") 1))
+      ((not (str-in-list? "image:image-apply-orientation:orient-buf!" miss57))
+       (progn (print-err "[FAIL] media proof self-test 57: shadowed bpp in image-apply-orientation was accepted") 1))
+      ((not (str-in-list? "media_frame:frame-orient:orient-buf!" miss58))
+       (progn (print-err "[FAIL] media proof self-test 58: shadowed ch in frame-orient was accepted") 1))
       (t 0))))
 
 ;; Checks exact S-expression substring presence in a stripped def body for argument-preserving caller dominance.
@@ -1657,7 +1766,7 @@
        (progn (print-err "[FAIL] media proof self-test 55: prohibited media_resize import in jpeg was accepted") 1))
       ((not (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb"))
        (progn (print-err "[FAIL] media proof self-test 56: prohibited jpeg_thumb import in jpeg was accepted") 1))
-      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=56") 0)))))
+      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=58") 0)))))
 
 ;; Runs W11 VP8 + closure negative self-tests (cases 33..43), then W13 P20..P21 self-tests (cases 44..56).
 (def- run-self-test-w11-vp8 ((et str) (d4 str) (mf str) (im str) (io str) (ve str) (vb str)
