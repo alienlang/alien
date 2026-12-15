@@ -510,24 +510,22 @@
       fn
       (let* ((fx-in (xa-air-l-r1w-fx-run blocks nb (xa-air-fn-blkidx fn)))
              (sm-bs (if (fx= (fxand mask 4) 0) nil (xa-air-l-r1w-sarmul-run blocks nb fx-in (xa-air-fn-blkidx fn))))
-             (bs1 (if (null sm-bs) blocks sm-bs))
-             (fn1 (if (null sm-bs) fn
-                    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
-                      (xa-air-fn-caps fn) bs1 (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-                      (xa-air-fn-attrs fn))))
-             (fx-in1 (if (or (null sm-bs) (not (fx= (fxand mask 3) 3))) fx-in (xa-air-l-r1w-fx-run bs1 nb (xa-air-fn-blkidx fn))))
+             (fn1 (if (null sm-bs) fn (xa-air-opt-rebuild-fn-bi fn sm-bs (xa-air-fn-blkidx fn))))
+             (bs1 (xa-air-fn-blocks fn1))
+             (fx-in1 (if (or (null sm-bs) (not (fx= (fxand mask 3) 3))) fx-in (xa-air-l-r1w-fx-run bs1 nb (xa-air-fn-blkidx fn1))))
              (tm (if (not (fx= (fxand mask 3) 3))
                    (map)
                    (let* (((preds0 !map) (put (map) (xa-air-blk-name (vec-ref bs1 0)) (cons 1 -1)))
                           (preds (xa-air-l-r1w-preds bs1 0 nb preds0)))
                      (xa-air-l-r1w-taint-fix bs1 nb fn1 preds (map) fx-in1))))
-             (tb (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks bs1 0 nb tm nil nil)))
-             (nbs (if (null tb) sm-bs tb)))
-        (if (null nbs)
-          fn
-          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
-            (xa-air-fn-caps fn) nbs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-            (xa-air-fn-attrs fn)))))))
+             (tb (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks bs1 0 nb tm nil nil))))
+        (cond
+          ((not (null tb))
+           (xa-air-mk-fn (xa-air-fn-name fn1) (xa-air-fn-params fn1) (xa-air-fn-rets fn1) (xa-air-fn-effects fn1)
+             (xa-air-fn-caps fn1) tb (xa-air-fn-valtbl fn1) (xa-air-fn-valord fn1) (xa-air-fn-blkidx fn1)
+             (xa-air-fn-attrs fn1)))
+          ((not (null sm-bs)) fn1)
+          (t fn))))))
 
 ;; Zero-allocation static RO-data `"l_64".."l_127"` lookup via binary dispatch.
 (def- xa-air-h2l-l-name-hi ((vid i64)) -> str

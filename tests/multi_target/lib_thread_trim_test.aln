@@ -138,6 +138,24 @@
          (triple-copy-reg-p b-exit "#0xb68]" "#0x12, lsl #12" "#0x38]" 0)
          (triple-copy-reg-p b-exit "#0xb70]" "#0x12, lsl #12" "#0x40]" 0))))
 
+;; Verify Darwin `rt_w1s_ring_leave` clears `TC+73792` (`#0x12, lsl #12` + `str xzr, [x17, #0x40]`) before clearing
+;; `old-alt-start` (`[x28, #0x40]`), and `rt_gc_run` clears `is-major` (`[x28, #0x60]`) on `reuse_all` OOM failure.
+(def- verify-ring-leave-gc-cfg ((b-ring (list str)) (b-gc (list str))) -> bool
+  (let* ((r-hi (first-line-idx b-ring "#0x12, lsl #12" 0))
+         (r-clr (if (fx>= r-hi 0) (first-line-idx-from b-ring "str\txzr, [x17, #0x40]" 0 (fx+ r-hi 1)) -1))
+         (r-alt (if (fx>= r-clr 0) (first-line-idx-from b-ring "stur\txzr, [x28, #0x40]" 0 (fx+ r-clr 1)) -1))
+         (ring-ok (and (fx>= r-hi 0) (fx= r-clr (fx+ r-hi 1)) (fx> r-alt r-clr)))
+         (g-call (first-line-idx b-gc "<rt_pal_darwin_reuse_all>" 0))
+         (g-chk (if (fx>= g-call 0) (first-line-idx-from b-gc "cbnz\tx0," 0 (fx+ g-call 1)) -1))
+         (g-hex (if (fx>= g-chk 0) (branch-target-hex (nth g-chk b-gc)) ""))
+         (g-ti (if (fx> (len g-hex) 0) (first-line-idx b-gc (cat g-hex ":") 0) -1))
+         (g-t0 (if (fx>= g-ti 0) (nth g-ti b-gc) ""))
+         (g-t1 (if (and (fx>= g-ti 0) (fx< (fx+ g-ti 1) (len b-gc))) (nth (fx+ g-ti 1) b-gc) ""))
+         (gc-ok (and (fx>= g-call 0) (fx> g-chk g-call) (fx>= g-ti 0)
+                     (or (s/contains g-t0 "stur\txzr, [x28, #0x60]") (s/contains g-t0 "str\txzr, [x28, #0x60]"))
+                     (s/contains g-t1 "<rt_gc_oom>"))))
+    (and ring-ok gc-ok)))
+
 ;; Verify Apple Mach-O / twin-ELF paired MADV_FREE_REUSABLE/REUSE CFG, negative controls, and Linux pruning.
 (def- check-a64-darwin-disasm ((alien str) (comp str) (wd str) (lib-aln str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((objd (or (sh/which "llvm-objdump") (if (sh/file-p "/opt/llvm/bin/llvm-objdump") "/opt/llvm/bin/llvm-objdump" nil)))
@@ -174,7 +192,11 @@
              (b-old (sym-body-lines tlines "rt_old_alloc" nil nil))
              (b-steal (sym-body-lines tlines "rt_w2p_pool_enter_steal" nil nil))
              (b-exit (sym-body-lines tlines "rt_w2p_pool_exit_steal" nil nil))
-             ;; Negative controls: broken old-alloc cbnz target & swapped steal restore slots MUST fail predicates.
+             (b-ring (sym-body-lines tlines "rt_w1s_ring_leave" nil nil))
+             (b-gc (sym-body-lines tlines "rt_gc_run" nil nil))
+             ;; Negative controls: broken old-alloc cbnz target, swapped steal slots, and missing ring/is-major clears MUST fail.
+             (neg-ring '("6ab0: stur\txzr, [x28, #0x40]" "6ab4: stur\txzr, [x28, #0x48]"))
+             (neg-gc '("7478: bl 0x10 <rt_pal_darwin_reuse_all>" "747c: cbnz\tx0, 0x802c" "802c: bl 0x20 <rt_gc_oom>"))
              (neg-old '("b8a4: bl 0x10 <rt_pal_darwin_reuse_old>" "b8a8: cbnz\tx0, 0xb8b0"
                         "b8b0: stur\tx0, [x28, #0x38]" "b92c: bl 0x20 <rt_gc_oom>"))
              (neg-exit '("10558: ldr\tx0, [x24, #0xb60]" "1055c: add\tx17, x23, #0x12, lsl #12" "10560: str\tx0, [x17, #0x30]"
@@ -201,6 +223,12 @@
                     (not (verify-steal-slots-cfg b-steal neg-exit))
                     (not (verify-steal-slots-cfg b-steal neg-exit-xzr)))
             "aarch64-apple-ios rt_w2p_pool_{enter,exit}_steal exact reg-matched TC+73776/73784/73792 <-> save_buf (+ swap/xzr negatives)"
+            (at tdisp 2))
+          (chk (and (fx= (at tdisp 0) 0)
+                    (verify-ring-leave-gc-cfg b-ring b-gc)
+                    (not (verify-ring-leave-gc-cfg neg-ring b-gc))
+                    (not (verify-ring-leave-gc-cfg b-ring neg-gc)))
+            "aarch64-apple-ios rt_w1s_ring_leave clears TC+73792 & rt_gc_run clears is-major on reuse_all OOM (+ negative controls)"
             (at tdisp 2))
           (chk (and (fx= (at ldisp 0) 0)
                     (not (s/contains (at ldisp 1) "rt_pal_darwin_reuse")))
