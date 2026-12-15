@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1s_delim_code/1, xa_air_rt_w1s_delim_bytes_rev/2, xa_air_rt_w1s_data/0, xa_air_rt_w1s_hof_routines/0, xa_air_rt_w1s_proc_routines/0, xa_air_rt_w1s_cli_routines/0, xa_air_rt_w1s_entropy_routines/0, xa_air_rt_w1s_routines/0]).
 
@@ -1827,11 +1827,7 @@ xa_air_rt_w1s_cli_routines_part_01() ->
                                 [
                                     'let*',
                                     [
-                                        [
-                                            fname,
-                                            val,
-                                            [call, "rt_b_substring", content, ['fix-word', [shl, ls, 3]], ['fix-word', [shl, le, 3]]]
-                                        ],
+                                        [fname, val, [call, "rt_w1s_str_slice_copy", content, ls, le]],
                                         [fsrc, val, [call, "rt_b_read_file", fname]],
                                         [forms, val, [call, "rt_parse_lisp", fsrc]]
                                     ],
@@ -2743,11 +2739,8 @@ xa_air_rt_w1s_cli_routines_part_05() ->
                                     ['if', ['==', ok, 0], [progn, ['call-void', "rt_err_type"], [ret]]]
                                 ]
                             ],
-                            [
-                                'let',
-                                [['_wr', val, [call, "rt_b_bytes_write_file", raw, path, ['fix-word', [shl, 493, 3]]]]],
-                                [ret]
-                            ]
+                            ['call-void', "rt_cli_write_cstr_file", ['+', ['-', ['val->i64', path], 2], 16], raw, 493],
+                            [ret]
                         ]
                     ],
                     [
@@ -2816,11 +2809,8 @@ xa_air_rt_w1s_cli_routines_part_05() ->
                                         ['set!', p, [load, i64, ['i64->ptr', p], 15]]
                                     ]
                                 ],
-                                [
-                                    'let',
-                                    [['_wr', val, [call, "rt_b_bytes_write_file", raw, path, ['fix-word', [shl, 493, 3]]]]],
-                                    [ret]
-                                ]
+                                ['call-void', "rt_cli_write_cstr_file", ['+', ['-', ['val->i64', path], 2], 16], raw, 493],
+                                [ret]
                             ]
                         ]
                     ]
@@ -3267,6 +3257,67 @@ xa_air_rt_w1s_cli_routines_part_08() ->
         ],
         [
             routine,
+            "rt_cli_write_all_chk",
+            [[fd, i64], [buf, i64], [n, i64], [chk, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['==', chk, 0], [tailcall, "rt_write_all", fd, buf, n]],
+            [
+                'let',
+                [[off, i64, 0]],
+                [
+                    while,
+                    ['<', off, n],
+                    [
+                        'let',
+                        [[rc, i64, [sys, write, fd, ['+', buf, off], ['-', n, off]]]],
+                        [
+                            'if',
+                            ['==', rc, -4],
+                            [continue],
+                            [
+                                'if',
+                                ['<=', rc, 0],
+                                [progn, ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "rt_d_w1s_io"]]],
+                                ['set!', off, ['+', off, rc]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_cli_write_cstr_chk",
+            [[fd, i64], [s, val], [chk, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [[obj, i64, ['-', ['val->i64', s], 2]], [slen, i64, [load, i64, ['i64->ptr', obj], 8]]],
+                [tailcall, "rt_cli_write_all_chk", fd, ['+', obj, 16], slen, chk]
+            ]
+        ],
+        [
+            routine,
+            "rt_cli_write_cstr_file",
+            [[path_cstr, i64], [s, val], [mode, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[fd, i64, [sys, openat, -100, path_cstr, 524865, mode]]],
+                ['if', ['<', fd, 0], ['call-void', "rt_fatal_str", [data, "rt_d_w1s_io"]]],
+                ['call-void', "rt_cli_write_cstr_chk", fd, s, 1],
+                ['sys-void', fchmod, fd, mode],
+                ['sys-void', close, fd]
+            ]
+        ],
+        [
+            routine,
             "rt_cli_emit_result",
             [[res, val], [raw_flag, i64], [out_cstr, i64], [outelf_cstr, i64], [outelfhex_cstr, i64]],
             '->',
@@ -3275,14 +3326,17 @@ xa_air_rt_w1s_cli_routines_part_08() ->
                 'if',
                 ['!=', outelf_cstr, 0],
                 [
-                    'let*',
-                    [[path, val, [call, "rt_w1s_str_from_cstr", outelf_cstr]], [tg, i64, ['and', ['val->i64', res], 7]]],
+                    'let',
+                    [[tg, i64, ['and', ['val->i64', res], 7]]],
                     [
                         'if',
                         ['==', tg, 1],
                         [
-                            'let',
-                            [['_w', val, [call, "rt_b_write_elf_raw", path, res]]],
+                            'let*',
+                            [
+                                [path, val, [call, "rt_w1s_str_from_cstr", outelf_cstr]],
+                                ['_w', val, [call, "rt_b_write_elf_raw", path, res]]
+                            ],
                             ['call-void', "rt_w1s_exit_detach"],
                             [ret]
                         ],
@@ -3290,8 +3344,8 @@ xa_air_rt_w1s_cli_routines_part_08() ->
                             'if',
                             ['==', tg, 2],
                             [
-                                'let',
-                                [['_w', val, [call, "rt_b_bytes_write_file", res, path, ['fix-word', [shl, 493, 3]]]]],
+                                progn,
+                                ['call-void', "rt_cli_write_cstr_file", outelf_cstr, res, 493],
                                 ['call-void', "rt_w1s_exit_detach"],
                                 [ret]
                             ],
@@ -3315,9 +3369,8 @@ xa_air_rt_w1s_cli_routines_part_08() ->
                 'if',
                 ['!=', out_cstr, 0],
                 [
-                    'let*',
+                    'let',
                     [
-                        [path, val, [call, "rt_w1s_str_from_cstr", out_cstr]],
                         [
                             s,
                             val,
@@ -3332,9 +3385,9 @@ xa_air_rt_w1s_cli_routines_part_08() ->
                                     [call, "rt_b_format_sexp", res]
                                 ]
                             ]
-                        ],
-                        ['_w', val, [call, "rt_b_bytes_write_file", s, path, ['fix-word', [shl, 420, 3]]]]
+                        ]
                     ],
+                    ['call-void', "rt_cli_write_cstr_file", out_cstr, s, 420],
                     [ret]
                 ]
             ],
@@ -3351,6 +3404,142 @@ xa_air_rt_w1s_cli_routines_part_08() ->
                         [[s, val, [call, "rt_b_format_sexp", res]]],
                         ['call-void', "rt_write_cstr", 1, s],
                         ['call-void', "rt_write_cstr", 1, [data, "rt_d_nl"]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Part 11 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: compact no-pair CLI result emitter.
+% local
+xa_air_rt_w1s_cli_routines_part_11() ->
+    [
+        [
+            routine,
+            "rt_cli_emit_result_nopair",
+            [[res, val], [raw_flag, i64], [out_cstr, i64], [outelf_cstr, i64], [outelfhex_cstr, i64]],
+            '->',
+            nil,
+            [
+                'let*',
+                [[w, i64, ['val->i64', res]], [tg, i64, ['and', w, 7]]],
+                [
+                    'if',
+                    ['!=', outelf_cstr, 0],
+                    [
+                        progn,
+                        ['if', ['!=', tg, 2], [progn, ['call-void', "rt_err_type"], [ret]]],
+                        ['call-void', "rt_cli_write_cstr_file", outelf_cstr, res, 493],
+                        [ret]
+                    ]
+                ],
+                [
+                    'if',
+                    ['!=', outelfhex_cstr, 0],
+                    [
+                        progn,
+                        ['if', ['!=', tg, 2], [progn, ['call-void', "rt_err_not_str"], [ret]]],
+                        [
+                            'let*',
+                            [
+                                [p, i64, ['+', ['-', w, 2], 16]],
+                                [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
+                                [vi, i64, 0],
+                                [bad, i64, ['and', n, 1]]
+                            ],
+                            [
+                                while,
+                                ['and', ['==', bad, 0], ['<', vi, n]],
+                                [
+                                    'let*',
+                                    [[c, i64, [zext, i64, [load, i8, ['i64->ptr', p], vi]]], [lc, i64, ['or', c, 32]]],
+                                    ['if', ['and', ['u>', ['-', c, 48], 9], ['u>', ['-', lc, 97], 5]], ['set!', bad, 1]]
+                                ],
+                                ['set!', vi, ['+', vi, 1]]
+                            ],
+                            ['if', ['!=', bad, 0], [progn, ['call-void', "rt_err_type"], [ret]]],
+                            [
+                                'let',
+                                [[fd, i64, [sys, openat, -100, outelfhex_cstr, 524865, 493]]],
+                                ['if', ['<', fd, 0], ['call-void', "rt_fatal_str", [data, "rt_d_w1s_io"]]],
+                                [
+                                    'let',
+                                    [[b_i, i64, ['ptr->i64', [alloca, 4096]]], [i, i64, 0], [hi, i64, 0], [blen, i64, 0]],
+                                    [
+                                        while,
+                                        ['<', i, n],
+                                        [
+                                            'let*',
+                                            [
+                                                [c, i64, [zext, i64, [load, i8, ['i64->ptr', p], i]]],
+                                                [v, i64, ['if', ['<=', c, 57], ['-', c, 48], ['-', ['or', c, 32], 87]]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', ['and', i, 1], 0],
+                                                ['set!', hi, [shl, v, 4]],
+                                                [
+                                                    progn,
+                                                    [store, i8, ['i64->ptr', b_i], blen, [trunc, i8, ['or', hi, v]]],
+                                                    ['set!', blen, ['+', blen, 1]],
+                                                    [
+                                                        'if',
+                                                        ['==', blen, 4096],
+                                                        [progn, ['call-void', "rt_cli_write_all_chk", fd, b_i, 4096, 1], ['set!', blen, 0]]
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        ['set!', i, ['+', i, 1]]
+                                    ],
+                                    ['if', ['>', blen, 0], ['call-void', "rt_cli_write_all_chk", fd, b_i, blen, 1]]
+                                ],
+                                ['sys-void', fchmod, fd, 493],
+                                ['sys-void', close, fd],
+                                [ret]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['!=', out_cstr, 0],
+                    [
+                        progn,
+                        ['if', ['and', ['==', raw_flag, 2], ['!=', w, 7]], [progn, ['call-void', "rt_err_pair"], [ret]]],
+                        [
+                            'let',
+                            [
+                                [
+                                    s,
+                                    val,
+                                    [
+                                        'if',
+                                        ['==', raw_flag, 2],
+                                        [data, "rt_d_empty"],
+                                        ['if', ['and', ['!=', raw_flag, 0], ['==', tg, 2]], res, [call, "rt_b_format_sexp", res]]
+                                    ]
+                                ]
+                            ],
+                            ['call-void', "rt_cli_write_cstr_file", out_cstr, s, 420],
+                            [ret]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', raw_flag, 2],
+                    ['if', ['!=', w, 7], [progn, ['call-void', "rt_err_pair"], [ret]]],
+                    [
+                        'if',
+                        ['and', ['!=', raw_flag, 0], ['==', tg, 2]],
+                        ['call-void', "rt_write_cstr", 1, res],
+                        [
+                            'let',
+                            [[s, val, [call, "rt_b_format_sexp", res]]],
+                            ['call-void', "rt_write_cstr", 1, s],
+                            ['call-void', "rt_write_cstr", 1, [data, "rt_d_nl"]]
+                        ]
                     ]
                 ]
             ]
@@ -3509,206 +3698,243 @@ xa_air_rt_w1s_cli_routines_part_09() ->
 %% Part 10 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: compact scalar CLI result emitters.
 % local
 xa_air_rt_w1s_cli_routines_part_10() ->
-    [
+    [[
+        routine,
+        "rt_cli_emit_qstr",
+        [[fd, i64], [s, val], [chk, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
         [
-            routine,
-            "rt_cli_emit_qstr",
-            [[fd, i64], [s, val]],
-            '->',
-            nil,
-            [attrs, noguard],
+            'let*',
             [
-                'let*',
+                [w, i64, ['val->i64', s]],
+                [p, i64, ['+', ['-', w, 2], 16]],
+                [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
+                [i, i64, 0],
+                [b_i, i64, ['ptr->i64', [alloca, 2]]]
+            ],
+            ['call-void', "rt_cli_write_cstr_chk", fd, [data, "rt_d_quote"], chk],
+            [
+                while,
+                ['<', i, n],
                 [
-                    [w, i64, ['val->i64', s]],
-                    [p, i64, ['+', ['-', w, 2], 16]],
-                    [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
-                    [i, i64, 0],
-                    [b, ptr, [alloca, 2]]
-                ],
-                ['call-void', "rt_write_cstr", fd, [data, "rt_d_quote"]],
-                [
-                    while,
-                    ['<', i, n],
+                    'let',
+                    [[c, i64, [zext, i64, [load, i8, ['i64->ptr', p], i]]], [k, i64, 1]],
                     [
-                        'let',
-                        [[c, i64, [zext, i64, [load, i8, ['i64->ptr', p], i]]], [k, i64, 1]],
+                        'if',
+                        ['or', ['==', c, 34], ['==', c, 92], ['==', c, 10], ['==', c, 9], ['==', c, 13]],
                         [
-                            'if',
-                            ['or', ['==', c, 34], ['==', c, 92], ['==', c, 10], ['==', c, 9], ['==', c, 13]],
-                            [
-                                progn,
-                                [store, i8, b, 0, [trunc, i8, 92]],
-                                ['set!', c, ['if', ['==', c, 10], 110, ['if', ['==', c, 9], 116, ['if', ['==', c, 13], 114, c]]]],
-                                ['set!', k, 2]
-                            ]
-                        ],
-                        [store, i8, b, ['-', k, 1], [trunc, i8, c]],
-                        ['call-void', "rt_write_all", fd, ['ptr->i64', b], k]
+                            progn,
+                            [store, i8, ['i64->ptr', b_i], 0, [trunc, i8, 92]],
+                            ['set!', c, ['if', ['==', c, 10], 110, ['if', ['==', c, 9], 116, ['if', ['==', c, 13], 114, c]]]],
+                            ['set!', k, 2]
+                        ]
                     ],
-                    ['set!', i, ['+', i, 1]]
+                    [store, i8, ['i64->ptr', b_i], ['-', k, 1], [trunc, i8, c]],
+                    ['call-void', "rt_cli_write_all_chk", fd, b_i, k, chk]
                 ],
-                ['call-void', "rt_write_cstr", fd, [data, "rt_d_quote"]]
-            ]
-        ],
+                ['set!', i, ['+', i, 1]]
+            ],
+            ['call-void', "rt_cli_write_cstr_chk", fd, [data, "rt_d_quote"], chk]
+        ]
+    ], [
+        routine,
+        "rt_cli_emit_result_scalar",
+        [[res, val], [raw_flag, i64], [out_cstr, i64], [outelf_cstr, i64], [outelfhex_cstr, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
         [
-            routine,
-            "rt_cli_emit_result_scalar",
-            [[res, val], [raw_flag, i64], [out_cstr, i64], [outelf_cstr, i64], [outelfhex_cstr, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
+            'let*',
             [
-                'let*',
+                [w, i64, ['val->i64', res]],
+                [tg, i64, ['and', w, 7]],
+                [is_elf, b1, ['or', ['!=', outelf_cstr, 0], ['!=', outelfhex_cstr, 0]]],
                 [
-                    [w, i64, ['val->i64', res]],
-                    [tg, i64, ['and', w, 7]],
-                    [is_elf, b1, ['or', ['!=', outelf_cstr, 0], ['!=', outelfhex_cstr, 0]]],
+                    path,
+                    i64,
                     [
-                        path,
-                        i64,
+                        'if',
+                        ['!=', outelf_cstr, 0],
+                        outelf_cstr,
+                        ['if', ['!=', outelfhex_cstr, 0], outelfhex_cstr, out_cstr]
+                    ]
+                ],
+                [chk, i64, ['if', ['!=', path, 0], 1, 0]]
+            ],
+            [
+                'if',
+                is_elf,
+                [
+                    progn,
+                    [
+                        'if',
+                        ['!=', tg, 2],
                         [
-                            'if',
-                            ['!=', outelf_cstr, 0],
-                            outelf_cstr,
-                            ['if', ['!=', outelfhex_cstr, 0], outelfhex_cstr, out_cstr]
+                            progn,
+                            ['if', ['!=', outelf_cstr, 0], ['call-void', "rt_err_type"], ['call-void', "rt_err_not_str"]],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', outelf_cstr, 0], ['!=', outelfhex_cstr, 0]],
+                        [
+                            'let*',
+                            [
+                                [p, i64, ['+', ['-', w, 2], 16]],
+                                [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
+                                [vi, i64, 0],
+                                [bad, i64, ['and', n, 1]]
+                            ],
+                            [
+                                while,
+                                ['and', ['==', bad, 0], ['<', vi, n]],
+                                [
+                                    'let*',
+                                    [[c, i64, [zext, i64, [load, i8, ['i64->ptr', p], vi]]], [lc, i64, ['or', c, 32]]],
+                                    ['if', ['and', ['u>', ['-', c, 48], 9], ['u>', ['-', lc, 97], 5]], ['set!', bad, 1]]
+                                ],
+                                ['set!', vi, ['+', vi, 1]]
+                            ],
+                            ['if', ['!=', bad, 0], [progn, ['call-void', "rt_err_type"], [ret]]]
                         ]
                     ]
                 ],
                 [
                     'if',
-                    is_elf,
-                    [
-                        progn,
-                        ['if', ['!=', tg, 2], ['call-void', "rt_err_type"]],
-                        [
-                            'if',
-                            ['and', ['==', outelf_cstr, 0], ['!=', outelfhex_cstr, 0]],
-                            [
-                                'let*',
-                                [
-                                    [p, i64, ['+', ['-', w, 2], 16]],
-                                    [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
-                                    [vi, i64, 0],
-                                    [bad, i64, ['and', n, 1]]
-                                ],
-                                [
-                                    while,
-                                    ['and', ['==', bad, 0], ['<', vi, n]],
-                                    [
-                                        'let*',
-                                        [[c, i64, [zext, i64, [load, i8, ['i64->ptr', p], vi]]], [lc, i64, ['or', c, 32]]],
-                                        ['if', ['and', ['u>', ['-', c, 48], 9], ['u>', ['-', lc, 97], 5]], ['set!', bad, 1]]
-                                    ],
-                                    ['set!', vi, ['+', vi, 1]]
-                                ],
-                                ['if', ['!=', bad, 0], ['call-void', "rt_err_type"]]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    'let',
-                    [[fd, i64, ['if', ['!=', path, 0], [sys, openat, -100, path, 524865, ['if', is_elf, 493, 420]], 1]]],
-                    ['if', ['<', fd, 0], ['call-void', "rt_fatal_str", [data, "rt_d_w1s_io"]]],
+                    ['==', raw_flag, 2],
+                    ['if', ['!=', w, 7], [progn, ['call-void', "rt_err_pair"], [ret]]],
                     [
                         'if',
-                        ['!=', outelf_cstr, 0],
-                        ['call-void', "rt_write_cstr", fd, res],
+                        ['and', ['!=', tg, 0], ['!=', w, 7], ['!=', tg, 3], ['!=', tg, 2]],
+                        [progn, ['call-void', "rt_err_type"], [ret]]
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [[fd, i64, ['if', ['!=', path, 0], [sys, openat, -100, path, 524865, ['if', is_elf, 493, 420]], 1]]],
+                ['if', ['<', fd, 0], ['call-void', "rt_fatal_str", [data, "rt_d_w1s_io"]]],
+                [
+                    'if',
+                    ['!=', outelf_cstr, 0],
+                    ['call-void', "rt_cli_write_cstr_chk", fd, res, chk],
+                    [
+                        'if',
+                        ['!=', outelfhex_cstr, 0],
                         [
-                            'if',
-                            ['!=', outelfhex_cstr, 0],
+                            'let*',
                             [
-                                'let*',
-                                [
-                                    [p, i64, ['+', ['-', w, 2], 16]],
-                                    [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
-                                    [b, ptr, [alloca, 1]],
-                                    [i, i64, 0],
-                                    [hi, i64, 0]
-                                ],
-                                [
-                                    while,
-                                    ['<', i, n],
-                                    [
-                                        'let*',
-                                        [
-                                            [c, i64, [zext, i64, [load, i8, ['i64->ptr', p], i]]],
-                                            [v, i64, ['if', ['<=', c, 57], ['-', c, 48], ['-', ['or', c, 32], 87]]]
-                                        ],
-                                        [
-                                            'if',
-                                            ['==', ['and', i, 1], 0],
-                                            ['set!', hi, [shl, v, 4]],
-                                            [
-                                                progn,
-                                                [store, i8, b, 0, [trunc, i8, ['or', hi, v]]],
-                                                ['call-void', "rt_write_all", fd, ['ptr->i64', b], 1]
-                                            ]
-                                        ]
-                                    ],
-                                    ['set!', i, ['+', i, 1]]
-                                ]
+                                [p, i64, ['+', ['-', w, 2], 16]],
+                                [n, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]],
+                                [b_i, i64, ['ptr->i64', [alloca, 4096]]],
+                                [i, i64, 0],
+                                [hi, i64, 0],
+                                [blen, i64, 0]
                             ],
                             [
-                                'let',
-                                [[nl, b1, ['==', out_cstr, 0]]],
+                                while,
+                                ['<', i, n],
                                 [
-                                    'if',
-                                    ['==', raw_flag, 2],
-                                    [progn, ['if', ['!=', w, 7], ['call-void', "rt_err_type"]], ['set!', nl, ['==', 0, 1]]],
+                                    'let*',
+                                    [
+                                        [c, i64, [zext, i64, [load, i8, ['i64->ptr', p], i]]],
+                                        [v, i64, ['if', ['<=', c, 57], ['-', c, 48], ['-', ['or', c, 32], 87]]]
+                                    ],
                                     [
                                         'if',
-                                        ['==', tg, 0],
+                                        ['==', ['and', i, 1], 0],
+                                        ['set!', hi, [shl, v, 4]],
                                         [
-                                            'let',
-                                            [[v, i64, [sar, w, 3]]],
+                                            progn,
+                                            [store, i8, ['i64->ptr', b_i], blen, [trunc, i8, ['or', hi, v]]],
+                                            ['set!', blen, ['+', blen, 1]],
                                             [
                                                 'if',
-                                                ['<', v, 0],
-                                                [
-                                                    'let',
-                                                    [[mb, ptr, [alloca, 1]]],
-                                                    [store, i8, mb, 0, [trunc, i8, 45]],
-                                                    ['call-void', "rt_write_all", fd, ['ptr->i64', mb], 1],
-                                                    ['set!', v, ['-', 0, v]]
-                                                ]
-                                            ],
-                                            ['call-void', "rt_prof_write_u64", fd, v]
-                                        ],
-                                        [
-                                            'if',
-                                            ['==', w, 7],
-                                            ['call-void', "rt_write_cstr", fd, [data, "rt_d_nil"]],
-                                            [
-                                                'if',
-                                                ['==', tg, 3],
-                                                ['call-void', "rt_write_cstr", fd, [data, "rt_d_t"]],
-                                                [
-                                                    'if',
-                                                    ['==', tg, 2],
-                                                    [
-                                                        'if',
-                                                        ['!=', raw_flag, 0],
-                                                        [progn, ['call-void', "rt_write_cstr", fd, res], ['set!', nl, ['==', 0, 1]]],
-                                                        ['call-void', "rt_cli_emit_qstr", fd, res]
-                                                    ],
-                                                    ['call-void', "rt_err_type"]
-                                                ]
+                                                ['==', blen, 4096],
+                                                [progn, ['call-void', "rt_cli_write_all_chk", fd, b_i, 4096, chk], ['set!', blen, 0]]
                                             ]
                                         ]
                                     ]
                                 ],
-                                ['if', nl, ['call-void', "rt_write_cstr", fd, [data, "rt_d_nl"]]]
-                            ]
+                                ['set!', i, ['+', i, 1]]
+                            ],
+                            ['if', ['>', blen, 0], ['call-void', "rt_cli_write_all_chk", fd, b_i, blen, chk]]
+                        ],
+                        [
+                            'let',
+                            [[nl, b1, ['==', out_cstr, 0]]],
+                            [
+                                'if',
+                                ['==', raw_flag, 2],
+                                ['set!', nl, ['==', 0, 1]],
+                                [
+                                    'if',
+                                    ['==', tg, 0],
+                                    [
+                                        'let*',
+                                        [
+                                            [v0, i64, [sar, w, 3]],
+                                            [neg, b1, ['<', v0, 0]],
+                                            [v, i64, ['if', neg, ['-', 0, v0], v0]],
+                                            [db, i64, ['ptr->i64', [alloca, 24]]],
+                                            [pos, i64, 24]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', v, 0],
+                                            [progn, ['set!', pos, 23], [store, i8, ['i64->ptr', db], 23, [trunc, i8, 48]]],
+                                            [
+                                                while,
+                                                ['!=', v, 0],
+                                                [
+                                                    'let',
+                                                    [[q, i64, [udiv, v, 10]]],
+                                                    ['set!', pos, ['-', pos, 1]],
+                                                    [store, i8, ['i64->ptr', db], pos, [trunc, i8, ['+', ['-', v, ['*', q, 10]], 48]]],
+                                                    ['set!', v, q]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            neg,
+                                            [progn, ['set!', pos, ['-', pos, 1]], [store, i8, ['i64->ptr', db], pos, [trunc, i8, 45]]]
+                                        ],
+                                        ['call-void', "rt_cli_write_all_chk", fd, ['+', db, pos], ['-', 24, pos], chk]
+                                    ],
+                                    [
+                                        'if',
+                                        ['==', w, 7],
+                                        ['call-void', "rt_cli_write_cstr_chk", fd, [data, "rt_d_nil"], chk],
+                                        [
+                                            'if',
+                                            ['==', tg, 3],
+                                            ['call-void', "rt_cli_write_cstr_chk", fd, [data, "rt_d_t"], chk],
+                                            [
+                                                'if',
+                                                ['!=', raw_flag, 0],
+                                                [progn, ['call-void', "rt_cli_write_cstr_chk", fd, res, chk], ['set!', nl, ['==', 0, 1]]],
+                                                ['call-void', "rt_cli_emit_qstr", fd, res, chk]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['if', nl, ['call-void', "rt_cli_write_cstr_chk", fd, [data, "rt_d_nl"], chk]]
                         ]
-                    ],
-                    ['if', is_elf, ['sys-void', fchmod, fd, 493]],
-                    ['if', ['!=', path, 0], ['sys-void', close, fd]]
+                    ]
+                ],
+                [
+                    'if',
+                    ['!=', path, 0],
+                    [progn, ['sys-void', fchmod, fd, ['if', is_elf, 493, 420]], ['sys-void', close, fd]]
                 ]
             ]
         ]
-    ].
+    ]].
 
 %% Assembles the cli-routines Alien-S v2 routine bundle by appending its 10 decomposed parts.
 xa_air_rt_w1s_cli_routines() ->
@@ -3722,7 +3948,8 @@ xa_air_rt_w1s_cli_routines() ->
         xa_air_rt_w1s_cli_routines_part_07(),
         xa_air_rt_w1s_cli_routines_part_08(),
         xa_air_rt_w1s_cli_routines_part_09(),
-        xa_air_rt_w1s_cli_routines_part_10()
+        xa_air_rt_w1s_cli_routines_part_10(),
+        xa_air_rt_w1s_cli_routines_part_11()
     ).
 
 %% Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.

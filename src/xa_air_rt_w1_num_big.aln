@@ -1239,6 +1239,15 @@
         (call-void "rt_err_arity")
         (ret (nil))))
 
+    ;; Cold initializer wrapper for the mmap-backed `"0".."99"` string cache (`rt_bss_str_cache[0..2399]`).
+    (routine "rt_w1n_i100_str_init_get" ((w i64)) -> (val)
+      (attrs noguard)
+      (impl
+        (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_w1n_i100_strs")) (* w 3)) 2))))
+        (portable
+          (let ((tbl i64 (call "rt_str_cache_ensure")))
+            (ret (i64->val (or (+ tbl (* w 3)) 2)))))))
+
     ;; ---- Number <-> String & int Conversion ----
     ;; Keep generic dispatch and cached 0..99 strings (zero nursery allocation) out of the formatting frames.
     (routine "rt_b_number_to_string" ((n val)) -> (val)
@@ -1247,8 +1256,15 @@
         (if (== (and w 7) 0)
           (progn
             (if (u<= w 792)
-              (let ((tbl i64 (val->i64 (data "rt_d_w1n_i100_strs"))))
-                (ret (i64->val (or (+ tbl (* w 3)) 2)))))
+              (impl
+                (wasm32
+                  (let ((tbl i64 (val->i64 (data "rt_d_w1n_i100_strs"))))
+                    (ret (i64->val (or (+ tbl (* w 3)) 2)))))
+                (portable
+                  (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0)))
+                    (if (== tbl 0)
+                      (tailcall "rt_w1n_i100_str_init_get" w))
+                    (ret (i64->val (or (+ tbl (* w 3)) 2)))))))
             (let ((mask i64 (sar w 63))
                   (x i64 (sar w 3)))
               (tailcall "rt_w1n_fmt_u64" (- (xor x mask) mask) (and mask 1)))))

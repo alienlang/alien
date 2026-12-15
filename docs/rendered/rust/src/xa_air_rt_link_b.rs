@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -28,7 +28,6 @@ fn xa_air_rt_diet_ref_bits_hi(nm: Val, bits: Val) -> Val {
     let b9 = (if al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "pvec"))) { (b8 | 512) } else { b8 });
     let b10 = if (al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "map"))) ||
             al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "hnode"))) ||
-            al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "parse_lisp"))) ||
             al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "json")))) {
         (b9 | 1024)
     } else {
@@ -381,6 +380,72 @@ pub fn xa_air_rt_refs_use_sym_p(refs: Val) -> Val {
     }
 }
 
+/// True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+// local
+fn xa_air_rt_refs_use_hot_sym_p(refs: Val) -> Val {
+    if refs.is_none() {
+        None
+    } else if al_truthy(&({
+        let nm = head(refs);
+        (
+            stringp(nm) &&
+            (
+                (nm == "rt_b_string_to_symbol") ||
+                (
+                    (nm == "rt_clo_string_to_symbol") ||
+                    (
+                        (nm == "rt_b_sym") ||
+                        (
+                            (nm == "rt_clo_sym") ||
+                            (
+                                (nm == "rt_b_slice_to_symbol") ||
+                                (
+                                    (nm == "rt_clo_slice_to_symbol") ||
+                                    ((nm == "rt_str_range_to_sym") || ((nm == "rt_b_parse_lisp") || (nm == "rt_clo_parse_lisp")))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    })) {
+        true
+    } else {
+        xa_air_rt_refs_use_hot_sym_p(tail(refs))
+    }
+}
+
+/// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+// local
+fn xa_air_rt_refs_use_eb_p(refs: Val) -> Val {
+    if refs.is_none() {
+        None
+    } else if al_truthy(&({
+        let nm = head(refs);
+        (
+            stringp(nm) &&
+            (
+                (nm == "rt_ext_bytes_from_str") ||
+                (
+                    (nm == "rt_clo_ext_bytes_from_str") ||
+                    (
+                        (nm == "rt_ffi_ext_bytes_wrap") ||
+                        (
+                            (nm == "rt_clo_ffi_ext_bytes_wrap") ||
+                            ((nm == "rt_ffi_cmutbytes_to_val") || (nm == "rt_b_ext_bytes_from_str"))
+                        )
+                    )
+                )
+            )
+        )
+    })) {
+        true
+    } else {
+        xa_air_rt_refs_use_eb_p(tail(refs))
+    }
+}
+
 /// Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 // local
 fn xa_air_rt_append_cli_zero_alts(u_all: Val, cmod: Val, cli_main_p: Val, all_zero_p: Val, has_repl_p: Val, scalar_p: Val, cli_args_p: Val, ubits: Val, acc: Val) -> Val {
@@ -475,6 +540,8 @@ fn xa_air_rt_append_cli_zero_alts(u_all: Val, cmod: Val, cli_main_p: Val, all_ze
     };
     if ((!al_truthy(&(cli_main_p))) && al_truthy(&(all_zero_p)) && al_truthy(&(scalar_p))) {
         cons(cons("rt_cli_emit_result", "rt_cli_emit_result_scalar"), a1)
+    } else if ((!al_truthy(&(cli_main_p))) && al_truthy(&(xa_air_m4b_exports_no_ret_pair_p(cmod)))) {
+        cons(cons("rt_cli_emit_result", "rt_cli_emit_result_nopair"), a1)
     } else {
         a1
     }
@@ -500,11 +567,20 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     } else {
         None
     };
-    let a0 = xa_air_rt_standalone_jit_alts();
+    let a0 = cons(cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xa_air_rt_standalone_jit_alts());
     let a1 = if al_truthy(&(par_p)) {
         a0
     } else {
-        cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0)
+        xa_append_fast(
+            vec![
+                cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+                cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+                cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+                cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+                cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet")
+            ],
+            a0
+        )
     };
     let a2 = (if (al_truthy(&(par_p)) ||
         al_truthy(&(xa_air_rt_refs_use_apply_p(u_both))) ||
@@ -512,7 +588,16 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     let a3 = if al_truthy(&(daemon_p)) {
         a2
     } else {
-        cons(cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2)
+        cons(
+            cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+            cons(
+                cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                cons(
+                    cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                    cons(cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)
+                )
+            )
+        )
     };
     let a3b = if ((!cmod.is_none()) && xa_cmod_xcmprof(cmod).is_none()) {
         cons(cons("rt_print_profile", "rt_print_profile_empty"), a3)
@@ -520,7 +605,30 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
         a3
     };
     let a3c = (if al_truthy(&(clo_p)) { a3b } else { cons(cons("rt_err_arity_clo", "rt_err_arity"), a3b) });
-    let a3d = (if al_truthy(&(try_p)) { a3c } else { cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a3c) });
+    let a3c1 = if (al_truthy(&(xa_air_rt_in_list_p("rt_err_i64_val", u_both))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_err_i64_val", extra_roots)))) {
+        a3c
+    } else {
+        cons(cons("rt_err_i64_msg", "rt_err_type"), a3c)
+    };
+    let a3c2 = if al_truthy(&(arena_p)) {
+        a3c1
+    } else {
+        xa_append_fast(
+            vec![
+                cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
+                cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
+                cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
+                cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
+            ],
+            a3c1
+        )
+    };
+    let a3d = if al_truthy(&(try_p)) {
+        a3c2
+    } else {
+        cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a3c2)
+    };
     let ubits = xa_air_rt_diet_scan_bits(u_both, 0);
     let no_consts = (
         (!cmod.is_none()) &&
@@ -529,6 +637,7 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
             (xa_cmod_xcmbigord(cmod).is_none() && xa_cmod_xcmquos(cmod).is_none())
         )
     );
+    let no_qs = (cmod.is_none() || (xa_qs_static_quos(xa_cmod_xcmquos(cmod), None)).is_none());
     let scalar_p = if (!al_truthy(&(par_p))) {
         if (!al_truthy(&(try_p))) {
             if (!al_truthy(&(clo_p))) {
@@ -571,15 +680,21 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     } else {
         None
     };
-    let a3f = if al_truthy(&(no_sym_p)) {
+    let st_sym_p = (
+        (!al_truthy(&(no_sym_p))) &&
+        ((!al_truthy(&(par_p))) && (!al_truthy(&(xa_air_rt_refs_use_hot_sym_p(u_both)))))
+    );
+    let a3f = (if al_truthy(&(no_sym_p)) { cons(
+        cons("rt_intern_buf", "rt_intern_t_only"),
+        cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e)
+    ) } else { (if al_truthy(&(st_sym_p)) { cons(
+        cons("rt_intern_buf", "rt_st_intern_buf_ptr"),
         cons(
-            cons("rt_intern_buf", "rt_intern_t_only"),
-            cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e)
+            cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
+            cons(cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a3e)
         )
-    } else {
-        a3e
-    };
-    let a3g = (if (al_truthy(&(par_p)) || (!al_truthy(&(no_consts)))) { a3f } else { (if al_truthy(&(scalar_p)) { cons(cons("rt_freeze_const_globals", "rt_freeze_noop"), a3f) } else { cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a3f) }) });
+    ) } else { a3e }) });
+    let a3g = (if (al_truthy(&(par_p)) || (!al_truthy(&(no_qs)))) { a3f } else { (if (al_truthy(&(no_consts)) && al_truthy(&(scalar_p))) { cons(cons("rt_freeze_const_globals", "rt_freeze_noop"), a3f) } else { cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a3f) }) });
     let bits = if ((!al_truthy(&(cli_main_p))) && (!al_truthy(&(all_zero_p)))) {
         xa_air_rt_diet_scan_bits(extra_roots, ubits)
     } else {
@@ -588,9 +703,40 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     if (!((bits & 16384) == 0)) {
         a3g
     } else {
-        let a4 = (if ((bits & 1) == 0) { xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3g) } else { a3g });
+        let eb_p = al_or(xa_air_rt_refs_use_eb_p(u_both), || xa_air_rt_refs_use_eb_p(extra_roots));
+        let a3h = if al_truthy(&(eb_p)) {
+            a3g
+        } else {
+            cons(
+                cons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"),
+                cons(cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3g)
+            )
+        };
+        let a3i = if ((!al_truthy(&(par_p))) && (!al_truthy(&(eb_p))) && ((bits & 258) == 0)) {
+            cons(cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3h)
+        } else {
+            a3h
+        };
+        let a4 = (if ((bits & 1) == 0) { xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3i) } else { (if (((ubits & 1) == 0) && al_truthy(&(xa_air_m4b_exports_no_arg_flt_p(cmod)))) { cons(
+            cons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
+            xa_append_fast(xa_air_rt_no_flt_except_parse_alts(), a3i)
+        ) } else { (if ((ubits & 1) == 0) { cons(
+            cons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
+            cons(cons("rt_ryu_format", "rt_w1n_ryu_diet"), a3i)
+        ) } else { a3i }) }) });
         let a5 = (if ((bits & 2) == 0) { xa_append_fast(xa_air_rt_no_fut_elf_alts(), a4) } else { a4 });
-        let a6 = xa_air_rt_append_sub_elf_alts(bits, a5);
+        let a5b = if ((bits & 508) == 0) {
+            cons(
+                cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
+                cons(
+                    cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
+                    cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a5)
+                )
+            )
+        } else {
+            a5
+        };
+        let a6 = xa_air_rt_append_sub_elf_alts(bits, a5b);
         if ((!al_truthy(&(arena_p))) &&
             (!al_truthy(&(par_p))) &&
             (!al_truthy(&(try_p))) &&
@@ -725,11 +871,14 @@ pub fn xa_air_rt_compact_obj_alts_ext(u_refs: Val, extra_roots: Val, lib_p: Val,
     } else {
         al_or(xa_air_rt_refs_use_arena_p(u_refs), || xa_air_rt_refs_use_arena_p(extra_roots))
     };
-    let a0 = xa_append_fast(
-        xa_air_rt_standalone_jit_alts(),
+    let a0 = cons(
+        cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
         xa_append_fast(
-            xa_air_rt_nonjit_sb_alts(),
-            vec![cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+            xa_air_rt_standalone_jit_alts(),
+            xa_append_fast(
+                xa_air_rt_nonjit_sb_alts(),
+                vec![cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+            )
         )
     );
     let a1a = if al_truthy(&(par_p)) {
@@ -740,6 +889,7 @@ pub fn xa_air_rt_compact_obj_alts_ext(u_refs: Val, extra_roots: Val, lib_p: Val,
                 cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
                 cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
                 cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+                cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
                 cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
             ],
             xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
@@ -871,8 +1021,33 @@ pub fn xa_air_rt_compact_obj_alts_ext(u_refs: Val, extra_roots: Val, lib_p: Val,
         if al_truthy(&(all_val_p)) {
             a3
         } else {
-            let a4 = (if ((bits & 1) == 0) { xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3) } else { a3 });
-            xa_air_rt_append_sub_obj_alts(bits, a4)
+            let eb_p = al_or(xa_air_rt_refs_use_eb_p(u_refs), || xa_air_rt_refs_use_eb_p(extra_roots));
+            let a3b = if al_truthy(&(eb_p)) {
+                a3
+            } else {
+                cons(
+                    cons("rt_ext_bytes_prescan_no_host", "rt_aot_jit_unwind"),
+                    cons(cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3)
+                )
+            };
+            let a3c = if ((!al_truthy(&(par_p))) && (!al_truthy(&(eb_p))) && ((bits & 258) == 0)) {
+                cons(cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3b)
+            } else {
+                a3b
+            };
+            let a4 = (if ((bits & 1) == 0) { xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3c) } else { a3c });
+            let a4b = if ((bits & 508) == 0) {
+                cons(
+                    cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
+                    cons(
+                        cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
+                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4)
+                    )
+                )
+            } else {
+                a4
+            };
+            xa_air_rt_append_sub_obj_alts(bits, a4b)
         }
     }
 }
@@ -1772,7 +1947,8 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_has_sse42",
         "rt_mmap_tab",
         "rt_uring_tab",
-        "rt_slab_pool"
+        "rt_slab_pool",
+        "rt_bss_str_cache"
     ];
     let all = xa_append_fast(map_keys(lmap), xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo))));
     xa_air_rt_jit_syms_dedup(xa_air_rt_jit_filter_keys(all, None), HashMap::new(), None)

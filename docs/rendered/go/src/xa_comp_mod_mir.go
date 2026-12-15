@@ -3060,7 +3060,8 @@ func xaAirM4bRtDataFpxFlags(acc any) any {
 	__th_2 := xaRtDataQ("rt_has_avx2_fma", 0, __th_1)
 	__th_3 := xaRtDataQ("rt_has_f16c", 0, __th_2)
 	__th_4 := xaRtDataQ("rt_has_sse41", 0, __th_3)
-	return xaRtDataQ("rt_has_avx512vl_dq", 0, __th_4)
+	__th_5 := xaRtDataQ("rt_has_avx512vl_dq", 0, __th_4)
+	return xaRtDataQ("rt_bss_str_cache", 0, __th_5)
 }
 
 // Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)

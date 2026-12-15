@@ -5333,6 +5333,7 @@ func xaAirOptLFnPre(fn0 any) any {
 	}
 }
 
+// Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 func xaAirOptLFn(fn0 any) any {
 	return xaAirOptLFnPost(xaAirOptLFnPre(fn0))
 }

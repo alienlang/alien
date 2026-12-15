@@ -4043,7 +4043,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   [[maybe_unused]] const auto _x_th_2 = xa_rt_data_q("rt_has_avx2_fma", int64_t{0}, _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_rt_data_q("rt_has_f16c", int64_t{0}, _x_th_2);
   [[maybe_unused]] const auto _x_th_4 = xa_rt_data_q("rt_has_sse41", int64_t{0}, _x_th_3);
-  return xa_rt_data_q("rt_has_avx512vl_dq", int64_t{0}, _x_th_4);
+  [[maybe_unused]] const auto _x_th_5 = xa_rt_data_q("rt_has_avx512vl_dq", int64_t{0}, _x_th_4);
+  return xa_rt_data_q("rt_bss_str_cache", int64_t{0}, _x_th_5);
 }
 
 /// Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)

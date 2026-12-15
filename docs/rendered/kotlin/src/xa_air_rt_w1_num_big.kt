@@ -3420,6 +3420,39 @@ private fun xaAirRtW1nBigPart10(): Any? {
         ),
         listOf(
             "routine",
+            "rt_w1n_i100_str_init_get",
+            listOf(listOf("w", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "impl",
+                listOf(
+                    "wasm32",
+                    listOf(
+                        "ret",
+                        listOf(
+                            "i64->val",
+                            listOf(
+                                "or",
+                                listOf("+", listOf("val->i64", listOf("data", "rt_d_w1n_i100_strs")), listOf("*", "w", 3L)),
+                                2L
+                            )
+                        )
+                    )
+                ),
+                listOf(
+                    "portable",
+                    listOf(
+                        "let",
+                        listOf(listOf("tbl", "i64", listOf("call", "rt_str_cache_ensure"))),
+                        listOf("ret", listOf("i64->val", listOf("or", listOf("+", "tbl", listOf("*", "w", 3L)), 2L)))
+                    )
+                )
+            )
+        ),
+        listOf(
+            "routine",
             "rt_b_number_to_string",
             listOf(listOf("n", "val")),
             "->",
@@ -3437,9 +3470,30 @@ private fun xaAirRtW1nBigPart10(): Any? {
                             "if",
                             listOf("u<=", "w", 792L),
                             listOf(
-                                "let",
-                                listOf(listOf("tbl", "i64", listOf("val->i64", listOf("data", "rt_d_w1n_i100_strs")))),
-                                listOf("ret", listOf("i64->val", listOf("or", listOf("+", "tbl", listOf("*", "w", 3L)), 2L)))
+                                "impl",
+                                listOf(
+                                    "wasm32",
+                                    listOf(
+                                        "let",
+                                        listOf(listOf("tbl", "i64", listOf("val->i64", listOf("data", "rt_d_w1n_i100_strs")))),
+                                        listOf("ret", listOf("i64->val", listOf("or", listOf("+", "tbl", listOf("*", "w", 3L)), 2L)))
+                                    )
+                                ),
+                                listOf(
+                                    "portable",
+                                    listOf(
+                                        "let",
+                                        listOf(
+                                            listOf(
+                                                "tbl",
+                                                "i64",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_bss_str_cache")), 0L)
+                                            )
+                                        ),
+                                        listOf("if", listOf("==", "tbl", 0L), listOf("tailcall", "rt_w1n_i100_str_init_get", "w")),
+                                        listOf("ret", listOf("i64->val", listOf("or", listOf("+", "tbl", listOf("*", "w", 3L)), 2L)))
+                                    )
+                                )
                             )
                         ),
                         listOf(

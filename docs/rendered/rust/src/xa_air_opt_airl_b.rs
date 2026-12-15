@@ -4148,6 +4148,7 @@ pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
     }
 }
 
+/// Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(fn0))
 }

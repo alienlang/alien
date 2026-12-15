@@ -58,7 +58,8 @@
                 (set! cur nxt)))
             (store i64 (i64->ptr (sym-addr "rt_perm_chunk_head")) 0 0)
             (store i64 (i64->ptr (sym-addr "rt_perm_ptr")) 0 0)
-            (store i64 (i64->ptr (sym-addr "rt_perm_end")) 0 0)))))
+            (store i64 (i64->ptr (sym-addr "rt_perm_end")) 0 0)
+            (store i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0 0)))))
 
     ;; Unmap a work-steal scratch heap's nursery, old-gen and remset (descriptor at sc; the descriptor itself lives in
     ;; perm memory). no-TC, so alien_lib_shutdown and rt_lib_tc_free can release scratch heaps on host gs:/x28.

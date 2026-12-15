@@ -6486,6 +6486,53 @@ inline AlVal al_unquote(AlVal x) { return x; }
     ),
     sexp(
       al_sym("routine"),
+      "rt_w1n_i100_str_init_get",
+      sexp(sexp(al_sym("w"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("impl"),
+        sexp(
+          al_sym("wasm32"),
+          sexp(
+            al_sym("ret"),
+            sexp(
+              al_sym("i64->val"),
+              sexp(
+                al_sym("or"),
+                sexp(
+                  al_sym("+"),
+                  sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_w1n_i100_strs")),
+                  sexp(al_sym("*"), al_sym("w"), int64_t{3})
+                ),
+                int64_t{2}
+              )
+            )
+          )
+        ),
+        sexp(
+          al_sym("portable"),
+          sexp(
+            al_sym("let"),
+            sexp(sexp(al_sym("tbl"), al_sym("i64"), sexp(al_sym("call"), "rt_str_cache_ensure"))),
+            sexp(
+              al_sym("ret"),
+              sexp(
+                al_sym("i64->val"),
+                sexp(
+                  al_sym("or"),
+                  sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("*"), al_sym("w"), int64_t{3})),
+                  int64_t{2}
+                )
+              )
+            )
+          )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_b_number_to_string",
       sexp(sexp(al_sym("n"), al_sym("val"))),
       al_sym("->"),
@@ -6503,22 +6550,62 @@ inline AlVal al_unquote(AlVal x) { return x; }
               al_sym("if"),
               sexp(al_sym("u<="), al_sym("w"), int64_t{792}),
               sexp(
-                al_sym("let"),
+                al_sym("impl"),
                 sexp(
+                  al_sym("wasm32"),
                   sexp(
-                    al_sym("tbl"),
-                    al_sym("i64"),
-                    sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_w1n_i100_strs"))
+                    al_sym("let"),
+                    sexp(
+                      sexp(
+                        al_sym("tbl"),
+                        al_sym("i64"),
+                        sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_w1n_i100_strs"))
+                      )
+                    ),
+                    sexp(
+                      al_sym("ret"),
+                      sexp(
+                        al_sym("i64->val"),
+                        sexp(
+                          al_sym("or"),
+                          sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("*"), al_sym("w"), int64_t{3})),
+                          int64_t{2}
+                        )
+                      )
+                    )
                   )
                 ),
                 sexp(
-                  al_sym("ret"),
+                  al_sym("portable"),
                   sexp(
-                    al_sym("i64->val"),
+                    al_sym("let"),
                     sexp(
-                      al_sym("or"),
-                      sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("*"), al_sym("w"), int64_t{3})),
-                      int64_t{2}
+                      sexp(
+                        al_sym("tbl"),
+                        al_sym("i64"),
+                        sexp(
+                          al_sym("load-acq"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_bss_str_cache")),
+                          int64_t{0}
+                        )
+                      )
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
+                      sexp(al_sym("tailcall"), "rt_w1n_i100_str_init_get", al_sym("w"))
+                    ),
+                    sexp(
+                      al_sym("ret"),
+                      sexp(
+                        al_sym("i64->val"),
+                        sexp(
+                          al_sym("or"),
+                          sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("*"), al_sym("w"), int64_t{3})),
+                          int64_t{2}
+                        )
+                      )
                     )
                   )
                 )

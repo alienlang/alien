@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 199 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2563,6 +2563,21 @@ func xaObjA64ParRtChunk(task any) any {
 	return []any{alTail(rr), alHead(rr)}
 }
 
+// Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away.
+// local
+func xaObjA64ParRtChunkNosb2(task any) any {
+	baseId := nth(0, task)
+	rforms := nth(1, task)
+	tgtDesc := nth(2, task)
+	sigs := nth(3, task)
+	rtLblMap := nth(4, task)
+	rtDm := nth(5, task)
+	cmodw := xaBeA64CmodChunkInit(nth(6, task), baseId)
+	fns := xaAirOptNoSb2Fns(xaAirRtLowerRoutines(rforms, tgtDesc, sigs), nil)
+	rr := xaObjA64CompileFns(fns, rtLblMap, rtDm, cmodw, xaAirRaTargetA64(), nil)
+	return []any{alTail(rr), alHead(rr)}
+}
+
 // Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
 // local
 func xaObjA64MergeRtRes(resVec any, idx any, n any, cmod any, newId any, irsAcc any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any) any {
@@ -2595,7 +2610,7 @@ func xaObjA64MergeRtRes(resVec any, idx any, n any, cmod any, newId any, irsAcc 
 
 // Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
 // local
-func xaObjA64CompileRtRforms(rforms any, tgtDesc any, sigs any, rtLblMap any, rtDm any, cmod any, raTgt any) any {
+func xaObjA64CompileRtRforms(rforms any, tgtDesc any, sigs any, rtLblMap any, rtDm any, cmod any, raTgt any, noSb2P any) any {
 	n := xaListLen(rforms)
 	if ((n >= 48) && (xaCmodSandboxP(cmod) == nil)) {
 		nworkers := func() any { if (n >= 120) { return 8 }; return 4 }()
@@ -2603,7 +2618,10 @@ func xaObjA64CompileRtRforms(rforms any, tgtDesc any, sigs any, rtLblMap any, rt
 		idStep := 10000000
 		bmap := xaAirRrDealLoop(rforms, 0, nworkers, map[any]any{})
 		tasks := xaAirRrBuildChunksLoop(bmap, 0, nworkers, id0, idStep, tgtDesc, sigs, rtLblMap, rtDm, cmod, nil)
-		resVec := pmapVec(xaObjA64ParRtChunk, tasks)
+		resVec := pmapVec(
+			func() any { if alTruthy(noSb2P) { return xaObjA64ParRtChunkNosb2 }; return xaObjA64ParRtChunk }(),
+			tasks,
+		)
 		newId := (id0 + ((nworkers + 1) * idStep))
 		return xaObjA64MergeRtRes(
 			resVec,
@@ -2622,14 +2640,9 @@ func xaObjA64CompileRtRforms(rforms any, tgtDesc any, sigs any, rtLblMap any, rt
 			xaCmodXcmdata(cmod),
 		)
 	} else {
-		return xaObjA64CompileFns(
-			xaAirRtLowerRoutines(rforms, tgtDesc, sigs),
-			rtLblMap,
-			rtDm,
-			cmod,
-			raTgt,
-			nil,
-		)
+		fns0 := xaAirRtLowerRoutines(rforms, tgtDesc, sigs)
+		fns := func() any { if alTruthy(noSb2P) { return xaAirOptNoSb2Fns(fns0, nil) }; return fns0 }()
+		return xaObjA64CompileFns(fns, rtLblMap, rtDm, cmod, raTgt, nil)
 	}
 }
 
@@ -2776,7 +2789,16 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			rtRforms0,
 			rtNamesM,
 		)
-		rr := xaObjA64CompileRtRforms(alHead(pswap), tgtDesc, rtSigs, rtLblMap, rtDm, cmod2p, raTgt)
+		rr := xaObjA64CompileRtRforms(
+			alHead(pswap),
+			tgtDesc,
+			rtSigs,
+			rtLblMap,
+			rtDm,
+			cmod2p,
+			raTgt,
+			((!alTruthy(usesJitP)) && (xaCmodSandboxP(cmod2p) == nil)),
+		)
 		cmod3 := alHead(rr)
 		rtIrs := alTail(rr)
 		ipr := xaBeA64InitProgramIr(cmod3, topFn, fnLblMap)
