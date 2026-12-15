@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Verify R1 fixnum product-witness (`tag0`) forward dataflow in `xa-air-l-r1w-fn`:
+;; - Constant-seeded fixnum hash loops (`xor`/`add`/`sub` of `tag0` words feeding `fx*`) retain `(attr tag0 t)`
+;;   on `l.fix.word` without redundant `and $-8`, while preserving bit-exact `-O1 == -O2 == GC64K` and AArch64 parity.
+;; - GC-allocating loops carrying fixnum products across minor collections remain 100% GC-safe.
+
+;; Constant-seeded FNV-1a style hash over string bytes (inlined into callers so `h` starts from a fixnum constant).
+(def- fnv-bytes ((s str) (n i64) h (i i64))
+  (if (fx>= i n) h
+    (fnv-bytes s n (fx* (fxxor h (byte s i)) 16777619) (fx+ i 1))))
+
+;; Multi-step hash mixing `fx+`, `fx-`, `fxor`, `fxxor`, `fxand`, and `fx*` across a loop.
+(def- mix-loop ((n i64) (i i64) (a i64) (b i64)) -> i64
+  (if (fx>= i n) (fxxor a b)
+    (let* ((x (fx* (fx+ (fxxor a (fxshl i 2)) 7) 16777619))
+           (y (fx* (fx- (fxor b (fxand i 63)) 3) 40503)))
+      (mix-loop n (fx+ i 1) x y))))
+
+;; Allocate lists between hash steps to stress GC-root rule R1 under `--gc-size 65536`.
+(def- gc-stress ((s str) (k i64) (acc i64) (xs list)) -> i64
+  (if (fx<= k 0) (fx+ acc (len xs))
+    (let ((h (fnv-bytes s (len s) 2166136261 0)))
+      (gc-stress s (fx- k 1) (fxxor acc h) (cons h xs)))))
+
+;; Return deterministic checksums covering inlined FNV, mixed ALU/mul, and GC-stressed hash chains.
+(def main () -> (list i64)
+  (let ((s (cat "abcdefghij" "klmnopqrstuvwxyz0123456789")))
+    (list (fnv-bytes s 36 2166136261 0)
+          (mix-loop 200 0 12345 67890)
+          (gc-stress s 400 0 nil))))

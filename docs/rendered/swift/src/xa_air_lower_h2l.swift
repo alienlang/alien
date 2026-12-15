@@ -528,30 +528,33 @@ func xaAirLR1wClearsP(_ ins: Any?) -> Any? {
         }()) != nil)
 }
 
-/// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-/// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-/// operand. A tainted value may be a raw word to alien-ir-verify.
-func xaAirLR1wTaintsP(_ insts: Any?, _ j: Any?, _ b: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?) -> Any? {
+/// True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+func xaAirLR1wTaintsP(_ insts: Any?, _ j: Any?, _ b: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?, _ fx_2: Any?) -> Any? {
     let ins = insts[Int(j)]
     let ds = xaAirInstDsts(ins)
     let op = String(xaAirInstOp(ins))
+    let `as` = xaAirInstArgs(ins)
     return (pairp(ds) &&
         String(xaAirVParamType(ds.0)) == "i64" &&
         ({
             if (xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) != nil {
-                return !((xaAirLR1wMulOkP(insts, j, b, fn, preds)) != nil)
+                return (!((xaAirLR1wMulOkP(insts, j, b, fn, preds)) != nil) &&
+                    !(pairp(`as`) &&
+                        pairp(`as`.1) &&
+                        !((xaAirLR1wMulhNextP(insts, j)) != nil) &&
+                        ((xaAirLR1wFxArgP(nth(0, `as`), fx_2)) != nil || (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil)))
             } else if xaAirLR1wClearsP(ins) != nil {
                 return nil
             } else if (stringEqAt(op, 0, "l.")) != nil {
-                return xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm)
+                return xaAirLR1wAnyTaintedP(`as`, tm)
             } else {
                 return nil
             }
         }()) != nil)
 }
 
-/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-func xaAirLR1wTaintInsts(_ insts: Any?, _ j: Any?, _ n: Any?, _ b: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?) -> Any? {
+/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+func xaAirLR1wTaintInsts(_ insts: Any?, _ j: Any?, _ n: Any?, _ b: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?, _ fx_2: Any?) -> Any? {
     if j >= n {
         return tm
     } else {
@@ -562,7 +565,8 @@ func xaAirLR1wTaintInsts(_ insts: Any?, _ j: Any?, _ n: Any?, _ b: Any?, _ fn: A
             b,
             fn,
             preds,
-            ((xaAirLR1wTaintsP(insts, j, b, fn, preds, tm)) != nil ? tm.merging([xaAirVDstName(xaAirInstDsts(insts[Int(j)]).0): true]) { _, new in new } : tm)
+            ((xaAirLR1wTaintsP(insts, j, b, fn, preds, tm, fx_2)) != nil ? tm.merging([xaAirVDstName(xaAirInstDsts(insts[Int(j)]).0): true]) { _, new in new } : tm),
+            xaAirLR1wFxStep(insts, j, fx_2)
         )
     }
 }
@@ -604,14 +608,22 @@ func xaAirLR1wTaintEdges(_ args: Any?, _ fn: Any?, _ tm: Any?) -> Any? {
     }
 }
 
-/// One pass of the taint analysis over `blocks[b..nb)`.
-func xaAirLR1wTaintBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?) -> Any? {
+/// One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+func xaAirLR1wTaintBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?, _ fxIn: Any?) -> Any? {
     if b >= nb {
         return tm
     } else {
         let blk = blocks[Int(b)]
         let insts = xaAirBlkInsts(blk)
-        let tm1 = xaAirLR1wTaintInsts(insts, 0, Int64(insts.count), b, fn, preds, tm)
+        let bfx = ({
+            let f0 = fxIn[b]
+            if f0 == nil {
+                return [:]
+            } else {
+                return f0
+            }
+        }())
+        let tm1 = xaAirLR1wTaintInsts(insts, 0, Int64(insts.count), b, fn, preds, tm, bfx)
         let term = xaAirBlkTerm(blk)
         return xaAirLR1wTaintBlks(
             blocks,
@@ -619,18 +631,19 @@ func xaAirLR1wTaintBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fn: Any?, _ pre
             nb,
             fn,
             preds,
-            (term != nil ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1)
+            (term != nil ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1),
+            fxIn
         )
     }
 }
 
 /// Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-func xaAirLR1wTaintFix(_ blocks: Any?, _ nb: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?) -> Any? {
-    let tm1 = xaAirLR1wTaintBlks(blocks, 0, nb, fn, preds, tm)
+func xaAirLR1wTaintFix(_ blocks: Any?, _ nb: Any?, _ fn: Any?, _ preds: Any?, _ tm: Any?, _ fxIn: Any?) -> Any? {
+    let tm1 = xaAirLR1wTaintBlks(blocks, 0, nb, fn, preds, tm, fxIn)
     if Int64(tm1.count) == Int64(tm.count) {
         return tm1
     } else {
-        return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1)
+        return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1, fxIn)
     }
 }
 
@@ -766,7 +779,8 @@ func xaAirLR1wFn(_ fn: Any?) -> Any? {
     } else {
         let preds0: [AnyHashable: Any] = [:].merging([xaAirBlkName(blocks[0]): (1, -1)]) { _, new in new } // !unique
         let preds = xaAirLR1wPreds(blocks, 0, nb, preds0)
-        let tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, [:])
+        let fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
+        let tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, [:], fxIn)
         let nbs = (Int64(tm.count) == 0 ? nil : xaAirLR1wBlks(blocks, 0, nb, tm, nil, nil))
         if nbs == nil {
             return fn

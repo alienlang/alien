@@ -651,16 +651,22 @@ pub fn xa_air_l_r1w_clears_p(ins: Val) -> Val {
     }
 }
 
-/// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-/// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-/// operand. A tainted value may be a raw word to alien-ir-verify.
-pub fn xa_air_l_r1w_taints_p(insts: Val, j: Val, b: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+/// True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+pub fn xa_air_l_r1w_taints_p(insts: Val, j: Val, b: Val, fn_: Val, preds: Val, tm: Val, fx: Val) -> Val {
     let ins = al_vec_ref(insts, j);
     let ds = xa_air_inst_dsts(ins);
     let op = xa_air_inst_op(ins).to_string();
+    let as_ = xa_air_inst_args(ins);
     if pairp(ds) {
         if (xa_air_v_param_type(head(ds)).to_string() == "i64") {
-            (if al_truthy(&(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf"))) { (!(al_truthy(&(xa_air_l_r1w_mul_ok_p(insts, j, b, fn_, preds))))) } else { (if al_truthy(&(xa_air_l_r1w_clears_p(ins))) { None } else { (if al_truthy(&(string_eq_at(op, 0, "l."))) { xa_air_l_r1w_any_tainted_p(xa_air_inst_args(ins), tm) } else { None }) }) })
+            (if al_truthy(&(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf"))) { (
+                (!(al_truthy(&(xa_air_l_r1w_mul_ok_p(insts, j, b, fn_, preds))))) &&
+                (!(pairp(as_) &&
+                    pairp(tail(as_)) &&
+                    (!(al_truthy(&(xa_air_l_r1w_mulh_next_p(insts, j))))) &&
+                    (al_truthy(&(xa_air_l_r1w_fx_arg_p(nth(0, as_), fx))) ||
+                        al_truthy(&(xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))))))
+            ) } else { (if al_truthy(&(xa_air_l_r1w_clears_p(ins))) { None } else { (if al_truthy(&(string_eq_at(op, 0, "l."))) { xa_air_l_r1w_any_tainted_p(as_, tm) } else { None }) }) })
         } else {
             None
         }
@@ -669,16 +675,16 @@ pub fn xa_air_l_r1w_taints_p(insts: Val, j: Val, b: Val, fn_: Val, preds: Val, t
     }
 }
 
-/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-pub fn xa_air_l_r1w_taint_insts(insts: Val, j: Val, n: Val, b: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+/// Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+pub fn xa_air_l_r1w_taint_insts(insts: Val, j: Val, n: Val, b: Val, fn_: Val, preds: Val, tm: Val, fx: Val) -> Val {
     if (j >= n) {
         tm
     } else {
-        xa_air_l_r1w_taint_insts(insts, al_wrap((j + 1)), n, b, fn_, preds, if al_truthy(&(xa_air_l_r1w_taints_p(insts, j, b, fn_, preds, tm))) {
+        xa_air_l_r1w_taint_insts(insts, al_wrap((j + 1)), n, b, fn_, preds, if al_truthy(&(xa_air_l_r1w_taints_p(insts, j, b, fn_, preds, tm, fx))) {
             map_put(tm, xa_air_v_dst_name(head(xa_air_inst_dsts(al_vec_ref(insts, j)))), true)
         } else {
             tm
-        })
+        }, xa_air_l_r1w_fx_step(insts, j, fx))
     }
 }
 
@@ -712,30 +718,38 @@ pub fn xa_air_l_r1w_taint_edges(args: Val, fn_: Val, tm: Val) -> Val {
     }
 }
 
-/// One pass of the taint analysis over `blocks[b..nb)`.
-pub fn xa_air_l_r1w_taint_blks(blocks: Val, b: Val, nb: Val, fn_: Val, preds: Val, tm: Val) -> Val {
+/// One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+pub fn xa_air_l_r1w_taint_blks(blocks: Val, b: Val, nb: Val, fn_: Val, preds: Val, tm: Val, fx_in: Val) -> Val {
     if (b >= nb) {
         tm
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let tm1 = xa_air_l_r1w_taint_insts(insts, 0, insts.len(), b, fn_, preds, tm);
+        let bfx = {
+            let f0 = fx_in.get(b);
+            if f0.is_none() {
+                HashMap::new()
+            } else {
+                f0
+            }
+        };
+        let tm1 = xa_air_l_r1w_taint_insts(insts, 0, insts.len(), b, fn_, preds, tm, bfx);
         let term = xa_air_blk_term(blk);
         xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn_, preds, if (!term.is_none()) {
             xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn_, tm1)
         } else {
             tm1
-        })
+        }, fx_in)
     }
 }
 
 /// Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-pub fn xa_air_l_r1w_taint_fix(blocks: Val, nb: Val, fn_: Val, preds: Val, tm: Val) -> Val {
-    let tm1 = xa_air_l_r1w_taint_blks(blocks, 0, nb, fn_, preds, tm);
+pub fn xa_air_l_r1w_taint_fix(blocks: Val, nb: Val, fn_: Val, preds: Val, tm: Val, fx_in: Val) -> Val {
+    let tm1 = xa_air_l_r1w_taint_blks(blocks, 0, nb, fn_, preds, tm, fx_in);
     if (tm1.len() == tm.len()) {
         tm1
     } else {
-        xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, tm1)
+        xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, tm1, fx_in)
     }
 }
 
@@ -864,7 +878,8 @@ pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
     } else {
         let preds0: HashMap<Val, Val> = map_put(HashMap::new(), xa_air_blk_name(blocks[0]), cons(1, -1)); // !unique
         let preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0);
-        let tm = xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, HashMap::new());
+        let fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn_));
+        let tm = xa_air_l_r1w_taint_fix(blocks, nb, fn_, preds, HashMap::new(), fx_in);
         let nbs = (if (tm.len() == 0) { None } else { xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None) });
         if nbs.is_none() {
             fn_
