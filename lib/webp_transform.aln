@@ -475,18 +475,18 @@
   (def decode-transforms-for-rgba-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64)
                                           (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64))
                                           -> (res/Result (pair RgbaReady (pair i64 i64)) str)
-    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels))))
+    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels))))
       (cond
         ((or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
          (res/Err "webp: invalid image stream"))
         ((fx< rem-work 0) (res/Err "webp: animation work limit exceeded"))
         (t (transforms-budget in bit0 w height 0 nil limit cap rem-lut rem-work)))))
 
-  ;; Decodes VP8L under explicit max-pixels (<= 16,777,216) for RGBA packing; validates original (w, height) first.
+  ;; Decodes VP8L under explicit max-pixels (<= 33,554,432) for RGBA packing; validates original (w, height) first.
   ;; Returned RgbaReady.data has length >= w*height; RGBA packer iterates strictly 0..w*height-1.
   (def decode-transforms-for-rgba-lim ((in h/BitInput) (bit0 i64) (w i64) (height i64)
                                        (limit i64) (max-pixels i64)) -> (res/Result RgbaReady str)
-    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels))))
+    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels))))
       (if (or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
         (res/Err "webp: invalid image stream")
         (transforms in bit0 w height 0 nil limit cap 8388608 t))))
@@ -736,7 +736,7 @@
   ;; Fast R5 !u8-vec VP8L decoder entry point; returns (Err "") when HW leaf unavailable so caller falls back cleanly.
   (def decode-transforms-u8-lim ((in h/BitInput) (bit0 i64) (w i64) (height i64)
                                  (limit i64) (max-pixels i64)) -> (res/Result RgbaReadyU8 str)
-    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels))))
+    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels))))
       (if (or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
         (res/Err "webp: invalid image stream")
         (transforms-u8 in bit0 w height 0 nil limit cap 8388608))))
