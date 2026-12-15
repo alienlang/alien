@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 21 fns, 0 structs | 7 effectful]
+// [Alien pure view (js) | 22 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -317,6 +317,14 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     case sym("ffi-secret-alloc"):
     case sym("ffi-zeroize!"):
     case sym("secret-slot-from-ffi"):
+    case sym("ffi-aes128-gcm-seal"):
+    case sym("ffi-aes128-gcm-open"):
+    case sym("ffi-aes256-gcm-seal"):
+    case sym("ffi-aes256-gcm-open"):
+    case sym("ffi-chacha20-poly1305-seal"):
+    case sym("ffi-chacha20-poly1305-open"):
+    case sym("ffi-sha256"):
+    case sym("ffi-hmac-sha256"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + al_str(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
@@ -1486,6 +1494,18 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
   }
 }
 
+/** Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup. */
+// local
+/** @param {ReadonlyMap<string, unknown>} m @param {XaeSymList} specs @unique m: (!map sym any), -> (!map sym any) @returns {ReadonlyMap<string, unknown>} */
+function xaeRegBuiltinsBang(m, specs) {
+  if ((specs === null)) {
+    return m;
+  } else {
+    const sym_2 = head(specs);
+    return xaeRegBuiltinsBang(mapPut(m, sym_2, xaeMakeBuiltin(sym_2)), tail(specs));
+  }
+}
+
 /** Registers a list of builtin symbol names as descriptor closures in the global binding map. */
 /** @param {XaeSymMap} m @param {XaeSymList} specs @returns {XaeSymMap} */
 function xaeRegBuiltins(m, specs) {
@@ -1497,12 +1517,9 @@ function xaeRegBuiltins(m, specs) {
   }
 }
 
-/**
- * Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
- * Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
- */
+/** Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector. */
 // local
-/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @param {ReadonlyMap<string, bigint>} m @returns {ReadonlyMap<string, bigint>} */
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @param {ReadonlyMap<string, bigint>} m @unique m: (!map sym i64), -> (!map sym i64) @returns {ReadonlyMap<string, bigint>} */
 function xaePutSymCodes(v, i, n, m) {
   if ((i >= n)) {
     return m;
@@ -1556,14 +1573,15 @@ function xaeMakeSpecialMap() {
     sym("fxshr"),
     65n
   ]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
-  return xaePutSymCodes(v, 0n, al_len(v), new Map());
+  const m0 = new Map(); // !unique
+  return xaePutSymCodes(v, 0n, al_len(v), m0);
 }
 
 /** Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map. */
 /** @param {boolean} isChild @returns {readonly unknown[]} */
 function xaeMakeEnvEx(isChild) {
-  const m0 = new Map();
-  const m1 = xaeRegBuiltins(m0, [
+  const m0 = new Map(); // !unique
+  const m1 = xaeRegBuiltinsBang(m0, [
     sym("cons"),
     sym("car"),
     sym("cdr"),
@@ -1628,8 +1646,8 @@ function xaeMakeEnvEx(isChild) {
     sym("print"),
     sym("print-err"),
     sym("error")
-  ]);
-  const m2 = xaeRegBuiltins(m1, [
+  ]); // !unique
+  const m2 = xaeRegBuiltinsBang(m1, [
     sym("vec"),
     sym("vec-ref"),
     sym("vec-set"),
@@ -1894,12 +1912,20 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-secret-alloc"),
     sym("ffi-zeroize!"),
     sym("secret-slot-from-ffi"),
+    sym("ffi-aes128-gcm-seal"),
+    sym("ffi-aes128-gcm-open"),
+    sym("ffi-aes256-gcm-seal"),
+    sym("ffi-aes256-gcm-open"),
+    sym("ffi-chacha20-poly1305-seal"),
+    sym("ffi-chacha20-poly1305-open"),
+    sym("ffi-sha256"),
+    sym("ffi-hmac-sha256"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),
     sym("sys-fd-read-bytes"),
     sym("sys-fd-write-bytes")
-  ]);
+  ]); // !unique
   return [
     xaeT21RegBuiltins(xaeWordRegBuiltins(m2)),
     0n,
@@ -2036,6 +2062,14 @@ function xaeMakePureEnv() {
     sym("ffi-secret-alloc"),
     sym("ffi-zeroize!"),
     sym("secret-slot-from-ffi"),
+    sym("ffi-aes128-gcm-seal"),
+    sym("ffi-aes128-gcm-open"),
+    sym("ffi-aes256-gcm-seal"),
+    sym("ffi-aes256-gcm-open"),
+    sym("ffi-chacha20-poly1305-seal"),
+    sym("ffi-chacha20-poly1305-open"),
+    sym("ffi-sha256"),
+    sym("ffi-hmac-sha256"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),

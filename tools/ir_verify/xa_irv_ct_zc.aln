@@ -1,0 +1,1230 @@
+;;; ============================================================================
+;;; Section 13z: Borrowed Raw-Buffer Specs, Runtime --ct-rt Alloca Tracking & ZC Crypto CT Summaries
+;;; ============================================================================
+;;; Extends Level A (AIR-L) and Level B (post-RA x86-64 / AArch64 MIR) constant-time taint verification
+;;; for borrowed raw buffers (`p` secret / `P` public raw pointer, `c[...]` raw C-ABI struct layout),
+;;; opt-in privileged runtime auditing (`--ct-rt`), sound `l.alloca` stack-subregion isolation, x86-64
+;;; `rep movsb`/`rep movsq`/`lock xchg`, and exact fail-closed summaries for the 6 `--ct-leaf`-audited
+;;; hardware crypto leaves and 8 `rt_ffi_zc_*` `!ffi` builtins.
+
+;;; ---------------------------------------------------------------------------
+;;; Raw C-ABI struct (`c[...]`) entry parameter construction
+;;; ---------------------------------------------------------------------------
+
+;; Build a field-tracked raw C-ABI struct/array region at byte offsets 0, 8, 16, ... (untagged pointer, po = 0).
+;; Undeclared offsets read as secret fail-closed (`ms = t, cs = t`). Returns `(values c ptr-av)`.
+(def xct-entry-c-struct ((c xai-cfg-map) (fs list) (id str))
+  (bind (c2 m) (xct-entry-c-fields c fs id 0 0 (map))
+    (values (xct-fld-init (put (xct-rg-put c2 id t t nil "obj") "sspec" t) id m)
+            (xct-with-po (xct-mk nil 0 0 nil nil (put (map) id t) nil) 0))))
+
+;; Populate field-map slots at 8-byte offsets `off` for raw C struct fields `fs`: `(values c slots)`.
+(def- xct-entry-c-fields ((c xai-cfg-map) (fs list) (id str) (off i64) (k i64) (m xct-amap))
+  (if (null fs)
+    (values c m)
+    (bind (c2 v) (xct-entry-c-field c (car fs) (cat id "." (str k)))
+      (xct-entry-c-fields c2 (cdr fs) id (fx+ off 8) (fx+ k 1) (put m off v)))))
+
+;; Abstract value of one raw C-struct field spec (`p` public i64, `x` secret i64, `b` borrowed secret raw buffer,
+;; `B` borrowed public raw buffer, integer `N` exact public constant, or nested `c[...]`): `(values c av)`.
+(def- xct-entry-c-field ((c xai-cfg-map) f (id str))
+  (cond
+    ((pairp f) (xct-entry-c-struct c (nth 1 f) id))
+    ((numberp f) (values c (xct-const f)))
+    ((equal f "p") (values c (xct-pub)))
+    ((equal f "x") (values c (xct-sec)))
+    ((equal f "b") (xct-entry-av c "rawbuf-s" id t))
+    ((equal f "B") (xct-entry-av c "rawbuf-p" id nil))
+    (t (values c (xct-top)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Level A: `l.alloca`, `v.load` / `v.store`, and `--ct-rt` `call.ext.raw`
+;;; ---------------------------------------------------------------------------
+
+;; Build entry argument values, tagging exact boxed `(rawbuf, fix)` entry span pairs `(i, i+1)` with
+;; `"p:arg<i>"` and `"c:arg<i>"` in slot 13 for proven-disjoint `rt_ffi_zc_*` output span verification.
+(def xct-entry-args-zc ((c xai-cfg-map) (kinds xai-str-list) (i i64) (idxs list) (ovr xct-amap) prev-id (acc list))
+  (if (null kinds)
+    (values c (reverse acc))
+    (let* ((ki (car kinds))
+           (oi (get ovr i))
+           (k (if (null oi) ki oi))
+           (sec (xav-list-any-p (lambda (j) -> bool (fx= j i)) idxs))
+           (id (cat "arg" (str i)))
+           (pair-p (and (null prev-id)
+                        (or (equal oi "rawbuf-s") (equal oi "rawbuf-p"))
+                        (or (equal ki "fix") (equal ki "val"))
+                        (pairp (cdr kinds))
+                        (equal (cadr kinds) "fix")
+                        (let ((on (get ovr (fx+ i 1)))) (or (null on) (equal on "fix")))
+                        (not (xav-list-any-p (lambda (j) -> bool (fx= j (fx+ i 1))) idxs)))))
+      (bind (c2 av0) (xct-entry-arg c k i sec)
+        (let ((av (cond
+                    (pair-p (put av0 13 (cat "p:" id)))
+                    ((stringp prev-id) (put av0 13 (cat "c:" prev-id)))
+                    (t av0))))
+          (xct-entry-args-zc c2 (cdr kinds) (fx+ i 1) idxs ovr (if pair-p id nil) (cons av acc)))))))
+
+;; Return the set of functions in call graph `adj` (`fn -> (list callee)`) lying on any directed cycle (`u ->+ u`).
+(def- xct-cg-rec-fns ((adj xct-amap)) -> xct-amap
+  (xav-list-fold (lambda ((acc xct-amap) (u str)) -> xct-amap
+                   (if (xct-cg-reaches-p adj u (get adj u) (map)) (put acc u t) acc))
+                 (map) (map-keys adj)))
+
+;; True when `want` is reachable from worklist `wl` in call graph `adj` (BFS/DFS with visited map `vis`).
+(def- xct-cg-reaches-p ((adj xct-amap) (want str) (wl list) (vis xct-amap)) -> bool
+  (if (null wl)
+    nil
+    (let ((v (car wl)))
+      (cond
+        ((equal v want) t)
+        ((has vis v) (xct-cg-reaches-p adj want (cdr wl) vis))
+        (t (xct-cg-reaches-p adj want (xav-append-fast (get-or adj v nil) (cdr wl)) (put vis v t)))))))
+
+;; Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` before memoized rounds.
+(def xct-precompute-rec-fns ((fns xai-cfg-map) (rt-mode bool)) -> xct-amap
+  (let ((adj (xav-list-fold
+               (lambda ((acc xct-amap) (fn str)) -> xct-amap
+                 (let* ((f (get fns fn))
+                        (bs (if (and (pairp f) (fx>= (xav-list-len f) 4)) (cdr (cdr (cdr f))) nil)))
+                   (put acc fn (map-keys (xct-air-cg-blks bs fns rt-mode (map))))))
+               (map) (map-keys fns))))
+    (xct-cg-rec-fns adj)))
+
+;; Collect direct module-callee names from AIR-L blocks `bs` into deduplicated set `seen`.
+(def- xct-air-cg-blks (bs (fns xai-cfg-map) (rt-mode bool) (seen xct-amap)) -> xct-amap
+  (if (null bs)
+    seen
+    (let ((b (car bs)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+        (xct-air-cg-blks (cdr bs) fns rt-mode (xct-air-cg-forms (cdr (cdr (cdr b))) fns rt-mode seen))
+        (xct-air-cg-blks (cdr bs) fns rt-mode seen)))))
+
+;; Collect direct module-callee names from one AIR-L block's instructions and terminator into `seen`.
+(def- xct-air-cg-forms (forms (fns xai-cfg-map) (rt-mode bool) (seen xct-amap)) -> xct-amap
+  (if (not (pairp forms))
+    seen
+    (let ((fm (car forms)))
+      (if (and (pairp fm) (equal (xav-air-id (car fm)) "attrs"))
+        (xct-air-cg-forms (cdr forms) fns rt-mode seen)
+        (bind (ok p _err) (xav-air-parse-inst fm)
+          (let* ((op (if ok (nth 1 p) ""))
+                 (args (if ok (nth 2 p) nil))
+                 (call-p (and ok (or (equal op "call") (equal op "tailcall") (equal op "call.u") (equal op "tailcall.u")
+                                     (and rt-mode (or (equal op "call.rt") (equal op "tailcall.rt"))))))
+                 (tgt (if (and call-p (pairp args)) (xct-sym-name (car args)) nil))
+                 (seen2 (if (and (stringp tgt) (has fns tgt)) (put seen tgt t) seen)))
+            (xct-air-cg-forms (cdr forms) fns rt-mode seen2)))))))
+
+;; Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns`.
+(def xcb-precompute-rec-fns ((mfns xai-cfg-map) (a64-p bool)) -> xct-amap
+  (let ((adj (xav-list-fold
+               (lambda ((acc xct-amap) (lbl str)) -> xct-amap
+                 (let* ((ent (get mfns lbl))
+                        (insts (if (and (pairp ent) (fx>= (xav-list-len ent) 5)) (nth 4 ent) nil)))
+                   (put acc lbl (map-keys (xcb-mir-cg-insts insts mfns a64-p (map))))))
+               (map) (map-keys mfns))))
+    (xct-cg-rec-fns adj)))
+
+;; Collect direct module-function call and tail-transfer targets from MIR instruction list `insts` into `seen`.
+(def- xcb-mir-cg-insts (insts (mfns xai-cfg-map) (a64-p bool) (seen xct-amap)) -> xct-amap
+  (if (not (pairp insts))
+    seen
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) nil))
+           (al (if (pairp ins) (xav-list-len ins) 0))
+           (tgt (cond
+                  ((not (pairp ins)) nil)
+                  (a64-p
+                   (cond
+                     ((and (or (eq op 'bl) (eq op 'b)) (fx>= al 2)) (nth 1 ins))
+                     ((and (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (fx>= al 3)) (nth 2 ins))
+                     ((and (or (eq op 'tbz) (eq op 'tbnz)) (fx>= al 4)) (nth 3 ins))
+                     (t nil)))
+                  ((and (numberp op) (or (fx= op 9) (fx= op 7)) (fx>= al 2)) (nth 1 ins))
+                  ((and (numberp op) (or (fx= op 5) (fx= op 6)) (fx>= al 3)) (nth 2 ins))
+                  (t nil)))
+           (seen2 (if (and (stringp tgt) (has mfns tgt)) (put seen tgt t) seen)))
+      (xcb-mir-cg-insts (cdr insts) mfns a64-p seen2))))
+
+;; Extract the explicit `(ev ... (air-fn NAME))` tag from MIR entry `fe`, or nil when absent.
+(def xcb-mir-air-tag (fe) -> (? str)
+  (let ((ev (if (and (pairp fe) (fx>= (xav-list-len fe) 7)) (nth 6 fe) nil)))
+    (if (and (pairp ev) (eq (car ev) 'ev)) (xav-t2-find-air-fn-tag ev) nil)))
+
+;; True when every byte of `s` in `[i, n)` is an ASCII digit `'0'..'9'`.
+(def- xcb-digits-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((let ((c (char-code-at s i))) (and (fx>= c 48) (fx<= c 57))) (xcb-digits-p s (fx+ i 1) n))
+        (t nil)))
+
+;; True when `lbl` has the compiler-generated numbered MIR label form `xfn_<digits>`.
+(def xcb-gen-mir-lbl-p ((lbl str)) -> bool
+  (and (fx> (len lbl) 4) (xav-str-starts-with-p lbl "xfn_") (xcb-digits-p lbl 4 (len lbl))))
+
+;; True when untagged MIR label `lbl` may bind by exact name (`all-in-fns` or non-generated symbol name).
+(def xcb-exact-lbl-ok-p ((lbl str) (all-in-fns bool)) -> bool
+  (or all-in-fns (not (xcb-gen-mir-lbl-p lbl))))
+
+;; Resolve AIR-L function matching MIR entry `fe`: `(values f err)`. Rejects unresolved or conflicting explicit
+;; `(air-fn NAME)` tags when AIR-L is present instead of silently falling back to raw GPR argument kinds.
+(def xcb-mir-air-fn ((fns xai-cfg-map) by-air fe (lbl str) (all-in-fns bool))
+  (let ((anm (xcb-mir-air-tag fe)))
+    (cond
+      ((stringp anm)
+       (cond
+         ((not (has fns anm))
+          (values nil (cat lbl ": MIR air-fn tag '" anm "' names absent AIR-L function")))
+         ((and (not (null by-air)) (not (equal anm by-air)))
+          (values nil (cat lbl ": MIR air-fn tag '" anm "' disagrees with AIR function '" by-air "'")))
+         (t (values (get fns anm) nil))))
+      ((not (null by-air)) (values (get fns by-air) nil))
+      ((and (xcb-exact-lbl-ok-p lbl all-in-fns) (has fns lbl)) (values (get fns lbl) nil))
+      (t (values nil nil)))))
+
+;; Priority of MIR label `l` matching AIR name `by-air`: 3 = explicit `air-fn` tag, 2 = exact name matching `mnames`, 1 = positional, 0 = none.
+(def xcb-mir-bind-prio ((mfns xai-cfg-map) (mnames xai-cfg-map) (l str) (by-air str) (all-in-fns bool)) -> i64
+  (let ((tag (xcb-mir-air-tag (get mfns l))))
+    (cond
+      ((stringp tag) (if (equal tag by-air) 3 0))
+      ((and (xcb-exact-lbl-ok-p l all-in-fns) (equal l by-air) (equal (get mnames l) by-air)) 2)
+      ((equal (get mnames l) by-air) 1)
+      (t 0))))
+
+;; Resolve the unique highest-priority MIR label matching AIR name `by-air`: `(values lbl err)`, rejecting ties.
+(def xcb-resolve-mir-lbl ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) (by-air str) (all-in-fns bool))
+  (xcb-resolve-mir-lbl-loop mfns mnames labels by-air all-in-fns 0 nil nil))
+
+;; Pick the unique MIR label for `want`/`by-air`, checking AIR-name priority/ties before eligible raw MIR label fallback.
+(def xcb-pick-mir-lbl ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) by-air (want str) (exact-p bool) (all-in-fns bool))
+  (cond
+    ((not (null by-air))
+     (bind (rl re) (xcb-resolve-mir-lbl mfns mnames labels by-air all-in-fns)
+       (cond ((not (null re)) (values nil re))
+             ((not (null rl)) (values rl nil))
+             ((and (not exact-p) (has mfns want)
+                   (or (stringp (xcb-mir-air-tag (get mfns want)))
+                       (and (xcb-exact-lbl-ok-p want all-in-fns) (equal (get mnames want) by-air))))
+              (values want nil))
+             (t (values nil nil)))))
+    ((and (not exact-p) (has mfns want)) (values want nil))
+    (t (values nil nil))))
+
+;; Tail loop scanning `labels` for the unique highest-priority MIR binding to `by-air`.
+(def- xcb-resolve-mir-lbl-loop ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) (by-air str) (all-in-fns bool) (bp i64) bl (tied bool))
+  (if (null labels)
+    (if tied (values nil (cat "ambiguous MIR binding for AIR function " by-air)) (values bl nil))
+    (let* ((l (car labels))
+           (p (xcb-mir-bind-prio mfns mnames l by-air all-in-fns)))
+      (cond
+        ((fx> p bp) (xcb-resolve-mir-lbl-loop mfns mnames (cdr labels) by-air all-in-fns p l nil))
+        ((and (fx> p 0) (fx= p bp)) (xcb-resolve-mir-lbl-loop mfns mnames (cdr labels) by-air all-in-fns bp bl t))
+        (t (xcb-resolve-mir-lbl-loop mfns mnames (cdr labels) by-air all-in-fns bp bl tied))))))
+
+;; True when `mir` and `lnames` have equal length and no explicit `(air-fn NAME)` tag contradicts its positional `lnames` entry.
+(def xcb-mir-pos-order-ok-p ((mir list) (lnames list)) -> bool
+  (cond
+    ((and (null mir) (null lnames)) t)
+    ((or (null mir) (null lnames)) nil)
+    (t (let ((tag (xcb-mir-air-tag (car mir))))
+         (if (and (stringp tag) (not (equal tag (car lnames))))
+           nil
+           (xcb-mir-pos-order-ok-p (cdr mir) (cdr lnames)))))))
+
+;; True when every untagged MIR entry label in `mir` matches a function name in `fns` (pure name-matched dump).
+(def xcb-mir-all-untagged-in-fns-p ((mir list) (fns xai-cfg-map)) -> bool
+  (cond
+    ((null mir) t)
+    ((let* ((e (car mir))
+            (lbl (if (pairp e) (nth 0 e) nil)))
+       (or (not (stringp lbl)) (stringp (xcb-mir-air-tag e)) (has fns lbl)))
+     (xcb-mir-all-untagged-in-fns-p (cdr mir) fns))
+    (t nil)))
+
+;; Choose the recorded AIR name for MIR entry `fe`: explicit `(air-fn NAME)`, then eligible exact `fns` match
+;; (`all-in-fns` or non-`xfn_<digits>` label when positional order is absent or all untagged labels match), else positional `lnames`.
+(def xcb-mir-put-name ((nm xai-cfg-map) (lbl str) fe (fns xai-cfg-map) (lnames list) (all-in-fns bool)) -> xai-cfg-map
+  (let ((tag (xcb-mir-air-tag fe)))
+    (cond ((stringp tag) (put nm lbl tag))
+          ((and (has fns lbl) (or all-in-fns (and (null lnames) (not (xcb-gen-mir-lbl-p lbl))))) (put nm lbl lbl))
+          ((pairp lnames) (put nm lbl (car lnames)))
+          (t nm))))
+
+;; True when function `fn` lies on a static or observed recursive call cycle (direct or mutual).
+(def xct-fn-rec-p ((c xai-cfg-map) (fn str)) -> bool
+  (has (get-or c "rec-fns" (map)) fn))
+
+;; True when `l.alloca` region `id` belongs to a recursive function (definite-init and `fld` must fail closed).
+(def xct-alloca-rec-p ((c xai-cfg-map) (id str)) -> bool
+  (let ((ow (get (get-or c "alown" (map)) id)))
+    (and (stringp ow) (xct-fn-rec-p c ow))))
+
+;; If `fn` is already in `c["act-stack"]`, mark `fn` and every function in the active cycle sticky in `c["rec-fns"]`.
+(def xct-rec-mark ((c xai-cfg-map) (fn str)) -> xai-cfg-map
+  (let ((stk (get c "act-stack")))
+    (if (not (xav-list-any-p (lambda ((s str)) -> bool (equal s fn)) stk))
+      c
+      (xct-rec-mark-loop c stk fn))))
+
+;; Mark active stack frames down to cycle target `stop` in `c["rec-fns"]`, bumping `sver` on any new entry.
+(def- xct-rec-mark-loop ((c xai-cfg-map) (stk list) (stop str)) -> xai-cfg-map
+  (if (null stk)
+    c
+    (let* ((s (car stk))
+           (rf (get-or c "rec-fns" (map)))
+           (c1 (if (has rf s) c (put (put c "rec-fns" (put rf s t)) "sver" (fx+ (get-or c "sver" 0) 1)))))
+      (if (equal s stop) c1 (xct-rec-mark-loop c1 (cdr stk) stop)))))
+
+;; Level A transfer for `l.alloca (i N)`: creates a fresh field-tracked stack region with exact requested byte size
+;; `alsz[site] = N` whose unwritten bytes read as secret (`ms = t, cs = t`, empty `fld` map, zero definite-init facts).
+;; Recursive functions fail closed on `fld`/`di` so concurrent live activations never share definite-init identity.
+(def xct-eval-alloca ((c xai-cfg-map) (dst str) (args list)) -> xai-cfg-map
+  (let* ((n (if (pairp args) (xct-imm (car args)) nil))
+         (fn (get c "fn"))
+         (site (cat fn "@al@" dst)))
+    (if (or (null n) (fx< n 1) (fx> n 65536))
+      (xct-viol c (cat (xct-where c) ": invalid l.alloca size (fail closed)"))
+      (let* ((c0 (xct-rg-put c site t t nil "obj"))
+             (c1 (if (xct-fn-rec-p c0 fn) (xct-fld-kill c0 site) (xct-fld-init c0 site (map))))
+             (c2 (put (put c1 "alsz" (put (get-or c1 "alsz" (map)) site n))
+                      "alown" (put (get-or c1 "alown" (map)) site fn)))
+             (pfx (cat "di:" site ":"))
+             (f1 (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
+                                  (if (xav-str-starts-with-p k pfx) (del acc k) acc))
+                                (get c2 "facts") (map-keys (get c2 "facts")))))
+        (xct-def (put c2 "facts" f1) dst (xct-with-po (xct-mk nil 0 0 nil nil (put (map) site t) nil) 0))))))
+
+;; True when `kind` is one of the trusted `--ct-leaf`-audited HW leaf summary kinds that may never be shadowed by a stub.
+(def xct-rt-hw-leaf-kind-p (kind) -> bool
+  (and (stringp kind) (or (equal kind "hw-probe") (equal kind "zc-gcm-hw") (equal kind "zc-cc-hw") (equal kind "zc-shani"))))
+
+;; Level A `l.alloca` span check for scalar/vector access `[base + disp (+ idx*sc)]` of width `w`: `(values oerr widen-p)`.
+(def xct-alloca-access-check ((c xai-cfg-map) (ids xai-str-list) base (indexed bool) idx sc disp raw-orel (w i64))
+  (let ((alsz (get c "alsz")))
+    (cond
+      ((or (null alsz) (not (xav-list-any-p (lambda ((id str)) -> bool (has alsz id)) ids)))
+       (values nil nil))
+      ((or (not (fixnump w)) (fx<= w 0) (fx> w 65536))
+       (values "invalid access width on l.alloca region (fail closed)" t))
+      (t
+       (let* ((po (xct-po base))
+              (d (if (numberp disp) disp nil))
+              (exact-off
+                (cond
+                  ((and (not indexed) (numberp raw-orel)) raw-orel)
+                  ((and indexed (numberp po) (numberp d) (numberp sc) (fx>= sc 0) (fx<= sc 1024) (not (null idx)) (xct-known-p idx))
+                   (let* ((k (xct-ko idx)) (p1 (xcb-fx-add po d)))
+                     (if (or (null p1) (fx< k -67108864) (fx> k 67108864)) nil (xcb-fx-add p1 (fx* k sc)))))
+                  (t nil)))
+              (bnd-hi
+                (cond
+                  ((not (null exact-off)) nil)
+                  ((and (not indexed) (pairp raw-orel) (numberp (cdr raw-orel)) (fx>= (car raw-orel) 0))
+                   (xcb-fx-add (cdr raw-orel) w))
+                  ((and indexed (numberp (xct-po-lb po)) (numberp (xct-po-ub po)) (numberp d) (numberp sc)
+                        (fx>= sc 0) (fx<= sc 1024) (not (null idx)) (xct-nn idx)
+                        (numberp (xct-max-of idx)) (fx<= (xct-max-of idx) 67108864))
+                   (let* ((lo1 (xcb-fx-add (xct-po-lb po) d))
+                          (hi1 (xcb-fx-add (xct-po-ub po) d))
+                          (sw (xcb-fx-add (fx* (xct-max-of idx) sc) w)))
+                     (if (and (not (null lo1)) (fx>= lo1 0) (not (null hi1)) (not (null sw)))
+                       (xcb-fx-add hi1 sw)
+                       nil)))
+                  (t nil))))
+         (xcb-alloca-chk-ids alsz ids exact-off bnd-hi w nil nil))))))
+
+;; Intersect two definite-init key maps (nil = unreached bottom; empty map = no definitely initialized slots).
+(def xct-di-inter (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap (if (has b k) (put acc k t) acc)) (map) (map-keys a)))))
+
+;; Union definite-init keys from `src` into `dst` (handles nil/non-map `dst` or `src`).
+(def xct-di-union (dst src) -> xct-amap
+  (let ((d (if (mapp dst) dst (map))))
+    (if (not (mapp src)) d (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap (put acc k t)) d (map-keys src)))))
+
+;; Extract only `"di:..."` definite-init facts from Level A `facts` map `fm` (returns empty map if `fm` is nil/non-map).
+(def xct-di-only (fm) -> xct-amap
+  (if (not (mapp fm))
+    (map)
+    (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
+                     (if (xav-str-starts-with-p k "di:") (put acc k t) acc))
+                   (map) (map-keys fm))))
+
+;; Tighten exclusive unsigned upper bound (slot 12) on `v` from any `"u:<U>:<name>"` fact in `ks` (intersecting, never widening).
+(def xct-refine-u-facts ((ks xai-str-list) (n str) (vn str) v)
+  (if (null ks)
+    v
+    (let ((k (car ks)))
+      (if (xav-str-starts-with-p k "u:")
+        (let ((c2 (string-find k ":" 2)))
+          (if (and (fx> c2 2) (or (equal (sub k (fx+ c2 1) (len k)) n) (equal (sub k (fx+ c2 1) (len k)) vn)))
+            (let* ((u (xcb-digits (sub k 2 c2) 0 0))
+                   (old (xct-uub v))
+                   (nv0 (if (and (numberp u) (fx> u 0) (or (not (numberp old)) (fx< u old))) (put v 12 u) v))
+                   (nv (if (and (numberp (xct-uub nv0)) (fx<= (xct-uub nv0) 65536)) (put (put (xct-with-nn nv0) 3 t) 4 t) nv0)))
+              (xct-refine-u-facts (cdr ks) n vn nv))
+            (xct-refine-u-facts (cdr ks) n vn v)))
+        (xct-refine-u-facts (cdr ks) n vn v)))))
+
+;; Apply a memoized callee summary `(list r rdi rdz)` back into caller `c` (updating `facts` and `cdefs["diz:<dst>"]`).
+(def xct-apply-call-sum ((c xai-cfg-map) sum (dst str))
+  (if (null sum)
+    (values c nil)
+    (let* ((r (nth 0 sum))
+           (rdi (nth 1 sum))
+           (rdz (nth 2 sum))
+           (c1 (if (mapp rdi) (put c "facts" (xct-di-union (get c "facts") rdi)) c))
+           (c2 (if (and (fx> (len dst) 0) (mapp rdz) (fx> (map-len rdz) 0))
+                 (put c1 "cdefs" (put (get c1 "cdefs") (cat "diz:" dst) rdz))
+                 c1)))
+      (values c2 r))))
+
+;; Exact value of an aligned word load at objrel through regions ids, requiring definite initialization on non-recursive
+;; `alloca` sites via `di-m` (Level B `"di"` map) or `c["facts"]` (Level A `"di:<site>:<off>"`).
+(def xct-fld-load-di ((c xai-cfg-map) (ids xai-str-list) objrel (w i64) di-m)
+  (let ((alsz (get c "alsz")))
+    (if (and (xct-fld-word-p objrel w)
+             (xav-list-all-p (lambda ((id str)) -> bool
+                               (and (xct-fld-live-p c id) (has (get (get c "fld") id) objrel)
+                                    (or (null alsz) (not (has alsz id))
+                                        (and (not (xct-alloca-rec-p c id))
+                                             (if (mapp di-m)
+                                               (has di-m (cat id ":" (str objrel)))
+                                               (let ((fs (get c "facts")))
+                                                 (and (mapp fs) (has fs (cat "di:" id ":" (str objrel))))))))))
+                             ids))
+      (xav-list-fold (lambda (acc (id str)) (xct-join acc (get (get (get c "fld") id) objrel))) nil ids)
+      nil)))
+
+;; Join of two object positions: exact match stays unchanged; two distinct exact integers widen immediately (stopping
+;; `p += k` streaming pointer loops in 1 step); merging with a finite interval `(lo . hi)` up to 4096 preserves bounded
+;; `l.alloca` loop offsets in Level A SSA joins without climbing on streaming pointers.
+(def xct-po-join (a b)
+  (cond
+    ((or (null a) (null b)) nil)
+    ((equal a b) a)
+    (t
+     (let ((lo (if (fx< (xct-po-lb a) (xct-po-lb b)) (xct-po-lb a) (xct-po-lb b)))
+           (ua (xct-po-ub a))
+           (ub (xct-po-ub b)))
+       (cond
+         ((and (numberp a) (numberp b)) (list lo))
+         ((and (numberp ua) (numberp ub) (fx>= lo 0))
+          (let ((hi (if (fx> ua ub) ua ub)))
+            (if (fx<= hi 4096) (cons lo hi) (list lo))))
+         (t (list lo)))))))
+
+;; Add two fixnums, returning nil if either operand or the sum leaves [-2^58, 2^58] so object positions stay below 2^63.
+(def xct-po-sum ((a i64) (b i64))
+  (let ((lim 288230376151711744))
+    (cond
+      ((or (fx< a (fx- 0 lim)) (fx> a lim) (fx< b (fx- 0 lim)) (fx> b lim)) nil)
+      (t (let ((s (fx+ a b))) (if (or (fx< s (fx- 0 lim)) (fx> s lim)) nil s))))))
+
+;; Shift an object position by a constant (preserving exact integers and `(lo . hi)` intervals).
+(def xct-po-add (p (k i64))
+  (if (null p)
+    nil
+    (let ((s (xct-po-sum (xct-po-lb p) k))
+          (u (xct-po-ub p)))
+      (cond
+        ((null s) nil)
+        ((not (pairp p)) s)
+        ((numberp u) (let ((su (xct-po-sum u k))) (if (null su) (list s) (cons s su))))
+        (t (list s))))))
+
+;; Position of a + b (or a - b): pointer plus a known constant shifts it; a pointer with a known upper bound plus a
+;; bounded non-negative scalar keeps an exact `(lo . hi)` interval; an exact pointer plus an unbounded nn scalar
+;; keeps a lower bound `(lo)` (chaining a second unbounded nn offset fails closed against 2^64 wrap).
+(def xct-po-addsub (a b (sub-p bool))
+  (let ((pa (xct-po a))
+        (pb (xct-po b)))
+    (cond
+      ((and (not (null pa)) (null pb) (xct-known-p b)) (xct-po-add pa (if sub-p (fx- 0 (xct-ko b)) (xct-ko b))))
+      ((and (not (null pa)) (null pb) (not sub-p) (xct-nn b) (null (xct-rs b)))
+       (let ((ua (xct-po-ub pa)) (mb (xct-max-of b)) (lbb (xct-lb-of b)))
+         (cond
+           ((and (numberp ua) (numberp mb) (fx<= mb 67108864))
+            (let* ((lo0 (if (and (numberp lbb) (fx>= lbb 0)) (xct-po-sum (xct-po-lb pa) lbb) (xct-po-lb pa)))
+                   (lo (if (null lo0) (xct-po-lb pa) lo0))
+                   (hi (xct-po-sum ua mb)))
+              (if (null hi) (list lo) (cons lo hi))))
+           ((numberp pa) (list pa))
+           (t nil))))
+      ((and (not sub-p) (not (null pb)) (null pa) (xct-known-p a)) (xct-po-add pb (xct-ko a)))
+      ((and (not sub-p) (not (null pb)) (null pa) (xct-nn a) (null (xct-rs a)))
+       (let ((ub (xct-po-ub pb)) (ma (xct-max-of a)) (lba (xct-lb-of a)))
+         (cond
+           ((and (numberp ub) (numberp ma) (fx<= ma 67108864))
+            (let* ((lo0 (if (and (numberp lba) (fx>= lba 0)) (xct-po-sum (xct-po-lb pb) lba) (xct-po-lb pb)))
+                   (lo (if (null lo0) (xct-po-lb pb) lo0))
+                   (hi (xct-po-sum ub ma)))
+              (if (null hi) (list lo) (cons lo hi))))
+           ((numberp pb) (list pb))
+           (t nil))))
+      (t nil))))
+
+;; Canonical string serialization of a definite-init key map (`nil` = unreached, `'bot` = r0!=0 bottom).
+(def xct-di-ser (m) -> str
+  (cond
+    ((null m) "_")
+    ((eq m 'bot) "!")
+    (t (xav-list-fold (lambda ((acc str) (k str)) -> str (cat acc ";" k)) "" (map-keys m)))))
+
+;; Level B helper: read the definite-init map stored under `"di"` in `st`'s register map.
+(def xcb-di (st) -> xct-amap
+  (let ((m (get (at st 0) "di"))) (if (mapp m) m (map))))
+
+;; Level B helper: read the conditional `r0 == 0` definite-init map (`nil` when `'bot` = no `r0 == 0` path reaches `st`).
+(def xcb-diz (st)
+  (let ((m (get (at st 0) "diz")))
+    (cond ((eq m 'bot) nil) ((mapp m) m) (t (xcb-di st)))))
+
+;; Level B helper: return `st` with `"di"` updated to `dm` (also updating `"diz"` unless `'bot`).
+(def xcb-set-di (st (dm xct-amap))
+  (let* ((rm (put (at st 0) "di" dm))
+         (oz (get rm "diz"))
+         (rm2 (cond ((eq oz 'bot) rm) ((mapp oz) (put rm "diz" (xct-di-union oz dm))) (t rm))))
+    (vec rm2 (at st 1) (at st 2) (at st 3))))
+
+;; Level B helper: join two `"diz"` entries across a CFG merge (`'bot` is bottom; absent defaults to sibling `"di"`).
+(def xcb-join-diz (a b)
+  (let* ((xa (if (has a "diz") (get a "diz") (let ((d (get a "di"))) (if (mapp d) d (map)))))
+         (xb (if (has b "diz") (get b "diz") (let ((d (get b "di"))) (if (mapp d) d (map))))))
+    (cond
+      ((and (eq xa 'bot) (eq xb 'bot)) 'bot)
+      ((eq xa 'bot) xb)
+      ((eq xb 'bot) xa)
+      ((and (mapp xa) (mapp xb)) (xct-di-inter xa xb))
+      (t (map)))))
+
+;; Level B helper: mark exact aligned word `(id, off)` definitely initialized in `st` when `id` is a non-recursive `l.alloca` region.
+(def xcb-mark-di ((c xai-cfg-map) st (ids xai-str-list) objrel (w i64))
+  (let ((alsz (get c "alsz")))
+    (if (and (not (null alsz)) (fx= (xav-list-len ids) 1) (xct-fld-word-p objrel w)
+             (has alsz (car ids)) (not (xct-alloca-rec-p c (car ids))))
+      (xcb-set-di st (put (xcb-di st) (cat (car ids) ":" (str objrel)) t))
+      st)))
+
+;; Remove all definite-init keys starting with prefix `pfx` from map `m` (preserving `'bot` / non-maps).
+(def xcb-di-drop-pfx (m (pfx str))
+  (if (not (mapp m))
+    m
+    (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
+                     (if (xav-str-starts-with-p k pfx) (del acc k) acc))
+                   m (map-keys m))))
+
+;; Drop all `di` and `diz` entries matching prefix `pfx` from register map `regs`.
+(def xcb-regs-drop-di-pfx ((regs xct-amap) (pfx str)) -> xct-amap
+  (let* ((r1 (if (has regs "di") (put regs "di" (xcb-di-drop-pfx (get regs "di") pfx)) regs))
+         (r2 (if (has r1 "diz") (put r1 "diz" (xcb-di-drop-pfx (get r1 "diz") pfx)) r1)))
+    r2))
+
+;; True when register `x30` currently holds the uncorrupted incoming return address on AArch64.
+(def xcb-a64-lr-reg-p (st) -> bool
+  (let ((v (get (at st 0) "lr-reg")))
+    (and (not (null v)) (xct-known-p v) (fx= (xct-ko v) 1))))
+
+;; Record explicit saved-link-register (`x30`) provenance for AArch64 stack slot `entry_sp - 8`.
+(def xcb-a64-mark-lr-slot (st)
+  (vec (put (at st 0) "lr-slot" (xct-const 1)) (at st 1) (at st 2) (at st 3)))
+
+;; True when AArch64 stack slot `entry_sp - 8` is active, public, and holds explicit saved-`x30` provenance.
+(def xcb-a64-lr-saved-p ((c xai-cfg-map) st sp) -> bool
+  (let ((lv (get (at st 0) "lr-slot")))
+    (and (equal (get c "arch") "a64") (numberp sp) (fx<= sp -16)
+         (has (at st 2) -8) (not (xct-s (get (at st 2) -8)))
+         (not (null lv)) (xct-known-p lv) (fx= (xct-ko lv) 1))))
+
+;; Preserve AArch64 saved-`x30` slot `entry_sp - 8` ONLY when `disjoint-p` proves the call's write spans
+;; cannot overlap the saved-LR slot AND explicit `lr-slot` provenance holds.
+(def xcb-restore-a64-lr ((c xai-cfg-map) st st2 sp (disjoint-p bool))
+  (if (and disjoint-p (xcb-a64-lr-saved-p c st sp))
+    (xcb-a64-mark-lr-slot (xcb-set-slot st2 sp -8 (xct-pub)))
+    st2))
+
+;; True when `v` is a public, non-stack pointer attributed exclusively to external borrowed `"rawbuf"` region(s)
+;; at exact zero offset (`po == 0`, never a shifted/interval pointer that could escape its borrowed buffer).
+(def xct-zc-rawbuf-ptr-p ((c xai-cfg-map) v) -> bool
+  (let ((rs (xct-rs v))
+        (alsz (get c "alsz")))
+    (and (not (null v)) (not (xct-s v)) (null (xct-so v)) (not (null rs)) (equal (xct-po v) 0)
+         (xav-list-all-p (lambda ((id str)) -> bool
+                           (and (not (equal id "unk")) (not (equal id "tcb"))
+                                (or (null alsz) (not (has alsz id)))
+                                (equal (at (xct-rg-get c id) 3) "rawbuf")))
+                         (map-keys rs)))))
+
+;; True when `(pv, cv)` is an exact, unmodified boxed entry borrowed-buffer `(ptr, cap)` span pair (`"p:arg<i>"`
+;; paired with fixnum `"c:arg<i>"` on single `"rawbuf"` region `arg<i>` at `po == 0`), proving `rt_ffi_val_to_u64(pv)`
+;; and `rt_ffi_val_to_i64(cv)` decode the exact caller-borrowed span validated by `rt_zc_span_bad` before any write.
+(def- xcb-zc-ffi-span-ok-p ((c xai-cfg-map) pv cv) -> bool
+  (let ((pz (if (null pv) nil (xct-zct pv)))
+        (cz (if (null cv) nil (xct-zct cv)))
+        (rs (if (null pv) nil (xct-rs pv))))
+    (and (xct-zc-rawbuf-ptr-p c pv) (not (null cv)) (not (xct-s cv)) (null (xct-so cv)) (null (xct-rs cv))
+         (xct-fixnum-p cv)
+         (stringp pz) (stringp cz) (xav-str-starts-with-p pz "p:") (xav-str-starts-with-p cz "c:")
+         (let ((id (sub pz 2 (len pz))))
+           (and (equal (sub cz 2 (len cz)) id)
+                (fx= (xav-list-len (map-keys rs)) 1) (has rs id))))))
+
+;; True when every output `(ptr, cap)` span written by `rt_ffi_zc_*` helper `name` is an exact, unmodified boxed
+;; entry borrowed-buffer parameter pair (proven disjoint from saved-LR slot `entry_sp - 8` and every Alien frame).
+(def xcb-zc-ffi-disjoint-p ((c xai-cfg-map) (name str) (args list)) -> bool
+  (cond
+    ((equal name "rt_ffi_zc_sha256") (xcb-zc-ffi-span-ok-p c (xct-arg args 2) (xct-arg args 3)))
+    ((equal name "rt_ffi_zc_hmac_sha256") (xcb-zc-ffi-span-ok-p c (xct-arg args 4) (xct-arg args 5)))
+    ((xav-str-ends-with-p name "_seal")
+     (and (xcb-zc-ffi-span-ok-p c (xct-arg args 8) (xct-arg args 9))
+          (xcb-zc-ffi-span-ok-p c (xct-arg args 10) (xct-arg args 11))))
+    ((xav-str-ends-with-p name "_open") (xcb-zc-ffi-span-ok-p c (xct-arg args 10) (xct-arg args 11)))
+    (t nil)))
+
+;; True when any entry in `mnames` (MIR-label -> AIR-fn-name map) has value `want`.
+(def xcb-mnames-has-val-p ((m xct-amap) (want str)) -> bool
+  (and (mapp m) (xav-list-any-p (lambda ((k str)) -> bool (equal (get m k) want)) (map-keys m))))
+
+;; Level B helper: apply conditional zero-return definite-init map `diz:<vn>` onto `st` when `vn == 0` holds.
+(def xcb-apply-diz (st vn)
+  (if (null vn)
+    st
+    (let ((diz (get (at st 3) (cat "diz:" (str vn)))))
+      (if (and (mapp diz) (fx> (map-len diz) 0)) (xcb-set-di st (xct-di-union (xcb-di st) diz)) st))))
+
+;; Byte width of a supported AIR-L vector type `(type (v T N))` or `(type (vec T N))` (8, 16, 32, or 64 bytes),
+;; or 0 (fail closed) on invalid element type, non-fixnum/out-of-range lane count, or unsupported vector width.
+(def- xct-vtype-bytes (tform) -> i64
+  (if (and (pairp tform) (equal (xav-air-id (car tform)) "type") (pairp (cdr tform)))
+    (let* ((vt (cadr tform))
+           (vk (if (pairp vt) (xav-air-id (car vt)) "")))
+      (if (and (pairp vt) (or (equal vk "v") (equal vk "vec")) (fx= (xav-list-len vt) 3)
+               (fixnump (nth 2 vt)) (fx> (nth 2 vt) 0) (fx<= (nth 2 vt) 64))
+        (let* ((el (xav-air-id (nth 1 vt)))
+               (eb (cond
+                     ((or (equal el "i8") (equal el "u8")) 1)
+                     ((or (equal el "i16") (equal el "u16")) 2)
+                     ((or (equal el "i32") (equal el "u32") (equal el "f32")) 4)
+                     ((or (equal el "i64") (equal el "u64") (equal el "f64") (equal el "val") (equal el "ptr")) 8)
+                     (t 0)))
+               (w (if (fx> eb 0) (fx* eb (nth 2 vt)) 0)))
+          (if (or (fx= w 8) (fx= w 16) (fx= w 32) (fx= w 64)) w 0))
+        0))
+    0))
+
+;; Level A transfer for `v.load ((type V) base off)`: checks base, offset, and `l.alloca` span bounds, reading vector width.
+(def xct-eval-vload ((c xai-cfg-map) (dsts list) (args list)) -> xai-cfg-map
+  (if (fx< (xav-list-len args) 3)
+    (xct-viol c (cat (xct-where c) ": malformed v.load arity (fail closed)"))
+    (let ((base (xct-opnd c (nth 1 args)))
+          (off (xct-opnd c (nth 2 args)))
+          (w (xct-vtype-bytes (nth 0 args))))
+      (cond
+        ((not (xct-all-p (list base off))) c)
+        ((fx<= w 0) (xct-viol c (cat (xct-where c) ": unrecognized vector type in v.load (fail closed)")))
+        (t
+         (let* ((c1 (xct-addr-check c "v.load" base (xct-const 0) off))
+                (ids0 (xct-base-ids base))
+                (disp (xct-disp-of (nth 2 args)))
+                (dyn-d (null disp))
+                (raw (xct-objrel base disp nil nil))
+                (orel (xct-orel-w raw w)))
+           (bind (oerr alw) (xct-alloca-access-check c1 ids0 base dyn-d (if dyn-d off nil) 1 (if dyn-d 0 disp) raw w)
+             (let* ((c1b (if (null oerr) c1 (xct-viol c1 (cat (xct-where c1) ": " oerr))))
+                    (rids (if alw (cons "unk" (xcb-alloca-all-ids c1b ids0)) ids0)))
+               (bind (s _fx) (xct-rg-read-loop c1b rids (if alw nil orel) nil t)
+                 (xct-def-dsts c1b dsts (xct-mk s 0 0 nil nil nil nil)))))))))))
+
+;; Level A transfer for `v.store ((type V) base off val)`: checks base, offset, and `l.alloca` span bounds, joining val taint.
+(def xct-eval-vstore ((c xai-cfg-map) (args list)) -> xai-cfg-map
+  (if (fx< (xav-list-len args) 4)
+    (xct-viol c (cat (xct-where c) ": malformed v.store arity (fail closed)"))
+    (let ((base (xct-opnd c (nth 1 args)))
+          (off (xct-opnd c (nth 2 args)))
+          (val (xct-opnd c (nth 3 args)))
+          (w (xct-vtype-bytes (nth 0 args))))
+      (cond
+        ((not (xct-all-p (list base off val))) c)
+        ((fx<= w 0) (xct-viol c (cat (xct-where c) ": unrecognized vector type in v.store (fail closed)")))
+        (t
+         (let* ((c1 (xct-addr-check c "v.store" base (xct-const 0) off))
+                (ids0 (xct-base-ids base))
+                (disp (xct-disp-of (nth 2 args)))
+                (dyn-d (null disp))
+                (raw (xct-objrel base disp nil nil))
+                (orel (xct-orel-w raw w)))
+           (bind (oerr alw) (xct-alloca-access-check c1 ids0 base dyn-d (if dyn-d off nil) 1 (if dyn-d 0 disp) raw w)
+             (let* ((c1b (if (null oerr) c1 (xct-viol c1 (cat (xct-where c1) ": " oerr))))
+                    (wids (if alw (cons "unk" (xcb-alloca-all-ids c1b ids0)) ids0)))
+               (xct-rg-write-loop c1b wids (if alw nil orel) (xct-store-taint c1b val) nil)))))))))
+
+;; Exact public-only summary for OS capability probes (`getenv`, `getauxval`) in `--ct-rt` mode only:
+;; rejects any secret, stack, or unattributed pointer passed to `getenv`, and fails closed on every other symbol.
+(def xct-rt-ext-probe-apply ((c xai-cfg-map) (name str) (args list) (where str))
+  (cond
+    ((not (get c "rt-mode"))
+     (values (xct-viol c (cat where ": external C call " name " forbidden outside --ct-rt (fail closed)")) (xct-top) nil))
+    ((equal name "getenv")
+     (let* ((a0 (xct-arg args 0))
+            (c1 (xct-need-pub c a0 "name pointer passed to getenv" where))
+            (c2 (cond
+                  ((not (null (xct-so a0)))
+                   (xct-viol c1 (cat where ": stack pointer passed to getenv (fail closed)")))
+                  ((not (xct-zc-attr-ptr-p a0))
+                   (xct-viol c1 (cat where ": unattributed pointer passed to getenv (fail closed)")))
+                  ((xct-reach-secret-p c1 a0)
+                   (xct-viol c1 (cat where ": secret string content passed to getenv (fail closed)")))
+                  (t c1))))
+       (values c2 (xct-ptr-av "const" "obj") t)))
+    ((equal name "getauxval")
+     (let* ((a0 (xct-arg args 0))
+            (c1 (xct-need-pub c a0 "type passed to getauxval" where))
+            (c2 (if (xct-reach-secret-p c1 a0)
+                  (xct-viol c1 (cat where ": secret input passed to getauxval (fail closed)"))
+                  c1)))
+       (values c2 (xct-pub) t)))
+    (t (values (xct-viol c (cat where ": unaudited external C call " name " (fail closed)")) (xct-top) nil))))
+
+;; Level A transfer for `call.ext.raw ((sym NAME) (i nfixed) args...)` in `--ct-rt` mode.
+(def xct-eval-ext-raw ((c xai-cfg-map) (dsts list) (args list)) -> xai-cfg-map
+  (let* ((name (xct-sym-name (car args)))
+         (avs (xct-opnds c (cddr args)))
+         (where (xct-where c)))
+    (cond
+      ((not (xct-all-p avs)) c)
+      ((null name) (xct-viol c (cat where ": indirect call.ext.raw (fail closed)")))
+      (t (bind (c2 r _h) (xct-rt-ext-probe-apply c name avs where)
+           (xct-def-dsts c2 dsts r))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Exact fail-closed CT summaries for HW crypto leaves and `rt_ffi_zc_*` builtins
+;;; ---------------------------------------------------------------------------
+
+;; True when every region in `rs` is attributed (not nil, not `"unk"`, not `"tcb"`).
+(def- xct-zc-attr-ptr-p (v) -> bool
+  (let ((rs (xct-rs v)))
+    (and (not (null rs))
+         (xav-list-all-p (lambda ((id str)) -> bool (and (not (equal id "unk")) (not (equal id "tcb"))))
+                         (map-keys rs)))))
+
+;; Read exact aligned 8-byte `ctx` slot `off` from `ids`, verifying it exists in `fld` and is public: `(values c av ok)`.
+(def- xct-zc-ctx-word ((c xai-cfg-map) (ids xai-str-list) (off i64) (name str) (where str))
+  (let ((fv (xct-fld-load c ids off 8)))
+    (cond
+      ((null fv)
+       (values (xct-viol c (cat where ": unverified or missing ctx[" (str off) "] word passed to " name " (fail closed)"))
+               (xct-top) nil))
+      ((xct-s fv)
+       (values (xct-viol c (cat where ": secret ctx[" (str off) "] metadata word passed to " name " (fail closed)"))
+               fv nil))
+      (t (values c fv t)))))
+
+;; Verify all `offs` in `ctx` are present and public, returning `(values c words-map ok)`.
+(def- xct-zc-ctx-check ((c xai-cfg-map) (ids xai-str-list) (offs list) (name str) (where str) (wm xct-amap) (ok bool))
+  (if (null offs)
+    (values c wm ok)
+    (bind (c1 v wok) (xct-zc-ctx-word c ids (car offs) name where)
+      (xct-zc-ctx-check c1 ids (cdr offs) name where (put wm (car offs) v) (and ok wok)))))
+
+;; True when `fn` is one of the 5 audited `--ct-rt` HW AEAD open wrappers whose HW leaf already discharged the
+;; single `--ct-leaf`-audited MAC verdict branch.
+(def- xct-zc-hw-open-owner-p ((fn str)) -> bool
+  (or (equal fn "rt_zc_aes_gcm_open_k") (equal fn "rt_zc_aes128_gcm_open_ctx") (equal fn "rt_zc_aes256_gcm_open_ctx")
+      (equal fn "rt_zc_cc_aead_hw") (equal fn "rt_zc_chacha20_poly1305_open_ctx")))
+
+;; Fail-closed `l.alloca` size check for a buffer pointer `pv` accessed for up to `nbytes` bytes: returns error suffix or nil.
+(def xct-zc-buf-alloca-err ((c xai-cfg-map) pv nbytes (role str) (name str)) -> (? str)
+  (let ((alsz (get c "alsz")))
+    (if (or (null alsz) (null (xct-rs pv)))
+      nil
+      (let* ((po (xct-po pv))
+             (lo (xct-po-lb po))
+             (hi (xct-po-ub po)))
+        (xav-list-fold (lambda (acc (id str))
+                         (if (not (null acc)) acc
+                           (let ((sz (get alsz id)))
+                             (cond
+                               ((not (numberp sz)) nil)
+                               (t
+                                (let ((hi-end (if (and (numberp hi) (fixnump nbytes) (fx>= nbytes 0)) (xcb-fx-add hi nbytes) nil)))
+                                  (if (or (not (numberp lo)) (fx< lo 0) (null hi-end) (fx> hi-end sz))
+                                    (cat role " buffer into l.alloca region " id " (size " (str sz) ") not proven in-bounds in " name " (fail closed)")
+                                    nil)))))))
+                       nil (map-keys (xct-rs pv)))))))
+
+;; Exact CT summary for the `--ct-leaf`-audited GCM and ChaCha20-Poly1305 HW leaves in `--ct-rt` mode only.
+;; Validates `ctx`, `outp`, `tagp`, and all input spans (`kp`, `np`, `ap`, `inp`) against `l.alloca` sizes.
+(def xct-rt-zc-aead-hw ((c xai-cfg-map) (gcm-p bool) (name str) (args list) (where str))
+  (let* ((ctx (xct-arg args 0))
+         (c1 (xct-need-pub c ctx (cat "ctx pointer passed to " name) where))
+         (ctx-ok (and (equal (xct-po ctx) 0) (xct-zc-attr-ptr-p ctx)))
+         (ctx-sz (if gcm-p 112 88))
+         (ctx-ae (if ctx-ok (xct-zc-buf-alloca-err c1 ctx ctx-sz "ctx" name) nil))
+         (c2 (cond
+               ((not ctx-ok) (xct-viol c1 (cat where ": unattributed or misaligned ctx passed to " name " (fail closed)")))
+               ((not (null ctx-ae)) (xct-viol c1 (cat where ": " ctx-ae)))
+               (t c1)))
+         (offs (if gcm-p '(0 8 16 24 32 40 48 56 64 72 80 88 96 104) '(0 8 16 24 32 40 48 56 64 72 80))))
+    (if (or (not ctx-ok) (not (null ctx-ae)))
+      (values c2 (xct-sec))
+      (bind (c3 wm ok) (xct-zc-ctx-check c2 (xct-base-ids ctx) offs name where (map) t)
+        (if (not ok)
+          (values c3 (xct-sec))
+          (let* ((kp (get wm 0)) (np (get wm 8)) (ap (get wm 16)) (alen (get wm 24)) (inp (get wm 32))
+                 (ilen (get wm 40)) (outp (get wm 48)) (tagp (get wm 56)) (isdec (get wm 64))
+                 (dec-known (and (xct-known-p isdec) (or (fx= (xct-ko isdec) 0) (fx= (xct-ko isdec) 1))))
+                 (fast-ok (if gcm-p
+                            (and (xct-known-p (get wm 88)) (fx= (xct-ko (get wm 88)) 0)
+                                 (xct-known-p (get wm 96)) (fx= (xct-ko (get wm 96)) 0)
+                                 (xct-known-p (get wm 104)) (fx= (xct-ko (get wm 104)) 0))
+                            (and (xct-known-p (get wm 72)) (fx= (xct-ko (get wm 72)) 0))))
+                 (c4a (if dec-known c3
+                        (xct-viol c3 (cat where ": non-constant or out-of-range isdec in ctx passed to " name " (fail closed)"))))
+                 (c4 (if fast-ok c4a
+                       (xct-viol c4a (cat where ": non-zero auxiliary ctx slot outside exact ZC fast path in " name " (fail closed)"))))
+                 (dst-ok (and (xct-zc-attr-ptr-p outp) (xct-zc-attr-ptr-p tagp)))
+                 (klen (if (equal name "rt_aead_aes128_gcm_hw") 16 32))
+                 (nlen (if gcm-p (if (xct-known-p (get wm 80)) (xct-ko (get wm 80)) nil) 12))
+                 (an (if (xct-known-p alen) (xct-ko alen) nil))
+                 (in-n (if (xct-known-p ilen) (xct-ko ilen) nil))
+                 (buf-ae (or (xct-zc-buf-alloca-err c4 outp in-n "out" name)
+                             (xct-zc-buf-alloca-err c4 tagp 16 "tag" name)
+                             (xct-zc-buf-alloca-err c4 kp klen "key" name)
+                             (xct-zc-buf-alloca-err c4 np nlen "nonce" name)
+                             (xct-zc-buf-alloca-err c4 ap an "aad" name)
+                             (xct-zc-buf-alloca-err c4 inp in-n "in" name)))
+                 (c5 (cond
+                       ((not dst-ok) (xct-viol c4 (cat where ": unattributed out/tag pointer in ctx passed to " name " (fail closed)")))
+                       ((not (null buf-ae)) (xct-viol c4 (cat where ": " buf-ae)))
+                       (t c4)))
+                 (in-ids (append (xct-base-ids kp)
+                           (append (xct-base-ids np)
+                             (append (xct-base-ids ap)
+                               (append (xct-base-ids inp) (xct-base-ids tagp)))))))
+            (bind (cs _cfx) (xct-rg-read-loop c5 in-ids nil nil t)
+              (let* ((c6 (xct-rg-write-loop c5 (xct-base-ids outp) nil cs nil))
+                     (open-only (and dec-known (fx= (xct-ko isdec) 1)))
+                     (c7 (if open-only c6 (xct-rg-write-loop c6 (xct-base-ids tagp) nil cs nil)))
+                     (fn (get c "fn"))
+                     (pub-open (and open-only (or (xct-declass-p c fn) (and (get c "rt-mode") (xct-zc-hw-open-owner-p fn)))))
+                     (ret (cond
+                            ((and dec-known (fx= (xct-ko isdec) 0)) (xct-const 1))
+                            (pub-open (xct-mk nil 65534 0 t t nil nil))
+                            (t (xct-mk t 65534 0 t t nil nil)))))
+                (values c7 ret)))))))))
+
+;; Exact CT summary for `--ct-leaf`-audited void leaf `rt_sha256_blocks_shani(st, blk, nblks)` (`--ct-rt` only):
+;; requires all 3 args public, `st` attributed and `alloca`-bounded; joins `st` + `blk` taints into `st`.
+;; Returns `(xct-sec)` because the void leaf leaves `rax`/`x0` unmodified (preventing laundering and branch pruning).
+(def xct-rt-zc-shani ((c xai-cfg-map) (name str) (args list) (where str))
+  (let* ((st (xct-arg args 0))
+         (blk (xct-arg args 1))
+         (nblks (xct-arg args 2))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c st (cat "state pointer passed to " name) where)
+                                         blk (cat "block pointer passed to " name) where)
+                           nblks (cat "block count passed to " name) where))
+         (st-ok (xct-zc-attr-ptr-p st))
+         (st-ae (if st-ok (xct-zc-buf-alloca-err c1 st 32 "state" name) nil))
+         (blk-ae (xct-zc-buf-alloca-err c1 blk
+                   (if (and (xct-known-p nblks) (fx>= (xct-ko nblks) 0) (fx<= (xct-ko nblks) 67108864))
+                     (fx* (xct-ko nblks) 64) nil)
+                   "block" name))
+         (c2 (cond
+               ((not st-ok) (xct-viol c1 (cat where ": unattributed state pointer passed to " name " (fail closed)")))
+               ((not (null st-ae)) (xct-viol c1 (cat where ": " st-ae)))
+               ((not (null blk-ae)) (xct-viol c1 (cat where ": " blk-ae)))
+               (t c1))))
+    (bind (cs _cfx) (xct-rg-read-loop c2 (append (xct-base-ids st) (xct-base-ids blk)) nil nil t)
+      (values (xct-rg-write-loop c2 (xct-base-ids st) nil cs nil) (xct-sec)))))
+
+;; Conservatively record an arbitrary raw-pointer secret write from `rt_ffi_zc_*`: kills every field-tracked
+;; slot and taints every non-TCB heap/global/borrowed-buffer region in `c["store"]` (preserving `"rawbuf"` kind
+;; on external borrowed buffers) without poisoning `TCB[504]` stack guards or `TCB[512..]` extra-argument spill words.
+(def- xct-zc-ffi-taint-mem ((c xai-cfg-map)) -> xai-cfg-map
+  (let ((c1 (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map (xct-fld-kill acc id))
+                           c (map-keys (get c "fld")))))
+    (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
+                     (if (equal id "tcb") acc
+                       (let ((k (if (equal (at (xct-rg-get acc id) 3) "rawbuf") "rawbuf" "obj")))
+                         (xct-rg-put (xct-mark-dhdr acc id) id t t nil k))))
+                   c1 (map-keys (get c1 "store")))))
+
+;; Exact CT summary for the 8 boxed `!ffi` zero-copy crypto builtins (`rt_ffi_zc_*`):
+;; requires all 4 / 6 / 12 boxed `(ptr, len)` arguments public (never secret pointers or secret lengths), conservatively
+;; applies an unattributed secret memory write over all non-TCB heap/global/buffer regions (killing all `fld` slots),
+;; and returns a secret fixnum on `*_open` unless explicitly `--ct-declassify`'d.
+(def xct-rt-zc-ffi ((c xai-cfg-map) (name str) (args list) (where str))
+  (let* ((n (cond ((equal name "rt_ffi_zc_sha256") 4) ((equal name "rt_ffi_zc_hmac_sha256") 6) (t 12)))
+         (c1 (if (fx< (xav-list-len args) n)
+               (xct-viol c (cat where ": missing arguments to " name " (fail closed)"))
+               (xct-rt-zc-ffi-chk c args 0 n name where)))
+         (c2 (xct-zc-ffi-taint-mem c1))
+         (open-p (xav-str-ends-with-p name "_open"))
+         (sec-ret (and open-p (not (xct-declass-p c (get c "fn"))))))
+    (values c2 (xct-fixnum-av sec-ret))))
+
+;; Check that boxed arguments `i..n-1` of `rt_ffi_zc_*` are public values carrying no secret pointer targets or raw stack pointers.
+(def- xct-rt-zc-ffi-chk ((c xai-cfg-map) (args list) (i i64) (n i64) (name str) (where str)) -> xai-cfg-map
+  (if (fx>= i n)
+    c
+    (let* ((v (xct-arg args i))
+           (c1 (xct-need-pub c v (cat "argument #" (str i) " passed to " name) where))
+           (c2 (cond
+                 ((not (null (xct-so v)))
+                  (xct-viol c1 (cat where ": raw stack pointer argument #" (str i) " passed to " name " (fail closed)")))
+                 ((and (xct-reach-secret-p c1 v) (not (and (fx= (fxand i 1) 0) (xct-zc-rawbuf-ptr-p c1 v))))
+                  (xct-viol c1 (cat where ": argument #" (str i) " reaching secret heap data passed to " name " (fail closed)")))
+                 (t c1))))
+      (xct-rt-zc-ffi-chk c2 args (fx+ i 1) n name where))))
+
+;; Number of extra arguments spilled to TCB `[512 + 8*k]` for a runtime helper on `arch` ("x64": >6, "a64": >8).
+(def xcb-rt-extra-arg-n ((name str) (arch str)) -> i64
+  (let ((kind (xct-rt-kind name))
+        (nreg (xcb-nreg arch)))
+    (cond
+      ((equal kind "sslot-quic-seal") (if (fx< nreg 8) (fx- 8 nreg) 0))
+      ((or (equal kind "argon2-fill") (equal kind "sslot-seal-into") (equal kind "sslot-open-into")
+           (equal kind "sslot-quic-open"))
+       (if (fx< nreg 7) (fx- 7 nreg) 0))
+      ((equal kind "zc-ffi-aead") (fx- 12 nreg))
+      (t 0))))
+
+;; Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc`: `(values c args)`.
+(def xcb-rt-load-extra ((c xai-cfg-map) st (i i64) (k i64) (where str) (acc list))
+  (if (fx>= i k)
+    (values c (xav-append-fast acc nil))
+    (bind (c1 v) (xcb-tc-path-load c st (fx+ 512 (fx* 8 i)) where)
+      (xcb-rt-load-extra c1 st (fx+ i 1) k where (xav-append-fast acc (list v))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Level B: `--ct-rt` `l.alloca` stack-subregion partition & x86-64 string/fence ops
+;;; ---------------------------------------------------------------------------
+
+;; Scan AIR-L function form `f` for all `(l.alloca (i N))` sizes (16-byte aligned), in block/instruction order.
+(def- xcb-scan-alloca-blks (bs acc) -> list
+  (if (null bs)
+    (reverse acc)
+    (let ((b (car bs)))
+      (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
+        (xcb-scan-alloca-blks (cdr bs) (xcb-scan-alloca-insts (cdr (cdr (cdr b))) acc))
+        (xcb-scan-alloca-blks (cdr bs) acc)))))
+
+;; Scan one block's forms for `l.alloca (i N)` instructions, consing `(exact-size . aligned16-stride)` onto `acc`.
+(def- xcb-scan-alloca-insts (forms acc) -> list
+  (if (not (pairp forms))
+    acc
+    (bind (ok p _err) (xav-air-parse-inst (car forms))
+      (if (and ok (equal (nth 1 p) "l.alloca") (pairp (nth 2 p)))
+        (let ((n (xct-imm (car (nth 2 p)))))
+          (if (and (not (null n)) (fx> n 0))
+            (xcb-scan-alloca-insts (cdr forms) (cons (cons n (fxand (fx+ n 15) -16)) acc))
+            (xcb-scan-alloca-insts (cdr forms) acc)))
+        (xcb-scan-alloca-insts (cdr forms) acc)))))
+
+;; True when any instruction in AIR-L blocks `bs` is a `call`/`call.u`/`tailcall`/`tailcall.u` targeting a
+;; `raw-f64-v2` Tier-2 layout (checked via emitted `(attr abi ...)`, call-site `(attrs ...)`, and callee attrs).
+(def- xcb-has-tier2-call-blks (bs (afns xct-amap)) -> bool
+  (cond
+    ((null bs) nil)
+    ((and (pairp (car bs)) (equal (xav-air-id (car (car bs))) "block") (fx>= (xav-list-len (car bs)) 4)
+          (let* ((b0 (cdr (cdr (cdr (car bs)))))
+                 (body (if (and (pairp b0) (pairp (car b0)) (equal (xav-air-id (car (car b0))) "attrs")) (cdr b0) b0)))
+            (xcb-has-tier2-call-insts body afns)))
+     t)
+    (t (xcb-has-tier2-call-blks (cdr bs) afns))))
+
+;; Scan one AIR-L block's instructions for any call/tailcall carrying a `raw-f64-v2` Tier-2 ABI call layout.
+(def- xcb-has-tier2-call-insts (forms (afns xct-amap)) -> bool
+  (if (not (pairp forms))
+    nil
+    (bind (ok p _err) (xav-air-parse-inst (car forms))
+      (let* ((op (if ok (nth 1 p) ""))
+             (is-c (and ok (or (equal op "call") (equal op "call.u") (equal op "tailcall") (equal op "tailcall.u"))))
+             (t2 (and is-c
+                      (or (xav-list-any-p
+                            (lambda (cl) -> bool
+                              (and (pairp cl)
+                                   (or (and (equal (xav-air-id (car cl)) "attr") (fx>= (xav-list-len cl) 3)
+                                            (equal (xav-air-id (nth 1 cl)) "abi")
+                                            (xav-t2-conv-has-p (nth 2 cl) "raw-f64-v2"))
+                                       (and (equal (xav-air-id (car cl)) "attrs")
+                                            (xav-t2-conv-has-p (cdr cl) "raw-f64-v2")))))
+                            (nth 3 p))
+                          (let* ((nm (if (pairp (nth 2 p)) (xct-sym-name (car (nth 2 p))) nil))
+                                 (cf (if (null nm) nil (get afns nm))))
+                            (and (pairp cf) (xav-list-any-p
+                                              (lambda (it) -> bool
+                                                (and (pairp it) (equal (xav-air-id (car it)) "attrs")
+                                                     (xav-t2-conv-has-p (cdr it) "raw-f64-v2")))
+                                              cf)))))))
+        (if t2 t (xcb-has-tier2-call-insts (cdr forms) afns))))))
+
+;; Index of the first prologue instruction after the admitted entry label (allowing an optional leading entry
+;; alignment directive at index 0 matching `xcb-admit-mir-loop`, plus optional alignment directives after the label).
+(def- xcb-prol-start (iv (a64-p bool)) -> i64
+  (let* ((n (vec-len iv))
+         (i0 (if (fx> n 0) (at iv 0) nil))
+         (has-al (and (pairp i0) (fx> n 1)
+                      (if a64-p (eq (car i0) 'align32)
+                        (and (numberp (car i0)) (or (fx= (car i0) 191) (fx= (car i0) 267))))))
+         (eidx (if has-al 1 0))
+         (eins (if (fx< eidx n) (at iv eidx) nil))
+         (eok (and (pairp eins) (fx= (xav-list-len eins) 2)
+                   (if a64-p (eq (car eins) 'lbl) (and (numberp (car eins)) (fx= (car eins) 0))))))
+    (if (not eok) -1 (xcb-prol-skip-align iv (fx+ eidx 1) (fx+ eidx 6) n a64-p))))
+
+;; Skip up to 5 optional alignment directives immediately following the admitted entry label (`lim = start + 5`).
+(def- xcb-prol-skip-align (iv (i i64) (lim i64) (n i64) (a64-p bool)) -> i64
+  (if (or (fx>= i n) (fx>= i lim))
+    i
+    (let ((ins (at iv i)))
+      (if (and (pairp ins)
+               (if a64-p (or (eq (car ins) 'align32) (eq (car ins) 'align16) (eq (car ins) 'align))
+                 (and (numberp (car ins)) (or (fx= (car ins) 51) (fx= (car ins) 191) (fx= (car ins) 267)))))
+        (xcb-prol-skip-align iv (fx+ i 1) lim n a64-p)
+        i))))
+
+;; Verify the MIR function prologue's exact frame-record push (`stp-pre 29 30 31 -2` / `push rbp`) and stack
+;; reservation below `fp` relative to the admitted entry label, returning exact byte size or -1 (fail closed).
+(def- xcb-prol-frame-sz (iv (a64-p bool)) -> i64
+  (let ((n (vec-len iv))
+        (p (xcb-prol-start iv a64-p)))
+    (cond
+      ((or (fx< p 0) (fx< (fx- n p) 2)) -1)
+      (a64-p
+       (let ((s1 (at iv p)) (s2 (at iv (fx+ p 1))))
+         (if (and (pairp s1) (fx= (xav-list-len s1) 5)
+                  (eq (car s1) 'stp-pre) (equal (nth 1 s1) 29) (equal (nth 2 s1) 30)
+                  (equal (nth 3 s1) 31) (equal (nth 4 s1) -2)
+                  (pairp s2) (fx= (xav-list-len s2) 3)
+                  (eq (car s2) 'mov-rr) (equal (nth 1 s2) 29) (equal (nth 2 s2) 31))
+           (xcb-prol-a64-loop iv (fx+ p 2) (fx+ p 8) n 0)
+           -1)))
+      (t
+       (let ((s1 (at iv p)) (s2 (at iv (fx+ p 1))))
+         (if (and (pairp s1) (fx= (xav-list-len s1) 2) (equal (nth 0 s1) 18) (equal (nth 1 s1) 5)
+                  (pairp s2) (fx= (xav-list-len s2) 3) (equal (nth 0 s2) 1) (equal (nth 1 s2) 5) (equal (nth 2 s2) 4))
+           (xcb-prol-x64-loop iv (fx+ p 2) (fx+ p 8) n 0)
+           -1))))))
+
+;; Accumulate x86-64 prologue `push imm` (`op 20`) / `sub rsp, k` (`op 12`) reservation after `mov rbp, rsp`.
+(def- xcb-prol-x64-loop (iv (i i64) (lim i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx> i lim))
+    acc
+    (let ((ins (at iv i)))
+      (cond
+        ((and (pairp ins) (equal (nth 0 ins) 20) (fx= (xav-list-len ins) 2))
+         (xcb-prol-x64-loop iv (fx+ i 1) lim n (fx+ acc 8)))
+        ((and (pairp ins) (equal (nth 0 ins) 12) (fx= (xav-list-len ins) 3) (equal (nth 1 ins) 4)
+              (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0))
+         (xcb-prol-x64-loop iv (fx+ i 1) lim n (fx+ acc (nth 2 ins))))
+        (t acc)))))
+
+;; Accumulate AArch64 prologue `sub-i`/`sub-i12 sp, sp, k` reservation after `mov x29, sp`.
+(def- xcb-prol-a64-loop (iv (i i64) (lim i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx> i lim))
+    acc
+    (let ((ins (at iv i)))
+      (cond
+        ((and (pairp ins) (eq (car ins) 'sub-i) (fx= (xav-list-len ins) 4)
+              (equal (nth 1 ins) 31) (equal (nth 2 ins) 31) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 0))
+         (xcb-prol-a64-loop iv (fx+ i 1) lim n (fx+ acc (nth 3 ins))))
+        ((and (pairp ins) (eq (car ins) 'sub-i12) (fx= (xav-list-len ins) 4)
+              (equal (nth 1 ins) 31) (equal (nth 2 ins) 31) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 0))
+         (xcb-prol-a64-loop iv (fx+ i 1) lim n (fx+ acc (fx* (nth 3 ins) 4096))))
+        (t acc)))))
+
+;; Build per-function `l.alloca` map `entry_sp_off -> exact_req_size` and `altop` boundary for `--ct-rt` MIR function `lbl`:
+;; verifies the MIR prologue's actual stack reservation equals `tot`, advances slots by exact 16B stride while storing
+;; exact requested `n` in `almap`, and returns `(values almap altop alerr)` failing closed on prologue/Tier-2 mismatch.
+(def xcb-build-alloca-map ((c xai-cfg-map) (lbl str) (tot i64) iv)
+  (if (not (get c "rt-mode"))
+    (values nil nil nil)
+    (let* ((fname (get-or (get c "mnames") lbl lbl))
+           (afns (get c "afns"))
+           (afn (get afns fname))
+           (sizes (if (and (pairp afn) (fx>= (xav-list-len afn) 4)) (xcb-scan-alloca-blks (cdr (cdr (cdr afn))) nil) nil)))
+      (if (null sizes)
+        (values nil nil nil)
+        (let* ((a64-p (equal (get c "arch") "a64"))
+               (prol (xcb-prol-frame-sz iv a64-p)))
+          (cond
+            ((or (fx<= tot 0) (not (fx= prol tot)))
+             (values nil nil (cat "[B] " fname ": MIR prologue reservation (" (str prol) ") mismatches frame metadata (" (str tot) ") for l.alloca partition (fail closed)")))
+            ((xcb-has-tier2-call-blks (cdr (cdr (cdr afn))) afns)
+             (values nil nil (cat "[B] " fname ": Tier-2 raw-f64-v2 call combined with l.alloca in --ct-rt is unsupported (fail closed)")))
+            (t
+             (let* ((fp-off (if a64-p -16 -8))
+                    (base (fx- fp-off tot)))
+               (bind (am atop) (xcb-build-alloca-loop sizes base fp-off (map))
+                 (if (null am)
+                   (values nil nil (cat "[B] " fname ": l.alloca total size exceeds MIR frame below fp (fail closed)"))
+                   (values am atop nil)))))))))))
+
+;; Accumulate `(lo -> exact_req_size)` entries advancing `cur` by 16-byte aligned stride; fails closed (`nil`) if > `fp-off`.
+(def- xcb-build-alloca-loop ((sizes list) (cur i64) (fp-off i64) (m xct-amap))
+  (if (null sizes)
+    (if (fx<= cur fp-off) (values m cur) (values nil nil))
+    (let* ((p (car sizes)) (req (car p)) (stride (cdr p)))
+      (xcb-build-alloca-loop (cdr sizes) (fx+ cur stride) fp-off (put m cur req)))))
+
+;; Check whether computing `so + disp` into a non-SP register in `--ct-rt` mode materializes an exact `l.alloca`
+;; buffer base from `c["almap"]`: returns `(values c av)` when matched, else `(values c nil)`.
+;; Recursive functions fail closed on `fld`/`di` so concurrent live activations never share definite-init identity.
+(def xcb-try-alloca-mat ((c xai-cfg-map) base (disp i64))
+  (let ((almap (get c "almap"))
+        (so (xct-so base)))
+    (if (or (null almap) (null so))
+      (values c nil)
+      (let* ((eff (xcb-fx-add so disp))
+             (sz (if (null eff) nil (get almap eff))))
+        (if (null sz)
+          (values c nil)
+          (let* ((fn (get c "fn"))
+                 (id (cat "al:" fn "@" (str eff)))
+                 (c0 (xct-rg-put c id t t nil "obj"))
+                 (c1 (if (xct-fn-rec-p c0 fn) (xct-fld-kill c0 id) (xct-fld-init c0 id (map))))
+                 (c2 (put (put c1 "alsz" (put (get-or c1 "alsz" (map)) id sz))
+                          "alown" (put (get-or c1 "alown" (map)) id fn))))
+            (values c2 (xct-with-po (xct-mk nil 0 0 nil nil (put (map) id t) nil) 0))))))))
+
+;; Sound bounds check on an access `[ab + disp (+ ix*sc)]` of width `w` when `ids` includes any `al:...` region.
+;; Evaluates raw `raw-orel` (before `xct-orel-w`) and indexed offsets: returns `(values oerr widen-p)` where `oerr`
+;; flags a provably out-of-bounds constant access and `widen-p` flags an unproved dynamic/indexed access that must
+;; conservatively widen across all `al:...` regions and active stack slots.
+(def xcb-alloca-access-check ((c xai-cfg-map) (ids xai-str-list) ab (ix i64) ixv (sc i64) (disp i64) raw-orel (w i64))
+  (let ((alsz (get c "alsz")))
+    (cond
+      ((or (null alsz) (not (xav-list-any-p (lambda ((id str)) -> bool (has alsz id)) ids)))
+       (values nil nil))
+      ((or (not (fixnump w)) (fx<= w 0) (fx> w 65536))
+       (values "invalid access width on l.alloca region (fail closed)" t))
+      (t
+       (let* ((po (xct-po ab))
+              (exact-off
+                (cond
+                  ((and (fx< ix 0) (numberp raw-orel)) raw-orel)
+                  ((and (fx>= ix 0) (numberp po) (fx>= sc 0) (fx<= sc 1024) (not (null ixv)) (xct-known-p ixv))
+                   (let* ((k (xct-ko ixv))
+                          (p1 (xcb-fx-add po disp)))
+                     (if (or (null p1) (fx< k -67108864) (fx> k 67108864)) nil (xcb-fx-add p1 (fx* k sc)))))
+                  (t nil)))
+              (bnd-hi
+                (cond
+                  ((not (null exact-off)) nil)
+                  ((and (fx< ix 0) (pairp raw-orel) (numberp (cdr raw-orel)) (fx>= (car raw-orel) 0))
+                   (xcb-fx-add (cdr raw-orel) w))
+                  ((and (fx>= ix 0) (numberp (xct-po-lb po)) (numberp (xct-po-ub po)) (fx>= sc 0) (fx<= sc 1024)
+                        (not (null ixv)) (xct-nn ixv) (numberp (xct-max-of ixv)) (fx<= (xct-max-of ixv) 67108864))
+                   (let* ((lo1 (xcb-fx-add (xct-po-lb po) disp))
+                          (hi1 (xcb-fx-add (xct-po-ub po) disp))
+                          (sw (xcb-fx-add (fx* (xct-max-of ixv) sc) w)))
+                     (if (and (not (null lo1)) (fx>= lo1 0) (not (null hi1)) (not (null sw)))
+                       (xcb-fx-add hi1 sw)
+                       nil)))
+                  (t nil))))
+         (xcb-alloca-chk-ids alsz ids exact-off bnd-hi w nil nil))))))
+
+;; Fold helper for `xcb-alloca-access-check` over `ids`: `(values oerr widen-p)`.
+(def- xcb-alloca-chk-ids (alsz (ids xai-str-list) exact-off bnd-hi (w i64) oerr (widen bool))
+  (if (null ids)
+    (values oerr widen)
+    (let* ((id (car ids))
+           (sz (get alsz id)))
+      (cond
+        ((not (numberp sz))
+         (xcb-alloca-chk-ids alsz (cdr ids) exact-off bnd-hi w oerr widen))
+        ((numberp exact-off)
+         (let ((eend (xcb-fx-add exact-off w)))
+           (if (or (fx< exact-off 0) (null eend) (fx> eend sz))
+             (values (cat "out-of-bounds access [" (str exact-off) ".." (str (if (null eend) exact-off eend)) ") on l.alloca region " id " (size " (str sz) ") (fail closed)") t)
+             (xcb-alloca-chk-ids alsz (cdr ids) exact-off bnd-hi w oerr widen))))
+        ((and (numberp bnd-hi) (fx<= bnd-hi sz))
+         (xcb-alloca-chk-ids alsz (cdr ids) exact-off bnd-hi w oerr widen))
+        (t (xcb-alloca-chk-ids alsz (cdr ids) exact-off bnd-hi w oerr t))))))
+
+;; Return all `al:...` region ids in `c["alsz"]` appended onto `ids` (for conservative dynamic-offset widening).
+(def xcb-alloca-all-ids ((c xai-cfg-map) (ids xai-str-list)) -> xai-str-list
+  (let ((alsz (get c "alsz")))
+    (if (null alsz) ids (append (map-keys alsz) ids))))
+
+;; True when any tracked active stack slot in `st` holds a secret value (used when widening an unproved dynamic `al:` load).
+(def xcb-any-stack-sec-p (st) -> bool
+  (xav-list-any-p (lambda ((a i64)) -> bool (xct-s (get (at st 2) a))) (map-keys (at st 2))))
+
+;; Fail-closed disjointness check on a direct stack access `[off, off + w)` in a function with `l.alloca` buffers.
+(def xcb-alloca-spill-err ((c xai-cfg-map) (off i64) (w i64)) -> (? str)
+  (let ((altop (get c "altop")))
+    (if (and (numberp altop) (fx< off altop))
+      (cat "direct stack spill [" (str off) ".." (str (fx+ off w)) ") overlaps l.alloca area below " (str altop) " (fail closed)")
+      nil)))
+
+;; Level B x86-64 MIR transfer for opcodes 54 (`rep movsb`), 55 (`rep movsq`), and 73 (`lock xchg [b+disp], r`).
+(def xcb-step-zc-ops ((c xai-cfg-map) st ins (idx i64))
+  (let ((op (nth 0 ins))
+        (al (xav-list-len ins)))
+    (cond
+      ((or (fx= op 54) (fx= op 55))
+       (if (not (fx= al 1))
+         (values (xct-viol c (cat (xcb-where c idx) ": malformed rep movs arity (fail closed)")) st 3 nil)
+         (let* ((dv (xcb-reg st 7))
+                (sv (xcb-reg st 6))
+                (cv (xcb-reg st 1))
+                (step (if (fx= op 55) 8 1))
+                (nbytes (cond
+                          ((and (xct-known-p cv) (fx>= (xct-ko cv) 0) (fx<= (xct-ko cv) 67108864)) (fx* (xct-ko cv) step))
+                          ((and (xct-nn cv) (numberp (xct-max-of cv)) (fx<= (xct-max-of cv) 67108864)) (fx* (xct-max-of cv) step))
+                          (t nil)))
+                (where (xcb-where c idx))
+                (c1 (xct-need-pub (xct-need-pub (xct-need-pub c dv "destination pointer in rep movs" where)
+                                                sv "source pointer in rep movs" where)
+                                  cv "count in rep movs" where))
+                (tc-hit (or (xca-tc-p dv) (xca-tc-p sv)))
+                (d-ae (xct-zc-buf-alloca-err c1 dv nbytes "destination" "rep movs"))
+                (s-ae (xct-zc-buf-alloca-err c1 sv nbytes "source" "rep movs"))
+                (c2 (cond
+                      (tc-hit (xct-viol c1 (cat where ": rep movs through TCB pointer (fail closed)")))
+                      ((not (null (xct-so dv)))
+                       (xct-viol c1 (cat where ": rep movs into unpartitioned stack frame (fail closed)")))
+                      ((not (null (xct-so sv)))
+                       (xct-viol c1 (cat where ": rep movs from unpartitioned stack frame (fail closed)")))
+                      ((not (null d-ae)) (xct-viol c1 (cat where ": " d-ae)))
+                      ((not (null s-ae)) (xct-viol c1 (cat where ": " s-ae)))
+                      (t c1))))
+           (bind (rs0 _rfx) (xct-rg-read-loop c2 (if (null s-ae) (xct-base-ids sv) (xcb-alloca-all-ids c2 (xct-base-ids sv))) nil nil t)
+             (let* ((rs (or rs0 (and (not (null s-ae)) (xcb-any-stack-sec-p st))))
+                    (dids0 (xct-base-ids dv))
+                    (unk-d (or tc-hit (not (null d-ae)) (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) dids0)))
+                    (dids (cond ((not (null d-ae)) (cons "unk" (xcb-alloca-all-ids c2 dids0))) (tc-hit (cons "unk" dids0)) (t dids0)))
+                    (c3 (xct-rg-write-loop c2 dids nil rs nil))
+                    (ndv (xct-mk (xct-s dv) 0 0 nil nil (xct-mem-rs dv) nil))
+                    (nsv (xct-mk (xct-s sv) 0 0 nil nil (xct-mem-rs sv) nil))
+                    (st1 (xcb-set (xcb-set (xcb-set st 1 (xct-const 0)) 7 ndv) 6 nsv)))
+               (if unk-d
+                 (bind (c4 st4) (xcb-unk-store c3 st1 (xct-mk rs 0 0 nil nil (xct-unk-rs) nil)) (values c4 st4 0 nil))
+                 (values c3 st1 0 nil)))))))
+      ((fx= op 73)
+       (if (not (and (fx= al 4) (xav-reg-ok-p (nth 1 ins)) (xav-i32-ok-p (nth 2 ins)) (xav-reg-ok-p (nth 3 ins))))
+         (values (xct-viol c (cat (xcb-where c idx) ": invalid operand in lock xchg (fail closed)")) st 3 nil)
+         (let ((b (nth 1 ins)) (disp (nth 2 ins)) (r (nth 3 ins)))
+           (bind (c1 old) (xcb-load c st b -1 disp 8 nil idx)
+             (bind (c2 st2) (xcb-store c1 st b -1 disp 8 (xcb-reg st r) idx)
+               (values c2 (xcb-set-vn st2 r old (xcb-fresh idx)) 0 nil))))))
+      (t (values (xct-viol c (cat (xcb-where c idx) ": unmodeled MIR opcode " (str op) " (fail closed)")) st 3 nil)))))
+
+;; Level B external C probe call (`getenv`, `getauxval`) in `--ct-rt` mode only (x86-64 / AArch64): `(values c st-or-nil)`.
+(def xcb-rt-ext-call ((c xai-cfg-map) st (name str) (idx i64) (a64-p bool))
+  (let ((where (xcb-where c idx))
+        (args (if a64-p (xca-arg-avs st) (xcb-arg-avs st))))
+    (bind (c2 r handled) (xct-rt-ext-probe-apply c name args where)
+      (cond
+        ((not handled) (values c2 nil))
+        (a64-p
+         (values c2 (xcb-drop-sv (xcb-kill-below-sp (xcb-drop-tc-words
+                      (xcb-set-flags (xcb-set (xcb-set (xca-clobber st 0) 0 r) 30 (xct-pub)) t nil)) (xca-sp st)))))
+        (t
+         (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc-words st) 4039 0 0) 65535 16 0)))
+           (values c2 (xcb-drop-sv (xcb-kill-below-sp (xcb-set-flags (xcb-set st2 0 r) t nil) (xcb-sp st2))))))))))
