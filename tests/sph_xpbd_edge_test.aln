@@ -132,8 +132,20 @@
       ((r/Ok _) t)
       ((r/Err _) nil))))
 
+;; Regression: xpbd-run enforces 4*q <= lanes before flatten allocates its 4*q i32-vec index table.
+(def- xpbd-constraint-lanes-guard () -> bool
+  (let* ((lim (expect (k/sph-limits 12 100 10 10)))
+         (p (buf (list 0.0 0.0 0.0 1.0 0.0 0.0)))
+         (v (f64-vec-make 6 0.0))
+         (w (buf (list 1.0 1.0)))
+         (c (expect (x/xpbd-distance 0 1 1.0 0.0)))
+         (cfg (expect (x/xpbd-config 0.01 0.0 1 1 (buf (list 0.0 0.0 0.0)) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
+         (bad (x/xpbd-run p v w (vec c c c c) cfg lim 1))
+         (ok (x/xpbd-run p v w (vec c c c) cfg lim 1)))
+    (and (r/err-p bad) (r/ok-p ok))))
+
 ;; Fixed trial count is identical under the default and 64 KiB runtimes.
 (def main () -> str
-  (if (and (pbf-clip-finite-guard) (xpbd-sweeps-stack-guard))
+  (if (and (pbf-clip-finite-guard) (xpbd-sweeps-stack-guard) (xpbd-constraint-lanes-guard))
     (trials (fixture) 0 51200 192391 0 0)
     (error "SPH/XPBD regression guard failed")))
