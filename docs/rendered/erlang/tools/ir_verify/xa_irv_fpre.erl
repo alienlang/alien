@@ -2556,7 +2556,8 @@ xav_fp_hw_avx2_stub_p(Nm) ->
         (Nm =:= "rt_p384_lookup_hw") orelse
         (Nm =:= "rt_mont_gather_hw") orelse
         (Nm =:= "rt_adler32_hw") orelse
-        (Nm =:= "rt_crc32_ieee_hw")).
+        (Nm =:= "rt_crc32_ieee_hw") orelse
+        (Nm =:= "rt_crc32c_hw")).
 
 %% Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
 %% gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.

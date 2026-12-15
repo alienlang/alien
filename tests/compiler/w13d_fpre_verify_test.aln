@@ -410,7 +410,11 @@
          (prev-dot (find-prev-item items (nth 3 dot-it)))
          (g-fma (nth 1 (find-dobj dobjs "rt_has_avx2_fma")))
          (g-f16 (nth 1 (find-dobj dobjs "rt_has_f16c")))
-         (mmap-obj (find-dobj dobjs "rt_mmap_tab"))
+         (slab-obj (find-dobj dobjs "rt_slab_pool"))
+         (slab-pat (if (pairp slab-obj) (cat "(\"rt_slab_pool\" " (str (nth 1 slab-obj)) " " (str (nth 2 slab-obj)) ")") ""))
+         (d-no-slab (if (equal slab-pat "") dump (replace-first dump slab-pat "")))
+         (d-bad-slab (if (equal slab-pat "") dump
+                       (replace-first dump slab-pat (cat "(\"rt_slab_pool\" " (str (nth 1 slab-obj)) " " (str (fx- (nth 2 slab-obj) 8)) ")"))))
          (data-off (car (rtv-clause rtv 'data-off)))
          (ts0-va (nth 1 (find-dobj dobjs "m4b_bench_ts0")))
          (ts0-foff (fx+ data-off (fx- ts0-va (fx+ 4194304 data-off))))
@@ -448,8 +452,12 @@
          "data word targeting interior of detector" "rebuilt runtime data")
        (patch-dump-neg irv wd exe (replace-first dump "(\"m4b_bench_ts0\" " "(\"m4b_bench_ts0_forged\" ")
          "forged data-objs runtime prefix rejected by independent rebuild" "Unknown x86 label: m4b_bench_ts0")
-       (patch-dump-neg irv wd exe (replace-first dump (cat "(\"rt_mmap_tab\" " (str (nth 1 mmap-obj)) " 8208)") "")
-         "missing relocated BSS rt_mmap_tab in data-objs" "relocated runtime BSS")
+       (if (or (null slab-obj) (equal d-no-slab dump) (equal d-bad-slab dump))
+         (check nil "locate relocated BSS rt_slab_pool in data-objs" "rt_slab_pool missing")
+         (+ (patch-dump-neg irv wd exe d-no-slab
+              "missing relocated BSS rt_slab_pool in data-objs" "unknown label in rt template re-encode: rt_slab_pool")
+            (patch-dump-neg irv wd exe d-bad-slab
+              "tampered relocated BSS rt_slab_pool size in data-objs" "relocated runtime BSS")))
        (patch-dump-neg irv wd exe (replace-first dump "(drefs (" "(drefs (4382720 \"_start\" 4194496) (")
          "corrupted drefs mismatch" "recorded drefs differ")
        (patch-dump-neg irv wd exe (replace-first dump (cat "(stub \"" (nth 1 badret-it) "\"") "(stub \"rt_forged_stub\"")
@@ -489,12 +497,62 @@
      (car dobjs))
     (t (find-xstr-containing (cdr dobjs) target-va))))
 
-;; Find the first `xstr_*` data-obj referenced by any entry in `drefs`.
-(def- find-first-xstr-dref ((dobjs list) (drefs list)) -> list
+;; Collect all `xstr_*` data-objs referenced by any entry in `drefs` (deduplicated by object name).
+(def- find-xstr-drefs ((dobjs list) (drefs list) (seen map) (acc list)) -> list
   (if (null drefs)
-    nil
+    (reverse acc)
     (let ((hit (find-xstr-containing dobjs (nth 0 (car drefs)))))
-      (if (not (null hit)) hit (find-first-xstr-dref dobjs (cdr drefs))))))
+      (if (and (pairp hit) (not (has seen (nth 0 hit))))
+        (find-xstr-drefs dobjs (cdr drefs) (put seen (nth 0 hit) t) (cons hit acc))
+        (find-xstr-drefs dobjs (cdr drefs) seen acc)))))
+
+;; Patch either `HDR_STR` (kind 0) or out-of-range `slen` (kind 1) across every `xstr_*` entry in `hits`.
+(def- patch-xstr-hits ((elf str) (hits list) (data-off i64) (dv i64) (kind i64)) -> str
+  (if (null hits)
+    elf
+    (let* ((h (car hits))
+           (foff (fx+ data-off (fx- (nth 1 h) dv)))
+           (elf2 (if (fx= kind 0)
+                   (patch elf foff (bytes-byte (fxor (at elf foff) 1)))
+                   (patch elf (fx+ foff 8) (bytes-u64 (nth 2 h))))))
+      (patch-xstr-hits elf2 (cdr hits) data-off dv kind))))
+
+;; Exercise 16 consecutive 3-byte ASCII literals (`0x00404141..0x00404150`) whose payload words always land in `.text`.
+(def- fixture-xstr-codeva () -> str
+  (cat "(print (list \"AA@\" \"BA@\" \"CA@\" \"DA@\" \"EA@\" \"FA@\" \"GA@\" \"HA@\"\n"
+       "             \"IA@\" \"JA@\" \"KA@\" \"LA@\" \"MA@\" \"NA@\" \"OA@\" \"PA@\"))\n"))
+
+;; Exercise `bytes-crc32c` across <64B, 64..127B, and >=128B spans (hitting SSE4.2, PCLMULQDQ, and AVX2+VPCLMULQDQ paths in `rt_crc32c_hw`).
+(def- fixture-crc32c () -> str
+  (cat "(def rep16 ((s str)) -> str (cat s s s s s s s s s s s s s s s s))\n"
+       "(let* ((s80 (cat (rep16 \"01234\") \"\"))\n"
+       "       (s192 (cat (rep16 \"0123456789ab\") \"\")))\n"
+       "  (print (list (bytes-crc32c \"123456789\" 0 9)\n"
+       "               (bytes-crc32c s80 0 80)\n"
+       "               (bytes-crc32c s192 0 192))))\n"))
+
+;; Exercise an mmap-using program so `rt_mmap_tab` stays in relocated BSS, and reject deleting or resizing it in `data-objs`.
+(def- verify-mmap-bss ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/mmap_bss.aln")) (exe (cat wd "/mmap_bss.elf")) (dump (cat wd "/mmap_bss.dump"))
+         (_ (write-file src "(def touch-mmap ((x i64)) -> i64 !fs-ro (if (fx= x 999) (fd-mmap-len x) 0))\n(print (touch-mmap 0))\n"))
+         (b (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" exe "--arg" dump "--args" "(t)") "")))
+    (if (not (fx= (at b 0) 0))
+      (check nil "build mmap_bss fixture" (at b 2))
+      (let* ((dump-s (read-file dump))
+             (parsed (car (parse-lisp dump-s)))
+             (dobjs (rtv-clause (cdr (nth 5 parsed)) 'data-objs))
+             (mmap-obj (find-dobj dobjs "rt_mmap_tab"))
+             (pat (if (pairp mmap-obj) (cat "(\"rt_mmap_tab\" " (str (nth 1 mmap-obj)) " " (str (nth 2 mmap-obj)) ")") ""))
+             (d-no-mmap (if (equal pat "") dump-s (replace-first dump-s pat "")))
+             (d-bad-mmap (if (equal pat "") dump-s
+                           (replace-first dump-s pat (cat "(\"rt_mmap_tab\" " (str (nth 1 mmap-obj)) " 8200)")))))
+        (+ (accepts irv (list "--air-file" dump "--image" exe) "mmap_bss (-O2) passes --image")
+           (if (or (null mmap-obj) (not (fx= (nth 2 mmap-obj) 8208)) (equal d-no-mmap dump-s) (equal d-bad-mmap dump-s))
+             (check nil "locate relocated BSS rt_mmap_tab in mmap_bss data-objs" "rt_mmap_tab missing or wrong size")
+             (+ (patch-dump-neg irv wd exe d-no-mmap
+                  "missing relocated BSS rt_mmap_tab in mmap_bss data-objs" "unknown label in rt template re-encode: rt_mmap_tab")
+                (patch-dump-neg irv wd exe d-bad-mmap
+                  "tampered relocated BSS rt_mmap_tab size in mmap_bss data-objs" "relocated runtime BSS"))))))))
 
 ;; Verify forged/corrupted `xstr_*` objects (`HDR_STR` mismatch or out-of-range `slen`) are NOT excused by the string payload filter.
 (def- neg-forged-xstr ((irv str) (wd str) (exe str) (dump str)) -> i64 (!io !exec !fs)
@@ -505,35 +563,37 @@
          (drefs (rtv-clause rtv 'drefs))
          (data-off (bytes-u32-at elf 128))
          (dv (fx+ 4194304 data-off))
-         (hit (find-first-xstr-dref dobjs drefs)))
-    (if (null hit)
-      (check nil "locate xstr_* literal payload dref in desktop_avx2_bce_parity" "no xstr_* dref found")
-      (let* ((foff (fx+ data-off (fx- (nth 1 hit) dv)))
-             (ehdr (cat wd "/bce_badhdr.elf"))
-             (elen (cat wd "/bce_badlen.elf"))
-             (b0 (bytes-byte (fxor (at elf foff) 1)))
-             (bl (bytes-u64 (nth 2 hit))))
-        (write-file ehdr (patch elf foff b0))
-        (write-file elen (patch elf (fx+ foff 8) bl))
+         (hits (find-xstr-drefs dobjs drefs (map) nil)))
+    (if (null hits)
+      (check nil "locate xstr_* literal payload dref in xstr_codeva" "no xstr_* dref found")
+      (let ((ehdr (cat wd "/xstr_badhdr.elf"))
+            (elen (cat wd "/xstr_badlen.elf")))
+        (write-file ehdr (patch-xstr-hits elf hits data-off dv 0))
+        (write-file elen (patch-xstr-hits elf hits data-off dv 1))
         (+ (rejects irv (list "--air-file" dump "--image" ehdr)
              "forged xstr_* with corrupted HDR_STR rejected" "is not a decoded instruction boundary")
            (rejects irv (list "--air-file" dump "--image" elen)
              "forged xstr_* with out-of-range slen rejected" "is not a decoded instruction boundary"))))))
 
-;; Run the production-examples corpus check (`crypto_ct_verified`, `multicore_actors`, `tcp_actors`, `traits_demo`, AEAD/SHA-512, media HW, BCE parity).
+;; Run the production-examples corpus check (`crypto_ct_verified`, `multicore_actors`, `tcp_actors`, `traits_demo`, AEAD/SHA-512, media HW, CRC32C, BCE parity, forged xstr).
 (def- corpus-check ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
   (let ((aead-src (cat wd "/aead_sha512.aln"))
-        (media-src (cat wd "/media_hw.aln")))
+        (media-src (cat wd "/media_hw.aln"))
+        (xstr-src (cat wd "/xstr_codeva.aln")))
     (write-file aead-src (fixture-aead-sha512))
     (write-file media-src (fixture-media-hw))
+    (write-file xstr-src (fixture-xstr-codeva))
     (+ (verify-example-both comp irv wd "examples/crypto_ct_verified.aln" "crypto_ct_verified")
        (verify-example-both comp irv wd "examples/multicore_actors.aln" "multicore_actors")
        (verify-example-both comp irv wd "examples/tcp_actors.aln" "tcp_actors")
        (verify-example-both comp irv wd "examples/traits_demo.aln" "traits_demo")
        (verify-example-both comp irv wd aead-src "aead_sha512")
        (verify-example-both comp irv wd media-src "media_hw")
+       (verify-fixture-both comp irv wd "crc32c" (fixture-crc32c) '((3808858755 1633020044 2518520648)))
+       (verify-mmap-bss comp irv wd)
        (verify-example-both comp irv wd "tests/regress/desktop_avx2_bce_parity.aln" "desktop_avx2_bce_parity")
-       (neg-forged-xstr irv wd (cat wd "/desktop_avx2_bce_parity_o2.elf") (cat wd "/desktop_avx2_bce_parity_o2.dump")))))
+       (verify-example-both comp irv wd xstr-src "xstr_codeva")
+       (neg-forged-xstr irv wd (cat wd "/xstr_codeva_o2.elf") (cat wd "/xstr_codeva_o2.dump")))))
 
 ;; Build real linked ELFs + (rt-air-v1 ...) dumps and run the complete positive, negative, and corpus matrices.
 (def- suite ((wd str) (alien str) (comp str) (irv str)) -> i64 (!io !exec !fs)

@@ -1987,7 +1987,8 @@ private func xavFpHwAvx2StubP(_ nm: String) -> Bool {
         nm == "rt_p384_lookup_hw" ||
         nm == "rt_mont_gather_hw" ||
         nm == "rt_adler32_hw" ||
-        nm == "rt_crc32_ieee_hw")
+        nm == "rt_crc32_ieee_hw" ||
+        nm == "rt_crc32c_hw")
 }
 
 /// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
