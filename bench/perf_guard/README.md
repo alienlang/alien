@@ -46,7 +46,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - `app_alienpic_aot`: the AArch64 AOT object (`size.alienpic_a64_aot.bytes`).
     - `app_alienpic_ambc`: the AMBC bytecode that the web and mobile VMs run.
     - The selector for both is `--only app_alienpic` (the size id keeps its older name, `size.alienpic_a64_aot.bytes`).
-    - Both are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF or `AMBC`) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
+    - Both are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF or `AMBC`), a valid structure (an AArch64 relocatable ELF with an in-bounds section table, or an AMBC header whose length field equals the file size) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
   - AlienDB:
     - `app_aliendb_x64` and `app_aliendb_a64` (`bench/db/bench_aliendb.aln`, `-O2` and `-Os`).
     - `app_dbm_wasm32`: the AlienDB Mobile core profile, `lib/db_mobile/profile_core.aln`, Wasm32 `--lib`.
@@ -67,7 +67,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - x86-64 `hello`, `mini`, `richards`, `deltablue`, and `pc_lib` at `-O1/-O2/-Os`.
     - AArch64 `mini`, `deltablue` and `pc_lib` at `-O1/-O2/-Os` each, and the media bundle at `-Os`.
     - Wasm32 `hello`, `queens`, `deltablue` and the browser bundle.
-  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, and for the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, crypto, ML).
+  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, crypto, ML), and the media library objects. Executables are measured by PT_LOAD segment; relocatable objects by allocated section (executable, other file-backed, SHT_NOBITS).
   - `size.<id>.bytes` also covers every real-world app output (see above).
   - `size.<id>.gz9` (`gzip -9 -n`) for the Wasm32 outputs. These live in the host profile (keyed by CPU, not by gzip build), because the compressed size follows the gzip build.
   - `size.alienpic_a64_aot.bytes`: the AlienPic AArch64 object from the mobile AOT path (`examples/touch/emit_arm64.aln`; see the real-world section).
