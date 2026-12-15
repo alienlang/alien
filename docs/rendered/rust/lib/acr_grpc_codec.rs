@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 75 fns, 3 structs | 0 effectful]
+// [Alien pure view (rust) | 76 fns, 3 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -69,14 +69,22 @@ pub mod acr_grpc_codec {
         concat(bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255)))
     }
 
-    /// Read a big-endian 16-bit integer at off.
+    /// Read a big-endian 16-bit integer at off (returns 0 if out of range).
     pub fn rd_u16(s: String, off: i64) -> i64 {
-        (al_wrap((al_at(s, off) << 8)) | al_at(s, al_wrap((off + 1))))
+        if ((off < 0) || (off > al_wrap((s.len() - 2)))) {
+            0
+        } else {
+            (al_wrap((al_at(s, off) << 8)) | al_at(s, al_wrap((off + 1))))
+        }
     }
 
-    /// Read a big-endian 32-bit integer at off.
+    /// Read a big-endian 32-bit integer at off (returns 0 if out of range).
     pub fn rd_u32(s: String, off: i64) -> i64 {
-        (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
+        if ((off < 0) || (off > al_wrap((s.len() - 4)))) {
+            0
+        } else {
+            (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
+        }
     }
 
     /// True when s begins with prefix.
@@ -244,8 +252,9 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
-    pub fn parse_digits(s: String, i: i64, n: i64, acc: i64) -> i64 {
+    /// Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow.
+    // local
+    fn parse_digits_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
         if (i >= n) {
             acc
         } else {
@@ -255,11 +264,20 @@ pub mod acr_grpc_codec {
                 if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
                     -1
                 } else {
-                    parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+                    parse_digits_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
                 }
             } else {
                 -1
             }
+        }
+    }
+
+    /// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on out-of-range bounds, non-digit, or overflow.
+    pub fn parse_digits(s: String, i: i64, n: i64, acc: i64) -> i64 {
+        if ((i < 0) || (n < 0) || (n > s.len()) || (acc < 0)) {
+            -1
+        } else {
+            parse_digits_loop(s, i, n, acc)
         }
     }
 
@@ -410,22 +428,26 @@ pub mod acr_grpc_codec {
             reverse(acc)
         } else {
             let k0 = head(keys);
-            let k = string_downcase(k0);
-            let v0 = md.get(k0);
-            let start = _cu::md_left(v0, 0, v0.len());
-            let v = if al_truthy(&(ends_with(k, "-bin"))) {
-                v0
-            } else {
-                (&v0[start..md_right(v0, start, v0.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            };
-            if ((!al_truthy(&(md_name_ok(k)))) || al_truthy(&(md_reserved(k)))) {
+            if (!md.contains_key(k0)) {
                 md_to_wire(md, tail(keys), acc)
-            } else if al_truthy(&(ends_with(k, "-bin"))) {
-                md_to_wire(md, tail(keys), cons(cons(k, grpc_base64_encode(v)), acc))
-            } else if al_truthy(&(md_value_ok(v))) {
-                md_to_wire(md, tail(keys), cons(cons(k, v), acc))
             } else {
-                md_to_wire(md, tail(keys), acc)
+                let k = string_downcase(k0);
+                let v0 = md.get(k0);
+                let start = _cu::md_left(v0, 0, v0.len());
+                let v = if al_truthy(&(ends_with(k, "-bin"))) {
+                    v0
+                } else {
+                    (&v0[start..md_right(v0, start, v0.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                };
+                if ((!al_truthy(&(md_name_ok(k)))) || al_truthy(&(md_reserved(k)))) {
+                    md_to_wire(md, tail(keys), acc)
+                } else if al_truthy(&(ends_with(k, "-bin"))) {
+                    md_to_wire(md, tail(keys), cons(cons(k, grpc_base64_encode(v)), acc))
+                } else if al_truthy(&(md_value_ok(v))) {
+                    md_to_wire(md, tail(keys), cons(cons(k, v), acc))
+                } else {
+                    md_to_wire(md, tail(keys), acc)
+                }
             }
         }
     }
@@ -914,7 +936,9 @@ pub mod acr_grpc_codec {
     /// Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
     /// table size updates before retaining any pair. On overflow close the connection.
     pub fn gs_hpack_decode(ctx: h2::Hpackctx, block: String, pos: i64, size: i64, count: i64, upds: i64, acc: Vec<(String, String)>) -> h2::Hpackdecoderes {
-        if (pos == block.len()) {
+        if ((pos < 0) || (pos > block.len())) {
+            h2::hpackerr("HPACK decode offset out of range")
+        } else if (pos == block.len()) {
             h2::hpackok(reverse(acc), ctx)
         } else {
             let b = al_at(block, pos);
@@ -1001,11 +1025,11 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped >= 1 to guarantee progress).
+    /// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped to 1..16777215).
     pub fn header_frames(sid: i64, block: String, off: i64, max_frame: i64, es: bool, first: bool, acc: Vec<String>) -> String {
         let n = block.len();
         let pos = (if (off < 0) { 0 } else { (if (off > n) { n } else { off }) });
-        let mf = (if (max_frame < 1) { 16384 } else { max_frame });
+        let mf = (if (max_frame < 1) { 16384 } else { (if (max_frame > 16777215) { 16777215 } else { max_frame }) });
         let take = imin(al_wrap((n - pos)), mf);
         let last = (al_wrap((pos + take)) >= n);
         let flags = ((if (al_truthy(&(first)) && al_truthy(&(es))) { 1 } else { 0 }) | (if al_truthy(&(last)) { 4 } else { 0 }));
@@ -1099,12 +1123,13 @@ pub mod acr_grpc_codec {
 
     /// Return t iff SETTINGS payload p[off..n) contains any SETTINGS_INITIAL_WINDOW_SIZE (id 4) entry.
     pub fn grpc_settings_has_iws_p(p: String, off: i64, n: i64) -> bool {
-        if (off >= n) {
+        let lim = imin(n, p.len());
+        if ((off < 0) || (off > al_wrap((lim - 6)))) {
             None
         } else if (rd_u16(p, off) == 4) {
             true
         } else {
-            grpc_settings_has_iws_p(p, al_wrap((off + 6)), n)
+            grpc_settings_has_iws_p(p, al_wrap((off + 6)), lim)
         }
     }
 
@@ -1129,7 +1154,7 @@ pub mod acr_grpc_codec {
             } else if (id == 3) {
                 parse_settings_go(p, next, n, old_iw, max_win, from_server, has_ht, ht, min_ht, iw, mf, v)
             } else if (id == 4) {
-                if ((v > 2147483647) || (al_wrap((max_win + al_wrap((v - old_iw)))) > 2147483647)) {
+                if ((v > 2147483647) || (al_wrap((v - old_iw)) > al_wrap((2147483647 - max_win)))) {
                     make_grpcsettings(3, None, 0, 0, iw, mf, ms)
                 } else {
                     parse_settings_go(p, next, n, old_iw, max_win, from_server, has_ht, ht, min_ht, v, mf, ms)
@@ -1146,9 +1171,15 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// Validate SETTINGS payload p in O(K), checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
+    /// Validate SETTINGS payload p in O(K), rejecting non-6-byte lengths with FRAME_SIZE_ERROR (6)
+    /// and checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
     pub fn grpc_parse_settings(p: String, old_iw: i64, max_win: i64, old_mf: i64, old_ms: i64, from_server: bool) -> GrpcSettings {
-        parse_settings_go(p, 0, p.len(), old_iw, max_win, from_server, None, 0, 0, old_iw, old_mf, old_ms)
+        let n = p.len();
+        if (!(al_mod(n, 6) == 0)) {
+            make_grpcsettings(6, None, 0, 0, old_iw, old_mf, old_ms)
+        } else {
+            parse_settings_go(p, 0, n, old_iw, max_win, from_server, None, 0, 0, old_iw, old_mf, old_ms)
+        }
     }
 
 }

@@ -727,8 +727,8 @@ def acr_h2_conn__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_re
         elif (al_num_eq(mode, 2) and al_truthy(_cu.gs_forbidden_trailer_p(k))):
             return acr_h2_conn__ph_fail(ph, ("forbidden trailer header " + k))
         elif al_equal(k, "te"):
-            if ((not al_equal(v, "trailers")) or ("te" in frags)):
-                return acr_h2_conn__ph_fail(ph, "TE other than single trailers")
+            if ((not al_num_eq(mode, 0)) or (not al_equal(v, "trailers")) or ("te" in frags)):
+                return acr_h2_conn__ph_fail(ph, "TE other than single trailers in request")
             else:
                 return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2_conn__hdr_frag_add(frags, k, v))
         elif (al_num_eq(mode, 0) and al_equal(k, "host")):
@@ -813,17 +813,20 @@ def acr_h2_conn__map_to_header_pairs(m: dict[str, str], keys: list[str], acc: li
         return reverse(acc)
     else:
         k = head(keys)
-        kl = string_downcase(k)
-        v = m.get(k)
-        if ((not al_truthy(acr_h2_conn__hdr_name_ok(kl))) or
-            al_num_eq(al_at(kl, 0), 58) or
-            al_truthy(acr_h2_conn__conn_specific_hdr_p(kl)) or
-            (al_equal(kl, "te") and (not al_equal(v, "trailers")))):
+        if (not (k in m)):
             return acr_h2_conn__map_to_header_pairs(m, tail(keys), acc)
-        elif al_equal(kl, "set-cookie"):
-            return acr_h2_conn__map_to_header_pairs(m, tail(keys), acr_h2_conn__push_hdr_values(kl, reverse(acr_h2_conn__split_lf_loop(v, 0, 0, al_len(v), None)), acc))
         else:
-            return acr_h2_conn__map_to_header_pairs(m, tail(keys), acr_h2_conn__push_hdr_values(kl, [v], acc))
+            kl = string_downcase(k)
+            v = m.get(k)
+            if ((not al_truthy(acr_h2_conn__hdr_name_ok(kl))) or
+                al_num_eq(al_at(kl, 0), 58) or
+                al_truthy(acr_h2_conn__conn_specific_hdr_p(kl)) or
+                (al_equal(kl, "te") and (not al_equal(v, "trailers")))):
+                return acr_h2_conn__map_to_header_pairs(m, tail(keys), acc)
+            elif al_equal(kl, "set-cookie"):
+                return acr_h2_conn__map_to_header_pairs(m, tail(keys), acr_h2_conn__push_hdr_values(kl, reverse(acr_h2_conn__split_lf_loop(v, 0, 0, al_len(v), None)), acc))
+            else:
+                return acr_h2_conn__map_to_header_pairs(m, tail(keys), acr_h2_conn__push_hdr_values(kl, [v], acc))
 
 # Remove all pending outbound DATA entries belonging to stream sid.
 def acr_h2_conn__drop_pending_stream(xs: list[AcrH2Conn__H2PendingData], sid: int, acc: list[AcrH2Conn__H2PendingData]) -> list[AcrH2Conn__H2PendingData]:
@@ -842,13 +845,16 @@ def acr_h2_conn__adjust_stream_wins(swins: dict[int, int], ks: list[int], delta:
         return swins
     else:
         sid = head(ks)
-        return acr_h2_conn__adjust_stream_wins(map_put(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta)
+        if (sid in swins):
+            return acr_h2_conn__adjust_stream_wins(map_put(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta)
+        else:
+            return acr_h2_conn__adjust_stream_wins(swins, tail(ks), delta)
 
 # Return t when any stream send window exceeds the 2^31 - 1 maximum (RFC 9113 Section 6.9.2).
 def acr_h2_conn__stream_wins_overflow_p(swins: dict[int, int], ks: list[int]) -> bool:
     if (ks is None):
         return None
-    elif (swins.get(head(ks)) > 2147483647):
+    elif ((head(ks) in swins) and (swins.get(head(ks)) > 2147483647)):
         return True
     else:
         return acr_h2_conn__stream_wins_overflow_p(swins, tail(ks))
@@ -915,11 +921,12 @@ def acr_h2_conn__outbuf_full_p(ob: AcrH2Conn__H2OutBuf, cap: int) -> bool:
 # least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
 # otherwise size a fresh cap-sized frame that flushes the batch first.
 def acr_h2_conn__outbuf_data_limit(ob: AcrH2Conn__H2OutBuf, cap: int, rem: int) -> int:
+    fresh = (al_wrap((cap - 9)) if (cap > 9) else 1)
     fill = al_wrap((al_wrap((cap - acr_h2_conn__h2outbuf_bytes(ob))) - 9))
-    if ((fill >= rem) or (fill >= 1024)):
+    if ((fill > 0) and ((fill >= rem) or (fill >= 1024))):
         return fill
     else:
-        return al_wrap((cap - 9))
+        return fresh
 
 # Return t when nothing is buffered and no event awaits a flush.
 def acr_h2_conn__outbuf_idle_p(ob: AcrH2Conn__H2OutBuf) -> bool:
@@ -1123,11 +1130,11 @@ def acr_h2_conn__srv_count_rst(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvSta
 # Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
 # !caps: (!io !actors)
 def acr_h2_conn__srv_reset_stream_checked(ss: AcrH2Conn__H2SrvState, sid: int, err_code: int) -> AcrH2Conn__H2SrvState | None:
-    __xar_t18_tmp504 = acr_h2_conn__srv_count_rst(ss)
-    if (__xar_t18_tmp504 is None):
+    __xar_t18_tmp505 = acr_h2_conn__srv_count_rst(ss)
+    if (__xar_t18_tmp505 is None):
         return None
     else:
-        ss1 = __xar_t18_tmp504
+        ss1 = __xar_t18_tmp505
         return acr_h2_conn__srv_reset_stream(ss1, sid, err_code)
 
 # Check whether writer-triggered stream resets (e.g. WINDOW_UPDATE overflow) pushed past the flood cap.
@@ -1209,11 +1216,11 @@ def acr_h2_conn__srv_note_open(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvSta
 # (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
 # !caps: (!io !actors)
 def acr_h2_conn__srv_on_rst(ss: AcrH2Conn__H2SrvState, sid: int) -> AcrH2Conn__H2SrvState | None:
-    __xar_t18_tmp504 = acr_h2_conn__srv_count_rst(ss)
-    if (__xar_t18_tmp504 is None):
+    __xar_t18_tmp505 = acr_h2_conn__srv_count_rst(ss)
+    if (__xar_t18_tmp505 is None):
         return None
     else:
-        ss1 = __xar_t18_tmp504
+        ss1 = __xar_t18_tmp505
         send(acr_h2_conn__h2srvstate_writer(ss1), AcrH2Conn__H2WCancelStream(sid))
         return acr_h2_conn__srv_worker_cancel(acr_h2_conn__h2srvstate_with_active(
             acr_h2_conn__srv_drop_stream(ss1, sid),
@@ -1537,11 +1544,11 @@ def acr_h2_conn__resp_strip_early_hints(headers: dict[str, str]) -> dict[str, st
 # (no END_STREAM), then the final HEADERS and DATA.
 # !caps: !actors
 def acr_h2_conn__srv_send_resp(writer: Pid[AcrH2Conn__H2WriterCmd], sid: int, status: int, headers: dict[str, str], body: str) -> bool:
-    __xar_t18_tmp504 = acr_h2_conn__resp_early_hints_info(status, headers)
-    if (__xar_t18_tmp504 is None):
+    __xar_t18_tmp505 = acr_h2_conn__resp_early_hints_info(status, headers)
+    if (__xar_t18_tmp505 is None):
         None
     else:
-        info = __xar_t18_tmp504
+        info = __xar_t18_tmp505
         send(writer, AcrH2Conn__H2WSendInfo(sid, info))
     send(
         writer,

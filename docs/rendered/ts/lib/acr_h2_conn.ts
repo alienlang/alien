@@ -642,8 +642,8 @@ export namespace acr_h2_conn {
       } else if (((mode === 2n) && al_truthy(_cu.gsForbiddenTrailerP(k)))) {
         return phFail(ph, ("forbidden trailer header " + k));
       } else if (al_equal(k, "te")) {
-        if (((!(al_equal(v, "trailers"))) || frags.has("te"))) {
-          return phFail(ph, "TE other than single trailers");
+        if (((!(mode === 0n)) || (!(al_equal(v, "trailers"))) || frags.has("te"))) {
+          return phFail(ph, "TE other than single trailers in request");
         } else {
           return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v));
         }
@@ -742,17 +742,21 @@ export namespace acr_h2_conn {
       return reverse(acc);
     } else {
       const k = head(keys);
-      const kl = stringDowncase(k);
-      const v = (m.get(k) ?? null);
-      if (((!al_truthy(hdrNameOk(kl))) ||
-        (al_at(kl, 0n) === 58n) ||
-        al_truthy(connSpecificHdrP(kl)) ||
-        (al_equal(kl, "te") && (!(al_equal(v, "trailers")))))) {
+      if ((!m.has(k))) {
         return mapToHeaderPairs(m, tail(keys), acc);
-      } else if (al_equal(kl, "set-cookie")) {
-        return mapToHeaderPairs(m, tail(keys), pushHdrValues(kl, reverse(splitLfLoop(v, 0n, 0n, al_len(v), null)), acc));
       } else {
-        return mapToHeaderPairs(m, tail(keys), pushHdrValues(kl, [v], acc));
+        const kl = stringDowncase(k);
+        const v = (m.get(k) ?? null);
+        if (((!al_truthy(hdrNameOk(kl))) ||
+          (al_at(kl, 0n) === 58n) ||
+          al_truthy(connSpecificHdrP(kl)) ||
+          (al_equal(kl, "te") && (!(al_equal(v, "trailers")))))) {
+          return mapToHeaderPairs(m, tail(keys), acc);
+        } else if (al_equal(kl, "set-cookie")) {
+          return mapToHeaderPairs(m, tail(keys), pushHdrValues(kl, reverse(splitLfLoop(v, 0n, 0n, al_len(v), null)), acc));
+        } else {
+          return mapToHeaderPairs(m, tail(keys), pushHdrValues(kl, [v], acc));
+        }
       }
     }
   }
@@ -777,7 +781,11 @@ export namespace acr_h2_conn {
       return swins;
     } else {
       const sid = head(ks);
-      return adjustStreamWins(mapPut(swins, sid, al_wrap(((swins.get(sid) ?? null) + delta))), tail(ks), delta);
+      if (swins.has(sid)) {
+        return adjustStreamWins(mapPut(swins, sid, al_wrap(((swins.get(sid) ?? null) + delta))), tail(ks), delta);
+      } else {
+        return adjustStreamWins(swins, tail(ks), delta);
+      }
     }
   }
 
@@ -785,7 +793,7 @@ export namespace acr_h2_conn {
   export function streamWinsOverflowP(swins: ReadonlyMap<bigint, bigint>, ks: readonly bigint[]): boolean {
     if ((ks === null)) {
       return null;
-    } else if (((swins.get(head(ks)) ?? null) > 2147483647n)) {
+    } else if ((swins.has(head(ks)) && ((swins.get(head(ks)) ?? null) > 2147483647n))) {
       return true;
     } else {
       return streamWinsOverflowP(swins, tail(ks));
@@ -865,11 +873,12 @@ export namespace acr_h2_conn {
    * otherwise size a fresh cap-sized frame that flushes the batch first.
    */
   export function outbufDataLimit(ob: H2OutBuf, cap: bigint, rem: bigint): bigint {
+    const fresh = ((cap > 9n) ? al_wrap((cap - 9n)) : 1n);
     const fill = al_wrap((al_wrap((cap - h2outbufBytes(ob))) - 9n));
-    if (((fill >= rem) || (fill >= 1024n))) {
+    if (((fill > 0n) && ((fill >= rem) || (fill >= 1024n)))) {
       return fill;
     } else {
-      return al_wrap((cap - 9n));
+      return fresh;
     }
   }
 
@@ -1112,11 +1121,11 @@ export namespace acr_h2_conn {
   /** Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap. */
   /** @caps (!io !actors) */
   export function srvResetStreamChecked(ss: H2SrvState, sid: bigint, errCode: bigint): H2SrvState | null {
-    const __xar_t18_tmp504 = srvCountRst(ss);
-    if ((__xar_t18_tmp504 === null)) {
+    const __xar_t18_tmp505 = srvCountRst(ss);
+    if ((__xar_t18_tmp505 === null)) {
       return null;
     } else {
-      const ss1 = __xar_t18_tmp504;
+      const ss1 = __xar_t18_tmp505;
       return srvResetStream(ss1, sid, errCode);
     }
   }
@@ -1213,11 +1222,11 @@ export namespace acr_h2_conn {
    */
   /** @caps (!io !actors) */
   export function srvOnRst(ss: H2SrvState, sid: bigint): H2SrvState | null {
-    const __xar_t18_tmp504 = srvCountRst(ss);
-    if ((__xar_t18_tmp504 === null)) {
+    const __xar_t18_tmp505 = srvCountRst(ss);
+    if ((__xar_t18_tmp505 === null)) {
       return null;
     } else {
-      const ss1 = __xar_t18_tmp504;
+      const ss1 = __xar_t18_tmp505;
       send(h2srvstateWriter(ss1), H2WCancelStream(sid));
       return srvWorkerCancel(h2srvstateWithActive(srvDropStream(ss1, sid), activeClear(h2srvstateActive(ss1), sid, 1n)), sid);
     }
@@ -1581,11 +1590,11 @@ export namespace acr_h2_conn {
   /** @caps !actors */
   export function srvSendResp(writer: Pid<H2WriterCmd>, sid: bigint, status: bigint, headers: ReadonlyMap<string, string>, body: string): boolean {
     {
-      const __xar_t18_tmp504 = respEarlyHintsInfo(status, headers);
-      if ((__xar_t18_tmp504 === null)) {
+      const __xar_t18_tmp505 = respEarlyHintsInfo(status, headers);
+      if ((__xar_t18_tmp505 === null)) {
         null;
       } else {
-        const info = __xar_t18_tmp504;
+        const info = __xar_t18_tmp505;
         send(writer, H2WSendInfo(sid, info));
       }
     }

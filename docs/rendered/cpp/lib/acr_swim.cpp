@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 89 fns, 8 structs | 32 effectful]
+// [Alien pure view (cpp) | 91 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 
 #include <any>
@@ -1456,6 +1456,37 @@ struct SwimState;
   }
 }
 
+/// Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1).
+// local
+[[nodiscard]] int64_t ns_add(int64_t a, int64_t b) {
+  const auto mx = swim_incarnation_max();
+  if (b <= int64_t{0}) {
+    return a;
+  } else if (a >= al_fx_sub(mx, b)) {
+    return mx;
+  } else {
+    return al_fx_add(a, b);
+  }
+}
+
+/// Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now).
+// local
+[[nodiscard]] int64_t ns_rem(int64_t deadline, int64_t now) {
+  if (deadline <= now) {
+    return int64_t{0};
+  } else if ((deadline >= int64_t{0}) && (now < int64_t{0})) {
+    const auto mx = swim_incarnation_max();
+    const auto neg_now = al_if((now == int64_t{-1152921504606846976LL}), [&]() { return swim_incarnation_max(); }, [&]() { return al_fx_sub(int64_t{0}, now); });
+    if (deadline >= al_fx_sub(mx, neg_now)) {
+      return mx;
+    } else {
+      return al_fx_add(deadline, neg_now);
+    }
+  } else {
+    return al_fx_sub(deadline, now);
+  }
+}
+
 /// Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
 /// target at once when no helper (or no target pid) is available.
 // local
@@ -1479,7 +1510,7 @@ struct SwimState;
           pr.seq,
           tid,
           tpid,
-          al_fx_add(now, ms_to_ns(cfg.indirect_timeout_ms))
+          ns_add(now, ms_to_ns(cfg.indirect_timeout_ms))
         )
       ),
       al_tail(picked)
@@ -1573,7 +1604,7 @@ struct SwimState;
   if ((!(al_eq(pr.phase, al_sym("idle")))) || (now < st.next_probe_ns)) {
     return st;
   } else {
-    const auto next_p = al_fx_add(now, ms_to_ns(cfg.period_ms));
+    const auto next_p = ns_add(now, ms_to_ns(cfg.period_ms));
     const auto members = st.members;
     const auto peers = collect_peers_loop(al_map_keys(members), members, st.id, "", false, {});
     if (al_list_empty(peers)) {
@@ -1592,7 +1623,7 @@ struct SwimState;
           seq,
           tid,
           tpid,
-          al_fx_add(now, ms_to_ns(cfg.ack_timeout_ms))
+          ns_add(now, ms_to_ns(cfg.ack_timeout_ms))
         ),
         al_if((seq >= swim_incarnation_max()), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(seq, int64_t{1}); }),
         next_p,
@@ -1609,9 +1640,9 @@ struct SwimState;
 [[nodiscard]] int64_t next_wait_ms(SwimState st, int64_t now) {
   const auto cfg = st.cfg;
   const auto cap = cfg.period_ms;
-  const auto d_probe = al_fx_sub(st.next_probe_ns, now);
+  const auto d_probe = ns_rem(st.next_probe_ns, now);
   const auto pr = st.probe;
-  const auto d_ns = al_if(al_eq(pr.phase, al_sym("idle")), [&]() { return d_probe; }, [&]() { return fx_min(d_probe, al_fx_sub(pr.deadline_ns, now)); });
+  const auto d_ns = al_if(al_eq(pr.phase, al_sym("idle")), [&]() { return d_probe; }, [&]() { return fx_min(d_probe, ns_rem(pr.deadline_ns, now)); });
   const auto ms = al_fx_div(d_ns, int64_t{1000000});
   if (ms <= int64_t{5}) {
     return int64_t{5};
@@ -1631,17 +1662,22 @@ struct SwimState;
   const auto st3 = expire_relays(st2, now);
   const auto st4 = check_probe_timeout(st3, now);
   const auto st5 = maybe_start_probe(st4, now);
-  return with_next_tick(st5, al_fx_add(now, ms_to_ns(next_wait_ms(st5, now))));
+  return with_next_tick(st5, ns_add(now, ms_to_ns(next_wait_ms(st5, now))));
 }
 
 /// Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns.
 // local
 [[nodiscard]] int64_t wait_until_ms(int64_t deadline_ns, int64_t now) {
-  const auto d = al_fx_sub(deadline_ns, now);
+  const auto d = ns_rem(deadline_ns, now);
   if (d <= int64_t{0}) {
     return int64_t{0};
   } else {
-    return al_fx_div(al_fx_add(d, int64_t{999999}), int64_t{1000000});
+    const auto q = al_fx_div(d, int64_t{1000000});
+    if (al_mod(d, int64_t{1000000}) == int64_t{0}) {
+      return q;
+    } else {
+      return al_fx_add(q, int64_t{1});
+    }
   }
 }
 
@@ -1682,7 +1718,7 @@ struct SwimState;
   if (al_len(st1.relays) >= swim_relay_cap()) {
     return st1;
   } else {
-    const auto dl = al_fx_add(now, ms_to_ns(st1.cfg.indirect_timeout_ms));
+    const auto dl = ns_add(now, ms_to_ns(st1.cfg.indirect_timeout_ms));
     (void)(al_send(target_pid, SwimIndirectPing{seq, st1.me, requester}));
     return with_relays(
       st1,
@@ -1816,7 +1852,7 @@ struct SwimState;
 
 /// Create a fresh single-member SwimState for node id with handle me at monotonic time now.
 [[nodiscard]] SwimState swim_state_new(std::string id, SwimPid me, SwimConfig cfg, int64_t now) {
-  const auto p = al_fx_add(now, ms_to_ns(cfg.period_ms));
+  const auto p = ns_add(now, ms_to_ns(cfg.period_ms));
   return make_swimstate(
     id,
     me,

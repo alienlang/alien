@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 89 fns, 8 structs | 32 effectful]
+// [Alien pure view (js) | 91 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -866,6 +866,39 @@ function acr_swim__expireRelays(st, now) {
   }
 }
 
+/** Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1). */
+// local
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function acr_swim__nsAdd(a, b) {
+  const mx = acr_swim__swimIncarnationMax();
+  if ((b <= 0n)) {
+    return a;
+  } else if ((a >= al_wrap((mx - b)))) {
+    return mx;
+  } else {
+    return al_wrap((a + b));
+  }
+}
+
+/** Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now). */
+// local
+/** @param {bigint} deadline @param {bigint} now @returns {bigint} */
+function acr_swim__nsRem(deadline, now) {
+  if ((deadline <= now)) {
+    return 0n;
+  } else if (((deadline >= 0n) && (now < 0n))) {
+    const mx = acr_swim__swimIncarnationMax();
+    const negNow = ((now === -1152921504606846976n) ? acr_swim__swimIncarnationMax() : al_wrap((0n - now)));
+    if ((deadline >= al_wrap((mx - negNow)))) {
+      return mx;
+    } else {
+      return al_wrap((deadline + negNow));
+    }
+  } else {
+    return al_wrap((deadline - now));
+  }
+}
+
 /**
  * Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
  * target at once when no helper (or no target pid) is available.
@@ -894,7 +927,7 @@ function acr_swim__escalateDirectProbe(st, pr, now) {
       acr_swim__swimprobeSeq(pr),
       tid,
       tpid,
-      al_wrap((now + acr_swim__msToNs(acr_swim__swimconfigIndirectTimeoutMs(cfg))))
+      acr_swim__nsAdd(now, acr_swim__msToNs(acr_swim__swimconfigIndirectTimeoutMs(cfg)))
     )), tail(picked));
   }
 }
@@ -995,7 +1028,7 @@ function acr_swim__maybeStartProbe(st, now) {
     (now < acr_swim__swimstateNextProbeNs(st)))) {
     return st;
   } else {
-    const nextP = al_wrap((now + acr_swim__msToNs(acr_swim__swimconfigPeriodMs(cfg))));
+    const nextP = acr_swim__nsAdd(now, acr_swim__msToNs(acr_swim__swimconfigPeriodMs(cfg)));
     const members = acr_swim__swimstateMembers(st);
     const peers = acr_swim__collectPeersLoop(mapKeys(members), members, acr_swim__swimstateId(st), "", null, null);
     if ((peers === null)) {
@@ -1015,7 +1048,7 @@ function acr_swim__maybeStartProbe(st, now) {
         seq,
         tid,
         tpid,
-        al_wrap((now + acr_swim__msToNs(acr_swim__swimconfigAckTimeoutMs(cfg))))
+        acr_swim__nsAdd(now, acr_swim__msToNs(acr_swim__swimconfigAckTimeoutMs(cfg)))
       ), ((seq >= acr_swim__swimIncarnationMax()) ? 1n : al_wrap((seq + 1n))), nextP, acr_swim__swimstateRng(st));
       const rng2 = acr_swim__gossipToPeers(st1, rumors, wire, acr_swim__swimconfigGossipFanout(cfg));
       return acr_swim__withRng(st1, rng2);
@@ -1029,12 +1062,12 @@ function acr_swim__maybeStartProbe(st, now) {
 function acr_swim__nextWaitMs(st, now) {
   const cfg = acr_swim__swimstateCfg(st);
   const cap = acr_swim__swimconfigPeriodMs(cfg);
-  const dProbe = al_wrap((acr_swim__swimstateNextProbeNs(st) - now));
+  const dProbe = acr_swim__nsRem(acr_swim__swimstateNextProbeNs(st), now);
   const pr = acr_swim__swimstateProbe(st);
   const dNs = (
     al_eq(acr_swim__swimprobePhase(pr), sym("idle"))
       ? dProbe
-      : acr_swim__fxMin(dProbe, al_wrap((acr_swim__swimprobeDeadlineNs(pr) - now)))
+      : acr_swim__fxMin(dProbe, acr_swim__nsRem(acr_swim__swimprobeDeadlineNs(pr), now))
   );
   const ms = al_wrap(al_div(dNs, 1000000n));
   if ((ms <= 5n)) {
@@ -1057,18 +1090,23 @@ function acr_swim__swimStateTick(st, now) {
   const st3 = acr_swim__expireRelays(st2, now);
   const st4 = acr_swim__checkProbeTimeout(st3, now);
   const st5 = acr_swim__maybeStartProbe(st4, now);
-  return acr_swim__withNextTick(st5, al_wrap((now + acr_swim__msToNs(acr_swim__nextWaitMs(st5, now)))));
+  return acr_swim__withNextTick(st5, acr_swim__nsAdd(now, acr_swim__msToNs(acr_swim__nextWaitMs(st5, now))));
 }
 
 /** Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns. */
 // local
 /** @param {bigint} deadlineNs @param {bigint} now @returns {bigint} */
 function acr_swim__waitUntilMs(deadlineNs, now) {
-  const d = al_wrap((deadlineNs - now));
+  const d = acr_swim__nsRem(deadlineNs, now);
   if ((d <= 0n)) {
     return 0n;
   } else {
-    return al_wrap(al_div(al_wrap((d + 999999n)), 1000000n));
+    const q = al_wrap(al_div(d, 1000000n));
+    if ((al_mod(d, 1000000n) === 0n)) {
+      return q;
+    } else {
+      return al_wrap((q + 1n));
+    }
   }
 }
 
@@ -1118,7 +1156,7 @@ function acr_swim__onPingReq(st, seq, targetId, targetPid, requester, rumors, no
   if ((al_len(acr_swim__swimstateRelays(st1)) >= acr_swim__swimRelayCap())) {
     return st1;
   } else {
-    const dl = al_wrap((now + acr_swim__msToNs(acr_swim__swimconfigIndirectTimeoutMs(acr_swim__swimstateCfg(st1)))));
+    const dl = acr_swim__nsAdd(now, acr_swim__msToNs(acr_swim__swimconfigIndirectTimeoutMs(acr_swim__swimstateCfg(st1))));
     send(targetPid, AcrSwim__SwimIndirectPing(seq, acr_swim__swimstateMe(st1), requester));
     return acr_swim__withRelays(st1, cons(
       acr_swim__makeSwimrelay(seq, targetId, targetPid, requester, dl),
@@ -1261,7 +1299,7 @@ function acr_swim__swimStateHandle(st, msg, now) {
 /** Create a fresh single-member SwimState for node id with handle me at monotonic time now. */
 /** @param {string} id @param {AcrSwim__SwimPid} me @param {AcrSwim__SwimConfig} cfg @param {bigint} now @returns {AcrSwim__SwimState} */
 function acr_swim__swimStateNew(id, me, cfg, now) {
-  const p = al_wrap((now + acr_swim__msToNs(acr_swim__swimconfigPeriodMs(cfg))));
+  const p = acr_swim__nsAdd(now, acr_swim__msToNs(acr_swim__swimconfigPeriodMs(cfg)));
   return acr_swim__makeSwimstate(
     id,
     me,
