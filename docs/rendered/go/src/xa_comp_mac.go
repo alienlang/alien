@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1085,6 +1085,36 @@ func xaKvUint(k any, tbl any) int64 {
 		return -1
 	} else {
 		return xaKvUintLoop(tbl, p0, 0)
+	}
+}
+
+// Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+// local
+func xaSetFind(k any, tbl any, kl int64, tl int64, p int64) any {
+	i := stringFind(tbl, k, p)
+	if (i < 0) {
+		return nil
+	} else if ((i > 0) &&
+		(alAt(tbl, alWrap((i - 1))) == 32) &&
+		(alWrap((i + kl)) < tl) &&
+		(alAt(tbl, alWrap((i + kl))) == 32)) {
+		return true
+	} else {
+		return xaSetFind(k, tbl, kl, tl, alWrap((i + 1)))
+	}
+}
+
+// Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+func xaSetHas(k any, tbl any) any {
+	if (!stringp(k)) {
+		return nil
+	} else {
+		kl := alLen(k)
+		if ((kl == 0) || (stringFind(k, " ", 0) >= 0)) {
+			return nil
+		} else {
+			return xaSetFind(k, tbl, kl, alLen(tbl), 1)
+		}
 	}
 }
 

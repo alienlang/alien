@@ -12251,42 +12251,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
 // local
 [[nodiscard]] AlVal xa_be_wasm_fast_builtin_p(auto s) {
-  return (al_equal(s, "rt_wasm_memory_size") ||
-    al_equal(s, "rt_wasm_memory_grow") ||
-    al_equal(s, "rt_wasm_host_write") ||
-    al_equal(s, "rt_wasm_host_read") ||
-    al_equal(s, "rt_wasm_host_exit") ||
-    al_equal(s, "rt_wasm_clock_ns") ||
-    al_equal(s, "rt_wasm_wall_ns") ||
-    al_equal(s, "rt_wasm_stack_trap") ||
-    al_equal(s, "rt_wasm_oob_trap") ||
-    al_equal(s, "rt_wasm_sync_memlim") ||
-    al_equal(s, "rt_wasm_host_return") ||
-    al_equal(s, "rt_wasm_reset_state") ||
-    al_equal(s, "rt_wasm_leaf_cold") ||
-    al_equal(s, "rt_wasm_msg_i64ovf") ||
-    al_equal(s, "rt_wasm_restore_state") ||
-    al_equal(s, "rt_wasm_image_end") ||
-    al_equal(s, "rt_wasm_mmap_base") ||
-    al_equal(s, "rt_wasm_mm_brk") ||
-    al_equal(s, "rt_wasm_mm_free") ||
-    al_equal(s, "rt_wasm_ffi_base") ||
-    al_equal(s, "rt_wasm_ffi_extent") ||
-    al_equal(s, "rt_wasm_ffi_free_head") ||
-    al_equal(s, "rt_wasm_ffi_limit") ||
-    al_equal(s, "rt_wasm_msg_oob") ||
-    al_equal(s, "rt_wasm_msg_stk") ||
-    al_equal(s, "rt_wasm_sp_nl") ||
-    al_equal(s, "rt_wasm_tail_argv") ||
-    al_equal(s, "rt_wasm_scratch_cells") ||
-    al_equal(s, "rt_wasm_static_str_t") ||
-    al_equal(s, "rt_wasm_static_sym_t") ||
-    al_equal(s, "rt_semi_size") ||
-    al_equal(s, "rt_hash_seed") ||
-    al_equal(s, "rt_val_empty_str") ||
-    al_equal(s, "rt_str_empty") ||
-    al_equal(s, "rt_val_t") ||
-    al_equal(s, "rt_main_stk_limit"));
+  return xa_set_has(
+    s,
+    " rt_wasm_memory_size rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+  );
 }
 
 /// True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
