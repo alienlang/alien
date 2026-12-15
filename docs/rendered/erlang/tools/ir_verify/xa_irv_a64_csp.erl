@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 177 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 179 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_a64_csp_noreturn_p/1, xav_a64_csp_pro_p/4, xav_a64_csp_pro_end/5, xav_a64_csp_frame/1, xav_a64_csp_prep/3, xav_a64_csp_prep_form/4, xav_a64_csp_strict_tbls/1, xav_a64_csp_raw_lmod/1, xav_a64_csp_legacy_tbls/1, xav_a64_csp_legacy_p/1, xav_a64_csp_air_fn/1, xav_a64_csp_live_across/4, xav_a64_csp_air_sp/2, xav_a64_csp_eligible_p/4, xav_a64_gc_rt_fix_ret_p/1, xav_a64_gc_mv_call_fix/4, xav_a64_sa_str_len_ld_p/9, xav_a64_gc_andbm_t7_mask/4, xav_a64_gc_orrm_kill/3, xav_a64_gc_om_inter/4, xav_a64_gc_om_call_keep/3, xav_a64_gc_cset_om/4, xav_a64_gc_refine_slot_pfix/2, xav_a64_gc_bcond_slot_pfix/3, xav_a64_gc_andbm_slot_om/6, xav_a64_gc_cmp_slot_om/4, xav_a64_sa_str_pay_ld_p/6, xav_a64_sa_bc_str_read_p/5, xav_a64_gc_bm0_fix_p/2, xav_a64_gc_fxv_addr_p/3, xav_a64_gc_fxv_flag_om/3, xav_a64_gc_fxv_bcond/3, xav_a64_nzcv_cc_eval/2]).
+-export([xav_a64_csp_noreturn_p/1, xav_a64_csp_pro_p/4, xav_a64_csp_pro_end/5, xav_a64_csp_frame/1, xav_a64_csp_prep/3, xav_a64_csp_prep_form/4, xav_a64_csp_strict_tbls/1, xav_a64_csp_raw_lmod/1, xav_a64_csp_legacy_tbls/1, xav_a64_csp_legacy_p/1, xav_a64_csp_air_fn/1, xav_a64_csp_live_across/4, xav_a64_csp_air_sp/2, xav_a64_csp_eligible_p/4, xav_a64_csp_ftok/1, xav_a64_gc_rt_fix_ret_p/1, xav_a64_gc_mv_call_fix/4, xav_a64_sa_str_len_ld_p/9, xav_a64_gc_andbm_t7_mask/4, xav_a64_gc_orrm_kill/3, xav_a64_gc_om_inter/4, xav_a64_gc_om_call_keep/3, xav_a64_gc_cset_om/4, xav_a64_gc_refine_slot_pfix/2, xav_a64_gc_bcond_slot_pfix/3, xav_a64_gc_andbm_slot_om/6, xav_a64_gc_cmp_slot_om/4, xav_a64_sa_str_pay_ld_p/6, xav_a64_sa_bc_str_read_p/5, xav_a64_gc_bm0_fix_p/2, xav_a64_gc_fxv_addr_p/3, xav_a64_gc_fxv_flag_om/3, xav_a64_gc_fxv_bcond/3, xav_a64_nzcv_cc_eval/2]).
 
 %% Symbol or string name of evidence head `x` ("" for anything else).
 % local
@@ -639,7 +639,7 @@ xav_a64_csp_fspan(Ins, Xb) ->
         end
     end.
 
-%% True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7.
+%% True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 % local
 % -spec xav_a64_csp_vnil_p(list(), integer(), integer(), any()) -> boolean().
 xav_a64_csp_vnil_p(V, P, J, R) ->
@@ -648,6 +648,7 @@ xav_a64_csp_vnil_p(V, P, J, R) ->
         false -> case (not ((xav_a64_fp_dest_mask(al_at(V, J)) band xav_a64_vbit(R)) =:= 0)) of
             true -> Ins = al_at(V, J),
             ((al_car(Ins) =:= 'v-dup-gpr') andalso
+                (xav_i1(Ins) =:= d2) andalso
                 (xav_a64_csp_const(V, al_wrap((P + 1)), J, xav_i3(Ins), -1) =:= 7));
             false -> xav_a64_csp_vnil_p(V, P, al_wrap((J - 1)), R)
         end
@@ -698,7 +699,7 @@ xav_a64_csp_pro_p(V, P, I, Xb) ->
         'add-i' -> (((xav_i1(Ins) =:= 16) orelse (xav_i1(Ins) =:= 17)) andalso (xav_i2(Ins) =:= 29));
         'sub-ext' -> ((xav_i1(Ins) =:= 31) andalso (xav_i2(Ins) =:= 31));
         AlCase_2 when AlCase_2 =:= movz; AlCase_2 =:= movk -> ((xav_i1(Ins) =:= 16) orelse (xav_i1(Ins) =:= 17));
-        'v-dup-gpr' -> ((xav_i3(Ins) =:= 16) orelse (xav_i3(Ins) =:= 17));
+        'v-dup-gpr' -> ((xav_i1(Ins) =:= d2) andalso ((xav_i3(Ins) =:= 16) orelse (xav_i3(Ins) =:= 17)));
         AlCase_3 when AlCase_3 =:= 'stur-x'; AlCase_3 =:= 'str-x' -> case (is_list(Fs) andalso Fs =/= []) of
             true ->
                 xav_a64_csp_pro_src_ok(V, P, I, xav_i1(Ins), W0);
@@ -2996,6 +2997,13 @@ xav_a64_csp_fm_del(M, K, Hi) ->
             )
     end.
 
+%% Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`.
+xav_a64_csp_ftok(X) ->
+    case ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= qk)) of
+        true -> al_cons(k, al_cdr(X));
+        false -> X
+    end.
+
 %% State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
 %% and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
 % local
@@ -3008,14 +3016,14 @@ xav_a64_csp_step_store(St, Ins, J, O, Cx) ->
     Fr = al_cons(i, al_wrap((al_wrap((J * 64)) + 62))),
     Ws = case Op of
         AlCase_1 when AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-x' -> [al_cons(Lo, xav_a64_csp_gtok(St, xav_i1(Ins), nil))];
-        AlCase_2 when AlCase_2 =:= 'stur-d'; AlCase_2 =:= 'str-d' -> [al_cons(Lo, al_at(St, al_wrap((32 + xav_i1(Ins)))))];
+        AlCase_2 when AlCase_2 =:= 'stur-d'; AlCase_2 =:= 'str-d' -> [al_cons(Lo, xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i1(Ins))))))];
         'stp-off' -> [
             al_cons(Lo, xav_a64_csp_gtok(St, xav_i1(Ins), nil)),
             al_cons(al_wrap((Lo + 8)), xav_a64_csp_gtok(St, xav_i2(Ins), nil))
         ];
         'stp-d-off' -> [
-            al_cons(Lo, al_at(St, al_wrap((32 + xav_i1(Ins))))),
-            al_cons(al_wrap((Lo + 8)), al_at(St, al_wrap((32 + xav_i2(Ins)))))
+            al_cons(Lo, xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i1(Ins)))))),
+            al_cons(al_wrap((Lo + 8)), xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i2(Ins))))))
         ];
         AlCase_3 when AlCase_3 =:= 'stur-q'; AlCase_3 =:= 'str-q' -> Q = xav_a64_csp_qtok(al_at(St, al_wrap((32 + xav_i1(Ins)))), Fr, al_at(Cx, 2), al_at(Cx, 6)),
         [al_cons(Lo, Q), al_cons(al_wrap((Lo + 8)), Q)];
@@ -3040,14 +3048,34 @@ xav_a64_csp_fresh_words(Lo, Hi, Fr) ->
         false -> nil
     end.
 
+%% Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
+% local
+% -spec xav_a64_csp_q_narrow(list(), integer(), integer()) -> list().
+xav_a64_csp_q_narrow(St, R, E) ->
+    case (R >= E) of
+        true -> St;
+        false ->
+            X = al_at(St, R),
+            Nx = xav_a64_csp_ftok(X),
+            xav_a64_csp_q_narrow(
+                case (Nx =:= X) of
+                    true -> St;
+                    false -> al_put(St, R, Nx)
+                end,
+                al_wrap((R + 1)),
+                E
+            )
+    end.
+
 %% State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
-%% register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
-%% root registers and the GC footprint (`nn` slots) turns stale.
+%% register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+%% at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
 % local
 % -spec xav_a64_csp_step_call(list(), integer(), integer(), integer(), boolean(), any(), integer(), map()) -> list().
 xav_a64_csp_step_call(St, J, G, F, SpP, Vt, Nn, Raw) ->
     S1 = xav_a64_csp_clob_range(St, 0, 19, G, J),
-    S2a = al_put(xav_a64_csp_clob_range(xav_a64_csp_clob_range(S1, 32, 40, al_wrap((32 + F)), J), 48, 64, 0, J), 30, clob),
+    S2c = xav_a64_csp_clob_range(xav_a64_csp_clob_range(S1, 32, 40, al_wrap((32 + F)), J), 48, 64, 0, J),
+    S2a = al_put(xav_a64_csp_q_narrow(S2c, 40, 48), 30, clob),
     Td = case (al_truthy(SpP) andalso is_map(Vt)) of
         true -> stale;
         false -> clob
@@ -3429,13 +3457,16 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             D,
             xav_a64_csp_movk_tok(xav_a64_csp_gtok(St, D, nil), xav_i2(Ins), xav_i3(Ins), Cx, Fr)
         );
-        AlCase_9 when AlCase_9 =:= 'fmov-dd'; AlCase_9 =:= 'v-mov' -> al_put(St, al_wrap((32 + D)), al_at(St, al_wrap((32 + xav_i2(Ins)))));
-        'fmov-xd' -> xav_a64_csp_gset(St, D, al_at(St, al_wrap((32 + xav_i2(Ins)))));
+        'v-mov' -> al_put(St, al_wrap((32 + D)), al_at(St, al_wrap((32 + xav_i2(Ins)))));
+        'fmov-dd' -> al_put(St, al_wrap((32 + D)), xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i2(Ins))))));
+        'fmov-xd' -> xav_a64_csp_gset(St, D, xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i2(Ins))))));
         'fmov-dx' -> al_put(St, al_wrap((32 + D)), xav_a64_csp_gtok(St, xav_i2(Ins), nil));
         'v-dup-gpr' -> al_put(St, al_wrap((32 + xav_i2(Ins))), begin
     C_3 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
-    case ((is_list(C_3) andalso C_3 =/= []) andalso (al_car(C_3) =:= k)) of
-        true -> C_3;
+    case ((is_list(C_3) andalso C_3 =/= []) andalso
+        (al_car(C_3) =:= k) andalso
+        ((xav_i1(Ins) =:= d2) orelse (al_cdr(C_3) =:= 0))) of
+        true -> al_cons(qk, al_cdr(C_3));
         false -> case al_truthy(xav_a64_csp_frame_tok_p(C_3)) of
             true -> fpu;
             false -> case al_truthy(xav_a64_csp_tc_tok_p(C_3)) of
@@ -3448,7 +3479,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
         end
     end
 end);
-        AlCase_10 when AlCase_10 =:= bl; AlCase_10 =:= blr -> Ci = al_map_get_or(al_at(Cx, 1), J, [8, 8, true]),
+        AlCase_9 when AlCase_9 =:= bl; AlCase_9 =:= blr -> Ci = al_map_get_or(al_at(Cx, 1), J, [8, 8, true]),
         S3 = xav_a64_csp_step_call(
             St,
             J,
@@ -3470,7 +3501,7 @@ end);
         end;
         'stp-pre' -> xav_a64_csp_step_stp_pre(St, Ins);
         'ldp-post' -> xav_a64_csp_step_ldp_post(St, Ins, J, Cx);
-        AlCase_11 when AlCase_11 =:= 'add-ext'; AlCase_11 =:= 'sub-ext' -> case (D =:= 31) of
+        AlCase_10 when AlCase_10 =:= 'add-ext'; AlCase_10 =:= 'sub-ext' -> case (D =:= 31) of
             true ->
                 al_put(St, 31, xav_a64_csp_tadd_r(
     xav_a64_csp_gtok(St, xav_i2(Ins), true),
@@ -3720,7 +3751,8 @@ xav_a64_csp_subst_tok(St, From, To) ->
 xav_a64_csp_copy_src(St, Ins, Sl) ->
     case al_car(Ins) of
         'mov-rr' -> xav_a64_csp_gtok(St, xav_i2(Ins), true);
-        AlCase_1 when AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'v-mov' -> al_at(St, al_wrap((32 + xav_i2(Ins))));
+        AlCase_1 when AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-dd' -> xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i2(Ins)))));
+        'v-mov' -> al_at(St, al_wrap((32 + xav_i2(Ins))));
         'fmov-dx' -> xav_a64_csp_gtok(St, xav_i2(Ins), nil);
         AlCase_2 when AlCase_2 =:= 'ldur-x'; AlCase_2 =:= 'ldr-x'; AlCase_2 =:= 'ldur-d'; AlCase_2 =:= 'ldr-d' -> B = xav_a64_csp_gtok(St, xav_i2(Ins), true),
         case ((is_list(B) andalso B =/= []) andalso

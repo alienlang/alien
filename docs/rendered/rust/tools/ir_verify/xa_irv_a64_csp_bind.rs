@@ -2530,12 +2530,12 @@ fn xav_a64_csp_fp_mask_ptr_p(st: Vec<Val>, m: i64, r: i64, vt: Val, gcs: HashMap
     }
 }
 
-/// Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-/// derived pointers `(dp . N)`, else fresh.
+/// Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+/// stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 // local
 fn xav_a64_csp_qtok(q: Val, fr: Val, vt: Val, gcs: HashMap<Val, Val>) -> Val {
-    if (pairp(q) && al_eq(head(q), sym("k"))) {
-        q
+    if (pairp(q) && al_eq(head(q), sym("qk"))) {
+        cons(sym("k"), tail(q))
     } else if al_eq(q, sym("stale")) {
         sym("stale")
     } else if al_truthy(&(xav_a64_csp_ptr_src_p(q, vt, gcs))) {
@@ -3355,7 +3355,7 @@ fn xav_a64_csp_step_tc_store(st: Vec<Val>, ins: Vec<Val>, lo: i64, hi: i64) -> V
     let fm = al_at(st, 64);
     let k = xav_a64_csp_tc_key(lo);
     let k2 = xav_a64_csp_tc_key(al_wrap((lo + 8)));
-    map_put(st, 64, (if (al_truthy(&(member(op, vec![sym("str-x"), sym("stur-x")]))) && (k >= 0)) { map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None)) } else { (if (al_truthy(&(member(op, vec![sym("str-d"), sym("stur-d")]))) && (k >= 0)) { map_put(fm, k, al_at(st, al_wrap((32 + xav_i1(ins))))) } else { (if (al_eq(op, sym("stp-off")) && (k >= 0)) { {
+    map_put(st, 64, (if (al_truthy(&(member(op, vec![sym("str-x"), sym("stur-x")]))) && (k >= 0)) { map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None)) } else { (if (al_truthy(&(member(op, vec![sym("str-d"), sym("stur-d")]))) && (k >= 0)) { map_put(fm, k, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins)))))) } else { (if (al_eq(op, sym("stp-off")) && (k >= 0)) { {
         let m1 = map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None));
         if (k2 >= 0) {
             map_put(m1, k2, xav_a64_csp_gtok(st, xav_i2(ins), None))
@@ -3363,9 +3363,9 @@ fn xav_a64_csp_step_tc_store(st: Vec<Val>, ins: Vec<Val>, lo: i64, hi: i64) -> V
             m1
         }
     } } else { (if (al_eq(op, sym("stp-d-off")) && (k >= 0)) { {
-        let m1 = map_put(fm, k, al_at(st, al_wrap((32 + xav_i1(ins)))));
+        let m1 = map_put(fm, k, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i1(ins))))));
         if (k2 >= 0) {
-            map_put(m1, k2, al_at(st, al_wrap((32 + xav_i2(ins)))))
+            map_put(m1, k2, xav_a64_csp_ftok(al_at(st, al_wrap((32 + xav_i2(ins))))))
         } else {
             m1
         }

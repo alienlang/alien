@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -768,6 +768,34 @@ func xavA64CspPosCases() []any {
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
 					[]any{alSym("ret")},
 				},
+			),
+		},
+		[]any{
+			"a64-csp-pos-vdup-d2-vmov-sturq-nil",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_p1",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("v-mov"), 1, 0},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+				},
+			),
+		},
+		[]any{
+			"a64-csp-pos-call-v8-qk-lo-nil",
+			nil,
+			xavA64CspNeonQ2Dump(
+				"xfn_vq_p2",
+				[]any{
+					[]any{alSym("stur-d"), 8, 29, -32},
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 8, 5},
+				},
+				[]any{[]any{alSym("fmov-xd"), 4, 8}},
+				[]any{[]any{alSym("ldur-d"), 8, 29, -32}},
 			),
 		},
 	}, xavA64PosR703Cases()))))
@@ -6809,6 +6837,434 @@ func xavA64NegWrapCases() []any {
 	}
 }
 
+// Build an AIR-bound `-v2` dump running `pre` before `bl rt_b_cons`, `mid` before storing `x4` into `[x29-24]`, and `post` before epilogue.
+// local
+func xavA64CspNeonQ2Dump(fname string, pre []any, mid []any, post []any) []any {
+	p := xavListLen(pre)
+	pro := []any{
+		[]any{alSym("lbl"), fname},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("sub-i"), 31, 31, 64},
+		[]any{alSym("movz"), 16, 2, 0},
+		[]any{alSym("stp-off"), 19, 16, 29, -2},
+		[]any{alSym("movz"), 16, 7, 0},
+		[]any{alSym("stur-x"), 16, 29, -24},
+	}
+	callSeq := []any{[]any{alSym("mov-rr"), 1, 0}, []any{alSym("bl"), "rt_b_cons"}}
+	ep := []any{
+		[]any{alSym("ldur-x"), 19, 29, -16},
+		[]any{alSym("mov-rr"), 31, 29},
+		[]any{alSym("ldp-post"), 29, 30, 31, 2},
+		[]any{alSym("ret")},
+	}
+	insts := append(
+		pro,
+		append(
+			pre,
+			append(callSeq, append(mid, alCons([]any{alSym("stur-x"), 4, 29, -24}, append(post, ep)))),
+		),
+	)
+	n := xavListLen(insts)
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-neon-q",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("a"), alSym("val")}},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("a"), alSym("a")},
+					},
+					[]any{alSym("ret"), alSym("r")},
+				},
+			},
+		},
+		[]any{
+			[]any{
+				fname,
+				2,
+				64,
+				true,
+				insts,
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						2,
+						7,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), fname},
+							[]any{0, 0, alSym("main"), 8, alWrap((10 + p))},
+							[]any{0, 1, alSym("main"), alWrap((10 + p)), n},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"a", []any{[]any{alSym("main"), -2, 0}}, "x0"},
+							[]any{"r", []any{[]any{alSym("main"), alWrap((9 + p)), 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{alWrap((9 + p)), []any{alSym("air"), 0, 0, alSym("main")}, 1}},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{alSym("layout"), []any{0, alSym("val"), alSym("gpr"), 0}},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Build an AIR-bound `-v2` dump executing `mid` after `bl rt_b_cons` and storing `x4` into GC slot `[x29-24]`.
+// local
+func xavA64CspNeonQDump(fname string, mid []any) []any {
+	return xavA64CspNeonQ2Dump(fname, nil, mid, nil)
+}
+
+// Negative A-CSP fixtures: sub-64-bit `v-dup-gpr` forgery, scalar FP to 128-bit `stur-q` forgery, and `v8..v15` call-clobber.
+// local
+func xavA64CspNegVdupQCases() []any {
+	return []any{
+		[]any{
+			"a64-csp-neg-vdup-b16-nil-fmovxd",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n1",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("b16"), 0, 5},
+					[]any{alSym("fmov-xd"), 4, 0},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-b8-nil-fmovxd",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n2",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("b8"), 0, 5},
+					[]any{alSym("fmov-xd"), 4, 0},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-h8-nil-fmovxd",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n3",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("h8"), 0, 5},
+					[]any{alSym("fmov-xd"), 4, 0},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-s4-nil-fmovxd",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n4",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("s4"), 0, 5},
+					[]any{alSym("fmov-xd"), 4, 0},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-fmovdx-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n5",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("fmov-dx"), 0, 5},
+					[]any{alSym("stur-q"), 0, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-fmovdd-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n6",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("fmov-dd"), 1, 0},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-ldurd-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n7",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("stur-x"), 5, 29, -48},
+					[]any{alSym("ldur-d"), 0, 29, -48},
+					[]any{alSym("stur-q"), 0, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-pro-vdup-b16-nil",
+			true,
+			xavA64CspV2(
+				"xfn_vq_n8",
+				5,
+				[]any{
+					[]any{alSym("lbl"), "xfn_vq_n8"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 64},
+					[]any{alSym("movz"), 16, 5, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("b16"), 31, 16},
+					[]any{alSym("stp-q-off"), 31, 31, 29, -3},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						5,
+						8,
+						[]any{alSym("imap")},
+						[]any{alSym("def")},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{9, []any{alSym("call"), "rt_b_cons"}, 1}},
+					},
+				},
+			),
+			"differs from the prologue",
+		},
+		[]any{
+			"a64-csp-neg-vdup-s4-256-fmovxd",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n9",
+				[]any{
+					[]any{alSym("movz"), 5, 256, 0},
+					[]any{alSym("v-dup-gpr"), alSym("s4"), 0, 5},
+					[]any{alSym("fmov-xd"), 4, 0},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-call-v8-qk-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQ2Dump(
+				"xfn_vq_nc8",
+				[]any{
+					[]any{alSym("stur-d"), 8, 29, -32},
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 8, 5},
+				},
+				[]any{
+					[]any{alSym("stur-q"), 8, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+				[]any{[]any{alSym("ldur-d"), 8, 29, -32}},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-call-v15-qk-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQ2Dump(
+				"xfn_vq_nc15",
+				[]any{
+					[]any{alSym("stur-d"), 15, 29, -32},
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 15, 5},
+				},
+				[]any{
+					[]any{alSym("stur-q"), 15, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+				[]any{[]any{alSym("ldur-d"), 15, 29, -32}},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-fmovxd-fmovdx-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n10",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("fmov-xd"), 6, 0},
+					[]any{alSym("fmov-dx"), 1, 6},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-sturd-ldurd-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n11",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("stur-d"), 0, 29, -40},
+					[]any{alSym("ldur-d"), 1, 29, -40},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-stpd-lane2-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n12",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("stp-d-off"), 0, 0, 29, -6},
+					[]any{alSym("ldp-d-off"), 1, 2, 29, -6},
+					[]any{alSym("stur-q"), 2, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-stpd-lane1-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n13",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("stp-d-off"), 0, 0, 29, -6},
+					[]any{alSym("ldp-d-off"), 1, 2, 29, -6},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-tc-strd-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n14",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("str-d"), 0, 28, 520},
+					[]any{alSym("ldr-d"), 1, 28, 520},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-tc-stpd-lane1-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n15",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("add-i"), 9, 28, 512},
+					[]any{alSym("stp-d-off"), 0, 0, 9, 1},
+					[]any{alSym("ldp-d-off"), 1, 2, 9, 1},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+		[]any{
+			"a64-csp-neg-vdup-d2-tc-stpd-lane2-sturq-hi64-tag1",
+			nil,
+			xavA64CspNeonQDump(
+				"xfn_vq_n16",
+				[]any{
+					[]any{alSym("movz"), 5, 7, 0},
+					[]any{alSym("v-dup-gpr"), alSym("d2"), 0, 5},
+					[]any{alSym("add-i"), 9, 28, 512},
+					[]any{alSym("stp-d-off"), 0, 0, 9, 1},
+					[]any{alSym("ldp-d-off"), 2, 1, 9, 1},
+					[]any{alSym("stur-q"), 1, 29, -64},
+					[]any{alSym("ldur-x"), 4, 29, -56},
+					[]any{alSym("add-i"), 4, 4, 1},
+				},
+			),
+			"stores a word of unproven type",
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -6838,7 +7294,10 @@ func xavA64NegCspCases() []any {
 													xavA64CspNegTag0Cases(),
 													append(
 														xavA64CspNegMovwCases(),
-														append(xavA64CspNegStrEqCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+														append(
+															xavA64CspNegStrEqCases(),
+															append(xavA64CspNegVdupQCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+														),
 													),
 												),
 											),

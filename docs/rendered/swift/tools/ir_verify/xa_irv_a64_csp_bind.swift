@@ -2357,11 +2357,11 @@ private func xavA64CspFpMaskPtrP(_ st: [Any], _ m: Int64, _ r: Int64, _ vt: Any?
     }
 }
 
-/// Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-/// derived pointers `(dp . N)`, else fresh.
+/// Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+/// stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 private func xavA64CspQtok(_ q: Any?, _ fr: Any?, _ vt: Any?, _ gcs: [AnyHashable: Any]) -> Any {
-    if (pairp(q) && q.0 == "k") {
-        return q
+    if (pairp(q) && q.0 == "qk") {
+        return ("k", q.1)
     } else if q == "stale" {
         return "stale"
     } else if xavA64CspPtrSrcP(q, vt, gcs) {
@@ -3023,7 +3023,7 @@ private func xavA64CspStepTcStore(_ st: [Any], _ ins: [Any], _ lo: Int64, _ hi: 
         if ((member(op, ["str-x", "stur-x"])) != nil && k >= 0) {
             return fm.merging([k: xavA64CspGtok(st, xavI1(ins), nil)]) { _, new in new }
         } else if ((member(op, ["str-d", "stur-d"])) != nil && k >= 0) {
-            return fm.merging([k: st[Int(32 + xavI1(ins))]]) { _, new in new }
+            return fm.merging([k: xavA64CspFtok(st[Int(32 + xavI1(ins))])]) { _, new in new }
         } else if (op == "stp-off" && k >= 0) {
             let m1 = fm.merging([k: xavA64CspGtok(st, xavI1(ins), nil)]) { _, new in new }
             if k2 >= 0 {
@@ -3032,9 +3032,9 @@ private func xavA64CspStepTcStore(_ st: [Any], _ ins: [Any], _ lo: Int64, _ hi: 
                 return m1
             }
         } else if (op == "stp-d-off" && k >= 0) {
-            let m1 = fm.merging([k: st[Int(32 + xavI1(ins))]]) { _, new in new }
+            let m1 = fm.merging([k: xavA64CspFtok(st[Int(32 + xavI1(ins))])]) { _, new in new }
             if k2 >= 0 {
-                return m1.merging([k2: st[Int(32 + xavI2(ins))]]) { _, new in new }
+                return m1.merging([k2: xavA64CspFtok(st[Int(32 + xavI2(ins))])]) { _, new in new }
             } else {
                 return m1
             }

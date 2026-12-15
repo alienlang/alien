@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -527,6 +527,26 @@ fn xav_a64_csp_pos_cases() -> Vec<Val> {
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
             ])
+        ],
+        vec![
+            "a64-csp-pos-vdup-d2-vmov-sturq-nil",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_p1", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("v-mov"), 1, 0],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56]
+            ])
+        ],
+        vec![
+            "a64-csp-pos-call-v8-qk-lo-nil",
+            None,
+            xav_a64_csp_neon_q2_dump("xfn_vq_p2", vec![
+                vec![sym("stur-d"), 8, 29, -32],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 8, 5]
+            ], vec![vec![sym("fmov-xd"), 4, 8]], vec![vec![sym("ldur-d"), 8, 29, -32]])
         ]
     ], xav_a64_pos_r703_cases()))))
 }
@@ -5725,6 +5745,358 @@ fn xav_a64_neg_wrap_cases() -> Vec<Val> {
     ]
 }
 
+/// Build an AIR-bound `-v2` dump running `pre` before `bl rt_b_cons`, `mid` before storing `x4` into `[x29-24]`, and `post` before epilogue.
+// local
+fn xav_a64_csp_neon_q2_dump(fname: String, pre: Vec<Val>, mid: Vec<Val>, post: Vec<Val>) -> Vec<Val> {
+    let p = xav_list_len(pre);
+    let pro = vec![
+        vec![sym("lbl"), fname],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 64],
+        vec![sym("movz"), 16, 2, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("movz"), 16, 7, 0],
+        vec![sym("stur-x"), 16, 29, -24]
+    ];
+    let call_seq = vec![vec![sym("mov-rr"), 1, 0], vec![sym("bl"), "rt_b_cons"]];
+    let ep = vec![
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let insts = append(
+        pro,
+        append(pre, append(call_seq, append(mid, cons(vec![sym("stur-x"), 4, 29, -24], append(post, ep)))))
+    );
+    let n = xav_list_len(insts);
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-neon-q",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("a"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ]
+        ],
+        vec![
+            vec![
+                fname,
+                2,
+                64,
+                true,
+                insts,
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), fname],
+                            vec![0, 0, sym("main"), 8, al_wrap((10 + p))],
+                            vec![0, 1, sym("main"), al_wrap((10 + p)), n]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["a", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["r", vec![vec![sym("main"), al_wrap((9 + p)), 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![al_wrap((9 + p)), vec![sym("air"), 0, 0, sym("main")], 1]]
+                    ],
+                    vec![sym("air-fn"), fname],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Build an AIR-bound `-v2` dump executing `mid` after `bl rt_b_cons` and storing `x4` into GC slot `[x29-24]`.
+// local
+fn xav_a64_csp_neon_q_dump(fname: String, mid: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_neon_q2_dump(fname, None, mid, None)
+}
+
+/// Negative A-CSP fixtures: sub-64-bit `v-dup-gpr` forgery, scalar FP to 128-bit `stur-q` forgery, and `v8..v15` call-clobber.
+// local
+fn xav_a64_csp_neg_vdup_q_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-csp-neg-vdup-b16-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n1", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("b16"), 0, 5],
+                vec![sym("fmov-xd"), 4, 0]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-b8-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n2", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("b8"), 0, 5],
+                vec![sym("fmov-xd"), 4, 0]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-h8-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n3", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("h8"), 0, 5],
+                vec![sym("fmov-xd"), 4, 0]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-s4-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n4", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("s4"), 0, 5],
+                vec![sym("fmov-xd"), 4, 0]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-fmovdx-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n5", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("fmov-dx"), 0, 5],
+                vec![sym("stur-q"), 0, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-fmovdd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n6", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("fmov-dd"), 1, 0],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-ldurd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n7", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("stur-x"), 5, 29, -48],
+                vec![sym("ldur-d"), 0, 29, -48],
+                vec![sym("stur-q"), 0, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-pro-vdup-b16-nil",
+            true,
+            xav_a64_csp_v2("xfn_vq_n8", 5, vec![
+                vec![sym("lbl"), "xfn_vq_n8"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 64],
+                vec![sym("movz"), 16, 5, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("v-dup-gpr"), sym("b16"), 31, 16],
+                vec![sym("stp-q-off"), 31, 31, 29, -3],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![
+                sym("ev"),
+                1,
+                vec![
+                    sym("csp-v1"),
+                    5,
+                    8,
+                    vec![sym("imap")],
+                    vec![sym("def")],
+                    vec![sym("use")],
+                    vec![sym("calls"), vec![9, vec![sym("call"), "rt_b_cons"], 1]]
+                ]
+            ]),
+            "differs from the prologue"
+        ],
+        vec![
+            "a64-csp-neg-vdup-s4-256-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n9", vec![
+                vec![sym("movz"), 5, 256, 0],
+                vec![sym("v-dup-gpr"), sym("s4"), 0, 5],
+                vec![sym("fmov-xd"), 4, 0]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-call-v8-qk-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q2_dump("xfn_vq_nc8", vec![
+                vec![sym("stur-d"), 8, 29, -32],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 8, 5]
+            ], vec![vec![sym("stur-q"), 8, 29, -64], vec![sym("ldur-x"), 4, 29, -56], vec![sym("add-i"), 4, 4, 1]], vec![vec![sym("ldur-d"), 8, 29, -32]]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-call-v15-qk-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q2_dump("xfn_vq_nc15", vec![
+                vec![sym("stur-d"), 15, 29, -32],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 15, 5]
+            ], vec![vec![sym("stur-q"), 15, 29, -64], vec![sym("ldur-x"), 4, 29, -56], vec![sym("add-i"), 4, 4, 1]], vec![vec![sym("ldur-d"), 15, 29, -32]]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-fmovxd-fmovdx-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n10", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("fmov-xd"), 6, 0],
+                vec![sym("fmov-dx"), 1, 6],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-sturd-ldurd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n11", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("stur-d"), 0, 29, -40],
+                vec![sym("ldur-d"), 1, 29, -40],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-stpd-lane2-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n12", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("stp-d-off"), 0, 0, 29, -6],
+                vec![sym("ldp-d-off"), 1, 2, 29, -6],
+                vec![sym("stur-q"), 2, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-stpd-lane1-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n13", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("stp-d-off"), 0, 0, 29, -6],
+                vec![sym("ldp-d-off"), 1, 2, 29, -6],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-tc-strd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n14", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("str-d"), 0, 28, 520],
+                vec![sym("ldr-d"), 1, 28, 520],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-tc-stpd-lane1-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n15", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("add-i"), 9, 28, 512],
+                vec![sym("stp-d-off"), 0, 0, 9, 1],
+                vec![sym("ldp-d-off"), 1, 2, 9, 1],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        vec![
+            "a64-csp-neg-vdup-d2-tc-stpd-lane2-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n16", vec![
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 5],
+                vec![sym("add-i"), 9, 28, 512],
+                vec![sym("stp-d-off"), 0, 0, 9, 1],
+                vec![sym("ldp-d-off"), 2, 1, 9, 1],
+                vec![sym("stur-q"), 1, 29, -64],
+                vec![sym("ldur-x"), 4, 29, -56],
+                vec![sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ]
+    ]
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
@@ -5756,7 +6128,10 @@ fn xav_a64_neg_csp_cases() -> Vec<Val> {
                                                         xav_a64_csp_neg_movw_cases(),
                                                         append(
                                                             xav_a64_csp_neg_str_eq_cases(),
-                                                            append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                            append(
+                                                                xav_a64_csp_neg_vdup_q_cases(),
+                                                                append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                            )
                                                         )
                                                     )
                                                 )
