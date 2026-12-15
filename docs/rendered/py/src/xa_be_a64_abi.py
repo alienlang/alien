@@ -494,6 +494,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_fx_sub") or
                 al_equal(rt_name, "rt_b_member") or
                 al_equal(rt_name, "rt_b_num_eq") or
+                al_equal(rt_name, "rt_b_str_eq") or
                 al_equal(rt_name, "rt_rem_slot")):
                 return 2
             elif al_equal(rt_name, "rt_call_clo"):

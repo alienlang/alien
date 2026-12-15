@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 240 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 242 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,13 +187,6 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (requires { x.has_value(); }) return !x.has_value();
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
-}
-template <typename T> inline bool al_list_empty(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
-  else if constexpr (!std::is_same_v<D, std::string> &&
-                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
-  else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename R, typename T> inline R al_narrow(T&& x) {
@@ -3811,7 +3804,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_x64_ra_remat_once(auto air_fn, auto fast_ra_p, auto check_p, auto target, auto nogc_fns, auto ipra_m) {
   const auto mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns), air_fn, ipra_m);
   const auto ra0 = al_if(al_truthy(fast_ra_p), [&]() { return xa_air_ra_allocate_fast_opts(al_nth(int64_t{0}, mir0), target, check_p); }, [&]() { return xa_air_ra_allocate_opts(al_nth(int64_t{0}, mir0), target, check_p); });
-  const auto fn1 = al_if(al_truthy(fast_ra_p), [&]() { return nullptr; }, [&]() { return xa_air_ra_remat_fn(air_fn, al_nth(int64_t{0}, mir0), ra0, target); });
+  const auto fn1a = al_if(al_truthy(fast_ra_p), [&]() { return nullptr; }, [&]() { return xa_air_ra_remat_fn(air_fn, al_nth(int64_t{0}, mir0), ra0, target); });
+  const auto fn1 = al_if(al_is_null(fn1a), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_fn(fn1a); });
   if (al_is_null(fn1)) {
     return al_list(air_fn, mir0, ra0);
   } else {
@@ -3867,8 +3861,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 /// unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 [[nodiscard]] AlVal xa_be_x64_ra_remat_core(auto air_fn00, auto fast_ra_p, auto check_p, auto target, auto nogc_fns, auto ipra_m, auto fn_lbl_map) {
-  const auto air_fn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(air_fn00));
-  const auto air_fn = al_if(al_truthy(fast_ra_p), [&]() { return air_fn0; }, [&]() { return xa_air_ra_remat_presplit(air_fn0, target); });
+  const auto air_fn0a = xa_air_l_r1w_fn(air_fn00);
+  const auto air_fn0 = xa_be_x64_vsib_fold_fn(air_fn0a);
+  const auto air_fn1 = al_if(al_truthy(fast_ra_p), [&]() { return air_fn0; }, [&]() { return xa_air_ra_remat_presplit(air_fn0, target); });
+  const auto air_fn = al_if(al_eq(air_fn1, air_fn0a), [&]() { return air_fn1; }, [&]() { return xa_air_l_r1w_fn(air_fn1); });
   const auto r0 = xa_be_x64_ra_remat_once(air_fn, fast_ra_p, check_p, target, nogc_fns, ipra_m);
   return xa_be_x64_r1w_post_ra_fix(
     al_nth(int64_t{0}, r0),
@@ -6919,6 +6915,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Fail-closed deadness wrapper for `elim-sext32`: never prove a register dead when `ctx` is `'nodead`.
+// local
+[[nodiscard]] bool xa_be_x64_pp_es32_dead_p(int64_t d, auto xs, auto lt_m, auto no_mv_ret_p, auto ctx) {
+  return ((!(al_eq(ctx, al_sym("nodead")))) &&
+    al_truthy(xa_be_x64_pp_sld_dead_p(d, xs, lt_m, no_mv_ret_p, ctx)));
+}
+
 /// Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`.
 // local
 [[nodiscard]] AlVal xa_be_x64_pp_es32_rw(auto xs, bool ft, int64_t s32, auto in_m, bool has_ind, auto lt_m, auto no_mv_ret_p, auto ctx, bool chg, auto acc) {
@@ -6980,7 +6983,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         (!(d == int64_t{5})) &&
         al_is_pair(r1) &&
         (!(al_is_null(xa_be_x64_pp_es32_fold_cmp(d, s, al_head(r1))))) &&
-        al_truthy(xa_be_x64_pp_sld_dead_p(d, al_tail(r1), lt_m, no_mv_ret_p, ctx))) {
+        xa_be_x64_pp_es32_dead_p(d, al_tail(r1), lt_m, no_mv_ret_p, ctx)) {
         return xa_be_x64_pp_es32_rw(
           al_tail(r1),
           true,
@@ -6995,7 +6998,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
       } else if ((!(d == int64_t{4})) &&
         (!(d == int64_t{5})) &&
-        al_truthy(xa_be_x64_pp_sld_dead_p(d, r1, lt_m, no_mv_ret_p, ctx))) {
+        xa_be_x64_pp_es32_dead_p(d, r1, lt_m, no_mv_ret_p, ctx)) {
         return xa_be_x64_pp_es32_rw(
           r1,
           true,
@@ -7026,7 +7029,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
       (!(al_nth(int64_t{1}, ins) == int64_t{5})) &&
       ((al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, ins)) ||
-        al_truthy(xa_be_x64_pp_sld_dead_p(al_nth(int64_t{1}, ins), r1, lt_m, no_mv_ret_p, ctx)))) {
+        xa_be_x64_pp_es32_dead_p(al_nth(int64_t{1}, ins), r1, lt_m, no_mv_ret_p, ctx))) {
       return xa_be_x64_pp_es32_rw(
         r1,
         ft,
@@ -7075,8 +7078,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`.
 // local
-[[nodiscard]] bool xa_be_x64_pp_has_60_or_lcall_p(std::vector<AlVal> xs) {
-  if (al_list_empty(xs)) {
+[[nodiscard]] bool xa_be_x64_pp_has_60_or_lcall_p(auto xs) {
+  if (al_is_null(xs)) {
     return false;
   } else if ((al_head(al_head(xs)) == int64_t{60}) ||
     ((al_head(al_head(xs)) == int64_t{9}) &&
@@ -7087,8 +7090,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-[[nodiscard]] bool xa_be_x64_pp_has_ind_or_60_p(std::vector<AlVal> xs) {
+/// Return true if `xs` has an indirect label reference, indirect jump (`op 60`), or direct local-label call (`op 9`).
+[[nodiscard]] bool xa_be_x64_pp_has_ind_or_60_p(auto xs) {
   return (al_truthy(xa_be_x64_pp_has_indirect_lbl_p(xs)) || xa_be_x64_pp_has_60_or_lcall_p(xs));
+}
+
+/// Return true if `xs` calls a local label directly (`op 9`) or via `op 59` while any local label's address is taken.
+[[nodiscard]] bool xa_be_x64_pp_local_ctl_p(auto xs, bool c59, bool la) {
+  if (c59 && la) {
+    return true;
+  } else if (al_is_null(xs)) {
+    return false;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((op == int64_t{9}) && al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, ins)))) {
+      return true;
+    } else if (op == int64_t{59}) {
+      return xa_be_x64_pp_local_ctl_p(al_tail(xs), true, la);
+    } else if ((op == int64_t{47}) ||
+      (((op == int64_t{15}) || (op == int64_t{16}) || (op == int64_t{180})) &&
+        al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{2}, ins)))) ||
+      ((op == int64_t{17}) && al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, ins))))) {
+      return xa_be_x64_pp_local_ctl_p(al_tail(xs), c59, true);
+    } else {
+      return xa_be_x64_pp_local_ctl_p(al_tail(xs), c59, la);
+    }
+  }
 }
 
 /// Public entry for R26-1: returns `(cons new-ir lv-ctx)`.
@@ -7098,10 +7126,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_cons(ir, lv_ctx);
   } else {
     const auto has_145 = (k == int64_t{2});
-    const auto has_ind = (al_truthy(has_145) ? xa_be_x64_pp_has_ind_or_60_p(al_narrow<std::vector<AlVal>>(ir)) : true);
+    const auto lctl = xa_be_x64_pp_local_ctl_p(ir, false, false);
+    const auto has_ind = al_or(
+      lctl,
+      [&]() -> AlVal {
+        return (al_truthy(has_145) ? xa_be_x64_pp_has_ind_or_60_p(ir) : true);
+      }
+    );
     const auto in_m = al_if(al_truthy(has_ind), [&]() { return AlMap{}; }, [&]() { return xa_be_x64_pp_es32_solve(ir, AlMap{}, int64_t{8}); });
     const auto lt_m = xa_be_x64_pp_dm120_lbl_map(ir, AlMap{});
-    const auto ctx = al_if(al_truthy(has_145), [&]() { return xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx); }, [&]() { return lv_ctx; });
+    const auto ctx = [&]() -> AlVal {
+      if (al_truthy(lctl)) {
+        return al_sym("nodead");
+      } else if (al_truthy(has_145)) {
+        return xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx);
+      } else {
+        return lv_ctx;
+      }
+    }();
     const auto rw = xa_be_x64_pp_es32_rw(
       ir,
       true,
@@ -7114,7 +7156,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       false,
       nullptr
     );
-    return al_cons(al_if(al_is_null(rw), [&]() { return ir; }, [&]() { return rw; }), ctx);
+    return al_cons(al_if(al_is_null(rw), [&]() { return ir; }, [&]() { return rw; }), al_if(al_truthy(lctl), [&]() { return lv_ctx; }, [&]() { return ctx; }));
   }
 }
 

@@ -6056,6 +6056,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       )
     ),
+    al_list(
+      "avx2-pos-i32-sub-shift-blend-273-276",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_p2",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_p2"),
+          sexp(int64_t{113}, int64_t{8}, int64_t{8}, int64_t{8}),
+          sexp(int64_t{113}, int64_t{12}, int64_t{12}, int64_t{12}),
+          sexp(int64_t{273}, int64_t{15}, int64_t{8}, int64_t{12}),
+          sexp(int64_t{274}, int64_t{15}, int64_t{15}, int64_t{7}),
+          sexp(int64_t{275}, int64_t{0}, int64_t{15}, int64_t{5}),
+          sexp(int64_t{276}, int64_t{15}, int64_t{0}, int64_t{12}, int64_t{170}),
+          sexp(int64_t{105}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
   };
 }
 
@@ -7459,6 +7479,81 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       "xfn_avxc_n5@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    al_list(
+      "avx2-neg-vpsubd-badreg",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n6",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n6"),
+          sexp(int64_t{273}, int64_t{16}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n6@1: invalid VEX yyy operand in op 273"
+    ),
+    al_list(
+      "avx2-neg-vpsrld-imm256",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n7",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n7"),
+          sexp(int64_t{274}, int64_t{0}, int64_t{1}, int64_t{256}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n7@1: invalid SSE/SSSE3 xxi imm8 operand in op 274"
+    ),
+    al_list(
+      "avx2-neg-vpslld-imm256",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n8",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n8"),
+          sexp(int64_t{275}, int64_t{0}, int64_t{1}, int64_t{256}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n8@1: invalid SSE/SSSE3 xxi imm8 operand in op 275"
+    ),
+    al_list(
+      "avx2-neg-vpblendd-imm256",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n9",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n9"),
+          sexp(int64_t{276}, int64_t{0}, int64_t{1}, int64_t{2}, int64_t{256}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n9@1: invalid vpblendd operand in op 276"
+    ),
+    al_list(
+      "avx2-neg-vpblendd-arity4",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n10",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n10"),
+          sexp(int64_t{276}, int64_t{0}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
     ),
   };
 }

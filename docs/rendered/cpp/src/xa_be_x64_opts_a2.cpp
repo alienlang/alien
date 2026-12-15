@@ -3754,6 +3754,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{7}:
         case int64_t{8}:
+        case int64_t{9}:
         case int64_t{17}:
         case int64_t{47}:
         {
@@ -5337,7 +5338,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto ins = al_head(xs);
     const auto op = al_head(ins);
-    if ((op == int64_t{9}) ||
+    if (((op == int64_t{9}) && (!(al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, ins)))))) ||
       (op == int64_t{21}) ||
       (op == int64_t{10}) ||
       (op == int64_t{11}) ||

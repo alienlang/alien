@@ -5043,7 +5043,8 @@ private fun xaBeX64OvfDeadP(r: Any?, xs: Any?, ltM: Any?, callArityM: Any?, retM
                         }
                     }
                 } else {
-                    return (xaBeX64LvCallUseMask(nth(1L, ins), callArityM) and rb) == 0L
+                    return (!((xaBeX64PeepLocalLblP(nth(1L, ins))) != null) &&
+                        (xaBeX64LvCallUseMask(nth(1L, ins), callArityM) and rb) == 0L)
                 }
             }
             ((op == 7L || op == 8L) && ltM.containsKey(nth(1L, ins))) -> {
@@ -5222,7 +5223,19 @@ fun xaBeX64OvfUndo(ir: Any?, callArityM: Any?, mvRetP: Any?): Any? {
         !(xaBeX64OvfHasJoP(ir) != null)) {
         return ir
     } else {
-        val rm = if (mvRetP != null || xaBeX64OvfHasMvP(ir) != null) 61759L else 61497L
+        val rm = run {
+            when {
+                (xaBeX64LvHasLcallP(ir, null, null)) != null -> {
+                    131071L
+                }
+                (mvRetP != null || xaBeX64OvfHasMvP(ir) != null) -> {
+                    61759L
+                }
+                else -> {
+                    61497L
+                }
+            }
+        }
         return xaBeX64OvfWalk(
             ir,
             xaBeX64PpLblTails(ir, emptyMap()),

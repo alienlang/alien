@@ -894,6 +894,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_fx_sub") ||
             al_equal(rt_name, "rt_b_member") ||
             al_equal(rt_name, "rt_b_num_eq") ||
+            al_equal(rt_name, "rt_b_str_eq") ||
             al_equal(rt_name, "rt_rem_slot")) {
             return int64_t{2};
           } else if (al_equal(rt_name, "rt_call_clo")) {

@@ -4793,7 +4793,7 @@ function xaAirOptLhLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, allo
   }
 }
 
-/** Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil. */
+/** Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil. */
 // local
 function xaAirOptLvBcKey(ins) {
   const as = xaAirInstArgs(ins);
@@ -4802,7 +4802,7 @@ function xaAirOptLvBcKey(ins) {
     pairp(nth(1n, as)) &&
     al_eq(head(nth(1n, as)), sym("imm-i")) &&
     pairp(xaAirInstDsts(ins)))) {
-    return al_str(nth(1n, as));
+    return al_str(as);
   } else {
     return null;
   }
@@ -4838,7 +4838,10 @@ function xaAirOptLvBcPick(ks, cnt, fst, cap, allP, hlist, sub, bm) {
     const k = head(ks);
     const ins = (fst.get(k) ?? null);
     const nm = nth(0n, head(xaAirInstDsts(ins)));
-    if (((!sub.has(k)) && (al_truthy(allP) || ((cnt.get(k) ?? null) >= 2n) || al_equal(k, "(imm-i 0)")))) {
+    if (((!sub.has(k)) &&
+      (al_truthy(allP) ||
+        ((cnt.get(k) ?? null) >= 2n) ||
+        al_equal(nth(1n, xaAirInstArgs(ins)), [sym("imm-i"), 0n])))) {
       return xaAirOptLvBcPick(tail(ks), cnt, fst, al_wrap((cap - 1n)), allP, cons(ins, hlist), mapPut(sub, k, [sym("var"), nm]), mapPut(bm, ("bc:" + nm), true));
     } else {
       return xaAirOptLvBcPick(tail(ks), cnt, fst, cap, allP, hlist, sub, bm);

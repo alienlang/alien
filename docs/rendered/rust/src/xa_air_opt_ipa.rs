@@ -3971,9 +3971,16 @@ fn xa_be_x64_ovf_slot_safe_p(op: Val, ins: Val) -> Val {
         (op == 262) ||
         (op == 264) ||
         (op == 265) ||
-        ((op >= 268) && (op <= 270))) {
+        ((op >= 268) && (op <= 270)) ||
+        ((op >= 273) && (op <= 276))) {
         true
-    } else if ((op == 79) || (op == 81) || (op == 92) || (op == 95) || (op == 97) || (op == 114)) {
+    } else if ((op == 79) ||
+        (op == 81) ||
+        (op == 92) ||
+        (op == 95) ||
+        (op == 97) ||
+        (op == 114) ||
+        (op == 259)) {
         (!(nth(2, ins) == 5))
     } else if ((op == 57) ||
         (op == 58) ||
@@ -4164,7 +4171,8 @@ fn xa_be_x64_tc_ovf_bad_rbp_op_p(op: Val, ins: Val) -> Val {
         (op == 262) ||
         (op == 264) ||
         (op == 265) ||
-        ((op >= 268) && (op <= 270))) { true } else { (if ((op == 18) ||
+        ((op >= 268) && (op <= 270)) ||
+        ((op >= 273) && (op <= 276))) { true } else { (if ((op == 18) ||
         (op == 19) ||
         (op == 57) ||
         (op == 58) ||
@@ -4192,7 +4200,8 @@ fn xa_be_x64_tc_ovf_bad_rbp_op_p(op: Val, ins: Val) -> Val {
         (op == 92) ||
         (op == 95) ||
         (op == 97) ||
-        (op == 114)) { (!(nth(2, ins) == 5)) } else { (if ((op == 29) || (op == 30) || (op == 69) || (op == 78) || (op == 139) || (op == 189)) { ((!(nth(1, ins) == 5)) && (!(nth(2, ins) == 5))) } else { None }) }) }) }) }) }) }) }) })))))
+        (op == 114) ||
+        (op == 259)) { (!(nth(2, ins) == 5)) } else { (if ((op == 29) || (op == 30) || (op == 69) || (op == 78) || (op == 139) || (op == 189)) { ((!(nth(1, ins) == 5)) && (!(nth(2, ins) == 5))) } else { None }) }) }) }) }) }) }) }) })))))
 }
 
 /// Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok).

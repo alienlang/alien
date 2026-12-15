@@ -381,6 +381,17 @@ private fun xaireCallRtNumStr(rname: String, vals: XaaeAnyList, st: XaaeState): 
                     )
                 )
             }
+            "rt_b_str_eq" -> {
+                xaireReqArity(
+                    2L,
+                    "rt_b_str_eq",
+                    vals,
+                    xaireOkStar(
+                        (a(xaireDerefMem(nth(0L, vals), dgen, mem)))(b(xaireDerefMem(nth(1L, vals), dgen, mem))),
+                        if (stringp(a) && stringp(b)) Pair(true, listOf(if (a == b) true else null)) else Pair(null, listOf("trap", "type", "Expected string\n"))
+                    )
+                )
+            }
             "rt_b_numberp" -> {
                 xaireReqArity(
                     1L,

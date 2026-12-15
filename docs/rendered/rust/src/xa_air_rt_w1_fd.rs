@@ -1078,7 +1078,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
             vec![vec![sym("seed"), sym("i64")], vec![sym("base"), sym("i64")], vec![sym("len"), sym("i64")]],
             sym("->"),
             vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("let*"),
                 vec![
@@ -1212,7 +1212,7 @@ fn xa_air_rt_w1f_crc32c_routines() -> Val {
             vec![vec![sym("seed"), sym("i64")], vec![sym("base"), sym("i64")], vec![sym("len"), sym("i64")]],
             sym("->"),
             vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("impl"),
                 vec![

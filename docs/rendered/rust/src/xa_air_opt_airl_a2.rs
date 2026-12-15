@@ -974,24 +974,27 @@ pub fn xa_air_opt_l_sbpos_rt_pure_p(rtn: Val) -> Val {
                                 (
                                     (rtn == "rt_b_string_eq_at") ||
                                     (
-                                        (rtn == "rt_b_char_code_at") ||
+                                        (rtn == "rt_b_str_eq") ||
                                         (
-                                            (rtn == "rt_add2") ||
+                                            (rtn == "rt_b_char_code_at") ||
                                             (
-                                                (rtn == "rt_sub2") ||
+                                                (rtn == "rt_add2") ||
                                                 (
-                                                    (rtn == "rt_mul2") ||
+                                                    (rtn == "rt_sub2") ||
                                                     (
-                                                        (rtn == "rt_add2_fold") ||
+                                                        (rtn == "rt_mul2") ||
                                                         (
-                                                            (rtn == "rt_sub2_fold") ||
+                                                            (rtn == "rt_add2_fold") ||
                                                             (
-                                                                (rtn == "rt_mul2_fold") ||
+                                                                (rtn == "rt_sub2_fold") ||
                                                                 (
-                                                                    (rtn == "rt_b_lt") ||
+                                                                    (rtn == "rt_mul2_fold") ||
                                                                     (
-                                                                        (rtn == "rt_b_le") ||
-                                                                        ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || ((rtn == "rt_b_eq") || (rtn == "rt_f64_unbox"))))
+                                                                        (rtn == "rt_b_lt") ||
+                                                                        (
+                                                                            (rtn == "rt_b_le") ||
+                                                                            ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || ((rtn == "rt_b_eq") || (rtn == "rt_f64_unbox"))))
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -5261,6 +5264,7 @@ pub fn xa_air_ipa_svnm_x64_rt_map() -> Val {
         "rt_b_char_code_at",
         "rt_b_string_downcase",
         "rt_b_string_eq_at",
+        "rt_b_str_eq",
         "rt_b_string_find",
         "rt_b_symbol_to_string",
         "rt_b_string_to_symbol",

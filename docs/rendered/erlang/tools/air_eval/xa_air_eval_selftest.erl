@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 29 effectful]
 -module(alien_mod).
--export([xaire_res_ok_str/1, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3]).
+-export([xaire_res_ok_str/1, xaire_tests_26_str_eq/1, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3]).
 
 %% Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
 % -spec xaire_res_ok_str(xaae_any_list()) -> string().
@@ -1381,6 +1381,16 @@ xaire_tests_25_harden(Acc) ->
     _Th16 = xaire_st_check("70o.simd_shr_bigpos_trap", MUb3, "main", nil, 500, nil, trap, "type", _Th15),
     xaire_st_check("70p.simd_shr_bigneg_trap", MUb4, "main", nil, 500, nil, trap, "type", _Th16).
 
+%% Regression tests for Wave S1 `rt_b_str_eq` specialized string equality (equal, unequal, and non-string type trap).
+% !caps: (!io !try)
+% -spec xaire_tests_26_str_eq(xaae_st_list()) -> xaae_st_list().
+xaire_tests_26_str_eq(Acc) ->
+    MEq = "(air-module m (data s1 string \"alpha\") (data s2 string \"alpha\") (data s3 string \"beta\") (func main () -> (val val) (block entry () (= a (h.const (data s1))) (= b (h.const (data s2))) (= c (h.const (data s3))) (= r1 (call.rt (sym rt_b_str_eq) a b)) (= r2 (call.rt (sym rt_b_str_eq) a c)) (ret r1 r2))))",
+    MBad = "(air-module m (data s1 string \"alpha\") (func main () -> (val) (block entry () (= a (h.const (data s1))) (= n (h.const 42)) (= r (call.rt (sym rt_b_str_eq) a n)) (ret r))))",
+    _Th1 = Acc,
+    _Th2 = xaire_st_check("71a.rt_b_str_eq_vals", MEq, "main", nil, 500, nil, done, "(values t nil)", _Th1),
+    xaire_st_check("71b.rt_b_str_eq_type_trap", MBad, "main", nil, 500, nil, trap, "type", _Th2).
+
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 %% fact-check, and privileged-op regression suite.
 % !caps: (!io !try)
@@ -1412,7 +1422,8 @@ xaire_run_all_self_tests() ->
     _Th24 = xaire_tests_23_vred(_Th23),
     _Th25 = xaire_tests_24_word_rt(_Th24),
     _Th26 = xaire_tests_25_harden(_Th25),
-    lists:reverse(_Th26).
+    _Th27 = xaire_tests_26_str_eq(_Th26),
+    lists:reverse(_Th27).
 
 %% Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 % -spec xaire_repeat_wrap(integer(), string()) -> string().

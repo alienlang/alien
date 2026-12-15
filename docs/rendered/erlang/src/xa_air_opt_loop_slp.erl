@@ -4748,7 +4748,7 @@ xa_air_opt_lv_w4_ety_p(Ety, Gs) ->
                 false -> case (Ety =:= "i32") of
                     true -> xa_air_opt_lv_w4_ops_p(
                         xa_air_opt_lv_ms_trees(Gs, nil),
-                        ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"],
+                        ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"],
                         #{}
                     );
                     false -> case (Ety =:= "i8") of
@@ -6833,21 +6833,19 @@ end);
             true -> al_cons(maps:get(Mkey, Memo, nil), Memo);
             false -> case is_number(Cv) of
                 true -> case al_truthy(TagP) of
-                    true ->
-                        case (al_mod(Cv, 8) == 0) of
-                            true ->
-                                U = al_div(Cv, 8),
-                                case ((U >= -2147483648) andalso (U =< 2147483647)) of
-                                    true -> al_cons([ic, U], Memo);
-                                    false -> nil
-                                end;
-                            false -> nil
-                        end;
-                    false ->
-                        case ((Cv >= -2147483648) andalso (Cv =< 2147483647)) of
-                            true -> al_cons([ic, Cv], Memo);
-                            false -> nil
-                        end
+                    true -> case (al_mod(Cv, 8) == 0) of
+                        true ->
+                            U = al_div(Cv, 8),
+                            case ((U >= -2147483648) andalso (U =< 2147483647)) of
+                                true -> al_cons([ic, U], Memo);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> case ((Cv >= -2147483648) andalso (Cv =< 2147483647)) of
+                        true -> al_cons([ic, Cv], Memo);
+                        false -> nil
+                    end
                 end;
                 false -> case (not al_truthy(xa_air_opt_licm_var_p(R))) of
                     true -> nil;

@@ -4471,14 +4471,16 @@ xa_be_x64_ovf_slot_safe_p(Op, Ins) ->
                 (Op =:= 262) orelse
                 (Op =:= 264) orelse
                 (Op =:= 265) orelse
-                ((Op >= 268) andalso (Op =< 270))) of
+                ((Op >= 268) andalso (Op =< 270)) orelse
+                ((Op >= 273) andalso (Op =< 276))) of
                 true -> true;
                 false -> case ((Op =:= 79) orelse
                     (Op =:= 81) orelse
                     (Op =:= 92) orelse
                     (Op =:= 95) orelse
                     (Op =:= 97) orelse
-                    (Op =:= 114)) of
+                    (Op =:= 114) orelse
+                    (Op =:= 259)) of
                     true -> (not (al_nth(2, Ins) =:= 5));
                     false -> case ((Op =:= 57) orelse
                         (Op =:= 58) orelse
@@ -4715,7 +4717,8 @@ xa_be_x64_tc_ovf_bad_rbp_op_p(Op, Ins) ->
                         (Op =:= 262) orelse
                         (Op =:= 264) orelse
                         (Op =:= 265) orelse
-                        ((Op >= 268) andalso (Op =< 270))) of
+                        ((Op >= 268) andalso (Op =< 270)) orelse
+                        ((Op >= 273) andalso (Op =< 276))) of
                         true -> true;
                         false -> case ((Op =:= 18) orelse
                             (Op =:= 19) orelse
@@ -4747,7 +4750,8 @@ xa_be_x64_tc_ovf_bad_rbp_op_p(Op, Ins) ->
                                 (Op =:= 92) orelse
                                 (Op =:= 95) orelse
                                 (Op =:= 97) orelse
-                                (Op =:= 114)) of
+                                (Op =:= 114) orelse
+                                (Op =:= 259)) of
                                 true -> (not (al_nth(2, Ins) =:= 5));
                                 false -> case ((Op =:= 29) orelse
                                     (Op =:= 30) orelse

@@ -6036,7 +6036,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(ety, "i32")) {
     return xa_air_opt_lv_w4_ops_p(
       xa_air_opt_lv_ms_trees(gs, nullptr),
-      al_list("v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"),
+      al_list("v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"),
       AlMap{}
     );
   } else if (al_equal(ety, "i8")) {

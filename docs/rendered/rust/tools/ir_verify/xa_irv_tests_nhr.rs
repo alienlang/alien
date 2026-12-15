@@ -5059,6 +5059,26 @@ fn xav_pol_pos_bsx_fpx_cases() -> Vec<Val> {
                     vec![21]
                 ]
             )
+        ],
+        vec![
+            "avx2-pos-i32-sub-shift-blend-273-276",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_p2",
+                0,
+                vec![
+                    vec![0, "xfn_avxc_p2"],
+                    vec![113, 8, 8, 8],
+                    vec![113, 12, 12, 12],
+                    vec![273, 15, 8, 12],
+                    vec![274, 15, 15, 7],
+                    vec![275, 0, 15, 5],
+                    vec![276, 15, 0, 12, 170],
+                    vec![105],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            )
         ]
     ]
 }
@@ -6413,6 +6433,56 @@ fn xav_pol_neg_bsx_nz_prespill_cases() -> Vec<Val> {
                 ]
             ),
             "xfn_avxc_n5@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ],
+        vec![
+            "avx2-neg-vpsubd-badreg",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n6",
+                0,
+                vec![vec![0, "xfn_avxc_n6"], vec![273, 16, 1, 2], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n6@1: invalid VEX yyy operand in op 273"
+        ],
+        vec![
+            "avx2-neg-vpsrld-imm256",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n7",
+                0,
+                vec![vec![0, "xfn_avxc_n7"], vec![274, 0, 1, 256], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n7@1: invalid SSE/SSSE3 xxi imm8 operand in op 274"
+        ],
+        vec![
+            "avx2-neg-vpslld-imm256",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n8",
+                0,
+                vec![vec![0, "xfn_avxc_n8"], vec![275, 0, 1, 256], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n8@1: invalid SSE/SSSE3 xxi imm8 operand in op 275"
+        ],
+        vec![
+            "avx2-neg-vpblendd-imm256",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n9",
+                0,
+                vec![vec![0, "xfn_avxc_n9"], vec![276, 0, 1, 2, 256], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n9@1: invalid vpblendd operand in op 276"
+        ],
+        vec![
+            "avx2-neg-vpblendd-arity4",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n10",
+                0,
+                vec![vec![0, "xfn_avxc_n10"], vec![276, 0, 1, 2], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
         ]
     ]
 }

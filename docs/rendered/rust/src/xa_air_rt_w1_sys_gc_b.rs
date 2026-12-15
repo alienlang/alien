@@ -671,7 +671,12 @@ fn xa_air_rt_w1s_rt_gc_run_preamble_stmts(acr_pool_p: Val) -> Val {
             vec![
                 sym("if"),
                 vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_all"], 0],
-                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                vec![
+                    sym("progn"),
+                    vec![sym("tc-store"), sym("is-major"), 0],
+                    vec![sym("call-void"), "rt_gc_oom"],
+                    vec![sym("ret")]
+                ]
             ]
         ]
     ], append(
@@ -5209,6 +5214,19 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_09() -> Val {
                     vec![sym("rr"), sym("i64"), vec![sym("-"), vec![sym("tc-load"), sym("old-alt-end")], sym("sb")]]
                 ],
                 vec![sym("if"), vec![sym("=="), vec![sym("and"), sym("rs"), 1], 0], vec![sym("ret")]],
+                vec![
+                    sym("impl"),
+                    vec![
+                        sym("apple"),
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 73792]],
+                            0,
+                            0
+                        ]
+                    ]
+                ],
                 vec![sym("tc-store"), sym("old-alt-start"), 0],
                 vec![sym("tc-store"), sym("old-alt-end"), 0],
                 vec![sym("sys-void"), sym("munmap"), sym("sb"), sym("rr")],

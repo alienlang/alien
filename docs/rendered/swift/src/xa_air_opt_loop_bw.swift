@@ -4762,7 +4762,7 @@ private func xaAirOptLhLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any
     }
 }
 
-/// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+/// Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 private func xaAirOptLvBcKey(_ ins: Any?) -> Any? {
     let `as` = xaAirInstArgs(ins)
     if (xaAirOptLicmOpstr(xaAirInstOp(ins)) == "v.broadcast" &&
@@ -4770,7 +4770,7 @@ private func xaAirOptLvBcKey(_ ins: Any?) -> Any? {
         pairp(nth(1, `as`)) &&
         (nth(1, `as`)).0 == "imm-i" &&
         pairp(xaAirInstDsts(ins))) {
-        return String(nth(1, `as`))
+        return String(`as`)
     } else {
         return nil
     }
@@ -4807,7 +4807,8 @@ private func xaAirOptLvBcPick(_ ks: Any?, _ cnt: Any?, _ fst: Any?, _ cap: Int64
         let k = ks.0
         let ins = fst[k]
         let nm = nth(0, xaAirInstDsts(ins).0)
-        if (!(sub.index(forKey: k) != nil) && (allP != nil || cnt[k] >= 2 || k == "(imm-i 0)")) {
+        if (!(sub.index(forKey: k) != nil) &&
+            (allP != nil || cnt[k] >= 2 || nth(1, xaAirInstArgs(ins)) == ["imm-i", 0])) {
             return xaAirOptLvBcPick(
                 ks.1,
                 cnt,

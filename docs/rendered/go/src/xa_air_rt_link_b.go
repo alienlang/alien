@@ -239,6 +239,7 @@ func xaAirRtCliMinURefOkP(nm any) any {
 		alEqual(nm, "rt_b_string_length") ||
 		alEqual(nm, "rt_b_char_code_at") ||
 		alEqual(nm, "rt_b_string_eq_at") ||
+		alEqual(nm, "rt_b_str_eq") ||
 		alEqual(nm, "rt_b_string_find") ||
 		alEqual(nm, "rt_write_all") ||
 		alEqual(nm, "rt_write_cstr"))

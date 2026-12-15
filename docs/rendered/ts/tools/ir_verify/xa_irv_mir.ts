@@ -1948,6 +1948,11 @@ function xavFpxKeepFlagsP(op: bigint): boolean {
     case 79n:
     case 80n:
     case 142n:
+    case 259n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return true;
     }

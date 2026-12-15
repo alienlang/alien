@@ -4149,7 +4149,7 @@ def xa_air_opt_lh_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allo
                     npv = xa_air_opt_licm_vec_append(pv, 0, al_len(pv), pins, None)
                     return xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, map_put(bm1, pre, npv), entry_ins, nth(2, pr), True)
 
-# Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+# Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 # local
 def xa_air_opt_lv_bc_key(ins):
     as_ = xa_air_inst_args(ins)
@@ -4158,7 +4158,7 @@ def xa_air_opt_lv_bc_key(ins):
         pairp(nth(1, as_)) and
         al_eq(head(nth(1, as_)), sym("imm-i")) and
         pairp(xa_air_inst_dsts(ins))):
-        return str(nth(1, as_))
+        return str(as_)
     else:
         return None
 
@@ -4185,7 +4185,10 @@ def xa_air_opt_lv_bc_pick(ks, cnt, fst, cap: int, all_p, hlist, sub, bm):
         k = head(ks)
         ins = fst.get(k)
         nm = nth(0, head(xa_air_inst_dsts(ins)))
-        if ((not (k in sub)) and (al_truthy(all_p) or (cnt.get(k) >= 2) or al_equal(k, "(imm-i 0)"))):
+        if ((not (k in sub)) and
+            (al_truthy(all_p) or
+                (cnt.get(k) >= 2) or
+                al_equal(nth(1, xa_air_inst_args(ins)), [sym("imm-i"), 0]))):
             return xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, al_wrap((cap - 1)), all_p, cons(ins, hlist), map_put(sub, k, [sym("var"), nm]), map_put(bm, ("bc:" + nm), True))
         else:
             return xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, cap, all_p, hlist, sub, bm)

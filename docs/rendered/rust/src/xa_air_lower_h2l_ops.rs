@@ -4172,59 +4172,55 @@ fn xa_air_h2l_rt_num_ret_p(rtn: Val) -> Val {
                                                                                                                                 if (rtn == "rt_b_u8_vec_sum") {
                                                                                                                                     true
                                                                                                                                 } else {
-                                                                                                                                    if (rtn == "rt_b_bytes_byte") {
+                                                                                                                                    if (rtn == "rt_b_bytes_u16_at") {
                                                                                                                                         true
                                                                                                                                     } else {
-                                                                                                                                        if (rtn == "rt_b_bytes_u16_at") {
+                                                                                                                                        if (rtn == "rt_b_bytes_u32_at") {
                                                                                                                                             true
                                                                                                                                         } else {
-                                                                                                                                            if (rtn == "rt_b_bytes_u32_at") {
+                                                                                                                                            if (rtn == "rt_b_bytes_u56_at") {
                                                                                                                                                 true
                                                                                                                                             } else {
-                                                                                                                                                if (rtn == "rt_b_bytes_u56_at") {
+                                                                                                                                                if (rtn == "rt_b_bytes_u64_at") {
                                                                                                                                                     true
                                                                                                                                                 } else {
-                                                                                                                                                    if (rtn == "rt_b_bytes_u64_at") {
+                                                                                                                                                    if (rtn == "rt_b_bytes_i64_at") {
                                                                                                                                                         true
                                                                                                                                                     } else {
-                                                                                                                                                        if (rtn == "rt_b_bytes_i64_at") {
+                                                                                                                                                        if (rtn == "rt_b_length") {
                                                                                                                                                             true
                                                                                                                                                         } else {
-                                                                                                                                                            if (rtn == "rt_b_length") {
+                                                                                                                                                            if (rtn == "rt_b_len") {
                                                                                                                                                                 true
                                                                                                                                                             } else {
-                                                                                                                                                                if (rtn == "rt_b_len") {
+                                                                                                                                                                if (rtn == "rt_b_string_length") {
                                                                                                                                                                     true
                                                                                                                                                                 } else {
-                                                                                                                                                                    if (rtn == "rt_b_string_length") {
+                                                                                                                                                                    if (rtn == "rt_b_vec_len") {
                                                                                                                                                                         true
                                                                                                                                                                     } else {
-                                                                                                                                                                        if (rtn == "rt_b_vec_len") {
+                                                                                                                                                                        if (rtn == "rt_b_map_len") {
                                                                                                                                                                             true
                                                                                                                                                                         } else {
-                                                                                                                                                                            if (rtn == "rt_b_map_len") {
+                                                                                                                                                                            if (rtn == "rt_b_slice_len") {
                                                                                                                                                                                 true
                                                                                                                                                                             } else {
-                                                                                                                                                                                if (rtn == "rt_b_slice_len") {
+                                                                                                                                                                                if (rtn == "rt_b_char_code") {
                                                                                                                                                                                     true
                                                                                                                                                                                 } else {
-                                                                                                                                                                                    if (rtn == "rt_b_char_code") {
+                                                                                                                                                                                    if (rtn == "rt_b_char_code_at") {
                                                                                                                                                                                         true
                                                                                                                                                                                     } else {
-                                                                                                                                                                                        if (rtn == "rt_b_char_code_at") {
+                                                                                                                                                                                        if (rtn == "rt_b_i64_popcnt") {
                                                                                                                                                                                             true
                                                                                                                                                                                         } else {
-                                                                                                                                                                                            if (rtn == "rt_b_i64_popcnt") {
+                                                                                                                                                                                            if (rtn == "rt_b_i64_ctz") {
                                                                                                                                                                                                 true
                                                                                                                                                                                             } else {
-                                                                                                                                                                                                if (rtn == "rt_b_i64_ctz") {
+                                                                                                                                                                                                if (rtn == "rt_b_i64_clz") {
                                                                                                                                                                                                     true
                                                                                                                                                                                                 } else {
-                                                                                                                                                                                                    if (rtn == "rt_b_i64_clz") {
-                                                                                                                                                                                                        true
-                                                                                                                                                                                                    } else {
-                                                                                                                                                                                                        al_or(string_eq_at(rtn, 0, "rt_b_fx"), || string_eq_at(rtn, 0, "rt_b_u64"))
-                                                                                                                                                                                                    }
+                                                                                                                                                                                                    al_or(string_eq_at(rtn, 0, "rt_b_fx"), || string_eq_at(rtn, 0, "rt_b_u64"))
                                                                                                                                                                                                 }
                                                                                                                                                                                             }
                                                                                                                                                                                         }

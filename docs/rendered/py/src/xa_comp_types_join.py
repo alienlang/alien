@@ -2385,7 +2385,8 @@ def xa_gtyp_put_inferred_slot(t0, m0, dyn, strict_p):
         return cons("__het__", dyn)
     elif (al_truthy(xa_gtyp_open_uv_p(dm)) and
         (al_truthy(xa_gtyp_ja_p(t0)) or al_truthy(xa_gtyp_ea_p(t0)))):
-        return cons(t0, cons(xa_avl_put(xa_gtyp_uv_key(nth(1, dm)), t0, subst), tail(dyn)))
+        s1 = xa_gtyp_bind_ja_safe(nth(1, dm), t0, subst)
+        return cons(xa_gtyp_deref_raw(dm, s1), cons(s1, tail(dyn)))
     elif al_truthy(xa_gtyp_ja_wash_p(t0, m0, subst)):
         jr = xa_gtyp_join2_strict(t0, m0, dyn, True)
         if ((head(jr) is None) or al_truthy(xa_gtyp_ja_p(head(jr)))):

@@ -5730,7 +5730,7 @@ func xaAirOptLhLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, 
 	}
 }
 
-// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+// Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 // local
 func xaAirOptLvBcKey(ins any) any {
 	as := xaAirInstArgs(ins)
@@ -5739,7 +5739,7 @@ func xaAirOptLvBcKey(ins any) any {
 		pairp(nth(1, as)) &&
 		alEq(alHead(nth(1, as)), alSym("imm-i")) &&
 		pairp(xaAirInstDsts(ins))) {
-		return alStr(nth(1, as))
+		return alStr(as)
 	} else {
 		return nil
 	}
@@ -5778,7 +5778,10 @@ func xaAirOptLvBcPick(ks any, cnt any, fst any, cap_2 int64, allP any, hlist any
 		k := alHead(ks)
 		ins := alGet(fst, k)
 		nm := nth(0, alHead(xaAirInstDsts(ins)))
-		if ((!(alHas(sub, k))) && (alTruthy(allP) || (alGet(cnt, k) >= 2) || alEqual(k, "(imm-i 0)"))) {
+		if ((!(alHas(sub, k))) &&
+			(alTruthy(allP) ||
+				(alGet(cnt, k) >= 2) ||
+				alEqual(nth(1, xaAirInstArgs(ins)), []any{alSym("imm-i"), 0}))) {
 			return xaAirOptLvBcPick(
 				alTail(ks),
 				cnt,

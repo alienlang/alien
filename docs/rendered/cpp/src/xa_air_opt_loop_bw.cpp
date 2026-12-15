@@ -6719,7 +6719,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+/// Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 // local
 [[nodiscard]] AlVal xa_air_opt_lv_bc_key(auto ins) {
   const auto as = xa_air_inst_args(ins);
@@ -6728,7 +6728,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_pair(al_nth(int64_t{1}, as)) &&
     al_eq(al_head(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
     al_is_pair(xa_air_inst_dsts(ins))) {
-    return al_str(al_nth(int64_t{1}, as));
+    return al_str(as);
   } else {
     return nullptr;
   }
@@ -6768,7 +6768,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ins = al_get(fst, k);
     const auto nm = al_nth(int64_t{0}, al_head(xa_air_inst_dsts(ins)));
     if ((!(al_has(sub, k))) &&
-      (al_truthy(all_p) || (al_get(cnt, k) >= int64_t{2}) || al_equal(k, "(imm-i 0)"))) {
+      (al_truthy(all_p) ||
+        (al_get(cnt, k) >= int64_t{2}) ||
+        al_equal(al_nth(int64_t{1}, xa_air_inst_args(ins)), sexp(al_sym("imm-i"), int64_t{0})))) {
       return xa_air_opt_lv_bc_pick(
         al_tail(ks),
         cnt,

@@ -949,7 +949,8 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_sys_exec") ||
                 (rt_name == "rt_b_sys_fd_read_bytes") ||
                 (rt_name == "rt_b_slice_ref") ||
-                (rt_name == "rt_b_slice_eq")) {
+                (rt_name == "rt_b_slice_eq") ||
+                (rt_name == "rt_b_str_eq")) {
                 2
             } else if ((rt_name == "rt_b_substring") ||
                 (rt_name == "rt_b_string_eq_at") ||

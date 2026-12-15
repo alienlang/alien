@@ -1281,7 +1281,7 @@ fun xaBeX64ShRbpEscapeP(ins: Any?): Any? {
         3L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 72L, 73L, 74L, 76L, 136L, 144L, 145L -> {
             return nth(3L, ins) == 5L
         }
-        17L, 56L, 71L, 79L -> {
+        17L, 56L, 71L, 79L, 259L -> {
             return nth(2L, ins) == 5L
         }
         else -> {
@@ -3470,7 +3470,11 @@ private fun xaBeX64PpHbmScan(xs: Any?, sm: Any?, cm: Any?, lblToBid: Any?, liveI
         val op = ins.first
         val r1 = xs.second
         when {
-            (op == 59L || op == 60L || op == 53L || op == 180L) -> {
+            (op == 59L ||
+                op == 60L ||
+                op == 53L ||
+                op == 180L ||
+                (op == 9L && (xaBeX64PeepLocalLblP(nth(1L, ins))) != null)) -> {
                 return null
             }
             (op == 1L && nth(1L, ins) == 0L && !(nth(2L, ins) == 0L) && xaBeX64PpHbmEpiP(r1, sm, 0L)) -> {
@@ -3949,111 +3953,118 @@ fun xaBeX64CrfSelfNogcOkP(ir: Any?, saves: Any?, usedCs: Long, hasTrapJmp: Any?)
 
 // Run final x86-64 MIR polish passes (`inv-br` -> `hoist-bt-mask` -> `demote-movsxd-rx32` -> `reloc-bridge` -> `thread-cmp-jmp` -> `align-back-loops`).
 fun xaBeX64PpHoistBtMaskEx(ir: Any?, noMvRetP: Any?, relocOkP: Any?): Any? {
-    val ir0 = xaBeX64PpInvBrRw(ir, null)
-    val hbm = run {
-        if (!xaBeX64PpHbmHasBtP(ir0)) {
-            Pair(ir0, null)
-        } else {
-            val refM = xaBeX64CollectRefLbls(ir0, emptyMap())
-            val pro = xaBeX64PpHbmPro(ir0, 0L, refM, null, emptyMap(), emptyMap(), 0L)
-            if (pro == null) {
+    if ((xaBeX64LvHasLcallP(ir, null, null)) != null) {
+        return ir
+    } else {
+        val ir0 = xaBeX64PpInvBrRw(ir, null)
+        val hbm = run {
+            if (!xaBeX64PpHbmHasBtP(ir0)) {
                 Pair(ir0, null)
             } else {
-                val pfx = nth(0L, pro)
-                val sm = nth(1L, pro)
-                val rest = nth(2L, pro)
-                val cm = nth(3L, pro)
-                val pwM = nth(4L, pro)
-                val sp = xaBeX64LvSplit(ir0, refM, null, 0L, null, null, null, !(noMvRetP != null), null, emptyMap())
-                val blksRaw = nth(0L, sp)
-                val lblToBid = nth(1L, sp)
-                val retMask = run {
-                    when {
-                        (nth(2L, sp)) != null -> {
-                            61759L
-                        }
-                        noMvRetP == "sr1" -> {
-                            61497L
-                        }
-                        else -> {
-                            61501L
-                        }
-                    }
-                }
-                val retBlk = run {
-                    when {
-                        (nth(2L, sp)) != null -> {
-                            263L
-                        }
-                        noMvRetP == "sr1" -> {
-                            0L
-                        }
-                        else -> {
-                            4L
-                        }
-                    }
-                }
-                val blks = if (blksRaw == null) null else xaBeX64LvPrepBlks(blksRaw, lblToBid, null, retMask, null)
-                val liveInM = if (blks == null) null else xaBeX64LvSolve(blks, blks.size)
-                if (liveInM == null) {
+                val refM = xaBeX64CollectRefLbls(ir0, emptyMap())
+                val pro = xaBeX64PpHbmPro(ir0, 0L, refM, null, emptyMap(), emptyMap(), 0L)
+                if (pro == null) {
                     Pair(ir0, null)
                 } else {
-                    val sc = xaBeX64PpHbmScan(
-                        rest,
-                        sm,
-                        cm,
-                        lblToBid,
-                        liveInM,
-                        retMask,
-                        pwM or retBlk,
-                        retBlk,
-                        0L,
-                        emptyMap()
-                    )
-                    if (sc == null || (nth(1L, sc)).size == 0L) {
-                        Pair(ir0, listOf(lblToBid, liveInM, retMask, -1L))
+                    val pfx = nth(0L, pro)
+                    val sm = nth(1L, pro)
+                    val rest = nth(2L, pro)
+                    val cm = nth(3L, pro)
+                    val pwM = nth(4L, pro)
+                    val sp = xaBeX64LvSplit(ir0, refM, null, 0L, null, null, null, !(noMvRetP != null), null, emptyMap())
+                    val blksRaw = nth(0L, sp)
+                    val lblToBid = nth(1L, sp)
+                    val retMask = run {
+                        when {
+                            (xaBeX64LvHasLcallP(ir0, null, null)) != null -> {
+                                131071L
+                            }
+                            (nth(2L, sp)) != null -> {
+                                61759L
+                            }
+                            noMvRetP == "sr1" -> {
+                                61497L
+                            }
+                            else -> {
+                                61501L
+                            }
+                        }
+                    }
+                    val retBlk = run {
+                        when {
+                            (nth(2L, sp)) != null -> {
+                                263L
+                            }
+                            noMvRetP == "sr1" -> {
+                                0L
+                            }
+                            else -> {
+                                4L
+                            }
+                        }
+                    }
+                    val blks = if (blksRaw == null) null else xaBeX64LvPrepBlks(blksRaw, lblToBid, null, retMask, null)
+                    val liveInM = if (blks == null) null else xaBeX64LvSolve(blks, blks.size)
+                    if (liveInM == null) {
+                        Pair(ir0, null)
                     } else {
-                        val bk = xaBeX64PpHbmBestK(mapKeys(nth(1L, sc)), nth(1L, sc), null, 0L)
-                        val kv = if (bk == null) null else bk.first
-                        val bc = if (bk == null) 0L else bk.second
-                        val fr = if (kv == null) -1L else xaBeX64PpHbmPickReg(listOf(14L, 15L, 3L, 12L, 13L), sm, nth(0L, sc))
-                        val cr = if (fr < 0L && kv != null && bc >= 5L && (2L * bc) > nth(3L, sc)) xaBeX64PpHbmPickReg(listOf(3L, 14L, 15L, 12L, 13L, 0L, 1L, 2L, 8L, 9L, 10L), cm, nth(2L, sc)) else -1L
-                        val kreg = if (fr >= 0L) fr else cr
-                        val cval = if (fr < 0L && cr >= 0L) cm[cr] else null
-                        if (kreg < 0L) {
+                        val sc = xaBeX64PpHbmScan(
+                            rest,
+                            sm,
+                            cm,
+                            lblToBid,
+                            liveInM,
+                            retMask,
+                            pwM or retBlk,
+                            retBlk,
+                            0L,
+                            emptyMap()
+                        )
+                        if (sc == null || (nth(1L, sc)).size == 0L) {
                             Pair(ir0, listOf(lblToBid, liveInM, retMask, -1L))
                         } else {
-                            Pair(xaRevPrepend(
-                                xaBeX64PpHbmReplaceInit(pfx, kreg, kv, cval),
-                                xaBeX64PpHbmRw(rest, kreg, kv, cval, lblToBid, liveInM, retMask, null)
-                            ), listOf(lblToBid, liveInM, retMask, kreg))
+                            val bk = xaBeX64PpHbmBestK(mapKeys(nth(1L, sc)), nth(1L, sc), null, 0L)
+                            val kv = if (bk == null) null else bk.first
+                            val bc = if (bk == null) 0L else bk.second
+                            val fr = if (kv == null) -1L else xaBeX64PpHbmPickReg(listOf(14L, 15L, 3L, 12L, 13L), sm, nth(0L, sc))
+                            val cr = if (fr < 0L && kv != null && bc >= 5L && (2L * bc) > nth(3L, sc)) xaBeX64PpHbmPickReg(listOf(3L, 14L, 15L, 12L, 13L, 0L, 1L, 2L, 8L, 9L, 10L), cm, nth(2L, sc)) else -1L
+                            val kreg = if (fr >= 0L) fr else cr
+                            val cval = if (fr < 0L && cr >= 0L) cm[cr] else null
+                            if (kreg < 0L) {
+                                Pair(ir0, listOf(lblToBid, liveInM, retMask, -1L))
+                            } else {
+                                Pair(xaRevPrepend(
+                                    xaBeX64PpHbmReplaceInit(pfx, kreg, kv, cval),
+                                    xaBeX64PpHbmRw(rest, kreg, kv, cval, lblToBid, liveInM, retMask, null)
+                                ), listOf(lblToBid, liveInM, retMask, kreg))
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    val irDm0 = xaBeX64PpDemoteMovsxdRx32Ex(hbm.first, noMvRetP, hbm.second)
-    val es32R = if (relocOkP == "o2") xaBeX64PpElimSext32(irDm0, noMvRetP, if (irDm0 == hbm.first) hbm.second else null) else Pair(irDm0, hbm.second)
-    val irEs = es32R.first
-    val sldR = if (relocOkP == "o2") xaBeX64PpSinkLd32CmpEx(irEs, noMvRetP, if (irEs == irDm0) es32R.second else null) else Pair(irEs, es32R.second)
-    val irSld = sldR.first
-    val irLf = if (relocOkP == "o2") xaBeX64PpLcFma(irSld, noMvRetP, if (irSld == irEs) sldR.second else null) else irSld
-    val irLc = if (relocOkP == "o2") xaBeX64PpLcStlf(irLf, noMvRetP, if (irLf == irSld && irSld == irEs) sldR.second else null) else irLf
-    val irDm1 = run {
-        if (relocOkP != null) {
-            xaBeX64PpCmovStlfFwd(
-                irLc,
-                noMvRetP,
-                if (irLc == irLf && irLf == irSld && irSld == irEs && irEs == hbm.first) hbm.second else null
-            )
-        } else {
-            irLc
+        val irDm0 = xaBeX64PpDemoteMovsxdRx32Ex(hbm.first, noMvRetP, hbm.second)
+        val es32R = if (relocOkP == "o2") xaBeX64PpElimSext32(irDm0, noMvRetP, if (irDm0 == hbm.first) hbm.second else null) else Pair(irDm0, hbm.second)
+        val irEs = es32R.first
+        val sldR = if (relocOkP == "o2") xaBeX64PpSinkLd32CmpEx(irEs, noMvRetP, if (irEs == irDm0) es32R.second else null) else Pair(irEs, es32R.second)
+        val irSld = sldR.first
+        val irLf = if (relocOkP == "o2") xaBeX64PpLcFma(irSld, noMvRetP, if (irSld == irEs) sldR.second else null) else irSld
+        val irLc = if (relocOkP == "o2") xaBeX64PpLcStlf(irLf, noMvRetP, if (irLf == irSld && irSld == irEs) sldR.second else null) else irLf
+        val irDm1 = run {
+            if (relocOkP != null) {
+                xaBeX64PpCmovStlfFwd(
+                    irLc,
+                    noMvRetP,
+                    if (irLc == irLf && irLf == irSld && irSld == irEs && irEs == hbm.first) hbm.second else null
+                )
+            } else {
+                irLc
+            }
         }
+        val irDm = xaBeX64PpThreadCmpJmp(irDm1)
+        val irRb = if (relocOkP != null) xaBeX64PpRelocBridge(irDm) else irDm
+        return xaBeX64PpAlignBackLoopsEx(irRb, relocOkP == "o2")
     }
-    val irDm = xaBeX64PpThreadCmpJmp(irDm1)
-    val irRb = if (relocOkP != null) xaBeX64PpRelocBridge(irDm) else irDm
-    return xaBeX64PpAlignBackLoopsEx(irRb, relocOkP == "o2")
 }
 
 fun xaBeX64PpHoistBtMask(ir: Any?, noMvRetP: Any?): Any? {
@@ -4669,6 +4680,7 @@ private fun xaBeX64PpPickDeadCs(cands: Any?, forbM: Long, xs: Any?, ltM: Any?, n
             ((xaBeX64PpR2DeadSrP(r, xs, ltM, noMvRetP, 96L)) != null ||
                 (lvCtx != null &&
                     !(r == nth(3L, lvCtx)) &&
+                    !(nth(2L, lvCtx) == 131071L && r == 11L) &&
                     xaBeX64PpHbmRegDeadP(r, xs, nth(0L, lvCtx), nth(1L, lvCtx), nth(2L, lvCtx))))) {
             return r
         } else {
@@ -5713,7 +5725,7 @@ private fun xaBeX64PpCsfRw(xs: Any?, pfx: String, pshl: Any?, ltM: Any?, refM: A
 
 fun xaBeX64PpCmovStlfFwd(ir: Any?, noMvRetP: Any?, lvCtx: Any?): Any? {
     if (ir == null ||
-        xaBeX64PpHasIndirectLblP(ir) != null ||
+        xaBeX64PpHasIndOr60P(ir) != null ||
         !(xaBeX64PpCsfLastNftP(ir, -1L)) ||
         xaBeX64PpCsfFrameSplitP(ir.second, null)) {
         return ir
@@ -5744,7 +5756,7 @@ private fun xaBeX64PpDemoteMovsxdRx32Ex(ir0: Any?, noMvRetP: Any?, lvCtx: Any?):
         ir0,
         ltM,
         xaBeX64CollectRefLbls(ir0, emptyMap()),
-        xaBeX64PpHasIndirectLblP(ir0),
+        xaBeX64PpHasIndOr60P(ir0),
         noMvRetP,
         lvCtx,
         null

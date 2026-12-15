@@ -5384,6 +5384,26 @@ func xavPolPosBsxFpxCases() []any {
 				},
 			),
 		},
+		[]any{
+			"avx2-pos-i32-sub-shift-blend-273-276",
+			true,
+			xavPolDump(
+				"xfn_avxc_p2",
+				0,
+				[]any{
+					[]any{0, "xfn_avxc_p2"},
+					[]any{113, 8, 8, 8},
+					[]any{113, 12, 12, 12},
+					[]any{273, 15, 8, 12},
+					[]any{274, 15, 15, 7},
+					[]any{275, 0, 15, 5},
+					[]any{276, 15, 0, 12, 170},
+					[]any{105},
+					[]any{4, 0, 7},
+					[]any{21},
+				},
+			),
+		},
 	}
 }
 
@@ -6759,6 +6779,56 @@ func xavPolNegBsxNzPrespillCases() []any {
 				},
 			),
 			"xfn_avxc_n5@12: R1 violation: raw unboxed value in callee-saved GC root reg",
+		},
+		[]any{
+			"avx2-neg-vpsubd-badreg",
+			true,
+			xavPolDump(
+				"xfn_avxc_n6",
+				0,
+				[]any{[]any{0, "xfn_avxc_n6"}, []any{273, 16, 1, 2}, []any{4, 0, 7}, []any{21}},
+			),
+			"xfn_avxc_n6@1: invalid VEX yyy operand in op 273",
+		},
+		[]any{
+			"avx2-neg-vpsrld-imm256",
+			true,
+			xavPolDump(
+				"xfn_avxc_n7",
+				0,
+				[]any{[]any{0, "xfn_avxc_n7"}, []any{274, 0, 1, 256}, []any{4, 0, 7}, []any{21}},
+			),
+			"xfn_avxc_n7@1: invalid SSE/SSSE3 xxi imm8 operand in op 274",
+		},
+		[]any{
+			"avx2-neg-vpslld-imm256",
+			true,
+			xavPolDump(
+				"xfn_avxc_n8",
+				0,
+				[]any{[]any{0, "xfn_avxc_n8"}, []any{275, 0, 1, 256}, []any{4, 0, 7}, []any{21}},
+			),
+			"xfn_avxc_n8@1: invalid SSE/SSSE3 xxi imm8 operand in op 275",
+		},
+		[]any{
+			"avx2-neg-vpblendd-imm256",
+			true,
+			xavPolDump(
+				"xfn_avxc_n9",
+				0,
+				[]any{[]any{0, "xfn_avxc_n9"}, []any{276, 0, 1, 2, 256}, []any{4, 0, 7}, []any{21}},
+			),
+			"xfn_avxc_n9@1: invalid vpblendd operand in op 276",
+		},
+		[]any{
+			"avx2-neg-vpblendd-arity4",
+			true,
+			xavPolDump(
+				"xfn_avxc_n10",
+				0,
+				[]any{[]any{0, "xfn_avxc_n10"}, []any{276, 0, 1, 2}, []any{4, 0, 7}, []any{21}},
+			),
+			"xfn_avxc_n10@1: invalid vpblendd operand in op 276",
 		},
 	}
 }

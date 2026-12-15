@@ -5309,6 +5309,26 @@ private fun xavPolPosBsxFpxCases(): List<Any?> {
                     listOf(21L)
                 )
             )
+        ),
+        listOf(
+            "avx2-pos-i32-sub-shift-blend-273-276",
+            true,
+            xavPolDump(
+                "xfn_avxc_p2",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_avxc_p2"),
+                    listOf(113L, 8L, 8L, 8L),
+                    listOf(113L, 12L, 12L, 12L),
+                    listOf(273L, 15L, 8L, 12L),
+                    listOf(274L, 15L, 15L, 7L),
+                    listOf(275L, 0L, 15L, 5L),
+                    listOf(276L, 15L, 0L, 12L, 170L),
+                    listOf(105L),
+                    listOf(4L, 0L, 7L),
+                    listOf(21L)
+                )
+            )
         )
     )
 }
@@ -6650,6 +6670,61 @@ private fun xavPolNegBsxNzPrespillCases(): List<Any?> {
                 )
             ),
             "xfn_avxc_n5@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        listOf(
+            "avx2-neg-vpsubd-badreg",
+            true,
+            xavPolDump(
+                "xfn_avxc_n6",
+                0L,
+                listOf(listOf(0L, "xfn_avxc_n6"), listOf(273L, 16L, 1L, 2L), listOf(4L, 0L, 7L), listOf(21L))
+            ),
+            "xfn_avxc_n6@1: invalid VEX yyy operand in op 273"
+        ),
+        listOf(
+            "avx2-neg-vpsrld-imm256",
+            true,
+            xavPolDump(
+                "xfn_avxc_n7",
+                0L,
+                listOf(listOf(0L, "xfn_avxc_n7"), listOf(274L, 0L, 1L, 256L), listOf(4L, 0L, 7L), listOf(21L))
+            ),
+            "xfn_avxc_n7@1: invalid SSE/SSSE3 xxi imm8 operand in op 274"
+        ),
+        listOf(
+            "avx2-neg-vpslld-imm256",
+            true,
+            xavPolDump(
+                "xfn_avxc_n8",
+                0L,
+                listOf(listOf(0L, "xfn_avxc_n8"), listOf(275L, 0L, 1L, 256L), listOf(4L, 0L, 7L), listOf(21L))
+            ),
+            "xfn_avxc_n8@1: invalid SSE/SSSE3 xxi imm8 operand in op 275"
+        ),
+        listOf(
+            "avx2-neg-vpblendd-imm256",
+            true,
+            xavPolDump(
+                "xfn_avxc_n9",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_avxc_n9"),
+                    listOf(276L, 0L, 1L, 2L, 256L),
+                    listOf(4L, 0L, 7L),
+                    listOf(21L)
+                )
+            ),
+            "xfn_avxc_n9@1: invalid vpblendd operand in op 276"
+        ),
+        listOf(
+            "avx2-neg-vpblendd-arity4",
+            true,
+            xavPolDump(
+                "xfn_avxc_n10",
+                0L,
+                listOf(listOf(0L, "xfn_avxc_n10"), listOf(276L, 0L, 1L, 2L), listOf(4L, 0L, 7L), listOf(21L))
+            ),
+            "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
         )
     )
 }

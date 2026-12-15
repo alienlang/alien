@@ -1002,26 +1002,29 @@ def xa_be_x64_peep_rt_sv_p(lbl):
                                     (
                                         al_equal(lbl, "rt_b_equal") or
                                         (
-                                            al_equal(lbl, "rt_b_bytes_skip_ws") or
+                                            al_equal(lbl, "rt_b_str_eq") or
                                             (
-                                                al_equal(lbl, "rt_b_bytes_find_html_special") or
+                                                al_equal(lbl, "rt_b_bytes_skip_ws") or
                                                 (
-                                                    al_equal(lbl, "rt_b_bytes_scan_atom") or
+                                                    al_equal(lbl, "rt_b_bytes_find_html_special") or
                                                     (
-                                                        al_equal(lbl, "rt_b_bytes_find_byte") or
+                                                        al_equal(lbl, "rt_b_bytes_scan_atom") or
                                                         (
-                                                            al_equal(lbl, "rt_b_map_get") or
+                                                            al_equal(lbl, "rt_b_bytes_find_byte") or
                                                             (
-                                                                al_equal(lbl, "rt_b_map_put") or
+                                                                al_equal(lbl, "rt_b_map_get") or
                                                                 (
-                                                                    al_equal(lbl, "rt_b_map_get_id_sub") or
+                                                                    al_equal(lbl, "rt_b_map_put") or
                                                                     (
-                                                                        al_equal(lbl, "rt_b_map_get_sym_raw") or
+                                                                        al_equal(lbl, "rt_b_map_get_id_sub") or
                                                                         (
-                                                                            al_equal(lbl, "rt_b_map_has_sym_raw") or
+                                                                            al_equal(lbl, "rt_b_map_get_sym_raw") or
                                                                             (
-                                                                                al_equal(lbl, "rt_b_map_get_str_sub") or
-                                                                                (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
+                                                                                al_equal(lbl, "rt_b_map_has_sym_raw") or
+                                                                                (
+                                                                                    al_equal(lbl, "rt_b_map_get_str_sub") or
+                                                                                    (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -4894,7 +4897,7 @@ def xa_be_x64_lv_fold_bt_mask(ins, rem, out, out_lives, lbl_to_bid, live_in_m, c
                     return [rem, lmv, cons(imv, cons(ibt, cons(jnew, tail_o))), cons(lbt, cons(lj, cons(l_jcc, tail_l)))]
 
 def xa_be_x64_pp_r2_pass_ex4(ir, no_mv_ret_p, unref_ok_p, hb_lbl_ok_p):
-    if (ir is None):
+    if ((ir is None) or al_truthy(xa_be_x64_lv_has_lcall_p(ir, None, None))):
         return ir
     else:
         lt1 = xa_be_x64_pp_lbl_tails(ir, {})

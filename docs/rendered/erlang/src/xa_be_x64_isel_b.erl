@@ -172,6 +172,7 @@ xa_be_x64_rt_imm_ret_p(Rtn) ->
         (Rtn =:= "rt_b_bytes_find_byte_in") orelse
         (Rtn =:= "rt_b_bytes_find_html_special") orelse
         (Rtn =:= "rt_b_equal") orelse
+        (Rtn =:= "rt_b_str_eq") orelse
         (Rtn =:= "rt_b_len")).
 
 %% Return true when AIR-L instruction `ins` unconditionally produces a boxed non-pointer immediate `val` (61-bit fixnum/bool/nil).

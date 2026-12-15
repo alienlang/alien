@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Joining nil with a multi-element homogeneous proper pair-spine widens to (list i64), not gradual any.
+
+;; Returning the let-bound nil/pair-spine join as i64 must fail statically with got (list i64).
+(def run ((n i64) (_m (map str i64))) -> i64
+  (let ((xs (if (> n 0) nil (cons 0 (cons 1 nil)))))
+    xs))
+
+;; Call entrypoint so run is typechecked in every mode.
+(def main () -> i64 (run 1 (map)))

@@ -144,7 +144,8 @@ pub fn xa_be_a64_emit_f64_imm_to_fpr(xloc: Val, op: Val, st: Val) -> Val {
 }
 
 /// Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
-/// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+/// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` (including `rt_w1d_has_nan_mmap`-reaching
+/// equality and map lookups) or touch GC metadata.
 pub fn xa_be_a64_rt_nhr_p(callee: Val) -> Val {
     if stringp(callee) {
         if al_truthy(&(xa_be_a64_rt_nogc_p(callee))) {
@@ -169,10 +170,40 @@ pub fn xa_be_a64_rt_nhr_p(callee: Val) -> Val {
                                                 (
                                                     (!(callee == "rt_w1d_strbuf_writable")) &&
                                                     (
-                                                        (!(callee == "rt_b_fx_add")) &&
+                                                        (!(callee == "rt_b_equal")) &&
                                                         (
-                                                            (!(callee == "rt_b_fx_sub")) &&
-                                                            ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                            (!(callee == "rt_equal_bool")) &&
+                                                            (
+                                                                (!(callee == "rt_b_assoc")) &&
+                                                                (
+                                                                    (!(callee == "rt_b_member")) &&
+                                                                    (
+                                                                        (!(callee == "rt_b_map_get")) &&
+                                                                        (
+                                                                            (!(callee == "rt_b_map_has")) &&
+                                                                            (
+                                                                                (!(callee == "rt_b_map_get_raw")) &&
+                                                                                (
+                                                                                    (!(callee == "rt_b_map_has_raw")) &&
+                                                                                    (
+                                                                                        (!(callee == "rt_b_map_get_sym_raw")) &&
+                                                                                        (
+                                                                                            (!(callee == "rt_b_map_has_sym_raw")) &&
+                                                                                            (
+                                                                                                (!(callee == "rt_b_fx_add")) &&
+                                                                                                (
+                                                                                                    (!(callee == "rt_b_fx_sub")) &&
+                                                                                                    ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

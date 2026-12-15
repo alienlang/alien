@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 205 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4932,7 +4932,8 @@ func xaBeX64FpxArgsPrivP(args any, rem any, p any) bool {
 		if (alEq(tag, alSym("imm-sym")) || alEq(tag, alSym("imm-data"))) {
 			nm := xaAirVOpArg1(o)
 			s := func() any { if stringp(nm) { return nm }; return alStr(nm) }()
-			if (alTruthy(xaBeX64FpxPrivateLabelP(s)) || (alTruthy(p) && alTruthy(xaSbGetVal(s, p)))) {
+			if (alTruthy(xaBeX64FpxPrivateLabelP(s)) ||
+				(alTruthy(p) && (alTruthy(xaSbGetVal(s, p)) || ((!stringp(nm)) && alTruthy(xaSbGetVal(nm, p)))))) {
 				return true
 			} else {
 				return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
@@ -4950,13 +4951,19 @@ func xaBeX64FpxArgsPrivP(args any, rem any, p any) bool {
 			}
 		} else if alEq(tag, alSym("sw-arm")) {
 			br := xaAirVOpArg2(o)
-			a2 := func() any { if (pairp(br) && alEq(alHead(br), alSym("blk-ref"))) { return xaAirVOpArg2(br) }; return nil }()
-			if pairp(a2) {
-				return xaBeX64FpxArgsPrivP(
-					a2,
-					func() any { if pairp(alTail(args)) { return alCons(alTail(args), rem) }; return rem }(),
-					p,
-				)
+			if (pairp(br) && alEq(alHead(br), alSym("blk-ref"))) {
+				a2 := xaAirVOpArg2(br)
+				if pairp(a2) {
+					return xaBeX64FpxArgsPrivP(
+						a2,
+						func() any { if pairp(alTail(args)) { return alCons(alTail(args), rem) }; return rem }(),
+						p,
+					)
+				} else {
+					return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
+				}
+			} else if pairp(br) {
+				return xaBeX64FpxArgsPrivP(alCons(br, alTail(args)), rem, p)
 			} else {
 				return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
 			}
@@ -4964,6 +4971,26 @@ func xaBeX64FpxArgsPrivP(args any, rem any, p any) bool {
 			return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
 		}
 	}
+}
+
+// True when `call.rt` or `tailcall.rt` carries a non-`imm-sym` callee (`imm-str`, bare string, or symbol) naming a private `rt_*` or `p` key.
+// local
+func xaBeX64FpxRtCalleePrivP(op any, args any, p any) bool {
+	return ((alEqual(op, "call.rt") || alEqual(op, "tailcall.rt")) &&
+		alTruthy(func() any {
+			cn := xaAirVCalleeName(args)
+			return alAnd(
+				stringp(cn),
+				func() any {
+					return alOr(
+						xaBeX64FpxPrivateLabelP(cn),
+						func() any {
+							return alAnd(p, func() any { return xaSbGetVal(cn, p) })
+						},
+					)
+				},
+			)
+		}()))
 }
 
 // True when `op` can trigger FP feature legalization or cached-flag folding.
@@ -4995,14 +5022,21 @@ func xaBeX64FpxOpInterestingP(op0 any) any {
 	)
 }
 
-// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, `p` key, or list fixture exists.
 // local
 func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64, p any) bool {
 	if (i < ni) {
 		in := alVecRef(is, i)
 		op := xaAirInstOp(in)
+		as := xaAirInstArgs(in)
 		if (alTruthy(xaBeX64FpxOpInterestingP(op)) ||
-			alTruthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in), nil, p))) {
+			(pairp(as) &&
+				alTruthy(func() any {
+					a0 := alHead(as)
+					return ((!pairp(a0)) || alEq(alHead(a0), alSym("imm-str")))
+				}()) &&
+				alTruthy(xaBeX64FpxRtCalleePrivP(op, as, p))) ||
+			alTruthy(xaBeX64FpxArgsPrivP(as, nil, p))) {
 			return true
 		} else {
 			return xaBeX64FpxUserNeedsP(bs, b, nb, is, alWrap((i + 1)), ni, p)
@@ -5012,11 +5046,37 @@ func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64, 
 	} else {
 		blk := alVecRef(bs, b)
 		tm := xaAirBlkTerm(blk)
-		if ((!(tm == nil)) && alTruthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), nil, p))) {
+		if ((!(tm == nil)) &&
+			alTruthy(func() any {
+				tas := xaAirTermArgs(tm)
+				return alOr(
+					alAnd(
+						pairp(tas),
+						func() any {
+							return alAnd(
+								func() any {
+									a0 := alHead(tas)
+									return ((!pairp(a0)) || alEq(alHead(a0), alSym("imm-str")))
+								}(),
+								func() any {
+									return xaBeX64FpxRtCalleePrivP(xaAirTermOp(tm), tas, p)
+								},
+							)
+						},
+					),
+					func() any {
+						return xaBeX64FpxArgsPrivP(tas, nil, p)
+					},
+				)
+			}())) {
 			return true
 		} else {
 			nis := xaAirBlkInsts(blk)
-			return xaBeX64FpxUserNeedsP(bs, alWrap((b + 1)), nb, nis, 0, alLen(nis), p)
+			if vecp(nis) {
+				return xaBeX64FpxUserNeedsP(bs, alWrap((b + 1)), nb, nis, 0, alLen(nis), p)
+			} else {
+				return true
+			}
 		}
 	}
 }
@@ -5025,7 +5085,8 @@ func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64, 
 func xaBeX64LegalizeFpx(orig any, p any, runtime any) any {
 	bs0 := xaAirFnBlocks(orig)
 	if ((runtime == nil) &&
-		(!(alTruthy(xaBeX64FpxUserNeedsP(bs0, 0, xaAirVNblks(bs0), nil, 0, 0, p))))) {
+		vecp(bs0) &&
+		(!(alTruthy(xaBeX64FpxUserNeedsP(bs0, 0, alLen(bs0), nil, 0, 0, p))))) {
 		return orig
 	} else {
 		fn := xaBeX64FpxFold(orig)

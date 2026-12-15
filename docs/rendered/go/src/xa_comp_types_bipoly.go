@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -158,6 +158,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
 // `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
@@ -1425,39 +1426,59 @@ func xaGtypInstPolyEval(tp any, min_gid any, uvmap any, kstk any, gid any) any {
 
 // Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
 func xaGtypHasUvGeP(stk any, min_gid any, subst any) any {
+	return xaGtypHasUvGeLoop(stk, min_gid, subst, nil)
+}
+
+// Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time.
+// local
+func xaGtypHasUvGeLoop(stk any, min_gid any, subst any, seen any) any {
 	if (stk == nil) {
 		return nil
 	} else {
-		t0 := xaGtypDerefRaw(alHead(stk), subst)
+		t0 := alHead(stk)
 		rem := alTail(stk)
 		if (pairp(t0) && alEqual(alHead(t0), "uv")) {
-			if (nth(1, t0) >= min_gid) {
+			id := nth(1, t0)
+			if (alTruthy(subst) && alHas(subst, xaGtypUvKey(id))) {
+				key := xaGtypUvKey(id)
+				if alTruthy(xaSbHasP(key, seen)) {
+					return xaGtypHasUvGeLoop(rem, min_gid, subst, seen)
+				} else {
+					v := alGet(subst, key)
+					return xaGtypHasUvGeLoop(
+						func() any { if (v == nil) { return rem }; return alCons(v, rem) }(),
+						min_gid,
+						subst,
+						xaAvlPut(key, true, seen),
+					)
+				}
+			} else if (id >= min_gid) {
 				return true
 			} else {
-				return xaGtypHasUvGeP(rem, min_gid, subst)
+				return xaGtypHasUvGeLoop(rem, min_gid, subst, seen)
 			}
 		} else if (pairp(t0) && (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m"))) {
-			return xaGtypHasUvGeP(xaRevPrepend(nth(2, t0), rem), min_gid, subst)
+			return xaGtypHasUvGeLoop(xaRevPrepend(nth(2, t0), rem), min_gid, subst, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
-			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
+			return xaGtypHasUvGeLoop(xaRevPrepend(nth(1, t0), rem), min_gid, subst, seen)
 		} else if alTruthy(xaGtypOrP(t0)) {
-			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
+			return xaGtypHasUvGeLoop(xaRevPrepend(nth(1, t0), rem), min_gid, subst, seen)
 		} else if (alTruthy(xaGtypJaP(t0)) && pairp(nth(1, t0))) {
-			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
+			return xaGtypHasUvGeLoop(xaRevPrepend(nth(1, t0), rem), min_gid, subst, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
-			return xaGtypHasUvGeP(alCons(nth(1, t0), rem), min_gid, subst)
+			return xaGtypHasUvGeLoop(alCons(nth(1, t0), rem), min_gid, subst, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "fn")) {
-			return xaGtypHasUvGeP(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), min_gid, subst)
+			return xaGtypHasUvGeLoop(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), min_gid, subst, seen)
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
-			return xaGtypHasUvGeP(alCons(nth(1, t0), alCons(nth(2, t0), rem)), min_gid, subst)
+			return xaGtypHasUvGeLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)), min_gid, subst, seen)
 		} else if alTruthy(xaGtypVnP(t0)) {
 			if alTruthy(xaVluLenHasUvGeP(nth(3, t0), min_gid, subst)) {
 				return true
 			} else {
-				return xaGtypHasUvGeP(alCons(nth(2, t0), rem), min_gid, subst)
+				return xaGtypHasUvGeLoop(alCons(nth(2, t0), rem), min_gid, subst, seen)
 			}
 		} else {
-			return xaGtypHasUvGeP(rem, min_gid, subst)
+			return xaGtypHasUvGeLoop(rem, min_gid, subst, seen)
 		}
 	}
 }
