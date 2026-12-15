@@ -2059,7 +2059,7 @@ fn xa_be_x64_lv_rw_op(ins: Val, op: Val, rem: Val, live: Val, o0: Val, o0_op: Va
 /// live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 /// `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 /// `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
-pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, safe_slot_min: Val, nz_r: Val, local_slot_m: Val) -> Val {
+pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: i64, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: i64, safe_slot_min: Val, nz_r: Val, local_slot_m: Val) -> Val {
     if rev_insts.is_none() {
         xa_be_x64_lv_finish_blk(nz_r, out, out_lives)
     } else {

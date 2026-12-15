@@ -3087,7 +3087,7 @@ function xaBeX64LvRwOp(ins: unknown, op: unknown, rem: unknown, live: unknown, o
  * `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
  * `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
  */
-export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unknown, outLives: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: unknown, safeSlotMin: unknown, nzR: unknown, localSlotM: unknown): unknown {
+export function xaBeX64LvRewriteBlk(revInsts: unknown, live: bigint, out: unknown, outLives: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: bigint, safeSlotMin: unknown, nzR: unknown, localSlotM: unknown): unknown {
   if ((revInsts === null)) {
     return xaBeX64LvFinishBlk(nzR, out, outLives);
   } else {

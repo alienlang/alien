@@ -1201,148 +1201,23 @@ pub fn xa_builtin_info_f32(name: Val) -> Val {
 
 /// Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 pub fn xa_builtin_info_ffi(name: Val) -> Val {
-    if (name == "ffi-null-ptr") {
-        vec![0, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"]
-    } else if (name == "ffi-ptr-null?") {
-        vec![1, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"]
-    } else if (name == "ffi-ptr-add") {
-        vec![2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"]
-    } else if (name == "ffi-read-bytes") {
-        vec![2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"]
-    } else if (name == "ffi-read-bytes-into!") {
-        vec![3, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into"]
-    } else if (name == "ffi-write-bytes") {
-        vec![3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"]
-    } else if (name == "ffi-crc32c") {
-        vec![2, "rt_ffi_crc32c", "rt_clo_ffi_crc32c"]
-    } else if (name == "ffi-xxh64") {
-        vec![3, "rt_ffi_xxh64", "rt_clo_ffi_xxh64"]
-    } else if (name == "ffi-find-byte") {
-        vec![4, "rt_ffi_find_byte", "rt_clo_ffi_find_byte"]
-    } else if (name == "ffi-read-str") {
-        vec![2, "rt_ffi_read_str", "rt_clo_ffi_read_str"]
-    } else if (name == "ffi-read-cstr") {
-        vec![2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"]
-    } else if (name == "ffi-read-i64") {
-        vec![2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"]
-    } else if (name == "ffi-read-i64-fx") {
-        vec![2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"]
-    } else if (name == "ffi-write-i64") {
-        vec![3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"]
-    } else if (name == "ffi-read-i32") {
-        vec![2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"]
-    } else if (name == "ffi-read-u32") {
-        vec![2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"]
-    } else if (name == "ffi-write-i32") {
-        vec![3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"]
-    } else if (name == "ffi-read-f64") {
-        vec![2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
-    } else if (name == "ffi-write-f64") {
-        vec![3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
-    } else if (name == "ffi-read-f32") {
-        vec![2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"]
-    } else if (name == "ffi-write-f32") {
-        vec![3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"]
-    } else if (name == "ffi-read-u32-be") {
-        vec![2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"]
-    } else if (name == "ffi-write-u32-be") {
-        vec![3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"]
-    } else if (name == "ffi-read-u64-be") {
-        vec![2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"]
-    } else if (name == "ffi-write-u64-be") {
-        vec![3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"]
-    } else if (name == "ffi-alloc-buf") {
-        vec![1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
-    } else if (name == "ffi-free-buf") {
-        vec![2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
-    } else if (name == "ffi-state-get") {
-        vec![0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
-    } else if (name == "ffi-state-set") {
-        vec![1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
-    } else if (name == "ffi-handle-new") {
-        vec![1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"]
-    } else if (name == "ffi-handle-get") {
-        vec![1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"]
-    } else if (name == "ffi-handle-set") {
-        vec![2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"]
-    } else if (name == "ffi-handle-take") {
-        vec![1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"]
-    } else if (name == "ffi-handle-put") {
-        vec![2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"]
-    } else if (name == "ffi-handle-poison") {
-        vec![1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"]
-    } else if (name == "ffi-handle-free") {
-        vec![1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
-    } else if (name == "ffi-handle-valid-p") {
-        vec![1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
-    } else if (name == "ffi-ext-bytes-wrap") {
-        vec![1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"]
-    } else if (name == "ffi-secret-alloc") {
-        vec![1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
-    } else if (name == "ffi-zeroize!") {
-        vec![2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"]
-    } else if (name == "ffi-read-u8") {
-        vec![2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
-    } else if (name == "ffi-write-u8") {
-        vec![3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
-    } else if (name == "ffi-memcpy") {
-        vec![3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
-    } else if (name == "ffi-find-json-special") {
-        vec![3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"]
-    } else if (name == "ffi-skip-json-ws") {
-        vec![3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"]
-    } else if (name == "ffi-memset") {
-        vec![3, "rt_ffi_memset", "rt_clo_ffi_memset"]
-    } else if (name == "ffi-span-eq") {
-        vec![3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
-    } else if (name == "ffi-copy-at") {
-        vec![5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
-    } else if (name == "ffi-scan-copy-json-str") {
-        vec![6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
-    } else if (name == "ffi-parse-i64-to") {
-        vec![5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
-    } else if (name == "ffi-parse-f64-to") {
-        vec![5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"]
-    } else if (name == "ffi-memeq") {
-        vec![5, "rt_ffi_memeq", "rt_clo_ffi_memeq"]
-    } else if (name == "ffi-read-leb128-to") {
-        vec![5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"]
-    } else if (name == "ffi-read-zigzag-to") {
-        vec![5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"]
-    } else if (name == "ffi-read-zigzag-array") {
-        vec![5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"]
-    } else if (name == "ffi-write-leb128") {
-        vec![4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"]
-    } else if (name == "ffi-write-zigzag") {
-        vec![4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"]
-    } else if (name == "ffi-write-i64-dec") {
-        vec![4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"]
-    } else if (name == "ffi-write-zigzag-from") {
-        vec![5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"]
-    } else if (name == "ffi-write-zigzag-array") {
-        vec![5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"]
-    } else if (name == "ffi-read-f64-vec") {
-        vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
-    } else if (name == "ffi-read-f64-vec-into!") {
-        vec![3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
-    } else if (name == "ffi-write-f64-vec") {
-        vec![3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
-    } else if (name == "ffi-read-i64-vec") {
-        vec![2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
-    } else if (name == "ffi-write-i64-vec") {
-        vec![3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
-    } else if (name == "ffi-read-i32-vec") {
-        vec![2, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec"]
-    } else if (name == "ffi-read-i32-vec-into!") {
-        vec![3, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into"]
-    } else if (name == "ffi-write-i32-vec") {
-        vec![3, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec"]
-    } else if (name == "ffi-f64-dot-ptr") {
-        vec![3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"]
-    } else if (name == "ffi-f64-dot-norm-ptr") {
-        vec![3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"]
-    } else {
+    if ((!stringp(name)) ||
+        (name.len() < 5) ||
+        (!(al_truthy(&(string_eq_at(name, 0, "ffi-"))))) ||
+        (string_find(name, " ", 0) >= 0) ||
+        (string_find(name, ":", 0) >= 0)) {
         None
+    } else {
+        let tbl = " null-ptr:0 ptr-null?:1 ptr-add:2 read-bytes:2 read-bytes-into!:3 write-bytes:3 crc32c:2 xxh64:3 find-byte:4 read-str:2 read-cstr:2 read-i64:2 read-i64-fx:2 write-i64:3 read-i32:2 read-u32:2 write-i32:3 read-f64:2 write-f64:3 read-f32:2 write-f32:3 read-u32-be:2 write-u32-be:3 read-u64-be:2 write-u64-be:3 alloc-buf:1 free-buf:2 state-get:0 state-set:1 handle-new:1 handle-get:1 handle-set:2 handle-take:1 handle-put:2 handle-poison:1 handle-free:1 handle-valid-p:1 ext-bytes-wrap:1 secret-alloc:1 zeroize!:2 read-u8:2 write-u8:3 memcpy:3 find-json-special:3 skip-json-ws:3 memset:3 span-eq:3 copy-at:5 scan-copy-json-str:6 parse-i64-to:5 parse-f64-to:5 memeq:5 read-leb128-to:5 read-zigzag-to:5 read-zigzag-array:5 write-leb128:4 write-zigzag:4 write-i64-dec:4 write-zigzag-from:5 write-zigzag-array:5 read-f64-vec:2 read-f64-vec-into!:3 write-f64-vec:3 read-i64-vec:2 write-i64-vec:3 read-i32-vec:2 read-i32-vec-into!:3 write-i32-vec:3 f64-dot-ptr:3 f64-dot-norm-ptr:3 ";
+        let pat = concat(" ", concat((&name[4..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ":"));
+        let pos = string_find(tbl, pat, 0);
+        if (pos < 0) {
+            None
+        } else {
+            let ar = al_wrap((al_at(tbl, al_wrap((pos + pat.len()))) - 48));
+            let st = xa_bi_stem_u(name, 4, name.len(), None);
+            vec![ar, concat("rt_ffi_", st), concat("rt_clo_ffi_", st)]
+        }
     }
 }
 
