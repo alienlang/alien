@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 258 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3609,15 +3609,49 @@ def xa_be_leaf_iv_ef_drop(ef, ks):
     else:
         return xa_be_leaf_iv_ef_drop(map_del(ef, head(ks)), tail(ks))
 
-# Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), and
-# readers of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from
-# unchanged `l.val.bits`/`h.refine` aliases).
+# Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
+# of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
+# `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
+# state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
+# parameter it feeds, leaving the stored state short of a fixpoint.
 def xa_be_leaf_iv_dependents_ck(st, b, ck):
     cfg = st.get("cfg")
     s1 = xa_be_leaf_iv_ref_tgts(xa_be_leaf_iv_succs(cfg, b), None)
-    s2 = (s1 if (ck is None) else xa_be_leaf_iv_readers(st, ck, s1))
+    s2 = (s1 if (ck is None) else xa_be_leaf_iv_arg_tgts(st, ck, xa_be_leaf_iv_readers(st, ck, s1)))
     kids = st.get("kids")
     return xa_append_fast((kids.get(b) if (b in kids) else None), s2)
+
+# acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+def xa_be_leaf_iv_arg_tgts(st, ck, acc):
+    if (ck is None):
+        return acc
+    else:
+        k = xa_be_leaf_iv_ckey(st.get("cfg"), head(ck))
+        kt = st.get("ktgts")
+        return xa_be_leaf_iv_arg_tgts(st, tail(ck), (xa_append_fast(kt.get(k), acc) if (k in kt) else acc))
+
+# Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
+def xa_be_leaf_iv_ktgts(cfg, b, nb, acc):
+    if (b >= nb):
+        return acc
+    else:
+        return xa_be_leaf_iv_ktgts(cfg, al_wrap((b + 1)), nb, xa_be_leaf_iv_ktgts_rs(cfg, xa_be_leaf_iv_succs(cfg, b), acc))
+
+def xa_be_leaf_iv_ktgts_rs(cfg, rs, acc):
+    if (rs is None):
+        return acc
+    else:
+        return xa_be_leaf_iv_ktgts_rs(cfg, tail(rs), xa_be_leaf_iv_ktgts_as(cfg, nth(2, head(rs)), nth(1, head(rs)), acc))
+
+def xa_be_leaf_iv_ktgts_as(cfg, as_, tgt, acc):
+    if (as_ is None):
+        return acc
+    elif (pairp(head(as_)) and al_eq(head(head(as_)), sym("var")) and stringp(nth(1, head(as_)))):
+        k = xa_be_leaf_iv_ckey(cfg, nth(1, head(as_)))
+        cur = (acc.get(k) if (k in acc) else None)
+        return xa_be_leaf_iv_ktgts_as(cfg, tail(as_), tgt, (acc if al_truthy(member(tgt, cur)) else map_put(acc, k, cons(tgt, cur))))
+    else:
+        return xa_be_leaf_iv_ktgts_as(cfg, tail(as_), tgt, acc)
 
 # Targets of successor refs rs.
 def xa_be_leaf_iv_ref_tgts(rs, acc):
@@ -3924,6 +3958,8 @@ def xa_be_leaf_iv_analyze(fn, seeds):
                 {},
                 "kuses",
                 xa_be_leaf_iv_kuses(cfg, map_keys(cfg.get("uses")), cfg.get("uses"), {}),
+                "ktgts",
+                xa_be_leaf_iv_ktgts(cfg, 0, nb, {}),
                 "kids",
                 xa_be_leaf_iv_kids(rpo, idom, {}),
                 "imp-ps",
