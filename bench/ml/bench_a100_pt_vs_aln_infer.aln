@@ -357,21 +357,29 @@
 (def- emit-prefill-attn! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
                           (kp i64) (vp i64) (slots i64)) -> any (!io !net !try)
   (let* ((c (modelw-cfg mw))
+         (mode (modelw-mode mw))
          (h (llamacfg-h c))
          (hkv (llamacfg-hkv c))
          (dh (llamacfg-dh c))
          (qw (qkv-width c))
          (qkv (prefillbufs-qkv pb)))
-    (must "rope q bshd"
-          (xf/xf-rope-fwd! sess (list (xf/xf-at qkv 0) nil nil) (list (prefillbufs-q pb) nil nil)
-                           (modelw-rope-cos mw) (modelw-rope-sin mw)
-                           1 sl h dh 1 0 qw 0 (fx* h dh) nil 0))
-    (must "rope kv bshd"
-          (xf/xf-rope-fwd! sess
-            (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)
-            (list (prefillbufs-k pb) (prefillbufs-v pb) nil)
-            (modelw-rope-cos mw) (modelw-rope-sin mw)
-            1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
+    (if (or (equal mode "bf16") (equal mode "f32"))
+      (must "rope qkv bshd"
+            (rt/rt-rpc sess (cat "XFORM_ROPE_QKV_BSHD " (str qkv) " " (str (prefillbufs-q pb)) " "
+                                 (str (prefillbufs-k pb)) " " (str (prefillbufs-v pb)) " "
+                                 (str (modelw-rope-cos mw)) " " (str (modelw-rope-sin mw)) " "
+                                 (str sl) " " (str h) " " (str hkv) " " (str dh) " " (str qw) " 0")))
+      (progn
+        (must "rope q bshd"
+              (xf/xf-rope-fwd! sess (list (xf/xf-at qkv 0) nil nil) (list (prefillbufs-q pb) nil nil)
+                               (modelw-rope-cos mw) (modelw-rope-sin mw)
+                               1 sl h dh 1 0 qw 0 (fx* h dh) nil 0))
+        (must "rope kv bshd"
+              (xf/xf-rope-fwd! sess
+                (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)
+                (list (prefillbufs-k pb) (prefillbufs-v pb) nil)
+                (modelw-rope-cos mw) (modelw-rope-sin mw)
+                1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))))
     (if (fx> slots 0)
       (must "prefill paged kv write"
             (pa/pa-kv-write! sess (prefillbufs-k pb) (prefillbufs-v pb) kp vp slots hkv dh 16))
@@ -399,11 +407,19 @@
             (xf/xf-residual-rmsnorm-fwd! sess
               (prefillbufs-t-out pb) (prefillbufs-x pb) nil (layerw-mlp-norm lw)
               (prefillbufs-x pb) (prefillbufs-h pb) nil sl d 0.00001))
-      (emit-linear! sess (layerw-wgu lw) (prefillbufs-h pb) (prefillbufs-ff pb) sl)
-      (must "swiglu"
-            (xf/xf-swiglu-fwd! sess
-              (xf/xf-at (prefillbufs-ff pb) 0) (xf/xf-at (prefillbufs-ff pb) ff)
-              (prefillbufs-ffo pb) sl ff (fx* 2 ff)))
+      (if (and (equal (modelw-mode mw) "bf16") (fx>= sl 16) (fx<= sl 128))
+        (must "gemm-swiglu"
+              (rt/rt-rpc sess (cat "XFORM_GEMM_SWIGLU " (str (prefillbufs-h pb)) " "
+                                   (str (linw-dense (layerw-wgu lw))) " "
+                                   (str (prefillbufs-ffo pb)) " "
+                                   (str (prefillbufs-ff pb)) " "
+                                   (str sl) " " (str ff) " " (str d))))
+        (progn
+          (emit-linear! sess (layerw-wgu lw) (prefillbufs-h pb) (prefillbufs-ff pb) sl)
+          (must "swiglu"
+                (xf/xf-swiglu-fwd! sess
+                  (xf/xf-at (prefillbufs-ff pb) 0) (xf/xf-at (prefillbufs-ff pb) ff)
+                  (prefillbufs-ffo pb) sl ff (fx* 2 ff)))))
       (emit-linear! sess (layerw-wdown lw) (prefillbufs-ffo pb) (prefillbufs-t-out pb) sl)
       (must "res-rms-next"
             (xf/xf-residual-rmsnorm-fwd! sess
@@ -705,7 +721,7 @@
          (_cb (must "cg begin pre" (cg/cg-begin! sess)))
          (_ce (emit-prefill! sess mw pb sl nil nil 0))
          (gid (must "cg end pre" (cg/cg-end! sess)))
-         (tm (time-cgraph! sess gid 3 iters))
+         (tm (time-cgraph! sess gid 5 iters))
          (gpu-ms (car tm))
          (med-ms (cdr tm))
          (tok-s (if (f64> gpu-ms 0.0) (f64/ (f64* (f64 sl) 1000.0) gpu-ms) 0.0))
@@ -1083,11 +1099,14 @@
     ((equal (car xs) "--") (cdr xs))
     (t (cli-args (cdr xs)))))
 
-;; Looks up a "--flag value" pair in argv, returning default-val if absent.
+;; Looks up a "--flag value" pair in argv, raising on a dangling flag and returning default-val if absent.
 (def- cli-opt ((args (list str)) (flag str) (default-val str)) -> str
   (cond
-    ((or (null args) (null (cdr args))) default-val)
-    ((equal (car args) flag) (car (cdr args)))
+    ((null args) default-val)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "bench_a100_pt_vs_aln_infer: missing value for " flag))
+       (car (cdr args))))
     (t (cli-opt (cdr args) flag default-val))))
 
 ;; Splits a comma-separated string into non-empty tokens.
@@ -1114,12 +1133,27 @@
          (iters (or (s/parse-int-strict (cli-opt args "--iters" "15")) 15))
          (out-json (cli-opt args "--out-json" ""))
          (pdir (cli-opt args "--parity-dir" "./parity_tmp"))
+         (_chk-rt (if (sh/exec-p rt-bin)
+                    t
+                    (error (cat "bench_a100_pt_vs_aln_infer: --rt binary not executable: " rt-bin))))
          (sess-r (rt/rt-start-device rt-bin "cuda" 0)))
     (if (eq (car sess-r) 'err)
-      (progn
-        (print (cat "[SKIP] bench_a100_pt_vs_aln_infer: CUDA unavailable (" (str (cdr sess-r)) ")"))
-        0)
+      ;; Verify rt-bin is a working alien-ml-rt daemon via a CPU INFO handshake before reporting a
+      ;; CUDA-unavailable skip, so broken or non-daemon --rt binaries (e.g. /usr/bin/false) fail closed.
+      (let ((cpu-r (rt/rt-start rt-bin "cpu")))
+        (if (eq (car cpu-r) 'ok)
+          (let* ((cs (cdr cpu-r))
+                 (ir (rt/rt-info cs)))
+            (rt/rt-stop cs)
+            (if (eq (car ir) 'ok)
+              (progn
+                (print (cat "[SKIP] bench_a100_pt_vs_aln_infer: CUDA unavailable (" (str (cdr sess-r)) ")"))
+                0)
+              (error (cat "bench_a100_pt_vs_aln_infer: --rt daemon INFO probe failed (" (str (cdr ir)) ")"))))
+          (error (cat "bench_a100_pt_vs_aln_infer: --rt daemon failed to start ("
+                      (str (cdr sess-r)) "; cpu probe: " (str (cdr cpu-r)) ")"))))
       (let* ((sess (cdr sess-r))
+             (_sw (must "static weights" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1")))
              (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))
              (_qw (must "quant warmup" (qnt/quant-warmup! sess)))
              (sm-arch (info-str! sess "sm_arch")))
