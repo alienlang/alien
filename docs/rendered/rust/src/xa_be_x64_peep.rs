@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1417,7 +1417,20 @@ pub fn xa_be_x64_peep_run_ex(xs: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p
         let ins = xa_be_x64_peep_subst_ins(ins0, copy_m);
         let r1 = tail(xs);
         let op = head(ins);
-        match op {
+        let tsc = if ((op == 28) &&
+                pairp(last_flags) &&
+                al_eq(head(last_flags), sym("setcc")) &&
+                (nth(1, ins) == nth(2, last_flags)) &&
+                (nth(2, ins) == nth(2, last_flags)) &&
+                al_truthy(&(xa_be_x64_invertible_cc_p(nth(3, last_flags))))) {
+            xa_be_x64_peep_tsc_rw(r1, nth(3, last_flags), 0, None, None)
+        } else {
+            None
+        };
+        match (if al_truthy(&(tsc)) { -1 } else { op }) {
+            -1 => {
+                xa_be_x64_peep_run_ex(tsc, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
+            }
             0 => {
                 xa_be_x64_peep_arm_0(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
             }
@@ -1434,6 +1447,40 @@ pub fn xa_be_x64_peep_run_ex(xs: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p
                 xa_be_x64_peep_run_ex_tail(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
             }
         }
+    }
+}
+
+/// Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
+/// `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
+/// the test goes (the setcc and its zero-extension then die with d, via liveness). Scans xs (after the test) across the
+/// flag-free moves of `xa-be-x64-pp-scg-ok-p`; ends at a flag writer, or at any other instruction where the flags are
+/// dead; another flag reader fails, and so does any label before the first rewritten cmov. Returns the rewritten xs, or
+/// nil (also when no cmov was rewritten).
+pub fn xa_be_x64_peep_tsc_rw(xs: Val, cc: Val, k: i64, seen: Val, acc: Val) -> Val {
+    let ins = (if pairp(xs) { head(xs) } else { None });
+    let op = (if (pairp(xs) && pairp(head(xs))) { head(head(xs)) } else { -1 });
+    if (xs.is_none() || (k > 16)) {
+        None
+    } else if ((op == 76) && ((nth(1, ins) == "e") || (nth(1, ins) == "ne"))) {
+        xa_be_x64_peep_tsc_rw(tail(xs), cc, al_wrap((k + 1)), true, cons(
+            vec![
+                76,
+                (if (nth(1, ins) == "ne") { cc } else { xa_be_x64_invert_cc(cc) }),
+                nth(2, ins),
+                nth(3, ins)
+            ],
+            acc
+        ))
+    } else if al_truthy(&(member(op, vec![1, 2, 3, 4, 14, 135, 136, 148]))) {
+        xa_be_x64_peep_tsc_rw(tail(xs), cc, al_wrap((k + 1)), seen, cons(ins, acc))
+    } else if (!al_truthy(&(seen))) {
+        None
+    } else if al_truthy(&(member(op, vec![10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 163]))) {
+        xa_rev_prepend(acc, xs)
+    } else if al_truthy(&(xa_be_x64_pp_r2_flags_dead_p(xs, 16))) {
+        xa_rev_prepend(acc, xs)
+    } else {
+        None
     }
 }
 
@@ -3911,6 +3958,43 @@ pub fn xa_be_x64_pp_try_r2_ex3(ins: Val, r1: Val, lt_m: Val, ref_m: Val, st32_m:
         pairp(tail(r1)) &&
         (head(tail(r1)) == vec![28, nth(2, ins), nth(2, ins)])) {
         xa_be_x64_pp_try_setcc_cmov(nth(1, ins), nth(2, ins), tail(tail(r1)), lt_m, no_mv_ret_p)
+    } else if ((op == 140) &&
+        al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
+        pairp(r1) &&
+        (head(r1) == vec![141, nth(2, ins)])) {
+        xa_be_x64_pp_try_setcc_gap_cmov(nth(1, ins), nth(2, ins), tail(r1), None, 0, lt_m, no_mv_ret_p)
+    } else {
+        None
+    }
+}
+
+/// `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
+/// then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
+/// flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
+/// and the setcc + movzx go too when c is dead after the cmov. Returns `(cons rev-emitted rest)` or nil.
+// local
+fn xa_be_x64_pp_try_setcc_gap_cmov(cc: Val, c: i64, xs: Val, gap: Val, k: i64, lt_m: Val, no_mv_ret_p: Val) -> Val {
+    if (xs.is_none() || (k > 8)) {
+        None
+    } else if ((head(xs) == vec![28, c, c]) && (k > 0)) {
+        xa_be_x64_pp_scm_loop(cc, c, tail(xs), 0, gap, lt_m, no_mv_ret_p)
+    } else if al_truthy(&(xa_be_x64_pp_scg_ok_p(head(xs), c))) {
+        xa_be_x64_pp_try_setcc_gap_cmov(cc, c, tail(xs), cons(head(xs), gap), al_wrap((k + 1)), lt_m, no_mv_ret_p)
+    } else {
+        None
+    }
+}
+
+/// A flag-free instruction (mov-rr 1, mov-rm 2, mov-mr 3, mov-ri 4 (always `movl $imm`, never `xor`), lea 14, mov-rm32 135,
+/// mov-mr32 136, lea-sib 148) none of whose operand fields is the register c (so it neither reads nor writes c).
+// local
+fn xa_be_x64_pp_scg_ok_p(ins: Val, c: i64) -> Val {
+    if pairp(ins) {
+        if al_truthy(&(member(head(ins), vec![1, 2, 3, 4, 14, 135, 136, 148]))) {
+            (!(al_truthy(&(member(c, tail(ins))))))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -5138,7 +5222,8 @@ fn xa_be_x64_pp_try_setcc_cmov(cc: Val, c: i64, xs: Val, lt_m: Val, no_mv_ret_p:
     xa_be_x64_pp_scm_loop(cc, c, xs, 0, None, lt_m, no_mv_ret_p)
 }
 
-/// Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+/// Inner scanner for `xa-be-x64-pp-try-setcc-cmov`: up to 2 mov-rr / mov-ri (`(4 r k)` always encodes as `movl $k`, never
+/// the flag-clobbering `xor`) not touching c before the cmov.
 // local
 fn xa_be_x64_pp_scm_loop(cc: Val, c: i64, xs: Val, k: i64, mid: Val, lt_m: Val, no_mv_ret_p: Val) -> Val {
     if xs.is_none() {

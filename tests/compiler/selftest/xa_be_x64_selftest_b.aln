@@ -858,3 +858,86 @@
     (if (and ok-sb ok-imm)
       t
       (error "x64 nosb2 facts/attrs or imm-op bigint selftest failed"))))
+
+;; The x86-64 peephole run of IR list xs with no label references, no jump table and no incoming facts.
+(def xa-be-x64-tsc-run (xs) (xa-be-x64-peep-run xs (cons (map) (map)) -1000000000 nil nil nil nil nil nil))
+;; Self-test of the redundant `test d, d` after `setcc cc, d` + `movzx d` (`xa-be-x64-peep-tsc-rw`): the following
+;; `cmov e|ne` read cc / `!cc` directly when no flag writer, d write, or other flag reader intervenes. "OK <n>" or raises.
+(def xa-be-x64-tsc-selftest ()
+  (let* ((pre (list '(10 7 9) '(140 "le" 2) '(141 2)))
+         (tail (list '(22 3 4) '(21)))
+         (cases
+           (list
+             (list "tsc-e-inverts" (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(14 8 1 8) '(28 2 2) '(76 "e" 8 1)) tail)))
+               (xa-append-fast pre (xa-append-fast (list '(14 8 1 8) '(76 "g" 8 1)) tail)))
+             (list "tsc-ne-keeps" (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(28 2 2) '(76 "ne" 8 1)) tail)))
+               (xa-append-fast pre (xa-append-fast (list '(76 "le" 8 1)) tail)))
+             (list "tsc-two-cmovs" (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(28 2 2) '(76 "ne" 8 1) '(4 11 5) '(76 "e" 9 11)) tail)))
+               (xa-append-fast pre (xa-append-fast (list '(76 "le" 8 1) '(4 11 5) '(76 "g" 9 11)) tail)))
+             (list "tsc-flag-writer-between-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(11 8 1) '(28 2 2) '(76 "e" 8 1)) tail))) '(28 2 2)) t)
+             (list "tsc-d-written-keeps-cmov"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(1 2 3) '(28 2 2) '(76 "e" 8 1)) tail))) '(76 "e" 8 1)) t)
+             (list "tsc-other-cc-reader-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(28 2 2) '(76 "g" 8 1)) tail))) '(28 2 2)) t)
+             (list "tsc-no-movzx-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (list '(10 7 9) '(140 "le" 2) '(28 2 2) '(76 "e" 8 1) '(22 3 4) '(21))) '(28 2 2)) t)
+             (list "tsc-live-flags-into-jcc-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (xa-append-fast pre (list '(28 2 2) '(76 "e" 8 1) '(5 "e" 10) '(21) '(0 10) '(21)))) '(28 2 2)) t)
+             (list "tsc-test-other-reg-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (xa-append-fast pre (xa-append-fast (list '(28 3 3) '(76 "e" 8 1)) tail))) '(28 3 3)) t)
+             (list "tsc-flags-dead-at-ret" (xa-be-x64-tsc-run (xa-append-fast pre (list '(28 2 2) '(76 "e" 8 1) '(1 3 8) '(21))))
+               (xa-append-fast pre (list '(76 "g" 8 1) '(1 3 8) '(21))))
+             (list "tsc-flags-dead-at-call"
+               (xa-be-x64-ir-has-exact-op-p (xa-be-x64-tsc-run (xa-append-fast pre (list '(28 2 2) '(76 "e" 8 1) '(9 "rt_x") '(21)))) '(76 "g" 8 1)) t)
+             (list "tsc-reader-after-trailing-moves-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p
+                 (xa-be-x64-tsc-run (xa-append-fast pre (list '(28 2 2) '(76 "e" 8 1) '(1 3 8) '(4 9 5) '(5 "e" 10) '(21) '(0 10) '(21))))
+                 '(28 2 2))
+               t)
+             (list "tsc-label-before-cmov-keeps-test"
+               (xa-be-x64-ir-has-exact-op-p
+                 (xa-be-x64-peep-run (xa-append-fast pre (xa-append-fast (list '(28 2 2) '(0 10) '(76 "e" 8 1)) tail))
+                   (cons (put (map) 10 t) (map)) -1000000000 nil nil nil nil nil nil)
+                 '(28 2 2))
+               t))))
+    (xa-be-x64-tsc-loop (xa-append-fast cases (xa-be-x64-scg-cases)) 0)))
+;; R2 setcc-gap-cmov cases (`xa-be-x64-pp-try-setcc-gap-cmov` through `xa-be-x64-pp-r2-pass`): `(140 "l" 10) (141 10)`,
+;; a gap, `(28 10 10) (76 "e" 8 1)` and a tail.
+(def xa-be-x64-scg-ir (gap tl) (xa-append-fast (list '(140 "l" 10) '(141 10)) (xa-append-fast gap (xa-append-fast (list '(28 10 10) '(76 "e" 8 1)) tl))))
+(def xa-be-x64-scg-run (gap tl) (xa-be-x64-pp-r2-pass (xa-be-x64-scg-ir gap tl)))
+;; The fused result: the gap, `cmov ge` and the tail (setcc and movzx dropped with r10 dead).
+(def xa-be-x64-scg-fused (gap tl) (xa-append-fast gap (cons '(76 "ge" 8 1) tl)))
+(def xa-be-x64-scg-cases ()
+  (let* ((tl (list '(22 3 4) '(21)))
+         (g8 (list '(1 8 9) '(4 11 5) '(14 12 1 8) '(2 13 5 -8) '(3 5 -16 7) '(135 14 5 -24) '(136 5 -32 7) '(148 15 1 2 4 8)))
+         (g9 (cons '(1 6 7) g8)))
+    (list
+      (list "scg-gap-1" (xa-be-x64-scg-run (list '(1 8 9)) tl) (xa-be-x64-scg-fused (list '(1 8 9)) tl))
+      (list "scg-gap-8-every-form" (xa-be-x64-scg-run g8 tl) (xa-be-x64-scg-fused g8 tl))
+      (list "scg-gap-9-refused" (xa-be-x64-ir-has-exact-op-p (xa-be-x64-scg-run g9 tl) '(28 10 10)) t)
+      (list "scg-mov-rm" (xa-be-x64-scg-run (list '(2 8 5 -8)) tl) (xa-be-x64-scg-fused (list '(2 8 5 -8)) tl))
+      (list "scg-mov-mr" (xa-be-x64-scg-run (list '(3 5 -8 7)) tl) (xa-be-x64-scg-fused (list '(3 5 -8 7)) tl))
+      (list "scg-mov-ri" (xa-be-x64-scg-run (list '(4 8 5)) tl) (xa-be-x64-scg-fused (list '(4 8 5)) tl))
+      (list "scg-lea" (xa-be-x64-scg-run (list '(14 8 1 8)) tl) (xa-be-x64-scg-fused (list '(14 8 1 8)) tl))
+      (list "scg-mov-rm32" (xa-be-x64-scg-run (list '(135 8 5 -16)) tl) (xa-be-x64-scg-fused (list '(135 8 5 -16)) tl))
+      (list "scg-mov-mr32" (xa-be-x64-scg-run (list '(136 5 -16 7)) tl) (xa-be-x64-scg-fused (list '(136 5 -16 7)) tl))
+      (list "scg-lea-sib" (xa-be-x64-scg-run (list '(148 8 1 2 4 8)) tl) (xa-be-x64-scg-fused (list '(148 8 1 2 4 8)) tl))
+      (list "scg-gap-reads-d-refused" (xa-be-x64-ir-has-exact-op-p (xa-be-x64-scg-run (list '(1 8 10)) tl) '(76 "ge" 8 1)) nil)
+      (list "scg-gap-writes-d-refused" (xa-be-x64-ir-has-exact-op-p (xa-be-x64-scg-run (list '(1 10 9)) tl) '(76 "ge" 8 1)) nil)
+      (list "scg-gap-label-refused" (xa-be-x64-ir-has-exact-op-p (xa-be-x64-scg-run (list '(0 99)) tl) '(76 "ge" 8 1)) nil)
+      (list "scg-gap-flag-reader-refused" (xa-be-x64-ir-has-exact-op-p (xa-be-x64-scg-run (list '(140 "e" 9)) tl) '(76 "ge" 8 1)) nil)
+      (list "scg-live-d-keeps-setcc" (xa-be-x64-scg-run (list '(1 8 9)) (list '(1 3 10) '(21)))
+        (list '(140 "l" 10) '(141 10) '(1 8 9) '(76 "ge" 8 1) '(1 3 10) '(21)))
+      (list "scg-parity-refused"
+        (xa-be-x64-pp-r2-pass (list '(140 "p" 10) '(141 10) '(1 8 9) '(28 10 10) '(76 "e" 8 1) '(22 3 4) '(21)))
+        (list '(140 "p" 10) '(141 10) '(1 8 9) '(28 10 10) '(76 "e" 8 1) '(22 3 4) '(21)))
+      (list "scg-ucomisd-oeq-refused"
+        (xa-be-x64-ir-has-exact-op-p
+          (xa-be-x64-pp-r2-pass (list '(140 "e" 10) '(141 10) '(4 11 0) '(76 "b" 10 11) '(28 10 10) '(76 "e" 8 1) '(22 3 4) '(21)))
+          '(28 10 10))
+        t))))
+(def xa-be-x64-tsc-loop (cs (n i64))
+  (cond ((null cs) (cat "OK " (str n)))
+        ((equal (nth 1 (car cs)) (nth 2 (car cs))) (xa-be-x64-tsc-loop (cdr cs) (fx+ n 1)))
+        (t (error (cat "xa-be-x64-tsc-selftest: case " (nth 0 (car cs)) " got " (str (nth 1 (car cs))) " want " (str (nth 2 (car cs))))))))

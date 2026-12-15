@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1781,7 +1781,21 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
     const ins = xaBeX64PeepSubstIns(ins0, copyM);
     const r1 = tail(xs);
     const op = head(ins);
-    switch (op) {
+    const tsc = (
+      ((op === 28n) &&
+        pairp(lastFlags) &&
+        al_eq(head(lastFlags), sym("setcc")) &&
+        (nth(1n, ins) === nth(2n, lastFlags)) &&
+        (nth(2n, ins) === nth(2n, lastFlags)) &&
+        al_truthy(xaBeX64InvertibleCcP(nth(3n, lastFlags))))
+        ? xaBeX64PeepTscRw(r1, nth(3n, lastFlags), 0n, null, null)
+        : null
+    );
+    switch ((al_truthy(tsc) ? -1n : op)) {
+      case -1n:
+      {
+        return xaBeX64PeepRunEx(tsc, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
+      }
       case 0n:
       {
         return xaBeX64PeepArm0(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
@@ -1805,6 +1819,38 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
         return xaBeX64PeepRunExTail(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
       }
     }
+  }
+}
+
+/**
+ * Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
+ * `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
+ * the test goes (the setcc and its zero-extension then die with d, via liveness). Scans xs (after the test) across the
+ * flag-free moves of `xa-be-x64-pp-scg-ok-p`; ends at a flag writer, or at any other instruction where the flags are
+ * dead; another flag reader fails, and so does any label before the first rewritten cmov. Returns the rewritten xs, or
+ * nil (also when no cmov was rewritten).
+ */
+/** @param {bigint} k */
+function xaBeX64PeepTscRw(xs, cc, k, seen, acc) {
+  const ins = (pairp(xs) ? head(xs) : null);
+  const op = ((pairp(xs) && pairp(head(xs))) ? head(head(xs)) : -1n);
+  if (((xs === null) || (k > 16n))) {
+    return null;
+  } else if (((op === 76n) && (al_equal(nth(1n, ins), "e") || al_equal(nth(1n, ins), "ne")))) {
+    return xaBeX64PeepTscRw(tail(xs), cc, al_wrap((k + 1n)), true, cons(
+      [76n, (al_equal(nth(1n, ins), "ne") ? cc : xaBeX64InvertCc(cc)), nth(2n, ins), nth(3n, ins)],
+      acc
+    ));
+  } else if (al_truthy(member(op, [1n, 2n, 3n, 4n, 14n, 135n, 136n, 148n]))) {
+    return xaBeX64PeepTscRw(tail(xs), cc, al_wrap((k + 1n)), seen, cons(ins, acc));
+  } else if ((!al_truthy(seen))) {
+    return null;
+  } else if (al_truthy(member(op, [10n, 11n, 12n, 13n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 31n, 32n, 33n, 61n, 163n]))) {
+    return xaRevPrepend(acc, xs);
+  } else if (al_truthy(xaBeX64PpR2FlagsDeadP(xs, 16n))) {
+    return xaRevPrepend(acc, xs);
+  } else {
+    return null;
   }
 }
 
@@ -4432,9 +4478,52 @@ function xaBeX64PpTryR2Ex3(ins, r1, ltM, refM, st32M, lposM, curI, noMvRetP) {
     pairp(tail(r1)) &&
     al_equal(head(tail(r1)), [28n, nth(2n, ins), nth(2n, ins)]))) {
     return xaBeX64PpTrySetccCmov(nth(1n, ins), nth(2n, ins), tail(tail(r1)), ltM, noMvRetP);
+  } else if (((op === 140n) &&
+    al_truthy(xaBeX64InvertibleCcP(nth(1n, ins))) &&
+    pairp(r1) &&
+    al_equal(head(r1), [141n, nth(2n, ins)]))) {
+    return xaBeX64PpTrySetccGapCmov(nth(1n, ins), nth(2n, ins), tail(r1), null, 0n, ltM, noMvRetP);
   } else {
     return null;
   }
+}
+
+/**
+ * `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
+ * then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
+ * flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
+ * and the setcc + movzx go too when c is dead after the cmov. Returns `(cons rev-emitted rest)` or nil.
+ */
+// local
+/** @param {bigint} c @param {bigint} k */
+function xaBeX64PpTrySetccGapCmov(cc, c, xs, gap, k, ltM, noMvRetP) {
+  if (((xs === null) || (k > 8n))) {
+    return null;
+  } else if ((al_equal(head(xs), [28n, c, c]) && (k > 0n))) {
+    return xaBeX64PpScmLoop(cc, c, tail(xs), 0n, gap, ltM, noMvRetP);
+  } else if (al_truthy(xaBeX64PpScgOkP(head(xs), c))) {
+    return xaBeX64PpTrySetccGapCmov(cc, c, tail(xs), cons(head(xs), gap), al_wrap((k + 1n)), ltM, noMvRetP);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * A flag-free instruction (mov-rr 1, mov-rm 2, mov-mr 3, mov-ri 4 (always `movl $imm`, never `xor`), lea 14, mov-rm32 135,
+ * mov-mr32 136, lea-sib 148) none of whose operand fields is the register c (so it neither reads nor writes c).
+ */
+// local
+/** @param {bigint} c */
+function xaBeX64PpScgOkP(ins, c) {
+  return (
+    pairp(ins)
+      ? (
+        al_truthy(member(head(ins), [1n, 2n, 3n, 4n, 14n, 135n, 136n, 148n]))
+          ? al_bool((!(al_truthy(member(c, tail(ins))))))
+          : null
+      )
+      : null
+  );
 }
 
 function xaBeX64PpTryR2Ex(ins, r1, ltM, refM, noMvRetP) {
@@ -5714,7 +5803,10 @@ function xaBeX64PpTrySetccCmov(cc, c, xs, ltM, noMvRetP) {
   return xaBeX64PpScmLoop(cc, c, xs, 0n, null, ltM, noMvRetP);
 }
 
-/** Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS). */
+/**
+ * Inner scanner for `xa-be-x64-pp-try-setcc-cmov`: up to 2 mov-rr / mov-ri (`(4 r k)` always encodes as `movl $k`, never
+ * the flag-clobbering `xor`) not touching c before the cmov.
+ */
 // local
 /** @param {bigint} c @param {bigint} k */
 function xaBeX64PpScmLoop(cc, c, xs, k, mid, ltM, noMvRetP) {

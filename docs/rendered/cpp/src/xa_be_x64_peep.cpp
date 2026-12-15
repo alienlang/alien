@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 139 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -415,6 +415,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   else { (void)b; }
   return a;
 }
+template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    for (const auto& e : xs) { if (al_equal(x, e)) return true; }
+    return false;
+  } else { (void)x; (void)xs; return false; }
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -487,6 +493,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_x64_peep_label_info_bs(auto xs, auto ref_m, auto flag_m, std::vector<int64_t> sb, int64_t lo, int64_t hi, auto seen, auto back_m, auto pred_m, auto prev_ins);
 [[nodiscard]] AlVal xa_be_x64_peep_label_info_m(auto xs, auto ref_m, auto flag_m, auto seen, auto back_m, auto pred_m, auto prev_ins);
 [[nodiscard]] AlVal xa_be_x64_peep_flags_dead_next_p(auto rest, auto flag_m, auto fuel);
+[[nodiscard]] AlVal xa_be_x64_peep_tsc_rw(auto xs, auto cc, int64_t k, auto seen, auto acc);
 [[nodiscard]] AlVal xa_be_x64_peep_run_ex_tail(auto ins, auto op, auto r1, auto ref_m, auto safe_slot_min, auto has_jtbl_p, auto copy_m, auto and_m, auto slot_m, auto const_m, auto last_flags, auto back_m, auto edge_cm, auto acc);
 [[nodiscard]] AlVal xa_be_x64_peep_dead_after_p(auto d, auto xs, int64_t fuel);
 [[nodiscard]] AlVal xa_be_x64_peep_arm_145(auto ins, auto r1, auto ref_m, auto safe_slot_min, auto has_jtbl_p, auto copy_m, auto and_m, auto slot_m, auto const_m, auto last_flags, auto back_m, auto edge_cm, auto acc);
@@ -496,6 +503,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_x64_peep_arm_2(auto ins, auto r1, auto ref_m, auto safe_slot_min, auto has_jtbl_p, auto copy_m, auto and_m, auto slot_m, auto const_m, auto last_flags, auto back_m, auto edge_cm, auto acc);
 [[nodiscard]] AlVal xa_be_x64_peep_arm_5(auto ins, auto r1, auto ref_m, auto safe_slot_min, auto has_jtbl_p, auto copy_m, auto and_m, auto slot_m, auto const_m, auto last_flags, auto back_m, auto edge_cm, auto acc);
 [[nodiscard]] AlVal xa_be_x64_peep_arm_14(auto ins, auto r1, auto ref_m, auto safe_slot_min, auto has_jtbl_p, auto copy_m, auto and_m, auto slot_m, auto const_m, auto last_flags, auto back_m, auto edge_cm, auto acc);
+[[nodiscard]] AlVal xa_be_x64_pp_try_setcc_gap_cmov(auto cc, int64_t c, auto xs, auto gap, int64_t k, auto lt_m, auto no_mv_ret_p);
+[[nodiscard]] AlVal xa_be_x64_pp_scg_ok_p(auto ins, int64_t c);
 [[nodiscard]] AlVal xa_be_x64_pp_r2_flags_dead_lt_p(auto xs, auto lt_m, int64_t fuel);
 [[nodiscard]] AlVal xa_be_x64_pp_r2_flags_dead_p(auto xs, int64_t fuel);
 [[nodiscard]] AlVal xa_be_x64_pp_r2_dead_p(int64_t r, auto xs, auto lt_m, int64_t fuel);
@@ -2321,9 +2330,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto ins = xa_be_x64_peep_subst_ins(ins0, copy_m);
     const auto r1 = al_tail(xs);
     const auto op = al_head(ins);
-    const auto xar_case_k = op;
+    const auto tsc = [&]() -> AlVal {
+      if ((op == int64_t{28}) &&
+        al_is_pair(last_flags) &&
+        al_eq(al_head(last_flags), al_sym("setcc")) &&
+        (al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, last_flags)) &&
+        (al_nth(int64_t{2}, ins) == al_nth(int64_t{2}, last_flags)) &&
+        al_truthy(xa_be_x64_invertible_cc_p(al_nth(int64_t{3}, last_flags)))) {
+        return xa_be_x64_peep_tsc_rw(r1, al_nth(int64_t{3}, last_flags), int64_t{0}, nullptr, nullptr);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto xar_case_k = al_if(al_truthy(tsc), [&]() { return int64_t{-1}; }, [&]() { return op; });
     if (al_is_int(xar_case_k)) {
       switch (al_int(xar_case_k)) {
+        case int64_t{-1}:
+        {
+          return xa_be_x64_peep_run_ex(
+            tsc,
+            ref_m,
+            safe_slot_min,
+            has_jtbl_p,
+            copy_m,
+            and_m,
+            slot_m,
+            const_m,
+            last_flags,
+            back_m,
+            edge_cm,
+            acc
+          );
+        }
         case int64_t{0}:
         {
           return xa_be_x64_peep_arm_0(
@@ -2416,6 +2454,76 @@ template <typename C> inline auto al_reverse(const C& xs) {
       edge_cm,
       acc
     );
+  }
+}
+
+/// Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
+/// `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
+/// the test goes (the setcc and its zero-extension then die with d, via liveness). Scans xs (after the test) across the
+/// flag-free moves of `xa-be-x64-pp-scg-ok-p`; ends at a flag writer, or at any other instruction where the flags are
+/// dead; another flag reader fails, and so does any label before the first rewritten cmov. Returns the rewritten xs, or
+/// nil (also when no cmov was rewritten).
+[[nodiscard]] AlVal xa_be_x64_peep_tsc_rw(auto xs, auto cc, int64_t k, auto seen, auto acc) {
+  const auto ins = al_if(al_is_pair(xs), [&]() { return al_head(xs); }, [&]() { return nullptr; });
+  const auto op = al_if((al_is_pair(xs) && al_is_pair(al_head(xs))), [&]() { return al_head(al_head(xs)); }, [&]() { return int64_t{-1}; });
+  if (al_is_null(xs) || (k > int64_t{16})) {
+    return nullptr;
+  } else if ((op == int64_t{76}) &&
+    (al_equal(al_nth(int64_t{1}, ins), "e") || al_equal(al_nth(int64_t{1}, ins), "ne"))) {
+    return xa_be_x64_peep_tsc_rw(
+      al_tail(xs),
+      cc,
+      al_fx_add(k, int64_t{1}),
+      true,
+      al_cons(al_list(
+        int64_t{76},
+        al_if(al_equal(al_nth(int64_t{1}, ins), "ne"), [&]() { return cc; }, [&]() { return xa_be_x64_invert_cc(cc); }),
+        al_nth(int64_t{2}, ins),
+        al_nth(int64_t{3}, ins)
+      ), acc)
+    );
+  } else if (al_truthy(al_member(op, sexp(
+    int64_t{1},
+    int64_t{2},
+    int64_t{3},
+    int64_t{4},
+    int64_t{14},
+    int64_t{135},
+    int64_t{136},
+    int64_t{148}
+  )))) {
+    return xa_be_x64_peep_tsc_rw(
+      al_tail(xs),
+      cc,
+      al_fx_add(k, int64_t{1}),
+      seen,
+      al_cons(ins, acc)
+    );
+  } else if (!al_truthy(seen)) {
+    return nullptr;
+  } else if (al_truthy(al_member(op, sexp(
+    int64_t{10},
+    int64_t{11},
+    int64_t{12},
+    int64_t{13},
+    int64_t{22},
+    int64_t{23},
+    int64_t{24},
+    int64_t{25},
+    int64_t{26},
+    int64_t{27},
+    int64_t{28},
+    int64_t{31},
+    int64_t{32},
+    int64_t{33},
+    int64_t{61},
+    int64_t{163}
+  )))) {
+    return xa_rev_prepend(acc, xs);
+  } else if (al_truthy(xa_be_x64_pp_r2_flags_dead_p(xs, int64_t{16}))) {
+    return xa_rev_prepend(acc, xs);
+  } else {
+    return nullptr;
   }
 }
 
@@ -6880,9 +6988,73 @@ template <typename C> inline auto al_reverse(const C& xs) {
       lt_m,
       no_mv_ret_p
     );
+  } else if ((op == int64_t{140}) &&
+    al_truthy(xa_be_x64_invertible_cc_p(al_nth(int64_t{1}, ins))) &&
+    al_is_pair(r1) &&
+    al_equal(al_head(r1), al_list(int64_t{141}, al_nth(int64_t{2}, ins)))) {
+    return xa_be_x64_pp_try_setcc_gap_cmov(
+      al_nth(int64_t{1}, ins),
+      al_nth(int64_t{2}, ins),
+      al_tail(r1),
+      nullptr,
+      int64_t{0},
+      lt_m,
+      no_mv_ret_p
+    );
   } else {
     return nullptr;
   }
+}
+
+/// `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
+/// then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
+/// flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
+/// and the setcc + movzx go too when c is dead after the cmov. Returns `(cons rev-emitted rest)` or nil.
+// local
+[[nodiscard]] AlVal xa_be_x64_pp_try_setcc_gap_cmov(auto cc, int64_t c, auto xs, auto gap, int64_t k, auto lt_m, auto no_mv_ret_p) {
+  if (al_is_null(xs) || (k > int64_t{8})) {
+    return nullptr;
+  } else if (al_equal(al_head(xs), al_list(int64_t{28}, c, c)) && (k > int64_t{0})) {
+    return xa_be_x64_pp_scm_loop(cc, c, al_tail(xs), int64_t{0}, gap, lt_m, no_mv_ret_p);
+  } else if (al_truthy(xa_be_x64_pp_scg_ok_p(al_head(xs), c))) {
+    return xa_be_x64_pp_try_setcc_gap_cmov(
+      cc,
+      c,
+      al_tail(xs),
+      al_cons(al_head(xs), gap),
+      al_fx_add(k, int64_t{1}),
+      lt_m,
+      no_mv_ret_p
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// A flag-free instruction (mov-rr 1, mov-rm 2, mov-mr 3, mov-ri 4 (always `movl $imm`, never `xor`), lea 14, mov-rm32 135,
+/// mov-mr32 136, lea-sib 148) none of whose operand fields is the register c (so it neither reads nor writes c).
+// local
+[[nodiscard]] AlVal xa_be_x64_pp_scg_ok_p(auto ins, int64_t c) {
+  return al_and(
+    al_is_pair(ins),
+    [&]() -> AlVal {
+      return al_and(
+        al_member(al_head(ins), sexp(
+          int64_t{1},
+          int64_t{2},
+          int64_t{3},
+          int64_t{4},
+          int64_t{14},
+          int64_t{135},
+          int64_t{136},
+          int64_t{148}
+        )),
+        [&]() -> AlVal {
+          return (!(al_truthy(al_member(c, al_tail(ins)))));
+        }
+      );
+    }
+  );
 }
 
 [[nodiscard]] AlVal xa_be_x64_pp_try_r2_ex(auto ins, auto r1, auto lt_m, auto ref_m, auto no_mv_ret_p) {
@@ -8444,7 +8616,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_be_x64_pp_scm_loop(cc, c, xs, int64_t{0}, nullptr, lt_m, no_mv_ret_p);
 }
 
-/// Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+/// Inner scanner for `xa-be-x64-pp-try-setcc-cmov`: up to 2 mov-rr / mov-ri (`(4 r k)` always encodes as `movl $k`, never
+/// the flag-clobbering `xor`) not touching c before the cmov.
 // local
 [[nodiscard]] AlVal xa_be_x64_pp_scm_loop(auto cc, int64_t c, auto xs, int64_t k, auto mid, auto lt_m, auto no_mv_ret_p) {
   if (al_is_null(xs)) {
