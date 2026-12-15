@@ -844,12 +844,9 @@ xa_be_a64_ccsw_cold_callee_p(Lbl) ->
             (Lbl =:= "rt_b_bytes_find_byte") orelse
             (Lbl =:= "rt_b_error"))).
 
-%% True if `ins` reads NZCV flags.
+%% True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 xa_be_a64_ccsw_reads_flags_p(Ins) ->
-    case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cset; AlCase_1 =:= csel; AlCase_1 =:= csinc; AlCase_1 =:= csinv; AlCase_1 =:= csneg; AlCase_1 =:= 'ccmp-i'; AlCase_1 =:= 'fcsel-d' -> true;
-        _ -> nil
-    end.
+    xa_be_a64_peep_flag_reader_p(al_car(Ins)).
 
 %% Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
 xa_be_a64_ccsw_setup_ok_p(Xs, D16, D17, Df) ->

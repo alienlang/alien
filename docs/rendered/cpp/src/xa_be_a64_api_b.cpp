@@ -1508,14 +1508,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(lbl, "rt_b_error")));
 }
 
-/// True if `ins` reads NZCV flags.
+/// True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 [[nodiscard]] AlVal xa_be_a64_ccsw_reads_flags_p(auto ins) {
-  const auto xar_case_k = al_head(ins);
-  if (al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("csinc")) || al_equal(xar_case_k, al_sym("csinv")) || al_equal(xar_case_k, al_sym("csneg")) || al_equal(xar_case_k, al_sym("ccmp-i")) || al_equal(xar_case_k, al_sym("fcsel-d"))) {
-    return true;
-  } else {
-    return nullptr;
-  }
+  return xa_be_a64_peep_flag_reader_p(al_head(ins));
 }
 
 /// Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.

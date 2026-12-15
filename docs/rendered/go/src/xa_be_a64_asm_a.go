@@ -644,11 +644,11 @@ func xaBeA64PeepFlagSinkP(op any) any {
 	}
 }
 
-// Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+// Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 func xaBeA64PeepFlagReaderP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"), alSym("fcsel-d"), alSym("mrs-sysreg"), alSym("hvc"), alSym("smc"):
+	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"), alSym("fcsel-d"), alSym("adc"), alSym("adcs"), alSym("mrs-sysreg"), alSym("hvc"), alSym("smc"), alSym("raw-u32"):
 		return true
 	default:
 		return nil
@@ -807,7 +807,7 @@ func xaBeA64PeepFlagsDeadBothP(rest any, tgt any, flagM any) any {
 	return alAnd(
 		xaBeA64PeepFlagsDeadNextP(rest, flagM, 16),
 		func() any {
-			return ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || alHas(flagM, tgt))
+			return ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM == nil)) && alHas(flagM, tgt)))
 		},
 	)
 }
@@ -3416,7 +3416,7 @@ func xaBeA64PeepRetblkTake(xs any, acc any, n any) any {
 		} else if alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("bl"), alSym("blr"), alSym("br"), alSym("brk"), alSym("svc"), alSym("nop"), alSym("dmb-ish"), alSym("dmb-ishld"), alSym("dmb-osh"), alSym("dmb-oshld"), alSym("dsb-ish"), alSym("dsb-ishst"), alSym("dsb-sy"), alSym("isb"), alSym("wfi"), alSym("yield"), alSym("clrex"), alSym("align8"), alSym("align16"), alSym("align32"), alSym("bytes"), alSym("zeros"), alSym("u32"), alSym("u64"), alSym("u64-lbl"), alSym("addr"), alSym("air-mark"):
+			case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("bl"), alSym("blr"), alSym("br"), alSym("brk"), alSym("svc"), alSym("hvc"), alSym("smc"), alSym("nop"), alSym("dmb-ish"), alSym("dmb-ishld"), alSym("dmb-osh"), alSym("dmb-oshld"), alSym("dsb-ish"), alSym("dsb-ishst"), alSym("dsb-sy"), alSym("isb"), alSym("wfi"), alSym("yield"), alSym("clrex"), alSym("align8"), alSym("align16"), alSym("align32"), alSym("bytes"), alSym("zeros"), alSym("u32"), alSym("u64"), alSym("u64-lbl"), alSym("addr"), alSym("air-mark"), alSym("raw-u32"):
 				return true
 			default:
 				return nil

@@ -4541,17 +4541,16 @@ private func xaAirLR1wFxDefP(_ insts: Any?, _ j: Any?, _ fx_2: Any?) -> Any? {
             } else if op == "l.mul" {
                 return (!((xaAirLR1wMulhNextP(insts, j)) != nil) &&
                     ((xaAirLR1wFxArgP(a0, fx_2)) != nil || (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil))
-            } else if op == "l.add" {
+            } else if (op == "l.add" || op == "l.or" || op == "l.xor") {
                 return ((xaAirLR1wFxArgP(a0, fx_2)) != nil && (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil)
             } else if op == "l.sub" {
                 return (!(xaAirVOpTag(a0) == "imm-i" && xaAirVOpArg1(a0) == 0) &&
                     (xaAirLR1wFxArgP(a0, fx_2)) != nil &&
                     (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil)
-            } else if (op == "l.or" || op == "l.xor") {
-                return (xaAirVOpTag(a0) == "var" &&
-                    (fx_2.index(forKey: xaAirVOpArg1(a0)) != nil) &&
-                    xaAirVOpTag(nth(1, `as`)) == "var" &&
-                    (fx_2.index(forKey: xaAirVOpArg1(nth(1, `as`))) != nil))
+            } else if op == "l.select" {
+                return (pairp(cddr(`as`)) &&
+                    (xaAirLR1wFxArgP(nth(1, `as`), fx_2)) != nil &&
+                    (xaAirLR1wFxArgP(nth(2, `as`), fx_2)) != nil)
             } else {
                 return nil
             }

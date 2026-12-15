@@ -2187,9 +2187,11 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, st: XaiAmi
         (al_truthy(&(xav_amir_fx_has_p(aux, xav_i1(ins)))) ||
             al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins)))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if (((op == 23) || (op == 24) || (op == 25) || (op == 27)) &&
         al_truthy(&(xav_amir_fx_has_p(aux, xav_i1(ins)))) &&
-        al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if (((op == 11) || (op == 12)) &&
+        al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if (((op == 11) || (op == 12) || (op == 32) || (op == 33)) &&
         ((xav_i2(ins) & 7) == 0) &&
-        al_truthy(&(xav_amir_fx_has_p(aux, xav_i1(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if ((op == 14) && ((xav_i3(ins) & 7) == 0) && al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if ((op == 148) &&
+        al_truthy(&(xav_amir_fx_has_p(aux, xav_i1(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if ((op == 76) &&
+        al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins)))) &&
+        al_truthy(&(xav_amir_fx_has_p(aux, xav_i3(ins))))) { (fx0 | xav_bitm(xav_i2(ins))) } else { (if ((op == 14) && ((xav_i3(ins) & 7) == 0) && al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { (if ((op == 148) &&
         ((xav_i5(ins) & 7) == 0) &&
         al_truthy(&(xav_amir_fx_has_p(aux, xav_i2(ins)))) &&
         (((xav_i4(ins) == 3) && (!(al_truthy(&(xav_amir_adr_reg_p(xav_i3(ins), amask, aux, fpm, cd)))))) ||
@@ -2205,7 +2207,7 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, st: XaiAmi
         (head(prev_ins) == 35) &&
         (xav_i1(prev_ins) == xav_i2(ins)) &&
         (xav_i2(prev_ins) == 8) &&
-        al_truthy(&(xav_amir_hdr_has_p(prev_aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { fx0 }) }) }) }) }) }) }) }) }) }) }) }) }) });
+        al_truthy(&(xav_amir_hdr_has_p(prev_aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { fx0 }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
     (xav_amir_pack_aux(h1, fx1, u1) | al_wrap((xav_amir_step_dec(ins, aux, vk, nfx, notw) << 48)))
 }
 

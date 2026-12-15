@@ -944,7 +944,8 @@ def xa_be_a64_peep_bwd_fuse_cset_cmp(ins, out, lout, flag_m, ft_fdead):
             tgt = nth(2, o1)
             if (al_num_eq((live_aft & rbit), 0) and
                 al_truthy(xa_be_a64_peep_flags_dead_blk_ft_p(tail_out, flag_m, ft_fdead, 16)) and
-                ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or (tgt in flag_m))):
+                ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or
+                    ((not (flag_m is None)) and (tgt in flag_m)))):
                 eff_cc = (cc if al_equal(nth(1, o1), "ne") else xa_be_a64_invert_cc(cc))
                 return [[sym("bcond"), eff_cc, tgt], tail_out, tail_lout]
             else:
@@ -1075,7 +1076,8 @@ def xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead):
                 (b < 31) and
                 al_num_eq((head(lout) & xa_be_a64_peep_gbit(d)), 0) and
                 al_truthy((ft_fdead if (tail_out is None) else xa_be_a64_peep_flags_dead_blk_p(tail_out, flag_m, 16))) and
-                ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or (tgt in flag_m))):
+                ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or
+                    ((not (flag_m is None)) and (tgt in flag_m)))):
                 cop = (lambda __xar_k: (sym("cmp-r-lsl") if al_equal(__xar_k, sym("lsl")) else (sym("cmp-r-lsr") if al_equal(__xar_k, sym("lsr")) else sym("cmp-r-asr"))))(head(sk))
                 return [
                     sym("shcmp"),
@@ -1194,7 +1196,10 @@ def xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead):
                                                                                                 (
                                                                                                     lambda after_o3, tgt:
                                                                                                         (
-                                                                                                            (al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt)))) or al_bool((tgt in flag_m)))
+                                                                                                            (
+                                                                                                                al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt)))) or
+                                                                                                                (al_bool((not (flag_m is None))) and al_bool((tgt in flag_m)))
+                                                                                                            )
                                                                                                             if al_truthy((ft_fdead if (after_o3 is None) else xa_be_a64_peep_flags_dead_blk_p(after_o3, flag_m, 16)))
                                                                                                             else None
                                                                                                         )
@@ -1289,7 +1294,10 @@ def xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead):
                     al_truthy((
                         lambda tgt:
                             (
-                                (al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt)))) or al_bool((tgt in flag_m)))
+                                (
+                                    al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt)))) or
+                                    (al_bool((not (flag_m is None))) and al_bool((tgt in flag_m)))
+                                )
                                 if al_truthy(xa_be_a64_peep_flags_dead_blk_ft_p(tail_out, flag_m, ft_fdead, 16))
                                 else None
                             )

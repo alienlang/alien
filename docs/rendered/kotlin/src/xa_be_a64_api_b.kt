@@ -864,16 +864,9 @@ fun xaBeA64CcswColdCalleeP(lbl: Any?): Any? {
             lbl == "rt_b_error"))
 }
 
-// True if `ins` reads NZCV flags.
+// True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 fun xaBeA64CcswReadsFlagsP(ins: Any?): Any? {
-    when (ins.first) {
-        "bcond", "bcond-far", "cset", "csel", "csinc", "csinv", "csneg", "ccmp-i", "fcsel-d" -> {
-            return true
-        }
-        else -> {
-            return null
-        }
-    }
+    return xaBeA64PeepFlagReaderP(ins.first)
 }
 
 // Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.

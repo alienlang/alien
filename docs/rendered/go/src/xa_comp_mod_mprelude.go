@@ -3360,6 +3360,8 @@ func xaAirDroppedUserFns(names any, kept any, locals any, st any, acc any) any {
 // Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 // `--no-shake` and `--jit-aln`; an explicit `(export ...)` list (`has-exp`) drops unexported defs in every mode, so
 // it is skipped (while `export-c`/`ffi-callback` alone never suppress dead-code diagnostics).
+// Seed `(extern-c ...)` bindings into a separate `pre-funs` map for `xa-o2-pre-check-defuns-with` (matching
+// `xa-o2-precheck-mod-with`), keeping `funs` unseeded for `xa-air-shake-seed2-u` which expects real defun records.
 // The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 // results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 // its error slot `any`, which no effect-annotated function type admits.
@@ -3377,7 +3379,10 @@ func xaAirCheckDroppedUserFnsU(mod1u any, mod1s any, hasExp any) any {
 			return true
 		} else {
 			funs := xaCmodXcmfuns(mod1u)
-			_pre := xaO2PreCheckDefunsWith(dead, funs, xaCmodXcmglobs(mod1u), nil, map[any]any{})
+			ffi := xaCmodFfi(mod1u)
+			exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
+			preFuns := xaO2PreSeedFfiExterns(exts, funs)
+			_pre := xaO2PreCheckDefunsWith(dead, preFuns, xaCmodXcmglobs(mod1u), nil, map[any]any{})
 			vis := xaAirShakeSeed2U(dead, nil, nil, funs, map[any]any{}, nil, alLen(funs))
 			reach := func() any { if (vis == nil) { return names }; return xaShakeFilterOrd(names, vis, nil) }()
 			v := alTail(alTail(alTail(mod1u)))

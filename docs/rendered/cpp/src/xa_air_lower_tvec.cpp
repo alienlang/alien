@@ -6811,7 +6811,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       );
                     }
                   );
-                } else if (al_equal(op, "l.add")) {
+                } else if (al_equal(op, "l.add") || al_equal(op, "l.or") || al_equal(op, "l.xor")) {
                   return al_and(
                     xa_air_l_r1w_fx_arg_p(a0, fx),
                     [&]() -> AlVal {
@@ -6830,11 +6830,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       );
                     }
                   );
-                } else if (al_equal(op, "l.or") || al_equal(op, "l.xor")) {
-                  return (al_eq(xa_air_v_op_tag(a0), al_sym("var")) &&
-                    al_has(fx, xa_air_v_op_arg1(a0)) &&
-                    al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("var")) &&
-                    al_has(fx, xa_air_v_op_arg1(al_nth(int64_t{1}, as))));
+                } else if (al_equal(op, "l.select")) {
+                  return al_and(
+                    al_is_pair(al_tail(al_tail(as))),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xa_air_l_r1w_fx_arg_p(al_nth(int64_t{1}, as), fx),
+                        [&]() -> AlVal {
+                          return xa_air_l_r1w_fx_arg_p(al_nth(int64_t{2}, as), fx);
+                        }
+                      );
+                    }
+                  );
                 } else {
                   return nullptr;
                 }
