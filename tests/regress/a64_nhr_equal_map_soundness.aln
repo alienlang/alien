@@ -1,0 +1,48 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; AArch64 NHR exclusion for `rt_w1d_has_nan_mmap`-reaching equality/map helpers and `(f64 (bytes-byte ...))` string parsing.
+
+;; Non-inlined recursive helper calling `equal` (reaches `rt_w1d_has_nan_mmap` on deep vectors with floats).
+(def nhr-eq-helper (a b n)
+  (cond
+    ((fx<= n 0) (equal a b))
+    ((nhr-eq-helper a b (fx- n 1)) (equal b a))
+    (t nil)))
+
+;; Non-inlined recursive helper calling `map-get` and `map-has` (also reaches `rt_w1d_has_nan_mmap`).
+(def nhr-map-helper (m k n)
+  (cond
+    ((fx<= n 0) (map-get m k))
+    ((nhr-map-helper m k (fx- n 1)) (map-has m k))
+    (t nil)))
+
+;; Caller holding a live heap pair across `nhr-eq-helper`.
+(def caller-eq (a b n x)
+  (let* ((p (cons x (list a)))
+         (ok (nhr-eq-helper a b n)))
+    (if ok (car p) nil)))
+
+;; Caller holding a live heap pair across `nhr-map-helper`.
+(def caller-map (m k n x)
+  (let* ((p (cons x (list k)))
+         (ok (nhr-map-helper m k n)))
+    (if ok (car p) nil)))
+
+;; Build an 80-deep nested vector with floats so `equal` self-equality exercises `rt_w1d_has_nan`.
+(def make-deep-vec (n acc)
+  (if (fx<= n 0) acc (make-deep-vec (fx- n 1) (vec acc 1.5))))
+
+;; Verify `(f64 (bytes-byte ...))` parses single-digit byte strings via `rt_f64_parse_str` rather than assuming integer.
+(def f64-from-byte (code)
+  (f64 (bytes-byte code)))
+
+(def main ()
+  (let* ((v (make-deep-vec 80 (vec 1.0 2.0)))
+         (v-nan (make-deep-vec 80 (vec (/ 0.0 0.0) 2.0)))
+         (m (put (map) v 42))
+         (r1 (caller-eq v v 1 11))
+         (r2 (caller-eq v-nan v-nan 1 99))
+         (r3 (caller-map m v 1 22))
+         (r4 (caller-map m v-nan 1 88))
+         (f5 (f64-from-byte 53))
+         (f0 (f64-from-byte 48)))
+    (list r1 r2 r3 r4 (f64= f5 5.0) (f64= f0 0.0))))
