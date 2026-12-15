@@ -953,6 +953,31 @@
          (match step ((res/None) nil) ((res/Some d) (u64= (f64->bits (f64-vec-ref d 2)) (f64->bits -0.0))))
          (not (f64= n4-nan n4-nan)))))
 
+;; True when lanes [i..n) of v still hold +0.0 bit patterns (a zeroed buffer left untouched).
+(def- tbuf-macro-zero? ((v &f64-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (u64= (f64->bits (f64-vec-ref v i)) 0) (tbuf-macro-zero? v (fx+ i 1) n))))
+
+;; Runs the six inlined tbuf macro ops on zeroed buffers of the given cap and length and checks that no lane changed.
+(def- tbuf-macro-untouched? ((cap i64) (len i64)) -> bool
+  (let* (((ra !f64-vec) (rev/ad-tbuf-val-add (f64-vec-make len 0.0) 0 cap 0 0))
+         ((rs !f64-vec) (rev/ad-tbuf-val-sub (f64-vec-make len 0.0) 0 cap 0 0))
+         ((rq !f64-vec) (rev/ad-tbuf-val-sq (f64-vec-make len 0.0) 0 cap 0))
+         ((rc !f64-vec) (rev/ad-tbuf-val-scale (f64-vec-make len 0.0) 0 cap 2.0 0))
+         ((rr !f64-vec) (rev/ad-tbuf-val-rsub-const (f64-vec-make len 0.0) 0 cap 1.0 0))
+         ((rn !f64-vec) (rev/ad-tbuf-val-sin (f64-vec-make len 0.0) 0 cap 0)))
+    (and (tbuf-macro-zero? ra 0 len) (tbuf-macro-zero? rs 0 len) (tbuf-macro-zero? rq 0 len)
+         (tbuf-macro-zero? rc 0 len) (tbuf-macro-zero? rr 0 len) (tbuf-macro-zero? rn 0 len))))
+
+;; Verifies the inlined tbuf macro error stores keep ad-tbuf-err! semantics: an invalid cap or wrong buffer length
+;; leaves every lane untouched, while a valid buffer with a bad index raises lane 4*cap+1 exactly like ad-tbuf-err!.
+(def- tbuf-macro-err-semantics-check () -> bool
+  (let* (((bad !f64-vec) (rev/ad-tbuf-val-add (f64-vec-make 34 0.0) 9 8 0 0))
+         ((ok !f64-vec) (rev/ad-tbuf-err! (f64-vec-make 34 0.0) 8)))
+    (and (tbuf-macro-untouched? 0 2) (tbuf-macro-untouched? 8 35) (tbuf-macro-untouched? 8 33)
+         (tbuf-macro-untouched? -3 6) (tbuf-macro-untouched? (fx+ (fx- 0 (fxshl 1 59)) 1) 6)
+         (tbuf-macro-untouched? 8388608 6)
+         (f64= (f64-vec-ref bad 33) 1.0) (f64= (f64-vec-ref ok 33) 1.0))))
+
 (def main () -> str
   (let ((r (report)))
     (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
@@ -961,7 +986,7 @@
              (jet4-exp-check) (tbuf-same-prev-check) (tbuf-unrolled-and-jet4-exp-check)
              (tbuf-seed-error-lanes-check) (tbuf-adj-hygiene-check) (jet4-fusion-and-bce-check)
              (jet4-name-capture-check) (tbuf-lookahead2-and-u64-fin-check) (tbuf-negzero-adj-check)
-             (nlsq-swing221-parity-check))
+             (nlsq-swing221-parity-check) (tbuf-macro-err-semantics-check))
       "AUTODIFF_REVIEW_OK"
       (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check))
                   " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check))
@@ -970,4 +995,4 @@
                   " j4e=" (bit (jet4-exp-check)) " tsp=" (bit (tbuf-same-prev-check))
                   " tuje=" (bit (tbuf-unrolled-and-jet4-exp-check)) " tsel=" (bit (tbuf-seed-error-lanes-check))
                   " tahy=" (bit (tbuf-adj-hygiene-check)) " j4fb=" (bit (jet4-fusion-and-bce-check))
-                  " j4nc=" (bit (jet4-name-capture-check)) " tla2=" (bit (tbuf-lookahead2-and-u64-fin-check)) " tnz=" (bit (tbuf-negzero-adj-check)))))))
+                  " j4nc=" (bit (jet4-name-capture-check)) " tla2=" (bit (tbuf-lookahead2-and-u64-fin-check)) " tnz=" (bit (tbuf-negzero-adj-check)) " tme=" (bit (tbuf-macro-err-semantics-check)))))))

@@ -657,6 +657,8 @@ private func xaAirRtPalLibThreadContexts() -> Any? {
                         ["store", "i64", ["i64->ptr", ["+", "tc", 272]], 0, "non_main"],
                         ["store", "i64", ["i64->ptr", ["+", "tc", 320]], 0, 3],
                         ["store", "i64", ["i64->ptr", ["+", "tc", 504]], 0, "slim"],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 73808]], 0, "slim"],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, 1],
                         ["store", "i64", ["i64->ptr", ["+", "tc", 70016]], 0, "nur"],
                         ["store", "i64", ["i64->ptr", ["+", "tc", 70024]], 0, ["+", "nur", 4194304]],
                         ["ret", "tc"]

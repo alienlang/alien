@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 133 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 136 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -483,6 +483,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 
 [[nodiscard]] AlVal xa_obj_elf_singletons(auto xs, auto acc);
+[[nodiscard]] AlVal xa_ffi_cstr_mark_bail_blks_p1(auto blks, auto entry, auto bm);
 
 /// Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 [[nodiscard]] AlVal xa_obj_mk_bundle(auto arch, auto os, auto obj_fmt, auto lib_p, auto lib_pfx, auto minos, auto sdk, auto text_bytes, auto data_bytes, auto bss_size, auto text_relocs, auto data_relocs, auto local_defs, auto global_defs, auto ext_syms) {
@@ -3384,15 +3385,72 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+/// Check whether a non-entry MIR block unconditionally jumps to a label already marked in `bm` (after optional cold stack-chk/frame setup).
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_mark_bail_blks(auto blks, auto entry, auto bm) {
+[[nodiscard]] AlVal xa_ffi_cstr_mir_jmp_bail_p(auto xs, auto bm) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_truthy(xa_be_x64_leaf_stack_chk_p(xs))) {
+    return xa_ffi_cstr_mir_jmp_bail_p(al_tail(al_tail(al_tail(xs))), bm);
+  } else if (!al_is_pair(al_head(xs))) {
+    return nullptr;
+  } else {
+    const auto op = al_head(al_head(xs));
+    if (al_equal(op, int64_t{7}) || al_equal(op, int64_t{8})) {
+      return (!(al_is_null(al_get(bm, al_nth(int64_t{1}, al_head(xs))))));
+    } else if (al_equal(op, int64_t{5}) ||
+      al_equal(op, int64_t{6}) ||
+      al_equal(op, int64_t{9}) ||
+      al_equal(op, int64_t{21})) {
+      return nullptr;
+    } else {
+      return xa_ffi_cstr_mir_jmp_bail_p(al_tail(xs), bm);
+    }
+  }
+}
+
+/// Mark every non-entry MIR block that unconditionally executes or jumps to a cold bailout block (2-pass).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_mark_bail_blks_pass2(auto blks, auto entry, auto bm) {
   if (al_is_null(blks)) {
     return bm;
   } else {
     const auto b = al_head(blks);
     const auto lbl = al_head(b);
-    return xa_ffi_cstr_mark_bail_blks(
+    return xa_ffi_cstr_mark_bail_blks_pass2(
+      al_tail(blks),
+      entry,
+      [&]() -> AlVal {
+        if ((!(al_equal(lbl, entry))) &&
+          (!(al_truthy(al_get(bm, lbl)))) &&
+          al_truthy(xa_ffi_cstr_mir_jmp_bail_p(al_tail(b), bm))) {
+          return al_put(bm, lbl, true);
+        } else {
+          return bm;
+        }
+      }()
+    );
+  }
+}
+
+/// Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_mark_bail_blks(auto blks, auto entry, auto bm) {
+  return xa_ffi_cstr_mark_bail_blks_pass2(
+    blks,
+    entry,
+    xa_ffi_cstr_mark_bail_blks_p1(blks, entry, bm)
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_mark_bail_blks_p1(auto blks, auto entry, auto bm) {
+  if (al_is_null(blks)) {
+    return bm;
+  } else {
+    const auto b = al_head(blks);
+    const auto lbl = al_head(b);
+    return xa_ffi_cstr_mark_bail_blks_p1(
       al_tail(blks),
       entry,
       al_if(((!(al_equal(lbl, entry))) && al_truthy(xa_ffi_cstr_mir_bail_blk_p(al_tail(b)))), [&]() { return al_put(bm, lbl, true); }, [&]() { return bm; })
@@ -3433,7 +3491,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     );
     if (!al_truthy(r11_ok)) {
       return al_sym("fail");
-    } else if (al_truthy(only_bor)) {
+    } else if (al_eq(only_bor, true)) {
       return al_cons(al_fx_add(cnt, int64_t{1}), al_cons(ld, al_cons(al_list(int64_t{2}, int64_t{11}, base, int64_t{14}), acc)));
     } else if (!(al_truthy(xa_ffi_cstr_flags_dead_p(rest, xa_be_x64_leaf_all_flags(), tails, AlMap{})))) {
       return al_sym("fail");
@@ -3648,11 +3706,30 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       } else {
         return al_sym("fail");
       }
+    } else if (al_equal(op, int64_t{70}) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{320}) &&
+      al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(int64_t{1}, ins), allowed))) {
+      return xa_ffi_cstr_emit_insts(
+        rest,
+        fall,
+        cfg,
+        cnt,
+        ub,
+        nullptr,
+        al_cons(al_list(int64_t{4}, al_nth(int64_t{1}, ins), int64_t{3}), acc)
+      );
     } else if (al_equal(op, int64_t{38})) {
       const auto d = al_nth(int64_t{1}, ins);
       const auto b = al_nth(int64_t{2}, ins);
       const auto disp = al_nth(int64_t{3}, ins);
-      if (al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) &&
+      if (al_eq(only_bor, al_sym("raw")) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) &&
+        al_is_int(disp) &&
+        (al_equal(disp, int64_t{0}) || (disp >= int64_t{14}))) {
+        return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, nullptr, al_cons(ins, acc));
+      } else if ((!(al_eq(only_bor, al_sym("raw")))) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) &&
         al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) &&
         (!(al_equal(b, int64_t{11}))) &&
         al_is_int(disp) &&
@@ -3683,7 +3760,15 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto b = al_nth(int64_t{2}, ins);
       const auto ix = al_nth(int64_t{3}, ins);
       const auto disp = al_if(al_is_pair(al_tail(al_tail(al_tail(al_tail(ins))))), [&]() { return al_nth(int64_t{4}, ins); }, [&]() { return int64_t{0}; });
-      if (al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) &&
+      if (al_eq(only_bor, al_sym("raw")) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(ix, allowed)) &&
+        al_is_int(disp) &&
+        (al_equal(disp, int64_t{0}) || (disp >= int64_t{14}))) {
+        return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, nullptr, al_cons(ins, acc));
+      } else if ((!(al_eq(only_bor, al_sym("raw")))) &&
+        al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) &&
         al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) &&
         al_truthy(xa_ffi_cstr_reg_ok_p(ix, allowed)) &&
         (!(al_equal(b, int64_t{11}))) &&
@@ -3856,7 +3941,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     );
     const auto pro_ir = al_if(al_truthy(drop_fr), [&]() { return nullptr; }, [&]() { return pro_ir0; });
     const auto hoist = [&]() -> AlVal {
-      if (al_truthy(only_bor) && (!(al_eq(seen, al_sym("fail"))))) {
+      if (al_eq(only_bor, true) && (!(al_eq(seen, al_sym("fail"))))) {
         return xa_ffi_cstr_find_hoist(
           sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}),
           al_tail(al_head(blks0)),

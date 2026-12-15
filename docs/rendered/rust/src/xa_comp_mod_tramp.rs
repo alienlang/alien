@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2574,12 +2574,16 @@ fn xa_air_m4b_tramp_detect_f16c(acc: Val) -> Val {
     xa_asm(b, mov_ri(0, 1), mov_ripr("rt_has_f16c", 0), label(".Lm4b_cpu_chk_avx2"))
 }
 
-/// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry (`gs:` only).
+/// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf entry (`gs:` and `--lib-tc=r15`).
 pub fn xa_ffi_cstr_leaf_target_p(td: Val) -> Val {
     if td.is_none() {
         true
     } else {
-        (if al_truthy(&(xa_tgt_x64_p(td))) { (!al_truthy(&(xa_tgt_tc_r15_p(td)))) } else { None })
+        if al_truthy(&(xa_tgt_x64_p(td))) {
+            ((!al_truthy(&(xa_tgt_win64_abi_p(td)))) && (!al_truthy(&(xa_tgt_android_p(td)))))
+        } else {
+            None
+        }
     }
 }
 
@@ -2593,13 +2597,19 @@ pub fn xa_ffi_cstr_ret_fix_p(ret_ty: Val) -> Val {
     xa_be_x64_leaf_in_p(ret_ty, vec!["i64", "int", "u64", "c-ptr", "i32", "u32"])
 }
 
-/// Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return.
+/// Check `export-c` signature eligibility: 0..6 SysV GPR slots (`c-str`, `c-bytes` [2 GPRs], scalar ints, `bool`) and scalar/void return.
 pub fn xa_ffi_cstr_sig_ok_p(params: Val, ret_ty: Val, n: Val, has_cstr: Val) -> Val {
     if params.is_none() {
-        (if al_truthy(&(has_cstr)) { xa_ffi_cstr_ret_ok_p(ret_ty) } else { None })
+        xa_ffi_cstr_ret_ok_p(ret_ty)
     } else {
         let fty = xa_be_x64_param_fty(head(params));
-        if (n >= 6) {
+        if (fty == "c-bytes") {
+            if (al_wrap((n + 2)) <= 6) {
+                xa_ffi_cstr_sig_ok_p(tail(params), ret_ty, al_wrap((n + 2)), true)
+            } else {
+                None
+            }
+        } else if (n >= 6) {
             None
         } else if (fty == "c-str") {
             xa_ffi_cstr_sig_ok_p(tail(params), ret_ty, al_wrap((n + 1)), true)
@@ -2611,91 +2621,147 @@ pub fn xa_ffi_cstr_sig_ok_p(params: Val, ret_ty: Val, n: Val, has_cstr: Val) -> 
     }
 }
 
-/// Return SysV GPR numbers holding `c-str` parameters at root entry.
+/// Return Alien parameter GPR numbers holding `c-str`/`c-bytes` parameters at root entry (indexed by Alien param position).
 // local
-fn xa_ffi_cstr_cstr_regs(params: Val, gi: Val, acc: Val) -> Val {
+fn xa_ffi_cstr_cstr_regs(params: Val, pi: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
-        xa_ffi_cstr_cstr_regs(tail(params), al_wrap((gi + 1)), if (xa_be_x64_param_fty(head(params)) == "c-str") {
-            cons(nth(gi, vec![7, 6, 2, 1, 8, 9]), acc)
+        let fty = xa_be_x64_param_fty(head(params));
+        xa_ffi_cstr_cstr_regs(tail(params), al_wrap((pi + 1)), if ((fty == "c-str") || (fty == "c-bytes")) {
+            cons(nth(pi, vec![7, 6, 2, 1, 8, 9]), acc)
         } else {
             acc
         })
     }
 }
 
-/// Count `c-str` parameters in `params`.
+/// Count `c-str`/`c-bytes` borrowed parameters in `params`.
 // local
 fn xa_ffi_cstr_cnt_cstr(params: Val, n: Val) -> Val {
     if params.is_none() {
         n
     } else {
-        xa_ffi_cstr_cnt_cstr(tail(params), (if (xa_be_x64_param_fty(head(params)) == "c-str") { al_wrap((n + 1)) } else { n }))
+        let fty = xa_be_x64_param_fty(head(params));
+        xa_ffi_cstr_cnt_cstr(tail(params), (if ((fty == "c-str") || (fty == "c-bytes")) { al_wrap((n + 1)) } else { n }))
     }
+}
+
+/// Count total incoming C SysV GPR registers consumed by `params` (`c-bytes` consumes 2 GPRs).
+// local
+fn xa_ffi_cstr_cnt_gprs(params: Val, n: Val) -> Val {
+    if params.is_none() {
+        n
+    } else {
+        let fty = xa_be_x64_param_fty(head(params));
+        xa_ffi_cstr_cnt_gprs(tail(params), al_wrap((n + (if (fty == "c-bytes") { 2 } else { 1 }))))
+    }
+}
+
+/// Check whether `params` has strictly one `c-str` parameter and no other parameters.
+// local
+fn xa_ffi_cstr_one_cstr_p(params: Val) -> Val {
+    (pairp(params) && (tail(params).is_none() && (xa_be_x64_param_fty(head(params)) == "c-str")))
 }
 
 /// Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg).
 // local
-fn xa_ffi_cstr_frame_size(ng: Val, nc: Val) -> Val {
-    if ((ng == 1) && (nc == 1)) {
+fn xa_ffi_cstr_frame_size(ng: Val, nc: Val, one_cstr: Val) -> Val {
+    if al_truthy(&(one_cstr)) {
         24
     } else {
         let raw = al_wrap((al_wrap((ng * 8)) + al_wrap((nc * 24))));
-        let rem = (raw & 15);
+        let raw1 = (if (raw == 0) { 8 } else { raw });
+        let rem = (raw1 & 15);
         if (rem <= 8) {
-            al_wrap((al_wrap((raw - rem)) + 8))
+            al_wrap((al_wrap((raw1 - rem)) + 8))
         } else {
-            al_wrap((al_wrap((raw - rem)) + 24))
+            al_wrap((al_wrap((raw1 - rem)) + 24))
         }
     }
 }
 
-/// Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`.
+/// Emit NULL checks (`test r, r; je l-slow`) for `c-str` and bounds checks for `c-bytes` / fixnum scalars onto reversed `acc`.
 // local
-fn xa_ffi_cstr_null_chks(params: Val, gi: Val, l_slow: Val, acc: Val) -> Val {
+fn xa_ffi_cstr_arg_chks(params: Val, gi: Val, l_slow: Val, c_sym: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(params));
         let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
-        xa_ffi_cstr_null_chks(tail(params), al_wrap((gi + 1)), l_slow, (if (fty == "c-str") { cons(vec![5, "e", l_slow], cons(vec![28, reg, reg], acc)) } else { acc }))
+        if (fty == "c-str") {
+            xa_ffi_cstr_arg_chks(tail(params), al_wrap((gi + 1)), l_slow, c_sym, cons(vec![5, "e", l_slow], cons(vec![28, reg, reg], acc)))
+        } else if (fty == "c-bytes") {
+            let nreg = nth(al_wrap((gi + 1)), vec![7, 6, 2, 1, 8, 9]);
+            let l_ok = concat(".Lcz_cbok_", concat(c_sym, concat("_", gi.to_string())));
+            xa_ffi_cstr_arg_chks(tail(params), al_wrap((gi + 2)), l_slow, c_sym, {
+                let __th_1 = acc;
+                let __th_2 = cons(vec![28, nreg, nreg], __th_1);
+                let __th_3 = cons(vec![5, "e", l_ok], __th_2);
+                let __th_4 = cons(vec![28, reg, reg], __th_3);
+                let __th_5 = cons(vec![5, "e", l_slow], __th_4);
+                let __th_6 = cons(vec![14, 11, nreg, -1], __th_5);
+                let __th_7 = cons(vec![10, 11, 67108863], __th_6);
+                let __th_8 = cons(vec![5, "a", l_slow], __th_7);
+                let __th_9 = cons(vec![1, 11, reg], __th_8);
+                let __th_10 = cons(vec![23, 11, nreg], __th_9);
+                let __th_11 = cons(vec![22, 11, reg], __th_10);
+                let __th_12 = cons(vec![5, "b", l_slow], __th_11);
+                cons(vec![0, l_ok], __th_12)
+            })
+        } else if ((fty == "u64") || (fty == "c-ptr")) {
+            xa_ffi_cstr_arg_chks(tail(params), al_wrap((gi + 1)), l_slow, c_sym, {
+                let __th_1 = acc;
+                let __th_2 = cons(vec![1, 11, reg], __th_1);
+                let __th_3 = cons(vec![35, 11, 60], __th_2);
+                let __th_4 = cons(vec![28, 11, 11], __th_3);
+                cons(vec![5, "ne", l_slow], __th_4)
+            })
+        } else if ((fty == "i64") || (fty == "int")) {
+            xa_ffi_cstr_arg_chks(tail(params), al_wrap((gi + 1)), l_slow, c_sym, {
+                let __th_1 = acc;
+                let __th_2 = cons(vec![1, 11, reg], __th_1);
+                let __th_3 = cons(vec![34, 11, 3], __th_2);
+                let __th_4 = cons(vec![36, 11, 3], __th_3);
+                let __th_5 = cons(vec![22, reg, 11], __th_4);
+                cons(vec![5, "ne", l_slow], __th_5)
+            })
+        } else {
+            xa_ffi_cstr_arg_chks(tail(params), al_wrap((gi + 1)), l_slow, c_sym, acc)
+        }
     }
 }
 
 /// Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
 // local
-fn xa_ffi_cstr_save_args(ng: Val, nc: Val, i: Val, acc: Val) -> Val {
-    if ((ng == 1) && (nc == 1)) {
+fn xa_ffi_cstr_save_args(ng: Val, one_cstr: Val, i: Val, acc: Val) -> Val {
+    if al_truthy(&(one_cstr)) {
         cons(vec![3, 4, 16, 7], acc)
     } else if (i >= ng) {
         acc
     } else {
-        xa_ffi_cstr_save_args(ng, nc, al_wrap((i + 1)), cons(vec![3, 4, al_wrap((i * 8)), nth(i, vec![7, 6, 2, 1, 8, 9])], acc))
+        xa_ffi_cstr_save_args(ng, None, al_wrap((i + 1)), cons(vec![3, 4, al_wrap((i * 8)), nth(i, vec![7, 6, 2, 1, 8, 9])], acc))
     }
 }
 
 /// Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
 // local
-fn xa_ffi_cstr_restore_args(ng: Val, nc: Val, i: Val, acc: Val) -> Val {
-    if ((ng == 1) && (nc == 1)) {
+fn xa_ffi_cstr_restore_args(ng: Val, one_cstr: Val, i: Val, acc: Val) -> Val {
+    if al_truthy(&(one_cstr)) {
         cons(vec![2, 7, 4, 16], acc)
     } else if (i >= ng) {
         acc
     } else {
-        xa_ffi_cstr_restore_args(ng, nc, al_wrap((i + 1)), cons(vec![2, nth(i, vec![7, 6, 2, 1, 8, 9]), 4, al_wrap((i * 8))], acc))
+        xa_ffi_cstr_restore_args(ng, None, al_wrap((i + 1)), cons(vec![2, nth(i, vec![7, 6, 2, 1, 8, 9]), 4, al_wrap((i * 8))], acc))
     }
 }
 
-/// Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`.
+/// Emit borrowed 24-byte stack descriptor stores for each `c-str` (via `rt_lib_cstr_len`) and `c-bytes` (direct `(ptr, len)`) onto reversed `acc`.
 // local
-fn xa_ffi_cstr_emit_descs(params: Val, gi: Val, ng: Val, nc: Val, doff: Val, l_bail: Val, first_p: Val, acc: Val) -> Val {
+fn xa_ffi_cstr_emit_descs(params: Val, gi: Val, ng: Val, one_cstr: Val, doff: Val, l_bail: Val, first_p: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
-    } else if (!(xa_be_x64_param_fty(head(params)) == "c-str")) {
-        xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 1)), ng, nc, doff, l_bail, first_p, acc)
-    } else {
-        let one_cstr = ((ng == 1) && (nc == 1));
+    } else if (xa_be_x64_param_fty(head(params)) == "c-str") {
         let a0 = if (al_truthy(&(first_p)) && (gi == 0)) {
             acc
         } else {
@@ -2714,28 +2780,42 @@ fn xa_ffi_cstr_emit_descs(params: Val, gi: Val, ng: Val, nc: Val, doff: Val, l_b
         } else {
             cons(vec![3, 4, al_wrap((doff + 16)), 11], cons(vec![2, 11, 4, al_wrap((gi * 8))], a1))
         };
-        xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 1)), ng, nc, al_wrap((doff + 24)), l_bail, None, a2)
+        xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 1)), ng, one_cstr, al_wrap((doff + 24)), l_bail, None, a2)
+    } else if (xa_be_x64_param_fty(head(params)) == "c-bytes") {
+        let a1 = {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![142, 4, doff, -1], __th_1);
+            let __th_3 = cons(vec![2, 11, 4, al_wrap((al_wrap((gi + 1)) * 8))], __th_2);
+            let __th_4 = cons(vec![3, 4, al_wrap((doff + 8)), 11], __th_3);
+            let __th_5 = cons(vec![2, 11, 4, al_wrap((gi * 8))], __th_4);
+            cons(vec![3, 4, al_wrap((doff + 16)), 11], __th_5)
+        };
+        xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 2)), ng, one_cstr, al_wrap((doff + 24)), l_bail, first_p, a1)
+    } else {
+        xa_ffi_cstr_emit_descs(tail(params), al_wrap((gi + 1)), ng, one_cstr, doff, l_bail, first_p, acc)
     }
 }
 
-/// Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`.
+/// Load Alien argument registers `rdi..r9` (indexed by Alien param position `pi`, reading C GPR save slot `gi`) onto reversed `acc`.
 // local
-fn xa_ffi_cstr_load_args(params: Val, gi: Val, ng: Val, nc: Val, doff: Val, acc: Val) -> Val {
+fn xa_ffi_cstr_load_args(params: Val, pi: Val, gi: Val, doff: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(params));
-        let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
+        let reg = nth(pi, vec![7, 6, 2, 1, 8, 9]);
         if (fty == "c-str") {
-            xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, al_wrap((doff + 24)), cons(vec![14, reg, 4, al_wrap((doff + 2))], acc))
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 1)), al_wrap((doff + 24)), cons(vec![14, reg, 4, al_wrap((doff + 2))], acc))
+        } else if (fty == "c-bytes") {
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 2)), al_wrap((doff + 24)), cons(vec![14, reg, 4, al_wrap((doff + 2))], acc))
         } else if ((fty == "i64") || (fty == "int") || (fty == "u64") || (fty == "c-ptr")) {
-            xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, cons(vec![34, reg, 3], cons(vec![2, reg, 4, al_wrap((gi * 8))], acc)))
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 1)), doff, cons(vec![34, reg, 3], cons(vec![2, reg, 4, al_wrap((gi * 8))], acc)))
         } else if (fty == "i32") {
-            xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, cons(vec![34, reg, 3], cons(vec![145, 32, reg, reg], cons(vec![2, reg, 4, al_wrap((gi * 8))], acc))))
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 1)), doff, cons(vec![34, reg, 3], cons(vec![145, 32, reg, reg], cons(vec![2, reg, 4, al_wrap((gi * 8))], acc))))
         } else if (fty == "u32") {
-            xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, cons(vec![34, reg, 3], cons(vec![56, reg, reg], cons(vec![2, reg, 4, al_wrap((gi * 8))], acc))))
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 1)), doff, cons(vec![34, reg, 3], cons(vec![56, reg, reg], cons(vec![2, reg, 4, al_wrap((gi * 8))], acc))))
         } else if (fty == "bool") {
-            xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, {
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 1)), doff, {
                 let __th_1 = acc;
                 let __th_2 = cons(vec![38, reg, 4, al_wrap((gi * 8))], __th_1);
                 let __th_3 = cons(vec![141, reg], __th_2);
@@ -2746,7 +2826,7 @@ fn xa_ffi_cstr_load_args(params: Val, gi: Val, ng: Val, nc: Val, doff: Val, acc:
                 cons(vec![1, reg, 11], __th_7)
             })
         } else {
-            xa_ffi_cstr_load_args(tail(params), al_wrap((gi + 1)), ng, nc, doff, acc)
+            xa_ffi_cstr_load_args(tail(params), al_wrap((pi + 1)), al_wrap((gi + 1)), doff, acc)
         }
     }
 }
@@ -2872,16 +2952,16 @@ fn xa_ffi_cstr_emit_len_tails(l_len0: Val, l_len1: Val, l_lens: Val, l_dn: Val, 
     )
 }
 
-/// Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
+/// Assemble the zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
 // local
-fn xa_ffi_cstr_emit_tramp(c_sym: Val, flbl: Val, params: Val, ret_ty: Val, on_err: Val, l_cl0: Val, clones: Val) -> Val {
+fn xa_ffi_cstr_emit_tramp(c_sym: Val, flbl: Val, params: Val, ret_ty: Val, tc_r15_p: Val, on_err: Val, l_cl0: Val, clones: Val) -> Val {
     let l_slow = concat(".Ltramp_slow_", c_sym);
     let l_bail = concat(".Lcz_bail_", c_sym);
-    let slow0 = xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym, flbl, params, ret_ty, None, on_err, true);
-    let ng = xa_list_len(params);
+    let slow0 = xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym, flbl, params, ret_ty, tc_r15_p, on_err, true);
+    let ng = xa_ffi_cstr_cnt_gprs(params, 0);
     let nc = xa_ffi_cstr_cnt_cstr(params, 0);
-    let one_cstr = ((ng == 1) && (nc == 1));
-    let w = xa_ffi_cstr_frame_size(ng, nc);
+    let one_cstr = xa_ffi_cstr_one_cstr_p(params);
+    let w = xa_ffi_cstr_frame_size(ng, nc, one_cstr);
     let doff0 = (if al_truthy(&(one_cstr)) { 0 } else { al_wrap((ng * 8)) });
     let l_len0 = concat(".Lcz_l0_", c_sym);
     let l_len1 = concat(".Lcz_l1_", c_sym);
@@ -2900,16 +2980,12 @@ fn xa_ffi_cstr_emit_tramp(c_sym: Val, flbl: Val, params: Val, ret_ty: Val, on_er
         ],
         None
     );
-    let g1 = xa_ffi_cstr_null_chks(params, 0, l_slow, cons(vec![5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(params, None, g0)));
-    let g1b = xa_ffi_cstr_save_args(ng, nc, 0, cons(vec![12, 4, w], g1));
-    let g1c = if al_truthy(&(one_cstr)) {
-        xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, g1b)
-    } else {
-        xa_ffi_cstr_emit_descs(params, 0, ng, nc, doff0, l_bail, true, g1b)
-    };
+    let g1 = xa_ffi_cstr_arg_chks(params, 0, l_slow, c_sym, cons(vec![5, "ne", l_slow], g0));
+    let g1b = xa_ffi_cstr_save_args(ng, one_cstr, 0, cons(vec![12, 4, w], g1));
+    let g1c = (if al_truthy(&(one_cstr)) { xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, g1b) } else { (if (nc > 0) { xa_ffi_cstr_emit_descs(params, 0, ng, None, doff0, l_bail, true, g1b) } else { g1b }) });
     let g2a = {
         let __th_1 = g1c;
-        let __th_2 = xa_ffi_cstr_load_args(params, 0, ng, nc, doff0, __th_1);
+        let __th_2 = xa_ffi_cstr_load_args(params, 0, 0, doff0, __th_1);
         let __th_3 = cons(vec![9, l_cl0], __th_2);
         let __th_4 = cons(vec![10, 0, 15], __th_3);
         let __th_5 = cons(vec![5, "e", l_bail], __th_4);
@@ -2924,7 +3000,7 @@ fn xa_ffi_cstr_emit_tramp(c_sym: Val, flbl: Val, params: Val, ret_ty: Val, on_er
     };
     let g2 = {
         let __th_1 = cons(vec![0, l_bail], g2b);
-        let __th_2 = xa_ffi_cstr_restore_args(ng, nc, 0, __th_1);
+        let __th_2 = xa_ffi_cstr_restore_args(ng, one_cstr, 0, __th_1);
         let __th_3 = cons(vec![11, 4, w], __th_2);
         cons(vec![7, l_slow], __th_3)
     };
@@ -2935,7 +3011,7 @@ fn xa_ffi_cstr_emit_tramp(c_sym: Val, flbl: Val, params: Val, ret_ty: Val, on_er
     }
 }
 
-/// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf.
+/// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
 pub fn xa_ffi_cstr_leaf_or_scalar(d: Val, flbl: Val, fn_lbl_map: Val, idx: Val, td: Val) -> Val {
     let s = xa_be_x64_leaf_tramp_try(d, flbl, idx, td);
     if (!s.is_none()) {
@@ -2945,11 +3021,12 @@ pub fn xa_ffi_cstr_leaf_or_scalar(d: Val, flbl: Val, fn_lbl_map: Val, idx: Val, 
     }
 }
 
-/// Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined.
+/// Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
 pub fn xa_ffi_cstr_leaf_tramp_try(d: Val, flbl: Val, fn_lbl_map: Val, idx: Val, td: Val) -> Val {
     let params = xa_ffi_exp_params(d);
     let ret_ty = xa_ffi_exp_ret(d).to_string();
     let c_sym = xa_ffi_exp_c_sym(d);
+    let tc_r15_p = (if (!td.is_none()) { xa_tgt_tc_r15_p(td) } else { None });
     let hit = idx.get(flbl);
     if (!(al_truthy(&(xa_ffi_cstr_leaf_target_p(td))) &&
         pairp(hit) &&
@@ -2962,15 +3039,20 @@ pub fn xa_ffi_cstr_leaf_tramp_try(d: Val, flbl: Val, fn_lbl_map: Val, idx: Val, 
             None
         } else {
             let order = nth(0, ar);
-            let only_bor = (!(al_truthy(&(nth(1, ar)))));
+            let has_bor = (xa_ffi_cstr_cnt_cstr(params, 0) > 0);
+            let only_bor = (if (!al_truthy(&(has_bor))) { sym("raw") } else { (if (!(al_truthy(&(nth(1, ar))))) { true } else { None }) });
             let rcalled = nth(2, ar);
             let cl_map = xa_ffi_cstr_cl_map(order, c_sym, 0, HashMap::new());
-            let cregs = (if al_truthy(&(rcalled)) { None } else { xa_ffi_cstr_cstr_regs(params, 0, None) });
+            let cregs = if (al_truthy(&(rcalled)) || (!al_truthy(&(has_bor)))) {
+                None
+            } else {
+                xa_ffi_cstr_cstr_regs(params, 0, None)
+            };
             let clones = xa_ffi_cstr_clone_all(order, idx, cl_map, only_bor, flbl, cregs, c_sym, 0, None);
             if clones.is_none() {
                 None
             } else {
-                xa_ffi_cstr_emit_tramp(c_sym, flbl, params, ret_ty, xa_ffi_exp_on_error(d), cl_map.get(flbl), clones)
+                xa_ffi_cstr_emit_tramp(c_sym, flbl, params, ret_ty, tc_r15_p, xa_ffi_exp_on_error(d), cl_map.get(flbl), clones)
             }
         }
     }

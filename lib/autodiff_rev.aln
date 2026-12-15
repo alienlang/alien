@@ -834,20 +834,9 @@
       (f64-vec-set buf (fx+ (fx* 4 cap) 1) 1.0)
       buf))
 
-  ;; 1x tail for resetting metadata slots [i..end) to sink leaves.
-  (def- tbuf-seed-meta-1x ((meta !i64-vec) (i i64) (end i64) (sink i64)) -> !i64-vec
-    (if (fx>= i end) meta (tbuf-seed-meta-1x (i64-vec-set meta i sink) (fx+ i 1) end sink)))
-
-  ;; 8x-unrolled metadata reset to sink leaves (i64-vec-set is not AVX2-vectorized, so 8x unrolling cuts loop overhead 8x!).
+  ;; Single-IV loop resetting metadata slots [i..end) to sink leaves (auto-vectorizes to 256-bit AVX2 i64 fill!).
   (def- tbuf-seed-meta-loop ((meta !i64-vec) (i i64) (end i64) (sink i64)) -> !i64-vec
-    (let ((i7 (fx+ i 7)))
-      (if (fx>= i7 end)
-        (tbuf-seed-meta-1x meta i end sink)
-        (let* (((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set meta i7 sink)
-                                                         (fx+ i 6) sink) (fx+ i 5) sink) (fx+ i 4) sink))
-               ((m2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m1 (fx+ i 3) sink)
-                                                         (fx+ i 2) sink) (fx+ i 1) sink) i sink)))
-          (tbuf-seed-meta-loop m2 (fx+ i 8) end sink)))))
+    (if (fx>= i end) meta (tbuf-seed-meta-loop (i64-vec-set meta i sink) (fx+ i 1) end sink)))
 
   ;; Resets all metadata slots [0..cap) to sink leaves so mismatched seed/sweep input counts never leak stale topology.
   (def ad-tbuf-seed-meta ((meta !i64-vec) (n i64) (cap i64)) -> !i64-vec
@@ -865,18 +854,21 @@
       (let ((v (f64-vec-ref x i)))
         (if (fin-p v) (tbuf-seed-buf-1x (f64-vec-set buf i v) x (fx+ i 1) n eidx) (f64-vec-set buf eidx 1.0)))))
 
-  ;; 4x-unrolled copy of x[0..n) into buf[0..n) with one branchless finiteness test per 4-lane block;
-  ;; a nonfinite block replays lane by lane so lanes after the first nonfinite input stay untouched.
+  ;; Single-IV AVX2 copy of finite x[i..n) into buf[i..n).
+  (def- tbuf-seed-buf-copy ((buf !f64-vec) (x &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) buf (tbuf-seed-buf-copy (f64-vec-set buf i (f64-vec-ref x i)) x (fx+ i 1) n)))
+
+  ;; Single-IV AVX2 finiteness reduction over v[off+i..off+n): returns 0.0 iff every lane is finite.
+  (def- tbuf-fin-sum ((v &f64-vec) (i i64) (n i64) (off i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let ((d (f64-vec-ref v (fx+ off i))))
+        (tbuf-fin-sum v (fx+ i 1) n off (f64+ acc (f64- d d))))))
+
+  ;; Seeds buf[0..n) from x[0..n) via 256-bit AVX2 finiteness check + AVX2 copy, falling back to 1x on nonfinite x.
   (def- tbuf-seed-buf-loop ((buf !f64-vec) (x &f64-vec) (i i64) (n i64) (eidx i64)) -> !f64-vec
-    (let ((i3 (fx+ i 3)))
-      (if (fx>= i3 n)
-        (tbuf-seed-buf-1x buf x i n eidx)
-        (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2))
-               (v3 (f64-vec-ref x i3)) (v2 (f64-vec-ref x i2))
-               (v1 (f64-vec-ref x i1)) (v0 (f64-vec-ref x i)))
-          (if (f64= (f64+ (f64+ (f64- v0 v0) (f64- v1 v1)) (f64+ (f64- v2 v2) (f64- v3 v3))) 0.0)
-            (tbuf-seed-buf-loop (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i3 v3) i2 v2) i1 v1) i v0) x (fx+ i 4) n eidx)
-            (tbuf-seed-buf-1x buf x i n eidx))))))
+    (if (f64= (tbuf-fin-sum x i n 0 0.0) 0.0)
+      (tbuf-seed-buf-copy buf x i n)
+      (tbuf-seed-buf-1x buf x i n eidx)))
 
   ;; Resets float SoA buffer and clears all [0..cap) adjoint lanes for a new input vector x without reallocating
   ;; (establishes the dirty_end invariant for any correctly sized buffer, including caller-allocated scratch).
@@ -892,10 +884,12 @@
 
   ;; Records packed operand indices (a | (b << 25)) at slot n in meta (call-free preserves PWF flags, hygienic gensyms).
   (defmacro ad-tbuf-meta-put (meta n a b)
-    `(let* (((m# !i64-vec) ,meta) (n# ,n) (a# ,a) (b# ,b) (mlen# (i64-vec-len m#)))
-       (if (fx= (fxand (fxor a# b#) -8388608) 0)
-         (if (and (fx>= n# 0) (fx< n# mlen#)) (i64-vec-set m# n# (fxor a# (fxshl b# 25))) m#)
-         (if (and (fx>= n# 0) (fx< n# mlen#)) (i64-vec-set m# n# 1125899906842623) m#))))
+    `(let* (((m# !i64-vec) ,meta) (n# ,n) (a# ,a) (b# ,b))
+       (if (and (fx>= n# 0) (fx< n# (i64-vec-len m#)))
+         (if (fx= (fxand (fxor a# b#) -8388608) 0)
+           (i64-vec-set m# n# (fxor a# (fxshl b# 25)))
+           (i64-vec-set m# n# 1125899906842623))
+         m#)))
 
   ;; Records a constant leaf primal v at slot n of buf (zero partials), zero-rodata-load finiteness check.
   (defmacro ad-tbuf-val-const (buf n cap v)
@@ -907,25 +901,27 @@
 
   ;; Records addition primal v = buf[a] + buf[b] and +Inf add-tag in dx (canonical KB BCE + zero-rodata-load finiteness).
   (defmacro ad-tbuf-val-add (buf n cap a b)
-    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b))
-       (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
-                (fx< n# cap#) (fx>= a# 0) (fx< a# n#) (fx>= bb# 0) (fx< bb# n#))
-         (let ((v# (f64+ (f64-vec-ref b# a#) (f64-vec-ref b# bb#))))
-           (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-             (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (bits->f64 (u64-shl (u64 2047) 52)))
-             (autodiff_rev/ad-tbuf-err! b# cap#)))
-         (autodiff_rev/ad-tbuf-err! b# cap#))))
+    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b) (d# (fxshl cap# 2)))
+       (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
+         (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#) (fx>= bb# 0) (fx< bb# n#))
+           (let ((v# (f64+ (f64-vec-ref b# a#) (f64-vec-ref b# bb#))))
+             (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
+               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (bits->f64 (u64-shl (u64 2047) 52)))
+               (f64-vec-set b# (fx+ d# 1) 1.0)))
+           (f64-vec-set b# (fx+ d# 1) 1.0))
+         b#)))
 
   ;; Records subtraction primal v = buf[a] - buf[b] and -Inf sub-tag in dx (canonical KB BCE + zero-rodata-load finiteness).
   (defmacro ad-tbuf-val-sub (buf n cap a b)
-    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b))
-       (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
-                (fx< n# cap#) (fx>= a# 0) (fx< a# n#) (fx>= bb# 0) (fx< bb# n#))
-         (let ((v# (f64- (f64-vec-ref b# a#) (f64-vec-ref b# bb#))))
-           (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-             (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (bits->f64 (u64-shl (u64 4095) 52)))
-             (autodiff_rev/ad-tbuf-err! b# cap#)))
-         (autodiff_rev/ad-tbuf-err! b# cap#))))
+    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b) (d# (fxshl cap# 2)))
+       (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
+         (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#) (fx>= bb# 0) (fx< bb# n#))
+           (let ((v# (f64- (f64-vec-ref b# a#) (f64-vec-ref b# bb#))))
+             (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
+               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (bits->f64 (u64-shl (u64 4095) 52)))
+               (f64-vec-set b# (fx+ d# 1) 1.0)))
+           (f64-vec-set b# (fx+ d# 1) 1.0))
+         b#)))
 
   ;; Records multiplication primal and partials (v, vb, va) with canonical KB BCE + zero-rodata-load finiteness.
   (defmacro ad-tbuf-val-mul (buf n cap a b)
@@ -942,25 +938,27 @@
 
   ;; Records unary square v = a^2 with partial dx = 2*a (canonical range checks + zero-subsd finiteness).
   (defmacro ad-tbuf-val-sq (buf n cap a)
-    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a))
-       (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
-                (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
-         (let* ((va# (f64-vec-ref b# a#)) (v# (f64* va# va#)))
-           (if (f64< v# (bits->f64 (u64-shl (u64 2047) 52)))
-             (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (f64+ va# va#))
-             (autodiff_rev/ad-tbuf-err! b# cap#)))
-         (autodiff_rev/ad-tbuf-err! b# cap#))))
+    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (d# (fxshl cap# 2)))
+       (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
+         (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
+           (let* ((va# (f64-vec-ref b# a#)) (v# (f64* va# va#)))
+             (if (f64< v# (bits->f64 (u64-shl (u64 2047) 52)))
+               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (f64+ va# va#))
+               (f64-vec-set b# (fx+ d# 1) 1.0)))
+           (f64-vec-set b# (fx+ d# 1) 1.0))
+         b#)))
 
   ;; Records unary scalar scaling v = s * a with partial dx = s (canonical KB BCE + zero-rodata-load finiteness).
   (defmacro ad-tbuf-val-scale (buf n cap s a)
-    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (s# ,s) (a# ,a))
-       (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
-                (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
-         (let ((v# (f64* s# (f64-vec-ref b# a#))))
-           (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-             (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) s#)
-             (autodiff_rev/ad-tbuf-err! b# cap#)))
-         (autodiff_rev/ad-tbuf-err! b# cap#))))
+    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (s# ,s) (a# ,a) (d# (fxshl cap# 2)))
+       (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
+         (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
+           (let ((v# (f64* s# (f64-vec-ref b# a#))))
+             (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
+               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) s#)
+               (f64-vec-set b# (fx+ d# 1) 1.0)))
+           (f64-vec-set b# (fx+ d# 1) 1.0))
+         b#)))
 
   ;; Records division primal and partials with zero-denominator, nonfinite-partial, and canonical DAG guards.
   (defmacro ad-tbuf-val-div (buf n cap a b)
@@ -988,25 +986,26 @@
 
   ;; Records sine primal and cosine partial inline using <= 1 ULP minimax polynomial (hygienic gensyms).
   (defmacro ad-tbuf-val-sin (buf n cap a)
-    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a))
-       (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
-                (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
-         (let* ((x# (f64-vec-ref b# a#)) (z# (f64* x# x#)))
-           (if (f64< z# 0.616850275068085)
-             (let* ((v# (f64* z# x#)) (z2# (f64* z# z#))
-                    (p# (f64+ (f64+ 0.008333333333333331 (f64* z# -0.00019841269841265063))
-                          (f64* z2# (f64+ (f64+ 2.755731921933705e-06 (f64* z# -2.505210623165715e-08))
-                                      (f64* z2# (f64+ 1.6058531486513813e-10 (f64* z# -7.586688955864934e-13)))))))
-                    (s# (f64+ x# (f64+ (f64* x# (f64- 0.0 (f64* z# 0.16666666666666666))) (f64* (f64* v# z#) p#))))
-                    (q# (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z#))
-                          (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z#))
-                                  (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z#)) z2#))
-                            z2#)))
-                    (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
-                    (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
-               (f64-vec-set (f64-vec-set b# n# s#) (fx+ cap# n#) c#))
-             (autodiff_rev/ad-tbuf-val-sin-slow b# n# cap# x#)))
-         (autodiff_rev/ad-tbuf-err! b# cap#))))
+    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (d# (fxshl cap# 2)))
+       (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
+         (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
+           (let* ((x# (f64-vec-ref b# a#)) (z# (f64* x# x#)))
+             (if (f64< z# 0.616850275068085)
+               (let* ((v# (f64* z# x#)) (z2# (f64* z# z#))
+                      (p# (f64+ (f64+ 0.008333333333333331 (f64* z# -0.00019841269841265063))
+                            (f64* z2# (f64+ (f64+ 2.755731921933705e-06 (f64* z# -2.505210623165715e-08))
+                                        (f64* z2# (f64+ 1.6058531486513813e-10 (f64* z# -7.586688955864934e-13)))))))
+                      (s# (f64+ x# (f64+ (f64* x# (f64- 0.0 (f64* z# 0.16666666666666666))) (f64* (f64* v# z#) p#))))
+                      (q# (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z#))
+                            (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z#))
+                                    (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z#)) z2#))
+                              z2#)))
+                      (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
+                      (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
+                 (f64-vec-set (f64-vec-set b# n# s#) (fx+ cap# n#) c#))
+               (autodiff_rev/ad-tbuf-val-sin-slow b# n# cap# x#)))
+           (f64-vec-set b# (fx+ d# 1) 1.0))
+         b#)))
 
   ;; Cold fallback for ad-tbuf-val-sin when |x| >= pi/4 or nonfinite; validates cap, n, and buf length fail-closed.
   (def ad-tbuf-val-sin-slow ((buf !f64-vec) (n i64) (cap i64) (x f64)) -> !f64-vec
@@ -1093,14 +1092,15 @@
 
   ;; Records unary c - a with partial -1.0 and canonical range checks + zero-rodata-load finiteness.
   (defmacro ad-tbuf-val-rsub-const (buf n cap c a)
-    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (c# ,c) (a# ,a))
-       (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
-                (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
-         (let ((v# (f64- c# (f64-vec-ref b# a#))))
-           (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-             (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) -1.0)
-             (autodiff_rev/ad-tbuf-err! b# cap#)))
-         (autodiff_rev/ad-tbuf-err! b# cap#))))
+    `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (c# ,c) (a# ,a) (d# (fxshl cap# 2)))
+       (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
+         (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
+           (let ((v# (f64- c# (f64-vec-ref b# a#))))
+             (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
+               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) -1.0)
+               (f64-vec-set b# (fx+ d# 1) 1.0)))
+           (f64-vec-set b# (fx+ d# 1) 1.0))
+         b#)))
 
   ;; Macro: 2nd-step fused lookahead at `p2` (caller guarantees p2 >= inputs -> zero p2>=inputs check!).
   ;; Fuses add->add->scatter, add->chain->scatter, chain->chain->sub/add, and scatter->add->chain (3 nodes/iter!).
@@ -1284,23 +1284,9 @@
                (ad-tbuf-err! buf cap)))
             (t (ad-tbuf-err! buf cap)))))))
 
-  ;; 1x tail for branchless sticky finiteness check of swept input adjoints [i..inputs).
-  (def- tbuf-check-inputs-1x ((buf &f64-vec) (i i64) (inputs i64) (aoff i64) (eacc f64)) -> bool
-    (if (fx>= i inputs) (f64= eacc 0.0)
-      (let ((d (f64-vec-ref buf (fx+ aoff i))))
-        (tbuf-check-inputs-1x buf (fx+ i 1) inputs aoff (f64+ eacc (f64- d d))))))
-
-  ;; 4x-unrolled branchless sticky finiteness check of swept input adjoints [0..inputs) (Loop BCE + 4x fewer loop branches).
+  ;; 256-bit AVX2 sticky finiteness check of swept input adjoints [0..inputs).
   (def- tbuf-check-inputs ((buf &f64-vec) (i i64) (inputs i64) (aoff i64) (eacc f64)) -> bool
-    (let ((i3 (fx+ i 3)))
-      (if (fx>= i3 inputs)
-        (tbuf-check-inputs-1x buf i inputs aoff eacc)
-        (let* ((d3 (f64-vec-ref buf (fx+ aoff i3)))
-               (d2 (f64-vec-ref buf (fx+ aoff (fx+ i 2))))
-               (d1 (f64-vec-ref buf (fx+ aoff (fx+ i 1))))
-               (d0 (f64-vec-ref buf (fx+ aoff i)))
-               (e1 (f64+ (f64+ (f64- d0 d0) (f64- d1 d1)) (f64+ (f64- d2 d2) (f64- d3 d3)))))
-          (tbuf-check-inputs buf (fx+ i 4) inputs aoff (f64+ eacc e1))))))
+    (f64= (tbuf-fin-sum buf i inputs aoff eacc) 0.0))
 
   ;; Sweeps the flat SoA tape from scalar output out-id down to inputs with full length, bounds, and DAG validation.
   (def ad-tbuf-sweep ((buf !f64-vec) (meta &i64-vec) (out-id i64) (cap i64) (inputs i64)) -> !f64-vec

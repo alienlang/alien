@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2657,15 +2657,65 @@ func xaFfiCstrMirReach(wl any, bm any, nxt any, lm any, clMap any, bailBm any, s
 	}
 }
 
-// Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+// Check whether a non-entry MIR block unconditionally jumps to a label already marked in `bm` (after optional cold stack-chk/frame setup).
 // local
-func xaFfiCstrMarkBailBlks(blks any, entry any, bm any) any {
+func xaFfiCstrMirJmpBailP(xs any, bm any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaBeX64LeafStackChkP(xs)) {
+		return xaFfiCstrMirJmpBailP(alTail(alTail(alTail(xs))), bm)
+	} else if (!pairp(alHead(xs))) {
+		return nil
+	} else {
+		op := alHead(alHead(xs))
+		if (alEqual(op, 7) || alEqual(op, 8)) {
+			return (!(alGet(bm, nth(1, alHead(xs))) == nil))
+		} else if (alEqual(op, 5) || alEqual(op, 6) || alEqual(op, 9) || alEqual(op, 21)) {
+			return nil
+		} else {
+			return xaFfiCstrMirJmpBailP(alTail(xs), bm)
+		}
+	}
+}
+
+// Mark every non-entry MIR block that unconditionally executes or jumps to a cold bailout block (2-pass).
+// local
+func xaFfiCstrMarkBailBlksPass2(blks any, entry any, bm any) any {
 	if (blks == nil) {
 		return bm
 	} else {
 		b := alHead(blks)
 		lbl := alHead(b)
-		return xaFfiCstrMarkBailBlks(
+		return xaFfiCstrMarkBailBlksPass2(
+			alTail(blks),
+			entry,
+			func() any {
+				if ((!(alEqual(lbl, entry))) &&
+					(!(alTruthy(alGet(bm, lbl)))) &&
+					alTruthy(xaFfiCstrMirJmpBailP(alTail(b), bm))) {
+					return alPut(bm, lbl, true)
+				} else {
+					return bm
+				}
+			}(),
+		)
+	}
+}
+
+// Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+// local
+func xaFfiCstrMarkBailBlks(blks any, entry any, bm any) any {
+	return xaFfiCstrMarkBailBlksPass2(blks, entry, xaFfiCstrMarkBailBlksP1(blks, entry, bm))
+}
+
+// local
+func xaFfiCstrMarkBailBlksP1(blks any, entry any, bm any) any {
+	if (blks == nil) {
+		return bm
+	} else {
+		b := alHead(blks)
+		lbl := alHead(b)
+		return xaFfiCstrMarkBailBlksP1(
 			alTail(blks),
 			entry,
 			func() any { if ((!(alEqual(lbl, entry))) && alTruthy(xaFfiCstrMirBailBlkP(alTail(b)))) { return alPut(bm, lbl, true) }; return bm }(),
@@ -2706,7 +2756,7 @@ func xaFfiCstrEmitByteLd(dst any, base any, idx any, disp any, onlyBor any, hreg
 		)
 		if (!alTruthy(r11Ok)) {
 			return alSym("fail")
-		} else if alTruthy(onlyBor) {
+		} else if alEq(onlyBor, true) {
 			return alCons(alWrap((cnt + 1)), alCons(ld, alCons([]any{2, 11, base, 14}, acc)))
 		} else if (!(alTruthy(xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, map[any]any{})))) {
 			return alSym("fail")
@@ -2885,11 +2935,22 @@ func xaFfiCstrEmitInsts(xs any, fall any, cfg any, cnt any, ub any, dead any, ac
 			} else {
 				return alSym("fail")
 			}
+		} else if (alEqual(op, 70) &&
+			alEqual(nth(2, ins), 320) &&
+			alTruthy(xaFfiCstrRegOkP(nth(1, ins), allowed))) {
+			return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons([]any{4, nth(1, ins), 3}, acc))
 		} else if alEqual(op, 38) {
 			d := nth(1, ins)
 			b := nth(2, ins)
 			disp := nth(3, ins)
-			if (alTruthy(xaFfiCstrRegOkP(d, allowed)) &&
+			if (alEq(onlyBor, alSym("raw")) &&
+				alTruthy(xaFfiCstrRegOkP(d, allowed)) &&
+				alTruthy(xaFfiCstrRegOkP(b, allowed)) &&
+				numberp(disp) &&
+				(alEqual(disp, 0) || (disp >= 14))) {
+				return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons(ins, acc))
+			} else if ((!(alEq(onlyBor, alSym("raw")))) &&
+				alTruthy(xaFfiCstrRegOkP(d, allowed)) &&
 				alTruthy(xaFfiCstrRegOkP(b, allowed)) &&
 				(!(alEqual(b, 11))) &&
 				numberp(disp) &&
@@ -2920,7 +2981,15 @@ func xaFfiCstrEmitInsts(xs any, fall any, cfg any, cnt any, ub any, dead any, ac
 			b := nth(2, ins)
 			ix := nth(3, ins)
 			disp := func() any { if pairp(alTail(alTail(alTail(alTail(ins))))) { return nth(4, ins) }; return 0 }()
-			if (alTruthy(xaFfiCstrRegOkP(d, allowed)) &&
+			if (alEq(onlyBor, alSym("raw")) &&
+				alTruthy(xaFfiCstrRegOkP(d, allowed)) &&
+				alTruthy(xaFfiCstrRegOkP(b, allowed)) &&
+				alTruthy(xaFfiCstrRegOkP(ix, allowed)) &&
+				numberp(disp) &&
+				(alEqual(disp, 0) || (disp >= 14))) {
+				return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons(ins, acc))
+			} else if ((!(alEq(onlyBor, alSym("raw")))) &&
+				alTruthy(xaFfiCstrRegOkP(d, allowed)) &&
 				alTruthy(xaFfiCstrRegOkP(b, allowed)) &&
 				alTruthy(xaFfiCstrRegOkP(ix, allowed)) &&
 				(!(alEqual(b, 11))) &&
@@ -3080,7 +3149,7 @@ func xaFfiCstrCloneOne(hlbl any, uIr any, clMap any, onlyBor any, cregs any, lCl
 		)
 		proIr := func() any { if alTruthy(dropFr) { return nil }; return proIr0 }()
 		hoist := func() any {
-			if (alTruthy(onlyBor) && (!(alEq(seen, alSym("fail"))))) {
+			if (alEq(onlyBor, true) && (!(alEq(seen, alSym("fail"))))) {
 				return xaFfiCstrFindHoist(
 					[]any{7, 6, 2, 1, 8, 9},
 					alTail(alHead(blks0)),

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 181 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2503,7 +2503,66 @@ function xatIrvpFirstMissing(ks: unknown, have: unknown): unknown {
   }
 }
 
-/** Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`. */
+/** Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`). */
+// local
+function xatIrvpBiStem(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return stringJoin(reverse(acc), "");
+  } else {
+    const c = al_at(s, i);
+    if (((c === 45n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 62n))) {
+      return xatIrvpBiStem(s, al_wrap((i + 2n)), n, cons("_to_", acc));
+    } else if ((c === 45n)) {
+      return xatIrvpBiStem(s, al_wrap((i + 1n)), n, cons("_", acc));
+    } else if ((c === 33n)) {
+      return xatIrvpBiStem(s, al_wrap((i + 1n)), n, acc);
+    } else if ((c === 63n)) {
+      return xatIrvpBiStem(s, al_wrap((i + 1n)), n, cons("_p", acc));
+    } else {
+      return xatIrvpBiStem(s, al_wrap((i + 1n)), n, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
+    }
+  }
+}
+
+/** Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`. */
+// local
+function xatIrvpBiTblPairs(tbl: unknown, pos: unknown, acc: unknown): unknown {
+  const n = al_len(tbl);
+  const sp = stringFind(tbl, " ", pos);
+  if ((pos >= n)) {
+    return acc;
+  } else if ((sp === pos)) {
+    return xatIrvpBiTblPairs(tbl, al_wrap((pos + 1n)), acc);
+  } else {
+    const end = ((sp < 0n) ? n : sp);
+    const c1 = stringFind(tbl, ":", pos);
+    if (((c1 < 0n) || (c1 >= end))) {
+      return xatIrvpBiTblPairs(tbl, al_wrap((end + 1n)), acc);
+    } else {
+      const nm = al_sub(tbl, pos, c1);
+      const c2 = stringFind(tbl, ":", al_wrap((c1 + 1n)));
+      const clo = (
+        ((c2 < 0n) || (c2 >= end))
+          ? ("rt_clo_" + xatIrvpBiStem(nm, 0n, al_len(nm), null))
+          : (() => {
+            const c3 = stringFind(tbl, ":", al_wrap((c2 + 1n)));
+            if (((c3 < 0n) || (c3 >= end))) {
+              return ("rt_clo_" + al_sub(tbl, al_wrap((c2 + 1n)), end));
+            } else {
+              return al_sub(tbl, al_wrap((c3 + 1n)), end);
+            }
+          })()
+      );
+      return xatIrvpBiTblPairs(tbl, al_wrap((end + 1n)), (
+        ((al_len(clo) > 7n) && al_equal(al_sub(clo, 0n, 7n), "rt_clo_"))
+          ? cons(cons(nm, clo), acc)
+          : acc
+      ));
+    }
+  }
+}
+
+/** Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`. */
 // local
 function xatIrvpBiPairs(todo: unknown, acc: unknown): unknown {
   if ((todo === null)) {
@@ -2513,6 +2572,8 @@ function xatIrvpBiPairs(todo: unknown, acc: unknown): unknown {
     const r = tail(todo);
     if ((!pairp(x))) {
       return xatIrvpBiPairs(r, acc);
+    } else if ((al_eq(head(x), sym("xa-bi-tbl")) && (xatListLen(x) === 3n) && stringp(nth(2n, x)))) {
+      return xatIrvpBiPairs(r, xatIrvpBiTblPairs(nth(2n, x), 0n, acc));
     } else {
       const hit = (
         pairp(head(x))

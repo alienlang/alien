@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 25 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2137,7 +2137,60 @@ def xat_irvp_first_missing(ks, have):
     else:
         return xat_irvp_first_missing(tail(ks), have)
 
-# Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+# Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+# local
+def xat_irvp_bi_stem(s, i, n, acc):
+    if (i >= n):
+        return string_join(reverse(acc), "")
+    else:
+        c = al_at(s, i)
+        if (al_num_eq(c, 45) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 62)):
+            return xat_irvp_bi_stem(s, al_wrap((i + 2)), n, cons("_to_", acc))
+        elif al_num_eq(c, 45):
+            return xat_irvp_bi_stem(s, al_wrap((i + 1)), n, cons("_", acc))
+        elif al_num_eq(c, 33):
+            return xat_irvp_bi_stem(s, al_wrap((i + 1)), n, acc)
+        elif al_num_eq(c, 63):
+            return xat_irvp_bi_stem(s, al_wrap((i + 1)), n, cons("_p", acc))
+        else:
+            return xat_irvp_bi_stem(s, al_wrap((i + 1)), n, cons(al_sub(s, i, al_wrap((i + 1))), acc))
+
+# Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+# local
+def xat_irvp_bi_tbl_pairs(tbl, pos, acc):
+    n = al_len(tbl)
+    sp = string_find(tbl, " ", pos)
+    if (pos >= n):
+        return acc
+    elif al_num_eq(sp, pos):
+        return xat_irvp_bi_tbl_pairs(tbl, al_wrap((pos + 1)), acc)
+    else:
+        end = (n if (sp < 0) else sp)
+        c1 = string_find(tbl, ":", pos)
+        if ((c1 < 0) or (c1 >= end)):
+            return xat_irvp_bi_tbl_pairs(tbl, al_wrap((end + 1)), acc)
+        else:
+            nm = al_sub(tbl, pos, c1)
+            c2 = string_find(tbl, ":", al_wrap((c1 + 1)))
+            clo = (
+                ("rt_clo_" + xat_irvp_bi_stem(nm, 0, al_len(nm), None))
+                if ((c2 < 0) or (c2 >= end))
+                else (
+                    lambda c3:
+                        (
+                            ("rt_clo_" + al_sub(tbl, al_wrap((c2 + 1)), end))
+                            if ((c3 < 0) or (c3 >= end))
+                            else al_sub(tbl, al_wrap((c3 + 1)), end)
+                        )
+                )(string_find(tbl, ":", al_wrap((c2 + 1))))
+            )
+            return xat_irvp_bi_tbl_pairs(tbl, al_wrap((end + 1)), (
+                cons(cons(nm, clo), acc)
+                if ((al_len(clo) > 7) and al_equal(al_sub(clo, 0, 7), "rt_clo_"))
+                else acc
+            ))
+
+# Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`.
 # local
 def xat_irvp_bi_pairs(todo, acc):
     if (todo is None):
@@ -2147,6 +2200,8 @@ def xat_irvp_bi_pairs(todo, acc):
         r = tail(todo)
         if (not pairp(x)):
             return xat_irvp_bi_pairs(r, acc)
+        elif (al_eq(head(x), sym("xa-bi-tbl")) and al_num_eq(xat_list_len(x), 3) and stringp(nth(2, x))):
+            return xat_irvp_bi_pairs(r, xat_irvp_bi_tbl_pairs(nth(2, x), 0, acc))
         else:
             hit = (
                 (

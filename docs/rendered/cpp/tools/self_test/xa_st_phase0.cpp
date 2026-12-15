@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 25 effectful]
+// [Alien pure view (cpp) | 181 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3578,7 +3578,73 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+/// Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+// local
+[[nodiscard]] AlVal xat_irvp_bi_stem(auto s, auto i, auto n, auto acc) {
+  if (i >= n) {
+    return al_string_join(al_reverse(acc), "");
+  } else {
+    const auto c = al_at(s, i);
+    if ((c == int64_t{45}) &&
+      (al_fx_add(i, int64_t{1}) < n) &&
+      (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{62})) {
+      return xat_irvp_bi_stem(s, al_fx_add(i, int64_t{2}), n, al_cons("_to_", acc));
+    } else if (c == int64_t{45}) {
+      return xat_irvp_bi_stem(s, al_fx_add(i, int64_t{1}), n, al_cons("_", acc));
+    } else if (c == int64_t{33}) {
+      return xat_irvp_bi_stem(s, al_fx_add(i, int64_t{1}), n, acc);
+    } else if (c == int64_t{63}) {
+      return xat_irvp_bi_stem(s, al_fx_add(i, int64_t{1}), n, al_cons("_p", acc));
+    } else {
+      return xat_irvp_bi_stem(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_cons(al_sub(s, i, al_fx_add(i, int64_t{1})), acc)
+      );
+    }
+  }
+}
+
+/// Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+// local
+[[nodiscard]] AlVal xat_irvp_bi_tbl_pairs(auto tbl, auto pos, auto acc) {
+  const auto n = al_len(tbl);
+  const auto sp = al_string_find(tbl, " ", pos);
+  if (pos >= n) {
+    return acc;
+  } else if (sp == pos) {
+    return xat_irvp_bi_tbl_pairs(tbl, al_fx_add(pos, int64_t{1}), acc);
+  } else {
+    const auto end = al_if((sp < int64_t{0}), [&]() { return n; }, [&]() { return sp; });
+    const auto c1 = al_string_find(tbl, ":", pos);
+    if ((c1 < int64_t{0}) || (c1 >= end)) {
+      return xat_irvp_bi_tbl_pairs(tbl, al_fx_add(end, int64_t{1}), acc);
+    } else {
+      const auto nm = al_sub(tbl, pos, c1);
+      const auto c2 = al_string_find(tbl, ":", al_fx_add(c1, int64_t{1}));
+      const auto clo = [&]() -> AlVal {
+        if ((c2 < int64_t{0}) || (c2 >= end)) {
+          return al_cat("rt_clo_", xat_irvp_bi_stem(nm, int64_t{0}, al_len(nm), nullptr));
+        } else {
+          const auto c3 = al_string_find(tbl, ":", al_fx_add(c2, int64_t{1}));
+          if ((c3 < int64_t{0}) || (c3 >= end)) {
+            return al_cat("rt_clo_", al_sub(tbl, al_fx_add(c2, int64_t{1}), end));
+          } else {
+            return al_sub(tbl, al_fx_add(c3, int64_t{1}), end);
+          }
+        }
+      }();
+      return xat_irvp_bi_tbl_pairs(
+        tbl,
+        al_fx_add(end, int64_t{1}),
+        al_if(((al_len(clo) > int64_t{7}) && al_equal(al_sub(clo, int64_t{0}, int64_t{7}), "rt_clo_")), [&]() { return al_cons(al_cons(nm, clo), acc); }, [&]() { return acc; })
+      );
+    }
+  }
+}
+
+/// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`.
 // local
 [[nodiscard]] AlVal xat_irvp_bi_pairs(auto todo, auto acc) {
   if (al_is_null(todo)) {
@@ -3588,6 +3654,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto r = al_tail(todo);
     if (!al_is_pair(x)) {
       return xat_irvp_bi_pairs(r, acc);
+    } else if (al_eq(al_head(x), al_sym("xa-bi-tbl")) &&
+      (xat_list_len(x) == int64_t{3}) &&
+      al_is_str(al_nth(int64_t{2}, x))) {
+      return xat_irvp_bi_pairs(r, xat_irvp_bi_tbl_pairs(al_nth(int64_t{2}, x), int64_t{0}, acc));
     } else {
       const auto hit = al_and(
         al_is_pair(al_head(x)),
