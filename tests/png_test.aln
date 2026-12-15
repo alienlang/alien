@@ -1503,6 +1503,108 @@
          (err-eq? (pf/png-decode-direct-u8 (u8-vec-make 6 0) 6 2000000 1 1) "png: raw scanline length mismatch")
          (dec-err? (png/png-decode-opts p32 small-lim)))))
 
+;; Builds h Pal8 scanlines of width w with filter 0 on rows < split-y and cycling filters 0..4 on rows >= split-y.
+;; For pn < 256, keeps filtered residuals valid so unfiltered indices stay strictly below pn; for pn = 256 uses rich deltas.
+(def- mk-pal8-mixed-rows ((w i64) (h i64) (pn i64) (split-y i64) (y i64) (x i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= y h) (strbuf-to-str sb))
+    ((fx= x 0)
+     (let ((ft (if (fx< y split-y) 0 (fxmod y 5))))
+       (mk-pal8-mixed-rows w h pn split-y y 1 (strbuf-push-byte! sb ft))))
+    ((fx> x w) (mk-pal8-mixed-rows w h pn split-y (fx+ y 1) 0 sb))
+    (t (let* ((px (fx- x 1))
+              (ft (if (fx< y split-y) 0 (fxmod y 5)))
+              (v (cond
+                   ((fx= ft 0) (fxmod (fx+ (fxshr px 3) (fx* y 7)) pn))
+                   ((fx= pn 256) (fxand (fx+ (fx* px 3) (fx* y 5)) 15))
+                   ((fx= px 0) (if (fx= ft 1) (fxmod y pn) 0))
+                   (t 0))))
+         (mk-pal8-mixed-rows w h pn split-y y (fx+ x 1) (strbuf-push-byte! sb v))))))
+
+;; Verifies Pal8 decode (RGB and +tRNS RGBA) matches png-decode-pixels-str reference for given geometry and rows.
+(def- check-pal8-parity ((w i64) (h i64) (pn i64) (has-a bool) (rows str)) -> bool
+  (let* ((png-s (mk-pal8-png-raw w h pn has-a rows))
+         (plte-v (u8-vec-copy-str (u8-vec-make (fx* pn 3) 0) 0 (mk-pal-rgb (strbuf-new (fx* pn 3)) 0 pn)))
+         (trns-v (if has-a (u8-vec-set (u8-vec-make pn 200) 0 0) (u8-vec-make 0 0)))
+         (och (if has-a 4 3))
+         (ocs (if has-a 'rgba 'rgb))
+         (sp (pf/make-pngspec w h 8 3 0 och 8 ocs plte-v pn has-a trns-v 0 0 0)))
+    (match (png/png-decode-image png-s)
+      ((res/Err _) nil)
+      ((res/Ok im)
+       (match (pf/png-decode-pixels-str sp rows)
+         ((res/Err _) nil)
+         ((res/Ok sto)
+          (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) och)
+               (u8-vec-eq-range (img/image-bytes im) 0 (vec-ref sto 0) 0 (fx* (fx* w h) och)))))))))
+
+;; Verifies odd widths 1..33 Pal8 + tRNS across all 5 filters (both pn=37 and pn=256).
+(def- check-pal8-odd-widths ((ws (list i64))) -> bool
+  (if (null ws)
+    t
+    (let* ((w (car ws))
+           (h 10)
+           (r37 (mk-pal8-mixed-rows w h 37 0 0 0 (strbuf-new (fx* h (fx+ w 1)))))
+           (r256 (mk-pal8-mixed-rows w h 256 0 0 0 (strbuf-new (fx* h (fx+ w 1))))))
+      (and (check-pal8-parity w h 37 nil r37)
+           (check-pal8-parity w h 37 t r37)
+           (check-pal8-parity w h 256 nil r256)
+           (check-pal8-parity w h 256 t r256)
+           (check-pal8-odd-widths (cdr ws))))))
+
+;; Fills an RGB/RGBA image with a chosen spatial pattern (0=UI horiz runs, 1=vert stripes, 2=smooth grad, 3=LCG noise).
+(def- mk-enc-pat ((v !u8-vec) (w i64) (h i64) (ch i64) (kind i64) (y i64) (x i64) (st i64)) -> u8-vec
+  (cond
+    ((fx>= y h) v)
+    ((fx>= x w) (mk-enc-pat v w h ch kind (fx+ y 1) 0 st))
+    (t (let* ((o (fx* (fx+ (fx* y w) x) ch))
+              (ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+              (r (cond ((fx= kind 0) (if (fx< x (fxshr w 1)) 240 32))
+                       ((fx= kind 1) (fxand (fx* x 13) 255))
+                       ((fx= kind 2) (fxand (fx+ (fx* x 3) (fx* y 2)) 255))
+                       (t (fxand (fxshr ns 16) 255))))
+              (g (cond ((fx= kind 0) (if (fx< y (fxshr h 1)) 180 64))
+                       ((fx= kind 1) (fxand (fx* x 7) 255))
+                       ((fx= kind 2) (fxand (fx+ (fx* y 3) x) 255))
+                       (t (fxand (fxshr ns 8) 255))))
+              (b (cond ((fx= kind 0) 200)
+                       ((fx= kind 1) (fxand (fx* x 5) 255))
+                       ((fx= kind 2) (fxand (fx+ x y) 255))
+                       (t (fxand ns 255))))
+              ((v1 !u8-vec) (u8-vec-set v o r))
+              ((v2 !u8-vec) (if (fx>= ch 3) (u8-vec-set (u8-vec-set v1 (fx+ o 1) g) (fx+ o 2) b) v1))
+              ((v3 !u8-vec) (if (fx= ch 4) (u8-vec-set v2 (fx+ o 3) (if (fx< y 16) 128 255)) v2)))
+         (mk-enc-pat v3 w h ch kind y (fx+ x 1) ns)))))
+
+;; Round-trips one image through adaptive level-6 PNG encode and decode, checking exact pixel equality.
+(def- check-enc-rt ((w i64) (h i64) (ch i64) (kind i64)) -> bool
+  (let* ((buf (mk-enc-pat (u8-vec-make (fx* (fx* w h) ch) 0) w h ch kind 0 0 12345))
+         (im (ok-img (img/image-make w h ch 8 buf) "m3b-enc")))
+    (match (png/png-encode-opts im 6 'adaptive)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (match (png/png-decode-image raw)
+         ((res/Err _) nil)
+         ((res/Ok dec) (img/image-equal? dec im)))))))
+
+;; Verifies Wave M3B regressions: Pal8 odd widths 1..33 + tRNS + all 5 filters, ui840-like multi-flush lazy-ubuf
+;; transition (ft=0 flush -> filtered flush), and all choose-adaptive-mode PNG encoder paths with 0-diff roundtrip.
+(def- test-m3b-pal8-and-enc-regressions () -> bool
+  (let* ((rows-ft0 (mk-pal8-mixed-rows 840 180 248 180 0 0 (strbuf-new (fx* 180 841))))
+         ;; Rows 0..159 are ft=0 (exceeding 128 KiB first flush!), rows 160..179 use filters 0..4 (lazy ubuf upgrade!).
+         (rows-mix (mk-pal8-mixed-rows 840 180 256 160 0 0 (strbuf-new (fx* 180 841)))))
+    (and (check-pal8-odd-widths (list 1 2 3 5 7 8 9 15 16 17 23 31 32 33))
+         (check-pal8-parity 840 180 248 nil rows-ft0)
+         (check-pal8-parity 840 180 248 t rows-ft0)
+         (check-pal8-parity 840 180 256 nil rows-mix)
+         (check-pal8-parity 840 180 256 t rows-mix)
+         (check-enc-rt 96 72 3 0)
+         (check-enc-rt 96 72 3 1)
+         (check-enc-rt 96 72 3 2)
+         (check-enc-rt 96 72 4 2)
+         (check-enc-rt 96 72 1 2)
+         (check-enc-rt 96 72 3 3))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1529,4 +1631,5 @@
     ((not (test-subbyte-pal-fast-matrix)) "FAIL: test-subbyte-pal-fast-matrix")
     ((not (test-direct16-all-filters-matrix)) "FAIL: test-direct16-all-filters-matrix")
     ((not (test-tiny-3chunk-and-malformed)) "FAIL: test-tiny-3chunk-and-malformed")
+    ((not (test-m3b-pal8-and-enc-regressions)) "FAIL: test-m3b-pal8-and-enc-regressions")
     (t "ALL_TESTS_PASSED")))
