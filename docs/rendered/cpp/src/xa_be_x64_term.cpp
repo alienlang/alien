@@ -6731,8 +6731,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ((al_head(al_head(al_tail(r1))) == int64_t{5}) ||
         (al_head(al_head(al_tail(r1))) == int64_t{6})) &&
       al_truthy(xa_be_x64_up_cmp_indep_p(ins, al_head(r1)))) {
-      const auto ks1 = xa_be_x64_up_next_ks(al_head(r1), al_head(al_head(r1)), smin, ks, acc);
-      const auto sm1 = xa_be_x64_up_next_sm(al_head(r1), al_head(al_head(r1)), smin, sm);
+      const auto ks1 = al_if((smin == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_be_x64_up_next_ks(al_head(r1), al_head(al_head(r1)), smin, ks, acc); });
+      const auto sm1 = al_if((smin == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_be_x64_up_next_sm(al_head(r1), al_head(al_head(r1)), smin, sm); });
       return xa_be_x64_up_walk(
         al_tail(al_tail(r1)),
         smin,
@@ -6744,8 +6744,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return xa_be_x64_up_walk(
         r1,
         smin,
-        xa_be_x64_up_next_ks(ins, op, smin, ks, acc),
-        xa_be_x64_up_next_sm(ins, op, smin, sm),
+        al_if((smin == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_be_x64_up_next_ks(ins, op, smin, ks, acc); }),
+        al_if((smin == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_be_x64_up_next_sm(ins, op, smin, sm); }),
         al_cons(ins, acc)
       );
     }

@@ -2850,10 +2850,11 @@
          (xa-be-x64-up-walk r1 smin ks sm acc))
         ((and (pairp r1) (pairp (cdr r1)) (or (fx= (car (cadr r1)) 5) (fx= (car (cadr r1)) 6))
               (xa-be-x64-up-cmp-indep-p ins (car r1)))
-         (let ((ks1 (xa-be-x64-up-next-ks (car r1) (car (car r1)) smin ks acc))
-               (sm1 (xa-be-x64-up-next-sm (car r1) (car (car r1)) smin sm)))
+         (let ((ks1 (if (fx= smin 0) nil (xa-be-x64-up-next-ks (car r1) (car (car r1)) smin ks acc)))
+               (sm1 (if (fx= smin 0) nil (xa-be-x64-up-next-sm (car r1) (car (car r1)) smin sm))))
            (xa-be-x64-up-walk (cdr (cdr r1)) smin ks1 sm1 (cons (cadr r1) (cons ins (cons (car r1) acc))))))
-        (t (xa-be-x64-up-walk r1 smin (xa-be-x64-up-next-ks ins op smin ks acc) (xa-be-x64-up-next-sm ins op smin sm) (cons ins acc)))))))
+        (t (xa-be-x64-up-walk r1 smin (if (fx= smin 0) nil (xa-be-x64-up-next-ks ins op smin ks acc))
+             (if (fx= smin 0) nil (xa-be-x64-up-next-sm ins op smin sm)) (cons ins acc)))))))
 
 ;; True when `xs` contains a `(23/24 r _); (5/6 "o" _); (1 _ r)` overflow-copy candidate (0-alloc prescan).
 (def- xa-be-x64-ovf-has-jo-p (xs)
