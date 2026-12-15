@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1007,6 +1007,14 @@ def xa_be_a64_fr_csp_call_sites(fr):
     else:
         return None
 
+# Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+# `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+def xa_be_a64_fr_sp_rel_p(fr):
+    if (al_len(fr) > 28):
+        return al_at(fr, 28)
+    else:
+        return None
+
 # Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 def xa_be_a64_attr_flag_p(attrs, key):
     h = xa_air_v_get_attr(attrs, key)
@@ -1509,6 +1517,35 @@ def xa_be_a64_build_frame_with_scan(air_fn, mfn, ra_res, vrep_m, fscan, force_fr
     alloca_end_pos = xa_be_a64_align_up(al_wrap((alloca_start_pos + total_alloca_bytes)), 16)
     alloca_base_fp_off = (al_wrap((0 - alloca_end_pos)) if al_truthy(has_alloca) else 0)
     total_below = (0 if al_truthy(frameless_p) else (al_wrap((alloca_end_pos + t2_out)) if al_truthy(has_alloca) else al_wrap((xa_be_a64_align_up(al_wrap((tmp_base + 64)), 16) + t2_out))))
+    sp_rel_p = (
+        (
+            al_bool((not al_truthy(frameless_p))) and
+            (
+                al_bool((not al_truthy(eff_counted))) and
+                (
+                    al_bool((not al_truthy(isr_p))) and
+                    (
+                        al_bool((not al_truthy(has_call))) and
+                        (
+                            al_bool((not al_truthy(has_simd))) and
+                            (
+                                al_bool((not al_truthy(has_alloca))) and
+                                (
+                                    al_bool((prof_fid is None)) and
+                                    (
+                                        al_bool(al_num_eq(t2_out, 0)) and
+                                        (al_bool((total_below > 256)) and al_bool((total_below <= 4080)))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if al_truthy(force_frame_p)
+        else None
+    )
     fr = [
         sym("a64-frame"),
         eff_counted,
@@ -1534,12 +1571,25 @@ def xa_be_a64_build_frame_with_scan(air_fn, mfn, ra_res, vrep_m, fscan, force_fr
         prof_off,
         alloca_base_fp_off,
         alloca_offs_map,
-        pos_after_prof,
+        (None if al_truthy(sp_rel_p) else pos_after_prof),
         None,
         t2_out,
-        xa_be_a64_csp_call_sites(air_fn, ra_res)
+        xa_be_a64_csp_call_sites(air_fn, ra_res),
+        sp_rel_p
     ]
     return map_put(fr, 25, xa_be_a64_build_xlocs(vregs, 0, nv, loc_map, fr, None))
+
+# Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+# holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+def xa_be_a64_mem_xloc(off, fr):
+    if (al_truthy(xa_be_a64_fr_sp_rel_p(fr)) and (off < -256)):
+        uoff = al_wrap((xa_be_a64_fr_tot_below(fr) + off))
+        if ((uoff >= 0) and (uoff <= 4080) and al_num_eq((uoff & 7), 0)):
+            return cons(sym("mem-sp"), cons(off, uoff))
+        else:
+            return cons(sym("mem"), off)
+    else:
+        return cons(sym("mem"), off)
 
 # Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
 def xa_be_a64_resolve_loc_typed(loc, simd_p, fr):
@@ -1556,13 +1606,15 @@ def xa_be_a64_resolve_loc_typed(loc, simd_p, fr):
     elif pairp(loc):
         tag = head(loc)
         if al_eq(tag, sym("gc-slot")):
-            return cons(sym("mem"), al_wrap((-16 - al_wrap((8 * nth(1, loc))))))
+            return xa_be_a64_mem_xloc(al_wrap((-16 - al_wrap((8 * nth(1, loc))))), fr)
         elif al_eq(tag, sym("raw-slot")):
             off = xa_be_a64_fr_raw_map(fr).get(nth(1, loc))
             if (off is None):
                 raise RuntimeError(("Missing raw-slot offset: " + str(nth(1, loc))))
+            elif al_truthy(simd_p):
+                return cons(sym("mem-simd"), off)
             else:
-                return cons((sym("mem-simd") if al_truthy(simd_p) else sym("mem")), off)
+                return xa_be_a64_mem_xloc(off, fr)
         elif al_eq(tag, sym("simd-slot")):
             off = xa_be_a64_fr_raw_map(fr).get(nth(1, loc))
             if (off is None):
@@ -1570,7 +1622,7 @@ def xa_be_a64_resolve_loc_typed(loc, simd_p, fr):
             else:
                 return cons(sym("mem-simd"), off)
         elif al_eq(tag, sym("scratch-slot")):
-            return cons(sym("mem"), xa_be_a64_fr_tmp0(fr))
+            return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr)
         elif al_eq(tag, sym("fp-tmp")):
             return cons(sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr))
         elif al_eq(tag, sym("fp-tmp2")):
@@ -1677,6 +1729,8 @@ def xa_be_a64_load_gpr(xloc, reg, st):
             return st
         else:
             return xa_be_a64_emit([sym("mov-rr"), reg, val], st)
+    elif al_eq(tag, sym("mem-sp")):
+        return xa_be_a64_emit([sym("ldr-x"), reg, 31, tail(val)], st)
     elif (al_eq(tag, sym("mem")) or al_eq(tag, sym("mem-simd")) or al_eq(tag, sym("mem-16tmp"))):
         return xa_be_a64_emit_load_off(sym("x"), reg, 29, val, (16 if al_num_eq(reg, 17) else 17), st)
     elif al_eq(tag, sym("fpr")):
@@ -1696,6 +1750,8 @@ def xa_be_a64_store_gpr(xloc, reg, st):
             return st
         else:
             return xa_be_a64_emit([sym("mov-rr"), val, reg], st)
+    elif al_eq(tag, sym("mem-sp")):
+        return xa_be_a64_emit([sym("str-x"), reg, 31, tail(val)], st)
     elif (al_eq(tag, sym("mem")) or al_eq(tag, sym("mem-simd")) or al_eq(tag, sym("mem-16tmp"))):
         if (al_num_eq(reg, 17) and (not al_truthy(xa_be_a64_off_direct_p(val, 8)))):
             __th_1 = st
@@ -1726,6 +1782,8 @@ def xa_be_a64_load_fpr(xloc, freg, fr, st):
             return xa_be_a64_emit([sym("v-mov"), freg, val], st)
         else:
             return xa_be_a64_emit([sym("fmov-dd"), freg, val], st)
+    elif al_eq(tag, sym("mem-sp")):
+        return xa_be_a64_emit([sym("ldr-d"), freg, 31, tail(val)], st)
     elif al_eq(tag, sym("mem")):
         return xa_be_a64_emit_load_off(sym("d"), freg, 29, val, 17, st)
     elif (al_eq(tag, sym("mem-simd")) or al_eq(tag, sym("mem-16tmp"))):
@@ -1757,6 +1815,8 @@ def xa_be_a64_store_fpr(xloc, freg, fr, st):
             return xa_be_a64_emit([sym("v-mov"), val, freg], st)
         else:
             return xa_be_a64_emit([sym("fmov-dd"), val, freg], st)
+    elif al_eq(tag, sym("mem-sp")):
+        return xa_be_a64_emit([sym("str-d"), freg, 31, tail(val)], st)
     elif al_eq(tag, sym("mem")):
         return xa_be_a64_emit_store_off(sym("d"), freg, 29, val, 17, st)
     elif (al_eq(tag, sym("mem-simd")) or al_eq(tag, sym("mem-16tmp"))):
@@ -1802,8 +1862,14 @@ def xa_be_a64_mov_xloc(dst_xloc, src_xloc, fr, st):
                 __th_6 = xa_be_a64_emit([sym("ldr-x"), 16, 31, 0], __th_5)
                 return xa_be_a64_emit([sym("add-i"), 31, 31, 16], __th_6)
         else:
-            st1 = xa_be_a64_emit_load_off(sym("x"), 17, 29, sv, 17, st)
-            if al_truthy(xa_be_a64_off_direct_p(dv, 8)):
+            st1 = (
+                xa_be_a64_emit([sym("ldr-x"), 17, 31, tail(sv)], st)
+                if al_eq(s_t, sym("mem-sp"))
+                else xa_be_a64_emit_load_off(sym("x"), 17, 29, sv, 17, st)
+            )
+            if al_eq(dt, sym("mem-sp")):
+                return xa_be_a64_emit([sym("str-x"), 17, 31, tail(dv)], st1)
+            elif al_truthy(xa_be_a64_off_direct_p(dv, 8)):
                 return xa_be_a64_emit_store_off(sym("x"), 17, 29, dv, 17, st1)
             else:
                 __th_1 = st1

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1207,6 +1207,18 @@ export function xaBeA64FrCspCallSites(fr: unknown): unknown {
   }
 }
 
+/**
+ * Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+ * `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+ */
+export function xaBeA64FrSpRelP(fr: unknown): unknown {
+  if ((al_len(fr) > 28n)) {
+    return al_at(fr, 28n);
+  } else {
+    return null;
+  }
+}
+
 /** Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`). */
 export function xaBeA64AttrFlagP(attrs: unknown, key: unknown): unknown {
   const h = xaAirVGetAttr(attrs, key);
@@ -1764,6 +1776,32 @@ export function xaBeA64BuildFrameWithScan(airFn: unknown, mfn: unknown, raRes: u
   const allocaEndPos = xaBeA64AlignUp(al_wrap((allocaStartPos + totalAllocaBytes)), 16n);
   const allocaBaseFpOff = (al_truthy(hasAlloca) ? al_wrap((0n - allocaEndPos)) : 0n);
   const totalBelow = (al_truthy(framelessP) ? 0n : (al_truthy(hasAlloca) ? al_wrap((allocaEndPos + t2Out)) : al_wrap((xaBeA64AlignUp(al_wrap((tmpBase + 64n)), 16n) + t2Out))));
+  const spRelP = (
+    al_truthy(forceFrameP)
+      ? (
+        al_bool((!al_truthy(framelessP))) &&
+        (
+          al_bool((!al_truthy(effCounted))) &&
+          (
+            al_bool((!al_truthy(isrP))) &&
+            (
+              al_bool((!al_truthy(hasCall))) &&
+              (
+                al_bool((!al_truthy(hasSimd))) &&
+                (
+                  al_bool((!al_truthy(hasAlloca))) &&
+                  (
+                    al_bool((profFid === null)) &&
+                    (al_bool((t2Out === 0n)) && (al_bool((totalBelow > 256n)) && al_bool((totalBelow <= 4080n))))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
   const fr = [
     sym("a64-frame"),
     effCounted,
@@ -1789,12 +1827,30 @@ export function xaBeA64BuildFrameWithScan(airFn: unknown, mfn: unknown, raRes: u
     profOff,
     allocaBaseFpOff,
     allocaOffsMap,
-    posAfterProf,
+    (al_truthy(spRelP) ? null : posAfterProf),
     null,
     t2Out,
-    xaBeA64CspCallSites(airFn, raRes)
+    xaBeA64CspCallSites(airFn, raRes),
+    spRelP
   ];
   return mapPut(fr, 25n, xaBeA64BuildXlocs(vregs, 0n, nv, locMap, fr, null));
+}
+
+/**
+ * Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+ * holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+ */
+export function xaBeA64MemXloc(off: unknown, fr: unknown): unknown {
+  if ((al_truthy(xaBeA64FrSpRelP(fr)) && (off < -256n))) {
+    const uoff = al_wrap((xaBeA64FrTotBelow(fr) + off));
+    if (((uoff >= 0n) && (uoff <= 4080n) && ((uoff & 7n) === 0n))) {
+      return cons(sym("mem-sp"), cons(off, uoff));
+    } else {
+      return cons(sym("mem"), off);
+    }
+  } else {
+    return cons(sym("mem"), off);
+  }
 }
 
 /** Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand. */
@@ -1814,13 +1870,15 @@ export function xaBeA64ResolveLocTyped(loc: unknown, simdP: unknown, fr: unknown
   } else if (pairp(loc)) {
     const tag = head(loc);
     if (al_eq(tag, sym("gc-slot"))) {
-      return cons(sym("mem"), al_wrap((-16n - al_wrap((8n * nth(1n, loc))))));
+      return xaBeA64MemXloc(al_wrap((-16n - al_wrap((8n * nth(1n, loc))))), fr);
     } else if (al_eq(tag, sym("raw-slot"))) {
       const off = (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null);
       if ((off === null)) {
         throw new Error(("Missing raw-slot offset: " + al_str(nth(1n, loc))));
+      } else if (al_truthy(simdP)) {
+        return cons(sym("mem-simd"), off);
       } else {
-        return cons((al_truthy(simdP) ? sym("mem-simd") : sym("mem")), off);
+        return xaBeA64MemXloc(off, fr);
       }
     } else if (al_eq(tag, sym("simd-slot"))) {
       const off = (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null);
@@ -1830,7 +1888,7 @@ export function xaBeA64ResolveLocTyped(loc: unknown, simdP: unknown, fr: unknown
         return cons(sym("mem-simd"), off);
       }
     } else if (al_eq(tag, sym("scratch-slot"))) {
-      return cons(sym("mem"), xaBeA64FrTmp0(fr));
+      return xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr);
     } else if (al_eq(tag, sym("fp-tmp"))) {
       return cons(sym("mem-16tmp"), xaBeA64FrTmp0(fr));
     } else if (al_eq(tag, sym("fp-tmp2"))) {
@@ -1964,6 +2022,8 @@ export function xaBeA64LoadGpr(xloc: unknown, reg: unknown, st: unknown): unknow
     } else {
       return xaBeA64Emit([sym("mov-rr"), reg, val], st);
     }
+  } else if (al_eq(tag, sym("mem-sp"))) {
+    return xaBeA64Emit([sym("ldr-x"), reg, 31n, tail(val)], st);
   } else if ((al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp")))) {
     return xaBeA64EmitLoadOff(sym("x"), reg, 29n, val, ((reg === 17n) ? 16n : 17n), st);
   } else if (al_eq(tag, sym("fpr"))) {
@@ -1988,6 +2048,8 @@ export function xaBeA64StoreGpr(xloc: unknown, reg: unknown, st: unknown): unkno
     } else {
       return xaBeA64Emit([sym("mov-rr"), val, reg], st);
     }
+  } else if (al_eq(tag, sym("mem-sp"))) {
+    return xaBeA64Emit([sym("str-x"), reg, 31n, tail(val)], st);
   } else if ((al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp")))) {
     if (((reg === 17n) && (!(al_truthy(xaBeA64OffDirectP(val, 8n)))))) {
       const __th_1 = st;
@@ -2024,6 +2086,8 @@ export function xaBeA64LoadFpr(xloc: unknown, freg: unknown, fr: unknown, st: un
     } else {
       return xaBeA64Emit([sym("fmov-dd"), freg, val], st);
     }
+  } else if (al_eq(tag, sym("mem-sp"))) {
+    return xaBeA64Emit([sym("ldr-d"), freg, 31n, tail(val)], st);
   } else if (al_eq(tag, sym("mem"))) {
     return xaBeA64EmitLoadOff(sym("d"), freg, 29n, val, 17n, st);
   } else if ((al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp")))) {
@@ -2062,6 +2126,8 @@ export function xaBeA64StoreFpr(xloc: unknown, freg: unknown, fr: unknown, st: u
     } else {
       return xaBeA64Emit([sym("fmov-dd"), val, freg], st);
     }
+  } else if (al_eq(tag, sym("mem-sp"))) {
+    return xaBeA64Emit([sym("str-d"), freg, 31n, tail(val)], st);
   } else if (al_eq(tag, sym("mem"))) {
     return xaBeA64EmitStoreOff(sym("d"), freg, 29n, val, 17n, st);
   } else if ((al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp")))) {
@@ -2112,8 +2178,14 @@ export function xaBeA64MovXloc(dstXloc: unknown, srcXloc: unknown, fr: unknown, 
         return xaBeA64Emit([sym("add-i"), 31n, 31n, 16n], __th_6);
       }
     } else {
-      const st1 = xaBeA64EmitLoadOff(sym("x"), 17n, 29n, sv, 17n, st);
-      if (al_truthy(xaBeA64OffDirectP(dv, 8n))) {
+      const st1 = (
+        al_eq(sT, sym("mem-sp"))
+          ? xaBeA64Emit([sym("ldr-x"), 17n, 31n, tail(sv)], st)
+          : xaBeA64EmitLoadOff(sym("x"), 17n, 29n, sv, 17n, st)
+      );
+      if (al_eq(dt, sym("mem-sp"))) {
+        return xaBeA64Emit([sym("str-x"), 17n, 31n, tail(dv)], st1);
+      } else if (al_truthy(xaBeA64OffDirectP(dv, 8n))) {
         return xaBeA64EmitStoreOff(sym("x"), 17n, 29n, dv, 17n, st1);
       } else {
         const __th_1 = st1;

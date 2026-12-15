@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1505,6 +1505,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+/// `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+[[nodiscard]] AlVal xa_be_a64_fr_sp_rel_p(auto fr) {
+  if (al_len(fr) > int64_t{28}) {
+    return al_at_c<28>(fr);
+  } else {
+    return nullptr;
+  }
+}
+
 /// Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 [[nodiscard]] AlVal xa_be_a64_attr_flag_p(auto attrs, auto key) {
   const auto h = xa_air_v_get_attr(attrs, key);
@@ -2143,6 +2153,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_fx_add(xa_be_a64_align_up(al_fx_add(tmp_base, int64_t{64}), int64_t{16}), t2_out);
     }
   }();
+  const auto sp_rel_p = al_and(
+    force_frame_p,
+    [&]() -> AlVal {
+      return ((!al_truthy(frameless_p)) &&
+        (!al_truthy(eff_counted)) &&
+        (!al_truthy(isr_p)) &&
+        (!al_truthy(has_call)) &&
+        (!al_truthy(has_simd)) &&
+        (!al_truthy(has_alloca)) &&
+        al_is_null(prof_fid) &&
+        (t2_out == int64_t{0}) &&
+        (total_below > int64_t{256}) &&
+        (total_below <= int64_t{4080}));
+    }
+  );
   const auto fr = std::vector<AlVal>{
     al_sym("a64-frame"),
     eff_counted,
@@ -2168,12 +2193,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     prof_off,
     alloca_base_fp_off,
     alloca_offs_map,
-    pos_after_prof,
+    al_if(al_truthy(sp_rel_p), [&]() { return nullptr; }, [&]() { return pos_after_prof; }),
     nullptr,
     t2_out,
     xa_be_a64_csp_call_sites(air_fn, ra_res),
+    sp_rel_p,
   };
   return al_put(fr, int64_t{25}, xa_be_a64_build_xlocs(vregs, int64_t{0}, nv, loc_map, fr, nullptr));
+}
+
+/// Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+/// holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+[[nodiscard]] AlVal xa_be_a64_mem_xloc(auto off, auto fr) {
+  if (al_truthy(xa_be_a64_fr_sp_rel_p(fr)) && (off < int64_t{-256})) {
+    const auto uoff = al_fx_add(xa_be_a64_fr_tot_below(fr), off);
+    if ((uoff >= int64_t{0}) && (uoff <= int64_t{4080}) && ((uoff & int64_t{7}) == int64_t{0})) {
+      return al_cons(al_sym("mem-sp"), al_cons(off, uoff));
+    } else {
+      return al_cons(al_sym("mem"), off);
+    }
+  } else {
+    return al_cons(al_sym("mem"), off);
+  }
 }
 
 /// Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
@@ -2193,13 +2234,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_is_pair(loc)) {
     const auto tag = al_head(loc);
     if (al_eq(tag, al_sym("gc-slot"))) {
-      return al_cons(al_sym("mem"), al_fx_sub(int64_t{-16}, al_fx_mul(int64_t{8}, al_nth(int64_t{1}, loc))));
+      return xa_be_a64_mem_xloc(
+        al_fx_sub(int64_t{-16}, al_fx_mul(int64_t{8}, al_nth(int64_t{1}, loc))),
+        fr
+      );
     } else if (al_eq(tag, al_sym("raw-slot"))) {
       const auto off = al_get(xa_be_a64_fr_raw_map(fr), al_nth(int64_t{1}, loc));
       if (al_is_null(off)) {
         throw std::runtime_error(al_str(al_cat("Missing raw-slot offset: ", al_str(al_nth(int64_t{1}, loc)))));
+      } else if (al_truthy(simd_p)) {
+        return al_cons(al_sym("mem-simd"), off);
       } else {
-        return al_cons((al_truthy(simd_p) ? al_sym("mem-simd") : al_sym("mem")), off);
+        return xa_be_a64_mem_xloc(off, fr);
       }
     } else if (al_eq(tag, al_sym("simd-slot"))) {
       const auto off = al_get(xa_be_a64_fr_raw_map(fr), al_nth(int64_t{1}, loc));
@@ -2209,7 +2255,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_cons(al_sym("mem-simd"), off);
       }
     } else if (al_eq(tag, al_sym("scratch-slot"))) {
-      return al_cons(al_sym("mem"), xa_be_a64_fr_tmp0(fr));
+      return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr);
     } else if (al_eq(tag, al_sym("fp-tmp"))) {
       return al_cons(al_sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr));
     } else if (al_eq(tag, al_sym("fp-tmp2"))) {
@@ -2377,6 +2423,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return xa_be_a64_emit(al_list(al_sym("mov-rr"), reg, val), st);
     }
+  } else if (al_eq(tag, al_sym("mem-sp"))) {
+    return xa_be_a64_emit(al_list(al_sym("ldr-x"), reg, int64_t{31}, al_tail(val)), st);
   } else if (al_eq(tag, al_sym("mem")) ||
     al_eq(tag, al_sym("mem-simd")) ||
     al_eq(tag, al_sym("mem-16tmp"))) {
@@ -2408,6 +2456,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return xa_be_a64_emit(al_list(al_sym("mov-rr"), val, reg), st);
     }
+  } else if (al_eq(tag, al_sym("mem-sp"))) {
+    return xa_be_a64_emit(al_list(al_sym("str-x"), reg, int64_t{31}, al_tail(val)), st);
   } else if (al_eq(tag, al_sym("mem")) ||
     al_eq(tag, al_sym("mem-simd")) ||
     al_eq(tag, al_sym("mem-16tmp"))) {
@@ -2451,6 +2501,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return xa_be_a64_emit(al_list(al_sym("fmov-dd"), freg, val), st);
     }
+  } else if (al_eq(tag, al_sym("mem-sp"))) {
+    return xa_be_a64_emit(al_list(al_sym("ldr-d"), freg, int64_t{31}, al_tail(val)), st);
   } else if (al_eq(tag, al_sym("mem"))) {
     return xa_be_a64_emit_load_off(al_sym("d"), freg, int64_t{29}, val, int64_t{17}, st);
   } else if (al_eq(tag, al_sym("mem-simd")) || al_eq(tag, al_sym("mem-16tmp"))) {
@@ -2501,6 +2553,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return xa_be_a64_emit(al_list(al_sym("fmov-dd"), val, freg), st);
     }
+  } else if (al_eq(tag, al_sym("mem-sp"))) {
+    return xa_be_a64_emit(al_list(al_sym("str-d"), freg, int64_t{31}, al_tail(val)), st);
   } else if (al_eq(tag, al_sym("mem"))) {
     return xa_be_a64_emit_store_off(al_sym("d"), freg, int64_t{29}, val, int64_t{17}, st);
   } else if (al_eq(tag, al_sym("mem-simd")) || al_eq(tag, al_sym("mem-16tmp"))) {
@@ -2564,8 +2618,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_be_a64_emit(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{16}), _x_th_6);
       }
     } else {
-      const auto st1 = xa_be_a64_emit_load_off(al_sym("x"), int64_t{17}, int64_t{29}, sv, int64_t{17}, st);
-      if (al_truthy(xa_be_a64_off_direct_p(dv, int64_t{8}))) {
+      const auto st1 = al_if(al_eq(s_t, al_sym("mem-sp")), [&]() { return xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{17}, int64_t{31}, al_tail(sv)), st); }, [&]() { return xa_be_a64_emit_load_off(al_sym("x"), int64_t{17}, int64_t{29}, sv, int64_t{17}, st); });
+      if (al_eq(dt, al_sym("mem-sp"))) {
+        return xa_be_a64_emit(al_list(al_sym("str-x"), int64_t{17}, int64_t{31}, al_tail(dv)), st1);
+      } else if (al_truthy(xa_be_a64_off_direct_p(dv, int64_t{8}))) {
         return xa_be_a64_emit_store_off(al_sym("x"), int64_t{17}, int64_t{29}, dv, int64_t{17}, st1);
       } else {
         [[maybe_unused]] const auto _x_th_1 = st1;

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1048,6 +1048,16 @@ func xaBeA64FrCspCallSites(fr any) any {
 	}
 }
 
+// Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+// `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+func xaBeA64FrSpRelP(fr any) any {
+	if (alLen(fr) > 28) {
+		return alAt(fr, 28)
+	} else {
+		return nil
+	}
+}
+
 // Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 func xaBeA64AttrFlagP(attrs any, key any) any {
 	h := xaAirVGetAttr(attrs, key)
@@ -1577,6 +1587,21 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 			return alWrap((xaBeA64AlignUp(alWrap((tmpBase + 64)), 16) + t2Out))
 		}
 	}()
+	spRelP := alAnd(
+		forceFrameP,
+		func() any {
+			return ((!alTruthy(framelessP)) &&
+				(!alTruthy(effCounted)) &&
+				(!alTruthy(isrP)) &&
+				(!alTruthy(hasCall)) &&
+				(!alTruthy(hasSimd)) &&
+				(!alTruthy(hasAlloca)) &&
+				(profFid == nil) &&
+				(t2Out == 0) &&
+				(totalBelow > 256) &&
+				(totalBelow <= 4080))
+		},
+	)
 	fr := []any{
 		alSym("a64-frame"),
 		effCounted,
@@ -1602,12 +1627,28 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		profOff,
 		allocaBaseFpOff,
 		allocaOffsMap,
-		posAfterProf,
+		func() any { if alTruthy(spRelP) { return nil }; return posAfterProf }(),
 		nil,
 		t2Out,
 		xaBeA64CspCallSites(airFn, raRes),
+		spRelP,
 	}
 	return alPut(fr, 25, xaBeA64BuildXlocs(vregs, 0, nv, locMap, fr, nil))
+}
+
+// Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+// holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+func xaBeA64MemXloc(off any, fr any) any {
+	if (alTruthy(xaBeA64FrSpRelP(fr)) && (off < -256)) {
+		uoff := alWrap((xaBeA64FrTotBelow(fr) + off))
+		if ((uoff >= 0) && (uoff <= 4080) && ((uoff & 7) == 0)) {
+			return alCons(alSym("mem-sp"), alCons(off, uoff))
+		} else {
+			return alCons(alSym("mem"), off)
+		}
+	} else {
+		return alCons(alSym("mem"), off)
+	}
 }
 
 // Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
@@ -1627,13 +1668,15 @@ func xaBeA64ResolveLocTyped(loc any, simdP any, fr any) any {
 	} else if pairp(loc) {
 		tag := alHead(loc)
 		if alEq(tag, alSym("gc-slot")) {
-			return alCons(alSym("mem"), alWrap((-16 - alWrap((8 * nth(1, loc))))))
+			return xaBeA64MemXloc(alWrap((-16 - alWrap((8 * nth(1, loc))))), fr)
 		} else if alEq(tag, alSym("raw-slot")) {
 			off := alGet(xaBeA64FrRawMap(fr), nth(1, loc))
 			if (off == nil) {
 				panic(alCat("Missing raw-slot offset: ", alStr(nth(1, loc))))
+			} else if alTruthy(simdP) {
+				return alCons(alSym("mem-simd"), off)
 			} else {
-				return alCons(func() any { if alTruthy(simdP) { return alSym("mem-simd") }; return alSym("mem") }(), off)
+				return xaBeA64MemXloc(off, fr)
 			}
 		} else if alEq(tag, alSym("simd-slot")) {
 			off := alGet(xaBeA64FrRawMap(fr), nth(1, loc))
@@ -1643,7 +1686,7 @@ func xaBeA64ResolveLocTyped(loc any, simdP any, fr any) any {
 				return alCons(alSym("mem-simd"), off)
 			}
 		} else if alEq(tag, alSym("scratch-slot")) {
-			return alCons(alSym("mem"), xaBeA64FrTmp0(fr))
+			return xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr)
 		} else if alEq(tag, alSym("fp-tmp")) {
 			return alCons(alSym("mem-16tmp"), xaBeA64FrTmp0(fr))
 		} else if alEq(tag, alSym("fp-tmp2")) {
@@ -1773,6 +1816,8 @@ func xaBeA64LoadGpr(xloc any, reg any, st any) any {
 		} else {
 			return xaBeA64Emit([]any{alSym("mov-rr"), reg, val}, st)
 		}
+	} else if alEq(tag, alSym("mem-sp")) {
+		return xaBeA64Emit([]any{alSym("ldr-x"), reg, 31, alTail(val)}, st)
 	} else if (alEq(tag, alSym("mem")) || alEq(tag, alSym("mem-simd")) || alEq(tag, alSym("mem-16tmp"))) {
 		return xaBeA64EmitLoadOff(
 			alSym("x"),
@@ -1802,6 +1847,8 @@ func xaBeA64StoreGpr(xloc any, reg any, st any) any {
 		} else {
 			return xaBeA64Emit([]any{alSym("mov-rr"), val, reg}, st)
 		}
+	} else if alEq(tag, alSym("mem-sp")) {
+		return xaBeA64Emit([]any{alSym("str-x"), reg, 31, alTail(val)}, st)
 	} else if (alEq(tag, alSym("mem")) || alEq(tag, alSym("mem-simd")) || alEq(tag, alSym("mem-16tmp"))) {
 		if ((reg == 17) && (!(alTruthy(xaBeA64OffDirectP(val, 8))))) {
 			__th_1 := st
@@ -1843,6 +1890,8 @@ func xaBeA64LoadFpr(xloc any, freg any, fr any, st any) any {
 		} else {
 			return xaBeA64Emit([]any{alSym("fmov-dd"), freg, val}, st)
 		}
+	} else if alEq(tag, alSym("mem-sp")) {
+		return xaBeA64Emit([]any{alSym("ldr-d"), freg, 31, alTail(val)}, st)
 	} else if alEq(tag, alSym("mem")) {
 		return xaBeA64EmitLoadOff(alSym("d"), freg, 29, val, 17, st)
 	} else if (alEq(tag, alSym("mem-simd")) || alEq(tag, alSym("mem-16tmp"))) {
@@ -1893,6 +1942,8 @@ func xaBeA64StoreFpr(xloc any, freg any, fr any, st any) any {
 		} else {
 			return xaBeA64Emit([]any{alSym("fmov-dd"), val, freg}, st)
 		}
+	} else if alEq(tag, alSym("mem-sp")) {
+		return xaBeA64Emit([]any{alSym("str-d"), freg, 31, alTail(val)}, st)
 	} else if alEq(tag, alSym("mem")) {
 		return xaBeA64EmitStoreOff(alSym("d"), freg, 29, val, 17, st)
 	} else if (alEq(tag, alSym("mem-simd")) || alEq(tag, alSym("mem-16tmp"))) {
@@ -1941,8 +1992,10 @@ func xaBeA64MovXloc(dstXloc any, srcXloc any, fr any, st any) any {
 				return xaBeA64Emit([]any{alSym("add-i"), 31, 31, 16}, __th_6)
 			}
 		} else {
-			st1 := xaBeA64EmitLoadOff(alSym("x"), 17, 29, sv, 17, st)
-			if alTruthy(xaBeA64OffDirectP(dv, 8)) {
+			st1 := func() any { if alEq(sT, alSym("mem-sp")) { return xaBeA64Emit([]any{alSym("ldr-x"), 17, 31, alTail(sv)}, st) }; return xaBeA64EmitLoadOff(alSym("x"), 17, 29, sv, 17, st) }()
+			if alEq(dt, alSym("mem-sp")) {
+				return xaBeA64Emit([]any{alSym("str-x"), 17, 31, alTail(dv)}, st1)
+			} else if alTruthy(xaBeA64OffDirectP(dv, 8)) {
 				return xaBeA64EmitStoreOff(alSym("x"), 17, 29, dv, 17, st1)
 			} else {
 				__th_1 := st1

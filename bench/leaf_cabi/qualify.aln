@@ -501,9 +501,9 @@
       (cat (sh/dirname (sh/dirname (sh/abs-path (sh/dirname (q-script-path))))) "/tests/multi_target/fixtures/leaf_cabi/pc_w4f3.aln"))))
 
 ;; Expected tiers of Wave 4F-3 fixture `pc_w4f3.aln` (f64 register arguments at Win64 positions unlike their FP count):
-;; Tier 2 everywhere except `w4f3_pfv` on AArch64.
+;; Tier 2 on all 8 targets (including `w4f3_pfv` on AArch64 via `v-movi0` / `fmov-di`).
 (def- q-w4f3-want (target)
-  (list (list "w4f3_fm2" 2) (list "w4f3_f3i" 2) (list "w4f3_pfv" (if (s/contains target "aarch64") 0 2)) (list "w4f3_f5" 2)
+  (list (list "w4f3_fm2" 2) (list "w4f3_f3i" 2) (list "w4f3_pfv" 2) (list "w4f3_f5" 2)
         (list "w4f3_big_frame" 2)))
 
 ;; Qualify the Wave 4F-3 leaves across all 8 targets (fails closed if the fixture is missing).
@@ -518,15 +518,15 @@
 
 ;; Wave 4F-3 frame-cap boundary fixture `pc_w4f3_cap.aln`: `w4f3_cap_in` (N = 1016 B) is Win64 Tier 2 under the
 ;; opt-in, `w4f3_cap_out` (N = 1032 B) exceeds the 1024 B Win64 Tier-2 cap and declines there; both stay Tier 2 on
-;; the other x86-64 targets and keep the general trampoline on AArch64.
+;; all other targets (x86-64 and AArch64 via SP-relative scaled spills up to 4080 B).
 (def- q-w4f3cap-src-path () (!fs-ro !exec)
   (let ((ov (sh/getenv "LEAF_W4F3CAP_SRC")))
     (if (and (stringp ov) (fx> (len ov) 0))
       ov
       (cat (sh/dirname (sh/dirname (sh/abs-path (sh/dirname (q-script-path))))) "/tests/multi_target/fixtures/leaf_cabi/pc_w4f3_cap.aln"))))
 (def- q-w4f3cap-want (target)
-  (let ((a64 (s/contains target "aarch64")) (w64 (equal target "x86-64-pc-windows-msvc")))
-    (list (list "w4f3_cap_in" (if a64 0 2)) (list "w4f3_cap_out" (if (or a64 w64) 0 2)))))
+  (let ((w64 (equal target "x86-64-pc-windows-msvc")))
+    (list (list "w4f3_cap_in" 2) (list "w4f3_cap_out" (if w64 0 2)))))
 (def- q-w4f3cap-matrix (st comp od dd dir src ts) (!io !fs !fs-ro !exec)
   (cond
     ((or (not (stringp src)) (not (sh/file-p src)))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 92 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -406,9 +406,39 @@ function xaBeX64LeafPreInsExP(ins, frameLo, frameHi) {
 }
 
 /**
+ * Decode a private AArch64 SP-relative scaled access `(ldr-x|str-x|ldr-d|str-d _ 31 uoff)` against frame bounds
+ * `[flo, fhi)` (frame size `N = -flo` in `(256, 4080]`): returns negative x29 offset `uoff + flo` when `uoff` is in
+ * `[0, 4080]` and `uoff + flo` is an aligned private slot strictly `< -256` inside `[flo, fhi)`, else nil.
+ */
+function xaBeLeafA64SpPrivOff(ins, flo, fhi) {
+  const n = al_wrap((0n - flo));
+  if ((pairp(ins) &&
+    (xaListLen(ins) === 4n) &&
+    al_equal(nth(2n, ins), 31n) &&
+    numberp(nth(3n, ins)) &&
+    (n > 256n) &&
+    (n <= 4080n) &&
+    al_truthy(xaBeX64LeafInP(head(ins), [sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")])))) {
+    const uoff = nth(3n, ins);
+    const off = al_wrap((uoff + flo));
+    if (((uoff >= 0n) &&
+      (uoff <= 4080n) &&
+      (off < -256n) &&
+      al_truthy(xaBeLeafPrivSlotP(off, flo, fhi)))) {
+      return off;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
  * True when AArch64 MIR ins is legal in a prefix range with private GPR spill bounds [frame-lo, frame-hi): GPR ALU /
  * move / flag ops, rbit, clz, rev, smulh / umulh, mul / madd / msub, labels, control flow, and private negative-x29
- * GPR spills/reloads (`ldur-x`/`stur-x`). Positive [x29 + >=0] is handled solely by the caller-stack verifier.
+ * (`ldur-x`/`stur-x`) or deep SP-relative (`ldr-x`/`str-x`) GPR spills/reloads. Positive [x29 + >=0] is handled
+ * solely by the caller-stack verifier.
  */
 function xaBeA64LeafPreInsExP(ins, frameLo, frameHi) {
   return (
@@ -511,10 +541,25 @@ function xaBeA64LeafPreInsExP(ins, frameLo, frameHi) {
             sym("cset")
           ]
         ),
-        () => (
-          al_truthy(xaBeX64LeafInP(head(ins), [sym("ldur-x"), sym("stur-x")]))
-            ? (al_equal(nth(2n, ins), 29n) ? xaBeLeafPrivSlotP(nth(3n, ins), frameLo, frameHi) : null)
-            : null
+        () => al_or(
+          (
+            al_truthy(xaBeX64LeafInP(head(ins), [sym("ldur-x"), sym("stur-x")]))
+              ? (al_equal(nth(2n, ins), 29n) ? xaBeLeafPrivSlotP(nth(3n, ins), frameLo, frameHi) : null)
+              : null
+          ),
+          () => (
+            al_truthy(xaBeX64LeafInP(head(ins), [sym("ldr-x"), sym("str-x")]))
+              ? (
+                (!(xaBeLeafA64SpPrivOff(ins, frameLo, frameHi) === null))
+                  ? (
+                    al_eq(head(ins), sym("ldr-x"))
+                      ? al_bool((!(al_truthy(xaBeLeafA64FpSpP(nth(1n, ins))))))
+                      : al_bool((!(al_truthy(xaBeLeafA64FpP(nth(1n, ins))))))
+                  )
+                  : null
+              )
+              : null
+          )
         )
       )
       : null
@@ -873,7 +918,9 @@ function xaBeLeafA64TouchesFpSpP(ins) {
       sym("fmadd-d"),
       sym("fmsub-d"),
       sym("fcmp-d"),
-      sym("fcsel-d")
+      sym("fcsel-d"),
+      sym("v-movi0"),
+      sym("fmov-di")
     ]
   ))) {
     return null;
@@ -1243,6 +1290,8 @@ function xaBeA64LeafReadsGprP(ins, r) {
       sym("fmsub-d"),
       sym("fcmp-d"),
       sym("fcsel-d"),
+      sym("v-movi0"),
+      sym("fmov-di"),
       sym("movz"),
       sym("movn"),
       sym("cset"),
@@ -1676,25 +1725,38 @@ function xaBeLeafA64X16ConvP(ins) {
   );
 }
 
-/** Index immediately after `(stur-x 16 29 off)` following 0..fuel straight-line x16 tag-conversion ops, or -1. */
-function xaBeLeafA64MemStoreEnd(code, j, off, fuel) {
+/** Expected AArch64 private spill store of `x16` to negative x29 offset `off` under frame floor `flo = -N`. */
+function xaBeLeafA64X16SpillIns(off, flo) {
+  if ((off < -256n)) {
+    return [sym("str-x"), 16n, 31n, al_wrap((off - flo))];
+  } else {
+    return [sym("stur-x"), 16n, 29n, off];
+  }
+}
+
+/**
+ * Index immediately after `(stur-x 16 29 off)` (or `(str-x 16 31 off-flo)` when `off < -256`) following 0..fuel
+ * straight-line x16 tag-conversion ops, or -1.
+ */
+function xaBeLeafA64MemStoreEnd(code, j, off, flo, fuel) {
   if (((j >= al_len(code)) || (fuel < 0n))) {
     return -1n;
-  } else if (al_equal(al_vec_ref(code, j), [sym("stur-x"), 16n, 29n, off])) {
+  } else if ((((off >= -256n) || (flo >= -4080n)) &&
+    al_equal(al_vec_ref(code, j), xaBeLeafA64X16SpillIns(off, flo)))) {
     return al_wrap((j + 1n));
   } else if (al_truthy(xaBeLeafA64X16ConvP(al_vec_ref(code, j)))) {
-    return xaBeLeafA64MemStoreEnd(code, al_wrap((j + 1n)), off, al_wrap((fuel - 1n)));
+    return xaBeLeafA64MemStoreEnd(code, al_wrap((j + 1n)), off, flo, al_wrap((fuel - 1n)));
   } else {
     return -1n;
   }
 }
 
 /**
- * Verify a spilled non-f64 AArch64 caller-stack unit from conversion start j0: exact store `(stur-x 16 29 off)`
- * after 0..3 straight-line x16 conversions AND `x16` provably dead on every path after that store; returns end or -1.
+ * Verify a spilled non-f64 AArch64 caller-stack unit from conversion start j0: exact store of `x16` to private slot
+ * `off` after 0..3 straight-line x16 conversions AND `x16` provably dead on every path after that store; returns end or -1.
  */
-function xaBeLeafA64MemUnitEnd(code, j0, off, lbls, bail) {
-  const end = xaBeLeafA64MemStoreEnd(code, j0, off, 3n);
+function xaBeLeafA64MemUnitEnd(code, j0, off, flo, lbls, bail) {
+  const end = xaBeLeafA64MemStoreEnd(code, j0, off, flo, 3n);
   if (((end > 0n) && al_truthy(xaBeA64LeafRegDeadP(code, end, 16n, lbls, bail)))) {
     return end;
   } else {
@@ -1817,7 +1879,18 @@ function xaBeLeafX64StkAt(code, i, stkDesc, flo, fhi, win64P, tails) {
 function xaBeLeafA64StkAt(code, i, stkDesc, flo, fhi, lbls, bail) {
   const ins = al_vec_ref(code, i);
   const rm = xaBeLeafA64FpMem(ins);
-  if ((rm === null)) {
+  const spOff = ((rm === null) ? xaBeLeafA64SpPrivOff(ins, flo, fhi) : null);
+  if ((!(spOff === null))) {
+    const op = head(ins);
+    if (((al_eq(op, sym("ldr-x")) && (!(al_truthy(xaBeLeafA64FpSpP(nth(1n, ins)))))) ||
+      (al_eq(op, sym("str-x")) && (!(al_truthy(xaBeLeafA64FpP(nth(1n, ins)))))) ||
+      (al_truthy(xaBeX64LeafInP(op, [sym("ldr-d"), sym("str-d")])) &&
+        al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), "aarch64", null))))) {
+      return 0n;
+    } else {
+      return sym("bad");
+    }
+  } else if ((rm === null)) {
     if (al_truthy(xaBeLeafA64TouchesFpSpP(ins))) {
       return sym("bad");
     } else {
@@ -1852,7 +1925,8 @@ function xaBeLeafA64StkAt(code, i, stkDesc, flo, fhi, lbls, bail) {
       if (al_equal(tag, "raw-f64")) {
         if ((pairp(home) && al_eq(head(home), sym("mem")))) {
           if ((al_equal(ins, [sym("ldr-x"), 16n, 29n, disp]) &&
-            al_equal(nx, [sym("stur-x"), 16n, 29n, tail(home)]) &&
+            ((tail(home) >= -256n) || (flo >= -4080n)) &&
+            al_equal(nx, xaBeLeafA64X16SpillIns(tail(home), flo)) &&
             al_truthy(xaBeLeafPrivSlotP(tail(home), flo, fhi)) &&
             al_truthy(xaBeA64LeafRegDeadP(code, al_wrap((i + 2n)), 16n, lbls, bail)))) {
             return [2n, disp, [16n], null];
@@ -1875,7 +1949,7 @@ function xaBeLeafA64StkAt(code, i, stkDesc, flo, fhi, lbls, bail) {
           al_eq(op, sym("ldr-x"))))) {
         if (al_truthy(xaBeLeafStkGprHomeOkP(nth(1n, ins), home, "aarch64", 16n))) {
           if ((pairp(home) && al_eq(head(home), sym("mem")))) {
-            const end = xaBeLeafA64MemUnitEnd(code, al_wrap((i + 1n)), tail(home), lbls, bail);
+            const end = xaBeLeafA64MemUnitEnd(code, al_wrap((i + 1n)), tail(home), flo, lbls, bail);
             if ((end > 0n)) {
               return [al_wrap((end - i)), disp, [16n], null];
             } else {
@@ -1955,32 +2029,102 @@ function xaBeLeafPrefixWlEx(ctx, wl, st) {
 }
 
 /**
- * True when ins is a pure bit-exact entry-parcopy FPR register move (`movsd-xx` / `movdqa` on x86-64, `fmov-dd` on
- * AArch64) touching only allowed volatile FPRs (changes zero MXCSR/FPSR flags and zero memory; Section 3.5 entry
- * parallel copies, admitted strictly while in the entry unpacking prefix `ie-p` before any NON_PRE op).
+ * True when ins is a pure bit-exact entry-parcopy FPR register move or private-frame FPR spill/reload
+ * (`movsd-xx`/`movdqa` or `movsd [rbp+off], xmm`/`movsd xmm, [rbp+off]` on x86-64; `fmov-dd` or private
+ * `stur-d`/`ldur-d`/`str-d`/`ldr-d` on AArch64) touching only allowed volatile FPRs and private slots in `[flo, fhi)`
+ * (changes zero MXCSR/FPSR flags and zero caller/arg_save/cs memory; admitted strictly while in the entry unpacking
+ * prefix `ie-p` before any NON_PRE op).
  */
-function xaBeLeafEntryFprCopyP(ins, isa, win64P) {
+function xaBeLeafEntryFprCopyP(ins, isa, win64P, flo, fhi) {
   return (
     pairp(ins)
       ? (
         al_equal(isa, "x86-64")
-          ? (
-            al_truthy(xaBeX64LeafInP(head(ins), [94n, 152n]))
-              ? (
-                al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), isa, win64P))
-                  ? xaBeLeafStkFprOkP(nth(2n, ins), isa, win64P)
+          ? al_or(
+            (
+              al_truthy(xaBeX64LeafInP(head(ins), [94n, 152n]))
+                ? (
+                  al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), isa, win64P))
+                    ? xaBeLeafStkFprOkP(nth(2n, ins), isa, win64P)
+                    : null
+                )
+                : null
+            ),
+            () => al_or(
+              (
+                (xaListLen(ins) === 4n)
+                  ? (
+                    al_equal(head(ins), 96n)
+                      ? (
+                        al_equal(nth(1n, ins), 5n)
+                          ? (
+                            al_truthy(xaBeLeafPrivSlotP(nth(2n, ins), flo, fhi))
+                              ? xaBeLeafStkFprOkP(nth(3n, ins), isa, win64P)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              ),
+              () => (
+                (xaListLen(ins) === 4n)
+                  ? (
+                    al_equal(head(ins), 95n)
+                      ? (
+                        al_equal(nth(2n, ins), 5n)
+                          ? (
+                            al_truthy(xaBeLeafPrivSlotP(nth(3n, ins), flo, fhi))
+                              ? xaBeLeafStkFprOkP(nth(1n, ins), isa, win64P)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
                   : null
               )
-              : null
+            )
           )
-          : (
-            al_eq(head(ins), sym("fmov-dd"))
-              ? (
-                al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), isa, null))
-                  ? xaBeLeafStkFprOkP(nth(2n, ins), isa, null)
+          : al_or(
+            (
+              al_eq(head(ins), sym("fmov-dd"))
+                ? (
+                  al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), isa, null))
+                    ? xaBeLeafStkFprOkP(nth(2n, ins), isa, null)
+                    : null
+                )
+                : null
+            ),
+            () => al_or(
+              (
+                (xaListLen(ins) === 4n)
+                  ? (
+                    al_truthy(xaBeX64LeafInP(head(ins), [sym("stur-d"), sym("ldur-d")]))
+                      ? (
+                        al_equal(nth(2n, ins), 29n)
+                          ? (
+                            al_truthy(xaBeLeafPrivSlotP(nth(3n, ins), flo, fhi))
+                              ? xaBeLeafStkFprOkP(nth(1n, ins), isa, null)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              ),
+              () => (
+                al_truthy(xaBeX64LeafInP(head(ins), [sym("str-d"), sym("ldr-d")]))
+                  ? (
+                    (!(xaBeLeafA64SpPrivOff(ins, flo, fhi) === null))
+                      ? xaBeLeafStkFprOkP(nth(1n, ins), isa, null)
+                      : null
+                  )
                   : null
               )
-              : null
+            )
           )
       )
       : null
@@ -2060,7 +2204,11 @@ function xaBeLeafPrefixBlkEx(ctx, i, tin, ieP, loaded, lgprs, wl) {
                 )
                 : null
             ),
-            () => (al_truthy(ieP) ? ((!al_truthy(tin)) ? xaBeLeafEntryFprCopyP(ins, isa, win64P) : null) : null)
+            () => (
+              al_truthy(ieP)
+                ? ((!al_truthy(tin)) ? xaBeLeafEntryFprCopyP(ins, isa, win64P, flo, fhi) : null)
+                : null
+            )
           )
         );
         const t1 = (al_truthy(tin) ? tin : al_bool((!al_truthy(preOk))));
