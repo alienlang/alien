@@ -254,6 +254,25 @@
            (near "annular narrow-series/Bessel parity" f4 0.9293269496901297 1.0e-14)
            a b c0 c1 c2 q th tc h0 h1 h2 f0 f1 f2 f3 f4)))))
 
+;; Fill unit-area n-surface gray enclosure data: uniform off-diagonal view factors w, kelvin on every third surface, else zero watts.
+(def- uniform-case ((n i64) (w f64) (i i64) (f !f64-vec) (k !i64-vec) (t0 !f64-vec)) -> (values f64-vec i64-vec f64-vec)
+  (if (fx= i (fx* n n)) (values f k t0)
+    (let* ((r (fx/ i n)) (anchor (fx= (fxmod r 3) 0)) (diag (fx= r (fxmod i n))))
+      (uniform-case n w (fx+ i 1) (f64-vec-set f i (if diag 0.0 w))
+        (if diag (i64-vec-set k r (if anchor 0 1)) k)
+        (if diag (f64-vec-set t0 r (if anchor (f64+ 300.0 (f64 (fx* 7 r))) 0.0)) t0)))))
+
+;; Sum the net outgoing powers for an enclosure energy balance.
+(def- sum-q ((q f64-vec) (i i64) (s f64)) -> f64
+  (if (fx= i (f64-vec-len q)) s (sum-q q (fx+ i 1) (f64+ s (v q i)))))
+
+;; 32 unit-area gray surfaces run four 8-column LDL^T panels (Wasm32 --wasm-no-tail-call stack regression).
+(def- radiosity-32 ((lim c/HeatLimits)) -> f64
+  (bind ((f f64-vec) (k i64-vec) (t0 f64-vec))
+        (uniform-case 32 (f64/ 1.0 31.0) 0 (f64-vec-make 1024 0.0) (i64-vec-make 32 0) (f64-vec-make 32 0.0))
+    (let ((x (ok (rad/heat-radiosity-solve 32 (f64-vec-make 32 1.0) (f64-vec-make 32 0.6) f k t0 lim))))
+      (near "32-surface conservation" (sum-q (rad/heatradiosity-q x) 0 0.0) 0.0 1.0e-9))))
+
 ;; Capture the maximum over a contiguous group of absolute error diagnostics.
 (def- max-error ((x f64-vec) (i i64) (end i64) (s f64)) -> f64
   (if (fx= i end) s (max-error x (fx+ i 1) end (m/max-f s (v x i)))))
@@ -263,7 +282,7 @@
   (let* ((l (c/heat-default-limits)) (a (composite l)) (b (nonlinear l)) (s (slab-oracles l))
          (ec (m/max-f (closed l 'slab) (m/max-f (closed l 'cylinder) (closed l 'sphere))))
          (d (adi-oracles l)) (e (view-oracles)) (f (pair-oracle l t)) (g (pair-oracle l nil))
-         (h (third-oracle l)) (i (cube-oracle l)) (j (spectrum)) (k (exchanger))
+         (h (third-oracle l)) (i (cube-oracle l)) (j (spectrum)) (k (exchanger)) (_r32 (radiosity-32 l))
          (digest (sha/sha256-hex (cat (raw (fv (a ec)) 0 "") (raw b 0 "") (raw s 0 "") (raw d 0 "")
                      (raw e 0 "") (raw f 0 "") (raw g 0 "") (raw h 0 "") (raw i 0 "") (raw j 0 "") (raw k 0 "")))))
     (cat "HEAT_ORACLES_OK composite=" (str a) " Kirchhoff=" (str (v b 0)) " flux=" (str (v b 1))
