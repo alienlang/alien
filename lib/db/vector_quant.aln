@@ -127,9 +127,20 @@
   (def- query-ok ((q f32-vec) (dim i64)) -> bool
     (and (fx= (f32-vec-len q) dim) (finite-vec-p q)))
 
+  ;; Upper bound on squared vector norm so augmented f32 norm lanes and centroid means stay strictly finite in binary32.
+  (def- f32-norm-max () -> f64 3.4e38)
+
+  ;; Fit v to dim finite lanes, prepare for metric mc, and zero any vector whose squared norm overflows an f32 norm lane.
+  (def- prep-fit ((mc i64) (dim i64) (v f32-vec)) -> f32-vec
+    (let* ((pv (prep mc (fit-vec v dim)))
+           (n2 (f32-vec-dot pv pv)))
+      (if (or (not (f64= (f64- n2 n2) 0.0)) (f64> n2 (f32-norm-max)))
+        (f32-vec-make (imax 0 dim) 0.0)
+        pv)))
+
   ;; Fit (to dim lanes) and prepare every vector of a build batch for metric mc.
   (def- prep-all ((mc i64) (dim i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
-    (if (fx< i 0) (apply vec acc) (prep-all mc dim vs (fx- i 1) (cons (prep mc (fit-vec (vec-ref vs i) dim)) acc))))
+    (if (fx< i 0) (apply vec acc) (prep-all mc dim vs (fx- i 1) (cons (prep-fit mc dim (vec-ref vs i)) acc))))
 
   ;; Fresh zeroed n-lane f64-vec.
   (def- f64-zeros ((n i64)) -> !f64-vec
@@ -551,7 +562,7 @@
            (fx>= m 1) (fx<= m dim) (fx= ds (fx/ (fx+ dim (fx- m 1)) m))
            (fx= srw (row-width ds)) (fx= rw (row-width dim))
            (fx>= n 0) (fx<= n 33554432) (fx>= rr 0)
-           (fx<= m (fx/ 134217724 (fx* 256 srw)))
+           (fx<= m (fx/ 16777216 (fx* 256 srw)))
            (fx<= n (fx/ 134217724 (imax m rw)))
            (fx>= (f32-vec-len (pq8index-cents ix)) (fx* (fx* m 256) srw))
            (fx>= (u8-vec-len (pq8index-codes ix)) (fx* n m))
@@ -569,17 +580,19 @@
       -> Pq8Index
     (if (or (fx<= dim 0) (fx> dim 65536))
       (empty-pq8 metric)
-      (let* ((mc (metric-code metric))
-             (vs (prep-all mc dim data (fx- (len data) 1) nil))
-             (n (len vs))
-             (mm (imax 1 (_cu/imin m (imax 1 dim))))
+      (let* ((mm (imax 1 (_cu/imin m (imax 1 dim))))
              (ds (fx/ (fx+ dim (fx- mm 1)) mm))
-             (srw (row-width ds))
-             (km (make-km mm ds srw 256))
-             (cents (km-train (if (fx= n 0) (vec (f32-vec-make dim 0.0)) vs) km iters)))
-        (make-pq8index metric mc dim mm ds srw n (clamp-u31 0 rerank) cents
-          (km-codes cents vs km) (ids-or-range ids n) (row-width dim)
-          (if (fx> rerank 0) (slab-of mc vs dim (row-width dim)) (f32-vec-make 0 0.0))))))
+             (srw (row-width ds)))
+        (if (fx> mm (fx/ 16777216 (fx* 256 srw)))
+          (empty-pq8 metric)
+          (let* ((mc (metric-code metric))
+                 (vs (prep-all mc dim data (fx- (len data) 1) nil))
+                 (n (len vs))
+                 (km (make-km mm ds srw 256))
+                 (cents (km-train (if (fx= n 0) (vec (f32-vec-make dim 0.0)) vs) km iters)))
+            (make-pq8index metric mc dim mm ds srw n (clamp-u31 0 rerank) cents
+              (km-codes cents vs km) (ids-or-range ids n) (row-width dim)
+              (if (fx> rerank 0) (slab-of mc vs dim (row-width dim)) (f32-vec-make 0 0.0))))))))
 
   ;; Number of indexed vectors.
   (def pq8-count ((ix Pq8Index)) -> i64 (pq8index-n ix))
@@ -811,7 +824,8 @@
            (m (field-at b 36))
            (rr (field-at b 44)))
       (if (not (and (field-ok mc) (fx<= mc 2) (field-ok dim) (fx>= dim 1) (field-ok n) (field-ok m) (fx>= m 1) (fx<= m dim)
-                    (field-ok rr) (slab-ok n dim)))
+                    (field-ok rr) (slab-ok n dim)
+                    (fx<= m (fx/ 16777216 (fx* 256 (row-width (fx/ (fx+ dim (fx- m 1)) m)))))))
         (res/Err (corrupt "bad header"))
         (pq8-body b mc dim n m rr))))
 
