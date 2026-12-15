@@ -105,9 +105,12 @@
   (struct Template (a-seg int) (k-seg int) (ev int) (fixed int))
 
   ;; The number of times a node of period b (positive) can run its step in a call of `frames` frames,
-  ;; ((frames + b - 1) / b + 1), computed without forming frames + b - 1.
-  (def- runs ((frames i64) (b i64)) -> i64
-    (if (fx<= frames 0) 1 (fx+ (fx+ (fx/ (fx- frames 1) b) 1) 1)))
+  ;; ((frames + b - 1) / b + 1) in exact integer arithmetic (0 for non-positive period; never wraps 61-bit i64).
+  (def- runs ((frames i64) (b i64)) -> int
+    (cond
+      ((fx<= b 0) 0)
+      ((fx<= frames 0) 1)
+      (t (+ (+ (fx/ (fx- frames 1) b) 1) 1))))
 
   ;; Running sums over a kernel's steps: the frame-step costs, the block and control step charges, the block
   ;; and control runs (each a segment end), and the dearest event step.
