@@ -2564,7 +2564,10 @@ function xavFpHwAvx2StubP(nm: string): boolean {
                                   al_equal(nm, "rt_p384_lookup_hw") ||
                                   (
                                     al_equal(nm, "rt_mont_gather_hw") ||
-                                    (al_equal(nm, "rt_adler32_hw") || al_equal(nm, "rt_crc32_ieee_hw"))
+                                    (
+                                      al_equal(nm, "rt_adler32_hw") ||
+                                      (al_equal(nm, "rt_crc32_ieee_hw") || al_equal(nm, "rt_crc32c_hw"))
+                                    )
                                   )
                                 )
                               )

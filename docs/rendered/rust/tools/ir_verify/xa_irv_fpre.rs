@@ -2488,7 +2488,10 @@ fn xav_fp_hw_avx2_stub_p(nm: String) -> bool {
                                                                 (nm == "rt_ecc_lookup_hw") ||
                                                                 (
                                                                     (nm == "rt_p384_lookup_hw") ||
-                                                                    ((nm == "rt_mont_gather_hw") || ((nm == "rt_adler32_hw") || (nm == "rt_crc32_ieee_hw")))
+                                                                    (
+                                                                        (nm == "rt_mont_gather_hw") ||
+                                                                        ((nm == "rt_adler32_hw") || ((nm == "rt_crc32_ieee_hw") || (nm == "rt_crc32c_hw")))
+                                                                    )
                                                                 )
                                                             )
                                                         )

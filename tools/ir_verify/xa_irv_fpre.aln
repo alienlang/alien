@@ -1116,7 +1116,7 @@
       (equal nm "rt_ntt_avx2") (equal nm "rt_pqmul_avx2")
       (equal nm "rt_ecc_lookup_hw") (equal nm "rt_p384_lookup_hw")
       (equal nm "rt_mont_gather_hw")
-      (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw")))
+      (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw") (equal nm "rt_crc32c_hw")))
 
 ;; Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
 ;; gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
