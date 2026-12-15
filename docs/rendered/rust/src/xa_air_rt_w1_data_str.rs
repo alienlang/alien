@@ -1566,10 +1566,41 @@ fn xa_air_rt_w1d_slice_part_03() -> Val {
 }
 
 /// Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-/// `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+/// `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 // local
 fn xa_air_rt_w1d_slice_part_04a() -> Val {
     let a64 = xa_air_rt_w1d_eq_a64_parts();
+    let eq16 = vec![
+        sym("ret"),
+        vec![
+            sym("select"),
+            vec![
+                sym("=="),
+                vec![
+                    sym("and"),
+                    vec![
+                        sym("vmask"),
+                        vec![
+                            sym("veq"),
+                            vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("a"), 0],
+                            vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("b"), 0]
+                        ]
+                    ],
+                    vec![
+                        sym("vmask"),
+                        vec![
+                            sym("veq"),
+                            vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("a"), vec![sym("-"), sym("n"), 16]],
+                            vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("b"), vec![sym("-"), sym("n"), 16]]
+                        ]
+                    ]
+                ],
+                65535
+            ],
+            vec![sym("true")],
+            vec![None]
+        ]
+    ];
     xa_air_rt_pal_ffi_sub(
         vec![
             vec![
@@ -1634,7 +1665,11 @@ fn xa_air_rt_w1d_slice_part_04a() -> Val {
                                 vec![sym("b"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("wsub"), 14]]]
                             ],
                             vec![sym("if"), vec![sym("<"), sym("n"), 16], sym("__short_eq__")],
-                            vec![sym("impl"), sym("__x64__"), sym("__a64__")],
+                            vec![
+                                sym("if"),
+                                vec![sym("<="), sym("n"), 32],
+                                vec![sym("impl"), vec![sym("x86-64"), sym("__eq16__")], vec![sym("aarch64"), sym("__a64_16__")]]
+                            ],
                             vec![
                                 sym("tailcall"),
                                 "rt_w1d_eq_bytes_val",
@@ -1650,11 +1685,8 @@ fn xa_air_rt_w1d_slice_part_04a() -> Val {
         ],
         vec![
             cons(sym("__short_eq__"), cons(sym("progn"), xa_air_rt_w1d_short_eq(sym("n")))),
-            cons(sym("__x64__"), cons(sym("x86-64"), xa_air_rt_w1d_eq_x64_16())),
-            cons(
-                sym("__a64__"),
-                vec![sym("aarch64"), vec![sym("if"), vec![sym("<="), sym("n"), 32], head(a64)], tail(a64)]
-            )
+            cons(sym("__eq16__"), eq16),
+            cons(sym("__a64_16__"), head(a64))
         ]
     )
 }

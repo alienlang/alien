@@ -1095,9 +1095,33 @@ private func xaAirRtW1dSlicePart03() -> Any? {
 }
 
 /// Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-/// `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+/// `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 private func xaAirRtW1dSlicePart04a() -> Any? {
     let a64 = xaAirRtW1dEqA64Parts()
+    let eq16 = [
+        "ret",
+        [
+            "select",
+            [
+                "==",
+                [
+                    "and",
+                    ["vmask", ["veq", ["vload", ["vec", "i8", 16], "a", 0], ["vload", ["vec", "i8", 16], "b", 0]]],
+                    [
+                        "vmask",
+                        [
+                            "veq",
+                            ["vload", ["vec", "i8", 16], "a", ["-", "n", 16]],
+                            ["vload", ["vec", "i8", 16], "b", ["-", "n", 16]]
+                        ]
+                    ]
+                ],
+                65535
+            ],
+            ["true"],
+            [nil]
+        ]
+    ]
     return xaAirRtPalFfiSub(
         [
             [
@@ -1138,18 +1162,14 @@ private func xaAirRtW1dSlicePart04a() -> Any? {
                                 ["b", "ptr", ["i64->ptr", ["+", "wsub", 14]]]
                             ],
                             ["if", ["<", "n", 16], "__short_eq__"],
-                            ["impl", "__x64__", "__a64__"],
+                            ["if", ["<=", "n", 32], ["impl", ["x86-64", "__eq16__"], ["aarch64", "__a64_16__"]]],
                             ["tailcall", "rt_w1d_eq_bytes_val", ["+", "ws", ["+", "i", 14]], "n", ["+", "wsub", 14], "n"]
                         ]
                     ]
                 ]
             ]
         ],
-        [
-            ("__short_eq__", ("progn", xaAirRtW1dShortEq("n"))),
-            ("__x64__", ("x86-64", xaAirRtW1dEqX6416())),
-            ("__a64__", ["aarch64", ["if", ["<=", "n", 32], a64.0], a64.1])
-        ]
+        [("__short_eq__", ("progn", xaAirRtW1dShortEq("n"))), ("__eq16__", eq16), ("__a64_16__", a64.0)]
     )
 }
 

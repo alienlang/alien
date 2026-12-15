@@ -3998,6 +3998,79 @@ xa_air_rt_w1d_simd_part_07b() ->
                 ],
                 [portable, [ret, ['i64->val', -8]]]
             ]
+        ],
+        [
+            routine,
+            "rt_w1x_find_non_ascii_avx",
+            [[sp, ptr], [pos, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'x86-64',
+                    [
+                        while,
+                        ['<=', ['+', pos, 128], n],
+                        [
+                            'let*',
+                            [
+                                [
+                                    v01,
+                                    [vec, i8, 32],
+                                    [vor, [vload, [vec, i8, 32], sp, pos], [vload, [vec, i8, 32], sp, ['+', pos, 32]]]
+                                ],
+                                [
+                                    v23,
+                                    [vec, i8, 32],
+                                    [vor, [vload, [vec, i8, 32], sp, ['+', pos, 64]], [vload, [vec, i8, 32], sp, ['+', pos, 96]]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['!=', [vmask, [vor, v01, v23]], 0],
+                                [progn, ['if', ['==', [vmask, v01], 0], ['set!', pos, ['+', pos, 64]]], [break]]
+                            ]
+                        ],
+                        ['set!', pos, ['+', pos, 128]]
+                    ],
+                    [
+                        while,
+                        ['<=', ['+', pos, 32], n],
+                        [
+                            'let',
+                            [[m, i64, [vmask, [vload, [vec, i8, 32], sp, pos]]]],
+                            ['if', ['!=', m, 0], [progn, [vzeroupper], [ret, ['fix-word', [shl, ['+', pos, [ctz, m]], 3]]]]]
+                        ],
+                        ['set!', pos, ['+', pos, 32]]
+                    ],
+                    [
+                        'if',
+                        ['<', pos, n],
+                        [
+                            'let*',
+                            [
+                                [last, i64, ['-', n, 32]],
+                                [m, i64, [shr, [vmask, [vload, [vec, i8, 32], sp, last]], ['-', pos, last]]]
+                            ],
+                            ['if', ['!=', m, 0], [progn, [vzeroupper], [ret, ['fix-word', [shl, ['+', pos, [ctz, m]], 3]]]]]
+                        ]
+                    ],
+                    [vzeroupper],
+                    [ret, ['fix-word', [shl, n, 3]]]
+                ],
+                [
+                    portable,
+                    [
+                        while,
+                        ['<', pos, n],
+                        ['if', ['u>=', [zext, i64, [load, i8, sp, pos]], 128], [ret, ['fix-word', [shl, pos, 3]]]],
+                        ['set!', pos, ['+', pos, 1]]
+                    ],
+                    [ret, ['fix-word', [shl, n, 3]]]
+                ]
+            ]
         ]
     ].
 
