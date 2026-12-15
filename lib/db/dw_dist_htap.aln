@@ -64,23 +64,31 @@
   ;; 1. Shard Range Construction & Ownership Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; Build num-shards contiguous disjoint ShardRanges of width stride starting at pk-min.
-  (def- uniform-ranges-loop ((i i64) (n i64) (pk-min i64) (stride i64) (acc (list ShardRange)))
+  ;; Maximum shards allowed in dist-htap-uniform-ranges to prevent unbounded range-list allocation.
+  (def- DIST-HTAP-MAX-SHARDS () -> i64 4096)
+
+  ;; Build num-shards contiguous disjoint ShardRanges of width stride starting at lo (pre-validated overflow-free).
+  (def- uniform-ranges-loop ((i i64) (n i64) (lo i64) (stride i64) (acc (list ShardRange)))
       -> (list ShardRange)
     (if (fx>= i n)
       (reverse acc)
-      (let* ((lo (fx+ pk-min (fx* i stride)))
-             (hi (fx- (fx+ lo stride) 1)))
-        (uniform-ranges-loop (fx+ i 1) n pk-min stride (cons (make-shardrange i lo hi) acc)))))
+      (let* ((hi (fx+ lo (fx- stride 1)))
+             (nxt (fx+ i 1))
+             (acc2 (cons (make-shardrange i lo hi) acc)))
+        (if (fx>= nxt n)
+          (reverse acc2)
+          (uniform-ranges-loop nxt n (fx+ hi 1) stride acc2)))))
 
   ;; Create num-shards uniform contiguous ShardRanges [pk-min + i*stride, pk-min + (i+1)*stride - 1].
   (def dist-htap-uniform-ranges ((num-shards i64) (pk-min i64) (stride i64))
       -> (r/Result (list ShardRange) s/DwErr)
     (cond
-      ((fx<= num-shards 0)
-       (r/Err (s/DwErrInvalidArg "dw_dist_htap: num-shards must be >= 1")))
+      ((or (fx<= num-shards 0) (fx> num-shards (DIST-HTAP-MAX-SHARDS)))
+       (r/Err (s/DwErrInvalidArg "dw_dist_htap: num-shards must be in 1..4096")))
       ((fx<= stride 0)
        (r/Err (s/DwErrInvalidArg "dw_dist_htap: shard stride must be >= 1")))
+      ((> (+ pk-min (- (* num-shards stride) 1)) (dt/DB-I61-MAX))
+       (r/Err (s/DwErrOverflow "dw_dist_htap: shard ranges exceed 61-bit primary key domain")))
       (t (r/Ok (uniform-ranges-loop 0 num-shards pk-min stride nil)))))
 
   ;; True when pk falls within the inclusive ownership range of sr.
@@ -326,23 +334,26 @@
              ((r/Err e) (r/Err e))
              ((r/Ok _)
               (let ((old-snap (get snaps shard-id)))
-                (match (apply-ops-to-shard-snap old-snap ops)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok s2)
-                   (let ((next-shard-snap (st/make-dbsnap (st/dbsnap-db-uuid s2)
-                                                          (fx+ (st/dbsnap-tx-id old-snap) 1)
-                                                          shard-lsn
-                                                          (st/dbsnap-tables s2)
-                                                          (st/dbsnap-name-to-id s2)))
-                         (next-seq (fx+ (disthtapcollector-global-seq col) 1)))
-                     (match (hd/htap-delta-apply-batch sess next-seq next-seq ops)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok next-sess)
-                        (r/Ok (make-disthtapcollector ranges
-                                                      (put snaps shard-id next-shard-snap)
-                                                      (put wms shard-id shard-lsn)
-                                                      next-seq
-                                                      next-sess)))))))))))))))
+                (if (or (fx>= (st/dbsnap-tx-id old-snap) (dt/DB-U60-MAX))
+                        (fx>= (disthtapcollector-global-seq col) (dt/DB-U60-MAX)))
+                  (r/Err (s/DwErrOverflow "dw_dist_htap: tx-id or global sequence exceeds u60 limit"))
+                  (match (apply-ops-to-shard-snap old-snap ops)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok s2)
+                     (let ((next-shard-snap (st/make-dbsnap (st/dbsnap-db-uuid s2)
+                                                            (fx+ (st/dbsnap-tx-id old-snap) 1)
+                                                            shard-lsn
+                                                            (st/dbsnap-tables s2)
+                                                            (st/dbsnap-name-to-id s2)))
+                           (next-seq (fx+ (disthtapcollector-global-seq col) 1)))
+                       (match (hd/htap-delta-apply-batch sess next-seq next-seq ops)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok next-sess)
+                          (r/Ok (make-disthtapcollector ranges
+                                                        (put snaps shard-id next-shard-snap)
+                                                        (put wms shard-id shard-lsn)
+                                                        next-seq
+                                                        next-sess))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Compaction, Live Analytical Queries & Union-Rebuild Parity Verification

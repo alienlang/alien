@@ -16,6 +16,7 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db_mobile.search_norm :as sn)
+(import db_mobile.search_util :as su)
 (import db_mobile.search :as sr)
 (import db_mobile.search_seg :as sseg)
 (import db_mobile.search_view :as sv)
@@ -1282,6 +1283,25 @@
                 (fx= (sr/search-index-seg-count idx2) 1)
                 (fx= (sr/search-index-gen idx2) (fx+ (sr/search-index-gen idx1) 1)))))))))
 
+;; Build descending integer list [n, n-1, ..., 1] for select-topk-by regression tests.
+(def- mk-desc-i64 ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-desc-i64 (fx- n 1) (cons n acc))))
+
+;; Group 13: select-topk-by honors exact k for k <= 0 (returns nil) and k > 64 (truncates to k items).
+(def- g-select-topk-by-bounds () -> bool
+  (let* ((cmp (lambda ((a i64) (b i64)) -> i64 (cond ((fx< a b) -1) ((fx> a b) 1) (t 0))))
+         (xs (mk-desc-i64 80 nil))
+         (r0 (su/select-topk-by xs cmp 0))
+         (rn (su/select-topk-by xs cmp -3))
+         (r5 (su/select-topk-by xs cmp 5))
+         (r65 (su/select-topk-by xs cmp 65)))
+    (and (null r0)
+         (null rn)
+         (fx= (len r5) 5)
+         (fx= (car r5) 1)
+         (fx= (len r65) 65)
+         (fx= (car r65) 1))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1297,4 +1317,5 @@
     ((not (g-stream-parity-edge-cases)) 10)
     ((not (g-compactseg-bounds-and-upper-bound)) 11)
     ((not (g-merge-budgeted-live-bound)) 12)
+    ((not (g-select-topk-by-bounds)) 13)
     (t 0)))
