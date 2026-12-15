@@ -2657,8 +2657,9 @@
                (xa-air-opt-l-fn-core f1) f1))
          (f3 (if (xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
                (xa-air-opt-l-o2-pre f2)
-               (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2)))))))
-    (xa-air-opt-l-o2-post-pre (if wasm-p f3 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f3))))))
+               (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))
+         (f4 (xa-air-opt-l-o2-post-pre f3)))
+    (if wasm-p f4 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f4)))))
 
 (def xa-air-opt-l-fn (fn0)
   (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
