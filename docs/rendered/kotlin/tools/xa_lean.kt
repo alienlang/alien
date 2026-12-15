@@ -658,8 +658,16 @@ private fun xalRunAlienS(opts: Map<String, Any?>): Long {
             return xalErr("invalid --isa-oracle (expected x86-64 or aarch64): " + isaOracle)
         }
         emitPre != null -> {
-            if (inFile != null || sources != null || importPre != null) {
-                return xalErr("--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+            if (inFile != null ||
+                sources != null ||
+                importPre != null ||
+                (opts.getOrDefault("roots", null)) != null ||
+                qdefsRaw != null ||
+                standaloneP != null ||
+                (opts.getOrDefault("mmio-model", null)) != null ||
+                isaOracle != null ||
+                (opts.getOrDefault("model-unchecked", null)) != null) {
+                return xalErr("--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked")
             } else {
                 return xalAsFinishOutput(opts, modName, xalAsEmitPreludeStandalone(modName), null, preMod, null, t0)
             }
@@ -1047,21 +1055,29 @@ fun xalRunExtractFile(opts: Map<String, Any?>): Long {
     }
 }
 
-// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 // !caps: (!io !fs !exec !try)
 private fun xalRunEmitPrelude(opts: Map<String, Any?>): Long {
-    val outPath = opts.getOrDefault("out", null)
-    val res = xalEmitPreludeStandalone()
-    if (outPath != null) {
-        val werr = xalSafeWriteOut(outPath, res, null)
-        if (werr != null) {
-            return xalErr(werr)
+    if ((opts.getOrDefault("file", null)) != null ||
+        (opts.getOrDefault("import-prelude", null)) != null ||
+        (opts.getOrDefault("roots", null)) != null ||
+        (opts.getOrDefault("module-set", null)) != null ||
+        (opts.getOrDefault("stats", null)) != null) {
+        return xalErr("--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats")
+    } else {
+        val outPath = opts.getOrDefault("out", null)
+        val res = xalEmitPreludeStandalone()
+        if (outPath != null) {
+            val werr = xalSafeWriteOut(outPath, res, null)
+            if (werr != null) {
+                return xalErr(werr)
+            } else {
+                return 0L
+            }
         } else {
+            xalWriteStdout(res)
             return 0L
         }
-    } else {
-        xalWriteStdout(res)
-        return 0L
     }
 }
 
