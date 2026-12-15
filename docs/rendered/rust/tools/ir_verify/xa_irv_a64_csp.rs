@@ -3650,171 +3650,136 @@ fn xav_a64_csp_copy_src(st: Vec<Val>, ins: Vec<Val>, sl: i64) -> Val {
 
 /// True when runtime helper `tgt` always returns a tagged fixnum (`(w & 7) == 0`) in `x0`.
 pub fn xav_a64_gc_rt_fix_ret_p(tgt: String) -> bool {
-    if (tgt == "rt_b_len") {
-        true
-    } else {
-        if (tgt == "rt_b_length") {
-            true
-        } else {
-            if (tgt == "rt_b_string_length") {
-                true
-            } else {
-                if (tgt == "rt_b_vec_len") {
-                    true
-                } else {
-                    if (tgt == "rt_b_u8_vec_len") {
-                        true
-                    } else {
-                        if (tgt == "rt_b_i64_vec_len") {
-                            true
-                        } else {
-                            if (tgt == "rt_b_f64_vec_len") {
-                                true
-                            } else {
-                                if (tgt == "rt_b_i32_vec_len") {
-                                    true
-                                } else {
-                                    if (tgt == "rt_b_f32_vec_len") {
-                                        true
-                                    } else {
-                                        if (tgt == "rt_b_map_len") {
-                                            true
-                                        } else {
-                                            if (tgt == "rt_b_slice_len") {
-                                                true
-                                            } else {
-                                                if (tgt == "rt_b_strbuf_len") {
-                                                    true
-                                                } else {
-                                                    if (tgt == "rt_b_u8_vec_ref") {
-                                                        true
-                                                    } else {
-                                                        if (tgt == "rt_b_i32_vec_ref") {
-                                                            true
-                                                        } else {
-                                                            if (tgt == "rt_b_char_code") {
-                                                                true
-                                                            } else {
-                                                                if (tgt == "rt_b_char_code_at") {
-                                                                    true
-                                                                } else {
-                                                                    if (tgt == "rt_b_bytes_byte") {
-                                                                        true
-                                                                    } else {
-                                                                        if (tgt == "rt_b_bytes_u16_at") {
-                                                                            true
-                                                                        } else {
-                                                                            if (tgt == "rt_b_bytes_u32_at") {
-                                                                                true
-                                                                            } else {
-                                                                                if (tgt == "rt_b_bytes_find_byte") {
-                                                                                    true
-                                                                                } else {
-                                                                                    if (tgt == "rt_b_bytes_find_byte_in") {
-                                                                                        true
-                                                                                    } else {
-                                                                                        if (tgt == "rt_b_bytes_find_json_special") {
-                                                                                            true
-                                                                                        } else {
-                                                                                            if (tgt == "rt_b_bytes_find_html_special") {
-                                                                                                true
-                                                                                            } else {
-                                                                                                if (tgt == "rt_b_bytes_skip_ws") {
-                                                                                                    true
-                                                                                                } else {
-                                                                                                    if (tgt == "rt_b_bytes_skip_json_ws") {
-                                                                                                        true
-                                                                                                    } else {
-                                                                                                        if (tgt == "rt_b_bytes_scan_atom") {
-                                                                                                            true
-                                                                                                        } else {
-                                                                                                            if (tgt == "rt_b_bytes_crc32c") {
-                                                                                                                true
-                                                                                                            } else {
-                                                                                                                if (tgt == "rt_b_string_find") {
-                                                                                                                    true
-                                                                                                                } else {
-                                                                                                                    if (tgt == "rt_b_string_index_of") {
-                                                                                                                        true
-                                                                                                                    } else {
-                                                                                                                        if (tgt == "rt_ext_bytes_len") {
-                                                                                                                            true
-                                                                                                                        } else {
-                                                                                                                            if (tgt == "rt_ext_bytes_u8_at") {
-                                                                                                                                true
-                                                                                                                            } else {
-                                                                                                                                if (tgt == "rt_ext_bytes_u16_at") {
-                                                                                                                                    true
-                                                                                                                                } else {
-                                                                                                                                    if (tgt == "rt_ext_bytes_u32_at") {
-                                                                                                                                        true
-                                                                                                                                    } else {
-                                                                                                                                        if (tgt == "rt_ext_bytes_crc32c") {
-                                                                                                                                            true
-                                                                                                                                        } else {
-                                                                                                                                            if (tgt == "rt_ext_bytes_cmp_str_range") {
-                                                                                                                                                true
-                                                                                                                                            } else {
-                                                                                                                                                if (tgt == "rt_mut_bytes_len") {
-                                                                                                                                                    true
-                                                                                                                                                } else {
-                                                                                                                                                    if (tgt == "rt_mut_bytes_u8_at") {
-                                                                                                                                                        true
-                                                                                                                                                    } else {
-                                                                                                                                                        if (tgt == "rt_mut_bytes_u16_at") {
-                                                                                                                                                            true
-                                                                                                                                                        } else {
-                                                                                                                                                            if (tgt == "rt_mut_bytes_u32_at") {
-                                                                                                                                                                true
-                                                                                                                                                            } else {
-                                                                                                                                                                if (tgt == "rt_b_i64_popcnt") {
-                                                                                                                                                                    true
-                                                                                                                                                                } else {
-                                                                                                                                                                    if (tgt == "rt_b_i64_ctz") {
-                                                                                                                                                                        true
-                                                                                                                                                                    } else {
-                                                                                                                                                                        (if (tgt == "rt_b_i64_clz") { true } else { xav_str_starts_with_p(tgt, "rt_b_fx_") })
-                                                                                                                                                                    }
-                                                                                                                                                                }
-                                                                                                                                                            }
-                                                                                                                                                        }
-                                                                                                                                                    }
-                                                                                                                                                }
-                                                                                                                                            }
-                                                                                                                                        }
-                                                                                                                                    }
-                                                                                                                                }
-                                                                                                                            }
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    (
+        (tgt == "rt_b_len") ||
+        (
+            (tgt == "rt_b_length") ||
+            (
+                (tgt == "rt_b_string_length") ||
+                (
+                    (tgt == "rt_b_vec_len") ||
+                    (
+                        (tgt == "rt_b_u8_vec_len") ||
+                        (
+                            (tgt == "rt_b_i64_vec_len") ||
+                            (
+                                (tgt == "rt_b_f64_vec_len") ||
+                                (
+                                    (tgt == "rt_b_i32_vec_len") ||
+                                    (
+                                        (tgt == "rt_b_f32_vec_len") ||
+                                        (
+                                            (tgt == "rt_b_map_len") ||
+                                            (
+                                                (tgt == "rt_b_slice_len") ||
+                                                (
+                                                    (tgt == "rt_b_strbuf_len") ||
+                                                    (
+                                                        (tgt == "rt_b_u8_vec_ref") ||
+                                                        (
+                                                            (tgt == "rt_b_i32_vec_ref") ||
+                                                            (
+                                                                (tgt == "rt_b_char_code") ||
+                                                                (
+                                                                    (tgt == "rt_b_char_code_at") ||
+                                                                    (
+                                                                        (tgt == "rt_b_bytes_u16_at") ||
+                                                                        (
+                                                                            (tgt == "rt_b_bytes_u32_at") ||
+                                                                            (
+                                                                                (tgt == "rt_b_bytes_find_byte") ||
+                                                                                (
+                                                                                    (tgt == "rt_b_bytes_find_byte_in") ||
+                                                                                    (
+                                                                                        (tgt == "rt_b_bytes_find_json_special") ||
+                                                                                        (
+                                                                                            (tgt == "rt_b_bytes_find_html_special") ||
+                                                                                            (
+                                                                                                (tgt == "rt_b_bytes_skip_ws") ||
+                                                                                                (
+                                                                                                    (tgt == "rt_b_bytes_skip_json_ws") ||
+                                                                                                    (
+                                                                                                        (tgt == "rt_b_bytes_scan_atom") ||
+                                                                                                        (
+                                                                                                            (tgt == "rt_b_bytes_crc32c") ||
+                                                                                                            (
+                                                                                                                (tgt == "rt_b_string_find") ||
+                                                                                                                (
+                                                                                                                    (tgt == "rt_ext_bytes_len") ||
+                                                                                                                    (
+                                                                                                                        (tgt == "rt_ext_bytes_u8_at") ||
+                                                                                                                        (
+                                                                                                                            (tgt == "rt_ext_bytes_u16_at") ||
+                                                                                                                            (
+                                                                                                                                (tgt == "rt_ext_bytes_u32_at") ||
+                                                                                                                                (
+                                                                                                                                    (tgt == "rt_ext_bytes_crc32c") ||
+                                                                                                                                    (
+                                                                                                                                        (tgt == "rt_ext_bytes_cmp_str_range") ||
+                                                                                                                                        (
+                                                                                                                                            (tgt == "rt_mut_bytes_len") ||
+                                                                                                                                            (
+                                                                                                                                                (tgt == "rt_mut_bytes_u8_at") ||
+                                                                                                                                                (
+                                                                                                                                                    (tgt == "rt_mut_bytes_u16_at") ||
+                                                                                                                                                    (
+                                                                                                                                                        (tgt == "rt_mut_bytes_u32_at") ||
+                                                                                                                                                        (
+                                                                                                                                                            (tgt == "rt_b_i64_popcnt") ||
+                                                                                                                                                            (
+                                                                                                                                                                (tgt == "rt_b_i64_ctz") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (tgt == "rt_b_i64_clz") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        (tgt == "rt_b_fx_add") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            (tgt == "rt_b_fx_sub") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (tgt == "rt_b_fx_sub_v") ||
+                                                                                                                                                                                ((tgt == "rt_b_fx_mul") || ((tgt == "rt_b_fx_div") || (tgt == "rt_b_fx_mod")))
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.

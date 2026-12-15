@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 4 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xav_sip_selftest/2, xav_pol_pos_vscr_ext_cases/0, xav_pol_neg_vscr_ext_cases/0, xav_run_vscr_unit_tests/0, xav_pol_neg_r191_low4_cases/0, xav_a64_neg_r191d_cases_a/0, xav_a64_neg_r191d_cases_b/0, xav_a64_r191d_pos_cases/0, xav_a64_neg_r191e_cases_a/0, xav_a64_neg_r191e_cases_b/0, xav_a64_r191e_pos_cases/0, xav_a64_neg_r191f_cases_a/0, xav_a64_neg_r191f_cases_b/0, xav_a64_r191f_pos_cases/0, xav_a64_neg_r191g_cases_a/0, xav_a64_neg_r191g_cases_b/0, xav_a64_r191g_pos_cases/0, xav_a64_neg_r191h_cases_a/0, xav_a64_neg_r191h_cases_b/0, xav_a64_neg_r191h_cases_c/0, xav_a64_neg_r191i_cases/0, xav_a64_neg_r536_cases/1, xav_a64_r191h_pos_cases/0]).
@@ -1000,6 +1000,97 @@ xav_pol_neg_vscr_ext_cases() ->
         ]
     ].
 
+%% Assert exact `(gset, xset)` clobber masks for a list of `(rt-name gset xset)` specs.
+% local
+% -spec xav_rt_clob_specs_err(list(), list()) -> string() | nil.
+xav_rt_clob_specs_err(Specs, RtTbls) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> nil;
+        false ->
+            Sp = al_car(Specs),
+            Nm = al_nth(0, Sp),
+            Wg = al_nth(1, Sp),
+            Wx = al_nth(2, Sp),
+            {values, Gset, _Gclr, Xset, _Xclr} = xav_call_clobber_masks(Nm, RtTbls, #{}),
+            case ((Gset =:= Wg) andalso (Xset =:= Wx)) of
+                true -> xav_rt_clob_specs_err(al_cdr(Specs), RtTbls);
+                false -> ("rt clobber mask mismatch for " ++ Nm ++ ": got (" ++ al_str(Gset) ++ "," ++ al_str(Xset) ++ ") expected (" ++ al_str(Wg) ++ "," ++ al_str(Wx) ++ ")")
+            end
+    end.
+
+%% Direct unit checks pinning x86-64 XMM/GPR runtime clobber masks, trap exclusion of `rt_err_i64_msg`, and AArch64 `rt_b_fx_*` fixnum-return exclusion.
+% local
+% -spec xav_run_rt_clob_unit_tests() -> {boolean(), string() | nil}.
+xav_run_rt_clob_unit_tests() ->
+    Rt = xav_make_rt_tables(),
+    Err = xav_rt_clob_specs_err(
+        [
+            ["rt_b_string_eq_at", 4038, 65535],
+            ["rt_str_range_eq", 4038, 65535],
+            ["rt_b_slice_eq", 4038, 65535],
+            ["rt_b_string_find", 4038, 65535],
+            ["rt_b_bytes_scan_atom", 4038, 65535],
+            ["rt_b_substring", 4038, 65535],
+            ["rt_b_i64_vec_make", 4038, 65535],
+            ["rt_b_i64_vec_sum", 4038, 65535],
+            ["rt_b_i32_vec_sum", 4038, 65535],
+            ["rt_b_map_get_sym_raw", 4038, 65535],
+            ["rt_map_get_str_range", 4038, 65535],
+            ["rt_alloc", 4038, 65535],
+            ["rt_b_cons", 4038, 65535],
+            ["rt_b_sys_time_ns", 4038, 65535],
+            ["rt_b_equal", 4038, 65535],
+            ["rt_equal_bool", 4038, 65535],
+            ["rt_b_bytes_find_byte", 4038, 65535],
+            ["rt_b_u8_vec_find", 4038, 65535],
+            ["rt_b_put", 4038, 65535],
+            ["rt_b_f64_vec_sum_u", 4038, 65535],
+            ["rt_b_f64_vec_dot_u", 4038, 65535],
+            ["rt_b_f64_vec_axpy", 4038, 65535],
+            ["rt_b_f64_add", 4038, 32783],
+            ["rt_b_f64_floor", 4038, 32783],
+            ["rt_b_f64_eq", 4038, 32783],
+            ["rt_b_f64_vec_set", 4038, 32783],
+            ["rt_fbip_f64_vec_set", 4038, 32783],
+            ["rt_b_int", 4038, 32783],
+            ["rt_b_sha256", 4038, 32767],
+            ["rt_b_hmac_sha256", 4038, 32767],
+            ["rt_b_node_connect", 4038, 32767],
+            ["rt_cmp", 4038, 3],
+            ["rt_cmp_i", 4038, 3],
+            ["rt_b_lt", 4038, 3],
+            ["rt_b_num_eq", 4038, 3],
+            ["rt_b_vec_len", 4038, 0],
+            ["rt_b_i64_vec_len", 4038, 0],
+            ["rt_b_f64_vec_len", 4038, 0],
+            ["rt_b_slice_len", 4038, 0],
+            ["rt_sandbox_tick", 4038, 0],
+            ["rt_b_string_ref", 4038, 0],
+            ["rt_b_car", 0, 0],
+            ["rt_b_char_code_at", 70, 0],
+            ["rt_b_f64_sqrt", 4038, 15]
+        ],
+        Rt
+    ),
+    case (not (Err =:= nil orelse Err =:= [])) of
+        true -> {values, nil, Err};
+        false -> case (al_truthy(xav_trap_label_p("rt_err_i64_msg")) orelse
+            (not al_truthy(xav_trap_label_p("rt_err_not_num")))) of
+            true -> {values, nil, "rt_err_i64_msg must not be classified as a noreturn trap"};
+            false -> case (al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_eq")) orelse
+                al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_lt")) orelse
+                al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_gt")) orelse
+                al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_le")) orelse
+                al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_ge")) orelse
+                al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_bytes_byte")) orelse
+                (not al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_add"))) orelse
+                (not al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_sub")))) of
+                true -> {values, nil, "AArch64 fix-ret table misclassified rt_b_fx_* boolean, rt_b_bytes_byte, or arithmetic routine"};
+                false -> {values, true, nil}
+            end
+        end
+    end.
+
 %% Direct unit checks for vector-scratch CFI memory taint (`cfm`), helper arity/use-mask, and unframed end overlap.
 xav_run_vscr_unit_tests() ->
     StCfi = xav_amir_st_cfi(
@@ -1024,7 +1115,7 @@ xav_run_vscr_unit_tests() ->
             true -> {values, nil, "vscr unit failed: vector scratch helper arity/use-mask mismatch"};
             false -> case (not al_truthy(xav_str_contains_p(UnfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame"))) of
                 true -> {values, nil, ("vscr unit failed: unframed end overlap check missed: " ++ UnfErr)};
-                false -> {values, true, nil}
+                false -> xav_run_rt_clob_unit_tests()
             end
         end
     end.

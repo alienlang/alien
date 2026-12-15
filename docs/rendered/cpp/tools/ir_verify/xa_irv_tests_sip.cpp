@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 50 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 52 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -1458,6 +1458,97 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   };
 }
 
+/// Assert exact `(gset, xset)` clobber masks for a list of `(rt-name gset xset)` specs.
+// local
+[[nodiscard]] std::optional<std::string> xav_rt_clob_specs_err(std::vector<AlVal> specs, std::vector<AlVal> rt_tbls) {
+  if (al_list_empty(specs)) {
+    return std::nullopt;
+  } else {
+    const auto sp = al_head(specs);
+    const auto nm = al_nth(int64_t{0}, sp);
+    const auto wg = al_nth(int64_t{1}, sp);
+    const auto wx = al_nth(int64_t{2}, sp);
+    const auto [gset, _gclr, xset, _xclr] = xav_call_clobber_masks(nm, rt_tbls, AlMap{});
+    if ((gset == wg) && (xset == wx)) {
+      return xav_rt_clob_specs_err(al_tail(specs), rt_tbls);
+    } else {
+      return al_cat("rt clobber mask mismatch for ", nm, ": got (", al_str(gset), ",", al_str(xset), ") expected (", al_str(wg), ",", al_str(wx), ")");
+    }
+  }
+}
+
+/// Direct unit checks pinning x86-64 XMM/GPR runtime clobber masks, trap exclusion of `rt_err_i64_msg`, and AArch64 `rt_b_fx_*` fixnum-return exclusion.
+// local
+[[nodiscard]] std::tuple<bool, std::optional<std::string>> xav_run_rt_clob_unit_tests() {
+  const auto rt = xav_make_rt_tables();
+  const auto err = xav_rt_clob_specs_err(
+    sexp(
+      sexp("rt_b_string_eq_at", int64_t{4038}, int64_t{65535}),
+      sexp("rt_str_range_eq", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_slice_eq", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_string_find", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_bytes_scan_atom", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_substring", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_i64_vec_make", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_i64_vec_sum", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_i32_vec_sum", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_map_get_sym_raw", int64_t{4038}, int64_t{65535}),
+      sexp("rt_map_get_str_range", int64_t{4038}, int64_t{65535}),
+      sexp("rt_alloc", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_cons", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_sys_time_ns", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_equal", int64_t{4038}, int64_t{65535}),
+      sexp("rt_equal_bool", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_bytes_find_byte", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_u8_vec_find", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_put", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_f64_vec_sum_u", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_f64_vec_dot_u", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_f64_vec_axpy", int64_t{4038}, int64_t{65535}),
+      sexp("rt_b_f64_add", int64_t{4038}, int64_t{32783}),
+      sexp("rt_b_f64_floor", int64_t{4038}, int64_t{32783}),
+      sexp("rt_b_f64_eq", int64_t{4038}, int64_t{32783}),
+      sexp("rt_b_f64_vec_set", int64_t{4038}, int64_t{32783}),
+      sexp("rt_fbip_f64_vec_set", int64_t{4038}, int64_t{32783}),
+      sexp("rt_b_int", int64_t{4038}, int64_t{32783}),
+      sexp("rt_b_sha256", int64_t{4038}, int64_t{32767}),
+      sexp("rt_b_hmac_sha256", int64_t{4038}, int64_t{32767}),
+      sexp("rt_b_node_connect", int64_t{4038}, int64_t{32767}),
+      sexp("rt_cmp", int64_t{4038}, int64_t{3}),
+      sexp("rt_cmp_i", int64_t{4038}, int64_t{3}),
+      sexp("rt_b_lt", int64_t{4038}, int64_t{3}),
+      sexp("rt_b_num_eq", int64_t{4038}, int64_t{3}),
+      sexp("rt_b_vec_len", int64_t{4038}, int64_t{0}),
+      sexp("rt_b_i64_vec_len", int64_t{4038}, int64_t{0}),
+      sexp("rt_b_f64_vec_len", int64_t{4038}, int64_t{0}),
+      sexp("rt_b_slice_len", int64_t{4038}, int64_t{0}),
+      sexp("rt_sandbox_tick", int64_t{4038}, int64_t{0}),
+      sexp("rt_b_string_ref", int64_t{4038}, int64_t{0}),
+      sexp("rt_b_car", int64_t{0}, int64_t{0}),
+      sexp("rt_b_char_code_at", int64_t{70}, int64_t{0}),
+      sexp("rt_b_f64_sqrt", int64_t{4038}, int64_t{15})
+    ),
+    rt
+  );
+  if (!al_is_null(err)) {
+    return std::make_tuple(false, err);
+  } else if (al_truthy(xav_trap_label_p("rt_err_i64_msg")) ||
+    (!al_truthy(xav_trap_label_p("rt_err_not_num")))) {
+    return std::make_tuple(false, "rt_err_i64_msg must not be classified as a noreturn trap");
+  } else if (al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_eq")) ||
+    al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_lt")) ||
+    al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_gt")) ||
+    al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_le")) ||
+    al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_ge")) ||
+    al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_bytes_byte")) ||
+    (!al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_add"))) ||
+    (!al_truthy(xav_a64_gc_rt_fix_ret_p("rt_b_fx_sub")))) {
+    return std::make_tuple(false, "AArch64 fix-ret table misclassified rt_b_fx_* boolean, rt_b_bytes_byte, or arithmetic routine");
+  } else {
+    return std::make_tuple(true, std::nullopt);
+  }
+}
+
 /// Direct unit checks for vector-scratch CFI memory taint (`cfm`), helper arity/use-mask, and unframed end overlap.
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_run_vscr_unit_tests() {
   const auto st_cfi = xav_amir_st_cfi(
@@ -1526,7 +1617,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   )))) {
     return std::make_tuple(nullptr, al_cat("vscr unit failed: unframed end overlap check missed: ", unf_err));
   } else {
-    return std::make_tuple(true, nullptr);
+    return xav_run_rt_clob_unit_tests();
   }
 }
 

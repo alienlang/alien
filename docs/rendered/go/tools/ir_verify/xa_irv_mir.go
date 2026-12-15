@@ -2310,7 +2310,8 @@ func xavAmirNhrUnsavedDeclP(fpm XaiFpMap) bool {
 			((!(xavAmirNhrExpOff(fpm, 13) == 0)) && (!(alTruthy(xavAmirNhrSavedP(fpm, 13)))))))
 }
 
-// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+// True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes
+// (excludes `rt_w1d_has_nan_mmap`-reaching equality/map helpers which read `r12` via `l.hp.get`).
 func xavAmirRtNhrSafeP(tgt string, strictNoalloc XaiStrSet) bool {
 	return ((alLen(tgt) >= 3) &&
 		alTruthy(stringEqAt(tgt, 0, "rt_")) &&
@@ -2318,8 +2319,20 @@ func xavAmirRtNhrSafeP(tgt string, strictNoalloc XaiStrSet) bool {
 		(!(alEqual(tgt, "rt_rem_slot"))) &&
 		(!(alEqual(tgt, "rt_w1d_in_nursery"))) &&
 		(!(alEqual(tgt, "rt_w1d_vec_writable"))) &&
+		(!(alEqual(tgt, "rt_w1d_strbuf_writable"))) &&
 		(!(alEqual(tgt, "rt_x64_wr_slow"))) &&
 		(!(alEqual(tgt, "rt_w1d_hash_seed"))) &&
+		(!(alEqual(tgt, "rt_b_fx_sub_v"))) &&
+		(!(alEqual(tgt, "rt_b_equal"))) &&
+		(!(alEqual(tgt, "rt_equal_bool"))) &&
+		(!(alEqual(tgt, "rt_b_assoc"))) &&
+		(!(alEqual(tgt, "rt_b_member"))) &&
+		(!(alEqual(tgt, "rt_b_map_get"))) &&
+		(!(alEqual(tgt, "rt_b_map_has"))) &&
+		(!(alEqual(tgt, "rt_b_map_get_raw"))) &&
+		(!(alEqual(tgt, "rt_b_map_has_raw"))) &&
+		(!(alEqual(tgt, "rt_b_map_get_sym_raw"))) &&
+		(!(alEqual(tgt, "rt_b_map_has_sym_raw"))) &&
 		(!(alTruthy(stringEqAt(tgt, 0, "rt_arena_")))))
 }
 

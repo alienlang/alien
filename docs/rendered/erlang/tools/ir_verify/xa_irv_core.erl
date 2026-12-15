@@ -1283,7 +1283,11 @@ xav_trap_label_p(Lbl) ->
                     (Lbl =:= "rt_bad_ret"));
                 99 -> ((Lbl =:= "rt_cap_err") orelse (Lbl =:= "rt_contract_err"));
                 100 -> (Lbl =:= "rt_div_zero");
-                101 -> string_eq_at(Lbl, 0, "rt_err_");
+                101 -> case al_truthy(string_eq_at(Lbl, 0, "rt_err_")) of
+                    true ->
+                        (not (Lbl =:= "rt_err_i64_msg"));
+                    false -> nil
+                end;
                 102 -> ((Lbl =:= "rt_fatal") orelse (Lbl =:= "rt_fx_ovf"));
                 103 -> (Lbl =:= "rt_gc_oom");
                 105 -> (Lbl =:= "rt_io_err");
@@ -1766,68 +1770,32 @@ xav_amir_nhr_hdr_meta(Imm) ->
             end
     end.
 
-%% Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
+%% Leaf rt_* helpers proven by x86-64 disassembly to ONLY write rax(0) on all returning paths (preserve all other GPRs and all XMM0..15).
 % -spec xav_rt_rax_only_set() -> xai_str_set().
 xav_rt_rax_only_set() ->
     xav_build_set_loop(
-        [
-            "rt_b_car",
-            "rt_b_cdr",
-            "rt_b_vec_len",
-            "rt_b_map_len",
-            "rt_b_slice_len",
-            "rt_b_string_length",
-            "rt_b_i64_vec_len",
-            "rt_b_f64_vec_len",
-            "rt_b_char_code",
-            "rt_sandbox_tick",
-            "rt_sb_chk_cap"
-        ],
+        ["rt_b_car", "rt_b_cdr", "rt_b_map_len", "rt_b_string_length", "rt_b_char_code", "rt_sb_chk_cap"],
         #{}
     ).
 
-%% rt_* helpers proven to clobber only (rax, rcx, rdx, rsi) and preserve r8..r11 + XMM0..15
-%% (rt_cmp / rt_cmp_i: the O1 branch codegen keeps chained-compare operands in r8..r11 across the call; the integer,
-%% BigInt and dynamic boxed-f64 slow paths touch only rax/rcx/rdx and the f64 wrappers save and restore the rest.)
+%% Leaf rt_* helpers proven by x86-64 disassembly to clobber only (rax, rcx, rdx, rsi) and preserve rdi, r8..r11, and XMM0..15.
 % -spec xav_rt_cca_preserve_set() -> xai_str_set().
 xav_rt_cca_preserve_set() ->
-    xav_build_set_loop(["rt_b_char_code_at", "rt_b_string_ref", "rt_cmp", "rt_cmp_i"], #{}).
+    xav_build_set_loop(["rt_b_char_code_at"], #{}).
 
-%% Audited allowlist of rt_* helpers proven XMM-preserving (xmm_clob == 0 across all returning
-%% paths in src/xa_rt_*.aln). Any rt_* helper NOT listed here or in xav-rt-xmm-partial-map
-%% fails closed and clobbers ALL xmm0..15 (65535)!
+%% Audited allowlist of rt_* helpers proven XMM/YMM-clean (zero XMM/YMM writes, zero vzeroupper, zero GC or indirect calls
+%% across all returning paths in x86-64 templates). Any rt_* helper NOT listed here or in xav-rt-xmm-partial-map fails
+%% closed and clobbers ALL xmm0..15 (65535).
 % -spec xav_rt_xmm_preserve_set() -> xai_str_set().
 xav_rt_xmm_preserve_set() ->
     xav_build_set_loop(
         [
-            "rt_alloc",
-            "rt_gc",
-            "rt_alloc_cell",
-            "rt_alloc_clo",
-            "rt_cons_slow",
-            "rt_f64_box_slow",
-            "rt_f64_xmm0_to_int",
             "rt_rem_slot",
-            "rt_cell_set",
             "rt_val_to_i64",
             "rt_val_to_raw_i64",
-            "rt_i64_to_val",
-            "rt_intern_buf",
-            "rt_cstr_to_num",
             "rt_slice_chk",
             "rt_sandbox_tick",
             "rt_sb_chk_cap",
-            "rt_add2",
-            "rt_sub2",
-            "rt_mul2",
-            "rt_div2",
-            "rt_mod2",
-            "rt_neg",
-            "rt_cmp",
-            "rt_cmp_i",
-            "rt_b_add",
-            "rt_b_sub",
-            "rt_b_mul",
             "rt_b_fx_add",
             "rt_b_fx_sub",
             "rt_b_fx_sub_v",
@@ -1845,22 +1813,12 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_fxshl",
             "rt_b_fxshr",
             "rt_b_eq",
-            "rt_b_lt",
-            "rt_b_gt",
-            "rt_b_le",
-            "rt_b_ge",
-            "rt_b_num_eq",
-            "rt_b_cons",
             "rt_b_car",
             "rt_b_cdr",
             "rt_b_cadr",
             "rt_b_cddr",
             "rt_b_caar",
             "rt_b_cdar",
-            "rt_b_list",
-            "rt_b_append",
-            "rt_b_reverse",
-            "rt_fbip_reverse",
             "rt_b_nth",
             "rt_b_null",
             "rt_b_not",
@@ -1882,7 +1840,6 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_futurep",
             "rt_b_len",
             "rt_b_length",
-            "rt_b_elt",
             "rt_b_string_length",
             "rt_b_vec_len",
             "rt_b_map_len",
@@ -1892,91 +1849,27 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_f32_vec_len",
             "rt_b_i32_vec_len",
             "rt_b_u8_vec_len",
-            "rt_b_vec",
-            "rt_b_vec_ref",
-            "rt_b_vec_set",
-            "rt_fbip_vec_set",
-            "rt_b_i64_vec_make",
-            "rt_b_i64_vec_from_list",
-            "rt_b_i64_vec_ref",
-            "rt_b_i64_vec_set",
-            "rt_fbip_i64_vec_set",
-            "rt_b_i64_vec_sum",
-            "rt_b_i32_vec_make",
-            "rt_b_i32_vec_from_list",
             "rt_b_i32_vec_ref",
-            "rt_b_i32_vec_set",
-            "rt_fbip_i32_vec_set",
-            "rt_b_i32_vec_sum",
-            "rt_b_u8_vec_make",
-            "rt_b_u8_vec_from_list",
             "rt_b_u8_vec_ref",
             "rt_b_u8_vec_u16_at",
             "rt_b_u8_vec_u32_at",
             "rt_b_u8_vec_u56_at",
-            "rt_b_u8_vec_set",
-            "rt_fbip_u8_vec_set",
             "rt_b_u8_vec_sum",
-            "rt_b_f64_vec_ref",
             "rt_b_char_code",
             "rt_b_char_code_at",
             "rt_b_string_ref",
-            "rt_b_string_append",
-            "rt_str_append2",
-            "rt_b_string_downcase",
-            "rt_b_string_join",
-            "rt_b_string_eq_at",
-            "rt_b_string_find",
-            "rt_str_range_eq",
-            "rt_b_substring",
-            "rt_b_sub",
-            "rt_b_slice",
-            "rt_b_slice_eq",
             "rt_b_slice_ref",
-            "rt_b_slice_to_string",
-            "rt_b_slice_to_symbol",
-            "rt_str_range_to_str",
-            "rt_str_range_to_sym",
-            "rt_b_string_to_number",
-            "rt_b_number_to_string",
-            "rt_b_string_to_symbol",
             "rt_b_symbol_to_string",
-            "rt_b_sym",
             "rt_b_bytes_byte",
-            "rt_b_bytes_concat",
-            "rt_b_bytes_scan_atom",
-            "rt_b_bytes_u32",
             "rt_b_bytes_u32_at",
-            "rt_b_bytes_u64",
-            "rt_b_bytes_u64_at",
             "rt_b_bytes_u16_at",
             "rt_b_bytes_u56_at",
             "rt_b_bytes_u16be_at",
             "rt_b_bytes_u32be_at",
             "rt_b_fxmulhi",
             "rt_w1d_val_to_low_u64",
-            "rt_w1d_u64_to_val",
-            "rt_w1d_i64_to_val",
-            "rt_b_u64",
-            "rt_b_u64_to_i64",
-            "rt_b_u64_not",
-            "rt_b_u64_bswap",
-            "rt_b_u64_add",
-            "rt_b_u64_sub",
-            "rt_b_u64_mul",
-            "rt_b_u64_mulhi",
-            "rt_b_u64_div",
-            "rt_b_u64_rem",
             "rt_b_u64_add_carry",
             "rt_b_u64_sub_borrow",
-            "rt_b_u64_and",
-            "rt_b_u64_or",
-            "rt_b_u64_xor",
-            "rt_b_u64_shl",
-            "rt_b_u64_shr",
-            "rt_b_u64_sar",
-            "rt_b_u64_rotl",
-            "rt_b_u64_rotr",
             "rt_b_u64_eq",
             "rt_b_u64_lt",
             "rt_b_u64_le",
@@ -1987,125 +1880,78 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_i64_ctz",
             "rt_b_i64_clz",
             "rt_w1d_strbuf_writable",
-            "rt_b_bytes_i64_at",
-            "rt_b_bytes_patch_u32",
             "rt_b_bytes_write_file",
             "rt_b_make_map",
-            "rt_b_map_get_sym_raw",
             "rt_b_map_get_id_sub",
-            "rt_b_map_has_sym_raw",
-            "rt_map_get_str_range",
-            "rt_b_read_file",
-            "rt_b_read_line",
             "rt_b_write_file",
             "rt_b_write_stdout",
             "rt_b_print_str",
             "rt_b_print_err_str",
             "rt_b_append_file",
             "rt_b_write_elf_raw",
-            "rt_b_mmap_file",
-            "rt_b_sys_argv",
             "rt_b_cli_args",
             "rt_b_sys_mkdir",
-            "rt_b_sys_readdir",
             "rt_b_sys_rename",
-            "rt_b_sys_stat",
-            "rt_b_sys_lstat",
-            "rt_b_sys_readlink",
-            "rt_b_sys_getcwd",
-            "rt_b_sys_time_ns",
-            "rt_b_sys_wall_seconds",
             "rt_b_sys_unlink",
-            "rt_b_self",
-            "rt_b_send",
-            "rt_b_make_pid",
-            "rt_b_monitor",
-            "rt_b_node_listen",
             "rt_b_unix_accept",
             "rt_b_unix_close",
             "rt_b_unix_connect",
             "rt_b_unix_listen",
-            "rt_b_unix_read_line",
-            "rt_b_unix_read_line_bounded",
             "rt_b_unix_write",
             "rt_b_unix_write_bounded",
-            "rt_b_proc_spawn",
             "rt_b_proc_write",
-            "rt_b_proc_read_line",
             "rt_b_proc_wait"
         ],
         #{}
     ).
 
-%% Audited partial XMM clobber masks for rt_* helpers that touch a bounded subset of XMM/YMMs
-%% (verified via fixed-point CFG audit of src/xa_rt_*.aln; axpy clobbers xmm0..8 = 511!)
+%% Audited partial XMM clobber masks for non-vzeroupper rt_* helpers whose x86-64 disassembly touches a bounded
+%% subset of XMM registers. Any routine that executes vzeroupper (clobbering upper YMM0..15) is omitted so it
+%% fails closed to 65535.
 % -spec xav_rt_xmm_partial_map() -> xai_str_int_map().
 xav_rt_xmm_partial_map() ->
-    M0 = #{},
-    M1 = xav_build_mask_map_loop(
-        [
-            "rt_equal_bool",
-            "rt_b_equal",
-            "rt_b_assoc",
-            "rt_b_member",
-            "rt_b_bytes_find_byte",
-            "rt_b_u8_vec_find",
-            "rt_b_map_get",
-            "rt_b_map_get_raw",
-            "rt_b_map_get_str_sub",
-            "rt_b_map_has",
-            "rt_b_map_has_raw",
-            "rt_b_map_put",
-            "rt_b_map_del",
-            "rt_b_map_merge",
-            "rt_b_map_from_pairs",
-            "rt_fbip_map_put",
-            "rt_b_recv",
-            "rt_b_recv_timeout"
-        ],
+    _Th1 = #{},
+    _Th2 = xav_build_mask_map_loop(
+        ["rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"],
         3,
-        M0
+        _Th1
     ),
-    M2 = xav_build_mask_map_loop(
+    _Th3 = xav_build_mask_map_loop(
+        [
+            "rt_b_f64_i64",
+            "rt_b_f64_sqrt",
+            "rt_b_f64_to_int",
+            "rt_b_f64_to_str",
+            "rt_b_f64_vec_from_list",
+            "rt_b_print",
+            "rt_b_print_err",
+            "rt_b_at",
+            "rt_b_format_sexp"
+        ],
+        15,
+        _Th2
+    ),
+    _Th4 = xav_build_mask_map_loop(
         [
             "rt_b_f64",
-            "rt_b_f64_i64",
             "rt_b_f64_add",
             "rt_b_f64_sub",
             "rt_b_f64_mul",
             "rt_b_f64_div",
-            "rt_b_f64_sqrt",
             "rt_b_f64_floor",
             "rt_b_f64_ceil",
             "rt_b_f64_trunc",
             "rt_b_f64_eq",
             "rt_b_f64_lt",
             "rt_b_f64_gt",
-            "rt_b_f64_to_int",
-            "rt_b_f64_to_str",
             "rt_b_int",
-            "rt_b_f64_vec_add",
-            "rt_b_f64_vec_mul",
             "rt_b_f64_vec_set",
-            "rt_fbip_f64_vec_set",
-            "rt_b_f64_vec_scale",
-            "rt_b_f64_vec_from_list",
-            "rt_b_print",
-            "rt_b_print_err",
-            "rt_b_at",
-            "rt_b_put",
-            "rt_b_str",
-            "rt_b_format_sexp"
+            "rt_fbip_f64_vec_set"
         ],
-        15,
-        M1
+        32783,
+        _Th3
     ),
-    M3 = al_put(al_put(M2, "rt_b_f64_vec_sum", 31), "rt_b_f64_vec_sum_u", 31),
-    M4 = al_put(al_put(M3, "rt_b_f64_vec_dot", 63), "rt_b_f64_vec_dot_u", 63),
-    M5 = al_put(M4, "rt_b_bytes_skip_ws", 255),
-    M6 = al_put(M5, "rt_b_f64_vec_axpy", 511),
-    M7 = al_put(M6, "rt_fbip_f64_vec_axpy", 511),
-    xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 2047, M7).
+    xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767, _Th4).
 
 %% Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
 % -spec xav_make_rt_tables() -> list().

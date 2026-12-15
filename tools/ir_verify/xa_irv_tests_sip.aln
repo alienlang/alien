@@ -295,6 +295,50 @@
               (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
       "raw/unboxed value passed in rdi to rt_b_str_eq")))
 
+;; Assert exact `(gset, xset)` clobber masks for a list of `(rt-name gset xset)` specs.
+(def- xav-rt-clob-specs-err ((specs list) (rt-tbls list)) -> (? str)
+  (if (null specs)
+    nil
+    (let* ((sp (car specs))
+           (nm (nth 0 sp))
+           (wg (nth 1 sp))
+           (wx (nth 2 sp)))
+      (bind (gset _gclr xset _xclr) (xav-call-clobber-masks nm rt-tbls (map))
+        (if (and (fx= gset wg) (fx= xset wx))
+          (xav-rt-clob-specs-err (cdr specs) rt-tbls)
+          (cat "rt clobber mask mismatch for " nm ": got (" (str gset) "," (str xset) ") expected (" (str wg) "," (str wx) ")"))))))
+
+;; Direct unit checks pinning x86-64 XMM/GPR runtime clobber masks, trap exclusion of `rt_err_i64_msg`, and AArch64 `rt_b_fx_*` fixnum-return exclusion.
+(def- xav-run-rt-clob-unit-tests () -> (values bool (? str))
+  (let* ((rt (xav-make-rt-tables))
+         (err (xav-rt-clob-specs-err
+                '(("rt_b_string_eq_at" 4038 65535) ("rt_str_range_eq" 4038 65535) ("rt_b_slice_eq" 4038 65535)
+                  ("rt_b_string_find" 4038 65535) ("rt_b_bytes_scan_atom" 4038 65535) ("rt_b_substring" 4038 65535)
+                  ("rt_b_i64_vec_make" 4038 65535) ("rt_b_i64_vec_sum" 4038 65535) ("rt_b_i32_vec_sum" 4038 65535)
+                  ("rt_b_map_get_sym_raw" 4038 65535) ("rt_map_get_str_range" 4038 65535)
+                  ("rt_alloc" 4038 65535) ("rt_b_cons" 4038 65535) ("rt_b_sys_time_ns" 4038 65535)
+                  ("rt_b_equal" 4038 65535) ("rt_equal_bool" 4038 65535) ("rt_b_bytes_find_byte" 4038 65535)
+                  ("rt_b_u8_vec_find" 4038 65535) ("rt_b_put" 4038 65535) ("rt_b_f64_vec_sum_u" 4038 65535)
+                  ("rt_b_f64_vec_dot_u" 4038 65535) ("rt_b_f64_vec_axpy" 4038 65535)
+                  ("rt_b_f64_add" 4038 32783) ("rt_b_f64_floor" 4038 32783) ("rt_b_f64_eq" 4038 32783)
+                  ("rt_b_f64_vec_set" 4038 32783) ("rt_fbip_f64_vec_set" 4038 32783) ("rt_b_int" 4038 32783)
+                  ("rt_b_sha256" 4038 32767) ("rt_b_hmac_sha256" 4038 32767) ("rt_b_node_connect" 4038 32767)
+                  ("rt_cmp" 4038 3) ("rt_cmp_i" 4038 3) ("rt_b_lt" 4038 3) ("rt_b_num_eq" 4038 3)
+                  ("rt_b_vec_len" 4038 0) ("rt_b_i64_vec_len" 4038 0) ("rt_b_f64_vec_len" 4038 0)
+                  ("rt_b_slice_len" 4038 0) ("rt_sandbox_tick" 4038 0) ("rt_b_string_ref" 4038 0)
+                  ("rt_b_car" 0 0) ("rt_b_char_code_at" 70 0) ("rt_b_f64_sqrt" 4038 15))
+                rt)))
+    (cond
+      ((not (null err)) (values nil err))
+      ((or (xav-trap-label-p "rt_err_i64_msg") (not (xav-trap-label-p "rt_err_not_num")))
+       (values nil "rt_err_i64_msg must not be classified as a noreturn trap"))
+      ((or (xav-a64-gc-rt-fix-ret-p "rt_b_fx_eq") (xav-a64-gc-rt-fix-ret-p "rt_b_fx_lt")
+           (xav-a64-gc-rt-fix-ret-p "rt_b_fx_gt") (xav-a64-gc-rt-fix-ret-p "rt_b_fx_le")
+           (xav-a64-gc-rt-fix-ret-p "rt_b_fx_ge") (xav-a64-gc-rt-fix-ret-p "rt_b_bytes_byte")
+           (not (xav-a64-gc-rt-fix-ret-p "rt_b_fx_add")) (not (xav-a64-gc-rt-fix-ret-p "rt_b_fx_sub")))
+       (values nil "AArch64 fix-ret table misclassified rt_b_fx_* boolean, rt_b_bytes_byte, or arithmetic routine"))
+      (t (values t nil)))))
+
 ;; Direct unit checks for vector-scratch CFI memory taint (`cfm`), helper arity/use-mask, and unframed end overlap.
 (def xav-run-vscr-unit-tests ()
   (let* ((st-cfi (xav-amir-st-cfi (xav-amir-mk-st -72 0 3 4096 0 1515543125 0 nil 0 0 (put (map) 7 -72) (map) 0 0) 0 0 nil))
@@ -316,7 +360,7 @@
          (values nil "vscr unit failed: vector scratch helper arity/use-mask mismatch"))
         ((not (xav-str-contains-p unf-err "unframed vector scratch buffer overlaps saved rbp/caller frame"))
          (values nil (cat "vscr unit failed: unframed end overlap check missed: " unf-err)))
-        (t (values t nil))))))
+        (t (xav-run-rt-clob-unit-tests))))))
 
 ;;; ---- AArch64 R159: dead catch-handler lanes, the verified multi-value receive and checked deliveries ----
 ;;; (AArch64 MIR fixtures run by xav-run-a64-selftest in xa_irv_tests_a64.aln, kept here for the file size cap.)
