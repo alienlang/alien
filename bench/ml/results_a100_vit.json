@@ -134,10 +134,10 @@
    },
    {
     "date_utc": "2026-12-15T11:02:41Z",
-    "base_commit": "2a3e3e421de67730bf9734894237e88b61b2b4c0",
+    "base_commit": "2628641277b8d5d9974438ec1fa0907c0036a2bb",
     "capture_commit": "bedc6bb5e9ab5690a6e8c325bba1ed49d6edc8ec",
-    "validation_commit": "866075bdafa2278b29f6682f31de6ac60a254747",
-    "capture_equivalence_note": "ext/ml/*, lib/ml/*, and bench/ml/bench_a100_vit_models.{aln,py} are byte-identical between capture_commit (bedc6bb5e9ab5690a6e8c325bba1ed49d6edc8ec) and reachable validation_commit (866075bdafa2278b29f6682f31de6ac60a254747); both build from clean git archive to identical packed alien-ml-rt SHA-256 b42197e473ae6a829a105f584c057eb42c17c0d822e02f27cc52f79d31a99a77 (reproducible directly from validation_commit without the pre-rebase capture object).",
+    "validation_commit": "04268add05777e07db4d1af62a098ab60aed9933",
+    "capture_equivalence_note": "ext/ml/*, lib/ml/*, and bench/ml/bench_a100_vit_models.{aln,py} are byte-identical between capture_commit (bedc6bb5e9ab5690a6e8c325bba1ed49d6edc8ec) and reachable validation_commit (04268add05777e07db4d1af62a098ab60aed9933); both build from clean git archive to identical packed alien-ml-rt SHA-256 b42197e473ae6a829a105f584c057eb42c17c0d822e02f27cc52f79d31a99a77 (reproducible directly from validation_commit without the pre-rebase capture object).",
     "compiler": "clang 21.1.0 (-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror, ML_RT_PACK_PTX=1)",
     "packed_images": 110,
     "cells": [
