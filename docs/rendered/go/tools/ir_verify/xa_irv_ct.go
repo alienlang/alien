@@ -5073,7 +5073,9 @@ func xcbAdmitMirLabels(mir any, arch string) (any, any, any) {
 // Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 // AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 // "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, declass []any, rtTbls []any, arch string) (any, any, any) {
+func xcbCheckMir(lmod any, mir []any, want0 any, idxs []any, ovr XctAmap, declass []any, rtTbls []any, arch string) (any, any, any) {
+	exactP := pairp(want0)
+	want := func() any { if pairp(want0) { return alTail(want0) }; return want0 }()
 	okl, lerr, mlbls := xcbAdmitMirLabels(mir, arch)
 	if (okl == nil) {
 		return nil, lerr, nil
@@ -5090,9 +5092,9 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 	map[any]any{},
 	nil,
 )
-		byAir, rerr := func() any { if (alTruthy(okf) && (!(lnames == nil)) && (!(alHas(mfns, want)))) { return xctResolveName(lnames, want) }; return alValues(nil, nil) }()
+		byAir, rerr := func() any { if (alTruthy(okf) && (!(lnames == nil)) && (alTruthy(exactP) || (!(alHas(mfns, want))))) { return xctResolveNameEx(lnames, want, exactP) }; return alValues(nil, nil) }()
 		lbl := func() any {
-			if alHas(mfns, want) {
+			if ((!alTruthy(exactP)) && alHas(mfns, want)) {
 				return want
 			} else if (byAir == nil) {
 				return nil
@@ -5306,13 +5308,16 @@ func xcbSplitDump(form any) any {
 
 // Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 // type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-func xcbCheckForm(form any, spec string, tag string, level string, declass []any, rtTbls []any) any {
+func xcbCheckForm(form any, spec any, tag string, level string, declass []any, rtTbls []any) any {
 	return xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, nil, nil)
 }
 
 // Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-func xcbCheckFormPre(form any, spec string, tag string, level string, declass []any, rtTbls []any, airVerifiedP bool, airErr any) any {
+func xcbCheckFormPre(form any, spec0 any, tag string, level string, declass []any, rtTbls []any, airVerifiedP bool, airErr any) any {
+	exactP := pairp(spec0)
+	spec := func() any { if pairp(spec0) { return alTail(spec0) }; return spec0 }()
 	oks, fname, idxs, ovr, serr := xctParseSpec(spec)
+	want := func() any { if alTruthy(exactP) { return alCons(alSym("exact"), fname) }; return fname }()
 	okd, lmod, mir, derr, arch := xcbSplitDump(form)
 	okv, verr, _ := func() any {
 	if alTruthy(airVerifiedP) {
@@ -5332,8 +5337,8 @@ func xcbCheckFormPre(form any, spec string, tag string, level string, declass []
 	} else if alTruthy(xcbLevelMissing(level, lmod, mir)) {
 		return alValues(nil, []any{alCat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcbLevelMissing(level, lmod, mir))})
 	} else {
-		oka, msga, va, namea := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, fname, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
-		okb, msgb, vb := func() any { if ((!(alEqual(level, "a"))) && (!(mir == nil))) { return xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch) }; return alValues(true, "skipped", nil) }()
+		oka, msga, va, namea := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, want, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
+		okb, msgb, vb := func() any { if ((!(alEqual(level, "a"))) && (!(mir == nil))) { return xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) }; return alValues(true, "skipped", nil) }()
 		ok := alAnd(oka, func() any { return okb })
 		head := alCat("CT-CHECK ", func() any { if alTruthy(ok) { return "PASS" }; return "FAIL" }(), " [", tag, "] ", spec, " levelA=", func() any {
 			if (!(alEqual(msga, "skipped"))) {

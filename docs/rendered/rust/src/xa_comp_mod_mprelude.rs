@@ -3017,7 +3017,11 @@ pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
     let mod1r = xa_scan_top_loop_pre(pforms, mod0);
     let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
-    let mod1s = xa_air_shake_mod_u(mod1u, shk, xa_air_mt_std_roots(mt_opts, mod1, std_roots), has_user_std, mod_info);
+    let mod1s = xa_air_shake_mod_u(mod1u, shk, xa_air_mt_std_roots(mt_opts, mod1, std_roots), has_user_std, if al_eq(shk, sym("keep-mod")) {
+        vec![None, None, xa_air_shake_info_exp(mod_info)]
+    } else {
+        mod_info
+    });
     let _dead = xa_air_check_dropped_user_fns_u(mod1u, mod1s, xa_air_shake_info_exp(mod_info));
     let mod1c = xa_check_caps_mod(
         if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) {
@@ -3838,7 +3842,7 @@ pub fn xa_dump_air_a64_fns_ev_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, c
 /// chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // !caps: (!jit !io !try)
 pub fn xa_dump_air_a64_mir_sexp_core(forms: Val, o2: Val) -> Val {
-    let cmod0 = xa_air_prep_cmod_opts(forms, "all", true, None, true, o2, None, None, true);
+    let cmod0 = xa_air_prep_cmod_opts(forms, "all", sym("keep-mod"), None, true, o2, None, None, true);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);

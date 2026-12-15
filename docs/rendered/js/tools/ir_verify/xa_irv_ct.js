@@ -4997,8 +4997,10 @@ function xcbAdmitMirLabels(mir, arch) {
  * AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
  * "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
  */
-/** @param {readonly unknown[]} mir @param {string} want @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {string} arch */
-function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) {
+/** @param {readonly unknown[]} mir @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {string} arch */
+function xcbCheckMir(lmod, mir, want0, idxs, ovr, declass, rtTbls, arch) {
+  const exactP = pairp(want0);
+  const want = (pairp(want0) ? tail(want0) : want0);
   const [okl, lerr, mlbls] = xcbAdmitMirLabels(mir, arch);
   if ((okl === null)) {
     return [null, lerr, null];
@@ -5006,11 +5008,11 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) {
     const [okf, fns, lnames, errf] = xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null);
     const [mfns, mnames, labels] = xcbIndexMir(mir, (al_truthy(okf) ? lnames : null), new Map(), new Map(), null);
     const [byAir, rerr] = (
-  (al_truthy(okf) && (!(lnames === null)) && (!mfns.has(want)))
-    ? xctResolveName(lnames, want)
+  (al_truthy(okf) && (!(lnames === null)) && (al_truthy(exactP) || (!mfns.has(want))))
+    ? xctResolveNameEx(lnames, want, exactP)
     : [null, null]
 );
-    const lbl = (mfns.has(want) ? want : ((byAir === null) ? null : xavListFold(
+    const lbl = (((!al_truthy(exactP)) && mfns.has(want)) ? want : ((byAir === null) ? null : xavListFold(
       ((acc, l) => {
         if (al_equal((mnames.get(l) ?? null), byAir)) {
           return l;
@@ -5222,15 +5224,18 @@ function xcbSplitDump(form) {
  * Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
  * type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
  */
-/** @param {string} spec @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls */
+/** @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls */
 function xcbCheckForm(form, spec, tag, level, declass, rtTbls) {
   return xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, null, null);
 }
 
 /** Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump. */
-/** @param {string} spec @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {boolean} airVerifiedP */
-function xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, airVerifiedP, airErr) {
+/** @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {boolean} airVerifiedP */
+function xcbCheckFormPre(form, spec0, tag, level, declass, rtTbls, airVerifiedP, airErr) {
+  const exactP = pairp(spec0);
+  const spec = (pairp(spec0) ? tail(spec0) : spec0);
   const [oks, fname, idxs, ovr, serr] = xctParseSpec(spec);
+  const want = (al_truthy(exactP) ? cons(sym("exact"), fname) : fname);
   const [okd, lmod, mir, derr, arch] = xcbSplitDump(form);
   const [okv, verr, _nfv] = (al_truthy(airVerifiedP) ? [al_bool((airErr === null)), ((airErr === null) ? "OK" : airErr), 0n] : ((al_truthy(okd) && (!(lmod === null))) ? xavAirVerifyModOpts(lmod, null) : [true, "OK", 0n]));
   if ((oks === null)) {
@@ -5244,12 +5249,12 @@ function xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, airVerifiedP, 
   } else {
     const [oka, msga, va, namea] = (
   ((!(al_equal(level, "b"))) && (!(lmod === null)))
-    ? xctCheckAir(lmod, fname, idxs, ovr, declass)
+    ? xctCheckAir(lmod, want, idxs, ovr, declass)
     : [true, "skipped", null, fname]
 );
     const [okb, msgb, vb] = (
   ((!(al_equal(level, "a"))) && (!(mir === null)))
-    ? xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch)
+    ? xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch)
     : [true, "skipped", null]
 );
     const ok = (al_truthy(oka) ? okb : null);

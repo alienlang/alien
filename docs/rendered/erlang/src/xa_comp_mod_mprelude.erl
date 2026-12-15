@@ -3618,7 +3618,16 @@ end);
     Mod1r = xa_scan_top_loop_pre(Pforms, Mod0),
     Mod1 = xa_rstl_lower_cmod(Mod1r),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, (Shk =:= nil orelse Shk =:= []))),
-    Mod1s = xa_air_shake_mod_u(Mod1u, Shk, xa_air_mt_std_roots(MtOpts, Mod1, StdRoots), HasUserStd, ModInfo),
+    Mod1s = xa_air_shake_mod_u(
+        Mod1u,
+        Shk,
+        xa_air_mt_std_roots(MtOpts, Mod1, StdRoots),
+        HasUserStd,
+        case (Shk =:= 'keep-mod') of
+            true -> [nil, nil, xa_air_shake_info_exp(ModInfo)];
+            false -> ModInfo
+        end
+    ),
     _Dead = xa_air_check_dropped_user_fns_u(Mod1u, Mod1s, xa_air_shake_info_exp(ModInfo)),
     Mod1c = xa_check_caps_mod(
         case ((Shk =:= nil orelse Shk =:= []) orelse al_null(xa_cmod_caps(Mod1s))) of
@@ -4521,7 +4530,7 @@ xa_dump_air_a64_fns_ev_loop(Funcs, FnLblMap, DataMap, Cmod, Target, SvM, Nhr, Ac
 %% chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 % !caps: (!jit !io !try)
 xa_dump_air_a64_mir_sexp_core(Forms, O2) ->
-    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2, nil, nil, true),
+    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", 'keep-mod', nil, true, O2, nil, nil, true),
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),

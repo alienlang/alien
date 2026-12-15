@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 256 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -51,6 +51,13 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -3026,6 +3033,22 @@ export function xctEntryArgsLoop(c: XaiCfgMap, kinds: XaiStrList, i: bigint, idx
   }
 }
 
+/** Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`. */
+// local
+function xctBuildDeclassMap(xs: readonly unknown[], m: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const d = head(xs);
+    if (pairp(d)) {
+      const nm = tail(d);
+      return xctBuildDeclassMap(tail(xs), (al_eq((m.get(nm) ?? null), true) ? m : mapPut(m, nm, sym("exact"))));
+    } else {
+      return xctBuildDeclassMap(tail(xs), mapPut(m, d, true));
+    }
+  }
+}
+
 /** Fresh analysis context map shared by both levels. */
 export function xctNewCtx(declass: readonly unknown[]): XaiCfgMap {
   const c = new Map();
@@ -3041,17 +3064,14 @@ export function xctNewCtx(declass: readonly unknown[]): XaiCfgMap {
   const c_11 = mapPut(c_10, "mchg", null);
   const c_12 = mapPut(c_11, "dhdr", new Map());
   const c_13 = mapPut(c_12, "fld", new Map());
-  return mapPut(c_13, "declass", xavBuildSetLoop(declass, new Map()));
+  return mapPut(c_13, "declass", xctBuildDeclassMap(declass, new Map()));
 }
 
-/** True when fname is named by a --ct-declassify entry (exact or module-suffix match). */
+/** True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match). */
 export function xctDeclassP(c: XaiCfgMap, fname: string): boolean {
-  return xavListAnyP(
-    ((d: string): boolean => {
-      return xctNameMatchP(fname, d);
-    }),
-    mapKeys((c.get("declass") ?? null))
-  );
+  return al_map_fold(((acc: boolean, k: string, v: any): boolean => {
+    return (al_truthy(acc) ? acc : (al_eq(v, sym("exact")) ? al_equal(fname, k) : xctNameMatchP(fname, k)));
+  }), null, (c.get("declass") ?? null));
 }
 
 /** Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator. */
@@ -3186,33 +3206,51 @@ export function xctIndexFuncs(forms: unknown, m: XaiCfgMap, names: readonly unkn
   }
 }
 
-/** Resolve a requested function name against the ordered names: (values name-or-nil err). */
-export function xctResolveName(names: readonly unknown[], want: string): unknown {
-  const hits = xavListFold(
-    ((acc: readonly unknown[], n: any): readonly unknown[] => {
-      if (al_truthy(xctNameMatchP(n, want))) {
-        return cons(n, acc);
-      } else {
-        return acc;
-      }
-    }),
-    null,
-    names
-  );
-  if ((hits === null)) {
-    return [null, ("function not found: " + want)];
-  } else if (al_truthy(xavListAnyP(
-    ((n: any): boolean => {
-      return al_equal(n, want);
-    }),
-    hits
-  ))) {
-    return [want, null];
-  } else if ((tail(hits) === null)) {
-    return [head(hits), null];
+/** Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err). */
+export function xctResolveNameEx(names: readonly unknown[], want: string, exactP: boolean): unknown {
+  if (al_truthy(exactP)) {
+    if (al_truthy(xavListAnyP(
+      ((n: any): boolean => {
+        return al_equal(n, want);
+      }),
+      names
+    ))) {
+      return [want, null];
+    } else {
+      return [null, ("function not found: " + want)];
+    }
   } else {
-    return [null, ("ambiguous function name " + want + ": " + al_str(hits))];
+    const hits = xavListFold(
+      ((acc: readonly unknown[], n: any): readonly unknown[] => {
+        if (al_truthy(xctNameMatchP(n, want))) {
+          return cons(n, acc);
+        } else {
+          return acc;
+        }
+      }),
+      null,
+      names
+    );
+    if ((hits === null)) {
+      return [null, ("function not found: " + want)];
+    } else if (al_truthy(xavListAnyP(
+      ((n: any): boolean => {
+        return al_equal(n, want);
+      }),
+      hits
+    ))) {
+      return [want, null];
+    } else if ((tail(hits) === null)) {
+      return [head(hits), null];
+    } else {
+      return [null, ("ambiguous function name " + want + ": " + al_str(hits))];
+    }
   }
+}
+
+/** Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match). */
+export function xctResolveName(names: readonly unknown[], want: string): unknown {
+  return xctResolveNameEx(names, want, null);
 }
 
 /** Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed). */
@@ -4987,15 +5025,17 @@ export function xctNoretCheck(c: XaiCfgMap, who: string, r: unknown): XaiCfgMap 
 }
 
 /**
- * Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+ * Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
  * Returns (values ok-p message violations resolved-name).
  */
-export function xctCheckAir(lmod: unknown, want: string, idxs: readonly unknown[], ovr: XctAmap, declass: readonly unknown[]): unknown {
+export function xctCheckAir(lmod: unknown, want0: unknown, idxs: readonly unknown[], ovr: XctAmap, declass: readonly unknown[]): unknown {
+  const exactP = pairp(want0);
+  const want = (pairp(want0) ? tail(want0) : want0);
   const [ok, fns, names, err] = xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null);
   if ((ok === null)) {
     return [null, err, null, null];
   } else {
-    const [name, rerr] = xctResolveName(names, want);
+    const [name, rerr] = xctResolveNameEx(names, want, exactP);
     if ((name === null)) {
       return [null, rerr, null, null];
     } else {

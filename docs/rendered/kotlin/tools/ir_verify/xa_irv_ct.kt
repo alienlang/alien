@@ -5223,17 +5223,19 @@ fun xcbAdmitMirLabels(mir: Any?, arch: String): Any? {
 // Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 // AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 // "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-fun xcbCheckMir(lmod: Any?, mir: List<Any?>, want: String, idxs: List<Any?>, ovr: XctAmap, declass: List<Any?>, rtTbls: List<Any?>, arch: String): Any? {
+fun xcbCheckMir(lmod: Any?, mir: List<Any?>, want0: Any?, idxs: List<Any?>, ovr: XctAmap, declass: List<Any?>, rtTbls: List<Any?>, arch: String): Any? {
+    val exactP = pairp(want0)
+    val want = if (pairp(want0)) want0.second else want0
     val (okl, lerr, mlbls) = xcbAdmitMirLabels(mir, arch)
     if (okl == null) {
         return Triple(null, lerr, null)
     } else {
         val (okf, fns, lnames, errf) = xctIndexFuncs(if (pairp(lmod)) lmod.second else null, emptyMap(), null)
         val (mfns, mnames, labels) = xcbIndexMir(mir, if (okf != null) lnames else null, emptyMap(), emptyMap(), null)
-        val (byAir, rerr) = if (okf != null && lnames != null && !mfns.containsKey(want)) xctResolveName(lnames, want) else Pair(null, null)
+        val (byAir, rerr) = if (okf != null && lnames != null && (exactP != null || !mfns.containsKey(want))) xctResolveNameEx(lnames, want, exactP) else Pair(null, null)
         val lbl = run {
             when {
-                mfns.containsKey(want) -> {
+                (!(exactP != null) && mfns.containsKey(want)) -> {
                     want
                 }
                 byAir == null -> {
@@ -5445,13 +5447,16 @@ fun xcbSplitDump(form: Any?): Any? {
 
 // Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 // type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-fun xcbCheckForm(form: Any?, spec: String, tag: String, level: String, declass: List<Any?>, rtTbls: List<Any?>): Any? {
+fun xcbCheckForm(form: Any?, spec: Any?, tag: String, level: String, declass: List<Any?>, rtTbls: List<Any?>): Any? {
     return xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, null, null)
 }
 
 // Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-fun xcbCheckFormPre(form: Any?, spec: String, tag: String, level: String, declass: List<Any?>, rtTbls: List<Any?>, airVerifiedP: Boolean, airErr: Any?): Any? {
+fun xcbCheckFormPre(form: Any?, spec0: Any?, tag: String, level: String, declass: List<Any?>, rtTbls: List<Any?>, airVerifiedP: Boolean, airErr: Any?): Any? {
+    val exactP = pairp(spec0)
+    val spec = if (pairp(spec0)) spec0.second else spec0
     val (oks, fname, idxs, ovr, serr) = xctParseSpec(spec)
+    val want = if (exactP != null) Pair("exact", fname) else fname
     val (okd, lmod, mir, derr, arch) = xcbSplitDump(form)
     val (okv, verr, _nfv) = run {
         when {
@@ -5480,8 +5485,8 @@ fun xcbCheckFormPre(form: Any?, spec: String, tag: String, level: String, declas
             return Pair(null, listOf("CT-CHECK FAIL [" + tag + "] " + spec + " " + xcbLevelMissing(level, lmod, mir)))
         }
         else -> {
-            val (oka, msga, va, namea) = if (!(level == "b") && lmod != null) xctCheckAir(lmod, fname, idxs, ovr, declass) else listOf(true, "skipped", null, fname)
-            val (okb, msgb, vb) = if (!(level == "a") && mir != null) xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch) else Triple(true, "skipped", null)
+            val (oka, msga, va, namea) = if (!(level == "b") && lmod != null) xctCheckAir(lmod, want, idxs, ovr, declass) else listOf(true, "skipped", null, fname)
+            val (okb, msgb, vb) = if (!(level == "a") && mir != null) xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) else Triple(true, "skipped", null)
             val ok = (oka != null && okb != null)
             val head = "CT-CHECK " + (if (ok != null) "PASS" else "FAIL") + " [" + tag + "] " + spec + " levelA=" + run {
                 when {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 256 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,6 +40,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # True for an integer that fits the 61-bit fixnum range (BigInt literals and floats are never fixnums).
@@ -2601,6 +2607,19 @@ def xct_entry_args_loop(c: XaiCfgMap, kinds: XaiStrList, i: int, idxs: list[Any]
         c2, av = xct_entry_arg(c, al_map_get_or(ovr, i, head(kinds)), i, xav_list_any_p((lambda j: al_bool(al_num_eq(j, i))), idxs))
         return xct_entry_args_loop(c2, tail(kinds), al_wrap((i + 1)), idxs, ovr, cons(av, acc))
 
+# Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
+# local
+def xct_build_declass_map(xs: list[Any], m: dict[Any, Any]) -> dict[Any, Any]:
+    if (xs is None):
+        return m
+    else:
+        d = head(xs)
+        if pairp(d):
+            nm = tail(d)
+            return xct_build_declass_map(tail(xs), (m if al_eq(m.get(nm), True) else map_put(m, nm, sym("exact"))))
+        else:
+            return xct_build_declass_map(tail(xs), map_put(m, d, True))
+
 # Fresh analysis context map shared by both levels.
 def xct_new_ctx(declass: list[Any]) -> XaiCfgMap:
     c = {}
@@ -2616,11 +2635,15 @@ def xct_new_ctx(declass: list[Any]) -> XaiCfgMap:
     c_11 = map_put(c_10, "mchg", None)
     c_12 = map_put(c_11, "dhdr", {})
     c_13 = map_put(c_12, "fld", {})
-    return map_put(c_13, "declass", xav_build_set_loop(declass, {}))
+    return map_put(c_13, "declass", xct_build_declass_map(declass, {}))
 
-# True when fname is named by a --ct-declassify entry (exact or module-suffix match).
+# True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match).
 def xct_declass_p(c: XaiCfgMap, fname: str) -> bool:
-    return xav_list_any_p((lambda d: xct_name_match_p(fname, d)), map_keys(c.get("declass")))
+    return al_map_fold((lambda acc, k, v: (
+        acc
+        if al_truthy(acc)
+        else (al_equal(fname, k) if al_eq(v, sym("exact")) else xct_name_match_p(fname, k))
+    )), None, c.get("declass"))
 
 # Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator.
 def xct_parse_body(forms: Any, acc: list[Any]):
@@ -2723,21 +2746,31 @@ def xct_index_funcs(forms: Any, m: XaiCfgMap, names: list[Any]):
     else:
         return xct_index_funcs(tail(forms), m, names)
 
-# Resolve a requested function name against the ordered names: (values name-or-nil err).
-def xct_resolve_name(names: list[Any], want: str):
-    hits = xav_list_fold(
-        (lambda acc, n: (cons(n, acc) if al_truthy(xct_name_match_p(n, want)) else acc)),
-        None,
-        names
-    )
-    if (hits is None):
-        return (None, ("function not found: " + want))
-    elif al_truthy(xav_list_any_p((lambda n: al_equal(n, want)), hits)):
-        return (want, None)
-    elif (tail(hits) is None):
-        return (head(hits), None)
+# Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err).
+def xct_resolve_name_ex(names: list[Any], want: str, exact_p: bool):
+    if al_truthy(exact_p):
+        if al_truthy(xav_list_any_p((lambda n: al_equal(n, want)), names)):
+            return (want, None)
+        else:
+            return (None, ("function not found: " + want))
     else:
-        return (None, ("ambiguous function name " + want + ": " + str(hits)))
+        hits = xav_list_fold(
+            (lambda acc, n: (cons(n, acc) if al_truthy(xct_name_match_p(n, want)) else acc)),
+            None,
+            names
+        )
+        if (hits is None):
+            return (None, ("function not found: " + want))
+        elif al_truthy(xav_list_any_p((lambda n: al_equal(n, want)), hits)):
+            return (want, None)
+        elif (tail(hits) is None):
+            return (head(hits), None)
+        else:
+            return (None, ("ambiguous function name " + want + ": " + str(hits)))
+
+# Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
+def xct_resolve_name(names: list[Any], want: str):
+    return xct_resolve_name_ex(names, want, None)
 
 # Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
 def xct_opnd(c: XaiCfgMap, x):
@@ -4161,14 +4194,16 @@ def xct_noret_check(c: XaiCfgMap, who: str, r) -> XaiCfgMap:
     else:
         return c
 
-# Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+# Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 # Returns (values ok-p message violations resolved-name).
-def xct_check_air(lmod, want: str, idxs: list[Any], ovr: XctAmap, declass: list[Any]):
+def xct_check_air(lmod, want0, idxs: list[Any], ovr: XctAmap, declass: list[Any]):
+    exact_p = pairp(want0)
+    want = (tail(want0) if pairp(want0) else want0)
     ok, fns, names, err = xct_index_funcs((tail(lmod) if pairp(lmod) else None), {}, None)
     if (ok is None):
         return (None, err, None, None)
     else:
-        name, rerr = xct_resolve_name(names, want)
+        name, rerr = xct_resolve_name_ex(names, want, exact_p)
         if (name is None):
             return (None, rerr, None, None)
         else:

@@ -1,0 +1,113 @@
+;; regress: modes=o1,o2,noa64
+;; Verify that AArch64 MIR dumps (`xa-dump-air-a64-mir-to` and `xa-dump-air-a64-mir-o2-to`) preserve all
+;; library module functions even when an entry `(def main () -> i64 0)` does not call them, so
+;; `alien-ir-verify --arch aarch64 --ct-check-all` audits unreachable library exports (bound to their
+;; module-qualified names) while normal x86-64 and AArch64 executable builds still tree-shake dead exports.
+
+;; Locate a build tool binary relative to repo root or a nested test directory.
+(def- tool-bin ((name str)) -> str !fs-ro
+  (let ((p1 (cat "build/" name))
+        (p2 (cat "../build/" name)))
+    (cond ((sys-stat p1) p1) ((sys-stat p2) p2) (t (cat "../../build/" name)))))
+
+;; True when file `path` contains literal ASCII substring `needle`.
+(def- file-has-p ((path str) (needle str)) -> bool !fs-ro
+  (fx>= (string-find (read-file path) needle 0) 0))
+
+;; Synthetic library bundle with CT-annotated exports unreachable from `main`.
+(def- bundle-src () -> str
+  (cat
+    "(module mylib\n"
+    "  (export ct-mix dead-tag)\n"
+    "  ;; Private helper called only by ct-mix.\n"
+    "  (def- priv-step ((a i64) (b i64)) -> i64 (fxxor (fx+ a b) (fxand a b)))\n"
+    "  ;; Constant-time export unreachable from main.\n"
+    "  ;; ct-check: 0x,1x\n"
+    "  (def ct-mix ((a i64) (b i64)) -> i64 (priv-step a b))\n"
+    "  ;; Dead export carrying a sentinel string for executable tree-shaking check.\n"
+    "  (def dead-tag () -> str \"A64_MIR_DUMP_DEAD_SENTINEL_7741\"))\n"
+    "(import mylib :as m)\n"
+    "(def main () -> i64 0)\n"))
+
+;; Negative CT fixture: leaky `probe/list-head-or` alongside a `pvec` call (verifies unreferenced stdlib `list-head-or` is not rooted).
+(def- shadow-src () -> str
+  (cat
+    "(module probe\n"
+    "  (export list-head-or)\n"
+    "  ;; Leaky secret division with a bare name colliding with stdlib `list-head-or`.\n"
+    "  ;; ct-check: 0x\n"
+    "  (def list-head-or ((s i64)) -> i64 (fx/ 100 (fxor s 1))))\n"
+    "(import probe :as p)\n"
+    "(def main () -> i64 (pvec-len (pvec-empty)))\n"))
+
+;; Negative CT collision fixture: dead private `annotated/check-it` with secret div vs exported safe `other/check-it`.
+(def- priv-coll-src () -> str
+  (cat
+    "(module annotated\n"
+    "  (export pub-id)\n"
+    "  ;; Dead private leaky helper must not be dropped while another module exports the same bare name.\n"
+    "  ;; ct-check: 0x\n"
+    "  (def- check-it ((s i64)) -> i64 (fx/ 100 (fxor s 1)))\n"
+    "  (def pub-id ((x i64)) -> i64 x))\n"
+    "(module other\n"
+    "  (export check-it)\n"
+    "  (def check-it ((x i64)) -> i64 (fx+ x 1)))\n"
+    "(import annotated :as a)\n"
+    "(import other :as o)\n"
+    "(def main () -> i64 0)\n"))
+
+;; Run the AArch64 MIR dump, CT verifier (positive + shadowed negative), and x64/A64 tree-shake assertions.
+(def- run-checks ((dir str)) -> (list bool) (!exec !fs !fs-ro)
+  (let* ((comp (tool-bin "alien-compiler"))
+         (alien (tool-bin "alien"))
+         (irv (tool-bin "alien-ir-verify"))
+         (src (cat dir "/bundle.aln"))
+         (shd (cat dir "/shadow.aln"))
+         (col (cat dir "/priv_coll.aln"))
+         (m1 (cat dir "/a64_o1.mir"))
+         (m2 (cat dir "/a64_o2.mir"))
+         (bin64 (cat dir "/bundle_x64"))
+         (bina64 (cat dir "/bundle_a64"))
+         (_w1 (write-file src (bundle-src)))
+         (_w2 (write-file shd (shadow-src)))
+         (_w3 (write-file col (priv-coll-src)))
+         (r1 (sys-exec (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" m1) ""))
+         (r2 (sys-exec (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" src "--arg" m2) ""))
+         (o1-ok (and (fx= (car r1) 0)
+                     (file-has-p m1 "(func mylib/ct-mix ")
+                     (file-has-p m1 "(func mylib/priv-step ")
+                     (file-has-p m1 "(func mylib/dead-tag ")
+                     (file-has-p m1 "(func main ")))
+         (o2-ok (and (fx= (car r2) 0)
+                     (file-has-p m2 "(func mylib/ct-mix ")
+                     (file-has-p m2 "(func mylib/priv-step ")
+                     (file-has-p m2 "(func mylib/dead-tag ")
+                     (file-has-p m2 "(func main ")))
+         (rct (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" src "--ct-check-all") ""))
+         (ct-ok (and (fx= (car rct) 0) (fx>= (string-find (nth 1 rct) "mylib/ct-mix" 0) 0)))
+         (rsh (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" shd "--ct-check-all") ""))
+         (shd-out (cat (nth 1 rsh) (nth 2 rsh)))
+         (shd-ok (and (not (fx= (car rsh) 0))
+                      (fx>= (string-find shd-out "probe/list-head-or" 0) 0)
+                      (fx>= (string-find shd-out "secret div" 0) 0)))
+         (rcol (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" col "--ct-check-all") ""))
+         (col-ok (not (fx= (car rcol) 0)))
+         (rb1 (sys-exec (list alien "-O2" "--file" src "--bin" bin64) ""))
+         (rb2 (sys-exec (list alien "-O2" "--target" "aarch64-linux" "--file" src "--bin" bina64) ""))
+         (shake-ok (and (fx= (car rb1) 0) (not (file-has-p bin64 "A64_MIR_DUMP_DEAD_SENTINEL_7741"))
+                        (fx= (car rb2) 0) (not (file-has-p bina64 "A64_MIR_DUMP_DEAD_SENTINEL_7741")))))
+    (list o1-ok o2-ok ct-ok shd-ok col-ok shake-ok)))
+
+;; Create an isolated temp dir, run all assertions, and clean up unconditionally.
+(def main () -> (list bool) (!exec !fs !fs-ro !try)
+  (let ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien_a64_mir_dump_XXXXXX") "")))
+    (if (not (fx= (car mk) 0))
+      (error (cat "mktemp failed: " (nth 2 mk)))
+      (let* ((dir0 (nth 1 mk))
+             (n (len dir0))
+             (dir (if (and (fx> n 0) (fx= (byte dir0 (fx- n 1)) 10)) (sub dir0 0 (fx- n 1)) dir0))
+             (res (xa-try (lambda () (run-checks dir))))
+             (rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (if (and (fx= (car rm) 0) (eq (at res 0) 'ok))
+          (at res 1)
+          (error (cat "a64_mir_dump_no_shake_test failed: " (format-sexp res))))))))
