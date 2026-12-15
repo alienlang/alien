@@ -810,8 +810,16 @@ func xalRunAlienS(opts map[string]any) int64 {
 	} else if ((!(isaOracle == nil)) && (!(alEqual(isaOracle, "x86-64") || alEqual(isaOracle, "aarch64")))) {
 		return xalErr(alCat("invalid --isa-oracle (expected x86-64 or aarch64): ", isaOracle))
 	} else if alTruthy(emitPre) {
-		if ((!(inFile == nil)) || (!(sources == nil)) || alTruthy(importPre)) {
-			return xalErr("--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+		if ((!(inFile == nil)) ||
+			(!(sources == nil)) ||
+			alTruthy(importPre) ||
+			(!(alMapGetOr(opts, "roots", nil) == nil)) ||
+			(!(qdefsRaw == nil)) ||
+			alTruthy(standaloneP) ||
+			(!(alMapGetOr(opts, "mmio-model", nil) == nil)) ||
+			(!(isaOracle == nil)) ||
+			alTruthy(alMapGetOr(opts, "model-unchecked", nil))) {
+			return xalErr("--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked")
 		} else {
 			return xalAsFinishOutput(opts, modName, xalAsEmitPreludeStandalone(modName), nil, preMod, nil, t0)
 		}
@@ -1175,22 +1183,30 @@ func xalRunExtractFile(opts map[string]any) int64 {
 	}
 }
 
-// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 // local
 // !caps: (!io !fs !exec !try)
 func xalRunEmitPrelude(opts map[string]any) int64 {
-	outPath := alMapGetOr(opts, "out", nil)
-	res := xalEmitPreludeStandalone()
-	if (!(outPath == nil)) {
-		werr := xalSafeWriteOut(outPath, res, nil)
-		if (!(werr == nil)) {
-			return xalErr(werr)
+	if ((!(alMapGetOr(opts, "file", nil) == nil)) ||
+		alTruthy(alMapGetOr(opts, "import-prelude", nil)) ||
+		(!(alMapGetOr(opts, "roots", nil) == nil)) ||
+		alTruthy(alMapGetOr(opts, "module-set", nil)) ||
+		alTruthy(alMapGetOr(opts, "stats", nil))) {
+		return xalErr("--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats")
+	} else {
+		outPath := alMapGetOr(opts, "out", nil)
+		res := xalEmitPreludeStandalone()
+		if (!(outPath == nil)) {
+			werr := xalSafeWriteOut(outPath, res, nil)
+			if (!(werr == nil)) {
+				return xalErr(werr)
+			} else {
+				return 0
+			}
 		} else {
+			xalWriteStdout(res)
 			return 0
 		}
-	} else {
-		xalWriteStdout(res)
-		return 0
 	}
 }
 
