@@ -39,6 +39,79 @@
     acc
     (gen-unused-exps (fx+ i 1) n (cat acc " u" (str i)))))
 
+;; True when compiling `src` as a `--lib --strict-types --strict-c-abi` object at `opt` fails with `needle` in stderr.
+(def- lib-obj-rejects-p ((alien str) (opt str) (src str) (obj str) (needle str)) -> bool (!exec !fs-ro)
+  (let ((r (sys-exec (list alien opt "--strict-types" "--strict-c-abi" "--lib" "--file" src "--out-obj" obj) "")))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (nth 2 r) needle 0) 0))))
+
+;; Run Wave C6 dropped-function precheck regressions for local and imported `(extern-c ...)` bindings alongside
+;; `(export-c ...)`, plus negative controls for unbound symbols, wrong extern-c arity, and strict type errors.
+(def- run-c6-extern-c-dropped-checks ((alien str) (dir str)) -> (list bool) (!exec !fs-ro !fs-rw)
+  (let* (;; 17: Dropped helpers calling local and imported extern-c compile cleanly under --lib --strict-types --strict-c-abi.
+         (s17 (cat dir "/t_ext_dead_ok.aln"))
+         (o17a (cat dir "/t_ext_dead_ok_o1.o"))
+         (o17b (cat dir "/t_ext_dead_ok_o2.o"))
+         (_w17 (write-file s17
+                 (cat "(module ext_imp (export live-imp dead-imp)\n"
+                      "  (extern-c imp-host-reply \"c6_imp_host_reply\" ((ctx c-ptr) (rc i64)) -> i32)\n"
+                      "  (def live-imp ((ctx int)) -> i64 !ffi (fx+ (imp-host-reply ctx 1) 1))\n"
+                      "  (def dead-imp ((ctx int)) -> i64 !ffi\n"
+                      "    (let ((s \"C6_EXT_IMP_DEAD_SENTINEL\")) (fx+ (imp-host-reply ctx (len s)) 2))))\n"
+                      "(import ext_imp :as ei)\n"
+                      "(extern-c loc-host-ping \"c6_loc_host_ping\" ((x i64)) -> i64)\n"
+                      "(def- dead-local ((x i64)) -> i64 !ffi\n"
+                      "  (let ((s \"C6_EXT_LOC_DEAD_SENTINEL\")) (fx+ (loc-host-ping x) (len s))))\n"
+                      "(def entry-fn ((ctx int)) -> i64 !ffi (ei/live-imp ctx))\n"
+                      "(export-c \"c6_ext_entry\" entry-fn ((ctx c-ptr)) -> i64)\n")))
+         (r17a (sys-exec (list alien "-O1" "--strict-types" "--strict-c-abi" "--lib" "--file" s17 "--out-obj" o17a) ""))
+         (r17b (sys-exec (list alien "-O2" "--strict-types" "--strict-c-abi" "--lib" "--file" s17 "--out-obj" o17b) ""))
+         (ext-dead-ok (and (fx= (car r17a) 0) (fx= (car r17b) 0)
+                           (bin-has-p o17a "c6_ext_entry")
+                           (bin-has-p o17b "c6_ext_entry")
+                           (not (bin-has-p o17a "C6_EXT_IMP_DEAD_SENTINEL"))
+                           (not (bin-has-p o17a "C6_EXT_LOC_DEAD_SENTINEL"))
+                           (not (bin-has-p o17b "C6_EXT_IMP_DEAD_SENTINEL"))
+                           (not (bin-has-p o17b "C6_EXT_LOC_DEAD_SENTINEL"))))
+         ;; 18: Dropped helper calling a genuinely unbound symbol still fails with Unbound variable at -O1 and -O2.
+         (s18 (cat dir "/t_ext_dead_unbound.aln"))
+         (_w18 (write-file s18
+                 (cat "(extern-c loc-ok-fn \"c6_loc_ok_fn\" ((x i64)) -> i64)\n"
+                      "(def- dead-unbound ((x int)) -> i64 !ffi (fx+ (loc-ok-fn x) (no-such-host-fn x)))\n"
+                      "(def entry-fn ((x int)) -> i64 !ffi (loc-ok-fn x))\n"
+                      "(export-c \"c6_ext_unbound\" entry-fn ((x i64)) -> i64)\n")))
+         (ext-unbound-ok (and (lib-obj-rejects-p alien "-O1" s18 (cat dir "/t_ext_ub_o1.o") "Unbound variable: no-such-host-fn")
+                              (lib-obj-rejects-p alien "-O2" s18 (cat dir "/t_ext_ub_o2.o") "Unbound variable: no-such-host-fn")))
+         ;; 19: Dropped helper calling an extern-c with wrong arity still fails with Arity mismatch at -O1 and -O2.
+         (s19 (cat dir "/t_ext_dead_arity.aln"))
+         (_w19 (write-file s19
+                 (cat "(module ext_ar (export live-ar dead-ar)\n"
+                      "  (extern-c ar-host-fn \"c6_ar_host_fn\" ((a i64) (b i64)) -> i64)\n"
+                      "  (def live-ar ((x int)) -> i64 !ffi (ar-host-fn x 1))\n"
+                      "  (def dead-ar ((x int)) -> i64 !ffi (ar-host-fn x)))\n"
+                      "(import ext_ar :as ea)\n"
+                      "(def entry-fn ((x int)) -> i64 !ffi (ea/live-ar x))\n"
+                      "(export-c \"c6_ext_arity\" entry-fn ((x i64)) -> i64)\n")))
+         (ext-arity-ok (and (lib-obj-rejects-p alien "-O1" s19 (cat dir "/t_ext_ar_o1.o") "Arity mismatch")
+                            (lib-obj-rejects-p alien "-O2" s19 (cat dir "/t_ext_ar_o2.o") "Arity mismatch")))
+         ;; 20: Dropped helper calling extern-c with wrong arg or return type still fails --strict-types at -O1 and -O2.
+         (s20a (cat dir "/t_ext_dead_argty.aln"))
+         (s20b (cat dir "/t_ext_dead_retty.aln"))
+         (_w20a (write-file s20a
+                  (cat "(extern-c ty-host-fn \"c6_ty_host_fn\" ((a i32) (b i32)) -> i32)\n"
+                       "(def- dead-bad-arg ((s str)) -> i64 !ffi (ty-host-fn s 1))\n"
+                       "(def entry-fn ((x i64)) -> i64 !ffi (ty-host-fn x 2))\n"
+                       "(export-c \"c6_ext_argty\" entry-fn ((x i32)) -> i64)\n")))
+         (_w20b (write-file s20b
+                  (cat "(extern-c ty-host-ret \"c6_ty_host_ret\" ((a i32)) -> i32)\n"
+                       "(def- dead-bad-ret ((x i64)) -> str !ffi (ty-host-ret x))\n"
+                       "(def entry-fn ((x i64)) -> i64 !ffi (ty-host-ret x))\n"
+                       "(export-c \"c6_ext_retty\" entry-fn ((x i32)) -> i64)\n")))
+         (ext-type-ok (and (lib-obj-rejects-p alien "-O1" s20a (cat dir "/t_ext_at_o1.o") "Type error")
+                           (lib-obj-rejects-p alien "-O2" s20a (cat dir "/t_ext_at_o2.o") "Type error")
+                           (lib-obj-rejects-p alien "-O1" s20b (cat dir "/t_ext_rt_o1.o") "Type error")
+                           (lib-obj-rejects-p alien "-O2" s20b (cat dir "/t_ext_rt_o2.o") "Type error"))))
+    (list ext-dead-ok ext-unbound-ok ext-arity-ok ext-type-ok)))
+
 ;; Run Wave C6 soundness regressions for standalone modules with internal impl/dyn, non-runtime top-level
 ;; declarations, internal ffi-callback / --no-shake preservation, and --strict-types dead-code diagnostics under FFI.
 (def- run-c6-soundness-checks ((alien str) (dir str)) -> (list bool) (!exec !fs-ro !fs-rw)
@@ -122,8 +195,9 @@
                        "(import abi_m :as am)\n"
                        "(def main () -> i64 (am/pure-fn 41))\n")))
          (r16b (sys-exec (list alien "-O2" "--strict-types" "--file" s16b "--out-obj" o16b) ""))
-         (strict-ffi-ok (and (not (fx= (car r16a) 0)) (not (fx= (car r16b) 0)))))
-    (list solo-impl-ok solo-decls-ok cb-roots-ok strict-ffi-ok)))
+         (strict-ffi-ok (and (not (fx= (car r16a) 0)) (not (fx= (car r16b) 0))))
+         (ext-cks (run-c6-extern-c-dropped-checks alien dir)))
+    (append (list solo-impl-ok solo-decls-ok cb-roots-ok strict-ffi-ok) ext-cks)))
 
 ;; Run all 7 Wave C6 dead-export stripping & soundness checks inside a private scratch directory.
 (def main () -> (list any) (!exec !fs-ro !fs-rw !try)
