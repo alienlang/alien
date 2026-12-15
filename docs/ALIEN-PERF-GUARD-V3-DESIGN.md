@@ -98,7 +98,7 @@ Top-level keys (unknown keys rejected in v3):
   - Warm incremental compile (reusing macro/module cache on `deltablue_o2_x64`).
   - `alien-ir-verify` timing (`tools.ir_verify_richards`).
   - Live `AMDP v1` patch-to-apply latency (`bench/perf_guard/amdp_guard.aln`).
-  - Unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`).
+  - Solo unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`, capped to at most 8 total threads via `ALIEN_POOL_MAX_WORKERS=8` / `ALIEN_PAR_WORKERS=8` to reduce high-core worker wake-up RSS variance).
   - Enforced startup latency (`startup.hello`, `startup.eval`).
 
 ## 7. Scheduler, Timing Targets, and Verification Acceptance Criteria
