@@ -1259,8 +1259,9 @@
             (ret (nil))))))
 
     (routine "rt_b_elt" ((col val) (idx val)) -> (val)
+      (attrs noguard)
       (if (!= (and (val->i64 idx) 7) 0)
-        (progn (call-void "rt_err_not_num") (ret (nil))))
+        (tailcall "rt_err_not_num_val"))
       (let* ((w i64 (val->i64 col))
              (tg i64 (and w 7)))
         (if (== tg 2)
