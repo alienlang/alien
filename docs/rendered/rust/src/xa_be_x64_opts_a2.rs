@@ -1894,7 +1894,7 @@ pub fn xa_be_x64_dup_back_edges(xs: Val, hdrs: Val, seen: Val, cold_first: Val, 
             })) &&
             (!(pairp(acc) &&
                 ((head(head(acc)) == 51) || (head(head(acc)) == 191) || (head(head(acc)) == 267)))) &&
-            al_truthy(&(xa_be_x64_tight_b1_p(tail(xs), tail(seen.get(nth(1, ins))), 64)))) {
+            al_truthy(&(xa_be_x64_tight_b1_p(tail(xs), tail(seen.get(nth(1, ins))), 128)))) {
             let k = head(seen.get(nth(1, ins)));
             xa_be_x64_dup_back_edges(tail(xs), hdrs, seen, cold_first, cold1, cons(
                 ins,

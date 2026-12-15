@@ -5781,11 +5781,11 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, singleRetP any, acc any) an
 			pairp(acc) &&
 			alTruthy(func() any {
 				pop := alHead(alHead(acc))
-				return ((pop == 7) || (pop == 8) || (pop == 21) || (pop == 75))
+				return ((pop == 5) || (pop == 7) || (pop == 8) || (pop == 21) || (pop == 75))
 			}()) &&
 			pairp(r1) &&
 			(alHead(alHead(r1)) == 0) &&
-			alTruthy(xaBeX64PpTightLoopP(nth(1, alHead(r1)), alTail(r1), 42))) {
+			alTruthy(xaBeX64PpTightLoopP(nth(1, alHead(r1)), alTail(r1), 48))) {
 			return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons([]any{191}, acc))
 		} else if ((op == 3) &&
 			(nth(1, ins) == 5) &&

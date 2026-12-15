@@ -1682,10 +1682,12 @@
         "kb-plan-rejects-nonfixnum"))))
 
 ;; Known-bits self-test: abstract transfers agree with concrete words on every chain, the fixture module optimizes
-;; to the expected shapes, and both the fixture and the optimized module pass the AIR verifier; also runs the f64 and
-;; non-imm32 constant CSE self-tests. Returns the failing check names.
+;; to the expected shapes, and both the fixture and the optimized module pass the AIR verifier; also runs the f64,
+;; non-imm32 constant CSE, and P2 audit soundness self-tests. Returns the failing check names.
 (def xa-air-opt-kb-selftest ()
-  (append (xa-air-opt-kb-selftest-core) (append (xa-air-opt-kb-f64-selftest) (xa-air-opt-ci64-selftest))))
+  (append (xa-air-opt-kb-selftest-core)
+    (append (xa-air-opt-kb-f64-selftest)
+      (append (xa-air-opt-ci64-selftest) (xa-air-opt-p2-audit-selftest)))))
 
 ;; Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
 (def xa-air-opt-kb-selftest-core ()
@@ -1985,3 +1987,247 @@
 ;; xa-air-opt-kb-f64-fn over a function list.
 (def xa-air-opt-kb-f64-st-fns (fns acc)
   (if (null fns) (reverse acc) (xa-air-opt-kb-f64-st-fns (cdr fns) (cons (xa-air-opt-kb-f64-fn (car fns)) acc))))
+
+;; AIR-L fixtures for the 7 sealed Round-1 soundness bugs (sar-raw, sar-raw-headroom, sar-narrow-cmp, kb wrap,
+;; kb subword, rng zext64, vec subword width) plus -2^60 u8-sat/u8-rng matcher no-trap probes.
+(def xa-air-opt-p2-audit-st-src-a ()
+  (cat
+    "(air-module p2_audit_st\n"
+    "  (func p2_sar_raw ((src i64) (u i64)) -> (i64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((src i64) (u i64))\n"
+    "      (= (x i64) (l.sar src (i 3)))\n"
+    "      (= (y i64) (l.shl u (i 3)))\n"
+    "      (= (c b1) (l.lt x y))\n"
+    "      (br c take skip))\n"
+    "    (block take ()\n"
+    "      (= (b i64) (l.shl x (i 3)))\n"
+    "      (= (s i64) (l.add b (i 8)))\n"
+    "      (= (r i64) (l.sar s (i 3)))\n"
+    "      (ret r))\n"
+    "    (block skip () (ret (i 0))))\n"
+    "  (func p2_sar_raw_hdr ((src i64) (u i64)) -> (i64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((src i64) (u i64))\n"
+    "      (= (x i64) (l.sar src (i 3)))\n"
+    "      (= (y i64) (l.and u (i 1152921504606846975)))\n"
+    "      (= (yp i64) (l.add y (i 8)))\n"
+    "      (= (c b1) (l.gt yp y))\n"
+    "      (br c cmp skip))\n"
+    "    (block cmp ()\n"
+    "      (= (q b1) (l.lt x y))\n"
+    "      (br q take skip))\n"
+    "    (block take ()\n"
+    "      (= (b i64) (l.shl x (i 3)))\n"
+    "      (= (s i64) (l.add b (i 16)))\n"
+    "      (= (r i64) (l.sar s (i 3)))\n"
+    "      (ret r))\n"
+    "    (block skip () (ret (i 0))))\n"
+    "  (func p2_sar_narrow_cmp ((src i64) (u i64)) -> (b1)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((src i64) (u i64))\n"
+    "      (= (x i64) (l.sar src (i 3)))\n"
+    "      (= (y i64) (l.shl u (i 3)))\n"
+    "      (= (z i8) (l.sar y (i 3)))\n"
+    "      (= (b i64) (l.shl x (i 3)))\n"
+    "      (= (r b1) (l.eq b y))\n"
+    "      (ret r)))\n"
+    "  (func p2_kb_wrap ((a i8)) -> (i64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((a i8))\n"
+    "      (= (x i64) (l.sext (type i64) a))\n"
+    "      (= (cmp b1) (l.lt x (i 18446744073709551615)))\n"
+    "      (= (res i64) (l.select cmp (i 11) (i 22)))\n"
+    "      (= (q b1) (l.eq res (i 11)))\n"
+    "      (br q take skip))\n"
+    "    (block take () (ret (i 10)))\n"
+    "    (block skip () (ret (i 20))))\n"
+    "  (func p2_kb_subword ((a i16)) -> (i64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((a i16))\n"
+    "      (= (x i64) (l.zext (type i64) a))\n"
+    "      (= (d i8) (l.sub x (i 40)))\n"
+    "      (= (cmp b1) (l.ule d (i 9)))\n"
+    "      (= (res i64) (l.select cmp x (i 0)))\n"
+    "      (= (q b1) (l.ule res (i 49)))\n"
+    "      (br q take skip))\n"
+    "    (block take () (ret (i 10)))\n"
+    "    (block skip () (ret (i 20))))\n"))
+
+;; Second half of the P2 audit AIR fixtures: signed-range zext64, subword-shl u8-vec loop, and -2^60 matcher probes.
+(def xa-air-opt-p2-audit-st-src-b ()
+  (cat
+    "  (func p2_rng_zext64 ((a i64)) -> (i64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((a i64))\n"
+    "      (= (z i64) (l.zext (type i64) a))\n"
+    "      (= (x i64) (l.shl z (i 3)))\n"
+    "      (= (lo b1) (l.ge x (i 0)))\n"
+    "      (= (hi b1) (l.le x (i 0)))\n"
+    "      (= (inner i64) (l.select hi (i 11) (i 22)))\n"
+    "      (= (res i64) (l.select lo inner (i 22)))\n"
+    "      (ret res)))\n"
+    "  (func p2_vec_width ((dst val ((kind u8-vec))) (n i64)) -> (val)\n"
+    "    (attrs (effects read write div) loop-opt)\n"
+    "    (block entry ((dst val ((kind u8-vec))) (n i64)) (jump (hdr (i 0))))\n"
+    "    (block hdr ((ix i64)) (attrs loop-header) (= (ok b1) (l.lt ix n)) (br ok body done))\n"
+    "    (block body ()\n"
+    "      (= (byte i8) (l.loadx (type i8) dst ix (i 1) (i 11)))\n"
+    "      (= (c i64) (l.zext (type i64) byte))\n"
+    "      (= (sh i8) (l.shl c (i 3)))\n"
+    "      (= (lim b1) (l.lt sh (i 2040)))\n"
+    "      (= (s i64) (l.add sh (i 8)))\n"
+    "      (= (pick i64) (l.select lim s (i 2040)))\n"
+    "      (= (u i64) (l.sar pick (i 3)))\n"
+    "      (= (r i8) (l.trunc (type i8) u))\n"
+    "      (l.storex (type i8) dst ix (i 1) (i 11) r)\n"
+    "      (= (next i64) (l.add ix (i 1)))\n"
+    "      (jump (hdr next)))\n"
+    "    (block done () (ret dst)))\n"
+    "  (func p2_u8_sat_minfx ((dst val ((kind u8-vec))) (n i64)) -> (val)\n"
+    "    (attrs (effects read write div) loop-opt)\n"
+    "    (block entry ((dst val ((kind u8-vec))) (n i64)) (jump (hdr (i 0))))\n"
+    "    (block hdr ((ix i64)) (attrs loop-header) (= (ok b1) (l.lt ix n)) (br ok body done))\n"
+    "    (block body ()\n"
+    "      (= (byte i8) (l.loadx (type i8) dst ix (i 1) (i 11)))\n"
+    "      (= (c i64) (l.zext (type i64) byte))\n"
+    "      (= (lim b1) (l.lt c (i 255)))\n"
+    "      (= (s i64) (l.sub c (i -1152921504606846976)))\n"
+    "      (= (pick i64) (l.select lim s (i 255)))\n"
+    "      (= (r i8) (l.trunc (type i8) pick))\n"
+    "      (l.storex (type i8) dst ix (i 1) (i 11) r)\n"
+    "      (= (next i64) (l.add ix (i 1)))\n"
+    "      (jump (hdr next)))\n"
+    "    (block done () (ret dst)))\n"
+    "  (func p2_u8_rng_minfx ((dst val ((kind u8-vec))) (n i64)) -> (val)\n"
+    "    (attrs (effects read write div) loop-opt)\n"
+    "    (block entry ((dst val ((kind u8-vec))) (n i64)) (jump (hdr (i 0))))\n"
+    "    (block hdr ((ix i64)) (attrs loop-header) (= (ok b1) (l.lt ix n)) (br ok body done))\n"
+    "    (block body ()\n"
+    "      (= (byte i8) (l.loadx (type i8) dst ix (i 1) (i 11)))\n"
+    "      (= (c i64) (l.zext (type i64) byte))\n"
+    "      (= (d i64) (l.sub c (i -1152921504606846976)))\n"
+    "      (= (lim b1) (l.ult d (i -1152921504606846976)))\n"
+    "      (= (s i64) (l.sub c (i -1152921504606846976)))\n"
+    "      (= (pick i64) (l.select lim s c))\n"
+    "      (= (r i8) (l.trunc (type i8) pick))\n"
+    "      (l.storex (type i8) dst ix (i 1) (i 11) r)\n"
+    "      (= (next i64) (l.add ix (i 1)))\n"
+    "      (jump (hdr next)))\n"
+    "    (block done () (ret dst)))\n"
+    "  (func p2_u8_rng_minfx_dk ((dst val ((kind u8-vec))) (n i64)) -> (val)\n"
+    "    (attrs (effects read write div) loop-opt)\n"
+    "    (block entry ((dst val ((kind u8-vec))) (n i64)) (jump (hdr (i 0))))\n"
+    "    (block hdr ((ix i64)) (attrs loop-header) (= (ok b1) (l.lt ix n)) (br ok body done))\n"
+    "    (block body ()\n"
+    "      (= (byte i8) (l.loadx (type i8) dst ix (i 1) (i 11)))\n"
+    "      (= (c i64) (l.zext (type i64) byte))\n"
+    "      (= (d i64) (l.sub c (i 0)))\n"
+    "      (= (lim b1) (l.ule d (i 10)))\n"
+    "      (= (s i64) (l.sub c (i -1152921504606846976)))\n"
+    "      (= (pick i64) (l.select lim s c))\n"
+    "      (= (r i8) (l.trunc (type i8) pick))\n"
+    "      (l.storex (type i8) dst ix (i 1) (i 11) r)\n"
+    "      (= (next i64) (l.add ix (i 1)))\n"
+    "      (jump (hdr next)))\n"
+    "    (block done () (ret dst))))\n"))
+
+;; True when function `fname` in module `m` has an instruction with opcode `op` that reads `(var vname)`.
+(def xa-air-opt-p2-st-op-reads-p (m fname op vname)
+  (let ((fn (xa-air-opt-licm-st-find-fn m fname)))
+    (and (not (null fn)) (xa-air-opt-p2-st-blks-op-reads-p (xa-air-fn-blocks fn) 0 op vname))))
+
+;; xa-air-opt-p2-st-op-reads-p over blocks[b..].
+(def xa-air-opt-p2-st-blks-op-reads-p ((blocks vec) (b i64) op vname)
+  (cond
+    ((fx>= b (vec-len blocks)) nil)
+    ((xa-air-opt-p2-st-insts-op-reads-p (xa-air-blk-insts (vec-ref blocks b)) 0 op vname) t)
+    (t (xa-air-opt-p2-st-blks-op-reads-p blocks (fx+ b 1) op vname))))
+
+;; xa-air-opt-p2-st-op-reads-p over insts[i..].
+(def xa-air-opt-p2-st-insts-op-reads-p ((insts vec) (i i64) op vname)
+  (cond
+    ((fx>= i (vec-len insts)) nil)
+    ((and (equal (str (xa-air-inst-op (vec-ref insts i))) op)
+          (xa-air-opt-kb-st-has-var-p (xa-air-inst-args (vec-ref insts i)) vname))
+     t)
+    (t (xa-air-opt-p2-st-insts-op-reads-p insts (fx+ i 1) op vname))))
+
+;; Run the isolated target pass corresponding to each P2 audit fixture function.
+(def xa-air-opt-p2-st-iso-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
+           (f2 (cond
+                 ((or (equal nm "p2_sar_raw") (equal nm "p2_sar_raw_hdr") (equal nm "p2_sar_narrow_cmp"))
+                  (xa-air-opt-r1-sar3-fn fn))
+                 ((or (equal nm "p2_kb_wrap") (equal nm "p2_kb_subword"))
+                  (xa-air-opt-kb-fn fn))
+                 ((equal nm "p2_rng_zext64")
+                  (xa-air-opt-l-alg-fold-fn fn))
+                 (t (car (xa-air-opt-loop-vec-phase fn (map) 0 1))))))
+      (xa-air-opt-p2-st-iso-fns (cdr fns) (cons f2 acc)))))
+
+;; Check all 10 P2 audit soundness invariants against module `m` with check-name prefix `pfx`.
+(def xa-air-opt-p2-st-checks (m pfx)
+  (let ((r1 (xa-air-opt-kb-st-def m "p2_sar_raw" "r"))
+        (r2 (xa-air-opt-kb-st-def m "p2_sar_raw_hdr" "r"))
+        (rc (xa-air-opt-kb-st-def m "p2_sar_narrow_cmp" "r")))
+    (list
+      (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m)))) (cat pfx "-verify"))
+      (xa-air-opt-kb-st-check (and (not (null r1)) (equal (str (xa-air-inst-op r1)) "l.sar")
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_sar_raw" "l.sar") 2)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_sar_raw" "l.shl") 2))
+        (cat pfx "-sar-raw-kept"))
+      (xa-air-opt-kb-st-check (and (not (null r2)) (equal (str (xa-air-inst-op r2)) "l.sar")
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_sar_raw_hdr" "l.sar") 2)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_sar_raw_hdr" "l.shl") 1))
+        (cat pfx "-sar-raw-headroom-kept"))
+      (xa-air-opt-kb-st-check (and (not (null rc)) (equal (str (xa-air-inst-op rc)) "l.eq")
+                                   (xa-air-opt-kb-st-has-var-p (xa-air-inst-args rc) "b")
+                                   (xa-air-opt-kb-st-has-var-p (xa-air-inst-args rc) "y")
+                                   (not (xa-air-opt-kb-st-has-var-p (xa-air-inst-args rc) "z"))
+                                   (let ((shl-n (xa-air-opt-kb-st-ops m "p2_sar_narrow_cmp" "l.shl")))
+                                     (if (equal pfx "p2-iso") (fx= shl-n 2) (fx>= shl-n 1))))
+        (cat pfx "-sar-narrow-cmp-kept"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_kb_wrap" "l.select") 1)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_kb_wrap" "l.lt") 1)
+                                   (not (xa-air-opt-kb-st-folded-p m "p2_kb_wrap" "q")))
+        (cat pfx "-kb-wrap-kept"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_kb_subword" "l.select") 1)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_kb_subword" "l.ule") 2)
+                                   (not (xa-air-opt-kb-st-folded-p m "p2_kb_subword" "q")))
+        (cat pfx "-kb-subword-kept"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_rng_zext64" "l.shl") 1)
+                                   (not (xa-air-opt-p2-st-op-reads-p m "p2_rng_zext64" "l.ule" "z")))
+        (cat pfx "-rng-zext64-kept"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_vec_width" "v.load") 0)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_vec_width" "v.store") 0))
+        (cat pfx "-vec-width-kept"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_u8_sat_minfx" "v.load") 0)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_u8_sat_minfx" "v.store") 0))
+        (cat pfx "-u8-sat-minfx-notrap"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_u8_rng_minfx" "v.load") 0)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_u8_rng_minfx" "v.store") 0))
+        (cat pfx "-u8-rng-minfx-notrap"))
+      (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m "p2_u8_rng_minfx_dk" "v.load") 0)
+                                   (fx= (xa-air-opt-kb-st-ops m "p2_u8_rng_minfx_dk" "v.store") 0))
+        (cat pfx "-u8-rng-minfx-dk-notrap")))))
+
+;; P2 Round-1 audit soundness self-test: verifies all 7 sealed AIR-L repros plus -2^60 u8-sat/u8-rng matcher
+;; probes stay sound and verified under both isolated passes and full `xa-air-opt-l-mod`.
+(def xa-air-opt-p2-audit-selftest ()
+  (let ((pr (xa-air-parse-str (cat (xa-air-opt-p2-audit-st-src-a) (xa-air-opt-p2-audit-st-src-b)))))
+    (if (xa-air-err-p pr)
+      (list "p2-audit-parse")
+      (let* ((m0 (cdr pr))
+             (m-iso (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                      (xa-air-opt-p2-st-iso-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
+             (or1 (xa-air-opt-l-mod m0))
+             (m-full (if (xa-air-err-p or1) nil (cdr or1))))
+        (if (null m-full)
+          (list "p2-audit-full-opt")
+          (xa-air-opt-licm-st-fails
+            (cons (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "p2-audit-fixture-verify")
+              (append (xa-air-opt-p2-st-checks m-iso "p2-iso") (xa-air-opt-p2-st-checks m-full "p2-full")))
+            nil))))))

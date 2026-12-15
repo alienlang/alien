@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5025,8 +5025,251 @@ func xaAirOptLAfTryShl3(ins any, op any, d0 any, fdef any, valtbl any, k any, us
 	}
 }
 
+// Extract `(list var 'lo|'hi bound)` from a single-sided signed `i64` comparison against an imm32, else nil.
+// local
+func xaAirOptLAfSbnd(cn any, fdef any, valtbl any) any {
+	di := alGet(fdef, cn)
+	as := func() any { if (di == nil) { return nil }; return xaAirInstArgs(di) }()
+	if (!(xaListLen(as) == 2)) {
+		return nil
+	} else {
+		op := alStr(xaAirInstOp(di))
+		a0 := nth(0, as)
+		a1 := nth(1, as)
+		v0 := alEq(xaAirVOpTag(a0), alSym("var"))
+		i1 := alEq(xaAirVOpTag(a1), alSym("imm-i"))
+		i0 := alEq(xaAirVOpTag(a0), alSym("imm-i"))
+		v1 := alEq(xaAirVOpTag(a1), alSym("var"))
+		x := func() any {
+			if (alTruthy(v0) && alTruthy(i1)) {
+				return xaAirVOpArg1(a0)
+			} else if (alTruthy(i0) && alTruthy(v1)) {
+				return xaAirVOpArg1(a1)
+			} else {
+				return nil
+			}
+		}()
+		k := func() any {
+			if (alTruthy(v0) && alTruthy(i1)) {
+				return xaAirVOpArg1(a1)
+			} else if (alTruthy(i0) && alTruthy(v1)) {
+				return xaAirVOpArg1(a0)
+			} else {
+				return nil
+			}
+		}()
+		nop := func() any {
+			if alTruthy(v0) {
+				return op
+			} else {
+				if alEqual(op, "l.ge") {
+					return "l.le"
+				} else if alEqual(op, "l.gt") {
+					return "l.lt"
+				} else if alEqual(op, "l.le") {
+					return "l.ge"
+				} else if alEqual(op, "l.lt") {
+					return "l.gt"
+				} else {
+					return ""
+				}
+			}
+		}()
+		if ((x == nil) ||
+			(!numberp(k)) ||
+			f64p(k) ||
+			(!alTruthy(xaAirOptKbImm32P(k))) ||
+			(!(alEqual(alStr(xaAirVOpType([]any{alSym("var"), x}, valtbl)), "i64")))) {
+			return nil
+		} else {
+			if alEqual(nop, "l.ge") {
+				return []any{x, alSym("lo"), k}
+			} else if (alEqual(nop, "l.gt") && (k < 2147483647)) {
+				return []any{x, alSym("lo"), (k + 1)}
+			} else if alEqual(nop, "l.le") {
+				return []any{x, alSym("hi"), k}
+			} else if (alEqual(nop, "l.lt") && (k > -2147483648)) {
+				return []any{x, alSym("hi"), (k - 1)}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// True when `op` is a `var` defined as `(h.const nil)` (or `'sym` `"t"` when `want-t` is true).
+// local
+func xaAirOptLAfHconstP(op any, fdef any, wantT any) any {
+	di := func() any { if alEq(xaAirVOpTag(op), alSym("var")) { return alGet(fdef, xaAirVOpArg1(op)) }; return nil }()
+	as := func() any { if ((!(di == nil)) && alEqual(alStr(xaAirInstOp(di)), "h.const")) { return xaAirInstArgs(di) }; return nil }()
+	return alAnd(
+		(xaListLen(as) == 1),
+		func() any {
+			return func() any {
+				if alTruthy(wantT) {
+					return (alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")) &&
+						alEqual(alStr(xaAirVOpArg1(alHead(as))), "t"))
+				} else {
+					return alEq(xaAirVOpTag(alHead(as)), alSym("imm-nil"))
+				}
+			}()
+		},
+	)
+}
+
+// Fold `(l.eq|l.ne (l.val.bits (l.select (l.ule d w) (h.const t) (h.const nil))) (i 7))` -> `(l.ugt|l.ule d w)`.
+// local
+func xaAirOptLAfTryNilSel(ins any, op any, d0 any, fdef any, k any, used any) any {
+	as := xaAirInstArgs(ins)
+	if (!(alEqual(alStr(xaAirVParamType(d0)), "b1") &&
+		(xaListLen(as) == 2) &&
+		alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+		alEqual(nth(1, as), []any{alSym("imm-i"), 7}))) {
+		return nil
+	} else {
+		bi := alGet(fdef, xaAirVOpArg1(nth(0, as)))
+		bas := func() any { if ((!(bi == nil)) && alEqual(alStr(xaAirInstOp(bi)), "l.val.bits")) { return xaAirInstArgs(bi) }; return nil }()
+		si := func() any { if ((xaListLen(bas) == 1) && alEq(xaAirVOpTag(alHead(bas)), alSym("var"))) { return alGet(fdef, xaAirVOpArg1(alHead(bas))) }; return nil }()
+		sas := func() any { if ((!(si == nil)) && alEqual(alStr(xaAirInstOp(si)), "l.select")) { return xaAirInstArgs(si) }; return nil }()
+		ci := func() any {
+			if ((xaListLen(sas) == 3) &&
+				alEq(xaAirVOpTag(nth(0, sas)), alSym("var")) &&
+				alTruthy(xaAirOptLAfHconstP(nth(1, sas), fdef, true)) &&
+				alTruthy(xaAirOptLAfHconstP(nth(2, sas), fdef, nil))) {
+				return alGet(fdef, xaAirVOpArg1(nth(0, sas)))
+			} else {
+				return nil
+			}
+		}()
+		if ((!(ci == nil)) &&
+			alEqual(alStr(xaAirInstOp(ci)), "l.ule") &&
+			(xaListLen(xaAirInstArgs(ci)) == 2)) {
+			return []any{
+				[]any{
+					xaAirMkInst(
+						[]any{d0},
+						func() any { if alEqual(op, "l.eq") { return "l.ugt" }; return "l.ule" }(),
+						xaAirInstArgs(ci),
+						xaAirInstFacts(ins),
+						xaAirInstSrc(ins),
+						xaAirInstAttrs(ins),
+					),
+				},
+				k,
+				used,
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fold nested signed-range select `(l.select c1 (l.select c2 t f) f)` where `c1`/`c2` bound the same `i64` var
+// to `[lo, hi]` (`0 <= hi - lo <= 2^31 - 1`) into `(l.select (l.ule (l.sub x lo) (- hi lo)) t f)`.
+// local
+func xaAirOptLAfTryRngSel(ins any, d0 any, bdef any, fdef any, valtbl any, k any, used any) any {
+	as := xaAirInstArgs(ins)
+	si := func() any {
+		if ((xaListLen(as) == 3) &&
+			alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+			alEq(xaAirVOpTag(nth(1, as)), alSym("var"))) {
+			return alGet(bdef, xaAirVOpArg1(nth(1, as)))
+		} else {
+			return nil
+		}
+	}()
+	sas := func() any { if ((!(si == nil)) && alEqual(alStr(xaAirInstOp(si)), "l.select")) { return xaAirInstArgs(si) }; return nil }()
+	if (!((xaListLen(sas) == 3) &&
+		alEq(xaAirVOpTag(nth(0, sas)), alSym("var")) &&
+		(alEqual(nth(2, sas), nth(2, as)) ||
+			(alTruthy(xaAirOptLAfHconstP(nth(2, sas), fdef, nil)) &&
+				alTruthy(xaAirOptLAfHconstP(nth(2, as), fdef, nil)))))) {
+		return nil
+	} else {
+		b1 := xaAirOptLAfSbnd(xaAirVOpArg1(nth(0, as)), fdef, valtbl)
+		b2 := xaAirOptLAfSbnd(xaAirVOpArg1(nth(0, sas)), fdef, valtbl)
+		if ((b1 == nil) ||
+			(b2 == nil) ||
+			(!(alEqual(nth(0, b1), nth(0, b2)))) ||
+			alEq(nth(1, b1), nth(1, b2))) {
+			return nil
+		} else {
+			x := nth(0, b1)
+			lo := func() any { if alEq(nth(1, b1), alSym("lo")) { return nth(2, b1) }; return nth(2, b2) }()
+			hi := func() any { if alEq(nth(1, b1), alSym("hi")) { return nth(2, b1) }; return nth(2, b2) }()
+			w := (hi - lo)
+			if ((w < 0) || (w > 2147483647)) {
+				return nil
+			} else {
+				xi := alGet(fdef, x)
+				xas := func() any { if ((!(xi == nil)) && alEqual(alStr(xaAirInstOp(xi)), "l.shl")) { return xaAirInstArgs(xi) }; return nil }()
+				unwU := func() any {
+					if ((xaListLen(xas) == 2) &&
+						alEq(xaAirVOpTag(nth(0, xas)), alSym("var")) &&
+						alEqual(nth(1, xas), []any{alSym("imm-i"), 3}) &&
+						(alMod(lo, 8) == 0) &&
+						(alMod(hi, 8) == 0)) {
+						un := xaAirVOpArg1(nth(0, xas))
+						ui := alGet(fdef, un)
+						uop := func() any { if (ui == nil) { return "" }; return alStr(xaAirInstOp(ui)) }()
+						uas := func() any { if (ui == nil) { return nil }; return xaAirInstArgs(ui) }()
+						if ((alEqual(uop, "l.zext") || alEqual(uop, "l.sext")) &&
+							(xaListLen(uas) == 2) &&
+							alEqual(alStr(xaAirVValType(un, valtbl)), "i64") &&
+							(xaAirOptKbWidth(xaAirVOpType(nth(1, uas), valtbl)) > 0)) {
+							return un
+						} else {
+							return nil
+						}
+					} else {
+						return nil
+					}
+				}()
+				ux := func() any { if (unwU == nil) { return x }; return unwU }()
+				ulo := func() any { if (unwU == nil) { return lo }; return alDiv(lo, 8) }()
+				uw := func() any { if (unwU == nil) { return w }; return alDiv(w, 8) }()
+				src := xaAirInstSrc(ins)
+				rsub := func() any {
+					if (ulo == 0) {
+						return []any{ux, k, used, nil}
+					} else {
+						f0 := xaAirOptLAfFresh("_af_", k, valtbl, used)
+						isub := xaAirMkInst(
+							[]any{[]any{nth(0, f0), "i64"}},
+							"l.sub",
+							[]any{[]any{alSym("var"), ux}, []any{alSym("imm-i"), ulo}},
+							nil,
+							src,
+							nil,
+						)
+						return []any{nth(0, f0), nth(1, f0), nth(2, f0), []any{isub}}
+					}
+				}()
+				fc := xaAirOptLAfFresh("_af_", nth(1, rsub), valtbl, nth(2, rsub))
+				ic := xaAirMkInst(
+					[]any{[]any{nth(0, fc), "b1"}},
+					"l.ule",
+					[]any{[]any{alSym("var"), nth(0, rsub)}, []any{alSym("imm-i"), uw}},
+					nil,
+					src,
+					nil,
+				)
+				isel := xaAirMkInst(
+					[]any{d0},
+					"l.select",
+					[]any{[]any{alSym("var"), nth(0, fc)}, nth(1, sas), nth(2, as)},
+					xaAirInstFacts(ins),
+					src,
+					xaAirInstAttrs(ins),
+				)
+				return []any{alCons(isel, alCons(ic, nth(3, rsub))), nth(1, fc), nth(2, fc)}
+			}
+		}
+	}
+}
+
 // Rewrite instructions `i..n-1` of one block with 4A.1 (OR-mask), 4A.2 (shifted bit cmp), 4A.4 (bool select),
-// B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
+// signed-range select fusion, B2.1 (two-const `l.add.ovf`/`l.sub.ovf`), and B2.3 (`sext i32` + `l.shl 3` cancellation).
 // local
 func xaAirOptLAfRwInsts(insts any, i any, n any, bdef any, fdef any, inner any, valtbl any, k any, used any, acc any, chg any) any {
 	if (i >= n) {
@@ -5047,14 +5290,24 @@ func xaAirOptLAfRwInsts(insts any, i any, n any, bdef any, fdef any, inner any, 
 				return alOr(
 					xaAirOptLAfTryShbit(ins, op, d0, fdef, valtbl, k, used),
 					func() any {
-						return xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+						return alOr(
+							xaAirOptLAfTryNilSel(ins, op, d0, fdef, k, used),
+							func() any {
+								return xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+							},
+						)
 					},
 				)
 			} else if alEqual(op, "l.select") {
 				return alOr(
 					xaAirOptLAfTryBoolSel(ins, d0, bdef, fdef, inner, valtbl, k, used),
 					func() any {
-						return xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+						return alOr(
+							xaAirOptLAfTryRngSel(ins, d0, bdef, fdef, valtbl, k, used),
+							func() any {
+								return xaAirOptLAfTryShl3(ins, op, d0, fdef, valtbl, k, used)
+							},
+						)
 					},
 				)
 			} else if (alEqual(op, "l.add") ||

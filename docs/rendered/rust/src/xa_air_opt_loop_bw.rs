@@ -4397,7 +4397,7 @@ pub fn xa_air_opt_l_sr_mul_k(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
 }
 
 /// Call-free natural-loop non-imm32 constant hoisting (`xa-air-opt-l-hoist-imm64-fn`):
-/// Hoists up to 2 repeated or multi-insn non-imm32 `imm-i` constants (`> 32-bit`) out of call-free loops into the
+/// Hoists up to 4 repeated or multi-insn non-imm32 `imm-i` constants (`> 32-bit`) out of call-free loops into the
 /// loop preheader (never crossing a GC safepoint).
 // local
 fn xa_air_opt_lh_blk_safe_p(insts: Vec<Val>, i: i64, n: i64) -> Val {
@@ -4423,21 +4423,40 @@ pub fn xa_air_opt_lh_loop_safe_p(bids: Val, bm: Val) -> Val {
     }
 }
 
-/// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
-/// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
+/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
+/// (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
 // local
-fn xa_air_opt_lh_op_ok_p(op: Val) -> Val {
-    (
-        (op == "l.umulh") ||
-        (
-            (op == "l.mulh") ||
-            ((op == "l.mul") || ((op == "l.add") || ((op == "l.sub") || (op == "l.xor"))))
-        )
-    )
+fn xa_air_opt_lh_op_ok_p(op: Val, allow_and: Val) -> Val {
+    if (op == "l.umulh") {
+        true
+    } else {
+        if (op == "l.mulh") {
+            true
+        } else {
+            if (op == "l.mul") {
+                true
+            } else {
+                if (op == "l.add") {
+                    true
+                } else {
+                    if (op == "l.sub") {
+                        true
+                    } else {
+                        if (op == "l.xor") {
+                            true
+                        } else {
+                            (if al_truthy(&(allow_and)) { (op == "l.and") } else { None })
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
+/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > ALU > `l.and`).
 // local
-fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, cnt_m: Val, ks: Val) -> Val {
+fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, allow_and: Val, cnt_m: Val, ks: Val) -> Val {
     if (i >= n) {
         cons(cnt_m, ks)
     } else {
@@ -4445,7 +4464,7 @@ fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, cnt_m: Val, ks: Va
         let op = xa_air_inst_op(ins).to_string();
         let dsts = xa_air_inst_dsts(ins);
         let args = xa_air_inst_args(ins);
-        if (al_truthy(&(xa_air_opt_lh_op_ok_p(op))) &&
+        if (al_truthy(&(xa_air_opt_lh_op_ok_p(op, allow_and))) &&
             pairp(dsts) &&
             (xa_air_v_param_type(head(dsts)).to_string() == "i64") &&
             pairp(args) &&
@@ -4454,27 +4473,28 @@ fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, cnt_m: Val, ks: Va
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) {
             let c = xa_air_v_op_arg1(nth(1, args));
             if (numberp(c) && (!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))) {
-                let w = (if ((op == "l.umulh") || (op == "l.mulh") || (op == "l.mul")) { 6 } else { 2 });
+                let w = (if ((op == "l.umulh") || (op == "l.mulh") || (op == "l.mul")) { 12 } else { (if (op == "l.and") { 1 } else { 4 }) });
                 let prev = (if cnt_m.contains_key(c) { cnt_m.get(c) } else { 0 });
                 let nks = (if (prev == 0) { cons(c, ks) } else { ks });
-                xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, map_put(cnt_m, c, al_wrap((prev + w))), nks)
+                xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, allow_and, map_put(cnt_m, c, al_wrap((prev + w))), nks)
             } else {
-                xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, cnt_m, ks)
+                xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, allow_and, cnt_m, ks)
             }
         } else {
-            xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, cnt_m, ks)
+            xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, allow_and, cnt_m, ks)
         }
     }
 }
 
+/// Accumulate non-imm32 hoist weights across all blocks `bids` of a call-free natural loop.
 // local
-fn xa_air_opt_lh_count_blks(bids: Val, bm: Val, cnt_m: Val, ks: Val) -> Val {
+fn xa_air_opt_lh_count_blks(bids: Val, bm: Val, allow_and: Val, cnt_m: Val, ks: Val) -> Val {
     if bids.is_none() {
         cons(cnt_m, ks)
     } else {
         let iv = bm.get(head(bids));
-        let r = xa_air_opt_lh_count_insts(iv, 0, iv.len(), cnt_m, ks);
-        xa_air_opt_lh_count_blks(tail(bids), bm, head(r), tail(r))
+        let r = xa_air_opt_lh_count_insts(iv, 0, iv.len(), allow_and, cnt_m, ks);
+        xa_air_opt_lh_count_blks(tail(bids), bm, allow_and, head(r), tail(r))
     }
 }
 
@@ -4497,7 +4517,7 @@ fn xa_air_opt_lh_pick_n(ks: Val, cnt_m: Val, valtbl: Val, rem: i64, id: i64, km:
     if (rem <= 0) {
         vec![km, reverse(ins_acc), id]
     } else {
-        let bk = xa_air_opt_lh_pick_best(ks, cnt_m, km, None, 1);
+        let bk = xa_air_opt_lh_pick_best(ks, cnt_m, km, None, 2);
         if bk.is_none() {
             vec![km, reverse(ins_acc), id]
         } else {
@@ -4516,8 +4536,9 @@ fn xa_air_opt_lh_pick_n(ks: Val, cnt_m: Val, valtbl: Val, rem: i64, id: i64, km:
     }
 }
 
+/// Replace hoisted non-imm32 immediates in `insts[i..n)` with their preheader `i64` variables from `km`.
 // local
-fn xa_air_opt_lh_rw_insts(insts: Vec<Val>, i: i64, n: i64, km: Val, acc: Val, chg: Val) -> Val {
+fn xa_air_opt_lh_rw_insts(insts: Vec<Val>, i: i64, n: i64, allow_and: Val, km: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         if al_truthy(&(chg)) {
             xa_air_list_to_vec(reverse(acc))
@@ -4529,7 +4550,7 @@ fn xa_air_opt_lh_rw_insts(insts: Vec<Val>, i: i64, n: i64, km: Val, acc: Val, ch
         let op = xa_air_inst_op(ins).to_string();
         let dsts = xa_air_inst_dsts(ins);
         let args = xa_air_inst_args(ins);
-        let hit = if al_truthy(&(xa_air_opt_lh_op_ok_p(op))) {
+        let hit = if al_truthy(&(xa_air_opt_lh_op_ok_p(op, allow_and))) {
             (
                 pairp(dsts) &&
                 (
@@ -4563,35 +4584,36 @@ fn xa_air_opt_lh_rw_insts(insts: Vec<Val>, i: i64, n: i64, km: Val, acc: Val, ch
                 xa_air_inst_src(ins),
                 xa_air_inst_attrs(ins)
             );
-            xa_air_opt_lh_rw_insts(insts, al_wrap((i + 1)), n, km, cons(nins, acc), true)
+            xa_air_opt_lh_rw_insts(insts, al_wrap((i + 1)), n, allow_and, km, cons(nins, acc), true)
         } else {
-            xa_air_opt_lh_rw_insts(insts, al_wrap((i + 1)), n, km, cons(ins, acc), chg)
+            xa_air_opt_lh_rw_insts(insts, al_wrap((i + 1)), n, allow_and, km, cons(ins, acc), chg)
         }
     }
 }
 
+/// Apply preheader-hoisted constant substitutions from `km` across all blocks `bids` of a loop.
 // local
-fn xa_air_opt_lh_rw_blks(bids: Val, bm: Val, km: Val) -> Val {
+fn xa_air_opt_lh_rw_blks(bids: Val, bm: Val, allow_and: Val, km: Val) -> Val {
     if bids.is_none() {
         bm
     } else {
         let b = head(bids);
         let iv = bm.get(b);
-        let nv = xa_air_opt_lh_rw_insts(iv, 0, iv.len(), km, None, None);
-        xa_air_opt_lh_rw_blks(tail(bids), (if nv.is_none() { bm } else { map_put(bm, b, nv) }), km)
+        let nv = xa_air_opt_lh_rw_insts(iv, 0, iv.len(), allow_and, km, None, None);
+        xa_air_opt_lh_rw_blks(tail(bids), (if nv.is_none() { bm } else { map_put(bm, b, nv) }), allow_and, km)
     }
 }
 
-/// Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+/// Zero-alloc pre-check: true when `insts` contains an eligible op with a non-imm32 `imm-i` operand.
 // local
-fn xa_air_opt_lh_insts_cand_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
+fn xa_air_opt_lh_insts_cand_p(insts: Vec<Val>, i: i64, n: i64, allow_and: Val) -> bool {
     if (i >= n) {
         None
     } else {
         let ins = al_vec_ref(insts, i);
         let op0 = xa_air_inst_op(ins);
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
-        if (al_truthy(&(xa_air_opt_lh_op_ok_p(op))) &&
+        if (al_truthy(&(xa_air_opt_lh_op_ok_p(op, allow_and))) &&
             al_truthy(&({
                 let args = xa_air_inst_args(ins);
                 if pairp(args) {
@@ -4613,34 +4635,39 @@ fn xa_air_opt_lh_insts_cand_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
             }))) {
             true
         } else {
-            xa_air_opt_lh_insts_cand_p(insts, al_wrap((i + 1)), n)
+            xa_air_opt_lh_insts_cand_p(insts, al_wrap((i + 1)), n, allow_and)
         }
     }
 }
 
 /// Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
 // local
-fn xa_air_opt_lh_has_cand_p(blocks: Vec<Val>, b: i64, nb: i64) -> bool {
+fn xa_air_opt_lh_has_cand_p(blocks: Vec<Val>, b: i64, nb: i64, allow_and: Val) -> bool {
     if (b >= nb) {
         None
     } else if al_truthy(&({
         let is = xa_air_blk_insts(al_vec_ref(blocks, b));
-        xa_air_opt_lh_insts_cand_p(is, 0, is.len())
+        xa_air_opt_lh_insts_cand_p(is, 0, is.len(), allow_and)
     })) {
         true
     } else {
-        xa_air_opt_lh_has_cand_p(blocks, al_wrap((b + 1)), nb)
+        xa_air_opt_lh_has_cand_p(blocks, al_wrap((b + 1)), nb, allow_and)
     }
 }
 
-/// Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
+/// Hoist up to 4 non-imm32 constants from call-free natural loops into loop preheaders.
 pub fn xa_air_opt_l_hoist_imm64_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = (if vecp(blocks) { blocks.len() } else { 0 });
     let blkidx = xa_air_fn_blkidx(fn_);
+    let attrs = xa_air_fn_attrs(fn_);
+    let allow_and = (
+        (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "tgt-a64"))))) &&
+        (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "tgt-wasm")))))
+    );
     if ((nb <= 1) ||
         blkidx.is_none() ||
-        (!(al_truthy(&(xa_air_opt_lh_has_cand_p(blocks, 0, nb))))) ||
+        (!(al_truthy(&(xa_air_opt_lh_has_cand_p(blocks, 0, nb, allow_and))))) ||
         (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) ||
         al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
         al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
@@ -4658,7 +4685,7 @@ pub fn xa_air_opt_l_hoist_imm64_fn(fn_: Val) -> Val {
             let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
             let bm0 = xa_air_opt_licm_bm_init(blocks, 0, nb, HashMap::new());
             let hdrs = xa_air_opt_licm_headers(rpo, hm, None);
-            let res = xa_air_opt_lh_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm0, None, 0, None);
+            let res = xa_air_opt_lh_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, bm0, None, 0, None);
             if (!(al_truthy(&(nth(3, res))))) {
                 fn_
             } else {
@@ -4674,8 +4701,9 @@ pub fn xa_air_opt_l_hoist_imm64_fn(fn_: Val) -> Val {
     }
 }
 
+/// Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader.
 // local
-fn xa_air_opt_lh_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, bm: Val, entry_ins: Val, id: i64, chg: Val) -> Val {
+fn xa_air_opt_lh_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, allow_and: Val, bm: Val, entry_ins: Val, id: i64, chg: Val) -> Val {
     if hdrs.is_none() {
         vec![bm, entry_ins, id, chg]
     } else {
@@ -4686,22 +4714,22 @@ fn xa_air_opt_lh_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, bloc
         if (pre.is_none() ||
             (numberp(pre) && hm.contains_key(pre)) ||
             (!(al_truthy(&(xa_air_opt_lh_loop_safe_p(bids, bm)))))) {
-            xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, chg)
+            xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, bm, entry_ins, id, chg)
         } else {
-            let cr = xa_air_opt_lh_count_blks(bids, bm, HashMap::new(), None);
+            let cr = xa_air_opt_lh_count_blks(bids, bm, allow_and, HashMap::new(), None);
             let pr = xa_air_opt_lh_pick_n(tail(cr), head(cr), valtbl, 4, id, HashMap::new(), None);
             let km = nth(0, pr);
             let pins = nth(1, pr);
             if pins.is_none() {
-                xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nth(2, pr), chg)
+                xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, bm, entry_ins, nth(2, pr), chg)
             } else {
-                let bm1 = xa_air_opt_lh_rw_blks(bids, bm, km);
+                let bm1 = xa_air_opt_lh_rw_blks(bids, bm, allow_and, km);
                 if al_eq(pre, sym("entry")) {
-                    xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nth(2, pr), true)
+                    xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, bm1, xa_append_fast(entry_ins, pins), nth(2, pr), true)
                 } else {
                     let pv = bm1.get(pre);
                     let npv = xa_air_opt_licm_vec_append(pv, 0, pv.len(), pins, None);
-                    xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nth(2, pr), true)
+                    xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, map_put(bm1, pre, npv), entry_ins, nth(2, pr), true)
                 }
             }
         }

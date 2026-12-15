@@ -1818,7 +1818,7 @@ func xaBeX64DupBackEdges(_ xs: Any?, _ hdrs: Any?, _ seen: Any?, _ coldFirst: An
                 return (k == "b1" || k == "b1-32" || k == "b1-64")
             }()) &&
             !(pairp(acc) && (acc.0.0 == 51 || acc.0.0 == 191 || acc.0.0 == 267)) &&
-            (xaBeX64TightB1P(xs.1, (seen[nth(1, ins)]).1, 64)) != nil) {
+            (xaBeX64TightB1P(xs.1, (seen[nth(1, ins)]).1, 128)) != nil) {
             let k = (seen[nth(1, ins)]).0
             return xaBeX64DupBackEdges(
                 xs.1,

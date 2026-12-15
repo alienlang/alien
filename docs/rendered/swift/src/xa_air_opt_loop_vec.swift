@@ -1654,7 +1654,17 @@ func xaAirOptLvMatchMap(_ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
                 didx >= 0 &&
                 (xaAirOptLvPwfStoreOkP(st.0, nth(1, dstop), didx, dead, lp, fx)) != nil)
             let oinv = (each != nil && (xaAirOptLvOtherInvP(hps, 0, iv[0], okIdxs, lp, fx)) != nil)
-            let e3 = ((oinv != nil && (pwfOk != nil || (invOk != nil && xaListLen(bids) == 2))) ? xaAirOptLvMapExpr(nth(5, sargs), ety, kind, sc, lp, iv, fx) : nil)
+            let e3a = ((oinv != nil && (pwfOk != nil || (invOk != nil && xaListLen(bids) == 2))) ? xaAirOptLvMapExpr(nth(5, sargs), ety, kind, sc, lp, iv, fx) : nil)
+            let e3 = ({
+                if (e3a == nil &&
+                    ety == "i8" &&
+                    oinv != nil &&
+                    (pwfOk != nil || (invOk != nil && xaListLen(bids) == 2))) {
+                    return xaAirOptLvMatchU8Sel(nth(5, sargs), dstop, lp, iv, fx)
+                } else {
+                    return e3a
+                }
+            }())
             let expr = ((e3 == nil && oinv != nil && (pwfOk != nil || (invOk != nil && st.0 == lp[3]))) ? xaAirOptLvMmtExpr(nth(5, sargs), ety, kind, sc, lp, iv, fx) : e3)
             if (expr == nil || (xaAirOptListHasEqP(xaAirOptLvExprVecs(expr), dstop)) != nil) {
                 return nil
@@ -1945,6 +1955,12 @@ func xaAirOptLvExprVecs(_ expr: Any?) -> Any? {
         return xaAirOptLvFusedBases(nth(2, expr), nil)
     } else if expr.0 == "mmt" {
         return xaAirIpaFwdNames(xaAirOptLvMmtLeaves(nth(1, expr), "vec", nil), nil)
+    } else if (expr.0 == "u8-sat" || expr.0 == "u8-rng") {
+        if nth(1, expr) == "self" {
+            return nil
+        } else {
+            return [nth(1, expr)]
+        }
     } else {
         let l0 = nth(2, expr)
         let l1 = nth(3, expr)
@@ -2399,7 +2415,15 @@ func xaAirOptLvEmitMapW2(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ spec:
     let vty = ["vec", ety, lanes]
     let expr = spec[7]
     let ovfK = xaAirOptLvMapOvfKind(ety, expr)
-    let scp = (expr.0 == "fused" ? xaAirOptLvFusedBroadcasts(nth(2, expr), vty, lp, fx, dk[2], conds, ms, nil) : xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, dk[2], conds, ms))
+    let scp = ({
+        if expr.0 == "fused" {
+            return xaAirOptLvFusedBroadcasts(nth(2, expr), vty, lp, fx, dk[2], conds, ms, nil)
+        } else if (expr.0 == "u8-sat" || expr.0 == "u8-rng") {
+            return xaAirOptLvU8SelPrep(expr, vty, conds, ms, fx)
+        } else {
+            return xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, dk[2], conds, ms)
+        }
+    }())
     if scp == nil {
         return nil
     } else {
@@ -2554,6 +2578,8 @@ func xaAirOptLvMapBody(_ vbNm: Any?, _ vhNm: Any?, _ hvars: Any?, _ evars: Any?,
     let comp = ({
         if expr.0 == "fused" {
             return nil
+        } else if (expr.0 == "u8-sat" || expr.0 == "u8-rng") {
+            return xaAirOptLvU8SelBody(expr, mdst, msrcs, vsc, off.0, vty, off.1, fx)
         } else if expr.0 == "axpy" {
             let la = xaAirOptLoopEmit(off.1, "lv_la", vty, "v.load", [["imm-type", vty], nth(0, msrcs), off.0], fx)
             let lb = xaAirOptLoopEmit(la.1, "lv_lb", vty, "v.load", [["imm-type", vty], nth(1, msrcs), off.0], fx)

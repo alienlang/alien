@@ -3955,8 +3955,8 @@ private fun xaAirR1LhEdgesScore(edges: Any?, pi: Long, pnm: Any?, defM: Any?, ca
     }
 }
 
-// Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
-private fun xaAirR1LhBuseInsts(insts: List<Any?>, i: Long, n: Long, bmap: Any?, isCold: Any?, sc: Long, bc: Long): Any? {
+// Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
+private fun xaAirR1LhBuseInsts(insts: List<Any?>, i: Long, n: Long, bmap: Any?, isCold: Any?, isLv: Any?, sc: Long, bc: Long): Any? {
     if (i >= n) {
         return Pair(sc, bc)
     } else {
@@ -3966,35 +3966,48 @@ private fun xaAirR1LhBuseInsts(insts: List<Any?>, i: Long, n: Long, bmap: Any?, 
         val hit = xaAirSbbOpsUsesAnyP(`as`, bmap)
         when {
             !(hit != null) -> {
-                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, sc, bc)
+                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, isLv, sc, bc)
             }
             (op == "l.sar" &&
                 xaListLen(`as`) == 2L &&
                 xaAirVOpTag(nth(1L, `as`)) == "imm-i" &&
                 xaAirVOpArg1(nth(1L, `as`)) == 3L) -> {
-                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, sc + 1L, bc)
+                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, isLv, sc + 1L, bc)
             }
             (xaAirS3CmpOpP(op) != null || op == "l.and" || isCold != null) -> {
-                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, sc, bc)
+                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, isLv, sc, bc)
+            }
+            (isLv != null &&
+                (op == "l.add" || op == "l.sub") &&
+                xaListLen(`as`) == 2L &&
+                ((xaAirVOpTag(nth(1L, `as`)) == "imm-i" &&
+                        (xaAirS3FixnumP(xaAirVOpArg1(nth(1L, `as`)))) != null &&
+                        (xaAirVOpArg1(nth(1L, `as`)) and 7L) == 0L) ||
+                    (op == "l.add" &&
+                        xaAirVOpTag(nth(0L, `as`)) == "imm-i" &&
+                        (xaAirS3FixnumP(xaAirVOpArg1(nth(0L, `as`)))) != null &&
+                        (xaAirVOpArg1(nth(0L, `as`)) and 7L) == 0L))) -> {
+                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, isLv, sc, bc)
             }
             else -> {
-                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, sc, bc + 1L)
+                return xaAirR1LhBuseInsts(insts, i + 1L, n, bmap, isCold, isLv, sc, bc + 1L)
             }
         }
     }
 }
 
-private fun xaAirR1LhBuseBlks(blocks: List<Any?>, b: Long, nb: Long, bmap: Any?, sc: Long, bc: Long): Any? {
+// Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
+private fun xaAirR1LhBuseBlks(blocks: List<Any?>, b: Long, nb: Long, bmap: Any?, isLv: Any?, sc: Long, bc: Long): Any? {
     if (b >= nb) {
         return Pair(sc, bc)
     } else {
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
         val isC = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")
-        val r = xaAirR1LhBuseInsts(insts, 0L, insts.size, bmap, isC, sc, bc)
+        val r = xaAirR1LhBuseInsts(insts, 0L, insts.size, bmap, isC, isLv, sc, bc)
         val tm = xaAirBlkTerm(blk)
         val bc1 = if (tm != null && (xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), bmap)) != null) r.second + 2L else r.second
-        return xaAirR1LhBuseBlks(blocks, b + 1L, nb, bmap, r.first, bc1)
+        return xaAirR1LhBuseBlks(blocks, b + 1L, nb, bmap, isLv, r.first, bc1)
     }
 }
 
@@ -4345,14 +4358,14 @@ private fun xaAirR1LhClose(blocks: List<Any?>, nb: Long, hnm: Any?, candM: Any?,
 }
 
 // Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
-private fun xaAirR1LhGroupProf(blocks: List<Any?>, nb: Long, hnm: Any?, ks: Any?, candM: Any?, edges: Any?, defM: Any?, totGain: Long, okAll: Boolean): Any? {
+private fun xaAirR1LhGroupProf(blocks: List<Any?>, nb: Long, hnm: Any?, ks: Any?, candM: Any?, edges: Any?, defM: Any?, isLv: Any?, totGain: Long, okAll: Boolean): Any? {
     if (ks == null || !okAll) {
         return (okAll && totGain >= 1L)
     } else {
         val pi = ks.first
         val pnm = candM[pi]
         val chk = xaAirR1LhCheckP(blocks, 0L, nb, pnm, hnm, candM, emptyMap())
-        val bu = xaAirR1LhBuseBlks(blocks, 0L, nb, chk.second, 0L, 0L)
+        val bu = xaAirR1LhBuseBlks(blocks, 0L, nb, chk.second, isLv, 0L, 0L)
         val sc = bu.first
         val bc = bu.second
         val es = xaAirR1LhEdgesScore(edges, pi, pnm, defM, 0L, 0L)
@@ -4366,12 +4379,14 @@ private fun xaAirR1LhGroupProf(blocks: List<Any?>, nb: Long, hnm: Any?, ks: Any?
             candM,
             edges,
             defM,
+            isLv,
             totGain + gain,
             (okAll && pOk != null)
         )
     }
 }
 
+// Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 private fun xaAirR1LhBuildRmaps(ks: Any?, candM: Any?, vt: Any?, taken: Any?, rmap: Any?, pmap: Any?): Any? {
     if (ks == null) {
         return Pair(rmap, pmap)
@@ -4390,6 +4405,7 @@ private fun xaAirR1LhBuildRmaps(ks: Any?, candM: Any?, vt: Any?, taken: Any?, rm
     }
 }
 
+// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 private fun xaAirR1LhScan(blocks: List<Any?>, b: Long, nb: Long, inM: Any?, defM: Any?, vt: Any?): Any? {
     if (b >= nb) {
         return null
@@ -4397,18 +4413,19 @@ private fun xaAirR1LhScan(blocks: List<Any?>, b: Long, nb: Long, inM: Any?, defM
         val blk = blocks[b.toInt()]
         val ps = xaAirBlkParams(blk)
         val es = inM[b]
+        val isLv = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")
         if (b == 0L ||
             ps == null ||
             es == null ||
             es == "sw" ||
-            !((xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")) != null)) {
+            !(isLv != null || (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")) != null)) {
             return xaAirR1LhScan(blocks, b + 1L, nb, inM, defM, vt)
         } else {
             val hnm = xaAirBlkName(blk)
             val c0 = xaAirR1LhFixSlots(ps, 0L, vt, emptyMap())
             val cm = xaAirR1LhClose(blocks, nb, hnm, c0, c0.size + 1L)
             if (cm.size > 0L &&
-                (xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, 0L, true)) != null) {
+                (xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, isLv, 0L, true)) != null) {
                 val rm = xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, emptyMap(), emptyMap(), emptyMap())
                 return listOf(b, hnm, rm.first, rm.second)
             } else {
@@ -4591,11 +4608,13 @@ private fun xaAirR1LcaBlks(blocks: List<Any?>, b: Long, nb: Long, lm: Any?, idom
     }
 }
 
+// Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 private fun xaAirR1LhSet(blocks: List<Any?>, b: Long, nb: Long, m: Any?): Any? {
     if (b >= nb) {
         return m
     } else {
-        val isLh = xaAirOptLicmTagP(xaAirBlkAttrs(blocks[b.toInt()]), "loop-header")
+        val at = xaAirBlkAttrs(blocks[b.toInt()])
+        val isLh = ((xaAirOptLicmTagP(at, "loop-header")) != null || (xaAirOptLicmTagP(at, "lv-bce-fh")) != null)
         return xaAirR1LhSet(blocks, b + 1L, nb, if (isLh != null) (m + (b to true)) else m)
     }
 }

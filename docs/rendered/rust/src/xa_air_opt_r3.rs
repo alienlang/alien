@@ -870,6 +870,7 @@ fn xa_air_r3sd_path_ok(cur: i64, src: i64, blocks: Val, idom: Val, inst_tgts: Va
         let blk = al_vec_ref(blocks, cur);
         let at = xa_air_blk_attrs(blk);
         if (al_truthy(&(xa_air_v_has_attr_p(at, "loop-header"))) ||
+            al_truthy(&(xa_air_v_has_attr_p(at, "lv-bce-fh"))) ||
             al_truthy(&(xa_air_v_has_attr_p(at, "handler"))) ||
             inst_tgts.contains_key(xa_air_blk_name(blk).to_string())) {
             None

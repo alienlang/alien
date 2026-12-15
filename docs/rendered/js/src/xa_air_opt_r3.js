@@ -911,6 +911,7 @@ function xaAirR3sdPathOk(cur, src, blocks, idom, instTgts, fuel) {
     const blk = al_vec_ref(blocks, cur);
     const at = xaAirBlkAttrs(blk);
     if ((al_truthy(xaAirVHasAttrP(at, "loop-header")) ||
+      al_truthy(xaAirVHasAttrP(at, "lv-bce-fh")) ||
       al_truthy(xaAirVHasAttrP(at, "handler")) ||
       instTgts.has(al_str(xaAirBlkName(blk))))) {
       return null;

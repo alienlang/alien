@@ -786,6 +786,7 @@ def xa_air_r3sd_path_ok(cur: int, src: int, blocks, idom, inst_tgts, fuel: int):
         blk = al_vec_ref(blocks, cur)
         at = xa_air_blk_attrs(blk)
         if (al_truthy(xa_air_v_has_attr_p(at, "loop-header")) or
+            al_truthy(xa_air_v_has_attr_p(at, "lv-bce-fh")) or
             al_truthy(xa_air_v_has_attr_p(at, "handler")) or
             (str(xa_air_blk_name(blk)) in inst_tgts)):
             return None

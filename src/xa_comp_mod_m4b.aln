@@ -2861,7 +2861,10 @@
                  (q15 (xa-air-opt-r1-sink-br-fn q14))
                  (q16 (if (and (eq q15 q6) (fx= (fxand qm 16) 0)) q15 (xa-air-opt-r1-load2-win-fn q15)))
                  (q17 (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16)))
-                 (q18 (xa-air-opt-r1-sink-cold-fn q17)))
+                 (q17b (let ((fa (xa-air-fn-attrs q17)))
+                         (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))
+                           q17 (xa-air-opt-l-hoist-imm64-fn q17))))
+                 (q18 (xa-air-opt-r1-sink-cold-fn q17b)))
             (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18))))))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.

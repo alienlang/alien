@@ -2090,7 +2090,7 @@ xa_be_x64_dup_back_edges(Xs, Hdrs, Seen, ColdFirst, InCold, Acc, Ref) ->
                             ((al_car(al_car(Acc)) =:= 51) orelse
                                 (al_car(al_car(Acc)) =:= 191) orelse
                                 (al_car(al_car(Acc)) =:= 267)))) andalso
-                        al_truthy(xa_be_x64_tight_b1_p(al_cdr(Xs), al_cdr(maps:get(al_nth(1, Ins), Seen, nil)), 64))) of
+                        al_truthy(xa_be_x64_tight_b1_p(al_cdr(Xs), al_cdr(maps:get(al_nth(1, Ins), Seen, nil)), 128))) of
                         true -> K_1 = al_car(maps:get(al_nth(1, Ins), Seen, nil)),
                         xa_be_x64_dup_back_edges(
                             al_cdr(Xs),

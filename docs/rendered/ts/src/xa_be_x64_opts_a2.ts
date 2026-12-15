@@ -2492,7 +2492,7 @@ export function xaBeX64DupBackEdges(xs: unknown, hdrs: unknown, seen: unknown, c
       })()) &&
       (!(pairp(acc) &&
         ((head(head(acc)) === 51n) || (head(head(acc)) === 191n) || (head(head(acc)) === 267n)))) &&
-      al_truthy(xaBeX64TightB1P(tail(xs), tail((seen.get(nth(1n, ins)) ?? null)), 64n)))) {
+      al_truthy(xaBeX64TightB1P(tail(xs), tail((seen.get(nth(1n, ins)) ?? null)), 128n)))) {
       const k = head((seen.get(nth(1n, ins)) ?? null));
       return xaBeX64DupBackEdges(tail(xs), hdrs, seen, coldFirst, cold1, cons(ins, cons((al_eq(k, sym("b1-64")) ? [267n] : (al_eq(k, sym("b1-32")) ? [191n] : [51n])), acc)), ref);
     } else if (((op === 7n) && (!al_truthy(cold1)) && al_eq((seen.get(nth(1n, ins)) ?? null), true))) {
