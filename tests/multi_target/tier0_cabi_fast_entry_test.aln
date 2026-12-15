@@ -1,0 +1,338 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/tier0_cabi_fast_entry_test.aln -- Regression & 8-thread concurrent stress suite for
+;;; Tier-0 C-ABI `%gs` & `--lib-tc=r15` fast-entry diet:
+;;;   1. Slimmed general Tier-0 SysV entry/exit diet (zero 4-slot TC save/restore, zero catch-return barrier
+;;;      on outermost host entry, inline trim guard, register-direct 0..6 scalar fast-marshal, shared epilogue)
+;;;   2. Shallow non-allocating Tier-0 fast entry (borrowed `ffi-find-byte`, `ffi-memcpy`, `ffi-memset`,
+;;;      `ffi-memeq`, `ffi-crc32c`, multi-fn tail-rec `ffi-read-u8` ASCII validation, scalar static-string
+;;;      indexing, zero-copy `c-bytes` with interior NULs, and zero-copy `c-str` on both `%gs` and `--lib-tc=r15`)
+;;;   3. 8-thread concurrent C-ABI stress with detach/re-attach cycles, re-entrant callbacks, non-zero `%gs`
+;;;      preservation, stack-limit overflow guards, BigInt boundaries, and cross-target `--verify-ir` builds
+;;;      (x86-64 ELF, x86-64 Android, AArch64 ELF, Apple Mach-O, Win64 COFF).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one [PASS]/[FAIL] check and update failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
+
+;; Return the synthetic Tier-0 C-ABI library source covering all fast-entry and general Tier-0 paths.
+(def- lib-src () -> str
+  (cat
+    "(extern-c host-cb \"host_cb\" ((mode i64) (p c-ptr) (n i64)) -> i64)\n"
+    "(def t0-byte-scan ((p int) (n i64) (ch i64)) -> i64 !ffi (ffi-find-byte p 0 n ch))\n"
+    "(def t0-ascii-loop ((p int) (i i64) (n i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t (if (fx> (ffi-read-u8 p i) 127) nil (t0-ascii-loop p (fx+ i 1) n))))\n"
+    "(def t0-ascii-valid ((p int) (n i64)) -> bool !ffi (t0-ascii-loop p 0 n))\n"
+    "(def t0-small-copy ((dst int) (src int) (n i64)) -> i64 !ffi (progn (ffi-memcpy dst src n) n))\n"
+    "(def t0-memset ((dst int) (b i64) (n i64)) -> i64 !ffi (ffi-memset dst b n))\n"
+    "(def t0-memeq ((p1 int) (p2 int) (n i64)) -> bool !ffi (ffi-memeq p1 0 p2 0 n))\n"
+    "(def t0-crc32 ((p int) (n i64)) -> i64 !ffi (ffi-crc32c p n))\n"
+    "(def t0-cbytes-len ((b str)) -> i64\n"
+    "  (let ((n (len b))) (if (fx> n 0) (fx+ (fx+ n (at b 0)) (at b (fx- n 1))) 0)))\n"
+    "(def t0-cstr-len ((s str)) -> i64 (len s))\n"
+    "(def t0-lit-byte ((i i64)) -> i64 (at \"0123456789ABCDEF\" i))\n"
+    "(def- rec-add ((a int) (b int) (d i64)) -> int\n"
+    "  (if (fx> d 0) (+ 1 (rec-add a b (fx- d 1))) (+ a b)))\n"
+    "(def t0-rec-add ((a int) (b int)) -> int (rec-add a b 0))\n"
+    "(def t0-rec-depth ((d i64)) -> int (rec-add 0 0 d))\n"
+    "(def t0-boom ((x i64)) -> i64 (if (fx= x 0) (error \"t0_fast_boom\") (fx+ x 1)))\n"
+    "(def t0-reent ((mode i64) (p int) (n i64)) -> i64 !ffi (host-cb mode p n))\n"
+    "(export-c \"t0_byte_scan\" t0-byte-scan ((p c-ptr) (n i64) (ch i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_ascii_valid\" t0-ascii-valid ((p c-ptr) (n i64)) -> bool)\n"
+    "(export-c \"t0_small_copy\" t0-small-copy ((dst c-ptr) (src c-ptr) (n i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_memset\" t0-memset ((dst c-ptr) (b i64) (n i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_memeq\" t0-memeq ((p1 c-ptr) (p2 c-ptr) (n i64)) -> bool)\n"
+    "(export-c \"t0_crc32\" t0-crc32 ((p c-ptr) (n i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_cbytes_len\" t0-cbytes-len ((b c-bytes)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_cstr_len\" t0-cstr-len ((s c-str)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_lit_byte\" t0-lit-byte ((i i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_rec_add\" t0-rec-add ((a i64) (b i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_rec_depth\" t0-rec-depth ((d i64)) -> i64 :on-error -888)\n"
+    "(export-c \"t0_boom\" t0-boom ((x i64)) -> i64 :on-error -777)\n"
+    "(export-c \"t0_reent\" t0-reent ((mode i64) (p c-ptr) (n i64)) -> i64 :on-error -777)\n"))
+
+;; Return part 1 of the C host harness (headers, `%gs` helpers, and re-entrant callback).
+(def- host-c-part1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <asm/prctl.h>\n#include <pthread.h>\n#include <stdbool.h>\n#include <stdint.h>\n"
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/syscall.h>\n"
+    "#include <unistd.h>\n"
+    "extern int32_t alien_lib_init(void);\nextern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\nextern const char *alien_last_error(void);\n"
+    "extern int64_t t0_byte_scan(const void *p, int64_t n, int64_t ch);\n"
+    "extern bool t0_ascii_valid(const void *p, int64_t n);\n"
+    "extern int64_t t0_small_copy(void *dst, const void *src, int64_t n);\n"
+    "extern int64_t t0_memset(void *dst, int64_t b, int64_t n);\n"
+    "extern bool t0_memeq(const void *p1, const void *p2, int64_t n);\n"
+    "extern int64_t t0_crc32(const void *p, int64_t n);\n"
+    "extern int64_t t0_cbytes_len(const void *p, int64_t n);\n"
+    "extern int64_t t0_cstr_len(const char *s);\n"
+    "extern int64_t t0_lit_byte(int64_t i);\n"
+    "extern int64_t t0_rec_add(int64_t a, int64_t b);\n"
+    "extern int64_t t0_rec_depth(int64_t d);\n"
+    "extern int64_t t0_boom(int64_t x);\n"
+    "extern int64_t t0_reent(int64_t mode, const void *p, int64_t n);\n"
+    "static uint64_t get_gs_base(void) {\n"
+    "  unsigned long v = 0;\n"
+    "  if (syscall(SYS_arch_prctl, ARCH_GET_GS, &v) != 0) abort();\n"
+    "  return (uint64_t)v;\n"
+    "}\n"
+    "static void set_gs_base(uint64_t v) {\n"
+    "  if (syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)v) != 0) abort();\n"
+    "}\n"
+    "static uint64_t read_gs0(void) { uint64_t v; __asm__ volatile(\"movq %%gs:0, %0\" : \"=r\"(v)); return v; }\n"
+    "static int check_gs(uint64_t b, uint64_t tag) {\n"
+    "  if (get_gs_base() != b) return 0;\n"
+    "  if (b != 0 && read_gs0() != tag) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static __thread uint64_t g_gs = 0, g_tag = 0;\n"
+    "int64_t host_cb(int64_t mode, void *p, int64_t n) {\n"
+    "  if (!check_gs(g_gs, g_tag)) return -9001;\n"
+    "  if (mode == 1) {\n"
+    "    uint8_t tmp[64];\n"
+    "    if (t0_byte_scan(p, n, 'Z') != n - 1) return -9002;\n"
+    "    if (!t0_ascii_valid(p, n)) return -9003;\n"
+    "    if (t0_small_copy(tmp, p, n) != n || memcmp(tmp, p, (size_t)n) != 0) return -9004;\n"
+    "    if (t0_cbytes_len(p, n) != n + ((const uint8_t *)p)[0] + ((const uint8_t *)p)[n - 1]) return -9005;\n"
+    "    if (t0_rec_add((1LL << 61) + 3, 4) != (1LL << 61) + 7) return -9006;\n"
+    "    if (!check_gs(g_gs, g_tag)) return -9007;\n"
+    "    return 42;\n"
+    "  }\n"
+    "  if (mode == 2) {\n"
+    "    if (t0_boom(0) != -777 || !alien_last_error() || !strstr(alien_last_error(), \"t0_fast_boom\")) return -9008;\n"
+    "    if (!check_gs(g_gs, g_tag)) return -9009;\n"
+    "    return 77;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Return part 2 of the C host harness (functional suite, 8-thread stress with detach/re-attach, and main).
+(def- host-c-part2 () -> str
+  (cat
+    "static int run_one_thread(int tid, uint64_t gs, uint64_t tag, int iters) {\n"
+    "  g_gs = gs; g_tag = tag; set_gs_base(gs);\n"
+    "  uint8_t src[256], dst[256];\n"
+    "  for (int i = 0; i < 64; i++) src[i] = (uint8_t)('a' + (i % 26));\n"
+    "  src[63] = 'Z'; src[64] = 0;\n"
+    "  uint8_t nul_buf[16]; memset(nul_buf, 0, sizeof(nul_buf)); nul_buf[0] = 11; nul_buf[15] = 22;\n"
+    "  uint8_t hi_buf[16]; memset(hi_buf, 'A', sizeof(hi_buf)); hi_buf[9] = 0x80;\n"
+    "  if (t0_crc32(\"123456789\", 9) != 0xe3069283LL || !check_gs(gs, tag)) return 1;\n"
+    "  int64_t crc0 = t0_crc32(src, 64);\n"
+    "  for (int i = 0; i < iters; i++) {\n"
+    "    if (t0_byte_scan(src, 64, 'Z') != 63 || t0_byte_scan(src, 64, 'Q') != -1) return 2;\n"
+    "    if (t0_byte_scan(src, 0, 'Z') != -1) return 3;\n"
+    "    if (!t0_ascii_valid(src, 64) || t0_ascii_valid(hi_buf, 16)) return 4;\n"
+    "    static const int lens[7] = {0, 1, 3, 7, 12, 24, 64};\n"
+    "    int ln = lens[i % 7];\n"
+    "    memset(dst, 0xCC, sizeof(dst));\n"
+    "    if (t0_small_copy(dst, src, ln) != ln || (ln > 0 && memcmp(dst, src, (size_t)ln) != 0) || dst[ln] != 0xCC) return 5;\n"
+    "    if (ln > 0 && !t0_memeq(dst, src, ln)) return 28;\n"
+    "    if (t0_memset(dst, 0x5A, ln) != ln || dst[ln] != 0xCC || (ln > 0 && (dst[0] != 0x5A || dst[ln - 1] != 0x5A))) return 26;\n"
+    "    if (!t0_memeq(src, src, 64) || !t0_memeq(src, src, 0) || t0_memeq(src, hi_buf, 16)) return 27;\n"
+    "    if (t0_crc32(src, 64) != crc0) return 6;\n"
+    "    if (t0_cbytes_len(nul_buf, 16) != 16 + 11 + 22 || t0_cbytes_len(NULL, 0) != 0) return 7;\n"
+    "    if (t0_cstr_len(\"hello_fast_cabi_2026\") != 20 || t0_cstr_len(\"\") != 0) return 8;\n"
+    "    if (t0_lit_byte(i & 15) != (int64_t)\"0123456789ABCDEF\"[i & 15]) return 25;\n"
+    "    if (t0_rec_add(i, tid + 7) != (int64_t)i + tid + 7) return 9;\n"
+    "    if (!check_gs(gs, tag)) return 10;\n"
+    "  }\n"
+    "  memset(dst, 0xAA, 16);\n"
+    "  if (t0_byte_scan(NULL, 8, 'a') != -777 || !alien_last_error()) return 11;\n"
+    "  if (t0_byte_scan(src, 64, 'Z') != 63 || alien_last_error() != NULL) return 12;\n"
+    "  if (t0_small_copy(NULL, src, 8) != -777 || !alien_last_error()) return 13;\n"
+    "  if (t0_small_copy(dst, NULL, 8) != -777 || dst[0] != 0xAA || !alien_last_error()) return 14;\n"
+    "  if (t0_crc32(NULL, 8) != -777 || !alien_last_error()) return 15;\n"
+    "  if (t0_cbytes_len(NULL, 8) != -777 || !alien_last_error()) return 16;\n"
+    "  if (t0_cbytes_len(src, -1) != -777 || !alien_last_error()) return 17;\n"
+    "  if (t0_cstr_len(NULL) != -777 || !alien_last_error()) return 18;\n"
+    "  if (t0_rec_add(10, 20) != 30 || alien_last_error() != NULL) return 19;\n"
+    "  if (t0_rec_add((1LL << 61) + tid, -(1LL << 61) + 5) != tid + 5) return 20;\n"
+    "  if (t0_reent(1, src, 64) != 42 || !check_gs(gs, tag)) return 21;\n"
+    "  if (t0_reent(2, src, 64) != 77 || alien_last_error() != NULL || !check_gs(gs, tag)) return 22;\n"
+    "  if (t0_rec_depth(1000000) != -888 || !alien_last_error() || !check_gs(gs, tag)) return 23;\n"
+    "  if (t0_byte_scan(src, 64, 'Z') != 63 || alien_last_error() != NULL) return 24;\n"
+    "  return 0;\n"
+    "}\n"
+    "typedef struct { int tid; int rc; } warg_t;\n"
+    "static void *worker(void *p) {\n"
+    "  warg_t *w = (warg_t *)p;\n"
+    "  uint64_t slot = 0x77cc000011223300ULL + (uint64_t)w->tid;\n"
+    "  uint64_t gs = (w->tid & 1) ? (uint64_t)(uintptr_t)&slot : 0ULL;\n"
+    "  int rc = run_one_thread(w->tid, gs, slot, 3000);\n"
+    "  if (rc == 0) {\n"
+    "    set_gs_base(0);\n"
+    "    if (alien_lib_thread_detach() != 0) rc = 30;\n"
+    "    else rc = run_one_thread(w->tid + 100, gs, slot, 500);\n"
+    "  }\n"
+    "  set_gs_base(0);\n"
+    "  if (rc == 0 && alien_lib_thread_detach() != 0) rc = 31;\n"
+    "  w->rc = rc;\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  /* Page-boundary guard: unreadable guard page directly before & after a 5-byte foreign span. */\n"
+    "  long pgsz = sysconf(_SC_PAGESIZE);\n"
+    "  uint8_t *pg = (uint8_t *)mmap(NULL, (size_t)(3 * pgsz), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "  if (pg == MAP_FAILED) return 70;\n"
+    "  if (mprotect(pg, (size_t)pgsz, PROT_NONE) != 0 || mprotect(pg + 2 * pgsz, (size_t)pgsz, PROT_NONE) != 0) return 71;\n"
+    "  uint8_t *lo = pg + pgsz; memcpy(lo, \"abZcd\", 5);\n"
+    "  if (t0_byte_scan(lo, 5, 'Z') != 2 || t0_byte_scan(lo, 5, 'Q') != -1) return 72;\n"
+    "  uint8_t *hi = pg + 2 * pgsz - 5; memcpy(hi, \"xyZuv\", 5);\n"
+    "  if (t0_byte_scan(hi, 5, 'Z') != 2 || t0_byte_scan(hi, 5, 'Q') != -1) return 73;\n"
+    "  /* Unaligned >=16B & >=32B spans directly abutting PROT_NONE guard pages (exercises SSE2 32B/16B loops + tail). */\n"
+    "  uint8_t *hi37 = pg + 2 * pgsz - 37; memset(hi37, 'x', 37); hi37[36] = 'Z';\n"
+    "  if (t0_byte_scan(hi37, 37, 'Z') != 36 || t0_byte_scan(hi37, 37, 'Q') != -1) return 74;\n"
+    "  uint8_t *lo21 = pg + pgsz; memset(lo21, 'y', 21); lo21[20] = 'W';\n"
+    "  if (t0_byte_scan(lo21, 21, 'W') != 20 || t0_byte_scan(lo21, 21, 'Q') != -1) return 75;\n"
+    "  if (t0_memset(NULL, 1, 4) != -777 || !alien_last_error()) return 76;\n"
+    "  static uint8_t eq_a[37], eq_b[37];\n"
+    "  for (int i = 0; i < 37; i++) { eq_a[i] = (uint8_t)(i + 1); eq_b[i] = (uint8_t)(i + 1); }\n"
+    "  if (!t0_memeq(eq_a, eq_b, 23) || !t0_memeq(eq_a, eq_b, 37)) return 80;\n"
+    "  eq_b[22] ^= 1; if (t0_memeq(eq_a, eq_b, 23)) return 81; eq_b[22] ^= 1;\n"
+    "  eq_b[36] ^= 1; if (t0_memeq(eq_a, eq_b, 37)) return 82;\n"
+    "  static uint8_t med_s[1040], med_d[1040];\n"
+    "  for (int i = 0; i < 1040; i++) med_s[i] = (uint8_t)((i * 37 + 11) & 0xff);\n"
+    "  static const int mlens[4] = {65, 97, 1000, 1024};\n"
+    "  for (int k = 0; k < 4; k++) {\n"
+    "    int ln = mlens[k];\n"
+    "    memset(med_d, 0xCC, sizeof(med_d));\n"
+    "    if (t0_small_copy(med_d, med_s, ln) != ln || memcmp(med_d, med_s, (size_t)ln) != 0 || med_d[ln] != 0xCC) return 85;\n"
+    "    if (t0_memset(med_d, 0x3C, ln) != ln || med_d[0] != 0x3C || med_d[ln - 1] != 0x3C || med_d[ln] != 0xCC) return 86;\n"
+    "  }\n"
+    "  static uint8_t big1[16384], big2[16384]; memset(big1, 'M', sizeof(big1)); memset(big2, 'M', sizeof(big2));\n"
+    "  big1[16383] = 'K';\n"
+    "  if (t0_byte_scan(big1, 16384, 'K') != 16383 || t0_byte_scan(big1, 16384, 'Q') != -1) return 77;\n"
+    "  if (!t0_memeq(big1, big1, 16384) || t0_memeq(big1, big2, 16384)) return 78;\n"
+    "  big2[16383] = 'K'; if (!t0_memeq(big1, big2, 16384)) return 79;\n"
+    "  if (t0_memset(big2, 'P', 16384) != 16384 || big2[0] != 'P' || big2[16383] != 'P') return 83;\n"
+    "  if (t0_small_copy(big2, big1, 16384) != 16384 || memcmp(big2, big1, 16384) != 0) return 84;\n"
+    "  munmap(pg, (size_t)(3 * pgsz));\n"
+    "  int rc0 = run_one_thread(0, 0, 0, 500);\n"
+    "  if (rc0 != 0) { fprintf(stderr, \"main gs0 fail=%d\\n\", rc0); return rc0; }\n"
+    "  uint64_t mslot = 0x1122334455667788ULL;\n"
+    "  int rc1 = run_one_thread(1, (uint64_t)(uintptr_t)&mslot, mslot, 500);\n"
+    "  set_gs_base(0);\n"
+    "  if (rc1 != 0) { fprintf(stderr, \"main gsnz fail=%d\\n\", rc1); return 100 + rc1; }\n"
+    "  pthread_t th[8]; warg_t wa[8];\n"
+    "  for (int i = 0; i < 8; i++) { wa[i].tid = i; wa[i].rc = -1;\n"
+    "    if (pthread_create(&th[i], NULL, worker, &wa[i]) != 0) return 50; }\n"
+    "  for (int i = 0; i < 8; i++) { pthread_join(th[i], NULL);\n"
+    "    if (wa[i].rc != 0) { fprintf(stderr, \"worker %d rc=%d\\n\", i, wa[i].rc); return 200 + wa[i].rc; } }\n"
+    "  if (alien_lib_thread_detach() != 0) return 60;\n"
+    "  if (alien_lib_shutdown() != 0) return 61;\n"
+    "  if (t0_byte_scan(\"abc\", 3, 'b') != -777) return 62;\n"
+    "  printf(\"T0_FAST_ENTRY_8THR_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Extract the disassembly slice starting at `<sym>:` up to the next blank line.
+(def- dis-section ((dis str) (sym str)) -> str
+  (let* ((needle (cat "<" sym ">:"))
+         (p (string-find dis needle 0)))
+    (if (fx< p 0) ""
+      (let ((e (string-find dis "\n\n" p)))
+        (if (fx< e 0) (sub dis p (len dis)) (sub dis p e))))))
+
+;; Run structural, cross-target `--verify-ir`, and 8-thread live C-host checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (or (not (equal os "Linux")) (not (equal arch "x86_64")))
+      (progn (print (cat "  [SKIP] tier0_cabi_fast_entry_test: x86-64 Linux host required (got " os "/" arch ")")) 0)
+      (run-suite))))
+
+(def- run-suite () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((repo (sh/cwd))
+         (alien (sh/path-join repo "build/alien"))
+         (wd (sh/mktemp-dir "t0-fast-entry"))
+         (lib-aln (sh/path-join wd "t0.aln"))
+         (gs-o (sh/path-join wd "t0_gs.o"))
+         (r15-o (sh/path-join wd "t0_r15.o"))
+         (a64-o (sh/path-join wd "t0_a64.o"))
+         (mac-o (sh/path-join wd "t0_mac.o"))
+         (win-o (sh/path-join wd "t0_win.obj"))
+         (and-o (sh/path-join wd "t0_and.o"))
+         (host-c (sh/path-join wd "host.c"))
+         (bin-gs (sh/path-join wd "host_gs"))
+         (bin-r15 (sh/path-join wd "host_r15"))
+         (_w1 (write-file lib-aln (lib-src)))
+         (_w2 (write-file host-c (cat (host-c-part1) (host-c-part2))))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (od (or (sh/which "objdump") (sh/which "llvm-objdump")))
+         (c-gs (sh/exec-cmd (list alien "--lib" "-O2" "--verify-ir" "--caps" "ffi" "--file" lib-aln "--out-obj" gs-o) ""))
+         (c-r15 (sh/exec-cmd (list alien "--lib" "--lib-tc=r15" "-O2" "--verify-ir" "--caps" "ffi" "--file" lib-aln "--out-obj" r15-o) ""))
+         (c-a64 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--verify-ir" "--caps" "ffi" "--file" lib-aln "--out-obj" a64-o) ""))
+         (c-mac (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--lib" "-O2" "--verify-ir" "--caps" "ffi" "--file" lib-aln "--out-obj" mac-o) ""))
+         (c-win (sh/exec-cmd (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--verify-ir" "--caps" "ffi" "--file" lib-aln "--out-obj" win-o) ""))
+         (c-and (sh/exec-cmd (list alien "--target" "x86-64-linux-android" "--lib" "-O2" "--verify-ir" "--caps" "ffi" "--file" lib-aln "--out-obj" and-o) ""))
+         (f0 (->> 0
+               (chk (fx= (at c-gs 0) 0) "x86-64-linux --lib default %gs builds (--verify-ir)" (at c-gs 2))
+               (chk (fx= (at c-r15 0) 0) "x86-64-linux --lib --lib-tc=r15 builds (--verify-ir)" (at c-r15 2))
+               (chk (fx= (at c-a64 0) 0) "aarch64-linux --lib builds (--verify-ir)" (at c-a64 2))
+               (chk (fx= (at c-mac 0) 0) "aarch64-apple-darwin --lib builds (--verify-ir)" (at c-mac 2))
+               (chk (fx= (at c-win 0) 0) "x86-64-pc-windows-msvc --lib builds (--verify-ir)" (at c-win 2))
+               (chk (fx= (at c-and 0) 0) "x86-64-linux-android --lib builds (--verify-ir)" (at c-and 2))))
+         (f1
+          (cond
+            ((not (stringp od))
+             (progn (print "  [SKIP] structural objdump checks: no objdump or llvm-objdump on PATH") f0))
+            ((or (not (fx= (at c-gs 0) 0)) (not (fx= (at c-r15 0) 0))) f0)
+            (t
+             (let* ((d-gs (at (sh/exec-cmd (list od "-d" gs-o) "") 1))
+                    (d-r15 (at (sh/exec-cmd (list od "-d" r15-o) "") 1)))
+               (->> f0
+                 (chk (and (s/contains (dis-section d-gs "t0_byte_scan") "<xa_cz_t0_byte_scan_0>")
+                           (s/contains (dis-section d-gs "t0_small_copy") "<xa_cz_t0_small_copy_0>")
+                           (s/contains (dis-section d-gs "t0_memset") "<xa_cz_t0_memset_0>")
+                           (s/contains (dis-section d-gs "t0_memeq") "<xa_cz_t0_memeq_0>")
+                           (s/contains (dis-section d-gs "t0_crc32") "<xa_cz_t0_crc32_0>")
+                           (s/contains (dis-section d-gs "t0_ascii_valid") "<xa_cz_t0_ascii_valid_0>")
+                           (s/contains (dis-section d-gs "t0_cbytes_len") "<xa_cz_t0_cbytes_len_0>")
+                           (s/contains (dis-section d-gs "t0_cstr_len") "<xa_cz_t0_cstr_len_0>")
+                           (s/contains (dis-section d-gs "t0_lit_byte") "<xa_cz_t0_lit_byte_0>"))
+                   "default %gs selects TC-free shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
+                   "")
+                 (chk (and (s/contains (dis-section d-r15 "t0_byte_scan") "<xa_cz_t0_byte_scan_0>")
+                           (s/contains (dis-section d-r15 "t0_small_copy") "<xa_cz_t0_small_copy_0>")
+                           (s/contains (dis-section d-r15 "t0_memset") "<xa_cz_t0_memset_0>")
+                           (s/contains (dis-section d-r15 "t0_memeq") "<xa_cz_t0_memeq_0>")
+                           (s/contains (dis-section d-r15 "t0_crc32") "<xa_cz_t0_crc32_0>")
+                           (s/contains (dis-section d-r15 "t0_ascii_valid") "<xa_cz_t0_ascii_valid_0>")
+                           (s/contains (dis-section d-r15 "t0_cbytes_len") "<xa_cz_t0_cbytes_len_0>")
+                           (s/contains (dis-section d-r15 "t0_cstr_len") "<xa_cz_t0_cstr_len_0>")
+                           (s/contains (dis-section d-r15 "t0_lit_byte") "<xa_cz_t0_lit_byte_0>"))
+                   "--lib-tc=r15 selects TC-free shallow/borrowed fast entry for byte_scan, small_copy, memset, memeq, crc32, ascii_valid, cbytes, cstr, lit_byte"
+                   ""))))))
+         (fail
+          (cond
+            ((not (stringp cc))
+             (progn (print "  [SKIP] live 8-thread C-host checks: no cc/gcc/clang on PATH") f1))
+            ((or (not (fx= (at c-gs 0) 0)) (not (fx= (at c-r15 0) 0))) f1)
+            (t
+             (let* ((l-gs (sh/exec-cmd (list cc "-O2" host-c gs-o "-lpthread" "-o" bin-gs) ""))
+                    (l-r15 (sh/exec-cmd (list cc "-O2" host-c r15-o "-lpthread" "-o" bin-r15) ""))
+                    (r-gs (if (fx= (at l-gs 0) 0) (sh/exec-cmd (list bin-gs) "") (vec 1 "" (at l-gs 2))))
+                    (r-r15 (if (fx= (at l-r15 0) 0) (sh/exec-cmd (list bin-r15) "") (vec 1 "" (at l-r15 2)))))
+               (->> f1
+                 (chk (and (fx= (at l-gs 0) 0) (fx= (at r-gs 0) 0) (s/contains (at r-gs 1) "T0_FAST_ENTRY_8THR_OK"))
+                   "live 8-thread default %gs stress (page guards, lit-byte, gs==0/!=0, detach/reattach, reentrancy, stack-limit, traps, shutdown)"
+                   (cat (at l-gs 2) (at r-gs 1) (at r-gs 2)))
+                 (chk (and (fx= (at l-r15 0) 0) (fx= (at r-r15 0) 0) (s/contains (at r-r15 1) "T0_FAST_ENTRY_8THR_OK"))
+                   "live 8-thread --lib-tc=r15 stress (page guards, lit-byte, gs==0/!=0, detach/reattach, reentrancy, stack-limit, traps, shutdown)"
+                   (cat (at l-r15 2) (at r-r15 1) (at r-r15 2))))))))
+         (skips (fx+ (if (stringp od) 0 1) (if (stringp cc) 0 1)))
+         (_rm (sh/rm-rf wd)))
+    (cond
+      ((and (fx= fail 0) (fx= skips 0))
+       (progn (print "=== tier0_cabi_fast_entry_test: ALL PASSED ===") 0))
+      ((fx= fail 0)
+       (progn (print (cat "=== tier0_cabi_fast_entry_test: PASS WITH SKIPS=" (str skips) " ===")) 0))
+      (t
+       (progn (print (cat "=== tier0_cabi_fast_entry_test: FAIL=" (str fail) " ===")) 1)))))
