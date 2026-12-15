@@ -49,7 +49,9 @@
    "rt_cuda_vit_fused.h": "b02db41d4b22f0b0ad93394bb8456941f819b4a376744ad22da38381d7fd20ec",
    "alien_ml_rt.c": "bef1006a3d8174f19b0584a2104006acb8ec93335a5d8af347e63ead4e644db5",
    "rt_common.h": "1eac27cd11f3ed526caadae595fbbbaeaecbe5da9fd4d458efab3a2c8b620b12",
-   "rt_cublaslt.h": "7db5c2f15eeefb24f9376a45daf59616b54bb61fd938a9ef040485a301c685be"
+   "rt_cublaslt.h": "7db5c2f15eeefb24f9376a45daf59616b54bb61fd938a9ef040485a301c685be",
+   "tests/ml/m14_vit_parity_test.aln": "e0164d930fbf6c5e29213d0edad9e2bd6629d041f03d5673e787863dd6636fb3",
+   "tests/ml/m14_vit_bf16_splitk_guard_test.c": "c3bb2c1a69bc5d94814c20bb770beda11b8f46ca59aa4e64b19aeb2615f034b7"
   },
   "versions": {
    "alien_ml": {},
@@ -132,11 +134,24 @@
    },
    {
     "date_utc": "2026-12-15T11:02:41Z",
-    "base_commit": "1e6f5c6eba58533c5c157168f053c2a22c841363",
-    "code_commit": "bedc6bb5e9ab5690a6e8c325bba1ed49d6edc8ec",
+    "base_commit": "42c797efc2cfc87128489976c1aa677d62010387",
+    "code_commit": "9af368bc908b47d2701a1514ac122ca8c2c5804f",
     "compiler": "clang 21.1.0 (-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror, ML_RT_PACK_PTX=1)",
     "packed_images": 110,
-    "cells": "all 12 cells (8 inference + 4 training, 3 contiguous quiet trials each on GPU 0 + fresh 12/12 full-model FP64 parity)",
+    "cells": [
+     "infer_bf16_b1",
+     "infer_bf16_b8",
+     "infer_bf16_b32",
+     "infer_bf16_b64",
+     "infer_f32_b1",
+     "infer_f32_b8",
+     "infer_f32_b32",
+     "infer_f32_b64",
+     "train_bf16_b32",
+     "train_bf16_b64",
+     "train_f32_b32",
+     "train_f32_b64"
+    ],
     "change": "Extended VIT_GEMM cuBLASLt sweep to BF16 (strict FP32 COMPUTE_TYPE split-K reduction; INPLACE and OUTPUT_TYPE disallowed for BF16 output) and mixed bf16 x bf16 -> f32 wgrad, added +bg fc1 candidates and clock-ramp warmup, reduced vit_attn_{fwd,bwd}_bf16 SMEM via sq/sv buffer reuse and overlapped qb+1 cp.async.",
     "baselines_note": "PyTorch, JAX, and ONNXRuntime baseline timings are retained from the 2026-12-07 and 2026-12-11 A100-SXM4-80GB captures; only Alien-ML was re-measured on the updated runtime built from clean git archive of code_commit.",
     "script_sha256": {
@@ -145,9 +160,11 @@
      "rt_cuda_vit_fused.h": "b02db41d4b22f0b0ad93394bb8456941f819b4a376744ad22da38381d7fd20ec",
      "alien_ml_rt.c": "bef1006a3d8174f19b0584a2104006acb8ec93335a5d8af347e63ead4e644db5",
      "rt_common.h": "1eac27cd11f3ed526caadae595fbbbaeaecbe5da9fd4d458efab3a2c8b620b12",
-     "rt_cublaslt.h": "7db5c2f15eeefb24f9376a45daf59616b54bb61fd938a9ef040485a301c685be"
+     "rt_cublaslt.h": "7db5c2f15eeefb24f9376a45daf59616b54bb61fd938a9ef040485a301c685be",
+     "tests/ml/m14_vit_parity_test.aln": "e0164d930fbf6c5e29213d0edad9e2bd6629d041f03d5673e787863dd6636fb3",
+     "tests/ml/m14_vit_bf16_splitk_guard_test.c": "c3bb2c1a69bc5d94814c20bb770beda11b8f46ca59aa4e64b19aeb2615f034b7"
     },
-    "ext_ml_manifest_sha256": "e1ea2e514ca5059ecb453fba28c09f71fc245541342e9ebb7332b96db3101127",
+    "ext_ml_manifest_sha256": "e14d9c5a36edc37ba43024be8c1cb4ab511405cf59f577264201bcd7b2a85bb8",
     "alien_ml_rt_sha256": "b42197e473ae6a829a105f584c057eb42c17c0d822e02f27cc52f79d31a99a77",
     "trials": {
      "infer": [
@@ -182,7 +199,8 @@
      0,
      0,
      0
-    ]
+    ],
+    "ext_ml_manifest_cmd": "LC_ALL=C sha256sum ext/ml/*.c ext/ml/*.h | sha256sum"
    }
   ]
  },
