@@ -578,6 +578,34 @@ static void check_rg_qk(const ampk_tier *t) {
                     }
                 }
             }
+            /* Regression: Q4_K signed-zero normalization (+0.0f + (-0.0f) == +0.0f) for nb=1 and nb=2 (m=8). */
+            for (size_t nbs = 1u; nbs <= 2u; nbs++) {
+                uint8_t *zh = hx_guarded(4u * nbs * AMPK_Q4_K_HDR_BYTES), *zq = hx_guarded(4u * nbs * AMPK_Q4_K_Q_BYTES);
+                for (size_t i = 0u; i < 4u * nbs * AMPK_Q4_K_HDR_BYTES; i++) zh[i] = 0u;
+                for (size_t i = 0u; i < 4u * nbs * AMPK_Q4_K_Q_BYTES; i++) zq[i] = 0u;
+                for (size_t r = 0u; r < 4u; r++) {
+                    for (size_t sb = 0u; sb < nbs; sb++) {
+                        uint8_t *h = zh + (r * nbs + sb) * AMPK_Q4_K_HDR_BYTES;
+                        ampk_store_u16(h, (r & 1u) ? 0x8000u : 0xBC00u); /* -0.0 / -1.0 */
+                        ampk_store_u16(h + 2u, 0x3C00u);                 /* +1.0 */
+                    }
+                }
+                uint8_t *za_b[8]; const uint8_t *za_p[8];
+                for (size_t tk = 0u; tk < 8u; tk++) {
+                    za_b[tk] = hx_guarded(nbs * AMPK_A8_256_BYTES); za_p[tk] = za_b[tk];
+                    for (size_t i = 0u; i < nbs * AMPK_A8_256_BYTES; i++) za_b[tk][i] = 0u;
+                    for (size_t sb = 0u; sb < nbs; sb++) ampk_store_u32(za_b[tk] + sb * AMPK_A8_256_BYTES, ampk_f32_bits(1.0f));
+                }
+                float *got = hx_guarded(8u * 4u * sizeof(float));
+                t->dot_q4_k_4r(zh, AMPK_Q4_K_HDR_BYTES, nbs * AMPK_Q4_K_HDR_BYTES, zq, AMPK_Q4_K_Q_BYTES, nbs * AMPK_Q4_K_Q_BYTES, 1u, za_p, 8u, nbs, got);
+                for (size_t r = 0u; r < 4u; r++) {
+                    float want[8];
+                    ref->dot_q4_k_mt(zh + r * nbs * AMPK_Q4_K_HDR_BYTES, AMPK_Q4_K_HDR_BYTES, zq + r * nbs * AMPK_Q4_K_Q_BYTES, AMPK_Q4_K_Q_BYTES, za_p, 8u, nbs, want);
+                    for (size_t tk = 0u; tk < 8u; tk++) {
+                        if (ampk_f32_bits(got[tk * 4u + r]) != ampk_f32_bits(want[tk])) fail("dot_q4_k_4r negzero", nbs * 32u + tk * 4u + r);
+                    }
+                }
+            }
         }
     }
 }
