@@ -1359,13 +1359,40 @@
               (xa-rev-prepend (car sr) (if (cdr sr) (cons (get nxt (car wl)) (cdr wl)) (cdr wl)))
               bm nxt lm cl-map bail-bm (put seen (car wl) t))))))))
 
-;; Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
-(def- xa-ffi-cstr-mark-bail-blks (blks entry bm)
+;; Check whether a non-entry MIR block unconditionally jumps to a label already marked in `bm` (after optional cold stack-chk/frame setup).
+(def- xa-ffi-cstr-mir-jmp-bail-p (xs bm)
+  (cond
+    ((null xs) nil)
+    ((xa-be-x64-leaf-stack-chk-p xs) (xa-ffi-cstr-mir-jmp-bail-p (cdr (cdr (cdr xs))) bm))
+    ((not (pairp (car xs))) nil)
+    (t
+     (let ((op (car (car xs))))
+       (cond
+         ((or (equal op 7) (equal op 8)) (not (null (get bm (nth 1 (car xs))))))
+         ((or (equal op 5) (equal op 6) (equal op 9) (equal op 21)) nil)
+         (t (xa-ffi-cstr-mir-jmp-bail-p (cdr xs) bm)))))))
+
+;; Mark every non-entry MIR block that unconditionally executes or jumps to a cold bailout block (2-pass).
+(def- xa-ffi-cstr-mark-bail-blks-pass2 (blks entry bm)
   (if (null blks)
     bm
     (let* ((b (car blks))
            (lbl (car b)))
-      (xa-ffi-cstr-mark-bail-blks (cdr blks) entry
+      (xa-ffi-cstr-mark-bail-blks-pass2 (cdr blks) entry
+        (if (and (not (equal lbl entry)) (not (get bm lbl)) (xa-ffi-cstr-mir-jmp-bail-p (cdr b) bm))
+          (put bm lbl t)
+          bm)))))
+
+;; Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+(def- xa-ffi-cstr-mark-bail-blks (blks entry bm)
+  (xa-ffi-cstr-mark-bail-blks-pass2 blks entry
+    (xa-ffi-cstr-mark-bail-blks-p1 blks entry bm)))
+(def- xa-ffi-cstr-mark-bail-blks-p1 (blks entry bm)
+  (if (null blks)
+    bm
+    (let* ((b (car blks))
+           (lbl (car b)))
+      (xa-ffi-cstr-mark-bail-blks-p1 (cdr blks) entry
         (if (and (not (equal lbl entry)) (xa-ffi-cstr-mir-bail-blk-p (cdr b))) (put bm lbl t) bm)))))
 
 ;; Emit rewritten byte load (`movzx-rm8` when `idx` is nil, `movzx-rx8` when `idx` is a GPR) onto reversed `acc`.
@@ -1386,7 +1413,7 @@
              (r11-ok (or (equal dst 11) (xa-ffi-cstr-reg-dead-wl (list rest) 11 tails (map)))))
         (cond
           ((not r11-ok) 'fail)
-          (only-bor (cons (fx+ cnt 1) (cons ld (cons (list 2 11 base 14) acc))))
+          ((eq only-bor t) (cons (fx+ cnt 1) (cons ld (cons (list 2 11 base 14) acc))))
           ((not (xa-ffi-cstr-flags-dead-p rest (xa-be-x64-leaf-all-flags) tails (map))) 'fail)
           (t
            (let ((l-dn (cat pfx (cat "bd_" (str cnt)))))
@@ -1463,21 +1490,32 @@
                   (numberp (nth 3 ins)))
            (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc))
            'fail))
+        ((and (equal op 70) (equal (nth 2 ins) 320) (xa-ffi-cstr-reg-ok-p (nth 1 ins) allowed))
+         (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons (list 4 (nth 1 ins) 3) acc)))
         ((equal op 38)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
-           (if (and (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed)
-                    (not (equal b 11)) (numberp disp) (fx>= disp 14))
-             (let ((br (xa-ffi-cstr-emit-byte-ld d b nil disp only-bor hreg pfx cnt (xa-append-fast rest fall) tails acc)))
-               (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest fall cfg (car br) ub nil (cdr br))))
-             'fail)))
+           (cond
+             ((and (eq only-bor 'raw) (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed)
+                   (numberp disp) (or (equal disp 0) (fx>= disp 14)))
+              (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc)))
+             ((and (not (eq only-bor 'raw)) (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed)
+                   (not (equal b 11)) (numberp disp) (fx>= disp 14))
+              (let ((br (xa-ffi-cstr-emit-byte-ld d b nil disp only-bor hreg pfx cnt (xa-append-fast rest fall) tails acc)))
+                (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest fall cfg (car br) ub nil (cdr br)))))
+             (t 'fail))))
         ((equal op 40)
          (let* ((d (nth 1 ins)) (b (nth 2 ins)) (ix (nth 3 ins))
                 (disp (if (pairp (cdr (cdr (cdr (cdr ins))))) (nth 4 ins) 0)))
-           (if (and (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed) (xa-ffi-cstr-reg-ok-p ix allowed)
-                    (not (equal b 11)) (not (equal ix 11)) (numberp disp) (fx>= disp 14))
-             (let ((br (xa-ffi-cstr-emit-byte-ld d b ix disp only-bor hreg pfx cnt (xa-append-fast rest fall) tails acc)))
-               (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest fall cfg (car br) ub nil (cdr br))))
-             'fail)))
+           (cond
+             ((and (eq only-bor 'raw) (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed)
+                   (xa-ffi-cstr-reg-ok-p ix allowed) (numberp disp) (or (equal disp 0) (fx>= disp 14)))
+              (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc)))
+             ((and (not (eq only-bor 'raw)) (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed)
+                   (xa-ffi-cstr-reg-ok-p ix allowed) (not (equal b 11)) (not (equal ix 11))
+                   (numberp disp) (fx>= disp 14))
+              (let ((br (xa-ffi-cstr-emit-byte-ld d b ix disp only-bor hreg pfx cnt (xa-append-fast rest fall) tails acc)))
+                (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest fall cfg (car br) ub nil (cdr br)))))
+             (t 'fail))))
         ((xa-ffi-cstr-alu-ok-p ins allowed)
          (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc)))
         (t 'fail)))))
@@ -1543,7 +1581,7 @@
              (drop-fr (and framed-p (null saved) (not (eq seen 'fail))
                            (xa-ffi-cstr-empty-frame-ok-p blks0 seen bail-bm cl-map)))
              (pro-ir (if drop-fr nil pro-ir0))
-             (hoist (if (and only-bor (not (eq seen 'fail)))
+             (hoist (if (and (eq only-bor t) (not (eq seen 'fail)))
                       (xa-ffi-cstr-find-hoist '(7 6 2 1 8 9) (cdr (car blks0)) blks0 seen bail-bm hlbl lm)
                       nil))
              (hreg (if (null hoist) nil (nth 0 hoist)))
