@@ -46,7 +46,9 @@
   (->> acc
     (cons '(cmp-i 0 9)) (cons '(bcond "eq" ".Lr5a_c9"))
     (cons '(cmp-i 0 11)) (cons '(bcond "eq" ".Lr5a_c11"))
-    ;; flt 10: bpp 3/4 use single-row cpack [cb0(cw)|cb1(cw)|cr0(cw)|cr1(cw)]; bpp 11/12/14/15 use xa-r5a-color-onto!
+    (cons '(cmp-i 0 10)) (cons '(bcond "ne" ".Lr5a_col_z"))
+    ;; flt 10: bpp 3/4 use single-row cpack; bpp 13 uses NV12/NV21 NEON ld2; bpp 11/12/14/15 use xa-r5a-color-onto!
+    (cons '(cmp-i 5 13)) (cons '(bcond "eq" ".Lr5a_nv12"))
     (cons '(cmp-i 5 3)) (cons '(bcond "eq" ".Lr5a_c10r"))
     (cons '(cmp-i 5 4)) (cons '(bcond "ne" ".Lr5a_color"))
     ;; --- flt 10 bpp=3/4: 4:2:0 fancy row (16px/iter interior [2 .. 2+done)) ---
@@ -617,10 +619,65 @@
       xa-r5a-jenc-tok
       xa-r5a-jenc-row-epilogue)))
 
+;; Emit AArch64 NEON 16-pixel NV12/NV21 chroma load (`ld2 {v4.8b,v5.8b}, [x3], #16`) + 2x replicate -> v4..v7 (u16), Y -> v0..v1.
+(def- xa-r5a-nv12-ld (pfx acc)
+  (let ((lsw (cat pfx "_sw")) (ldn (cat pfx "_dn")))
+    (->> acc
+      (cons '(raw-u32 215973988))
+      (cons (list 'tbnz 7 1 lsw))
+      (cons '(raw-u32 1308899460)) (cons '(raw-u32 1308965030)) (cons (list 'b ldn))
+      (cons (list 'lbl lsw))
+      (cons '(raw-u32 1308899462)) (cons '(raw-u32 1308965028))
+      (cons (list 'lbl ldn))
+      (cons (xa-r4a-r2 1862837248 5 4)) (cons (xa-r4a-r2 789095424 4 4))
+      (cons (xa-r4a-r2 1862837248 7 6)) (cons (xa-r4a-r2 789095424 6 6))
+      (cons (xa-r4a-r2 1019282432 0 2)) (cons (xa-r4a-r2 1862837248 1 0)) (cons (xa-r4a-r2 789095424 0 0)))))
+
+;; Emit AArch64 NEON `flt 10 bpp=13` 16-pixel semi-planar NV12/NV21 -> RGBA32 (`ld2` + `st4.16b`, 64B/iter).
+;; Entry: x1=dp, x2=yp, x3=uvp, x4=w, x15=subm (0=NV12 studio, 1=NV12 full, 2=NV21 studio, 3=NV21 full).
+(def- xa-r5a-nv12-onto (acc)
+  (->> acc
+    (cons '(lbl ".Lr5a_nv12"))
+    (cons '(ubfm 6 4 4 63)) (cons '(ubfm 6 6 60 59))
+    (cons '(cbz 6 ".Lr5a_col_z"))
+    (cons '(ubfm 7 15 0 3)) (cons '(mov-rr 12 6))
+    (cons '(raw-u32 1325918195))
+    (cons '(tbnz 7 0 ".Lr5a_nvf"))
+    ;; Studio (subm=0/2): exact VP8 BT.601 -> st4.16b (64B/iter).
+    (xa-r5a-dup-s4-full 20 19077) (xa-r5a-dup-s4-full 21 26149) (xa-r5a-dup-s4-full 22 6419)
+    (xa-r5a-dup-s4-full 23 13320) (xa-r5a-dup-s4-full 24 33050) (xa-r5a-dup-s4-full 25 -14234)
+    (xa-r5a-dup-s4-full 26 8708)
+    (cons '(lbl ".Lr5a_nvs_lp"))
+    (xa-r5a-nv12-ld ".Lr5a_nvs")
+    (xa-r5a-dup-s4-full 18 -17685)
+    (xa-r5a-vp8-yuv8 0 4 6)
+    (cons '(v-mov 0 28)) (cons '(v-mov 4 29)) (cons '(v-mov 6 30))
+    (xa-r5a-vp8-yuv8 1 5 7)
+    (cons (xa-r4a-r2 773924864 16 0)) (cons (xa-r4a-r2 773924864 17 4)) (cons (xa-r4a-r2 773924864 18 6))
+    (cons (xa-r4a-r2 1847666688 16 28)) (cons (xa-r4a-r2 1847666688 17 29)) (cons (xa-r4a-r2 1847666688 18 30))
+    (cons '(raw-u32 1285488688))
+    (cons '(sub-i 12 12 16)) (cons '(cbnz 12 ".Lr5a_nvs_lp"))
+    (cons '(mov-rr 0 6)) (cons '(b ".Lr5a_col_r"))
+    ;; Full-range (subm=1/3): exact IJG BT.601 -> st4.16b (64B/iter).
+    (cons '(lbl ".Lr5a_nvf"))
+    (xa-r5a-dup-s4-full 20 91881) (xa-r5a-dup-s4-full 21 -22554) (xa-r5a-dup-s4-full 22 -46802)
+    (xa-r5a-dup-s4-full 23 116130) (xa-r5a-dup-s4-full 24 32768)
+    (cons '(movz 14 128 0)) (cons (xa-r4a-r2 1308756992 26 14))
+    (cons '(lbl ".Lr5a_nvf_lp"))
+    (xa-r5a-nv12-ld ".Lr5a_nvf")
+    (cons '(v-sub h8 4 4 26)) (cons '(v-sub h8 5 5 26)) (cons '(v-sub h8 6 6 26)) (cons '(v-sub h8 7 7 26))
+    (xa-r5a-jpeg-ycc8 0 4 6)
+    (cons (xa-r4a-r2 773924864 16 28)) (cons (xa-r4a-r2 773924864 17 29)) (cons (xa-r4a-r2 773924864 18 30))
+    (xa-r5a-jpeg-ycc8 1 5 7)
+    (cons (xa-r4a-r2 1847666688 16 28)) (cons (xa-r4a-r2 1847666688 17 29)) (cons (xa-r4a-r2 1847666688 18 30))
+    (cons '(raw-u32 1285488688))
+    (cons '(sub-i 12 12 16)) (cons '(cbnz 12 ".Lr5a_nvf_lp"))
+    (cons '(mov-rr 0 6)) (cons '(b ".Lr5a_col_r"))))
+
 ;; Top-level AArch64 NEON color leaf (`rt_r5_color_hw`: flt 9/10/11 row & strip color kernels).
 (def- xa-r5a-color-ir (lbl)
   (reverse (->> (list (list 'lbl lbl)) (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
-             (xa-r5a-color-row-onto) (xa-r5a-color-rgb420-onto) (xa-r5a-color-onto)
+             (xa-r5a-color-row-onto) (xa-r5a-color-rgb420-onto) (xa-r5a-color-onto) (xa-r5a-nv12-onto)
              (cons '(lbl ".Lr5a_col_z")) (cons '(movz 0 0 0)) (cons '(lbl ".Lr5a_col_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
 ;; Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
