@@ -368,8 +368,13 @@
       ((and (not (null isa-oracle)) (not (or (equal isa-oracle "x86-64") (equal isa-oracle "aarch64"))))
        (xal-err (cat "invalid --isa-oracle (expected x86-64 or aarch64): " isa-oracle)))
       (emit-pre
-       (if (or (not (null in-file)) (not (null sources)) import-pre)
-         (xal-err "--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+       (if (or (not (null in-file)) (not (null sources)) import-pre
+               (not (null (get-or opts "roots" nil)))
+               (not (null qdefs-raw)) standalone-p
+               (not (null (get-or opts "mmio-model" nil)))
+               (not (null isa-oracle))
+               (get-or opts "model-unchecked" nil))
+         (xal-err "--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked")
          (xal-as-finish-output opts mod-name (xal-as-emit-prelude-standalone mod-name) nil pre-mod nil t0)))
       ((and (not (null in-file)) (not (null sources)))
        (xal-err "--file and --source are mutually exclusive"))
@@ -590,14 +595,20 @@
                              (if want-stats (xal-write-stderr (cat st-line "\n")) nil)
                              0)))))))))))))))
 
-;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 (def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs !exec !try)
-  (let ((out-path (get-or opts "out" nil))
-        (res (xal-emit-prelude-standalone)))
-    (if (not (null out-path))
-      (let ((werr (xal-safe-write-out out-path res nil)))
-        (if (not (null werr)) (xal-err werr) 0))
-      (progn (xal-write-stdout res) 0))))
+  (if (or (not (null (get-or opts "file" nil)))
+          (get-or opts "import-prelude" nil)
+          (not (null (get-or opts "roots" nil)))
+          (get-or opts "module-set" nil)
+          (get-or opts "stats" nil))
+    (xal-err "--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats")
+    (let ((out-path (get-or opts "out" nil))
+          (res (xal-emit-prelude-standalone)))
+      (if (not (null out-path))
+        (let ((werr (xal-safe-write-out out-path res nil)))
+          (if (not (null werr)) (xal-err werr) 0))
+        (progn (xal-write-stdout res) 0)))))
 
 ;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 (def xa-cli-main () (!io !fs !exec !actors !try)
