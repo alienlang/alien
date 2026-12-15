@@ -247,7 +247,7 @@ def xa_air_opt_dce_live_ops(wl, live: dict[Any, Any]) -> dict[Any, Any]:
 # In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 # local
 # !unique: live: !map
-def xa_air_opt_dce_live_sweep(blocks, todo, live: dict[Any, Any], edits, b, insts, i, acc, changed, dst_tail):
+def xa_air_opt_dce_live_sweep(blocks: list[Any], todo, live: dict[Any, Any], edits, b: int, insts, i: int, acc, changed, dst_tail):
     if (i >= 0):
         ins = al_vec_ref(insts, i)
         first = al_eq(dst_tail, sym("start"))

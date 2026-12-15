@@ -258,7 +258,7 @@ xa_air_opt_dce_live_ops(Wl, Live) ->
 %% In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 % local
 % !unique: Live: !map
-% -spec xa_air_opt_dce_live_sweep(any(), any(), map(), any(), any(), any(), any(), any(), any(), any()) -> any().
+% -spec xa_air_opt_dce_live_sweep(list(), any(), map(), any(), integer(), any(), integer(), any(), any(), any()) -> any().
 xa_air_opt_dce_live_sweep(Blocks, Todo, Live, Edits, B, Insts, I, Acc, Changed, DstTail) ->
     case (I >= 0) of
         true ->
