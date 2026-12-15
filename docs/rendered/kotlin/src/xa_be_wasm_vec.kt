@@ -2497,14 +2497,16 @@ private fun xaBeWasmTreeRecUses(vs: Any?, bi: Any?, ep: Any?, st: Any?): Any? {
 }
 
 // True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
-private fun xaBeWasmTreeMultievalP(op: Any?): Any? {
+private fun xaBeWasmTreeMultievalP(op: Any?, dty: Any?): Any? {
     return (op == "v.fma" ||
         op == "v.f16.widen" ||
         op == "v.f16.narrow" ||
         op == "v.sdot" ||
         op == "v.reduce" ||
         op == "l.fmin" ||
-        op == "l.fmax")
+        op == "l.fmax" ||
+        (op == "v.mul" && pairp(dty) && (nth(1L, dty)).toString() == "i8") ||
+        ((op == "v.min" || op == "v.max") && pairp(dty) && (nth(1L, dty)).toString() == "i64"))
 }
 
 // Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
@@ -2514,16 +2516,17 @@ private fun xaBeWasmTreeScanInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, ep: A
     } else {
         val ins = xaAirVInstAt(insts, i)
         val op = xaAirInstOp(ins).toString()
+        val ds = xaAirInstDsts(ins)
+        val dty = if (pairp(ds)) xaAirVParamType(ds.first) else null
         val ep0 = if (xaBeWasmTreePreBarrierP(op) != null) ep + 1L else ep
         val avs = xaBeWasmOpsVars(xaAirInstArgs(ins), null)
         val ust0 = xaBeWasmTreeRecUses(avs, bi, ep0, ust)
-        val ust1 = if (xaBeWasmTreeMultievalP(op) != null) xaBeWasmTreeRecUses(avs, bi, ep0, ust0) else ust0
+        val ust1 = if ((xaBeWasmTreeMultievalP(op, dty)) != null) xaBeWasmTreeRecUses(avs, bi, ep0, ust0) else ust0
         val ep1 = if (xaBeWasmTreeBarrierP(op) != null) ep0 + 1L else ep0
-        val ds = xaAirInstDsts(ins)
         val dst1 = run {
             if (pairp(ds) &&
                 ds.second == null &&
-                (xaBeWasmTreeableInstP(op, xaAirVParamType(ds.first))) != null &&
+                (xaBeWasmTreeableInstP(op, dty)) != null &&
                 !(op == "l.fix.word" &&
                     (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != null &&
                     !((xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != null))) {

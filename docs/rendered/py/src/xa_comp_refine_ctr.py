@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -513,10 +513,71 @@ def xa_ref_ctr_helpers_for(nms, used, forms, acc):
 def xa_ref_wr_var():
     return sym("__xa_rv")
 
-# Container parts `(kind key-type elem-type)` a declared binder type denotes, peeling `(? ...)` and following
-# container-alias chains; nil when the type is no container.
-def xa_ref_wr_parts(rawt, rtab, tnames):
-    return xa_ref_ctr_parts(xa_ref_ctab_final(rawt, rtab, 0), tnames)
+# Key variable of a generated dynamic-key record write check; reserved in the `__xa_` namespace.
+def xa_ref_wr_kvar():
+    return sym("__xa_rk")
+
+# Receiver variable of a generated dynamic-key record write check; preserves left-to-right evaluation order.
+def xa_ref_wr_cvar():
+    return sym("__xa_rc")
+
+# Container or record parts a declared binder type denotes, peeling `(? ...)` and following container and record
+# alias chains: `(kind key-type elem-type)` for containers, `("record" unique-p fields)` for records, or nil.
+def xa_ref_wr_parts(rawt, rtab, tnames, tpset):
+    t1 = xa_ref_ctab_final(rawt, rtab, 0)
+    cp = xa_ref_ctr_parts(t1, tnames)
+    if (not (cp is None)):
+        return cp
+    else:
+        rt = xa_ref_recal_tgt(t1, xa_ref_ratab(rtab, tnames), tpset)
+        if (rt is None):
+            return None
+        else:
+            pr = xa_rec_parse(rt)
+            return ["record", nth(3, pr), xa_rec_p_fields(pr)]
+
+# Canonical lowercase key string `":k"` of a quoted symbol key `(quote :k)`, or nil for any dynamic expression.
+def xa_ref_wr_static_key(k):
+    if (pairp(k) and
+        al_truthy(xa_asm_proper_list_p(k)) and
+        al_equal(xa_list_len(k), 2) and
+        symbolp(head(k)) and
+        al_equal(xa_ref_low(head(k)), "quote") and
+        symbolp(nth(1, k)) and
+        (not (nth(1, k) is None))):
+        return xa_ref_low(nth(1, k))
+    else:
+        return None
+
+# Raw field type of record key `ks` in parsed `fields`, or nil when absent.
+def xa_ref_wr_rec_field(fields, ks):
+    if (fields is None):
+        return None
+    elif al_equal(nth(0, head(fields)), ks):
+        return nth(2, head(fields))
+    else:
+        return xa_ref_wr_rec_field(tail(fields), ks)
+
+# True when `parts` from `xa-ref-wr-parts` matches container/record propagation mode `mode`.
+def xa_ref_wr_kind_ok_p(parts, mode):
+    if (parts is None):
+        return None
+    else:
+        k = nth(0, parts)
+        if al_equal(mode, "vec"):
+            return al_equal(k, "vec")
+        elif al_equal(mode, "pvec"):
+            return al_equal(k, "pvec")
+        elif al_equal(mode, "list"):
+            return al_equal(k, "list")
+        elif al_equal(mode, "map"):
+            return (al_equal(k, "map") or al_equal(k, "record"))
+        elif al_equal(mode, "put"):
+            return (al_equal(k, "vec") or (al_equal(k, "map") or al_equal(k, "record")))
+        elif al_equal(mode, "seq"):
+            return (al_equal(k, "vec") or (al_equal(k, "pvec") or al_equal(k, "list")))
+        else:
+            return None
 
 # Name a `let` / `let*` binding, `lambda` parameter or `bind` variable entry introduces (`x`, `(x T)`, `(x init)`,
 # `((x T) init)`), with its declared type when the entry carries one: `(name . type-or-nil)`, or nil.
@@ -555,27 +616,169 @@ def xa_ref_wr_recv(c):
     else:
         return c
 
-# One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer names a tracked binder of
-# `oenv` (directly or through `progn`) inherits that binder's declared type, so `(let ((ys xs)) ...)` keeps the
-# write check; every other entry goes through `xa-ref-wr-bnd`.
-def xa_ref_wr_let_bnd(b, oenv):
-    init = (
-        xa_ref_wr_recv(nth(1, b))
+# Underlying binder symbol (or `c` itself) of a receiver expression for diagnostic messages, peeling `progn`,
+# `__xa_contract_check`, generated dynamic-key `let`, and chained container/record update calls.
+def xa_ref_wr_recv_name(c, depth):
+    c1 = xa_ref_wr_recv(c)
+    if ((not pairp(c1)) or (not al_truthy(xa_asm_proper_list_p(c1))) or (depth >= 32)):
+        return c1
+    elif (symbolp(head(c1)) and
+        al_equal(xa_ref_low(head(c1)), "__xa_contract_check") and
+        pairp(tail(c1))):
+        return xa_ref_wr_recv_name(nth(1, c1), (depth + 1))
+    elif (symbolp(head(c1)) and
+        al_equal(xa_ref_low(head(c1)), "let") and
+        al_equal(xa_list_len(c1), 3) and
+        pairp(nth(1, c1)) and
+        pairp(head(nth(1, c1))) and
+        al_eq(head(head(nth(1, c1))), xa_ref_wr_cvar()) and
+        pairp(tail(head(nth(1, c1))))):
+        return xa_ref_wr_recv_name(nth(1, head(nth(1, c1))), (depth + 1))
+    elif (symbolp(head(c1)) and al_equal(xa_ref_low(head(c1)), "funcall") and pairp(tail(c1))):
+        return xa_ref_wr_recv_name(tail(c1), (depth + 1))
+    elif (symbolp(head(c1)) and
+        pairp(tail(c1)) and
+        al_truthy(xa_str_in(
+            xa_ref_low(head(c1)),
+            "vec-set",
+            "vec-push",
+            "vec-append",
+            "put",
+            "map-put",
+            "pvec-set",
+            "pvec-push",
+            "map-merge",
+            "del",
+            "map-remove",
+            "at",
+            "vec-ref",
+            "pvec-ref",
+            "get",
+            "map-get",
+            "car",
+            "first",
+            "cdr",
+            "rest"
+        ))):
+        return xa_ref_wr_recv_name(nth(1, c1), (depth + 1))
+    else:
+        return c1
+
+# Unwraps an unshadowed `(funcall fn args...)` call into `(fn args...)`, leaving every other form unchanged.
+def xa_ref_wr_unfuncall(e, env):
+    if (pairp(e) and
+        symbolp(head(e)) and
+        al_equal(xa_ref_low(head(e)), "funcall") and
+        pairp(tail(e)) and
+        symbolp(nth(1, e)) and
+        (not (nth(1, e) is None)) and
+        (xa_sb_get_val("funcall", env) is None)):
+        return tail(e)
+    else:
+        return e
+
+# Tail-recursive tracked-type resolver for receiver and `let` initializer expressions across `progn`,
+# `__xa_contract_check`, chained writes, and container/record element reads; returns raw type or nil.
+def xa_ref_wr_etype_go(e, env, cx, depth, kstk):
+    e1 = xa_ref_wr_recv(e)
+    if (depth >= 32):
+        return xa_ref_wr_etype_ret(None, env, cx, kstk)
+    elif (symbolp(e1) and (not (e1 is None))):
+        ty = xa_sb_get_val(xa_ref_low(e1), env)
+        return xa_ref_wr_etype_ret((None if ((ty is None) or al_equal(ty, " ?sh")) else ty), env, cx, kstk)
+    elif (not (pairp(e1) and al_truthy(xa_asm_proper_list_p(e1)) and symbolp(head(e1)))):
+        return xa_ref_wr_etype_ret(None, env, cx, kstk)
+    elif (al_equal(xa_ref_low(head(e1)), "__xa_contract_check") and pairp(tail(e1))):
+        return xa_ref_wr_etype_go(nth(1, e1), env, cx, (depth + 1), kstk)
+    elif (al_equal(xa_ref_low(head(e1)), "let") and
+        al_equal(xa_list_len(e1), 3) and
+        pairp(nth(1, e1)) and
+        pairp(head(nth(1, e1))) and
+        al_eq(head(head(nth(1, e1))), xa_ref_wr_cvar()) and
+        pairp(tail(head(nth(1, e1))))):
+        return xa_ref_wr_etype_go(nth(1, head(nth(1, e1))), env, cx, (depth + 1), kstk)
+    else:
+        call = xa_ref_wr_unfuncall(e1, env)
+        hs = xa_ref_low(head(call))
+        n = xa_list_len(call)
+        nd = (depth + 1)
+        if (not (xa_sb_get_val(hs, env) is None)):
+            return xa_ref_wr_etype_ret(None, env, cx, kstk)
+        elif ((al_equal(n, 4) and al_equal(hs, "vec-set")) or (al_equal(n, 3) and al_equal(hs, "vec-push"))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("keep"), "vec"], kstk))
+        elif ((al_equal(n, 4) and al_equal(hs, "pvec-set")) or
+            (al_equal(n, 3) and al_equal(hs, "pvec-push"))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("keep"), "pvec"], kstk))
+        elif (al_equal(n, 4) and al_equal(hs, "put")):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("keep"), "put"], kstk))
+        elif ((al_equal(n, 4) and al_equal(hs, "map-put")) or
+            (al_equal(n, 3) and al_truthy(xa_str_in(hs, "del", "map-remove")))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("keep"), "map"], kstk))
+        elif (al_equal(n, 3) and al_equal(hs, "vec-append")):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("or2"), "vec", nth(2, call), nd], kstk))
+        elif (al_equal(n, 3) and al_equal(hs, "map-merge")):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("or2"), "map", nth(2, call), nd], kstk))
+        elif (al_equal(n, 3) and al_truthy(xa_str_in(hs, "at", "vec-ref"))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("elem"), "seq"], kstk))
+        elif (al_equal(n, 3) and al_equal(hs, "pvec-ref")):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("elem"), "pvec"], kstk))
+        elif (al_equal(n, 2) and al_truthy(xa_str_in(hs, "car", "first"))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("elem"), "list"], kstk))
+        elif (al_equal(n, 2) and al_truthy(xa_str_in(hs, "cdr", "rest"))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("keep"), "list"], kstk))
+        elif (al_equal(n, 3) and al_truthy(xa_str_in(hs, "get", "map-get"))):
+            return xa_ref_wr_etype_go(nth(1, call), env, cx, nd, cons([sym("get"), nth(2, call)], kstk))
+        else:
+            return xa_ref_wr_etype_ret(None, env, cx, kstk)
+
+# Continuation worker of `xa-ref-wr-etype-go`, projecting container/record types through pending frames.
+def xa_ref_wr_etype_ret(ty, env, cx, kstk):
+    if (kstk is None):
+        return ty
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        tag = head(fr)
+        parts = (None if (ty is None) else xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx), nth(2, cx)))
+        if al_eq(tag, sym("keep")):
+            return xa_ref_wr_etype_ret((ty if al_truthy(xa_ref_wr_kind_ok_p(parts, nth(1, fr))) else None), env, cx, rem)
+        elif al_eq(tag, sym("or2")):
+            if al_truthy(xa_ref_wr_kind_ok_p(parts, nth(1, fr))):
+                return xa_ref_wr_etype_ret(ty, env, cx, rem)
+            else:
+                return xa_ref_wr_etype_go(nth(2, fr), env, cx, nth(3, fr), cons([sym("keep"), nth(1, fr)], rem))
+        elif al_eq(tag, sym("elem")):
+            return xa_ref_wr_etype_ret((nth(2, parts) if al_truthy(xa_ref_wr_kind_ok_p(parts, nth(1, fr))) else None), env, cx, rem)
+        else:
+            k = ("" if (parts is None) else nth(0, parts))
+            if al_equal(k, "map"):
+                return xa_ref_wr_etype_ret(nth(2, parts), env, cx, rem)
+            elif al_equal(k, "record"):
+                ks = xa_ref_wr_static_key(nth(1, fr))
+                return xa_ref_wr_etype_ret((None if (ks is None) else xa_ref_wr_rec_field(nth(2, parts), ks)), env, cx, rem)
+            else:
+                return xa_ref_wr_etype_ret(None, env, cx, rem)
+
+# One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer resolves to a tracked
+# refined container/record type (directly, through `progn`, chained writes, or element/field reads) inherits that
+# type; every other entry goes through `xa-ref-wr-bnd`.
+def xa_ref_wr_let_bnd(b, oenv, cx):
+    ty = (
+        xa_ref_wr_etype_go(nth(1, b), oenv, cx, 0, None)
         if (pairp(b) and symbolp(head(b)) and pairp(tail(b)) and (tail(tail(b)) is None))
         else None
     )
-    ty = (xa_sb_get_val(xa_ref_low(init), oenv) if (symbolp(init) and (not (init is None))) else None)
-    if ((ty is None) or al_equal(ty, " ?sh")):
+    if (ty is None):
         return xa_ref_wr_bnd(b, True)
     else:
         return cons(head(b), ty)
 
 # Extends `env` with every binding of a parallel `let` list, initializers read in the outer scope `oenv`.
-def xa_ref_wr_env_lets(env, bs, oenv):
+def xa_ref_wr_env_lets(env, bs, oenv, cx):
     if (pairp(bs) is None):
         return env
     else:
-        return xa_ref_wr_env_lets(xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(head(bs), oenv)), tail(bs), oenv)
+        return xa_ref_wr_env_lets(xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(head(bs), oenv, cx)), tail(bs), oenv, cx)
 
 # Extends the scope with every entry of a binding or parameter list.
 def xa_ref_wr_env_adds(env, bs, let_p):
@@ -629,7 +832,7 @@ def xa_ref_wr_let_items(bs, env, acc):
 
 # Plan items of a sequential `let*` binding list: each initializer under the scope its predecessors extend;
 # returns `(items . body-env)`.
-def xa_ref_wr_letstar_items(bs, env, acc):
+def xa_ref_wr_letstar_items(bs, env, cx, acc):
     if (bs is None):
         return cons(reverse(acc), env)
     elif (pairp(bs) is None):
@@ -637,9 +840,9 @@ def xa_ref_wr_letstar_items(bs, env, acc):
     elif (pairp(head(bs)) and
         al_truthy(xa_asm_proper_list_p(head(bs))) and
         al_equal(xa_list_len(head(bs)), 2)):
-        return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(head(bs), env)), cons([sym("s"), [cons(sym("r"), head(head(bs))), [sym("e"), nth(1, head(bs)), env]]], acc))
+        return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(head(bs), env, cx)), cx, cons([sym("s"), [cons(sym("r"), head(head(bs))), [sym("e"), nth(1, head(bs)), env]]], acc))
     else:
-        return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_bnd(head(bs), True)), cons(cons(sym("r"), head(bs)), acc))
+        return xa_ref_wr_letstar_items(tail(bs), xa_ref_wr_env_add(env, xa_ref_wr_bnd(head(bs), True)), cx, cons(cons(sym("r"), head(bs)), acc))
 
 # Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
 # expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
@@ -692,7 +895,7 @@ def xa_ref_wr_lam_items(x, env):
     )
 
 # Plan of the binding forms (`let`, `let*`, `par-let`, `lambda`, `bind`, `mv-let`) for the write-check walk.
-def xa_ref_wr_plan_bind(x, hs, env):
+def xa_ref_wr_plan_bind(x, hs, env, cx):
     if al_equal(hs, "lambda"):
         return xa_ref_wr_lam_items(x, env)
     elif al_truthy(xa_str_in(hs, "let", "par-let")):
@@ -700,11 +903,11 @@ def xa_ref_wr_plan_bind(x, hs, env):
             cons(sym("r"), head(x)),
             cons(
                 [sym("s"), xa_ref_wr_let_items(nth(1, x), env, None)],
-                xa_ref_wr_items(tail(tail(x)), xa_ref_wr_env_lets(env, nth(1, x), env), None)
+                xa_ref_wr_items(tail(tail(x)), xa_ref_wr_env_lets(env, nth(1, x), env, cx), None)
             )
         )
     elif al_equal(hs, "let*"):
-        r = xa_ref_wr_letstar_items(nth(1, x), env, None)
+        r = xa_ref_wr_letstar_items(nth(1, x), env, cx, None)
         return cons(
             cons(sym("r"), head(x)),
             cons([sym("s"), head(r)], xa_ref_wr_items(tail(tail(x)), tail(r), None))
@@ -723,7 +926,7 @@ def xa_ref_wr_plan_bind(x, hs, env):
 
 # Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
 # then-branch while keeping the else-branch under the outer scope `env`.
-def xa_ref_wr_plan_some(x, hs, env):
+def xa_ref_wr_plan_some(x, hs, env, cx):
     bs0 = nth(1, x)
     rest = tail(tail(x))
     is_if = al_equal(hs, "if-some")
@@ -733,7 +936,7 @@ def xa_ref_wr_plan_some(x, hs, env):
         symbolp(head(bs0)) and
         al_truthy(xa_asm_proper_list_p(bs0)) and
         al_equal(xa_list_len(bs0), 2)):
-        benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env))
+        benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env, cx))
         return cons(
             cons(sym("r"), head(x)),
             cons(
@@ -742,7 +945,7 @@ def xa_ref_wr_plan_some(x, hs, env):
             )
         )
     elif pairp(bs0):
-        r = xa_ref_wr_letstar_items(bs0, env, None)
+        r = xa_ref_wr_letstar_items(bs0, env, cx, None)
         return cons(
             cons(sym("r"), head(x)),
             cons(
@@ -776,7 +979,7 @@ def xa_ref_wr_plan_ifm(x, hs, env):
 
 # Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
 # walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
-def xa_ref_wr_plan(x, env):
+def xa_ref_wr_plan(x, env, cx):
     hs = (xa_ref_low(head(x)) if symbolp(head(x)) else "")
     if (xa_asm_proper_list_p(x) is None):
         return xa_ref_wr_items(x, env, None)
@@ -785,11 +988,11 @@ def xa_ref_wr_plan(x, env):
     elif (al_truthy(xa_str_in(hs, "let", "let*", "par-let", "lambda")) and
         pairp(tail(x)) and
         pairp(tail(tail(x)))):
-        return xa_ref_wr_plan_bind(x, hs, env)
+        return xa_ref_wr_plan_bind(x, hs, env, cx)
     elif (al_truthy(xa_str_in(hs, "bind", "mv-let")) and (xa_list_len(x) >= 3)):
-        return xa_ref_wr_plan_bind(x, hs, env)
+        return xa_ref_wr_plan_bind(x, hs, env, cx)
     elif (al_truthy(xa_str_in(hs, "if-some", "when-some")) and (xa_list_len(x) >= 3)):
-        return xa_ref_wr_plan_some(x, hs, env)
+        return xa_ref_wr_plan_some(x, hs, env, cx)
     elif (al_truthy(xa_str_in(hs, "if-match", "when-match")) and (xa_list_len(x) >= 4)):
         return xa_ref_wr_plan_ifm(x, hs, env)
     elif (al_truthy(xa_str_in(hs, "match", "case")) and pairp(tail(x))):
@@ -813,6 +1016,13 @@ def xa_ref_wr_plan(x, env):
     else:
         return xa_ref_wr_items(x, env, None)
 
+# Re-attaches an outer `funcall` head when `fhead` is non-nil, returning `call` unchanged otherwise.
+def xa_ref_wr_call(fhead, call):
+    if (fhead is None):
+        return call
+    else:
+        return cons(fhead, call)
+
 # Wraps a written element `expr` in the `__xa_contract_check` marker testing it against `etype` (lowered to an
 # active check under `--check-contracts`, to `expr` itself otherwise); unchanged when `etype` is unrefined.
 def xa_ref_wr_wrap(expr, etype, cx, hs, nm):
@@ -832,10 +1042,98 @@ def xa_ref_wr_wrap(expr, etype, cx, hs, nm):
             ("Contract violation: " + (hs + (" element written into " + (str(nm) + " failed refinement check"))))
         ]
 
+# Copies parsed record `fields` with every field marked optional so `xa-rec-refine-fields` checks only present keys.
+def xa_ref_wr_rec_opt_fields(fields, acc):
+    if (fields is None):
+        return reverse(acc)
+    else:
+        f = head(fields)
+        return xa_ref_wr_rec_opt_fields(tail(fields), cons([nth(0, f), None, nth(2, f)], acc))
+
+# Predicate checking every refined field of `fields` that is present on map `__xa_rv`, or nil when none is refined.
+def xa_ref_wr_rec_merge_pred(fields, cx):
+    p = xa_rec_refine_fields(
+        xa_ref_wr_rec_opt_fields(fields, None),
+        xa_ref_wr_var(),
+        nth(0, cx),
+        nth(1, cx),
+        nth(2, cx),
+        nth(3, cx),
+        xa_ref_ratab(nth(0, cx), nth(1, cx)),
+        1,
+        None
+    )
+    if (p is None):
+        return None
+    else:
+        return [sym("if"), [sym("__xa_b_mapp"), xa_ref_wr_var()], p, True]
+
+# Wraps a map merged into (or resulting from merging into) a refined record in a present-fields contract check.
+def xa_ref_wr_wrap_rec_merge(expr, fields, cx, hs, nm):
+    p = xa_ref_wr_rec_merge_pred(fields, cx)
+    if (p is None):
+        return expr
+    else:
+        return [
+            sym("__xa_contract_check"),
+            expr,
+            xa_ref_wr_var(),
+            p,
+            ("Contract violation: " + (hs + (" entries merged into " + (str(nm) + " failed refinement check"))))
+        ]
+
+# Conjunction checking written value `rv` against the refinement predicate of whichever field in `fields` matches
+# dynamic key `rk`, or nil when no field in `fields` is refined.
+def xa_ref_wr_rec_dyn_pred(fields, rk, rv, cx, acc):
+    if (fields is None):
+        return acc
+    else:
+        f = head(fields)
+        r = xa_ref_type_pred(nth(2, f), rv, nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx))
+        gp = (
+            None
+            if (r is None)
+            else [
+                sym("or"),
+                [sym("__xa_b_not"), [sym("__xa_b_equal"), rk, [sym("quote"), string_to_symbol(nth(0, f))]]],
+                tail(r)
+            ]
+        )
+        return xa_ref_wr_rec_dyn_pred(tail(fields), rk, rv, cx, xa_ref_conj(acc, gp))
+
+# Rewrites `(put r k v)` or `(map-put r k v)` on a refined record binder: static quoted keys check only the target
+# field's type; dynamic keys bind receiver and key left-to-right and check `v` against any matching refined field.
+def xa_ref_wr_rec_put(node, fhead, c, k, v, fields, rc, hs, cx):
+    ks = xa_ref_wr_static_key(k)
+    if (not (ks is None)):
+        ft = xa_ref_wr_rec_field(fields, ks)
+        return xa_ref_wr_call(fhead, (node if (ft is None) else [head(node), c, k, xa_ref_wr_wrap(v, ft, cx, hs, rc)]))
+    else:
+        dp = xa_ref_wr_rec_dyn_pred(fields, xa_ref_wr_kvar(), xa_ref_wr_var(), cx, None)
+        if (dp is None):
+            return xa_ref_wr_call(fhead, node)
+        else:
+            return [
+                sym("let"),
+                [[xa_ref_wr_cvar(), c], [xa_ref_wr_kvar(), k]],
+                xa_ref_wr_call(fhead, [
+                    head(node),
+                    xa_ref_wr_cvar(),
+                    xa_ref_wr_kvar(),
+                    [
+                        sym("__xa_contract_check"),
+                        v,
+                        xa_ref_wr_var(),
+                        dp,
+                        ("Contract violation: " + (hs + (" element written into " + (str(rc) + " failed refinement check"))))
+                    ]
+                ])
+            ]
+
 # Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
 # `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
-# `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
-# key and element are checked; every other node is returned unchanged.
+# `(funcall vec-set ...)`, whose container or record is tracked in scope with a refined element/field type;
+# every other node is returned unchanged.
 def xa_ref_wr_fix(node, env, cx):
     hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
     if (al_equal(hs, "funcall") and
@@ -843,55 +1141,46 @@ def xa_ref_wr_fix(node, env, cx):
         symbolp(nth(1, node)) and
         (not (nth(1, node) is None)) and
         (xa_sb_get_val("funcall", env) is None)):
-        return cons(head(node), xa_ref_wr_fix_direct(tail(node), env, cx))
+        return xa_ref_wr_fix_direct(tail(node), head(node), env, cx)
     else:
-        return xa_ref_wr_fix_direct(node, env, cx)
+        return xa_ref_wr_fix_direct(node, None, env, cx)
 
-# Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+# Looks up the container or record parts of receiver expression `c` in scope `env`, returning `(name . parts)` or nil.
 def xa_ref_wr_recv_parts(c, hs, env, cx):
-    rc = xa_ref_wr_recv(c)
-    ty = (
-        xa_sb_get_val(xa_ref_low(rc), env)
-        if (symbolp(rc) and (not (rc is None)) and (xa_sb_get_val(hs, env) is None))
-        else None
-    )
-    if ((ty is None) or al_equal(ty, " ?sh")):
+    if (not (xa_sb_get_val(hs, env) is None)):
         return None
     else:
-        return cons(rc, xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx)))
+        ty = xa_ref_wr_etype_go(c, env, cx, 0, None)
+        if (ty is None):
+            return None
+        else:
+            return cons(xa_ref_wr_recv_name(c, 0), xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx), nth(2, cx)))
 
 # Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
-# refined binder of matching container kind `want` (`"vec"` or `"map"`).
-def xa_ref_wr_merge_fix(node, hs, want, env, cx):
+# refined container or record of matching kind `want` (`"vec"` or `"map"`).
+def xa_ref_wr_merge_fix(node, fhead, hs, want, env, cx):
     a = nth(1, node)
     b = nth(2, node)
     pa = xa_ref_wr_recv_parts(a, hs, env, cx)
     pb = xa_ref_wr_recv_parts(b, hs, env, cx)
-    a_ok = (
-        al_bool((not (pa is None))) and
-        (al_bool((not (tail(pa) is None))) and al_equal(nth(0, tail(pa)), want))
-    )
-    b_ok = (
-        al_bool((not (pb is None))) and
-        (al_bool((not (tail(pb) is None))) and al_equal(nth(0, tail(pb)), want))
-    )
-    if (al_truthy(a_ok) and al_truthy(b_ok)):
-        return [
-            head(node),
-            xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)),
-            xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa))
-        ]
-    elif al_truthy(a_ok):
-        return [head(node), a, xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa))]
-    elif al_truthy(b_ok):
-        return [head(node), xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)), b]
+    ak = (nth(0, tail(pa)) if ((not (pa is None)) and (not (tail(pa) is None))) else "")
+    bk = (nth(0, tail(pb)) if ((not (pb is None)) and (not (tail(pb) is None))) else "")
+    a_rec = (al_equal(want, "map") and al_equal(ak, "record"))
+    b_rec = (al_equal(want, "map") and al_equal(bk, "record"))
+    a_ok = al_equal(ak, want)
+    b_ok = al_equal(bk, want)
+    b1 = (xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa)) if al_truthy(a_ok) else (xa_ref_wr_wrap_rec_merge(b, nth(2, tail(pa)), cx, hs, head(pa)) if al_truthy(a_rec) else b))
+    a1 = (xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)) if al_truthy(b_ok) else (xa_ref_wr_wrap_rec_merge(a, nth(2, tail(pb)), cx, hs, head(pb)) if (al_truthy(b_rec) and al_truthy(nth(1, tail(pb)))) else a))
+    call = xa_ref_wr_call(fhead, [head(node), a1, b1])
+    if (al_truthy(b_rec) and (nth(1, tail(pb)) is None)):
+        return xa_ref_wr_wrap_rec_merge(call, nth(2, tail(pb)), cx, hs, head(pb))
     else:
-        return node
+        return call
 
-# `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-# container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-# see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
-def xa_ref_wr_fix_direct(node, env, cx):
+# `xa-ref-wr-fix` of a direct call node (or the callee-and-arguments tail of `(funcall ...)` when `fhead` is non-nil):
+# checks writes into any tracked refined container or record (directly, through `progn`, `let` aliases, chained
+# writes, or element/field reads).
+def xa_ref_wr_fix_direct(node, fhead, env, cx):
     hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
     n = (
         xa_list_len(node)
@@ -909,11 +1198,11 @@ def xa_ref_wr_fix_direct(node, env, cx):
         else 0
     )
     if (al_equal(n, 3) and al_equal(hs, "vec-append")):
-        return xa_ref_wr_merge_fix(node, hs, "vec", env, cx)
+        return xa_ref_wr_merge_fix(node, fhead, hs, "vec", env, cx)
     elif (al_equal(n, 3) and al_equal(hs, "map-merge")):
-        return xa_ref_wr_merge_fix(node, hs, "map", env, cx)
+        return xa_ref_wr_merge_fix(node, fhead, hs, "map", env, cx)
     elif (n <= 2):
-        return node
+        return xa_ref_wr_call(fhead, node)
     else:
         c = nth(1, node)
         rp = xa_ref_wr_recv_parts(c, hs, env, cx)
@@ -921,22 +1210,24 @@ def xa_ref_wr_fix_direct(node, env, cx):
         parts = (None if (rp is None) else tail(rp))
         kind = ("" if (parts is None) else nth(0, parts))
         if (al_equal(n, 4) and al_equal(kind, "vec") and al_truthy(xa_str_in(hs, "vec-set", "put"))):
-            return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+            return xa_ref_wr_call(fhead, [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)])
         elif (al_equal(n, 3) and al_equal(kind, "vec") and al_equal(hs, "vec-push")):
-            return [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+            return xa_ref_wr_call(fhead, [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)])
         elif (al_equal(n, 4) and al_equal(kind, "map") and al_truthy(xa_str_in(hs, "put", "map-put"))):
-            return [
+            return xa_ref_wr_call(fhead, [
                 head(node),
                 c,
                 xa_ref_wr_wrap(nth(2, node), nth(1, parts), cx, hs, rc),
                 xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)
-            ]
+            ])
+        elif (al_equal(n, 4) and al_equal(kind, "record") and al_truthy(xa_str_in(hs, "put", "map-put"))):
+            return xa_ref_wr_rec_put(node, fhead, c, nth(2, node), nth(3, node), nth(2, parts), rc, hs, cx)
         elif (al_equal(n, 4) and al_equal(kind, "pvec") and al_equal(hs, "pvec-set")):
-            return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+            return xa_ref_wr_call(fhead, [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)])
         elif (al_equal(n, 3) and al_equal(kind, "pvec") and al_equal(hs, "pvec-push")):
-            return [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+            return xa_ref_wr_call(fhead, [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)])
         else:
-            return node
+            return xa_ref_wr_call(fhead, node)
 
 # Wraps a whole merged-in map `expr` in a `__xa_contract_check` of the refined map's all-entries predicate.
 def xa_ref_wr_wrap_all(expr, parts, cx, hs, nm):
@@ -960,7 +1251,7 @@ def xa_ref_wr_eval(x, env, cx, kstk):
     elif (symbolp(head(x)) and al_truthy(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote"))):
         return xa_ref_wr_cont(x, cx, kstk)
     else:
-        return xa_ref_wr_step(cx, cons([sym("n"), xa_ref_wr_plan(x, env), None, env, None], kstk))
+        return xa_ref_wr_step(cx, cons([sym("n"), xa_ref_wr_plan(x, env, cx), None, env, None], kstk))
 
 # Plan items walking sub-patterns of a compound pattern for nested record default expressions.
 def xa_ref_wr_pat_items(xs, env, acc):
@@ -1060,16 +1351,16 @@ def xa_ref_wr_cont(v, cx, kstk):
         fr = head(kstk)
         return xa_ref_wr_step(cx, cons([head(fr), nth(1, fr), cons(v, nth(2, fr)), nth(3, fr), nth(4, fr)], tail(kstk)))
 
-# True when a definition's parameters declare a container type, the cheap gate for the write-check walk.
-def xa_ref_wr_any_ctr_p(ps, rtab, tnames):
+# True when a definition's parameters declare a container or record type, the cheap gate for the write-check walk.
+def xa_ref_wr_any_ctr_p(ps, rtab, tnames, tpset):
     if (pairp(ps) is None):
         return None
     elif (pairp(head(ps)) and
         pairp(tail(head(ps))) and
-        (not (xa_ref_wr_parts(nth(1, head(ps)), rtab, tnames) is None))):
+        (not (xa_ref_wr_parts(nth(1, head(ps)), rtab, tnames, tpset) is None))):
         return True
     else:
-        return xa_ref_wr_any_ctr_p(tail(ps), rtab, tnames)
+        return xa_ref_wr_any_ctr_p(tail(ps), rtab, tnames, tpset)
 
 # True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
 # `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
@@ -1100,7 +1391,8 @@ def xa_ref_wr_binders_p(stk, n):
 
 # Write-check walk of one definition body (a list of forms) under the scope of its raw parameter list `ps`.
 def xa_ref_wr_body(body, ps, rtab, tnames, tpset, ctx):
-    if ((xa_ref_wr_any_ctr_p(ps, rtab, tnames) is None) and (xa_ref_wr_binders_p([body], 0) is None)):
+    if ((xa_ref_wr_any_ctr_p(ps, rtab, tnames, tpset) is None) and
+        (xa_ref_wr_binders_p([body], 0) is None)):
         return body
     else:
         return xa_ref_wr_eval(body, xa_ref_wr_env_adds(None, ps, None), [rtab, tnames, tpset, ctx], None)

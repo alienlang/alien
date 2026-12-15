@@ -2341,14 +2341,29 @@ fn xa_be_wasm_tree_rec_uses(vs: Val, bi: Val, ep: Val, st: Val) -> Val {
 
 /// True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
 // local
-fn xa_be_wasm_tree_multieval_p(op: Val) -> Val {
+fn xa_be_wasm_tree_multieval_p(op: Val, dty: Val) -> Val {
     (
         (op == "v.fma") ||
         (
             (op == "v.f16.widen") ||
             (
                 (op == "v.f16.narrow") ||
-                ((op == "v.sdot") || ((op == "v.reduce") || ((op == "l.fmin") || (op == "l.fmax"))))
+                (
+                    (op == "v.sdot") ||
+                    (
+                        (op == "v.reduce") ||
+                        (
+                            (op == "l.fmin") ||
+                            (
+                                (op == "l.fmax") ||
+                                (
+                                    ((op == "v.mul") && (pairp(dty) && ((nth(1, dty)).to_string() == "i8"))) ||
+                                    (((op == "v.min") || (op == "v.max")) && (pairp(dty) && ((nth(1, dty)).to_string() == "i64")))
+                                )
+                            )
+                        )
+                    )
+                )
             )
         )
     )
@@ -2362,19 +2377,20 @@ fn xa_be_wasm_tree_scan_insts(insts: Val, i: Val, n: Val, bi: Val, ep: Val, ust:
     } else {
         let ins = xa_air_v_inst_at(insts, i);
         let op = xa_air_inst_op(ins).to_string();
+        let ds = xa_air_inst_dsts(ins);
+        let dty = (if pairp(ds) { xa_air_v_param_type(head(ds)) } else { None });
         let ep0 = (if al_truthy(&(xa_be_wasm_tree_pre_barrier_p(op))) { al_wrap((ep + 1)) } else { ep });
         let avs = xa_be_wasm_ops_vars(xa_air_inst_args(ins), None);
         let ust0 = xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust);
-        let ust1 = if al_truthy(&(xa_be_wasm_tree_multieval_p(op))) {
+        let ust1 = if al_truthy(&(xa_be_wasm_tree_multieval_p(op, dty))) {
             xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust0)
         } else {
             ust0
         };
         let ep1 = (if al_truthy(&(xa_be_wasm_tree_barrier_p(op))) { al_wrap((ep0 + 1)) } else { ep0 });
-        let ds = xa_air_inst_dsts(ins);
         let dst1 = if (pairp(ds) &&
                 tail(ds).is_none() &&
-                al_truthy(&(xa_be_wasm_treeable_inst_p(op, xa_air_v_param_type(head(ds))))) &&
+                al_truthy(&(xa_be_wasm_treeable_inst_p(op, dty))) &&
                 (!((op == "l.fix.word") &&
                     (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none())) &&
                     (!(al_truthy(&(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")))))))) {

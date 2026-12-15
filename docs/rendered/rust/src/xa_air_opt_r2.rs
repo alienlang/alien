@@ -579,8 +579,11 @@ fn xa_air_r2us_b0_const_map(insts: Vec<Val>, i: i64, n: i64, sm: Val) -> Val {
             (
                 tail(ds).is_none() &&
                 (
-                    (xa_list_len(as_) == 2) &&
-                    (xa_air_inst_facts(ins).is_none() && xa_air_inst_attrs(ins).is_none())
+                    (xa_air_v_param_type(head(ds)).to_string() == "i64") &&
+                    (
+                        (xa_list_len(as_) == 2) &&
+                        (xa_air_inst_facts(ins).is_none() && xa_air_inst_attrs(ins).is_none())
+                    )
                 )
             )
         );

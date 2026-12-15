@@ -550,6 +550,7 @@ private func xaAirR2usB0ConstMap(_ insts: [Any], _ i: Int64, _ n: Int64, _ sm: A
         let `as` = xaAirInstArgs(ins)
         let one = (pairp(ds) &&
             ds.1 == nil &&
+            String(xaAirVParamType(ds.0)) == "i64" &&
             xaListLen(`as`) == 2 &&
             xaAirInstFacts(ins) == nil &&
             xaAirInstAttrs(ins) == nil)
