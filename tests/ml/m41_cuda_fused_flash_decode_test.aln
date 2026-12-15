@@ -1071,11 +1071,11 @@
            (bi (fx/ bh hkv))
            (hi (fxmod bh hkv))
            (bsgn (if (fx= (fxmod bi 2) 0) 1.0 -1.0))
-           (hsft (if (fx= (fxmod hi 2) 0) 0.2 -0.2))
+           (hsft (f64- (f64* 0.35 (f64 (fxmod hi 4))) 0.525))
            (noise (det-val i (fx+ seed (fx+ (fx* bi 37) (fx* hi 13))) (if is-v 0.25 0.35)))
            (val (if is-v
-                  (f64+ (f64* bsgn (f64+ 0.75 noise)) hsft)
-                  (f64+ (f64* bsgn 0.25) (f64+ (f64* 0.08 hsft) noise)))))
+                  (f64+ (f64* bsgn (f64+ 0.75 noise)) (f64* 1.5 hsft))
+                  (f64+ (f64* bsgn 0.25) (f64+ (f64* 0.65 hsft) noise)))))
       (det-kv-lp (f32-vec-set v i val) (fx+ i 1) n hkv td seed is-v))))
 
 ;; Construct strongly batch- and kv-head-distinct K or V [B, Hkv, Tkv, D] fixture (breaks 65536-element periodicity).
