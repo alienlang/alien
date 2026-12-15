@@ -1646,8 +1646,9 @@
      t)
     (t (xa-be-a64-peep-has-mv-store-p (cdr xs)))))
 
-;; Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-;; Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+;; Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+;; Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+;; prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 (def- xa-be-a64-peep-epi-mv-pref (rem)
   (let* ((s0 (car rem))
          (r (nth 1 s0))
@@ -1655,17 +1656,20 @@
          (has-ldr (and (equal r 16) (pairp r1)
                        (or (equal (car r1) '(ldr-x 16 29 0)) (equal (car r1) '(ldur-x 16 29 0)))))
          (r2 (if has-ldr (cdr r1) r1))
-         (has-cnt (and (pairp r2)
-                       (or (equal (car r2) '(str-x 16 28 216)) (equal (car r2) '(stur-x 16 28 216)))))
-         (r3 (if has-cnt (cdr r2) r2))
-         (has-mov (and has-cnt (pairp r3) (eq (car (car r3)) 'movz)
+         (has-cnt0 (and (pairp r2)
+                        (or (equal (car r2) '(str-x 16 28 216)) (equal (car r2) '(stur-x 16 28 216)))))
+         (r3 (if has-cnt0 (cdr r2) r2))
+         (has-mov (and has-cnt0 (pairp r3) (eq (car (car r3)) 'movz)
                        (equal (nth 1 (car r3)) 16) (equal (nth 3 (car r3)) 0)))
-         (p0 (list s0))
-         (p1 (if has-ldr (cons (car r1) p0) p0))
-         (p2 (if has-cnt (cons (car r2) p1) p1))
-         (p3 (if has-mov (cons (car r3) p2) p2))
-         (n (fx+ 1 (fx+ (if has-ldr 1 0) (fx+ (if has-cnt 1 0) (if has-mov 1 0))))))
-    (cons n p3)))
+         (has-cnt has-mov))
+    (if (and (or (equal r 16) (equal r 17)) (not has-ldr))
+      nil
+      (let* ((p0 (list s0))
+             (p1 (if has-ldr (cons (car r1) p0) p0))
+             (p2 (if has-cnt (cons (car r2) p1) p1))
+             (p3 (if has-mov (cons (car r3) p2) p2))
+             (n (fx+ 1 (fx+ (if has-ldr 1 0) (fx+ (if has-cnt 1 0) (if has-mov 1 0))))))
+        (cons n p3)))))
 
 ;; Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 ;; returns `(list n has-clr key)` where `key` is `(cons term core-seq)`. Multi-value publish epilogues include
@@ -1685,7 +1689,9 @@
          ((fx< n 2) nil)
          (is-mv-pub
           (let ((mv (xa-be-a64-peep-epi-mv-pref rem)))
-            (list (fx+ n (car mv)) nil (cons term (xa-append-fast (cdr mv) core)))))
+            (if (null mv)
+              (list n nil (cons term core))
+              (list (fx+ n (car mv)) nil (cons term (xa-append-fast (cdr mv) core))))))
          (t (list n has-clr (cons term core))))))
     ((and (eq (car term) 'ret) (pairp rev-pref) (equal (car rev-pref) '(str-x 31 28 224))
           (pairp (cdr rev-pref)) (eq (car (cadr rev-pref)) 'adr-ldr-x) (equal (nth 1 (cadr rev-pref)) 0)
