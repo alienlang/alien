@@ -7363,6 +7363,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto s3e_m = al_at_c<3>(ctx);
       const auto idom = al_at_c<4>(ctx);
       const auto nb = al_at_c<6>(ctx);
+      const auto ffi_p = al_at_c<13>(ctx);
       const auto s0 = xa_air_r1_shl3_var(a0, def_m, sw_m);
       const auto s1 = xa_air_r1_shl3_var(a1, def_m, sw_m);
       const auto d1 = [&]() -> AlVal {
@@ -7370,7 +7371,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_is_null(s1) &&
           al_eq(xa_air_v_op_tag(a1), al_sym("var")) &&
           al_has(m8_m, xa_air_v_op_arg1(a1))) {
-          return xa_air_r1_any_dom_s3(al_get(s3e_m, xa_air_v_op_arg1(a1)), b, i, def_m, idom, nb);
+          if (al_truthy(ffi_p)) {
+            return xa_air_r1_dom_s3(xa_air_v_op_arg1(a1), b, i, nullptr, ctx);
+          } else {
+            return xa_air_r1_any_dom_s3(al_get(s3e_m, xa_air_v_op_arg1(a1)), b, i, def_m, idom, nb);
+          }
         } else {
           return nullptr;
         }
@@ -7380,7 +7385,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_is_null(s0) &&
           al_eq(xa_air_v_op_tag(a0), al_sym("var")) &&
           al_has(m8_m, xa_air_v_op_arg1(a0))) {
-          return xa_air_r1_any_dom_s3(al_get(s3e_m, xa_air_v_op_arg1(a0)), b, i, def_m, idom, nb);
+          if (al_truthy(ffi_p)) {
+            return xa_air_r1_dom_s3(xa_air_v_op_arg1(a0), b, i, nullptr, ctx);
+          } else {
+            return xa_air_r1_any_dom_s3(al_get(s3e_m, xa_air_v_op_arg1(a0)), b, i, def_m, idom, nb);
+          }
         } else {
           return nullptr;
         }
@@ -7560,19 +7569,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto len_m = xa_air_bp_objlen_def_blk(blocks, int64_t{0}, nb, vt, AlMap{});
   const auto pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, int64_t{0}, nb, blkidx, AlMap{});
   const auto ult_m = xa_air_r1_collect_ult(blocks, int64_t{0}, nb, blkidx, pred_cnt, len_m, AlMap{});
-  const auto lto = xa_air_r1_collect_lt(
-    blocks,
-    int64_t{0},
-    nb,
-    blkidx,
-    pred_cnt,
-    al_nth(int64_t{0}, sc),
-    vt,
-    al_tail(p2),
-    sw2b,
-    AlMap{},
-    AlMap{}
-  );
+  const auto caps = xa_air_fn_caps(fn);
+  const auto ffi_p = (al_is_int(caps) && (!((caps & int64_t{512}) == int64_t{0})));
+  const auto lto = [&]() -> AlVal {
+    if (al_truthy(ffi_p)) {
+      return al_cons(AlMap{}, AlMap{});
+    } else {
+      return xa_air_r1_collect_lt(
+        blocks,
+        int64_t{0},
+        nb,
+        blkidx,
+        pred_cnt,
+        al_nth(int64_t{0}, sc),
+        vt,
+        al_tail(p2),
+        sw2b,
+        AlMap{},
+        AlMap{}
+      );
+    }
+  }();
   const auto ur = xa_air_r1_ucnt_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{});
   const auto ctx = std::vector<AlVal>{
     al_nth(int64_t{0}, sc),
@@ -7588,6 +7605,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{3}, sc),
     al_head(lto),
     al_tail(lto),
+    ffi_p,
   };
   const auto res = xa_air_r1_rw_blks(blocks, int64_t{0}, nb, ctx, vt, AlMap{}, AlMap{}, nullptr, nullptr);
   if (!(al_truthy(al_nth(int64_t{2}, res)))) {
@@ -7616,17 +7634,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
 // local
-[[nodiscard]] AlVal xa_air_r2_s3f_count(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto def_m, auto sw_m, auto m8_m, auto s3e_m, auto defb_m, auto post_p, auto cnt_m) {
+[[nodiscard]] AlVal xa_air_r2_s3f_count(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto def_m, auto sw_m, auto m8_m, auto s3e_m, auto defb_m, auto post_p, auto allow_lh, auto cnt_m) {
   if (b >= nb) {
     return cnt_m;
   } else {
     const auto blk = al_vec_ref(blocks, b);
     const auto at = xa_air_blk_attrs(blk);
     const auto iv = xa_air_blk_insts(blk);
-    const auto is_lh = al_or(
-      xa_air_opt_licm_tag_p(at, "loop-header"),
+    const auto is_lh = al_and(
+      allow_lh,
       [&]() -> AlVal {
-        return xa_air_opt_licm_tag_p(at, "lv-bce-fh");
+        return al_or(
+          xa_air_opt_licm_tag_p(at, "loop-header"),
+          [&]() -> AlVal {
+            return xa_air_opt_licm_tag_p(at, "lv-bce-fh");
+          }
+        );
       }
     );
     return xa_air_r2_s3f_count(
@@ -7639,6 +7662,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       s3e_m,
       defb_m,
       post_p,
+      allow_lh,
       xa_air_r2_s3f_cinsts(
         iv,
         int64_t{0},
@@ -7935,16 +7959,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto in_m = xa_air_r1_collect_in(blocks, int64_t{0}, nb, xa_air_fn_blkidx(fn), AlMap{});
   const auto p1 = xa_air_r1_prop_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{}, vt);
   const auto sw1b = xa_air_r1_prop_bparams(blocks, int64_t{0}, nb, in_m, al_head(p1));
+  const auto caps = xa_air_fn_caps(fn);
+  const auto allow_lh = ((!al_is_int(caps)) || ((caps & int64_t{512}) == int64_t{0}));
   const auto cnt_m = xa_air_r2_s3f_count(
     blocks,
     int64_t{0},
     nb,
     al_nth(int64_t{0}, sc),
-    sw1b,
+    al_if(al_truthy(allow_lh), [&]() { return sw1b; }, [&]() { return al_head(p1); }),
     al_tail(p1),
     al_nth(int64_t{2}, sc),
     al_nth(int64_t{1}, sc),
     post_p,
+    allow_lh,
     AlMap{}
   );
   const auto want_m = xa_air_r2_s3f_want(al_map_keys(cnt_m), cnt_m, vt, AlMap{}, AlMap{});

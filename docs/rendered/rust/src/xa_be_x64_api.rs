@@ -589,7 +589,17 @@ pub fn xa_be_x64_sh_reg_killed_p(iv: Val, i: Val, r: Val, f: Val) -> Val {
             } else {
                 xa_be_x64_sh_reg_killed_p(iv, al_wrap((i - 1)), r, f)
             }
-        } else if ((op == 9) || (op == 59)) {
+        } else if (op == 9) {
+            if (nth(1, ins) == "rt_x64_wr_slow") {
+                if ((r == 10) || (r == 11)) {
+                    true
+                } else {
+                    xa_be_x64_sh_reg_killed_p(iv, al_wrap((i - 1)), r, f)
+                }
+            } else {
+                true
+            }
+        } else if (op == 59) {
             true
         } else if ((op == 76) && (nth(2, ins) == r)) {
             true

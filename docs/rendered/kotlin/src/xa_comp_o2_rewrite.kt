@@ -4406,20 +4406,20 @@ private fun xaAirR1LhBuildRmaps(ks: Any?, candM: Any?, vt: Any?, taken: Any?, rm
 }
 
 // Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
-private fun xaAirR1LhScan(blocks: List<Any?>, b: Long, nb: Long, inM: Any?, defM: Any?, vt: Any?): Any? {
+private fun xaAirR1LhScan(blocks: List<Any?>, b: Long, nb: Long, inM: Any?, defM: Any?, vt: Any?, allowLv: Any?): Any? {
     if (b >= nb) {
         return null
     } else {
         val blk = blocks[b.toInt()]
         val ps = xaAirBlkParams(blk)
         val es = inM[b]
-        val isLv = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")
+        val isLv = (allowLv != null && (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")) != null)
         if (b == 0L ||
             ps == null ||
             es == null ||
             es == "sw" ||
             !(isLv != null || (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")) != null)) {
-            return xaAirR1LhScan(blocks, b + 1L, nb, inM, defM, vt)
+            return xaAirR1LhScan(blocks, b + 1L, nb, inM, defM, vt, allowLv)
         } else {
             val hnm = xaAirBlkName(blk)
             val c0 = xaAirR1LhFixSlots(ps, 0L, vt, emptyMap())
@@ -4429,7 +4429,7 @@ private fun xaAirR1LhScan(blocks: List<Any?>, b: Long, nb: Long, inM: Any?, defM
                 val rm = xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, emptyMap(), emptyMap(), emptyMap())
                 return listOf(b, hnm, rm.first, rm.second)
             } else {
-                return xaAirR1LhScan(blocks, b + 1L, nb, inM, defM, vt)
+                return xaAirR1LhScan(blocks, b + 1L, nb, inM, defM, vt, allowLv)
             }
         }
     }
@@ -4445,7 +4445,9 @@ private fun xaAirR1LhLoop(fn: Any?, rounds: Long): Any? {
         val vt = xaAirFnValtbl(fn)
         val inM = xaAirR1CollectIn(blocks, 0L, nb, blkidx, emptyMap())
         val defM = xaAirR1DefmBlks(blocks, 0L, nb, emptyMap())
-        val hit = xaAirR1LhScan(blocks, 1L, nb, inM, defM, vt)
+        val caps = xaAirFnCaps(fn)
+        val allowLv = (!numberp(caps) || (caps and 512L) == 0L)
+        val hit = xaAirR1LhScan(blocks, 1L, nb, inM, defM, vt, allowLv)
         if (hit == null) {
             return fn
         } else {

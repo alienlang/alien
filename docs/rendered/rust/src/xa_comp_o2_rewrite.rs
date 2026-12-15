@@ -3734,21 +3734,25 @@ fn xa_air_r1_lh_build_rmaps(ks: Val, cand_m: Val, vt: Val, taken: Val, rmap: Val
 
 /// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 // local
-fn xa_air_r1_lh_scan(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, def_m: Val, vt: Val) -> Val {
+fn xa_air_r1_lh_scan(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, def_m: Val, vt: Val, allow_lv: Val) -> Val {
     if (b >= nb) {
         None
     } else {
         let blk = al_vec_ref(blocks, b);
         let ps = xa_air_blk_params(blk);
         let es = in_m.get(b);
-        let is_lv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh");
+        let is_lv = if al_truthy(&(allow_lv)) {
+            xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh")
+        } else {
+            None
+        };
         if ((b == 0) ||
             ps.is_none() ||
             es.is_none() ||
             al_eq(es, sym("sw")) ||
             (!(al_truthy(&(is_lv)) ||
                 al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header")))))) {
-            xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
+            xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt, allow_lv)
         } else {
             let hnm = xa_air_blk_name(blk);
             let c0 = xa_air_r1_lh_fix_slots(ps, 0, vt, HashMap::new());
@@ -3758,7 +3762,7 @@ fn xa_air_r1_lh_scan(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, def_m: Val, v
                 let rm = xa_air_r1_lh_build_rmaps(map_keys(cm), cm, vt, HashMap::new(), HashMap::new(), HashMap::new());
                 vec![b, hnm, head(rm), tail(rm)]
             } else {
-                xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
+                xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt, allow_lv)
             }
         }
     }
@@ -3775,7 +3779,9 @@ fn xa_air_r1_lh_loop(fn_: Val, rounds: i64) -> Val {
         let vt = xa_air_fn_valtbl(fn_);
         let in_m = xa_air_r1_collect_in(blocks, 0, nb, blkidx, HashMap::new());
         let def_m = xa_air_r1_defm_blks(blocks, 0, nb, HashMap::new());
-        let hit = xa_air_r1_lh_scan(blocks, 1, nb, in_m, def_m, vt);
+        let caps = xa_air_fn_caps(fn_);
+        let allow_lv = ((!numberp(caps)) || ((caps & 512) == 0));
+        let hit = xa_air_r1_lh_scan(blocks, 1, nb, in_m, def_m, vt, allow_lv);
         if hit.is_none() {
             fn_
         } else {

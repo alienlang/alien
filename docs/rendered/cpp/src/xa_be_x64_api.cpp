@@ -1378,7 +1378,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         return xa_be_x64_sh_reg_killed_p(iv, al_fx_sub(i, int64_t{1}), r, f);
       }
-    } else if ((op == int64_t{9}) || (op == int64_t{59})) {
+    } else if (op == int64_t{9}) {
+      if (al_equal(al_nth(int64_t{1}, ins), "rt_x64_wr_slow")) {
+        if ((r == int64_t{10}) || (r == int64_t{11})) {
+          return true;
+        } else {
+          return xa_be_x64_sh_reg_killed_p(iv, al_fx_sub(i, int64_t{1}), r, f);
+        }
+      } else {
+        return true;
+      }
+    } else if (op == int64_t{59}) {
       return true;
     } else if ((op == int64_t{76}) && (al_nth(int64_t{2}, ins) == r)) {
       return true;

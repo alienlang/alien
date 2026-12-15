@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 236 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -644,18 +644,53 @@ export function xaAirLR1wBuiltP(op: unknown, b: unknown, j: unknown, fn: unknown
 }
 
 /**
- * True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
- * backend fuses into a one-operand multiply that carries no fixnum proof.
+ * True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+ * `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+ */
+// local
+function xaAirLR1wMulhPairP(nb: unknown, a: unknown): unknown {
+  return (
+    al_truthy(xaAirLR1wEq2(al_str(xaAirInstOp(nb)), "l.mulh", "l.umulh"))
+      ? (() => {
+        const na = xaAirInstArgs(nb);
+        return (
+          pairp(a) &&
+          (
+            pairp(tail(a)) &&
+            (
+              pairp(na) &&
+              (
+                pairp(tail(na)) &&
+                (
+                  (al_equal(nth(0n, na), nth(0n, a)) && al_equal(nth(1n, na), nth(1n, a))) ||
+                  (al_equal(nth(0n, na), nth(1n, a)) && al_equal(nth(1n, na), nth(0n, a)))
+                )
+              )
+            )
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/**
+ * True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+ * operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
  */
 export function xaAirLR1wMulhNextP(insts: unknown, j: unknown): unknown {
+  const ins = al_vec_ref(insts, j);
   return (
-    (al_wrap((j + 1n)) < al_len(insts))
+    al_equal(al_str(xaAirInstOp(ins)), "l.mul")
       ? (() => {
-        const nx = al_vec_ref(insts, al_wrap((j + 1n)));
-        return (
-          al_truthy(xaAirLR1wEq2(al_str(xaAirInstOp(nx)), "l.mulh", "l.umulh"))
-            ? al_equal(xaAirInstArgs(nx), xaAirInstArgs(al_vec_ref(insts, j)))
-            : null
+        const a = xaAirInstArgs(ins);
+        return al_or(
+          (
+            (al_wrap((j + 1n)) < al_len(insts))
+              ? xaAirLR1wMulhPairP(al_vec_ref(insts, al_wrap((j + 1n))), a)
+              : null
+          ),
+          () => ((j > 0n) ? xaAirLR1wMulhPairP(al_vec_ref(insts, al_wrap((j - 1n))), a) : null)
         );
       })()
       : null

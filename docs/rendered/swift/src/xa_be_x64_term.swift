@@ -4433,7 +4433,17 @@ private func xaBeX64OvfDeadP(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ callArityM: A
         } else if op == 21 {
             return (retMask & rb) == 0
         } else if op == 9 {
-            return (xaBeX64LvCallUseMask(nth(1, ins), callArityM) & rb) == 0
+            if nth(1, ins) == "rt_x64_wr_slow" {
+                if r == 10 {
+                    return nil
+                } else if r == 11 {
+                    return true
+                } else {
+                    return xaBeX64OvfDeadP(r, xs.1, ltM, callArityM, retMask, fuel - 1)
+                }
+            } else {
+                return (xaBeX64LvCallUseMask(nth(1, ins), callArityM) & rb) == 0
+            }
         } else if ((op == 7 || op == 8) && (ltM.index(forKey: nth(1, ins)) != nil)) {
             return xaBeX64OvfDeadP(r, ltM[nth(1, ins)], ltM, callArityM, retMask, fuel - 1)
         } else if (((op == 4 || op == 15 || op == 16 || op == 70) && nth(1, ins) == r) ||

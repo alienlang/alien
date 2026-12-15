@@ -5418,13 +5418,18 @@ fn xa_air_r1_rw_insts(insts: Vec<Val>, i: i64, n: i64, b: i64, blocks: Vec<Val>,
             let s3e_m = ctx[3];
             let idom = ctx[4];
             let nb = ctx[6];
+            let ffi_p = ctx[13];
             let s0 = xa_air_r1_shl3_var(a0, def_m, sw_m);
             let s1 = xa_air_r1_shl3_var(a1, def_m, sw_m);
             let d1 = if ((!s0.is_none()) &&
                     s1.is_none() &&
                     al_eq(xa_air_v_op_tag(a1), sym("var")) &&
                     m8_m.contains_key(xa_air_v_op_arg1(a1))) {
-                xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a1)), b, i, def_m, idom, nb)
+                if al_truthy(&(ffi_p)) {
+                    xa_air_r1_dom_s3(xa_air_v_op_arg1(a1), b, i, None, ctx)
+                } else {
+                    xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a1)), b, i, def_m, idom, nb)
+                }
             } else {
                 None
             };
@@ -5432,7 +5437,11 @@ fn xa_air_r1_rw_insts(insts: Vec<Val>, i: i64, n: i64, b: i64, blocks: Vec<Val>,
                     s0.is_none() &&
                     al_eq(xa_air_v_op_tag(a0), sym("var")) &&
                     m8_m.contains_key(xa_air_v_op_arg1(a0))) {
-                xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a0)), b, i, def_m, idom, nb)
+                if al_truthy(&(ffi_p)) {
+                    xa_air_r1_dom_s3(xa_air_v_op_arg1(a0), b, i, None, ctx)
+                } else {
+                    xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a0)), b, i, def_m, idom, nb)
+                }
             } else {
                 None
             };
@@ -5535,19 +5544,25 @@ fn xa_air_opt_r1_sar3_once(fn_: Val) -> Val {
     let len_m = xa_air_bp_objlen_def_blk(blocks, 0, nb, vt, HashMap::new());
     let pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, HashMap::new());
     let ult_m = xa_air_r1_collect_ult(blocks, 0, nb, blkidx, pred_cnt, len_m, HashMap::new());
-    let lto = xa_air_r1_collect_lt(
-        blocks,
-        0,
-        nb,
-        blkidx,
-        pred_cnt,
-        nth(0, sc),
-        vt,
-        tail(p2),
-        sw2b,
-        HashMap::new(),
-        HashMap::new()
-    );
+    let caps = xa_air_fn_caps(fn_);
+    let ffi_p = (numberp(caps) && (!((caps & 512) == 0)));
+    let lto = if al_truthy(&(ffi_p)) {
+        cons(HashMap::new(), HashMap::new())
+    } else {
+        xa_air_r1_collect_lt(
+            blocks,
+            0,
+            nb,
+            blkidx,
+            pred_cnt,
+            nth(0, sc),
+            vt,
+            tail(p2),
+            sw2b,
+            HashMap::new(),
+            HashMap::new()
+        )
+    };
     let ur = xa_air_r1_ucnt_blks(blocks, 0, nb, HashMap::new(), HashMap::new());
     let ctx = vec![
         nth(0, sc),
@@ -5562,7 +5577,8 @@ fn xa_air_opt_r1_sar3_once(fn_: Val) -> Val {
         pred_cnt,
         nth(3, sc),
         head(lto),
-        tail(lto)
+        tail(lto),
+        ffi_p
     ];
     let res = xa_air_r1_rw_blks(blocks, 0, nb, ctx, vt, HashMap::new(), HashMap::new(), None, None);
     if (!(al_truthy(&(nth(2, res))))) {
@@ -5591,15 +5607,19 @@ fn xa_air_r2_s3f_in_blk_p(es: Val, db: Val) -> Val {
 
 /// Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
 // local
-fn xa_air_r2_s3f_count(blocks: Vec<Val>, b: i64, nb: i64, def_m: Val, sw_m: Val, m8_m: Val, s3e_m: Val, defb_m: Val, post_p: Val, cnt_m: Val) -> Val {
+fn xa_air_r2_s3f_count(blocks: Vec<Val>, b: i64, nb: i64, def_m: Val, sw_m: Val, m8_m: Val, s3e_m: Val, defb_m: Val, post_p: Val, allow_lh: Val, cnt_m: Val) -> Val {
     if (b >= nb) {
         cnt_m
     } else {
         let blk = al_vec_ref(blocks, b);
         let at = xa_air_blk_attrs(blk);
         let iv = xa_air_blk_insts(blk);
-        let is_lh = al_or(xa_air_opt_licm_tag_p(at, "loop-header"), || xa_air_opt_licm_tag_p(at, "lv-bce-fh"));
-        xa_air_r2_s3f_count(blocks, al_wrap((b + 1)), nb, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, xa_air_r2_s3f_cinsts(iv, 0, iv.len(), b, is_lh, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, cnt_m))
+        let is_lh = if al_truthy(&(allow_lh)) {
+            al_or(xa_air_opt_licm_tag_p(at, "loop-header"), || xa_air_opt_licm_tag_p(at, "lv-bce-fh"))
+        } else {
+            None
+        };
+        xa_air_r2_s3f_count(blocks, al_wrap((b + 1)), nb, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, allow_lh, xa_air_r2_s3f_cinsts(iv, 0, iv.len(), b, is_lh, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, cnt_m))
     }
 }
 
@@ -5813,7 +5833,9 @@ fn xa_air_r2_s3_factor_fn(fn_: Val, post_p: Val) -> Val {
     let in_m = xa_air_r1_collect_in(blocks, 0, nb, xa_air_fn_blkidx(fn_), HashMap::new());
     let p1 = xa_air_r1_prop_blks(blocks, 0, nb, HashMap::new(), HashMap::new(), vt);
     let sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1));
-    let cnt_m = xa_air_r2_s3f_count(blocks, 0, nb, nth(0, sc), sw1b, tail(p1), nth(2, sc), nth(1, sc), post_p, HashMap::new());
+    let caps = xa_air_fn_caps(fn_);
+    let allow_lh = ((!numberp(caps)) || ((caps & 512) == 0));
+    let cnt_m = xa_air_r2_s3f_count(blocks, 0, nb, nth(0, sc), (if al_truthy(&(allow_lh)) { sw1b } else { head(p1) }), tail(p1), nth(2, sc), nth(1, sc), post_p, allow_lh, HashMap::new());
     let want_m = xa_air_r2_s3f_want(map_keys(cnt_m), cnt_m, vt, HashMap::new(), HashMap::new());
     if (want_m.len() == 0) {
         fn_

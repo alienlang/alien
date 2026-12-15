@@ -289,7 +289,7 @@
 
 ;; Regression: the 8-block parallel engine keeps exact serial signed-zero bits on both planes for boundary Ry
 ;; gates with cos(theta/2) < 0 (single and fused 3-boundary) and for theta = 0.0 on states with -0.0 amplitudes.
-(def- check-qsv-par-negzero ((lim sv/QuantumLimits)) -> bool
+(def- check-qsv-par-ry0 ((lim sv/QuantumLimits)) -> bool
   (let* ((s0 (must (sv/qsv-zero 14 lim)))
          (d14 (fxshl 1 14))
          (nz-re (f64-vec-set (f64-vec-set (f64-vec-make d14 -0.0) 0 0.6) 1 0.8))
@@ -302,6 +302,61 @@
     (and (par-serial-bits-eq? s0 g1) (par-serial-bits-eq? s0 g3)
          (par-serial-bits-eq? s-nz g0-1) (par-serial-bits-eq? s-nz g0-3)
          (par-serial-bits-eq? s0 g0-org))))
+
+;; Regression: the 8-block parallel engine keeps the serial -0.0 imaginary lanes of boundary Ry gates with cos(theta/2) < 0
+;; on a real (+0.0 imaginary) state, plus DiagRun / CNOT-chain / QFT-bot8 parity with -0.0 initial lanes.
+(def- check-qsv-par-negzero ((lim sv/QuantumLimits)) -> bool
+  (let* ((s0 (must (sv/qsv-zero 14 lim)))
+         (g1 (vec (sv/qgate-h 0) (sv/qgate-ry 13 4.0)))
+         (g3 (vec (sv/qgate-h 0) (sv/qgate-ry 11 4.0) (sv/qgate-ry 12 4.0) (sv/qgate-ry 13 -4.0)))
+         (nz (f64* -1.0 0.0))
+         (snz (must (sv/qsv-from-vecs 14 (f64-vec-set (f64-vec-make 16384 0.0) 0 1.0)
+                                      (f64-vec-make 16384 nz) lim)))
+         (gdiag (vec (sv/qgate-h 9) (sv/qgate-cp 8 9 1.5707963267948966) (sv/qgate-cp 7 9 0.7853981633974483)
+                     (sv/qgate-cp 0 9 0.006135923151542565) (sv/qgate-rz 0 0.25) (sv/qgate-rz 1 -0.5)
+                     (sv/qgate-cnot 4 5) (sv/qgate-cnot 5 6) (sv/qgate-cnot 6 7)
+                     (sv/qgate-ry 8 0.3) (sv/qgate-ry 9 0.5) (sv/qgate-ry 10 0.7))))
+    (and (check-qsv-par-ry0 lim) (par-serial-bits-eq? s0 g1) (par-serial-bits-eq? s0 g3) (par-serial-bits-eq? snz gdiag))))
+
+;; Applies gates[i..n) one at a time through qsv-apply-gate (single-gate circuits never fuse).
+(def- apply-gatewise ((s sv/Statevector) (gates (vec sv/QGate)) (i i64) (n i64)) -> sv/Statevector
+  (if (fx>= i n) s (apply-gatewise (must (sv/qsv-apply-gate s (vec-ref gates i))) gates (fx+ i 1) n)))
+
+;; Fused circuit execution equals gate-at-a-time execution bit for bit (signed zeros included).
+(def- fused-gatewise-eq? ((s0 sv/Statevector) (gates (vec sv/QGate))) -> bool
+  (let ((a (must (sv/qsv-run-circuit s0 gates))) (b (apply-gatewise s0 gates 0 (len gates))))
+    (and (planes-bits-eq? (sv/qsv-re a) (sv/qsv-re b) 0 (f64-vec-len (sv/qsv-re a)))
+         (planes-bits-eq? (sv/qsv-im a) (sv/qsv-im b) 0 (f64-vec-len (sv/qsv-im a))))))
+
+;; Builds a 36-gate bottom-8 QFT circuit (H(7), CP(6..0,7), ..., H(0)) for subnormal/-0.0 bot8 regression testing.
+(def- push-bot8-cps ((gs (vec sv/QGate)) (j i64) (k i64)) -> (vec sv/QGate)
+  (if (fx< k 0) gs
+    (let ((ang (f64/ 3.141592653589793 (f64 (fxshl 1 (fx- j k))))))
+      (push-bot8-cps (vec-push gs (sv/qgate-cp k j ang)) j (fx- k 1)))))
+(def- build-bot8-gates ((gs (vec sv/QGate)) (j i64)) -> (vec sv/QGate)
+  (let ((g1 (vec-push gs (sv/qgate-h j))))
+    (if (fx= j 0) g1 (build-bot8-gates (push-bot8-cps g1 j (fx- j 1)) (fx- j 1)))))
+
+;; Regression: DiagRun slabs, fused H(j)+CP tiles, bot8 QFT tiles, and Ry triples equal unfused gate-at-a-time
+;; execution bit for bit, including -0.0 from rotations that underflow subnormals and Ry(+0.0) on -0.0 lanes.
+(def- check-qsv-fused-negzero ((lim sv/QuantumLimits)) -> bool
+  (let* ((s4 (must (sv/qsv-zero 4 lim)))
+         (g4 (vec (sv/qgate-ry 0 -4.4e-162) (sv/qgate-ry 1 4.4e-162) (sv/qgate-cp 0 1 1.3) (sv/qgate-cp 2 3 1.3)))
+         (s10 (must (sv/qsv-from-vecs 10 (f64-vec-set (f64-vec-set (f64-vec-make 1024 0.0) 0 1.0) 1 -1.0e-310)
+                                      (f64-vec-make 1024 0.0) lim)))
+         (g10 (vec (sv/qgate-h 9) (sv/qgate-cp 0 9 1.5707963267948966) (sv/qgate-cp 1 9 0.7853981633974483)
+                   (sv/qgate-cp 2 9 0.39269908169744814)))
+         (s11 (must (sv/qsv-zero 11 lim)))
+         (g11 (vec (sv/qgate-ry 0 4.0) (sv/qgate-ry 8 0.0) (sv/qgate-ry 9 0.3) (sv/qgate-ry 10 0.5)))
+         (s11s (must (sv/qsv-from-vecs 11 (f64-vec-set (f64-vec-set (f64-vec-make 2048 0.0) 0 1.0) 1 -1.0e-310)
+                                       (f64-vec-make 2048 0.0) lim)))
+         (g11d (vec (sv/qgate-cp 0 10 1.5707963267948966) (sv/qgate-cp 1 10 0.7853981633974483)
+                    (sv/qgate-cp 2 10 0.39269908169744814) (sv/qgate-rz 3 0.25)))
+         (g11h (vec (sv/qgate-h 10) (sv/qgate-cp 0 10 1.5707963267948966) (sv/qgate-cp 1 10 0.7853981633974483)
+                    (sv/qgate-cp 2 10 0.39269908169744814)))
+         (g11b (build-bot8-gates (vec) 7)))
+    (and (fused-gatewise-eq? s4 g4) (fused-gatewise-eq? s10 g10) (fused-gatewise-eq? s11 g11)
+         (fused-gatewise-eq? s11s g11d) (fused-gatewise-eq? s11s g11h) (fused-gatewise-eq? s11s g11b))))
 
 ;; Entry helper running forged-struct checks plus n-trials randomized hostile/wide-int trials.
 (def- run-edge ((n-trials i64)) -> str
@@ -316,6 +371,7 @@
       ((not (check-dm-physical-and-scale lim)) "QUANTUM_EDGE_FAIL dm-physical-and-scale")
       ((not (check-qsv-norm-scale lim)) "QUANTUM_EDGE_FAIL qsv-norm-scale")
       ((not (check-qsv-par-negzero lim)) "QUANTUM_EDGE_FAIL qsv-par-negzero")
+      ((not (check-qsv-fused-negzero lim)) "QUANTUM_EDGE_FAIL qsv-fused-negzero")
       (t (fuzz-loop s0 d0 t0 lim tight 0 n-trials 20261206)))))
 
 ;; Quick 3,000-trial smoke entrypoint for AArch64 QEMU verification.
