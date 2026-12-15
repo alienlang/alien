@@ -1478,7 +1478,7 @@
   ;; Footer status is 1 for success, 5 for bounded EOF, and 0 for invalid input; other scales retain the native path.
   (def decode-prog-ac-u8 ((ctx ScanCtx) (pos i64) (coef !u8-vec) (bounded bool)) -> !u8-vec
     (cond ((not (ac-u8-valid? ctx pos coef)) (ac-u8-invalid! coef))
-      ((not bounded) (ac-u8-native! ctx pos coef))
+      ((and (not bounded) (fx= (scanctx-end ctx) (len (scanctx-data ctx)))) (ac-u8-native! ctx pos coef))
       ((and (fx= (scanctx-end ctx) (len (scanctx-data ctx))) (jcol/prog-idct-r5-hw-ok?))
        (let* ((n (len coef))
               ((tmp !u8-vec) (u8-vec-copy (u8-vec-make n 0) 0 coef 0 n))
