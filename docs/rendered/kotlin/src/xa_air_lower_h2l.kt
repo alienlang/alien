@@ -799,9 +799,9 @@ fun xaAirLR1wBlks(blocks: Any?, b: Any?, nb: Any?, tm: Any?, acc: Any?, chg: Any
     }
 }
 
-// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 private fun xaAirLR1wNeedInsts(insts: Any?, i: Long, n: Long, mask: Long): Long {
-    if (i >= n || mask == 3L) {
+    if (i >= n || mask == 7L) {
         return mask
     } else {
         val ins = insts[i.toInt()]
@@ -815,6 +815,9 @@ private fun xaAirLR1wNeedInsts(insts: Any?, i: Long, n: Long, mask: Long): Long 
                 op == "l.fix.word" -> {
                     mask or 2L
                 }
+                op == "l.sar" -> {
+                    mask or 4L
+                }
                 else -> {
                     mask
                 }
@@ -824,18 +827,15 @@ private fun xaAirLR1wNeedInsts(insts: Any?, i: Long, n: Long, mask: Long): Long 
     }
 }
 
-// True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
-private fun xaAirLR1wNeedsP(blocks: Any?, b: Long, nb: Long, mask: Long): Boolean {
+// Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
+private fun xaAirLR1wNeedsMask(blocks: Any?, b: Long, nb: Long, mask: Long): Long {
     when {
-        mask == 3L -> {
-            return true
-        }
-        b >= nb -> {
-            return null
+        (mask == 7L || b >= nb) -> {
+            return mask
         }
         else -> {
             val insts = xaAirBlkInsts(blocks[b.toInt()])
-            return xaAirLR1wNeedsP(blocks, b + 1L, nb, xaAirLR1wNeedInsts(insts, 0L, insts.size, mask))
+            return xaAirLR1wNeedsMask(blocks, b + 1L, nb, xaAirLR1wNeedInsts(insts, 0L, insts.size, mask))
         }
     }
 }
@@ -844,17 +844,47 @@ private fun xaAirLR1wNeedsP(blocks: Any?, b: Long, nb: Long, mask: Long): Boolea
 // Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 // built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 // shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 fun xaAirLR1wFn(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = xaAirVNblks(blocks)
-    if (nb == 0L || !(xaAirLR1wNeedsP(blocks, 0L, nb, 0L))) {
+    val mask = if (nb == 0L) 0L else xaAirLR1wNeedsMask(blocks, 0L, nb, 0L)
+    if (!((mask and 3L) == 3L) && !((mask and 5L) == 5L)) {
         return fn
     } else {
-        val preds0: Map<Any?, Any?> = (emptyMap() + (xaAirBlkName(blocks[0]) to Pair(1L, -1L))) // !unique
-        val preds = xaAirLR1wPreds(blocks, 0L, nb, preds0)
         val fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-        val tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, emptyMap(), fxIn)
-        val nbs = if (tm.size == 0L) null else xaAirLR1wBlks(blocks, 0L, nb, tm, null, null)
+        val smBs = if ((mask and 4L) == 0L) null else xaAirLR1wSarmulRun(blocks, nb, fxIn)
+        val bs1 = if (smBs == null) blocks else smBs
+        val fn1 = run {
+            if (smBs == null) {
+                fn
+            } else {
+                xaAirMkFn(
+                    xaAirFnName(fn),
+                    xaAirFnParams(fn),
+                    xaAirFnRets(fn),
+                    xaAirFnEffects(fn),
+                    xaAirFnCaps(fn),
+                    bs1,
+                    xaAirFnValtbl(fn),
+                    xaAirFnValord(fn),
+                    xaAirFnBlkidx(fn),
+                    xaAirFnAttrs(fn)
+                )
+            }
+        }
+        val fxIn1 = if (smBs == null || !((mask and 3L) == 3L)) fxIn else xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn))
+        val tm = run {
+            if (!((mask and 3L) == 3L)) {
+                emptyMap()
+            } else {
+                val preds0: Map<Any?, Any?> = (emptyMap() + (xaAirBlkName(bs1[0]) to Pair(1L, -1L))) // !unique
+                val preds = xaAirLR1wPreds(bs1, 0L, nb, preds0)
+                xaAirLR1wTaintFix(bs1, nb, fn1, preds, emptyMap(), fxIn1)
+            }
+        }
+        val tb = if (tm.size == 0L) null else xaAirLR1wBlks(bs1, 0L, nb, tm, null, null)
+        val nbs = if (tb == null) smBs else tb
         if (nbs == null) {
             return fn
         } else {
