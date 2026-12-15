@@ -884,23 +884,17 @@
       (error (cat "acr-a64-selftest: expected CFG reject containing \"" needle "\" for " label ": "
                (format-sexp r))))))
 
-;; Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+;; Lower optional ACR routines for target td and verify AIR with reachable stock PAL routines on PAL-sys targets.
 (def- xa-acr-a64-lower-and-verify-opt (man opt-data opt-rforms merged-sigs td)
   (let* ((opt-fns0 (xa-air-rt-lower-routines opt-rforms td merged-sigs))
-         (pal-fns (if (xa-air-rt-target-pal-sys-p td)
-                    (xa-air-rt-lower-routines (xa-air-rt-pal-routines) td merged-sigs)
+         (pal-raw (if (xa-air-rt-target-pal-sys-p td)
+                    (xa-air-rt-shaken-raw-from-refs-opts td (xa-air-rt-shake-scan-mod-fns opt-fns0 nil) nil nil nil)
                     nil))
+         (pal-fns (if (null pal-raw) nil (xa-air-rt-lower-routines (nth 1 pal-raw) td merged-sigs)))
          (all-fns (xa-air-l-fix-effects-opts (xa-append-fast opt-fns0 pal-fns) t))
          (opt-fns (xa-xao-take-n all-fns (xa-list-len opt-fns0) nil))
          (_asm-ok (xa-acr-a64-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
-         (vdata (if (xa-air-rt-target-pal-sys-p td)
-                  ;; PAL routines also reference W1 sys strings (e.g. the /usr/bin/ search prefixes)
-                  ;; and W2 sandbox data (e.g. the Linux vDSO clock symbol names).
-                  (xa-append-fast opt-data
-                    (car (xa-air-rt-split-mod-items
-                           (xa-append-fast (xa-air-rt-pal-data)
-                             (xa-append-fast (xa-air-rt-w1s-data) (xa-air-rt-w2s-data))) nil nil)))
-                  opt-data))
+         (vdata (if (null pal-raw) opt-data (xa-append-fast opt-data (nth 0 pal-raw))))
          (vmod (xa-air-mk-mod (xa-acr-man-name man) vdata all-fns (list "privileged")))
          (ver (xa-air-verify-mod-opts vmod t)))
     (if (null (nth 0 ver))

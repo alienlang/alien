@@ -1036,14 +1036,22 @@
 
 ;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
 (def xa-be-a64-mark-os-direct-allocs (fn)
-  (let* ((at (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn))
-         (nb (if (vecp blocks) (vec-len blocks) 0)) (blkidx (xa-air-fn-blkidx fn)))
-    (if (or (fx<= nb 0) (null blkidx) (not (xa-air-v-has-attr-p at "opt-size")) (xa-air-v-has-attr-p at "isr")) fn
-      (let ((lset (if (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) (map)
-                    (if (or (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks)) nil
-                      (let* ((pri (xa-air-opt-blks-pri blocks blkidx)) (rpo (nth 1 pri)) (idom (nth 2 pri))
-                             (rn (xa-air-opt-build-rpo-num rpo 0 (map))) (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
-                        (if (xa-be-a64-os-da-irred-p rpo blocks blkidx rn idom) nil (xa-be-a64-os-da-loop-set (map-keys hm) hm (nth 0 pri) rn (map))))))))
+  (let* ((at (xa-air-fn-attrs fn))
+         (blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0))
+         (blkidx (xa-air-fn-blkidx fn)))
+    (if (or (fx<= nb 0) (null blkidx) (not (xa-air-v-has-attr-p at "opt-size")) (xa-air-v-has-attr-p at "isr"))
+      fn
+      (let ((lset
+              (cond
+                ((not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
+                 (map))
+                ((or (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
+                 nil)
+                (t
+                 (let* ((pri (xa-air-opt-blks-pri blocks blkidx)) (rpo (nth 1 pri)) (idom (nth 2 pri))
+                        (rn (xa-air-opt-build-rpo-num rpo 0 (map))) (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
+                   (if (xa-be-a64-os-da-irred-p rpo blocks blkidx rn idom) nil (xa-be-a64-os-da-loop-set (map-keys hm) hm (nth 0 pri) rn (map))))))))
         (if (null lset) fn (let ((nblks (xa-be-a64-os-da-rw-blks blocks 0 nb lset nil nil))) (if (null nblks) fn (xa-air-opt-rebuild-fn fn nblks))))))))
 
 ;; Hoist up to 6 multi-instruction / >12-bit immediates out of call-free natural loops on AArch64.
@@ -2367,6 +2375,18 @@
     m
     (xa-be-a64-ev-ordinary (cdr bound) (if (fx= (fxand (nth 4 (car bound)) 256) 0) (put m (nth 0 (car bound)) t) m))))
 
+;; Add hot main-path `-Os` `alloc-direct` `bl rt_alloc` indices in `v[i..n)` to `m` (ordinary safepoints, not cold stubs).
+(def- xa-be-a64-ev-dir-allocs (v own afn i n m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (at v i)) (o (at own i))
+           (ai (if (and (eq (car ins) 'bl) (equal (nth 1 ins) "rt_alloc") (vecp o) (fx>= (at o 0) 0) (not (at o 2)))
+                 (xa-be-a64-ev-air-ins afn (at o 0) (at o 1)) nil)))
+      (xa-be-a64-ev-dir-allocs v own afn (fx+ i 1) n
+        (if (and (not (null ai)) (equal (xa-be-a64-op-str (xa-air-inst-op ai)) "l.alloc")
+                 (xa-be-a64-attr-flag-p (xa-air-inst-attrs ai) "alloc-direct"))
+          (put m i t) m)))))
+
 ;; Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
 (def xa-be-a64-ev-first-def (v s e loc)
   (cond
@@ -2832,7 +2852,9 @@
          (seq (xa-be-a64-ev-seq runs afn n nil 0 (map) nil))
          (imap (xa-be-a64-ev-seq-text seq afn runs nil))
          (sp (xa-be-a64-csp-ev-spans v 0 n nil nil nil))
-         (sites (xa-be-a64-ev-sites v sp n (car fp) (cdr cr) (xa-be-a64-csp-ev-sites v sp 0 n (car fp) nil (xa-be-a64-ev-ordinary (cdr cr) (map)))))
+         (sites (xa-be-a64-ev-sites v sp n (car fp) (cdr cr)
+                  (xa-be-a64-csp-ev-sites v sp 0 n (car fp) nil
+                    (xa-be-a64-ev-dir-allocs v own afn 0 n (xa-be-a64-ev-ordinary (cdr cr) (map))))))
          (csp (xa-cat5 (xa-cat4 "(csp-v1 " (str (car fp)) " " (str (cdr fp)))
                 (xa-cat4 " (imap (fn " (xa-ir-sexp-esc (str (xa-air-fn-name afn))) ")" (xa-join-rev imap))
                 (xa-cat3 ") (def" (xa-join-rev (xa-be-a64-ev-param-defs afn 0 bind (xa-be-a64-ev-defs (xa-be-a64-ev-sel-runs seq nil nil) v afn (cdr cr) nil (put bind 11 (xa-be-a64-ev-dup-anchors v own afn 0 n (map))))))

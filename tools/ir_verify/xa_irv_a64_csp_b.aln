@@ -861,15 +861,26 @@
           (let ((ee (xav-a64-csp-site-ents-err v sp i cl nn)))
             (if (stringp ee) (cat "@" (str i) ": " ee) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm (fx+ k 1) cm skip)))))))))
 
-;; Set of the call indices whose record is an `(air ...)` origin of an AIR call that is no eligible cold safepoint: an
-;; ordinary call, whose frame stores and loads around it are spills, not a save plan.
-(def- xav-a64-csp-ordinary ((prep vec) af (cm map)) -> map
+;; True when call origin `o` at machine index `j` is a hot main-path `-Os` `alloc-direct` `l.alloc` `bl rt_alloc`.
+(def- xav-a64-csp-dir-alloc-p ((af vec) (ov vec) (j i64) o) -> bool
+  (and (equal (xav-a64-csp-head o) "rt") (pairp (cdr o)) (equal (xav-a64-csp-atom (nth 1 o)) "alloc")
+       (fx>= j 0) (fx< j (vec-len ov))
+       (let ((ow (at ov j)))
+         (and (vecp ow) (not (at ow 3))
+              (let ((pi (xav-a64-csp-air-ins af (at ow 0) (at ow 1))))
+                (and (pairp pi) (equal (nth 1 pi) "l.alloc")
+                     (xav-air-clauses-has-attr-p (nth 3 pi) "alloc-direct")))))))
+
+;; Set of the call indices whose record is an ordinary (non-cold-safepoint) call: an ineligible `(air ...)` call or a
+;; hot main-path `-Os` `alloc-direct` `(rt alloc)` call, whose surrounding frame stores and loads are ordinary spills.
+(def- xav-a64-csp-ordinary ((prep vec) af (cm map) (ov vec)) -> map
   (if (not (vecp af))
     (map)
     (map-fold (lambda ((m map) (j i64) r) -> map
                 (let ((o (nth 1 r)))
-                  (if (and (equal (xav-a64-csp-head o) "air") (fx= (xav-list-len o) 4) (fixnump (nth 1 o)) (fixnump (nth 2 o))
-                           (not (xav-a64-csp-eligible-p prep af (nth 1 o) (nth 2 o))))
+                  (if (or (and (equal (xav-a64-csp-head o) "air") (fx= (xav-list-len o) 4) (fixnump (nth 1 o)) (fixnump (nth 2 o))
+                               (not (xav-a64-csp-eligible-p prep af (nth 1 o) (nth 2 o))))
+                          (xav-a64-csp-dir-alloc-p af ov j o))
                     (put m j t)
                     m)))
       (map) cm)))
@@ -878,7 +889,7 @@
 ;; backend call of an AIR instruction's lowering, such as an `(rt alloc)` slow path, keeps its machine-checked save
 ;; plan), and every eligible AIR call's machine call has a site record.
 (def- xav-a64-csp-elig-err ((prep vec) (af vec) (cm map) (sm map) (bound map) (ov vec)) -> (? str)
-  (or (map-fold (lambda ((acc any) (j i64) pl) -> any
+  (or (map-fold (lambda (acc (j i64) pl)
                   (if (not (null acc))
                     acc
                     (let* ((rec (get-or cm j nil))
@@ -890,10 +901,12 @@
                          nil)
                         ((equal (xav-a64-csp-head o) "air")
                          (cat "@" (str j) ": site record on a call that is no eligible cold safepoint"))
+                        ((xav-a64-csp-dir-alloc-p af ov j o)
+                         (cat "@" (str j) ": site record on a hot alloc-direct call"))
                         ((or (vecp ow) (eq ow 'any)) nil)
                         (t (cat "@" (str j) ": site record on a call outside every AIR instruction"))))))
         nil sm)
-      (map-fold (lambda ((acc any) (key i64) cs) -> any
+      (map-fold (lambda (acc (key i64) cs)
                   (if (not (null acc))
                     acc
                     (let* ((bid (fx- (fxshr key 16) 1))
@@ -1280,8 +1293,8 @@
           ((not (null e2)) e2)
           ((not (null e2m)) e2m)
           ((and (vecp af) (xav-a64-csp-elig-err prep af cm sm bound ov)) (xav-a64-csp-elig-err prep af cm sm bound ov))
-          ((xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm))
-           (xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm)))
+          ((xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm ov))
+           (xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm ov)))
           ((null af) (xav-a64-csp-tokens prep nil v cm sm nil (map) (map) nn fent sp (map)))
           (t
            (bind (e3 dm al) (xav-a64-csp-defs-check af v ov bound sp ds (at b 1) cm)

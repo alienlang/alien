@@ -76,8 +76,9 @@
   (append (xav-a64-csp-pos-r1074-cases)
     (append (xav-a64-csp-pos-tag0-cases)
       (append (xav-a64-csp-pos-movw-cases)
-        (append
-        (list
+        (append (xav-a64-csp-pos-dir-alloc-cases)
+          (append
+            (list
     (list "a64-csp-pos-trap-user" nil (xav-a64-csp-t-dump "xfn_csp3" 5 (xav-a64-csp-f-trapu "xfn_csp3")))
     (list "a64-csp-pos-trap-user-far-scrub" nil
       (xav-a64-csp-t-dump "xfn_csp3f" 5
@@ -174,7 +175,7 @@
           (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
           (orr-bm 16 31 61 51) (stur-x 16 29 -24) (bl "rt_b_cons")
           (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-    (xav-a64-pos-r703-cases))))))
+    (xav-a64-pos-r703-cases)))))))
 
 ;; Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
 (def- xav-a64-r703-fxv-dump ((fname str) (tail list)) -> list
@@ -1696,6 +1697,55 @@
           (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "R1 violation: raw/uninit value live in GC-root slot [x29-16]")))
 
+;; Build an A-CSP v2 dump for a `-Os` direct `l.alloc` (`bl rt_alloc`) with an ordinary GC spill/reload of `x0` around
+;; `rt_alloc` (`attr-p`: stamp `alloc-direct`, `cold-p`: place in `(rt-cold 0)`, `site-p`: attach a forged site record).
+(def- xav-a64-csp-dir-alloc-dump ((fname str) (attr-p bool) (cold-p bool) (site-p bool)) -> list
+  (let* ((at (if attr-p '((alloc-direct t)) nil))
+         (path (if cold-p '(rt-cold 0) 'main))
+         (body (if cold-p
+                 (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                   '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                   '(b ".Lcold") '(lbl ".Lret") '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                   '(lbl ".Lcold") '(stur-x 0 29 -24) '(movz 0 24 0) '(bl "rt_alloc")
+                   '(movz 16 6152 0) '(str-x 16 0 0) '(ldur-x 0 29 -24) '(b ".Lret"))
+                 (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                   '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                   '(stur-x 0 29 -24) '(movz 0 24 0) '(bl "rt_alloc")
+                   '(movz 16 6152 0) '(str-x 16 0 0) '(ldur-x 0 29 -24)
+                   '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (ci (if cold-p 16 10))
+         (imap (if cold-p
+                 (list 'imap (list 'fn fname) '(0 0 main 8 10) '(0 1 main 10 13) (list 0 0 path 13 21))
+                 (list 'imap (list 'fn fname) '(0 0 main 8 14) '(0 1 main 14 17))))
+         (csp0 (list 'csp-v1 2 7 imap
+                 (list 'def '("x" ((main -2 0)) "x0") (list "p" (list (list (if cold-p 'main 'main) ci 0)) "x0"))
+                 '(use) (list 'calls (list ci '(rt alloc) 1))))
+         (csp (if site-p (append csp0 (list (list 'site ci '(plan)))) csp0)))
+    (list 'xa-air-a64-mir-dump-v2 "a64-dir-alloc" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol fname) '((x val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((x val))
+            (append (list '= '(p ptr) '(l.alloc (i 24) (i 6152))) (if (null at) nil (list (cons 'attrs at))))
+            '(ret x))))
+      (list (list fname 2 32 t body nil
+              (list 'ev 1 csp (list 'air-fn fname)
+                '(tier2-v1 (sig (params val) (rets val) legacy)
+                  (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Positive A-CSP fixture for `-Os` hot main-path `alloc-direct` `bl rt_alloc` with ordinary GC spill/reload.
+(def- xav-a64-csp-pos-dir-alloc-cases () -> list
+  (list (list "a64-csp-pos-os-dir-alloc-gc-spill" nil (xav-a64-csp-dir-alloc-dump "xfn_osda_p" t nil nil))))
+
+;; Negative A-CSP fixtures proving missing `alloc-direct`, cold `(rt-cold 0)`, and forged `(site ...)` still fail closed.
+(def- xav-a64-csp-neg-dir-alloc-cases () -> list
+  (list
+    (list "a64-csp-neg-os-dir-alloc-no-attr" nil (xav-a64-csp-dir-alloc-dump "xfn_osda_na" nil nil nil)
+      "GC slot saved and reloaded around the call without a nil scrub")
+    (list "a64-csp-neg-os-dir-alloc-cold" nil (xav-a64-csp-dir-alloc-dump "xfn_osda_nc" t t nil)
+      "GC slot saved and reloaded around the call without a nil scrub")
+    (list "a64-csp-neg-os-dir-alloc-site" nil (xav-a64-csp-dir-alloc-dump "xfn_osda_ns" t nil t)
+      "site record on a hot alloc-direct call")))
+
 ;; All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 (def- xav-a64-neg-csp-cases () -> list
   (append (xav-a64-neg-csp-cases-a)
@@ -1711,7 +1761,8 @@
                       (append (xav-a64-csp-neg-r1074-cases)
                         (append (xav-a64-csp-neg-tag0-cases)
                           (append (xav-a64-csp-neg-movw-cases)
-                            (append (xav-a64-neg-wrap-cases) (xav-a64-neg-x27-pin-cases))))))))))))))))
+                            (append (xav-a64-neg-wrap-cases)
+                              (append (xav-a64-csp-neg-dir-alloc-cases) (xav-a64-neg-x27-pin-cases)))))))))))))))))
 
 ;; `xs` without its first `k` elements.
 (def- xav-a64-csp-drop-n ((xs list) (k i64)) -> list

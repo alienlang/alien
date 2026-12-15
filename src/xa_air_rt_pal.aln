@@ -2494,8 +2494,8 @@
 ;; Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
 (def- xa-air-rt-pal-lib-exit-trim-routines ()
   '(
-    ;; Clear TC+73800 idle_live when a root drops/replaces a LOS slab (hdr bit 2), a >=64 KiB old-gen object, or
-    ;; an old-gen object overwritten by a non-heap value (ignoring fixnums, nil, perm symbols like `t`, and nursery).
+    ;; Clear TC+73800 idle_live and cached epoch TC+70136 when a root drops/replaces a LOS slab (hdr bit 2), a >=64 KiB
+    ;; old-gen object, or an old-gen object overwritten by a non-heap value (ignoring fixnums, nil, perm symbols, nursery).
     (routine "rt_lib_drop_idle_if_ten" ((tc i64) (prev i64) (v i64)) -> ()
       (attrs noguard)
       (if (or (== prev v) (== (load i64 (i64->ptr (+ tc 73800)) 0) 0) (u>= (- (and prev 7) 1) 6)) (ret))
@@ -2503,7 +2503,7 @@
              (os i64 (tc-load old-start)) (oe i64 (tc-load old-end))
              (in_old b1 (and (!= os 0) (u< (- obj os) (- oe os)))))
         (if (or (!= (and hdr 4) 0) (and in_old (u>= (shr hdr 8) 65536)))
-          (progn (store i64 (i64->ptr (+ tc 73800)) 0 0) (ret)))
+          (progn (store i64 (i64->ptr (+ tc 73800)) 0 0) (store i64 (i64->ptr (+ tc 70136)) 0 0) (ret)))
         (if in_old
           (let* ((vtg i64 (and v 7)) (vo i64 (if (u< (- vtg 1) 6) (- v vtg) 0))
                  (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)))
@@ -2511,7 +2511,7 @@
                     (and (or (== ns 0) (u>= (- vo ns) (- ne ns)))
                          (or (== os 0) (u>= (- vo os) (- oe os)))
                          (== (and (load i64 (i64->ptr vo) 0) 4) 0)))
-              (store i64 (i64->ptr (+ tc 73800)) 0 0))))))
+              (progn (store i64 (i64->ptr (+ tc 73800)) 0 0) (store i64 (i64->ptr (+ tc 70136)) 0 0)))))))
 
     ;; Cold slow path of `rt_lib_exit_maybe_trim`: tracks `TC+73800` (`idle_live` across old-gen + LOS, clamped
     ;; downward), drains `rt_slab_pool` independently of local epoch, and runs major GC + trim past `max(4 MiB, 2*idle_live)`.

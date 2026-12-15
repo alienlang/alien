@@ -887,13 +887,17 @@
            ;; [0x12000..0x1e000), with the 16 KiB page size; the helper (_rt_acr_madvise_pages, the MADV_FREE wrapper's
            ;; caller) rounds lo up and hi down, so no 132 KiB-stride TC base exposes the pool-link page
            ;; [0x1e000..0x20000) or the next TC to XNU's outward page rounding.
-           (madv (p2b-labels-with c-racr "BRANCH26\t_madvise\n" nil))
+           (madv-all (p2b-labels-with c-racr "BRANCH26\t_madvise\n" nil))
+           (madv (p2b-labels-with-all c-racr (list "BRANCH26\t_madvise\n" "mov\tx2, #0x5") nil))
+           (mreuse (p2b-labels-with-all c-racr (list "BRANCH26\t_madvise\n" "mov\tx2, #0x8") nil))
            (pages (if (null madv) nil (p2b-labels-with-all c-racr (list (cat "<" (car madv) ">\n") "\tneg\t") nil)))
            (helper (if (fx= (len pages) 1) (p2b-chunk-with c-racr (list (cat "<" (car madv) ">\n") "\tneg\t")) ""))
            (hlbl (if (fx= (len pages) 1) (car pages) ""))
            (drop (if (fx= (len hlbl) 0) "" (p2b-chunk-with c-racr (list (cat "<" hlbl ">\n") "#0x130]" "#0x138]"))))
            (dcalls (if (fx= (len drop) 0) nil (p2b-page-calls (p2b-insns (s/split-lines drop) nil) hlbl -1 -1 -1 nil)))
-           (drop-ok (and b-racr (fx= (len madv) 1) (fx= (len pages) 1) (p2b-inward-helper-p helper (car madv))
+           (drop-ok (and b-racr (fx= (len madv) 1) (fx= (fx+ (len madv) (len mreuse)) (len madv-all))
+                         (null (p2b-labels-with-all c-racr (list "BRANCH26\t_madvise\n" "mov\tx2, #0x7") nil))
+                         (fx= (len pages) 1) (p2b-inward-helper-p helper (car madv))
                          (fx= (len dcalls) 3) (p2b-tc-pages-ok-p dcalls (list 1048576 1052672 1056768 1060864))
                          (not (null (member (list 0 122880 16384) dcalls)))
                          (not (null (member (list 0 69632 16384) dcalls)))
@@ -916,14 +920,18 @@
              ;; sender's neighbouring heap objects. Every call of the MADV_FREE wrapper must therefore come from the
              ;; inward whole-page helper (rt_acr_madvise_pages), reached through rt_acr_madvise_inward from the idle
              ;; slab trim (its slot top page + 2560 = #0xa00) and the linear-send detach (its head round-up #0x100f).
-             (mmadv (p2b-labels-with c-mvacr "BRANCH26\t_madvise\n" nil))
+             (mmadv-all (p2b-labels-with c-mvacr "BRANCH26\t_madvise\n" nil))
+             (mmadv (p2b-labels-with-all c-mvacr (list "BRANCH26\t_madvise\n" "mov\tx2, #0x5") nil))
+             (mmreuse (p2b-labels-with-all c-mvacr (list "BRANCH26\t_madvise\n" "mov\tx2, #0x8") nil))
              (mwrap (if (fx= (len mmadv) 1) (car mmadv) ""))
              (mcallers (if (fx= (len mwrap) 0) nil (p2b-labels-with c-mvacr (cat "<" mwrap ">\n") nil)))
              (mhelper (if (fx= (len mcallers) 1) (p2b-body-of c-mvacr (car mcallers)) ""))
              (minward (if (fx= (len mcallers) 1)
                         (p2b-labels-lacking c-mvacr (p2b-labels-with c-mvacr (cat "<" (car mcallers) ">\n") nil) "#0x130]" nil)
                         nil))
-             (mv-ok (and b-mvacr (fx= (len mmadv) 1) (fx= (len mcallers) 1) (p2b-inward-helper-p mhelper mwrap)
+             (mv-ok (and b-mvacr (fx= (len mmadv) 1) (fx= (fx+ (len mmadv) (len mmreuse)) (len mmadv-all))
+                         (null (p2b-labels-with-all c-mvacr (list "BRANCH26\t_madvise\n" "mov\tx2, #0x7") nil))
+                         (fx= (len mcallers) 1) (p2b-inward-helper-p mhelper mwrap)
                          (fx= (len minward) 1)
                          (p2b-has-p (p2b-body-of c-mvacr (car minward)) "x2, #0x4000")
                          (p2b-calls-with-p c-mvacr (car minward) "#0xa00")
