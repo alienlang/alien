@@ -1200,6 +1200,7 @@
       (-35 "ERR_ARG: V5 resolver tls_mode 1/2 requires non-zero CA digest")
       (-36 "ERR_ARG: V5 resolver tls_mode 0 requires kex_policy 0")
       (-37 "ERR_ARG: V12 resolver addr_count must be 1..4")
+      (-38 "ERR_ARG: V14 table count exceeds limit")
       (t "ERR_ARG: V2 invalid policy")))
 
   ;; Single-pass pin checker: verifies all pins are 32 B and strictly ascending, returning count (or -1 / -2 on error).
@@ -1219,6 +1220,7 @@
              (cnt (check-pins-32-sorted (netpinset-pins ps) nil "" 0)))
         (cond
           ((fx<= pid prev) -1)
+          ((fx>= pc 16) -38)
           ((or (fx< pid 1) (fx> pid 4294967295)) -2)
           ((fx= cnt -2) -1)
           ((fx= cnt -1) -3)
@@ -1240,6 +1242,7 @@
              (untr (netdomainspec-untrusted d)) (recv (netdomainspec-net-recv-ok d)))
         (cond
           ((fx<= did prev) -1)
+          ((fx>= dc 14) -38)
           ((fx= did 33)
            (cond ((not allow-timed) -5)
                  ((not (or (fx= back 1) (fx= back 4))) -7)
@@ -1360,6 +1363,7 @@
              (port (netresolverspec-port r)) (path (netresolverspec-path r)))
         (cond
           ((fx<= rid prev) -1)
+          ((fx>= idx 8) -38)
           ((or (fx< rid 1) (fx> rid 4294967295)) -22)
           ((not (or (fx= mode 1) (fx= mode 2) (and is-v6 (fx= mode 3)))) -23)
           ((or (fx< tls 0) (fx> tls 3)) -24)
@@ -1645,6 +1649,7 @@
         (cond
           ((and has-prev (not (or (fx> did cur-dom) (and (fx= did cur-dom) (fx> gid prev-gid)))))
            (res/Err "ERR_ARG: V3 tables not in strictly ascending canonical order"))
+          ((fx>= gc 256) (res/Err "ERR_ARG: V14 table count exceeds limit"))
           ((not recv-ok) (res/Err "ERR_ARG: V5 grant dom_id lacks net_recv_ok=1"))
           ((fx> new-init 1) (res/Err "ERR_ARG: V7 at most one init grant allowed"))
           ((fx> new-cnt 96) (res/Err "ERR_ARG: V14 domain exceeds 96 boot NetCap slots"))
@@ -1809,8 +1814,11 @@
   ;; Single-pass table validator V1..V24 behind os-net-policy-validate (returns "" on success).
   ;; Constants: VER V4=4, V5=5, V6=6; GFLAG IPV6=8, TIMED=64, WIRELESS=128; MAX-WIRE=65536.
   (def- validate-tables ((p NetPolicy) (ver i64)) -> str
-    (let* ((aosp1 (netpolicy-aosp1-digest p)) (ca (netpolicy-ca-bundle-digest p))
-           (ifcs (netpolicy-interfaces p)) (hm (netpolicy-hostmap p)) (ext0 (netpolicy-v6-ext p)))
+    (let* ((aosp1 (netpolicy-aosp1-digest p))
+           (ca (netpolicy-ca-bundle-digest p))
+           (ifcs (netpolicy-interfaces p))
+           (hm (netpolicy-hostmap p))
+           (ext0 (netpolicy-v6-ext p)))
       (cond
         ((or (not (fx= (len aosp1) 32)) (not (fx= (len ca) 32)))
          "ERR_ARG: V2 digest must be 32 bytes")
@@ -1819,43 +1827,59 @@
              (and (not (null ext0)) (not (v6/v6-canonical-order-p ext0))))
          "ERR_ARG: V3 tables not in strictly ascending canonical order")
         (t
-         (let* ((ca-zero (zero-digest32-p ca)) (gf (netpolicy-global-flags p))
-                (prof (netpolicy-profile p)) (back (netpolicy-backend p))
-                (is-v5 (fx= ver 5)) (is-v6 (fx= ver 6))
+         (let* ((ca-zero (zero-digest32-p ca))
+                (gf (netpolicy-global-flags p))
+                (prof (netpolicy-profile p))
+                (back (netpolicy-backend p))
+                (is-v5 (fx= ver 5))
+                (is-v6 (fx= ver 6))
                 (is-v4 (or (fx= ver 4) is-v6))
                 (v6f (if (null ext0) 0 (v6/netpolicyv6ext-v6-ext-flags ext0)))
                 (is-wl (and is-v6 (not (fx= (fxand gf 128) 0))))
                 (has-v5-ifcs (and (not (null ext0)) (not (null (v6/netpolicyv6ext-v5-interfaces ext0)))))
                 (allow-v6 (not (fx= (fxand gf 8) 0)))
                 (allow-timed (not (fx= (fxand gf 64) 0)))
-                (ress (netpolicy-resolvers p)) (pins (netpolicy-pinsets p)) (doms (netpolicy-domains p)))
+                (ress (netpolicy-resolvers p))
+                (pins (netpolicy-pinsets p))
+                (doms (netpolicy-domains p)))
            (cond
              ((and is-wl (not (null ifcs))) "ERR_ARG: V15 wireless policy forbids legacy interfaces")
              ((and (not is-wl) has-v5-ifcs) "ERR_ARG: V15 v5_interfaces requires allow_wireless flag")
              (t
               (let ((pp (validate-pinsets pins 0 0 0)))
-                (if (fx< pp 0) (val-err-str pp)
+                (if (fx< pp 0)
+                  (val-err-str pp)
                   (let ((dc (validate-domains doms prof back allow-timed 0 0)))
-                    (if (fx< dc 0) (val-err-str dc)
+                    (if (fx< dc 0)
+                      (val-err-str dc)
                       (let ((hme (if (null hm) "" (validate-hostmap hm prof allow-v6))))
-                        (if (not (equal hme "")) hme
+                        (if (not (equal hme ""))
+                          hme
                           (let ((rp (validate-resolvers ress back ca-zero pins ifcs allow-v6 is-v6 0 0 0 0)))
-                            (if (fx< rp 0) (val-err-str rp)
+                            (if (fx< rp 0)
+                              (val-err-str rp)
                               (let* ((rc (fxshr rp 28))
                                      (lbits (fxand (fxshr rp 20) 255))
                                      (rwsz (fxand rp 1048575))
                                      (ir (if (null ifcs) (res/Ok t)
                                            (validate-ifcs ifcs allow-v6 rc is-v5 is-v6 v6f back))))
-                                (if (res/err-p ir) (res/err-err ir)
+                                (if (res/err-p ir)
+                                  (res/err-err ir)
                                   (let ((gr (validate-grants-loop (netpolicy-grants p) p is-v6 ca-zero
                                                                   doms pins ress lbits hm nil -1 0 0 0 0 0 0 0)))
-                                    (if (res/err-p gr) (res/err-err gr)
+                                    (if (res/err-p gr)
+                                      (res/err-err gr)
                                       (let* ((gp (res/ok-val gr))
-                                             (pc (fxshr pp 20)) (pwsz (fxand pp 1048575))
-                                             (gc (fxshr gp 20)) (gwsz (fxand gp 1048575))
-                                             (ic (if (and is-wl (not (null ext0)))
-                                                   (len (v6/netpolicyv6ext-v5-interfaces ext0))
-                                                   (if (null ifcs) 0 (len ifcs))))
+                                             (pc (fxshr pp 20))
+                                             (pwsz (fxand pp 1048575))
+                                             (gc (fxshr gp 20))
+                                             (gwsz (fxand gp 1048575))
+                                             (ic
+                                               (cond
+                                                 ((and is-wl (not (null ext0)))
+                                                  (len (v6/netpolicyv6ext-v5-interfaces ext0)))
+                                                 ((null ifcs) 0)
+                                                 (t (len ifcs))))
                                              (hc (if (null hm) 0 (len hm)))
                                              (pbe (validate-profile-backend p is-v6 ca-zero dc ic rc pc hc gc)))
                                         (if (not (equal pbe "")) pbe

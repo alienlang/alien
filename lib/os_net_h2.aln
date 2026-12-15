@@ -843,7 +843,10 @@
     (if (or (fx< off 0) (fx< slen 0) (fx> slen (len src)) (fx< (fx- slen off) 9)) -1
       (let ((plen (fxshr (bswap32 (u8-vec-u32-at src off)) 8))) (if (or (fx> plen max-frame-size) (fx< (fx- slen off) (fx+ 9 plen))) -1 plen))))
   ;; Zero-alloc RFC 9113 frame payload copy into caller-owned !u8-vec (call after os-net-h2-frame-check-len).
-  (def os-net-h2-decode-frame-into! ((src &u8-vec) (off i64) (plen i64) (out !u8-vec)) -> !u8-vec (u8-vec-copy out 0 src (fx+ off 9) plen))
+  (def os-net-h2-decode-frame-into! ((src &u8-vec) (off i64) (plen i64) (out !u8-vec)) -> !u8-vec
+    (if (or (fx< off 0) (fx> off (len src)) (fx< plen 0) (fx> plen 16777215) (fx> plen (len out)) (fx> (fx+ 9 plen) (fx- (len src) off)))
+      (error "os-net-h2-decode-frame-into!: invalid frame offset, length, or buffer size")
+      (u8-vec-copy out 0 src (fx+ off 9) plen)))
 
   ;; Decode one RFC 9113 9-byte frame from buf starting at off, enforcing max-frame-size.
   (def os-net-h2-decode-frame ((buf str) (off i64) (max-frame-size i64)) -> H2FrameDecStep
