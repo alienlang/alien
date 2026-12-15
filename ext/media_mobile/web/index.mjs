@@ -86,6 +86,7 @@ export const RUNTIME_EXPORTS = Object.freeze([
   'alien_exit_code',
   'alien_lib_init',
   'alien_lib_thread_detach',
+  'alien_lib_thread_trim',
   'alien_lib_shutdown',
 ]);
 

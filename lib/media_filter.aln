@@ -42,7 +42,6 @@
            ((v10 !i64-vec) (i64-vec-set v9 10 m22))
            (v11 (i64-vec-set v10 11 b2)))
       (FilterColorMatrix v11)))
-
   ;; Preflight summary for a validated stage list (carries validated stages to avoid re-validation).
   (struct FilterPreflight
     (stages (list FilterStage))
@@ -54,13 +53,11 @@
     (b-vig-tabs i64)
     (b-lut-tabs i64)
     (rem-work i64))
-
-  ;; Prebuilt filter plan holding validated stages, vignette gain tables, and 256-byte brightness/contrast LUTs.
+  ;; Prebuilt executable stages with vignette gain tables and exact fused brightness/contrast LUTs.
   (struct FilterPlan
     (stages (list FilterStage))
     (vig-tabs (list i32-vec))
     (lut-tabs (list u8-vec)))
-
   ;; Returns exact planar row scratch bytes B_filt_row(w, ch) when any stage uses planar R4 scratch, else 0.
   (def filter-row-scratch-bytes ((pf FilterPreflight) (w i64) (ch i64)) -> i64
     (if (or (filterpreflight-has-mat-sat pf)
@@ -68,15 +65,12 @@
       (mf/sat-bytes-add (mf/sat-bytes-mul 2 (mf/cap-align (mf/sat-bytes-mul ch w)))
         (mf/sat-bytes-add (mf/cap-align w) 320))
       0))
-
   ;; Inline arithmetic floor division by 256 after adding 128 (Q8 half-towards-+inf rounding).
   (defmacro rshift-q8 (x)
     `(fxshr (fx+ ,x 128) 8))
-
   ;; Inline byte clamp to [0, 255] matching proved media_geom/clamp-u8 exactly.
   (defmacro clamp-u8-inl (v)
     `(let ((v# ,v)) (if (fx< v# 0) 0 (if (fx> v# 255) 255 v#))))
-
   ;; Inline unsigned 32-bit wraparound product split into 16-bit halves (overflow-free in 61-bit fixnums).
   (defmacro mul32-inl (a b)
     `(let ((a# ,a) (b# ,b))
@@ -85,11 +79,9 @@
               (b32# (fxand b# 4294967295))
               (blo# (fxand b# 65535)))
          (fxand (fx+ (fx* alo# b32#) (fxshl (fx* ahi# blo#) 16)) 4294967295))))
-
   ;; Exact unsigned 32-bit wraparound product split into 16-bit halves (overflow-free in 61-bit fixnums).
   (def mul32 ((a i64) (b i64)) -> i64
     (mul32-inl a b))
-
   ;; Validates a 12-entry 3x4 color matrix: m_ij in [-1024, 1024], b_i in [-65536, 65536].
   (def- valid-matrix? ((m i64-vec) (i i64)) -> bool
     (if (fx>= i 12)
@@ -99,7 +91,6 @@
         (if (if is-bias (or (fx< v -65536) (fx> v 65536)) (or (fx< v -1024) (fx> v 1024)))
           nil
           (valid-matrix? m (fx+ i 1))))))
-
   ;; Preflight walk over FilterStage list debiting 16 work units per stage (+ 256 per LUT stage) from rem-work.
   (def- preflight-go ((all (list FilterStage)) (xs (list FilterStage)) (ns i64) (nv i64) (nl i64)
                        (hms? bool) (wpx i64) (rem i64)) -> (res/Result FilterPreflight str)
@@ -142,11 +133,9 @@
             (if (or (fx< amt 0) (fx> amt 64) (fx< seed 0) (fx> seed 2147483647))
               (res/Err "media: invalid film grain parameter range")
               (preflight-go all (cdr xs) (fx+ ns 1) nv nl hms? (fx+ wpx 12) rem1))))))))
-
   ;; Validates stage parameters while debiting 16 work units per stage (+ 256 per LUT stage) from rem-work.
   (def filter-preflight ((stages (list FilterStage)) (rem-work i64)) -> (res/Result FilterPreflight str)
     (preflight-go stages stages 0 0 0 nil 0 rem-work))
-
   ;; Builds one 257-entry vignette gain table G[0..256] (entries in 0..256).
   (def- build-vig-tab-go ((str-q8 i64) (inn i64) (out i64) (r2 i64) (tab !i32-vec)) -> i32-vec
     (if (fx> r2 256)
@@ -160,20 +149,17 @@
              (gv (fx- 256 (rshift-q8 (fx* str-q8 sv))))
              ((t1 !i32-vec) (i32-vec-set tab r2 gv)))
         (build-vig-tab-go str-q8 inn out (fx+ r2 1) t1))))
-
   ;; Builds a 256-byte brightness LUT: lut[v] = clamp8(v + delta).
-  (def- build-bright-lut-go ((delta i64) (v i64) (tab !u8-vec)) -> u8-vec
+  (def- build-bright-lut-go ((delta i64) (v i64) (tab !u8-vec)) -> !u8-vec
     (if (fx>= v 256)
       tab
       (build-bright-lut-go delta (fx+ v 1) (u8-vec-set tab v (clamp-u8-inl (fx+ v delta))))))
-
   ;; Builds a 256-byte contrast LUT: lut[v] = clamp8(128 + rshift_q8((v - 128) * gain)).
-  (def- build-contrast-lut-go ((gain i64) (v i64) (tab !u8-vec)) -> u8-vec
+  (def- build-contrast-lut-go ((gain i64) (v i64) (tab !u8-vec)) -> !u8-vec
     (if (fx>= v 256)
       tab
       (build-contrast-lut-go gain (fx+ v 1)
                              (u8-vec-set tab v (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- v 128) gain))))))))
-
   ;; Collects vignette gain tables in stage order.
   (def- collect-vig-tabs ((xs (list FilterStage)) (acc (list i32-vec))) -> (list i32-vec)
     (if (null xs)
@@ -182,19 +168,33 @@
         ((FilterVignette str-q8 inn out)
          (collect-vig-tabs (cdr xs) (cons (build-vig-tab-go str-q8 inn out 0 (i32-vec-make 257 0)) acc)))
         (_ (collect-vig-tabs (cdr xs) acc)))))
+  ;; Builds a single rounded and clamped 1D table from a validated brightness or contrast stage.
+  (def- stage-1d-tab! ((st FilterStage)) -> !u8-vec
+    (match st
+      ((FilterBrightness d) (build-bright-lut-go d 0 (u8-vec-make 256 0)))
+      ((FilterContrast g) (build-contrast-lut-go g 0 (u8-vec-make 256 0)))
+      (_ (u8-vec-make 0 0))))
 
-  ;; Collects 256-byte brightness and contrast LUTs in stage order.
-  (def- collect-lut-tabs ((xs (list FilterStage)) (acc (list u8-vec))) -> (list u8-vec)
-    (if (null xs)
-      (reverse acc)
-      (match (car xs)
-        ((FilterBrightness d)
-         (collect-lut-tabs (cdr xs) (cons (build-bright-lut-go d 0 (u8-vec-make 256 0)) acc)))
-        ((FilterContrast g)
-         (collect-lut-tabs (cdr xs) (cons (build-contrast-lut-go g 0 (u8-vec-make 256 0)) acc)))
-        (_ (collect-lut-tabs (cdr xs) acc)))))
+  ;; Collapses consecutive 1D stages in exact order, using self-tail recursion even on Wasm32 without tail calls.
+  (def- build-fused-plan ((xs (list FilterStage)) (vtabs (list i32-vec))
+                          (stages (list FilterStage)) (tabs (list u8-vec))
+                          (pending bool) (first FilterStage) (tab !u8-vec)) -> FilterPlan
+    (cond
+      ((null xs)
+       (make-FilterPlan (reverse (if pending (cons first stages) stages)) vtabs
+                       (reverse (if pending (cons tab tabs) tabs))))
+      ((match (car xs) ((FilterBrightness _) t) ((FilterContrast _) t) (_ nil))
+       (let* ((st (car xs))
+              ((next !u8-vec) (stage-1d-tab! st)))
+         (if pending
+           (let (((t1 !u8-vec) (u8-vec-lut256 tab 0 tab 0 next 256)))
+             (build-fused-plan (cdr xs) vtabs stages tabs t first t1))
+           (build-fused-plan (cdr xs) vtabs stages tabs t st next))))
+      (pending
+       (build-fused-plan xs vtabs (cons first stages) (cons tab tabs) nil first (u8-vec-make 0 0)))
+      (t (build-fused-plan (cdr xs) vtabs (cons (car xs) stages) tabs nil first tab))))
 
-  ;; Pops a leading brightness or contrast 256-byte 1D LUT from FilterPlan for fusion into a preceding LUT stage.
+  ;; Pops a leading executable 1D LUT (possibly fused) for composition into a preceding LUT stage.
   (def filter-pop-leading-1d-lut ((fp FilterPlan)) -> (values (res/Option u8-vec) FilterPlan)
     (let ((stages (filterplan-stages fp))
           (ltabs (filterplan-lut-tabs fp)))
@@ -210,7 +210,7 @@
   ;; Builds a FilterPlan directly from an already-validated FilterPreflight (zero second validation pass).
   (def filter-plan-from-preflight ((pf FilterPreflight)) -> FilterPlan
     (let ((stages (filterpreflight-stages pf)))
-      (make-FilterPlan stages (collect-vig-tabs stages nil) (collect-lut-tabs stages nil))))
+      (build-fused-plan stages (collect-vig-tabs stages nil) nil nil nil (FilterBrightness 0) (u8-vec-make 0 0))))
 
   ;; Validates stages and builds a FilterPlan with precomputed read-only vignette gain tables (never traps on bad params).
   (def filter-build-plan ((stages (list FilterStage))) -> (res/Result FilterPlan str)
