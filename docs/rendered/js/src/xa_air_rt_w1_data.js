@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2366,7 +2366,7 @@ function xaAirRtW1dX64EwRoutines() {
 
 /** Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged. */
 function xaAirRtW1dA64Shared() {
-  return ["rt_w1x_f64_sum_sse", "rt_w1x_f64_dot_sse", "rt_w1x_f64_axpy_sse"];
+  return ["rt_w1x_f64_sum_sse", "rt_w1x_f64_dot_sse", "rt_w1x_f64_axpy_sse", "rt_w1x_f64_mul_add1_sse"];
 }
 
 /**
@@ -5384,462 +5384,486 @@ function xaAirRtW1dSimdFilterI32() {
         ],
         [sym("portable"), [sym("ret"), 0n]]
       ]
-    ],
-    [
-      sym("routine"),
-      "rt_w1x_i32_mask_range_avx",
-      [
-        [sym("vp"), sym("ptr")],
-        [sym("dst"), sym("ptr")],
-        [sym("lo"), sym("i64")],
-        [sym("hi"), sym("i64")],
-        [sym("mn"), sym("i64")],
-        [sym("mx"), sym("i64")]
-      ],
-      sym("->"),
-      null,
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("impl"),
-        [
-          sym("x86-64"),
-          [
-            sym("let*"),
-            [
-              [sym("vmn"), [sym("vec"), sym("i32"), 8n], [sym("vbcast"), [sym("vec"), sym("i32"), 8n], sym("mn")]],
-              [sym("vmx"), [sym("vec"), sym("i32"), 8n], [sym("vbcast"), [sym("vec"), sym("i32"), 8n], sym("mx")]],
-              [sym("cur"), sym("ptr"), [sym("ptr+"), sym("vp"), [sym("shl"), sym("lo"), 2n]]],
-              [sym("dp"), sym("ptr"), sym("dst")],
-              [sym("n"), sym("i64"), [sym("-"), sym("hi"), sym("lo")]],
-              [sym("k"), sym("i64"), [sym("shr"), sym("n"), 4n]]
-            ],
-            [
-              sym("while"),
-              [sym(">"), sym("k"), 0n],
-              [
-                sym("let*"),
-                [
-                  [
-                    sym("x0"),
-                    [sym("vec"), sym("i32"), 8n],
-                    [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("cur"), 0n]
-                  ],
-                  [
-                    sym("x1"),
-                    [sym("vec"), sym("i32"), 8n],
-                    [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("cur"), 32n]
-                  ],
-                  [
-                    sym("m0"),
-                    sym("i64"),
-                    [
-                      sym("xor"),
-                      [
-                        sym("vmask"),
-                        [sym("vor"), [sym("vgt"), sym("vmn"), sym("x0")], [sym("vgt"), sym("x0"), sym("vmx")]]
-                      ],
-                      255n
-                    ]
-                  ],
-                  [
-                    sym("m1"),
-                    sym("i64"),
-                    [
-                      sym("xor"),
-                      [
-                        sym("vmask"),
-                        [sym("vor"), [sym("vgt"), sym("vmn"), sym("x1")], [sym("vgt"), sym("x1"), sym("vmx")]]
-                      ],
-                      255n
-                    ]
-                  ]
-                ],
-                [sym("store"), sym("i8"), sym("dp"), 0n, [sym("trunc"), sym("i8"), sym("m0")]],
-                [sym("store"), sym("i8"), sym("dp"), 1n, [sym("trunc"), sym("i8"), sym("m1")]],
-                [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 2n]],
-                [sym("set!"), sym("cur"), [sym("ptr+"), sym("cur"), 64n]],
-                [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
-              ]
-            ],
-            [sym("vzeroupper")],
-            [
-              sym("let"),
-              [
-                [sym("rem_b"), sym("i64"), [sym("and"), sym("n"), -16n]],
-                [sym("span"), sym("i64"), [sym("-"), sym("mx"), sym("mn")]]
-              ],
-              [
-                sym("while"),
-                [sym("<"), sym("rem_b"), sym("n")],
-                [
-                  sym("let"),
-                  [
-                    [sym("b"), sym("i64"), 0n],
-                    [sym("bit"), sym("i64"), 0n],
-                    [
-                      sym("lim"),
-                      sym("i64"),
-                      [
-                        sym("select"),
-                        [sym("<"), [sym("+"), sym("rem_b"), 8n], sym("n")],
-                        [sym("+"), sym("rem_b"), 8n],
-                        sym("n")
-                      ]
-                    ]
-                  ],
-                  [
-                    sym("while"),
-                    [sym("<"), [sym("+"), sym("rem_b"), sym("bit")], sym("lim")],
-                    [
-                      sym("if"),
-                      [
-                        sym("u<="),
-                        [
-                          sym("-"),
-                          [
-                            sym("sext"),
-                            sym("i64"),
-                            [
-                              sym("loadx"),
-                              sym("i32"),
-                              sym("vp"),
-                              [sym("+"), sym("lo"), [sym("+"), sym("rem_b"), sym("bit")]],
-                              4n,
-                              0n
-                            ]
-                          ],
-                          sym("mn")
-                        ],
-                        sym("span")
-                      ],
-                      [sym("set!"), sym("b"), [sym("or"), sym("b"), [sym("shl"), 1n, sym("bit")]]]
-                    ],
-                    [sym("set!"), sym("bit"), [sym("+"), sym("bit"), 1n]]
-                  ],
-                  [sym("store"), sym("i8"), sym("dp"), 0n, [sym("trunc"), sym("i8"), sym("b")]],
-                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 1n]],
-                  [sym("set!"), sym("rem_b"), [sym("+"), sym("rem_b"), 8n]]
-                ]
-              ]
-            ]
-          ]
-        ],
-        [sym("portable"), [sym("ret")]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_w1x_f64_mul_add1_avx",
-      [
-        [sym("pa"), sym("ptr")],
-        [sym("pb"), sym("ptr")],
-        [sym("pd"), sym("ptr")],
-        [sym("n"), sym("i64")],
-        [sym("alpha"), sym("f64")],
-        [sym("one"), sym("f64")]
-      ],
-      sym("->"),
-      null,
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("impl"),
-        [
-          sym("x86-64"),
-          [
-            sym("let"),
-            [
-              [
-                sym("va"),
-                [sym("vec"), sym("f64"), 4n],
-                [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("alpha")]
-              ],
-              [sym("v1"), [sym("vec"), sym("f64"), 4n], [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("one")]],
-              [sym("ca"), sym("ptr"), sym("pa")],
-              [sym("cb"), sym("ptr"), sym("pb")],
-              [sym("cd"), sym("ptr"), sym("pd")],
-              [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3n]]
-            ],
-            [
-              sym("while"),
-              [sym(">"), sym("k"), 0n],
-              [
-                sym("let"),
-                [
-                  [
-                    sym("a0"),
-                    [sym("vec"), sym("f64"), 4n],
-                    [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("ca"), 0n]
-                  ],
-                  [
-                    sym("a1"),
-                    [sym("vec"), sym("f64"), 4n],
-                    [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("ca"), 32n]
-                  ],
-                  [
-                    sym("b0"),
-                    [sym("vec"), sym("f64"), 4n],
-                    [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("cb"), 0n]
-                  ],
-                  [
-                    sym("b1"),
-                    [sym("vec"), sym("f64"), 4n],
-                    [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("cb"), 32n]
-                  ]
-                ],
-                [
-                  sym("vstore"),
-                  [sym("vec"), sym("f64"), 4n],
-                  sym("cd"),
-                  0n,
-                  [sym("vmul"), sym("a0"), [sym("vadd"), sym("v1"), [sym("vmul"), sym("va"), sym("b0")]]]
-                ],
-                [
-                  sym("vstore"),
-                  [sym("vec"), sym("f64"), 4n],
-                  sym("cd"),
-                  32n,
-                  [sym("vmul"), sym("a1"), [sym("vadd"), sym("v1"), [sym("vmul"), sym("va"), sym("b1")]]]
-                ],
-                [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 64n]],
-                [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 64n]],
-                [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 64n]],
-                [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
-              ]
-            ],
-            [sym("vzeroupper")],
-            [
-              sym("let"),
-              [[sym("i"), sym("i64"), [sym("and"), sym("n"), -8n]]],
-              [
-                sym("while"),
-                [sym("<"), sym("i"), sym("n")],
-                [
-                  sym("storex"),
-                  sym("f64"),
-                  sym("pd"),
-                  sym("i"),
-                  8n,
-                  0n,
-                  [
-                    sym("fmul"),
-                    [sym("loadx"), sym("f64"), sym("pa"), sym("i"), 8n, 0n],
-                    [
-                      sym("fadd"),
-                      1.0,
-                      [sym("fmul"), sym("alpha"), [sym("loadx"), sym("f64"), sym("pb"), sym("i"), 8n, 0n]]
-                    ]
-                  ]
-                ],
-                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
-              ]
-            ]
-          ]
-        ],
-        [sym("portable"), [sym("ret")]]
-      ]
     ]
   ];
 }
 
-/** Builds the scalar bitmask refinement loop shared by f64 mask kernels (and the Win64 fallback arm). */
+/** Packed i32 range bitmask & f64 mul-add1 SIMD kernels (AVX2 + AArch64 NEON + x86-64 SSE2). */
 // local
-function xaAirRtW1dF64MaskTail(stepForm) {
-  return xaAirRtTmplS1([
-    sym("while"),
-    [sym("<"), sym("bi"), sym("nb")],
-    [
-      sym("let"),
-      [
-        [
-          sym("mb"),
-          sym("i64"),
-          [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("mp"), sym("bi"), 1n, 0n]]
-        ],
-        [sym("base"), sym("i64"), [sym("+"), sym("lo"), [sym("shl"), sym("bi"), 3n]]],
-        [sym("ob"), sym("i64"), 0n]
-      ],
-      [
-        sym("while"),
-        [sym("!="), sym("mb"), 0n],
-        [
-          sym("let*"),
-          [
-            [sym("tz"), sym("i64"), [sym("ctz"), sym("mb")]],
-            [sym("idx"), sym("i64"), [sym("+"), sym("base"), sym("tz")]]
-          ],
-          [sym("if"), [sym("u>="), sym("idx"), sym("vn")], [sym("tailcall"), "rt_prim_oob"]],
-          sym("$x0"),
-          [sym("set!"), sym("mb"), [sym("and"), sym("mb"), [sym("-"), sym("mb"), 1n]]]
-        ]
-      ],
-      [sym("storex"), sym("i8"), sym("dp"), sym("bi"), 1n, 0n, [sym("trunc"), sym("i8"), sym("ob")]]
-    ],
-    [sym("set!"), sym("bi"), [sym("+"), sym("bi"), 1n]]
-  ], sym("$x0"), stepForm);
-}
-
-/** Builds an AVX2 8-lane/iter f64 packed-bitmask filter routine (`rt_w1x_f64_mask_range_avx` / `rt_w1x_f64_mask_lt_avx`). */
-// local
-function xaAirRtW1dF64MaskRoutine(rname, extraParams, vbinds, m0Expr, m1Expr, tailStep, winP) {
-  const tail_2 = xaAirRtW1dF64MaskTail(tailStep);
-  return xaAirRtTmplS3([
+function xaAirRtW1dSimdFilterI32b() {
+  return [[
     sym("routine"),
-    sym("$x0"),
+    "rt_w1x_i32_mask_range_avx",
     [
       [sym("vp"), sym("ptr")],
-      [sym("mp"), sym("ptr")],
-      [sym("dp"), sym("ptr")],
+      [sym("dst"), sym("ptr")],
       [sym("lo"), sym("i64")],
-      [sym("vn"), sym("i64")],
-      [sym("nb"), sym("i64")],
-      [sym("$@"), sym("$x1")]
+      [sym("hi"), sym("i64")],
+      [sym("mn"), sym("i64")],
+      [sym("mx"), sym("i64")]
     ],
     sym("->"),
     null,
     [sym("attrs"), sym("noguard")],
-    cons(sym("impl"), sym("$x2"))
-  ], [sym("$x0"), sym("$x1"), sym("$x2")], rname, extraParams, xaAirRtTmplSubst(cons([
-    sym("x86-64"),
     [
-      sym("let*"),
+      sym("impl"),
       [
-        [sym("$@"), sym("$x0")],
-        [sym("safe_b"), sym("i64"), [sym("shr"), [sym("-"), sym("vn"), sym("lo")], 3n]],
-        [
-          sym("lim_b"),
-          sym("i64"),
-          [sym("select"), [sym("<"), sym("nb"), sym("safe_b")], sym("nb"), sym("safe_b")]
-        ],
-        [sym("bi"), sym("i64"), 0n],
-        [sym("cur"), sym("ptr"), [sym("ptr+"), sym("vp"), [sym("shl"), sym("lo"), 3n]]]
-      ],
-      [
-        sym("while"),
-        [sym("<"), sym("bi"), sym("lim_b")],
+        sym("x86-64"),
         [
           sym("let*"),
           [
-            [
-              sym("mb"),
-              sym("i64"),
-              [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("mp"), sym("bi"), 1n, 0n]]
-            ],
-            [
-              sym("x0"),
-              [sym("vec"), sym("f64"), 4n],
-              [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("cur"), 0n]
-            ],
-            [
-              sym("x1"),
-              [sym("vec"), sym("f64"), 4n],
-              [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("cur"), 32n]
-            ],
-            [sym("m0"), sym("i64"), sym("$x1")],
-            [sym("m1"), sym("i64"), sym("$x2")]
+            [sym("vmn"), [sym("vec"), sym("i32"), 8n], [sym("vbcast"), [sym("vec"), sym("i32"), 8n], sym("mn")]],
+            [sym("vmx"), [sym("vec"), sym("i32"), 8n], [sym("vbcast"), [sym("vec"), sym("i32"), 8n], sym("mx")]],
+            [sym("cur"), sym("ptr"), [sym("ptr+"), sym("vp"), [sym("shl"), sym("lo"), 2n]]],
+            [sym("dp"), sym("ptr"), sym("dst")],
+            [sym("n"), sym("i64"), [sym("-"), sym("hi"), sym("lo")]],
+            [sym("k"), sym("i64"), [sym("shr"), sym("n"), 4n]]
           ],
           [
-            sym("storex"),
-            sym("i8"),
-            sym("dp"),
-            sym("bi"),
-            1n,
-            0n,
+            sym("while"),
+            [sym(">"), sym("k"), 0n],
             [
-              sym("trunc"),
-              sym("i8"),
-              [sym("and"), sym("mb"), [sym("or"), sym("m0"), [sym("shl"), sym("m1"), 4n]]]
+              sym("let*"),
+              [
+                [
+                  sym("x0"),
+                  [sym("vec"), sym("i32"), 8n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("cur"), 0n]
+                ],
+                [
+                  sym("x1"),
+                  [sym("vec"), sym("i32"), 8n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("cur"), 32n]
+                ],
+                [
+                  sym("m0"),
+                  sym("i64"),
+                  [
+                    sym("xor"),
+                    [
+                      sym("vmask"),
+                      [sym("vor"), [sym("vgt"), sym("vmn"), sym("x0")], [sym("vgt"), sym("x0"), sym("vmx")]]
+                    ],
+                    255n
+                  ]
+                ],
+                [
+                  sym("m1"),
+                  sym("i64"),
+                  [
+                    sym("xor"),
+                    [
+                      sym("vmask"),
+                      [sym("vor"), [sym("vgt"), sym("vmn"), sym("x1")], [sym("vgt"), sym("x1"), sym("vmx")]]
+                    ],
+                    255n
+                  ]
+                ]
+              ],
+              [sym("store"), sym("i8"), sym("dp"), 0n, [sym("trunc"), sym("i8"), sym("m0")]],
+              [sym("store"), sym("i8"), sym("dp"), 1n, [sym("trunc"), sym("i8"), sym("m1")]],
+              [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 2n]],
+              [sym("set!"), sym("cur"), [sym("ptr+"), sym("cur"), 64n]],
+              [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
             ]
           ],
-          [sym("set!"), sym("cur"), [sym("ptr+"), sym("cur"), 64n]],
-          [sym("set!"), sym("bi"), [sym("+"), sym("bi"), 1n]]
-        ]
-      ],
-      [sym("vzeroupper")],
-      sym("$x3")
-    ]
-  ], sym("$x4")), [sym("$x0"), sym("$x1"), sym("$x2"), sym("$x3"), sym("$x4")], [
-    vbinds,
-    m0Expr,
-    m1Expr,
-    tail_2,
-    (
-      al_truthy(winP)
-        ? xaAirRtTmplS1([
-          [sym("windows"), [sym("let"), [[sym("bi"), sym("i64"), 0n]], sym("$x0")]],
-          [sym("portable"), [sym("ret")]]
-        ], sym("$x0"), tail_2)
-        : [[sym("portable"), [sym("ret")]]]
-    )
-  ]));
-}
-
-/** AVX2 packed-bitmask f64 filter kernels (8 f64s/iter via vcmppd + vmovmskpd, 100% NaN-safe, zero branches!). */
-// local
-function xaAirRtW1dSimdMaskF64() {
-  return [
-    xaAirRtW1dF64MaskRoutine("rt_w1x_f64_mask_range_avx", [[sym("mn"), sym("f64")], [sym("mx"), sym("f64")]], [
-      [sym("vmn"), [sym("vec"), sym("f64"), 4n], [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("mn")]],
-      [sym("vmx"), [sym("vec"), sym("f64"), 4n], [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("mx")]]
-    ], [
-      sym("and"),
-      [
-        sym("vmask"),
-        [sym("vor"), [sym("vgt"), sym("x0"), sym("vmn")], [sym("veq"), sym("x0"), sym("vmn")]]
-      ],
-      [
-        sym("vmask"),
-        [sym("vor"), [sym("vgt"), sym("vmx"), sym("x0")], [sym("veq"), sym("x0"), sym("vmx")]]
-      ]
-    ], [
-      sym("and"),
-      [
-        sym("vmask"),
-        [sym("vor"), [sym("vgt"), sym("x1"), sym("vmn")], [sym("veq"), sym("x1"), sym("vmn")]]
-      ],
-      [
-        sym("vmask"),
-        [sym("vor"), [sym("vgt"), sym("vmx"), sym("x1")], [sym("veq"), sym("x1"), sym("vmx")]]
-      ]
-    ], [
-      sym("let"),
-      [[sym("x"), sym("f64"), [sym("loadx"), sym("f64"), sym("vp"), sym("idx"), 8n, 0n]]],
-      [
-        sym("set!"),
-        sym("ob"),
-        [
-          sym("or"),
-          sym("ob"),
+          [sym("vzeroupper")],
           [
-            sym("shl"),
+            sym("let"),
             [
-              sym("and"),
-              [sym("select"), [sym("f>="), sym("x"), sym("mn")], 1n, 0n],
-              [sym("select"), [sym("f<="), sym("x"), sym("mx")], 1n, 0n]
+              [sym("rem_b"), sym("i64"), [sym("and"), sym("n"), -16n]],
+              [sym("span"), sym("i64"), [sym("-"), sym("mx"), sym("mn")]]
             ],
-            sym("tz")
+            [
+              sym("while"),
+              [sym("<"), sym("rem_b"), sym("n")],
+              [
+                sym("let"),
+                [
+                  [sym("b"), sym("i64"), 0n],
+                  [sym("bit"), sym("i64"), 0n],
+                  [
+                    sym("lim"),
+                    sym("i64"),
+                    [
+                      sym("select"),
+                      [sym("<"), [sym("+"), sym("rem_b"), 8n], sym("n")],
+                      [sym("+"), sym("rem_b"), 8n],
+                      sym("n")
+                    ]
+                  ]
+                ],
+                [
+                  sym("while"),
+                  [sym("<"), [sym("+"), sym("rem_b"), sym("bit")], sym("lim")],
+                  [
+                    sym("if"),
+                    [
+                      sym("u<="),
+                      [
+                        sym("-"),
+                        [
+                          sym("sext"),
+                          sym("i64"),
+                          [
+                            sym("loadx"),
+                            sym("i32"),
+                            sym("vp"),
+                            [sym("+"), sym("lo"), [sym("+"), sym("rem_b"), sym("bit")]],
+                            4n,
+                            0n
+                          ]
+                        ],
+                        sym("mn")
+                      ],
+                      sym("span")
+                    ],
+                    [sym("set!"), sym("b"), [sym("or"), sym("b"), [sym("shl"), 1n, sym("bit")]]]
+                  ],
+                  [sym("set!"), sym("bit"), [sym("+"), sym("bit"), 1n]]
+                ],
+                [sym("store"), sym("i8"), sym("dp"), 0n, [sym("trunc"), sym("i8"), sym("b")]],
+                [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 1n]],
+                [sym("set!"), sym("rem_b"), [sym("+"), sym("rem_b"), 8n]]
+              ]
+            ]
           ]
         ]
-      ]
-    ], true),
-    xaAirRtW1dF64MaskRoutine("rt_w1x_f64_mask_lt_avx", [[sym("mx"), sym("f64")]], [[sym("vmx"), [sym("vec"), sym("f64"), 4n], [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("mx")]]], [sym("vmask"), [sym("vgt"), sym("vmx"), sym("x0")]], [sym("vmask"), [sym("vgt"), sym("vmx"), sym("x1")]], [
-      sym("set!"),
-      sym("ob"),
+      ],
       [
-        sym("or"),
-        sym("ob"),
+        sym("aarch64"),
         [
-          sym("shl"),
+          sym("let*"),
           [
-            sym("select"),
-            [sym("f<"), [sym("loadx"), sym("f64"), sym("vp"), sym("idx"), 8n, 0n], sym("mx")],
-            1n,
-            0n
+            [sym("vmn"), [sym("vec"), sym("i32"), 4n], [sym("vbcast"), [sym("vec"), sym("i32"), 4n], sym("mn")]],
+            [sym("vmx"), [sym("vec"), sym("i32"), 4n], [sym("vbcast"), [sym("vec"), sym("i32"), 4n], sym("mx")]],
+            [sym("cur"), sym("ptr"), [sym("ptr+"), sym("vp"), [sym("shl"), sym("lo"), 2n]]],
+            [sym("dp"), sym("ptr"), sym("dst")],
+            [sym("n"), sym("i64"), [sym("-"), sym("hi"), sym("lo")]],
+            [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3n]]
           ],
-          sym("tz")
+          [
+            sym("while"),
+            [sym(">"), sym("k"), 0n],
+            [
+              sym("let*"),
+              [
+                [
+                  sym("x0"),
+                  [sym("vec"), sym("i32"), 4n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 4n], sym("cur"), 0n]
+                ],
+                [
+                  sym("x1"),
+                  [sym("vec"), sym("i32"), 4n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 4n], sym("cur"), 16n]
+                ],
+                [
+                  sym("m0"),
+                  sym("i64"),
+                  [
+                    sym("xor"),
+                    [
+                      sym("vmask"),
+                      [sym("vor"), [sym("vgt"), sym("vmn"), sym("x0")], [sym("vgt"), sym("x0"), sym("vmx")]]
+                    ],
+                    15n
+                  ]
+                ],
+                [
+                  sym("m1"),
+                  sym("i64"),
+                  [
+                    sym("xor"),
+                    [
+                      sym("vmask"),
+                      [sym("vor"), [sym("vgt"), sym("vmn"), sym("x1")], [sym("vgt"), sym("x1"), sym("vmx")]]
+                    ],
+                    15n
+                  ]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i8"),
+                sym("dp"),
+                0n,
+                [sym("trunc"), sym("i8"), [sym("or"), sym("m0"), [sym("shl"), sym("m1"), 4n]]]
+              ],
+              [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 1n]],
+              [sym("set!"), sym("cur"), [sym("ptr+"), sym("cur"), 32n]],
+              [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+            ]
+          ],
+          [
+            sym("let"),
+            [
+              [sym("rem"), sym("i64"), [sym("and"), sym("n"), -8n]],
+              [sym("span"), sym("i64"), [sym("-"), sym("mx"), sym("mn")]]
+            ],
+            [
+              sym("if"),
+              [sym("<"), sym("rem"), sym("n")],
+              [
+                sym("let"),
+                [[sym("b"), sym("i64"), 0n], [sym("bit"), sym("i64"), 0n]],
+                [
+                  sym("while"),
+                  [sym("<"), [sym("+"), sym("rem"), sym("bit")], sym("n")],
+                  [
+                    sym("if"),
+                    [
+                      sym("u<="),
+                      [
+                        sym("-"),
+                        [
+                          sym("sext"),
+                          sym("i64"),
+                          [
+                            sym("loadx"),
+                            sym("i32"),
+                            sym("vp"),
+                            [sym("+"), sym("lo"), [sym("+"), sym("rem"), sym("bit")]],
+                            4n,
+                            0n
+                          ]
+                        ],
+                        sym("mn")
+                      ],
+                      sym("span")
+                    ],
+                    [sym("set!"), sym("b"), [sym("or"), sym("b"), [sym("shl"), 1n, sym("bit")]]]
+                  ],
+                  [sym("set!"), sym("bit"), [sym("+"), sym("bit"), 1n]]
+                ],
+                [sym("store"), sym("i8"), sym("dp"), 0n, [sym("trunc"), sym("i8"), sym("b")]]
+              ]
+            ]
+          ]
         ]
-      ]
-    ], null)
-  ];
+      ],
+      [sym("portable"), [sym("ret")]]
+    ]
+  ], [
+    sym("routine"),
+    "rt_w1x_f64_mul_add1_avx",
+    [
+      [sym("pa"), sym("ptr")],
+      [sym("pb"), sym("ptr")],
+      [sym("pd"), sym("ptr")],
+      [sym("n"), sym("i64")],
+      [sym("alpha"), sym("f64")],
+      [sym("one"), sym("f64")]
+    ],
+    sym("->"),
+    null,
+    [sym("attrs"), sym("noguard")],
+    [
+      sym("impl"),
+      [
+        sym("x86-64"),
+        [
+          sym("let"),
+          [
+            [
+              sym("va"),
+              [sym("vec"), sym("f64"), 4n],
+              [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("alpha")]
+            ],
+            [sym("v1"), [sym("vec"), sym("f64"), 4n], [sym("vbcast"), [sym("vec"), sym("f64"), 4n], sym("one")]],
+            [sym("ca"), sym("ptr"), sym("pa")],
+            [sym("cb"), sym("ptr"), sym("pb")],
+            [sym("cd"), sym("ptr"), sym("pd")],
+            [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3n]]
+          ],
+          [
+            sym("while"),
+            [sym(">"), sym("k"), 0n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("a0"),
+                  [sym("vec"), sym("f64"), 4n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("ca"), 0n]
+                ],
+                [
+                  sym("a1"),
+                  [sym("vec"), sym("f64"), 4n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("ca"), 32n]
+                ],
+                [
+                  sym("b0"),
+                  [sym("vec"), sym("f64"), 4n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("cb"), 0n]
+                ],
+                [
+                  sym("b1"),
+                  [sym("vec"), sym("f64"), 4n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 4n], sym("cb"), 32n]
+                ]
+              ],
+              [
+                sym("vstore"),
+                [sym("vec"), sym("f64"), 4n],
+                sym("cd"),
+                0n,
+                [sym("vmul"), sym("a0"), [sym("vadd"), sym("v1"), [sym("vmul"), sym("va"), sym("b0")]]]
+              ],
+              [
+                sym("vstore"),
+                [sym("vec"), sym("f64"), 4n],
+                sym("cd"),
+                32n,
+                [sym("vmul"), sym("a1"), [sym("vadd"), sym("v1"), [sym("vmul"), sym("va"), sym("b1")]]]
+              ],
+              [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 64n]],
+              [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 64n]],
+              [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 64n]],
+              [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+            ]
+          ],
+          [sym("vzeroupper")],
+          [
+            sym("let"),
+            [[sym("i"), sym("i64"), [sym("and"), sym("n"), -8n]]],
+            [
+              sym("while"),
+              [sym("<"), sym("i"), sym("n")],
+              [
+                sym("storex"),
+                sym("f64"),
+                sym("pd"),
+                sym("i"),
+                8n,
+                0n,
+                [
+                  sym("fmul"),
+                  [sym("loadx"), sym("f64"), sym("pa"), sym("i"), 8n, 0n],
+                  [
+                    sym("fadd"),
+                    1.0,
+                    [sym("fmul"), sym("alpha"), [sym("loadx"), sym("f64"), sym("pb"), sym("i"), 8n, 0n]]
+                  ]
+                ]
+              ],
+              [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+            ]
+          ]
+        ]
+      ],
+      [sym("portable"), [sym("ret")]]
+    ]
+  ], [
+    sym("routine"),
+    "rt_w1x_f64_mul_add1_sse",
+    [
+      [sym("pa"), sym("ptr")],
+      [sym("pb"), sym("ptr")],
+      [sym("pd"), sym("ptr")],
+      [sym("n"), sym("i64")],
+      [sym("alpha"), sym("f64")],
+      [sym("one"), sym("f64")]
+    ],
+    sym("->"),
+    null,
+    [sym("attrs"), sym("noguard")],
+    [
+      sym("impl"),
+      [
+        sym("x86-64"),
+        [
+          sym("let"),
+          [
+            [
+              sym("va"),
+              [sym("vec"), sym("f64"), 2n],
+              [sym("vbcast"), [sym("vec"), sym("f64"), 2n], sym("alpha")]
+            ],
+            [sym("v1"), [sym("vec"), sym("f64"), 2n], [sym("vbcast"), [sym("vec"), sym("f64"), 2n], sym("one")]],
+            [sym("ca"), sym("ptr"), sym("pa")],
+            [sym("cb"), sym("ptr"), sym("pb")],
+            [sym("cd"), sym("ptr"), sym("pd")],
+            [sym("k"), sym("i64"), [sym("shr"), sym("n"), 2n]]
+          ],
+          [
+            sym("while"),
+            [sym(">"), sym("k"), 0n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("a0"),
+                  [sym("vec"), sym("f64"), 2n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 2n], sym("ca"), 0n]
+                ],
+                [
+                  sym("a1"),
+                  [sym("vec"), sym("f64"), 2n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 2n], sym("ca"), 16n]
+                ],
+                [
+                  sym("b0"),
+                  [sym("vec"), sym("f64"), 2n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 2n], sym("cb"), 0n]
+                ],
+                [
+                  sym("b1"),
+                  [sym("vec"), sym("f64"), 2n],
+                  [sym("vload"), [sym("vec"), sym("f64"), 2n], sym("cb"), 16n]
+                ]
+              ],
+              [
+                sym("vstore"),
+                [sym("vec"), sym("f64"), 2n],
+                sym("cd"),
+                0n,
+                [sym("vmul"), sym("a0"), [sym("vadd"), sym("v1"), [sym("vmul"), sym("va"), sym("b0")]]]
+              ],
+              [
+                sym("vstore"),
+                [sym("vec"), sym("f64"), 2n],
+                sym("cd"),
+                16n,
+                [sym("vmul"), sym("a1"), [sym("vadd"), sym("v1"), [sym("vmul"), sym("va"), sym("b1")]]]
+              ],
+              [sym("set!"), sym("ca"), [sym("ptr+"), sym("ca"), 32n]],
+              [sym("set!"), sym("cb"), [sym("ptr+"), sym("cb"), 32n]],
+              [sym("set!"), sym("cd"), [sym("ptr+"), sym("cd"), 32n]],
+              [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+            ]
+          ],
+          [
+            sym("let"),
+            [[sym("i"), sym("i64"), [sym("and"), sym("n"), -4n]]],
+            [
+              sym("while"),
+              [sym("<"), sym("i"), sym("n")],
+              [
+                sym("storex"),
+                sym("f64"),
+                sym("pd"),
+                sym("i"),
+                8n,
+                0n,
+                [
+                  sym("fmul"),
+                  [sym("loadx"), sym("f64"), sym("pa"), sym("i"), 8n, 0n],
+                  [
+                    sym("fadd"),
+                    1.0,
+                    [sym("fmul"), sym("alpha"), [sym("loadx"), sym("f64"), sym("pb"), sym("i"), 8n, 0n]]
+                  ]
+                ]
+              ],
+              [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+            ]
+          ]
+        ]
+      ],
+      [sym("portable"), [sym("ret")]]
+    ]
+  ]];
 }
 
 /** Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives. */
@@ -5854,6 +5878,7 @@ function xaAirRtW1dX64SimdRoutines() {
       xaAirRtW1dSimdPart08b(),
       xaAirRtW1dSimdPart09(),
       xaAirRtW1dSimdFilterI32(),
+      xaAirRtW1dSimdFilterI32b(),
       xaAirRtW1dSimdMaskF64(),
       xaAirRtW1dSimdExtraA(),
       xaAirRtW1dSimdExtraB()
