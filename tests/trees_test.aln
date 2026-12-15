@@ -292,8 +292,15 @@
          (grad (f64-vec-from-list (list g h h)))
          (opts (thist/make-gbdtoptions 1 1 2 1 1.0 0.0 0.5))
          (bt (car (thist/build-tree-reg bst grad rids 3 2 opts (f64-vec-make 3 0.0))))
-         (ok-tie (fx= (fxand (i32-vec-ref (thist/builttree-splits bt) 0) 4095) 0)))
-    (and ok-bins ok-tie)))
+         (ok-tie (fx= (fxand (i32-vec-ref (thist/builttree-splits bt) 0) 4095) 0))
+         (nan (f64/ 0.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (ok-ts (and (f64= (thist/tree-score (f64-vec-make 0 0.0) (f64-vec-make 4 0.0) 0 0) 0.0)
+                     (f64= (thist/tree-score (f64-vec-make 4 nan) (f64-vec-make 4 0.0) 0 0) 0.0)
+                     (f64= (thist/tree-score (f64-vec-from-list (list 0.0 0.5 0.0 0.0)) (f64-vec-make 4 0.0) 0 0) 0.0)
+                     (f64= (thist/tree-score (f64-vec-from-list (list -1.0 3.25 0.0 0.0)) (f64-vec-make 4 0.0) 0 0) 3.25)
+                     (f64= (thist/tree-score (f64-vec-from-list (list ninf 2.5 0.0 0.0)) (f64-vec-make 4 0.0) 0 0) 2.5))))
+    (and ok-bins ok-tie ok-ts)))
 
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
