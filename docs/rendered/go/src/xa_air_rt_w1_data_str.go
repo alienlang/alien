@@ -1912,10 +1912,51 @@ func xaAirRtW1dSlicePart03() any {
 }
 
 // Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-// `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+// `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 // local
 func xaAirRtW1dSlicePart04a() any {
 	a64 := xaAirRtW1dEqA64Parts()
+	eq16 := []any{
+		alSym("ret"),
+		[]any{
+			alSym("select"),
+			[]any{
+				alSym("=="),
+				[]any{
+					alSym("and"),
+					[]any{
+						alSym("vmask"),
+						[]any{
+							alSym("veq"),
+							[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("a"), 0},
+							[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("b"), 0},
+						},
+					},
+					[]any{
+						alSym("vmask"),
+						[]any{
+							alSym("veq"),
+							[]any{
+								alSym("vload"),
+								[]any{alSym("vec"), alSym("i8"), 16},
+								alSym("a"),
+								[]any{alSym("-"), alSym("n"), 16},
+							},
+							[]any{
+								alSym("vload"),
+								[]any{alSym("vec"), alSym("i8"), 16},
+								alSym("b"),
+								[]any{alSym("-"), alSym("n"), 16},
+							},
+						},
+					},
+				},
+				65535,
+			},
+			[]any{alSym("true")},
+			[]any{nil},
+		},
+	}
 	return xaAirRtPalFfiSub(
 		[]any{
 			[]any{
@@ -1992,7 +2033,15 @@ func xaAirRtW1dSlicePart04a() any {
 								[]any{alSym("b"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("wsub"), 14}}},
 							},
 							[]any{alSym("if"), []any{alSym("<"), alSym("n"), 16}, alSym("__short_eq__")},
-							[]any{alSym("impl"), alSym("__x64__"), alSym("__a64__")},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<="), alSym("n"), 32},
+								[]any{
+									alSym("impl"),
+									[]any{alSym("x86-64"), alSym("__eq16__")},
+									[]any{alSym("aarch64"), alSym("__a64_16__")},
+								},
+							},
 							[]any{
 								alSym("tailcall"),
 								"rt_w1d_eq_bytes_val",
@@ -2008,12 +2057,8 @@ func xaAirRtW1dSlicePart04a() any {
 		},
 		[]any{
 			alCons(alSym("__short_eq__"), alCons(alSym("progn"), xaAirRtW1dShortEq(alSym("n")))),
-			alCons(alSym("__x64__"), alCons(alSym("x86-64"), xaAirRtW1dEqX6416())),
-			alCons(alSym("__a64__"), []any{
-				alSym("aarch64"),
-				[]any{alSym("if"), []any{alSym("<="), alSym("n"), 32}, alHead(a64)},
-				alTail(a64),
-			}),
+			alCons(alSym("__eq16__"), eq16),
+			alCons(alSym("__a64_16__"), alHead(a64)),
 		},
 	)
 }
