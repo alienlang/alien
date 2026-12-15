@@ -533,8 +533,8 @@ enum AcrH2Conn {
             } else if (mode == 2 && Cu.gsForbiddenTrailerP(k) != nil) {
                 return phFail(ph, "forbidden trailer header " + k)
             } else if k == "te" {
-                if (!(v == "trailers") || (frags.index(forKey: "te") != nil)) {
-                    return phFail(ph, "TE other than single trailers")
+                if (!(mode == 0) || !(v == "trailers") || (frags.index(forKey: "te") != nil)) {
+                    return phFail(ph, "TE other than single trailers in request")
                 } else {
                     return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v))
                 }
@@ -638,21 +638,25 @@ enum AcrH2Conn {
             return reverse(acc)
         } else {
             let k = keys.0
-            let kl = stringDowncase(k)
-            let v = m[k]
-            if (!hdrNameOk(kl) ||
-                byte(kl, 0) == 58 ||
-                connSpecificHdrP(kl) ||
-                (kl == "te" && !(v == "trailers"))) {
+            if !(m.index(forKey: k) != nil) {
                 return mapToHeaderPairs(m, keys.1, acc)
-            } else if kl == "set-cookie" {
-                return mapToHeaderPairs(
-                    m,
-                    keys.1,
-                    pushHdrValues(kl, reverse(splitLfLoop(v, 0, 0, Int64(v.count), nil)), acc)
-                )
             } else {
-                return mapToHeaderPairs(m, keys.1, pushHdrValues(kl, [v], acc))
+                let kl = stringDowncase(k)
+                let v = m[k]
+                if (!hdrNameOk(kl) ||
+                    byte(kl, 0) == 58 ||
+                    connSpecificHdrP(kl) ||
+                    (kl == "te" && !(v == "trailers"))) {
+                    return mapToHeaderPairs(m, keys.1, acc)
+                } else if kl == "set-cookie" {
+                    return mapToHeaderPairs(
+                        m,
+                        keys.1,
+                        pushHdrValues(kl, reverse(splitLfLoop(v, 0, 0, Int64(v.count), nil)), acc)
+                    )
+                } else {
+                    return mapToHeaderPairs(m, keys.1, pushHdrValues(kl, [v], acc))
+                }
             }
         }
     }
@@ -677,7 +681,11 @@ enum AcrH2Conn {
             return swins
         } else {
             let sid = ks.0
-            return adjustStreamWins(swins.merging([sid: swins[sid] + delta]) { _, new in new }, ks.1, delta)
+            if (swins.index(forKey: sid) != nil) {
+                return adjustStreamWins(swins.merging([sid: swins[sid] + delta]) { _, new in new }, ks.1, delta)
+            } else {
+                return adjustStreamWins(swins, ks.1, delta)
+            }
         }
     }
 
@@ -685,7 +693,7 @@ enum AcrH2Conn {
     static func streamWinsOverflowP(_ swins: [Int64: Int64], _ ks: [Int64]) -> Bool {
         if ks == nil {
             return nil
-        } else if swins[ks.0] > 2147483647 {
+        } else if ((swins.index(forKey: ks.0) != nil) && swins[ks.0] > 2147483647) {
             return true
         } else {
             return streamWinsOverflowP(swins, ks.1)
@@ -755,11 +763,12 @@ enum AcrH2Conn {
     /// least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
     /// otherwise size a fresh cap-sized frame that flushes the batch first.
     static func outbufDataLimit(_ ob: H2OutBuf, _ cap: Int64, _ rem: Int64) -> Int64 {
+        let fresh = (cap > 9 ? cap - 9 : 1)
         let fill = (cap - ob.bytes) - 9
-        if (fill >= rem || fill >= 1024) {
+        if (fill > 0 && (fill >= rem || fill >= 1024)) {
             return fill
         } else {
-            return cap - 9
+            return fresh
         }
     }
 
@@ -966,11 +975,11 @@ enum AcrH2Conn {
     /// Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
     // !caps: (!io !actors)
     static func srvResetStreamChecked(_ ss: H2SrvState, _ sid: Int64, _ errCode: Int64) -> H2SrvState? {
-        let __xar_t18_tmp504 = srvCountRst(ss)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp504)) {
+        let __xar_t18_tmp505 = srvCountRst(ss)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp505)) {
             return nil
         } else {
-            let ss1 = __alienT18Unwrap(__xar_t18_tmp504)
+            let ss1 = __alienT18Unwrap(__xar_t18_tmp505)
             return srvResetStream(ss1, sid, errCode)
         }
     }
@@ -1059,11 +1068,11 @@ enum AcrH2Conn {
     /// (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
     // !caps: (!io !actors)
     static func srvOnRst(_ ss: H2SrvState, _ sid: Int64) -> H2SrvState? {
-        let __xar_t18_tmp504 = srvCountRst(ss)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp504)) {
+        let __xar_t18_tmp505 = srvCountRst(ss)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp505)) {
             return nil
         } else {
-            let ss1 = __alienT18Unwrap(__xar_t18_tmp504)
+            let ss1 = __alienT18Unwrap(__xar_t18_tmp505)
             send(ss1.writer, H2WriterCmd.h2wcancelstream(sid))
             return srvWorkerCancel(
                 h2srvstateWithActive(srvDropStream(ss1, sid), activeClear(ss1.active, sid, 1)),
@@ -1360,10 +1369,10 @@ enum AcrH2Conn {
     /// (no END_STREAM), then the final HEADERS and DATA.
     // !caps: !actors
     static func srvSendResp(_ writer: Any /* pid<H2WriterCmd> */, _ sid: Int64, _ status: Int64, _ headers: [String: String], _ body: String) -> Bool {
-        let __xar_t18_tmp504 = respEarlyHintsInfo(status, headers)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp504)) {
+        let __xar_t18_tmp505 = respEarlyHintsInfo(status, headers)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp505)) {
         } else {
-            let info = __alienT18Unwrap(__xar_t18_tmp504)
+            let info = __alienT18Unwrap(__xar_t18_tmp505)
             send(writer, H2WriterCmd.h2wsendinfo(sid, info))
         }
         send(writer, H2WriterCmd.h2wsendresp(sid, status, respStripEarlyHints(headers), body))

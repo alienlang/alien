@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 75 fns, 3 structs | 0 effectful]
+// [Alien pure view (ts) | 76 fns, 3 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -114,14 +114,22 @@ export namespace acr_grpc_codec {
     return (bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
   }
 
-  /** Read a big-endian 16-bit integer at off. */
+  /** Read a big-endian 16-bit integer at off (returns 0 if out of range). */
   export function rdU16(s: string, off: bigint): bigint {
-    return (al_wrap((al_at(s, off) << 8n)) | al_at(s, al_wrap((off + 1n))));
+    if (((off < 0n) || (off > al_wrap((al_len(s) - 2n))))) {
+      return 0n;
+    } else {
+      return (al_wrap((al_at(s, off) << 8n)) | al_at(s, al_wrap((off + 1n))));
+    }
   }
 
-  /** Read a big-endian 32-bit integer at off. */
+  /** Read a big-endian 32-bit integer at off (returns 0 if out of range). */
   export function rdU32(s: string, off: bigint): bigint {
-    return (al_wrap((al_at(s, off) << 24n)) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((off + 2n))) << 8n)) | al_at(s, al_wrap((off + 3n))))));
+    if (((off < 0n) || (off > al_wrap((al_len(s) - 4n))))) {
+      return 0n;
+    } else {
+      return (al_wrap((al_at(s, off) << 24n)) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((off + 2n))) << 8n)) | al_at(s, al_wrap((off + 3n))))));
+    }
   }
 
   /** True when s begins with prefix. */
@@ -288,8 +296,9 @@ export namespace acr_grpc_codec {
     }
   }
 
-  /** Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow. */
-  export function parseDigits(s: string, i: bigint, n: bigint, acc: bigint): bigint {
+  /** Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow. */
+  // local
+  function parseDigitsLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint {
     if ((i >= n)) {
       return acc;
     } else {
@@ -299,11 +308,20 @@ export namespace acr_grpc_codec {
         if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
           return -1n;
         } else {
-          return parseDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+          return parseDigitsLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
         }
       } else {
         return -1n;
       }
+    }
+  }
+
+  /** Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on out-of-range bounds, non-digit, or overflow. */
+  export function parseDigits(s: string, i: bigint, n: bigint, acc: bigint): bigint {
+    if (((i < 0n) || (n < 0n) || (n > al_len(s)) || (acc < 0n))) {
+      return -1n;
+    } else {
+      return parseDigitsLoop(s, i, n, acc);
     }
   }
 
@@ -463,18 +481,22 @@ export namespace acr_grpc_codec {
       return reverse(acc);
     } else {
       const k0 = head(keys);
-      const k = stringDowncase(k0);
-      const v0 = (md.get(k0) ?? null);
-      const start = _cu.mdLeft(v0, 0n, al_len(v0));
-      const v = (al_truthy(endsWith(k, "-bin")) ? v0 : al_sub(v0, start, mdRight(v0, start, al_len(v0))));
-      if (((!al_truthy(mdNameOk(k))) || al_truthy(mdReserved(k)))) {
+      if ((!md.has(k0))) {
         return mdToWire(md, tail(keys), acc);
-      } else if (al_truthy(endsWith(k, "-bin"))) {
-        return mdToWire(md, tail(keys), cons(cons(k, grpcBase64Encode(v)), acc));
-      } else if (al_truthy(mdValueOk(v))) {
-        return mdToWire(md, tail(keys), cons(cons(k, v), acc));
       } else {
-        return mdToWire(md, tail(keys), acc);
+        const k = stringDowncase(k0);
+        const v0 = (md.get(k0) ?? null);
+        const start = _cu.mdLeft(v0, 0n, al_len(v0));
+        const v = (al_truthy(endsWith(k, "-bin")) ? v0 : al_sub(v0, start, mdRight(v0, start, al_len(v0))));
+        if (((!al_truthy(mdNameOk(k))) || al_truthy(mdReserved(k)))) {
+          return mdToWire(md, tail(keys), acc);
+        } else if (al_truthy(endsWith(k, "-bin"))) {
+          return mdToWire(md, tail(keys), cons(cons(k, grpcBase64Encode(v)), acc));
+        } else if (al_truthy(mdValueOk(v))) {
+          return mdToWire(md, tail(keys), cons(cons(k, v), acc));
+        } else {
+          return mdToWire(md, tail(keys), acc);
+        }
       }
     }
   }
@@ -965,7 +987,9 @@ export namespace acr_grpc_codec {
    * table size updates before retaining any pair. On overflow close the connection.
    */
   export function gsHpackDecode(ctx: h2.Hpackctx, block: string, pos: bigint, size: bigint, count: bigint, upds: bigint, acc: readonly [string, string][]): h2.Hpackdecoderes {
-    if ((pos === al_len(block))) {
+    if (((pos < 0n) || (pos > al_len(block)))) {
+      return h2.hpackerr("HPACK decode offset out of range");
+    } else if ((pos === al_len(block))) {
       return h2.hpackok(reverse(acc), ctx);
     } else {
       const b = al_at(block, pos);
@@ -1049,11 +1073,11 @@ export namespace acr_grpc_codec {
     }
   }
 
-  /** Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped >= 1 to guarantee progress). */
+  /** Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped to 1..16777215). */
   export function headerFrames(sid: bigint, block: string, off: bigint, maxFrame: bigint, es: boolean, first: boolean, acc: readonly string[]): string {
     const n = al_len(block);
     const pos = ((off < 0n) ? 0n : ((off > n) ? n : off));
-    const mf = ((maxFrame < 1n) ? 16384n : maxFrame);
+    const mf = ((maxFrame < 1n) ? 16384n : ((maxFrame > 16777215n) ? 16777215n : maxFrame));
     const take = imin(al_wrap((n - pos)), mf);
     const last = al_bool((al_wrap((pos + take)) >= n));
     const flags = (((al_truthy(first) && al_truthy(es)) ? 1n : 0n) | (al_truthy(last) ? 4n : 0n));
@@ -1143,12 +1167,13 @@ export namespace acr_grpc_codec {
 
   /** Return t iff SETTINGS payload p[off..n) contains any SETTINGS_INITIAL_WINDOW_SIZE (id 4) entry. */
   export function grpcSettingsHasIwsP(p: string, off: bigint, n: bigint): boolean {
-    if ((off >= n)) {
+    const lim = imin(n, al_len(p));
+    if (((off < 0n) || (off > al_wrap((lim - 6n))))) {
       return null;
     } else if ((rdU16(p, off) === 4n)) {
       return true;
     } else {
-      return grpcSettingsHasIwsP(p, al_wrap((off + 6n)), n);
+      return grpcSettingsHasIwsP(p, al_wrap((off + 6n)), lim);
     }
   }
 
@@ -1175,7 +1200,7 @@ export namespace acr_grpc_codec {
       } else if ((id === 3n)) {
         return parseSettingsGo(p, next, n, oldIw, maxWin, fromServer, hasHt, ht, minHt, iw, mf, v);
       } else if ((id === 4n)) {
-        if (((v > 2147483647n) || (al_wrap((maxWin + al_wrap((v - oldIw)))) > 2147483647n))) {
+        if (((v > 2147483647n) || (al_wrap((v - oldIw)) > al_wrap((2147483647n - maxWin))))) {
           return makeGrpcsettings(3n, null, 0n, 0n, iw, mf, ms);
         } else {
           return parseSettingsGo(p, next, n, oldIw, maxWin, fromServer, hasHt, ht, minHt, v, mf, ms);
@@ -1192,9 +1217,17 @@ export namespace acr_grpc_codec {
     }
   }
 
-  /** Validate SETTINGS payload p in O(K), checking intermediate INITIAL_WINDOW_SIZE overflow against max-win. */
+  /**
+   * Validate SETTINGS payload p in O(K), rejecting non-6-byte lengths with FRAME_SIZE_ERROR (6)
+   * and checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
+   */
   export function grpcParseSettings(p: string, oldIw: bigint, maxWin: bigint, oldMf: bigint, oldMs: bigint, fromServer: boolean): GrpcSettings {
-    return parseSettingsGo(p, 0n, al_len(p), oldIw, maxWin, fromServer, null, 0n, 0n, oldIw, oldMf, oldMs);
+    const n = al_len(p);
+    if ((!(al_mod(n, 6n) === 0n))) {
+      return makeGrpcsettings(6n, null, 0n, 0n, oldIw, oldMf, oldMs);
+    } else {
+      return parseSettingsGo(p, 0n, n, oldIw, maxWin, fromServer, null, 0n, 0n, oldIw, oldMf, oldMs);
+    }
   }
 
 }

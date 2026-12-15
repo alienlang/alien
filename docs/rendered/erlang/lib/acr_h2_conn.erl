@@ -606,8 +606,8 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
                             false -> case ((Mode =:= 2) andalso al_truthy(common_util:gs_forbidden_trailer_p(K))) of
                                 true -> ph_fail(Ph, ("forbidden trailer header " ++ K));
                                 false -> case (K =:= "te") of
-                                    true -> case ((not (V =:= "trailers")) orelse maps:is_key("te", Frags)) of
-                                        true -> ph_fail(Ph, "TE other than single trailers");
+                                    true -> case ((not (Mode =:= 0)) orelse (not (V =:= "trailers")) orelse maps:is_key("te", Frags)) of
+                                        true -> ph_fail(Ph, "TE other than single trailers in request");
                                         false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
                                     end;
                                     false -> case ((Mode =:= 0) andalso (K =:= "host")) of
@@ -729,21 +729,25 @@ map_to_header_pairs(M, Keys, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             K = al_car(Keys),
-            Kl = string:lowercase(K),
-            V = maps:get(K, M, nil),
-            case ((not al_truthy(hdr_name_ok(Kl))) orelse
-                (al_at(Kl, 0) =:= 58) orelse
-                al_truthy(conn_specific_hdr_p(Kl)) orelse
-                ((Kl =:= "te") andalso (not (V =:= "trailers")))) of
+            case (not maps:is_key(K, M)) of
                 true -> map_to_header_pairs(M, al_cdr(Keys), Acc);
-                false -> case (Kl =:= "set-cookie") of
-                    true -> map_to_header_pairs(
-                        M,
-                        al_cdr(Keys),
-                        push_hdr_values(Kl, lists:reverse(split_lf_loop(V, 0, 0, al_len(V), nil)), Acc)
-                    );
-                    false -> map_to_header_pairs(M, al_cdr(Keys), push_hdr_values(Kl, [V], Acc))
-                end
+                false ->
+                    Kl = string:lowercase(K),
+                    V = maps:get(K, M, nil),
+                    case ((not al_truthy(hdr_name_ok(Kl))) orelse
+                        (al_at(Kl, 0) =:= 58) orelse
+                        al_truthy(conn_specific_hdr_p(Kl)) orelse
+                        ((Kl =:= "te") andalso (not (V =:= "trailers")))) of
+                        true -> map_to_header_pairs(M, al_cdr(Keys), Acc);
+                        false -> case (Kl =:= "set-cookie") of
+                            true -> map_to_header_pairs(
+                                M,
+                                al_cdr(Keys),
+                                push_hdr_values(Kl, lists:reverse(split_lf_loop(V, 0, 0, al_len(V), nil)), Acc)
+                            );
+                            false -> map_to_header_pairs(M, al_cdr(Keys), push_hdr_values(Kl, [V], Acc))
+                        end
+                    end
             end
     end.
 
@@ -767,11 +771,15 @@ adjust_stream_wins(Swins, Ks, Delta) ->
         true -> Swins;
         false ->
             Sid = al_car(Ks),
-            adjust_stream_wins(
-                al_put(Swins, Sid, al_wrap((maps:get(Sid, Swins, nil) + Delta))),
-                al_cdr(Ks),
-                Delta
-            )
+            case maps:is_key(Sid, Swins) of
+                true ->
+                    adjust_stream_wins(
+                        al_put(Swins, Sid, al_wrap((maps:get(Sid, Swins, nil) + Delta))),
+                        al_cdr(Ks),
+                        Delta
+                    );
+                false -> adjust_stream_wins(Swins, al_cdr(Ks), Delta)
+            end
     end.
 
 %% Return t when any stream send window exceeds the 2^31 - 1 maximum (RFC 9113 Section 6.9.2).
@@ -779,7 +787,7 @@ adjust_stream_wins(Swins, Ks, Delta) ->
 stream_wins_overflow_p(Swins, Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
-        false -> case (maps:get(al_car(Ks), Swins, nil) > 2147483647) of
+        false -> case (maps:is_key(al_car(Ks), Swins) andalso (maps:get(al_car(Ks), Swins, nil) > 2147483647)) of
             true -> true;
             false -> stream_wins_overflow_p(Swins, al_cdr(Ks))
         end
@@ -855,10 +863,14 @@ outbuf_full_p(Ob, Cap) ->
 %% otherwise size a fresh cap-sized frame that flushes the batch first.
 % -spec outbuf_data_limit(h2outbuf(), integer(), integer()) -> integer().
 outbuf_data_limit(Ob, Cap, Rem) ->
+    Fresh = case (Cap > 9) of
+        true -> al_wrap((Cap - 9));
+        false -> 1
+    end,
     Fill = al_wrap((al_wrap((Cap - h2outbuf_bytes(Ob))) - 9)),
-    case ((Fill >= Rem) orelse (Fill >= 1024)) of
+    case ((Fill > 0) andalso ((Fill >= Rem) orelse (Fill >= 1024))) of
         true -> Fill;
-        false -> al_wrap((Cap - 9))
+        false -> Fresh
     end.
 
 %% Return t when nothing is buffered and no event awaits a flush.
@@ -1065,11 +1077,11 @@ srv_count_rst(Ss) ->
 % !caps: (!io !actors)
 % -spec srv_reset_stream_checked(h2srvstate(), integer(), integer()) -> h2srvstate() | nil.
 srv_reset_stream_checked(Ss, Sid, ErrCode) ->
-    _XarT18Tmp504 = srv_count_rst(Ss),
-    case (_XarT18Tmp504 =:= nil orelse _XarT18Tmp504 =:= false) of
+    _XarT18Tmp505 = srv_count_rst(Ss),
+    case (_XarT18Tmp505 =:= nil orelse _XarT18Tmp505 =:= false) of
         true -> nil;
         false ->
-            Ss1 = _XarT18Tmp504,
+            Ss1 = _XarT18Tmp505,
             srv_reset_stream(Ss1, Sid, ErrCode)
     end.
 
@@ -1147,11 +1159,11 @@ srv_note_open(Ss) ->
 % !caps: (!io !actors)
 % -spec srv_on_rst(h2srvstate(), integer()) -> h2srvstate() | nil.
 srv_on_rst(Ss, Sid) ->
-    _XarT18Tmp504 = srv_count_rst(Ss),
-    case (_XarT18Tmp504 =:= nil orelse _XarT18Tmp504 =:= false) of
+    _XarT18Tmp505 = srv_count_rst(Ss),
+    case (_XarT18Tmp505 =:= nil orelse _XarT18Tmp505 =:= false) of
         true -> nil;
         false ->
-            Ss1 = _XarT18Tmp504,
+            Ss1 = _XarT18Tmp505,
             (h2srvstate_writer(Ss1) ! {h2wcancelstream, Sid}),
             srv_worker_cancel(
                 h2srvstate_with_active(srv_drop_stream(Ss1, Sid), active_clear(h2srvstate_active(Ss1), Sid, 1)),
@@ -1488,11 +1500,11 @@ resp_strip_early_hints(Headers) ->
 % -spec srv_send_resp(pid(), integer(), integer(), #{string() => string()}, string()) -> boolean().
 srv_send_resp(Writer, Sid, Status, Headers, Body) ->
     begin
-        _XarT18Tmp504 = resp_early_hints_info(Status, Headers),
-        case (_XarT18Tmp504 =:= nil orelse _XarT18Tmp504 =:= false) of
+        _XarT18Tmp505 = resp_early_hints_info(Status, Headers),
+        case (_XarT18Tmp505 =:= nil orelse _XarT18Tmp505 =:= false) of
             true -> nil;
             false ->
-                Info = _XarT18Tmp504,
+                Info = _XarT18Tmp505,
                 (Writer ! {h2wsendinfo, Sid, Info})
         end
     end,

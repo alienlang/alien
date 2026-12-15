@@ -555,8 +555,8 @@ object AcrH2Conn {
                         return phFail(ph, "forbidden trailer header " + k)
                     }
                     k == "te" -> {
-                        if (!(v == "trailers") || frags.containsKey("te")) {
-                            return phFail(ph, "TE other than single trailers")
+                        if (!(mode == 0L) || !(v == "trailers") || frags.containsKey("te")) {
+                            return phFail(ph, "TE other than single trailers in request")
                         } else {
                             return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v))
                         }
@@ -684,24 +684,28 @@ object AcrH2Conn {
             return reverse(acc)
         } else {
             val k = keys.first
-            val kl = stringDowncase(k)
-            val v = m[k]
-            when {
-                (!hdrNameOk(kl) ||
-                    byte(kl, 0L) == 58L ||
-                    connSpecificHdrP(kl) ||
-                    (kl == "te" && !(v == "trailers"))) -> {
-                    return mapToHeaderPairs(m, keys.second, acc)
-                }
-                kl == "set-cookie" -> {
-                    return mapToHeaderPairs(
-                        m,
-                        keys.second,
-                        pushHdrValues(kl, reverse(splitLfLoop(v, 0L, 0L, v.size, null)), acc)
-                    )
-                }
-                else -> {
-                    return mapToHeaderPairs(m, keys.second, pushHdrValues(kl, listOf(v), acc))
+            if (!m.containsKey(k)) {
+                return mapToHeaderPairs(m, keys.second, acc)
+            } else {
+                val kl = stringDowncase(k)
+                val v = m[k]
+                when {
+                    (!hdrNameOk(kl) ||
+                        byte(kl, 0L) == 58L ||
+                        connSpecificHdrP(kl) ||
+                        (kl == "te" && !(v == "trailers"))) -> {
+                        return mapToHeaderPairs(m, keys.second, acc)
+                    }
+                    kl == "set-cookie" -> {
+                        return mapToHeaderPairs(
+                            m,
+                            keys.second,
+                            pushHdrValues(kl, reverse(splitLfLoop(v, 0L, 0L, v.size, null)), acc)
+                        )
+                    }
+                    else -> {
+                        return mapToHeaderPairs(m, keys.second, pushHdrValues(kl, listOf(v), acc))
+                    }
                 }
             }
         }
@@ -727,7 +731,11 @@ object AcrH2Conn {
             return swins
         } else {
             val sid = ks.first
-            return adjustStreamWins((swins + (sid to swins[sid] + delta)), ks.second, delta)
+            if (swins.containsKey(sid)) {
+                return adjustStreamWins((swins + (sid to swins[sid] + delta)), ks.second, delta)
+            } else {
+                return adjustStreamWins(swins, ks.second, delta)
+            }
         }
     }
 
@@ -737,7 +745,7 @@ object AcrH2Conn {
             ks == null -> {
                 return null
             }
-            swins[ks.first] > 2147483647L -> {
+            (swins.containsKey(ks.first) && swins[ks.first] > 2147483647L) -> {
                 return true
             }
             else -> {
@@ -809,11 +817,12 @@ object AcrH2Conn {
     // least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
     // otherwise size a fresh cap-sized frame that flushes the batch first.
     fun outbufDataLimit(ob: H2OutBuf, cap: Long, rem: Long): Long {
+        val fresh = if (cap > 9L) cap - 9L else 1L
         val fill = (cap - ob.bytes) - 9L
-        if (fill >= rem || fill >= 1024L) {
+        if (fill > 0L && (fill >= rem || fill >= 1024L)) {
             return fill
         } else {
-            return cap - 9L
+            return fresh
         }
     }
 
@@ -1030,11 +1039,11 @@ object AcrH2Conn {
     // Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
     // !caps: (!io !actors)
     fun srvResetStreamChecked(ss: H2SrvState, sid: Long, errCode: Long): H2SrvState? {
-        val __xar_t18_tmp504 = srvCountRst(ss)
-        if ((__xar_t18_tmp504 as Any?).let { _x -> _x == null || _x == false }) {
+        val __xar_t18_tmp505 = srvCountRst(ss)
+        if ((__xar_t18_tmp505 as Any?).let { _x -> _x == null || _x == false }) {
             return null
         } else {
-            val ss1 = (__xar_t18_tmp504!!)
+            val ss1 = (__xar_t18_tmp505!!)
             return srvResetStream(ss1, sid, errCode)
         }
     }
@@ -1128,11 +1137,11 @@ object AcrH2Conn {
     // (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
     // !caps: (!io !actors)
     fun srvOnRst(ss: H2SrvState, sid: Long): H2SrvState? {
-        val __xar_t18_tmp504 = srvCountRst(ss)
-        if ((__xar_t18_tmp504 as Any?).let { _x -> _x == null || _x == false }) {
+        val __xar_t18_tmp505 = srvCountRst(ss)
+        if ((__xar_t18_tmp505 as Any?).let { _x -> _x == null || _x == false }) {
             return null
         } else {
-            val ss1 = (__xar_t18_tmp504!!)
+            val ss1 = (__xar_t18_tmp505!!)
             send(ss1.writer, H2WriterCmd.H2wcancelstream(sid))
             return srvWorkerCancel((srvDropStream(ss1, sid)).copy(active = activeClear(ss1.active, sid, 1L)), sid)
         }
@@ -1440,11 +1449,11 @@ object AcrH2Conn {
     // (no END_STREAM), then the final HEADERS and DATA.
     // !caps: !actors
     fun srvSendResp(writer: Any? /* pid<H2WriterCmd> */, sid: Long, status: Long, headers: Map<String, String>, body: String): Boolean {
-        val __xar_t18_tmp504 = respEarlyHintsInfo(status, headers)
-        if ((__xar_t18_tmp504 as Any?).let { _x -> _x == null || _x == false }) {
+        val __xar_t18_tmp505 = respEarlyHintsInfo(status, headers)
+        if ((__xar_t18_tmp505 as Any?).let { _x -> _x == null || _x == false }) {
             null
         } else {
-            val info = (__xar_t18_tmp504!!)
+            val info = (__xar_t18_tmp505!!)
             send(writer, H2WriterCmd.H2wsendinfo(sid, info))
         }
         send(writer, H2WriterCmd.H2wsendresp(sid, status, respStripEarlyHints(headers), body))

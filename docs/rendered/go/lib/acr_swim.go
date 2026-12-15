@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 8 structs | 32 effectful]
+// [Alien pure view (go) | 91 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 package acr_swim
 
@@ -1074,6 +1074,37 @@ func expireRelays(st SwimState, now int64) SwimState {
 	}
 }
 
+// Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1).
+// local
+func nsAdd(a int64, b int64) int64 {
+	mx := swimIncarnationMax()
+	if (b <= 0) {
+		return a
+	} else if (a >= alWrap((mx - b))) {
+		return mx
+	} else {
+		return alWrap((a + b))
+	}
+}
+
+// Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now).
+// local
+func nsRem(deadline int64, now int64) int64 {
+	if (deadline <= now) {
+		return 0
+	} else if ((deadline >= 0) && (now < 0)) {
+		mx := swimIncarnationMax()
+		negNow := func() any { if (now == -1152921504606846976) { return swimIncarnationMax() }; return alWrap((0 - now)) }()
+		if (deadline >= alWrap((mx - negNow))) {
+			return mx
+		} else {
+			return alWrap((deadline + negNow))
+		}
+	} else {
+		return alWrap((deadline - now))
+	}
+}
+
 // Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
 // target at once when no helper (or no target pid) is available.
 // local
@@ -1107,7 +1138,7 @@ func escalateDirectProbe(st SwimState, pr SwimProbe, now int64) SwimState {
 					swimprobeSeq(pr),
 					tid,
 					tpid,
-					alWrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg)))),
+					nsAdd(now, msToNs(swimconfigIndirectTimeoutMs(cfg))),
 				),
 			),
 			alTail(picked),
@@ -1208,7 +1239,7 @@ func maybeStartProbe(st SwimState, now int64) SwimState {
 	if ((!(alEq(swimprobePhase(pr), alSym("idle")))) || (now < swimstateNextProbeNs(st))) {
 		return st
 	} else {
-		nextP := alWrap((now + msToNs(swimconfigPeriodMs(cfg))))
+		nextP := nsAdd(now, msToNs(swimconfigPeriodMs(cfg)))
 		members := swimstateMembers(st)
 		peers := collectPeersLoop(mapKeys(members), members, swimstateId(st), "", nil, nil)
 		if (peers == nil) {
@@ -1225,13 +1256,7 @@ func maybeStartProbe(st SwimState, now int64) SwimState {
 			)
 			st1 := withProbeRound(
 				withCursor(st, tid),
-				makeSwimprobe(
-					alSym("direct"),
-					seq,
-					tid,
-					tpid,
-					alWrap((now + msToNs(swimconfigAckTimeoutMs(cfg)))),
-				),
+				makeSwimprobe(alSym("direct"), seq, tid, tpid, nsAdd(now, msToNs(swimconfigAckTimeoutMs(cfg)))),
 				func() any { if (seq >= swimIncarnationMax()) { return 1 }; return alWrap((seq + 1)) }(),
 				nextP,
 				swimstateRng(st),
@@ -1247,9 +1272,9 @@ func maybeStartProbe(st SwimState, now int64) SwimState {
 func nextWaitMs(st SwimState, now int64) int64 {
 	cfg := swimstateCfg(st)
 	cap_2 := swimconfigPeriodMs(cfg)
-	dProbe := alWrap((swimstateNextProbeNs(st) - now))
+	dProbe := nsRem(swimstateNextProbeNs(st), now)
 	pr := swimstateProbe(st)
-	dNs := func() any { if alEq(swimprobePhase(pr), alSym("idle")) { return dProbe }; return fxMin(dProbe, alWrap((swimprobeDeadlineNs(pr) - now))) }()
+	dNs := func() any { if alEq(swimprobePhase(pr), alSym("idle")) { return dProbe }; return fxMin(dProbe, nsRem(swimprobeDeadlineNs(pr), now)) }()
 	ms := alWrap(alDiv(dNs, 1000000))
 	if (ms <= 5) {
 		return 5
@@ -1269,17 +1294,22 @@ func swimStateTick(st SwimState, now int64) SwimState {
 	st3 := expireRelays(st2, now)
 	st4 := checkProbeTimeout(st3, now)
 	st5 := maybeStartProbe(st4, now)
-	return withNextTick(st5, alWrap((now + msToNs(nextWaitMs(st5, now)))))
+	return withNextTick(st5, nsAdd(now, msToNs(nextWaitMs(st5, now))))
 }
 
 // Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns.
 // local
 func waitUntilMs(deadlineNs int64, now int64) int64 {
-	d := alWrap((deadlineNs - now))
+	d := nsRem(deadlineNs, now)
 	if (d <= 0) {
 		return 0
 	} else {
-		return alWrap(alDiv(alWrap((d + 999999)), 1000000))
+		q := alWrap(alDiv(d, 1000000))
+		if (alMod(d, 1000000) == 0) {
+			return q
+		} else {
+			return alWrap((q + 1))
+		}
 	}
 }
 
@@ -1323,7 +1353,7 @@ func onPingReq(st SwimState, seq int64, targetId string, targetPid SwimPid, requ
 	if (alLen(swimstateRelays(st1)) >= swimRelayCap()) {
 		return st1
 	} else {
-		dl := alWrap((now + msToNs(swimconfigIndirectTimeoutMs(swimstateCfg(st1)))))
+		dl := nsAdd(now, msToNs(swimconfigIndirectTimeoutMs(swimstateCfg(st1))))
 		send(targetPid, SwimIndirectPing{Seq: seq, FromPid: swimstateMe(st1), Requester: requester})
 		return withRelays(
 			st1,
@@ -1485,7 +1515,7 @@ func swimStateHandle(st SwimState, msg SwimMsg, now int64) SwimState {
 
 // Create a fresh single-member SwimState for node id with handle me at monotonic time now.
 func swimStateNew(id string, me SwimPid, cfg SwimConfig, now int64) SwimState {
-	p := alWrap((now + msToNs(swimconfigPeriodMs(cfg))))
+	p := nsAdd(now, msToNs(swimconfigPeriodMs(cfg)))
 	return makeSwimstate(
 		id,
 		me,

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 3 structs | 0 effectful]
+// [Alien pure view (go) | 76 fns, 3 structs | 0 effectful]
 package acr_grpc_codec
 
 // Alien semantics helpers used below
@@ -239,14 +239,22 @@ func u16Be(v int64) string {
 	return alCat(bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255)))
 }
 
-// Read a big-endian 16-bit integer at off.
+// Read a big-endian 16-bit integer at off (returns 0 if out of range).
 func rdU16(s string, off int64) int64 {
-	return (alWrap(alShl(alAt(s, off), 8)) | alAt(s, alWrap((off + 1))))
+	if ((off < 0) || (off > alWrap((alLen(s) - 2)))) {
+		return 0
+	} else {
+		return (alWrap(alShl(alAt(s, off), 8)) | alAt(s, alWrap((off + 1))))
+	}
 }
 
-// Read a big-endian 32-bit integer at off.
+// Read a big-endian 32-bit integer at off (returns 0 if out of range).
 func rdU32(s string, off int64) int64 {
-	return (alWrap(alShl(alAt(s, off), 24)) | (alWrap(alShl(alAt(s, alWrap((off + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 8)) | alAt(s, alWrap((off + 3))))))
+	if ((off < 0) || (off > alWrap((alLen(s) - 4)))) {
+		return 0
+	} else {
+		return (alWrap(alShl(alAt(s, off), 24)) | (alWrap(alShl(alAt(s, alWrap((off + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 8)) | alAt(s, alWrap((off + 3))))))
+	}
 }
 
 // True when s begins with prefix.
@@ -415,8 +423,9 @@ func grpcBase64Decode(s string) *string {
 	}
 }
 
-// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
-func parseDigits(s string, i int64, n int64, acc int64) int64 {
+// Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow.
+// local
+func parseDigitsLoop(s string, i int64, n int64, acc int64) int64 {
 	if (i >= n) {
 		return acc
 	} else {
@@ -426,11 +435,20 @@ func parseDigits(s string, i int64, n int64, acc int64) int64 {
 			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
 				return -1
 			} else {
-				return parseDigits(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+				return parseDigitsLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
 			}
 		} else {
 			return -1
 		}
+	}
+}
+
+// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on out-of-range bounds, non-digit, or overflow.
+func parseDigits(s string, i int64, n int64, acc int64) int64 {
+	if ((i < 0) || (n < 0) || (n > alLen(s)) || (acc < 0)) {
+		return -1
+	} else {
+		return parseDigitsLoop(s, i, n, acc)
 	}
 }
 
@@ -567,18 +585,22 @@ func mdToWire(md map[string]string, keys []string, acc []struct{ Head string; Ta
 		return reverse(acc)
 	} else {
 		k0 := alHead(keys)
-		k := stringDowncase(k0)
-		v0 := md[k0]
-		start := _cu.mdLeft(v0, 0, alLen(v0))
-		v := func() any { if alTruthy(endsWith(k, "-bin")) { return v0 }; return alSub(v0, start, mdRight(v0, start, alLen(v0))) }()
-		if ((!alTruthy(mdNameOk(k))) || alTruthy(mdReserved(k))) {
+		if (!(alHas(md, k0))) {
 			return mdToWire(md, alTail(keys), acc)
-		} else if alTruthy(endsWith(k, "-bin")) {
-			return mdToWire(md, alTail(keys), alCons(alCons(k, grpcBase64Encode(v)), acc))
-		} else if alTruthy(mdValueOk(v)) {
-			return mdToWire(md, alTail(keys), alCons(alCons(k, v), acc))
 		} else {
-			return mdToWire(md, alTail(keys), acc)
+			k := stringDowncase(k0)
+			v0 := md[k0]
+			start := _cu.mdLeft(v0, 0, alLen(v0))
+			v := func() any { if alTruthy(endsWith(k, "-bin")) { return v0 }; return alSub(v0, start, mdRight(v0, start, alLen(v0))) }()
+			if ((!alTruthy(mdNameOk(k))) || alTruthy(mdReserved(k))) {
+				return mdToWire(md, alTail(keys), acc)
+			} else if alTruthy(endsWith(k, "-bin")) {
+				return mdToWire(md, alTail(keys), alCons(alCons(k, grpcBase64Encode(v)), acc))
+			} else if alTruthy(mdValueOk(v)) {
+				return mdToWire(md, alTail(keys), alCons(alCons(k, v), acc))
+			} else {
+				return mdToWire(md, alTail(keys), acc)
+			}
 		}
 	}
 }
@@ -1048,7 +1070,9 @@ func gsHpackFieldEnd(block string, pos int64, prefix int64) int64 {
 // Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
 // table size updates before retaining any pair. On overflow close the connection.
 func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count int64, upds int64, acc []struct{ Head string; Tail string }) h2.Hpackdecoderes {
-	if (pos == alLen(block)) {
+	if ((pos < 0) || (pos > alLen(block))) {
+		return h2.hpackerr("HPACK decode offset out of range")
+	} else if (pos == alLen(block)) {
 		return h2.hpackok(reverse(acc), ctx)
 	} else {
 		b := alAt(block, pos)
@@ -1142,7 +1166,7 @@ func chunksLen(xs []string, acc int64) int64 {
 	}
 }
 
-// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped >= 1 to guarantee progress).
+// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped to 1..16777215).
 func headerFrames(sid int64, block string, off int64, maxFrame int64, es bool, first bool, acc []string) string {
 	n := alLen(block)
 	pos := func() any {
@@ -1154,7 +1178,15 @@ func headerFrames(sid int64, block string, off int64, maxFrame int64, es bool, f
 			return off
 		}
 	}()
-	mf := func() any { if (maxFrame < 1) { return 16384 }; return maxFrame }()
+	mf := func() any {
+		if (maxFrame < 1) {
+			return 16384
+		} else if (maxFrame > 16777215) {
+			return 16777215
+		} else {
+			return maxFrame
+		}
+	}()
 	take := imin(alWrap((n - pos)), mf)
 	last := (alWrap((pos + take)) >= n)
 	flags := (func() any { if (alTruthy(first) && alTruthy(es)) { return 1 }; return 0 }() | func() any { if alTruthy(last) { return 4 }; return 0 }())
@@ -1236,12 +1268,13 @@ func makeGrpcsettings(err int64, hasHt bool, ht int64, minHt int64, iw int64, mf
 
 // Return t iff SETTINGS payload p[off..n) contains any SETTINGS_INITIAL_WINDOW_SIZE (id 4) entry.
 func grpcSettingsHasIwsP(p string, off int64, n int64) bool {
-	if (off >= n) {
+	lim := imin(n, alLen(p))
+	if ((off < 0) || (off > alWrap((lim - 6)))) {
 		return nil
 	} else if (rdU16(p, off) == 4) {
 		return true
 	} else {
-		return grpcSettingsHasIwsP(p, alWrap((off + 6)), n)
+		return grpcSettingsHasIwsP(p, alWrap((off + 6)), lim)
 	}
 }
 
@@ -1279,7 +1312,7 @@ func parseSettingsGo(p string, off int64, n int64, oldIw int64, maxWin int64, fr
 		} else if (id == 3) {
 			return parseSettingsGo(p, next, n, oldIw, maxWin, fromServer, hasHt, ht, minHt, iw, mf, v)
 		} else if (id == 4) {
-			if ((v > 2147483647) || (alWrap((maxWin + alWrap((v - oldIw)))) > 2147483647)) {
+			if ((v > 2147483647) || (alWrap((v - oldIw)) > alWrap((2147483647 - maxWin)))) {
 				return makeGrpcsettings(3, nil, 0, 0, iw, mf, ms)
 			} else {
 				return parseSettingsGo(p, next, n, oldIw, maxWin, fromServer, hasHt, ht, minHt, v, mf, ms)
@@ -1296,8 +1329,14 @@ func parseSettingsGo(p string, off int64, n int64, oldIw int64, maxWin int64, fr
 	}
 }
 
-// Validate SETTINGS payload p in O(K), checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
+// Validate SETTINGS payload p in O(K), rejecting non-6-byte lengths with FRAME_SIZE_ERROR (6)
+// and checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
 func grpcParseSettings(p string, oldIw int64, maxWin int64, oldMf int64, oldMs int64, fromServer bool) GrpcSettings {
-	return parseSettingsGo(p, 0, alLen(p), oldIw, maxWin, fromServer, nil, 0, 0, oldIw, oldMf, oldMs)
+	n := alLen(p)
+	if (!(alMod(n, 6) == 0)) {
+		return makeGrpcsettings(6, nil, 0, 0, oldIw, oldMf, oldMs)
+	} else {
+		return parseSettingsGo(p, 0, n, oldIw, maxWin, fromServer, nil, 0, 0, oldIw, oldMf, oldMs)
+	}
 }
 
