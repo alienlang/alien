@@ -356,6 +356,8 @@
           (cx1 (ws/imin w (r/cliprect-x1 clip)))
           (cy1 (ws/imin h (r/cliprect-y1 clip))))
       (if (or (fx<= w 0) (fx<= h 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
+              (fx< x0 -1073742336) (fx> x1 1073742336) (fx< y0 -1073742336) (fx> y1 1073742336)
+              (fx<= x1 x0) (fx<= y1 y0) (fx> (fx- x1 x0) 1073742336) (fx> (fx- y1 y0) 1073742336)
               (fx<= x1 cx0) (fx>= x0 cx1) (fx<= y1 cy0) (fx>= y0 cy1)
               (fx= (fxand rgba 255) 0))
         buf
@@ -457,13 +459,18 @@
   ;; Soft translucent drop shadow under an opaque card: 3 expanding halo rings strictly clipped to `clip`.
   (def shadow-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (s i64) (op i64)
                      (clip r/ClipRect)) -> !u8-vec
-    (let* ((ix0 (fx+ x0 rad)) (iy0 (fx+ y0 rad)) (ix1 (fx- x1 rad)) (iy1 (fx- y1 rad))
-           (c0 (with-op 4 op)) (c1 (with-op 5 op)) (c2 (with-op 7 op)))
-      (if (or (fx>= ix0 ix1) (fx>= iy0 iy1))
-        (fill-rrect-clip! buf w h (fx- x0 (fx* 2 s)) y0 (fx+ x1 (fx* 2 s)) (fx+ y1 (fx* 4 s)) (fx+ rad (fx* 2 s)) c1 clip)
-        (let* (((b1 !u8-vec) (shadow-ring-clip! buf w h (fx- x0 (fx* 4 s)) (fx- y0 (fx* 2 s)) (fx+ x1 (fx* 4 s)) (fx+ y1 (fx* 6 s)) ix0 iy0 ix1 iy1 c0 clip))
-               ((b2 !u8-vec) (shadow-ring-clip! b1 w h (fx- x0 (fx* 2 s)) (fx- y0 s) (fx+ x1 (fx* 2 s)) (fx+ y1 (fx* 4 s)) ix0 iy0 ix1 iy1 c1 clip)))
-          (shadow-ring-clip! b2 w h (fx- x0 s) y0 (fx+ x1 s) (fx+ y1 (fx* 2 s)) ix0 iy0 ix1 iy1 c2 clip)))))
+    (if (or (fx<= w 0) (fx<= h 0) (fx<= x1 x0) (fx<= y1 y0)
+            (fx< x0 -1073741824) (fx> x1 1073741824) (fx< y0 -1073741824) (fx> y1 1073741824)
+            (fx> (fx- x1 x0) 1073741824) (fx> (fx- y1 y0) 1073741824)
+            (fx< rad 0) (fx> rad 1073741824) (fx< s 0) (fx> s 64))
+      buf
+      (let* ((ix0 (fx+ x0 rad)) (iy0 (fx+ y0 rad)) (ix1 (fx- x1 rad)) (iy1 (fx- y1 rad))
+             (c0 (with-op 4 op)) (c1 (with-op 5 op)) (c2 (with-op 7 op)))
+        (if (or (fx>= ix0 ix1) (fx>= iy0 iy1))
+          (fill-rrect-clip! buf w h (fx- x0 (fx* 2 s)) y0 (fx+ x1 (fx* 2 s)) (fx+ y1 (fx* 4 s)) (fx+ rad (fx* 2 s)) c1 clip)
+          (let* (((b1 !u8-vec) (shadow-ring-clip! buf w h (fx- x0 (fx* 4 s)) (fx- y0 (fx* 2 s)) (fx+ x1 (fx* 4 s)) (fx+ y1 (fx* 6 s)) ix0 iy0 ix1 iy1 c0 clip))
+                 ((b2 !u8-vec) (shadow-ring-clip! b1 w h (fx- x0 (fx* 2 s)) (fx- y0 s) (fx+ x1 (fx* 2 s)) (fx+ y1 (fx* 4 s)) ix0 iy0 ix1 iy1 c1 clip)))
+            (shadow-ring-clip! b2 w h (fx- x0 s) y0 (fx+ x1 s) (fx+ y1 (fx* 2 s)) ix0 iy0 ix1 iy1 c2 clip))))))
 
   ;; Soft translucent drop shadow under an opaque card across the full framebuffer `(0, 0, w, h)`.
   (def shadow! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (s i64) (op i64)) -> !u8-vec

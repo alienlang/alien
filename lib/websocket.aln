@@ -1067,7 +1067,7 @@
         ((not (fx= (wsconn-state c) 0)) (res/Err "websocket: connection is closing or closed"))
         ((not (or (fx= op 1) (fx= op 2) (fx= op 9) (fx= op 10))) (res/Err "websocket: use ws-send-close for CLOSE"))
         ((and (fx>= op 8) (fx> plen 125)) (res/Err "websocket: control payload longer than 125 octets"))
-        ((fx> (fx+ plen (frame-hdr-len plen (not (wsconn-server c)))) (ws-hard-max-message-bytes))
+        ((and (fx> plen 67108850) (or (not (wsconn-server c)) (fx> plen 67108854)))
          (res/Err "websocket: frame exceeds 64 MiB limit"))
         ((and (fx= op 1) (not (ws-utf8-valid payload))) (res/Err "websocket: text is not valid UTF-8"))
         (t (bind ((c2 WsConn) (wire str)) (out-frame c t op payload) (res/Ok (cons c2 wire)))))))
