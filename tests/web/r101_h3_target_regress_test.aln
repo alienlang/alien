@@ -180,13 +180,36 @@
             (srv/web-server-stop w)
             (and ok-p ok-r))))))))
 
+;; Pure HTTP/3 response field/trailer framing checks: RFC 9114 4.2 forbids TE in responses (even te: trailers),
+;; and RFC 9110 forbids trailers on bodyless 204, 304, and HEAD responses while allowing them on 200 GET responses.
+(def- test-h3-resp-framing-units () -> i64
+  (let* ((mk-h (lambda ((fs (list (pair str str)))) -> h3/H3Frame
+                 (h3/H3Headers (h3/qpack-encode-field-section fs))))
+         (req-te (h3/h3-encode-frame (funcall mk-h (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                         (cons ":authority" "a.test") (cons ":path" "/")
+                                                         (cons "te" "trailers")))))
+         (resp-te (h3/h3-encode-frame (funcall mk-h (list (cons ":status" "200") (cons "te" "trailers")))))
+         (trl (funcall mk-h (list (cons "x-checksum" "ok"))))
+         (resp-204-trl (h3/h3-encode-frames (list (funcall mk-h (list (cons ":status" "204"))) trl)))
+         (resp-304-trl (h3/h3-encode-frames (list (funcall mk-h (list (cons ":status" "304"))) trl)))
+         (resp-200-trl (h3/h3-encode-frames (list (funcall mk-h (list (cons ":status" "200"))) trl))))
+    (check "request te: trailers still accepted" (not (null (h3/h3-parse-request req-te))))
+    (check "response te: trailers rejected" (null (h3/h3-parse-response resp-te nil)))
+    (check "204 response with trailers rejected" (null (h3/h3-parse-response resp-204-trl nil)))
+    (check "304 response with trailers rejected" (null (h3/h3-parse-response resp-304-trl nil)))
+    (check "HEAD response with trailers rejected" (null (h3/h3-parse-response resp-200-trl t)))
+    (check "200 GET response with trailers accepted" (not (null (h3/h3-parse-response resp-200-trl nil))))
+    6))
+
 ;; Run the unit phases, then the live phases, then print the PASS summary (any failed phase is an error).
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((r1 (xa-try (lambda () -> i64 (test-units))))
          (ok1 (phase-ok "target-units" (eq (at r1 0) 'ok) (str (at r1 1))))
          (r2 (xa-try (lambda () -> i64 (test-form-units))))
          (ok2 (phase-ok "target-form-units" (eq (at r2 0) 'ok) (str (at r2 1))))
-         (ok3 (run-live)))
-    (if (and ok1 ok2 ok3)
+         (r3 (xa-try (lambda () -> i64 (test-h3-resp-framing-units))))
+         (ok3 (phase-ok "h3-resp-framing-units" (eq (at r3 0) 'ok) (str (at r3 1))))
+         (ok4 (run-live)))
+    (if (and ok1 ok2 ok3 ok4)
       (progn (print "PASS r101_h3_target_regress_test: all phases") 0)
       (error "r101_h3_target_regress_test FAIL: see the FAIL phases above"))))
