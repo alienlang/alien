@@ -207,48 +207,81 @@
       -> (list (pair ast/AmlNode i64))
     (if (null rev) tail (rev-append-dnodes (cdr rev) (cons (car rev) tail))))
 
-  ;; Strictly self-tail-recursive encoder pre-validation for AmlNode subtrees (O(1) Wasm32 stack).
-  (def- check-node-work ((stk (list (pair ast/AmlNode i64))) (rem i64)) -> i64
+  ;; Strictly self-tail-recursive encoder pre-validation for AmlNode subtrees with cumulative byte budget (O(1) stack).
+  ;; Returns (values rem-nodes rem-bytes): rem-nodes = -2 on invalid node, rem-bytes = -1 on MAX-PATCH-BYTES overflow.
+  (def- check-node-work ((stk (list (pair ast/AmlNode i64))) (rem i64) (brem i64)) -> (values i64 i64)
     (if (null stk)
-      rem
+      (values rem brem)
       (let* ((pr (car stk))
              (nd (car pr))
-             (depth (cdr pr)))
+             (depth (cdr pr))
+             (txt (ast/amlnode-text nd))
+             (tlen (len txt))
+             (brem1 (fx- brem (fx+ 5 tlen))))
         (cond
-          ((or (fx> depth 64) (fx<= rem 0)) -1)
+          ((or (fx> depth 64) (fx<= rem 0)) (values -2 brem))
           ((or (fx< (ast/amlnode-kind nd) 0) (fx>= (ast/amlnode-kind nd) (ast/NK-COUNT))
                (fx< (ast/amlnode-flags nd) 0) (fx> (ast/amlnode-flags nd) 7)
                (fx< (ast/amlnode-style-id nd) 0) (fx> (ast/amlnode-style-id nd) (MAX-SAFE-UVAR))
-               (not (str-wire-ok? (ast/amlnode-text nd) 65536))) -1)
+               (not (str-wire-ok? txt 65536))) (values -2 brem))
+          ((fx< brem1 0) (values rem -1))
           (t
            (let ((kids (push-depth-children (ast/amlnode-children nd) (fx+ depth 1) nil)))
-             (check-node-work (rev-append-dnodes kids (cdr stk)) (fx- rem 1))))))))
+             (check-node-work (rev-append-dnodes kids (cdr stk)) (fx- rem 1) brem1)))))))
 
-  ;; Validate an AmlNode subtree before encoding against depth 64 and remaining node budget.
-  (def- check-node-enc ((nd ast/AmlNode) (depth i64) (rem i64)) -> i64
-    (check-node-work (list (cons nd depth)) rem))
+  ;; Validate an AmlNode subtree before encoding against depth 64, node budget, and remaining wire byte budget.
+  (def- check-node-enc ((nd ast/AmlNode) (depth i64) (rem i64) (brem i64)) -> (values i64 i64)
+    (check-node-work (list (cons nd depth)) rem brem))
 
-  (def- check-ops-enc? ((ops (list AmlPatchOp))) -> bool
-    (if (null ops) t
-      (let ((ok (match (car ops)
-                  ((PSetText p txt) (and (check-path-enc? p 0) (str-wire-ok? txt 65536)))
-                  ((PSetStyle p sid) (and (check-path-enc? p 0) (fx>= sid 0) (fx<= sid (MAX-SAFE-UVAR))))
-                  ((PSetFlag p flg) (and (check-path-enc? p 0) (fx>= flg 0) (fx<= flg 7)))
+  ;; Subtract encoded lower-bound cost from remaining byte budget, returning -1 on overflow.
+  (def- sub-brem ((brem i64) (cost i64)) -> i64
+    (if (fx> cost brem) -1 (fx- brem cost)))
+
+  ;; Pre-validate all patch ops and lower-bound their encoded wire length before allocating !strbuf.
+  ;; Returns remaining byte budget >= 0, -1 if encoded payload exceeds MAX-PATCH-BYTES, or -2 on invalid args.
+  (def- check-ops-enc ((ops (list AmlPatchOp)) (brem i64)) -> i64
+    (if (null ops)
+      brem
+      (let ((nb (match (car ops)
+                  ((PSetText p txt)
+                   (if (and (check-path-enc? p 0) (str-wire-ok? txt 65536))
+                     (sub-brem brem (fx+ (fx+ 3 (len p)) (len txt)))
+                     -2))
+                  ((PSetStyle p sid)
+                   (if (and (check-path-enc? p 0) (fx>= sid 0) (fx<= sid (MAX-SAFE-UVAR)))
+                     (sub-brem brem (fx+ 3 (len p)))
+                     -2))
+                  ((PSetFlag p flg)
+                   (if (and (check-path-enc? p 0) (fx>= flg 0) (fx<= flg 7))
+                     (sub-brem brem (fx+ 3 (len p)))
+                     -2))
                   ((PSetState fi v)
-                   (and (fx>= fi 0) (fx<= fi (MAX-SAFE-UVAR))
-                        (match v
-                          ((vm/VI64 x) (and (fx>= x (fx- 0 (MAX-SAFE-ZIG))) (fx<= x (MAX-SAFE-ZIG))))
-                          ((vm/VBool _) t)
-                          ((vm/VStr s) (str-wire-ok? s 65536))
-                          (_ nil))))
+                   (if (and (fx>= fi 0) (fx<= fi (MAX-SAFE-UVAR)))
+                     (match v
+                       ((vm/VI64 x) (if (and (fx>= x (fx- 0 (MAX-SAFE-ZIG))) (fx<= x (MAX-SAFE-ZIG))) (sub-brem brem 4) -2))
+                       ((vm/VBool _) (sub-brem brem 4))
+                       ((vm/VStr s) (if (str-wire-ok? s 65536) (sub-brem brem (fx+ 4 (len s))) -2))
+                       (_ -2))
+                     -2))
                   ((PInsertChild p idx nd)
-                   (and (check-path-enc? p 0) (fx>= idx 0) (fx<= idx (MAX-SAFE-UVAR))
-                        (fx>= (check-node-enc nd 1 (MAX-SUBTREE-NODES)) 0)))
+                   (if (and (check-path-enc? p 0) (fx>= idx 0) (fx<= idx (MAX-SAFE-UVAR)))
+                     (let ((b1 (sub-brem brem (fx+ 3 (len p)))))
+                       (if (fx< b1 0) -1
+                         (bind (rn rb) (check-node-enc nd 1 (MAX-SUBTREE-NODES) b1)
+                           (cond ((fx< rn 0) -2) ((fx< rb 0) -1) (t rb)))))
+                     -2))
                   ((PRemoveChild p idx)
-                   (and (check-path-enc? p 0) (fx>= idx 0) (fx<= idx (MAX-SAFE-UVAR))))
+                   (if (and (check-path-enc? p 0) (fx>= idx 0) (fx<= idx (MAX-SAFE-UVAR)))
+                     (sub-brem brem (fx+ 3 (len p)))
+                     -2))
                   ((PReplaceSubtree p nd)
-                   (and (check-path-enc? p 0) (fx>= (check-node-enc nd 1 (MAX-SUBTREE-NODES)) 0))))))
-        (and ok (check-ops-enc? (cdr ops))))))
+                   (if (check-path-enc? p 0)
+                     (let ((b1 (sub-brem brem (fx+ 2 (len p)))))
+                       (if (fx< b1 0) -1
+                         (bind (rn rb) (check-node-enc nd 1 (MAX-SUBTREE-NODES) b1)
+                           (cond ((fx< rn 0) -2) ((fx< rb 0) -1) (t rb)))))
+                     -2)))))
+        (if (fx< nb 0) nb (check-ops-enc (cdr ops) nb)))))
 
   ;; Encode an AmlPatch into canonical AMLP1 wire bytes with trailing IEEE CRC-32.
   (def aml-patch-encode ((patch AmlPatch)) -> (res/Result str str)
@@ -260,22 +293,27 @@
          (res/Err "ERR_PATCH_GEN: new_gen must satisfy 0 <= base_gen < new_gen <= 2^50-1"))
         ((fx> (len ops) (MAX-PATCH-OPS))
          (res/Err "ERR_PATCH_LIMIT: op count exceeds 1024"))
-        ((not (check-ops-enc? ops))
-         (res/Err "ERR_PATCH_ENC: invalid op arguments, non-UTF8/NUL text, or subtree exceeds bounds"))
         (t
-         (let* (((s0 !strbuf) (strbuf-new 128))
-                ((s1 !strbuf) (strbuf-push-str! s0 "AMLP"))
-                ((s2 !strbuf) (strbuf-push-byte! s1 1))
-                ((s3 !strbuf) (enc/aml-push-uvarint! s2 bg))
-                ((s4 !strbuf) (enc/aml-push-uvarint! s3 ng))
-                ((s5 !strbuf) (enc/aml-push-uvarint! s4 (len ops)))
-                ((s6 !strbuf) (push-ops! ops s5))
-                (body (strbuf-to-str s6))
-                (crc (patch-crc32 body (len body)))
-                (out (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
-           (if (fx> (len out) (MAX-PATCH-BYTES))
-             (res/Err "ERR_PATCH_LIMIT: encoded AMLP1 payload exceeds 256 KiB")
-             (res/Ok out)))))))
+         (let ((ck (check-ops-enc ops (fx- (MAX-PATCH-BYTES) 12))))
+           (cond
+             ((fx= ck -2)
+              (res/Err "ERR_PATCH_ENC: invalid op arguments, non-UTF8/NUL text, or subtree exceeds bounds"))
+             ((fx< ck 0)
+              (res/Err "ERR_PATCH_LIMIT: encoded AMLP1 payload exceeds 256 KiB"))
+             (t
+              (let* (((s0 !strbuf) (strbuf-new 128))
+                     ((s1 !strbuf) (strbuf-push-str! s0 "AMLP"))
+                     ((s2 !strbuf) (strbuf-push-byte! s1 1))
+                     ((s3 !strbuf) (enc/aml-push-uvarint! s2 bg))
+                     ((s4 !strbuf) (enc/aml-push-uvarint! s3 ng))
+                     ((s5 !strbuf) (enc/aml-push-uvarint! s4 (len ops)))
+                     ((s6 !strbuf) (push-ops! ops s5))
+                     (body (strbuf-to-str s6))
+                     (crc (patch-crc32 body (len body)))
+                     (out (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+                (if (fx> (len out) (MAX-PATCH-BYTES))
+                  (res/Err "ERR_PATCH_LIMIT: encoded AMLP1 payload exceeds 256 KiB")
+                  (res/Ok out))))))))))
 
   ;; ===========================================================================
   ;; 2. Canonical AMLP1 Binary Decoder (Non-Overlong LEB128 + UTF-8 + CRC-32)
@@ -855,7 +893,7 @@
       (cond
         ((not (fx= cur-gen bg))
          (res/Err "ERR_PATCH_STALE: base_gen does not match current document generation"))
-        ((or (fx<= ng bg) (fx> ng (MAX-SAFE-UVAR)))
+        ((or (fx< bg 0) (fx<= ng bg) (fx> ng (MAX-SAFE-UVAR)))
          (res/Err "ERR_PATCH_GEN: new_gen must exceed base_gen within 50-bit bound"))
         ((fx> (len ops) (MAX-PATCH-OPS))
          (res/Err "ERR_PATCH_LIMIT: op count exceeds 1024"))
