@@ -4101,6 +4101,10 @@ xa_air_rt_w1d_pvec_p12() ->
                         ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0],
                         [tailcall, "rt_w1x_i32_filter_write_avx", vp, dst, lo, hi, min_v, ['+', min_v, span], k_lim]
                     ]
+                ],
+                [
+                    aarch64,
+                    [tailcall, "rt_w1x_i32_filter_write_avx", vp, dst, lo, hi, min_v, ['+', min_v, span], k_lim]
                 ]
             ],
             [
@@ -4187,7 +4191,8 @@ xa_air_rt_w1d_pvec_p12() ->
                         ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0],
                         [tailcall, "rt_w1x_i32_filter_count_avx", vp, lo, hi, min_v, ['+', min_v, span]]
                     ]
-                ]
+                ],
+                [aarch64, [tailcall, "rt_w1x_i32_filter_count_avx", vp, lo, hi, min_v, ['+', min_v, span]]]
             ],
             [
                 'let',

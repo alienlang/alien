@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10,15 +10,216 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alTail(x any) any { return x.(AlPair).Tail }
 
-// Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
-// Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
-// one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
-// (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
-// is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
+// Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
+// local
+func xaAirRtW1dCmpBytesSimd(withAvx any) any {
+	body := []any{
+		[]any{
+			alSym("let"),
+			[]any{[]any{alSym("i"), alSym("i64"), 0}},
+			[]any{
+				alSym("while"),
+				[]any{alSym("<="), []any{alSym("+"), alSym("i"), 16}, alSym("lim")},
+				func() any {
+					if alTruthy(withAvx) {
+						return []any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("m"),
+									alSym("i64"),
+									[]any{
+										alSym("vmask"),
+										[]any{
+											alSym("veq"),
+											[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("pa"), alSym("i")},
+											[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("pb"), alSym("i")},
+										},
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("m"), 65535},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("set!"),
+										alSym("i"),
+										[]any{alSym("+"), alSym("i"), []any{alSym("ctz"), []any{alSym("xor"), alSym("m"), 65535}}},
+									},
+									[]any{alSym("break")},
+								},
+							},
+						}
+					} else {
+						return []any{
+							alSym("if"),
+							[]any{
+								alSym("=="),
+								[]any{
+									alSym("vred"),
+									alSym("max"),
+									[]any{
+										alSym("veq"),
+										[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("pa"), alSym("i")},
+										[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("pb"), alSym("i")},
+									},
+								},
+								0,
+							},
+							[]any{alSym("break")},
+						}
+					}
+				}(),
+				[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 16}},
+			},
+			[]any{
+				alSym("while"),
+				[]any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("lim")},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("wa"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pa"), alSym("i")}},
+						[]any{alSym("wb"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pb"), alSym("i")}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("wa"), alSym("wb")},
+						[]any{
+							alSym("progn"),
+							[]any{
+								alSym("set!"),
+								alSym("i"),
+								[]any{
+									alSym("+"),
+									alSym("i"),
+									[]any{alSym("shr"), []any{alSym("ctz"), []any{alSym("xor"), alSym("wa"), alSym("wb")}}, 3},
+								},
+							},
+							[]any{alSym("break")},
+						},
+					},
+				},
+				[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 8}},
+			},
+			[]any{
+				alSym("while"),
+				[]any{alSym("<"), alSym("i"), alSym("lim")},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("ca"),
+							alSym("i64"),
+							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("pa"), alSym("i")}},
+						},
+						[]any{
+							alSym("cb"),
+							alSym("i64"),
+							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("pb"), alSym("i")}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("ca"), alSym("cb")},
+						[]any{alSym("ret"), []any{alSym("select"), []any{alSym("<"), alSym("ca"), alSym("cb")}, -1, 1}},
+					},
+				},
+				[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+			},
+			[]any{alSym("ret"), alSym("tie")},
+		},
+	}
+	return []any{
+		[]any{
+			alSym("let*"),
+			[]any{
+				[]any{
+					alSym("tie"),
+					alSym("i64"),
+					[]any{
+						alSym("select"),
+						[]any{alSym("<"), alSym("xa-s-len-a"), alSym("xa-s-len-b")},
+						-1,
+						[]any{alSym("select"), []any{alSym(">"), alSym("xa-s-len-a"), alSym("xa-s-len-b")}, 1, 0},
+					},
+				},
+				[]any{
+					alSym("lim"),
+					alSym("i64"),
+					[]any{
+						alSym("select"),
+						[]any{alSym("<"), alSym("xa-s-len-a"), alSym("xa-s-len-b")},
+						alSym("xa-s-len-a"),
+						alSym("xa-s-len-b"),
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("or"),
+					[]any{alSym("=="), alSym("lim"), 0},
+					[]any{alSym("=="), alSym("xa-s-base-a"), alSym("xa-s-base-b")},
+				},
+				[]any{alSym("ret"), alSym("tie")},
+			},
+			alCons(alSym("let"), alCons([]any{
+				[]any{alSym("pa"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("xa-s-base-a")}},
+				[]any{alSym("pb"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("xa-s-base-b")}},
+			}, func() any {
+				if alTruthy(withAvx) {
+					return alCons([]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym(">="), alSym("lim"), 32},
+							[]any{
+								alSym("!="),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_avx2_fma"}},
+									0,
+								},
+								0,
+							},
+						},
+						[]any{
+							alSym("tailcall"),
+							"rt_w1x_cmp_bytes_avx",
+							alSym("pa"),
+							alSym("pb"),
+							alSym("lim"),
+							alSym("tie"),
+						},
+					}, body)
+				} else {
+					return body
+				}
+			}())),
+		},
+	}
+}
+
+// Unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+// Uses AVX2/SSE2 on x86-64, NEON 16B on AArch64, and the typed Alien-S 8B word loop on portable targets.
 func xaAirRtW1dCmpBytesRoutine() any {
+	return xaAirRtW1dWithArchArms(
+		xaAirRtW1dCmpBytesPortable(),
+		xaAirRtW1dCmpBytesSimd(true),
+		xaAirRtW1dCmpBytesSimd(nil),
+	)
+}
+
+// Typed Alien-S portable body of `rt_w1d_cmp_bytes` (zero SIMD ops, --wasm-no-simd safe).
+// local
+func xaAirRtW1dCmpBytesPortable() any {
 	return xaAirRtSExpand(
 		[]any{
 			alSym("def"),
@@ -166,11 +367,9 @@ func xaAirRtW1dCmpBytesRoutine() any {
 }
 
 // Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-// Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
-// shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
-// On x86-64 it tail-calls the 16-byte SSE2 compare rt_w1x_eq_bytes (same result, same read range).
+// On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
 func xaAirRtW1dEqBytesRawRoutine() any {
-	return xaAirRtW1dWithX64Arm(
+	return xaAirRtW1dWithArchArms(
 		xaAirRtW1dEqBytesRawPortable(),
 		[]any{
 			[]any{
@@ -182,20 +381,29 @@ func xaAirRtW1dEqBytesRawRoutine() any {
 				alSym("xa-s-len-b"),
 			},
 		},
+		nil,
 	)
 }
 
 // Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
-// `(impl ...)` whose x86-64 arm is `x86-stmts`.
-func xaAirRtW1dWithX64Arm(rform any, x86Stmts any) any {
+// `(impl ...)` with `x86-64` and optional `aarch64` arms.
+func xaAirRtW1dWithArchArms(rform any, x86Stmts any, a64Stmts any) any {
+	rest := alTail(alTail(alTail(alTail(alTail(alTail(rform))))))
 	return append(
 		[]any{nth(0, rform), nth(1, rform), nth(2, rform), nth(3, rform), nth(4, rform), nth(5, rform)},
 		[]any{
-			[]any{
-				alSym("impl"),
-				alCons(alSym("x86-64"), x86Stmts),
-				alCons(alSym("portable"), alTail(alTail(alTail(alTail(alTail(alTail(rform))))))),
-			},
+			func() any {
+				if alTruthy(a64Stmts) {
+					return []any{
+						alSym("impl"),
+						alCons(alSym("x86-64"), x86Stmts),
+						alCons(alSym("aarch64"), a64Stmts),
+						alCons(alSym("portable"), rest),
+					}
+				} else {
+					return []any{alSym("impl"), alCons(alSym("x86-64"), x86Stmts), alCons(alSym("portable"), rest)}
+				}
+			}(),
 		},
 	)
 }

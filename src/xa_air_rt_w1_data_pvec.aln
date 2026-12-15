@@ -1683,13 +1683,15 @@
 ;; Part 12 of Group D packed vector routines: `rt_w1d_i32_filter_write` .. `rt_b_i32_vec_filter_range` (3 routines).
 (def- xa-air-rt-w1d-pvec-p12 ()
   '(
-    ;; 4x-unrolled strictly branchless write of matching indices in [lo..hi) into dst (AVX2-accelerated on x86-64).
+    ;; 4x-unrolled strictly branchless write of matching indices in [lo..hi) into dst (AVX2 on x86-64, NEON on AArch64).
     (routine "rt_w1d_i32_filter_write" ((vp ptr) (dst ptr) (lo i64) (hi i64) (min_v i64) (span i64) (k_lim i64)) -> (i64)
       (attrs noguard)
       (impl
         (x86-64
           (if (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0)
-            (tailcall "rt_w1x_i32_filter_write_avx" vp dst lo hi min_v (+ min_v span) k_lim))))
+            (tailcall "rt_w1x_i32_filter_write_avx" vp dst lo hi min_v (+ min_v span) k_lim)))
+        (aarch64
+          (tailcall "rt_w1x_i32_filter_write_avx" vp dst lo hi min_v (+ min_v span) k_lim)))
       (let ((i i64 lo)
             (lim4 i64 (- hi 3))
             (k i64 0))
@@ -1716,13 +1718,15 @@
           (set! i (+ i 1)))
         (ret k)))
 
-    ;; 8-way branchless match counter over [lo..hi) (AVX2 16-lane/iter popcnt on x86-64).
+    ;; 8-way branchless match counter over [lo..hi) (AVX2 16-lane/iter on x86-64, NEON 8-lane/iter on AArch64).
     (routine "rt_w1d_i32_filter_count" ((vp ptr) (lo i64) (hi i64) (min_v i64) (span i64)) -> (i64)
       (attrs noguard)
       (impl
         (x86-64
           (if (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0)
-            (tailcall "rt_w1x_i32_filter_count_avx" vp lo hi min_v (+ min_v span)))))
+            (tailcall "rt_w1x_i32_filter_count_avx" vp lo hi min_v (+ min_v span))))
+        (aarch64
+          (tailcall "rt_w1x_i32_filter_count_avx" vp lo hi min_v (+ min_v span))))
       (let ((i i64 lo)
             (lim8 i64 (- hi 7))
             (k i64 0))
