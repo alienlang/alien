@@ -1264,6 +1264,10 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-vp8-lpf mode dst doff stride count blim-lim-hev) -> u8-vec`
   - **Cap:** `pure`
   - **Description:** Applies RFC 6386 Section 15.2-15.3 normal VP8 loop filtering (`mode` in `0..3`: MB H, MB V, inner H, inner V; `count` in `{8, 16}`; `blim-lim-hev = (blim << 16) | (lim << 8) | hev` with `blim` in `0..193`, `lim` in `0..63`, `hev` in `0..2`). Enforces wrap-free H/V row-local column bounds, writes only modified taps (never `p3`/`q3`), supports affine `!u8-vec` FBIP updates, and dispatches to x86-64 SSE2/SSSE3, AArch64 NEON, Wasm32 SIMD128, or portable scalar.
+- **`mut-bytes-yuv420-to-rgba!`:**
+  - **Signature:** `(mut-bytes-yuv420-to-rgba! dst doff y u v yost uost vods whm) -> mut-bytes`
+  - **Cap:** `pure`
+  - **Description:** Zero-copy whole-frame YUV 4:2:0 to RGBA32 (or RGB24) conversion directly into an `export-c` `mut-bytes` output slice (`doff` destination byte offset, `yost = yoff | (y_stride << 30)`, `uost = uoff | (uv_stride << 30)`, `vods = voff | (dst_stride << 30)`, `whm = w | (h << 16) | (mode << 32)` with `1 <= w, h <= 16384` and `0` strides defaulting to tightly packed row spans). Supports planar I420 (`mode = 0` BT.601 studio fancy RGBA32, `mode = 1` IJG BT.601 full fancy RGB24, `mode = 2` BT.601 studio nearest RGBA32) and semi-planar camera formats (`mode = 3` NV12 BT.601 studio nearest RGBA32, `mode = 4` NV12 BT.601 full nearest RGBA32, `mode = 5` NV21 BT.601 studio nearest RGBA32, `mode = 6` NV21 BT.601 full nearest RGBA32). In semi-planar modes (`3..6`), `u` holds the interleaved `UVUV`/`VUVU` plane (`uv_stride >= 2 * ceil(w / 2)` and `u_len - uoff >= (ceil(h / 2) - 1) * uv_stride + 2 * ceil(w / 2)`), `v` is ignored (may be empty or alias `u`/`y`), and x86-64 AVX2 (`vpshufb`), AArch64 NEON (`ld2`/`st4`), and portable scalar produce bit-identical output.
 - **`u8-vec-copy-str`:**
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`

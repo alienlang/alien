@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,7 +161,6 @@ func xaR5xSt3Eax(acc any, base any) any {
 }
 
 // Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-// local
 func xaR5xVmem(acc any, mmmmm any, l any, pp any, opc any, reg any, base any, disp any) any {
 	rInv := func() any { if (reg >= 8) { return 0 }; return 128 }()
 	bInv := func() any { if (base >= 8) { return 0 }; return 32 }()
@@ -895,6 +894,75 @@ func xaR5xUp420Uv16(acc any) any {
 	)
 }
 
+// Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
+func xaR5xRgba16St(acc any) any {
+	return xaAsm(
+		xaR5xVex(
+			xaR5xVex(
+				xaR5xVex(
+					xaR5xVex(
+						xaR5xVex(
+							xaR5xVex(
+								xaR5xVex(xaR5xVex(acc, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1),
+								1,
+								0,
+								1,
+								3,
+								96,
+								6,
+								4,
+								-1,
+							),
+							1,
+							0,
+							1,
+							3,
+							104,
+							7,
+							4,
+							-1,
+						),
+						1,
+						0,
+						1,
+						6,
+						97,
+						1,
+						7,
+						-1,
+					),
+					1,
+					0,
+					1,
+					6,
+					105,
+					2,
+					7,
+					-1,
+				),
+				3,
+				0,
+				1,
+				1,
+				70,
+				3,
+				2,
+				32,
+			),
+			3,
+			0,
+			1,
+			1,
+			70,
+			4,
+			2,
+			49,
+		),
+		vmovdquMy(6, 0, 3),
+		vmovdquMy(6, 32, 4),
+	)
+}
+
 // Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
 // local
 func xaR5xVp8FancyOnto(acc any) any {
@@ -1234,71 +1302,9 @@ func xaR5xVp8FancyOnto(acc any) any {
 		5,
 		6,
 	)
-	vf7 := xaR5xVex(
-		xaR5xVex(
-			xaR5xVex(
-				xaR5xVex(
-					xaR5xVex(
-						xaR5xVex(
-							xaR5xVex(xaR5xVex(vf6, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1),
-							1,
-							0,
-							1,
-							3,
-							96,
-							6,
-							4,
-							-1,
-						),
-						1,
-						0,
-						1,
-						3,
-						104,
-						7,
-						4,
-						-1,
-					),
-					1,
-					0,
-					1,
-					6,
-					97,
-					1,
-					7,
-					-1,
-				),
-				1,
-				0,
-				1,
-				6,
-				105,
-				2,
-				7,
-				-1,
-			),
-			3,
-			0,
-			1,
-			1,
-			70,
-			3,
-			2,
-			32,
-		),
-		3,
-		0,
-		1,
-		1,
-		70,
-		4,
-		2,
-		49,
-	)
+	vf7 := xaR5xRgba16St(vf6)
 	return xaAsm(
 		vf7,
-		vmovdquMy(6, 0, 3),
-		vmovdquMy(6, 32, 4),
 		addRi(2, 16),
 		addRi(1, 8),
 		addRi(10, 8),
@@ -1642,7 +1648,7 @@ func xaR5xColorYccOnto(acc any) any {
 		vzeroupper(),
 		jmp(29),
 	)
-	vf7 := xaR5xVp8FancyOnto(v10)
+	vf7 := xaR5xNv12Onto(xaR5xVp8FancyOnto(v10))
 	c0 := xaAsm(
 		vf7,
 		label("Lr5c_ycc"),
@@ -1655,6 +1661,8 @@ func xaR5xColorYccOnto(acc any) any {
 		cmpRi(9, 5),
 		jcc("e", "Lr5c_vp8_yuv"),
 		label("Lr5c_ycc_chk"),
+		cmpRi(9, 13),
+		jcc("e", "Lr5c_nv12"),
 		cmpRi(9, 5),
 		jcc("e", "Lr5c_vp8_fancy"),
 		cmpRi(9, 14),
@@ -2580,7 +2588,6 @@ func xaR5xColorRgb420Onto(acc any) any {
 }
 
 // Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8).
-// local
 func xaR5xVex(acc any, mmmmm any, w any, l any, vvvv any, opc any, reg any, rm any, imm any) any {
 	rInv := func() any { if (reg >= 8) { return 0 }; return 128 }()
 	bInv := func() any { if (rm >= 8) { return 0 }; return 32 }()
@@ -2594,7 +2601,6 @@ func xaR5xVex(acc any, mmmmm any, w any, l any, vvvv any, opc any, reg any, rm a
 }
 
 // Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
-// local
 func xaR5xSt32s(acc any, tmp any, off any, ws any) any {
 	if (ws == nil) {
 		return acc
@@ -10554,7 +10560,6 @@ func xaR5xPackI32I16(acc any, srcOff any, dstOff any, r any) any {
 }
 
 // Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`.
-// local
 func xaR5xVsplat32(acc any, ymm any, tmp any, imm any) any {
 	a0 := xaAsm(acc, movRi(tmp, imm))
 	a1 := xaR5xVex(a0, 1, 0, 0, 0, 110, ymm, tmp, -1)

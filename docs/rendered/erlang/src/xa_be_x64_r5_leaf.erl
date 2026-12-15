@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_r5x_sse2/4, xa_r5x_movq_mx/4, xa_r5x_p16/2, xa_r5x_lpf_core/4, xa_r5x_tr8x8_u8/1, xa_r5x_lpf_ld8/3, xa_r5x_movhpd_mx/2, xa_r5x_lpf_q8/3, xa_r5x_lpf_vstore_mb/2, xa_r5x_vp8_p4_shuf_data/1, xa_x64_r5_media_leaf_ir/1]).
+-export([xa_r5x_sse2/4, xa_r5x_movq_mx/4, xa_r5x_vmem/8, xa_r5x_rgba16_st/1, xa_r5x_vex/9, xa_r5x_st32s/4, xa_r5x_p16/2, xa_r5x_vsplat32/4, xa_r5x_lpf_core/4, xa_r5x_tr8x8_u8/1, xa_r5x_lpf_ld8/3, xa_r5x_movhpd_mx/2, xa_r5x_lpf_q8/3, xa_r5x_lpf_vstore_mb/2, xa_r5x_vp8_p4_shuf_data/1, xa_x64_r5_media_leaf_ir/1]).
 
 %% Emit raw x86-64 machine-code bytes onto an xa-asm accumulator.
 % local
@@ -117,7 +117,6 @@ xa_r5x_st3_eax(Acc, Base) ->
     xa_asm(xa_r5x_st16(Acc, Base, 0, 0), shr_ri(0, 16), mov_mr8(Base, 2, 0)).
 
 %% Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-% local
 xa_r5x_vmem(Acc, Mmmmm, L, Pp, Opc, Reg, Base, Disp) ->
     RInv = case (Reg >= 8) of
         true -> 0;
@@ -853,6 +852,74 @@ xa_r5x_up420_uv16(Acc) ->
         49
     ).
 
+%% Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
+xa_r5x_rgba16_st(Acc) ->
+    xa_asm(
+        xa_r5x_vex(
+            xa_r5x_vex(
+                xa_r5x_vex(
+                    xa_r5x_vex(
+                        xa_r5x_vex(
+                            xa_r5x_vex(
+                                xa_r5x_vex(xa_r5x_vex(Acc, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1),
+                                1,
+                                0,
+                                1,
+                                3,
+                                96,
+                                6,
+                                4,
+                                -1
+                            ),
+                            1,
+                            0,
+                            1,
+                            3,
+                            104,
+                            7,
+                            4,
+                            -1
+                        ),
+                        1,
+                        0,
+                        1,
+                        6,
+                        97,
+                        1,
+                        7,
+                        -1
+                    ),
+                    1,
+                    0,
+                    1,
+                    6,
+                    105,
+                    2,
+                    7,
+                    -1
+                ),
+                3,
+                0,
+                1,
+                1,
+                70,
+                3,
+                2,
+                32
+            ),
+            3,
+            0,
+            1,
+            1,
+            70,
+            4,
+            2,
+            49
+        ),
+        vmovdqu_my(6, 0, 3),
+        vmovdqu_my(6, 32, 4)
+    ).
+
 %% Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
 % local
 xa_r5x_vp8_fancy_onto(Acc) ->
@@ -1192,71 +1259,9 @@ xa_r5x_vp8_fancy_onto(Acc) ->
         5,
         6
     ),
-    Vf7 = xa_r5x_vex(
-        xa_r5x_vex(
-            xa_r5x_vex(
-                xa_r5x_vex(
-                    xa_r5x_vex(
-                        xa_r5x_vex(
-                            xa_r5x_vex(xa_r5x_vex(Vf6, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1),
-                            1,
-                            0,
-                            1,
-                            3,
-                            96,
-                            6,
-                            4,
-                            -1
-                        ),
-                        1,
-                        0,
-                        1,
-                        3,
-                        104,
-                        7,
-                        4,
-                        -1
-                    ),
-                    1,
-                    0,
-                    1,
-                    6,
-                    97,
-                    1,
-                    7,
-                    -1
-                ),
-                1,
-                0,
-                1,
-                6,
-                105,
-                2,
-                7,
-                -1
-            ),
-            3,
-            0,
-            1,
-            1,
-            70,
-            3,
-            2,
-            32
-        ),
-        3,
-        0,
-        1,
-        1,
-        70,
-        4,
-        2,
-        49
-    ),
+    Vf7 = xa_r5x_rgba16_st(Vf6),
     xa_asm(
         Vf7,
-        vmovdqu_my(6, 0, 3),
-        vmovdqu_my(6, 32, 4),
         add_ri(2, 16),
         add_ri(1, 8),
         add_ri(10, 8),
@@ -1599,7 +1604,7 @@ xa_r5x_color_ycc_onto(Acc) ->
         vzeroupper(),
         jmp(29)
     ),
-    Vf7 = xa_r5x_vp8_fancy_onto(V10),
+    Vf7 = xa_r5x_nv12_onto(xa_r5x_vp8_fancy_onto(V10)),
     C0 = xa_asm(
         Vf7,
         label("Lr5c_ycc"),
@@ -1612,6 +1617,8 @@ xa_r5x_color_ycc_onto(Acc) ->
         cmp_ri(9, 5),
         jcc("e", "Lr5c_vp8_yuv"),
         label("Lr5c_ycc_chk"),
+        cmp_ri(9, 13),
+        jcc("e", "Lr5c_nv12"),
         cmp_ri(9, 5),
         jcc("e", "Lr5c_vp8_fancy"),
         cmp_ri(9, 14),
@@ -2534,7 +2541,6 @@ xa_r5x_color_rgb420_onto(Acc) ->
     ).
 
 %% Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8).
-% local
 xa_r5x_vex(Acc, Mmmmm, W, L, Vvvv, Opc, Reg, Rm, Imm) ->
     RInv = case (Reg >= 8) of
         true -> 0;
@@ -2556,7 +2562,6 @@ xa_r5x_vex(Acc, Mmmmm, W, L, Vvvv, Opc, Reg, Rm, Imm) ->
     ).
 
 %% Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
-% local
 xa_r5x_st32s(Acc, Tmp, Off, Ws) ->
     case (Ws =:= nil orelse Ws =:= []) of
         true -> Acc;
@@ -10584,7 +10589,6 @@ xa_r5x_pack_i32_i16(Acc, SrcOff, DstOff, R) ->
     end.
 
 %% Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`.
-% local
 xa_r5x_vsplat32(Acc, Ymm, Tmp, Imm) ->
     A0 = xa_asm(Acc, mov_ri(Tmp, Imm)),
     A1 = xa_r5x_vex(A0, 1, 0, 0, 0, 110, Ymm, Tmp, -1),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 86 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8628,6 +8628,569 @@ function xaR5xVp8LpfPlaneOnto(acc) {
     pop(5n),
     movRi(0n, 1n),
     ret()
+  );
+}
+
+/** Emit AVX2 `flt 10 bpp=13` 16-pixel semi-planar NV12/NV21 -> RGBA32 (subm=(fbm>>12)&3: 0=NV12 studio, 1=NV12 full, 2=NV21 studio, 3=NV21 full). */
+function xaR5xNv12Onto(acc) {
+  const a0 = xaAsm(
+    xaR5xVmem(
+      xaR5xVmem(
+        xaR5xSt32s(
+          xaR5xSt32s(
+            xaAsm(
+              acc,
+              label("Lr5c_nv12"),
+              cmpRi(7n, 10n),
+              jcc("ne", 28n),
+              andRi(8n, -16n),
+              cmpRi(8n, 0n),
+              jcc("e", 28n),
+              subRi(4n, 72n),
+              movRr(9n, 8n),
+              movRr(10n, 11n),
+              shrRi(10n, 4n),
+              andRi(10n, 3n)
+            ),
+            0n,
+            0n,
+            [33685504n, 101057540n, 168429576n, 235801612n]
+          ),
+          0n,
+          16n,
+          [50528513n, 117900549n, 185272585n, 252644621n]
+        ),
+        1n,
+        0n,
+        2n,
+        111n,
+        6n,
+        4n,
+        0n
+      ),
+      1n,
+      0n,
+      2n,
+      111n,
+      7n,
+      4n,
+      16n
+    ),
+    testRi(10n, 2n),
+    jcc("e", "Lr5c_nv_ns")
+  );
+  const a1 = xaAsm(
+    xaR5xVmem(xaR5xVmem(a0, 1n, 0n, 2n, 127n, 7n, 4n, 0n), 1n, 0n, 2n, 127n, 6n, 4n, 16n),
+    label("Lr5c_nv_ns"),
+    testRi(10n, 1n),
+    jcc("ne", "Lr5c_nv_fi")
+  );
+  const s0 = xaAsm(
+    xaR5xVsplat32(
+      xaR5xVsplat32(
+        xaR5xVsplat32(
+          xaR5xVsplat32(
+            xaR5xVsplat32(
+              xaR5xVsplat32(
+                xaR5xVsplat32(
+                  xaR5xVsplat32(
+                    xaAsm(xaR5xVsplat32(a1, 7n, 0n, xaR5xP16(17685n, 17685n)), vmovdquMy(4n, 32n, 7n)),
+                    8n,
+                    0n,
+                    xaR5xP16(19077n, 19077n)
+                  ),
+                  9n,
+                  0n,
+                  xaR5xP16(26149n, 26149n)
+                ),
+                10n,
+                0n,
+                xaR5xP16(-14234n, -14234n)
+              ),
+              11n,
+              0n,
+              xaR5xP16(6419n, 6419n)
+            ),
+            12n,
+            0n,
+            xaR5xP16(13320n, 13320n)
+          ),
+          13n,
+          0n,
+          xaR5xP16(8708n, 8708n)
+        ),
+        14n,
+        0n,
+        xaR5xP16(255n, 255n)
+      ),
+      15n,
+      0n,
+      xaR5xP16(33050n, 33050n)
+    ),
+    label("Lr5c_nv_slp")
+  );
+  const s1 = xaR5xVex(
+    xaR5xVex(
+      xaR5xVex(
+        xaR5xVmem(
+          xaR5xVex(
+            xaR5xVex(
+              xaR5xVex(
+                xaR5xVmem(
+                  xaR5xVex(
+                    xaR5xVmem(xaR5xVmem(s0, 1n, 0n, 2n, 111n, 3n, 1n, 0n), 1n, 0n, 2n, 111n, 6n, 4n, 0n),
+                    2n,
+                    0n,
+                    0n,
+                    3n,
+                    0n,
+                    4n,
+                    6n,
+                    -1n
+                  ),
+                  1n,
+                  0n,
+                  2n,
+                  111n,
+                  6n,
+                  4n,
+                  16n
+                ),
+                2n,
+                0n,
+                0n,
+                3n,
+                0n,
+                5n,
+                6n,
+                -1n
+              ),
+              2n,
+              0n,
+              1n,
+              0n,
+              48n,
+              1n,
+              4n,
+              -1n
+            ),
+            2n,
+            0n,
+            1n,
+            0n,
+            48n,
+            2n,
+            5n,
+            -1n
+          ),
+          2n,
+          1n,
+          1n,
+          48n,
+          0n,
+          2n,
+          0n
+        ),
+        1n,
+        0n,
+        1n,
+        0n,
+        113n,
+        6n,
+        0n,
+        8n
+      ),
+      1n,
+      0n,
+      1n,
+      1n,
+      113n,
+      6n,
+      1n,
+      8n
+    ),
+    1n,
+    0n,
+    1n,
+    2n,
+    113n,
+    6n,
+    2n,
+    8n
+  );
+  const s2 = xaR5xVex(
+    xaR5xVex(
+      xaR5xVex(
+        xaR5xVex(
+          xaR5xVex(
+            xaR5xVex(
+              xaR5xVex(
+                xaR5xVex(
+                  xaR5xVex(
+                    xaR5xVex(xaR5xVex(s1, 1n, 0n, 1n, 0n, 228n, 0n, 8n, -1n), 1n, 0n, 1n, 2n, 228n, 3n, 9n, -1n),
+                    1n,
+                    0n,
+                    1n,
+                    0n,
+                    253n,
+                    4n,
+                    10n,
+                    -1n
+                  ),
+                  1n,
+                  0n,
+                  1n,
+                  3n,
+                  253n,
+                  3n,
+                  4n,
+                  -1n
+                ),
+                1n,
+                0n,
+                1n,
+                3n,
+                113n,
+                4n,
+                3n,
+                6n
+              ),
+              1n,
+              0n,
+              1n,
+              1n,
+              228n,
+              4n,
+              11n,
+              -1n
+            ),
+            1n,
+            0n,
+            1n,
+            2n,
+            228n,
+            5n,
+            12n,
+            -1n
+          ),
+          1n,
+          0n,
+          1n,
+          0n,
+          253n,
+          6n,
+          13n,
+          -1n
+        ),
+        1n,
+        0n,
+        1n,
+        6n,
+        249n,
+        6n,
+        4n,
+        -1n
+      ),
+      1n,
+      0n,
+      1n,
+      6n,
+      249n,
+      4n,
+      5n,
+      -1n
+    ),
+    1n,
+    0n,
+    1n,
+    4n,
+    113n,
+    4n,
+    4n,
+    6n
+  );
+  const s3 = xaAsm(
+    xaR5xRgba16St(
+      xaR5xVex(
+        xaR5xVex(
+          xaR5xVex(
+            xaR5xVex(xaAsm(s2, vmovdquYm(7n, 4n, 32n)), 1n, 0n, 1n, 1n, 228n, 5n, 15n, -1n),
+            1n,
+            0n,
+            1n,
+            5n,
+            249n,
+            5n,
+            7n,
+            -1n
+          ),
+          1n,
+          0n,
+          1n,
+          0n,
+          237n,
+          5n,
+          5n,
+          -1n
+        ),
+        1n,
+        0n,
+        1n,
+        5n,
+        113n,
+        4n,
+        5n,
+        6n
+      )
+    ),
+    addRi(2n, 16n),
+    addRi(1n, 16n),
+    addRi(6n, 64n),
+    subRi(9n, 16n),
+    jcc("ne", "Lr5c_nv_slp"),
+    jmp("Lr5c_nv_dn")
+  );
+  const f0 = xaAsm(
+    xaR5xVmem(
+      xaR5xVmem(
+        xaR5xVsplat32(
+          xaR5xVsplat32(
+            xaR5xVsplat32(
+              xaR5xVsplat32(
+                xaR5xVsplat32(
+                  xaR5xVsplat32(xaAsm(s3, label("Lr5c_nv_fi")), 8n, 0n, xaR5xP16(128n, 128n)),
+                  9n,
+                  0n,
+                  16384n
+                ),
+                10n,
+                0n,
+                xaR5xP16(13173n, 13173n)
+              ),
+              11n,
+              0n,
+              xaR5xP16(25297n, 25297n)
+            ),
+            12n,
+            0n,
+            xaR5xP16(-11277n, -23401n)
+          ),
+          14n,
+          0n,
+          xaR5xP16(255n, 255n)
+        ),
+        1n,
+        0n,
+        2n,
+        111n,
+        13n,
+        4n,
+        0n
+      ),
+      1n,
+      0n,
+      2n,
+      111n,
+      15n,
+      4n,
+      16n
+    ),
+    label("Lr5c_nv_flp")
+  );
+  const f1 = xaR5xVex(
+    xaR5xVex(
+      xaR5xVmem(
+        xaR5xVex(
+          xaR5xVex(
+            xaR5xVex(
+              xaR5xVex(xaR5xVmem(f0, 1n, 0n, 2n, 111n, 3n, 1n, 0n), 2n, 0n, 0n, 3n, 0n, 4n, 13n, -1n),
+              2n,
+              0n,
+              0n,
+              3n,
+              0n,
+              5n,
+              15n,
+              -1n
+            ),
+            2n,
+            0n,
+            1n,
+            0n,
+            48n,
+            1n,
+            4n,
+            -1n
+          ),
+          2n,
+          0n,
+          1n,
+          0n,
+          48n,
+          2n,
+          5n,
+          -1n
+        ),
+        2n,
+        1n,
+        1n,
+        48n,
+        0n,
+        2n,
+        0n
+      ),
+      1n,
+      0n,
+      1n,
+      1n,
+      249n,
+      1n,
+      8n,
+      -1n
+    ),
+    1n,
+    0n,
+    1n,
+    2n,
+    249n,
+    2n,
+    8n,
+    -1n
+  );
+  const f2 = xaR5xVex(
+    xaR5xVex(
+      xaR5xVex(
+        xaR5xVex(
+          xaR5xVex(xaR5xVex(f1, 2n, 0n, 1n, 2n, 11n, 3n, 10n, -1n), 1n, 0n, 1n, 3n, 253n, 3n, 2n, -1n),
+          1n,
+          0n,
+          1n,
+          3n,
+          253n,
+          3n,
+          0n,
+          -1n
+        ),
+        2n,
+        0n,
+        1n,
+        1n,
+        11n,
+        5n,
+        11n,
+        -1n
+      ),
+      1n,
+      0n,
+      1n,
+      5n,
+      253n,
+      5n,
+      1n,
+      -1n
+    ),
+    1n,
+    0n,
+    1n,
+    5n,
+    253n,
+    5n,
+    0n,
+    -1n
+  );
+  const f3 = xaR5xVex(
+    xaR5xVex(
+      xaR5xVex(
+        xaR5xVex(
+          xaR5xVex(
+            xaR5xVex(
+              xaR5xVex(
+                xaR5xVex(
+                  xaR5xVex(xaR5xVex(f2, 1n, 0n, 1n, 1n, 97n, 6n, 2n, -1n), 1n, 0n, 1n, 1n, 105n, 7n, 2n, -1n),
+                  1n,
+                  0n,
+                  1n,
+                  6n,
+                  245n,
+                  6n,
+                  12n,
+                  -1n
+                ),
+                1n,
+                0n,
+                1n,
+                7n,
+                245n,
+                7n,
+                12n,
+                -1n
+              ),
+              1n,
+              0n,
+              1n,
+              6n,
+              254n,
+              6n,
+              9n,
+              -1n
+            ),
+            1n,
+            0n,
+            1n,
+            7n,
+            254n,
+            7n,
+            9n,
+            -1n
+          ),
+          1n,
+          0n,
+          1n,
+          6n,
+          114n,
+          4n,
+          6n,
+          15n
+        ),
+        1n,
+        0n,
+        1n,
+        7n,
+        114n,
+        4n,
+        7n,
+        15n
+      ),
+      1n,
+      0n,
+      1n,
+      6n,
+      107n,
+      4n,
+      7n,
+      -1n
+    ),
+    1n,
+    0n,
+    1n,
+    4n,
+    253n,
+    4n,
+    0n,
+    -1n
+  );
+  return xaAsm(
+    xaR5xRgba16St(f3),
+    addRi(2n, 16n),
+    addRi(1n, 16n),
+    addRi(6n, 64n),
+    subRi(9n, 16n),
+    jcc("ne", "Lr5c_nv_flp"),
+    label("Lr5c_nv_dn"),
+    movRr(0n, 8n),
+    vzeroupper(),
+    addRi(4n, 72n),
+    jmp(29n)
   );
 }
 

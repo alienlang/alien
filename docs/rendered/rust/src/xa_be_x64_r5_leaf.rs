@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -103,8 +103,7 @@ fn xa_r5x_st3_eax(acc: Val, base: Val) -> Val {
 }
 
 /// Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-// local
-fn xa_r5x_vmem(acc: Val, mmmmm: Val, l: Val, pp: Val, opc: Val, reg: Val, base: Val, disp: Val) -> Val {
+pub fn xa_r5x_vmem(acc: Val, mmmmm: Val, l: Val, pp: Val, opc: Val, reg: Val, base: Val, disp: Val) -> Val {
     let r_inv = (if (reg >= 8) { 0 } else { 128 });
     let b_inv = (if (base >= 8) { 0 } else { 32 });
     let b1 = (r_inv + 64 + b_inv + mmmmm);
@@ -202,6 +201,15 @@ fn xa_r5x_up420_uv16(acc: Val) -> Val {
     let a7 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a6, 1, 0, 1, 6, 253, 7, 3, -1), 1, 0, 1, 7, 253, 7, 4, -1), 1, 0, 1, 7, 113, 2, 7, 4);
     let a8 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a7, 1, 0, 1, 6, 253, 6, 5, -1), 1, 0, 1, 6, 253, 6, 4, -1), 1, 0, 1, 6, 113, 2, 6, 4);
     xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a8, 1, 0, 1, 7, 97, 3, 6, -1), 1, 0, 1, 7, 105, 4, 6, -1), 3, 0, 1, 3, 70, 1, 4, 32), 3, 0, 1, 3, 70, 2, 4, 49)
+}
+
+/// Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
+pub fn xa_r5x_rgba16_st(acc: Val) -> Val {
+    xa_asm(
+        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1), 1, 0, 1, 3, 96, 6, 4, -1), 1, 0, 1, 3, 104, 7, 4, -1), 1, 0, 1, 6, 97, 1, 7, -1), 1, 0, 1, 6, 105, 2, 7, -1), 3, 0, 1, 1, 70, 3, 2, 32), 3, 0, 1, 1, 70, 4, 2, 49),
+        vmovdqu_my(6, 0, 3),
+        vmovdqu_my(6, 32, 4)
+    )
 }
 
 /// Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
@@ -304,11 +312,9 @@ fn xa_r5x_vp8_fancy_onto(acc: Val) -> Val {
     let vf4 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(vf3, 1, 0, 1, 0, 228, 0, 8, -1), 1, 0, 1, 2, 228, 3, 9, -1), 1, 0, 1, 0, 253, 4, 10, -1), 1, 0, 1, 3, 253, 3, 4, -1), 1, 0, 1, 3, 113, 4, 3, 6);
     let vf5 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(vf4, 1, 0, 1, 1, 228, 4, 11, -1), 1, 0, 1, 2, 228, 5, 12, -1), 1, 0, 1, 0, 253, 6, 13, -1), 1, 0, 1, 6, 249, 6, 4, -1), 1, 0, 1, 6, 249, 4, 5, -1), 1, 0, 1, 4, 113, 4, 4, 6);
     let vf6 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_asm(vf5, vmovdqu_ym(7, 4, 64)), 1, 0, 1, 1, 228, 5, 15, -1), 1, 0, 1, 5, 249, 5, 7, -1), 1, 0, 1, 0, 237, 5, 5, -1), 1, 0, 1, 5, 113, 4, 5, 6);
-    let vf7 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(vf6, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1), 1, 0, 1, 3, 96, 6, 4, -1), 1, 0, 1, 3, 104, 7, 4, -1), 1, 0, 1, 6, 97, 1, 7, -1), 1, 0, 1, 6, 105, 2, 7, -1), 3, 0, 1, 1, 70, 3, 2, 32), 3, 0, 1, 1, 70, 4, 2, 49);
+    let vf7 = xa_r5x_rgba16_st(vf6);
     xa_asm(
         vf7,
-        vmovdqu_my(6, 0, 3),
-        vmovdqu_my(6, 32, 4),
         add_ri(2, 16),
         add_ri(1, 8),
         add_ri(10, 8),
@@ -408,7 +414,7 @@ fn xa_r5x_color_ycc_onto(acc: Val) -> Val {
         vzeroupper(),
         jmp(29)
     );
-    let vf7 = xa_r5x_vp8_fancy_onto(v10);
+    let vf7 = xa_r5x_nv12_onto(xa_r5x_vp8_fancy_onto(v10));
     let c0 = xa_asm(
         vf7,
         label("Lr5c_ycc"),
@@ -421,6 +427,8 @@ fn xa_r5x_color_ycc_onto(acc: Val) -> Val {
         cmp_ri(9, 5),
         jcc("e", "Lr5c_vp8_yuv"),
         label("Lr5c_ycc_chk"),
+        cmp_ri(9, 13),
+        jcc("e", "Lr5c_nv12"),
         cmp_ri(9, 5),
         jcc("e", "Lr5c_vp8_fancy"),
         cmp_ri(9, 14),
@@ -757,8 +765,7 @@ fn xa_r5x_color_rgb420_onto(acc: Val) -> Val {
 }
 
 /// Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8).
-// local
-fn xa_r5x_vex(acc: Val, mmmmm: Val, w: Val, l: Val, vvvv: Val, opc: Val, reg: Val, rm: Val, imm: Val) -> Val {
+pub fn xa_r5x_vex(acc: Val, mmmmm: Val, w: Val, l: Val, vvvv: Val, opc: Val, reg: Val, rm: Val, imm: Val) -> Val {
     let r_inv = (if (reg >= 8) { 0 } else { 128 });
     let b_inv = (if (rm >= 8) { 0 } else { 32 });
     let b1 = (r_inv + 64 + b_inv + mmmmm);
@@ -768,8 +775,7 @@ fn xa_r5x_vex(acc: Val, mmmmm: Val, w: Val, l: Val, vvvv: Val, opc: Val, reg: Va
 }
 
 /// Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
-// local
-fn xa_r5x_st32s(acc: Val, tmp: Val, off: Val, ws: Val) -> Val {
+pub fn xa_r5x_st32s(acc: Val, tmp: Val, off: Val, ws: Val) -> Val {
     if ws.is_none() {
         acc
     } else {
@@ -4452,8 +4458,7 @@ fn xa_r5x_pack_i32_i16(acc: Val, src_off: Val, dst_off: Val, r: Val) -> Val {
 }
 
 /// Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`.
-// local
-fn xa_r5x_vsplat32(acc: Val, ymm: Val, tmp: Val, imm: Val) -> Val {
+pub fn xa_r5x_vsplat32(acc: Val, ymm: Val, tmp: Val, imm: Val) -> Val {
     let a0 = xa_asm(acc, mov_ri(tmp, imm));
     let a1 = xa_r5x_vex(a0, 1, 0, 0, 0, 110, ymm, tmp, -1);
     xa_r5x_vex(a1, 2, 0, 1, 0, 88, ymm, ymm, -1)
