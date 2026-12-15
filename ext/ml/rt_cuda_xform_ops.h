@@ -25181,7 +25181,7 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
     bool bf16_decode = M <= 8 && !ta && tb && dab == DT_BF16 && dc == DT_BF16;
     /* Skinny-M (1..64) strict FP32 NN/NT, (2..8) BF16 tensor-core, and prefill plans: rt_cuda_skinny_gemm.h. */
     int sk = 0;
-    if (batch == 1 && dab == DT_F32 && dc == DT_F32 && !ta && M <= 64) {
+    if (batch == 1 && dab == DT_F32 && dc == DT_F32 && !ta && M <= 64 && !st->tf32) {
         sk = rt_sk_gemm_f32(st, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, tb, (int)lda, (int)ldb,
                             (int)ldc, (float)alpha, (float)beta, true, errcode, errbuf, errsz);
     }
@@ -25189,11 +25189,11 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
     bool is_blackwell_bf16 = (dab == DT_BF16 && dc == DT_BF16 && M >= 2 &&
                               st->sm_arch[0] == 's' && st->sm_arch[1] == 'm' && st->sm_arch[2] == '_' &&
                               strtoul(st->sm_arch + 3, NULL, 10) >= 100u);
-    if (sk == 0 && packed && !ta && tb && !is_blackwell_bf16) {
-        if (M <= 8)
+    if (sk == 0 && packed && !ta && !is_blackwell_bf16) {
+        if (tb && M <= 8)
             sk = rt_sk_gemm(st, dab, dc, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, errcode, errbuf, errsz);
-        else if (M > 8 && dab == dc)
-            sk = rt_sk_prefill(st, dab, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K,
+        else if (M > 8 && dab == dc && (tb || dab == DT_F32))
+            sk = rt_sk_prefill(st, dab, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, tb,
                                A[1].ptr == A[1].slot->dev_ptr ? (int)(A[1].slot - st->slots) : 0,
                                errcode, errbuf, errsz);
     }
@@ -25263,6 +25263,180 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
     return true;
 }
 
+/* XFORM_STATIC_WEIGHTS <0|1>: declares immutable inference weights for FP32 K-major prefill tuning. */
+static bool rt_xf_static_weights(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
+    if (ntoks != 4) {
+        XF_ERR("ERR_PARSE", "XFORM_STATIC_WEIGHTS expects 1 arg (0 or 1)");
+        return false;
+    }
+    int flag = 0;
+    if (!rt_xf_int(toks[3], 0, 1, &flag)) {
+        XF_ERR("ERR_PARSE", "XFORM_STATIC_WEIGHTS: arg must be 0 or 1");
+        return false;
+    }
+    if (st->cu.is_capturing) {
+        rt_cgraph_mark_failed(st);
+        XF_ERR("ERR_INVALID_STATE", "XFORM_STATIC_WEIGHTS cannot be called during CUDA Graph capture");
+        return false;
+    }
+    return rt_sk_set_static_weights(st, flag != 0, errcode, errbuf, errsz);
+}
+
+/* XFORM_GEMM_SWIGLU X W Y FF M F K
+ * Computes Y[M, F] = silu(X[M, K] @ W[0..F, K]^T) * (X[M, K] @ W[F..2F, K]^T).
+ * Uses the fused BF16 Tensor-Core kernel for 16 <= M <= 128 when eligible (never touching FF);
+ * otherwise falls back cleanly to XFORM_GEMM(X, W -> FF) + XFORM_SWIGLU_FWD(FF[0..F], FF[F..2F] -> Y). */
+static bool rt_xf_gemm_swiglu(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
+    if (ntoks != 3 + 7) {
+        XF_ERR("ERR_PARSE", "XFORM_GEMM_SWIGLU expects 7 args (X W Y FF M F K)");
+        return false;
+    }
+    XF_PARSE_ARGS(4)
+    int M = 0, F = 0, K = 0;
+    if (!rt_xf_int(toks[7], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[8], 1, XF_MAX_DIM, &F) ||
+        !rt_xf_int(toks[9], 1, XF_MAX_DIM, &K)) {
+        XF_ERR("ERR_PARSE", "XFORM_GEMM_SWIGLU: bad M/F/K");
+        return false;
+    }
+    int64_t f2 = 0, mk = 0, f2k = 0, mf = 0, mf2 = 0;
+    if (!rt_xf_mul(2, F, &f2) || f2 > XF_MAX_DIM || !rt_xf_mul(M, K, &mk) || !rt_xf_mul(f2, K, &f2k) ||
+        !rt_xf_mul(M, F, &mf) || !rt_xf_mul(M, f2, &mf2)) {
+        XF_ERR("ERR_INVALID_ARG", "XFORM_GEMM_SWIGLU: dimension overflow");
+        return false;
+    }
+    int fl = XF_F32 | XF_BF16;
+    if (!rt_xf_need(&A[0], true, fl, mk, "X", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[1], true, fl, f2k, "W", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[2], true, fl, mf, "Y", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[3], true, fl, mf2, "FF", errcode, errbuf, errsz))
+        return false;
+    if (A[1].dt != A[0].dt || A[2].dt != A[0].dt || A[3].dt != A[0].dt) {
+        XF_ERR("ERR_DTYPE", "XFORM_GEMM_SWIGLU: X, W, Y, FF must share f32 or bf16 dtype");
+        return false;
+    }
+    if (!rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[2], mf, &A[0], mk, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[2], mf, &A[1], f2k, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[2], mf, &A[3], mf2, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[3], mf2, &A[0], mk, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[3], mf2, &A[1], f2k, false, errcode, errbuf, errsz))
+        return false;
+    bool is_blackwell_bf16 = (A[0].dt == DT_BF16 &&
+                              st->sm_arch[0] == 's' && st->sm_arch[1] == 'm' && st->sm_arch[2] == '_' &&
+                              strtoul(st->sm_arch + 3, NULL, 10) >= 100u);
+    if (A[0].dt == DT_BF16 && !is_blackwell_bf16 && M >= 16 && M <= 128) {
+        int sk = rt_sk_bf16_gemm_swiglu(st, A[0].ptr, A[1].ptr, A[2].ptr, M, F, K, errcode, errbuf, errsz);
+        if (sk != 0) return sk > 0;
+    }
+    char sm[24], sf[24], sf2[24], sks[24], s_up[64];
+    snprintf(sm, sizeof(sm), "%d", M);
+    snprintf(sf, sizeof(sf), "%d", F);
+    snprintf(sf2, sizeof(sf2), "%lld", (long long)f2);
+    snprintf(sks, sizeof(sks), "%d", K);
+    size_t es = rt_dtype_size(A[3].dt);
+    int64_t ff_off = (int64_t)((A[3].ptr - A[3].slot->dev_ptr) / es);
+    const char *fp = strchr(toks[6], '+');
+    int flen = fp ? (int)(fp - toks[6]) : (int)strlen(toks[6]);
+    snprintf(s_up, sizeof(s_up), "%.*s+%lld", flen, toks[6], (long long)(ff_off + F));
+    char *gtoks[20] = {toks[0], toks[1], "XFORM_GEMM", toks[3], toks[4], toks[6],
+                       "1", sm, sf2, sks, "0", "1", "-1", "-1", "-1", "-1", "-1", "-1", "1.0", "0.0"};
+    if (!rt_xf_gemm(st, gtoks, 20, errcode, errbuf, errsz)) return false;
+    char *stoks[9] = {toks[0], toks[1], "XFORM_SWIGLU_FWD", toks[6], s_up, toks[5], sm, sf, sf2};
+    if (!rt_xf_swiglu_fwd(st, stoks, 9, errcode, errbuf, errsz)) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return false;
+    }
+    return true;
+}
+
+/* XFORM_ROPE_QKV_BSHD qkv q_out k_out v_out cos sin S Hq Hkv Dh ld pos_off
+ * Fused single-launch GQA prefill NeoX RoPE (Q/K) + V copy in native BSHD layout for matching f32/bf16. */
+static bool rt_xf_rope_qkv_bshd(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
+    if (ntoks != 3 + 12) {
+        XF_ERR("ERR_PARSE", "XFORM_ROPE_QKV_BSHD expects 12 args");
+        return false;
+    }
+    XF_PARSE_ARGS(6)
+    int S = 0, Hq = 0, Hkv = 0, Dh = 0, ld = 0, pos_off = 0;
+    if (!rt_xf_int(toks[9], 1, XF_MAX_DIM, &S) || !rt_xf_int(toks[10], 1, XF_MAX_DIM, &Hq) ||
+        !rt_xf_int(toks[11], 1, XF_MAX_DIM, &Hkv) || !rt_xf_int(toks[12], 2, 65536, &Dh) || (Dh & 1) ||
+        !rt_xf_int(toks[13], 1, XF_MAX_DIM, &ld) || !rt_xf_int(toks[14], 0, 1000000000, &pos_off)) {
+        XF_ERR("ERR_PARSE", "XFORM_ROPE_QKV_BSHD: bad S/Hq/Hkv/Dh/ld/pos_off");
+        return false;
+    }
+    int64_t qcols = 0, kvcols = 0, min_ld = 0, eqkv = 0, eq = 0, ekv = 0, tab_rows = 0, tab_n = 0;
+    int64_t ein_q = 0, ein_kv = 0;
+    int half = Dh / 2;
+    if (!rt_xf_mul(Hq, Dh, &qcols) || !rt_xf_mul(Hkv, Dh, &kvcols) ||
+        qcols > XF_MAX_DIM || kvcols > XF_MAX_DIM ||
+        (int64_t)Hq + 2 * (int64_t)Hkv > XF_MAX_DIM ||
+        !rt_xf_mul((int64_t)Hq + 2 * (int64_t)Hkv, Dh, &min_ld) || (int64_t)ld < min_ld ||
+        !rt_xf_mat_extent(S, min_ld, ld, &eqkv) ||
+        !rt_xf_head_extent(0, 1, S, Hq, Dh, ld, &ein_q) ||
+        !rt_xf_head_extent(0, 1, S, Hkv, Dh, ld, &ein_kv) ||
+        !rt_xf_mul(S, qcols, &eq) || !rt_xf_mul(S, kvcols, &ekv) ||
+        (eq / 2) > (int64_t)INT_MAX * 256 || (ekv / 2) > (int64_t)INT_MAX * 256 ||
+        __builtin_add_overflow((int64_t)pos_off, (int64_t)S, &tab_rows) ||
+        tab_rows > INT_MAX || !rt_xf_mul(tab_rows, half, &tab_n)) {
+        XF_ERR("ERR_INVALID_ARG", "XFORM_ROPE_QKV_BSHD: bad extents or ld < (Hq+2*Hkv)*Dh");
+        return false;
+    }
+    int fl = XF_F32 | XF_BF16;
+    if (!rt_xf_need(&A[0], true, fl, eqkv, "qkv", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[1], true, fl, eq, "q_out", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[2], true, fl, ekv, "k_out", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[3], true, fl, ekv, "v_out", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[4], true, XF_F32, tab_n, "cos", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[5], true, XF_F32, tab_n, "sin", errcode, errbuf, errsz))
+        return false;
+    if (A[1].dt != A[0].dt || A[2].dt != A[0].dt || A[3].dt != A[0].dt) {
+        XF_ERR("ERR_DTYPE", "XFORM_ROPE_QKV_BSHD: qkv, q_out, k_out, v_out must share f32 or bf16 dtype");
+        return false;
+    }
+    /* Match XFORM_ROPE_FWD's alias contract: outputs must be disjoint from qkv, each other, and the
+     * full available tail of cos/sin so fused and 2-step fallback paths accept/reject identically. */
+    const XfArg *outs[3] = {&A[1], &A[2], &A[3]};
+    const int64_t osz[3] = {eq, ekv, ekv};
+    const int64_t asz[6] = {eqkv, eq, ekv, ekv, A[4].avail, A[5].avail};
+    for (int o = 0; o < 3; ++o) {
+        for (int h = 0; h < 6; ++h) {
+            if (h == o + 1) continue;
+            if (rt_xf_overlaps(outs[o], osz[o], &A[h], asz[h])) {
+                XF_ERR("ERR_INVALID_ARG", "XFORM_ROPE_QKV_BSHD: output overlaps another operand");
+                return false;
+            }
+        }
+    }
+    int sk = rt_sk_rope_qkv_bshd(st, A[0].ptr, A[1].ptr, A[2].ptr, A[3].ptr, A[4].ptr, A[5].ptr,
+                                 S, Hq, Hkv, Dh, ld, pos_off, A[0].dt == DT_BF16, errcode, errbuf, errsz);
+    if (sk != 0) return sk > 0;
+    /* Fallback to two standard XFORM_ROPE_FWD calls on unsupported devices / mocks.
+     * Pre-verify the xform module and K/V slice offsets before launching Q so K can never fail validation mid-op. */
+    if (A[0].avail < qcols + kvcols + ein_kv || A[0].avail < ein_q) {
+        XF_ERR("ERR_INVALID_ARG", "XFORM_ROPE_QKV_BSHD: qkv buffer too small for K/V views");
+        return false;
+    }
+    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+    size_t es = rt_dtype_size(A[0].dt);
+    int64_t qoff = (int64_t)((A[0].ptr - A[0].slot->dev_ptr) / es);
+    const char *qp = strchr(toks[3], '+');
+    int qlen = qp ? (int)(qp - toks[3]) : (int)strlen(toks[3]);
+    char s_kin[64], s_vin[64], s_qld[24], s_kvld[24];
+    snprintf(s_kin, sizeof(s_kin), "%.*s+%lld", qlen, toks[3], (long long)(qoff + qcols));
+    snprintf(s_vin, sizeof(s_vin), "%.*s+%lld", qlen, toks[3], (long long)(qoff + qcols + kvcols));
+    snprintf(s_qld, sizeof(s_qld), "%lld", (long long)qcols);
+    snprintf(s_kvld, sizeof(s_kvld), "%lld", (long long)kvcols);
+    char *t1[22] = {toks[0], toks[1], "XFORM_ROPE_FWD", toks[3], "0", "0", toks[4], "0", "0",
+                    toks[7], toks[8], "1", toks[9], toks[10], toks[12], "1", "0", toks[13], "0", s_qld, "0", toks[14]};
+    if (!rt_xf_rope(st, false, t1, 22, errcode, errbuf, errsz)) return false;
+    char *t2[22] = {toks[0], toks[1], "XFORM_ROPE_FWD", s_kin, s_vin, "0", toks[5], toks[6], "0",
+                    toks[7], toks[8], "1", toks[9], toks[11], toks[12], "1", "0", toks[13], "0", s_kvld, "0", toks[14]};
+    if (!rt_xf_rope(st, false, t2, 22, errcode, errbuf, errsz)) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return false;
+    }
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * Dispatcher. Returns 1 = handled OK, -1 = handled with error, 0 = not an XFORM verb.
  * ------------------------------------------------------------------------- */
@@ -25306,6 +25480,9 @@ static int rt_cuda_xform_try_dispatch(RtState *st, const char *verb, char **toks
     else if (strcmp(v, "ARGMAX") == 0) ok = rt_xf_argmax(st, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "ZERO") == 0) ok = rt_xf_zero(st, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "GEMM") == 0) ok = rt_xf_gemm(st, toks, ntoks, errcode, errbuf, errsz);
+    else if (strcmp(v, "GEMM_SWIGLU") == 0) ok = rt_xf_gemm_swiglu(st, toks, ntoks, errcode, errbuf, errsz);
+    else if (strcmp(v, "ROPE_QKV_BSHD") == 0) ok = rt_xf_rope_qkv_bshd(st, toks, ntoks, errcode, errbuf, errsz);
+    else if (strcmp(v, "STATIC_WEIGHTS") == 0) ok = rt_xf_static_weights(st, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "ATTN_FWD") == 0) ok = rt_xf_attn_fwd(st, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "ATTN_BWD") == 0) ok = rt_xf_attn_bwd(st, toks, ntoks, errcode, errbuf, errsz);
     else return 0;

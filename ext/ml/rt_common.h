@@ -940,6 +940,9 @@ typedef struct {
     /* Captured lazy embedding history pushes for fail-closed overflow checks on replay. */
     uint64_t emb_hist_handle, emb_tstate_handle;
     int emb_hist_cap, emb_hist_pushes;
+    /* Captured FP32 static-weight K-major dependency (revoked by XFORM_STATIC_WEIGHTS 0). */
+    bool uses_static_kmajor;
+    uint64_t static_kmajor_epoch;
 } RtCudaGraph;
 
 #define RT_MAX_EMB_HIST 16
