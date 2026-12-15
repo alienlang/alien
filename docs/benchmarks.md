@@ -1180,9 +1180,10 @@ Measured on a single quiet pinned AMD EPYC Genoa x86-64 core (`taskset -c 163`, 
   - AES-256-GCM-SIV (16 KiB, RFC 8452, ZMM VAES + VPCLMULQDQ): **7,743 MB/s** (**22.6x** faster than OpenSSL 3.5.9's 342 MB/s)
   - SLH-DSA-SHA2-128f (FIPS 205, SHA-256 midstate): **2,674 ops/s** keygen (**1.89x** OpenSSL), **100.6 ops/s** sign (**1.67x** OpenSSL), **1,793 ops/s** verify (**1.85x** OpenSSL)
   - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **677 ops/s** keygen (**1.38x** OpenSSL), **25.6 ops/s** sign (**1.22x** OpenSSL), **433 ops/s** verify (**1.26x** OpenSSL)
+  - Zero-copy C-ABI static library ([`bench/crypto/cabi_results.json`](../bench/crypto/cabi_results.json), [`lib/crypto_cabi.aln`](../lib/crypto_cabi.aln), quiet core 165, 11 interleaved rounds vs OpenSSL 3.5.9 one-shot EVP): **1.16x-2.21x faster** (`--lib-tc=gs`) and **1.13x-2.18x faster** (`--lib-tc=r15`) across all 36 AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305 seal/open workloads (`16 B` to `16 KiB`; up to **9,385 MB/s** vs `7,939 MB/s` on 16 KiB AES-128-GCM open; `--ct-leaf`-verified TC-free fast paths with observed 16 B open medians `159.80 ns` `gs` vs `180.23 ns` `r15`), **1.04x-1.30x** (`gs`) / **1.03x-1.30x** (`r15`) faster on `16 B` to `1 KiB` SHA-256 with SHA-NI hardware-floor parity at `8-16 KiB`, and **1.03x-2.14x** (`gs`) / **1.02x-2.10x** (`r15`) faster on HMAC-SHA256.
 - **Audit scope & internal verification:**
   - Not externally audited or FIPS 140-3 validated ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
-  - Internally verified with **32** Lean 4.36.0 proof files (**1,440** public theorems with zero unproven gaps, `#print axioms` audited), `174` `--ct-leaf` machine-code checks, `2,504` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`).
+  - Internally verified with **32** Lean 4.36.0 proof files (**1,440** public theorems with zero unproven gaps, `#print axioms` audited), `370` `--ct-leaf` machine-code checks, `2,772` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
 

@@ -13,6 +13,7 @@ Alien ships a self-contained, zero-dependency cryptography stack written directl
 5. [Quickstart Examples & Verification Commands](#5-quickstart-examples--verification-commands)
 6. [The `make verify-crypto` Gate](#6-the-make-verify-crypto-gate)
 7. [Performance Snapshot](#7-performance-snapshot)
+8. [Zero-Copy C-ABI Static Library (`lib/crypto_cabi.aln`)](#8-zero-copy-c-abi-static-library-libcrypto_cabialn)
 
 Auditors: the self-contained external audit scoping package (primitive inventory, threat model, reproduction commands, and priority checklist) is [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md).
 
@@ -120,8 +121,8 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
 - **86,781+ live OpenSSL 3.5.9 / reference-oracle differential checks (`0 mismatches`):**
   - Classical + runtime AEAD (`diff_openssl_fuzz.py`, 41,484), SHA-3 / ML-KEM / hybrids (`diff_pqc_openssl.py`, 42,452), ML-DSA (`diff_mldsa_openssl.py`, 1,080), **FIPS 205 SLH-DSA** (`diff_slhdsa_openssl.py`, 344/344 across all 12 sets), JWKS/JWS (`diff_webauth_jwks_openssl.py`, 96), HPKE/X-Wing (`diff_hpke_xwing.py`, 485), and RFC 8452 AES-256-GCM-SIV (`diff_gcm_siv_openssl.py`, 840).
   - Additional live OpenSSL checks: 1,289-length HW AEAD v2 sweep (`hw_aead_v2_driver.aln`), ML-DSA X.509 interop (`pqc_x509_ssh_test.aln`), **7/7** live OpenSSL 3.5.9 `libssl` TLS 1.3 sans-I/O interop cases (`tls_sansio_openssl_test.aln`), and live OpenSSL TLS 1.3 / QUIC handshakes.
-- **Two-level CT-taint verifier (`alien-ir-verify --ct-check`):** **2,548** checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) (including Noise rev 34 AESGCM, QUIC sans-I/O, SHA-512/SHA-384, variable-shift taint, cross-label GPR equality tracking, and `secret-slot-aead-{seal,open}-into` / `secret-slot-quic-1rtt-{seal,open}-into` / `bytes-aes256-gcm-siv` / `bytes-modexp-ct` / keyed HMAC summaries, zero pinned findings) plus **20/20** SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln) across x86-64 and AArch64 at `-O1` and `-O2`.
-- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** **174** end-to-end checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln) covering every x86-64 and AArch64 hardware crypto leaf directly from `-g` ELF bytes, plus 96/96 decoder/taint unit tests.
+- **Two-level CT-taint verifier (`alien-ir-verify --ct-check`):** **2,794** checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) (including Noise rev 34 AESGCM, QUIC sans-I/O, SHA-512/SHA-384, variable-shift taint, cross-label GPR equality tracking, `secret-slot-aead-{seal,open}-into` / `secret-slot-quic-1rtt-{seal,open}-into` / `bytes-aes256-gcm-siv` / `bytes-modexp-ct` / keyed HMAC summaries, and all 10 borrowed-buffer `rt_zc_*` / `rt_w1d_aead_tag_eq` / `rt_zc_zero_bytes` runtime kernels plus boxed `rt_ffi_zc_*` wrappers under `--ct-rt`, zero pinned findings) plus **20/20** SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln) across x86-64 and AArch64 at `-O1` and `-O2`.
+- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** **370** end-to-end checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln) covering every x86-64 and AArch64 hardware crypto leaf plus all 24 C-ABI zero-copy entry/fast/slow shims (`alien_*`, `xa_lf_fast_alien_*`, `xa_lf_slow_alien_*`) and AArch64 outlined/TC trampoline helpers across `--lib-tc=gs`, `--lib-tc=r15`, and `aarch64-linux` directly from `-g` ELF bytes, plus 96/96 decoder/taint unit tests.
 - **Zero-residue `SecretSlot` verification:** [`tests/crypto/secret_slot_residue_test.aln`](../tests/crypto/secret_slot_residue_test.aln) scans live `/proc/self/mem` to confirm zero traffic-key residue on the GC heap and scrubbed slots after wipe.
 - **Hostile CVE fuzzing & repo footgun linting:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) (190 CVE checks + 2,800 fuzz mutations), [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) (34 `--caps none` modules + `HELLO_WORLD_CRYPTO_SYMS=0`), AArch64 SIMD parity (`a64_simd_crypto_test.aln`), Wasm32 parity (`wasm32_crypto_test.aln`, 21 transcript pins + HS256 tree-shaking budget), Wycheproof/ACVP-style suites, and `dudect` timing harnesses.
 
@@ -201,8 +202,8 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
 
 ### 3. Known Side-Channel Gaps (Explicitly Tracked & Actively Being Closed)
 
-- **Hand-emitted assembly leaves sit outside MIR CT-taint:** Machine-code leaves in `src/xa_comp_aead_{x64,simd_x64,a64}.aln` never pass through MIR, so [`alien-ir-verify --ct-leaf`](#machine-code-leaf-audit---ct-leaf) audits their emitted ELF bytes directly (`174` checks across x86-64 + AArch64). General-purpose register residue (outside ECC leaves and AArch64 `x30`/ECB key regs) and per-instruction latency beyond divides/bit-scans are not modeled.
-- **Unreached high-level drivers:** `alien-ir-verify --ct-check` has zero pinned findings (`2,548` + `20` checks), including field-sensitive struct slots (`EdPoint`, `DecapsKey`, `SignState`) and packed-vector metadata separation (`i64-vec`, `i32-vec`, `u8-vec`). The ML-KEM re-encryption step inside decapsulation, the ML-DSA rejection-loop driver, and `wasm32` code generation are not covered by CT-taint and rest on construction, review, and differential/`dudect` testing. In `secret-slot-quic-1rtt-open-into`, unmasked packet-number length (`1..4` bytes) and `full_pn >= 2^62` range rejection follow standard QUIC stack branching behavior before AEAD open.
+- **Hand-emitted assembly leaves and C-ABI shims sit outside MIR CT-taint:** Machine-code leaves in `src/xa_comp_aead_{x64,simd_x64,a64}.aln` and the C-ABI entry/fast/slow shims (`alien_*`, `xa_lf_fast_alien_*`, `xa_lf_slow_alien_*`) never pass through MIR, so [`alien-ir-verify --ct-leaf`](#machine-code-leaf-audit---ct-leaf) audits their emitted ELF bytes directly (`370` checks across x86-64 `--lib-tc=gs`/`r15` + AArch64). General-purpose register residue (outside ECC leaves and AArch64 `x30`/ECB key regs) and per-instruction latency beyond divides/bit-scans are not modeled.
+- **Unreached high-level drivers:** `alien-ir-verify --ct-check` has zero pinned findings (`2,794` + `20` checks), including field-sensitive struct slots (`EdPoint`, `DecapsKey`, `SignState`), packed-vector metadata separation (`i64-vec`, `i32-vec`, `u8-vec`), and borrowed-buffer zero-copy runtime kernels (`rt_zc_*`, `rt_w1d_aead_tag_eq`, `rt_zc_zero_bytes` via `--ct-rt`). The ML-KEM re-encryption step inside decapsulation, the ML-DSA rejection-loop driver, and `wasm32` code generation are not covered by CT-taint and rest on construction, review, and differential/`dudect` testing. In `secret-slot-quic-1rtt-open-into`, unmasked packet-number length (`1..4` bytes) and `full_pn >= 2^62` range rejection follow standard QUIC stack branching behavior before AEAD open.
 - **Heap-metadata integrity boundary:** Level B MIR CT-taint assumes runtime heap-metadata integrity: object headers, slab refcount words, and slab freeze-memo words (the words the x86-64 leaf `rt_x64_wr_slow` reads) are written only by the runtime. A store past the end of an object that lands on a neighbour's metadata is outside the checker: heap-store bounds are a property of compiler-generated bounds checks, not something `--ct-check` verifies on MIR supplied with `--air-file`. Level B is stricter than the `meta0` summary of `rt_w1d_vec_writable` used at Level A and on AArch64, which trusts headers outright: it rejects unattributed object pointers and secret headers, requires an unmodified (clean-header) metadata word for runtime containers (`str`/`i64vec`/`sbuf`), and permits a visibly rewritten header only when field tracking proves `fld[0]` is a public header with bit 2 clear (so slab refcount and freeze-memo reads at `[r10-8]` and `[r10+([r10]>>8)]` are never reached).
 - **`dudect` is statistical sampling, not proof:** Timing rows in `ct_dudect_harness.aln` and `ct_dudect_linked.aln` are informational; only the intentional non-CT positive control gates CI.
 - **TLS / QUIC scope:** TLS 1.3 has no 0-RTT and does not negotiate composite certificates; QUIC is a subset implementation.
@@ -304,7 +305,7 @@ Compile and run with strict types and zero capabilities:
 ```bash
 build/alien-ir-verify --file prog.aln --ct-check ed-reduce64-ct:0s --ct-check ct-select-bytes:0x,1s,2s
 build/alien-ir-verify --arch aarch64 --file prog.aln --ct-check ed-reduce64-ct:0s
-build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main      # 2,548 checks
+build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main      # 2,794 checks
 build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/slhdsa_ct_taint_test.aln --run main # 20 SLH-DSA checks
 ```
 
@@ -334,7 +335,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 build/alien --file prog.aln --bin prog -g [--target aarch64-linux]
 build/alien-ir-verify --ct-leaf prog
 build/alien-ir-verify --ct-leaf-hex "488b07 4885c0 7400 c3"            # fails: secret jz
-build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main   # 174 checks
+build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main   # 370 checks
 ```
 
 ---
@@ -348,7 +349,7 @@ build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run 
 - **3. Hardening, `SecretSlot`, HW AEAD v2 & PQ X.509:** Runs `adversarial_cve_suite.aln`, `aes_ct_test.aln`, `csprng_secret_test.aln`, `secret_slot_residue_test.aln` (live `/proc/self/mem` scan), `secret_slot_mt_lib_test.aln`, `quic_1rtt_zc_test.aln` (zero-allocation RFC 9001 A.2/A.3/A.5, `--gc-stats` 0-byte allocation proof, AArch64, `/proc/self/mem` zeroing, and OpenSSL parity), `tls_sansio_openssl_test.aln` (7/7 live OpenSSL `libssl` interop), `hw_aead_v2_driver.aln`, `a64_simd_crypto_test.aln`, `pqc_x509_ssh_test.aln`, `wasm32_crypto_test.aln` (21 transcript pins + HS256 tree-shaking budget), `user_ct_ergonomics_test.aln`, and `crypto_safe_static_test.aln`.
 - **4. `dudect` Positive Control:** Runs [`tests/crypto/ct_dudect_harness.aln`](../tests/crypto/ct_dudect_harness.aln) and gates on non-CT control detection.
 - **5. Live OpenSSL 3.5.9 Differential Fuzzers:** Runs `diff_openssl_fuzz.py`, `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py` (344/344 checks), `diff_webauth_jwks_openssl.py`, `diff_hpke_xwing.py`, `diff_gcm_siv_openssl.py`, and `diff_aes_gcm_any_iv_openssl.py` (**0 mismatches**).
-- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**2,548** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**174** checks + 96 unit tests).
+- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**2,794** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**370** checks + 96 unit tests).
 - **7. Post-Quantum ACR TLS 1.3 & QUIC:** Runs `t63_acr_tls_aes256_mldsa_pq.aln` and `t64_acr_quic_pq_hw_aead.aln` on x86-64 (`-O1`, `-O2`) and AArch64 (`qemu-aarch64`) with live OpenSSL interop.
 - **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing **34** pure `--caps none` modules, `HELLO_WORLD_CRYPTO_SYMS=0`, and Web Live import-size budgets (`752,168 <= 819,200 B`).
 
@@ -401,3 +402,55 @@ Alien is **faster than OpenSSL 3.5.9 on 15/16 workloads (`1.06x-3.51x`) and fast
   - `SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **2,674 ops/s** vs OpenSSL 1,416 (**1.89x**), Sign **100.6 ops/s** vs OpenSSL 60.3 (**1.67x**), Verify **1,793 ops/s** vs OpenSSL 968 (**1.85x**)
   - `SLH-DSA-SHAKE-128f` (FIPS 205, pure `--caps none` + 4-lane AVX2 Keccak): Keygen **677 ops/s** vs OpenSSL 489 (**1.38x**), Sign **25.6 ops/s** vs OpenSSL 20.9 (**1.22x**), Verify **433 ops/s** vs OpenSSL 343 (**1.26x**)
   - `SLH-DSA-SHA2-256f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **661 ops/s** vs OpenSSL 362 (**1.83x**), Sign **21.8 ops/s** vs OpenSSL 16.2 (**1.35x**), Verify **919 ops/s** vs OpenSSL 613 (**1.50x**)
+- **Zero-Copy C-ABI (`bench/crypto/cabi_results.json`, quiet pinned core 165, 11 interleaved rounds vs OpenSSL 3.5.9 one-shot EVP, bit-exact parity across all 48 sizes and algorithms; `--lib-tc=gs` AEAD `1.16x-2.21x`, `--lib-tc=r15` AEAD `1.13x-2.18x`, with machine-code `--ct-leaf` proof of zero `%gs:`/`r15` fast-path instructions and observed 16 B open median `159.80 ns` `gs` vs `180.23 ns` `r15`):**
+  - `AES-128-GCM` (16 B to 16 KiB, 16 B AAD):
+    - Seal: **1.22x-2.13x faster** (`169.3 ns` vs `359.8 ns` at 16 B; `8,759 MB/s` vs `6,572 MB/s` at 16 KiB)
+    - Open: **1.18x-2.21x faster** (`159.8 ns` vs `353.5 ns` at 16 B; `9,385 MB/s` vs `7,939 MB/s` at 16 KiB)
+  - `AES-256-GCM` (16 B to 16 KiB, 16 B AAD):
+    - Seal: **1.16x-2.05x faster** (`185.8 ns` vs `381.8 ns` at 16 B; `2,039.7 ns` vs `2,372.2 ns` at 16 KiB)
+    - Open: **1.20x-2.10x faster** (`172.0 ns` vs `361.3 ns` at 16 B; `1,970.6 ns` vs `2,360.7 ns` at 16 KiB)
+  - `ChaCha20-Poly1305` (16 B to 16 KiB, 16 B AAD):
+    - Seal: **1.24x-2.06x faster** (`308.4 ns` vs `635.0 ns` at 16 B; `5,135.5 ns` vs `6,375.3 ns` at 16 KiB)
+    - Open: **1.20x-2.09x faster** (`310.3 ns` vs `636.3 ns` at 16 B; `5,093.1 ns` vs `6,095.7 ns` at 16 KiB)
+  - `SHA-256` (16 B to 16 KiB): **1.04x-1.30x faster** at 16 B to 1 KiB (`70.4 ns` vs `87.4 ns` at 16 B; `105.3 ns` vs `136.4 ns` at 64 B), and parity at 8 KiB to 16 KiB (`11,509 ns` vs `11,526 ns`, where both hit the SHA-NI `sha256rnds2` dependency-chain floor measured by hardware counters in `bench/crypto/results.json`)
+  - `HMAC-SHA256` (16 B to 16 KiB, 32 B key): **1.03x-2.14x faster** (`214.1 ns` vs `457.2 ns` at 16 B; `11,728 ns` vs `12,040 ns` at 16 KiB; note the OpenSSL baseline re-keys per call to match the one-shot C-ABI surface)
+
+---
+
+## 8. Zero-Copy C-ABI Static Library (`lib/crypto_cabi.aln`)
+
+C and C++ hosts embedding Alien via `--lib` can link [`lib/crypto_cabi.aln`](../lib/crypto_cabi.aln) and include the companion C99 header [`lib/crypto_cabi.h`](../lib/crypto_cabi.h) to call Alien's constant-time hardware crypto kernels directly on caller-owned buffers with zero copying, zero GC allocation, and zero thread-context access on the hot path.
+
+- **Eight C99 entry points (signed `int64_t` lengths, detached 16-byte AEAD tag pointer and length):**
+  - `alien_aes128_gcm_seal(key, key_len, nonce, nonce_len, aad, aad_len, src, src_len, dst, dst_cap, tag_out, tag_len)`
+  - `alien_aes128_gcm_open(key, key_len, nonce, nonce_len, aad, aad_len, src, src_len, tag, tag_len, dst, dst_cap)`
+  - `alien_aes256_gcm_seal(...)` / `alien_aes256_gcm_open(...)`
+  - `alien_chacha20_poly1305_seal(...)` / `alien_chacha20_poly1305_open(...)`
+  - `alien_sha256(msg, msg_len, out, out_cap)`
+  - `alien_hmac_sha256(key, key_len, msg, msg_len, out, out_cap)`
+- **Return codes (`int64_t`):**
+  - `>= 0`: success; exact byte count written to `dst` / `out` (`src_len` for AEAD seal/open, `32` for SHA-256 and HMAC-SHA256).
+  - `-1` (`ALIEN_CRYPTO_ERR_ARG`): invalid argument (NULL for required or non-empty buffer, negative length, length `> 1 GiB`, invalid key/nonce/tag length, `dst_cap < src_len` or `out_cap < 32`, 64-bit unsigned pointer wraparound, AArch64 TBI 56-bit virtual-address wraparound after masking bits `[63:56]`, or forbidden buffer overlap). Zero bytes are written to `dst`, `tag_out`, or `out`.
+  - `-2` (`ALIEN_CRYPTO_ERR_AUTH`): constant-time tag verification failed on `open`. `dst[0..src_len)` is guaranteed zeroed before returning (hardware paths wipe via release stores and a memory fence in `rt_zc_zero_bytes`; portable software fallbacks overwrite with branchless masked zero stores and a memory fence).
+  - `-3` (`ALIEN_CRYPTO_ERR_RUNTIME`): library runtime/trampoline error on native `--lib` targets (for example, failed lazy initialization or a native call after `alien_lib_shutdown()`). Call `alien_last_error()` for details. On Wasm32, `alien_lib_shutdown()` is a no-op (valid calls continue to succeed after it), and `--wasm-no-eh` builds trap on runtime exceptions instead of returning `-3` (standard Wasm32 EH builds return `-3` on caught runtime errors).
+  - **Tier-1 sandbox enforcement:** invoking the underlying boxed Alien `!ffi` builtins from inside a Tier-1 sandbox raises a capability violation (`rt_sb_cap_err`), matching every other `ffi-*` builtin.
+- **Aliasing and in-place rules:**
+  - Exact in-place operation (`dst == src` for AEAD, `out == msg` for SHA-256 and HMAC-SHA256) and contiguous `ct || tag` layouts (`dst = buf, dst_cap = N + 16, tag_out = buf + N`) are supported.
+  - Partial overlap between `dst` and `src`, any overlap between `dst` and `key`/`nonce`/`aad`/`tag`/`tag_out`, any overlap between `tag_out` and `src`/`key`/`nonce`/`aad`, partial overlap between `out` and `msg`, and any overlap between HMAC `out` and `key` fail closed with `-1` before any write.
+- **Target execution model and zero-bloat shaking:**
+  - **x86-64 SysV (`--lib-tc=gs` and `--lib-tc=r15`, Linux and Android) and AArch64 (Linux, Android, Apple macOS/iOS):** After `alien_lib_init()`, calls execute a TC-free leaf fast path (`alien_*` -> `xa_lf_fast_alien_*` -> `rt_zc_*`) with zero `%gs:`, `rdgsbase`/`wrgsbase`, `r15`, `x28`, `x18`, or `TPIDR_EL0` accesses and zero per-thread TC attachment. Calling before `alien_lib_init()` or while `alien_last_error()` is set routes automatically through `xa_lf_slow_alien_*` for lazy initialization or error clearing.
+  - **Windows x64 (`x86-64-pc-windows-msvc`) and Wasm32 (`wasm32`):** Fall back cleanly through their general export trampolines (`rt_ffi_zc_*`). Wasm32 additionally validates every `(ptr, len)` and `(ptr, cap)` span against live linear memory `[4096, memory.size * 65536]` (rejecting the reserved first 4 KiB page `[1, 4096)` as well as out-of-bounds spans), returning `-1` without trapping.
+  - **Zero bloat when unused:** Programs and `--lib` libraries that do not import `crypto_cabi` or call the `ffi-*` crypto builtins link zero `rt_zc_*` or `rt_ffi_zc_*` symbols, and single-algorithm users shake out unused algorithms.
+- **Constant-time verification coverage (zero exemptions or declassification):**
+  - **Runtime kernels (`alien-ir-verify --air-file <dump> --ct-rt --ct-check`):** All 10 zero-copy runtime kernels (`rt_zc_aes128_gcm_{seal,open}_ctx`, `rt_zc_aes256_gcm_{seal,open}_ctx`, `rt_zc_chacha20_poly1305_{seal,open}_ctx`, `rt_zc_sha256_raw`, `rt_zc_hmac_sha256_raw`, `rt_w1d_aead_tag_eq`, `rt_zc_zero_bytes`) pass Level A (AIR-L) and Level B (post-RA MIR) at both `-O1` and `-O2` on both x86-64 and AArch64 (`40/40`), treating key, nonce, AAD, plaintext/ciphertext, message, tag, and output buffer contents as secret (`p` / `c[bpbpbpbpbpbp]`) and only lengths, pointers, and return codes as public. Scalar `l.select` lowers branchlessly (`cmovcc` on x86-64 even under spills, `csel` on AArch64), and software AEAD open paths use branchless mask-zeroing.
+  - **C-ABI entry shims (`alien-ir-verify --ct-leaf <obj.o>`):** Audits all 24 C-ABI shims (`alien_*`, `xa_lf_fast_alien_*`, `xa_lf_slow_alien_*`) plus the 5 AArch64 outlined/TC trampoline helpers and every linked hardware leaf directly from `-g` ELF object bytes across `--lib-tc=gs` (47/47), `--lib-tc=r15` (47/47), and `aarch64-linux` (34/34), proving TC-free fast-path isolation, exact incoming stack-arg read windows, catch-handler reachability, and zero secret dereferences, branches, or TCB stores.
+
+```bash
+# Build a zero-copy C-ABI static library (supports --lib-tc=gs or --lib-tc=r15)
+./build/alien -O2 --lib --lib-tc=gs --strict-types --strict-c-abi --verify-ir \
+  --file lib/crypto_cabi.aln --out-obj libalien_crypto.o
+ar rcs libalien_crypto.a libalien_crypto.o
+
+# Link from C with lib/crypto_cabi.h
+cc -std=c11 -O3 -Ilib app.c libalien_crypto.a -pthread -o app
+```

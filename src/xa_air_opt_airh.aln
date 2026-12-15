@@ -199,10 +199,9 @@
              (else (list "kind" "f64-vec"))))
           ((equal (xa-word-rt-kind rtn) "f64") (list "kind" "f64"))
           ((equal (xa-word-rt-kind rtn) "string") (list "kind" "string"))
-          ((xa-word-rt-fixres-p rtn) "fix")
+          ((or (xa-word-rt-fixres-p rtn) (xa-word-rt-zc-ffi-p rtn)) "fix")
           ((xa-word-ntt-rt-p rtn) (list "kind" "i64-vec"))
           (t (xa-word-rt-kind-fact rtn)))))))
-
 
 ;; Derives the proven output kind/fixnum/tag fact of an AIR-H defining instruction via prefix-char dispatch.
 (def xa-air-opt-h-def-proven-fact (opstr args)
