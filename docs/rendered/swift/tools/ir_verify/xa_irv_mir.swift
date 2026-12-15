@@ -1772,8 +1772,12 @@ func xavAmirStepAux(_ ins: [Any], _ prevIns: Any?, _ prevAux: Int64, _ st: XaiAm
             xavAmirFxHasP(aux, xavI1(ins)) &&
             xavAmirFxHasP(aux, xavI2(ins))) {
             return fx0 | xavBitm(xavI1(ins))
-        } else if ((op == 11 || op == 12) && (xavI2(ins) & 7) == 0 && xavAmirFxHasP(aux, xavI1(ins))) {
+        } else if ((op == 11 || op == 12 || op == 32 || op == 33) &&
+            (xavI2(ins) & 7) == 0 &&
+            xavAmirFxHasP(aux, xavI1(ins))) {
             return fx0 | xavBitm(xavI1(ins))
+        } else if (op == 76 && xavAmirFxHasP(aux, xavI2(ins)) && xavAmirFxHasP(aux, xavI3(ins))) {
+            return fx0 | xavBitm(xavI2(ins))
         } else if (op == 14 && (xavI3(ins) & 7) == 0 && xavAmirFxHasP(aux, xavI2(ins))) {
             return fx0 | xavBitm(xavI1(ins))
         } else if (op == 148 &&

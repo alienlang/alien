@@ -1083,7 +1083,8 @@ pub fn xa_be_a64_peep_bwd_fuse_cset_cmp(ins: Val, out: Val, lout: Val, flag_m: V
             let tgt = nth(2, o1);
             if (((live_aft & rbit) == 0) &&
                 al_truthy(&(xa_be_a64_peep_flags_dead_blk_ft_p(tail_out, flag_m, ft_fdead, 16))) &&
-                ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) || flag_m.contains_key(tgt))) {
+                ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+                    ((!flag_m.is_none()) && flag_m.contains_key(tgt)))) {
                 let eff_cc = (if (nth(1, o1) == "ne") { cc } else { xa_be_a64_invert_cc(cc) });
                 vec![vec![sym("bcond"), eff_cc, tgt], tail_out, tail_lout]
             } else {
@@ -1238,7 +1239,8 @@ pub fn xa_be_a64_peep_bwd_fuse3(ins: Val, out: Val, lout: Val, flag_m: Val, ft_f
                 } else {
                     xa_be_a64_peep_flags_dead_blk_p(tail_out, flag_m, 16)
                 })) &&
-                ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) || flag_m.contains_key(tgt))) {
+                ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+                    ((!flag_m.is_none()) && flag_m.contains_key(tgt)))) {
                 let cop = {
                     let __xar_case_k = head(sk);
                     if __xar_case_k == sym("lsl") {
@@ -1376,7 +1378,10 @@ pub fn xa_be_a64_peep_bwd_fuse3(ins: Val, out: Val, lout: Val, flag_m: Val, ft_f
                                                                     } else {
                                                                         xa_be_a64_peep_flags_dead_blk_p(after_o3, flag_m, 16)
                                                                     })) {
-                                                                    ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) || flag_m.contains_key(tgt))
+                                                                    (
+                                                                        (!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+                                                                        ((!flag_m.is_none()) && flag_m.contains_key(tgt))
+                                                                    )
                                                                 } else {
                                                                     None
                                                                 }
@@ -1460,7 +1465,10 @@ pub fn xa_be_a64_peep_bwd_fuse3(ins: Val, out: Val, lout: Val, flag_m: Val, ft_f
                     al_truthy(&({
                         let tgt = nth(2, o1);
                         if al_truthy(&(xa_be_a64_peep_flags_dead_blk_ft_p(tail_out, flag_m, ft_fdead, 16))) {
-                            ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) || flag_m.contains_key(tgt))
+                            (
+                                (!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+                                ((!flag_m.is_none()) && flag_m.contains_key(tgt))
+                            )
                         } else {
                             None
                         }

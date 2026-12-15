@@ -422,10 +422,10 @@ def xa_be_a64_peep_flag_sink_p(op):
     else:
         return None
 
-# Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+# Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 def xa_be_a64_peep_flag_reader_p(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("fcsel-d")) or al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")):
+    if al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("fcsel-d")) or al_equal(__xar_case_k, sym("adc")) or al_equal(__xar_case_k, sym("adcs")) or al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")) or al_equal(__xar_case_k, sym("raw-u32")):
         return True
     else:
         return None
@@ -566,7 +566,10 @@ def xa_be_a64_peep_flag_jmp_resolve(fjmps, flag_m, iters):
 # Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 def xa_be_a64_peep_flags_dead_both_p(rest, tgt, flag_m):
     return (
-        (al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt)))) or al_bool((tgt in flag_m)))
+        (
+            al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt)))) or
+            (al_bool((not (flag_m is None))) and al_bool((tgt in flag_m)))
+        )
         if al_truthy(xa_be_a64_peep_flags_dead_next_p(rest, flag_m, 16))
         else None
     )
@@ -2787,7 +2790,7 @@ def xa_be_a64_peep_retblk_take(xs, acc, n):
                 return cons(reverse(cons(ins, acc)), tail(xs))
             else:
                 return None
-        elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("lbl")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz-far")) or al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("blr")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("brk")) or al_equal(__xar_k, sym("svc")) or al_equal(__xar_k, sym("nop")) or al_equal(__xar_k, sym("dmb-ish")) or al_equal(__xar_k, sym("dmb-ishld")) or al_equal(__xar_k, sym("dmb-osh")) or al_equal(__xar_k, sym("dmb-oshld")) or al_equal(__xar_k, sym("dsb-ish")) or al_equal(__xar_k, sym("dsb-ishst")) or al_equal(__xar_k, sym("dsb-sy")) or al_equal(__xar_k, sym("isb")) or al_equal(__xar_k, sym("wfi")) or al_equal(__xar_k, sym("yield")) or al_equal(__xar_k, sym("clrex")) or al_equal(__xar_k, sym("align8")) or al_equal(__xar_k, sym("align16")) or al_equal(__xar_k, sym("align32")) or al_equal(__xar_k, sym("bytes")) or al_equal(__xar_k, sym("zeros")) or al_equal(__xar_k, sym("u32")) or al_equal(__xar_k, sym("u64")) or al_equal(__xar_k, sym("u64-lbl")) or al_equal(__xar_k, sym("addr")) or al_equal(__xar_k, sym("air-mark")) else None))(op)):
+        elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("lbl")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz-far")) or al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("blr")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("brk")) or al_equal(__xar_k, sym("svc")) or al_equal(__xar_k, sym("hvc")) or al_equal(__xar_k, sym("smc")) or al_equal(__xar_k, sym("nop")) or al_equal(__xar_k, sym("dmb-ish")) or al_equal(__xar_k, sym("dmb-ishld")) or al_equal(__xar_k, sym("dmb-osh")) or al_equal(__xar_k, sym("dmb-oshld")) or al_equal(__xar_k, sym("dsb-ish")) or al_equal(__xar_k, sym("dsb-ishst")) or al_equal(__xar_k, sym("dsb-sy")) or al_equal(__xar_k, sym("isb")) or al_equal(__xar_k, sym("wfi")) or al_equal(__xar_k, sym("yield")) or al_equal(__xar_k, sym("clrex")) or al_equal(__xar_k, sym("align8")) or al_equal(__xar_k, sym("align16")) or al_equal(__xar_k, sym("align32")) or al_equal(__xar_k, sym("bytes")) or al_equal(__xar_k, sym("zeros")) or al_equal(__xar_k, sym("u32")) or al_equal(__xar_k, sym("u64")) or al_equal(__xar_k, sym("u64-lbl")) or al_equal(__xar_k, sym("addr")) or al_equal(__xar_k, sym("air-mark")) or al_equal(__xar_k, sym("raw-u32")) else None))(op)):
             return None
         else:
             return xa_be_a64_peep_retblk_take(tail(xs), cons(ins, acc), al_wrap((n + 1)))

@@ -427,10 +427,10 @@ func xaBeA64PeepFlagSinkP(_ op: Any?) -> Any? {
     }
 }
 
-/// Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+/// Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 func xaBeA64PeepFlagReaderP(_ op: Any?) -> Any? {
     switch op {
-    case "bcond", "bcond-far", "cset", "csel", "csinc", "csinv", "csneg", "ccmp-i", "fcsel-d", "mrs-sysreg", "hvc", "smc":
+    case "bcond", "bcond-far", "cset", "csel", "csinc", "csinv", "csneg", "ccmp-i", "fcsel-d", "adc", "adcs", "mrs-sysreg", "hvc", "smc", "raw-u32":
         return true
     default:
         return nil
@@ -578,7 +578,7 @@ private func xaBeA64PeepFlagJmpResolve(_ fjmps: Any?, _ flagM: Any?, _ iters: An
 /// Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 func xaBeA64PeepFlagsDeadBothP(_ rest: Any?, _ tgt: Any?, _ flagM: Any?) -> Any? {
     return ((xaBeA64PeepFlagsDeadNextP(rest, flagM, 16)) != nil &&
-        (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM.index(forKey: tgt) != nil)))
+        (!(xaBeX64PeepLocalLblP(tgt) != nil) || (flagM != nil && (flagM.index(forKey: tgt) != nil))))
 }
 
 /// Return true when a straight-line label body reaches single-GPR `ret` (`str-x 31 28 224` + epilogue + `ret`)
@@ -2890,7 +2890,7 @@ private func xaBeA64PeepRetblkTake(_ xs: Any?, _ acc: Any?, _ n: Any?) -> Any? {
             }
         } else if ({
             switch op {
-            case "lbl", "b", "b-far", "bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "bl", "blr", "br", "brk", "svc", "nop", "dmb-ish", "dmb-ishld", "dmb-osh", "dmb-oshld", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "align8", "align16", "align32", "bytes", "zeros", "u32", "u64", "u64-lbl", "addr", "air-mark":
+            case "lbl", "b", "b-far", "bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "bl", "blr", "br", "brk", "svc", "hvc", "smc", "nop", "dmb-ish", "dmb-ishld", "dmb-osh", "dmb-oshld", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "align8", "align16", "align32", "bytes", "zeros", "u32", "u64", "u64-lbl", "addr", "air-mark", "raw-u32":
                 return true
             default:
                 return nil

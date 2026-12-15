@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for tag0 propagation across l.or/l.xor with multiple-of-8 immediates and l.select (cmovcc/csel),
+;; ensuring redundant sar $3 and and $-8 are eliminated on both x86-64 and AArch64 while preserving GC safety.
+
+(def- xor-or-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((h1 (fx* (fxxor h 1431655765) 16777619))
+           (h2 (fx* (fxor h1 256) 2246822519))
+           (h3 (fxand h2 1073741823)))
+      (xor-or-go (fx+ i 1) n h3 (fxand (fx+ acc (fxand h3 255)) 1073741823)))))
+
+(def- select-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((sel (if (fx= (fxand i 1) 0) (fxxor h 16777619) (fxor h 256)))
+           (h1 (fx* sel 2654435761))
+           (h2 (fxand h1 1073741823)))
+      (select-go (fx+ i 1) n h2 (fxand (fx+ acc (fxand h2 255)) 1073741823)))))
+
+(def- select-gc-go ((i i64) (n i64) (h i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((sel (if (fx= (fxand i 3) 0) (fxxor h 65537) (fxor h 128)))
+           (h1 (fx* sel 1000000007))
+           (p (cons h1 nil))
+           (v (fxand (car p) 1073741823)))
+      (select-gc-go (fx+ i 1) n v (fxand (fx+ acc (fxand v 63)) 1073741823)))))
+
+(def xor-or-const () -> i64 (xor-or-go 0 2000 2166136261 0))
+(def select-const () -> i64 (select-go 0 2000 1234567 0))
+(def select-gc-const () -> i64 (select-gc-go 0 2000 987654321 0))
+
+(def main ()
+  (list (xor-or-const) (select-const) (select-gc-const)))

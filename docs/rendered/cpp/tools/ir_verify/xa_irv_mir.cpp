@@ -3096,10 +3096,14 @@ template <typename V = AlVal>
       xav_amir_fx_has_p(aux, xav_i1(ins)) &&
       xav_amir_fx_has_p(aux, xav_i2(ins))) {
       return (fx0 | xav_bitm(xav_i1(ins)));
-    } else if (((op == int64_t{11}) || (op == int64_t{12})) &&
+    } else if (((op == int64_t{11}) || (op == int64_t{12}) || (op == int64_t{32}) || (op == int64_t{33})) &&
       ((xav_i2(ins) & int64_t{7}) == int64_t{0}) &&
       xav_amir_fx_has_p(aux, xav_i1(ins))) {
       return (fx0 | xav_bitm(xav_i1(ins)));
+    } else if ((op == int64_t{76}) &&
+      xav_amir_fx_has_p(aux, xav_i2(ins)) &&
+      xav_amir_fx_has_p(aux, xav_i3(ins))) {
+      return (fx0 | xav_bitm(xav_i2(ins)));
     } else if ((op == int64_t{14}) &&
       ((xav_i3(ins) & int64_t{7}) == int64_t{0}) &&
       xav_amir_fx_has_p(aux, xav_i2(ins))) {

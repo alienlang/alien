@@ -5755,7 +5755,7 @@ func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
 											return alOr(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
 										},
 									)
-								} else if alEqual(op, "l.add") {
+								} else if (alEqual(op, "l.add") || alEqual(op, "l.or") || alEqual(op, "l.xor")) {
 									return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
 								} else if alEqual(op, "l.sub") {
 									return alAnd(
@@ -5764,11 +5764,18 @@ func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
 											return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
 										},
 									)
-								} else if (alEqual(op, "l.or") || alEqual(op, "l.xor")) {
-									return (alEq(xaAirVOpTag(a0), alSym("var")) &&
-										alHas(fx_2, xaAirVOpArg1(a0)) &&
-										alEq(xaAirVOpTag(nth(1, as)), alSym("var")) &&
-										alHas(fx_2, xaAirVOpArg1(nth(1, as))))
+								} else if alEqual(op, "l.select") {
+									return alAnd(
+										pairp(alTail(alTail(as))),
+										func() any {
+											return alAnd(
+												xaAirLR1wFxArgP(nth(1, as), fx_2),
+												func() any {
+													return xaAirLR1wFxArgP(nth(2, as), fx_2)
+												},
+											)
+										},
+									)
 								} else {
 									return nil
 								}

@@ -1285,7 +1285,7 @@ func xaBeA64PeepBwdFuseCsetCmp(ins any, out any, lout any, flagM any, ftFdead an
 			tgt := nth(2, o1)
 			if (((liveAft & rbit) == 0) &&
 				alTruthy(xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16)) &&
-				((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || alHas(flagM, tgt))) {
+				((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM == nil)) && alHas(flagM, tgt)))) {
 				effCc := func() any { if alEqual(nth(1, o1), "ne") { return cc }; return xaBeA64InvertCc(cc) }()
 				return []any{[]any{alSym("bcond"), effCc, tgt}, tailOut, tailLout}
 			} else {
@@ -1434,7 +1434,7 @@ func xaBeA64PeepBwdFuse3(ins any, out any, lout any, flagM any, ftFdead any) any
 				(b < 31) &&
 				((alHead(lout) & xaBeA64PeepGbit(d)) == 0) &&
 				alTruthy(func() any { if (tailOut == nil) { return ftFdead }; return xaBeA64PeepFlagsDeadBlkP(tailOut, flagM, 16) }()) &&
-				((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || alHas(flagM, tgt))) {
+				((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM == nil)) && alHas(flagM, tgt)))) {
 				cop := func() any {
 					__xar_case_k := alHead(sk)
 					switch __xar_case_k {
@@ -1589,7 +1589,7 @@ func xaBeA64PeepBwdFuse3(ins any, out any, lout any, flagM any, ftFdead any) any
 																										return alAnd(
 																											func() any { if (afterO3 == nil) { return ftFdead }; return xaBeA64PeepFlagsDeadBlkP(afterO3, flagM, 16) }(),
 																											func() any {
-																												return ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || alHas(flagM, tgt))
+																												return ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM == nil)) && alHas(flagM, tgt)))
 																											},
 																										)
 																									}()
@@ -1664,7 +1664,7 @@ func xaBeA64PeepBwdFuse3(ins any, out any, lout any, flagM any, ftFdead any) any
 						return alAnd(
 							xaBeA64PeepFlagsDeadBlkFtP(tailOut, flagM, ftFdead, 16),
 							func() any {
-								return ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || alHas(flagM, tgt))
+								return ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || ((!(flagM == nil)) && alHas(flagM, tgt)))
 							},
 						)
 					}())) {
