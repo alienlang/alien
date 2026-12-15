@@ -524,7 +524,7 @@
              (next-pos (fx+ eol 2)))
         (cond
           ((and (fx< eol n) (or (fx>= (fx+ eol 1) n) (not (fx= (byte raw (fx+ eol 1)) 10)))) nil)
-          ((fx= eol pos) (parse-headers-loop raw next-pos n acc dups reject-dup-host))
+          ((fx= eol pos) nil)
           (t
            (let* ((colon (bytes-find-byte raw pos 58))
                   (k (if (and (fx> colon pos) (fx< colon eol)) (parse-header-name raw pos colon) nil)))
@@ -1223,11 +1223,12 @@
              ((fx>= n (fx+ cap (len delim))) (make-dlres 'too-large "head too large" "" (at rd 1)))
              (t (delim-dl-loop (at rd 1) (cons d parts) n (tls-tail probe (fx- (len delim) 1)) delim cap dl))))))))
 
-  ;; Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+  ;; Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
   (def read-exact-loop-dl ((s DlSrc) (buf str) (want i64) (dl i64)) -> DlRes !io
-    (if (fx>= (len buf) want)
-      (make-dlres 'ok (sub buf 0 want) (sub buf want (len buf)) s)
-      (exact-dl-loop s (list buf) (len buf) want dl)))
+    (cond
+      ((fx<= want 0) (make-dlres 'ok "" buf s))
+      ((fx>= (len buf) want) (make-dlres 'ok (sub buf 0 want) (sub buf want (len buf)) s))
+      (t (exact-dl-loop s (list buf) (len buf) want dl))))
 
   ;; Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
   (def- exact-dl-loop ((s DlSrc) (parts (list str)) (got i64) (want i64) (dl i64)) -> DlRes !io
@@ -1405,9 +1406,12 @@
   (def http-head-framing-ok-p ((blk str)) -> bool
     (head-framing-ok-p blk))
 
-  ;; Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+  ;; Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
   (def http-parse-headers ((raw str) (pos i64) (n i64)) -> (? HttpHeaders)
-    (parse-headers-loop raw pos n (map) nil nil))
+    (let ((rlen (len raw)))
+      (if (or (fx< pos 0) (fx< n 0) (fx> n rlen))
+        nil
+        (parse-headers-loop raw pos n (map) nil nil))))
 
   ;; Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
   (def http-read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> RdRes !io

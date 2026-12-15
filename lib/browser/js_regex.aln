@@ -298,7 +298,7 @@
            (c-extra (if has-c 1 0))
            (need (fx+ c-extra (cond ((fx= kind 2) 1) ((fx= kind 0) 1) (t 2)))))
       (cond
-        ((fx<= atom-len 0) (res/Err "SyntaxError: nothing to repeat in RegExp"))
+        ((fx<= atom-len 0) (res/Ok st))
         ((fx> (fx+ (cst-pc st) need) (RX-MAX-STATES)) (res/Err "SyntaxError: RegExp state limit (128) exceeded"))
         (t
          (cond
@@ -376,6 +376,7 @@
                            ((fx< hi 0) (fx+ (fx* (fx- m 1) atom-len) (fx+ atom-len 2)))
                            (t (fx+ (fx* (fx- m 1) atom-len) (fx* (fx- hi m) (fx+ atom-len 1)))))))
       (cond
+        ((fx<= atom-len 0) (res/Ok st-mq))
         ((fx> (fx+ (cst-pc st) extra-states) (RX-MAX-STATES))
          (res/Err "SyntaxError: RegExp quantifier expansion exceeds 128-state limit"))
         ((and (fx= m 0) (fx= hi 0))
