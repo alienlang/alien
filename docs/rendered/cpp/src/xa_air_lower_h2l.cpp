@@ -1547,10 +1547,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 // local
 [[nodiscard]] int64_t xa_air_l_r1w_need_insts(auto insts, int64_t i, int64_t n, int64_t mask) {
-  if ((i >= n) || (mask == int64_t{3})) {
+  if ((i >= n) || (mask == int64_t{7})) {
     return mask;
   } else {
     const auto ins = al_vec_ref(insts, i);
@@ -1561,6 +1561,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return (mask | int64_t{1});
       } else if (al_equal(op, "l.fix.word")) {
         return (mask | int64_t{2});
+      } else if (al_equal(op, "l.sar")) {
+        return (mask | int64_t{4});
       } else {
         return mask;
       }
@@ -1569,16 +1571,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+/// Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
 // local
-[[nodiscard]] bool xa_air_l_r1w_needs_p(auto blocks, int64_t b, int64_t nb, int64_t mask) {
-  if (mask == int64_t{3}) {
-    return true;
-  } else if (b >= nb) {
-    return false;
+[[nodiscard]] int64_t xa_air_l_r1w_needs_mask(auto blocks, int64_t b, int64_t nb, int64_t mask) {
+  if ((mask == int64_t{7}) || (b >= nb)) {
+    return mask;
   } else {
     const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
-    return xa_air_l_r1w_needs_p(
+    return xa_air_l_r1w_needs_mask(
       blocks,
       al_fx_add(b, int64_t{1}),
       nb,
@@ -1591,17 +1591,47 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 /// built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 /// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+/// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 [[nodiscard]] AlVal xa_air_l_r1w_fn(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = xa_air_v_nblks(blocks);
-  if ((nb == int64_t{0}) || (!(xa_air_l_r1w_needs_p(blocks, int64_t{0}, nb, int64_t{0})))) {
+  const auto mask = al_if((nb == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xa_air_l_r1w_needs_mask(blocks, int64_t{0}, nb, int64_t{0}); });
+  if ((!((mask & int64_t{3}) == int64_t{3})) && (!((mask & int64_t{5}) == int64_t{5}))) {
     return fn;
   } else {
-    const AlMap preds0 = al_put(AlMap{}, xa_air_blk_name(al_at_c<0>(blocks)), al_cons(int64_t{1}, int64_t{-1})); // !unique
-    const auto preds = xa_air_l_r1w_preds(blocks, int64_t{0}, nb, preds0);
     const auto fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn));
-    const auto tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, AlMap{}, fx_in);
-    const auto nbs = al_if((al_len(tm) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_blks(blocks, int64_t{0}, nb, tm, nullptr, nullptr); });
+    const auto sm_bs = al_if(((mask & int64_t{4}) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_sarmul_run(blocks, nb, fx_in); });
+    const auto bs1 = al_if(al_is_null(sm_bs), [&]() { return blocks; }, [&]() { return sm_bs; });
+    const auto fn1 = [&]() -> AlVal {
+      if (al_is_null(sm_bs)) {
+        return fn;
+      } else {
+        return xa_air_mk_fn(
+          xa_air_fn_name(fn),
+          xa_air_fn_params(fn),
+          xa_air_fn_rets(fn),
+          xa_air_fn_effects(fn),
+          xa_air_fn_caps(fn),
+          bs1,
+          xa_air_fn_valtbl(fn),
+          xa_air_fn_valord(fn),
+          xa_air_fn_blkidx(fn),
+          xa_air_fn_attrs(fn)
+        );
+      }
+    }();
+    const auto fx_in1 = al_if((al_is_null(sm_bs) || (!((mask & int64_t{3}) == int64_t{3}))), [&]() { return fx_in; }, [&]() { return xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn)); });
+    const auto tm = [&]() -> AlVal {
+      if (!((mask & int64_t{3}) == int64_t{3})) {
+        return AlMap{};
+      } else {
+        const AlMap preds0 = al_put(AlMap{}, xa_air_blk_name(al_at_c<0>(bs1)), al_cons(int64_t{1}, int64_t{-1})); // !unique
+        const auto preds = xa_air_l_r1w_preds(bs1, int64_t{0}, nb, preds0);
+        return xa_air_l_r1w_taint_fix(bs1, nb, fn1, preds, AlMap{}, fx_in1);
+      }
+    }();
+    const auto tb = al_if((al_len(tm) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_blks(bs1, int64_t{0}, nb, tm, nullptr, nullptr); });
+    const auto nbs = al_if(al_is_null(tb), [&]() { return sm_bs; }, [&]() { return tb; });
     if (al_is_null(nbs)) {
       return fn;
     } else {

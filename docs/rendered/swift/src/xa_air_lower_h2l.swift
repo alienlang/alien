@@ -734,9 +734,9 @@ func xaAirLR1wBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tm: Any?, _ acc: Any
     }
 }
 
-/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
 private func xaAirLR1wNeedInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ mask: Int64) -> Int64 {
-    if (i >= n || mask == 3) {
+    if (i >= n || mask == 7) {
         return mask
     } else {
         let ins = insts[Int(i)]
@@ -747,6 +747,8 @@ private func xaAirLR1wNeedInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ mask: I
                 return mask | 1
             } else if op == "l.fix.word" {
                 return mask | 2
+            } else if op == "l.sar" {
+                return mask | 4
             } else {
                 return mask
             }
@@ -755,15 +757,13 @@ private func xaAirLR1wNeedInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ mask: I
     }
 }
 
-/// True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
-private func xaAirLR1wNeedsP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ mask: Int64) -> Bool {
-    if mask == 3 {
-        return true
-    } else if b >= nb {
-        return nil
+/// Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
+private func xaAirLR1wNeedsMask(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ mask: Int64) -> Int64 {
+    if (mask == 7 || b >= nb) {
+        return mask
     } else {
         let insts = xaAirBlkInsts(blocks[Int(b)])
-        return xaAirLR1wNeedsP(blocks, b + 1, nb, xaAirLR1wNeedInsts(insts, 0, Int64(insts.count), mask))
+        return xaAirLR1wNeedsMask(blocks, b + 1, nb, xaAirLR1wNeedInsts(insts, 0, Int64(insts.count), mask))
     }
 }
 
@@ -771,17 +771,47 @@ private func xaAirLR1wNeedsP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ mask: In
 /// Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 /// built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 /// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+/// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 func xaAirLR1wFn(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = xaAirVNblks(blocks)
-    if (nb == 0 || !(xaAirLR1wNeedsP(blocks, 0, nb, 0))) {
+    let mask = (nb == 0 ? 0 : xaAirLR1wNeedsMask(blocks, 0, nb, 0))
+    if (!((mask & 3) == 3) && !((mask & 5) == 5)) {
         return fn
     } else {
-        let preds0: [AnyHashable: Any] = [:].merging([xaAirBlkName(blocks[0]): (1, -1)]) { _, new in new } // !unique
-        let preds = xaAirLR1wPreds(blocks, 0, nb, preds0)
         let fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-        let tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, [:], fxIn)
-        let nbs = (Int64(tm.count) == 0 ? nil : xaAirLR1wBlks(blocks, 0, nb, tm, nil, nil))
+        let smBs = ((mask & 4) == 0 ? nil : xaAirLR1wSarmulRun(blocks, nb, fxIn))
+        let bs1 = (smBs == nil ? blocks : smBs)
+        let fn1 = ({
+            if smBs == nil {
+                return fn
+            } else {
+                return xaAirMkFn(
+                    xaAirFnName(fn),
+                    xaAirFnParams(fn),
+                    xaAirFnRets(fn),
+                    xaAirFnEffects(fn),
+                    xaAirFnCaps(fn),
+                    bs1,
+                    xaAirFnValtbl(fn),
+                    xaAirFnValord(fn),
+                    xaAirFnBlkidx(fn),
+                    xaAirFnAttrs(fn)
+                )
+            }
+        }())
+        let fxIn1 = ((smBs == nil || !((mask & 3) == 3)) ? fxIn : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn)))
+        let tm = ({
+            if !((mask & 3) == 3) {
+                return [:]
+            } else {
+                let preds0: [AnyHashable: Any] = [:].merging([xaAirBlkName(bs1[0]): (1, -1)]) { _, new in new } // !unique
+                let preds = xaAirLR1wPreds(bs1, 0, nb, preds0)
+                return xaAirLR1wTaintFix(bs1, nb, fn1, preds, [:], fxIn1)
+            }
+        }())
+        let tb = (Int64(tm.count) == 0 ? nil : xaAirLR1wBlks(bs1, 0, nb, tm, nil, nil))
+        let nbs = (tb == nil ? smBs : tb)
         if nbs == nil {
             return fn
         } else {
