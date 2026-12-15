@@ -1201,82 +1201,34 @@ function xaFevThreadLoop(cur: unknown, steps: unknown): unknown {
 /** True when `hn` is a supported direct-host builtin and `argc` matches its exact arity. */
 // local
 function xaFevBiArityOkP(hn: unknown, argc: unknown): unknown {
-  if (al_truthy(xaStrIn(hn, "list", "append", "cat", "string-append"))) {
-    return true;
-  } else if (al_truthy(xaStrIn(
-    hn,
-    "car",
-    "cdr",
-    "caar",
-    "cadr",
-    "cdar",
-    "cddr",
-    "reverse",
-    "null",
-    "not",
-    "pairp",
-    "symbolp",
-    "stringp",
-    "numberp",
-    "f64p",
-    "vecp",
-    "str",
-    "symbol-to-string",
-    "sym",
-    "string-to-symbol",
-    "string-downcase",
-    "len",
-    "length",
-    "string-length",
-    "bytes-concat",
-    "bytes-byte",
-    "bytes-u32",
-    "format-sexp",
-    "error",
-    "__xam_spl",
-    "xa-std-proper-list-p"
-  ))) {
-    return al_bool((argc === 1n));
-  } else if (al_truthy(xaStrIn(
-    hn,
-    "cons",
-    "nth",
-    "eq",
-    "equal",
-    "member",
-    "assoc",
-    "char-code-at",
-    "at",
-    "byte",
-    "fx+",
-    "fx-",
-    "fx*",
-    "fx/",
-    "fxmod",
-    "fx=",
-    "fx<",
-    "fx>",
-    "fx<=",
-    "fx>=",
-    "-",
-    "/",
-    "mod",
-    "=",
-    "<",
-    ">",
-    "<=",
-    ">=",
-    "__xam_mg",
-    "__xam_len",
-    "__xam_drop"
-  ))) {
-    return al_bool((argc === 2n));
-  } else if ((al_equal(hn, "+") || al_equal(hn, "*"))) {
-    return al_bool((argc >= 2n));
-  } else if (al_truthy(xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at"))) {
-    return al_bool((argc === 3n));
-  } else {
-    return null;
+  switch (xaKvCode(
+  hn,
+  " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+)) {
+    case 42n:
+    {
+      return true;
+    }
+    case 49n:
+    {
+      return al_bool((argc === 1n));
+    }
+    case 50n:
+    {
+      return al_bool((argc === 2n));
+    }
+    case 43n:
+    {
+      return al_bool((argc >= 2n));
+    }
+    case 51n:
+    {
+      return al_bool((argc === 3n));
+    }
+    default:
+    {
+      return null;
+    }
   }
 }
 

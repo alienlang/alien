@@ -420,67 +420,30 @@ func xaUmacCapSpecP(x any) any {
 
 // Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 func xaUmacReservedP(hn any) any {
-	return (alEqual(hn, "nil") ||
-		alEqual(hn, "t") ||
-		alEqual(hn, "quote") ||
-		alEqual(hn, "quasiquote") ||
-		alEqual(hn, "dyn") ||
-		alEqual(hn, "pack-dyn") ||
-		alEqual(hn, "unquote") ||
-		alEqual(hn, "unquote-splicing") ||
-		alEqual(hn, "if") ||
-		alEqual(hn, "cond") ||
-		alEqual(hn, "case") ||
-		alEqual(hn, "match") ||
-		alEqual(hn, "recv-match") ||
-		alEqual(hn, "let") ||
-		alEqual(hn, "let*") ||
-		alEqual(hn, "par-let") ||
-		alEqual(hn, "mv-let") ||
-		alEqual(hn, "bind") ||
-		alEqual(hn, "lambda") ||
-		alEqual(hn, "progn") ||
-		alEqual(hn, "and") ||
-		alEqual(hn, "or") ||
-		alEqual(hn, "def") ||
-		alEqual(hn, "defun") ||
-		alEqual(hn, "def-") ||
-		alEqual(hn, "defun-local") ||
-		alEqual(hn, "defmacro") ||
-		alEqual(hn, "struct") ||
-		alEqual(hn, "defstruct") ||
-		alEqual(hn, "data") ||
-		alEqual(hn, "type") ||
-		alEqual(hn, "trait") ||
-		alEqual(hn, "impl") ||
-		alEqual(hn, "module") ||
-		alEqual(hn, "import") ||
-		alEqual(hn, "export") ||
-		alEqual(hn, "law") ||
-		alEqual(hn, "bidi-law") ||
-		alEqual(hn, "verify-theorem") ||
-		alEqual(hn, "requires") ||
-		alEqual(hn, "ensures") ||
-		alEqual(hn, "decreases") ||
-		alEqual(hn, "setq") ||
-		alEqual(hn, "defvar") ||
-		alEqual(hn, "while") ||
-		alEqual(hn, "with-arena") ||
-		alEqual(hn, "catch-return") ||
-		alEqual(hn, "return-val") ||
-		alEqual(hn, "values") ||
-		alEqual(hn, "future") ||
-		alEqual(hn, "map") ||
-		alEqual(hn, "->>") ||
-		alEqual(hn, "if-some") ||
-		alEqual(hn, "when-some") ||
-		alEqual(hn, "if-match") ||
-		alEqual(hn, "when-match") ||
-		alEqual(hn, "newtype") ||
-		((alLen(hn) >= 5) && alEqual(alSub(hn, 0, 5), "__xa_")) ||
-		((alLen(hn) >= 6) && alEqual(alSub(hn, 0, 6), "__xam_")) ||
-		((alLen(hn) >= 7) && alEqual(alSub(hn, 0, 7), "xa-std-")) ||
-		((alLen(hn) >= 8) && alEqual(alSub(hn, 0, 8), "xa-pvec-")))
+	return alOr(
+		(xaKvCode(
+			hn,
+			" nil:1 t:1 quote:1 quasiquote:1 dyn:1 pack-dyn:1 unquote:1 unquote-splicing:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 defmacro:1 struct:1 defstruct:1 data:1 type:1 trait:1 impl:1 module:1 import:1 export:1 law:1 bidi-law:1 verify-theorem:1 requires:1 ensures:1 decreases:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 if-some:1 when-some:1 if-match:1 when-match:1 newtype:1 ",
+		) > 0),
+		func() any {
+			return alAnd(
+				stringp(hn),
+				func() any {
+					return alOr(
+						stringEqAt(hn, 0, "__xa_"),
+						func() any {
+							return alOr(
+								stringEqAt(hn, 0, "__xam_"),
+								func() any {
+									return alOr(stringEqAt(hn, 0, "xa-std-"), func() any { return stringEqAt(hn, 0, "xa-pvec-") })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
