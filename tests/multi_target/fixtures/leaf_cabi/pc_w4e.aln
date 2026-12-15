@@ -205,3 +205,17 @@
 ;; C `u64` return again errors on a negative read and the export stays Tier 0.
 (def w4e-u64-rd-s ((p int)) -> int (!ffi) (if (= p 0) 0 (u64->i64 (u64 (ffi-read-i64 p 0)))))
 (export-c "w4e_u64_rd_s" w4e-u64-rd-s ((p c-ptr)) -> u64)
+
+;; 14. Rotated loop carriers: the 7-parameter self-tail loop rotates a, b, c on every iteration (a latch forwarding
+;; header parameters in rotated order), and the interval analysis must re-queue the header from those edge arguments
+;; to reach its checked post-fixpoint. Tier 1.
+(def- w4e-rot7 ((p int) (i i64) (n i64) (a i64) (b i64) (c i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= i n) (fx+ acc (fx+ (fx* 100 a) (fx+ (fx* 10 b) c))) (w4e-rot7 p (fx+ i 1) n b c a (fx+ acc (ffi-read-u8 p i)))))
+(def w4e-rot-loop ((p int) (n i64)) -> i64 (!ffi) (if (and (> p 0) (fx>= n 0) (fx<= n 4096)) (w4e-rot7 p 0 n 1 2 3 0) -1))
+(export-c "w4e_rot_loop" w4e-rot-loop ((p c-ptr) (n i32)) -> i64)
+
+;; 15. Two carriers that swap with accumulation (`a <- b`, `b <- a + byte`). Tier 1.
+(def- w4e-rot2 ((p int) (i i64) (n i64) (a i64) (b i64)) -> i64 (!ffi)
+  (if (fx>= i n) (fx+ (fx* 3 a) b) (w4e-rot2 p (fx+ i 1) n b (fx+ a (ffi-read-u8 p i)))))
+(def w4e-rot-acc ((p int) (n i64)) -> i64 (!ffi) (if (and (> p 0) (fx>= n 0) (fx<= n 4096)) (w4e-rot2 p 0 n 1 0) -1))
+(export-c "w4e_rot_acc" w4e-rot-acc ((p c-ptr) (n i32)) -> i64)
