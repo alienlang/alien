@@ -64,7 +64,9 @@
       "--globalize-symbol=xa_lf_slow_w4e_rot_acc"
       "--globalize-symbol=xa_lf_slow_w4e_ovl"
       "--globalize-symbol=xa_lf_slow_w4e_r16_a4"
-      "--globalize-symbol=xa_lf_slow_w4e_r16_stretch"))
+      "--globalize-symbol=xa_lf_slow_w4e_r16_stretch"
+      "--globalize-symbol=xa_lf_slow_w4e_nest_sum"
+      "--globalize-symbol=xa_lf_slow_w4e_scan"))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
   (def w4e-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)

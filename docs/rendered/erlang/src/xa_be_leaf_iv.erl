@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 258 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 259 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_leaf_iv_p63/0, xa_be_leaf_iv_p64/0, xa_be_leaf_iv_smin/0, xa_be_leaf_iv_smax/0, xa_be_leaf_iv_umax/0, xa_be_leaf_iv_min/2, xa_be_leaf_iv_max/2, xa_be_leaf_iv_pow2/1, xa_be_leaf_iv_pow2_acc/2, xa_be_leaf_iv_fdiv/2, xa_be_leaf_iv_ceil8/1, xa_be_leaf_iv_floor8/1, xa_be_leaf_iv_bcm/2, xa_be_leaf_iv_puts/2, xa_be_leaf_iv_lo/1, xa_be_leaf_iv_hi/1, xa_be_leaf_iv_ulo/1, xa_be_leaf_iv_uhi/1, xa_be_leaf_iv_z/1, xa_be_leaf_iv_top/0, xa_be_leaf_iv_bridge/5, xa_be_leaf_iv_norm/5, xa_be_leaf_iv_sv/4, xa_be_leaf_iv_su/5, xa_be_leaf_iv_join/2, xa_be_leaf_iv_meet/2, xa_be_leaf_iv_leq/2, xa_be_leaf_iv_eqv/2, xa_be_leaf_iv_word/1, xa_be_leaf_iv_const/1, xa_be_leaf_iv_fix_p/1, xa_be_leaf_iv_seed/1, xa_be_leaf_iv_shcnt/1, xa_be_leaf_iv_immw/1, xa_be_leaf_iv_width/1, xa_be_leaf_iv_addsub/3, xa_be_leaf_iv_singw/1, xa_be_leaf_iv_mul/4, xa_be_leaf_iv_uand/2, xa_be_leaf_iv_uand_acc/4, xa_be_leaf_iv_and/4, xa_be_leaf_iv_orxor/3, xa_be_leaf_iv_shift/3, xa_be_leaf_iv_shift2/4, xa_be_leaf_iv_shift_rng/4, xa_be_leaf_iv_ovf_range/3, xa_be_leaf_iv_ovf_fits_p/3, xa_be_leaf_iv_ovf_val/3, xa_be_leaf_iv_xfer/6, xa_be_leaf_iv_cs/4, xa_be_leaf_iv_rf_lt/4, xa_be_leaf_iv_rf_ne1/2, xa_be_leaf_iv_refine/4, xa_be_leaf_iv_rf_swap/1, xa_be_leaf_iv_cmp_eval/3, xa_be_leaf_iv_cmp_op_p/1, xa_be_leaf_iv_term_refs/1, xa_be_leaf_iv_brefs/3, xa_be_leaf_iv_cfg/1, xa_be_leaf_iv_cfg_names/4, xa_be_leaf_iv_cfg_ptys/2, xa_be_leaf_iv_cfg_blks/5, xa_be_leaf_iv_cfg_bp_tys/4, xa_be_leaf_iv_cfg_insts/6, xa_be_leaf_iv_cfg_dsts/5, xa_be_leaf_iv_cfg_edges/5, xa_be_leaf_iv_cfg_uses/4, xa_be_leaf_iv_uses_insts/5, xa_be_leaf_iv_uses_ops/3, xa_be_leaf_iv_cfg_xuses/4, xa_be_leaf_iv_uses_add/3, xa_be_leaf_iv_xuses_op/3, xa_be_leaf_iv_sar3_src/3, xa_be_leaf_iv_pidx/3, xa_be_leaf_iv_xuses_cmp_op/4, xa_be_leaf_iv_xuses_cmp/4, xa_be_leaf_iv_xuses_sel/4, xa_be_leaf_iv_xuses_mid/4, xa_be_leaf_iv_xuses_sr/4, xa_be_leaf_iv_xuses_insts/6, xa_be_leaf_iv_succs/2, xa_be_leaf_iv_preds/2, xa_be_leaf_iv_rpo/1, xa_be_leaf_iv_rpo_loop/4, xa_be_leaf_iv_rpo_pos/3, xa_be_leaf_iv_idom/3, xa_be_leaf_iv_idom_fix/5, xa_be_leaf_iv_idom_pass/5, xa_be_leaf_iv_idom_preds/4, xa_be_leaf_iv_isect/4, xa_be_leaf_iv_dom_p/3, xa_be_leaf_iv_reducible_p/4, xa_be_leaf_iv_retreat_ok_p/4, xa_be_leaf_iv_def/2, xa_be_leaf_iv_def_blk/2, xa_be_leaf_iv_ty/2, xa_be_leaf_iv_a0var/1, xa_be_leaf_iv_key/2, xa_be_leaf_iv_key_f/3, xa_be_leaf_iv_vkey/2, xa_be_leaf_iv_vkey_f/3, xa_be_leaf_iv_mask8/1, xa_be_leaf_iv_ckey/2, xa_be_leaf_iv_base/2, xa_be_leaf_iv_opv_env/3, xa_be_leaf_iv_env/2, xa_be_leaf_iv_at/3, xa_be_leaf_iv_oty/2, xa_be_leaf_iv_env_add/3, xa_be_leaf_iv_env_merge/2, xa_be_leaf_iv_env_merge_ks/3, xa_be_leaf_iv_vargs/1, xa_be_leaf_iv_inst_eval/3, xa_be_leaf_iv_shl_factor/2, xa_be_leaf_iv_sr_lin/6, xa_be_leaf_iv_select_eval/6, xa_be_leaf_iv_sel_op/5, xa_be_leaf_iv_sel_op_step/5, xa_be_leaf_iv_gm_rem/4, xa_be_leaf_iv_gm_qd/2, xa_be_leaf_iv_gm_shq/4, xa_be_leaf_iv_gm_i64_dst_p/1, xa_be_leaf_iv_gm_q_ok_p/5, xa_be_leaf_iv_gm_ineq/4, xa_be_leaf_iv_gm_umulh/3, xa_be_leaf_iv_gm_addsh/3, xa_be_leaf_iv_gm_addsh1/4, xa_be_leaf_iv_ssrc/3, xa_be_leaf_iv_single_edge_var/3, xa_be_leaf_iv_mask_rem/4, xa_be_leaf_iv_mid/5, xa_be_leaf_iv_mid1/5, xa_be_leaf_iv_hconst/2, xa_be_leaf_iv_b1_of/2, xa_be_leaf_iv_br_info/2, xa_be_leaf_iv_rf_add/6, xa_be_leaf_iv_rf_map/5, xa_be_leaf_iv_edge_rf/3, xa_be_leaf_iv_edge_env/3, xa_be_leaf_iv_imp_of/2, xa_be_leaf_iv_imp_has_p/3, xa_be_leaf_iv_apply_imp/3, xa_be_leaf_iv_apply_imp_ks/4, xa_be_leaf_iv_apply_imp_e0/7, xa_be_leaf_iv_imp_chain_parent/8, xa_be_leaf_iv_apply_imp_ps/3, xa_be_leaf_iv_imp_seed_ps/2, xa_be_leaf_iv_imp_entry_ps/4, xa_be_leaf_iv_imp_grow_ps/3, xa_be_leaf_iv_imp_grow_blks/5, xa_be_leaf_iv_imp_grow_ps1/6, xa_be_leaf_iv_imp_args_in_p/6, xa_be_leaf_iv_imp_seed_ns/2, xa_be_leaf_iv_imp_br_add/4, xa_be_leaf_iv_imp_br_ns/5, xa_be_leaf_iv_imp_grow_ns/3, xa_be_leaf_iv_nonneg_p/1, xa_be_leaf_iv_imp_sub_src/4, xa_be_leaf_iv_imp_live_in_p/4, xa_be_leaf_iv_imp_chain_has_p/9, xa_be_leaf_iv_imp_pidx/4, xa_be_leaf_iv_imp_holds_p/5, xa_be_leaf_iv_imp_edge_ok_p/5, xa_be_leaf_iv_blk_imp/4, xa_be_leaf_iv_blk_imp_ns/8, xa_be_leaf_iv_blk_imp_ps/8, xa_be_leaf_iv_imp_eq/2, xa_be_leaf_iv_imp_eq_ks/3, xa_be_leaf_iv_imp_sound_p/4, xa_be_leaf_iv_imp_sound_ks/6, xa_be_leaf_iv_imp_sound_ps/6, xa_be_leaf_iv_split_preds/6, xa_be_leaf_iv_pass_p/3, xa_be_leaf_iv_step_of/4, xa_be_leaf_iv_step_addsub/4, xa_be_leaf_iv_step_base_p/4, xa_be_leaf_iv_steps/7, xa_be_leaf_iv_qstep_one/8, xa_be_leaf_iv_qstep/10, xa_be_leaf_iv_phi_idx/4, xa_be_leaf_iv_all_sign_p/2, xa_be_leaf_iv_all_eq_p/2, xa_be_leaf_iv_invariant_p/5, xa_be_leaf_iv_entry_param_p/2, xa_be_leaf_iv_pass_names/4, xa_be_leaf_iv_gparams/9, xa_be_leaf_iv_flip_cmp/1, xa_be_leaf_iv_hdr_phi/4, xa_be_leaf_iv_hdr_off/6, xa_be_leaf_iv_match_loop/5, xa_be_leaf_iv_slot_ref/2, xa_be_leaf_iv_backs_dom_p/3, xa_be_leaf_iv_loops/4, xa_be_leaf_iv_hull/2, xa_be_leaf_iv_b1_join/1, xa_be_leaf_iv_all_same_p/2, xa_be_leaf_iv_feasible/3, xa_be_leaf_iv_contrib/4, xa_be_leaf_iv_contribs/5, xa_be_leaf_iv_seed_of/3, xa_be_leaf_iv_closed_f/3, xa_be_leaf_iv_steps_z8_p/1, xa_be_leaf_iv_list_max/1, xa_be_leaf_iv_list_ext/3, xa_be_leaf_iv_list_min/1, xa_be_leaf_iv_closed_g/5, xa_be_leaf_iv_blk_env/3, xa_be_leaf_iv_ents/4, xa_be_leaf_iv_params_eval/4, xa_be_leaf_iv_pcontribs/5, xa_be_leaf_iv_gstep_latches/4, xa_be_leaf_iv_gvals/9, xa_be_leaf_iv_gfacts/3, xa_be_leaf_iv_gfind/2, xa_be_leaf_iv_plist/11, xa_be_leaf_iv_put_param/2, xa_be_leaf_iv_put_params/3, xa_be_leaf_iv_put_facts/3, xa_be_leaf_iv_put_insts/6, xa_be_leaf_iv_env_eq/2, xa_be_leaf_iv_env_eq_ks/3, xa_be_leaf_iv_out_eenvs/2, xa_be_leaf_iv_eenvs_eq/2, xa_be_leaf_iv_visit/2, xa_be_leaf_iv_ef_stale/3, xa_be_leaf_iv_ef_drop/2, xa_be_leaf_iv_dependents_ck/3, xa_be_leaf_iv_arg_tgts/3, xa_be_leaf_iv_ktgts/4, xa_be_leaf_iv_ktgts_rs/3, xa_be_leaf_iv_ktgts_as/4, xa_be_leaf_iv_ref_tgts/2, xa_be_leaf_iv_readers/3, xa_be_leaf_iv_imp_readers/4, xa_be_leaf_iv_imp_mentions_p/3, xa_be_leaf_iv_wl_add/3, xa_be_leaf_iv_wl_ins/3, xa_be_leaf_iv_wl_ins_acc/4, xa_be_leaf_iv_wl/3, xa_be_leaf_iv_env_sound_p/3, xa_be_leaf_iv_all_leq_p/2, xa_be_leaf_iv_chk_param/7, xa_be_leaf_iv_minus_refs/2, xa_be_leaf_iv_minus_refs_acc/3, xa_be_leaf_iv_chk_params/7, xa_be_leaf_iv_chk_insts/5, xa_be_leaf_iv_chk_facts/2, xa_be_leaf_iv_chk_blk/2, xa_be_leaf_iv_chk_all/2, xa_be_leaf_iv_kuses/4, xa_be_leaf_iv_kids/3, xa_be_leaf_iv_nparams/4, xa_be_leaf_iv_analyze/2, xa_be_leaf_iv_reached_p/2, xa_be_leaf_iv_decision/2, xa_be_leaf_iv_bidx/2]).
+-export([xa_be_leaf_iv_p63/0, xa_be_leaf_iv_p64/0, xa_be_leaf_iv_smin/0, xa_be_leaf_iv_smax/0, xa_be_leaf_iv_umax/0, xa_be_leaf_iv_min/2, xa_be_leaf_iv_max/2, xa_be_leaf_iv_pow2/1, xa_be_leaf_iv_pow2_acc/2, xa_be_leaf_iv_fdiv/2, xa_be_leaf_iv_ceil8/1, xa_be_leaf_iv_floor8/1, xa_be_leaf_iv_bcm/2, xa_be_leaf_iv_puts/2, xa_be_leaf_iv_lo/1, xa_be_leaf_iv_hi/1, xa_be_leaf_iv_ulo/1, xa_be_leaf_iv_uhi/1, xa_be_leaf_iv_z/1, xa_be_leaf_iv_top/0, xa_be_leaf_iv_bridge/5, xa_be_leaf_iv_norm/5, xa_be_leaf_iv_sv/4, xa_be_leaf_iv_su/5, xa_be_leaf_iv_join/2, xa_be_leaf_iv_meet/2, xa_be_leaf_iv_leq/2, xa_be_leaf_iv_eqv/2, xa_be_leaf_iv_word/1, xa_be_leaf_iv_const/1, xa_be_leaf_iv_fix_p/1, xa_be_leaf_iv_seed/1, xa_be_leaf_iv_shcnt/1, xa_be_leaf_iv_immw/1, xa_be_leaf_iv_width/1, xa_be_leaf_iv_addsub/3, xa_be_leaf_iv_singw/1, xa_be_leaf_iv_mul/4, xa_be_leaf_iv_uand/2, xa_be_leaf_iv_uand_acc/4, xa_be_leaf_iv_and/4, xa_be_leaf_iv_orxor/3, xa_be_leaf_iv_shift/3, xa_be_leaf_iv_shift2/4, xa_be_leaf_iv_shift_rng/4, xa_be_leaf_iv_ovf_range/3, xa_be_leaf_iv_ovf_fits_p/3, xa_be_leaf_iv_ovf_val/3, xa_be_leaf_iv_xfer/6, xa_be_leaf_iv_cs/4, xa_be_leaf_iv_rf_lt/4, xa_be_leaf_iv_rf_ne1/2, xa_be_leaf_iv_refine/4, xa_be_leaf_iv_rf_swap/1, xa_be_leaf_iv_cmp_eval/3, xa_be_leaf_iv_cmp_op_p/1, xa_be_leaf_iv_term_refs/1, xa_be_leaf_iv_brefs/3, xa_be_leaf_iv_cfg/1, xa_be_leaf_iv_cfg_names/4, xa_be_leaf_iv_cfg_ptys/2, xa_be_leaf_iv_cfg_blks/5, xa_be_leaf_iv_cfg_bp_tys/4, xa_be_leaf_iv_cfg_insts/6, xa_be_leaf_iv_cfg_dsts/5, xa_be_leaf_iv_cfg_edges/5, xa_be_leaf_iv_cfg_uses/4, xa_be_leaf_iv_uses_insts/5, xa_be_leaf_iv_uses_ops/3, xa_be_leaf_iv_cfg_xuses/4, xa_be_leaf_iv_uses_add/3, xa_be_leaf_iv_xuses_op/3, xa_be_leaf_iv_sar3_src/3, xa_be_leaf_iv_pidx/3, xa_be_leaf_iv_xuses_cmp_op/4, xa_be_leaf_iv_xuses_cmp/4, xa_be_leaf_iv_xuses_sel/4, xa_be_leaf_iv_xuses_mid/4, xa_be_leaf_iv_xuses_sr/4, xa_be_leaf_iv_xuses_insts/6, xa_be_leaf_iv_succs/2, xa_be_leaf_iv_preds/2, xa_be_leaf_iv_rpo/1, xa_be_leaf_iv_rpo_loop/4, xa_be_leaf_iv_rpo_pos/3, xa_be_leaf_iv_idom/3, xa_be_leaf_iv_idom_fix/5, xa_be_leaf_iv_idom_pass/5, xa_be_leaf_iv_idom_preds/4, xa_be_leaf_iv_isect/4, xa_be_leaf_iv_dom_p/3, xa_be_leaf_iv_reducible_p/4, xa_be_leaf_iv_retreat_ok_p/4, xa_be_leaf_iv_def/2, xa_be_leaf_iv_def_blk/2, xa_be_leaf_iv_ty/2, xa_be_leaf_iv_a0var/1, xa_be_leaf_iv_key/2, xa_be_leaf_iv_key_f/3, xa_be_leaf_iv_vkey/2, xa_be_leaf_iv_vkey_f/3, xa_be_leaf_iv_mask8/1, xa_be_leaf_iv_ckey/2, xa_be_leaf_iv_base/2, xa_be_leaf_iv_opv_env/3, xa_be_leaf_iv_env/2, xa_be_leaf_iv_at/3, xa_be_leaf_iv_oty/2, xa_be_leaf_iv_env_add/3, xa_be_leaf_iv_env_merge/2, xa_be_leaf_iv_env_merge_ks/3, xa_be_leaf_iv_vargs/1, xa_be_leaf_iv_inst_eval/3, xa_be_leaf_iv_shl_factor/2, xa_be_leaf_iv_sr_lin/6, xa_be_leaf_iv_select_eval/6, xa_be_leaf_iv_sel_op/5, xa_be_leaf_iv_sel_op_step/5, xa_be_leaf_iv_gm_rem/4, xa_be_leaf_iv_gm_qd/2, xa_be_leaf_iv_gm_shq/4, xa_be_leaf_iv_gm_i64_dst_p/1, xa_be_leaf_iv_gm_q_ok_p/5, xa_be_leaf_iv_gm_ineq/4, xa_be_leaf_iv_gm_umulh/3, xa_be_leaf_iv_gm_addsh/3, xa_be_leaf_iv_gm_addsh1/4, xa_be_leaf_iv_ssrc/3, xa_be_leaf_iv_single_edge_var/3, xa_be_leaf_iv_mask_rem/4, xa_be_leaf_iv_mid/5, xa_be_leaf_iv_mid1/5, xa_be_leaf_iv_hconst/2, xa_be_leaf_iv_b1_of/2, xa_be_leaf_iv_br_info/2, xa_be_leaf_iv_rf_add/6, xa_be_leaf_iv_rf_map/5, xa_be_leaf_iv_edge_rf/3, xa_be_leaf_iv_edge_env/3, xa_be_leaf_iv_imp_of/2, xa_be_leaf_iv_imp_has_p/3, xa_be_leaf_iv_apply_imp/3, xa_be_leaf_iv_apply_imp_ks/4, xa_be_leaf_iv_apply_imp_e0/7, xa_be_leaf_iv_imp_chain_parent/8, xa_be_leaf_iv_apply_imp_ps/3, xa_be_leaf_iv_imp_seed_ps/2, xa_be_leaf_iv_imp_entry_ps/4, xa_be_leaf_iv_imp_grow_ps/3, xa_be_leaf_iv_imp_grow_blks/5, xa_be_leaf_iv_imp_grow_ps1/6, xa_be_leaf_iv_imp_args_in_p/6, xa_be_leaf_iv_imp_seed_ns/2, xa_be_leaf_iv_imp_br_add/4, xa_be_leaf_iv_imp_br_ns/5, xa_be_leaf_iv_imp_grow_ns/3, xa_be_leaf_iv_nonneg_p/1, xa_be_leaf_iv_imp_sub_src/4, xa_be_leaf_iv_imp_live_in_p/4, xa_be_leaf_iv_imp_chain_has_p/9, xa_be_leaf_iv_imp_pidx/4, xa_be_leaf_iv_imp_holds_p/5, xa_be_leaf_iv_imp_edge_ok_p/5, xa_be_leaf_iv_blk_imp/4, xa_be_leaf_iv_blk_imp_ns/8, xa_be_leaf_iv_blk_imp_ps/8, xa_be_leaf_iv_imp_eq/2, xa_be_leaf_iv_imp_eq_ks/3, xa_be_leaf_iv_imp_sound_p/4, xa_be_leaf_iv_imp_sound_ks/6, xa_be_leaf_iv_imp_sound_ps/6, xa_be_leaf_iv_split_preds/6, xa_be_leaf_iv_pass_p/3, xa_be_leaf_iv_step_of/4, xa_be_leaf_iv_step_addsub/4, xa_be_leaf_iv_step_base_p/4, xa_be_leaf_iv_steps/7, xa_be_leaf_iv_qstep_one/8, xa_be_leaf_iv_qstep/10, xa_be_leaf_iv_phi_idx/4, xa_be_leaf_iv_all_sign_p/2, xa_be_leaf_iv_all_eq_p/2, xa_be_leaf_iv_invariant_p/5, xa_be_leaf_iv_entry_param_p/2, xa_be_leaf_iv_pass_names/4, xa_be_leaf_iv_gparams/9, xa_be_leaf_iv_flip_cmp/1, xa_be_leaf_iv_hdr_phi/4, xa_be_leaf_iv_hdr_off/6, xa_be_leaf_iv_match_loop/5, xa_be_leaf_iv_slot_ref/2, xa_be_leaf_iv_backs_dom_p/3, xa_be_leaf_iv_loops/4, xa_be_leaf_iv_hull/2, xa_be_leaf_iv_b1_join/1, xa_be_leaf_iv_all_same_p/2, xa_be_leaf_iv_feasible/3, xa_be_leaf_iv_contrib/4, xa_be_leaf_iv_contribs/5, xa_be_leaf_iv_seed_of/3, xa_be_leaf_iv_closed_f/3, xa_be_leaf_iv_steps_z8_p/1, xa_be_leaf_iv_list_max/1, xa_be_leaf_iv_list_ext/3, xa_be_leaf_iv_list_min/1, xa_be_leaf_iv_closed_g/5, xa_be_leaf_iv_blk_env/3, xa_be_leaf_iv_ents/4, xa_be_leaf_iv_params_eval/4, xa_be_leaf_iv_pcontribs/5, xa_be_leaf_iv_gstep_latches/4, xa_be_leaf_iv_gvals/9, xa_be_leaf_iv_gfacts/3, xa_be_leaf_iv_gfind/2, xa_be_leaf_iv_plist/11, xa_be_leaf_iv_put_param/2, xa_be_leaf_iv_put_params/3, xa_be_leaf_iv_put_facts/3, xa_be_leaf_iv_put_insts/6, xa_be_leaf_iv_env_eq/2, xa_be_leaf_iv_env_eq_ks/3, xa_be_leaf_iv_out_eenvs/2, xa_be_leaf_iv_eenvs_eq/2, xa_be_leaf_iv_visit/2, xa_be_leaf_iv_ef_stale/3, xa_be_leaf_iv_ef_drop/2, xa_be_leaf_iv_dependents_ck/3, xa_be_leaf_iv_arg_tgts/3, xa_be_leaf_iv_arg_tgts_k/3, xa_be_leaf_iv_ktgts/4, xa_be_leaf_iv_ktgts_rs/6, xa_be_leaf_iv_ktgts_as/6, xa_be_leaf_iv_ref_tgts/2, xa_be_leaf_iv_readers/3, xa_be_leaf_iv_imp_readers/4, xa_be_leaf_iv_imp_mentions_p/3, xa_be_leaf_iv_wl_add/3, xa_be_leaf_iv_wl_ins/3, xa_be_leaf_iv_wl_ins_acc/4, xa_be_leaf_iv_wl/3, xa_be_leaf_iv_env_sound_p/3, xa_be_leaf_iv_all_leq_p/2, xa_be_leaf_iv_chk_param/7, xa_be_leaf_iv_minus_refs/2, xa_be_leaf_iv_minus_refs_acc/3, xa_be_leaf_iv_chk_params/7, xa_be_leaf_iv_chk_insts/5, xa_be_leaf_iv_chk_facts/2, xa_be_leaf_iv_chk_blk/2, xa_be_leaf_iv_chk_all/2, xa_be_leaf_iv_kuses/4, xa_be_leaf_iv_kids/3, xa_be_leaf_iv_nparams/4, xa_be_leaf_iv_analyze/2, xa_be_leaf_iv_reached_p/2, xa_be_leaf_iv_decision/2, xa_be_leaf_iv_bidx/2]).
 
 %% 2^63, 2^64 and the signed/unsigned word bounds.
 xa_be_leaf_iv_p63() ->
@@ -5211,9 +5211,10 @@ xa_be_leaf_iv_ef_drop(Ef, Ks) ->
 
 %% Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
 %% of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
-%% `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
-%% state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
-%% parameter it feeds, leaving the stored state short of a fixpoint.
+%% `l.val.bits`/`h.refine` aliases), and the blocks into which some edge forwards such a key defined outside the edge's
+%% source (`ktgts`): that source (a latch forwarding rotated header parameters, `(jump h b a)`, a preheader forwarding an
+%% outer parameter) has no state of its own that changes, so it would otherwise never re-queue the target, leaving the
+%% stored state short of a fixpoint.
 xa_be_leaf_iv_dependents_ck(St, B, Ck) ->
     Cfg = maps:get("cfg", St, nil),
     S1 = xa_be_leaf_iv_ref_tgts(xa_be_leaf_iv_succs(Cfg, B), nil),
@@ -5230,69 +5231,104 @@ xa_be_leaf_iv_dependents_ck(St, B, Ck) ->
         S2
     ).
 
-%% acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+%% acc plus every block indexed (`ktgts`) under a key of ck (changed keys are canonical: parameters by name, facts by
+%% their destination, and alias instructions record no facts).
 xa_be_leaf_iv_arg_tgts(St, Ck, Acc) ->
+    Kt = maps:get("ktgts", St, nil),
+    case (al_len(Kt) =:= 0) of
+        true -> Acc;
+        false -> xa_be_leaf_iv_arg_tgts_k(Kt, Ck, Acc)
+    end.
+
+xa_be_leaf_iv_arg_tgts_k(Kt, Ck, Acc) ->
     case (Ck =:= nil orelse Ck =:= []) of
         true -> Acc;
         false ->
-            K = xa_be_leaf_iv_ckey(maps:get("cfg", St, nil), al_car(Ck)),
-            Kt = maps:get("ktgts", St, nil),
-            xa_be_leaf_iv_arg_tgts(
-                St,
+            xa_be_leaf_iv_arg_tgts_k(
+                Kt,
                 al_cdr(Ck),
-                case maps:is_key(K, Kt) of
-                    true -> xa_append_fast(maps:get(K, Kt, nil), Acc);
+                case maps:is_key(al_car(Ck), Kt) of
+                    true -> xa_append_fast(maps:get(al_car(Ck), Kt, nil), Acc);
                     false -> Acc
                 end
             )
     end.
 
-%% Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
-xa_be_leaf_iv_ktgts(Cfg, B, Nb, Acc) ->
-    case (B >= Nb) of
+%% Nonlocal edge-forwarding index: for every reachable block t with parameters (in RPO rpo, positions pos) and every
+%% reachable incoming edge (src slot args), each `var` argument whose congruence key k (`xa-be-leaf-iv-ckey`, so
+%% `h.refine` / `l.val.bits` aliases share their source's key) is defined outside src maps k to t. A value defined in
+%% src changes only with src's own facts, whose change re-queues src's successors; a nonlocal value (a dominator's,
+%% an outer loop header's parameter, a body value forwarded by a separate latch, a rotated header parameter) can grow
+%% while src's own state stays unchanged, so t must be re-queued directly. A back edge passing a parameter straight
+%% back into its own slot adds nothing and is skipped.
+xa_be_leaf_iv_ktgts(Cfg, Pos, Rpo, Acc) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
         true -> Acc;
         false ->
+            Tb = al_car(Rpo),
+            Ps = xa_air_blk_params(xa_air_v_blk_at(maps:get("blks", Cfg, nil), Tb)),
             xa_be_leaf_iv_ktgts(
                 Cfg,
-                al_wrap((B + 1)),
-                Nb,
-                xa_be_leaf_iv_ktgts_rs(Cfg, xa_be_leaf_iv_succs(Cfg, B), Acc)
+                Pos,
+                al_cdr(Rpo),
+                case (Ps =:= nil orelse Ps =:= []) of
+                    true -> Acc;
+                    false -> xa_be_leaf_iv_ktgts_rs(Cfg, Pos, Tb, Ps, xa_be_leaf_iv_preds(Cfg, Tb), Acc)
+                end
             )
     end.
 
-xa_be_leaf_iv_ktgts_rs(Cfg, Rs, Acc) ->
+xa_be_leaf_iv_ktgts_rs(Cfg, Pos, Tb, Ps, Rs, Acc) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> Acc;
-        false ->
-            xa_be_leaf_iv_ktgts_rs(
+        false -> case maps:is_key(al_nth(0, al_car(Rs)), Pos) of
+            true -> xa_be_leaf_iv_ktgts_rs(
                 Cfg,
+                Pos,
+                Tb,
+                Ps,
                 al_cdr(Rs),
-                xa_be_leaf_iv_ktgts_as(Cfg, al_nth(2, al_car(Rs)), al_nth(1, al_car(Rs)), Acc)
-            )
+                xa_be_leaf_iv_ktgts_as(Cfg, al_nth(0, al_car(Rs)), Tb, al_nth(2, al_car(Rs)), Ps, Acc)
+            );
+            false -> xa_be_leaf_iv_ktgts_rs(Cfg, Pos, Tb, Ps, al_cdr(Rs), Acc)
+        end
     end.
 
-xa_be_leaf_iv_ktgts_as(Cfg, As, Tgt, Acc) ->
-    case (As =:= nil orelse As =:= []) of
+xa_be_leaf_iv_ktgts_as(Cfg, Src, Tb, As, Ps, Acc) ->
+    case ((As =:= nil orelse As =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
         true -> Acc;
-        false -> case (al_pairp(al_car(As)) andalso
-            (al_car(al_car(As)) =:= var) andalso
-            is_list(al_nth(1, al_car(As)))) of
-            true -> K = xa_be_leaf_iv_ckey(Cfg, al_nth(1, al_car(As))),
-            Cur = case maps:is_key(K, Acc) of
+        false ->
+            O = al_car(As),
+            K = case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= var) andalso is_list(al_nth(1, O))) of
+                true -> xa_be_leaf_iv_ckey(Cfg, al_nth(1, O));
+                false -> nil
+            end,
+            D = case al_truthy(K) of
+                true -> xa_be_leaf_iv_def_blk(Cfg, K);
+                false -> Src
+            end,
+            Cur = case (al_truthy(K) andalso maps:is_key(K, Acc)) of
                 true -> maps:get(K, Acc, nil);
+                false -> nil
+            end,
+            Add = case al_truthy(K) of
+                true ->
+                    ((not (D =:= Src)) andalso
+                        (not ((D =:= Tb) andalso (K =:= xa_air_v_param_name(al_car(Ps))))) andalso
+                        (not ((is_list(Cur) andalso Cur =/= []) andalso (al_car(Cur) =:= Tb))));
                 false -> nil
             end,
             xa_be_leaf_iv_ktgts_as(
                 Cfg,
+                Src,
+                Tb,
                 al_cdr(As),
-                Tgt,
-                case al_truthy(member(Tgt, Cur)) of
-                    true -> Acc;
-                    false -> al_put(Acc, K, al_cons(Tgt, Cur))
+                al_cdr(Ps),
+                case al_truthy(Add) of
+                    true -> al_put(Acc, K, al_cons(Tb, Cur));
+                    false -> Acc
                 end
-            );
-            false -> xa_be_leaf_iv_ktgts_as(Cfg, al_cdr(As), Tgt, Acc)
-        end
+            )
     end.
 
 %% Targets of successor refs rs.
@@ -5649,6 +5685,7 @@ xa_be_leaf_iv_analyze(Fn, Seeds) ->
                     Cap = al_wrap((Nb * al_wrap((al_wrap((7 * xa_be_leaf_iv_nparams(maps:get("blks", Cfg, nil), 0, Nb, 0))) + 1)))),
                     Ips = xa_be_leaf_iv_imp_seed_ps(Cfg, Seeds),
                     Ins = xa_be_leaf_iv_imp_seed_ns(Cfg, Ips),
+                    Lps = xa_be_leaf_iv_loops(Cfg, Rpo, Idom, #{}),
                     St0 = xa_be_leaf_iv_puts(
                         #{},
                         [
@@ -5663,13 +5700,13 @@ xa_be_leaf_iv_analyze(Fn, Seeds) ->
                             "seeds",
                             Seeds,
                             "loops",
-                            xa_be_leaf_iv_loops(Cfg, Rpo, Idom, #{}),
+                            Lps,
                             "um",
                             #{},
                             "kuses",
                             xa_be_leaf_iv_kuses(Cfg, maps:keys(maps:get("uses", Cfg, nil)), maps:get("uses", Cfg, nil), #{}),
                             "ktgts",
-                            xa_be_leaf_iv_ktgts(Cfg, 0, Nb, #{}),
+                            xa_be_leaf_iv_ktgts(Cfg, Pos, Rpo, #{}),
                             "kids",
                             xa_be_leaf_iv_kids(Rpo, Idom, #{}),
                             "imp-ps",
