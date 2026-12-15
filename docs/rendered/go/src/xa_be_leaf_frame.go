@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,6 +161,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Private bailout label of export c-sym (a dot label: never a symbol).
 func xaBeLeafBailLbl(cSym any) any {
@@ -945,8 +952,37 @@ func xaBeX64LeafIdxOkP(r any) any {
 }
 
 // Audited x86-64 leaf MIR allowlist (Section 3.3): return the mask of GPRs ins names, or -1 to fail closed.
+// Extract optional verified read-only LUT label set from x86-64 mode `mo`, or nil.
+func xaBeX64LeafMoRo(mo any) any {
+	if (vecp(mo) && (alLen(mo) > 4) && mapp(alVecRef(mo, 4))) {
+		return alVecRef(mo, 4)
+	} else {
+		return nil
+	}
+}
+
+// Mode predicates for structured leaf memory mode `mm`:
+// `nil` (no non-spill memory), `'ro` (read-only LUT loads only), `('alloca . al-sz)` (stack scratch + optional LUT,
+// no foreign memory), `t` (FFI foreign memory, no LUT/alloca), `'ffi-ro` (FFI foreign memory + read-only LUT),
+// or `('ffi . al-sz)` (FFI foreign memory + stack scratch + optional LUT).
+func xaBeLeafMmFfiP(mm any) any {
+	return (alEq(mm, true) || alEq(mm, alSym("ffi-ro")) || (pairp(mm) && alEq(alHead(mm), alSym("ffi"))))
+}
+
+func xaBeLeafMmAlSz(mm any) any {
+	if pairp(mm) {
+		return alTail(mm)
+	} else {
+		return 0
+	}
+}
+
+func xaBeLeafMmRoOnlyP(mm any) any {
+	return alEq(mm, alSym("ro"))
+}
+
 // Register-only integer and scalar SSE2 forms over the allowed GPRs and XMMs; with mem-p the base+disp, indexed SIB
-// and scalar SSE foreign loads/stores of the catalogue (int32 displacements, index never rsp (r12 allowed via
+// and scalar SSE loads/stores of the catalogue (int32 displacements, index never rsp (r12 allowed via
 // REX.X=1), no gs:/fs:, no RIP-relative write); multiply / divide forms (`cqo`, `mul`, `imul`, `div`, `idiv`; never
 // `div r32` 238); branches only to clone labels (keys of lm, the bailout label included).
 func xaBeX64LeafMirRegs(ins any, lm any, rmask any, win64P any, mo any) any {
@@ -955,7 +991,7 @@ func xaBeX64LeafMirRegs(ins any, lm any, rmask any, win64P any, mo any) any {
 	if (!numberp(op)) {
 		return -1
 	} else if alTruthy(xaBeX64LeafSpillP(ins, mo)) {
-		if alTruthy(xaBeX64LeafInP(op, []any{2, 3})) {
+		if ((op == 2) || (op == 3)) {
 			return xaBeX64LeafRbits(
 				ins,
 				func() any { if (op == 2) { return []any{1} }; return []any{3} }(),
@@ -978,115 +1014,106 @@ func xaBeX64LeafMirRegs(ins any, lm any, rmask any, win64P any, mo any) any {
 			return -1
 		}
 	} else if alTruthy(xaBeX64LeafStkP(ins, mo, win64P)) {
-		if alTruthy(xaBeX64LeafInP(op, []any{2, 38, 135})) {
+		if ((op == 2) || (op == 38) || (op == 135)) {
 			return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
 		} else if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{1}, win64P)) {
 			return 0
 		} else {
 			return -1
 		}
-	} else if alTruthy(xaBeX64LeafInP(op, []any{0, 21, 51, 191, 267, 52})) {
-		return 0
-	} else if ((op == 5) || (op == 6)) {
-		if (stringp(nth(1, ins)) && alHas(lm, nth(2, ins))) {
-			return 0
-		} else {
-			return -1
-		}
-	} else if ((op == 7) || (op == 8)) {
-		if alHas(lm, nth(1, ins)) {
-			return 0
-		} else {
-			return -1
-		}
-	} else if (op == 14) {
-		if alTruthy(xaBeX64LeafI32P(nth(3, ins))) {
-			return xaBeX64LeafRbits(ins, []any{1, 2}, rmask, 0)
-		} else {
-			return -1
-		}
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263},
-	)) {
-		return xaBeX64LeafRbits(ins, []any{1, 2}, rmask, 0)
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			4,
-			10,
-			11,
-			12,
-			13,
-			31,
-			32,
-			33,
-			34,
-			35,
-			36,
-			57,
-			58,
-			61,
-			62,
-			67,
-			137,
-			183,
-			138,
-			207,
-			141,
-			63,
-			64,
-			65,
-			66,
-			266,
-		},
-	)) {
-		return xaBeX64LeafRbits(
-			ins,
-			[]any{1},
-			rmask,
-			func() any { if alTruthy(xaBeX64LeafInP(op, []any{57, 58, 67, 63, 64, 65, 66})) { return 7 }; return 0 }(),
-		)
-	} else if (op == 148) {
-		return xaBeX64LeafRbits(ins, []any{1, 2, 3}, rmask, 0)
-	} else if (op == 76) {
-		return xaBeX64LeafRbits(ins, []any{2, 3}, rmask, 0)
-	} else if (op == 140) {
-		return xaBeX64LeafRbits(ins, []any{2}, rmask, 0)
-	} else if (op == 145) {
-		if alTruthy(xaBeX64LeafInP(nth(1, ins), []any{8, 16, 32})) {
-			return xaBeX64LeafRbits(ins, []any{2, 3}, rmask, 0)
-		} else {
-			return -1
-		}
-	} else if (op == 16) {
-		if alEqual(nth(2, ins), "rt_val_t") {
-			return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
-		} else {
-			return -1
-		}
-	} else if alTruthy(xaBeX64LeafInP(op, []any{79, 92})) {
-		if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{1}, win64P)) {
-			return xaBeX64LeafRbits(ins, []any{2}, rmask, 0)
-		} else {
-			return -1
-		}
-	} else if (op == 80) {
-		if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{2}, win64P)) {
-			return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
-		} else {
-			return -1
-		}
-	} else if alTruthy(xaBeX64LeafInP(op, []any{83, 86, 87, 88, 89, 90, 91, 94, 152, 168, 184, 185, 195, 116, 117})) {
-		if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{1, 2}, win64P)) {
-			return 0
-		} else {
-			return -1
-		}
-	} else if (!alTruthy(memP)) {
-		return -1
 	} else {
-		return xaBeX64LeafMirMemRegs(ins, op, rmask, win64P)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0, 21, 51, 191, 267, 52:
+			return 0
+		case 5, 6:
+			if (stringp(nth(1, ins)) && alHas(lm, nth(2, ins))) {
+				return 0
+			} else {
+				return -1
+			}
+		case 7, 8:
+			if alHas(lm, nth(1, ins)) {
+				return 0
+			} else {
+				return -1
+			}
+		case 14:
+			if (alTruthy(xaBeX64LeafI32P(nth(3, ins))) &&
+				((vecp(mo) &&
+						(xaBeLeafMmAlSz(memP) > 0) &&
+						alEqual(nth(2, ins), 5) &&
+						numberp(nth(3, ins)) &&
+						(nth(3, ins) < 0) &&
+						((nth(3, ins) & 7) == 0) &&
+						(nth(3, ins) >= alVecRef(mo, 1)) &&
+						(alWrap((nth(3, ins) + 8)) <= alVecRef(mo, 2))) ||
+					(!(alEqual(nth(2, ins), 5))))) {
+				return xaBeX64LeafRbits(
+					ins,
+					func() any { if alEqual(nth(2, ins), 5) { return []any{1} }; return []any{1, 2} }(),
+					rmask,
+					0,
+				)
+			} else {
+				return -1
+			}
+		case 15:
+			ro := xaBeX64LeafMoRo(mo)
+			if (alTruthy(ro) && alHas(ro, nth(2, ins))) {
+				return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
+			} else {
+				return -1
+			}
+		case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263:
+			return xaBeX64LeafRbits(ins, []any{1, 2}, rmask, 0)
+		case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266:
+			return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
+		case 57, 58, 67, 63, 64, 65, 66:
+			return xaBeX64LeafRbits(ins, []any{1}, rmask, 7)
+		case 148:
+			return xaBeX64LeafRbits(ins, []any{1, 2, 3}, rmask, 0)
+		case 76:
+			return xaBeX64LeafRbits(ins, []any{2, 3}, rmask, 0)
+		case 140:
+			return xaBeX64LeafRbits(ins, []any{2}, rmask, 0)
+		case 145:
+			if (alEqual(nth(1, ins), 8) || alEqual(nth(1, ins), 16) || alEqual(nth(1, ins), 32)) {
+				return xaBeX64LeafRbits(ins, []any{2, 3}, rmask, 0)
+			} else {
+				return -1
+			}
+		case 16:
+			if alEqual(nth(2, ins), "rt_val_t") {
+				return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
+			} else {
+				return -1
+			}
+		case 79, 92:
+			if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{1}, win64P)) {
+				return xaBeX64LeafRbits(ins, []any{2}, rmask, 0)
+			} else {
+				return -1
+			}
+		case 80:
+			if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{2}, win64P)) {
+				return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
+			} else {
+				return -1
+			}
+		case 83, 86, 87, 88, 89, 90, 91, 94, 152, 168, 184, 185, 195, 116, 117:
+			if alTruthy(xaBeX64LeafXmmsOkP(ins, []any{1, 2}, win64P)) {
+				return 0
+			} else {
+				return -1
+			}
+		default:
+			if alTruthy(memP) {
+				return xaBeX64LeafMirMemRegs(ins, op, rmask, win64P, memP)
+			} else {
+				return -1
+			}
+		}
 	}
 }
 
@@ -1192,8 +1219,9 @@ func xaBeX64LeafStkP(ins any, mo any, win64P any) any {
 	)
 }
 
-// Foreign-memory half of `xa-be-x64-leaf-mir-regs` (Section 3.3 MIR catalogue).
-func xaBeX64LeafMirMemRegs(ins any, op any, rmask any, win64P any) any {
+// Non-spill memory half of `xa-be-x64-leaf-mir-regs` (Section 3.3 MIR catalogue; `'ro` rejects all stores).
+func xaBeX64LeafMirMemRegs(ins any, op any, rmask any, win64P any, memP any) any {
+	roOnly := xaBeLeafMmRoOnlyP(memP)
 	if alTruthy(xaBeX64LeafInP(op, []any{2, 38, 135, 143, 245})) {
 		if alTruthy(xaBeX64LeafI32P(nth(3, ins))) {
 			return xaBeX64LeafRbits(ins, []any{1, 2}, rmask, 0)
@@ -1201,13 +1229,15 @@ func xaBeX64LeafMirMemRegs(ins any, op any, rmask any, win64P any) any {
 			return -1
 		}
 	} else if alTruthy(xaBeX64LeafInP(op, []any{3, 39, 136, 144})) {
-		if alTruthy(xaBeX64LeafI32P(nth(2, ins))) {
+		if ((!alTruthy(roOnly)) && alTruthy(xaBeX64LeafI32P(nth(2, ins)))) {
 			return xaBeX64LeafRbits(ins, []any{1, 3}, rmask, 0)
 		} else {
 			return -1
 		}
 	} else if (op == 142) {
-		if (alTruthy(xaBeX64LeafI32P(nth(2, ins))) && alTruthy(xaBeX64LeafI32P(nth(3, ins)))) {
+		if ((!alTruthy(roOnly)) &&
+			alTruthy(xaBeX64LeafI32P(nth(2, ins))) &&
+			alTruthy(xaBeX64LeafI32P(nth(3, ins)))) {
 			return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
 		} else {
 			return -1
@@ -1219,7 +1249,9 @@ func xaBeX64LeafMirMemRegs(ins any, op any, rmask any, win64P any) any {
 			return -1
 		}
 	} else if alTruthy(xaBeX64LeafInP(op, []any{41, 43, 45, 188, 248})) {
-		if (alTruthy(xaBeX64LeafIdxOkP(nth(2, ins))) && alTruthy(xaBeX64LeafI32P(xaBeX64LeafIdxDisp(ins)))) {
+		if ((!alTruthy(roOnly)) &&
+			alTruthy(xaBeX64LeafIdxOkP(nth(2, ins))) &&
+			alTruthy(xaBeX64LeafI32P(xaBeX64LeafIdxDisp(ins)))) {
 			return xaBeX64LeafRbits(ins, []any{1, 2, 3}, rmask, 0)
 		} else {
 			return -1
@@ -1231,7 +1263,9 @@ func xaBeX64LeafMirMemRegs(ins any, op any, rmask any, win64P any) any {
 			return -1
 		}
 	} else if alTruthy(xaBeX64LeafInP(op, []any{96, 115})) {
-		if (alTruthy(xaBeX64LeafI32P(nth(2, ins))) && alTruthy(xaBeX64LeafXmmsOkP(ins, []any{3}, win64P))) {
+		if ((!alTruthy(roOnly)) &&
+			alTruthy(xaBeX64LeafI32P(nth(2, ins))) &&
+			alTruthy(xaBeX64LeafXmmsOkP(ins, []any{3}, win64P))) {
 			return xaBeX64LeafRbits(ins, []any{1}, rmask, 0)
 		} else {
 			return -1
@@ -1477,7 +1511,7 @@ func xaBeX64LeafRemapSpills(xs any, delta any, acc any) any {
 			alTail(xs),
 			delta,
 			alCons(func() any {
-				if (alTruthy(xaBeX64LeafInP(op, []any{2, 95})) &&
+				if (alTruthy(xaBeX64LeafInP(op, []any{2, 14, 95})) &&
 					alEqual(nth(2, ins), 5) &&
 					numberp(nth(3, ins)) &&
 					(nth(3, ins) < 0)) {
@@ -1503,7 +1537,7 @@ func xaBeX64LeafMinNegRbp(xs any, mn any) any {
 		ins := alHead(xs)
 		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 		off := func() any {
-			if (alTruthy(xaBeX64LeafInP(op, []any{2, 95})) &&
+			if (alTruthy(xaBeX64LeafInP(op, []any{2, 14, 95})) &&
 				alEqual(nth(2, ins), 5) &&
 				numberp(nth(3, ins)) &&
 				(nth(3, ins) < 0)) {
@@ -1753,326 +1787,61 @@ func xaBeLeafPromoStep(ins any, isa any, scratch any) any {
 		if alEqual(isa, "x86-64") {
 			if (!numberp(op)) {
 				return alSym("bad")
-			} else if alTruthy(xaBeX64LeafInP(
-				op,
-				[]any{
-					0,
-					5,
-					6,
-					7,
-					8,
-					21,
-					51,
-					191,
-					267,
-					10,
-					13,
-					22,
-					28,
-					91,
-					3,
-					39,
-					136,
-					144,
-					142,
-					41,
-					43,
-					45,
-					188,
-					248,
-					96,
-					115,
-					83,
-					86,
-					87,
-					88,
-					89,
-					90,
-					94,
-					95,
-					114,
-					116,
-					117,
-					152,
-					168,
-					184,
-					185,
-					195,
-					196,
-					197,
-					79,
-					92,
-				},
-			)) {
+			} else {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 0, 5, 6, 7, 8, 21, 51, 191, 267, 10, 13, 22, 28, 91, 3, 39, 136, 144, 142, 41, 43, 45, 188, 248, 96, 115, 83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92:
+					return alSym("keep")
+				case 63, 64, 65, 66:
+					if (alEqual(scratch, 0) || alEqual(scratch, 2)) {
+						return alSym("kill")
+					} else {
+						return alSym("keep")
+					}
+				case 52:
+					if alEqual(scratch, 2) {
+						return alSym("kill")
+					} else {
+						return alSym("keep")
+					}
+				case 76, 140, 145:
+					if alEqual(nth(2, ins), scratch) {
+						return alSym("kill")
+					} else {
+						return alSym("keep")
+					}
+				case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 266:
+					if alEqual(nth(1, ins), scratch) {
+						return alSym("kill")
+					} else {
+						return alSym("keep")
+					}
+				default:
+					return alSym("bad")
+				}
+			}
+		} else if (!symbolp(op)) {
+			return alSym("bad")
+		} else {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("lbl"), alSym("nop"), alSym("ret"), alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("ccmp-i"), alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("stp-off"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("str-rd"), alSym("str-rs"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dx"), alSym("scvtf-dx"):
 				return alSym("keep")
-			} else if alTruthy(xaBeX64LeafInP(op, []any{63, 64, 65, 66})) {
-				if (alEqual(scratch, 0) || alEqual(scratch, 2)) {
+			case alSym("ldp-off"):
+				if (alEqual(nth(1, ins), scratch) || alEqual(nth(2, ins), scratch)) {
 					return alSym("kill")
 				} else {
 					return alSym("keep")
 				}
-			} else if (op == 52) {
-				if alEqual(scratch, 2) {
-					return alSym("kill")
-				} else {
-					return alSym("keep")
-				}
-			} else if alTruthy(xaBeX64LeafInP(op, []any{76, 140, 145})) {
-				if alEqual(nth(2, ins), scratch) {
-					return alSym("kill")
-				} else {
-					return alSym("keep")
-				}
-			} else if alTruthy(xaBeX64LeafInP(
-				op,
-				[]any{
-					1,
-					2,
-					4,
-					11,
-					12,
-					14,
-					16,
-					23,
-					24,
-					25,
-					26,
-					27,
-					29,
-					30,
-					31,
-					32,
-					33,
-					34,
-					35,
-					36,
-					37,
-					38,
-					40,
-					42,
-					44,
-					56,
-					57,
-					58,
-					61,
-					62,
-					67,
-					69,
-					77,
-					78,
-					80,
-					120,
-					135,
-					137,
-					138,
-					139,
-					141,
-					143,
-					148,
-					163,
-					183,
-					187,
-					189,
-					207,
-					245,
-					246,
-					247,
-					266,
-				},
-			)) {
+			case alSym("mov-rr"), alSym("movz"), alSym("movn"), alSym("movk"), alSym("neg-r"), alSym("mvn-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("ror-i32"), alSym("ror-i64"), alSym("ubfm"), alSym("sbfm"), alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"), alSym("add-r"), alSym("sub-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("orn-r"), alSym("eor-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("sdiv"), alSym("udiv"), alSym("madd"), alSym("msub"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("adds-r"), alSym("subs-r"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("cset"), alSym("adr-ldr-x"), alSym("adr-lbl-add"), alSym("fmov-xd"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"):
 				if alEqual(nth(1, ins), scratch) {
 					return alSym("kill")
 				} else {
 					return alSym("keep")
 				}
-			} else {
+			default:
 				return alSym("bad")
 			}
-		} else if (!symbolp(op)) {
-			return alSym("bad")
-		} else if alTruthy(xaBeX64LeafInP(
-			op,
-			[]any{
-				alSym("lbl"),
-				alSym("nop"),
-				alSym("ret"),
-				alSym("b"),
-				alSym("bcond"),
-				alSym("cbz"),
-				alSym("cbnz"),
-				alSym("tbz"),
-				alSym("tbnz"),
-				alSym("cmp-i"),
-				alSym("cmn-i"),
-				alSym("cmp-i12"),
-				alSym("cmn-i12"),
-				alSym("tst-bm"),
-				alSym("tst-bm0"),
-				alSym("ccmp-i"),
-				alSym("cmp-r"),
-				alSym("cmp-r-asr63"),
-				alSym("tst-r"),
-				alSym("cmp-r-lsl"),
-				alSym("cmp-r-lsr"),
-				alSym("cmp-r-asr"),
-				alSym("tst-r-lsl"),
-				alSym("tst-r-lsr"),
-				alSym("tst-r-asr"),
-				alSym("str-x"),
-				alSym("str-w"),
-				alSym("str-h"),
-				alSym("str-b"),
-				alSym("stur-x"),
-				alSym("stur-w"),
-				alSym("stur-h"),
-				alSym("stur-b"),
-				alSym("str-rx"),
-				alSym("str-rw"),
-				alSym("str-rh"),
-				alSym("str-rb"),
-				alSym("stp-off"),
-				alSym("ldr-d"),
-				alSym("ldr-s"),
-				alSym("ldur-d"),
-				alSym("ldur-s"),
-				alSym("str-d"),
-				alSym("str-s"),
-				alSym("stur-d"),
-				alSym("stur-s"),
-				alSym("ldr-rd"),
-				alSym("ldr-rs"),
-				alSym("str-rd"),
-				alSym("str-rs"),
-				alSym("fadd-d"),
-				alSym("fsub-d"),
-				alSym("fmul-d"),
-				alSym("fdiv-d"),
-				alSym("fsqrt-d"),
-				alSym("frintm-d"),
-				alSym("frintp-d"),
-				alSym("frintz-d"),
-				alSym("fmov-dd"),
-				alSym("fcvt-ds"),
-				alSym("fcvt-sd"),
-				alSym("fmadd-d"),
-				alSym("fmsub-d"),
-				alSym("fcmp-d"),
-				alSym("fcsel-d"),
-				alSym("fmov-dx"),
-				alSym("scvtf-dx"),
-			},
-		)) {
-			return alSym("keep")
-		} else if alEq(op, alSym("ldp-off")) {
-			if (alEqual(nth(1, ins), scratch) || alEqual(nth(2, ins), scratch)) {
-				return alSym("kill")
-			} else {
-				return alSym("keep")
-			}
-		} else if alTruthy(xaBeX64LeafInP(
-			op,
-			[]any{
-				alSym("mov-rr"),
-				alSym("movz"),
-				alSym("movn"),
-				alSym("movk"),
-				alSym("neg-r"),
-				alSym("mvn-r"),
-				alSym("clz"),
-				alSym("rbit"),
-				alSym("rev"),
-				alSym("rev32"),
-				alSym("add-i"),
-				alSym("sub-i"),
-				alSym("add-i12"),
-				alSym("sub-i12"),
-				alSym("ror-i32"),
-				alSym("ror-i64"),
-				alSym("ubfm"),
-				alSym("sbfm"),
-				alSym("and-bm"),
-				alSym("orr-bm"),
-				alSym("eor-bm"),
-				alSym("and-bm0"),
-				alSym("orr-bm0"),
-				alSym("eor-bm0"),
-				alSym("add-r"),
-				alSym("sub-r"),
-				alSym("and-r"),
-				alSym("bic-r"),
-				alSym("orr-r"),
-				alSym("orn-r"),
-				alSym("eor-r"),
-				alSym("mul"),
-				alSym("smulh"),
-				alSym("umulh"),
-				alSym("lslv"),
-				alSym("lsrv"),
-				alSym("asrv"),
-				alSym("rorv"),
-				alSym("rorv32"),
-				alSym("sdiv"),
-				alSym("udiv"),
-				alSym("madd"),
-				alSym("msub"),
-				alSym("add-r-lsl"),
-				alSym("add-r-lsr"),
-				alSym("add-r-asr"),
-				alSym("sub-r-lsl"),
-				alSym("sub-r-lsr"),
-				alSym("sub-r-asr"),
-				alSym("and-r-lsl"),
-				alSym("and-r-lsr"),
-				alSym("and-r-asr"),
-				alSym("orr-r-lsl"),
-				alSym("orr-r-lsr"),
-				alSym("orr-r-asr"),
-				alSym("eor-r-lsl"),
-				alSym("eor-r-lsr"),
-				alSym("eor-r-asr"),
-				alSym("adds-r"),
-				alSym("subs-r"),
-				alSym("adds-i"),
-				alSym("subs-i"),
-				alSym("adds-i12"),
-				alSym("subs-i12"),
-				alSym("csel"),
-				alSym("csinc"),
-				alSym("csinv"),
-				alSym("csneg"),
-				alSym("cset"),
-				alSym("adr-ldr-x"),
-				alSym("fmov-xd"),
-				alSym("ldr-x"),
-				alSym("ldr-w"),
-				alSym("ldrsw-x"),
-				alSym("ldr-h"),
-				alSym("ldrsh-x"),
-				alSym("ldr-b"),
-				alSym("ldrsb-x"),
-				alSym("ldur-x"),
-				alSym("ldur-w"),
-				alSym("ldursw-x"),
-				alSym("ldur-h"),
-				alSym("ldursh-x"),
-				alSym("ldur-b"),
-				alSym("ldursb-x"),
-				alSym("ldr-rx"),
-				alSym("ldr-rw"),
-				alSym("ldr-rh"),
-				alSym("ldr-rb"),
-				alSym("ldrsw-rx"),
-				alSym("ldrsh-rx"),
-				alSym("ldrsb-rx"),
-			},
-		)) {
-			if alEqual(nth(1, ins), scratch) {
-				return alSym("kill")
-			} else {
-				return alSym("keep")
-			}
-		} else {
-			return alSym("bad")
 		}
 	}
 }
@@ -2289,22 +2058,812 @@ func xaBeLeafRemapStkDescLoop(stkDesc any, delta any, body any, code any, isa an
 	}
 }
 
-// x86-64 MIR clone of a unified leaf body with optional Wave 4A-3 caller-stack descriptor `stk-desc`.
-func xaBeX64LeafCloneUEx(uIr any, flbl any, cSym any, fixr any, win64P any, csP any, memP any, spillP any, stkDesc any) any {
+// True when provenance tag `v` tracks a restricted pointer (`'ro`, `'al`, or poisoned `'bad-al`).
+func xaBeLeafProvTrackedP(v any) any {
+	return (alEq(v, alSym("ro")) || alEq(v, alSym("bad-al")) || (pairp(v) && alEq(alHead(v), alSym("al"))))
+}
+
+// True when any tracked negative private spill slot `s < 0` in `pt` overlaps frame range `[lo, hi)`.
+func xaBeLeafProvOvlpSpillP(pt any, lo any, hi any, ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if ((alHead(ks) < 0) &&
+		alTruthy(xaBeLeafProvTrackedP(alGet(pt, alHead(ks)))) &&
+		(alHead(ks) < hi) &&
+		((alHead(ks) + 8) > lo)) {
+		return true
+	} else {
+		return xaBeLeafProvOvlpSpillP(pt, lo, hi, alTail(ks))
+	}
+}
+
+// Check a base+disp memory access of `sz` bytes through tag `tg` (`'al` carries `(list 'al base-off rem)`).
+func xaBeLeafProvMemOkP(pt any, tg any, disp any, sz any, storeP any, ffiP any) any {
+	if alEq(tg, alSym("bad-al")) {
+		return nil
+	} else if alEq(tg, alSym("ro")) {
+		return (!alTruthy(storeP))
+	} else if (pairp(tg) && alEq(alHead(tg), alSym("al"))) {
+		d := nth(1, tg)
+		rem := nth(2, tg)
+		return alAnd(
+			numberp(disp),
+			func() any {
+				return alAnd(
+					(disp >= 0),
+					func() any {
+						return alAnd(
+							((disp + sz) <= rem),
+							func() any {
+								return alOr(
+									storeP,
+									func() any {
+										return (!(alTruthy(xaBeLeafProvOvlpSpillP(pt, (d + disp), ((d + disp) + sz), mapKeys(pt)))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return ffiP
+	}
+}
+
+// Check an indexed memory access `[base + idx*sc + disp]` of `sz` bytes symmetrically across `tb` and `ti`.
+func xaBeLeafProvIdxOkP(pt any, tb any, ti any, disp any, sc any, sz any, storeP any, ffiP any) any {
+	if (alEq(tb, alSym("bad-al")) || alEq(ti, alSym("bad-al"))) {
+		return nil
+	} else if (alTruthy(xaBeLeafProvTrackedP(tb)) && alTruthy(xaBeLeafProvTrackedP(ti))) {
+		return nil
+	} else if (alEq(tb, alSym("ro")) || alEq(ti, alSym("ro"))) {
+		return (!alTruthy(storeP))
+	} else if (pairp(tb) && alEq(alHead(tb), alSym("al"))) {
+		d := nth(1, tb)
+		rem := nth(2, tb)
+		if (pairp(ti) && alEq(alHead(ti), alSym("k"))) {
+			eo := (disp + (alTail(ti) * sc))
+			return alAnd(
+				(eo >= 0),
+				func() any {
+					return alAnd(
+						((eo + sz) <= rem),
+						func() any {
+							return alOr(
+								storeP,
+								func() any {
+									return (!(alTruthy(xaBeLeafProvOvlpSpillP(pt, (d + eo), ((d + eo) + sz), mapKeys(pt)))))
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return alAnd(
+				numberp(disp),
+				func() any {
+					return alAnd(
+						(disp >= 0),
+						func() any {
+							return alAnd(
+								((disp + sz) <= rem),
+								func() any {
+									return alOr(
+										storeP,
+										func() any {
+											return (!(alTruthy(xaBeLeafProvOvlpSpillP(pt, d, (d + rem), mapKeys(pt)))))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}
+	} else if (pairp(ti) && alEq(alHead(ti), alSym("al"))) {
+		d := nth(1, ti)
+		rem := nth(2, ti)
+		if (!(sc == 1)) {
+			return nil
+		} else if (pairp(tb) && alEq(alHead(tb), alSym("k"))) {
+			eo := (disp + alTail(tb))
+			return alAnd(
+				(eo >= 0),
+				func() any {
+					return alAnd(
+						((eo + sz) <= rem),
+						func() any {
+							return alOr(
+								storeP,
+								func() any {
+									return (!(alTruthy(xaBeLeafProvOvlpSpillP(pt, (d + eo), ((d + eo) + sz), mapKeys(pt)))))
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return alAnd(
+				numberp(disp),
+				func() any {
+					return alAnd(
+						(disp >= 0),
+						func() any {
+							return alAnd(
+								((disp + sz) <= rem),
+								func() any {
+									return alOr(
+										storeP,
+										func() any {
+											return (!(alTruthy(xaBeLeafProvOvlpSpillP(pt, d, (d + rem), mapKeys(pt)))))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}
+	} else {
+		return ffiP
+	}
+}
+
+// Advance a provenance tag by constant byte offset `imm` (out-of-range `'al` offset poisons to `'bad-al`).
+func xaBeLeafProvOff(tg any, imm any) any {
+	if alEq(tg, alSym("bad-al")) {
+		return alSym("bad-al")
+	} else if alEq(tg, alSym("ro")) {
+		return alSym("ro")
+	} else if (pairp(tg) && alEq(alHead(tg), alSym("al"))) {
+		if (numberp(imm) && (!f64p(imm)) && (imm >= 0) && (imm < nth(2, tg))) {
+			return []any{alSym("al"), (nth(1, tg) + imm), (nth(2, tg) - imm)}
+		} else {
+			return alSym("bad-al")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Combine two operands under `add`/`lea`/`add-r`/`add-r-lsl` (`t1 + t2 * sc + disp`); adding a non-constant
+// register to `'al` or combining two tracked pointers poisons to `'bad-al`.
+func xaBeLeafProvComb(t1 any, t2 any, disp any, sc any) any {
+	if (alEq(t1, alSym("bad-al")) || alEq(t2, alSym("bad-al"))) {
+		return alSym("bad-al")
+	} else if (alTruthy(xaBeLeafProvTrackedP(t1)) && alTruthy(xaBeLeafProvTrackedP(t2))) {
+		return alSym("bad-al")
+	} else if (alEq(t1, alSym("ro")) || alEq(t2, alSym("ro"))) {
+		return alSym("ro")
+	} else if (pairp(t1) && alEq(alHead(t1), alSym("al"))) {
+		if (pairp(t2) && alEq(alHead(t2), alSym("k"))) {
+			return xaBeLeafProvOff(t1, (disp + (alTail(t2) * sc)))
+		} else {
+			return alSym("bad-al")
+		}
+	} else if (pairp(t2) && alEq(alHead(t2), alSym("al"))) {
+		if ((sc == 1) && pairp(t1) && alEq(alHead(t1), alSym("k"))) {
+			return xaBeLeafProvOff(t2, (disp + alTail(t1)))
+		} else {
+			return alSym("bad-al")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Map update helper deleting key `k` when `v` is nil.
+func xaBeLeafProvSet(pt any, k any, v any) any {
+	if (v == nil) {
+		if alHas(pt, k) {
+			return alDel(pt, k)
+		} else {
+			return pt
+		}
+	} else {
+		return alPut(pt, k, v)
+	}
+}
+
+// Poison all tracked negative private spill-slot provenance entries to `'bad-al` (and drop constants) on any store
+// through an `'al` pointer, so reloading a tracked pointer in FFI mode still fails closed.
+func xaBeLeafProvClrSpills(pt any, ks any) any {
+	if (ks == nil) {
+		return pt
+	} else {
+		k := alHead(ks)
+		return xaBeLeafProvClrSpills(
+			func() any { if (k < 0) { return func() any { if alTruthy(xaBeLeafProvTrackedP(alGet(pt, k))) { return alPut(pt, k, alSym("bad-al")) }; return alDel(pt, k) }() }; return pt }(),
+			alTail(ks),
+		)
+	}
+}
+
+// True when `ins` reads any tracked GPR (`'ro`, `'al`, `'bad-al`) present in `pt`.
+func xaBeLeafProvReadsTrP(ins any, pt any, isa any, ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if ((alHead(ks) >= 0) &&
+		alTruthy(xaBeLeafProvTrackedP(alGet(pt, alHead(ks)))) &&
+		alTruthy(func() any { if alEqual(isa, "x86-64") { return xaBeX64LeafReadsRegP(ins, alHead(ks)) }; return xaBeA64LeafReadsGprP(ins, alHead(ks)) }())) {
+		return true
+	} else {
+		return xaBeLeafProvReadsTrP(ins, pt, isa, alTail(ks))
+	}
+}
+
+// GPRs written by an x86-64 MIR instruction (for conservative kill/poison).
+func xaBeLeafX64Gw(ins any) any {
+	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+	if (!numberp(op)) {
+		return nil
+	} else {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0, 5, 6, 7, 8, 21, 51, 191, 267, 10, 13, 22, 28, 91, 3, 39, 136, 144, 142, 41, 43, 45, 188, 248, 96, 115, 83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92, 263:
+			return nil
+		case 63, 64, 65, 66:
+			return []any{0, 2}
+		case 52:
+			return []any{2}
+		case 76, 140, 145:
+			return []any{nth(2, ins)}
+		default:
+			return []any{nth(1, ins)}
+		}
+	}
+}
+
+// Apply kill or `'bad-al` poison to every GPR written by `ins` (never washes tracked provenance out to nil).
+func xaBeLeafProvKillWs(pt any, ws any, pois any) any {
+	if (ws == nil) {
+		return pt
+	} else {
+		return xaBeLeafProvKillWs(
+			func() any {
+				if (numberp(alHead(ws)) && (alHead(ws) >= 0)) {
+					return xaBeLeafProvSet(
+						pt,
+						alHead(ws),
+						func() any { if alTruthy(pois) { return alSym("bad-al") }; return nil }(),
+					)
+				} else {
+					return pt
+				}
+			}(),
+			alTail(ws),
+			pois,
+		)
+	}
+}
+
+func xaBeLeafProvKill(pt any, ins any, isa any) any {
+	ws := func() any { if alEqual(isa, "x86-64") { return xaBeLeafX64Gw(ins) }; return xaBeA64LeafGw(ins) }()
+	if (ws == nil) {
+		return pt
+	} else {
+		return xaBeLeafProvKillWs(pt, ws, xaBeLeafProvReadsTrP(ins, pt, isa, mapKeys(pt)))
+	}
+}
+
+// Monotone lattice meet over the UNION of keys: any mismatch involving a tracked tag produces `'bad-al`.
+func xaBeLeafProvMeetVal(va any, vb any) any {
+	if alEqual(va, vb) {
+		return va
+	} else if (pairp(va) &&
+		alEq(alHead(va), alSym("al")) &&
+		pairp(vb) &&
+		alEq(alHead(vb), alSym("al")) &&
+		alEqual(nth(1, va), nth(1, vb))) {
+		return []any{
+			alSym("al"),
+			nth(1, va),
+			func() any { if (nth(2, va) < nth(2, vb)) { return nth(2, va) }; return nth(2, vb) }(),
+		}
+	} else if (alTruthy(xaBeLeafProvTrackedP(va)) || alTruthy(xaBeLeafProvTrackedP(vb))) {
+		return alSym("bad-al")
+	} else {
+		return nil
+	}
+}
+
+func xaBeLeafProvMeetKs(a any, b any, ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		v := xaBeLeafProvMeetVal(
+			func() any { if alHas(a, k) { return alGet(a, k) }; return nil }(),
+			func() any { if alHas(b, k) { return alGet(b, k) }; return nil }(),
+		)
+		return xaBeLeafProvMeetKs(
+			a,
+			b,
+			alTail(ks),
+			func() any { if (v == nil) { return acc }; return alPut(acc, k, v) }(),
+		)
+	}
+}
+
+func xaBeLeafProvMeet(a any, b any) any {
+	return xaBeLeafProvMeetKs(a, b, mapKeys(b), xaBeLeafProvMeetKs(a, b, mapKeys(a), map[any]any{}))
+}
+
+func xaBeLeafProvEqP(a any, b any) any {
+	return alAnd((alLen(a) == alLen(b)), func() any { return xaBeLeafProvEqKs(a, b, mapKeys(a)) })
+}
+
+func xaBeLeafProvEqKs(a any, b any, ks any) any {
+	if (ks == nil) {
+		return true
+	} else if (alHas(b, alHead(ks)) && alEqual(alGet(a, alHead(ks)), alGet(b, alHead(ks)))) {
+		return xaBeLeafProvEqKs(a, b, alTail(ks))
+	} else {
+		return nil
+	}
+}
+
+// Exact x86-64 byte width and SIB scale matching `src/xa_ir_asm.aln` (`197` is 4-byte `movss` load).
+func xaBeLeafX64MemSz(op any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 38, 39, 40, 41:
+		return 1
+	case 143, 144, 245, 246:
+		return 2
+	case 135, 136, 42, 43, 120, 247, 248, 114, 115, 197:
+		return 4
+	case 2, 3, 142, 44, 45, 187, 188, 95, 96, 196:
+		return 8
+	default:
+		return 0
+	}
+}
+
+func xaBeLeafX64SibSc(ins any, op any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 42, 43, 120:
+		return 4
+	case 44, 45:
+		return 8
+	case 196, 197:
+		return alWrap(alShl(1, nth(5, ins)))
+	default:
+		return 1
+	}
+}
+
+// Single-instruction provenance transfer for x86-64 MIR.
+func xaBeLeafProvStepX64(ins any, pt any, ffiP any, alSz any, hi any) any {
+	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+	if (!numberp(op)) {
+		return pt
+	} else if (((op == 2) || (op == 95)) &&
+		alEqual(nth(2, ins), 5) &&
+		numberp(nth(3, ins)) &&
+		(nth(3, ins) < 0)) {
+		sv := alGet(pt, nth(3, ins))
+		if (op == 2) {
+			return xaBeLeafProvSet(pt, nth(1, ins), sv)
+		} else if alTruthy(xaBeLeafProvTrackedP(sv)) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
+	} else if (((op == 3) || (op == 96) || (op == 142)) &&
+		alEqual(nth(1, ins), 5) &&
+		numberp(nth(2, ins)) &&
+		(nth(2, ins) < 0)) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(2, ins),
+			func() any { if (op == 3) { return alGet(pt, nth(3, ins)) }; return nil }(),
+		)
+	} else if (((op == 2) || (op == 38) || (op == 95) || (op == 135)) &&
+		alEqual(nth(2, ins), 5) &&
+		numberp(nth(3, ins)) &&
+		(nth(3, ins) >= 16)) {
+		if (op == 95) {
+			return pt
+		} else {
+			return xaBeLeafProvSet(pt, nth(1, ins), nil)
+		}
+	} else if (op == 4) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(1, ins),
+			func() any { if (numberp(nth(2, ins)) && (!(f64p(nth(2, ins))))) { return alCons(alSym("k"), nth(2, ins)) }; return nil }(),
+		)
+	} else if (((op == 27) || (op == 24)) && alEqual(nth(1, ins), nth(2, ins))) {
+		return xaBeLeafProvSet(pt, nth(1, ins), alCons(alSym("k"), 0))
+	} else if ((op == 79) || (op == 92)) {
+		if alTruthy(xaBeLeafProvTrackedP(alGet(pt, nth(2, ins)))) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
+	} else if (op == 15) {
+		return xaBeLeafProvSet(pt, nth(1, ins), alSym("ro"))
+	} else if ((op == 14) && alEqual(nth(2, ins), 5)) {
+		d := nth(3, ins)
+		r0 := alWrap((hi - d))
+		rem := func() any { if (alSz < r0) { return alSz }; return r0 }()
+		if (rem < 1) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafProvSet(pt, nth(1, ins), []any{alSym("al"), d, rem})
+		}
+	} else if (op == 1) {
+		return xaBeLeafProvSet(pt, nth(1, ins), alGet(pt, nth(2, ins)))
+	} else if (op == 11) {
+		return xaBeLeafProvSet(pt, nth(1, ins), xaBeLeafProvOff(alGet(pt, nth(1, ins)), nth(2, ins)))
+	} else if (op == 14) {
+		return xaBeLeafProvSet(pt, nth(1, ins), xaBeLeafProvOff(alGet(pt, nth(2, ins)), nth(3, ins)))
+	} else if (op == 23) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(1, ins),
+			xaBeLeafProvComb(alGet(pt, nth(1, ins)), alGet(pt, nth(2, ins)), 0, 1),
+		)
+	} else if (op == 148) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(1, ins),
+			xaBeLeafProvComb(
+				alGet(pt, nth(2, ins)),
+				alGet(pt, nth(3, ins)),
+				nth(5, ins),
+				alWrap(alShl(1, nth(4, ins))),
+			),
+		)
+	} else {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 2, 38, 135, 143, 245, 95, 114:
+			if alTruthy(xaBeLeafProvMemOkP(pt, alGet(pt, nth(2, ins)), nth(3, ins), xaBeLeafX64MemSz(op), nil, ffiP)) {
+				return xaBeLeafProvKillWs(pt, xaBeLeafX64Gw(ins), nil)
+			} else {
+				return alSym("fail")
+			}
+		case 40, 42, 44, 120, 187, 246, 247, 196, 197:
+			if alTruthy(xaBeLeafProvIdxOkP(
+				pt,
+				alGet(pt, nth(2, ins)),
+				alGet(pt, nth(3, ins)),
+				xaBeX64LeafIdxDisp(ins),
+				xaBeLeafX64SibSc(ins, op),
+				xaBeLeafX64MemSz(op),
+				nil,
+				ffiP,
+			)) {
+				return xaBeLeafProvKillWs(pt, xaBeLeafX64Gw(ins), nil)
+			} else {
+				return alSym("fail")
+			}
+		case 3, 39, 136, 144, 142, 96, 115:
+			tb := alGet(pt, nth(1, ins))
+			vtr := alAnd(
+				((op == 3) || (op == 39) || (op == 136) || (op == 144)),
+				func() any {
+					return xaBeLeafProvTrackedP(alGet(pt, nth(3, ins)))
+				},
+			)
+			if ((!alTruthy(vtr)) &&
+				alTruthy(xaBeLeafProvMemOkP(pt, tb, nth(2, ins), xaBeLeafX64MemSz(op), true, ffiP))) {
+				if (pairp(tb) && alEq(alHead(tb), alSym("al"))) {
+					return xaBeLeafProvClrSpills(pt, mapKeys(pt))
+				} else {
+					return pt
+				}
+			} else {
+				return alSym("fail")
+			}
+		case 41, 43, 45, 188, 248:
+			tb := alGet(pt, nth(1, ins))
+			ti := alGet(pt, nth(2, ins))
+			if ((!(alTruthy(xaBeLeafProvTrackedP(alGet(pt, nth(3, ins)))))) &&
+				alTruthy(xaBeLeafProvIdxOkP(
+					pt,
+					tb,
+					ti,
+					xaBeX64LeafIdxDisp(ins),
+					xaBeLeafX64SibSc(ins, op),
+					xaBeLeafX64MemSz(op),
+					true,
+					ffiP,
+				))) {
+				if ((pairp(tb) && alEq(alHead(tb), alSym("al"))) || (pairp(ti) && alEq(alHead(ti), alSym("al")))) {
+					return xaBeLeafProvClrSpills(pt, mapKeys(pt))
+				} else {
+					return pt
+				}
+			} else {
+				return alSym("fail")
+			}
+		default:
+			return xaBeLeafProvKill(pt, ins, "x86-64")
+		}
+	}
+}
+
+// Single-instruction provenance transfer for AArch64 MIR.
+func xaBeLeafProvStepA64(ins any, pt any, ffiP any, alSz any, hi any, raS any) any {
+	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+	if ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldur-d"))) &&
+		alEqual(nth(2, ins), 29) &&
+		(nth(3, ins) < 0)) {
+		sv := alGet(pt, nth(3, ins))
+		if alEq(op, alSym("ldur-x")) {
+			return xaBeLeafProvSet(pt, nth(1, ins), sv)
+		} else if alTruthy(xaBeLeafProvTrackedP(sv)) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
+	} else if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("stur-d"))) &&
+		alEqual(nth(2, ins), 29) &&
+		(nth(3, ins) < 0)) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(3, ins),
+			func() any { if alEq(op, alSym("stur-x")) { return alGet(pt, nth(1, ins)) }; return nil }(),
+		)
+	} else if ((alEq(op, alSym("ldr-x")) || alEq(op, alSym("ldr-d"))) && alEqual(nth(2, ins), 31)) {
+		sv := alGet(pt, alWrap((nth(3, ins) - raS)))
+		if alEq(op, alSym("ldr-x")) {
+			return xaBeLeafProvSet(pt, nth(1, ins), sv)
+		} else if alTruthy(xaBeLeafProvTrackedP(sv)) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
+	} else if ((alEq(op, alSym("str-x")) || alEq(op, alSym("str-d"))) && alEqual(nth(2, ins), 31)) {
+		return xaBeLeafProvSet(
+			pt,
+			alWrap((nth(3, ins) - raS)),
+			func() any { if alEq(op, alSym("str-x")) { return alGet(pt, nth(1, ins)) }; return nil }(),
+		)
+	} else if ((alEq(op, alSym("ldr-x")) ||
+			alEq(op, alSym("ldr-w")) ||
+			alEq(op, alSym("ldrsw-x")) ||
+			alEq(op, alSym("ldr-b")) ||
+			alEq(op, alSym("ldr-d"))) &&
+		alEqual(nth(2, ins), 29) &&
+		(nth(3, ins) >= 16)) {
+		return xaBeLeafProvKillWs(pt, xaBeA64LeafGw(ins), nil)
+	} else if alEq(op, alSym("movz")) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(1, ins),
+			func() any { if (numberp(nth(2, ins)) && alEqual(nth(3, ins), 0)) { return alCons(alSym("k"), nth(2, ins)) }; return nil }(),
+		)
+	} else if (alEq(op, alSym("fmov-dx")) || alEq(op, alSym("scvtf-dx"))) {
+		if alTruthy(xaBeLeafProvTrackedP(alGet(pt, nth(2, ins)))) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
+	} else if alEq(op, alSym("adr-lbl-add")) {
+		return xaBeLeafProvSet(pt, nth(1, ins), alSym("ro"))
+	} else if (alEq(op, alSym("sub-i")) && alEqual(nth(2, ins), 29)) {
+		d := alWrap((0 - nth(3, ins)))
+		r0 := alWrap((hi - d))
+		rem := func() any { if (alSz < r0) { return alSz }; return r0 }()
+		if (rem < 1) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafProvSet(pt, nth(1, ins), []any{alSym("al"), d, rem})
+		}
+	} else if alEq(op, alSym("mov-rr")) {
+		return xaBeLeafProvSet(pt, nth(1, ins), alGet(pt, nth(2, ins)))
+	} else if alEq(op, alSym("add-i")) {
+		return xaBeLeafProvSet(pt, nth(1, ins), xaBeLeafProvOff(alGet(pt, nth(2, ins)), nth(3, ins)))
+	} else if alEq(op, alSym("add-r")) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(1, ins),
+			xaBeLeafProvComb(alGet(pt, nth(2, ins)), alGet(pt, nth(3, ins)), 0, 1),
+		)
+	} else if alEq(op, alSym("add-r-lsl")) {
+		return xaBeLeafProvSet(
+			pt,
+			nth(1, ins),
+			xaBeLeafProvComb(
+				alGet(pt, nth(2, ins)),
+				alGet(pt, nth(3, ins)),
+				0,
+				alWrap(alShl(1, nth(4, ins))),
+			),
+		)
+	} else {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"):
+			if alTruthy(xaBeLeafProvMemOkP(pt, alGet(pt, nth(2, ins)), nth(3, ins), xaBeA64LeafLdstSize(op), nil, ffiP)) {
+				return xaBeLeafProvKillWs(pt, xaBeA64LeafGw(ins), nil)
+			} else {
+				return alSym("fail")
+			}
+		case alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"):
+			sz := xaBeA64LeafLdstSize(op)
+			if alTruthy(xaBeLeafProvIdxOkP(
+				pt,
+				alGet(pt, nth(2, ins)),
+				alGet(pt, nth(3, ins)),
+				0,
+				func() any { if alEqual(nth(4, ins), 1) { return sz }; return 1 }(),
+				sz,
+				nil,
+				ffiP,
+			)) {
+				return xaBeLeafProvKillWs(pt, xaBeA64LeafGw(ins), nil)
+			} else {
+				return alSym("fail")
+			}
+		case alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"):
+			tb := alGet(pt, nth(2, ins))
+			vtr := alAnd(
+				(!(alEq(op, alSym("str-d")) ||
+					alEq(op, alSym("str-s")) ||
+					alEq(op, alSym("stur-d")) ||
+					alEq(op, alSym("stur-s")))),
+				func() any {
+					return xaBeLeafProvTrackedP(alGet(pt, nth(1, ins)))
+				},
+			)
+			if ((!alTruthy(vtr)) &&
+				alTruthy(xaBeLeafProvMemOkP(pt, tb, nth(3, ins), xaBeA64LeafLdstSize(op), true, ffiP))) {
+				if (pairp(tb) && alEq(alHead(tb), alSym("al"))) {
+					return xaBeLeafProvClrSpills(pt, mapKeys(pt))
+				} else {
+					return pt
+				}
+			} else {
+				return alSym("fail")
+			}
+		case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"):
+			tb := alGet(pt, nth(2, ins))
+			ti := alGet(pt, nth(3, ins))
+			sz := xaBeA64LeafLdstSize(op)
+			vtr := alAnd(
+				(!(alEq(op, alSym("str-rd")) || alEq(op, alSym("str-rs")))),
+				func() any {
+					return xaBeLeafProvTrackedP(alGet(pt, nth(1, ins)))
+				},
+			)
+			if ((!alTruthy(vtr)) &&
+				alTruthy(xaBeLeafProvIdxOkP(
+					pt,
+					tb,
+					ti,
+					0,
+					func() any { if alEqual(nth(4, ins), 1) { return sz }; return 1 }(),
+					sz,
+					true,
+					ffiP,
+				))) {
+				if ((pairp(tb) && alEq(alHead(tb), alSym("al"))) || (pairp(ti) && alEq(alHead(ti), alSym("al")))) {
+					return xaBeLeafProvClrSpills(pt, mapKeys(pt))
+				} else {
+					return pt
+				}
+			} else {
+				return alSym("fail")
+			}
+		case alSym("ldp-off"), alSym("stp-off"):
+			tb := alGet(pt, nth(3, ins))
+			sp := alEq(op, alSym("stp-off"))
+			if (((!alTruthy(sp)) ||
+					((!(alTruthy(xaBeLeafProvTrackedP(alGet(pt, nth(1, ins)))))) &&
+						(!(alTruthy(xaBeLeafProvTrackedP(alGet(pt, nth(2, ins)))))))) &&
+				alTruthy(xaBeLeafProvMemOkP(pt, tb, alWrap((8 * nth(4, ins))), 16, sp, ffiP))) {
+				if alTruthy(sp) {
+					if (pairp(tb) && alEq(alHead(tb), alSym("al"))) {
+						return xaBeLeafProvClrSpills(pt, mapKeys(pt))
+					} else {
+						return pt
+					}
+				} else {
+					return xaBeLeafProvKillWs(pt, xaBeA64LeafGw(ins), nil)
+				}
+			} else {
+				return alSym("fail")
+			}
+		default:
+			return xaBeLeafProvKill(pt, ins, "aarch64")
+		}
+	}
+}
+
+// Worklist CFG fixpoint walk for `xa-be-leaf-mir-mem-prov-ok-p`.
+func xaBeLeafProvWalk(code any, lbls any, wl any, seen any, isa any, ffiP any, alSz any, hi any, raS any, bail any) any {
+	if (wl == nil) {
+		return true
+	} else {
+		pc := alHead(alHead(wl))
+		inc := alTail(alHead(wl))
+		rest := alTail(wl)
+		old := alGet(seen, pc)
+		pt := func() any { if (old == nil) { return inc }; return xaBeLeafProvMeet(old, inc) }()
+		if ((pc == nil) || (pc >= alLen(code))) {
+			return nil
+		} else if ((!(old == nil)) && alTruthy(xaBeLeafProvEqP(pt, old))) {
+			return xaBeLeafProvWalk(code, lbls, rest, seen, isa, ffiP, alSz, hi, raS, bail)
+		} else {
+			ins := alVecRef(code, pc)
+			nx := func() any { if alEqual(isa, "x86-64") { return xaBeLeafProvStepX64(ins, pt, ffiP, alSz, hi) }; return xaBeLeafProvStepA64(ins, pt, ffiP, alSz, hi, raS) }()
+			l := xaBeLeafMirBrLbl(ins, isa)
+			bp := ((!(l == nil)) && (!(alEqual(l, bail))))
+			term := xaBeLeafMirTermP(ins, isa)
+			tgt := func() any { if alTruthy(bp) { return alGet(lbls, l) }; return nil }()
+			seen1 := alPut(seen, pc, pt)
+			if (alEq(nx, alSym("fail")) || (alTruthy(bp) && (tgt == nil))) {
+				return nil
+			} else {
+				w1 := func() any { if alTruthy(term) { return rest }; return alCons(alCons(alWrap((pc + 1)), nx), rest) }()
+				w2 := func() any { if alTruthy(bp) { return alCons(alCons(tgt, nx), w1) }; return w1 }()
+				return xaBeLeafProvWalk(code, lbls, w2, seen1, isa, ffiP, alSz, hi, raS, bail)
+			}
+		}
+	}
+}
+
+// Entry point for MIR memory-provenance verification (skipped in O(1) when `mem-mode` is `nil` or pure-FFI `t`).
+func xaBeLeafMirMemProvOkP(body any, isa any, memMode any, hi any, raS any, bail any) any {
+	if ((memMode == nil) || alEq(memMode, true)) {
+		return true
+	} else {
+		code := xaAirListToVec(body)
+		lbls := xaBeLeafMirLabels(
+			code,
+			0,
+			func() any { if alEqual(isa, "x86-64") { return 0 }; return alSym("lbl") }(),
+			map[any]any{},
+		)
+		return xaBeLeafProvWalk(
+			code,
+			lbls,
+			[]any{alCons(0, map[any]any{})},
+			map[any]any{},
+			isa,
+			xaBeLeafMmFfiP(memMode),
+			xaBeLeafMmAlSz(memMode),
+			hi,
+			raS,
+			bail,
+		)
+	}
+}
+
+// Clone and verify a compiled x86-64 unified leaf body with optional RA spill unframing and Wave 4A-3 `stk-desc`
+// (or `#(stk-ro homes ro-lbls)`). Returns `#(body tier cs spill h)` or nil.
+func xaBeX64LeafCloneUEx(uIr any, flbl any, cSym any, fixr any, win64P any, csP any, memP any, spillP any, stkDesc0 any) any {
+	srp := (vecp(stkDesc0) && (alLen(stkDesc0) == 3) && alEq(alVecRef(stkDesc0, 0), alSym("stk-ro")))
+	stkDesc := func() any { if alTruthy(srp) { return alVecRef(stkDesc0, 1) }; return stkDesc0 }()
+	roLbls := func() any { if alTruthy(srp) { return alVecRef(stkDesc0, 2) }; return nil }()
 	ir := xaNormInsts(uIr)
 	bail := xaBeLeafBailLbl(cSym)
 	stkP := pairp(stkDesc)
+	roP := (mapp(roLbls) && (alLen(roLbls) > 0))
 	uf := func() any { if (pairp(ir) && alEqual(alHead(ir), []any{0, flbl})) { return xaBeX64LeafRaUnframe(xaBeX64LeafStripGs224(xaBeX64LeafStripDbg(alTail(ir), nil), nil)) }; return alSym("fail") }()
 	body0 := func() any { if (alEq(uf, alSym("fail")) || ((!alTruthy(spillP)) && (!alTruthy(stkP)) && (alVecRef(uf, 2) > 0))) { return alSym("fail") }; return alVecRef(uf, 0) }()
 	mo := func() any {
 		if alEq(uf, alSym("fail")) {
 			return memP
-		} else if ((alVecRef(uf, 2) > 0) || alTruthy(stkP)) {
+		} else if ((alVecRef(uf, 2) > 0) || alTruthy(stkP) || alTruthy(roP)) {
 			return []any{
 				memP,
 				alWrap((0 - alWrap((alVecRef(uf, 1) + alVecRef(uf, 2))))),
 				alWrap((0 - alVecRef(uf, 1))),
 				stkDesc,
+				roLbls,
 			}
 		} else {
 			return memP
@@ -2378,6 +2937,7 @@ func xaBeX64LeafCloneUEx(uIr any, flbl any, cSym any, fixr any, win64P any, csP 
 	if ((!(alEq(r, alSym("fail")))) &&
 		(alTruthy(spillP) || (spill1 == 0)) &&
 		alTruthy(xaBeX64LeafEndsP(alHead(r))) &&
+		alTruthy(xaBeLeafMirMemProvOkP(fwd, "x86-64", memP, alWrap((0 - alVecRef(uf, 1))), 0, bail)) &&
 		((!alTruthy(alHead(sh))) ||
 			alTruthy(xaBeX64LeafR11DeadP(
 				fwd,
@@ -2903,14 +3463,19 @@ func xaBeX64LeafRaTgtCs(win64P any) any {
 	}
 }
 
-// Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan: returns `(cons ir homes)`
-// or nil (any compile error or `.rodata` cmod data declines).
+// Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
+// returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 func xaBeX64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, td any, plan any) any {
+	rp := (pairp(plan) && alEq(alHead(plan), alSym("plan-ro")))
+	p0 := func() any { if alTruthy(rp) { return nth(1, plan) }; return plan }()
+	rns := func() any { if alTruthy(rp) { return nth(2, plan) }; return nil }()
+	ro := func() any { if alTruthy(rp) { return nth(3, plan) }; return nil }()
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
+	dm := xaBeLeafRoAddDm(xaBeLeafCtxDataMap(cSym, p0), rns, ro)
 	cr := xaBeX64CompileFnRaSvTdNhr(
 		xaBeLeafNojtFn(lfn, nil),
 		fm,
-		xaBeLeafCtxDataMap(cSym, plan),
+		dm,
 		xaCmodNew(),
 		nil,
 		true,
@@ -2925,7 +3490,11 @@ func xaBeX64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, td any, pla
 	} else {
 		meta := nth(2, alTail(cr))
 		homes := func() any { if (pairp(meta) && (xaListLen(meta) > 5)) { return nth(5, meta) }; return nil }()
-		return alCons(nth(0, alTail(cr)), homes)
+		if pairp(rns) {
+			return []any{alSym("ir-ro"), nth(0, alTail(cr)), homes, xaBeLeafRoSymSet(rns, map[any]any{})}
+		} else {
+			return alCons(nth(0, alTail(cr)), homes)
+		}
 	}
 }
 
@@ -2954,10 +3523,10 @@ func xaBeLeafHasOpInsts(xs any, i any, ops any) any {
 	}
 }
 
-// Foreign-memory admission for the MIR allowlist (Section 3.3): the clone performs `l.load*`/`l.store*`/`l.memcpy`
-// only through `l.i64.to.ptr` under the `ffi` capability, and some C parameter carries an address-capable
-// representation tag (`tagged-56-ptr`, `raw-ptr56`, `tagged-61-signed`, `tagged-60-unsigned`, `raw-u64-mod`). Otherwise every
-// memory instruction in the clone MIR fails closed.
+// Foreign-memory admission for the MIR allowlist (Section 3.3): true only when the clone performs foreign memory
+// ops through `l.i64.to.ptr` under the `ffi` capability and carries an address-capable C parameter tag.
+// `xa-be-leaf-mem-mode` combines this with read-only LUTs (`'ro`) and bounded `l.alloca` stack scratch (`'alloca` /
+// `'ffi . al-sz`) without granting foreign-memory or store permission to non-FFI clones.
 func xaBeLeafMemOkP(lfn any, tags any) any {
 	return alAnd(
 		xaBeLeafFnHasOpP(lfn, []any{"l.i64.to.ptr"}),
@@ -2970,6 +3539,60 @@ func xaBeLeafMemOkP(lfn any, tags any) any {
 			)
 		},
 	)
+}
+
+func xaBeLeafFnAllocaBytes(lfn any) any {
+	return xaBeLeafAlBlks(xaAirFnBlocks(lfn), 0, 0, 0)
+}
+
+func xaBeLeafAlBlks(bs any, i any, k any, tot any) any {
+	if (i >= xaAirVNblks(bs)) {
+		return tot
+	} else {
+		is := xaAirBlkInsts(xaAirVBlkAt(bs, i))
+		if (k >= xaAirVNinsts(is)) {
+			return xaBeLeafAlBlks(bs, alWrap((i + 1)), 0, tot)
+		} else {
+			ins := xaAirVInstAt(is, k)
+			a0 := func() any { if alEqual(alStr(xaAirInstOp(ins)), "l.alloca") { return xaBeLeafRwArg(ins, 0) }; return nil }()
+			n := func() any {
+				if (pairp(a0) &&
+					alEq(alHead(a0), alSym("imm-i")) &&
+					numberp(nth(1, a0)) &&
+					(!(f64p(nth(1, a0)))) &&
+					(nth(1, a0) >= 1) &&
+					(nth(1, a0) <= 256)) {
+					return nth(1, a0)
+				} else {
+					return 0
+				}
+			}()
+			return xaBeLeafAlBlks(
+				bs,
+				i,
+				alWrap((k + 1)),
+				func() any { if (n > 0) { return alWrap((tot + xaBeX64AlignUp(n, 8))) }; return tot }(),
+			)
+		}
+	}
+}
+
+func xaBeLeafMemMode(lfn any, tags any, roNames any) any {
+	fmem := xaBeLeafMemOkP(lfn, tags)
+	al := xaBeLeafFnAllocaBytes(lfn)
+	if (alTruthy(fmem) && (al > 0)) {
+		return alCons(alSym("ffi"), al)
+	} else if (alTruthy(fmem) && pairp(roNames)) {
+		return alSym("ffi-ro")
+	} else if alTruthy(fmem) {
+		return true
+	} else if (al > 0) {
+		return alCons(alSym("alloca"), al)
+	} else if pairp(roNames) {
+		return alSym("ro")
+	} else {
+		return nil
+	}
 }
 
 func xaBeLeafAddrTagP(tags any) any {
@@ -2990,9 +3613,28 @@ func xaBeLeafAddrTagP(tags any) any {
 // `#DE` on every path), then prefix classification for Tier 2 (verified non-trapping divisions are replayable in PRE).
 // Returns `#(body tier cs spill h stk-desc div-ok)` with every division identity tag stripped for encoding, or nil.
 func xaBeX64LeafUCloneCheckedEx(irH any, flbl any, cSym any, fixr any, win64P any, csP any, memP any, spillP any, wits any) any {
-	ir := func() any { if pairp(irH) { return alHead(irH) }; return nil }()
-	homes := func() any { if pairp(irH) { return alTail(irH) }; return nil }()
-	r := func() any { if (ir == nil) { return nil }; return xaBeX64LeafCloneUEx(ir, flbl, cSym, fixr, win64P, csP, memP, spillP, homes) }()
+	r3p := (pairp(irH) && alEq(alHead(irH), alSym("ir-ro")))
+	ir := func() any {
+		if alTruthy(r3p) {
+			return nth(1, irH)
+		} else if pairp(irH) {
+			return alHead(irH)
+		} else {
+			return nil
+		}
+	}()
+	homes := func() any {
+		if alTruthy(r3p) {
+			return nth(2, irH)
+		} else if pairp(irH) {
+			return alTail(irH)
+		} else {
+			return nil
+		}
+	}()
+	roLbls := func() any { if alTruthy(r3p) { return nth(3, irH) }; return nil }()
+	sd := func() any { if alTruthy(roLbls) { return []any{alSym("stk-ro"), homes, roLbls} }; return homes }()
+	r := func() any { if (ir == nil) { return nil }; return xaBeX64LeafCloneUEx(ir, flbl, cSym, fixr, win64P, csP, memP, spillP, sd) }()
 	divOk := alAnd((!(r == nil)), func() any { return xaBeX64LeafDivOkP(alVecRef(r, 0), wits, fixr) })
 	if (alTruthy(divOk) &&
 		(pairp(homes) ||
@@ -3126,7 +3768,11 @@ func xaBeX64LeafUTryOptU(d any, flbl any, idx any, td any, untagP any, pu any) a
 			lfn := nth(0, u)
 			tags := nth(1, u)
 			wits := nth(2, u)
-			plan := func() any { if alTruthy(hasStkP) { return []any{alSym("leaf-c-abi"), clsList, tags, td0} }; return nil }()
+			mdata := xaBeLeafIdxModData(idx)
+			ro := xaBeLeafMdRo(mdata)
+			roNames := xaBeLeafFnRoLbls(lfn, mdata)
+			plan0 := func() any { if alTruthy(hasStkP) { return []any{alSym("leaf-c-abi"), clsList, tags, td0} }; return nil }()
+			plan := func() any { if pairp(roNames) { return []any{alSym("plan-ro"), plan0, roNames, ro} }; return plan0 }()
 			eps := xaBeLeafEntryParams(params, tags)
 			fixr := func() any {
 				if alTruthy(hasStkP) {
@@ -3140,7 +3786,7 @@ func xaBeX64LeafUTryOptU(d any, flbl any, idx any, td any, untagP any, pu any) a
 					)
 				}
 			}()
-			memP := xaBeLeafMemOkP(lfn, tags)
+			memP := xaBeLeafMemMode(lfn, tags, roNames)
 			vtgt := func() any { if alTruthy(win64P) { return xaBeX64LeafRaTgtWin64() }; return xaBeX64LeafRaTgtSysv() }()
 			r0 := xaBeX64LeafUCloneCheckedEx(
 				xaBeX64LeafUCompilePlan(lfn, flbl, cSym, vtgt, td, plan),

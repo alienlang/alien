@@ -2176,7 +2176,17 @@ func xaBeA64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 		} else {
 			kind := nth(0, entry)
 			payload := nth(1, entry)
-			if alEqual(kind, "string") {
+			if alEqual(kind, "leaf-ro") {
+				return xaBeA64Emit(
+					[]any{
+						alSym("adr-lbl-add"),
+						reg,
+						payload,
+						func() any { if alEq(alHead(nth(2, entry)), alSym("str")) { return 2 }; return 5 }(),
+					},
+					st,
+				)
+			} else if alEqual(kind, "string") {
 				return xaBeA64LoadConstReg([]any{alSym("imm-str"), payload}, reg, boxIntP, dataMap, st)
 			} else if alEqual(kind, "bytes") {
 				if stringp(payload) {

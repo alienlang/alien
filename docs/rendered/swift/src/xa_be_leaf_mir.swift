@@ -15,6 +15,7 @@ func xaBeX64LeafFlagsMayWriteP(_ ins: Any?) -> Any? {
                 3,
                 4,
                 14,
+                15,
                 16,
                 38,
                 39,
@@ -125,6 +126,7 @@ func xaBeA64LeafNzcvMayWriteP(_ ins: Any?) -> Any? {
                 "csinv",
                 "csneg",
                 "cset",
+                "adr-lbl-add",
                 "ldr-x",
                 "str-x",
                 "ldr-w",
@@ -283,6 +285,7 @@ func xaBeX64LeafPreInsExP(_ ins: Any?, _ frameLo: Any?, _ frameHi: Any?) -> Any?
                     12,
                     13,
                     14,
+                    15,
                     21,
                     22,
                     23,
@@ -459,7 +462,8 @@ func xaBeA64LeafPreInsExP(_ ins: Any?, _ frameLo: Any?, _ frameHi: Any?) -> Any?
                     "csinc",
                     "csinv",
                     "csneg",
-                    "cset"
+                    "cset",
+                    "adr-lbl-add"
                 ]
             )) != nil ||
             ((xaBeX64LeafInP(ins.0, ["ldur-x", "stur-x"])) != nil &&
@@ -627,120 +631,29 @@ func xaBeLeafX64TouchesFpSpP(_ ins: Any?) -> Any? {
     let op = (pairp(ins) ? ins.0 : nil)
     if !numberp(op) {
         return true
-    } else if (xaBeX64LeafInP(op, [9, 18, 19, 20, 59, 182])) != nil {
-        return true
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            0,
-            5,
-            6,
-            7,
-            8,
-            21,
-            51,
-            52,
-            83,
-            86,
-            87,
-            88,
-            89,
-            90,
-            91,
-            94,
-            116,
-            117,
-            152,
-            168,
-            184,
-            185,
-            191,
-            267,
-            195
-        ]
-    )) != nil {
-        return nil
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            4,
-            10,
-            11,
-            12,
-            13,
-            16,
-            31,
-            32,
-            33,
-            34,
-            35,
-            36,
-            57,
-            58,
-            61,
-            62,
-            63,
-            64,
-            65,
-            66,
-            67,
-            80,
-            96,
-            115,
-            137,
-            138,
-            141,
-            142,
-            183,
-            207,
-            266
-        ]
-    )) != nil {
-        return xaBeLeafX64FpSpP(nth(1, ins))
-    } else if (xaBeX64LeafInP(op, [79, 92, 95, 114, 140])) != nil {
-        return xaBeLeafX64FpSpP(nth(2, ins))
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            1,
-            2,
-            14,
-            22,
-            23,
-            24,
-            25,
-            26,
-            27,
-            28,
-            29,
-            30,
-            37,
-            38,
-            56,
-            69,
-            77,
-            78,
-            135,
-            139,
-            143,
-            163,
-            189,
-            245,
-            261,
-            263
-        ]
-    )) != nil {
-        return ((xaBeLeafX64FpSpP(nth(1, ins))) != nil || (xaBeLeafX64FpSpP(nth(2, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, [3, 39, 136, 144])) != nil {
-        return ((xaBeLeafX64FpSpP(nth(1, ins))) != nil || (xaBeLeafX64FpSpP(nth(3, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, [76, 145, 196, 197])) != nil {
-        return ((xaBeLeafX64FpSpP(nth(2, ins))) != nil || (xaBeLeafX64FpSpP(nth(3, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, [40, 41, 42, 43, 44, 45, 120, 148, 187, 188, 246, 247, 248])) != nil {
-        return ((xaBeLeafX64FpSpP(nth(1, ins))) != nil ||
-            (xaBeLeafX64FpSpP(nth(2, ins))) != nil ||
-            (xaBeLeafX64FpSpP(nth(3, ins))) != nil)
     } else {
-        return ((xaBeX64LeafInP(4, ins.1)) != nil || (xaBeX64LeafInP(5, ins.1)) != nil)
+        switch op {
+        case 9, 18, 19, 20, 59, 182:
+            return true
+        case 0, 5, 6, 7, 8, 21, 51, 52, 83, 86, 87, 88, 89, 90, 91, 94, 116, 117, 152, 168, 184, 185, 191, 267, 195:
+            return nil
+        case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 67, 80, 96, 115, 137, 138, 141, 142, 183, 207, 266:
+            return xaBeLeafX64FpSpP(nth(1, ins))
+        case 79, 92, 95, 114, 140:
+            return xaBeLeafX64FpSpP(nth(2, ins))
+        case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 38, 56, 69, 77, 78, 135, 139, 143, 163, 189, 245, 261, 263:
+            return ((xaBeLeafX64FpSpP(nth(1, ins))) != nil || (xaBeLeafX64FpSpP(nth(2, ins))) != nil)
+        case 3, 39, 136, 144:
+            return ((xaBeLeafX64FpSpP(nth(1, ins))) != nil || (xaBeLeafX64FpSpP(nth(3, ins))) != nil)
+        case 76, 145, 196, 197:
+            return ((xaBeLeafX64FpSpP(nth(2, ins))) != nil || (xaBeLeafX64FpSpP(nth(3, ins))) != nil)
+        case 40, 41, 42, 43, 44, 45, 120, 148, 187, 188, 246, 247, 248:
+            return ((xaBeLeafX64FpSpP(nth(1, ins))) != nil ||
+                (xaBeLeafX64FpSpP(nth(2, ins))) != nil ||
+                (xaBeLeafX64FpSpP(nth(3, ins))) != nil)
+        default:
+            return ((xaBeX64LeafInP(4, ins.1)) != nil || (xaBeX64LeafInP(5, ins.1)) != nil)
+        }
     }
 }
 
@@ -760,201 +673,56 @@ func xaBeLeafA64TouchesFpSpP(_ ins: Any?) -> Any? {
     let op = (pairp(ins) ? ins.0 : nil)
     if !symbolp(op) {
         return true
-    } else if (xaBeX64LeafInP(op, ["bl", "blr"])) != nil {
-        return true
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "lbl",
-            "nop",
-            "ret",
-            "b",
-            "bcond",
-            "fadd-d",
-            "fsub-d",
-            "fmul-d",
-            "fdiv-d",
-            "fsqrt-d",
-            "frintm-d",
-            "frintp-d",
-            "frintz-d",
-            "fmov-dd",
-            "fcvt-ds",
-            "fcvt-sd",
-            "fmadd-d",
-            "fmsub-d",
-            "fcmp-d",
-            "fcsel-d",
-            "v-movi0",
-            "fmov-di"
-        ]
-    )) != nil {
-        return nil
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "cbz",
-            "cbnz",
-            "tbz",
-            "tbnz",
-            "cmp-i",
-            "cmn-i",
-            "cmp-i12",
-            "cmn-i12",
-            "tst-bm",
-            "tst-bm0",
-            "movz",
-            "movn",
-            "movk",
-            "cset",
-            "adr-ldr-x",
-            "fmov-xd"
-        ]
-    )) != nil {
-        return xaBeLeafA64FpSpP(nth(1, ins))
-    } else if op == "ccmp-i" {
-        return xaBeLeafA64FpP(nth(1, ins))
-    } else if (xaBeX64LeafInP(op, ["fmov-dx", "scvtf-dx"])) != nil {
-        return xaBeLeafA64FpP(nth(2, ins))
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "mov-rr",
-            "neg-r",
-            "mvn-r",
-            "clz",
-            "rbit",
-            "rev",
-            "rev32",
-            "add-i",
-            "sub-i",
-            "add-i12",
-            "sub-i12",
-            "ror-i32",
-            "ror-i64",
-            "ubfm",
-            "sbfm",
-            "adds-i",
-            "subs-i",
-            "adds-i12",
-            "subs-i12"
-        ]
-    )) != nil {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil || (xaBeLeafA64FpSpP(nth(2, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, ["and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0"])) != nil {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil || (xaBeLeafA64FpP(nth(2, ins))) != nil)
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "cmp-r",
-            "cmp-r-asr63",
-            "tst-r",
-            "cmp-r-lsl",
-            "cmp-r-lsr",
-            "cmp-r-asr",
-            "tst-r-lsl",
-            "tst-r-lsr",
-            "tst-r-asr"
-        ]
-    )) != nil {
-        return ((xaBeLeafA64FpP(nth(1, ins))) != nil || (xaBeLeafA64FpP(nth(2, ins))) != nil)
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "add-r",
-            "sub-r",
-            "and-r",
-            "bic-r",
-            "orr-r",
-            "orn-r",
-            "eor-r",
-            "mul",
-            "smulh",
-            "umulh",
-            "lslv",
-            "lsrv",
-            "asrv",
-            "rorv",
-            "rorv32",
-            "sdiv",
-            "udiv",
-            "add-r-lsl",
-            "add-r-lsr",
-            "add-r-asr",
-            "sub-r-lsl",
-            "sub-r-lsr",
-            "sub-r-asr",
-            "and-r-lsl",
-            "and-r-lsr",
-            "and-r-asr",
-            "orr-r-lsl",
-            "orr-r-lsr",
-            "orr-r-asr",
-            "eor-r-lsl",
-            "eor-r-lsr",
-            "eor-r-asr",
-            "adds-r",
-            "subs-r",
-            "csel",
-            "csinc",
-            "csinv",
-            "csneg"
-        ]
-    )) != nil {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
-            (xaBeLeafA64FpP(nth(2, ins))) != nil ||
-            (xaBeLeafA64FpP(nth(3, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, ["madd", "msub"])) != nil {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
-            (xaBeLeafA64FpP(nth(2, ins))) != nil ||
-            (xaBeLeafA64FpP(nth(3, ins))) != nil ||
-            (xaBeLeafA64FpP(nth(4, ins))) != nil)
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "ldr-x",
-            "ldr-w",
-            "ldrsw-x",
-            "ldr-h",
-            "ldrsh-x",
-            "ldr-b",
-            "ldrsb-x",
-            "ldur-x",
-            "ldur-w",
-            "ldursw-x",
-            "ldur-h",
-            "ldursh-x",
-            "ldur-b",
-            "ldursb-x"
-        ]
-    )) != nil {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil || (xaBeLeafA64FpSpP(nth(2, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, ["str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b"])) != nil {
-        return ((xaBeLeafA64FpP(nth(1, ins))) != nil || (xaBeLeafA64FpSpP(nth(2, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, ["ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s"])) != nil {
-        return xaBeLeafA64FpSpP(nth(2, ins))
-    } else if (xaBeX64LeafInP(op, ["ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx"])) != nil {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(2, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, ["str-rx", "str-rw", "str-rh", "str-rb"])) != nil {
-        return ((xaBeLeafA64FpP(nth(1, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(2, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
-    } else if (xaBeX64LeafInP(op, ["ldr-rd", "ldr-rs", "str-rd", "str-rs"])) != nil {
-        return ((xaBeLeafA64FpSpP(nth(2, ins))) != nil || (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
-    } else if op == "ldp-off" {
-        return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(2, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
-    } else if op == "stp-off" {
-        return ((xaBeLeafA64FpP(nth(1, ins))) != nil ||
-            (xaBeLeafA64FpP(nth(2, ins))) != nil ||
-            (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
     } else {
-        return ((xaBeX64LeafInP(29, ins.1)) != nil ||
-            (xaBeX64LeafInP(30, ins.1)) != nil ||
-            (xaBeX64LeafInP(31, ins.1)) != nil)
+        switch op {
+        case "bl", "blr":
+            return true
+        case "lbl", "nop", "ret", "b", "bcond", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "v-movi0", "fmov-di":
+            return nil
+        case "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "movz", "movn", "movk", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd":
+            return xaBeLeafA64FpSpP(nth(1, ins))
+        case "ccmp-i":
+            return xaBeLeafA64FpP(nth(1, ins))
+        case "fmov-dx", "scvtf-dx":
+            return xaBeLeafA64FpP(nth(2, ins))
+        case "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "adds-i", "subs-i", "adds-i12", "subs-i12", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x":
+            return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil || (xaBeLeafA64FpSpP(nth(2, ins))) != nil)
+        case "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0":
+            return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil || (xaBeLeafA64FpP(nth(2, ins))) != nil)
+        case "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr":
+            return ((xaBeLeafA64FpP(nth(1, ins))) != nil || (xaBeLeafA64FpP(nth(2, ins))) != nil)
+        case "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "csel", "csinc", "csinv", "csneg":
+            return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
+                (xaBeLeafA64FpP(nth(2, ins))) != nil ||
+                (xaBeLeafA64FpP(nth(3, ins))) != nil)
+        case "madd", "msub":
+            return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
+                (xaBeLeafA64FpP(nth(2, ins))) != nil ||
+                (xaBeLeafA64FpP(nth(3, ins))) != nil ||
+                (xaBeLeafA64FpP(nth(4, ins))) != nil)
+        case "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b":
+            return ((xaBeLeafA64FpP(nth(1, ins))) != nil || (xaBeLeafA64FpSpP(nth(2, ins))) != nil)
+        case "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s":
+            return xaBeLeafA64FpSpP(nth(2, ins))
+        case "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldp-off":
+            return ((xaBeLeafA64FpSpP(nth(1, ins))) != nil ||
+                (xaBeLeafA64FpSpP(nth(2, ins))) != nil ||
+                (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
+        case "str-rx", "str-rw", "str-rh", "str-rb":
+            return ((xaBeLeafA64FpP(nth(1, ins))) != nil ||
+                (xaBeLeafA64FpSpP(nth(2, ins))) != nil ||
+                (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
+        case "ldr-rd", "ldr-rs", "str-rd", "str-rs":
+            return ((xaBeLeafA64FpSpP(nth(2, ins))) != nil || (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
+        case "stp-off":
+            return ((xaBeLeafA64FpP(nth(1, ins))) != nil ||
+                (xaBeLeafA64FpP(nth(2, ins))) != nil ||
+                (xaBeLeafA64FpSpP(nth(3, ins))) != nil)
+        default:
+            return ((xaBeX64LeafInP(29, ins.1)) != nil ||
+                (xaBeX64LeafInP(30, ins.1)) != nil ||
+                (xaBeX64LeafInP(31, ins.1)) != nil)
+        }
     }
 }
 
@@ -1077,201 +845,31 @@ func xaBeA64LeafReadsGprP(_ ins: Any?, _ r: Any?) -> Any? {
     let op = (pairp(ins) ? ins.0 : nil)
     if !symbolp(op) {
         return true
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "lbl",
-            "nop",
-            "b",
-            "bcond",
-            "fadd-d",
-            "fsub-d",
-            "fmul-d",
-            "fdiv-d",
-            "fsqrt-d",
-            "frintm-d",
-            "frintp-d",
-            "frintz-d",
-            "fmov-dd",
-            "fcvt-ds",
-            "fcvt-sd",
-            "fmadd-d",
-            "fmsub-d",
-            "fcmp-d",
-            "fcsel-d",
-            "v-movi0",
-            "fmov-di",
-            "movz",
-            "movn",
-            "cset",
-            "adr-ldr-x",
-            "fmov-xd"
-        ]
-    )) != nil {
-        return nil
-    } else if op == "ret" {
-        return ((r >= 0 && r <= 7) || (r >= 19 && r <= 30))
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "movk",
-            "cbz",
-            "cbnz",
-            "tbz",
-            "tbnz",
-            "cmp-i",
-            "cmn-i",
-            "cmp-i12",
-            "cmn-i12",
-            "tst-bm",
-            "tst-bm0",
-            "ccmp-i"
-        ]
-    )) != nil {
-        return nth(1, ins) == r
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "mov-rr",
-            "neg-r",
-            "mvn-r",
-            "clz",
-            "rbit",
-            "rev",
-            "rev32",
-            "add-i",
-            "sub-i",
-            "add-i12",
-            "sub-i12",
-            "ror-i32",
-            "ror-i64",
-            "ubfm",
-            "sbfm",
-            "and-bm",
-            "orr-bm",
-            "eor-bm",
-            "and-bm0",
-            "orr-bm0",
-            "eor-bm0",
-            "adds-i",
-            "subs-i",
-            "adds-i12",
-            "subs-i12",
-            "fmov-dx",
-            "scvtf-dx",
-            "ldr-x",
-            "ldr-w",
-            "ldrsw-x",
-            "ldr-h",
-            "ldrsh-x",
-            "ldr-b",
-            "ldrsb-x",
-            "ldur-x",
-            "ldur-w",
-            "ldursw-x",
-            "ldur-h",
-            "ldursh-x",
-            "ldur-b",
-            "ldursb-x",
-            "ldr-d",
-            "ldr-s",
-            "ldur-d",
-            "ldur-s",
-            "str-d",
-            "str-s",
-            "stur-d",
-            "stur-s"
-        ]
-    )) != nil {
-        return nth(2, ins) == r
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "cmp-r",
-            "cmp-r-asr63",
-            "tst-r",
-            "cmp-r-lsl",
-            "cmp-r-lsr",
-            "cmp-r-asr",
-            "tst-r-lsl",
-            "tst-r-lsr",
-            "tst-r-asr",
-            "str-x",
-            "str-w",
-            "str-h",
-            "str-b",
-            "stur-x",
-            "stur-w",
-            "stur-h",
-            "stur-b"
-        ]
-    )) != nil {
-        return (nth(1, ins) == r || nth(2, ins) == r)
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "add-r",
-            "sub-r",
-            "and-r",
-            "bic-r",
-            "orr-r",
-            "orn-r",
-            "eor-r",
-            "mul",
-            "smulh",
-            "umulh",
-            "lslv",
-            "lsrv",
-            "asrv",
-            "rorv",
-            "rorv32",
-            "sdiv",
-            "udiv",
-            "add-r-lsl",
-            "add-r-lsr",
-            "add-r-asr",
-            "sub-r-lsl",
-            "sub-r-lsr",
-            "sub-r-asr",
-            "and-r-lsl",
-            "and-r-lsr",
-            "and-r-asr",
-            "orr-r-lsl",
-            "orr-r-lsr",
-            "orr-r-asr",
-            "eor-r-lsl",
-            "eor-r-lsr",
-            "eor-r-asr",
-            "adds-r",
-            "subs-r",
-            "csel",
-            "csinc",
-            "csinv",
-            "csneg",
-            "ldr-rx",
-            "ldr-rw",
-            "ldr-rh",
-            "ldr-rb",
-            "ldrsw-rx",
-            "ldrsh-rx",
-            "ldrsb-rx",
-            "ldr-rd",
-            "ldr-rs",
-            "str-rd",
-            "str-rs"
-        ]
-    )) != nil {
-        return (nth(2, ins) == r || nth(3, ins) == r)
-    } else if (xaBeX64LeafInP(op, ["str-rx", "str-rw", "str-rh", "str-rb"])) != nil {
-        return (nth(1, ins) == r || nth(2, ins) == r || nth(3, ins) == r)
-    } else if (xaBeX64LeafInP(op, ["madd", "msub"])) != nil {
-        return (nth(2, ins) == r || nth(3, ins) == r || nth(4, ins) == r)
-    } else if op == "ldp-off" {
-        return nth(3, ins) == r
-    } else if op == "stp-off" {
-        return (nth(1, ins) == r || nth(2, ins) == r || nth(3, ins) == r)
     } else {
-        return true
+        switch op {
+        case "lbl", "nop", "b", "bcond", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "v-movi0", "fmov-di", "movz", "movn", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd":
+            return nil
+        case "ret":
+            return ((r >= 0 && r <= 7) || (r >= 19 && r <= 30))
+        case "movk", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i":
+            return nth(1, ins) == r
+        case "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "adds-i", "subs-i", "adds-i12", "subs-i12", "fmov-dx", "scvtf-dx", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s":
+            return nth(2, ins) == r
+        case "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b":
+            return (nth(1, ins) == r || nth(2, ins) == r)
+        case "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldr-rd", "ldr-rs", "str-rd", "str-rs":
+            return (nth(2, ins) == r || nth(3, ins) == r)
+        case "str-rx", "str-rw", "str-rh", "str-rb":
+            return (nth(1, ins) == r || nth(2, ins) == r || nth(3, ins) == r)
+        case "madd", "msub":
+            return (nth(2, ins) == r || nth(3, ins) == r || nth(4, ins) == r)
+        case "ldp-off":
+            return nth(3, ins) == r
+        case "stp-off":
+            return (nth(1, ins) == r || nth(2, ins) == r || nth(3, ins) == r)
+        default:
+            return true
+        }
     }
 }
 
@@ -1280,105 +878,14 @@ func xaBeA64LeafPureDefGprP(_ ins: Any?, _ r: Any?) -> Any? {
     return (pairp(ins) &&
         !((xaBeA64LeafReadsGprP(ins, r)) != nil) &&
         ({
-            let op = ins.0
-            return ((op == "ldp-off" && (nth(1, ins) == r || nth(2, ins) == r)) ||
-                ((xaBeX64LeafInP(
-                        op,
-                        [
-                            "movz",
-                            "movn",
-                            "mov-rr",
-                            "neg-r",
-                            "mvn-r",
-                            "clz",
-                            "rbit",
-                            "rev",
-                            "rev32",
-                            "add-i",
-                            "sub-i",
-                            "add-i12",
-                            "sub-i12",
-                            "ror-i32",
-                            "ror-i64",
-                            "ubfm",
-                            "sbfm",
-                            "and-bm",
-                            "orr-bm",
-                            "eor-bm",
-                            "and-bm0",
-                            "orr-bm0",
-                            "eor-bm0",
-                            "add-r",
-                            "sub-r",
-                            "and-r",
-                            "bic-r",
-                            "orr-r",
-                            "orn-r",
-                            "eor-r",
-                            "mul",
-                            "smulh",
-                            "umulh",
-                            "lslv",
-                            "lsrv",
-                            "asrv",
-                            "rorv",
-                            "rorv32",
-                            "sdiv",
-                            "udiv",
-                            "madd",
-                            "msub",
-                            "add-r-lsl",
-                            "add-r-lsr",
-                            "add-r-asr",
-                            "sub-r-lsl",
-                            "sub-r-lsr",
-                            "sub-r-asr",
-                            "and-r-lsl",
-                            "and-r-lsr",
-                            "and-r-asr",
-                            "orr-r-lsl",
-                            "orr-r-lsr",
-                            "orr-r-asr",
-                            "eor-r-lsl",
-                            "eor-r-lsr",
-                            "eor-r-asr",
-                            "adds-r",
-                            "subs-r",
-                            "adds-i",
-                            "subs-i",
-                            "adds-i12",
-                            "subs-i12",
-                            "csel",
-                            "csinc",
-                            "csinv",
-                            "csneg",
-                            "cset",
-                            "adr-ldr-x",
-                            "fmov-xd",
-                            "ldr-x",
-                            "ldr-w",
-                            "ldrsw-x",
-                            "ldr-h",
-                            "ldrsh-x",
-                            "ldr-b",
-                            "ldrsb-x",
-                            "ldur-x",
-                            "ldur-w",
-                            "ldursw-x",
-                            "ldur-h",
-                            "ldursh-x",
-                            "ldur-b",
-                            "ldursb-x",
-                            "ldr-rx",
-                            "ldr-rw",
-                            "ldr-rh",
-                            "ldr-rb",
-                            "ldrsw-rx",
-                            "ldrsh-rx",
-                            "ldrsb-rx"
-                        ]
-                    )) != nil &&
-                    nth(1, ins) == r))
+            switch ins.0 {
+            case "ldp-off":
+                return (nth(1, ins) == r || nth(2, ins) == r)
+            case "movz", "movn", "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "madd", "msub", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12", "csel", "csinc", "csinv", "csneg", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx":
+                return nth(1, ins) == r
+            default:
+                return nil
+            }
         }()) != nil)
 }
 
@@ -1552,6 +1059,12 @@ func xaBeLeafX64StkAt(_ code: Any?, _ i: Any?, _ stkDesc: Any?, _ flo: Any?, _ f
         } else {
             return 0
         }
+    } else if (rm.0 == "bad" &&
+        ins.0 == 14 &&
+        nth(2, ins) == 5 &&
+        !((xaBeLeafX64FpSpP(nth(1, ins))) != nil) &&
+        (xaBeLeafPrivSlotP(nth(3, ins), flo, fhi)) != nil) {
+        return 0
     } else if rm.0 == "bad" {
         return "bad"
     } else if (!numberp(rm.1) || rm.1 < 0) {
@@ -1660,7 +1173,14 @@ func xaBeLeafA64StkAt(_ code: Any?, _ i: Any?, _ stkDesc: Any?, _ flo: Any?, _ f
             return "bad"
         }
     } else if rm == nil {
-        if xaBeLeafA64TouchesFpSpP(ins) != nil {
+        if (ins.0 == "sub-i" &&
+            nth(2, ins) == 29 &&
+            numberp(nth(3, ins)) &&
+            nth(3, ins) > 0 &&
+            !((xaBeLeafA64FpSpP(nth(1, ins))) != nil) &&
+            (xaBeLeafPrivSlotP(0 - nth(3, ins), flo, fhi)) != nil) {
+            return 0
+        } else if xaBeLeafA64TouchesFpSpP(ins) != nil {
             return "bad"
         } else {
             return 0
@@ -1923,109 +1443,21 @@ func xaBeX64LeafWritesP(_ ins: Any?, _ r: Any?) -> Any? {
     let op = (pairp(ins) ? ins.0 : nil)
     if !numberp(op) {
         return true
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            0,
-            5,
-            6,
-            7,
-            8,
-            21,
-            51,
-            191,
-            267,
-            10,
-            13,
-            22,
-            28,
-            91,
-            3,
-            39,
-            136,
-            144,
-            142,
-            41,
-            43,
-            45,
-            188,
-            248,
-            96,
-            115
-        ]
-    )) != nil {
-        return nil
-    } else if (xaBeX64LeafInP(op, [63, 64, 65, 66])) != nil {
-        return (r == 0 || r == 2)
-    } else if op == 52 {
-        return r == 2
-    } else if (xaBeX64LeafInP(op, [76, 140, 145])) != nil {
-        return nth(2, ins) == r
-    } else if (xaBeX64LeafInP(
-        op,
-        [83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92]
-    )) != nil {
-        return nil
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            1,
-            2,
-            4,
-            11,
-            12,
-            14,
-            16,
-            23,
-            24,
-            25,
-            26,
-            27,
-            29,
-            30,
-            31,
-            32,
-            33,
-            34,
-            35,
-            36,
-            37,
-            38,
-            40,
-            42,
-            44,
-            56,
-            57,
-            58,
-            61,
-            62,
-            67,
-            69,
-            77,
-            78,
-            80,
-            120,
-            135,
-            137,
-            138,
-            139,
-            141,
-            143,
-            148,
-            163,
-            183,
-            187,
-            189,
-            207,
-            245,
-            246,
-            247,
-            266
-        ]
-    )) != nil {
-        return nth(1, ins) == r
     } else {
-        return true
+        switch op {
+        case 0, 5, 6, 7, 8, 21, 51, 191, 267, 10, 13, 22, 28, 91, 3, 39, 136, 144, 142, 41, 43, 45, 188, 248, 96, 115, 83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92:
+            return nil
+        case 63, 64, 65, 66:
+            return (r == 0 || r == 2)
+        case 52:
+            return r == 2
+        case 76, 140, 145:
+            return nth(2, ins) == r
+        case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 266:
+            return nth(1, ins) == r
+        default:
+            return true
+        }
     }
 }
 

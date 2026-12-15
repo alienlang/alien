@@ -4253,7 +4253,31 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
             None
         }
     };
-    let e0 = if (priv_p.is_none() && ffi_i2p_p.is_none() && (!((op_flags & 1024) == 0))) {
+    let full_priv_p = al_eq(priv_p, true);
+    let leaf_alloca_p = if al_eq(priv_p, sym("leaf")) {
+        if (opstr == "l.alloca") {
+            if pairp(args) {
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) {
+                    {
+                        let n = xa_air_v_op_arg1(head(args));
+                        (numberp(n) && ((!f64p(n)) && ((n >= 1) && (n <= 256))))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let e0 = if (full_priv_p.is_none() &&
+            ffi_i2p_p.is_none() &&
+            leaf_alloca_p.is_none() &&
+            (!((op_flags & 1024) == 0))) {
         xa_air_v_push_err(
             errs,
             fn_name,
@@ -4264,7 +4288,7 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
     } else {
         errs
     };
-    let e1 = if al_truthy(&(priv_p)) {
+    let e1 = if al_truthy(&(full_priv_p)) {
         e0
     } else {
         {
@@ -4324,7 +4348,7 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
                 }
             };
             let u2 = ((((used_eff | ceff) | attr_eff) | call_trap) | rec_div);
-            let e2 = if al_truthy(&(priv_p)) {
+            let e2 = if al_truthy(&(full_priv_p)) {
                 e1
             } else {
                 xa_air_v_check_cap_allowed(xa_air_v_fn_eff_caps(cname, callee, fn_map), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
@@ -4333,7 +4357,7 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
         }
     } else if ((opstr == "call.rt") || (opstr == "tailcall.rt")) {
         let call_trap = ((if (opstr == "call.rt") { 32 } else { 0 }) | rg_trap);
-        let u1 = if (al_truthy(&(priv_p)) && al_truthy(&(has_attr_eff))) {
+        let u1 = if (al_truthy(&(full_priv_p)) && al_truthy(&(has_attr_eff))) {
             ((used_eff | attr_eff) | call_trap)
         } else {
             (((used_eff | op_eff) | attr_eff) | call_trap)
@@ -4411,7 +4435,7 @@ pub fn xa_air_v_check_caps_and_effects(fn_: Val, mod_attrs: Val, allow_priv_p: V
     let fn_name = xa_air_fn_name(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
-    let priv_p = (if al_truthy(&(allow_priv_p)) { xa_air_v_has_attr_p(mod_attrs, "privileged") } else { None });
+    let priv_p = (if al_eq(allow_priv_p, sym("leaf")) { sym("leaf") } else { (if (al_truthy(&(allow_priv_p)) && al_truthy(&(xa_air_v_has_attr_p(mod_attrs, "privileged")))) { true } else { None }) });
     let fn_caps = xa_air_fn_caps(fn_);
     let decl_eff = {
         let de = xa_air_fn_effects(fn_);
@@ -4616,7 +4640,11 @@ pub fn xa_air_v_verify_fn_opts2(fn_: Val, mod_attrs: Val, fn_map: Val, data_map:
         } else {
             e10
         };
-        let e12 = xa_air_v_check_caps_and_effects(fn_, mod_attrs, allow_priv_p, fn_map, rpo, succs_m, rpo_num, e11);
+        let e12 = xa_air_v_check_caps_and_effects(fn_, mod_attrs, if (allow_priv_p.is_none() && al_truthy(&(allow_leaf_bail_p))) {
+            sym("leaf")
+        } else {
+            allow_priv_p
+        }, fn_map, rpo, succs_m, rpo_num, e11);
         let errs = reverse(e12);
         vec![errs.is_none(), errs]
     }

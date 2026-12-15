@@ -1162,11 +1162,7 @@ pub fn xa_be_x64_emit_export_c_tramps_td_data(exps: Val, lib_pfx: Val, td: Val, 
     } else {
         None
     };
-    let md = if (al_truthy(&(idx0)) && pairp(mod_data)) {
-        xa_be_leaf_mod_data_pack(mod_data)
-    } else {
-        None
-    };
+    let md = (if (idx0.is_none() || mod_data.is_none()) { None } else { (if (vecp(mod_data) && (mod_data.len() >= 4) && al_eq(mod_data[0], sym("leaf-mod-data"))) { mod_data } else { xa_be_leaf_mod_data_pack(mod_data) }) });
     let idx = if (al_truthy(&(idx0)) && al_truthy(&(md))) {
         map_put(idx0, sym("xa-leaf-mod-data"), md)
     } else {
