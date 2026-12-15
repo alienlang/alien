@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 139 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 140 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1249,7 +1249,9 @@ function xavFpDecEvex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint)
       const pImm = al_at(mr, 0n);
       const hasImm = ((mapSel === 3n) ? true : ((mapSel === 1n) ? xavFpVexM1Imm8P(op) : null));
       const pEnd = (((pImm >= 0n) && al_truthy(hasImm)) ? al_wrap((pImm + 1n)) : pImm);
-      const fpx = sym("avx512");
+      const pp = (e1 & 3n);
+      const fpx = (((mapSel === 2n) && (pp === 1n) && al_truthy(xavFpFma3OpP(op))) ? sym("avx512-fma") : ((((mapSel === 2n) && (pp === 1n) && (op === 19n)) ||
+        ((mapSel === 3n) && (pp === 1n) && (op === 29n))) ? sym("avx512-f16c") : sym("avx512")));
       const wrP = xavFpVexWrOpP(mapSel, op);
       const ripP = al_at(mr, 4n);
       const ripA = (al_truthy(ripP) ? al_wrap((al_wrap((pc + al_wrap((pEnd - p0)))) + al_at(mr, 5n))) : 0n);
@@ -2632,6 +2634,15 @@ function xavFpHwAvx2RtP(nm: string): boolean {
   );
 }
 
+/**
+ * Template-pinned `rt` SIMD batch HW leaf (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
+ * AVX-512F+DQ modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+ */
+// local
+function xavFpHwAvx512RtP(nm: string): boolean {
+  return al_equal(nm, "rt_simd_batch_hw");
+}
+
 /** Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`. */
 // local
 function xavFpRtsvP(nm: string): boolean {
@@ -3089,7 +3100,8 @@ function xavFpSeedEntries(nm: string, pcs: readonly unknown[], o2i: ReadonlyMap<
 
 /**
  * Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
- * `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
+ * `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only),
+ * 2 self-probed HW `stub` or template-pinned AVX-512 `rt` leaf (`xav-fp-hw-avx512-rt-p`, allows `'avx2`/`'avx512`; never `'fma`/`'f16c`).
  */
 // local
 function xavFpCheckItemFpx(insts: readonly unknown[], states: readonly unknown[], i: bigint, n: bigint, nm: string, uFma: boolean, hwMode: bigint): readonly unknown[] {
@@ -3102,6 +3114,13 @@ function xavFpCheckItemFpx(insts: readonly unknown[], states: readonly unknown[]
     const gm = ((st === null) ? 0n : al_at(st, 0n));
     if ((al_eq(fpx, sym("f16c")) && ((gm & 2n) === 0n))) {
       return [(nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded F16C instruction (never excused by fpre)"), null];
+    } else if ((al_eq(fpx, sym("avx512-f16c")) && ((gm & 8n) === 0n))) {
+      return [
+        (nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+        null
+      ];
+    } else if ((al_eq(fpx, sym("avx512-f16c")) && ((gm & 2n) === 0n))) {
+      return [(nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded F16C instruction (never excused by fpre)"), null];
     } else if ((al_eq(fpx, sym("sse41")) && ((gm & 4n) === 0n))) {
       return [
         (nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
@@ -3112,7 +3131,12 @@ function xavFpCheckItemFpx(insts: readonly unknown[], states: readonly unknown[]
         (nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
         null
       ];
-    } else if ((al_eq(fpx, sym("fma")) && ((gm & 1n) === 0n))) {
+    } else if ((al_eq(fpx, sym("avx512-fma")) && ((gm & 8n) === 0n))) {
+      return [
+        (nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+        null
+      ];
+    } else if (((al_eq(fpx, sym("fma")) || al_eq(fpx, sym("avx512-fma"))) && ((gm & 1n) === 0n))) {
       return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, true, hwMode);
     } else if ((al_eq(fpx, sym("avx2")) && (hwMode === 0n) && ((gm & 1n) === 0n))) {
       return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, true, hwMode);
@@ -3845,7 +3869,8 @@ function xavFpRunGuards(iv: readonly unknown[], i: bigint, n: bigint, instsV: re
       return [al_at(r1, 0n), statesV, p0];
     } else {
       const sts1 = xavFpGuardWl(al_at(r1, 2n), insV, ni, o2i, al_at(r1, 1n), gFma, gF16, gS41, g512, callOkM);
-      const hwMode = ((al_eq(al_at(it, 1n), sym("stub")) && al_truthy(xavFpHwAvx2StubP(nm))) ? 2n : ((al_eq(al_at(it, 1n), sym("rt")) && al_truthy(xavFpHwAvx2RtP(nm))) ? 1n : 0n));
+      const hwMode = (((al_eq(al_at(it, 1n), sym("stub")) && al_truthy(xavFpHwAvx2StubP(nm))) ||
+        (al_eq(al_at(it, 1n), sym("rt")) && al_truthy(xavFpHwAvx512RtP(nm)))) ? 2n : ((al_eq(al_at(it, 1n), sym("rt")) && al_truthy(xavFpHwAvx2RtP(nm))) ? 1n : 0n));
       const fr = xavFpCheckItemFpx(insV, sts1, 0n, ni, nm, null, hwMode);
       if ((!(al_equal(al_at(fr, 0n), "")))) {
         return [al_at(fr, 0n), statesV, p0];
@@ -4307,6 +4332,10 @@ export function xavFpreDecoderUnitTests(): string {
   const s41Ret = xavFpUBytes([102n, 15n, 58n, 11n, 192n, 9n, 195n], null);
   const vpmullqRet = xavFpUBytes([98n, 242n, 245n, 40n, 64n, 194n, 195n], null);
   const vprolqRet = xavFpUBytes([98n, 241n, 253n, 40n, 114n, 201n, 7n, 195n], null);
+  const evexFmaRet = xavFpUBytes([98n, 242n, 125n, 72n, 184n, 192n, 195n], null);
+  const evexPh2psRet = xavFpUBytes([98n, 242n, 125n, 72n, 19n, 192n, 195n], null);
+  const evexPs2phRet = xavFpUBytes([98n, 243n, 125n, 72n, 29n, 192n, 0n, 195n], null);
+  const evexPmovusdwRet = xavFpUBytes([98n, 242n, 126n, 72n, 19n, 192n, 195n], null);
   const tailR11 = (xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + fmaRet);
   const tailRbx = (xavFpUBytes([72n, 133n, 219n, 117n, 1n, 195n], null) + fmaRet);
   const cPtra = (xavFpUBytes([72n, 141n, 5n], null) + xavFpURel32(al_wrap((st + 7n)), tgt) + xavFpUBytes([72n, 131n, 192n, 40n, 255n, 224n], null));
@@ -4556,6 +4585,78 @@ export function xavFpreDecoderUnitTests(): string {
       vpmullqRet,
       "unguarded AVX-512 EVEX instruction"
     ],
+    ["hw-rt-simdbatch-avx512-ok", "rt_simd_batch_hw", sym("rt"), evexPmovusdwRet, "GUARDED"],
+    [
+      "hw-rt-simdbatch-evex-fma-rej",
+      "rt_simd_batch_hw",
+      sym("rt"),
+      evexFmaRet,
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "hw-rt-simdbatch-evex-fma-only-rej",
+      "rt_simd_batch_hw",
+      sym("rt"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gFma) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexFmaRet),
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "hw-rt-simdbatch-evex-ph2ps-rej",
+      "rt_simd_batch_hw",
+      sym("rt"),
+      evexPh2psRet,
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "hw-rt-simdbatch-evex-ph2ps-f16-rej",
+      "rt_simd_batch_hw",
+      sym("rt"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gF16) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexPh2psRet),
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "hw-rt-simdbatch-evex-ps2ph-f16-rej",
+      "rt_simd_batch_hw",
+      sym("rt"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gF16) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexPs2phRet),
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "evex-pmovusdw-512-ok",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), g512) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexPmovusdwRet),
+      "GUARDED"
+    ],
+    [
+      "evex-ph2ps-f16-only-rej",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gF16) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexPh2psRet),
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "evex-ph2ps-512-only-rej",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), g512) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexPh2psRet),
+      "unguarded F16C instruction"
+    ],
+    [
+      "evex-fma-fma-only-rej",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gFma) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexFmaRet),
+      "unguarded AVX-512 EVEX instruction"
+    ],
+    [
+      "evex-fma-512-ok",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), g512) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + evexFmaRet),
+      "GUARDED"
+    ],
+    ["evex-fma-unguarded-rej", "xfn_u", sym("user"), evexFmaRet, "unguarded AVX-512 EVEX instruction"],
     ["highbyte", "rt_unit", sym("rt"), cHb1, "UNGUARDED"],
     ["highbyte2", "rt_unit", sym("rt"), cHb2, "UNGUARDED"]
   ];

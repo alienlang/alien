@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3727,8 +3727,8 @@ func xaMdVex(acc any, mmmmm any, w any, l any, vvvv any, opc any, reg any, rm an
 }
 
 // Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
-// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
-// `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
+// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ), bit 5 = AVX-512F (+ OSXSAVE ZMM), bit 6 = AVX-512DQ (+ bit 5).
+// `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2/VPCLMULQDQ/AVX-512F/DQ; `=3` clears VPCLMULQDQ/AVX-512F/DQ.
 // local
 func xaRtMediaProbeX64Ir() any {
 	return reverse(
@@ -3783,10 +3783,10 @@ func xaRtMediaProbeX64Ir() any {
 			jcc("e", 10),
 			cmpRi(0, 51),
 			jcc("ne", 1),
-			movRi(6, -17),
+			movRi(6, -113),
 			jmp(4),
 			label(10),
-			movRi(6, -21),
+			movRi(6, -117),
 			jmp(4),
 			label(9),
 			addRi(4, 24),
@@ -3822,6 +3822,7 @@ func xaRtMediaProbeX64Ir() any {
 			jcc("ne", 8),
 			xorRr(1, 1),
 			xgetbv(),
+			movRr(10, 0),
 			andRi(0, 6),
 			cmpRi(0, 6),
 			jcc("ne", 8),
@@ -3831,6 +3832,16 @@ func xaRtMediaProbeX64Ir() any {
 			testRi(3, 32),
 			jcc("e", 8),
 			orRi(8, 4),
+			andRi(10, 230),
+			cmpRi(10, 230),
+			jcc("ne", 11),
+			testRi(3, 65536),
+			jcc("e", 11),
+			orRi(8, 32),
+			testRi(3, 131072),
+			jcc("e", 11),
+			orRi(8, 64),
+			label(11),
 			testRi(1, 1024),
 			jcc("e", 8),
 			testRi(8, 2),
@@ -3998,6 +4009,1048 @@ func xaRtAdler32X64Ir() any {
 	return reverse(xaAsm(a1, label(9), shlRi(9, 16), orRr(9, 8), movRr(0, 9), addRi(4, 40), ret()))
 }
 
+// --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
+// Parse unsigned decimal integer in `s[i..e)`.
+// local
+func xaSbxDu(s any, i any, e any, acc any) any {
+	if (i >= e) {
+		return acc
+	} else {
+		return xaSbxDu(s, alWrap((i + 1)), e, alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48)))))
+	}
+}
+
+// Parse optional-sign decimal integer in `s[i..e)`.
+// local
+func xaSbxDi(s any, i any, e any) any {
+	if ((i < e) && (alAt(s, i) == 45)) {
+		return alWrap((0 - xaSbxDu(s, alWrap((i + 1)), e, 0)))
+	} else {
+		return xaSbxDu(s, i, e, 0)
+	}
+}
+
+// Split space-separated signed decimal integers in `s[i..e)` into a list.
+// local
+func xaSbxInts(s any, i any, e any, acc any) any {
+	if (i >= e) {
+		return reverse(acc)
+	} else {
+		sp := stringFind(s, " ", i)
+		nx := func() any { if ((sp < 0) || (sp > e)) { return e }; return sp }()
+		return xaSbxInts(s, alWrap((nx + 1)), e, alCons(xaSbxDi(s, i, nx), acc))
+	}
+}
+
+// Emit raw machine-code byte list `bs` onto `acc`.
+// local
+func xaSbxRaw(bs any, acc any) any {
+	return xaAsm(acc, ascii(xaMdBytesLoop(bs, nil)))
+}
+
+// Emit space-separated raw machine-code bytes string `s` onto `acc`.
+// local
+func xaSbxRaws(s any, acc any) any {
+	return xaSbxRaw(xaSbxInts(s, 0, alLen(s), nil), acc)
+}
+
+// Emit one 512-bit EVEX (`zmm-p`) with opmask `k` or 256-bit VEX register-register instruction.
+// local
+func xaSbxRrk(zmmP any, mm any, w any, v any, opc any, reg any, rm any, imm any, k any, acc any) any {
+	if alTruthy(zmmP) {
+		p0 := (func() any { if ((reg & 8) == 0) { return 128 }; return 0 }() + func() any { if ((rm & 16) == 0) { return 64 }; return 0 }() + func() any { if ((rm & 8) == 0) { return 32 }; return 0 }() + func() any { if ((reg & 16) == 0) { return 16 }; return 0 }() + mm)
+		p1 := ((w * 128) + ((15 - (v & 15)) * 8) + 5)
+		p2 := (64 + func() any { if ((v & 16) == 0) { return 8 }; return 0 }() + k)
+		m := xaMdModrm(reg, rm)
+		return xaSbxRaw(
+			func() any { if (imm < 0) { return []any{98, p0, p1, p2, opc, m} }; return []any{98, p0, p1, p2, opc, m, imm} }(),
+			acc,
+		)
+	} else {
+		return xaMdVex(acc, mm, w, 1, v, opc, reg, rm, imm)
+	}
+}
+
+// Emit one unmasked EVEX/VEX register-register instruction.
+// local
+func xaSbxRr(zmmP any, mm any, w any, v any, opc any, reg any, rm any, imm any, acc any) any {
+	return xaSbxRrk(zmmP, mm, w, v, opc, reg, rm, imm, 0, acc)
+}
+
+// Emit a list of EVEX/VEX or raw-byte instruction descriptors onto `acc`.
+// local
+func xaSbxRrs(zmmP any, ops any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		o := alHead(ops)
+		return xaSbxRrs(
+			zmmP,
+			alTail(ops),
+			func() any {
+				if numberp(alHead(o)) {
+					return xaSbxRrk(
+						zmmP,
+						alHead(o),
+						alHead(alTail(o)),
+						nth(2, o),
+						nth(3, o),
+						nth(4, o),
+						nth(5, o),
+						nth(6, o),
+						func() any { if (alLen(o) > 7) { return nth(7, o) }; return 0 }(),
+						acc,
+					)
+				} else {
+					return xaSbxRaw(alTail(o), acc)
+				}
+			}(),
+		)
+	}
+}
+
+// Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1).
+// local
+func xaSbxRrStr(zmmP any, s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		sc := stringFind(s, ";", i)
+		e := func() any { if (sc < 0) { return n }; return sc }()
+		acc2 := func() any {
+			if (alAt(s, i) == 114) {
+				return xaSbxRaw(xaSbxInts(s, alWrap((i + 2)), e, nil), acc)
+			} else {
+				o := xaSbxInts(s, i, e, nil)
+				ol := alLen(o)
+				return xaSbxRrk(
+					zmmP,
+					alHead(o),
+					alHead(alTail(o)),
+					nth(2, o),
+					nth(3, o),
+					nth(4, o),
+					nth(5, o),
+					func() any { if (ol > 6) { return nth(6, o) }; return -1 }(),
+					func() any { if (ol > 7) { return nth(7, o) }; return 0 }(),
+					acc,
+				)
+			}
+		}()
+		return xaSbxRrStr(zmmP, s, alWrap((e + 1)), n, acc2)
+	}
+}
+
+// Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`.
+// local
+func xaSbxRs(zmmP any, s any, acc any) any {
+	return xaSbxRrStr(zmmP, s, 0, alLen(s), acc)
+}
+
+// Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`.
+// local
+func xaSbxMem(zmmP any, storeP any, reg any, base any, disp64 any, acc any) any {
+	opc := func() any { if alTruthy(storeP) { return 127 }; return 111 }()
+	m := (func() any { if (disp64 > 0) { return 64 }; return 0 }() + (alMod(reg, 8) * 8) + alMod(base, 8))
+	t0 := func() any { if (alMod(base, 8) == 4) { return []any{opc, m, 36} }; return []any{opc, m} }()
+	tail := func() any { if (disp64 > 0) { return append(t0, []any{disp64}) }; return t0 }()
+	if alTruthy(zmmP) {
+		return xaSbxRaw(
+			append(
+				[]any{
+					98,
+					(func() any { if ((reg & 8) == 0) { return 128 }; return 0 }() + 64 + func() any { if ((base & 8) == 0) { return 32 }; return 0 }() + func() any { if ((reg & 16) == 0) { return 16 }; return 0 }() + 1),
+					126,
+					72,
+				},
+				tail,
+			),
+			acc,
+		)
+	} else {
+		return xaSbxRaw(
+			append(
+				[]any{
+					196,
+					(func() any { if (reg >= 8) { return 0 }; return 128 }() + 64 + func() any { if (base >= 8) { return 0 }; return 32 }() + 1),
+					126,
+				},
+				tail,
+			),
+			acc,
+		)
+	}
+}
+
+// Broadcast 32-bit immediate `val` into ZMM/YMM register `dst`.
+// local
+func xaSbxBcast(zmmP any, dst any, val any, acc any) any {
+	a0 := xaAsm(acc, movRi(0, val))
+	if alTruthy(zmmP) {
+		return xaSbxRr(true, 2, 0, 0, 124, dst, 0, -1, a0)
+	} else {
+		return xaMdVex(xaMdVex(a0, 1, 0, 0, 0, 110, dst, 0, -1), 2, 0, 1, 0, 88, dst, dst, -1)
+	}
+}
+
+// Broadcast `(reg val ...)` pairs from list `xs`.
+// local
+func xaSbxBcLp(zmmP any, xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaSbxBcLp(zmmP, alTail(alTail(xs)), xaSbxBcast(zmmP, alHead(xs), alHead(alTail(xs)), acc))
+	}
+}
+
+// Broadcast space-separated `reg val` pairs from string `s`.
+// local
+func xaSbxBcasts(zmmP any, s any, acc any) any {
+	if alEqual(s, "") {
+		return acc
+	} else {
+		return xaSbxBcLp(zmmP, xaSbxInts(s, 0, alLen(s), nil), acc)
+	}
+}
+
+// Spill 16 `i32` lookup-table entries onto `[rsp + idx]` for `vpermd` table loads.
+// local
+func xaSbxTblSt(vals any, idx any, acc any) any {
+	if (vals == nil) {
+		return acc
+	} else {
+		return xaSbxTblSt(alTail(vals), (idx + 4), xaAsm(acc, movRi(0, alHead(vals)), movMr32(4, idx, 0)))
+	}
+}
+
+// Load 16-lane `i32` `vpermd` table from string `s` into ZMM register `dst`.
+// local
+func xaSbxLoadTbl(dst any, s any, acc any) any {
+	return xaSbxMem(true, nil, dst, 4, 0, xaSbxTblSt(xaSbxInts(s, 0, alLen(s), nil), 0, acc))
+}
+
+// Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes.
+// local
+func xaSbxMulhi(zmmP any, dst any, src any, mulr any, sh any, t0 any, t1 any, acc any) any {
+	if alTruthy(zmmP) {
+		a0 := xaSbxRrs(
+			true,
+			[]any{
+				[]any{1, 0, 0, 112, t1, src, 245},
+				[]any{1, 1, src, 244, t0, mulr, -1},
+				[]any{1, 1, t1, 244, t1, mulr, -1},
+				[]any{1, 1, t0, 115, 2, t0, 32},
+				[]any{1, 0, 0, 111, t0, t1, -1, 5},
+			},
+			acc,
+		)
+		if (sh == 32) {
+			return xaSbxRr(true, 1, 0, 0, 111, dst, t0, -1, a0)
+		} else {
+			return xaSbxRr(true, 1, 0, dst, 114, 2, t0, (sh - 32), a0)
+		}
+	} else {
+		return xaSbxRrs(
+			nil,
+			[]any{
+				[]any{1, 0, 0, 112, t1, src, 245},
+				[]any{1, 1, src, 244, t0, mulr, -1},
+				[]any{1, 1, t1, 244, t1, mulr, -1},
+				[]any{1, 1, t0, 115, 2, t0, sh},
+				[]any{1, 1, t1, 115, 2, t1, sh},
+				[]any{1, 1, t1, 115, 6, t1, 32},
+				[]any{1, 0, t0, 235, dst, t1, -1},
+			},
+			acc,
+		)
+	}
+}
+
+// Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`.
+// local
+func xaSbxHmax(zmmP any, vreg any, lLp any, acc any) any {
+	return xaAsm(
+		xaSbxMem(zmmP, true, vreg, 4, 0, acc),
+		xorRr(0, 0),
+		movRi(10, 0),
+		label(lLp),
+		addRr(10, 4),
+		movRm32(11, 10, 0),
+		subRr(10, 4),
+		cmpRr(11, 0),
+		cmovcc("a", 0, 11),
+		addRi(10, 4),
+		cmpRi(10, func() any { if alTruthy(zmmP) { return 64 }; return 32 }()),
+		jcc("b", lLp),
+	)
+}
+
+// Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
+// local
+func xaSbxD2pFast(zmmP any, b0 any, b1 any, b2 any, b3 any, b4 any, acc any) any {
+	a0 := func() any {
+		if alTruthy(zmmP) {
+			return xaSbxRaws(
+				"197 196 69 249",
+				xaSbxRrs(true, []any{[]any{1, 0, b0, 254, b4, 29, -1}, []any{3, 0, b4, 30, 1, 30, 6}}, acc),
+			)
+		} else {
+			return acc
+		}
+	}()
+	a0_2 := xaSbxRrs(zmmP, []any{[]any{1, 0, b0, 114, 6, b0, 2}, []any{1, 0, b0, 254, b0, 8, -1}}, a0)
+	a1 := func() any {
+		__th_1 := a0_2
+		__th_2 := xaSbxMulhi(zmmP, b1, b0, 9, 42, b2, b3, __th_1)
+		__th_3 := xaSbxRrs(
+			zmmP,
+			[]any{
+				[]any{2, 0, b1, 64, b2, 10, -1},
+				[]any{1, 0, b0, 250, b0, b2, -1},
+				[]any{1, 0, b0, 235, b0, 7, -1},
+			},
+			__th_2,
+		)
+		__th_4 := xaSbxMulhi(zmmP, b2, b0, 11, 32, b3, b4, __th_3)
+		return xaSbxRrs(
+			zmmP,
+			[]any{
+				[]any{2, 0, b2, 64, b3, 12, -1},
+				[]any{1, 0, b0, 250, b0, b3, -1},
+				[]any{1, 0, b0, 114, 2, b0, 2},
+			},
+			__th_4,
+		)
+	}()
+	if alTruthy(zmmP) {
+		return xaSbxRrs(
+			true,
+			[]any{
+				[]any{3, 0, b0, 30, 2, 15, 6},
+				[]any{2, 0, b0, 64, b3, 13, -1},
+				[]any{1, 0, b3, 254, b3, 14, -1},
+				[]any{1, 0, b3, 114, 2, b3, 16},
+				[]any{2, 0, b3, 54, b4, 25, -1},
+				[]any{1, 0, b0, 250, b0, b4, -1},
+				[]any{2, 0, b1, 64, b1, 6, -1},
+				[]any{1, 0, b1, 254, b1, b2, -1},
+				[]any{1, 0, b1, 254, b1, 28, -1, 2},
+				[]any{1, 0, b1, 250, b1, 27, -1},
+				[]any{1, 0, b3, 250, b3, 26, -1, 2},
+				[]any{1, 0, b1, 114, 6, b1, 9},
+				[]any{1, 0, b3, 114, 6, b3, 5},
+				[]any{3, 0, b3, 37, b0, b1, 254},
+			},
+			a1,
+		)
+	} else {
+		return xaSbxRrs(
+			nil,
+			[]any{
+				[]any{2, 0, b0, 64, b0, 13, -1},
+				[]any{1, 0, b0, 254, b0, 14, -1},
+				[]any{1, 0, b3, 114, 2, b0, 16},
+				[]any{1, 0, b0, 114, 6, b0, 16},
+				[]any{1, 0, b0, 114, 2, b0, 16},
+				[]any{2, 0, b0, 64, b0, 15, -1},
+				[]any{1, 0, b0, 114, 2, b0, 26},
+				[]any{1, 0, b4, 114, 2, 7, 1},
+				[]any{1, 0, b0, 254, b0, b4, -1},
+				[]any{1, 0, b3, 254, b4, 7, -1},
+				[]any{1, 0, b4, 114, 2, b4, 4},
+				[]any{2, 0, b1, 64, b1, 6, -1},
+				[]any{1, 0, b1, 254, b1, b2, -1},
+				[]any{1, 0, b1, 254, b1, b4, -1},
+				[]any{1, 0, b2, 114, 6, 6, 5},
+				[]any{1, 0, b1, 250, b1, b2, -1},
+				[]any{1, 0, b2, 114, 6, b4, 3},
+				[]any{1, 0, b4, 114, 6, b4, 2},
+				[]any{1, 0, b2, 254, b2, b4, -1},
+				[]any{1, 0, b3, 250, b3, b2, -1},
+				[]any{1, 0, b1, 114, 6, b1, 9},
+				[]any{1, 0, b3, 114, 6, b3, 5},
+				[]any{1, 0, b1, 235, b1, b3, -1},
+				[]any{1, 0, b1, 235, b0, b0, -1},
+			},
+			a1,
+		)
+	}
+}
+
+// Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`.
+// local
+func xaSbxP2dZmmStep(b0 any, b1 any, b2 any, b3 any, b4 any, b5 any, acc any) any {
+	return xaSbxRrs(
+		true,
+		[]any{
+			[]any{1, 0, b0, 219, b5, 10, -1},
+			[]any{3, 0, b5, 30, 1, 11, 0},
+			[]any{alSym("r"), 197, 204, 69, 241},
+			[]any{1, 0, b1, 114, 4, b0, 9},
+			[]any{1, 0, b2, 114, 2, b0, 5},
+			[]any{1, 0, b2, 219, b2, 6, -1},
+			[]any{1, 0, b0, 219, b0, 7, -1},
+			[]any{1, 0, b1, 254, b5, 16, -1},
+			[]any{3, 0, b5, 30, 1, 15, 6},
+			[]any{2, 0, b2, 54, b4, 17, -1},
+			[]any{1, 0, b0, 250, b5, 18, -1},
+			[]any{3, 0, b5, 30, 2, b4, 5},
+			[]any{alSym("r"), 197, 196, 69, 249, 197, 196, 69, 250},
+			[]any{2, 0, b2, 54, b3, 29, -1},
+			[]any{3, 0, b2, 30, 2, 14, 1},
+			[]any{1, 0, b1, 250, b1, 18, -1, 2},
+			[]any{1, 0, b1, 254, b1, 8, -1},
+			[]any{1, 0, b4, 114, 2, b1, 2},
+			[]any{2, 0, b4, 64, b5, 9, -1},
+			[]any{1, 0, b5, 114, 2, b5, 21},
+			[]any{1, 0, b4, 250, b4, b5, -1},
+			[]any{1, 0, b5, 114, 2, b5, 2},
+			[]any{1, 0, b4, 254, b4, b5, -1},
+			[]any{2, 0, b1, 64, b1, 12, -1},
+			[]any{1, 0, b1, 254, b1, b4, -1},
+			[]any{1, 0, b3, 254, b3, b0, -1},
+			[]any{1, 0, b1, 254, b0, b3, -1},
+			[]any{1, 0, b0, 250, b0, 13, -1},
+		},
+		acc,
+	)
+}
+
+// Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass).
+// local
+func xaSbxP2dArm(zmmP any, lb any, acc any) any {
+	if alTruthy(zmmP) {
+		a0 := func() any {
+			__th_1 := xaAsm(
+				acc,
+				label((lb + 5)),
+				cmpRi(7, 1),
+				jcc("ne", (lb + 10)),
+				movRr(10, 2),
+				movRr(11, 6),
+				movRr(9, 8),
+			)
+			__th_2 := xaSbxRaws("197 196 71 255", __th_1)
+			__th_3 := xaSbxLoadTbl(17, "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0", __th_2)
+			__th_4 := xaSbxLoadTbl(29, "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0", __th_3)
+			return xaSbxBcasts(
+				true,
+				"6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1",
+				__th_4,
+			)
+		}()
+		a1 := xaAsm(
+			func() any {
+				__th_1 := xaAsm(
+					func() any {
+						__th_1 := xaAsm(a0, label((lb + 6)), cmpRi(9, 32), jcc("b", (lb + 7)))
+						__th_2 := xaSbxRaws("197 204 71 246", __th_1)
+						__th_3 := xaSbxMem(true, nil, 0, 10, 0, __th_2)
+						__th_4 := xaSbxMem(true, nil, 23, 10, 1, __th_3)
+						__th_5 := xaSbxP2dZmmStep(0, 1, 2, 3, 4, 5, __th_4)
+						__th_6 := xaSbxP2dZmmStep(23, 24, 25, 26, 27, 28, __th_5)
+						return xaSbxRaws("197 248 152 246", __th_6)
+					}(),
+					jcc("ne", 91),
+					label(92),
+				)
+				__th_2 := xaSbxMem(true, true, 0, 11, 0, __th_1)
+				return xaSbxMem(true, true, 23, 11, 1, __th_2)
+			}(),
+			addRi(10, 128),
+			addRi(11, 128),
+			subRi(9, 32),
+			jcc("ne", (lb + 6)),
+			label((lb + 7)),
+			cmpRi(9, 0),
+			jcc("e", (lb + 8)),
+		)
+		a2 := xaAsm(
+			xaSbxRaws(
+				"197 248 152 255",
+				xaAsm(
+					xaSbxMem(
+						true,
+						true,
+						0,
+						11,
+						0,
+						xaAsm(
+							func() any {
+								__th_1 := a1
+								__th_2 := xaSbxRaws("197 204 71 246", __th_1)
+								__th_3 := xaSbxMem(true, nil, 0, 10, 0, __th_2)
+								__th_4 := xaSbxP2dZmmStep(0, 1, 2, 3, 4, 5, __th_3)
+								return xaSbxRaws("197 248 152 246", __th_4)
+							}(),
+							jcc("ne", 91),
+							label(93),
+						),
+					),
+					label((lb + 8)),
+				),
+			),
+			jcc("ne", 98),
+			jmp(99),
+		)
+		return xaAsm(
+			a2,
+			label(91),
+			movRi(1, 32),
+			cmpRr(9, 1),
+			cmovcc("b", 1, 9),
+			shlRi(1, 2),
+			movRr(0, 10),
+			addRr(1, 10),
+			label(94),
+			movsxdRm32(7, 0, 0),
+			andRi(7, 511),
+			cmpRi(7, 93),
+			jcc("b", 95),
+			cmpRi(7, 95),
+			jcc("a", 95),
+			cmpRi(7, 93),
+			jcc("ne", 98),
+			movsxdRm32(7, 0, 0),
+			sarRi(7, 9),
+			addRi(7, 3200),
+			testRi(7, 3),
+			jcc("ne", 98),
+			movRr(2, 7),
+			shrRi(2, 2),
+			imulRri(2, 2, 83887),
+			shrRi(2, 21),
+			movRr(6, 2),
+			imulRri(6, 6, 100),
+			cmpRr(6, 7),
+			jcc("ne", 95),
+			testRi(2, 3),
+			jcc("ne", 98),
+			label(95),
+			addRi(0, 4),
+			cmpRr(0, 1),
+			jcc("b", 94),
+			movRi(7, 1),
+			cmpRi(9, 32),
+			jcc("ae", 92),
+			jmp(93),
+		)
+	} else {
+		a0 := xaSbxBcasts(
+			nil,
+			"6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14",
+			xaAsm(acc, label((lb + 5)), cmpRi(7, 1), jcc("ne", (lb + 10)), movRr(10, 2), movRr(9, 8)),
+		)
+		a1 := xaAsm(
+			xaSbxRs(
+				nil,
+				"1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0",
+				xaSbxMem(nil, nil, 0, 10, 0, xaAsm(a0, label((lb + 6)))),
+			),
+			addRi(10, 32),
+			subRi(9, 8),
+			jcc("ne", (lb + 6)),
+		)
+		a2 := xaSbxBcasts(
+			nil,
+			"8 3200 10 153 11 13108 12 365 13 1888245 14 3 15 2",
+			xaAsm(
+				xaSbxHmax(
+					nil,
+					7,
+					(lb + 8),
+					xaAsm(xaSbxHmax(nil, 6, (lb + 7), a1), movRi(11, 203199), cmpRr(0, 11), jcc("a", 98)),
+				),
+				cmpRi(0, 44),
+				jcc("a", 98),
+				movRr(10, 2),
+				movRr(11, 6),
+				movRr(9, 8),
+			),
+		)
+		return xaAsm(
+			xaSbxMem(
+				nil,
+				true,
+				0,
+				11,
+				0,
+				xaSbxRs(
+					nil,
+					"1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 2 250 3 14;1 0 3 114 2 3 31;1 0 1 250 1 3;1 0 1 254 1 8;1 0 4 114 2 1 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 4 250 4 5;1 0 5 114 2 5 2;1 0 4 254 4 5;1 0 2 250 2 14;1 0 5 114 6 3 3;1 0 3 114 6 3 2;1 0 5 254 5 3;1 0 2 254 2 5;2 0 2 64 2 10;1 0 2 254 2 15;2 0 2 64 2 11;1 0 2 114 2 2 16;2 0 1 64 1 12;1 0 1 254 1 4;1 0 2 254 2 0;1 0 1 254 0 2;1 0 0 250 0 13",
+					xaSbxMem(nil, nil, 0, 10, 0, xaAsm(a2, label((lb + 9)))),
+				),
+			),
+			addRi(10, 32),
+			addRi(11, 32),
+			subRi(9, 8),
+			jcc("ne", (lb + 9)),
+			jmp(99),
+		)
+	}
+}
+
+// Emit one unary or binary lane-wise vector loop arm for `op` in `2..6`.
+// local
+func xaSbxOpArm(zmmP any, lE any, lL any, lNx any, op any, twoP any, pre any, ops any, acc any) any {
+	step := func() any { if alTruthy(zmmP) { return 64 }; return 32 }()
+	lanes := func() any { if alTruthy(zmmP) { return 16 }; return 8 }()
+	a0 := xaAsm(
+		xaSbxBcasts(
+			zmmP,
+			pre,
+			xaAsm(acc, label(lE), cmpRi(7, op), jcc("ne", lNx), movRr(10, 2), movRr(11, 6), movRr(9, 8)),
+		),
+		label(lL),
+	)
+	a1 := xaSbxMem(zmmP, nil, 0, 10, 0, a0)
+	a1_2 := func() any { if alTruthy(twoP) { return xaSbxMem(zmmP, nil, 1, 1, 0, a1) }; return a1 }()
+	a2 := xaAsm(xaSbxMem(zmmP, true, 0, 11, 0, xaSbxRs(zmmP, ops, a1_2)), addRi(10, step))
+	return xaAsm(
+		func() any { if alTruthy(twoP) { return xaAsm(a2, addRi(1, step)) }; return a2 }(),
+		addRi(11, step),
+		subRi(9, lanes),
+		jcc("ne", lL),
+		jmp(99),
+	)
+}
+
+// Emit all lane-wise vector arms (`op = 0..6`) for either AVX-512 (`zmm-p = t`) or AVX2 (`zmm-p = nil`).
+// local
+func xaSbxVecArms(zmmP any, lb any, acc any) any {
+	a0 := func() any {
+		if alTruthy(zmmP) {
+			z0 := func() any {
+				__th_1 := xaAsm(
+					acc,
+					label(lb),
+					cmpRi(7, 0),
+					jcc("ne", (lb + 5)),
+					movRr(10, 2),
+					movRr(11, 6),
+					movRr(9, 8),
+					movRi(0, 43690),
+				)
+				__th_2 := xaSbxRaws("197 248 146 232 197 196 71 255", __th_1)
+				__th_3 := xaSbxLoadTbl(25, "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0", __th_2)
+				return xaSbxBcasts(
+					true,
+					"6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275",
+					__th_3,
+				)
+			}()
+			z1 := xaAsm(
+				func() any {
+					__th_1 := xaAsm(z0, label((lb + 1)), cmpRi(9, 32), jcc("b", (lb + 3)))
+					__th_2 := xaSbxMem(true, nil, 0, 10, 0, __th_1)
+					__th_3 := xaSbxMem(true, nil, 16, 10, 1, __th_2)
+					__th_4 := xaSbxD2pFast(true, 0, 1, 2, 3, 4, __th_3)
+					__th_5 := xaSbxD2pFast(true, 16, 17, 18, 19, 20, __th_4)
+					__th_6 := xaSbxMem(true, true, 0, 11, 0, __th_5)
+					return xaSbxMem(true, true, 16, 11, 1, __th_6)
+				}(),
+				addRi(10, 128),
+				addRi(11, 128),
+				subRi(9, 32),
+				jcc("ne", (lb + 1)),
+				label((lb + 3)),
+				cmpRi(9, 0),
+				jcc("e", (lb + 4)),
+			)
+			return xaAsm(
+				xaSbxRaws(
+					"197 248 152 255",
+					xaAsm(
+						func() any {
+							__th_1 := z1
+							__th_2 := xaSbxMem(true, nil, 0, 10, 0, __th_1)
+							__th_3 := xaSbxD2pFast(true, 0, 1, 2, 3, 4, __th_2)
+							return xaSbxMem(true, true, 0, 11, 0, __th_3)
+						}(),
+						label((lb + 4)),
+					),
+				),
+				jcc("ne", 98),
+				jmp(99),
+			)
+		} else {
+			y1 := xaAsm(
+				xaSbxRs(
+					nil,
+					"1 0 0 254 0 1;2 0 2 63 2 0",
+					xaSbxMem(
+						nil,
+						nil,
+						0,
+						10,
+						0,
+						xaAsm(
+							xaSbxBcasts(
+								nil,
+								"1 1887938 2 0",
+								xaAsm(acc, label(lb), cmpRi(7, 0), jcc("ne", (lb + 5)), movRr(10, 2), movRr(9, 8)),
+							),
+							label((lb + 1)),
+						),
+					),
+				),
+				addRi(10, 32),
+				subRi(9, 8),
+				jcc("ne", (lb + 1)),
+			)
+			y2 := xaSbxBcasts(
+				nil,
+				"6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345",
+				xaAsm(
+					xaSbxHmax(nil, 2, (lb + 2), y1),
+					movRi(11, 74217275),
+					cmpRr(0, 11),
+					jcc("a", 98),
+					movRr(10, 2),
+					movRr(11, 6),
+					movRr(9, 8),
+				),
+			)
+			return xaAsm(
+				func() any {
+					__th_1 := xaAsm(y2, label((lb + 4)))
+					__th_2 := xaSbxMem(nil, nil, 0, 10, 0, __th_1)
+					__th_3 := xaSbxD2pFast(nil, 0, 1, 2, 3, 4, __th_2)
+					return xaSbxMem(nil, true, 0, 11, 0, __th_3)
+				}(),
+				addRi(10, 32),
+				addRi(11, 32),
+				subRi(9, 8),
+				jcc("ne", (lb + 4)),
+				jmp(99),
+			)
+		}
+	}()
+	__th_1 := xaSbxP2dArm(zmmP, lb, a0)
+	__th_2 := xaSbxOpArm(
+		zmmP,
+		(lb + 10),
+		(lb + 11),
+		(lb + 12),
+		2,
+		true,
+		"4 -2147483648 5 -1",
+		"1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4",
+		__th_1,
+	)
+	__th_3 := xaSbxOpArm(zmmP, (lb + 12), (lb + 13), (lb + 14), 3, true, "", "2 0 0 57 0 1", __th_2)
+	__th_4 := xaSbxOpArm(zmmP, (lb + 14), (lb + 15), (lb + 16), 4, nil, "", "1 0 0 114 4 0 9", __th_3)
+	__th_5 := xaSbxOpArm(
+		zmmP,
+		(lb + 16),
+		(lb + 17),
+		(lb + 18),
+		5,
+		nil,
+		"",
+		"1 0 0 114 6 0 23;1 0 0 114 2 0 28",
+		__th_4,
+	)
+	return xaSbxOpArm(
+		zmmP,
+		(lb + 18),
+		(lb + 19),
+		99,
+		6,
+		nil,
+		"",
+		"1 0 0 114 6 0 27;1 0 0 114 2 0 27",
+		__th_5,
+	)
+}
+
+// Emit AVX-512DQ 8-wide 64-bit `fmix64` + `vpmovqd` split into `ymm0` (lo32) and `ymm1` (hi32 | 1).
+// local
+func xaSbxFmix8Zmm(acc any) any {
+	return xaSbxRr(
+		nil,
+		1,
+		0,
+		1,
+		235,
+		1,
+		14,
+		-1,
+		xaSbxRs(
+			true,
+			"1 1 0 239 0 18;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 16;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 17;1 1 4 115 2 0 33;1 1 0 239 0 4;1 1 1 115 2 0 32;r 98 242 126 72 53 192 98 242 126 72 53 201",
+			xaAsm(xaSbxMem(true, nil, 0, 2, 0, acc), addRi(2, 64)),
+		),
+	)
+}
+
+// Emit 3-row lockstep AVX2 Murmur3 finalizer + Lemire fast-range column indices (`ymm0, ymm2, ymm3`).
+// local
+func xaSbxCmsCol8x3(acc any) any {
+	__th_1 := xaSbxRs(
+		nil,
+		"1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 10;2 0 2 64 2 10;2 0 3 64 3 10;1 0 4 114 2 0 13;1 0 5 114 2 2 13;1 0 6 114 2 3 13;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 11;2 0 2 64 2 11;2 0 3 64 3 11;1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6",
+		acc,
+	)
+	__th_2 := xaSbxMulhi(nil, 0, 0, 12, 32, 4, 5, __th_1)
+	__th_3 := xaSbxMulhi(nil, 2, 2, 12, 32, 4, 5, __th_2)
+	return xaSbxMulhi(nil, 3, 3, 12, 32, 4, 5, __th_3)
+}
+
+// Emit x86-64 SysV `rt_simd_batch_hw(rdi=opm, rsi=p0, rdx=p1, rcx=p2, r8=p3, r9=p4) -> rax`.
+// local
+func xaX64SimdBatchIr() any {
+	a2 := xaSbxVecArms(
+		true,
+		45,
+		xaSbxVecArms(
+			nil,
+			20,
+			xaAsm(
+				nil,
+				label("rt_simd_batch_hw"),
+				movRr(10, 7),
+				shrRi(10, 8),
+				andRi(7, 255),
+				cmpRi(7, 7),
+				jcc("ae", 70),
+				subRi(4, 72),
+				cmpRi(10, 3),
+				jcc("ae", 45),
+			),
+		),
+	)
+	c0 := xaMdVex(
+		xaMdVex(
+			xaSbxBcasts(
+				nil,
+				"10 -2048144789 11 -1028477387 13 -2147483648 14 1",
+				xaAsm(
+					a2,
+					label(70),
+					push(3),
+					push(12),
+					push(13),
+					push(14),
+					subRi(4, 136),
+					movMr(4, 112, 8),
+					movMr(4, 120, 10),
+					movMr(4, 128, 7),
+					movRr(10, 1),
+					shlRi(10, 2),
+					addRr(10, 6),
+					movMr(4, 96, 10),
+					movRr(10, 1),
+					shlRi(10, 3),
+					addRr(10, 6),
+					movMr(4, 104, 10),
+					movRi(12, 4283543511),
+					shlRi(12, 32),
+					movRi(0, 3981806797),
+					orRr(12, 0),
+					movRi(13, 3301882366),
+					shlRi(13, 32),
+					movRi(0, 444984403),
+					orRr(13, 0),
+				),
+			),
+			1,
+			0,
+			0,
+			0,
+			110,
+			12,
+			1,
+			-1,
+		),
+		2,
+		0,
+		1,
+		0,
+		88,
+		12,
+		12,
+		-1,
+	)
+	c1 := xaSbxRs(
+		true,
+		"2 1 0 124 16 12;2 1 0 124 17 13;2 1 0 124 18 14",
+		xaAsm(
+			xaSbxRr(
+				nil,
+				1,
+				0,
+				15,
+				239,
+				15,
+				15,
+				-1,
+				xaAsm(
+					c0,
+					cmpRi(7, 7),
+					jcc("ne", 71),
+					movRm(14, 9, 0),
+					movRm(3, 9, 8),
+					movRi(7, 2147483647),
+					jmp(72),
+					label(71),
+					movRr(14, 9),
+				),
+			),
+			label(72),
+			movRm(0, 4, 120),
+			cmpRi(0, 4),
+			jcc("ne", 73),
+		),
+	)
+	c2 := xaAsm(
+		xaSbxFmix8Zmm(
+			xaAsm(
+				c1,
+				label(73),
+				movRm(0, 4, 120),
+				cmpRi(0, 4),
+				jcc("e", 75),
+				movRi(1, 0),
+				label(74),
+				movRm(0, 2, 0),
+				movRm(9, 2, 8),
+				addRi(2, 16),
+				xorRr(0, 14),
+				xorRr(9, 14),
+				movRr(10, 0),
+				movRr(11, 9),
+				shrRi(10, 33),
+				shrRi(11, 33),
+				xorRr(0, 10),
+				xorRr(9, 11),
+				imulRr(0, 12),
+				imulRr(9, 12),
+				movRr(10, 0),
+				movRr(11, 9),
+				shrRi(10, 33),
+				shrRi(11, 33),
+				xorRr(0, 10),
+				xorRr(9, 11),
+				imulRr(0, 13),
+				imulRr(9, 13),
+				movRr(10, 0),
+				movRr(11, 9),
+				shrRi(10, 33),
+				shrRi(11, 33),
+				xorRr(0, 10),
+				xorRr(9, 11),
+				addRr(1, 4),
+				movMr32(1, 0, 0),
+				movMr32(1, 4, 9),
+				shrRi(0, 32),
+				shrRi(9, 32),
+				orRi(0, 1),
+				orRi(9, 1),
+				movMr32(1, 32, 0),
+				movMr32(1, 36, 9),
+				subRr(1, 4),
+				addRi(1, 8),
+				cmpRi(1, 32),
+				jcc("b", 74),
+				vmovdquYm(0, 4, 0),
+				vmovdquYm(1, 4, 32),
+				jmp(76),
+				label(75),
+			),
+		),
+		label(76),
+	)
+	c3 := xaAsm(
+		xaSbxCmsCol8x3(xaSbxRs(nil, "1 0 0 254 2 1;1 0 2 254 3 1", c2)),
+		movRm(10, 4, 96),
+		movRm(11, 4, 104),
+		movRm(0, 4, 128),
+		cmpRi(0, 7),
+		jcc("ne", 78),
+		vmovdquMy(4, 0, 0),
+		vmovdquMy(4, 32, 2),
+		vmovdquMy(4, 64, 3),
+		movRi(1, 0),
+		label(77),
+		addRr(1, 4),
+		movRm32(0, 1, 0),
+		shlRi(0, 2),
+		addRr(0, 6),
+		movsxdRm32(9, 0, 0),
+		addRr(9, 3),
+		cmpRr(9, 7),
+		cmovcc("g", 9, 7),
+		movMr32(0, 0, 9),
+		movRm32(0, 1, 32),
+		shlRi(0, 2),
+		addRr(0, 10),
+		movsxdRm32(9, 0, 0),
+		addRr(9, 3),
+		cmpRr(9, 7),
+		cmovcc("g", 9, 7),
+		movMr32(0, 0, 9),
+		movRm32(0, 1, 64),
+		shlRi(0, 2),
+		addRr(0, 11),
+		movsxdRm32(9, 0, 0),
+		addRr(9, 3),
+		cmpRr(9, 7),
+		cmovcc("g", 9, 7),
+		movMr32(0, 0, 9),
+		subRr(1, 4),
+		addRi(1, 4),
+		cmpRi(1, 32),
+		jcc("b", 77),
+		jmp(79),
+		label(78),
+	)
+	return reverse(
+		xaAsm(
+			xaSbxRs(
+				nil,
+				"1 0 7 118 7 7;r 196 226 69 144 36 134;1 0 7 118 7 7;r 196 194 69 144 44 146;1 0 7 118 7 7;r 196 194 69 144 52 155;2 0 4 57 4 5;2 0 4 57 4 6;1 0 4 239 4 13;2 0 0 53 5 4;3 0 0 57 4 6 1;2 0 0 53 6 6;1 0 15 212 15 5;1 0 15 212 15 6",
+				c3,
+			),
+			label(79),
+			subRi(8, 8),
+			jcc("ne", 73),
+			movRm(0, 4, 128),
+			cmpRi(0, 7),
+			jcc("ne", 88),
+			movRm(0, 4, 112),
+			jmp(89),
+			label(88),
+			vmovdquMy(4, 0, 15),
+			movRm(0, 4, 0),
+			movRm(9, 4, 8),
+			addRr(0, 9),
+			movRm(9, 4, 16),
+			addRr(0, 9),
+			movRm(9, 4, 24),
+			addRr(0, 9),
+			label(89),
+			vzeroupper(),
+			addRi(4, 136),
+			pop(14),
+			pop(13),
+			pop(12),
+			pop(3),
+			ret(),
+			label(98),
+			vzeroupper(),
+			movRi(0, -1),
+			addRi(4, 72),
+			ret(),
+			label(99),
+			vzeroupper(),
+			movRr(0, 8),
+			addRi(4, 72),
+			ret(),
+		),
+	)
+}
+
 // Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 func xaX64MediaLeafIr(fname any) any {
 	r4 := xaX64R4MediaLeafIr(fname)
@@ -4009,6 +5062,8 @@ func xaX64MediaLeafIr(fname any) any {
 		return xaX64Crc32IeeeIr()
 	} else if alEqual(fname, "rt_adler32_hw") {
 		return xaRtAdler32X64Ir()
+	} else if alEqual(fname, "rt_simd_batch_hw") {
+		return xaX64SimdBatchIr()
 	} else {
 		panic(alCat("xa-x64-media-leaf-ir: unknown x64-hw-leaf ", fname))
 	}
