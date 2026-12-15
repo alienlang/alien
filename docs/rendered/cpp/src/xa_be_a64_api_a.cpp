@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 149 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5277,22 +5277,64 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
-/// or the same outside invariant operands to their shared remainder block.
+/// Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+/// `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
 // local
-[[nodiscard]] AlVal xa_be_a64_w256_exits_match_p(auto as4, auto as2, auto h4vs, auto h2vs) {
+[[nodiscard]] AlVal xa_be_a64_w256_hdr_proj(auto insts, int64_t i, int64_t n, auto hvs, auto m) {
+  if (i >= n) {
+    return m;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto args = xa_air_inst_args(ins);
+    const auto m1 = [&]() -> AlVal {
+      if ((al_equal(op, "l.val.bits") || al_equal(op, "l.copy")) &&
+        al_is_pair(ds) &&
+        al_is_null(al_tail(ds)) &&
+        al_is_pair(args) &&
+        al_is_null(al_tail(args))) {
+        const auto idx = xa_be_a64_w256_var_idx(al_head(args), hvs, int64_t{0});
+        if (idx >= int64_t{0}) {
+          return al_put(m, xa_air_v_dst_name(al_head(ds)), al_list(al_sym("proj"), op, idx, xa_air_v_param_type(al_head(ds))));
+        } else {
+          return m;
+        }
+      } else {
+        return m;
+      }
+    }();
+    return xa_be_a64_w256_hdr_proj(insts, al_fx_add(i, int64_t{1}), n, hvs, m1);
+  }
+}
+
+/// Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`.
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_exit_key(auto op, auto hvs, auto hm) {
+  const auto p = xa_be_a64_w256_var_idx(op, hvs, int64_t{0});
+  if (p >= int64_t{0}) {
+    return al_list(al_sym("param"), p);
+  } else if (al_is_pair(op) &&
+    al_eq(xa_air_v_op_tag(op), al_sym("var")) &&
+    al_has(hm, xa_air_v_op_arg1(op))) {
+    return al_get(hm, xa_air_v_op_arg1(op));
+  } else {
+    return al_list(al_sym("inv"), op);
+  }
+}
+
+/// True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+/// pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_exits_match_p(auto as4, auto as2, auto h4vs, auto h2vs, auto h4m, auto h2m) {
   if (al_is_null(as4) && al_is_null(as2)) {
     return true;
   } else if (al_is_null(as4) || al_is_null(as2)) {
     return nullptr;
+  } else if (al_equal(xa_be_a64_w256_exit_key(al_head(as4), h4vs, h4m), xa_be_a64_w256_exit_key(al_head(as2), h2vs, h2m))) {
+    return xa_be_a64_w256_exits_match_p(al_tail(as4), al_tail(as2), h4vs, h2vs, h4m, h2m);
   } else {
-    const auto p4 = xa_be_a64_w256_var_idx(al_head(as4), h4vs, int64_t{0});
-    const auto p2 = xa_be_a64_w256_var_idx(al_head(as2), h2vs, int64_t{0});
-    if (al_truthy((((p4 >= int64_t{0}) || (p2 >= int64_t{0})) ? (p4 == p2) : al_equal(al_head(as4), al_head(as2))))) {
-      return xa_be_a64_w256_exits_match_p(al_tail(as4), al_tail(as2), h4vs, h2vs);
-    } else {
-      return nullptr;
-    }
+    return nullptr;
   }
 }
 
@@ -5493,13 +5535,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto h2ps = xa_air_blk_params(h2);
       const auto h4vs = xa_air_sroa_param_vars(h4ps, nullptr);
       const auto h2vs = xa_air_sroa_param_vars(h2ps, nullptr);
+      const auto h4is = xa_air_blk_insts(h4);
+      const auto h2is = xa_air_blk_insts(h2);
+      const auto h4m = xa_be_a64_w256_hdr_proj(h4is, int64_t{0}, al_len(h4is), h4vs, AlMap{});
+      const auto h2m = xa_be_a64_w256_hdr_proj(h2is, int64_t{0}, al_len(h2is), h2vs, AlMap{});
       const auto ex_ok = al_and(
         (!al_is_null(ex2)),
         [&]() -> AlVal {
           return al_and(
             al_equal(al_head(jvz), al_nth(int64_t{1}, ex2)),
             [&]() -> AlVal {
-              return xa_be_a64_w256_exits_match_p(al_tail(jvz), al_nth(int64_t{2}, ex2), h4vs, h2vs);
+              return xa_be_a64_w256_exits_match_p(
+                al_tail(jvz),
+                al_nth(int64_t{2}, ex2),
+                h4vs,
+                h2vs,
+                h4m,
+                h2m
+              );
             }
           );
         }

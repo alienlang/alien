@@ -2253,18 +2253,43 @@
     ((equal op (car vars)) k)
     (t (xa-be-a64-w256-var-idx op (cdr vars) (fx+ k 1)))))
 
-;; True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
-;; or the same outside invariant operands to their shared remainder block.
-(def- xa-be-a64-w256-exits-match-p (as4 as2 h4vs h2vs)
+;; Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+;; `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
+(def- xa-be-a64-w256-hdr-proj (insts (i i64) (n i64) hvs m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+           (ds (xa-air-inst-dsts ins))
+           (args (xa-air-inst-args ins))
+           (m1 (if (and (or (equal op "l.val.bits") (equal op "l.copy"))
+                        (pairp ds) (null (cdr ds)) (pairp args) (null (cdr args)))
+                 (let ((idx (xa-be-a64-w256-var-idx (car args) hvs 0)))
+                   (if (fx>= idx 0)
+                     (put m (xa-air-v-dst-name (car ds)) (list 'proj op idx (xa-air-v-param-type (car ds))))
+                     m))
+                 m)))
+      (xa-be-a64-w256-hdr-proj insts (fx+ i 1) n hvs m1))))
+
+;; Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`.
+(def- xa-be-a64-w256-exit-key (op hvs hm)
+  (let ((p (xa-be-a64-w256-var-idx op hvs 0)))
+    (cond
+      ((fx>= p 0) (list 'param p))
+      ((and (pairp op) (eq (xa-air-v-op-tag op) 'var) (has hm (xa-air-v-op-arg1 op)))
+       (get hm (xa-air-v-op-arg1 op)))
+      (t (list 'inv op)))))
+
+;; True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+;; pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+(def- xa-be-a64-w256-exits-match-p (as4 as2 h4vs h2vs h4m h2m)
   (cond
     ((and (null as4) (null as2)) t)
     ((or (null as4) (null as2)) nil)
-    (t
-     (let ((p4 (xa-be-a64-w256-var-idx (car as4) h4vs 0))
-           (p2 (xa-be-a64-w256-var-idx (car as2) h2vs 0)))
-       (if (if (or (fx>= p4 0) (fx>= p2 0)) (fx= p4 p2) (equal (car as4) (car as2)))
-         (xa-be-a64-w256-exits-match-p (cdr as4) (cdr as2) h4vs h2vs)
-         nil)))))
+    ((equal (xa-be-a64-w256-exit-key (car as4) h4vs h4m)
+            (xa-be-a64-w256-exit-key (car as2) h2vs h2m))
+     (xa-be-a64-w256-exits-match-p (cdr as4) (cdr as2) h4vs h2vs h4m h2m))
+    (t nil)))
 
 ;; Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
 (def- xa-be-a64-w256-param-vren (ps1 ps2 m)
@@ -2343,8 +2368,12 @@
                  (h2ps (xa-air-blk-params h2))
                  (h4vs (xa-air-sroa-param-vars h4ps nil))
                  (h2vs (xa-air-sroa-param-vars h2ps nil))
+                 (h4is (xa-air-blk-insts h4))
+                 (h2is (xa-air-blk-insts h2))
+                 (h4m (xa-be-a64-w256-hdr-proj h4is 0 (vec-len h4is) h4vs (map)))
+                 (h2m (xa-be-a64-w256-hdr-proj h2is 0 (vec-len h2is) h2vs (map)))
                  (ex-ok (and (not (null ex2)) (equal (car jvz) (nth 1 ex2))
-                             (xa-be-a64-w256-exits-match-p (cdr jvz) (nth 2 ex2) h4vs h2vs)))
+                             (xa-be-a64-w256-exits-match-p (cdr jvz) (nth 2 ex2) h4vs h2vs h4m h2m)))
                  (chain-ok (and ex-ok (equal e4 e2) (xa-be-a64-w256-ptys-eq-p h4ps h2ps)
                                 (xa-be-a64-w256-pfacts-ok-p h4ps h2ps (xa-be-a64-w256-param-vren h2ps h4ps (map)))))
                  (ent4 (nth 1 targs)))
