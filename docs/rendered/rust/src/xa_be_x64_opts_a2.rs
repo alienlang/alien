@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -766,7 +766,8 @@ fn xa_be_x64_dss_pin_scan(xs: Val, pin_m: Val) -> Val {
 
 /// Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
 // local
-fn xa_be_x64_dss_del_span(off: Val, n: Val, dead_m: Val) -> Val {
+// !unique: dead_m: !map, -> !map
+fn xa_be_x64_dss_del_span(off: Val, n: Val, dead_m: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (n <= 0) {
         dead_m
     } else {
@@ -778,7 +779,8 @@ fn xa_be_x64_dss_del_span(off: Val, n: Val, dead_m: Val) -> Val {
 /// verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
 /// Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
 // local
-fn xa_be_x64_dss_intra_rev(rxs: Val, gc_floor: Val, safe_slot_min: Val, pin_m: Val, dead_m: Val, acc: Val, chg: Val) -> Val {
+// !unique: dead_m: !map
+fn xa_be_x64_dss_intra_rev(rxs: Val, gc_floor: Val, safe_slot_min: Val, pin_m: Val, dead_m: HashMap<Val, Val>, acc: Val, chg: Val) -> Val {
     if rxs.is_none() {
         cons(acc, chg)
     } else {
@@ -803,36 +805,30 @@ fn xa_be_x64_dss_intra_rev(rxs: Val, gc_floor: Val, safe_slot_min: Val, pin_m: V
                 }
             }
             2 | 38 | 135 | 143 | 245 | 261 | 95 | 114 => {
-                let d1 = if ((nth(2, ins) == 5) && dead_m.contains_key(nth(3, ins))) {
+                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, if ((nth(2, ins) == 5) && dead_m.contains_key(nth(3, ins))) {
                     map_del(dead_m, nth(3, ins))
                 } else {
                     dead_m
-                };
-                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+                }, cons(ins, acc), chg)
             }
             81 | 97 | 111 | 126 | 134 | 171 => {
-                let d1 = (if (nth(2, ins) == 5) { xa_be_x64_dss_del_span(nth(3, ins), 16, dead_m) } else { dead_m });
-                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (if (nth(2, ins) == 5) { xa_be_x64_dss_del_span(nth(3, ins), 16, dead_m) } else { dead_m }), cons(ins, acc), chg)
             }
             106 | 121 | 127 => {
-                let d1 = (if (nth(2, ins) == 5) { xa_be_x64_dss_del_span(nth(3, ins), 32, dead_m) } else { dead_m });
-                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (if (nth(2, ins) == 5) { xa_be_x64_dss_del_span(nth(3, ins), 32, dead_m) } else { dead_m }), cons(ins, acc), chg)
             }
             98 | 151 => {
-                let d1 = (if (nth(1, ins) == 5) { xa_be_x64_dss_del_span(nth(2, ins), 16, dead_m) } else { dead_m });
-                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (if (nth(1, ins) == 5) { xa_be_x64_dss_del_span(nth(2, ins), 16, dead_m) } else { dead_m }), cons(ins, acc), chg)
             }
             107 | 122 | 128 => {
-                let d1 = (if (nth(1, ins) == 5) { xa_be_x64_dss_del_span(nth(2, ins), 32, dead_m) } else { dead_m });
-                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (if (nth(1, ins) == 5) { xa_be_x64_dss_del_span(nth(2, ins), 32, dead_m) } else { dead_m }), cons(ins, acc), chg)
             }
             39 | 136 | 144 | 96 | 115 => {
-                let d1 = if ((nth(1, ins) == 5) && dead_m.contains_key(nth(2, ins))) {
+                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, if ((nth(1, ins) == 5) && dead_m.contains_key(nth(2, ins))) {
                     map_del(dead_m, nth(2, ins))
                 } else {
                     dead_m
-                };
-                xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+                }, cons(ins, acc), chg)
             }
             0 | 5 | 6 | 7 | 8 | 9 | 15 | 20 | 21 | 51 | 53 | 54 | 55 | 59 | 60 | 63 | 64 | 65 | 66 | 67 | 68 | 71 | 72 | 73 | 74 | 75 | 186 | 191 | 267 | 238 | 243 | 244 => {
                 xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (if (dead_m.len() == 0) { dead_m } else { HashMap::new() }), cons(ins, acc), chg)
@@ -5891,7 +5887,7 @@ fn xa_be_x64_lr_walk(xs: Val, cold_first: Val, gc_lo: Val, safe_min: Val, init_b
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if (pairp(cold_first) && (ins == cold_first)) {
+        if ((op == 0) && pairp(cold_first) && (nth(1, ins) == nth(1, cold_first))) {
             if al_truthy(&(chg)) {
                 xa_be_x64_lr_widen(xa_rev_prepend(acc, xs), None)
             } else {
@@ -5953,10 +5949,33 @@ fn xa_be_x64_lr_walk(xs: Val, cold_first: Val, gc_lo: Val, safe_min: Val, init_b
     }
 }
 
+/// Zero-alloc 1-pass check: true iff `xs` before `cold-first` has `(7|8 lh)` jumping to the immediately preceding numeric `(0 lh)`.
+// local
+fn xa_be_x64_lr_has_back_p(xs: Val, cold_first: Val, cur_lh: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) && pairp(cold_first) && (nth(1, ins) == nth(1, cold_first))) {
+            None
+        } else if (op == 0) {
+            xa_be_x64_lr_has_back_p(tail(xs), cold_first, (if numberp(nth(1, ins)) { nth(1, ins) } else { None }))
+        } else if (((op == 7) || (op == 8)) && (!cur_lh.is_none()) && (nth(1, ins) == cur_lh)) {
+            true
+        } else {
+            xa_be_x64_lr_has_back_p(tail(xs), cold_first, cur_lh)
+        }
+    }
+}
+
 /// Sink exit-only instructions out of top-tested single-block loop headers and invert into bottom-tested loops
 /// with exact symbolic translation validation over both loop-body and exit paths.
 pub fn xa_be_x64_lv_sink_rot_loops(ir_list: Val, cold_first: Val, safe_slot_min: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
-    if (ir_list.is_none() || lbl_to_bid.is_none() || live_in_m.is_none()) {
+    if (ir_list.is_none() ||
+        lbl_to_bid.is_none() ||
+        live_in_m.is_none() ||
+        (!(al_truthy(&(xa_be_x64_lr_has_back_p(ir_list, cold_first, None)))))) {
         ir_list
     } else {
         let pro = if ((!safe_slot_min.is_none()) && (safe_slot_min < 0)) {

@@ -4439,11 +4439,11 @@ def xa_be_x64_up_walk(xs, smin, ks, sm, acc):
             pairp(tail(r1)) and
             (al_num_eq(head(head(tail(r1))), 5) or al_num_eq(head(head(tail(r1))), 6)) and
             al_truthy(xa_be_x64_up_cmp_indep_p(ins, head(r1)))):
-            ks1 = xa_be_x64_up_next_ks(head(r1), head(head(r1)), smin, ks, acc)
-            sm1 = xa_be_x64_up_next_sm(head(r1), head(head(r1)), smin, sm)
+            ks1 = (None if al_num_eq(smin, 0) else xa_be_x64_up_next_ks(head(r1), head(head(r1)), smin, ks, acc))
+            sm1 = (None if al_num_eq(smin, 0) else xa_be_x64_up_next_sm(head(r1), head(head(r1)), smin, sm))
             return xa_be_x64_up_walk(tail(tail(r1)), smin, ks1, sm1, cons(head(tail(r1)), cons(ins, cons(head(r1), acc))))
         else:
-            return xa_be_x64_up_walk(r1, smin, xa_be_x64_up_next_ks(ins, op, smin, ks, acc), xa_be_x64_up_next_sm(ins, op, smin, sm), cons(ins, acc))
+            return xa_be_x64_up_walk(r1, smin, (None if al_num_eq(smin, 0) else xa_be_x64_up_next_ks(ins, op, smin, ks, acc)), (None if al_num_eq(smin, 0) else xa_be_x64_up_next_sm(ins, op, smin, sm)), cons(ins, acc))
 
 # True when `xs` contains a `(23/24 r _); (5/6 "o" _); (1 _ r)` overflow-copy candidate (0-alloc prescan).
 # local
