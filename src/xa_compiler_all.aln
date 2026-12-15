@@ -266261,10 +266261,10 @@ RI U2 ^ !RI0 xA8w
      t)
     (else nil)))
 
-;; Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+;; Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 (def xa-be-a64-peep-flag-reader-p (op)
   (case op
-    ((bcond bcond-far cset csel csinc csinv csneg ccmp-i fcsel-d mrs-sysreg hvc smc) t)
+    ((bcond bcond-far cset csel csinc csinv csneg ccmp-i fcsel-d adc adcs mrs-sysreg hvc smc raw-u32) t)
     (else nil)))
 
 ;; Look up to `fuel` flag-transparent instructions ahead (and across known-dead `b` targets) to prove NZCV flags dead.
@@ -266358,7 +266358,8 @@ RI U2 ^ !RI0 xA8w
 ;; Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 (def xa-be-a64-peep-flags-dead-both-p (rest tgt flag-m)
   (and (xa-be-a64-peep-flags-dead-next-p rest flag-m 16)
-       (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt))))
+       (or (not (xa-be-x64-peep-local-lbl-p tgt))
+           (and (not (null flag-m)) (has flag-m tgt)))))
 
 ;; Return true when a straight-line label body reaches single-GPR `ret` (`str-x 31 28 224` + epilogue + `ret`)
 ;; without reading any caller-saved GPR `x1..x17`.
@@ -267765,8 +267766,8 @@ RI U2 ^ !RI0 xA8w
          (if (fx>= n 1) (cons (reverse (cons ins acc)) (cdr xs)) nil))
         ((case op
            ((lbl b b-far bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-             bl blr br brk svc nop dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
-             align8 align16 align32 bytes zeros u32 u64 u64-lbl addr air-mark) t)
+             bl blr br brk svc hvc smc nop dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
+             align8 align16 align32 bytes zeros u32 u64 u64-lbl addr air-mark raw-u32) t)
            (else nil))
          nil)
         (t (xa-be-a64-peep-retblk-take (cdr xs) (cons ins acc) (fx+ n 1)))))))
@@ -272288,7 +272289,8 @@ RI U2 ^ !RI0 xA8w
                  (tgt (nth 2 o1)))
              (if (and (fx= (fxand live-aft rbit) 0)
                       (xa-be-a64-peep-flags-dead-blk-ft-p tail-out flag-m ft-fdead 16)
-                      (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))
+                      (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                          (and (not (null flag-m)) (has flag-m tgt))))
                (let ((eff-cc (if (equal (nth 1 o1) "ne") cc (xa-be-a64-invert-cc cc))))
                  (list (list 'bcond eff-cc tgt) tail-out tail-lout))
                nil)))
@@ -272386,7 +272388,8 @@ RI U2 ^ !RI0 xA8w
                     (equal (nth 1 o0) d) (not (equal b d)) (fx< b 31)
                     (fx= (fxand (car lout) (xa-be-a64-peep-gbit d)) 0)
                     (if (null tail-out) ft-fdead (xa-be-a64-peep-flags-dead-blk-p tail-out flag-m 16))
-                    (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))
+                    (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                        (and (not (null flag-m)) (has flag-m tgt))))
              (let ((cop (case (car sk) (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr))))
                (list 'shcmp (list cop b rn (cdr sk)) (list 'bcond sw tgt) tail-out tail-lout (car (cdr lout))))
              nil)))
@@ -272452,7 +272455,8 @@ RI U2 ^ !RI0 xA8w
                           (let ((after-o3 (cdr (cdr tail-out)))
                                 (tgt (nth 2 o3)))
                             (and (if (null after-o3) ft-fdead (xa-be-a64-peep-flags-dead-blk-p after-o3 flag-m 16))
-                                 (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))))))
+                                 (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                                     (and (not (null flag-m)) (has flag-m tgt))))))))
               (let* ((dst (nth 1 o1))
                      (o2 (car tail-out))
                      (lo2 (fxshr (nth 3 o1) k))
@@ -272481,7 +272485,8 @@ RI U2 ^ !RI0 xA8w
                        (or (equal (nth 1 o1) "ne") (equal (nth 1 o1) "eq"))
                        (let ((tgt (nth 2 o1)))
                          (and (xa-be-a64-peep-flags-dead-blk-ft-p tail-out flag-m ft-fdead 16)
-                              (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))))
+                              (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                                  (and (not (null flag-m)) (has flag-m tgt))))))
                   (let ((eff-cc (if (equal (nth 1 o1) "ne") cc (xa-be-a64-invert-cc cc))))
                     (list 'cset2 ins (list 'bcond eff-cc (nth 2 o1)) tail-out tail-lout laft)))
                  (t nil))))))
@@ -273502,14 +273507,16 @@ RI U2 ^ !RI0 xA8w
 
 ;; Run `xa-be-a64-peep-pair-ldst-ex-bp` while preventing `merge-epilogues` from threading or deduping across any `bp-lbls` edge.
 (def xa-be-a64-peep-pair-ldst-bp (xs fp-only bp-lbls)
-  (if (or fp-only (null bp-lbls) (fx= (map-len bp-lbls) 0))
-    (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls)
-    (if (not (xa-be-a64-bp-guard-needed-p xs bp-lbls))
-      (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls)
-      (let ((tok (list 'nop)))
-        (xa-be-a64-bp-guard-strip
-          (xa-be-a64-peep-pair-ldst-ex-bp (xa-be-a64-bp-guard-insert xs bp-lbls tok nil) nil fp-only bp-lbls)
-          tok nil)))))
+  (cond
+    ((or fp-only (null bp-lbls) (fx= (map-len bp-lbls) 0))
+     (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls))
+    ((not (xa-be-a64-bp-guard-needed-p xs bp-lbls))
+     (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls))
+    (t
+     (let ((tok (list 'nop)))
+       (xa-be-a64-bp-guard-strip
+         (xa-be-a64-peep-pair-ldst-ex-bp (xa-be-a64-bp-guard-insert xs bp-lbls tok nil) nil fp-only bp-lbls)
+         tok nil)))))
 
 ;; Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`).
 (def- xa-be-a64-peep-drop-keys-loop (ks m drop-m acc)
@@ -288910,9 +288917,9 @@ RI U2 ^ !RI0 xA8w
            (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
            (equal lbl "rt_b_error"))))
 
-;; True if `ins` reads NZCV flags.
+;; True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 (def xa-be-a64-ccsw-reads-flags-p (ins)
-  (case (car ins) ((bcond bcond-far cset csel csinc csinv csneg ccmp-i fcsel-d) t) (else nil)))
+  (xa-be-a64-peep-flag-reader-p (car ins)))
 
 ;; Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
 (def xa-be-a64-ccsw-setup-ok-p (xs d16 d17 df)
