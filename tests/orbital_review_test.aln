@@ -97,8 +97,18 @@
        (match (k/orbit-kepler-state (fv 1.0 0.0 0.0 0.0 1.4282856857085701 0.0) 10000.0 1.0)
          ((r/Err _) nil) ((r/Ok s) (triple? s (fv -2019.7721004383873 584.3457645381395 0.0) 0 3 1.0e-9)))))
 
-;; atan2(-0, +x) keeps the C99 negative zero that the optics and seismic copies return.
-(def- neg-zero-angle? () -> bool (f64< (f64/ 1.0 (k/orbit-atan2 -0.0 1.0)) 0.0))
+;; orbit-atan2 preserves all IEEE-754/C99 signed-zero quadrants: (-0,+x)=-0, (-0,+0)=-0, (+0,-0)=+pi, (-0,-0)=-pi, (-0,-x)=-pi.
+(def- neg-zero-angle? () -> bool
+  (let ((mz (f64* -1.0 0.0)) (ninf (f64/ -1.0 0.0)) (pi 3.141592653589793))
+    (and (f64< (f64/ 1.0 (k/orbit-atan2 mz 1.0)) 0.0)
+         (f64< (f64/ 1.0 (k/orbit-atan2 mz 0.0)) 0.0)
+         (f64> (f64/ 1.0 (k/orbit-atan2 0.0 0.0)) 0.0)
+         (f64= (k/orbit-atan2 0.0 mz) pi)
+         (f64= (k/orbit-atan2 mz mz) (f64- 0.0 pi))
+         (f64= (k/orbit-atan2 mz -1.0) (f64- 0.0 pi))
+         (f64= (k/orbit-atan2 mz ninf) (f64- 0.0 pi))
+         (f64= (k/orbit-atan2 1.0 mz) 1.5707963267948966)
+         (f64= (k/orbit-atan2 -1.0 mz) -1.5707963267948966))))
 
 ;; Print each check on either revision, so a single failure cannot conceal the remaining regression evidence.
 (def main () -> str

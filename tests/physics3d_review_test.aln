@@ -139,6 +139,15 @@
     (check (f64< (q/v3-y (c/collider-center (p/body-collider (body w1 2499)))) 7497.0) "2500-body drift did not integrate")
     "step 2500 stack OK"))
 
+;; Bounding linear-probe cap to table length prevents unbounded iteration DoS while keeping the last free slot reachable.
+(def- chash-cap-bound () -> str
+  (let* ((gmeta (i32-vec-from-list '(0 1 0 1)))
+         (tab (c/p3d-build-chash (i64-vec-make 4 1) gmeta 0 1 3 1000000000000))
+         (tlast (c/p3d-build-chash (i64-vec-set (i64-vec-make 4 1) 2 0) gmeta 0 1 3 1000000000000)))
+    (check (and (fx= (i64-vec-len tab) 4) (fx= (i64-vec-ref tab 0) 1)) "full chash table unexpectedly mutated")
+    (check (fx= (c/p3d-chash-get tlast 0 1) 0) "last free slot in chash unreachable under cap clamp")
+    "chash cap bound OK"))
+
 ;; Give each independent repro its own callable entrypoint and include it in one exact transcript.
 (def main () -> str
-  (cat (h1-main) "\n" (h2-main) "\n" (m3-main) "\n" (extreme-renorm) "\n" (h1-wide-body-index) "\n" (wasm-broadphase-stack) "\n" (wasm-step-stack) "\nALL_TESTS_PASSED"))
+  (cat (h1-main) "\n" (h2-main) "\n" (m3-main) "\n" (extreme-renorm) "\n" (h1-wide-body-index) "\n" (wasm-broadphase-stack) "\n" (wasm-step-stack) "\n" (chash-cap-bound) "\nALL_TESTS_PASSED"))
