@@ -387,6 +387,22 @@
       (ck-chunk-err "smuggle 68: forbidden CL in trailer" "0\r\nContent-Length: 5\r\n\r\n")
       (ck-chunk-err "smuggle 69: forbidden TE in trailer" "0\r\nTransfer-Encoding: chunked\r\n\r\n")
       (ck-chunk-err "smuggle 70: forbidden Host in trailer" "0\r\nHost: evil.com\r\n\r\n")
+      (ck-chunk-err "smuggle 71: forbidden Connection in trailer" "0\r\nConnection: close\r\n\r\n")
+      (ck-chunk-err "smuggle 72: forbidden TE header in trailer" "0\r\nTE: trailers\r\n\r\n")
+      (ck-chunk-err "smuggle 73: forbidden Trailer in trailer" "0\r\nTrailer: X-Sig\r\n\r\n")
+      (ck-chunk-err "smuggle 74: forbidden Keep-Alive in trailer" "0\r\nKeep-Alive: timeout=5\r\n\r\n")
+      (ck-chunk-err "smuggle 75: forbidden Upgrade in trailer" "0\r\nUpgrade: websocket\r\n\r\n")
+      (ck-chunk-err "smuggle 76: forbidden Proxy-Connection in trailer" "0\r\nProxy-Connection: keep-alive\r\n\r\n")
+      (ck-fmt-err "smuggle 77: encode rejects Connection trailer"
+        (http/http-encode-chunked-trailers "hi" 16 (list (cons "Connection" "close"))))
+      (ck-fmt-err "smuggle 78: encode rejects TE trailer"
+        (http/http-encode-chunked-trailers "hi" 16 (list (cons "TE" "trailers"))))
+      (ck-fmt-err "smuggle 79: encode rejects Trailer trailer"
+        (http/http-encode-chunked-trailers "hi" 16 (list (cons "Trailer" "X-Sig"))))
+      (ck "smuggle 80: streaming chunk decoder rejects Connection trailer"
+        (res/err-p (http/http-chunk-decoder-feed (http/http-chunk-decoder-new) "0\r\nConnection: close\r\n\r\n")))
+      (ck "smuggle 81: streaming chunk decoder rejects TE trailer"
+        (res/err-p (http/http-chunk-decoder-feed (http/http-chunk-decoder-new) "0\r\nTE: trailers\r\n\r\n")))
       ;; Serializer CRLF response-splitting & injection vectors (71..82)
       (ck-fmt-err "crlf 71: CR/LF in header value"
         (http/http-format-response "HTTP/1.1" 200 "OK" (list (cons "Set-Cookie" "a=1\r\nEvil: injected")) ""))
