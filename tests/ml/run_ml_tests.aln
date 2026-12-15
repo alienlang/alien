@@ -2107,6 +2107,13 @@
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
+      (run-main-cli-test-env repo-dir alien tmp-dir "m13_a100_infer_dist_preflight"
+        "tests/ml/m13_a100_infer_parity_test.aln"
+        (let ((rb (env-nonempty-nil "ALIEN_ML_RT_BIN")))
+          (if (and (stringp rb) (fx> (len rb) 0))
+            (list "--rt" rb "--dist-preflight-only")
+            (list "--dist-preflight-only")))
+        nil "M13_DIST_PREFLIGHT_PASSED")
       (run-modes-entry-env repo-dir alien "m13_lean_ml_proofs_test" "tests/ml/m13_lean_ml_proofs_test.aln"
         nil "xa-cli-main" "passed, 0 failed," (list 'o1) venv)
       (run-modes-entry-env repo-dir alien "t12_ml_types_test" "tests/ml/t12_ml_types_test.aln"

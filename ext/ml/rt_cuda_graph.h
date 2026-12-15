@@ -347,11 +347,16 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     cg->emb_tstate_handle = 0;
     cg->emb_hist_cap = 0;
     cg->emb_hist_pushes = 0;
+    cg->uses_static_kmajor = false;
+    cg->static_kmajor_epoch = 0;
     cg->in_use = false;
     if (!rt_lt_graphs_live(st) && !st->cu.is_capturing) st->cu.splitk.used_in_cgraph = false;
     rt_cublaslt_reap_retired(st); /* rt_cublaslt.h: buffers of freed streams wait for the last graph. */
     return true;
 }
+
+static bool rt_sk_cgraph_validate(RtState *st, const RtCudaGraph *cg,
+                                  char *errcode, char *errbuf, size_t errsz); /* rt_cuda_skinny_gemm.h */
 
 static bool rt_streams_drain_all(RtState *st, bool teardown);     /* rt_cuda_streams.h */
 static int rt_streams_get_active_sid(const RtState *st);          /* rt_cuda_streams.h */
@@ -724,20 +729,38 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
                           char *errcode, char *errbuf, size_t errsz) {
     int slot = rt_cgraph_lookup_slot(st, id);
     if (!rt_cgraph_supported(st) || slot == 0 || !st->cgraphs[slot].exec ||
-        repeat <= 0 || st->poisoned || st->cu.is_capturing) {
+        st->poisoned || st->cu.is_capturing) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA Graph id, repeat, or capture state");
     }
     RtCudaGraph *cg = &st->cgraphs[slot];
     if (rt_dist_graph_run_refused(slot, errcode, errbuf, errsz)) return false;
-    if (!rt_cuda_flash_validate_graph_slots(st, cg, errcode, errbuf, errsz)) return false;
-    if (!rt_cgraph_handles_live(st, cg)) {
-        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "CUDA Graph capture handles must remain live");
+    bool is_dist = rt_dist_graph_has(slot);
+    char local_ec[64] = {0}, local_eb[256] = {0};
+    bool local_ok = true;
+    if (repeat <= 0) {
+        local_ok = rt_cgraph_fail(local_ec, local_eb, sizeof(local_eb),
+                                  "ERR_INVALID_ARG", "invalid CUDA Graph id, repeat, or capture state");
+    } else if (is_dist && !do_sync) {
+        local_ok = rt_cgraph_fail(local_ec, local_eb, sizeof(local_eb),
+                                  "ERR_INVALID_ARG", "distributed CUDA Graph replay requires sync=1");
     }
-    if (rt_dist_graph_has(slot)) {
-        if (!do_sync) {
-            return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "distributed CUDA Graph replay requires sync=1");
-        }
-        return rt_dist_graph_run(st, slot, repeat, profile, NULL, NULL, errcode, errbuf, errsz);
+    if (local_ok) {
+        local_ok = rt_cuda_flash_validate_graph_slots(st, cg, local_ec, local_eb, sizeof(local_eb));
+    }
+    if (local_ok) {
+        local_ok = rt_sk_cgraph_validate(st, cg, local_ec, local_eb, sizeof(local_eb));
+    }
+    if (local_ok && !rt_cgraph_handles_live(st, cg)) {
+        local_ok = rt_cgraph_fail(local_ec, local_eb, sizeof(local_eb),
+                                  "ERR_STALE_HANDLE", "CUDA Graph capture handles must remain live");
+    }
+    if (is_dist) {
+        return rt_dist_graph_run(st, slot, repeat, profile,
+                                 local_ok ? NULL : local_ec, local_ok ? NULL : local_eb,
+                                 errcode, errbuf, errsz);
+    }
+    if (!local_ok) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, local_ec, local_eb);
     }
 
     RtEmbHistSlot *eh_slot = NULL;

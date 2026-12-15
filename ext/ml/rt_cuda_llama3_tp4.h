@@ -1572,7 +1572,8 @@ static bool rt_llama3_run(RtLlama3Call c, RtLlama3Model *m, int steps, char *rep
         int gid = rt_cgraph_lookup(c.st, m->step_graph);
         char gc[64] = {0}, gb[256] = {0};
         if (!gid || !c.st->cgraphs[gid].exec || !rt_dist_graph_has(gid) || !rt_dg_group(gid, gc, gb, sizeof(gb)) ||
-            !rt_dg_used_live(gid, gc, gb, sizeof(gb))) {
+            !rt_dg_used_live(gid, gc, gb, sizeof(gb)) ||
+            !rt_sk_cgraph_validate(c.st, &c.st->cgraphs[gid], gc, gb, sizeof(gb))) {
             strcpy(lc, gc[0] ? gc : "ERR_INTERNAL");
             snprintf(lb, sizeof(lb), "Llama-3 step graph unusable (close and re-open the model): %.180s",
                      gb[0] ? gb : "graph missing");
