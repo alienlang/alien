@@ -50,7 +50,7 @@
       (equal nm "rt_b_fxand") (equal nm "rt_b_fxor") (equal nm "rt_b_fxxor")
       (equal nm "rt_b_fxshl") (equal nm "rt_b_fxshr")
       (equal nm "rt_b_string_length") (equal nm "rt_b_char_code_at")
-      (equal nm "rt_b_string_eq_at") (equal nm "rt_b_string_find")
+      (equal nm "rt_b_string_eq_at") (equal nm "rt_b_str_eq") (equal nm "rt_b_string_find")
       (equal nm "rt_write_all") (equal nm "rt_write_cstr")))
 
 ;; True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist.

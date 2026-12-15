@@ -2228,6 +2228,14 @@
       (xaire-st-check "70o.simd_shr_bigpos_trap" m-ub3 "main" nil 500 nil 'trap "type")
       (xaire-st-check "70p.simd_shr_bigneg_trap" m-ub4 "main" nil 500 nil 'trap "type"))))
 
+;; Regression tests for Wave S1 `rt_b_str_eq` specialized string equality (equal, unequal, and non-string type trap).
+(def xaire-tests-26-str-eq ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m-eq "(air-module m (data s1 string \"alpha\") (data s2 string \"alpha\") (data s3 string \"beta\") (func main () -> (val val) (block entry () (= a (h.const (data s1))) (= b (h.const (data s2))) (= c (h.const (data s3))) (= r1 (call.rt (sym rt_b_str_eq) a b)) (= r2 (call.rt (sym rt_b_str_eq) a c)) (ret r1 r2))))")
+        (m-bad "(air-module m (data s1 string \"alpha\") (func main () -> (val) (block entry () (= a (h.const (data s1))) (= n (h.const 42)) (= r (call.rt (sym rt_b_str_eq) a n)) (ret r))))"))
+    (->> acc
+      (xaire-st-check "71a.rt_b_str_eq_vals" m-eq "main" nil 500 nil 'done "(values t nil)")
+      (xaire-st-check "71b.rt_b_str_eq_type_trap" m-bad "main" nil 500 nil 'trap "type"))))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2257,6 +2265,7 @@
     (xaire-tests-23-vred)
     (xaire-tests-24-word-rt)
     (xaire-tests-25-harden)
+    (xaire-tests-26-str-eq)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
