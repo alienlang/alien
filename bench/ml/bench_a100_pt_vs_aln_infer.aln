@@ -16,6 +16,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as sjson)
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
@@ -592,11 +593,17 @@
             (xf/xf-residual-rmsnorm-fwd! sess
               (decodebufs-t-out db) (decodebufs-x db) nil (layerw-mlp-norm lw)
               (decodebufs-x db) (decodebufs-h db) nil bsz d 0.00001))
-      (emit-linear! sess (layerw-wgu lw) (decodebufs-h db) (decodebufs-ff db) bsz)
-      (must "dec swiglu"
-            (xf/xf-swiglu-fwd! sess
-              (xf/xf-at (decodebufs-ff db) 0) (xf/xf-at (decodebufs-ff db) ff)
-              (decodebufs-ffo db) bsz ff (fx* 2 ff)))
+      (if (and (equal (modelw-mode mw) "bf16") (fx>= bsz 16) (fx<= bsz 128))
+        (must "dec gemm-swiglu"
+              (rt/rt-rpc sess (cat "XFORM_GEMM_SWIGLU " (str (decodebufs-h db)) " "
+                                   (str (linw-dense (layerw-wgu lw))) " " (str (decodebufs-ffo db)) " "
+                                   (str (decodebufs-ff db)) " " (str bsz) " " (str ff) " " (str d))))
+        (progn
+          (emit-linear! sess (layerw-wgu lw) (decodebufs-h db) (decodebufs-ff db) bsz)
+          (must "dec swiglu"
+                (xf/xf-swiglu-fwd! sess
+                  (xf/xf-at (decodebufs-ff db) 0) (xf/xf-at (decodebufs-ff db) ff)
+                  (decodebufs-ffo db) bsz ff (fx* 2 ff)))))
       (emit-linear! sess (layerw-wdown lw) (decodebufs-ffo db) (decodebufs-t-out db) bsz)
       (must "dec res-rms-next"
             (xf/xf-residual-rmsnorm-fwd! sess
@@ -1099,6 +1106,35 @@
     ((equal (car xs) "--") (cdr xs))
     (t (cli-args (cdr xs)))))
 
+;; Rejects --rt=... forms so typos or invalid paths never silently fall back to the default daemon.
+(def- cli-reject-rt-eq! ((args (list str))) -> bool
+  (cond
+    ((null args) t)
+    ((s/starts-with (car args) "--rt=")
+     (error (cat "bench_a100_pt_vs_aln_infer: use '--rt <path>' instead of " (car args))))
+    (t (cli-reject-rt-eq! (cdr args)))))
+
+;; Counts how many times flag appears in args (for rejecting duplicate --rt flags).
+(def- cli-count-flag ((args (list str)) (flag str) (acc i64)) -> i64
+  (cond
+    ((null args) acc)
+    ((equal (car args) flag) (cli-count-flag (cdr args) flag (fx+ acc 1)))
+    (t (cli-count-flag (cdr args) flag acc))))
+
+;; Resolves the git commit SHA (explicit --git-commit takes precedence, else git rev-parse HEAD or ALIEN_ML_GIT_COMMIT).
+(def- detect-git-commit! ((override str)) -> str !exec
+  (if (fx> (len override) 0)
+    override
+    (let ((r (sh/exec-cmd (list "git" "rev-parse" "HEAD") nil)))
+      (if (and (fx= (at r 0) 0) (fx>= (len (s/trim (at r 1))) 7))
+        (s/trim (at r 1))
+        (let ((ev (sh/getenv "ALIEN_ML_GIT_COMMIT")))
+          (if (and (stringp ev) (fx> (len ev) 0)) ev "unknown"))))))
+
+;; True iff a CUDA startup error explicitly indicates CUDA is unavailable (never a protocol/malformed-READY error).
+(def- cuda-unavail-err-p ((msg str)) -> bool
+  (s/starts-with msg "ERR_NO_CUDA UNAVAILABLE:"))
+
 ;; Looks up a "--flag value" pair in argv, raising on a dangling flag and returning default-val if absent.
 (def- cli-opt ((args (list str)) (flag str) (default-val str)) -> str
   (cond
@@ -1125,33 +1161,43 @@
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((raw-args (cli-args (sys-argv)))
          (args (if (null raw-args) (cdr (sys-argv)) raw-args))
+         (_eq (cli-reject-rt-eq! args))
+         (_dup (if (fx> (cli-count-flag args "--rt" 0) 1)
+                 (error "bench_a100_pt_vs_aln_infer: duplicate --rt flag")
+                 nil))
          (run-mode (cli-opt args "--mode" "bench"))
          (rt-bin (cli-opt args "--rt" "ext/ml/build/alien-ml-rt"))
+         (git-commit (detect-git-commit! (cli-opt args "--git-commit" "")))
          (models (split-csv (cli-opt args "--models" "llama3_1b,llama3_3b,llama3_8b")))
          (dtypes (split-csv (cli-opt args "--dtypes" "bf16,f32,w8a16,w4a16")))
          (ctx-len (or (s/parse-int-strict (cli-opt args "--ctx-len" "128")) 128))
          (iters (or (s/parse-int-strict (cli-opt args "--iters" "15")) 15))
          (out-json (cli-opt args "--out-json" ""))
          (pdir (cli-opt args "--parity-dir" "./parity_tmp"))
-         (_chk-rt (if (sh/exec-p rt-bin)
+         (_chk-rt (if (and (fx> (len rt-bin) 0) (sh/exec-p rt-bin))
                     t
                     (error (cat "bench_a100_pt_vs_aln_infer: --rt binary not executable: " rt-bin))))
          (sess-r (rt/rt-start-device rt-bin "cuda" 0)))
     (if (eq (car sess-r) 'err)
-      ;; Verify rt-bin is a working alien-ml-rt daemon via a CPU INFO handshake before reporting a
-      ;; CUDA-unavailable skip, so broken or non-daemon --rt binaries (e.g. /usr/bin/false) fail closed.
-      (let ((cpu-r (rt/rt-start rt-bin "cpu")))
-        (if (eq (car cpu-r) 'ok)
-          (let* ((cs (cdr cpu-r))
-                 (ir (rt/rt-info cs)))
-            (rt/rt-stop cs)
-            (if (eq (car ir) 'ok)
-              (progn
-                (print (cat "[SKIP] bench_a100_pt_vs_aln_infer: CUDA unavailable (" (str (cdr sess-r)) ")"))
-                0)
-              (error (cat "bench_a100_pt_vs_aln_infer: --rt daemon INFO probe failed (" (str (cdr ir)) ")"))))
-          (error (cat "bench_a100_pt_vs_aln_infer: --rt daemon failed to start ("
-                      (str (cdr sess-r)) "; cpu probe: " (str (cdr cpu-r)) ")"))))
+      ;; Only skip when CUDA startup explicitly reported ERR_NO_CUDA UNAVAILABLE AND a CPU INFO handshake
+      ;; confirms a working CPU-only alien-ml-rt daemon; malformed READY / crash / protocol faults fail closed.
+      (let ((cerr (str (cdr sess-r))))
+        (if (not (cuda-unavail-err-p cerr))
+          (error (cat "bench_a100_pt_vs_aln_infer: --rt CUDA startup failed: " cerr))
+          (let ((cpu-r (rt/rt-start rt-bin "cpu")))
+            (if (eq (car cpu-r) 'ok)
+              (let* ((cs (cdr cpu-r))
+                     (ir (rt/rt-info cs)))
+                (rt/rt-stop cs)
+                (if (and (eq (car ir) 'ok)
+                         (equal (map-get-or (cdr ir) "backend" "") "cpu")
+                         (equal (map-get-or (cdr ir) "sm_arch" "") "none"))
+                  (progn
+                    (print (cat "[SKIP] bench_a100_pt_vs_aln_infer: CUDA unavailable (" cerr ")"))
+                    0)
+                  (error (cat "bench_a100_pt_vs_aln_infer: --rt daemon CPU INFO probe failed (" (str (cdr ir)) ")"))))
+              (error (cat "bench_a100_pt_vs_aln_infer: --rt daemon failed to start ("
+                          cerr "; cpu probe: " (str (cdr cpu-r)) ")"))))))
       (let* ((sess (cdr sess-r))
              (_sw (must "static weights" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1")))
              (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))
@@ -1169,11 +1215,21 @@
                  (ok (run-parity-pairs! sess pdir pairs t))
                  (ah (info-int! sess "active_handles")))
             (rt/rt-stop sess)
-            (if (and ok (fx= ah 0)) 0 1))
+            (if (and ok (fx= ah 0))
+              (progn
+                (write-file (cat pdir "/parity_alien_meta.json")
+                            (cat "{\"git_commit\":" (sjson/encode git-commit)
+                                 ",\"sm_arch\":" (sjson/encode sm-arch)
+                                 ",\"all_ok\":true,\"active_handles_end\":0,\"cases\":7}\n"))
+                (print "ALN_PARITY_OK")
+                0)
+              (error (cat "bench_a100_pt_vs_aln_infer: parity failed (ok="
+                          (if ok "true" "false") " active_handles=" (str ah) ")"))))
           (let* ((runs-json (bench-all-models! sess models dtypes ctx-len iters nil))
                  (ah (info-int! sess "active_handles"))
-                 (full-json (cat "{\"backend\":\"alien-ml-cuda\",\"sm_arch\":\"" sm-arch
-                                 "\",\"hbm_peak_gbs\":2039.0,\"tc_bf16_peak_tflops\":312.0"
+                 (full-json (cat "{\"backend\":\"alien-ml-cuda\",\"git_commit\":" (sjson/encode git-commit)
+                                 ",\"sm_arch\":" (sjson/encode sm-arch)
+                                 ",\"hbm_peak_gbs\":2039.0,\"tc_bf16_peak_tflops\":312.0"
                                  ",\"fp32_peak_tflops\":19.5"
                                  ",\"attn_path\":{\"prefill\":\"FLASH_ATTN_FWD bshd\""
                                  ",\"decode\":\"ROPE_PAGED_KV_WRITE + PAGED_ATTN_DECODE\"}"

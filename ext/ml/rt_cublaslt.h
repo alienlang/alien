@@ -197,6 +197,7 @@ struct RtCublasLt {
     CUdeviceptr graph_ws[RT_MAX_CGRAPHS];
     CUdeviceptr spare_graph_ws[RT_LT_GRAPH_RESERVES], plan_ws;
     int n_spare_graph_ws;
+    uint64_t graph_ws_recycled;
     RtLtScratch *graph_scratch[RT_MAX_CGRAPHS];
     RtLtStreamBufs spare_transpose, plan_transpose;
     CUevent tune_start, tune_stop;
@@ -1313,10 +1314,15 @@ static CUdeviceptr rt_lt_recycle_workspace(RtState *st) {
         if (lt->graph_ws[i] && !st->cgraphs[i].in_use) {
             CUdeviceptr ws = lt->graph_ws[i];
             lt->graph_ws[i] = 0;
+            lt->graph_ws_recycled++;
             return ws;
         }
     }
     return 0;
+}
+
+static uint64_t rt_lt_graph_ws_recycled(const RtState *st) {
+    return (st && st->cublaslt) ? st->cublaslt->graph_ws_recycled : 0;
 }
 
 static CUdeviceptr rt_lt_alloc_workspace(RtState *st) {
