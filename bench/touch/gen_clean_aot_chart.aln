@@ -47,34 +47,34 @@
 (def- max2 ((a i64) (b i64)) -> i64
   (if (> a b) a b))
 
-;; Render both AlienPic (multi-screen win) and PulseFeed (small-app Active WIP) cleanly at 358 px.
+;; Render both AlienPic (multi-screen win) and PulseFeed (small-app Active WIP) on one shared scale.
 (def- svg ((ap-arm i64) (ap-c11 i64) (ap-sw i64) (pf-arm i64) (pf-c11 i64) (pf-hw i64) (dark bool)) -> str
   (let* ((bg (if dark "#161b22" "#f6f8fa"))
          (fg (if dark "#f0f6fc" "#1f2328"))
          (bd (if dark "#484f58" "#b6bec9"))
          (sub (if dark "#b1bac4" "#57606a"))
          (track (if dark "#30363d" "#d8dee4"))
-         (ap-max (max2 (max2 ap-arm ap-c11) ap-sw))
-         (pf-max (max2 (max2 pf-arm pf-c11) pf-hw))
+         (shared-max (max2 (max2 (max2 ap-arm ap-c11) ap-sw)
+                           (max2 (max2 pf-arm pf-c11) pf-hw)))
          (c-arm (if dark "#2dd4bf" "#0f766e"))
          (c-c11 (if dark "#a5b4fc" "#4338ca"))
          (c-sw (if dark "#fbbf24" "#a15c06"))
          (c-hw (if dark "#86efac" "#15803d")))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 386\" width=\"390\" height=\"386\" role=\"img\" aria-labelledby=\"title desc\">\n"
          "  <title id=\"title\">iOS stripped release executable sizes</title>\n"
-         "  <desc id=\"desc\">Linked and stripped arm64 iOS release executables excluding demo assets, showing AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI).</desc>\n"
+         "  <desc id=\"desc\">Linked and stripped arm64 iOS release executables excluding demo assets on one shared linear scale, showing AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI).</desc>\n"
          "  <style>text { font-family: system-ui, sans-serif; }</style>\n"
          "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"382\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
          "  <text x=\"16\" y=\"28\" fill=\"" fg "\" font-size=\"17\" font-weight=\"700\">iOS stripped executable sizes</text>\n"
          "  <text x=\"16\" y=\"49\" fill=\"" sub "\" font-size=\"14\">AlienPic (multi-screen, no demo assets)</text>\n"
-         (row "Direct ARM64 + UIKit" ap-arm ap-max 76 fg track c-arm)
-         (row "C11 + UIKit" ap-c11 ap-max 119 fg track c-c11)
-         (row "Generated SwiftUI" ap-sw ap-max 162 fg track c-sw)
+         (row "Direct ARM64 + UIKit" ap-arm shared-max 76 fg track c-arm)
+         (row "C11 + UIKit" ap-c11 shared-max 119 fg track c-c11)
+         (row "Generated SwiftUI" ap-sw shared-max 162 fg track c-sw)
          "  <line x1=\"16\" y1=\"194\" x2=\"370\" y2=\"194\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16\" y=\"220\" fill=\"" sub "\" font-size=\"14\">PulseFeed (small app; size Active WIP)</text>\n"
-         (row "Direct ARM64 + UIKit" pf-arm pf-max 247 fg track c-arm)
-         (row "C11 + UIKit" pf-c11 pf-max 290 fg track c-c11)
-         (row "Handwritten SwiftUI" pf-hw pf-max 333 fg track c-hw)
+         (row "Direct ARM64 + UIKit" pf-arm shared-max 247 fg track c-arm)
+         (row "C11 + UIKit" pf-c11 shared-max 290 fg track c-c11)
+         (row "Handwritten SwiftUI" pf-hw shared-max 333 fg track c-hw)
          "</svg>\n")))
 
 ;; In check mode, fail on byte drift and leave the repository unchanged.

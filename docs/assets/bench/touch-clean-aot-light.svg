@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 386" width="390" height="386" role="img" aria-labelledby="title desc">
   <title id="title">iOS stripped release executable sizes</title>
-  <desc id="desc">Linked and stripped arm64 iOS release executables excluding demo assets, showing AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI).</desc>
+  <desc id="desc">Linked and stripped arm64 iOS release executables excluding demo assets on one shared linear scale, showing AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI).</desc>
   <style>text { font-family: system-ui, sans-serif; }</style>
   <rect x="2" y="2" width="382" height="382" rx="10" fill="#f6f8fa" stroke="#b6bec9"/>
   <text x="16" y="28" fill="#1f2328" font-size="17" font-weight="700">iOS stripped executable sizes</text>
@@ -22,13 +22,13 @@
   <text x="16" y="247" fill="#1f2328" font-size="15">Direct ARM64 + UIKit</text>
   <text x="370" y="247" text-anchor="end" fill="#1f2328" font-size="15" font-weight="700">353440 B</text>
   <rect x="16" y="255" width="354" height="9" rx="4" fill="#d8dee4"/>
-  <rect x="16" y="255" width="354" height="9" rx="4" fill="#0f766e"/>
+  <rect x="16" y="255" width="107" height="9" rx="4" fill="#0f766e"/>
   <text x="16" y="290" fill="#1f2328" font-size="15">C11 + UIKit</text>
   <text x="370" y="290" text-anchor="end" fill="#1f2328" font-size="15" font-weight="700">353496 B</text>
   <rect x="16" y="298" width="354" height="9" rx="4" fill="#d8dee4"/>
-  <rect x="16" y="298" width="354" height="9" rx="4" fill="#4338ca"/>
+  <rect x="16" y="298" width="107" height="9" rx="4" fill="#4338ca"/>
   <text x="16" y="333" fill="#1f2328" font-size="15">Handwritten SwiftUI</text>
   <text x="370" y="333" text-anchor="end" fill="#1f2328" font-size="15" font-weight="700">110848 B</text>
   <rect x="16" y="341" width="354" height="9" rx="4" fill="#d8dee4"/>
-  <rect x="16" y="341" width="111" height="9" rx="4" fill="#15803d"/>
+  <rect x="16" y="341" width="34" height="9" rx="4" fill="#15803d"/>
 </svg>

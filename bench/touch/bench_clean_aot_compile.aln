@@ -407,6 +407,10 @@
       n
       (error (cat "bench_clean_aot_compile: zero Mach-O __text size for " label ": " path)))))
 
+;; Read a 16-bit little-endian integer after bounds checks by the caller.
+(def- load-u16le ((s str) (off i64)) -> i64
+  (+ (byte s off) (* 256 (byte s (+ off 1)))))
+
 ;; Read a 32-bit little-endian Mach-O field after bounds checks by the caller.
 (def- load-u32le ((s str) (off i64)) -> i64
   (+ (byte s off) (* 256 (byte s (+ off 1)))
@@ -427,13 +431,15 @@
           (error (cat label ": invalid __TEXT,__text bounds"))))
       (error (cat label ": unexpected direct emitter MH_OBJECT layout")))))
 
-;; Reject empty listings and any VM, bytecode, reload, or dev-tape symbols in nm output.
+;; Reject empty/unparsed listings and any VM, bytecode, reload, or dev-tape symbols in nm output.
 (def- verify-nm-symbols ((symbols str) (label str)) -> i64 (!exec !io)
-  (let* ((program (cat "NF >= 3 && $1 ~ /^[[:xdigit:]]+$/ && length($2) == 1 { "
-                       "n++; sym = $0; sub(/^[[:xdigit:]]+[[:space:]]+[A-Za-z][[:space:]]+/, \"\", sym); "
+  (let* ((program (cat "{ line = $0; sub(/^[[:space:]]+/, \"\", line); if (line == \"\") next; "
+                       "if (line ~ /^[[:xdigit:]]+[[:space:]]+[A-Za-z][[:space:]]+/) { "
+                       "n++; sym = line; sub(/^[[:xdigit:]]+[[:space:]]+[A-Za-z][[:space:]]+/, \"\", sym); "
+                       "} else { bad++; sym = line; } "
                        "if (sym ~ /^_?(am_vm_|am_bc_|am_reload_|am_app_load_bytecode|am_app_hot_reload|am_dev_tape_|am_ios_host_load_bytecode|am_ios_host_hot_reload|am_ios_host_tape_)/ || "
-                       "sym ~ /(loadBytecodeData:|hotReload|GestureTape|gestureTapeCount|DevErrorHud)/) print } "
-                       "END { if (n == 0) exit 2 }"))
+                       "sym ~ /(loadBytecodeData:|hotReload|GestureTape|gestureTapeCount|DevErrorHud)/) print line } "
+                       "END { if (n == 0 || bad > 0) exit 2 }"))
          (hits (must-exec-input (list "awk" program) symbols (cat "scan nonempty nm output " label))))
     (if (equal hits "")
       0
@@ -890,7 +896,7 @@
 
 ;; Benchmark wall-time + stripped binary sizes for one AlienTouch workload on Linux x86-64.
 (def- bench-linux-one ((w Workload) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
-                       (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                       (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
                        (quick bool)) -> str (!exec !fs-ro !io)
   (let* ((id (workload-id w))
          (app (workload-app-name w))
@@ -999,7 +1005,9 @@
          (st-d8-dbg (ktd8stats-d8-dbg kt-d8))
          (st-d8-rel (ktd8stats-d8-rel kt-d8))
          (st-kt-d8-dbg (ktd8stats-tot-dbg kt-d8))
-         (st-kt-d8-rel (ktd8stats-tot-rel kt-d8)))
+         (st-kt-d8-rel (ktd8stats-tot-rel kt-d8))
+         (_ (validate-dex-file (cat dex-dbg-dir "/classes.dex") dexdump (cat id " d8_debug")))
+         (_ (validate-dex-file (cat dex-rel-dir "/classes.dex") dexdump (cat id " d8_release"))))
     (print (cat "  [linux " id "] arm64_ios.o=" (fmt-ms (benchstat-median-us st-arm-ios))
                 " arm64_and.o=" (fmt-ms (benchstat-median-us st-arm-and))
                 " | c11(-O0/-O2)=" (fmt-ms (benchstat-median-us st-c-o0)) "/" (fmt-ms (benchstat-median-us st-c-o2))
@@ -1037,18 +1045,18 @@
 
 ;; Map Linux wall benchmark across selected workloads.
 (def- bench-linux-list ((ws (list Workload)) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
-                        (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                        (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
                         (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
   (if (null ws)
     (reverse acc)
-    (bench-linux-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar clang quick
+    (bench-linux-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar dexdump clang quick
                       (cons (bench-linux-one (car ws) work-dir bdir swiftc kotlinc kt-stdlib
-                                             d8 android-jar clang quick)
+                                             d8 android-jar dexdump clang quick)
                             acc))))
 
 ;; Measure perf stat instructions:u + stripped ELF sizes for one workload on Linux x86-64.
 (def- bench-linux-perf-one ((w Workload) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
-                            (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                            (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
                             (quick bool)) -> str (!exec !fs-ro !io)
   (let* ((id (workload-id w))
          (app (workload-app-name w))
@@ -1188,8 +1196,8 @@
          "        \"alien_direct_arm64_ios_obj\": " (size-json (emitted-macho-size ios-o id)) ",\n"
          "        \"alien_direct_arm64_android_obj\": " (size-json sz-arm-and) ",\n"
          "        \"kotlinc_jar\": " (file-size-json kt-jar id) ",\n"
-         "        \"d8_debug_dex\": " (dex-file-size-json (cat dex-dbg-dir "/classes.dex") id) ",\n"
-         "        \"d8_release_dex\": " (dex-file-size-json (cat dex-rel-dir "/classes.dex") id) ",\n"
+         "        \"d8_debug_dex\": " (dex-file-size-json (cat dex-dbg-dir "/classes.dex") dexdump id) ",\n"
+         "        \"d8_release_dex\": " (dex-file-size-json (cat dex-rel-dir "/classes.dex") dexdump id) ",\n"
          "        \"c11_clang_o2_app_link_stripped\": " (size-json sz-c-o2) ",\n"
          "        \"c11_clang_o2_full_stripped\": " (size-json sz-c-full-o2) ",\n"
          "        \"swiftc_osize_stripped\": " (size-json sz-sw-osz) "\n"
@@ -1198,13 +1206,13 @@
 
 ;; Run the counter benchmark once for each selected workload.
 (def- bench-linux-perf-list ((ws (list Workload)) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
-                             (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                             (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
                              (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
   (if (null ws)
     (reverse acc)
-    (bench-linux-perf-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar clang quick
+    (bench-linux-perf-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar dexdump clang quick
                            (cons (bench-linux-perf-one (car ws) work-dir bdir swiftc kotlinc kt-stdlib
-                                                       d8 android-jar clang quick)
+                                                       d8 android-jar dexdump clang quick)
                                  acc))))
 
 ;; Compute Adler-32 over dex[i..n) for DEX header checksum validation.
@@ -1215,22 +1223,93 @@
            (b1 (mod (+ b a1) 65521)))
       (adler32-loop s (+ i 1) n a1 b1))))
 
-;; Check whether byte b is an ASCII decimal digit ('0'..'9').
-(def- digit-byte? ((b i64)) -> bool
-  (and (>= b 48) (<= b 57)))
+;; Check whether a 3-byte DEX version string is an official Android DEX format version.
+(def- valid-dex-version? ((v str)) -> bool
+  (or (equal v "035") (equal v "037") (equal v "038")
+      (equal v "039") (equal v "040") (equal v "041")))
+
+;; Check whether a 16-bit map item type code is defined by the Android DEX specification.
+(def- valid-dex-map-type? ((tp i64)) -> bool
+  (or (and (>= tp 0) (<= tp 8))
+      (and (>= tp 4096) (<= tp 4099))
+      (and (>= tp 8192) (<= tp 8198))
+      (= tp 61440)))
+
+;; Validate every DEX map_list entry for known type, zero padding, bounds, uniqueness, and required items.
+(def- validate-dex-map-loop ((dex str) (base i64) (i i64) (cnt i64) (n i64) (map-off i64)
+                             (seen (map i64 bool)) (saw-hdr bool) (saw-map bool)) -> bool
+  (if (>= i cnt)
+    (and saw-hdr saw-map)
+    (let* ((p (+ base (* i 12)))
+           (tp (load-u16le dex p))
+           (unused (load-u16le dex (+ p 2)))
+           (sz (load-u32le dex (+ p 4)))
+           (ioff (load-u32le dex (+ p 8))))
+      (if (and (valid-dex-map-type? tp)
+               (= unused 0)
+               (> sz 0)
+               (>= ioff 0)
+               (< ioff n)
+               (not (has seen tp))
+               (if (= tp 0) (and (= sz 1) (= ioff 0)) t)
+               (if (= tp 4096) (and (= sz 1) (= ioff map-off)) t))
+        (validate-dex-map-loop dex base (+ i 1) cnt n map-off
+                               (put seen tp t) (or saw-hdr (= tp 0)) (or saw-map (= tp 4096)))
+        nil))))
+
+;; Decode an unsigned LEB128 integer within [p, lim), returning (next-pos . value) or (-1 . 0).
+(def- decode-uleb128 ((dex str) (p i64) (lim i64) (shift i64) (steps i64) (acc i64)) -> (pair i64 i64)
+  (if (or (>= p lim) (>= steps 5))
+    (cons -1 0)
+    (let ((b (byte dex p)))
+      (if (and (= steps 4) (>= b 16))
+        (cons -1 0)
+        (let ((val (+ acc (* (mod b 128) shift))))
+          (if (< b 128)
+            (cons (+ p 1) val)
+            (decode-uleb128 dex (+ p 1) lim (* shift 128) (+ steps 1) val)))))))
+
+;; Verify NUL-terminated MUTF-8 string bytes in [p, lim) have exactly want UTF-16 code units.
+(def- validate-mutf8-len ((dex str) (p i64) (lim i64) (units i64) (want i64)) -> bool
+  (if (>= p lim)
+    nil
+    (let ((b (byte dex p)))
+      (cond
+        ((= b 0) (= units want))
+        ((< b 128) (validate-mutf8-len dex (+ p 1) lim (+ units 1) want))
+        ((and (>= b 192) (< b 224))
+         (if (and (< (+ p 1) lim) (= (/ (byte dex (+ p 1)) 64) 2))
+           (validate-mutf8-len dex (+ p 2) lim (+ units 1) want)
+           nil))
+        ((and (>= b 224) (< b 240))
+         (if (and (< (+ p 2) lim) (= (/ (byte dex (+ p 1)) 64) 2) (= (/ (byte dex (+ p 2)) 64) 2))
+           (validate-mutf8-len dex (+ p 3) lim (+ units 1) want)
+           nil))
+        (t nil)))))
+
+;; Validate every DEX string_ids entry lies within data and matches its declared MUTF-8 length.
+(def- validate-dex-strings-loop ((dex str) (str-off i64) (i i64) (cnt i64)
+                                 (data-off i64) (data-end i64)) -> bool
+  (if (>= i cnt)
+    t
+    (let ((sdoff (load-u32le dex (+ str-off (* i 4)))))
+      (if (or (< sdoff data-off) (>= sdoff data-end))
+        nil
+        (let ((u (decode-uleb128 dex sdoff data-end 1 0 0)))
+          (if (and (>= (car u) 0) (validate-mutf8-len dex (car u) data-end 0 (cdr u)))
+            (validate-dex-strings-loop dex str-off (+ i 1) cnt data-off data-end)
+            nil))))))
 
 ;; Verify a required non-empty 4-byte-aligned DEX table lies strictly within [112, n].
 (def- dex-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
   (and (> cnt 0) (>= off 112) (= (mod off 4) 0) (<= (+ off (* cnt elem-bytes)) n)))
 
-;; Validate Android DEX magic, version digits, header invariants, Adler-32, and tables.
+;; Validate Android DEX magic, supported version, header invariants, Adler-32, map, and string tables.
 (def- validate-dex-bytes ((dex str) (label str)) -> i64
   (let ((n (len dex)))
     (if (and (>= n 112)
              (equal (sub dex 0 4) "dex\n")
-             (digit-byte? (byte dex 4))
-             (digit-byte? (byte dex 5))
-             (digit-byte? (byte dex 6))
+             (valid-dex-version? (sub dex 4 7))
              (= (byte dex 7) 0)
              (= (load-u32le dex 32) n)
              (= (load-u32le dex 36) 112)
@@ -1239,23 +1318,43 @@
       (let* ((map-off (load-u32le dex 52))
              (map-ok (and (>= map-off 112) (= (mod map-off 4) 0) (<= (+ map-off 4) n)
                           (let ((msz (load-u32le dex map-off)))
-                            (and (> msz 0) (<= (+ map-off 4 (* msz 12)) n)))))
-             (str-ok (dex-table-ok? (load-u32le dex 56) (load-u32le dex 60) 4 n))
+                            (and (> msz 0) (<= msz 64) (<= (+ map-off 4 (* msz 12)) n)
+                                 (validate-dex-map-loop dex (+ map-off 4) 0 msz n map-off (map) nil nil)))))
+             (str-cnt (load-u32le dex 56))
+             (str-off (load-u32le dex 60))
+             (str-ok (dex-table-ok? str-cnt str-off 4 n))
              (typ-ok (dex-table-ok? (load-u32le dex 64) (load-u32le dex 68) 4 n))
              (cls-ok (dex-table-ok? (load-u32le dex 96) (load-u32le dex 100) 32 n))
              (data-sz (load-u32le dex 104))
              (data-off (load-u32le dex 108))
              (data-ok (and (> data-sz 0) (>= data-off 112) (<= (+ data-off data-sz) n))))
-        (if (and map-ok str-ok typ-ok cls-ok data-ok)
+        (if (and map-ok str-ok typ-ok cls-ok data-ok
+                 (validate-dex-strings-loop dex str-off 0 str-cnt data-off (+ data-off data-sz)))
           0
-          (error (cat label ": invalid DEX section/map table layout"))))
-      (error (cat label ": invalid DEX magic, header, or Adler-32 checksum")))))
+          (error (cat label ": invalid DEX section, map, or string table layout"))))
+      (error (cat label ": invalid DEX magic, version, header, or Adler-32 checksum")))))
 
-;; Validate a standalone d8 classes.dex payload before formatting its raw and gzip-9 sizes.
-(def- dex-file-size-json ((path str) (label str)) -> str (!exec !fs-ro !io)
+;; Resolve optional Android SDK dexdump, logging [SKIP] to stderr when absent.
+(def- resolve-dexdump ((sdk-dir str)) -> str (!fs-ro !io)
+  (let ((dd (cat sdk-dir "/build-tools/35.0.0/dexdump")))
+    (if (and (sh/file-p dd) (sh/exec-p dd))
+      dd
+      (progn
+        (print-err (cat "[SKIP] dexdump not found at " dd "; using pure-Alien DEX validator only"))
+        ""))))
+
+;; Validate an on-disk classes.dex with both pure-Alien DEX checks and SDK dexdump when available.
+(def- validate-dex-file ((path str) (dexdump str) (label str)) -> i64 (!exec !fs-ro !io)
   (let ((dex (read-file path)))
     (validate-dex-bytes dex (cat label " " path))
-    (file-size-json path label)))
+    (if (not (equal dexdump ""))
+      (progn (must-exec (list dexdump "-f" path) (cat label " dexdump " path)) 0)
+      0)))
+
+;; Validate a standalone d8 classes.dex payload before formatting its raw and gzip-9 sizes.
+(def- dex-file-size-json ((path str) (dexdump str) (label str)) -> str (!exec !fs-ro !io)
+  (validate-dex-file path dexdump label)
+  (file-size-json path label))
 
 ;; Fail closed if unzip cannot read the primary DEX or DEX structural/dexdump checks fail.
 (def- extract-primary-dex ((apk str) (dexdump str) (tmp-dex str) (label str)) -> str (!exec !fs !io)
@@ -1336,7 +1435,7 @@
   0)
 
 ;; Run selected (or all 4) Android SDK 35 Compose Gradle clean benchmarks.
-(def- bench-linux-gradle ((work-dir str) (bdir str) (gradle str) (sdk-dir str)
+(def- bench-linux-gradle ((work-dir str) (bdir str) (gradle str) (sdk-dir str) (dexdump str)
                           (flt str) (quick bool)) -> (list str) (!exec !fs !fs-ro !io)
   (let* ((emit-kt (cat bdir "/emit_kotlin"))
          (pf-gen (cat work-dir "/gradle_pf_gen"))
@@ -1358,9 +1457,7 @@
     (stage-hw-compose pf-gen ap-hw "AlienPicHandwritten" "com.comparator.alienpic.compose"
                       "com/comparator/alienpic/compose" "AlienPicComposeActivity"
                       "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt" sdk-dir)
-    (let* ((dd (cat sdk-dir "/build-tools/35.0.0/dexdump"))
-           (dexdump (if (and (sh/file-p dd) (sh/exec-p dd)) dd ""))
-           (r1 (if (or (equal flt "") (equal flt "pulse_feed_generated_compose"))
+    (let* ((r1 (if (or (equal flt "") (equal flt "pulse_feed_generated_compose"))
                  (list (bench-gradle-project "pulse_feed_generated_compose" "generated_compose"
                                              "examples/touch/pulse_feed.aln" pf-gen gradle dexdump quick))
                  nil))
@@ -1426,6 +1523,7 @@
          (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
          (d8 (cat sdk-dir "/build-tools/35.0.0/d8"))
          (android-jar (cat sdk-dir "/platforms/android-35/android.jar"))
+         (dexdump (resolve-dexdump sdk-dir))
          (gradle (sh/getenv-or "GRADLE" (cat home "/.local/opt/gradle-8.11.1/bin/gradle")))
          (clang (sh/getenv-or "CLANG" "clang"))
          (_ (require-linux-tools clang swiftc kotlinc d8 android-jar kt-stdlib))
@@ -1442,15 +1540,17 @@
          (_ (print "=== Clean AOT Compile-Time Benchmark (Linux x86-64, Zero Hot Reload) ==="))
          (_ (build-linux-c11-libs work-dir clang))
          (w-rows (bench-linux-list ws work-dir bdir swiftc kotlinc kt-stdlib
-                                   d8 android-jar clang (cliopts-quick opts) nil))
+                                   d8 android-jar dexdump clang (cliopts-quick opts) nil))
          (g-rows (if (cliopts-skip-gradle opts)
                    nil
-                   (bench-linux-gradle work-dir bdir gradle sdk-dir "" (cliopts-quick opts))))
+                   (bench-linux-gradle work-dir bdir gradle sdk-dir dexdump "" (cliopts-quick opts))))
          (json (cat "{\n"
                     "  \"platform\": \"linux-x86_64\",\n"
                     "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
                     "  \"c11_aot_only\": true,\n"
                     "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+                    "  \"strip_outside_timing\": true,\n"
+                    "  \"dexdump_available\": " (if (equal dexdump "") "false" "true") ",\n"
                     (if (cliopts-skip-gradle opts) ""
                       "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
                     "  \"methodology\": \"Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
@@ -1478,6 +1578,7 @@
          (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
          (d8 (cat sdk-dir "/build-tools/35.0.0/d8"))
          (android-jar (cat sdk-dir "/platforms/android-35/android.jar"))
+         (dexdump (resolve-dexdump sdk-dir))
          (clang (sh/getenv-or "CLANG" "clang"))
          (_ (require-linux-tools clang swiftc kotlinc d8 android-jar kt-stdlib))
          (_ (require-java21))
@@ -1491,12 +1592,14 @@
          (_ (print "=== Clean AOT Perf Stat (instructions:u) + Stripped ELF Size Benchmark (Linux x86-64) ==="))
          (_ (build-linux-c11-libs work-dir clang))
          (p-rows (bench-linux-perf-list ws work-dir bdir swiftc kotlinc kt-stdlib
-                                        d8 android-jar clang (cliopts-quick opts) nil))
+                                        d8 android-jar dexdump clang (cliopts-quick opts) nil))
          (json (cat "{\n"
                     "  \"platform\": \"linux-x86_64\",\n"
                     "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
                     "  \"c11_aot_only\": true,\n"
                     "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+                    "  \"strip_outside_timing\": true,\n"
+                    "  \"dexdump_available\": " (if (equal dexdump "") "false" "true") ",\n"
                     "  \"methodology\": \"Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
                     "  \"toolchains\": {\n"
                     "    \"clang\": " (json-str clang-ver) ",\n"
@@ -1816,6 +1919,7 @@
                     "  \"platform\": \"macos-arm64-iphoneos\",\n"
                     "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
                     "  \"c11_aot_only\": true,\n"
+                    "  \"c11_core_source_count\": " (str (len (core-ios-uikit-aot-srcs))) ",\n"
                     "  \"strip_outside_timing\": true,\n"
                     "  \"zero_vm_symbols_audit_scope\": \"final-timed-release-links-before-strip\",\n"
                     "  \"cpu\": " (json-str cpu-brand) ",\n"
@@ -1848,16 +1952,18 @@
          (_ (if (sh/file-p (cat sdk-dir "/platforms/android-35/android.jar")) 0
               (error "clean AOT benchmark: Android SDK 35 android.jar is missing")))
          (gradle-ver (version-line (list gradle "--version") "/^Gradle /" "Gradle version"))
+         (dexdump (resolve-dexdump sdk-dir))
          (_ (must-exec (list "mkdir" "-p" work-dir) "mkdir work-dir"))
          (_ (require-perf work-dir))
          (bdir (ensure-linux-bins work-dir (cliopts-bin-dir opts)))
          (_ (print "=== Clean AOT Compile-Time + Perf Stat Benchmark (Android SDK 35 Gradle Compose + R8) ==="))
-         (g-rows (bench-linux-gradle work-dir bdir gradle sdk-dir (cliopts-workload-filter opts) (cliopts-quick opts)))
+         (g-rows (bench-linux-gradle work-dir bdir gradle sdk-dir dexdump (cliopts-workload-filter opts) (cliopts-quick opts)))
          (json (cat "{\n"
                     "  \"platform\": \"linux-x86_64-android-gradle\",\n"
                     "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
                     "  \"gradle_kotlin_in_process\": true,\n"
                     "  \"gradle_kotlin_incremental\": false,\n"
+                    "  \"dexdump_available\": " (if (equal dexdump "") "false" "true") ",\n"
                     "  \"methodology\": \"Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.\",\n"
                     "  \"toolchains\": {\n"
                     "    \"gradle\": " (json-str gradle-ver) ",\n"
@@ -1887,11 +1993,25 @@
 (def- push-u32le-list ((sb !strbuf) (xs (list i64))) -> !strbuf
   (if (null xs) sb (push-u32le-list (push-u32le sb (car xs)) (cdr xs))))
 
-;; Build a minimal structurally valid 160-byte DEX payload for self-check regressions.
-(def- make-valid-dex-fixture () -> str
-  (let* ((fields (list 160 112 305419896 0 0 144 1 112 1 112 0 0 0 0 0 0 1 112 48 112
-                       0 0 0 0 0 0 0 0 1 0 0 0))
-         (tail (strbuf-to-str (push-u32le-list (push-zeros (strbuf-new 160) 20) fields)))
+;; Build a DEX fixture with explicit version, map item type, and declared string length.
+(def- make-dex-fixture ((ver str) (map-tp0 i64) (decl-len i64)) -> str
+  (let* ((fields (list 208 112 305419896 0 0 180 1 112 1 112 0 0 0 0 0 0 1 112 96 112
+                       144 0 0 0 0 0 0 0))
+         ;; Offset 144..179: string_data_item (decl-len, "ok", NUL) + pad; 180..207: map_list (HEADER+MAP_LIST).
+         (tail (strbuf-to-str
+                 (push-u32le-list
+                   (push-zeros
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (push-u32le-list (push-zeros (strbuf-new 208) 20) fields)
+                             decl-len)
+                           111)
+                         107)
+                       0)
+                     32)
+                   (list 2 map-tp0 1 0 4096 1 180))))
          (ck (adler32-loop tail 0 (len tail) 1 0))
          (hdr (strbuf-to-str
                 (push-u32le
@@ -1902,7 +2022,8 @@
                           (strbuf-push-byte!
                             (strbuf-push-byte!
                               (strbuf-push-byte!
-                                (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10) 48) 51) 53) 0)
+                                (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10)
+                            (byte ver 0)) (byte ver 1)) (byte ver 2)) 0)
                   ck))))
     (cat hdr tail)))
 
@@ -1917,20 +2038,28 @@
          (absent (xa-try (lambda () -> i64 (verify-nm-symbols "" "fixture"))))
          (dirty-vm (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_vm_invoke\n" "fixture"))))
          (dirty-delta (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_bc_apply_delta\n" "fixture"))))
+         (dirty-leadsp (xa-try (lambda () -> i64 (verify-nm-symbols "  00000010 T _am_bc_apply_delta\n" "fixture"))))
+         (dirty-unparsed (xa-try (lambda () -> i64 (verify-nm-symbols "not-a-valid-nm-row\n" "fixture"))))
          (dirty-tape (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_dev_tape_init\n" "fixture"))))
          (dirty-objc (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 t -[AMUIKitHost hotReloadDiffWithBytecodeData:]\n" "fixture"))))
-         (valid-dex (make-valid-dex-fixture))
-         (bad-ver-dex (cat "dex\nBAD!" (sub valid-dex 8 (len valid-dex))))
-         (bad-ck-dex (cat (sub valid-dex 0 159) "X"))
-         (dex-bad-ver (xa-try (lambda () -> i64 (validate-dex-bytes bad-ver-dex "fixture"))))
+         (valid-dex (make-dex-fixture "035" 0 2))
+         (bad-ver999 (make-dex-fixture "999" 0 2))
+         (bad-maptp (make-dex-fixture "035" 39321 2))
+         (bad-strlen (make-dex-fixture "035" 0 1))
+         (bad-ck-dex (cat (sub valid-dex 0 207) "X"))
+         (dex-bad-ver (xa-try (lambda () -> i64 (validate-dex-bytes bad-ver999 "fixture"))))
+         (dex-bad-map (xa-try (lambda () -> i64 (validate-dex-bytes bad-maptp "fixture"))))
+         (dex-bad-str (xa-try (lambda () -> i64 (validate-dex-bytes bad-strlen "fixture"))))
          (dex-bad-ck (xa-try (lambda () -> i64 (validate-dex-bytes bad-ck-dex "fixture")))))
     (if (and (= (find-perf-insns-line (list good) good "fixture" 0) 12345)
              (= (verify-nm-symbols "00000010 T _main\n" "fixture") 0)
              (= (validate-dex-bytes valid-dex "fixture") 0)
              (eq (at dup 0) 'err) (eq (at bad 0) 'err) (eq (at dec 0) 'err)
              (eq (at absent 0) 'err) (eq (at dirty-vm 0) 'err)
-             (eq (at dirty-delta 0) 'err) (eq (at dirty-tape 0) 'err)
-             (eq (at dirty-objc 0) 'err) (eq (at dex-bad-ver 0) 'err) (eq (at dex-bad-ck 0) 'err))
+             (eq (at dirty-delta 0) 'err) (eq (at dirty-leadsp 0) 'err)
+             (eq (at dirty-unparsed 0) 'err) (eq (at dirty-tape 0) 'err)
+             (eq (at dirty-objc 0) 'err) (eq (at dex-bad-ver 0) 'err)
+             (eq (at dex-bad-map 0) 'err) (eq (at dex-bad-str 0) 'err) (eq (at dex-bad-ck 0) 'err))
       (progn (print "[PASS] clean AOT parser fixtures") 0)
       (error "clean AOT parser fixture accepted invalid measurement output"))))
 
