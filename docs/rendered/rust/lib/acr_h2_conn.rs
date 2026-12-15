@@ -628,8 +628,8 @@ pub mod acr_h2_conn {
             } else if ((mode == 2) && al_truthy(&(_cu::gs_forbidden_trailer_p(k)))) {
                 ph_fail(ph, concat("forbidden trailer header ", k))
             } else if (k == "te") {
-                if ((!(v == "trailers")) || frags.contains_key("te")) {
-                    ph_fail(ph, "TE other than single trailers")
+                if ((!(mode == 0)) || (!(v == "trailers")) || frags.contains_key("te")) {
+                    ph_fail(ph, "TE other than single trailers in request")
                 } else {
                     parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v))
                 }
@@ -730,17 +730,21 @@ pub mod acr_h2_conn {
             reverse(acc)
         } else {
             let k = head(keys);
-            let kl = string_downcase(k);
-            let v = m.get(k);
-            if ((!al_truthy(&(hdr_name_ok(kl)))) ||
-                (al_at(kl, 0) == 58) ||
-                al_truthy(&(conn_specific_hdr_p(kl))) ||
-                ((kl == "te") && (!(v == "trailers")))) {
+            if (!m.contains_key(k)) {
                 map_to_header_pairs(m, tail(keys), acc)
-            } else if (kl == "set-cookie") {
-                map_to_header_pairs(m, tail(keys), push_hdr_values(kl, reverse(split_lf_loop(v, 0, 0, v.len(), None)), acc))
             } else {
-                map_to_header_pairs(m, tail(keys), push_hdr_values(kl, vec![v], acc))
+                let kl = string_downcase(k);
+                let v = m.get(k);
+                if ((!al_truthy(&(hdr_name_ok(kl)))) ||
+                    (al_at(kl, 0) == 58) ||
+                    al_truthy(&(conn_specific_hdr_p(kl))) ||
+                    ((kl == "te") && (!(v == "trailers")))) {
+                    map_to_header_pairs(m, tail(keys), acc)
+                } else if (kl == "set-cookie") {
+                    map_to_header_pairs(m, tail(keys), push_hdr_values(kl, reverse(split_lf_loop(v, 0, 0, v.len(), None)), acc))
+                } else {
+                    map_to_header_pairs(m, tail(keys), push_hdr_values(kl, vec![v], acc))
+                }
             }
         }
     }
@@ -765,7 +769,11 @@ pub mod acr_h2_conn {
             swins
         } else {
             let sid = head(ks);
-            adjust_stream_wins(map_put(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta)
+            if swins.contains_key(sid) {
+                adjust_stream_wins(map_put(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta)
+            } else {
+                adjust_stream_wins(swins, tail(ks), delta)
+            }
         }
     }
 
@@ -773,7 +781,7 @@ pub mod acr_h2_conn {
     pub fn stream_wins_overflow_p(swins: HashMap<i64, i64>, ks: Vec<i64>) -> bool {
         if ks.is_none() {
             None
-        } else if (swins.get(head(ks)) > 2147483647) {
+        } else if (swins.contains_key(head(ks)) && (swins.get(head(ks)) > 2147483647)) {
             true
         } else {
             stream_wins_overflow_p(swins, tail(ks))
@@ -848,11 +856,12 @@ pub mod acr_h2_conn {
     /// least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
     /// otherwise size a fresh cap-sized frame that flushes the batch first.
     pub fn outbuf_data_limit(ob: H2OutBuf, cap: i64, rem: i64) -> i64 {
+        let fresh = (if (cap > 9) { al_wrap((cap - 9)) } else { 1 });
         let fill = al_wrap((al_wrap((cap - h2outbuf_bytes(ob))) - 9));
-        if ((fill >= rem) || (fill >= 1024)) {
+        if ((fill > 0) && ((fill >= rem) || (fill >= 1024))) {
             fill
         } else {
-            al_wrap((cap - 9))
+            fresh
         }
     }
 
@@ -1090,11 +1099,11 @@ pub mod acr_h2_conn {
     /// Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
     // !caps: (!io !actors)
     pub fn srv_reset_stream_checked(ss: H2SrvState, sid: i64, err_code: i64) -> Option<H2SrvState> {
-        let __xar_t18_tmp504 = srv_count_rst(ss);
-        if (__xar_t18_tmp504).is_none() {
+        let __xar_t18_tmp505 = srv_count_rst(ss);
+        if (__xar_t18_tmp505).is_none() {
             None
         } else {
-            let ss1 = __xar_t18_tmp504;
+            let ss1 = __xar_t18_tmp505;
             srv_reset_stream(ss1, sid, err_code)
         }
     }
@@ -1186,11 +1195,11 @@ pub mod acr_h2_conn {
     /// (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
     // !caps: (!io !actors)
     pub fn srv_on_rst(ss: H2SrvState, sid: i64) -> Option<H2SrvState> {
-        let __xar_t18_tmp504 = srv_count_rst(ss);
-        if (__xar_t18_tmp504).is_none() {
+        let __xar_t18_tmp505 = srv_count_rst(ss);
+        if (__xar_t18_tmp505).is_none() {
             None
         } else {
-            let ss1 = __xar_t18_tmp504;
+            let ss1 = __xar_t18_tmp505;
             send(h2srvstate_writer(ss1), acr_h2_conn::H2WriterCmd::H2WCancelStream(sid));
             srv_worker_cancel(h2srvstate_with_active(srv_drop_stream(ss1, sid), active_clear(h2srvstate_active(ss1), sid, 1)), sid)
         }
@@ -1539,11 +1548,11 @@ pub mod acr_h2_conn {
     // !caps: !actors
     pub fn srv_send_resp(writer: Pid<H2WriterCmd>, sid: i64, status: i64, headers: HashMap<String, String>, body: String) -> bool {
         {
-            let __xar_t18_tmp504 = resp_early_hints_info(status, headers);
-            if (__xar_t18_tmp504).is_none() {
+            let __xar_t18_tmp505 = resp_early_hints_info(status, headers);
+            if (__xar_t18_tmp505).is_none() {
                 None;
             } else {
-                let info = __xar_t18_tmp504;
+                let info = __xar_t18_tmp505;
                 send(writer, acr_h2_conn::H2WriterCmd::H2WSendInfo(sid, info));
             }
         }

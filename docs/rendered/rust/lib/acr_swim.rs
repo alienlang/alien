@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 8 structs | 32 effectful]
+// [Alien pure view (rust) | 91 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -739,6 +739,37 @@ pub mod acr_swim {
         }
     }
 
+    /// Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1).
+    // local
+    fn ns_add(a: i64, b: i64) -> i64 {
+        let mx = swim_incarnation_max();
+        if (b <= 0) {
+            a
+        } else if (a >= al_wrap((mx - b))) {
+            mx
+        } else {
+            al_wrap((a + b))
+        }
+    }
+
+    /// Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now).
+    // local
+    fn ns_rem(deadline: i64, now: i64) -> i64 {
+        if (deadline <= now) {
+            0
+        } else if ((deadline >= 0) && (now < 0)) {
+            let mx = swim_incarnation_max();
+            let neg_now = (if (now == -1152921504606846976) { swim_incarnation_max() } else { al_wrap((0 - now)) });
+            if (deadline >= al_wrap((mx - neg_now))) {
+                mx
+            } else {
+                al_wrap((deadline + neg_now))
+            }
+        } else {
+            al_wrap((deadline - now))
+        }
+    }
+
     /// Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
     /// target at once when no helper (or no target pid) is available.
     // local
@@ -759,7 +790,7 @@ pub mod acr_swim {
                 swimprobe_seq(pr),
                 tid,
                 tpid,
-                al_wrap((now + ms_to_ns(swimconfig_indirect_timeout_ms(cfg))))
+                ns_add(now, ms_to_ns(swimconfig_indirect_timeout_ms(cfg)))
             )), tail(picked))
         }
     }
@@ -845,7 +876,7 @@ pub mod acr_swim {
         if ((!(al_eq(swimprobe_phase(pr), sym("idle")))) || (now < swimstate_next_probe_ns(st))) {
             st
         } else {
-            let next_p = al_wrap((now + ms_to_ns(swimconfig_period_ms(cfg))));
+            let next_p = ns_add(now, ms_to_ns(swimconfig_period_ms(cfg)));
             let members = swimstate_members(st);
             let peers = collect_peers_loop(map_keys(members), members, swimstate_id(st), "", None, None);
             if peers.is_none() {
@@ -857,13 +888,7 @@ pub mod acr_swim {
                 let rumors = state_rumors(st);
                 let wire = state_crdt_wire(st);
                 let _ = send(tpid, acr_swim::SwimMsg::SwimPing(seq, swimstate_id(st), swimstate_me(st), rumors, wire));
-                let st1 = with_probe_round(with_cursor(st, tid), make_swimprobe(
-                    sym("direct"),
-                    seq,
-                    tid,
-                    tpid,
-                    al_wrap((now + ms_to_ns(swimconfig_ack_timeout_ms(cfg))))
-                ), (if (seq >= swim_incarnation_max()) { 1 } else { al_wrap((seq + 1)) }), next_p, swimstate_rng(st));
+                let st1 = with_probe_round(with_cursor(st, tid), make_swimprobe(sym("direct"), seq, tid, tpid, ns_add(now, ms_to_ns(swimconfig_ack_timeout_ms(cfg)))), (if (seq >= swim_incarnation_max()) { 1 } else { al_wrap((seq + 1)) }), next_p, swimstate_rng(st));
                 let rng2 = gossip_to_peers(st1, rumors, wire, swimconfig_gossip_fanout(cfg));
                 with_rng(st1, rng2)
             }
@@ -875,12 +900,12 @@ pub mod acr_swim {
     fn next_wait_ms(st: SwimState, now: i64) -> i64 {
         let cfg = swimstate_cfg(st);
         let cap = swimconfig_period_ms(cfg);
-        let d_probe = al_wrap((swimstate_next_probe_ns(st) - now));
+        let d_probe = ns_rem(swimstate_next_probe_ns(st), now);
         let pr = swimstate_probe(st);
         let d_ns = if al_eq(swimprobe_phase(pr), sym("idle")) {
             d_probe
         } else {
-            fx_min(d_probe, al_wrap((swimprobe_deadline_ns(pr) - now)))
+            fx_min(d_probe, ns_rem(swimprobe_deadline_ns(pr), now))
         };
         let ms = al_wrap(al_div(d_ns, 1000000));
         if (ms <= 5) {
@@ -901,17 +926,22 @@ pub mod acr_swim {
         let st3 = expire_relays(st2, now);
         let st4 = check_probe_timeout(st3, now);
         let st5 = maybe_start_probe(st4, now);
-        with_next_tick(st5, al_wrap((now + ms_to_ns(next_wait_ms(st5, now)))))
+        with_next_tick(st5, ns_add(now, ms_to_ns(next_wait_ms(st5, now))))
     }
 
     /// Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns.
     // local
     fn wait_until_ms(deadline_ns: i64, now: i64) -> i64 {
-        let d = al_wrap((deadline_ns - now));
+        let d = ns_rem(deadline_ns, now);
         if (d <= 0) {
             0
         } else {
-            al_wrap(al_div(al_wrap((d + 999999)), 1000000))
+            let q = al_wrap(al_div(d, 1000000));
+            if (al_mod(d, 1000000) == 0) {
+                q
+            } else {
+                al_wrap((q + 1))
+            }
         }
     }
 
@@ -961,7 +991,7 @@ pub mod acr_swim {
         if (swimstate_relays(st1).len() >= swim_relay_cap()) {
             st1
         } else {
-            let dl = al_wrap((now + ms_to_ns(swimconfig_indirect_timeout_ms(swimstate_cfg(st1)))));
+            let dl = ns_add(now, ms_to_ns(swimconfig_indirect_timeout_ms(swimstate_cfg(st1))));
             send(target_pid, acr_swim::SwimMsg::SwimIndirectPing(seq, swimstate_me(st1), requester));
             with_relays(st1, cons(make_swimrelay(seq, target_id, target_pid, requester, dl), swimstate_relays(st1)))
         }
@@ -1068,7 +1098,7 @@ pub mod acr_swim {
 
     /// Create a fresh single-member SwimState for node id with handle me at monotonic time now.
     pub fn swim_state_new(id: String, me: SwimPid, cfg: SwimConfig, now: i64) -> SwimState {
-        let p = al_wrap((now + ms_to_ns(swimconfig_period_ms(cfg))));
+        let p = ns_add(now, ms_to_ns(swimconfig_period_ms(cfg)));
         make_swimstate(
             id,
             me,

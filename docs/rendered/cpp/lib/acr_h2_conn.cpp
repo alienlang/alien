@@ -1277,8 +1277,8 @@ struct ReadFrameRes;
     } else if ((mode == int64_t{2}) && al_truthy(_cu::gs_forbidden_trailer_p(k))) {
       return ph_fail(ph, al_cat("forbidden trailer header ", k));
     } else if (al_equal(k, "te")) {
-      if ((!(al_equal(v, "trailers"))) || al_has(frags, "te")) {
-        return ph_fail(ph, "TE other than single trailers");
+      if ((!(mode == int64_t{0})) || (!(al_equal(v, "trailers"))) || al_has(frags, "te")) {
+        return ph_fail(ph, "TE other than single trailers in request");
       } else {
         return parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v));
       }
@@ -1392,29 +1392,33 @@ struct ReadFrameRes;
     return al_reverse(acc);
   } else {
     const auto k = al_head(keys);
-    const auto kl = al_string_downcase(k);
-    const auto v = al_get(m, k);
-    if ((!hdr_name_ok(kl)) ||
-      (al_at_c<0>(kl) == int64_t{58}) ||
-      conn_specific_hdr_p(kl) ||
-      (al_equal(kl, "te") && (!(al_equal(v, "trailers"))))) {
+    if (!(al_has(m, k))) {
       return map_to_header_pairs(m, al_tail(keys), acc);
-    } else if (al_equal(kl, "set-cookie")) {
-      return map_to_header_pairs(
-        m,
-        al_tail(keys),
-        push_hdr_values(
-          kl,
-          al_reverse(split_lf_loop(v, int64_t{0}, int64_t{0}, al_len(v), {})),
-          acc
-        )
-      );
     } else {
-      return map_to_header_pairs(
-        m,
-        al_tail(keys),
-        push_hdr_values(kl, std::vector<std::string>{v}, acc)
-      );
+      const auto kl = al_string_downcase(k);
+      const auto v = al_get(m, k);
+      if ((!hdr_name_ok(kl)) ||
+        (al_at_c<0>(kl) == int64_t{58}) ||
+        conn_specific_hdr_p(kl) ||
+        (al_equal(kl, "te") && (!(al_equal(v, "trailers"))))) {
+        return map_to_header_pairs(m, al_tail(keys), acc);
+      } else if (al_equal(kl, "set-cookie")) {
+        return map_to_header_pairs(
+          m,
+          al_tail(keys),
+          push_hdr_values(
+            kl,
+            al_reverse(split_lf_loop(v, int64_t{0}, int64_t{0}, al_len(v), {})),
+            acc
+          )
+        );
+      } else {
+        return map_to_header_pairs(
+          m,
+          al_tail(keys),
+          push_hdr_values(kl, std::vector<std::string>{v}, acc)
+        );
+      }
     }
   }
 }
@@ -1439,11 +1443,15 @@ struct ReadFrameRes;
     return swins;
   } else {
     const auto sid = al_head(ks);
-    return adjust_stream_wins(
-      al_put(swins, sid, al_fx_add(al_get(swins, sid), delta)),
-      al_tail(ks),
-      delta
-    );
+    if (al_has(swins, sid)) {
+      return adjust_stream_wins(
+        al_put(swins, sid, al_fx_add(al_get(swins, sid), delta)),
+        al_tail(ks),
+        delta
+      );
+    } else {
+      return adjust_stream_wins(swins, al_tail(ks), delta);
+    }
   }
 }
 
@@ -1451,7 +1459,7 @@ struct ReadFrameRes;
 [[nodiscard]] bool stream_wins_overflow_p(std::unordered_map<int64_t, int64_t> swins, std::vector<int64_t> ks) {
   if (al_list_empty(ks)) {
     return false;
-  } else if (al_get(swins, al_head(ks)) > int64_t{2147483647}) {
+  } else if (al_has(swins, al_head(ks)) && (al_get(swins, al_head(ks)) > int64_t{2147483647})) {
     return true;
   } else {
     return stream_wins_overflow_p(swins, al_tail(ks));
@@ -1526,11 +1534,12 @@ struct ReadFrameRes;
 /// least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
 /// otherwise size a fresh cap-sized frame that flushes the batch first.
 [[nodiscard]] int64_t outbuf_data_limit(H2OutBuf ob, int64_t cap, int64_t rem) {
+  const auto fresh = al_if((cap > int64_t{9}), [&]() { return al_fx_sub(cap, int64_t{9}); }, [&]() { return int64_t{1}; });
   const auto fill = al_fx_sub(al_fx_sub(cap, ob.bytes), int64_t{9});
-  if ((fill >= rem) || (fill >= int64_t{1024})) {
+  if ((fill > int64_t{0}) && ((fill >= rem) || (fill >= int64_t{1024}))) {
     return fill;
   } else {
-    return al_fx_sub(cap, int64_t{9});
+    return fresh;
   }
 }
 
@@ -1765,11 +1774,11 @@ struct ReadFrameRes;
 /// Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
 // effects: (!io !actors)
 [[nodiscard]] std::optional<H2SrvState> srv_reset_stream_checked(H2SrvState ss, int64_t sid, int64_t err_code) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp504 = srv_count_rst(ss);
-  if (al_is_null(_x_xar_t18_tmp504)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp505 = srv_count_rst(ss);
+  if (al_is_null(_x_xar_t18_tmp505)) {
     return std::nullopt;
   } else {
-    const auto ss1 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp504);
+    const auto ss1 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp505);
     return srv_reset_stream(ss1, sid, err_code);
   }
 }
@@ -1877,11 +1886,11 @@ struct ReadFrameRes;
 /// (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
 // effects: (!io !actors)
 [[nodiscard]] std::optional<H2SrvState> srv_on_rst(H2SrvState ss, int64_t sid) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp504 = srv_count_rst(ss);
-  if (al_is_null(_x_xar_t18_tmp504)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp505 = srv_count_rst(ss);
+  if (al_is_null(_x_xar_t18_tmp505)) {
     return std::nullopt;
   } else {
-    const auto ss1 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp504);
+    const auto ss1 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp505);
     (void)(al_send(ss1.writer, H2WCancelStream{sid}));
     return srv_worker_cancel(
       h2srvstate_with_active(
@@ -2246,11 +2255,11 @@ struct ReadFrameRes;
 // effects: !actors
 [[nodiscard]] bool srv_send_resp(AlPid<H2WriterCmd> writer, int64_t sid, int64_t status, std::unordered_map<std::string, std::string> headers, std::string body) {
   {
-    [[maybe_unused]] const auto _x_xar_t18_tmp504 = resp_early_hints_info(status, headers);
-    if (al_is_null(_x_xar_t18_tmp504)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp505 = resp_early_hints_info(status, headers);
+    if (al_is_null(_x_xar_t18_tmp505)) {
       (void)(nullptr);
     } else {
-      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp504);
+      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp505);
       (void)(al_send(writer, H2WSendInfo{sid, info}));
     }
   }

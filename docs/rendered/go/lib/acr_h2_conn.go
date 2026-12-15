@@ -1005,8 +1005,8 @@ func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenRe
 		} else if ((mode == 2) && alTruthy(_cu.gsForbiddenTrailerP(k))) {
 			return phFail(ph, alCat("forbidden trailer header ", k))
 		} else if alEqual(k, "te") {
-			if ((!(alEqual(v, "trailers"))) || alHas(frags, "te")) {
-				return phFail(ph, "TE other than single trailers")
+			if ((!(mode == 0)) || (!(alEqual(v, "trailers"))) || alHas(frags, "te")) {
+				return phFail(ph, "TE other than single trailers in request")
 			} else {
 				return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v))
 			}
@@ -1114,21 +1114,25 @@ func mapToHeaderPairs(m map[string]string, keys []string, acc []struct{ Head str
 		return reverse(acc)
 	} else {
 		k := alHead(keys)
-		kl := stringDowncase(k)
-		v := m[k]
-		if ((!alTruthy(hdrNameOk(kl))) ||
-			(alAt(kl, 0) == 58) ||
-			alTruthy(connSpecificHdrP(kl)) ||
-			(alEqual(kl, "te") && (!(alEqual(v, "trailers"))))) {
+		if (!(alHas(m, k))) {
 			return mapToHeaderPairs(m, alTail(keys), acc)
-		} else if alEqual(kl, "set-cookie") {
-			return mapToHeaderPairs(
-				m,
-				alTail(keys),
-				pushHdrValues(kl, reverse(splitLfLoop(v, 0, 0, alLen(v), nil)), acc),
-			)
 		} else {
-			return mapToHeaderPairs(m, alTail(keys), pushHdrValues(kl, []any{v}, acc))
+			kl := stringDowncase(k)
+			v := m[k]
+			if ((!alTruthy(hdrNameOk(kl))) ||
+				(alAt(kl, 0) == 58) ||
+				alTruthy(connSpecificHdrP(kl)) ||
+				(alEqual(kl, "te") && (!(alEqual(v, "trailers"))))) {
+				return mapToHeaderPairs(m, alTail(keys), acc)
+			} else if alEqual(kl, "set-cookie") {
+				return mapToHeaderPairs(
+					m,
+					alTail(keys),
+					pushHdrValues(kl, reverse(splitLfLoop(v, 0, 0, alLen(v), nil)), acc),
+				)
+			} else {
+				return mapToHeaderPairs(m, alTail(keys), pushHdrValues(kl, []any{v}, acc))
+			}
 		}
 	}
 }
@@ -1153,7 +1157,11 @@ func adjustStreamWins(swins map[int64]int64, ks []int64, delta int64) map[int64]
 		return swins
 	} else {
 		sid := alHead(ks)
-		return adjustStreamWins(alPut(swins, sid, alWrap((swins[sid] + delta))), alTail(ks), delta)
+		if alHas(swins, sid) {
+			return adjustStreamWins(alPut(swins, sid, alWrap((swins[sid] + delta))), alTail(ks), delta)
+		} else {
+			return adjustStreamWins(swins, alTail(ks), delta)
+		}
 	}
 }
 
@@ -1161,7 +1169,7 @@ func adjustStreamWins(swins map[int64]int64, ks []int64, delta int64) map[int64]
 func streamWinsOverflowP(swins map[int64]int64, ks []int64) bool {
 	if (ks == nil) {
 		return nil
-	} else if (swins[alHead(ks)] > 2147483647) {
+	} else if (alHas(swins, alHead(ks)) && (swins[alHead(ks)] > 2147483647)) {
 		return true
 	} else {
 		return streamWinsOverflowP(swins, alTail(ks))
@@ -1236,11 +1244,12 @@ func outbufFullP(ob H2OutBuf, cap_2 int64) bool {
 // least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
 // otherwise size a fresh cap-sized frame that flushes the batch first.
 func outbufDataLimit(ob H2OutBuf, cap_2 int64, rem int64) int64 {
+	fresh := func() any { if (cap_2 > 9) { return alWrap((cap_2 - 9)) }; return 1 }()
 	fill := alWrap((alWrap((cap_2 - h2outbufBytes(ob))) - 9))
-	if ((fill >= rem) || (fill >= 1024)) {
+	if ((fill > 0) && ((fill >= rem) || (fill >= 1024))) {
 		return fill
 	} else {
-		return alWrap((cap_2 - 9))
+		return fresh
 	}
 }
 
@@ -1480,11 +1489,11 @@ func srvCountRst(ss H2SrvState) *H2SrvState {
 // Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
 // !caps: (!io !actors)
 func srvResetStreamChecked(ss H2SrvState, sid int64, errCode int64) *H2SrvState {
-	__xar_t18_tmp504 := srvCountRst(ss)
-	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp504) {
+	__xar_t18_tmp505 := srvCountRst(ss)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp505) {
 		return nil
 	} else {
-		ss1 := __xar_t18_tmp504
+		ss1 := __xar_t18_tmp505
 		return srvResetStream(ss1, sid, errCode)
 	}
 }
@@ -1590,11 +1599,11 @@ func srvNoteOpen(ss H2SrvState) H2SrvState {
 // (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
 // !caps: (!io !actors)
 func srvOnRst(ss H2SrvState, sid int64) *H2SrvState {
-	__xar_t18_tmp504 := srvCountRst(ss)
-	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp504) {
+	__xar_t18_tmp505 := srvCountRst(ss)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp505) {
 		return nil
 	} else {
-		ss1 := __xar_t18_tmp504
+		ss1 := __xar_t18_tmp505
 		send(h2srvstateWriter(ss1), H2WCancelStream{Sid: sid})
 		return srvWorkerCancel(
 			h2srvstateWithActive(srvDropStream(ss1, sid), activeClear(h2srvstateActive(ss1), sid, 1)),
@@ -1943,11 +1952,11 @@ func respStripEarlyHints(headers map[string]string) map[string]string {
 // !caps: !actors
 func srvSendResp(writer AlPid[H2WriterCmd], sid int64, status int64, headers map[string]string, body string) bool {
 	{
-		__xar_t18_tmp504 := respEarlyHintsInfo(status, headers)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp504) {
+		__xar_t18_tmp505 := respEarlyHintsInfo(status, headers)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp505) {
 			_ = nil
 		} else {
-			info := __xar_t18_tmp504
+			info := __xar_t18_tmp505
 			send(writer, H2WSendInfo{Sid: sid, Headers: info})
 		}
 	}
