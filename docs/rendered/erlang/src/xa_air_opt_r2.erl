@@ -652,6 +652,7 @@ xa_air_r2us_b0_const_map(Insts, I, N, Sm) ->
             As = xa_air_inst_args(Ins),
             One = ((is_list(Ds) andalso Ds =/= []) andalso
                 al_null(al_cdr(Ds)) andalso
+                (al_str(xa_air_v_param_type(al_car(Ds))) =:= "i64") andalso
                 (xa_list_len(As) =:= 2) andalso
                 al_null(xa_air_inst_facts(Ins)) andalso
                 al_null(xa_air_inst_attrs(Ins))),

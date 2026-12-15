@@ -2308,14 +2308,16 @@ private func xaBeWasmTreeRecUses(_ vs: Any?, _ bi: Any?, _ ep: Any?, _ st: Any?)
 }
 
 /// True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
-private func xaBeWasmTreeMultievalP(_ op: Any?) -> Any? {
+private func xaBeWasmTreeMultievalP(_ op: Any?, _ dty: Any?) -> Any? {
     return (op == "v.fma" ||
         op == "v.f16.widen" ||
         op == "v.f16.narrow" ||
         op == "v.sdot" ||
         op == "v.reduce" ||
         op == "l.fmin" ||
-        op == "l.fmax")
+        op == "l.fmax" ||
+        (op == "v.mul" && pairp(dty) && String(nth(1, dty)) == "i8") ||
+        ((op == "v.min" || op == "v.max") && pairp(dty) && String(nth(1, dty)) == "i64"))
 }
 
 /// Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
@@ -2325,16 +2327,17 @@ private func xaBeWasmTreeScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bi: An
     } else {
         let ins = xaAirVInstAt(insts, i)
         let op = String(xaAirInstOp(ins))
+        let ds = xaAirInstDsts(ins)
+        let dty = (pairp(ds) ? xaAirVParamType(ds.0) : nil)
         let ep0 = (xaBeWasmTreePreBarrierP(op) != nil ? ep + 1 : ep)
         let avs = xaBeWasmOpsVars(xaAirInstArgs(ins), nil)
         let ust0 = xaBeWasmTreeRecUses(avs, bi, ep0, ust)
-        let ust1 = (xaBeWasmTreeMultievalP(op) != nil ? xaBeWasmTreeRecUses(avs, bi, ep0, ust0) : ust0)
+        let ust1 = ((xaBeWasmTreeMultievalP(op, dty)) != nil ? xaBeWasmTreeRecUses(avs, bi, ep0, ust0) : ust0)
         let ep1 = (xaBeWasmTreeBarrierP(op) != nil ? ep0 + 1 : ep0)
-        let ds = xaAirInstDsts(ins)
         let dst1 = ({
             if (pairp(ds) &&
                 ds.1 == nil &&
-                (xaBeWasmTreeableInstP(op, xaAirVParamType(ds.0))) != nil &&
+                (xaBeWasmTreeableInstP(op, dty)) != nil &&
                 !(op == "l.fix.word" &&
                     (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != nil &&
                     !((xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != nil))) {
