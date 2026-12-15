@@ -695,6 +695,14 @@
                        (fx= (u8-vec-ref pd (fx- (fx* 8192 4) 1)) 120)))))))))
     (chk (and (mres/resizeplan-p p) ok-run) "wide-area-resize-plan-8192" errs)))
 
+;; Verifies par-default-bands ceiling division stays overflow-free for 61-bit heights near MAX_FIXNUM.
+(def- test-par-default-bands-overflow ((errs (list str))) -> (list str)
+  (chk (and (fx= (mpar/par-default-bands 1 1152921504606846975 4) 126)
+            (fx= (mpar/par-default-bands 0 1152921504606846975 4) 16)
+            (fx= (mpar/par-default-bands 1 1 4) 1)
+            (fx= (mpar/par-default-bands 1 100 4) 16))
+       "par-default-bands-61bit-wrap" errs))
+
 ;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
 (def main () -> str (!io)
   (let* ((e0 (test-png-admission nil))
@@ -702,7 +710,8 @@
          (e2 (test-h1-and-h3 e1))
          (e3 (test-w6-admission-bounds e2))
          (e4 (test-lut2d-fusion-admission e3))
-         (errs (test-wide-area-resize-plan e4)))
+         (e5 (test-wide-area-resize-plan e4))
+         (errs (test-par-default-bands-overflow e5)))
     (if (null errs)
       "MEDIA_W5_ADMISSION_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))
