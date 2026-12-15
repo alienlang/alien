@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,6 +18,80 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Parse unsigned decimal integer in `s[i..end)`.
+// local
+fn xa_be_x64_tramp_dec_uint(s: Val, i: Val, end: Val, acc: Val) -> Val {
+    if (i >= end) {
+        acc
+    } else {
+        xa_be_x64_tramp_dec_uint(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+    }
+}
+
+/// Parse signed decimal integer in `s[i..end)` (optional leading `-` at `i` only).
+// local
+fn xa_be_x64_tramp_dec_int(s: Val, i: Val, end: Val) -> Val {
+    if ((i < end) && (al_at(s, i) == 45)) {
+        al_wrap((0 - xa_be_x64_tramp_dec_uint(s, al_wrap((i + 1)), end, 0)))
+    } else {
+        xa_be_x64_tramp_dec_uint(s, i, end, 0)
+    }
+}
+
+/// Decode one space-separated instruction segment `s[i..end)` into `(op a1 ...)`.
+/// Grammar: non-empty single-space-separated tokens where signed integers start with `0-9` or `-` followed by `0-9`,
+/// and all other tokens are raw symbol/condition strings (no spaces, quotes, or `;`).
+// local
+fn xa_be_x64_tramp_dec_ins(s: Val, i: Val, end: Val, acc: Val) -> Val {
+    if (i >= end) {
+        reverse(acc)
+    } else {
+        let sp = string_find(s, " ", i);
+        let nx = (if ((sp < 0) || (sp > end)) { end } else { sp });
+        let b0 = al_at(s, i);
+        let is_int = if ((b0 >= 48) && (b0 <= 57)) {
+            true
+        } else {
+            if (b0 == 45) {
+                if (al_wrap((i + 1)) < nx) {
+                    {
+                        let b1 = al_at(s, al_wrap((i + 1)));
+                        ((b1 >= 48) && (b1 <= 57))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let tok = if al_truthy(&(is_int)) {
+            xa_be_x64_tramp_dec_int(s, i, nx)
+        } else {
+            (&s[i..nx] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        };
+        xa_be_x64_tramp_dec_ins(s, al_wrap((nx + 1)), end, cons(tok, acc))
+    }
+}
+
+/// Decode `;`-separated constant x86-64 IR instructions from compact string `spec` onto reversed accumulator `acc`.
+// local
+fn xa_be_x64_tramp_emit_const_loop(spec: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let sc = string_find(spec, ";", i);
+        let end = (if (sc < 0) { n } else { sc });
+        xa_be_x64_tramp_emit_const_loop(spec, al_wrap((end + 1)), n, cons(xa_be_x64_tramp_dec_ins(spec, i, end, None), acc))
+    }
+}
+
+/// Append constant x86-64 IR instructions encoded in `spec` onto reversed accumulator `acc`.
+// local
+fn xa_be_x64_tramp_emit_const(spec: Val, acc: Val) -> Val {
+    xa_be_x64_tramp_emit_const_loop(spec, 0, spec.len(), acc)
+}
 
 /// Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 pub fn xa_be_x64_tramp_nil_slots(idx: Val, m: Val, acc: Val) -> Val {
@@ -59,21 +135,17 @@ pub fn xa_be_x64_tramp_restore_tc(offs: Val, idx: Val, base_off: Val, acc: Val) 
 pub fn xa_be_x64_tramp_emit_gs_restore(lprctl: Val, ldone: Val, acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = cons(vec![2, 6, 10, 112], __th_1);
-    let __th_3 = cons(vec![2, 11, 10, 120], __th_2);
-    let __th_4 = cons(vec![22, 6, 11], __th_3);
-    let __th_5 = cons(vec![5, "e", ldone], __th_4);
-    let __th_6 = cons(vec![2, 0, 10, 128], __th_5);
-    let __th_7 = cons(vec![3, 11, 70032, 0], __th_6);
-    let __th_8 = cons(vec![16, 11, "rt_has_fsgsbase"], __th_7);
-    let __th_9 = cons(vec![28, 11, 11], __th_8);
-    let __th_10 = cons(vec![5, "e", lprctl], __th_9);
-    let __th_11 = cons(vec![178, 6], __th_10);
-    let __th_12 = cons(vec![7, ldone], __th_11);
-    let __th_13 = cons(vec![0, lprctl], __th_12);
-    let __th_14 = cons(vec![4, 0, 158], __th_13);
-    let __th_15 = cons(vec![4, 7, 4097], __th_14);
-    let __th_16 = cons(vec![53], __th_15);
-    cons(vec![0, ldone], __th_16)
+    let __th_3 = xa_be_x64_tramp_emit_const("2 11 10 120;22 6 11", __th_2);
+    let __th_4 = cons(vec![5, "e", ldone], __th_3);
+    let __th_5 = xa_be_x64_tramp_emit_const("2 0 10 128;3 11 70032 0;16 11 rt_has_fsgsbase;28 11 11", __th_4);
+    let __th_6 = cons(vec![5, "e", lprctl], __th_5);
+    let __th_7 = cons(vec![178, 6], __th_6);
+    let __th_8 = cons(vec![7, ldone], __th_7);
+    let __th_9 = cons(vec![0, lprctl], __th_8);
+    let __th_10 = cons(vec![4, 0, 158], __th_9);
+    let __th_11 = cons(vec![4, 7, 4097], __th_10);
+    let __th_12 = cons(vec![53], __th_11);
+    cons(vec![0, ldone], __th_12)
 }
 
 /// Emit tail host gs: restoration ending in `ret` (zero `jmp` on the fast FSGSBASE path), restoring TC[70032]
@@ -81,23 +153,16 @@ pub fn xa_be_x64_tramp_emit_gs_restore(lprctl: Val, ldone: Val, acc: Val) -> Val
 // local
 fn xa_be_x64_tramp_emit_gs_restore_ret(lprctl: Val, ldone: Val, acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![2, 6, 10, 112], __th_1);
-    let __th_3 = cons(vec![2, 11, 10, 120], __th_2);
-    let __th_4 = cons(vec![22, 6, 11], __th_3);
-    let __th_5 = cons(vec![5, "e", ldone], __th_4);
-    let __th_6 = cons(vec![2, 0, 10, 128], __th_5);
-    let __th_7 = cons(vec![3, 11, 70032, 0], __th_6);
-    let __th_8 = cons(vec![16, 11, "rt_has_fsgsbase"], __th_7);
-    let __th_9 = cons(vec![28, 11, 11], __th_8);
-    let __th_10 = cons(vec![5, "e", lprctl], __th_9);
-    let __th_11 = cons(vec![178, 6], __th_10);
-    let __th_12 = cons(vec![0, ldone], __th_11);
-    let __th_13 = cons(vec![21], __th_12);
-    let __th_14 = cons(vec![0, lprctl], __th_13);
-    let __th_15 = cons(vec![4, 0, 158], __th_14);
-    let __th_16 = cons(vec![4, 7, 4097], __th_15);
-    let __th_17 = cons(vec![53], __th_16);
-    cons(vec![21], __th_17)
+    let __th_2 = xa_be_x64_tramp_emit_const("2 6 10 112;2 11 10 120;22 6 11", __th_1);
+    let __th_3 = cons(vec![5, "e", ldone], __th_2);
+    let __th_4 = xa_be_x64_tramp_emit_const("2 0 10 128;3 11 70032 0;16 11 rt_has_fsgsbase;28 11 11", __th_3);
+    let __th_5 = cons(vec![5, "e", lprctl], __th_4);
+    let __th_6 = cons(vec![178, 6], __th_5);
+    let __th_7 = cons(vec![0, ldone], __th_6);
+    let __th_8 = cons(vec![21], __th_7);
+    let __th_9 = cons(vec![0, lprctl], __th_8);
+    let __th_10 = xa_be_x64_tramp_emit_const("4 0 158;4 7 4097;53", __th_9);
+    cons(vec![21], __th_10)
 }
 
 /// Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
@@ -157,11 +222,10 @@ pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, c_sym: Val, ac
         let __th_4 = cons(vec![36, 0, 3], __th_3);
         let __th_5 = cons(vec![7, l_dn], __th_4);
         let __th_6 = cons(vec![0, l_sl], __th_5);
-        let __th_7 = cons(vec![1, 7, 0], __th_6);
-        let __th_8 = cons(vec![9, "rt_ffi_val_to_i64"], __th_7);
-        let __th_9 = cons(vec![0, l_dn], __th_8);
-        let __th_10 = cons(vec![2, 10, 5, outer_off], __th_9);
-        cons(vec![3, 10, 0, 0], __th_10)
+        let __th_7 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_val_to_i64", __th_6);
+        let __th_8 = cons(vec![0, l_dn], __th_7);
+        let __th_9 = cons(vec![2, 10, 5, outer_off], __th_8);
+        cons(vec![3, 10, 0, 0], __th_9)
     } else if ((ret_ty == "u64") || (ret_ty == "c-ptr")) {
         let l_sl = concat(".Ltramp_ru64s_", c_sym);
         let l_dn = concat(".Ltramp_ru64d_", c_sym);
@@ -173,68 +237,55 @@ pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, c_sym: Val, ac
         let __th_6 = cons(vec![36, 0, 3], __th_5);
         let __th_7 = cons(vec![7, l_dn], __th_6);
         let __th_8 = cons(vec![0, l_sl], __th_7);
-        let __th_9 = cons(vec![1, 7, 0], __th_8);
-        let __th_10 = cons(vec![9, "rt_ffi_val_to_u64"], __th_9);
-        let __th_11 = cons(vec![0, l_dn], __th_10);
-        let __th_12 = cons(vec![2, 10, 5, outer_off], __th_11);
-        cons(vec![3, 10, 0, 0], __th_12)
+        let __th_9 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_val_to_u64", __th_8);
+        let __th_10 = cons(vec![0, l_dn], __th_9);
+        let __th_11 = cons(vec![2, 10, 5, outer_off], __th_10);
+        cons(vec![3, 10, 0, 0], __th_11)
     } else if (ret_ty == "i32") {
         let l_sl = concat(".Ltramp_ri32s_", c_sym);
         let l_dn = concat(".Ltramp_ri32d_", c_sym);
         let __th_1 = acc;
         let __th_2 = cons(vec![13, 0, 7], __th_1);
         let __th_3 = cons(vec![5, "ne", l_sl], __th_2);
-        let __th_4 = cons(vec![1, 11, 0], __th_3);
-        let __th_5 = cons(vec![36, 11, 3], __th_4);
-        let __th_6 = cons(vec![145, 32, 1, 11], __th_5);
-        let __th_7 = cons(vec![22, 11, 1], __th_6);
-        let __th_8 = cons(vec![5, "ne", l_sl], __th_7);
-        let __th_9 = cons(vec![1, 0, 11], __th_8);
-        let __th_10 = cons(vec![7, l_dn], __th_9);
-        let __th_11 = cons(vec![0, l_sl], __th_10);
-        let __th_12 = cons(vec![1, 7, 0], __th_11);
-        let __th_13 = cons(vec![9, "rt_ffi_val_to_i32"], __th_12);
-        let __th_14 = cons(vec![0, l_dn], __th_13);
-        let __th_15 = cons(vec![2, 10, 5, outer_off], __th_14);
-        cons(vec![3, 10, 0, 0], __th_15)
+        let __th_4 = xa_be_x64_tramp_emit_const("1 11 0;36 11 3;145 32 1 11;22 11 1", __th_3);
+        let __th_5 = cons(vec![5, "ne", l_sl], __th_4);
+        let __th_6 = cons(vec![1, 0, 11], __th_5);
+        let __th_7 = cons(vec![7, l_dn], __th_6);
+        let __th_8 = cons(vec![0, l_sl], __th_7);
+        let __th_9 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_val_to_i32", __th_8);
+        let __th_10 = cons(vec![0, l_dn], __th_9);
+        let __th_11 = cons(vec![2, 10, 5, outer_off], __th_10);
+        cons(vec![3, 10, 0, 0], __th_11)
     } else if (ret_ty == "u32") {
         let l_sl = concat(".Ltramp_ru32s_", c_sym);
         let l_dn = concat(".Ltramp_ru32d_", c_sym);
         let __th_1 = acc;
         let __th_2 = cons(vec![13, 0, 7], __th_1);
         let __th_3 = cons(vec![5, "ne", l_sl], __th_2);
-        let __th_4 = cons(vec![1, 11, 0], __th_3);
-        let __th_5 = cons(vec![35, 11, 35], __th_4);
-        let __th_6 = cons(vec![28, 11, 11], __th_5);
-        let __th_7 = cons(vec![5, "ne", l_sl], __th_6);
-        let __th_8 = cons(vec![35, 0, 3], __th_7);
-        let __th_9 = cons(vec![7, l_dn], __th_8);
-        let __th_10 = cons(vec![0, l_sl], __th_9);
-        let __th_11 = cons(vec![1, 7, 0], __th_10);
-        let __th_12 = cons(vec![9, "rt_ffi_val_to_u32"], __th_11);
-        let __th_13 = cons(vec![0, l_dn], __th_12);
-        let __th_14 = cons(vec![2, 10, 5, outer_off], __th_13);
-        cons(vec![3, 10, 0, 0], __th_14)
+        let __th_4 = xa_be_x64_tramp_emit_const("1 11 0;35 11 35;28 11 11", __th_3);
+        let __th_5 = cons(vec![5, "ne", l_sl], __th_4);
+        let __th_6 = cons(vec![35, 0, 3], __th_5);
+        let __th_7 = cons(vec![7, l_dn], __th_6);
+        let __th_8 = cons(vec![0, l_sl], __th_7);
+        let __th_9 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_val_to_u32", __th_8);
+        let __th_10 = cons(vec![0, l_dn], __th_9);
+        let __th_11 = cons(vec![2, 10, 5, outer_off], __th_10);
+        cons(vec![3, 10, 0, 0], __th_11)
     } else if (ret_ty == "bool") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![10, 0, 7], __th_1);
-        let __th_3 = cons(vec![140, "ne", 0], __th_2);
-        let __th_4 = cons(vec![141, 0], __th_3);
-        let __th_5 = cons(vec![2, 10, 5, outer_off], __th_4);
-        cons(vec![3, 10, 0, 0], __th_5)
+        let __th_2 = xa_be_x64_tramp_emit_const("10 0 7;140 ne 0;141 0", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![3, 10, 0, 0], __th_3)
     } else if (ret_ty == "f64") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![1, 7, 0], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_f64"], __th_2);
-        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
-        cons(vec![96, 10, 0, 0], __th_4)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_val_to_f64", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![96, 10, 0, 0], __th_3)
     } else if (ret_ty == "f32") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![1, 7, 0], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_f64"], __th_2);
-        let __th_4 = cons(vec![117, 0, 0], __th_3);
-        let __th_5 = cons(vec![2, 10, 5, outer_off], __th_4);
-        cons(vec![115, 10, 0, 0], __th_5)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_val_to_f64;117 0 0", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![115, 10, 0, 0], __th_3)
     } else {
         panic!("{}", concat("xa-be-x64-emit-export-c-tramp: unsupported FFI return type: ", ret_ty));
     }
@@ -1052,13 +1103,9 @@ fn xa_be_x64_tramp_marshal_args_sysv_go(params: Val, idx: Val, gi: Val, fi: Val,
             let a1 = {
                 let __th_1 = a0;
                 let __th_2 = cons(vec![2, 7, 10, src_off], __th_1);
-                let __th_3 = cons(vec![1, 0, 7], __th_2);
-                let __th_4 = cons(vec![34, 0, 3], __th_3);
-                let __th_5 = cons(vec![1, 11, 0], __th_4);
-                let __th_6 = cons(vec![36, 11, 3], __th_5);
-                let __th_7 = cons(vec![22, 7, 11], __th_6);
-                let __th_8 = cons(vec![5, "e", l_dn], __th_7);
-                cons(vec![9, "rt_ffi_i64_to_val"], __th_8)
+                let __th_3 = xa_be_x64_tramp_emit_const("1 0 7;34 0 3;1 11 0;36 11 3;22 7 11", __th_2);
+                let __th_4 = cons(vec![5, "e", l_dn], __th_3);
+                cons(vec![9, "rt_ffi_i64_to_val"], __th_4)
             };
             let a2 = (if al_truthy(&(more_p)) { cons(vec![2, 10, 5, outer_off], a1) } else { a1 });
             let a3 = cons(vec![0, l_dn], a2);
@@ -1073,13 +1120,9 @@ fn xa_be_x64_tramp_marshal_args_sysv_go(params: Val, idx: Val, gi: Val, fi: Val,
             let a1 = {
                 let __th_1 = a0;
                 let __th_2 = cons(vec![2, 7, 10, src_off], __th_1);
-                let __th_3 = cons(vec![1, 11, 7], __th_2);
-                let __th_4 = cons(vec![35, 11, 60], __th_3);
-                let __th_5 = cons(vec![1, 0, 7], __th_4);
-                let __th_6 = cons(vec![34, 0, 3], __th_5);
-                let __th_7 = cons(vec![28, 11, 11], __th_6);
-                let __th_8 = cons(vec![5, "e", l_dn], __th_7);
-                cons(vec![9, "rt_ffi_u64_to_val"], __th_8)
+                let __th_3 = xa_be_x64_tramp_emit_const("1 11 7;35 11 60;1 0 7;34 0 3;28 11 11", __th_2);
+                let __th_4 = cons(vec![5, "e", l_dn], __th_3);
+                cons(vec![9, "rt_ffi_u64_to_val"], __th_4)
             };
             let a2 = (if al_truthy(&(more_p)) { cons(vec![2, 10, 5, outer_off], a1) } else { a1 });
             let a3 = cons(vec![0, l_dn], a2);
@@ -1137,8 +1180,7 @@ fn xa_be_x64_tramp_marshal_args_sysv_go(params: Val, idx: Val, gi: Val, fi: Val,
             let a1 = {
                 let __th_1 = a0;
                 let __th_2 = cons(vec![114, 0, 10, src_off], __th_1);
-                let __th_3 = cons(vec![116, 0, 0], __th_2);
-                cons(vec![9, "rt_ffi_box_f64"], __th_3)
+                xa_be_x64_tramp_emit_const("116 0 0;9 rt_ffi_box_f64", __th_2)
             };
             let a2 = if al_truthy(&(last_reg_p)) {
                 cons(vec![1, dst_reg, 0], a1)
@@ -1290,49 +1332,39 @@ pub fn xa_be_x64_tramp_unmarshal_ret_off(ret_ty: Val, outer_off: Val, dst_off: V
         acc
     } else if ((ret_ty == "i64") || (ret_ty == "int")) {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_i64"], __th_2);
-        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
-        cons(vec![3, 10, dst_off, 0], __th_4)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 7 5 -16;9 rt_ffi_val_to_i64", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![3, 10, dst_off, 0], __th_3)
     } else if ((ret_ty == "u64") || (ret_ty == "c-ptr")) {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_u64"], __th_2);
-        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
-        cons(vec![3, 10, dst_off, 0], __th_4)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 7 5 -16;9 rt_ffi_val_to_u64", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![3, 10, dst_off, 0], __th_3)
     } else if (ret_ty == "i32") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_i32"], __th_2);
-        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
-        cons(vec![3, 10, dst_off, 0], __th_4)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 7 5 -16;9 rt_ffi_val_to_i32", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![3, 10, dst_off, 0], __th_3)
     } else if (ret_ty == "u32") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_u32"], __th_2);
-        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
-        cons(vec![3, 10, dst_off, 0], __th_4)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 7 5 -16;9 rt_ffi_val_to_u32", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![3, 10, dst_off, 0], __th_3)
     } else if (ret_ty == "bool") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 11, 5, -16], __th_1);
-        let __th_3 = cons(vec![10, 11, 7], __th_2);
-        let __th_4 = cons(vec![140, "ne", 0], __th_3);
-        let __th_5 = cons(vec![141, 0], __th_4);
-        let __th_6 = cons(vec![2, 10, 5, outer_off], __th_5);
-        cons(vec![3, 10, dst_off, 0], __th_6)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 11 5 -16;10 11 7;140 ne 0;141 0", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![3, 10, dst_off, 0], __th_3)
     } else if (ret_ty == "f64") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_f64"], __th_2);
-        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
-        cons(vec![96, 10, dst_off, 0], __th_4)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 7 5 -16;9 rt_ffi_val_to_f64", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![96, 10, dst_off, 0], __th_3)
     } else if (ret_ty == "f32") {
         let __th_1 = acc;
-        let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_val_to_f64"], __th_2);
-        let __th_4 = cons(vec![117, 0, 0], __th_3);
-        let __th_5 = cons(vec![2, 10, 5, outer_off], __th_4);
-        cons(vec![115, 10, dst_off, 0], __th_5)
+        let __th_2 = xa_be_x64_tramp_emit_const("2 7 5 -16;9 rt_ffi_val_to_f64;117 0 0", __th_1);
+        let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+        cons(vec![115, 10, dst_off, 0], __th_3)
     } else {
         panic!("{}", concat("xa-be-x64-emit-export-c-tramp: unsupported FFI return type: ", ret_ty));
     }
@@ -1382,55 +1414,33 @@ fn xa_be_x64_tramp_win64_entry_onto(c_sym: Val, tc_offs: Val, base_off: Val, acc
     let l_clr_in = concat(".Ltramp_clrin_", c_sym);
     let __th_1 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![70, 0, 70040], __th_1);
-        let __th_3 = cons(vec![70, 11, 70072], __th_2);
-        let __th_4 = cons(vec![25, 11, 0], __th_3);
-        let __th_5 = cons(vec![70, 1, 70064], __th_4);
-        let __th_6 = cons(vec![25, 11, 1], __th_5);
-        let __th_7 = cons(vec![5, "ne", l_reent_in], __th_6);
-        let __th_8 = cons(vec![142, 10, 256, 0], __th_7);
-        let __th_9 = cons(vec![150, 70040, 1], __th_8);
-        let __th_10 = cons(vec![70, 11, 320], __th_9);
-        let __th_11 = cons(vec![3, 5, al_wrap((base_off - 16)), 11], __th_10);
-        let __th_12 = cons(vec![70, 11, 504], __th_11);
-        let __th_13 = cons(vec![3, 5, al_wrap((base_off - 24)), 11], __th_12);
-        let __th_14 = cons(vec![70, 11, 65496], __th_13);
-        let __th_15 = cons(vec![3, 5, al_wrap((base_off - 80)), 11], __th_14);
-        let __th_16 = cons(vec![70, 11, 216], __th_15);
-        let __th_17 = cons(vec![3, 5, al_wrap((base_off - 96)), 11], __th_16);
-        let __th_18 = cons(vec![71, 344, 5], __th_17);
-        let __th_19 = cons(vec![71, 352, 4], __th_18);
-        let __th_20 = cons(vec![15, 11, l_catch_f], __th_19);
-        let __th_21 = cons(vec![71, 360, 11], __th_20);
-        let __th_22 = cons(vec![14, 2, 15, 8704], __th_21);
-        let __th_23 = cons(vec![142, 2, 0, 0], __th_22);
-        let __th_24 = cons(vec![3, 2, 8, 5], __th_23);
-        let __th_25 = cons(vec![3, 2, 16, 4], __th_24);
-        let __th_26 = cons(vec![15, 0, "rt_bad_ret"], __th_25);
-        let __th_27 = cons(vec![3, 2, 24, 0], __th_26);
-        let __th_28 = cons(vec![71, 208, 2], __th_27);
-        let __th_29 = cons(vec![7, l_body], __th_28);
-        let __th_30 = cons(vec![0, l_reent_in], __th_29);
-        let __th_31 = cons(vec![142, 10, 256, 1], __th_30);
-        let __th_32 = cons(vec![11, 0, 1], __th_31);
-        cons(vec![71, 70040, 0], __th_32)
+        let __th_2 = xa_be_x64_tramp_emit_const("70 0 70040;70 11 70072;25 11 0;70 1 70064;25 11 1", __th_1);
+        let __th_3 = cons(vec![5, "ne", l_reent_in], __th_2);
+        let __th_4 = xa_be_x64_tramp_emit_const("142 10 256 0;150 70040 1;70 11 320", __th_3);
+        let __th_5 = cons(vec![3, 5, al_wrap((base_off - 16)), 11], __th_4);
+        let __th_6 = cons(vec![70, 11, 504], __th_5);
+        let __th_7 = cons(vec![3, 5, al_wrap((base_off - 24)), 11], __th_6);
+        let __th_8 = cons(vec![70, 11, 65496], __th_7);
+        let __th_9 = cons(vec![3, 5, al_wrap((base_off - 80)), 11], __th_8);
+        let __th_10 = cons(vec![70, 11, 216], __th_9);
+        let __th_11 = cons(vec![3, 5, al_wrap((base_off - 96)), 11], __th_10);
+        let __th_12 = xa_be_x64_tramp_emit_const("71 344 5;71 352 4", __th_11);
+        let __th_13 = cons(vec![15, 11, l_catch_f], __th_12);
+        let __th_14 = xa_be_x64_tramp_emit_const("71 360 11;14 2 15 8704;142 2 0 0;3 2 8 5;3 2 16 4;15 0 rt_bad_ret;3 2 24 0;71 208 2", __th_13);
+        let __th_15 = cons(vec![7, l_body], __th_14);
+        let __th_16 = cons(vec![0, l_reent_in], __th_15);
+        xa_be_x64_tramp_emit_const("142 10 256 1;11 0 1;71 70040 0", __th_16)
     };
     let __th_2 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, __th_1);
-    let __th_3 = cons(vec![150, 63392, 0], __th_2);
-    let __th_4 = cons(vec![150, 320, 3], __th_3);
-    let __th_5 = cons(vec![150, 200, 0], __th_4);
-    let __th_6 = cons(vec![150, 224, 0], __th_5);
-    let __th_7 = cons(vec![71, 344, 5], __th_6);
-    let __th_8 = cons(vec![71, 352, 4], __th_7);
-    let __th_9 = cons(vec![15, 11, l_catch_r], __th_8);
-    let __th_10 = cons(vec![71, 360, 11], __th_9);
-    let __th_11 = xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_10);
-    let __th_12 = cons(vec![0, l_body], __th_11);
-    let __th_13 = cons(vec![70, 11, 70048], __th_12);
-    let __th_14 = cons(vec![28, 11, 11], __th_13);
-    let __th_15 = cons(vec![5, "e", l_clr_in], __th_14);
-    let __th_16 = cons(vec![9, "rt_ffi_clear_last_err"], __th_15);
-    cons(vec![0, l_clr_in], __th_16)
+    let __th_3 = xa_be_x64_tramp_emit_const("150 63392 0;150 320 3;150 200 0;150 224 0;71 344 5;71 352 4", __th_2);
+    let __th_4 = cons(vec![15, 11, l_catch_r], __th_3);
+    let __th_5 = cons(vec![71, 360, 11], __th_4);
+    let __th_6 = xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_5);
+    let __th_7 = cons(vec![0, l_body], __th_6);
+    let __th_8 = xa_be_x64_tramp_emit_const("70 11 70048;28 11 11", __th_7);
+    let __th_9 = cons(vec![5, "e", l_clr_in], __th_8);
+    let __th_10 = cons(vec![9, "rt_ffi_clear_last_err"], __th_9);
+    cons(vec![0, l_clr_in], __th_10)
 }
 
 /// Emit Win64 FFI v2 normal-return TC restoration with inline TC[70064] cleanup guards (4-slot fast vs 15-slot reentrant).
@@ -1444,49 +1454,38 @@ fn xa_be_x64_tramp_win64_exit_onto(c_sym: Val, tc_offs: Val, base_off: Val, oute
     let __th_1 = {
         let __th_1 = acc;
         let __th_2 = cons(vec![2, 10, 5, outer_off], __th_1);
-        let __th_3 = cons(vec![2, 11, 10, 256], __th_2);
-        let __th_4 = cons(vec![28, 11, 11], __th_3);
-        let __th_5 = cons(vec![5, "ne", l_reent_ex], __th_4);
-        let __th_6 = cons(vec![70, 11, 70064], __th_5);
-        let __th_7 = cons(vec![28, 11, 11], __th_6);
-        let __th_8 = cons(vec![5, "e", l_cln_f], __th_7);
-        let __th_9 = cons(vec![163, 7, 7], __th_8);
-        let __th_10 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_9);
-        let __th_11 = cons(vec![0, l_cln_f], __th_10);
-        let __th_12 = cons(vec![150, 208, 0], __th_11);
-        let __th_13 = cons(vec![150, 200, 0], __th_12);
-        let __th_14 = cons(vec![150, 224, 0], __th_13);
-        let __th_15 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_14);
-        let __th_16 = cons(vec![71, 320, 11], __th_15);
-        let __th_17 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_16);
-        let __th_18 = cons(vec![71, 504, 11], __th_17);
-        let __th_19 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_18);
-        let __th_20 = cons(vec![71, 65496, 11], __th_19);
-        let __th_21 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_20);
-        let __th_22 = cons(vec![71, 216, 11], __th_21);
-        let __th_23 = cons(vec![150, 70040, 0], __th_22);
-        let __th_24 = cons(vec![7, l_epi_ok], __th_23);
-        let __th_25 = cons(vec![0, l_reent_ex], __th_24);
-        let __th_26 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_25);
-        let __th_27 = cons(vec![70, 11, 70064], __th_26);
-        let __th_28 = cons(vec![22, 11, 7], __th_27);
-        let __th_29 = cons(vec![5, "e", l_cln_r], __th_28);
-        let __th_30 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_29);
-        cons(vec![0, l_cln_r], __th_30)
+        let __th_3 = xa_be_x64_tramp_emit_const("2 11 10 256;28 11 11", __th_2);
+        let __th_4 = cons(vec![5, "ne", l_reent_ex], __th_3);
+        let __th_5 = xa_be_x64_tramp_emit_const("70 11 70064;28 11 11", __th_4);
+        let __th_6 = cons(vec![5, "e", l_cln_f], __th_5);
+        let __th_7 = xa_be_x64_tramp_emit_const("163 7 7;9 rt_ffi_cleanup_unwind", __th_6);
+        let __th_8 = cons(vec![0, l_cln_f], __th_7);
+        let __th_9 = xa_be_x64_tramp_emit_const("150 208 0;150 200 0;150 224 0", __th_8);
+        let __th_10 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_9);
+        let __th_11 = cons(vec![71, 320, 11], __th_10);
+        let __th_12 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_11);
+        let __th_13 = cons(vec![71, 504, 11], __th_12);
+        let __th_14 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_13);
+        let __th_15 = cons(vec![71, 65496, 11], __th_14);
+        let __th_16 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_15);
+        let __th_17 = xa_be_x64_tramp_emit_const("71 216 11;150 70040 0", __th_16);
+        let __th_18 = cons(vec![7, l_epi_ok], __th_17);
+        let __th_19 = cons(vec![0, l_reent_ex], __th_18);
+        let __th_20 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_19);
+        let __th_21 = xa_be_x64_tramp_emit_const("70 11 70064;22 11 7", __th_20);
+        let __th_22 = cons(vec![5, "e", l_cln_r], __th_21);
+        let __th_23 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_22);
+        cons(vec![0, l_cln_r], __th_23)
     };
     let __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1);
-    let __th_3 = cons(vec![70, 11, 70040], __th_2);
-    let __th_4 = cons(vec![12, 11, 1], __th_3);
-    let __th_5 = cons(vec![71, 70040, 11], __th_4);
-    let __th_6 = cons(vec![0, l_epi_ok], __th_5);
-    let __th_7 = cons(vec![70, 11, 70048], __th_6);
-    let __th_8 = cons(vec![28, 11, 11], __th_7);
-    let __th_9 = cons(vec![5, "e", l_clr_ex], __th_8);
-    let __th_10 = cons(vec![9, "rt_ffi_clear_last_err"], __th_9);
-    let __th_11 = cons(vec![0, l_clr_ex], __th_10);
-    let __th_12 = cons(vec![71, 70016, 12], __th_11);
-    let __th_13 = cons(vec![71, 70024, 13], __th_12);
-    cons(vec![2, 10, 5, outer_off], __th_13)
+    let __th_3 = xa_be_x64_tramp_emit_const("70 11 70040;12 11 1;71 70040 11", __th_2);
+    let __th_4 = cons(vec![0, l_epi_ok], __th_3);
+    let __th_5 = xa_be_x64_tramp_emit_const("70 11 70048;28 11 11", __th_4);
+    let __th_6 = cons(vec![5, "e", l_clr_ex], __th_5);
+    let __th_7 = cons(vec![9, "rt_ffi_clear_last_err"], __th_6);
+    let __th_8 = cons(vec![0, l_clr_ex], __th_7);
+    let __th_9 = xa_be_x64_tramp_emit_const("71 70016 12;71 70024 13", __th_8);
+    cons(vec![2, 10, 5, outer_off], __th_9)
 }
 
 /// Emit Win64 FFI v2 nogc fast and reentrant catch handlers (2-root: scrub rbx, r14; never touch r15).
@@ -1498,55 +1497,33 @@ fn xa_be_x64_tramp_win64_catch_onto(c_sym: Val, tc_offs: Val, base_off: Val, out
     let af = {
         let __th_1 = acc;
         let __th_2 = cons(vec![0, l_catch_f], __th_1);
-        let __th_3 = cons(vec![4, 3, 7], __th_2);
-        let __th_4 = cons(vec![4, 14, 7], __th_3);
-        let __th_5 = cons(vec![1, 7, 0], __th_4);
-        let __th_6 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_5);
-        let __th_7 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_6);
-        let __th_8 = cons(vec![4, 6, 1], __th_7);
-        let __th_9 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_8);
-        let __th_10 = cons(vec![163, 7, 7], __th_9);
-        let __th_11 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_10);
-        let __th_12 = cons(vec![150, 208, 0], __th_11);
-        let __th_13 = cons(vec![150, 63392, 0], __th_12);
-        let __th_14 = cons(vec![150, 200, 0], __th_13);
-        let __th_15 = cons(vec![150, 224, 0], __th_14);
-        let __th_16 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_15);
-        let __th_17 = cons(vec![71, 320, 11], __th_16);
-        let __th_18 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_17);
-        let __th_19 = cons(vec![71, 504, 11], __th_18);
-        let __th_20 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_19);
-        let __th_21 = cons(vec![71, 65496, 11], __th_20);
-        let __th_22 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_21);
-        let __th_23 = cons(vec![71, 216, 11], __th_22);
-        let __th_24 = cons(vec![71, 70016, 12], __th_23);
-        let __th_25 = cons(vec![71, 70024, 13], __th_24);
-        let __th_26 = cons(vec![150, 70040, 0], __th_25);
-        let __th_27 = cons(vec![2, 10, 5, outer_off], __th_26);
-        cons(vec![7, l_epi_er], __th_27)
+        let __th_3 = xa_be_x64_tramp_emit_const("4 3 7;4 14 7;1 7 0;9 rt_ffi_set_last_err_val", __th_2);
+        let __th_4 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_3);
+        let __th_5 = xa_be_x64_tramp_emit_const("4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0", __th_4);
+        let __th_6 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_5);
+        let __th_7 = cons(vec![71, 320, 11], __th_6);
+        let __th_8 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_7);
+        let __th_9 = cons(vec![71, 504, 11], __th_8);
+        let __th_10 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_9);
+        let __th_11 = cons(vec![71, 65496, 11], __th_10);
+        let __th_12 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_11);
+        let __th_13 = xa_be_x64_tramp_emit_const("71 216 11;71 70016 12;71 70024 13;150 70040 0", __th_12);
+        let __th_14 = cons(vec![2, 10, 5, outer_off], __th_13);
+        cons(vec![7, l_epi_er], __th_14)
     };
     let ar = {
         let __th_1 = af;
         let __th_2 = cons(vec![0, l_catch_r], __th_1);
-        let __th_3 = cons(vec![4, 3, 7], __th_2);
-        let __th_4 = cons(vec![4, 14, 7], __th_3);
-        let __th_5 = cons(vec![1, 7, 0], __th_4);
-        let __th_6 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_5);
-        let __th_7 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_6);
-        let __th_8 = cons(vec![4, 6, 1], __th_7);
-        let __th_9 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_8);
-        let __th_10 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_9);
-        cons(vec![9, "rt_ffi_cleanup_unwind"], __th_10)
+        let __th_3 = xa_be_x64_tramp_emit_const("4 3 7;4 14 7;1 7 0;9 rt_ffi_set_last_err_val", __th_2);
+        let __th_4 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_3);
+        let __th_5 = xa_be_x64_tramp_emit_const("4 6 1;9 rt_arena_unwind_to_depth", __th_4);
+        let __th_6 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_5);
+        cons(vec![9, "rt_ffi_cleanup_unwind"], __th_6)
     };
     let __th_1 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, ar);
-    let __th_2 = cons(vec![150, 70048, 1], __th_1);
-    let __th_3 = cons(vec![71, 70016, 12], __th_2);
-    let __th_4 = cons(vec![71, 70024, 13], __th_3);
-    let __th_5 = cons(vec![70, 11, 70040], __th_4);
-    let __th_6 = cons(vec![12, 11, 1], __th_5);
-    let __th_7 = cons(vec![71, 70040, 11], __th_6);
-    let __th_8 = cons(vec![2, 10, 5, outer_off], __th_7);
-    cons(vec![0, l_epi_er], __th_8)
+    let __th_2 = xa_be_x64_tramp_emit_const("150 70048 1;71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11", __th_1);
+    let __th_3 = cons(vec![2, 10, 5, outer_off], __th_2);
+    cons(vec![0, l_epi_er], __th_3)
 }
 
 /// Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
@@ -1574,33 +1551,12 @@ pub fn xa_be_x64_emit_export_c_tramp_win64_err(c_sym: Val, alien_fn: Val, params
     ]);
     let a1 = {
         let __th_1 = a0;
-        let __th_2 = cons(vec![1, 5, 4], __th_1);
-        let __th_3 = cons(vec![3, 4, 192, 1], __th_2);
-        let __th_4 = cons(vec![3, 4, 200, 2], __th_3);
-        let __th_5 = cons(vec![3, 4, 208, 8], __th_4);
-        let __th_6 = cons(vec![3, 4, 216, 9], __th_5);
-        let __th_7 = cons(vec![96, 4, 224, 0], __th_6);
-        let __th_8 = cons(vec![96, 4, 232, 1], __th_7);
-        let __th_9 = cons(vec![96, 4, 240, 2], __th_8);
-        let __th_10 = cons(vec![96, 4, 248, 3], __th_9);
-        let __th_11 = cons(vec![9, "GetLastError"], __th_10);
-        let __th_12 = cons(vec![3, 4, 256, 0], __th_11);
-        let __th_13 = cons(vec![9, "rt_lib_enter"], __th_12);
-        let __th_14 = cons(vec![1, 15, 0], __th_13);
-        let __th_15 = cons(vec![2, 1, 4, 256], __th_14);
-        let __th_16 = cons(vec![9, "SetLastError"], __th_15);
-        let __th_17 = cons(vec![10, 15, 0], __th_16);
-        let __th_18 = cons(vec![5, "e", l_fail], __th_17);
-        let __th_19 = cons(vec![70, 12, 70016], __th_18);
-        let __th_20 = cons(vec![70, 13, 70024], __th_19);
-        let __th_21 = cons(vec![4, 3, 7], __th_20);
-        let __th_22 = cons(vec![4, 14, 7], __th_21);
-        let __th_23 = cons(vec![1, 10, 4], __th_22);
-        let __th_24 = cons(vec![4, 11, 0], __th_23);
-        let __th_25 = cons(vec![3, 4, 0, 11], __th_24);
-        let __th_26 = cons(vec![20, m_slots], __th_25);
-        let __th_27 = cons(vec![12, 4, al_wrap((frame_sz + 8))], __th_26);
-        cons(vec![3, 5, outer_off, 10], __th_27)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 5 4;3 4 192 1;3 4 200 2;3 4 208 8;3 4 216 9;96 4 224 0;96 4 232 1;96 4 240 2;96 4 248 3;9 GetLastError;3 4 256 0;9 rt_lib_enter;1 15 0;2 1 4 256;9 SetLastError;10 15 0", __th_1);
+        let __th_3 = cons(vec![5, "e", l_fail], __th_2);
+        let __th_4 = xa_be_x64_tramp_emit_const("70 12 70016;70 13 70024;4 3 7;4 14 7;1 10 4;4 11 0;3 4 0 11", __th_3);
+        let __th_5 = cons(vec![20, m_slots], __th_4);
+        let __th_6 = cons(vec![12, 4, al_wrap((frame_sz + 8))], __th_5);
+        cons(vec![3, 5, outer_off, 10], __th_6)
     };
     let a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1);
     let a4 = xa_be_x64_tramp_win64_entry_onto(c_sym, tc_offs, base_off, a2);
@@ -1694,10 +1650,7 @@ fn xa_be_x64_tramp_rest_tc_ptr(offs: Val, idx: Val, acc: Val) -> Val {
 fn xa_be_x64_tramp_sh_catch_barrier(tc_r15_p: Val, acc: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![70, 1, 208], __th_1);
-        let __th_3 = cons(vec![10, 1, 0], __th_2);
-        let __th_4 = cons(vec![5, "e", ".Ltramp_sh_cbz"], __th_3);
-        cons(vec![14, 9, 1, 32], __th_4)
+        xa_be_x64_tramp_emit_const("70 1 208;10 1 0;5 e .Ltramp_sh_cbz;14 9 1 32", __th_1)
     };
     let a1 = if al_truthy(&(tc_r15_p)) {
         {
@@ -1713,8 +1666,7 @@ fn xa_be_x64_tramp_sh_catch_barrier(tc_r15_p: Val, acc: Val) -> Val {
     };
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![22, 9, 0], __th_1);
-        cons(vec![5, "ne", ".Ltramp_sh_cbc"], __th_2)
+        xa_be_x64_tramp_emit_const("22 9 0;5 ne .Ltramp_sh_cbc", __th_1)
     };
     let a3 = if al_truthy(&(tc_r15_p)) {
         {
@@ -1737,10 +1689,7 @@ fn xa_be_x64_tramp_sh_catch_barrier(tc_r15_p: Val, acc: Val) -> Val {
     };
     let a4 = {
         let __th_1 = a3;
-        let __th_2 = cons(vec![22, 9, 0], __th_1);
-        let __th_3 = cons(vec![5, "ae", "rt_err_catch_depth"], __th_2);
-        let __th_4 = cons(vec![7, ".Ltramp_sh_cbp"], __th_3);
-        cons(vec![0, ".Ltramp_sh_cbz"], __th_4)
+        xa_be_x64_tramp_emit_const("22 9 0;5 ae rt_err_catch_depth;7 .Ltramp_sh_cbp;0 .Ltramp_sh_cbz", __th_1)
     };
     let a5 = if al_truthy(&(tc_r15_p)) {
         cons(vec![14, 9, 15, 8704], a4)
@@ -1748,13 +1697,7 @@ fn xa_be_x64_tramp_sh_catch_barrier(tc_r15_p: Val, acc: Val) -> Val {
         cons(vec![11, 9, 8704], cons(vec![70, 9, 0], a4))
     };
     let __th_1 = a5;
-    let __th_2 = cons(vec![0, ".Ltramp_sh_cbp"], __th_1);
-    let __th_3 = cons(vec![3, 9, 0, 1], __th_2);
-    let __th_4 = cons(vec![3, 9, 8, 5], __th_3);
-    let __th_5 = cons(vec![3, 9, 16, 8], __th_4);
-    let __th_6 = cons(vec![15, 0, "rt_bad_ret"], __th_5);
-    let __th_7 = cons(vec![3, 9, 24, 0], __th_6);
-    cons(vec![71, 208, 9], __th_7)
+    xa_be_x64_tramp_emit_const("0 .Ltramp_sh_cbp;3 9 0 1;3 9 8 5;3 9 16 8;15 0 rt_bad_ret;3 9 24 0;71 208 9", __th_1)
 }
 
 /// Shared outlined SysV entry helper `__xa_x64_tramp_sysv_entry` (`rdi=&rbp[base-off]`, `rsi=l_catch_f`,
@@ -1764,30 +1707,12 @@ fn xa_be_x64_tramp_sh_entry(tc_r15_p: Val, acc: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
         let __th_2 = cons(vec![0, "__xa_x64_tramp_sysv_entry"], __th_1);
-        let __th_3 = cons(vec![14, 8, 4, 8], __th_2);
-        let __th_4 = cons(vec![70, 0, 70040], __th_3);
-        let __th_5 = cons(vec![70, 11, 70072], __th_4);
-        let __th_6 = cons(vec![25, 11, 0], __th_5);
-        let __th_7 = cons(vec![70, 1, 70064], __th_6);
-        let __th_8 = cons(vec![25, 11, 1], __th_7);
-        let __th_9 = cons(vec![5, "ne", ".Ltramp_sh_rin"], __th_8);
-        let __th_10 = cons(vec![142, 10, 136, 0], __th_9);
-        cons(vec![150, 70040, 1], __th_10)
+        xa_be_x64_tramp_emit_const("14 8 4 8;70 0 70040;70 11 70072;25 11 0;70 1 70064;25 11 1;5 ne .Ltramp_sh_rin;142 10 136 0;150 70040 1", __th_2)
     };
     let a1 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_clrf", a0);
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![70, 11, 320], __th_1);
-        let __th_3 = cons(vec![3, 7, -16, 11], __th_2);
-        let __th_4 = cons(vec![70, 11, 504], __th_3);
-        let __th_5 = cons(vec![3, 7, -24, 11], __th_4);
-        let __th_6 = cons(vec![70, 11, 65496], __th_5);
-        let __th_7 = cons(vec![3, 7, -80, 11], __th_6);
-        let __th_8 = cons(vec![70, 11, 216], __th_7);
-        let __th_9 = cons(vec![3, 7, -96, 11], __th_8);
-        let __th_10 = cons(vec![71, 344, 5], __th_9);
-        let __th_11 = cons(vec![71, 352, 8], __th_10);
-        cons(vec![71, 360, 6], __th_11)
+        xa_be_x64_tramp_emit_const("70 11 320;3 7 -16 11;70 11 504;3 7 -24 11;70 11 65496;3 7 -80 11;70 11 216;3 7 -96 11;71 344 5;71 352 8;71 360 6", __th_1)
     };
     let a3 = if al_truthy(&(tc_r15_p)) {
         cons(vec![14, 9, 15, 8704], a2)
@@ -1796,26 +1721,13 @@ fn xa_be_x64_tramp_sh_entry(tc_r15_p: Val, acc: Val) -> Val {
     };
     let a4 = {
         let __th_1 = a3;
-        let __th_2 = cons(vec![142, 9, 0, 0], __th_1);
-        let __th_3 = cons(vec![3, 9, 8, 5], __th_2);
-        let __th_4 = cons(vec![3, 9, 16, 8], __th_3);
-        let __th_5 = cons(vec![15, 0, "rt_bad_ret"], __th_4);
-        let __th_6 = cons(vec![3, 9, 24, 0], __th_5);
-        let __th_7 = cons(vec![71, 208, 9], __th_6);
-        let __th_8 = cons(vec![21], __th_7);
-        let __th_9 = cons(vec![0, ".Ltramp_sh_rin"], __th_8);
-        let __th_10 = cons(vec![142, 10, 136, 1], __th_9);
-        let __th_11 = cons(vec![11, 0, 1], __th_10);
-        let __th_12 = cons(vec![71, 70040, 0], __th_11);
-        let __th_13 = cons(vec![9, "__xa_x64_tramp_tc_save"], __th_12);
-        let __th_14 = cons(vec![150, 63392, 0], __th_13);
-        let __th_15 = cons(vec![150, 320, 3], __th_14);
-        let __th_16 = cons(vec![150, 200, 0], __th_15);
-        let __th_17 = cons(vec![150, 224, 0], __th_16);
-        let __th_18 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_clrr", __th_17);
-        let __th_19 = cons(vec![71, 344, 5], __th_18);
-        let __th_20 = cons(vec![71, 352, 8], __th_19);
-        cons(vec![71, 360, 2], __th_20)
+        let __th_2 = xa_be_x64_tramp_emit_const("142 9 0 0;3 9 8 5;3 9 16 8;15 0 rt_bad_ret;3 9 24 0;71 208 9", __th_1);
+        let __th_3 = cons(vec![21], __th_2);
+        let __th_4 = xa_be_x64_tramp_emit_const("0 .Ltramp_sh_rin;142 10 136 1;11 0 1;71 70040 0", __th_3);
+        let __th_5 = cons(vec![9, "__xa_x64_tramp_tc_save"], __th_4);
+        let __th_6 = xa_be_x64_tramp_emit_const("150 63392 0;150 320 3;150 200 0;150 224 0", __th_5);
+        let __th_7 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_clrr", __th_6);
+        xa_be_x64_tramp_emit_const("71 344 5;71 352 8;71 360 2", __th_7)
     };
     cons(vec![21], xa_be_x64_tramp_sh_catch_barrier(tc_r15_p, a4))
 }
@@ -1830,37 +1742,9 @@ fn xa_be_x64_tramp_sh_exit(tc_r15_p: Val, acc: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
         let __th_2 = cons(vec![0, "__xa_x64_tramp_sysv_exit"], __th_1);
-        let __th_3 = cons(vec![18, 7], __th_2);
-        let __th_4 = cons(vec![2, 10, 7, -120], __th_3);
-        let __th_5 = cons(vec![2, 11, 10, 136], __th_4);
-        let __th_6 = cons(vec![28, 11, 11], __th_5);
-        let __th_7 = cons(vec![5, "ne", ".Ltramp_sh_rex"], __th_6);
-        let __th_8 = cons(vec![70, 11, 70064], __th_7);
-        let __th_9 = cons(vec![28, 11, 11], __th_8);
-        let __th_10 = cons(vec![5, "e", ".Ltramp_sh_clnf"], __th_9);
-        let __th_11 = cons(vec![163, 7, 7], __th_10);
-        let __th_12 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_11);
-        let __th_13 = cons(vec![0, ".Ltramp_sh_clnf"], __th_12);
-        let __th_14 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexf", __th_13);
-        let __th_15 = cons(vec![142, 5, -8, 0], __th_14);
-        let __th_16 = cons(vec![9, "rt_lib_exit_maybe_trim"], __th_15);
-        let __th_17 = cons(vec![163, 0, 0], __th_16);
-        let __th_18 = cons(vec![71, 208, 0], __th_17);
-        let __th_19 = cons(vec![71, 200, 0], __th_18);
-        let __th_20 = cons(vec![71, 224, 0], __th_19);
-        let __th_21 = cons(vec![19, 7], __th_20);
-        let __th_22 = cons(vec![2, 11, 7, -16], __th_21);
-        let __th_23 = cons(vec![71, 320, 11], __th_22);
-        let __th_24 = cons(vec![2, 11, 7, -24], __th_23);
-        let __th_25 = cons(vec![71, 504, 11], __th_24);
-        let __th_26 = cons(vec![2, 11, 7, -80], __th_25);
-        let __th_27 = cons(vec![71, 65496, 11], __th_26);
-        let __th_28 = cons(vec![2, 11, 7, -96], __th_27);
-        let __th_29 = cons(vec![71, 216, 11], __th_28);
-        let __th_30 = cons(vec![71, 70016, 12], __th_29);
-        let __th_31 = cons(vec![71, 70024, 13], __th_30);
-        let __th_32 = cons(vec![71, 70040, 0], __th_31);
-        cons(vec![2, 10, 7, -120], __th_32)
+        let __th_3 = xa_be_x64_tramp_emit_const("18 7;2 10 7 -120;2 11 10 136;28 11 11;5 ne .Ltramp_sh_rex;70 11 70064;28 11 11;5 e .Ltramp_sh_clnf;163 7 7;9 rt_ffi_cleanup_unwind;0 .Ltramp_sh_clnf", __th_2);
+        let __th_4 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexf", __th_3);
+        xa_be_x64_tramp_emit_const("142 5 -8 0;9 rt_lib_exit_maybe_trim;163 0 0;71 208 0;71 200 0;71 224 0;19 7;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;71 70040 0;2 10 7 -120", __th_4)
     };
     let a1 = if al_truthy(&(tc_r15_p)) {
         cons(vec![21], a0)
@@ -1869,23 +1753,10 @@ fn xa_be_x64_tramp_sh_exit(tc_r15_p: Val, acc: Val) -> Val {
     };
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![0, ".Ltramp_sh_rex"], __th_1);
-        let __th_3 = cons(vec![2, 7, 7, -112], __th_2);
-        let __th_4 = cons(vec![70, 11, 70064], __th_3);
-        let __th_5 = cons(vec![22, 11, 7], __th_4);
-        let __th_6 = cons(vec![5, "e", ".Ltramp_sh_clnr"], __th_5);
-        let __th_7 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_6);
-        let __th_8 = cons(vec![0, ".Ltramp_sh_clnr"], __th_7);
-        let __th_9 = cons(vec![2, 7, 4, 0], __th_8);
-        let __th_10 = cons(vec![9, "__xa_x64_tramp_tc_rest"], __th_9);
-        let __th_11 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexr", __th_10);
-        let __th_12 = cons(vec![71, 70016, 12], __th_11);
-        let __th_13 = cons(vec![71, 70024, 13], __th_12);
-        let __th_14 = cons(vec![70, 11, 70040], __th_13);
-        let __th_15 = cons(vec![12, 11, 1], __th_14);
-        let __th_16 = cons(vec![71, 70040, 11], __th_15);
-        let __th_17 = cons(vec![19, 7], __th_16);
-        cons(vec![2, 10, 7, -120], __th_17)
+        let __th_2 = xa_be_x64_tramp_emit_const("0 .Ltramp_sh_rex;2 7 7 -112;70 11 70064;22 11 7;5 e .Ltramp_sh_clnr;9 rt_ffi_cleanup_unwind;0 .Ltramp_sh_clnr;2 7 4 0", __th_1);
+        let __th_3 = cons(vec![9, "__xa_x64_tramp_tc_rest"], __th_2);
+        let __th_4 = xa_be_x64_tramp_clear_err_onto(".Ltramp_sh_cexr", __th_3);
+        xa_be_x64_tramp_emit_const("71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11;19 7;2 10 7 -120", __th_4)
     };
     if al_truthy(&(tc_r15_p)) {
         cons(vec![21], a2)
@@ -1901,70 +1772,25 @@ fn xa_be_x64_tramp_sh_catch(tc_r15_p: Val, acc: Val) -> Val {
     let af0 = {
         let __th_1 = acc;
         let __th_2 = cons(vec![0, "__xa_x64_tramp_sysv_catch_f"], __th_1);
-        let __th_3 = cons(vec![18, 7], __th_2);
-        let __th_4 = cons(vec![4, 3, 7], __th_3);
-        cons(vec![4, 14, 7], __th_4)
+        xa_be_x64_tramp_emit_const("18 7;4 3 7;4 14 7", __th_2)
     };
     let af1 = (if al_truthy(&(tc_r15_p)) { af0 } else { cons(vec![4, 15, 7], af0) });
     let af = {
         let __th_1 = af1;
-        let __th_2 = cons(vec![1, 7, 0], __th_1);
-        let __th_3 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_2);
-        let __th_4 = cons(vec![2, 7, 4, 0], __th_3);
-        let __th_5 = cons(vec![2, 7, 7, -80], __th_4);
-        let __th_6 = cons(vec![4, 6, 1], __th_5);
-        let __th_7 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_6);
-        let __th_8 = cons(vec![163, 7, 7], __th_7);
-        let __th_9 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_8);
-        let __th_10 = cons(vec![150, 208, 0], __th_9);
-        let __th_11 = cons(vec![150, 63392, 0], __th_10);
-        let __th_12 = cons(vec![150, 200, 0], __th_11);
-        let __th_13 = cons(vec![150, 224, 0], __th_12);
-        let __th_14 = cons(vec![2, 7, 4, 0], __th_13);
-        let __th_15 = cons(vec![2, 11, 7, -16], __th_14);
-        let __th_16 = cons(vec![71, 320, 11], __th_15);
-        let __th_17 = cons(vec![2, 11, 7, -24], __th_16);
-        let __th_18 = cons(vec![71, 504, 11], __th_17);
-        let __th_19 = cons(vec![2, 11, 7, -80], __th_18);
-        let __th_20 = cons(vec![71, 65496, 11], __th_19);
-        let __th_21 = cons(vec![2, 11, 7, -96], __th_20);
-        let __th_22 = cons(vec![71, 216, 11], __th_21);
-        let __th_23 = cons(vec![71, 70016, 12], __th_22);
-        let __th_24 = cons(vec![71, 70024, 13], __th_23);
-        let __th_25 = cons(vec![150, 70040, 0], __th_24);
-        let __th_26 = cons(vec![19, 7], __th_25);
-        let __th_27 = cons(vec![2, 10, 7, -120], __th_26);
-        cons(vec![21], __th_27)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_set_last_err_val;2 7 4 0;2 7 7 -80;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;2 7 4 0;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120", __th_1);
+        cons(vec![21], __th_2)
     };
     let ar0 = {
         let __th_1 = af;
         let __th_2 = cons(vec![0, "__xa_x64_tramp_sysv_catch_r"], __th_1);
-        let __th_3 = cons(vec![18, 7], __th_2);
-        let __th_4 = cons(vec![4, 3, 7], __th_3);
-        cons(vec![4, 14, 7], __th_4)
+        xa_be_x64_tramp_emit_const("18 7;4 3 7;4 14 7", __th_2)
     };
     let ar1 = (if al_truthy(&(tc_r15_p)) { ar0 } else { cons(vec![4, 15, 7], ar0) });
     let __th_1 = ar1;
-    let __th_2 = cons(vec![1, 7, 0], __th_1);
-    let __th_3 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_2);
-    let __th_4 = cons(vec![2, 7, 4, 0], __th_3);
-    let __th_5 = cons(vec![2, 7, 7, -80], __th_4);
-    let __th_6 = cons(vec![4, 6, 1], __th_5);
-    let __th_7 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_6);
-    let __th_8 = cons(vec![2, 7, 4, 0], __th_7);
-    let __th_9 = cons(vec![2, 7, 7, -112], __th_8);
-    let __th_10 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_9);
-    let __th_11 = cons(vec![2, 7, 4, 0], __th_10);
-    let __th_12 = cons(vec![9, "__xa_x64_tramp_tc_rest"], __th_11);
-    let __th_13 = cons(vec![150, 70048, 1], __th_12);
-    let __th_14 = cons(vec![71, 70016, 12], __th_13);
-    let __th_15 = cons(vec![71, 70024, 13], __th_14);
-    let __th_16 = cons(vec![70, 11, 70040], __th_15);
-    let __th_17 = cons(vec![12, 11, 1], __th_16);
-    let __th_18 = cons(vec![71, 70040, 11], __th_17);
-    let __th_19 = cons(vec![19, 7], __th_18);
-    let __th_20 = cons(vec![2, 10, 7, -120], __th_19);
-    cons(vec![21], __th_20)
+    let __th_2 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_set_last_err_val;2 7 4 0;2 7 7 -80;4 6 1;9 rt_arena_unwind_to_depth;2 7 4 0;2 7 7 -112;9 rt_ffi_cleanup_unwind;2 7 4 0", __th_1);
+    let __th_3 = cons(vec![9, "__xa_x64_tramp_tc_rest"], __th_2);
+    let __th_4 = xa_be_x64_tramp_emit_const("150 70048 1;71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11;19 7;2 10 7 -120", __th_3);
+    cons(vec![21], __th_4)
 }
 
 /// Emit once-per-object shared SysV export-c TC save/restore, entry/exit/catch, and `gs:` restore helpers.
@@ -2020,14 +1846,9 @@ pub fn xa_be_x64_tramp_sysv_entry_onto_opt(c_sym: Val, tc_offs: Val, base_off: V
         let l_body = concat(".Ltramp_body_", c_sym);
         let a_f0 = {
             let __th_1 = acc;
-            let __th_2 = cons(vec![70, 0, 70040], __th_1);
-            let __th_3 = cons(vec![70, 11, 70072], __th_2);
-            let __th_4 = cons(vec![25, 11, 0], __th_3);
-            let __th_5 = cons(vec![70, 1, 70064], __th_4);
-            let __th_6 = cons(vec![25, 11, 1], __th_5);
-            let __th_7 = cons(vec![5, "ne", l_reent_in], __th_6);
-            let __th_8 = cons(vec![142, 10, 136, 0], __th_7);
-            cons(vec![150, 70040, 1], __th_8)
+            let __th_2 = xa_be_x64_tramp_emit_const("70 0 70040;70 11 70072;25 11 0;70 1 70064;25 11 1", __th_1);
+            let __th_3 = cons(vec![5, "ne", l_reent_in], __th_2);
+            xa_be_x64_tramp_emit_const("142 10 136 0;150 70040 1", __th_3)
         };
         let a_f1 = xa_be_x64_tramp_clear_err_onto(concat(".Ltramp_clrf_", c_sym), a_f0);
         let a_f2 = {
@@ -2040,10 +1861,9 @@ pub fn xa_be_x64_tramp_sysv_entry_onto_opt(c_sym: Val, tc_offs: Val, base_off: V
             let __th_7 = cons(vec![3, 5, al_wrap((base_off - 80)), 11], __th_6);
             let __th_8 = cons(vec![70, 11, 216], __th_7);
             let __th_9 = cons(vec![3, 5, al_wrap((base_off - 96)), 11], __th_8);
-            let __th_10 = cons(vec![71, 344, 5], __th_9);
-            let __th_11 = cons(vec![71, 352, 4], __th_10);
-            let __th_12 = cons(vec![15, 11, l_catch_f], __th_11);
-            cons(vec![71, 360, 11], __th_12)
+            let __th_10 = xa_be_x64_tramp_emit_const("71 344 5;71 352 4", __th_9);
+            let __th_11 = cons(vec![15, 11, l_catch_f], __th_10);
+            cons(vec![71, 360, 11], __th_11)
         };
         let a_f3 = if al_truthy(&(tc_r15_p)) {
             cons(vec![14, 2, 15, 8704], a_f2)
@@ -2052,34 +1872,23 @@ pub fn xa_be_x64_tramp_sysv_entry_onto_opt(c_sym: Val, tc_offs: Val, base_off: V
         };
         let a_r0 = {
             let __th_1 = a_f3;
-            let __th_2 = cons(vec![142, 2, 0, 0], __th_1);
-            let __th_3 = cons(vec![3, 2, 8, 5], __th_2);
-            let __th_4 = cons(vec![3, 2, 16, 4], __th_3);
-            let __th_5 = cons(vec![15, 0, "rt_bad_ret"], __th_4);
-            let __th_6 = cons(vec![3, 2, 24, 0], __th_5);
-            let __th_7 = cons(vec![71, 208, 2], __th_6);
-            let __th_8 = cons(vec![7, l_body], __th_7);
-            let __th_9 = cons(vec![0, l_reent_in], __th_8);
-            let __th_10 = cons(vec![142, 10, 136, 1], __th_9);
-            let __th_11 = cons(vec![11, 0, 1], __th_10);
-            cons(vec![71, 70040, 0], __th_11)
+            let __th_2 = xa_be_x64_tramp_emit_const("142 2 0 0;3 2 8 5;3 2 16 4;15 0 rt_bad_ret;3 2 24 0;71 208 2", __th_1);
+            let __th_3 = cons(vec![7, l_body], __th_2);
+            let __th_4 = cons(vec![0, l_reent_in], __th_3);
+            xa_be_x64_tramp_emit_const("142 10 136 1;11 0 1;71 70040 0", __th_4)
         };
         let a_r1 = xa_be_x64_tramp_save_tc_opt(tc_offs, base_off, None, a_r0);
         let a_r2 = {
             let __th_1 = a_r1;
-            let __th_2 = cons(vec![150, 63392, 0], __th_1);
-            let __th_3 = cons(vec![150, 320, 3], __th_2);
-            let __th_4 = cons(vec![150, 200, 0], __th_3);
-            let __th_5 = cons(vec![150, 224, 0], __th_4);
-            xa_be_x64_tramp_clear_err_onto(concat(".Ltramp_clrr_", c_sym), __th_5)
+            let __th_2 = xa_be_x64_tramp_emit_const("150 63392 0;150 320 3;150 200 0;150 224 0", __th_1);
+            xa_be_x64_tramp_clear_err_onto(concat(".Ltramp_clrr_", c_sym), __th_2)
         };
         let __th_1 = a_r2;
-        let __th_2 = cons(vec![71, 344, 5], __th_1);
-        let __th_3 = cons(vec![71, 352, 4], __th_2);
-        let __th_4 = cons(vec![15, 11, l_catch_r], __th_3);
-        let __th_5 = cons(vec![71, 360, 11], __th_4);
-        let __th_6 = xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_5);
-        cons(vec![0, l_body], __th_6)
+        let __th_2 = xa_be_x64_tramp_emit_const("71 344 5;71 352 4", __th_1);
+        let __th_3 = cons(vec![15, 11, l_catch_r], __th_2);
+        let __th_4 = cons(vec![71, 360, 11], __th_3);
+        let __th_5 = xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_4);
+        cons(vec![0, l_body], __th_5)
     }
 }
 
@@ -2097,19 +1906,14 @@ pub fn xa_be_x64_tramp_sysv_exit_onto_opt(c_sym: Val, tc_offs: Val, base_off: Va
         let af0 = {
             let __th_1 = acc;
             let __th_2 = cons(vec![2, 10, 5, outer_off], __th_1);
-            let __th_3 = cons(vec![2, 11, 10, 136], __th_2);
-            let __th_4 = cons(vec![28, 11, 11], __th_3);
-            let __th_5 = cons(vec![5, "ne", l_reent_ex], __th_4);
-            let __th_6 = cons(vec![70, 11, 70064], __th_5);
-            let __th_7 = cons(vec![28, 11, 11], __th_6);
-            let __th_8 = cons(vec![5, "e", l_cln_f], __th_7);
-            let __th_9 = cons(vec![163, 7, 7], __th_8);
-            let __th_10 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_9);
-            let __th_11 = cons(vec![0, l_cln_f], __th_10);
-            let __th_12 = xa_be_x64_tramp_clear_err_onto(concat(".Ltramp_cexf_", c_sym), __th_11);
-            let __th_13 = cons(vec![150, 208, 0], __th_12);
-            let __th_14 = cons(vec![150, 200, 0], __th_13);
-            cons(vec![150, 224, 0], __th_14)
+            let __th_3 = xa_be_x64_tramp_emit_const("2 11 10 136;28 11 11", __th_2);
+            let __th_4 = cons(vec![5, "ne", l_reent_ex], __th_3);
+            let __th_5 = xa_be_x64_tramp_emit_const("70 11 70064;28 11 11", __th_4);
+            let __th_6 = cons(vec![5, "e", l_cln_f], __th_5);
+            let __th_7 = xa_be_x64_tramp_emit_const("163 7 7;9 rt_ffi_cleanup_unwind", __th_6);
+            let __th_8 = cons(vec![0, l_cln_f], __th_7);
+            let __th_9 = xa_be_x64_tramp_clear_err_onto(concat(".Ltramp_cexf_", c_sym), __th_8);
+            xa_be_x64_tramp_emit_const("150 208 0;150 200 0;150 224 0", __th_9)
         };
         let __th_1 = {
             let __th_1 = af0;
@@ -2120,29 +1924,21 @@ pub fn xa_be_x64_tramp_sysv_exit_onto_opt(c_sym: Val, tc_offs: Val, base_off: Va
             let __th_6 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_5);
             let __th_7 = cons(vec![71, 65496, 11], __th_6);
             let __th_8 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_7);
-            let __th_9 = cons(vec![71, 216, 11], __th_8);
-            let __th_10 = cons(vec![71, 70016, 12], __th_9);
-            let __th_11 = cons(vec![71, 70024, 13], __th_10);
-            let __th_12 = cons(vec![150, 70040, 0], __th_11);
-            let __th_13 = cons(vec![2, 10, 5, outer_off], __th_12);
-            let __th_14 = cons(vec![7, l_epi_ok], __th_13);
-            let __th_15 = cons(vec![0, l_reent_ex], __th_14);
-            let __th_16 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_15);
-            let __th_17 = cons(vec![70, 11, 70064], __th_16);
-            let __th_18 = cons(vec![22, 11, 7], __th_17);
-            let __th_19 = cons(vec![5, "e", l_cln_r], __th_18);
-            let __th_20 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_19);
-            cons(vec![0, l_cln_r], __th_20)
+            let __th_9 = xa_be_x64_tramp_emit_const("71 216 11;71 70016 12;71 70024 13;150 70040 0", __th_8);
+            let __th_10 = cons(vec![2, 10, 5, outer_off], __th_9);
+            let __th_11 = cons(vec![7, l_epi_ok], __th_10);
+            let __th_12 = cons(vec![0, l_reent_ex], __th_11);
+            let __th_13 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_12);
+            let __th_14 = xa_be_x64_tramp_emit_const("70 11 70064;22 11 7", __th_13);
+            let __th_15 = cons(vec![5, "e", l_cln_r], __th_14);
+            let __th_16 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_15);
+            cons(vec![0, l_cln_r], __th_16)
         };
         let __th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, None, __th_1);
         let __th_3 = xa_be_x64_tramp_clear_err_onto(concat(".Ltramp_cexr_", c_sym), __th_2);
-        let __th_4 = cons(vec![71, 70016, 12], __th_3);
-        let __th_5 = cons(vec![71, 70024, 13], __th_4);
-        let __th_6 = cons(vec![70, 11, 70040], __th_5);
-        let __th_7 = cons(vec![12, 11, 1], __th_6);
-        let __th_8 = cons(vec![71, 70040, 11], __th_7);
-        let __th_9 = cons(vec![2, 10, 5, outer_off], __th_8);
-        cons(vec![0, l_epi_ok], __th_9)
+        let __th_4 = xa_be_x64_tramp_emit_const("71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11", __th_3);
+        let __th_5 = cons(vec![2, 10, 5, outer_off], __th_4);
+        cons(vec![0, l_epi_ok], __th_5)
     }
 }
 
@@ -2165,63 +1961,43 @@ pub fn xa_be_x64_tramp_sysv_catch_onto_opt(c_sym: Val, tc_offs: Val, base_off: V
         let af0 = {
             let __th_1 = acc;
             let __th_2 = cons(vec![0, l_catch_f], __th_1);
-            let __th_3 = cons(vec![4, 3, 7], __th_2);
-            cons(vec![4, 14, 7], __th_3)
+            xa_be_x64_tramp_emit_const("4 3 7;4 14 7", __th_2)
         };
         let af1 = (if al_truthy(&(tc_r15_p)) { af0 } else { cons(vec![4, 15, 7], af0) });
         let af = {
             let __th_1 = af1;
-            let __th_2 = cons(vec![1, 7, 0], __th_1);
-            let __th_3 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_2);
-            let __th_4 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_3);
-            let __th_5 = cons(vec![4, 6, 1], __th_4);
-            let __th_6 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_5);
-            let __th_7 = cons(vec![163, 7, 7], __th_6);
-            let __th_8 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_7);
-            let __th_9 = cons(vec![150, 208, 0], __th_8);
-            let __th_10 = cons(vec![150, 63392, 0], __th_9);
-            let __th_11 = cons(vec![150, 200, 0], __th_10);
-            let __th_12 = cons(vec![150, 224, 0], __th_11);
-            let __th_13 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_12);
-            let __th_14 = cons(vec![71, 320, 11], __th_13);
-            let __th_15 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_14);
-            let __th_16 = cons(vec![71, 504, 11], __th_15);
-            let __th_17 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_16);
-            let __th_18 = cons(vec![71, 65496, 11], __th_17);
-            let __th_19 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_18);
-            let __th_20 = cons(vec![71, 216, 11], __th_19);
-            let __th_21 = cons(vec![71, 70016, 12], __th_20);
-            let __th_22 = cons(vec![71, 70024, 13], __th_21);
-            let __th_23 = cons(vec![150, 70040, 0], __th_22);
-            let __th_24 = cons(vec![2, 10, 5, outer_off], __th_23);
-            cons(vec![7, l_epi_er], __th_24)
+            let __th_2 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_set_last_err_val", __th_1);
+            let __th_3 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_2);
+            let __th_4 = xa_be_x64_tramp_emit_const("4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0", __th_3);
+            let __th_5 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_4);
+            let __th_6 = cons(vec![71, 320, 11], __th_5);
+            let __th_7 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_6);
+            let __th_8 = cons(vec![71, 504, 11], __th_7);
+            let __th_9 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_8);
+            let __th_10 = cons(vec![71, 65496, 11], __th_9);
+            let __th_11 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_10);
+            let __th_12 = xa_be_x64_tramp_emit_const("71 216 11;71 70016 12;71 70024 13;150 70040 0", __th_11);
+            let __th_13 = cons(vec![2, 10, 5, outer_off], __th_12);
+            cons(vec![7, l_epi_er], __th_13)
         };
         let ar0 = {
             let __th_1 = af;
             let __th_2 = cons(vec![0, l_catch_r], __th_1);
-            let __th_3 = cons(vec![4, 3, 7], __th_2);
-            cons(vec![4, 14, 7], __th_3)
+            xa_be_x64_tramp_emit_const("4 3 7;4 14 7", __th_2)
         };
         let ar1 = (if al_truthy(&(tc_r15_p)) { ar0 } else { cons(vec![4, 15, 7], ar0) });
         let __th_1 = {
             let __th_1 = ar1;
-            let __th_2 = cons(vec![1, 7, 0], __th_1);
-            let __th_3 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_2);
-            let __th_4 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_3);
-            let __th_5 = cons(vec![4, 6, 1], __th_4);
-            let __th_6 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_5);
-            let __th_7 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_6);
-            cons(vec![9, "rt_ffi_cleanup_unwind"], __th_7)
+            let __th_2 = xa_be_x64_tramp_emit_const("1 7 0;9 rt_ffi_set_last_err_val", __th_1);
+            let __th_3 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_2);
+            let __th_4 = xa_be_x64_tramp_emit_const("4 6 1;9 rt_arena_unwind_to_depth", __th_3);
+            let __th_5 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_4);
+            cons(vec![9, "rt_ffi_cleanup_unwind"], __th_5)
         };
         let __th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, None, __th_1);
-        let __th_3 = cons(vec![150, 70048, 1], __th_2);
-        let __th_4 = cons(vec![71, 70016, 12], __th_3);
-        let __th_5 = cons(vec![71, 70024, 13], __th_4);
-        let __th_6 = cons(vec![70, 11, 70040], __th_5);
-        let __th_7 = cons(vec![12, 11, 1], __th_6);
-        let __th_8 = cons(vec![71, 70040, 11], __th_7);
-        let __th_9 = cons(vec![2, 10, 5, outer_off], __th_8);
-        cons(vec![0, l_epi_er], __th_9)
+        let __th_3 = xa_be_x64_tramp_emit_const("150 70048 1;71 70016 12;71 70024 13;70 11 70040;12 11 1;71 70040 11", __th_2);
+        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
+        cons(vec![0, l_epi_er], __th_4)
     }
 }
 
@@ -2264,38 +2040,24 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym: Val, alien_fn: Val, para
     let a1b = if al_truthy(&(tc_r15_p)) {
         {
             let __th_1 = a1a;
-            let __th_2 = cons(vec![1, 15, 0], __th_1);
-            let __th_3 = cons(vec![70, 12, 70016], __th_2);
-            let __th_4 = cons(vec![70, 13, 70024], __th_3);
-            let __th_5 = cons(vec![4, 3, 7], __th_4);
-            cons(vec![4, 14, 7], __th_5)
+            xa_be_x64_tramp_emit_const("1 15 0;70 12 70016;70 13 70024;4 3 7;4 14 7", __th_1)
         }
     } else {
         {
             let __th_1 = a1a;
-            let __th_2 = cons(vec![3, 4, 112, 2], __th_1);
-            let __th_3 = cons(vec![3, 4, 120, 0], __th_2);
-            let __th_4 = cons(vec![2, 11, 0, 70032], __th_3);
-            let __th_5 = cons(vec![3, 4, 128, 11], __th_4);
-            let __th_6 = cons(vec![22, 2, 0], __th_5);
-            let __th_7 = cons(vec![5, "e", l_gs_keep], __th_6);
-            let __th_8 = cons(vec![3, 0, 70032, 2], __th_7);
-            let __th_9 = cons(vec![0, l_gs_keep], __th_8);
-            let __th_10 = cons(vec![2, 12, 0, 70016], __th_9);
-            let __th_11 = cons(vec![2, 13, 0, 70024], __th_10);
-            let __th_12 = cons(vec![4, 3, 7], __th_11);
-            let __th_13 = cons(vec![4, 14, 7], __th_12);
-            cons(vec![4, 15, 7], __th_13)
+            let __th_2 = xa_be_x64_tramp_emit_const("3 4 112 2;3 4 120 0;2 11 0 70032;3 4 128 11;22 2 0", __th_1);
+            let __th_3 = cons(vec![5, "e", l_gs_keep], __th_2);
+            let __th_4 = cons(vec![3, 0, 70032, 2], __th_3);
+            let __th_5 = cons(vec![0, l_gs_keep], __th_4);
+            xa_be_x64_tramp_emit_const("2 12 0 70016;2 13 0 70024;4 3 7;4 14 7;4 15 7", __th_5)
         }
     };
     let a1 = {
         let __th_1 = a1b;
-        let __th_2 = cons(vec![1, 10, 4], __th_1);
-        let __th_3 = cons(vec![20, 0], __th_2);
-        let __th_4 = cons(vec![1, 5, 4], __th_3);
-        let __th_5 = cons(vec![20, m_slots], __th_4);
-        let __th_6 = cons(vec![12, 4, frame_sz], __th_5);
-        cons(vec![3, 5, outer_off, 10], __th_6)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 10 4;20 0;1 5 4", __th_1);
+        let __th_3 = cons(vec![20, m_slots], __th_2);
+        let __th_4 = cons(vec![12, 4, frame_sz], __th_3);
+        cons(vec![3, 5, outer_off, 10], __th_4)
     };
     let a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1);
     let a4 = xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, out_p, a2);
@@ -2308,30 +2070,28 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym: Val, alien_fn: Val, para
     let a13 = (if (ret_ty == "void") { a12 } else { (if (ret_ty == "f64") { cons(vec![95, 0, 10, 0], a12) } else { (if (ret_ty == "f32") { cons(vec![114, 0, 10, 0], a12) } else { cons(vec![2, 0, 10, 0], a12) }) }) });
     let a14 = {
         let __th_1 = a13;
-        let __th_2 = cons(vec![1, 4, 10], __th_1);
-        let __th_3 = cons(vec![11, 4, 152], __th_2);
-        let __th_4 = cons(vec![19, 15], __th_3);
-        let __th_5 = cons(vec![19, 14], __th_4);
-        let __th_6 = cons(vec![19, 13], __th_5);
-        let __th_7 = cons(vec![19, 12], __th_6);
-        let __th_8 = cons(vec![19, 5], __th_7);
-        let __th_9 = cons(vec![19, 3], __th_8);
-        cons(vec![21], __th_9)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 4 10;11 4 152", __th_1);
+        let __th_3 = cons(vec![19, 15], __th_2);
+        let __th_4 = cons(vec![19, 14], __th_3);
+        let __th_5 = cons(vec![19, 13], __th_4);
+        let __th_6 = cons(vec![19, 12], __th_5);
+        let __th_7 = cons(vec![19, 5], __th_6);
+        let __th_8 = cons(vec![19, 3], __th_7);
+        cons(vec![21], __th_8)
     };
     let a17 = xa_be_x64_tramp_sysv_catch_onto_opt(c_sym, tc_offs, base_off, outer_off, tc_r15_p, out_p, a14);
     let a18 = (if al_truthy(&(tc_r15_p)) { a17 } else { (if al_truthy(&(out_p)) { cons(vec![9, "__xa_x64_tramp_gs_rest"], a17) } else { xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17) }) });
     let a19 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, a18);
     let a20 = {
         let __th_1 = a19;
-        let __th_2 = cons(vec![1, 4, 10], __th_1);
-        let __th_3 = cons(vec![11, 4, 152], __th_2);
-        let __th_4 = cons(vec![19, 15], __th_3);
-        let __th_5 = cons(vec![19, 14], __th_4);
-        let __th_6 = cons(vec![19, 13], __th_5);
-        let __th_7 = cons(vec![19, 12], __th_6);
-        let __th_8 = cons(vec![19, 5], __th_7);
-        let __th_9 = cons(vec![19, 3], __th_8);
-        cons(vec![21], __th_9)
+        let __th_2 = xa_be_x64_tramp_emit_const("1 4 10;11 4 152", __th_1);
+        let __th_3 = cons(vec![19, 15], __th_2);
+        let __th_4 = cons(vec![19, 14], __th_3);
+        let __th_5 = cons(vec![19, 13], __th_4);
+        let __th_6 = cons(vec![19, 12], __th_5);
+        let __th_7 = cons(vec![19, 5], __th_6);
+        let __th_8 = cons(vec![19, 3], __th_7);
+        cons(vec![21], __th_8)
     };
     let a22 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, cons(vec![0, l_fail], a20));
     let a23 = {
@@ -2400,33 +2160,19 @@ pub fn xa_be_x64_tramp_catch_barrier_onto(c_sym: Val, acc: Val) -> Val {
     let l_cb_chk = concat(".Ltramp_cbc_", c_sym);
     let l_cb_push = concat(".Ltramp_cbp_", c_sym);
     let __th_1 = acc;
-    let __th_2 = cons(vec![70, 1, 208], __th_1);
-    let __th_3 = cons(vec![10, 1, 0], __th_2);
-    let __th_4 = cons(vec![5, "e", l_cb_zero], __th_3);
-    let __th_5 = cons(vec![14, 2, 1, 32], __th_4);
-    let __th_6 = cons(vec![70, 0, 0], __th_5);
-    let __th_7 = cons(vec![11, 0, 63392], __th_6);
-    let __th_8 = cons(vec![22, 2, 0], __th_7);
-    let __th_9 = cons(vec![5, "ne", l_cb_chk], __th_8);
-    let __th_10 = cons(vec![70, 2, 0], __th_9);
-    let __th_11 = cons(vec![11, 2, 66624], __th_10);
-    let __th_12 = cons(vec![7, l_cb_push], __th_11);
-    let __th_13 = cons(vec![0, l_cb_chk], __th_12);
-    let __th_14 = cons(vec![70, 0, 0], __th_13);
-    let __th_15 = cons(vec![11, 0, 69632], __th_14);
-    let __th_16 = cons(vec![22, 2, 0], __th_15);
-    let __th_17 = cons(vec![5, "ae", "rt_err_catch_depth"], __th_16);
-    let __th_18 = cons(vec![7, l_cb_push], __th_17);
-    let __th_19 = cons(vec![0, l_cb_zero], __th_18);
-    let __th_20 = cons(vec![70, 2, 0], __th_19);
-    let __th_21 = cons(vec![11, 2, 8704], __th_20);
-    let __th_22 = cons(vec![0, l_cb_push], __th_21);
-    let __th_23 = cons(vec![3, 2, 0, 1], __th_22);
-    let __th_24 = cons(vec![3, 2, 8, 5], __th_23);
-    let __th_25 = cons(vec![3, 2, 16, 4], __th_24);
-    let __th_26 = cons(vec![15, 0, "rt_bad_ret"], __th_25);
-    let __th_27 = cons(vec![3, 2, 24, 0], __th_26);
-    cons(vec![71, 208, 2], __th_27)
+    let __th_2 = xa_be_x64_tramp_emit_const("70 1 208;10 1 0", __th_1);
+    let __th_3 = cons(vec![5, "e", l_cb_zero], __th_2);
+    let __th_4 = xa_be_x64_tramp_emit_const("14 2 1 32;70 0 0;11 0 63392;22 2 0", __th_3);
+    let __th_5 = cons(vec![5, "ne", l_cb_chk], __th_4);
+    let __th_6 = xa_be_x64_tramp_emit_const("70 2 0;11 2 66624", __th_5);
+    let __th_7 = cons(vec![7, l_cb_push], __th_6);
+    let __th_8 = cons(vec![0, l_cb_chk], __th_7);
+    let __th_9 = xa_be_x64_tramp_emit_const("70 0 0;11 0 69632;22 2 0;5 ae rt_err_catch_depth", __th_8);
+    let __th_10 = cons(vec![7, l_cb_push], __th_9);
+    let __th_11 = cons(vec![0, l_cb_zero], __th_10);
+    let __th_12 = xa_be_x64_tramp_emit_const("70 2 0;11 2 8704", __th_11);
+    let __th_13 = cons(vec![0, l_cb_push], __th_12);
+    xa_be_x64_tramp_emit_const("3 2 0 1;3 2 8 5;3 2 16 4;15 0 rt_bad_ret;3 2 24 0;71 208 2", __th_13)
 }
 
 /// Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
@@ -2435,14 +2181,10 @@ pub fn xa_be_x64_tramp_catch_barrier_onto(c_sym: Val, acc: Val) -> Val {
 /// Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 pub fn xa_be_x64_tramp_clear_err_onto(l_skip: Val, acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![70, 11, 70048], __th_1);
-    let __th_3 = cons(vec![28, 11, 11], __th_2);
-    let __th_4 = cons(vec![5, "e", l_skip], __th_3);
-    let __th_5 = cons(vec![150, 70048, 0], __th_4);
-    let __th_6 = cons(vec![15, 11, "rt_lib_err_active"], __th_5);
-    let __th_7 = cons(vec![4, 10, -1], __th_6);
-    let __th_8 = cons(vec![72, 11, 0, 10], __th_7);
-    cons(vec![0, l_skip], __th_8)
+    let __th_2 = xa_be_x64_tramp_emit_const("70 11 70048;28 11 11", __th_1);
+    let __th_3 = cons(vec![5, "e", l_skip], __th_2);
+    let __th_4 = xa_be_x64_tramp_emit_const("150 70048 0;15 11 rt_lib_err_active;4 10 -1;72 11 0 10", __th_3);
+    cons(vec![0, l_skip], __th_4)
 }
 
 // local

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -285,98 +285,68 @@ func xaX64MirUnknownErr(op any) any {
 	panic(alCat("Unknown x86-64 MIR opcode: ", alStr(op)))
 }
 
-// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-func xaOpIdA(op string) int64 {
-	if alEqual(op, "add-ri") {
-		return 11
-	} else if alEqual(op, "add32-ri") {
-		return 266
-	} else if alEqual(op, "add-rr") {
-		return 23
-	} else if alEqual(op, "and-ri") {
-		return 31
-	} else if alEqual(op, "and-rr") {
-		return 26
-	} else if alEqual(op, "adc-rr") {
-		return 29
-	} else if alEqual(op, "ascii") {
-		return 48
-	} else if alEqual(op, "align8") {
-		return 50
-	} else if alEqual(op, "align16") {
-		return 51
-	} else if alEqual(op, "align32") {
-		return 191
-	} else if alEqual(op, "align64") {
-		return 267
-	} else if alEqual(op, "addsd-xx") {
-		return 86
-	} else if alEqual(op, "addpd-xx") {
-		return 99
-	} else if alEqual(op, "addss-xx") {
-		return 118
-	} else if alEqual(op, "addps-xx") {
-		return 169
+// Parse unsigned decimal integer in `s[i..end)`.
+// local
+func xaOpIdUint(s any, i any, end any, acc any) any {
+	if (i >= end) {
+		return acc
+	} else {
+		return xaOpIdUint(s, alWrap((i + 1)), end, alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48)))))
+	}
+}
+
+// Look up `op` in `|op:id|` flat string table, returning opcode id or -1 if absent.
+// local
+func xaOpIdStrGet(op string, tbl string) int64 {
+	if ((stringFind(op, "|", 0) >= 0) || (stringFind(op, ":", 0) >= 0)) {
+		return -1
+	} else {
+		pos := stringFind(tbl, alCat("|", op, ":"), 0)
+		if (pos < 0) {
+			return -1
+		} else {
+			a0 := alWrap((pos + alWrap((alLen(op) + 2))))
+			e0 := stringFind(tbl, "|", a0)
+			return xaOpIdUint(tbl, a0, e0, 0)
+		}
+	}
+}
+
+// Look up `op` in flat string table `tbl` or trap via `xa-op-id-bad`.
+// local
+func xaOpIdStr(op string, tbl string) int64 {
+	id := xaOpIdStrGet(op, tbl)
+	if (id >= 0) {
+		return id
 	} else {
 		return xaOpIdBad(op)
 	}
+}
+
+// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+func xaOpIdA(op string) int64 {
+	return xaOpIdStr(
+		op,
+		"|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|",
+	)
 }
 
 // Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
 func xaOpIdC(op string) int64 {
-	if alEqual(op, "cmp-ri") {
-		return 10
-	} else if alEqual(op, "cmp-rr") {
-		return 22
-	} else if alEqual(op, "call") {
-		return 9
-	} else if alEqual(op, "call-r") {
-		return 59
-	} else if alEqual(op, "cpuid") {
-		return 103
-	} else if alEqual(op, "cqo") {
-		return 52
-	} else if alEqual(op, "cmovcc") {
-		return 76
-	} else if alEqual(op, "cvtsi2sd-xr") {
-		return 92
-	} else if alEqual(op, "cvttsd2si-rx") {
-		return 93
-	} else if alEqual(op, "cvtss2sd-xx") {
-		return 116
-	} else if alEqual(op, "cvtsd2ss-xx") {
-		return 117
-	} else if alEqual(op, "cmpps-xxi") {
-		return 223
-	} else {
-		return xaOpIdBad(op)
-	}
+	return xaOpIdStr(
+		op,
+		"|cmp-ri:10|cmp-rr:22|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|",
+	)
 }
 
 // Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
 func xaOpIdM(op string) int64 {
-	if alEqual(op, "mov-rr") {
-		return 1
-	} else if alEqual(op, "mov-rm") {
-		return 2
-	} else if alEqual(op, "mov-mr") {
-		return 3
-	} else if alEqual(op, "mov-ri") {
-		return 4
-	} else if alEqual(op, "mov-rrip") {
-		return 16
-	} else if alEqual(op, "mov-ripr") {
-		return 17
-	} else if alEqual(op, "mov-mr8") {
-		return 39
-	} else if alEqual(op, "movzx-rm8") {
-		return 38
-	} else if alEqual(op, "movzx-rx8") {
-		return 40
-	} else if alEqual(op, "mov-xr8") {
-		return 41
-	} else if alEqual(op, "mov-rx32") {
-		return 42
+	id := xaOpIdStrGet(
+		op,
+		"|mov-rr:1|mov-rm:2|mov-mr:3|mov-ri:4|mov-rrip:16|mov-ripr:17|mov-mr8:39|movzx-rm8:38|movzx-rx8:40|mov-xr8:41|mov-rx32:42|",
+	)
+	if (id >= 0) {
+		return id
 	} else {
 		return xaOpIdM2(op)
 	}
@@ -384,259 +354,36 @@ func xaOpIdM(op string) int64 {
 
 // Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
 func xaOpIdM2(op string) int64 {
-	if alEqual(op, "mov-xr32") {
-		return 43
-	} else if alEqual(op, "mov-rx64") {
-		return 44
-	} else if alEqual(op, "mov-xr64") {
-		return 45
-	} else if alEqual(op, "mov-rr32") {
-		return 56
-	} else if alEqual(op, "mov-rgs") {
-		return 70
-	} else if alEqual(op, "mov-gsr") {
-		return 71
-	} else if alEqual(op, "mul-r") {
-		return 63
-	} else if alEqual(op, "movq-xr") {
-		return 79
-	} else if alEqual(op, "movq-rx") {
-		return 80
-	} else if alEqual(op, "movdqu-xm") {
-		return 81
-	} else if alEqual(op, "mulsd-xx") {
-		return 88
-	} else if alEqual(op, "minsd-xx") {
-		return 184
-	} else if alEqual(op, "maxsd-xx") {
-		return 185
-	} else if alEqual(op, "minps-xx") {
-		return 200
-	} else if alEqual(op, "minpd-xx") {
-		return 201
-	} else if alEqual(op, "maxps-xx") {
-		return 202
-	} else if alEqual(op, "maxpd-xx") {
-		return 203
-	} else if alEqual(op, "mulpd-xx") {
-		return 100
-	} else if alEqual(op, "movsd-xx") {
-		return 94
-	} else if alEqual(op, "movsd-xm") {
-		return 95
-	} else if alEqual(op, "movsd-mx") {
-		return 96
-	} else if alEqual(op, "movupd-xm") {
-		return 97
-	} else if alEqual(op, "movupd-mx") {
-		return 98
-	} else if alEqual(op, "movss-xm") {
-		return 114
-	} else if alEqual(op, "movss-mx") {
-		return 115
-	} else if alEqual(op, "mulss-xx") {
-		return 119
-	} else if alEqual(op, "mulps-xx") {
-		return 170
-	} else if alEqual(op, "movsxd-rx32") {
-		return 120
-	} else if alEqual(op, "mov-rm32") {
-		return 135
-	} else if alEqual(op, "movsxd-rm32") {
-		return 261
-	} else if alEqual(op, "bt-rr") {
-		return 263
-	} else if alEqual(op, "mov-mr32") {
-		return 136
-	} else if alEqual(op, "movzx-rb") {
-		return 141
-	} else if alEqual(op, "mov-mi64") {
-		return 142
-	} else if alEqual(op, "movsx-rm16") {
-		return 143
-	} else if alEqual(op, "movzx-rm16") {
-		return 245
-	} else if alEqual(op, "movzx-rx16") {
-		return 246
-	} else if alEqual(op, "mov-rx32-1") {
-		return 247
-	} else if alEqual(op, "mov-xr32-1") {
-		return 248
-	} else if alEqual(op, "mov-mr16") {
-		return 144
-	} else if alEqual(op, "movsx-rr") {
-		return 145
-	} else if alEqual(op, "mov-gsi64") {
-		return 150
-	} else if alEqual(op, "movdqu-mx") {
-		return 151
-	} else if alEqual(op, "movdqa-xx") {
-		return 152
-	} else if alEqual(op, "movdqu-xrip") {
-		return 180
-	} else {
-		return xaOpIdBad(op)
-	}
+	return xaOpIdStr(
+		op,
+		"|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|",
+	)
 }
 
 // Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 func xaOpIdP(op string) int64 {
-	if alEqual(op, "push") {
-		return 18
-	} else if alEqual(op, "pop") {
-		return 19
-	} else if alEqual(op, "push-i") {
-		return 20
-	} else if alEqual(op, "popcnt-rr") {
-		return 69
-	} else if alEqual(op, "pause") {
-		return 75
-	} else if alEqual(op, "pcmpeqb-xx") {
-		return 82
-	} else if alEqual(op, "por-xx") {
-		return 83
-	} else if alEqual(op, "pmovmskb-rx") {
-		return 84
-	} else if alEqual(op, "punpcklqdq-xx") {
-		return 85
-	} else if alEqual(op, "punpckhqdq-xx") {
-		return 153
-	} else if alEqual(op, "paddd-xx") {
-		return 154
-	} else if alEqual(op, "paddb-xx") {
-		return 179
-	} else if alEqual(op, "pcmpgtb-xx") {
-		return 181
-	} else if alEqual(op, "paddq-xx") {
-		return 192
-	} else if alEqual(op, "psubq-xx") {
-		return 193
-	} else if alEqual(op, "pand-xx") {
-		return 195
-	} else if alEqual(op, "psubd-xx") {
-		return 199
-	} else if alEqual(op, "pcmpgtd-xx") {
-		return 204
-	} else if alEqual(op, "pmuludq-xx") {
-		return 205
-	} else if alEqual(op, "punpckldq-xx") {
-		return 206
-	} else if alEqual(op, "pshufd-xxi") {
-		return 155
-	} else if alEqual(op, "pshufb-xx") {
-		return 156
-	} else if alEqual(op, "palignr-xxi") {
-		return 157
-	} else if alEqual(op, "pxor-xx") {
-		return 168
-	} else if alEqual(op, "pmaddwd-xx") {
-		return 217
-	} else if alEqual(op, "punpcklbw-xx") {
-		return 218
-	} else if alEqual(op, "punpckhbw-xx") {
-		return 219
-	} else if alEqual(op, "psraw-xi") {
-		return 220
-	} else if alEqual(op, "packssdw-xx") {
-		return 222
-	} else if alEqual(op, "pandn-xx") {
-		return 224
-	} else {
-		return xaOpIdBad(op)
-	}
+	return xaOpIdStr(
+		op,
+		"|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|",
+	)
 }
 
 // Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 func xaOpIdS(op string) int64 {
-	if alEqual(op, "sub-ri") {
-		return 12
-	} else if alEqual(op, "sub-rr") {
-		return 24
-	} else if alEqual(op, "sbb-rr") {
-		return 30
-	} else if alEqual(op, "shl-ri") {
-		return 34
-	} else if alEqual(op, "shr-ri") {
-		return 35
-	} else if alEqual(op, "sar-ri") {
-		return 36
-	} else if alEqual(op, "syscall") {
-		return 53
-	} else if alEqual(op, "shl-rcl") {
-		return 57
-	} else if alEqual(op, "shr-rcl") {
-		return 58
-	} else if alEqual(op, "sar-rcl") {
-		return 67
-	} else if alEqual(op, "subsd-xx") {
-		return 87
-	} else if alEqual(op, "subpd-xx") {
-		return 194
-	} else if alEqual(op, "subps-xx") {
-		return 198
-	} else if alEqual(op, "sqrtsd-xx") {
-		return 90
-	} else if alEqual(op, "sqrtpd-xx") {
-		return 209
-	} else if alEqual(op, "setcc") {
-		return 140
-	} else if alEqual(op, "sha256rnds2-xx") {
-		return 158
-	} else if alEqual(op, "sha256msg1-xx") {
-		return 159
-	} else if alEqual(op, "sha256msg2-xx") {
-		return 160
-	} else if alEqual(op, "sha1rnds4-xxi") {
-		return 239
-	} else if alEqual(op, "sha1nexte-xx") {
-		return 240
-	} else if alEqual(op, "sha1msg1-xx") {
-		return 241
-	} else if alEqual(op, "sha1msg2-xx") {
-		return 242
-	} else if alEqual(op, "shufps-xxi") {
-		return 221
-	} else {
-		return xaOpIdBad(op)
-	}
+	return xaOpIdStr(
+		op,
+		"|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|",
+	)
 }
 
 // Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 func xaOpIdV(op string) int64 {
-	if alEqual(op, "vzeroupper") {
-		return 105
-	} else if alEqual(op, "vmovupd-ym") {
-		return 106
-	} else if alEqual(op, "vmovupd-my") {
-		return 107
-	} else if alEqual(op, "vaddpd-yyy") {
-		return 108
-	} else if alEqual(op, "vmulpd-yyy") {
-		return 109
-	} else if alEqual(op, "vfmadd231pd-yyy") {
-		return 110
-	} else if alEqual(op, "vfmadd231sd-xxx") {
-		return 161
-	} else if alEqual(op, "vbroadcastsd-ym") {
-		return 111
-	} else if alEqual(op, "vextractf128-xyi") {
-		return 112
-	} else if alEqual(op, "vpxor-yyy") {
-		return 113
-	} else if alEqual(op, "vsubpd-yyy") {
-		return 212
-	} else if alEqual(op, "vdivpd-yyy") {
-		return 213
-	} else if alEqual(op, "vsqrtpd-yy") {
-		return 214
-	} else if alEqual(op, "vfnmadd231sd-xxx") {
-		return 215
-	} else if alEqual(op, "vfnmadd231ss-xxx") {
-		return 216
-	} else if alEqual(op, "vcvtph2ps-xx") {
-		return 225
-	} else if alEqual(op, "vcvtps2ph-xxi") {
-		return 226
+	id := xaOpIdStrGet(
+		op,
+		"|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|",
+	)
+	if (id >= 0) {
+		return id
 	} else {
 		return xaOpIdV2(op)
 	}
@@ -644,104 +391,13 @@ func xaOpIdV(op string) int64 {
 
 // Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
 func xaOpIdV2(op string) int64 {
-	if alEqual(op, "vmovups-ym") {
-		return 121
-	} else if alEqual(op, "vmovups-my") {
-		return 122
-	} else if alEqual(op, "vaddps-yyy") {
-		return 123
-	} else if alEqual(op, "vmulps-yyy") {
-		return 124
-	} else if alEqual(op, "vfmadd231ps-yyy") {
-		return 125
-	} else if alEqual(op, "vfmadd231ss-xxx") {
-		return 162
-	} else if alEqual(op, "vbroadcastss-ym") {
-		return 126
-	} else if alEqual(op, "vmovdqu-ym") {
-		return 127
-	} else if alEqual(op, "vmovdqu-my") {
-		return 128
-	} else if alEqual(op, "vpaddd-yyy") {
-		return 129
-	} else if alEqual(op, "vpmulld-yyy") {
-		return 130
-	} else if alEqual(op, "vpcmpeqb-yyy") {
-		return 131
-	} else if alEqual(op, "vpmovmskb-ry") {
-		return 132
-	} else if alEqual(op, "vpbroadcastb-yx") {
-		return 133
-	} else if alEqual(op, "vcvtps2pd-ym") {
-		return 134
-	} else if alEqual(op, "vmovapd-yy") {
-		return 164
-	} else if alEqual(op, "vbroadcastsd-yx") {
-		return 165
-	} else if alEqual(op, "vbroadcastss-yx") {
-		return 166
-	} else if alEqual(op, "vcvtps2pd-yx") {
-		return 167
-	} else if alEqual(op, "vpmovsxdq-ym") {
-		return 171
-	} else if alEqual(op, "vpaddq-yyy") {
-		return 172
-	} else if alEqual(op, "vpmovsxdq-yx") {
-		return 173
-	} else if alEqual(op, "vpor-yyy") {
-		return 174
-	} else if alEqual(op, "vfmadd213pd-yyy") {
-		return 175
-	} else if alEqual(op, "vfmadd213ps-yyy") {
-		return 176
-	} else if alEqual(op, "vpsubq-yyy") {
-		return 249
-	} else if alEqual(op, "vpand-yyy") {
-		return 250
-	} else if alEqual(op, "vpmuludq-yyy") {
-		return 251
-	} else if alEqual(op, "vpunpcklqdq-yyy") {
-		return 252
-	} else if alEqual(op, "vpsrlq-yyi") {
-		return 253
-	} else if alEqual(op, "vpsllq-yyi") {
-		return 254
-	} else if alEqual(op, "vpshufd-yyi") {
-		return 255
-	} else if alEqual(op, "vpbroadcastq-yx") {
-		return 256
-	} else if alEqual(op, "vinserti128-yyxi") {
-		return 257
-	} else if alEqual(op, "vextracti128-xyi") {
-		return 258
-	} else if alEqual(op, "vmovq-xr") {
-		return 259
-	} else if alEqual(op, "vmovq-rx") {
-		return 260
-	} else if alEqual(op, "vpmullq-yyy") {
-		return 264
-	} else if alEqual(op, "vprolq-yyi") {
-		return 265
-	} else if alEqual(op, "vpcmpgtb-yyy") {
-		return 268
-	} else if alEqual(op, "vpcmpgtd-yyy") {
-		return 269
-	} else if alEqual(op, "vcmppd-yyyi") {
-		return 270
-	} else if alEqual(op, "vmovmskps-ry") {
-		return 271
-	} else if alEqual(op, "vmovmskpd-ry") {
-		return 272
-	} else if alEqual(op, "vpsubd-yyy") {
-		return 273
-	} else if alEqual(op, "vpsrld-yyi") {
-		return 274
-	} else if alEqual(op, "vpslld-yyi") {
-		return 275
-	} else if alEqual(op, "vpblendd-yyyi") {
+	if alEqual(op, "vpblendd-yyyi") {
 		return 276
 	} else {
-		return xaOpIdBad(op)
+		return xaOpIdStr(
+			op,
+			"|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|",
+		)
 	}
 }
 
@@ -757,31 +413,11 @@ func xaOpId(op any) int64 {
 		case 97:
 			return xaOpIdA(op)
 		case 98:
-			if alEqual(op, "bsf-rr") {
-				return 78
-			} else if alEqual(op, "bsr-rr") {
-				return 139
-			} else if alEqual(op, "bswap32") {
-				return 138
-			} else if alEqual(op, "bswap64") {
-				return 207
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(op, "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|")
 		case 99:
 			return xaOpIdC(op)
 		case 100:
-			if alEqual(op, "div-r") {
-				return 65
-			} else if alEqual(op, "div-r32") {
-				return 238
-			} else if alEqual(op, "divsd-xx") {
-				return 89
-			} else if alEqual(op, "divpd-xx") {
-				return 208
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(op, "|div-r:65|div-r32:238|divsd-xx:89|divpd-xx:208|")
 		case 102:
 			if alEqual(op, "fence") {
 				return 186
@@ -795,55 +431,17 @@ func xaOpId(op any) int64 {
 				return xaOpIdBad(op)
 			}
 		case 105:
-			if alEqual(op, "imul-rr") {
-				return 37
-			} else if alEqual(op, "imul-r") {
-				return 64
-			} else if alEqual(op, "idiv-r") {
-				return 66
-			} else if alEqual(op, "imul-rri") {
-				return 77
-			} else if alEqual(op, "in-al-dx") {
-				return 227
-			} else if alEqual(op, "in-ax-dx") {
-				return 228
-			} else if alEqual(op, "in-eax-dx") {
-				return 229
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(
+				op,
+				"|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|",
+			)
 		case 106:
-			if alEqual(op, "jcc") {
-				return 5
-			} else if alEqual(op, "jcc-s") {
-				return 6
-			} else if alEqual(op, "jmp") {
-				return 7
-			} else if alEqual(op, "jmp-s") {
-				return 8
-			} else if alEqual(op, "jmp-r") {
-				return 60
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(op, "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|")
 		case 108:
-			if alEqual(op, "label") {
-				return 0
-			} else if alEqual(op, "lea-rm") {
-				return 14
-			} else if alEqual(op, "lea-rip") {
-				return 15
-			} else if alEqual(op, "lea-sib") {
-				return 148
-			} else if alEqual(op, "lock-xadd-mr") {
-				return 72
-			} else if alEqual(op, "lock-xchg-mr") {
-				return 73
-			} else if alEqual(op, "lock-cmpxchg-mr") {
-				return 74
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(
+				op,
+				"|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|",
+			)
 		case 109:
 			return xaOpIdM(op)
 		case 110:
@@ -855,19 +453,7 @@ func xaOpId(op any) int64 {
 				return xaOpIdBad(op)
 			}
 		case 111:
-			if alEqual(op, "or-rr") {
-				return 25
-			} else if alEqual(op, "or-ri") {
-				return 32
-			} else if alEqual(op, "out-dx-al") {
-				return 230
-			} else if alEqual(op, "out-dx-ax") {
-				return 231
-			} else if alEqual(op, "out-dx-eax") {
-				return 232
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(op, "|or-rr:25|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|")
 		case 112:
 			return xaOpIdP(op)
 		case 113:
@@ -879,35 +465,10 @@ func xaOpId(op any) int64 {
 				return xaOpIdBad(op)
 			}
 		case 114:
-			if alEqual(op, "ret") {
-				return 21
-			} else if alEqual(op, "rep-movsb") {
-				return 54
-			} else if alEqual(op, "rep-movsq") {
-				return 55
-			} else if alEqual(op, "rep-stosb") {
-				return 243
-			} else if alEqual(op, "rep-stosq") {
-				return 244
-			} else if alEqual(op, "rdtsc") {
-				return 68
-			} else if alEqual(op, "ror-ri32") {
-				return 137
-			} else if alEqual(op, "ror-ri64") {
-				return 183
-			} else if alEqual(op, "rdgsbase") {
-				return 177
-			} else if alEqual(op, "rdmsr") {
-				return 233
-			} else if alEqual(op, "rdrand-r") {
-				return 235
-			} else if alEqual(op, "rdseed-r") {
-				return 236
-			} else if alEqual(op, "roundsd-xxi") {
-				return 262
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(
+				op,
+				"|ret:21|rep-movsb:54|rep-movsq:55|rep-stosb:243|rep-stosq:244|rdtsc:68|ror-ri32:137|ror-ri64:183|rdgsbase:177|rdmsr:233|rdrand-r:235|rdseed-r:236|roundsd-xxi:262|",
+			)
 		case 115:
 			return xaOpIdS(op)
 		case 116:
@@ -939,17 +500,7 @@ func xaOpId(op any) int64 {
 				return xaOpIdBad(op)
 			}
 		case 120:
-			if alEqual(op, "xor-rr") {
-				return 27
-			} else if alEqual(op, "xor-rr32") {
-				return 163
-			} else if alEqual(op, "xor-ri") {
-				return 33
-			} else if alEqual(op, "xgetbv") {
-				return 104
-			} else {
-				return xaOpIdBad(op)
-			}
+			return xaOpIdStr(op, "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|")
 		case 122:
 			if alEqual(op, "zero-bytes") {
 				return 49

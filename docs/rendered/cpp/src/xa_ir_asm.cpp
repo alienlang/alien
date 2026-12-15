@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 224 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -511,6 +511,11 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
@@ -663,98 +668,74 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
   throw std::runtime_error(al_str(al_cat("Unknown x86-64 MIR opcode: ", al_str(op))));
 }
 
-/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-[[nodiscard]] int64_t xa_op_id_a(std::string op) {
-  if (al_equal(op, "add-ri")) {
-    return int64_t{11};
-  } else if (al_equal(op, "add32-ri")) {
-    return int64_t{266};
-  } else if (al_equal(op, "add-rr")) {
-    return int64_t{23};
-  } else if (al_equal(op, "and-ri")) {
-    return int64_t{31};
-  } else if (al_equal(op, "and-rr")) {
-    return int64_t{26};
-  } else if (al_equal(op, "adc-rr")) {
-    return int64_t{29};
-  } else if (al_equal(op, "ascii")) {
-    return int64_t{48};
-  } else if (al_equal(op, "align8")) {
-    return int64_t{50};
-  } else if (al_equal(op, "align16")) {
-    return int64_t{51};
-  } else if (al_equal(op, "align32")) {
-    return int64_t{191};
-  } else if (al_equal(op, "align64")) {
-    return int64_t{267};
-  } else if (al_equal(op, "addsd-xx")) {
-    return int64_t{86};
-  } else if (al_equal(op, "addpd-xx")) {
-    return int64_t{99};
-  } else if (al_equal(op, "addss-xx")) {
-    return int64_t{118};
-  } else if (al_equal(op, "addps-xx")) {
-    return int64_t{169};
+/// Parse unsigned decimal integer in `s[i..end)`.
+// local
+[[nodiscard]] AlVal xa_op_id_uint(auto s, auto i, auto end, auto acc) {
+  if (i >= end) {
+    return acc;
+  } else {
+    return xa_op_id_uint(
+      s,
+      al_fx_add(i, int64_t{1}),
+      end,
+      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48}))
+    );
+  }
+}
+
+/// Look up `op` in `|op:id|` flat string table, returning opcode id or -1 if absent.
+// local
+[[nodiscard]] int64_t xa_op_id_str_get(std::string op, std::string tbl) {
+  if ((al_string_find(op, "|", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(op, ":", int64_t{0}) >= int64_t{0})) {
+    return int64_t{-1};
+  } else {
+    const auto pos = al_string_find(tbl, al_cat("|", op, ":"), int64_t{0});
+    if (pos < int64_t{0}) {
+      return int64_t{-1};
+    } else {
+      const auto a0 = al_fx_add(pos, al_fx_add(al_len(op), int64_t{2}));
+      const auto e0 = al_string_find(tbl, "|", a0);
+      return xa_op_id_uint(tbl, a0, e0, int64_t{0});
+    }
+  }
+}
+
+/// Look up `op` in flat string table `tbl` or trap via `xa-op-id-bad`.
+// local
+[[nodiscard]] int64_t xa_op_id_str(std::string op, std::string tbl) {
+  const auto id = xa_op_id_str_get(op, tbl);
+  if (id >= int64_t{0}) {
+    return id;
   } else {
     return xa_op_id_bad(op);
   }
+}
+
+/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+[[nodiscard]] int64_t xa_op_id_a(std::string op) {
+  return xa_op_id_str(
+    op,
+    "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|"
+  );
 }
 
 /// Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
 [[nodiscard]] int64_t xa_op_id_c(std::string op) {
-  if (al_equal(op, "cmp-ri")) {
-    return int64_t{10};
-  } else if (al_equal(op, "cmp-rr")) {
-    return int64_t{22};
-  } else if (al_equal(op, "call")) {
-    return int64_t{9};
-  } else if (al_equal(op, "call-r")) {
-    return int64_t{59};
-  } else if (al_equal(op, "cpuid")) {
-    return int64_t{103};
-  } else if (al_equal(op, "cqo")) {
-    return int64_t{52};
-  } else if (al_equal(op, "cmovcc")) {
-    return int64_t{76};
-  } else if (al_equal(op, "cvtsi2sd-xr")) {
-    return int64_t{92};
-  } else if (al_equal(op, "cvttsd2si-rx")) {
-    return int64_t{93};
-  } else if (al_equal(op, "cvtss2sd-xx")) {
-    return int64_t{116};
-  } else if (al_equal(op, "cvtsd2ss-xx")) {
-    return int64_t{117};
-  } else if (al_equal(op, "cmpps-xxi")) {
-    return int64_t{223};
-  } else {
-    return xa_op_id_bad(op);
-  }
+  return xa_op_id_str(
+    op,
+    "|cmp-ri:10|cmp-rr:22|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|"
+  );
 }
 
 /// Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
 [[nodiscard]] int64_t xa_op_id_m(std::string op) {
-  if (al_equal(op, "mov-rr")) {
-    return int64_t{1};
-  } else if (al_equal(op, "mov-rm")) {
-    return int64_t{2};
-  } else if (al_equal(op, "mov-mr")) {
-    return int64_t{3};
-  } else if (al_equal(op, "mov-ri")) {
-    return int64_t{4};
-  } else if (al_equal(op, "mov-rrip")) {
-    return int64_t{16};
-  } else if (al_equal(op, "mov-ripr")) {
-    return int64_t{17};
-  } else if (al_equal(op, "mov-mr8")) {
-    return int64_t{39};
-  } else if (al_equal(op, "movzx-rm8")) {
-    return int64_t{38};
-  } else if (al_equal(op, "movzx-rx8")) {
-    return int64_t{40};
-  } else if (al_equal(op, "mov-xr8")) {
-    return int64_t{41};
-  } else if (al_equal(op, "mov-rx32")) {
-    return int64_t{42};
+  const auto id = xa_op_id_str_get(
+    op,
+    "|mov-rr:1|mov-rm:2|mov-mr:3|mov-ri:4|mov-rrip:16|mov-ripr:17|mov-mr8:39|movzx-rm8:38|movzx-rx8:40|mov-xr8:41|mov-rx32:42|"
+  );
+  if (id >= int64_t{0}) {
+    return id;
   } else {
     return xa_op_id_m2(op);
   }
@@ -762,259 +743,36 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
 
 /// Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
 [[nodiscard]] int64_t xa_op_id_m2(std::string op) {
-  if (al_equal(op, "mov-xr32")) {
-    return int64_t{43};
-  } else if (al_equal(op, "mov-rx64")) {
-    return int64_t{44};
-  } else if (al_equal(op, "mov-xr64")) {
-    return int64_t{45};
-  } else if (al_equal(op, "mov-rr32")) {
-    return int64_t{56};
-  } else if (al_equal(op, "mov-rgs")) {
-    return int64_t{70};
-  } else if (al_equal(op, "mov-gsr")) {
-    return int64_t{71};
-  } else if (al_equal(op, "mul-r")) {
-    return int64_t{63};
-  } else if (al_equal(op, "movq-xr")) {
-    return int64_t{79};
-  } else if (al_equal(op, "movq-rx")) {
-    return int64_t{80};
-  } else if (al_equal(op, "movdqu-xm")) {
-    return int64_t{81};
-  } else if (al_equal(op, "mulsd-xx")) {
-    return int64_t{88};
-  } else if (al_equal(op, "minsd-xx")) {
-    return int64_t{184};
-  } else if (al_equal(op, "maxsd-xx")) {
-    return int64_t{185};
-  } else if (al_equal(op, "minps-xx")) {
-    return int64_t{200};
-  } else if (al_equal(op, "minpd-xx")) {
-    return int64_t{201};
-  } else if (al_equal(op, "maxps-xx")) {
-    return int64_t{202};
-  } else if (al_equal(op, "maxpd-xx")) {
-    return int64_t{203};
-  } else if (al_equal(op, "mulpd-xx")) {
-    return int64_t{100};
-  } else if (al_equal(op, "movsd-xx")) {
-    return int64_t{94};
-  } else if (al_equal(op, "movsd-xm")) {
-    return int64_t{95};
-  } else if (al_equal(op, "movsd-mx")) {
-    return int64_t{96};
-  } else if (al_equal(op, "movupd-xm")) {
-    return int64_t{97};
-  } else if (al_equal(op, "movupd-mx")) {
-    return int64_t{98};
-  } else if (al_equal(op, "movss-xm")) {
-    return int64_t{114};
-  } else if (al_equal(op, "movss-mx")) {
-    return int64_t{115};
-  } else if (al_equal(op, "mulss-xx")) {
-    return int64_t{119};
-  } else if (al_equal(op, "mulps-xx")) {
-    return int64_t{170};
-  } else if (al_equal(op, "movsxd-rx32")) {
-    return int64_t{120};
-  } else if (al_equal(op, "mov-rm32")) {
-    return int64_t{135};
-  } else if (al_equal(op, "movsxd-rm32")) {
-    return int64_t{261};
-  } else if (al_equal(op, "bt-rr")) {
-    return int64_t{263};
-  } else if (al_equal(op, "mov-mr32")) {
-    return int64_t{136};
-  } else if (al_equal(op, "movzx-rb")) {
-    return int64_t{141};
-  } else if (al_equal(op, "mov-mi64")) {
-    return int64_t{142};
-  } else if (al_equal(op, "movsx-rm16")) {
-    return int64_t{143};
-  } else if (al_equal(op, "movzx-rm16")) {
-    return int64_t{245};
-  } else if (al_equal(op, "movzx-rx16")) {
-    return int64_t{246};
-  } else if (al_equal(op, "mov-rx32-1")) {
-    return int64_t{247};
-  } else if (al_equal(op, "mov-xr32-1")) {
-    return int64_t{248};
-  } else if (al_equal(op, "mov-mr16")) {
-    return int64_t{144};
-  } else if (al_equal(op, "movsx-rr")) {
-    return int64_t{145};
-  } else if (al_equal(op, "mov-gsi64")) {
-    return int64_t{150};
-  } else if (al_equal(op, "movdqu-mx")) {
-    return int64_t{151};
-  } else if (al_equal(op, "movdqa-xx")) {
-    return int64_t{152};
-  } else if (al_equal(op, "movdqu-xrip")) {
-    return int64_t{180};
-  } else {
-    return xa_op_id_bad(op);
-  }
+  return xa_op_id_str(
+    op,
+    "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|"
+  );
 }
 
 /// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 [[nodiscard]] int64_t xa_op_id_p(std::string op) {
-  if (al_equal(op, "push")) {
-    return int64_t{18};
-  } else if (al_equal(op, "pop")) {
-    return int64_t{19};
-  } else if (al_equal(op, "push-i")) {
-    return int64_t{20};
-  } else if (al_equal(op, "popcnt-rr")) {
-    return int64_t{69};
-  } else if (al_equal(op, "pause")) {
-    return int64_t{75};
-  } else if (al_equal(op, "pcmpeqb-xx")) {
-    return int64_t{82};
-  } else if (al_equal(op, "por-xx")) {
-    return int64_t{83};
-  } else if (al_equal(op, "pmovmskb-rx")) {
-    return int64_t{84};
-  } else if (al_equal(op, "punpcklqdq-xx")) {
-    return int64_t{85};
-  } else if (al_equal(op, "punpckhqdq-xx")) {
-    return int64_t{153};
-  } else if (al_equal(op, "paddd-xx")) {
-    return int64_t{154};
-  } else if (al_equal(op, "paddb-xx")) {
-    return int64_t{179};
-  } else if (al_equal(op, "pcmpgtb-xx")) {
-    return int64_t{181};
-  } else if (al_equal(op, "paddq-xx")) {
-    return int64_t{192};
-  } else if (al_equal(op, "psubq-xx")) {
-    return int64_t{193};
-  } else if (al_equal(op, "pand-xx")) {
-    return int64_t{195};
-  } else if (al_equal(op, "psubd-xx")) {
-    return int64_t{199};
-  } else if (al_equal(op, "pcmpgtd-xx")) {
-    return int64_t{204};
-  } else if (al_equal(op, "pmuludq-xx")) {
-    return int64_t{205};
-  } else if (al_equal(op, "punpckldq-xx")) {
-    return int64_t{206};
-  } else if (al_equal(op, "pshufd-xxi")) {
-    return int64_t{155};
-  } else if (al_equal(op, "pshufb-xx")) {
-    return int64_t{156};
-  } else if (al_equal(op, "palignr-xxi")) {
-    return int64_t{157};
-  } else if (al_equal(op, "pxor-xx")) {
-    return int64_t{168};
-  } else if (al_equal(op, "pmaddwd-xx")) {
-    return int64_t{217};
-  } else if (al_equal(op, "punpcklbw-xx")) {
-    return int64_t{218};
-  } else if (al_equal(op, "punpckhbw-xx")) {
-    return int64_t{219};
-  } else if (al_equal(op, "psraw-xi")) {
-    return int64_t{220};
-  } else if (al_equal(op, "packssdw-xx")) {
-    return int64_t{222};
-  } else if (al_equal(op, "pandn-xx")) {
-    return int64_t{224};
-  } else {
-    return xa_op_id_bad(op);
-  }
+  return xa_op_id_str(
+    op,
+    "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|"
+  );
 }
 
 /// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 [[nodiscard]] int64_t xa_op_id_s(std::string op) {
-  if (al_equal(op, "sub-ri")) {
-    return int64_t{12};
-  } else if (al_equal(op, "sub-rr")) {
-    return int64_t{24};
-  } else if (al_equal(op, "sbb-rr")) {
-    return int64_t{30};
-  } else if (al_equal(op, "shl-ri")) {
-    return int64_t{34};
-  } else if (al_equal(op, "shr-ri")) {
-    return int64_t{35};
-  } else if (al_equal(op, "sar-ri")) {
-    return int64_t{36};
-  } else if (al_equal(op, "syscall")) {
-    return int64_t{53};
-  } else if (al_equal(op, "shl-rcl")) {
-    return int64_t{57};
-  } else if (al_equal(op, "shr-rcl")) {
-    return int64_t{58};
-  } else if (al_equal(op, "sar-rcl")) {
-    return int64_t{67};
-  } else if (al_equal(op, "subsd-xx")) {
-    return int64_t{87};
-  } else if (al_equal(op, "subpd-xx")) {
-    return int64_t{194};
-  } else if (al_equal(op, "subps-xx")) {
-    return int64_t{198};
-  } else if (al_equal(op, "sqrtsd-xx")) {
-    return int64_t{90};
-  } else if (al_equal(op, "sqrtpd-xx")) {
-    return int64_t{209};
-  } else if (al_equal(op, "setcc")) {
-    return int64_t{140};
-  } else if (al_equal(op, "sha256rnds2-xx")) {
-    return int64_t{158};
-  } else if (al_equal(op, "sha256msg1-xx")) {
-    return int64_t{159};
-  } else if (al_equal(op, "sha256msg2-xx")) {
-    return int64_t{160};
-  } else if (al_equal(op, "sha1rnds4-xxi")) {
-    return int64_t{239};
-  } else if (al_equal(op, "sha1nexte-xx")) {
-    return int64_t{240};
-  } else if (al_equal(op, "sha1msg1-xx")) {
-    return int64_t{241};
-  } else if (al_equal(op, "sha1msg2-xx")) {
-    return int64_t{242};
-  } else if (al_equal(op, "shufps-xxi")) {
-    return int64_t{221};
-  } else {
-    return xa_op_id_bad(op);
-  }
+  return xa_op_id_str(
+    op,
+    "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|"
+  );
 }
 
 /// Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 [[nodiscard]] int64_t xa_op_id_v(std::string op) {
-  if (al_equal(op, "vzeroupper")) {
-    return int64_t{105};
-  } else if (al_equal(op, "vmovupd-ym")) {
-    return int64_t{106};
-  } else if (al_equal(op, "vmovupd-my")) {
-    return int64_t{107};
-  } else if (al_equal(op, "vaddpd-yyy")) {
-    return int64_t{108};
-  } else if (al_equal(op, "vmulpd-yyy")) {
-    return int64_t{109};
-  } else if (al_equal(op, "vfmadd231pd-yyy")) {
-    return int64_t{110};
-  } else if (al_equal(op, "vfmadd231sd-xxx")) {
-    return int64_t{161};
-  } else if (al_equal(op, "vbroadcastsd-ym")) {
-    return int64_t{111};
-  } else if (al_equal(op, "vextractf128-xyi")) {
-    return int64_t{112};
-  } else if (al_equal(op, "vpxor-yyy")) {
-    return int64_t{113};
-  } else if (al_equal(op, "vsubpd-yyy")) {
-    return int64_t{212};
-  } else if (al_equal(op, "vdivpd-yyy")) {
-    return int64_t{213};
-  } else if (al_equal(op, "vsqrtpd-yy")) {
-    return int64_t{214};
-  } else if (al_equal(op, "vfnmadd231sd-xxx")) {
-    return int64_t{215};
-  } else if (al_equal(op, "vfnmadd231ss-xxx")) {
-    return int64_t{216};
-  } else if (al_equal(op, "vcvtph2ps-xx")) {
-    return int64_t{225};
-  } else if (al_equal(op, "vcvtps2ph-xxi")) {
-    return int64_t{226};
+  const auto id = xa_op_id_str_get(
+    op,
+    "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|"
+  );
+  if (id >= int64_t{0}) {
+    return id;
   } else {
     return xa_op_id_v2(op);
   }
@@ -1022,104 +780,13 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
 
 /// Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
 [[nodiscard]] int64_t xa_op_id_v2(std::string op) {
-  if (al_equal(op, "vmovups-ym")) {
-    return int64_t{121};
-  } else if (al_equal(op, "vmovups-my")) {
-    return int64_t{122};
-  } else if (al_equal(op, "vaddps-yyy")) {
-    return int64_t{123};
-  } else if (al_equal(op, "vmulps-yyy")) {
-    return int64_t{124};
-  } else if (al_equal(op, "vfmadd231ps-yyy")) {
-    return int64_t{125};
-  } else if (al_equal(op, "vfmadd231ss-xxx")) {
-    return int64_t{162};
-  } else if (al_equal(op, "vbroadcastss-ym")) {
-    return int64_t{126};
-  } else if (al_equal(op, "vmovdqu-ym")) {
-    return int64_t{127};
-  } else if (al_equal(op, "vmovdqu-my")) {
-    return int64_t{128};
-  } else if (al_equal(op, "vpaddd-yyy")) {
-    return int64_t{129};
-  } else if (al_equal(op, "vpmulld-yyy")) {
-    return int64_t{130};
-  } else if (al_equal(op, "vpcmpeqb-yyy")) {
-    return int64_t{131};
-  } else if (al_equal(op, "vpmovmskb-ry")) {
-    return int64_t{132};
-  } else if (al_equal(op, "vpbroadcastb-yx")) {
-    return int64_t{133};
-  } else if (al_equal(op, "vcvtps2pd-ym")) {
-    return int64_t{134};
-  } else if (al_equal(op, "vmovapd-yy")) {
-    return int64_t{164};
-  } else if (al_equal(op, "vbroadcastsd-yx")) {
-    return int64_t{165};
-  } else if (al_equal(op, "vbroadcastss-yx")) {
-    return int64_t{166};
-  } else if (al_equal(op, "vcvtps2pd-yx")) {
-    return int64_t{167};
-  } else if (al_equal(op, "vpmovsxdq-ym")) {
-    return int64_t{171};
-  } else if (al_equal(op, "vpaddq-yyy")) {
-    return int64_t{172};
-  } else if (al_equal(op, "vpmovsxdq-yx")) {
-    return int64_t{173};
-  } else if (al_equal(op, "vpor-yyy")) {
-    return int64_t{174};
-  } else if (al_equal(op, "vfmadd213pd-yyy")) {
-    return int64_t{175};
-  } else if (al_equal(op, "vfmadd213ps-yyy")) {
-    return int64_t{176};
-  } else if (al_equal(op, "vpsubq-yyy")) {
-    return int64_t{249};
-  } else if (al_equal(op, "vpand-yyy")) {
-    return int64_t{250};
-  } else if (al_equal(op, "vpmuludq-yyy")) {
-    return int64_t{251};
-  } else if (al_equal(op, "vpunpcklqdq-yyy")) {
-    return int64_t{252};
-  } else if (al_equal(op, "vpsrlq-yyi")) {
-    return int64_t{253};
-  } else if (al_equal(op, "vpsllq-yyi")) {
-    return int64_t{254};
-  } else if (al_equal(op, "vpshufd-yyi")) {
-    return int64_t{255};
-  } else if (al_equal(op, "vpbroadcastq-yx")) {
-    return int64_t{256};
-  } else if (al_equal(op, "vinserti128-yyxi")) {
-    return int64_t{257};
-  } else if (al_equal(op, "vextracti128-xyi")) {
-    return int64_t{258};
-  } else if (al_equal(op, "vmovq-xr")) {
-    return int64_t{259};
-  } else if (al_equal(op, "vmovq-rx")) {
-    return int64_t{260};
-  } else if (al_equal(op, "vpmullq-yyy")) {
-    return int64_t{264};
-  } else if (al_equal(op, "vprolq-yyi")) {
-    return int64_t{265};
-  } else if (al_equal(op, "vpcmpgtb-yyy")) {
-    return int64_t{268};
-  } else if (al_equal(op, "vpcmpgtd-yyy")) {
-    return int64_t{269};
-  } else if (al_equal(op, "vcmppd-yyyi")) {
-    return int64_t{270};
-  } else if (al_equal(op, "vmovmskps-ry")) {
-    return int64_t{271};
-  } else if (al_equal(op, "vmovmskpd-ry")) {
-    return int64_t{272};
-  } else if (al_equal(op, "vpsubd-yyy")) {
-    return int64_t{273};
-  } else if (al_equal(op, "vpsrld-yyi")) {
-    return int64_t{274};
-  } else if (al_equal(op, "vpslld-yyi")) {
-    return int64_t{275};
-  } else if (al_equal(op, "vpblendd-yyyi")) {
+  if (al_equal(op, "vpblendd-yyyi")) {
     return int64_t{276};
   } else {
-    return xa_op_id_bad(op);
+    return xa_op_id_str(
+      op,
+      "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|"
+    );
   }
 }
 
@@ -1139,17 +806,10 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{98}:
         {
-          if (al_equal(op, "bsf-rr")) {
-            return int64_t{78};
-          } else if (al_equal(op, "bsr-rr")) {
-            return int64_t{139};
-          } else if (al_equal(op, "bswap32")) {
-            return int64_t{138};
-          } else if (al_equal(op, "bswap64")) {
-            return int64_t{207};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|"
+          );
         }
         case int64_t{99}:
         {
@@ -1157,17 +817,10 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{100}:
         {
-          if (al_equal(op, "div-r")) {
-            return int64_t{65};
-          } else if (al_equal(op, "div-r32")) {
-            return int64_t{238};
-          } else if (al_equal(op, "divsd-xx")) {
-            return int64_t{89};
-          } else if (al_equal(op, "divpd-xx")) {
-            return int64_t{208};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|div-r:65|div-r32:238|divsd-xx:89|divpd-xx:208|"
+          );
         }
         case int64_t{102}:
         {
@@ -1187,59 +840,21 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{105}:
         {
-          if (al_equal(op, "imul-rr")) {
-            return int64_t{37};
-          } else if (al_equal(op, "imul-r")) {
-            return int64_t{64};
-          } else if (al_equal(op, "idiv-r")) {
-            return int64_t{66};
-          } else if (al_equal(op, "imul-rri")) {
-            return int64_t{77};
-          } else if (al_equal(op, "in-al-dx")) {
-            return int64_t{227};
-          } else if (al_equal(op, "in-ax-dx")) {
-            return int64_t{228};
-          } else if (al_equal(op, "in-eax-dx")) {
-            return int64_t{229};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|"
+          );
         }
         case int64_t{106}:
         {
-          if (al_equal(op, "jcc")) {
-            return int64_t{5};
-          } else if (al_equal(op, "jcc-s")) {
-            return int64_t{6};
-          } else if (al_equal(op, "jmp")) {
-            return int64_t{7};
-          } else if (al_equal(op, "jmp-s")) {
-            return int64_t{8};
-          } else if (al_equal(op, "jmp-r")) {
-            return int64_t{60};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(al_narrow<std::string>(op), "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|");
         }
         case int64_t{108}:
         {
-          if (al_equal(op, "label")) {
-            return int64_t{0};
-          } else if (al_equal(op, "lea-rm")) {
-            return int64_t{14};
-          } else if (al_equal(op, "lea-rip")) {
-            return int64_t{15};
-          } else if (al_equal(op, "lea-sib")) {
-            return int64_t{148};
-          } else if (al_equal(op, "lock-xadd-mr")) {
-            return int64_t{72};
-          } else if (al_equal(op, "lock-xchg-mr")) {
-            return int64_t{73};
-          } else if (al_equal(op, "lock-cmpxchg-mr")) {
-            return int64_t{74};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|"
+          );
         }
         case int64_t{109}:
         {
@@ -1257,19 +872,10 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{111}:
         {
-          if (al_equal(op, "or-rr")) {
-            return int64_t{25};
-          } else if (al_equal(op, "or-ri")) {
-            return int64_t{32};
-          } else if (al_equal(op, "out-dx-al")) {
-            return int64_t{230};
-          } else if (al_equal(op, "out-dx-ax")) {
-            return int64_t{231};
-          } else if (al_equal(op, "out-dx-eax")) {
-            return int64_t{232};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|or-rr:25|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|"
+          );
         }
         case int64_t{112}:
         {
@@ -1287,35 +893,10 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{114}:
         {
-          if (al_equal(op, "ret")) {
-            return int64_t{21};
-          } else if (al_equal(op, "rep-movsb")) {
-            return int64_t{54};
-          } else if (al_equal(op, "rep-movsq")) {
-            return int64_t{55};
-          } else if (al_equal(op, "rep-stosb")) {
-            return int64_t{243};
-          } else if (al_equal(op, "rep-stosq")) {
-            return int64_t{244};
-          } else if (al_equal(op, "rdtsc")) {
-            return int64_t{68};
-          } else if (al_equal(op, "ror-ri32")) {
-            return int64_t{137};
-          } else if (al_equal(op, "ror-ri64")) {
-            return int64_t{183};
-          } else if (al_equal(op, "rdgsbase")) {
-            return int64_t{177};
-          } else if (al_equal(op, "rdmsr")) {
-            return int64_t{233};
-          } else if (al_equal(op, "rdrand-r")) {
-            return int64_t{235};
-          } else if (al_equal(op, "rdseed-r")) {
-            return int64_t{236};
-          } else if (al_equal(op, "roundsd-xxi")) {
-            return int64_t{262};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|ret:21|rep-movsb:54|rep-movsq:55|rep-stosb:243|rep-stosq:244|rdtsc:68|ror-ri32:137|ror-ri64:183|rdgsbase:177|rdmsr:233|rdrand-r:235|rdseed-r:236|roundsd-xxi:262|"
+          );
         }
         case int64_t{115}:
         {
@@ -1359,17 +940,10 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{120}:
         {
-          if (al_equal(op, "xor-rr")) {
-            return int64_t{27};
-          } else if (al_equal(op, "xor-rr32")) {
-            return int64_t{163};
-          } else if (al_equal(op, "xor-ri")) {
-            return int64_t{33};
-          } else if (al_equal(op, "xgetbv")) {
-            return int64_t{104};
-          } else {
-            return xa_op_id_bad(al_narrow<std::string>(op));
-          }
+          return xa_op_id_str(
+            al_narrow<std::string>(op),
+            "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|"
+          );
         }
         case int64_t{122}:
         {

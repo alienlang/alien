@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -725,41 +725,27 @@ func xaAirVCheckOpList(ops any, blocks any, blkidx any, valtbl any, dataMap any,
 	}
 }
 
+// Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`).
+// local
+func xaAirVTokInP(x any, tbl any) any {
+	return (stringp(x) && (stringFind(x, "|", 0) < 0) && (stringFind(tbl, alCat("|", x, "|"), 0) >= 0))
+}
+
 // Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
+// Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
 func xaAirVUniqueAllocOpP(opstr any) any {
-	return (alEqual(opstr, "h.cons") ||
-		alEqual(opstr, "h.vec.new") ||
-		alEqual(opstr, "h.vec.set") ||
-		alEqual(opstr, "h.vec.set.reuse") ||
-		alEqual(opstr, "h.map.put") ||
-		alEqual(opstr, "h.map.put.reuse") ||
-		alEqual(opstr, "h.rev.reuse") ||
-		alEqual(opstr, "h.str.cat") ||
-		alEqual(opstr, "h.struct.new") ||
-		alEqual(opstr, "h.clo.new") ||
-		alEqual(opstr, "h.f64.box") ||
-		alEqual(opstr, "l.alloc") ||
-		alEqual(opstr, "l.alloc.fill") ||
-		alEqual(opstr, "l.tag"))
+	return xaAirVTokInP(
+		opstr,
+		"|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|",
+	)
 }
 
 // Fresh-allocating runtime calls (results never alias an input)
 func xaAirVUniqueAllocRtP(cname any) any {
-	return (alEqual(cname, "rt_b_map_put") ||
-		alEqual(cname, "rt_b_vec_set") ||
-		alEqual(cname, "rt_b_vec") ||
-		alEqual(cname, "rt_b_vec_make") ||
-		alEqual(cname, "rt_b_vecx_append") ||
-		alEqual(cname, "rt_b_vecx_push") ||
-		alEqual(cname, "rt_b_vecx_sub") ||
-		alEqual(cname, "rt_b_vecx_take") ||
-		alEqual(cname, "rt_b_vecx_drop") ||
-		alEqual(cname, "rt_b_vecx_tail") ||
-		alEqual(cname, "rt_b_list_to_vec") ||
-		alEqual(cname, "rt_b_f64_vec_make") ||
-		alEqual(cname, "rt_str_append2") ||
-		alEqual(cname, "rt_b_string_append") ||
-		alEqual(cname, "rt_f64_box"))
+	return xaAirVTokInP(
+		cname,
+		"|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|",
+	)
 }
 
 // In-place FBIP runtime calls: may only produce unique when marked consuming (reuse)
@@ -897,21 +883,10 @@ func xaAirVCheckUniqueConstValtblBlks(vnames any, valtbl any, blocks any, fnName
 
 // Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 func xaAirVMemOpP(opstr any) any {
-	return (alEqual(opstr, "l.load") ||
-		alEqual(opstr, "l.load.imm") ||
-		alEqual(opstr, "l.load.vol") ||
-		alEqual(opstr, "l.store") ||
-		alEqual(opstr, "l.store.vol") ||
-		alEqual(opstr, "l.store.wb") ||
-		alEqual(opstr, "v.load") ||
-		alEqual(opstr, "v.store") ||
-		alEqual(opstr, "l.load.acq") ||
-		alEqual(opstr, "l.load.sc") ||
-		alEqual(opstr, "l.store.rel") ||
-		alEqual(opstr, "l.store.sc") ||
-		alEqual(opstr, "l.cas") ||
-		alEqual(opstr, "l.xchg") ||
-		alEqual(opstr, "l.xadd"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|",
+	)
 }
 
 // Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
@@ -1072,29 +1047,18 @@ func xaAirVCheckTcIdx(idxOp any, opstr any, sname any, qwords any, privP any, va
 
 // Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
 func xaAirVPtrMemLoadOpP(opstr any) any {
-	return (alEqual(opstr, "l.load") ||
-		alEqual(opstr, "l.load.imm") ||
-		alEqual(opstr, "l.load.vol") ||
-		alEqual(opstr, "l.load.acq") ||
-		alEqual(opstr, "l.load.sc") ||
-		alEqual(opstr, "l.loadx") ||
-		alEqual(opstr, "l.tc.load") ||
-		alEqual(opstr, "l.cas") ||
-		alEqual(opstr, "l.xchg") ||
-		alEqual(opstr, "l.xadd"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|",
+	)
 }
 
 // Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 func xaAirVPtrMemStoreOpP(opstr any) any {
-	return (alEqual(opstr, "l.store") ||
-		alEqual(opstr, "l.store.vol") ||
-		alEqual(opstr, "l.storex") ||
-		alEqual(opstr, "l.store.rel") ||
-		alEqual(opstr, "l.store.sc") ||
-		alEqual(opstr, "l.tc.store") ||
-		alEqual(opstr, "l.cas") ||
-		alEqual(opstr, "l.xchg") ||
-		alEqual(opstr, "l.xadd"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|",
+	)
 }
 
 // Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
@@ -1292,37 +1256,13 @@ func xaAirVAtomicOrdBadP(opstr any, ostr any) any {
 	if alTruthy(xaAirIoOrdP(ostr)) {
 		return (!(alEqual(opstr, "l.fence")))
 	} else if alEqual(opstr, "l.load.acq") {
-		return (alEqual(ostr, "rel") ||
-			alEqual(ostr, "release") ||
-			alEqual(ostr, "acqrel") ||
-			alEqual(ostr, "acq_rel") ||
-			alEqual(ostr, "rlx") ||
-			alEqual(ostr, "relaxed"))
+		return xaAirVTokInP(ostr, "|rel|release|acqrel|acq_rel|rlx|relaxed|")
 	} else if alEqual(opstr, "l.load.sc") {
-		return (alEqual(ostr, "rel") ||
-			alEqual(ostr, "release") ||
-			alEqual(ostr, "acqrel") ||
-			alEqual(ostr, "acq_rel") ||
-			alEqual(ostr, "acq") ||
-			alEqual(ostr, "acquire") ||
-			alEqual(ostr, "rlx") ||
-			alEqual(ostr, "relaxed"))
+		return xaAirVTokInP(ostr, "|rel|release|acqrel|acq_rel|acq|acquire|rlx|relaxed|")
 	} else if alEqual(opstr, "l.store.rel") {
-		return (alEqual(ostr, "acq") ||
-			alEqual(ostr, "acquire") ||
-			alEqual(ostr, "acqrel") ||
-			alEqual(ostr, "acq_rel") ||
-			alEqual(ostr, "rlx") ||
-			alEqual(ostr, "relaxed"))
+		return xaAirVTokInP(ostr, "|acq|acquire|acqrel|acq_rel|rlx|relaxed|")
 	} else if alEqual(opstr, "l.store.sc") {
-		return (alEqual(ostr, "acq") ||
-			alEqual(ostr, "acquire") ||
-			alEqual(ostr, "acqrel") ||
-			alEqual(ostr, "acq_rel") ||
-			alEqual(ostr, "rel") ||
-			alEqual(ostr, "release") ||
-			alEqual(ostr, "rlx") ||
-			alEqual(ostr, "relaxed"))
+		return xaAirVTokInP(ostr, "|acq|acquire|acqrel|acq_rel|rel|release|rlx|relaxed|")
 	} else if alEqual(opstr, "l.fence") {
 		return (alEqual(ostr, "rlx") || alEqual(ostr, "relaxed"))
 	} else {
@@ -1339,10 +1279,7 @@ func xaAirVAtomicOffOp(opstr any, rem any) any {
 		} else {
 			return nil
 		}
-	} else if (alEqual(opstr, "l.store.rel") ||
-		alEqual(opstr, "l.store.sc") ||
-		alEqual(opstr, "l.xchg") ||
-		alEqual(opstr, "l.xadd")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|l.store.rel|l.store.sc|l.xchg|l.xadd|")) {
 		if (n >= 3) {
 			return nth(1, rem)
 		} else {
@@ -1361,10 +1298,7 @@ func xaAirVAtomicOffOp(opstr any, rem any) any {
 
 // Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause.
 func xaAirVAtomicNeedsOrdP(opstr any) any {
-	return (alEqual(opstr, "l.cas") ||
-		alEqual(opstr, "l.xchg") ||
-		alEqual(opstr, "l.xadd") ||
-		alEqual(opstr, "l.fence"))
+	return xaAirVTokInP(opstr, "|l.cas|l.xchg|l.xadd|l.fence|")
 }
 
 // Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain.
@@ -1792,97 +1726,10 @@ func xaAirVCheckAllArgsI64OrPtr(args any, valtbl any, fnName any, blkName any, s
 
 // Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 func xaAirVKnownSysP(sname any) any {
-	return (alEqual(sname, "read") ||
-		alEqual(sname, "write") ||
-		alEqual(sname, "open") ||
-		alEqual(sname, "close") ||
-		alEqual(sname, "stat") ||
-		alEqual(sname, "fstat") ||
-		alEqual(sname, "lstat") ||
-		alEqual(sname, "poll") ||
-		alEqual(sname, "lseek") ||
-		alEqual(sname, "mmap") ||
-		alEqual(sname, "mprotect") ||
-		alEqual(sname, "munmap") ||
-		alEqual(sname, "madvise") ||
-		alEqual(sname, "mlock") ||
-		alEqual(sname, "brk") ||
-		alEqual(sname, "rt_sigaction") ||
-		alEqual(sname, "ioctl") ||
-		alEqual(sname, "pread64") ||
-		alEqual(sname, "pwrite64") ||
-		alEqual(sname, "pipe") ||
-		alEqual(sname, "sched_yield") ||
-		alEqual(sname, "dup") ||
-		alEqual(sname, "dup2") ||
-		alEqual(sname, "nanosleep") ||
-		alEqual(sname, "getpid") ||
-		alEqual(sname, "socket") ||
-		alEqual(sname, "connect") ||
-		alEqual(sname, "accept") ||
-		alEqual(sname, "sendto") ||
-		alEqual(sname, "recvfrom") ||
-		alEqual(sname, "shutdown") ||
-		alEqual(sname, "bind") ||
-		alEqual(sname, "listen") ||
-		alEqual(sname, "setsockopt") ||
-		alEqual(sname, "getsockopt") ||
-		alEqual(sname, "clone") ||
-		alEqual(sname, "fork") ||
-		alEqual(sname, "execve") ||
-		alEqual(sname, "exit") ||
-		alEqual(sname, "wait4") ||
-		alEqual(sname, "waitid") ||
-		alEqual(sname, "kill") ||
-		alEqual(sname, "setpgid") ||
-		alEqual(sname, "fcntl") ||
-		alEqual(sname, "flock") ||
-		alEqual(sname, "fsync") ||
-		alEqual(sname, "fdatasync") ||
-		alEqual(sname, "ftruncate") ||
-		alEqual(sname, "fallocate") ||
-		alEqual(sname, "getcwd") ||
-		alEqual(sname, "chdir") ||
-		alEqual(sname, "rename") ||
-		alEqual(sname, "mkdir") ||
-		alEqual(sname, "rmdir") ||
-		alEqual(sname, "unlink") ||
-		alEqual(sname, "readlink") ||
-		alEqual(sname, "chmod") ||
-		alEqual(sname, "umask") ||
-		alEqual(sname, "getrlimit") ||
-		alEqual(sname, "getuid") ||
-		alEqual(sname, "getgid") ||
-		alEqual(sname, "geteuid") ||
-		alEqual(sname, "getegid") ||
-		alEqual(sname, "getppid") ||
-		alEqual(sname, "arch_prctl") ||
-		alEqual(sname, "gettid") ||
-		alEqual(sname, "futex") ||
-		alEqual(sname, "getdents64") ||
-		alEqual(sname, "clock_gettime") ||
-		alEqual(sname, "exit_group") ||
-		alEqual(sname, "openat") ||
-		alEqual(sname, "mkdirat") ||
-		alEqual(sname, "newfstatat") ||
-		alEqual(sname, "unlinkat") ||
-		alEqual(sname, "readlinkat") ||
-		alEqual(sname, "renameat") ||
-		alEqual(sname, "fchmodat") ||
-		alEqual(sname, "ppoll") ||
-		alEqual(sname, "dup3") ||
-		alEqual(sname, "pipe2") ||
-		alEqual(sname, "renameat2") ||
-		alEqual(sname, "getrandom") ||
-		alEqual(sname, "statx") ||
-		alEqual(sname, "prctl") ||
-		alEqual(sname, "accept4") ||
-		alEqual(sname, "prlimit64") ||
-		alEqual(sname, "seccomp") ||
-		alEqual(sname, "close_range") ||
-		alEqual(sname, "fchmod") ||
-		alEqual(sname, "io_uring_setup") ||
-		alEqual(sname, "io_uring_enter"))
+	return xaAirVTokInP(
+		sname,
+		"|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|",
+	)
 }
 
 // Checks whether an operand refers to static imm-data or an immutable SSA value.
@@ -1902,18 +1749,10 @@ func xaAirVOpImmutableP(op any, valtbl any, blocks any) any {
 
 // Selects the memory typing checker for loads, stores, and barriered stores.
 func xaAirVTypingMemOpP(opstr any) bool {
-	return (alEqual(opstr, "l.load") ||
-		alEqual(opstr, "l.load.imm") ||
-		alEqual(opstr, "l.load.vol") ||
-		alEqual(opstr, "l.load.acq") ||
-		alEqual(opstr, "l.load.sc") ||
-		alEqual(opstr, "l.loadx") ||
-		alEqual(opstr, "l.store") ||
-		alEqual(opstr, "l.store.vol") ||
-		alEqual(opstr, "l.store.rel") ||
-		alEqual(opstr, "l.store.sc") ||
-		alEqual(opstr, "l.storex") ||
-		alEqual(opstr, "l.store.wb"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|",
+	)
 }
 
 // Memory loads, stores, and write-barrier stores.
@@ -1924,11 +1763,7 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 	src := xaAirInstSrc(inst)
 	ndsts := xaListLen(dsts)
 	d0ty := func() any { if pairp(dsts) { return xaAirVParamType(alHead(dsts)) }; return nil }()
-	if (alEqual(opstr, "l.load") ||
-		alEqual(opstr, "l.load.imm") ||
-		alEqual(opstr, "l.load.vol") ||
-		alEqual(opstr, "l.load.acq") ||
-		alEqual(opstr, "l.load.sc")) {
+	if alTruthy(xaAirVTokInP(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|")) {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
 		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
@@ -1985,10 +1820,7 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 			"l.loadx",
 			func() any { if ((!(ity == nil)) && alTruthy(xaAirVTypeIsP(ity, "i64"))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64") }(),
 		)
-	} else if (alEqual(opstr, "l.store") ||
-		alEqual(opstr, "l.store.vol") ||
-		alEqual(opstr, "l.store.rel") ||
-		alEqual(opstr, "l.store.sc")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|l.store|l.store.vol|l.store.rel|l.store.sc|")) {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
 		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
@@ -2097,43 +1929,10 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 
 // True for opcodes handled by xa-air-v-check-inst-typing-conv.
 func xaAirVTypingConvOpP(opstr any) bool {
-	return (alEqual(opstr, "l.bitcast") ||
-		alEqual(opstr, "l.val.bits") ||
-		alEqual(opstr, "l.fix.word") ||
-		alEqual(opstr, "l.alloc") ||
-		alEqual(opstr, "l.alloc.fill") ||
-		alEqual(opstr, "l.tag") ||
-		alEqual(opstr, "l.addr") ||
-		alEqual(opstr, "l.add") ||
-		alEqual(opstr, "l.sub") ||
-		alEqual(opstr, "l.mul") ||
-		alEqual(opstr, "l.and") ||
-		alEqual(opstr, "l.or") ||
-		alEqual(opstr, "l.xor") ||
-		alEqual(opstr, "l.shl") ||
-		alEqual(opstr, "l.shr") ||
-		alEqual(opstr, "l.sar") ||
-		alEqual(opstr, "l.sdiv") ||
-		alEqual(opstr, "l.udiv") ||
-		alEqual(opstr, "l.srem") ||
-		alEqual(opstr, "l.urem") ||
-		alEqual(opstr, "l.mulh") ||
-		alEqual(opstr, "l.umulh") ||
-		alEqual(opstr, "l.not") ||
-		alEqual(opstr, "l.neg") ||
-		alEqual(opstr, "l.popcnt") ||
-		alEqual(opstr, "l.clz") ||
-		alEqual(opstr, "l.ctz") ||
-		alEqual(opstr, "l.bswap") ||
-		alEqual(opstr, "l.rotr32") ||
-		alEqual(opstr, "l.zext") ||
-		alEqual(opstr, "l.sext") ||
-		alEqual(opstr, "l.trunc") ||
-		alEqual(opstr, "l.add.ovf") ||
-		alEqual(opstr, "l.sub.ovf") ||
-		alEqual(opstr, "l.mul.ovf") ||
-		alEqual(opstr, "l.add.c") ||
-		alEqual(opstr, "l.sub.c"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|",
+	)
 }
 
 // Bitcasts, scalar conversions, allocations, tags, and raw-integer ALU ops.
@@ -2261,28 +2060,10 @@ func xaAirVCheckInstTypingConv(inst any, valtbl any, blocks any, dataMap any, fn
 		} else {
 			return xaAirVPushErr(e1, fnName, blkName, src, "l.addr arg0 must have type val")
 		}
-	} else if (alEqual(opstr, "l.add") ||
-		alEqual(opstr, "l.sub") ||
-		alEqual(opstr, "l.mul") ||
-		alEqual(opstr, "l.and") ||
-		alEqual(opstr, "l.or") ||
-		alEqual(opstr, "l.xor") ||
-		alEqual(opstr, "l.shl") ||
-		alEqual(opstr, "l.shr") ||
-		alEqual(opstr, "l.sar") ||
-		alEqual(opstr, "l.sdiv") ||
-		alEqual(opstr, "l.udiv") ||
-		alEqual(opstr, "l.srem") ||
-		alEqual(opstr, "l.urem") ||
-		alEqual(opstr, "l.mulh") ||
-		alEqual(opstr, "l.umulh") ||
-		alEqual(opstr, "l.not") ||
-		alEqual(opstr, "l.neg") ||
-		alEqual(opstr, "l.popcnt") ||
-		alEqual(opstr, "l.clz") ||
-		alEqual(opstr, "l.ctz") ||
-		alEqual(opstr, "l.bswap") ||
-		alEqual(opstr, "l.rotr32")) {
+	} else if alTruthy(xaAirVTokInP(
+		opstr,
+		"|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|",
+	)) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVRawIntTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 raw integer dst")) }()
 		return xaAirVCheckAllArgsRawInt(args, valtbl, fnName, blkName, src, opstr, e1)
 	} else if (alEqual(opstr, "l.zext") || alEqual(opstr, "l.sext") || alEqual(opstr, "l.trunc")) {
@@ -2299,11 +2080,7 @@ func xaAirVCheckInstTypingConv(inst any, valtbl any, blocks any, dataMap any, fn
 		} else {
 			return xaAirVPushErr(e2, fnName, blkName, src, alCat(opstr, " invalid source type ", formatSexp(sty)))
 		}
-	} else if (alEqual(opstr, "l.add.ovf") ||
-		alEqual(opstr, "l.sub.ovf") ||
-		alEqual(opstr, "l.mul.ovf") ||
-		alEqual(opstr, "l.add.c") ||
-		alEqual(opstr, "l.sub.c")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|")) {
 		e1 := func() any {
 			if ((ndsts == 2) &&
 				alTruthy(xaAirVTypeIsP(xaAirVParamType(nth(0, dsts)), "i64")) &&
@@ -2321,37 +2098,10 @@ func xaAirVCheckInstTypingConv(inst any, valtbl any, blocks any, dataMap any, fn
 
 // True for opcodes handled by xa-air-v-check-inst-typing-cmp.
 func xaAirVTypingCmpOpP(opstr any) bool {
-	return (alEqual(opstr, "l.eq") ||
-		alEqual(opstr, "l.ne") ||
-		alEqual(opstr, "l.lt") ||
-		alEqual(opstr, "l.le") ||
-		alEqual(opstr, "l.gt") ||
-		alEqual(opstr, "l.ge") ||
-		alEqual(opstr, "l.ult") ||
-		alEqual(opstr, "l.ule") ||
-		alEqual(opstr, "l.ugt") ||
-		alEqual(opstr, "l.uge") ||
-		alEqual(opstr, "l.fcmp") ||
-		alEqual(opstr, "l.select") ||
-		alEqual(opstr, "l.fadd") ||
-		alEqual(opstr, "l.fsub") ||
-		alEqual(opstr, "l.fmul") ||
-		alEqual(opstr, "l.fdiv") ||
-		alEqual(opstr, "l.fsqrt") ||
-		alEqual(opstr, "l.ffloor") ||
-		alEqual(opstr, "l.fceil") ||
-		alEqual(opstr, "l.ftrunc") ||
-		alEqual(opstr, "l.fma") ||
-		alEqual(opstr, "l.fmsub") ||
-		alEqual(opstr, "l.fmin") ||
-		alEqual(opstr, "l.fmax") ||
-		alEqual(opstr, "l.cvt.i64.f64") ||
-		alEqual(opstr, "l.cvt.f64.i64") ||
-		alEqual(opstr, "l.cvt.f32.f64") ||
-		alEqual(opstr, "l.cvt.f64.f32") ||
-		alEqual(opstr, "l.cas") ||
-		alEqual(opstr, "l.xchg") ||
-		alEqual(opstr, "l.xadd"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|",
+	)
 }
 
 // Comparisons, float arithmetic, conversions, and atomic compare-exchange ops.
@@ -2362,16 +2112,7 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 	src := xaAirInstSrc(inst)
 	ndsts := xaListLen(dsts)
 	d0ty := func() any { if pairp(dsts) { return xaAirVParamType(alHead(dsts)) }; return nil }()
-	if (alEqual(opstr, "l.eq") ||
-		alEqual(opstr, "l.ne") ||
-		alEqual(opstr, "l.lt") ||
-		alEqual(opstr, "l.le") ||
-		alEqual(opstr, "l.gt") ||
-		alEqual(opstr, "l.ge") ||
-		alEqual(opstr, "l.ult") ||
-		alEqual(opstr, "l.ule") ||
-		alEqual(opstr, "l.ugt") ||
-		alEqual(opstr, "l.uge")) {
+	if alTruthy(xaAirVTokInP(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "b1"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 b1 dst")) }()
 		return xaAirVCheckAllArgsIntOrPtr(args, valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "l.fcmp") {
@@ -2391,20 +2132,10 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 		} else {
 			return xaAirVPushErr(e2, fnName, blkName, src, "l.select arm types must match dst type")
 		}
-	} else if (alEqual(opstr, "l.fadd") ||
-		alEqual(opstr, "l.fsub") ||
-		alEqual(opstr, "l.fmul") ||
-		alEqual(opstr, "l.fdiv") ||
-		alEqual(opstr, "l.fsqrt") ||
-		alEqual(opstr, "l.fma") ||
-		alEqual(opstr, "l.fmsub")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.fma|l.fmsub|")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVFloatTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 float dst")) }()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
-	} else if (alEqual(opstr, "l.fmin") ||
-		alEqual(opstr, "l.fmax") ||
-		alEqual(opstr, "l.ffloor") ||
-		alEqual(opstr, "l.fceil") ||
-		alEqual(opstr, "l.ftrunc")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|l.fmin|l.fmax|l.ffloor|l.fceil|l.ftrunc|")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "f64"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 f64 dst")) }()
 		return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "l.cvt.i64.f64") {
@@ -2493,57 +2224,10 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 
 // True for opcodes handled by xa-air-v-check-inst-typing-h.
 func xaAirVTypingHOpP(opstr any) bool {
-	return (alEqual(opstr, "h.refine") ||
-		alEqual(opstr, "h.f64.unbox") ||
-		alEqual(opstr, "h.f64.box") ||
-		alEqual(opstr, "h.is") ||
-		alEqual(opstr, "h.null?") ||
-		alEqual(opstr, "h.fx.eq") ||
-		alEqual(opstr, "h.fx.lt") ||
-		alEqual(opstr, "h.fx.le") ||
-		alEqual(opstr, "h.fx.gt") ||
-		alEqual(opstr, "h.fx.ge") ||
-		alEqual(opstr, "h.num.eq") ||
-		alEqual(opstr, "h.lt") ||
-		alEqual(opstr, "h.le") ||
-		alEqual(opstr, "h.gt") ||
-		alEqual(opstr, "h.ge") ||
-		alEqual(opstr, "h.eq") ||
-		alEqual(opstr, "h.ne") ||
-		alEqual(opstr, "h.equal") ||
-		alEqual(opstr, "h.const") ||
-		alEqual(opstr, "h.check") ||
-		alEqual(opstr, "h.add") ||
-		alEqual(opstr, "h.sub") ||
-		alEqual(opstr, "h.mul") ||
-		alEqual(opstr, "h.div") ||
-		alEqual(opstr, "h.mod") ||
-		alEqual(opstr, "h.fx.add") ||
-		alEqual(opstr, "h.fx.sub") ||
-		alEqual(opstr, "h.fx.mul") ||
-		alEqual(opstr, "h.fx.div") ||
-		alEqual(opstr, "h.fx.mod") ||
-		alEqual(opstr, "h.fx.and") ||
-		alEqual(opstr, "h.fx.or") ||
-		alEqual(opstr, "h.fx.xor") ||
-		alEqual(opstr, "h.fx.shl") ||
-		alEqual(opstr, "h.fx.shr") ||
-		alEqual(opstr, "h.cons") ||
-		alEqual(opstr, "h.car") ||
-		alEqual(opstr, "h.cdr") ||
-		alEqual(opstr, "h.vec.new") ||
-		alEqual(opstr, "h.vec.len") ||
-		alEqual(opstr, "h.str.len") ||
-		alEqual(opstr, "h.str.cat") ||
-		alEqual(opstr, "h.map.get") ||
-		alEqual(opstr, "h.map.put") ||
-		alEqual(opstr, "h.map.put.reuse") ||
-		alEqual(opstr, "h.rev.reuse") ||
-		alEqual(opstr, "h.vec.ref") ||
-		alEqual(opstr, "h.vec.set") ||
-		alEqual(opstr, "h.vec.set.reuse") ||
-		alEqual(opstr, "h.str.byte") ||
-		alEqual(opstr, "h.arena.exit"))
+	return xaAirVTokInP(
+		opstr,
+		"|h.refine|h.f64.unbox|h.f64.box|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|h.const|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|h.arena.exit|",
+	)
 }
 
 // AIR-H value, unboxing, checked, vector, and arena-exit ops.
@@ -2576,21 +2260,10 @@ func xaAirVCheckInstTypingH(inst any, valtbl any, blocks any, dataMap any, fnMap
 	} else if alEqual(opstr, "h.f64.box") {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "h.f64.box must produce val") }()
 		return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
-	} else if (alEqual(opstr, "h.is") ||
-		alEqual(opstr, "h.null?") ||
-		alEqual(opstr, "h.fx.eq") ||
-		alEqual(opstr, "h.fx.lt") ||
-		alEqual(opstr, "h.fx.le") ||
-		alEqual(opstr, "h.fx.gt") ||
-		alEqual(opstr, "h.fx.ge") ||
-		alEqual(opstr, "h.num.eq") ||
-		alEqual(opstr, "h.lt") ||
-		alEqual(opstr, "h.le") ||
-		alEqual(opstr, "h.gt") ||
-		alEqual(opstr, "h.ge") ||
-		alEqual(opstr, "h.eq") ||
-		alEqual(opstr, "h.ne") ||
-		alEqual(opstr, "h.equal")) {
+	} else if alTruthy(xaAirVTokInP(
+		opstr,
+		"|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|",
+	)) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "b1"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce b1")) }()
 		vargs := func() any { if (alEqual(opstr, "h.is") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind"))) { return alTail(args) }; return args }()
 		return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1)
@@ -2613,40 +2286,14 @@ func xaAirVCheckInstTypingH(inst any, valtbl any, blocks any, dataMap any, fnMap
 		} else {
 			return e1
 		}
-	} else if (alEqual(opstr, "h.check") ||
-		alEqual(opstr, "h.add") ||
-		alEqual(opstr, "h.sub") ||
-		alEqual(opstr, "h.mul") ||
-		alEqual(opstr, "h.div") ||
-		alEqual(opstr, "h.mod") ||
-		alEqual(opstr, "h.fx.add") ||
-		alEqual(opstr, "h.fx.sub") ||
-		alEqual(opstr, "h.fx.mul") ||
-		alEqual(opstr, "h.fx.div") ||
-		alEqual(opstr, "h.fx.mod") ||
-		alEqual(opstr, "h.fx.and") ||
-		alEqual(opstr, "h.fx.or") ||
-		alEqual(opstr, "h.fx.xor") ||
-		alEqual(opstr, "h.fx.shl") ||
-		alEqual(opstr, "h.fx.shr") ||
-		alEqual(opstr, "h.cons") ||
-		alEqual(opstr, "h.car") ||
-		alEqual(opstr, "h.cdr") ||
-		alEqual(opstr, "h.vec.new") ||
-		alEqual(opstr, "h.vec.len") ||
-		alEqual(opstr, "h.str.len") ||
-		alEqual(opstr, "h.str.cat") ||
-		alEqual(opstr, "h.map.get") ||
-		alEqual(opstr, "h.map.put") ||
-		alEqual(opstr, "h.map.put.reuse") ||
-		alEqual(opstr, "h.rev.reuse")) {
+	} else if alTruthy(xaAirVTokInP(
+		opstr,
+		"|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|",
+	)) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 val dst")) }()
 		vargs := func() any { if (alEqual(opstr, "h.check") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind"))) { return alTail(args) }; return args }()
 		return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1)
-	} else if (alEqual(opstr, "h.vec.ref") ||
-		alEqual(opstr, "h.vec.set") ||
-		alEqual(opstr, "h.vec.set.reuse") ||
-		alEqual(opstr, "h.str.byte")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 val dst")) }()
 		a0ty := func() any { if pairp(args) { return xaAirVOpType(nth(0, args), valtbl) }; return nil }()
 		a1ty := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirVOpType(nth(1, args), valtbl) }; return nil }()
@@ -2679,28 +2326,10 @@ func xaAirVCheckInstTypingH(inst any, valtbl any, blocks any, dataMap any, fnMap
 
 // True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 func xaAirVTypingVecAOpP(opstr any) bool {
-	return (alEqual(opstr, "v.load") ||
-		alEqual(opstr, "v.store") ||
-		alEqual(opstr, "v.add") ||
-		alEqual(opstr, "v.sub") ||
-		alEqual(opstr, "v.mul") ||
-		alEqual(opstr, "v.min") ||
-		alEqual(opstr, "v.max") ||
-		alEqual(opstr, "v.fma") ||
-		alEqual(opstr, "v.cmpeq") ||
-		alEqual(opstr, "v.cmpgt") ||
-		alEqual(opstr, "v.or") ||
-		alEqual(opstr, "v.and") ||
-		alEqual(opstr, "v.xor") ||
-		alEqual(opstr, "v.broadcast") ||
-		alEqual(opstr, "v.pack") ||
-		alEqual(opstr, "v.packh") ||
-		alEqual(opstr, "v.widen") ||
-		alEqual(opstr, "v.div") ||
-		alEqual(opstr, "v.sqrt") ||
-		alEqual(opstr, "v.umulhs") ||
-		alEqual(opstr, "v.shr") ||
-		alEqual(opstr, "v.shl"))
+	return xaAirVTokInP(
+		opstr,
+		"|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|",
+	)
 }
 
 // SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -2763,17 +2392,7 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 		} else {
 			return xaAirVPushErr(e3b, fnName, blkName, src, "v.store value must be vec matching imm-type")
 		}
-	} else if (alEqual(opstr, "v.add") ||
-		alEqual(opstr, "v.sub") ||
-		alEqual(opstr, "v.mul") ||
-		alEqual(opstr, "v.min") ||
-		alEqual(opstr, "v.max") ||
-		alEqual(opstr, "v.fma") ||
-		alEqual(opstr, "v.cmpeq") ||
-		alEqual(opstr, "v.cmpgt") ||
-		alEqual(opstr, "v.or") ||
-		alEqual(opstr, "v.and") ||
-		alEqual(opstr, "v.xor")) {
+	} else if alTruthy(xaAirVTokInP(opstr, "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce vec dst")) }()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
 	} else if (alEqual(opstr, "v.div") || alEqual(opstr, "v.sqrt")) {
@@ -2941,10 +2560,7 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 
 // True for opcodes handled by xa-air-v-check-inst-typing-vec-b.
 func xaAirVTypingVecBOpP(opstr any) bool {
-	return (alEqual(opstr, "v.extract") ||
-		alEqual(opstr, "v.zeroupper") ||
-		alEqual(opstr, "v.movemask") ||
-		alEqual(opstr, "v.reduce"))
+	return xaAirVTokInP(opstr, "|v.extract|v.zeroupper|v.movemask|v.reduce|")
 }
 
 // SIMD extract, zeroupper, movemask, and reduce ops.
@@ -3019,7 +2635,7 @@ func xaAirVCheckInstTypingVecB(inst any, valtbl any, blocks any, dataMap any, fn
 		e1 := func() any { if ((mty == nil) || (sty == nil) || alTruthy(xaAirTypeEqP(sty, mty))) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "v.reduce arg mismatches imm-type") }()
 		ety := func() any { if alTruthy(xaAirVVecTypeP(sty)) { return nth(1, sty) }; return nil }()
 		ropOk := func() any {
-			if (alEqual(rop, "add") || alEqual(rop, "mul") || alEqual(rop, "min") || alEqual(rop, "max")) {
+			if alTruthy(xaAirVTokInP(rop, "|add|mul|min|max|")) {
 				return true
 			} else if (alEqual(rop, "and") || alEqual(rop, "or") || alEqual(rop, "xor")) {
 				return (!alTruthy(xaAirVFloatTypeP(ety)))
@@ -3052,20 +2668,10 @@ func xaAirVCheckInstTypingVecB(inst any, valtbl any, blocks any, dataMap any, fn
 
 // True for opcodes handled by xa-air-v-check-inst-typing-misc.
 func xaAirVTypingMiscOpP(opstr any) bool {
-	return (alEqual(opstr, "l.clo.self") ||
-		alEqual(opstr, "l.ptr.to.i64") ||
-		alEqual(opstr, "l.i64.to.ptr") ||
-		alEqual(opstr, "l.ptr.add") ||
-		alEqual(opstr, "l.val.from.i64") ||
-		alEqual(opstr, "l.hp.get") ||
-		alEqual(opstr, "l.hl.get") ||
-		alEqual(opstr, "l.fp.get") ||
-		alEqual(opstr, "l.hp.set") ||
-		alEqual(opstr, "l.hl.set") ||
-		alEqual(opstr, "l.sym.addr") ||
-		alEqual(opstr, "l.alloca") ||
-		alEqual(opstr, "l.icache.flush") ||
-		alEqual(opstr, "l.isa"))
+	return xaAirVTokInP(
+		opstr,
+		"|l.clo.self|l.ptr.to.i64|l.i64.to.ptr|l.ptr.add|l.val.from.i64|l.hp.get|l.hl.get|l.fp.get|l.hp.set|l.hl.set|l.sym.addr|l.alloca|l.icache.flush|l.isa|",
+	)
 }
 
 // Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
@@ -3330,51 +2936,10 @@ func xaAirVAcrCloTargetP(name any) any {
 		func() any {
 			return func() any {
 				s := alSub(name, 8, alLen(name))
-				return (alEqual(s, "self") ||
-					alEqual(s, "spawn") ||
-					alEqual(s, "send") ||
-					alEqual(s, "recv") ||
-					alEqual(s, "recv_timeout") ||
-					alEqual(s, "recv_mbox_raw") ||
-					alEqual(s, "monitor") ||
-					alEqual(s, "read_file") ||
-					alEqual(s, "write_file") ||
-					alEqual(s, "append_file") ||
-					alEqual(s, "bytes_write_file") ||
-					alEqual(s, "fd_flock") ||
-					alEqual(s, "fd_fdatasync") ||
-					alEqual(s, "fd_fsync_dir") ||
-					alEqual(s, "sys_stat") ||
-					alEqual(s, "sys_mkdir") ||
-					alEqual(s, "sys_rename") ||
-					alEqual(s, "sys_unlink") ||
-					alEqual(s, "read_line") ||
-					alEqual(s, "sys_exec") ||
-					alEqual(s, "proc_spawn") ||
-					alEqual(s, "proc_write") ||
-					alEqual(s, "proc_read_line") ||
-					alEqual(s, "proc_wait") ||
-					alEqual(s, "sys_lstat") ||
-					alEqual(s, "sys_readlink") ||
-					alEqual(s, "sys_getcwd") ||
-					alEqual(s, "sys_readdir") ||
-					alEqual(s, "unix_listen") ||
-					alEqual(s, "unix_connect") ||
-					alEqual(s, "unix_accept") ||
-					alEqual(s, "unix_read_line") ||
-					alEqual(s, "unix_read_line_bounded") ||
-					alEqual(s, "unix_write") ||
-					alEqual(s, "unix_write_bounded") ||
-					alEqual(s, "unix_close") ||
-					alEqual(s, "future") ||
-					alEqual(s, "force") ||
-					alEqual(s, "pmap") ||
-					alEqual(s, "pmap_vec") ||
-					alEqual(s, "pfold") ||
-					alEqual(s, "par_run") ||
-					alEqual(s, "node_listen") ||
-					alEqual(s, "node_connect") ||
-					alEqual(s, "shm_ring_call"))
+				return xaAirVTokInP(
+					s,
+					"|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|",
+				)
 			}()
 		},
 	)
@@ -3616,19 +3181,10 @@ func xaAirVExtraTypingP(op any, args any, dsts any, valtbl any, dataMap any, fnM
 
 // Identify the boxed control and machine operations checked by the extra typing rules.
 func xaAirVExtraTypingOpP(op any) any {
-	return (alEqual(op, "call.clo") ||
-		alEqual(op, "h.mv.call") ||
-		alEqual(op, "h.clo.new") ||
-		alEqual(op, "h.struct.new") ||
-		alEqual(op, "h.struct.get") ||
-		alEqual(op, "h.case") ||
-		alEqual(op, "h.catch.enter") ||
-		alEqual(op, "h.catch.exit") ||
-		alEqual(op, "h.fuel") ||
-		alEqual(op, "h.arena.enter") ||
-		alEqual(op, "l.spin-hint") ||
-		alEqual(op, "l.cycles") ||
-		alEqual(op, "l.cpu.has"))
+	return xaAirVTokInP(
+		op,
+		"|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|",
+	)
 }
 
 // Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
@@ -4104,10 +3660,7 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 		b32 := func() any { if alTruthy(isCatchEnt) { return 32 }; return 0 }()
 		b64 := func() any { if ((!((flags & 256) == 0)) || alEqual(opstr, "h.catch.exit")) { return 64 }; return 0 }()
 		b1 := func() any { if ((!((flags & 96) == 0)) || alEqual(opstr, "h.arena.enter") || alEqual(opstr, "h.arena.exit")) { return 1 }; return 0 }()
-		isPtrOp := (alEqual(opstr, "l.alloc") ||
-			alEqual(opstr, "l.alloc.fill") ||
-			alEqual(opstr, "l.addr") ||
-			alEqual(opstr, "l.tag"))
+		isPtrOp := xaAirVTokInP(opstr, "|l.alloc|l.alloc.fill|l.addr|l.tag|")
 		b2 := func() any { if alTruthy(isPtrOp) { return 2 }; return 0 }()
 		b4 := func() any {
 			if (alTruthy(isPtrOp) ||
@@ -4221,31 +3774,15 @@ func xaAirVAllValTypesP(ts any) any {
 
 // Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
 func xaAirVRetGuardKindValidP(k any) any {
-	return (stringp(k) &&
-		(alEqual(k, "any") ||
-			alEqual(k, "fix") ||
-			alEqual(k, "f64") ||
-			alEqual(k, "string") ||
-			alEqual(k, "symbol") ||
-			alEqual(k, "pair") ||
-			alEqual(k, "list") ||
-			alEqual(k, "vec") ||
-			alEqual(k, "map") ||
-			alEqual(k, "closure") ||
-			alEqual(k, "slice") ||
-			alEqual(k, "pid") ||
-			alEqual(k, "i64-vec") ||
-			alEqual(k, "f64-vec") ||
-			alEqual(k, "f32-vec") ||
-			alEqual(k, "i32-vec") ||
-			alEqual(k, "u8-vec") ||
-			alEqual(k, "number") ||
-			alEqual(k, "bigint") ||
-			alEqual(k, "future") ||
-			alEqual(k, "raw-f64-struct") ||
-			alEqual(k, "raw-i64-struct") ||
-			alEqual(k, "ext-bytes") ||
-			alEqual(k, "mut-bytes")))
+	return alAnd(
+		stringp(k),
+		func() any {
+			return xaAirVTokInP(
+				k,
+				"|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|",
+			)
+		},
+	)
 }
 
 // Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
