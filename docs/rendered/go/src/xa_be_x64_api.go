@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4089,17 +4089,50 @@ func xaBeX64PpHoistBtMaskEx(ir any, noMvRetP any, relocOkP any) any {
 		}
 	}()
 	irDm0 := xaBeX64PpDemoteMovsxdRx32Ex(alHead(hbm), noMvRetP, alTail(hbm))
-	sldR := func() any { if alEq(relocOkP, alSym("o2")) { return xaBeX64PpSinkLd32CmpEx(irDm0, noMvRetP, alTail(hbm)) }; return alCons(irDm0, alTail(hbm)) }()
-	irSld := alHead(sldR)
-	irLc := func() any {
+	es32R := func() any {
 		if alEq(relocOkP, alSym("o2")) {
-			return xaBeX64PpLcStlf(
+			return xaBeX64PpElimSext32(
+				irDm0,
+				noMvRetP,
+				func() any { if alEq(irDm0, alHead(hbm)) { return alTail(hbm) }; return nil }(),
+			)
+		} else {
+			return alCons(irDm0, alTail(hbm))
+		}
+	}()
+	irEs := alHead(es32R)
+	sldR := func() any {
+		if alEq(relocOkP, alSym("o2")) {
+			return xaBeX64PpSinkLd32CmpEx(
+				irEs,
+				noMvRetP,
+				func() any { if alEq(irEs, irDm0) { return alTail(es32R) }; return nil }(),
+			)
+		} else {
+			return alCons(irEs, alTail(es32R))
+		}
+	}()
+	irSld := alHead(sldR)
+	irLf := func() any {
+		if alEq(relocOkP, alSym("o2")) {
+			return xaBeX64PpLcFma(
 				irSld,
 				noMvRetP,
-				func() any { if alEq(irSld, irDm0) { return alTail(sldR) }; return nil }(),
+				func() any { if alEq(irSld, irEs) { return alTail(sldR) }; return nil }(),
 			)
 		} else {
 			return irSld
+		}
+	}()
+	irLc := func() any {
+		if alEq(relocOkP, alSym("o2")) {
+			return xaBeX64PpLcStlf(
+				irLf,
+				noMvRetP,
+				func() any { if (alEq(irLf, irSld) && alEq(irSld, irEs)) { return alTail(sldR) }; return nil }(),
+			)
+		} else {
+			return irLf
 		}
 	}()
 	irDm1 := func() any {
@@ -4107,7 +4140,7 @@ func xaBeX64PpHoistBtMaskEx(ir any, noMvRetP any, relocOkP any) any {
 			return xaBeX64PpCmovStlfFwd(
 				irLc,
 				noMvRetP,
-				func() any { if (alEq(irLc, irSld) && alEq(irSld, irDm0)) { return alTail(hbm) }; return nil }(),
+				func() any { if (alEq(irLc, irLf) && alEq(irLf, irSld) && alEq(irSld, irEs) && alEq(irEs, alHead(hbm))) { return alTail(hbm) }; return nil }(),
 			)
 		} else {
 			return irLc
@@ -6403,5 +6436,273 @@ func xaBeX64PpAlignBackLoopsEx(ir any, align64P any) any {
 
 func xaBeX64PpAlignBackLoops(ir any) any {
 	return xaBeX64PpAlignBackLoopsEx(ir, nil)
+}
+
+// Build one fast-loop lane (`step = 0` or `1`) using cached `(ki1 kv1 ki2 kv2)` and scratch `(breg rsrc rdst rv)`.
+// When `hmw-p` is true, copies `rdst -> rv` before shifting so `rdst` stays unshifted and bit-identical to original.
+// local
+func xaBeX64LcfLane(step int64, hmwP bool, pfx0F any, p1Hd any, p1Tl any, pfx2 any, a int64, breg int64, off1 int64, off2 int64, lim int64, shk int64, disp int64, rsrc int64, rdst int64, rv int64, ki1 int64, kv1 int64, ki2 int64, kv2 int64, bail any) any {
+	s0 := xaBeX64LcfRwPfx(pfx0F, true, step, bail, nil)
+	s1 := xaBeX64LcfRwPfx(p1Hd, nil, 0, bail, nil)
+	chk := []any{
+		[]any{120, rsrc, a, breg, off1},
+		[]any{22, rsrc, ki1},
+		[]any{5, "ne", bail},
+		[]any{120, rsrc, a, breg, off2},
+		[]any{22, rsrc, ki2},
+		[]any{5, "ne", bail},
+	}
+	s2 := xaBeX64LcfRwPfx(pfx2, nil, 0, bail, nil)
+	__th_1 := func() any { if alTruthy(hmwP) { return []any{[]any{1, rv, rdst}, []any{34, rv, shk}, []any{43, a, rv, rsrc, disp}} }; return []any{[]any{34, rdst, shk}, []any{43, a, rdst, rsrc, disp}} }()
+	__th_2 := xaAppendFast(
+		[]any{
+			[]any{22, rsrc, lim},
+			[]any{5, "ae", bail},
+			[]any{22, rdst, lim},
+			[]any{5, "ae", bail},
+			[]any{22, rdst, ki1},
+			[]any{5, "e", bail},
+			[]any{22, rdst, ki2},
+			[]any{5, "e", bail},
+			[]any{34, rsrc, shk},
+			[]any{120, rv, a, rsrc, disp},
+			[]any{37, rv, kv1},
+			[]any{23, rv, kv2},
+			[]any{145, 32, rsrc, rv},
+			[]any{22, rsrc, rv},
+			[]any{5, "ne", bail},
+		},
+		__th_1,
+	)
+	__th_3 := xaAppendFast(s2, __th_2)
+	__th_4 := xaAppendFast(p1Tl, __th_3)
+	__th_5 := xaAppendFast(chk, __th_4)
+	__th_6 := xaAppendFast(s1, __th_5)
+	return xaAppendFast(s0, __th_6)
+}
+
+// Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
+func xaBeX64LcfRwFn(xs any, tailInc any, thrP bool, iv int64, end int64, cc string, exL any, seedL any, acc any, stubs any) any {
+	if (xs == nil) {
+		return xaRevPrepend(acc, stubs)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if alEq(xs, tailInc) {
+			inc := nth(0, xs)
+			rest := func() any { if alTruthy(thrP) { return alTail(alTail(xs)) }; return alTail(alTail(alTail(alTail(xs)))) }()
+			return xaBeX64LcfRwFn(
+				rest,
+				nil,
+				thrP,
+				iv,
+				end,
+				cc,
+				exL,
+				seedL,
+				alCons([]any{7, exL}, alCons([]any{5, cc, seedL}, alCons([]any{22, iv, end}, alCons(inc, acc)))),
+				stubs,
+			)
+		} else if (op == 6) {
+			return xaBeX64LcfRwFn(
+				alTail(xs),
+				tailInc,
+				thrP,
+				iv,
+				end,
+				cc,
+				exL,
+				seedL,
+				alCons([]any{5, nth(1, ins), nth(2, ins)}, acc),
+				stubs,
+			)
+		} else if (op == 8) {
+			return xaBeX64LcfRwFn(
+				alTail(xs),
+				tailInc,
+				thrP,
+				iv,
+				end,
+				cc,
+				exL,
+				seedL,
+				alCons([]any{7, nth(1, ins)}, acc),
+				stubs,
+			)
+		} else {
+			return xaBeX64LcfRwFn(alTail(xs), tailInc, thrP, iv, end, cc, exL, seedL, alCons(ins, acc), stubs)
+		}
+	}
+}
+
+// Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root).
+func xaBeX64LcfBuildStubs(hit any, lp string) any {
+	hdr := nth(0, hit)
+	pfx0 := nth(1, hit)
+	cc0 := nth(2, hit)
+	p1Hd := nth(3, hit)
+	p1Tl := nth(4, hit)
+	pfx2 := nth(5, hit)
+	a := nth(6, hit)
+	breg := nth(7, hit)
+	off1 := nth(8, hit)
+	off2 := nth(9, hit)
+	lim := nth(10, hit)
+	shk := nth(11, hit)
+	disp := nth(12, hit)
+	rsrc := nth(13, hit)
+	rdst := nth(14, hit)
+	rv := nth(15, hit)
+	iv := nth(16, hit)
+	end := nth(17, hit)
+	cc := nth(18, hit)
+	exL := nth(19, hit)
+	ks := nth(21, hit)
+	ki1 := nth(0, ks)
+	kv1 := nth(1, ks)
+	ki2 := nth(2, ks)
+	kv2 := nth(3, ks)
+	zm := nth(23, hit)
+	zgc := func() any {
+		z0 := func() any { if (!((zm & 32768) == 0)) { return []any{[]any{27, 15, 15}} }; return nil }()
+		z1 := func() any { if (!((zm & 16384) == 0)) { return alCons([]any{27, 14, 14}, z0) }; return z0 }()
+		if (!((zm & 8) == 0)) {
+			return alCons([]any{27, 3, 3}, z1)
+		} else {
+			return z1
+		}
+	}()
+	hmwP := nth(24, hit)
+	seedL := alCat(lp, "seed")
+	lpL := alCat(lp, "lp")
+	remL := alCat(lp, "rem")
+	ovfL := alCat(lp, "ovf")
+	b0L := alCat(lp, "b0")
+	b1L := alCat(lp, "b1")
+	bsL := alCat(lp, "bs")
+	invCc := func() any { if alEqual(cc, "l") { return "ge" }; return "ae" }()
+	rev0 := reverse(pfx0)
+	p0Last := alHead(rev0)
+	dropC1 := (alEqual(cc0, "ne") &&
+		(alHead(p0Last) == 10) &&
+		pairp(p1Hd) &&
+		pairp(alTail(p1Hd)) &&
+		(alHead(alHead(p1Hd)) == 10) &&
+		(nth(1, alHead(p1Hd)) == nth(1, p0Last)) &&
+		(!(alEqual(nth(2, alHead(p1Hd)), nth(2, p0Last)))) &&
+		((alHead(alHead(alTail(p1Hd))) == 5) || (alHead(alHead(alTail(p1Hd))) == 6)) &&
+		alEqual(nth(1, alHead(alTail(p1Hd))), "ne"))
+	pfx0F := func() any { if alTruthy(dropC1) { return reverse(alTail(rev0)) }; return xaAppendFast(pfx0, []any{[]any{5, xaBeX64LcfInvCc(cc0), bsL}}) }()
+	seedSeq := xaAppendFast(
+		[]any{[]any{0, seedL}},
+		xaAppendFast(
+			xaBeX64LcfRwPfx(pfx0F, true, 0, bsL, nil),
+			xaAppendFast(
+				xaBeX64LcfRwPfx(p1Hd, nil, 0, bsL, nil),
+				[]any{
+					[]any{120, ki1, a, breg, off1},
+					[]any{22, ki1, lim},
+					[]any{5, "ae", bsL},
+					[]any{1, rsrc, ki1},
+					[]any{34, rsrc, shk},
+					[]any{120, kv1, a, rsrc, disp},
+					[]any{14, rsrc, kv1, 268435456},
+					[]any{10, rsrc, 536870912},
+					[]any{5, "ae", bsL},
+					[]any{120, ki2, a, breg, off2},
+					[]any{22, ki2, lim},
+					[]any{5, "ae", bsL},
+					[]any{1, rsrc, ki2},
+					[]any{34, rsrc, shk},
+					[]any{120, kv2, a, rsrc, disp},
+					[]any{11, end, -1},
+					[]any{5, "o", ovfL},
+					[]any{22, iv, end},
+					[]any{5, invCc, remL},
+				},
+			),
+		),
+	)
+	lane0 := xaBeX64LcfLane(
+		0,
+		hmwP,
+		pfx0F,
+		p1Hd,
+		p1Tl,
+		pfx2,
+		a,
+		breg,
+		off1,
+		off2,
+		lim,
+		shk,
+		disp,
+		rsrc,
+		rdst,
+		rv,
+		ki1,
+		kv1,
+		ki2,
+		kv2,
+		b0L,
+	)
+	lane1 := xaBeX64LcfLane(
+		1,
+		hmwP,
+		pfx0F,
+		p1Hd,
+		p1Tl,
+		pfx2,
+		a,
+		breg,
+		off1,
+		off2,
+		lim,
+		shk,
+		disp,
+		rsrc,
+		rdst,
+		rv,
+		ki1,
+		kv1,
+		ki2,
+		kv2,
+		b1L,
+	)
+	tailSeq := xaAppendFast(
+		[]any{
+			[]any{11, iv, 2},
+			[]any{22, iv, end},
+			[]any{5, cc, lpL},
+			[]any{0, remL},
+			[]any{11, end, 1},
+		},
+		xaAppendFast(
+			zgc,
+			xaAppendFast(
+				[]any{
+					[]any{22, iv, end},
+					[]any{5, invCc, exL},
+					[]any{7, hdr},
+					[]any{0, ovfL},
+					[]any{11, end, 1},
+					[]any{7, bsL},
+					[]any{0, b0L},
+					[]any{11, end, 1},
+					[]any{7, bsL},
+					[]any{0, b1L},
+					[]any{11, end, 1},
+					[]any{11, iv, 1},
+					[]any{7, bsL},
+					[]any{0, bsL},
+				},
+				xaAppendFast(zgc, []any{[]any{7, hdr}}),
+			),
+		),
+	)
+	return xaAppendFast(
+		seedSeq,
+		xaAppendFast([]any{[]any{51}, []any{0, lpL}}, xaAppendFast(lane0, xaAppendFast(lane1, tailSeq))),
+	)
 }
 
