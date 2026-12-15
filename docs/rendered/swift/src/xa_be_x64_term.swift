@@ -4385,15 +4385,15 @@ private func xaBeX64UpWalk(_ xs: Any?, _ smin: Any?, _ ks: Any?, _ sm: Any?, _ a
             pairp(r1.1) &&
             (cadr(r1).0 == 5 || cadr(r1).0 == 6) &&
             (xaBeX64UpCmpIndepP(ins, r1.0)) != nil) {
-            let ks1 = xaBeX64UpNextKs(r1.0, r1.0.0, smin, ks, acc)
-            let sm1 = xaBeX64UpNextSm(r1.0, r1.0.0, smin, sm)
+            let ks1 = (smin == 0 ? nil : xaBeX64UpNextKs(r1.0, r1.0.0, smin, ks, acc))
+            let sm1 = (smin == 0 ? nil : xaBeX64UpNextSm(r1.0, r1.0.0, smin, sm))
             return xaBeX64UpWalk(r1.1.1, smin, ks1, sm1, (cadr(r1), (ins, (r1.0, acc))))
         } else {
             return xaBeX64UpWalk(
                 r1,
                 smin,
-                xaBeX64UpNextKs(ins, op, smin, ks, acc),
-                xaBeX64UpNextSm(ins, op, smin, sm),
+                (smin == 0 ? nil : xaBeX64UpNextKs(ins, op, smin, ks, acc)),
+                (smin == 0 ? nil : xaBeX64UpNextSm(ins, op, smin, sm)),
                 (ins, acc)
             )
         }

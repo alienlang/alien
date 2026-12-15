@@ -5185,11 +5185,11 @@ function xaBeX64UpWalk(xs: unknown, smin: unknown, ks: unknown, sm: unknown, acc
       pairp(tail(r1)) &&
       ((head(head(tail(r1))) === 5n) || (head(head(tail(r1))) === 6n)) &&
       al_truthy(xaBeX64UpCmpIndepP(ins, head(r1))))) {
-      const ks1 = xaBeX64UpNextKs(head(r1), head(head(r1)), smin, ks, acc);
-      const sm1 = xaBeX64UpNextSm(head(r1), head(head(r1)), smin, sm);
+      const ks1 = ((smin === 0n) ? null : xaBeX64UpNextKs(head(r1), head(head(r1)), smin, ks, acc));
+      const sm1 = ((smin === 0n) ? null : xaBeX64UpNextSm(head(r1), head(head(r1)), smin, sm));
       return xaBeX64UpWalk(tail(tail(r1)), smin, ks1, sm1, cons(head(tail(r1)), cons(ins, cons(head(r1), acc))));
     } else {
-      return xaBeX64UpWalk(r1, smin, xaBeX64UpNextKs(ins, op, smin, ks, acc), xaBeX64UpNextSm(ins, op, smin, sm), cons(ins, acc));
+      return xaBeX64UpWalk(r1, smin, ((smin === 0n) ? null : xaBeX64UpNextKs(ins, op, smin, ks, acc)), ((smin === 0n) ? null : xaBeX64UpNextSm(ins, op, smin, sm)), cons(ins, acc));
     }
   }
 }

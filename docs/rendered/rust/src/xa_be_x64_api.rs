@@ -4388,26 +4388,22 @@ fn xa_be_x64_pp_i32_dec_try(xs: Val, lt_m: Val, no_mv_ret_p: Val) -> Val {
             };
             if (!al_truthy(&(tr_ok))) {
                 None
-            } else {
-                if (pairp(r5) &&
-                    pairp(tail(r5)) &&
-                    (head(r5) == vec![10, d, 1]) &&
-                    (head(head(tail(r5))) == 5) &&
-                    ((nth(1, head(tail(r5))) == "e") || (nth(1, head(tail(r5))) == "ne")) &&
-                    al_truthy(&({
-                        let j2 = head(tail(r5));
-                        let r7 = tail(tail(r5));
-                        let tl2 = lt_m.get(nth(2, j2));
-                        if (!tl2.is_none()) {
-                            if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(d, tl2, lt_m, no_mv_ret_p, 96))) {
-                                if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(r, tl2, lt_m, no_mv_ret_p, 96))) {
-                                    if al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(tl2, lt_m, 16))) {
-                                        if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(d, r7, lt_m, no_mv_ret_p, 96))) {
-                                            if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(r, r7, lt_m, no_mv_ret_p, 96))) {
-                                                xa_be_x64_pp_r2_flags_dead_lt_p(r7, lt_m, 16)
-                                            } else {
-                                                None
-                                            }
+            } else if (pairp(r5) &&
+                pairp(tail(r5)) &&
+                (head(r5) == vec![10, d, 1]) &&
+                (head(head(tail(r5))) == 5) &&
+                ((nth(1, head(tail(r5))) == "e") || (nth(1, head(tail(r5))) == "ne")) &&
+                al_truthy(&({
+                    let j2 = head(tail(r5));
+                    let r7 = tail(tail(r5));
+                    let tl2 = lt_m.get(nth(2, j2));
+                    if (!tl2.is_none()) {
+                        if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(d, tl2, lt_m, no_mv_ret_p, 96))) {
+                            if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(r, tl2, lt_m, no_mv_ret_p, 96))) {
+                                if al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(tl2, lt_m, 16))) {
+                                    if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(d, r7, lt_m, no_mv_ret_p, 96))) {
+                                        if al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(r, r7, lt_m, no_mv_ret_p, 96))) {
+                                            xa_be_x64_pp_r2_flags_dead_lt_p(r7, lt_m, 16)
                                         } else {
                                             None
                                         }
@@ -4423,18 +4419,20 @@ fn xa_be_x64_pp_i32_dec_try(xs: Val, lt_m: Val, no_mv_ret_p: Val) -> Val {
                         } else {
                             None
                         }
-                    }))) {
-                    cons(
-                        vec![vec![42, d, b, ix, disp], vec![266, d, -1], vec![5, "o", nth(2, i3)], st_d, head(tail(r5))],
-                        tail(tail(r5))
-                    )
-                } else if (al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(d, r5, lt_m, no_mv_ret_p, 96))) &&
-                    al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(r, r5, lt_m, no_mv_ret_p, 96))) &&
-                    al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(r5, lt_m, 16)))) {
-                    cons(vec![vec![42, d, b, ix, disp], vec![266, d, -1], vec![5, "o", nth(2, i3)], st_d], r5)
-                } else {
-                    None
-                }
+                    } else {
+                        None
+                    }
+                }))) {
+                cons(
+                    vec![vec![42, d, b, ix, disp], vec![266, d, -1], vec![5, "o", nth(2, i3)], st_d, head(tail(r5))],
+                    tail(tail(r5))
+                )
+            } else if (al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(d, r5, lt_m, no_mv_ret_p, 96))) &&
+                al_truthy(&(xa_be_x64_pp_r2_dead_sr_p(r, r5, lt_m, no_mv_ret_p, 96))) &&
+                al_truthy(&(xa_be_x64_pp_r2_flags_dead_lt_p(r5, lt_m, 16)))) {
+                cons(vec![vec![42, d, b, ix, disp], vec![266, d, -1], vec![5, "o", nth(2, i3)], st_d], r5)
+            } else {
+                None
             }
         } else {
             None
@@ -4810,28 +4808,12 @@ fn xa_be_x64_pp_dm120_rw(xs: Val, lt_m: Val, ref_m: Val, has_ind: bool, no_mv_re
         reverse(acc)
     } else {
         let ins = head(xs);
+        let op = head(ins);
         let r1 = tail(xs);
-        let inc_hit = xa_be_x64_pp_i32_inc_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p);
-        let dec_hit = (if inc_hit.is_none() { xa_be_x64_pp_i32_dec_try(xs, lt_m, no_mv_ret_p) } else { None });
-        let sc_hit = if (inc_hit.is_none() && dec_hit.is_none()) {
-            xa_be_x64_pp_setcc_z_try(xs, lt_m, no_mv_ret_p, lv_ctx)
-        } else {
-            None
-        };
-        let sh_hit = if (inc_hit.is_none() && dec_hit.is_none() && sc_hit.is_none()) {
-            xa_be_x64_pp_sink_shl_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx)
-        } else {
-            None
-        };
-        if (!inc_hit.is_none()) {
-            xa_be_x64_pp_dm120_rw(tail(inc_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(inc_hit), acc))
-        } else if (!dec_hit.is_none()) {
-            xa_be_x64_pp_dm120_rw(tail(dec_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(dec_hit), acc))
-        } else if (!sc_hit.is_none()) {
-            xa_be_x64_pp_dm120_rw(tail(sc_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(sc_hit), acc))
-        } else if (!sh_hit.is_none()) {
-            xa_be_x64_pp_dm120_rw(tail(sh_hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(sh_hit), acc))
-        } else if ((head(ins) == 145) &&
+        let hit = (if (op == 135) { xa_be_x64_pp_i32_inc_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p) } else { (if (op == 120) { xa_be_x64_pp_i32_dec_try(xs, lt_m, no_mv_ret_p) } else { (if (((op == 10) || (op == 22)) && pairp(r1) && (head(head(r1)) == 140)) { xa_be_x64_pp_setcc_z_try(xs, lt_m, no_mv_ret_p, lv_ctx) } else { (if ((op == 1) && pairp(r1) && (head(head(r1)) == 34)) { xa_be_x64_pp_sink_shl_try(xs, lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx) } else { None }) }) }) });
+        if (!hit.is_none()) {
+            xa_be_x64_pp_dm120_rw(tail(hit), lt_m, ref_m, has_ind, no_mv_ret_p, lv_ctx, xa_rev_prepend(head(hit), acc))
+        } else if ((op == 145) &&
             (nth(1, ins) == 32) &&
             (nth(2, ins) == nth(3, ins)) &&
             pairp(r1) &&

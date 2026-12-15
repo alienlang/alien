@@ -3889,32 +3889,30 @@ private func xaBeX64PpI32DecTry(_ xs: Any?, _ ltM: Any?, _ noMvRetP: Any?) -> An
                 (xaBeX64PpR2FlagsDeadLtP(tl, ltM, 16)) != nil)
             if !(trOk != nil) {
                 return nil
+            } else if (pairp(r5) &&
+                pairp(r5.1) &&
+                r5.0 == [10, d, 1] &&
+                cadr(r5).0 == 5 &&
+                (nth(1, cadr(r5)) == "e" || nth(1, cadr(r5)) == "ne") &&
+                ({
+                    let j2 = cadr(r5)
+                    let r7 = cddr(r5)
+                    let tl2 = ltM[nth(2, j2)]
+                    return (tl2 != nil &&
+                        (xaBeX64PpR2DeadSrP(d, tl2, ltM, noMvRetP, 96)) != nil &&
+                        (xaBeX64PpR2DeadSrP(r, tl2, ltM, noMvRetP, 96)) != nil &&
+                        (xaBeX64PpR2FlagsDeadLtP(tl2, ltM, 16)) != nil &&
+                        (xaBeX64PpR2DeadSrP(d, r7, ltM, noMvRetP, 96)) != nil &&
+                        (xaBeX64PpR2DeadSrP(r, r7, ltM, noMvRetP, 96)) != nil &&
+                        (xaBeX64PpR2FlagsDeadLtP(r7, ltM, 16)) != nil)
+                }()) != nil) {
+                return ([[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], stD, cadr(r5)], cddr(r5))
+            } else if ((xaBeX64PpR2DeadSrP(d, r5, ltM, noMvRetP, 96)) != nil &&
+                (xaBeX64PpR2DeadSrP(r, r5, ltM, noMvRetP, 96)) != nil &&
+                (xaBeX64PpR2FlagsDeadLtP(r5, ltM, 16)) != nil) {
+                return ([[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], stD], r5)
             } else {
-                if (pairp(r5) &&
-                    pairp(r5.1) &&
-                    r5.0 == [10, d, 1] &&
-                    cadr(r5).0 == 5 &&
-                    (nth(1, cadr(r5)) == "e" || nth(1, cadr(r5)) == "ne") &&
-                    ({
-                        let j2 = cadr(r5)
-                        let r7 = cddr(r5)
-                        let tl2 = ltM[nth(2, j2)]
-                        return (tl2 != nil &&
-                            (xaBeX64PpR2DeadSrP(d, tl2, ltM, noMvRetP, 96)) != nil &&
-                            (xaBeX64PpR2DeadSrP(r, tl2, ltM, noMvRetP, 96)) != nil &&
-                            (xaBeX64PpR2FlagsDeadLtP(tl2, ltM, 16)) != nil &&
-                            (xaBeX64PpR2DeadSrP(d, r7, ltM, noMvRetP, 96)) != nil &&
-                            (xaBeX64PpR2DeadSrP(r, r7, ltM, noMvRetP, 96)) != nil &&
-                            (xaBeX64PpR2FlagsDeadLtP(r7, ltM, 16)) != nil)
-                    }()) != nil) {
-                    return ([[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], stD, cadr(r5)], cddr(r5))
-                } else if ((xaBeX64PpR2DeadSrP(d, r5, ltM, noMvRetP, 96)) != nil &&
-                    (xaBeX64PpR2DeadSrP(r, r5, ltM, noMvRetP, 96)) != nil &&
-                    (xaBeX64PpR2FlagsDeadLtP(r5, ltM, 16)) != nil) {
-                    return ([[42, d, b, ix, disp], [266, d, -1], [5, "o", nth(2, i3)], stD], r5)
-                } else {
-                    return nil
-                }
+                return nil
             }
         } else {
             return nil
@@ -4176,20 +4174,24 @@ private func xaBeX64PpDm120Rw(_ xs: Any?, _ ltM: Any?, _ refM: Any?, _ hasInd: B
         return reverse(acc)
     } else {
         let ins = xs.0
+        let op = ins.0
         let r1 = xs.1
-        let incHit = xaBeX64PpI32IncTry(xs, ltM, refM, hasInd, noMvRetP)
-        let decHit = (incHit == nil ? xaBeX64PpI32DecTry(xs, ltM, noMvRetP) : nil)
-        let scHit = ((incHit == nil && decHit == nil) ? xaBeX64PpSetccZTry(xs, ltM, noMvRetP, lvCtx) : nil)
-        let shHit = ((incHit == nil && decHit == nil && scHit == nil) ? xaBeX64PpSinkShlTry(xs, ltM, refM, hasInd, noMvRetP, lvCtx) : nil)
-        if incHit != nil {
-            return xaBeX64PpDm120Rw(incHit.1, ltM, refM, hasInd, noMvRetP, lvCtx, xaRevPrepend(incHit.0, acc))
-        } else if decHit != nil {
-            return xaBeX64PpDm120Rw(decHit.1, ltM, refM, hasInd, noMvRetP, lvCtx, xaRevPrepend(decHit.0, acc))
-        } else if scHit != nil {
-            return xaBeX64PpDm120Rw(scHit.1, ltM, refM, hasInd, noMvRetP, lvCtx, xaRevPrepend(scHit.0, acc))
-        } else if shHit != nil {
-            return xaBeX64PpDm120Rw(shHit.1, ltM, refM, hasInd, noMvRetP, lvCtx, xaRevPrepend(shHit.0, acc))
-        } else if (ins.0 == 145 &&
+        let hit = ({
+            if op == 135 {
+                return xaBeX64PpI32IncTry(xs, ltM, refM, hasInd, noMvRetP)
+            } else if op == 120 {
+                return xaBeX64PpI32DecTry(xs, ltM, noMvRetP)
+            } else if ((op == 10 || op == 22) && pairp(r1) && r1.0.0 == 140) {
+                return xaBeX64PpSetccZTry(xs, ltM, noMvRetP, lvCtx)
+            } else if (op == 1 && pairp(r1) && r1.0.0 == 34) {
+                return xaBeX64PpSinkShlTry(xs, ltM, refM, hasInd, noMvRetP, lvCtx)
+            } else {
+                return nil
+            }
+        }())
+        if hit != nil {
+            return xaBeX64PpDm120Rw(hit.1, ltM, refM, hasInd, noMvRetP, lvCtx, xaRevPrepend(hit.0, acc))
+        } else if (op == 145 &&
             nth(1, ins) == 32 &&
             nth(2, ins) == nth(3, ins) &&
             pairp(r1) &&

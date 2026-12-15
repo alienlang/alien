@@ -4733,11 +4733,11 @@ fn xa_be_x64_up_walk(xs: Val, smin: Val, ks: Val, sm: Val, acc: Val) -> Val {
             pairp(tail(r1)) &&
             ((head(head(tail(r1))) == 5) || (head(head(tail(r1))) == 6)) &&
             al_truthy(&(xa_be_x64_up_cmp_indep_p(ins, head(r1))))) {
-            let ks1 = xa_be_x64_up_next_ks(head(r1), head(head(r1)), smin, ks, acc);
-            let sm1 = xa_be_x64_up_next_sm(head(r1), head(head(r1)), smin, sm);
+            let ks1 = (if (smin == 0) { None } else { xa_be_x64_up_next_ks(head(r1), head(head(r1)), smin, ks, acc) });
+            let sm1 = (if (smin == 0) { None } else { xa_be_x64_up_next_sm(head(r1), head(head(r1)), smin, sm) });
             xa_be_x64_up_walk(tail(tail(r1)), smin, ks1, sm1, cons(head(tail(r1)), cons(ins, cons(head(r1), acc))))
         } else {
-            xa_be_x64_up_walk(r1, smin, xa_be_x64_up_next_ks(ins, op, smin, ks, acc), xa_be_x64_up_next_sm(ins, op, smin, sm), cons(ins, acc))
+            xa_be_x64_up_walk(r1, smin, (if (smin == 0) { None } else { xa_be_x64_up_next_ks(ins, op, smin, ks, acc) }), (if (smin == 0) { None } else { xa_be_x64_up_next_sm(ins, op, smin, sm) }), cons(ins, acc))
         }
     }
 }
