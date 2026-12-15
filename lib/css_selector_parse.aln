@@ -268,9 +268,9 @@
         (let ((j (skip-ws s e n)))
           (cond
             ((and (fx< j n) (fx= (byte s j) 41)) (SubDone (SNth kind a b nil) (fx+ j 1)))
-            ((and (fx< kind 2) (fx> j e) (fx< (fx+ j 2) n)
+            ((and (fx< kind 2) (fx> j e) (fx<= (fx+ j 2) n)
                   (ci-letter? (byte s j) 111) (ci-letter? (byte s (fx+ j 1)) 102)
-                  (ws? (byte s (fx+ j 2))))
+                  (not (ident-more? s (fx+ j 2) n)))
              (SubDesc 4 kind a b nil (fx+ j 2)))
             (t (SubErr "css: expected ) after An+B")))))))
 

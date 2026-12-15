@@ -93,7 +93,7 @@
   ;; Parses rgb(...) or rgba(...) from s[start..end) with comma or CSS4 space/slash syntax.
   (def- parse-rgb-func ((s str) (start i64) (end i64)) -> (? sc/Color)
     (let ((close (bytes-find-byte-in s start end 41)))
-      (if (fx< close 0)
+      (if (not (fx= close (fx- end 1)))
         nil
         (bind (ok1 r p1) (parse-rgb-chan s start close)
           (if (not ok1) nil
@@ -104,17 +104,20 @@
                     (bind (ok3 b p3) (parse-rgb-chan s p2c close)
                       (if (not ok3) nil
                         (let* ((p3w (skip-ws s p3 close))
-                               (p3s (if (and (fx< p3w close)
-                                             (or (fx= (byte s p3w) 44) (fx= (byte s p3w) 47)))
-                                      (skip-ws s (fx+ p3w 1) close) p3w)))
-                          (if (fx>= p3s close)
-                            (sc/rgba r g b 255)
-                            (bind (ok4 av p4) (m/parse-f64-scan s p3s close)
-                              (if (not ok4) nil
-                                (let ((a (if (and (fx< p4 close) (fx= (byte s p4) 37))
-                                           (m/safe-round-i64 (f64* av 2.55) 0 255)
-                                           (m/safe-round-i64 (f64* av 255.0) 0 255))))
-                                  (sc/rgba r g b a)))))))))))))))))
+                               (sep? (and (fx< p3w close)
+                                          (or (fx= (byte s p3w) 44) (fx= (byte s p3w) 47))))
+                               (p3s (if sep? (skip-ws s (fx+ p3w 1) close) p3w)))
+                          (cond
+                            ((and (not sep?) (fx>= p3s close)) (sc/rgba r g b 255))
+                            ((fx>= p3s close) nil)
+                            (t (bind (ok4 av p4) (m/parse-f64-scan s p3s close)
+                                 (if (not ok4) nil
+                                   (let* ((pct? (and (fx< p4 close) (fx= (byte s p4) 37)))
+                                          (p4e (skip-ws s (if pct? (fx+ p4 1) p4) close))
+                                          (a (if pct?
+                                               (m/safe-round-i64 (f64* av 2.55) 0 255)
+                                               (m/safe-round-i64 (f64* av 255.0) 0 255))))
+                                     (if (fx= p4e close) (sc/rgba r g b a) nil))))))))))))))))))
 
   ;; Concatenates literal string segments at macro-expansion time into one static read-only string (zero runtime alloc).
   (defmacro static-str (&rest parts) (apply cat parts))
@@ -250,8 +253,9 @@
         (bind (ok v np) (m/parse-f64-scan raw a b)
           (if (not ok)
             default-val
-            (let* ((u0 (skip-ws raw np b))
+            (let* ((u0 np)
                    (ulen (fx- b u0))
+                   (nan (f64/ 0.0 0.0))
                    (scaled (cond
                              ((fx<= ulen 0) v)
                              ((and (fx= ulen 1) (fx= (byte raw u0) 37)) (f64* (f64* v 0.01) ref-size))
@@ -265,8 +269,8 @@
                                   ((and (fx= c0 99) (fx= c1 109)) (f64* v 37.79527559055118))
                                   ((and (fx= c0 109) (fx= c1 109)) (f64* v 3.779527559055118))
                                   ((and (fx= c0 101) (fx= c1 109)) (f64* v 16.0))
-                                  (t v))))
-                             (t v))))
+                                  (t nan))))
+                             (t nan))))
               (if (m/f64-finite? scaled) scaled default-val)))))))
 
   ;; Parses a single finite f64 from raw, returning default-val if missing or invalid (zero alloc).

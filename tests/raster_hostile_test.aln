@@ -867,7 +867,25 @@
              (res/err-p (sp/svg-parse-path-d "M 1e308 0 s 1 1 1e308 0" 100))
              (res/err-p (sp/svg-parse-path-d "M 1e308 0 q 1e308 0 0 0" 100))
              (res/err-p (sp/svg-parse-path-d "M 0 0 Q -1e308 0 1e308 0 T 0 0" 100))
-             (res/err-p (sp/svg-parse-path-d "M 1e308 1e308 a 1 1 0 0 1 1e308 1e308" 100)))))))
+             (res/err-p (sp/svg-parse-path-d "M 1e308 1e308 a 1 1 0 0 1 1e308 1e308" 100)))))
+    (no-raise! "svg-parse-color and svg-parse-length reject trailing garbage and unknown units"
+      (lambda () -> bool
+        (and (null (sp/svg-parse-color "rgb(255,0,0) junk"))
+             (null (sp/svg-parse-color "rgb(255,0,0,)"))
+             (null (sp/svg-parse-color "rgb(255,0,0,0.5 junk)"))
+             (null (sp/svg-parse-color "rgb(255,0,0,1,2)"))
+             (null (sp/svg-parse-color "rgb(255,0,0) )"))
+             (not (null (sp/svg-parse-color "rgb(255, 0, 0)")))
+             (not (null (sp/svg-parse-color "rgba(16,185,129,0.75)")))
+             (not (null (sp/svg-parse-color "rgb(255 0 0 / 50%)")))
+             (f64= (sp/svg-parse-length "10px junk" 100.0 -1.0) -1.0)
+             (f64= (sp/svg-parse-length "10unknown" 100.0 -1.0) -1.0)
+             (f64= (sp/svg-parse-length "10 px" 100.0 -1.0) -1.0)
+             (f64= (sp/svg-parse-length "10% extra" 100.0 -1.0) -1.0)
+             (f64= (sp/svg-parse-length "10zz" 100.0 -1.0) -1.0)
+             (f64= (sp/svg-parse-length "10px" 100.0 -1.0) 10.0)
+             (f64= (sp/svg-parse-length "50%" 200.0 -1.0) 100.0)
+             (f64= (sp/svg-parse-length "1in" 100.0 -1.0) 96.0))))))
 
 ;; Default test entry point: crafted hostile cases + adversarial review regressions + 4,000 mutants.
 (def main () -> str (!io !try)
