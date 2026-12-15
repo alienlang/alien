@@ -2073,14 +2073,21 @@ template <typename V = AlVal>
   }
 }
 
-/// True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+/// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+/// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 // local
 [[nodiscard]] bool xav_amir_has_fpx_op_p(std::vector<AlVal> insts) {
   if (al_list_empty(insts)) {
     return false;
   } else if (al_truthy([&]() -> AlVal {
     const auto op = al_head(al_head(insts));
-    return ((op == int64_t{215}) ||
+    return ((op == int64_t{110}) ||
+      (op == int64_t{125}) ||
+      (op == int64_t{161}) ||
+      (op == int64_t{162}) ||
+      (op == int64_t{175}) ||
+      (op == int64_t{176}) ||
+      (op == int64_t{215}) ||
       (op == int64_t{216}) ||
       (op == int64_t{225}) ||
       (op == int64_t{226}) ||
@@ -2538,7 +2545,15 @@ template <typename V = AlVal>
     } else if ((op == int64_t{5}) || (op == int64_t{6})) {
       const auto ccs = xav_i1(ins);
       const auto k = xav_lbl_key(xav_i2(ins));
-      const auto gbit = al_if((cc0 > int64_t{0}), [&]() { return al_shl(int64_t{1}, al_fx_sub(cc0, int64_t{1})); }, [&]() { return int64_t{0}; });
+      const auto gbit = [&]() -> AlVal {
+        if (cc0 == int64_t{4}) {
+          return int64_t{9};
+        } else if (cc0 > int64_t{0}) {
+          return al_shl(int64_t{1}, al_fx_sub(cc0, int64_t{1}));
+        } else {
+          return int64_t{0};
+        }
+      }();
       const auto st_t = [&]() -> AlVal {
         if (al_equal(ccs, "ne") && (gbit > int64_t{0})) {
           return std::vector<AlVal>{
@@ -2575,7 +2590,8 @@ template <typename V = AlVal>
   }
 }
 
-/// Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+/// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+/// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 // local
 [[nodiscard]] std::optional<std::string> xav_amir_fpx_check_sites(std::vector<AlVal> iv, std::vector<AlVal> states, int64_t i, int64_t n, std::string fn_name) {
   if (i >= n) {
@@ -2583,7 +2599,14 @@ template <typename V = AlVal>
   } else {
     const auto op = al_head(al_at(iv, i));
     const auto need = [&]() -> AlVal {
-      if ((op == int64_t{215}) || (op == int64_t{216})) {
+      if ((op == int64_t{110}) ||
+        (op == int64_t{125}) ||
+        (op == int64_t{161}) ||
+        (op == int64_t{162}) ||
+        (op == int64_t{175}) ||
+        (op == int64_t{176}) ||
+        (op == int64_t{215}) ||
+        (op == int64_t{216})) {
         return int64_t{1};
       } else if ((op == int64_t{225}) || (op == int64_t{226})) {
         return int64_t{2};

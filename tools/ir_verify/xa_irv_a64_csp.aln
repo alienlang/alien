@@ -1195,21 +1195,45 @@
 (def- xav-a64-csp-gset ((st vec) (r any) (x any)) -> vec
   (if (and (fixnump r) (fx>= r 0) (fx< r 31)) (put st r x) st))
 
-;; Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
-;; multiple of 8 stay `tag0`, others become fresh.
-(def- xav-a64-csp-tadd (a (k i64) (fresh any)) -> any
+;; Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+;; bits stay zero, else `fresh`.
+(def- xav-a64-csp-kadd-tok ((a i64) (b i64) (sub-p bool) fresh)
   (cond
-    ((and (pairp a) (eq (car a) 'f)) (cons 'f (fx+ (cdr a) k)))
+    ((and (xav-a64-k48-p a) (xav-a64-k48-p b))
+     (let ((nv (if sub-p (fx- a b) (fx+ a b))))
+       (cond ((xav-a64-k48-p nv) (cons 'k nv)) ((fx= (fxand nv 7) 0) 'tag0) (t fresh))))
+    ((and (fx= (fxand a 7) 0) (fx= (fxand b 7) 0)) 'tag0)
+    (t fresh)))
+
+;; Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+;; or result leaves `[-2^48, 2^48 - 1]`.
+(def- xav-a64-csp-lsl-k48 ((a i64) (b i64) (sh i64) (sub-p bool)) -> (? i64)
+  (if (not (and (xav-a64-k48-p a) (xav-a64-k48-p b) (fx>= sh 0) (fx<= sh 48)))
+    nil
+    (let ((lim (if (fx= sh 0) 281474976710656 (fxshr 281474976710656 sh))))
+      (if (and (fx>= b (fx- 0 lim)) (fx< b lim))
+        (let* ((term (fxshl b sh))
+               (nv (if sub-p (fx- a term) (fx+ a term))))
+          (if (xav-a64-k48-p nv) nv nil))
+        nil))))
+
+;; Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+;; wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
+(def- xav-a64-csp-tadd (a (k i64) fresh)
+  (cond
+    ((and (pairp a) (eq (car a) 'f))
+     (let ((no (xav-a64-off-add (cdr a) k))) (if (fixnump no) (cons 'f no) 'fpu)))
     ((eq a 'fpu) 'fpu)
-    ((and (pairp a) (eq (car a) 'tc)) (cons 'tc (fx+ (cdr a) k)))
+    ((and (pairp a) (eq (car a) 'tc))
+     (let ((no (xav-a64-off-add (cdr a) k))) (if (fixnump no) (cons 'tc no) 'tcu)))
     ((eq a 'tcu) 'tcu)
-    ((and (pairp a) (eq (car a) 'k)) (cons 'k (fx+ (cdr a) k)))
+    ((and (pairp a) (eq (car a) 'k)) (xav-a64-csp-kadd-tok (cdr a) k nil fresh))
     ((and (eq a 'tag0) (fx= (fxand k 7) 0)) 'tag0)
     (t fresh)))
 
-;; Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
-;; frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
-(def- xav-a64-csp-tadd-r (a b (sub-p bool) (fresh any) (gcs map)) -> any
+;; Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+;; with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
+(def- xav-a64-csp-tadd-r (a b (sub-p bool) fresh (gcs map))
   (let ((kc (lambda (x) -> bool (and (pairp x) (eq (car x) 'k)))))
     (cond
       ((and (funcall kc b) (not (funcall kc a)))
@@ -1217,7 +1241,7 @@
          (cond ((xav-a64-csp-frame-tok-p a) 'fpu) ((xav-a64-csp-tc-tok-p a) 'tcu) (t fresh))))
       ((and (funcall kc a) (not sub-p) (or (xav-a64-csp-frame-tok-p b) (xav-a64-csp-tc-tok-p b)))
        (xav-a64-csp-tadd b (cdr a) (if (xav-a64-csp-frame-tok-p b) 'fpu 'tcu)))
-      ((and (funcall kc a) (funcall kc b)) (cons 'k (if sub-p (fx- (cdr a) (cdr b)) (fx+ (cdr a) (cdr b)))))
+      ((and (funcall kc a) (funcall kc b)) (xav-a64-csp-kadd-tok (cdr a) (cdr b) sub-p fresh))
       ((or (xav-a64-csp-frame-tok-p a) (xav-a64-csp-frame-tok-p b)) 'fpu)
       ((or (xav-a64-csp-tc-tok-p a) (xav-a64-csp-tc-tok-p b)) 'tcu)
       ((and (xav-a64-csp-tag0-p a gcs) (xav-a64-csp-tag0-p b gcs)) 'tag0)
@@ -1442,8 +1466,9 @@
                   (not (xav-a64-csp-ptr-src-p a (at cx 2) (at cx 6))) (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6)))
                   (fixnump sh) (fx>= sh 0) (fx< sh 64))
            (cond
-             ((and (or (eq op 'add-r-lsl) (eq op 'sub-r-lsl)) (pairp a) (eq (car a) 'k) (pairp b) (eq (car b) 'k) (fx< sh 60))
-              (xav-a64-csp-gset st d (cons 'k (if (eq op 'add-r-lsl) (fx+ (cdr a) (fxshl (cdr b) sh)) (fx- (cdr a) (fxshl (cdr b) sh))))))
+             ((and (or (eq op 'add-r-lsl) (eq op 'sub-r-lsl)) (pairp a) (eq (car a) 'k) (pairp b) (eq (car b) 'k)
+                   (fixnump (xav-a64-csp-lsl-k48 (cdr a) (cdr b) sh (eq op 'sub-r-lsl))))
+              (xav-a64-csp-gset st d (cons 'k (xav-a64-csp-lsl-k48 (cdr a) (cdr b) sh (eq op 'sub-r-lsl)))))
              ((and (or (fx>= sh 3) (xav-a64-csp-tag0-p b (at cx 6))) (or (eq op 'and-r-lsl) (xav-a64-csp-tag0-p a (at cx 6))))
               (xav-a64-csp-gset st d 'tag0))
              (t (xav-a64-csp-step-mem st ins j cx)))
@@ -1457,7 +1482,8 @@
            ((and m8 (not (xav-a64-csp-frame-tok-p c)) (not (xav-a64-csp-tc-tok-p c)) (not (xav-a64-csp-ptr-src-p c (at cx 2) (at cx 6)))
                  (or (eq op 'and-bm) (xav-a64-csp-tag0-p c (at cx 6))))
             (xav-a64-csp-gset st d 'tag0))
-           ((and (pairp c) (eq (car c) 'k) (equal (xav-i3 ins) 0) (fixnump (xav-i4 ins)) (fx>= (xav-i4 ins) 0) (fx< (xav-i4 ins) 60))
+           ((and (pairp c) (eq (car c) 'k) (fixnump (cdr c))
+                 (equal (xav-i3 ins) 0) (fixnump (xav-i4 ins)) (fx>= (xav-i4 ins) 0) (fx< (xav-i4 ins) 59))
             (let ((m (fx- (fxshl 1 (fx+ (xav-i4 ins) 1)) 1)))
               (xav-a64-csp-gset st d (cons 'k (case op ((and-bm) (fxand (cdr c) m)) ((orr-bm) (fxor (fxand (cdr c) (fx- -1 m)) m)) (else (fxxor (cdr c) m)))))))
            (t (xav-a64-csp-step-mem st ins j cx)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 99 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2840,6 +2840,25 @@ export function xavA64HdlEligM(st: readonly unknown[], trapP: boolean): bigint {
  */
 export function xavA64K48P(c: bigint): boolean {
   return (al_bool((c >= -281474976710656n)) && al_bool((c < 281474976710656n)));
+}
+
+/** True when a tracked stack/TC byte offset lies inside `[-10^9, 10^9]`, preventing 61-bit fixnum wraparound. */
+export function xavA64OffOkP(x: bigint): boolean {
+  return (al_bool((x >= -1000000000n)) && al_bool((x <= 1000000000n)));
+}
+
+/** Add signed byte offsets `bo` and `delta`, returning `bo + delta` when both inputs and sum fit `[-10^9, 10^9]`, else nil. */
+export function xavA64OffAdd(bo: bigint, delta: bigint): bigint | null {
+  if ((al_truthy(xavA64OffOkP(bo)) && al_truthy(xavA64OffOkP(delta)))) {
+    const s = al_wrap((bo + delta));
+    if (al_truthy(xavA64OffOkP(s))) {
+      return s;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
 }
 
 /**

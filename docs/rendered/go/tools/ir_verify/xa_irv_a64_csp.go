@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2838,20 +2838,72 @@ func xavA64CspGset(st []any, r any, x any) []any {
 	}
 }
 
-// Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
-// multiple of 8 stay `tag0`, others become fresh.
+// Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+// bits stay zero, else `fresh`.
+// local
+func xavA64CspKaddTok(a int64, b int64, subP bool, fresh any) any {
+	if (alTruthy(xavA64K48P(a)) && alTruthy(xavA64K48P(b))) {
+		nv := func() any { if alTruthy(subP) { return alWrap((a - b)) }; return alWrap((a + b)) }()
+		if alTruthy(xavA64K48P(nv)) {
+			return alCons(alSym("k"), nv)
+		} else if ((nv & 7) == 0) {
+			return alSym("tag0")
+		} else {
+			return fresh
+		}
+	} else if (((a & 7) == 0) && ((b & 7) == 0)) {
+		return alSym("tag0")
+	} else {
+		return fresh
+	}
+}
+
+// Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+// or result leaves `[-2^48, 2^48 - 1]`.
+// local
+func xavA64CspLslK48(a int64, b int64, sh int64, subP bool) *int64 {
+	if (!(alTruthy(xavA64K48P(a)) && alTruthy(xavA64K48P(b)) && (sh >= 0) && (sh <= 48))) {
+		return nil
+	} else {
+		lim := func() any { if (sh == 0) { return 281474976710656 }; return alShr(281474976710656, sh) }()
+		if ((b >= alWrap((0 - lim))) && (b < lim)) {
+			term := alWrap(alShl(b, sh))
+			nv := func() any { if alTruthy(subP) { return alWrap((a - term)) }; return alWrap((a + term)) }()
+			if alTruthy(xavA64K48P(nv)) {
+				return nv
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+// wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
 // local
 func xavA64CspTadd(a any, k int64, fresh any) any {
 	if (pairp(a) && alEq(alHead(a), alSym("f"))) {
-		return alCons(alSym("f"), alWrap((alTail(a) + k)))
+		no := xavA64OffAdd(alTail(a), k)
+		if alTruthy(fixnump(no)) {
+			return alCons(alSym("f"), no)
+		} else {
+			return alSym("fpu")
+		}
 	} else if alEq(a, alSym("fpu")) {
 		return alSym("fpu")
 	} else if (pairp(a) && alEq(alHead(a), alSym("tc"))) {
-		return alCons(alSym("tc"), alWrap((alTail(a) + k)))
+		no := xavA64OffAdd(alTail(a), k)
+		if alTruthy(fixnump(no)) {
+			return alCons(alSym("tc"), no)
+		} else {
+			return alSym("tcu")
+		}
 	} else if alEq(a, alSym("tcu")) {
 		return alSym("tcu")
 	} else if (pairp(a) && alEq(alHead(a), alSym("k"))) {
-		return alCons(alSym("k"), alWrap((alTail(a) + k)))
+		return xavA64CspKaddTok(alTail(a), k, nil, fresh)
 	} else if (alEq(a, alSym("tag0")) && ((k & 7) == 0)) {
 		return alSym("tag0")
 	} else {
@@ -2859,8 +2911,8 @@ func xavA64CspTadd(a any, k int64, fresh any) any {
 	}
 }
 
-// Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
-// frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
+// Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+// with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
 // local
 func xavA64CspTaddR(a any, b any, subP bool, fresh any, gcs map[any]any) any {
 	kc := func(x any) bool {
@@ -2889,7 +2941,7 @@ func xavA64CspTaddR(a any, b any, subP bool, fresh any, gcs map[any]any) any {
 			func() any { if alTruthy(xavA64CspFrameTokP(b)) { return alSym("fpu") }; return alSym("tcu") }(),
 		)
 	} else if (alTruthy(kc(a)) && alTruthy(kc(b))) {
-		return alCons(alSym("k"), func() any { if alTruthy(subP) { return alWrap((alTail(a) - alTail(b))) }; return alWrap((alTail(a) + alTail(b))) }())
+		return xavA64CspKaddTok(alTail(a), alTail(b), subP, fresh)
 	} else if (alTruthy(xavA64CspFrameTokP(a)) || alTruthy(xavA64CspFrameTokP(b))) {
 		return alSym("fpu")
 	} else if (alTruthy(xavA64CspTcTokP(a)) || alTruthy(xavA64CspTcTokP(b))) {
@@ -3365,11 +3417,11 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 				alEq(alHead(a), alSym("k")) &&
 				pairp(b) &&
 				alEq(alHead(b), alSym("k")) &&
-				(sh < 60)) {
+				alTruthy(fixnump(xavA64CspLslK48(alTail(a), alTail(b), sh, alEq(op, alSym("sub-r-lsl")))))) {
 				return xavA64CspGset(
 					st,
 					d,
-					alCons(alSym("k"), func() any { if alEq(op, alSym("add-r-lsl")) { return alWrap((alTail(a) + alWrap(alShl(alTail(b), sh)))) }; return alWrap((alTail(a) - alWrap(alShl(alTail(b), sh)))) }()),
+					alCons(alSym("k"), xavA64CspLslK48(alTail(a), alTail(b), sh, alEq(op, alSym("sub-r-lsl")))),
 				)
 			} else if (((sh >= 3) || alTruthy(xavA64CspTag0P(b, alAt(cx, 6)))) &&
 				(alEq(op, alSym("and-r-lsl")) || alTruthy(xavA64CspTag0P(a, alAt(cx, 6))))) {
@@ -3401,10 +3453,11 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			return xavA64CspGset(st, d, alSym("tag0"))
 		} else if (pairp(c) &&
 			alEq(alHead(c), alSym("k")) &&
+			alTruthy(fixnump(alTail(c))) &&
 			alEqual(xavI3(ins), 0) &&
 			alTruthy(fixnump(xavI4(ins))) &&
 			(xavI4(ins) >= 0) &&
-			(xavI4(ins) < 60)) {
+			(xavI4(ins) < 59)) {
 			m := alWrap((alWrap(alShl(1, alWrap((xavI4(ins) + 1)))) - 1))
 			return xavA64CspGset(
 				st,

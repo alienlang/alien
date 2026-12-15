@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_air_neg_expected_soundness/0, xav_air_negative_tests/0]).
 
@@ -5859,7 +5859,119 @@ xav_air_neg_vpack_cases() ->
         ])
     ].
 
-%% Expected rejection reasons for `xav-air-neg-soundness-cases` and `xav-air-neg-vpack-cases`.
+%% Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes.
+% local
+% -spec xav_air_neg_clo_fpx_cases() -> list().
+xav_air_neg_clo_fpx_cases() ->
+    [
+        ["air-mir-neg-alloc-clo-arity-neg1" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_clo_n1_body",
+                    0,
+                    32,
+                    true,
+                    [
+                        [0, "xfn_clo_n1_body"],
+                        [1, 0, 7],
+                        [23, 0, 6],
+                        [23, 0, 2],
+                        [23, 0, 1],
+                        [23, 0, 8],
+                        [23, 0, 9],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_clo_n1_main",
+                    0,
+                    32,
+                    true,
+                    [
+                        [0, "xfn_clo_n1_main"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 16],
+                        [15, 7, "xfn_clo_n1_body"],
+                        [4, 6, -1],
+                        [4, 2, 0],
+                        [4, 1, 7],
+                        [9, "rt_alloc_clo"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-alloc-clo-arity-neg1-zero" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn_clo_n2_body", 0, 32, true, [[0, "xfn_clo_n2_body"], [4, 0, 7], [21]]],
+                [
+                    "xfn_clo_n2_main",
+                    0,
+                    32,
+                    true,
+                    [
+                        [0, "xfn_clo_n2_main"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 16],
+                        [15, 7, "xfn_clo_n2_body"],
+                        [4, 6, -1],
+                        [4, 2, 0],
+                        [4, 1, 7],
+                        [9, "rt_alloc_clo"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        xav_amir_neg(
+            "air-mir-neg-fpx-vfmadd231pd-110",
+            "xfn_fpx_n1",
+            0,
+            true,
+            [0, "xfn_fpx_n1"],
+            [110, 0, 1, 2],
+            [4, 0, 7],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fpx-vfmadd231sd-161",
+            "xfn_fpx_n2",
+            0,
+            true,
+            [0, "xfn_fpx_n2"],
+            [161, 0, 1, 2],
+            [4, 0, 7],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fpx-vfmadd213pd-175",
+            "xfn_fpx_n3",
+            0,
+            true,
+            [0, "xfn_fpx_n3"],
+            [175, 0, 1, 2],
+            [4, 0, 7],
+            [21]
+        )
+    ].
+
+%% Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`.
 % -spec xav_air_neg_expected_soundness() -> xai_str_pair_list().
 xav_air_neg_expected_soundness() ->
     [
@@ -5883,7 +5995,12 @@ xav_air_neg_expected_soundness() ->
         al_cons("air-neg-vpack-wide4-scalar-ops", "f/entry: v.pack requires two (vec f64 2) operands"),
         al_cons("air-neg-vpack-mixed-lanes", "f/entry: v.pack (vec f64 2) requires two f64 or two (vec f64 2) operands"),
         al_cons("air-neg-vpack-dst-mty-mismatch", "f/entry: v.pack needs one destination matching its (type T)"),
-        al_cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))")
+        al_cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))"),
+        al_cons("air-mir-neg-alloc-clo-arity-neg1", "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers"),
+        al_cons("air-mir-neg-alloc-clo-arity-neg1-zero", "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers"),
+        al_cons("air-mir-neg-fpx-vfmadd231pd-110", "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard"),
+        al_cons("air-mir-neg-fpx-vfmadd231sd-161", "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard"),
+        al_cons("air-mir-neg-fpx-vfmadd213pd-175", "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard")
     ].
 
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
@@ -5954,6 +6071,7 @@ xav_air_negative_tests() ->
             xav_air_neg_u64_cases(),
             xav_air_neg_soundness_cases(),
             xav_air_neg_vpack_cases(),
+            xav_air_neg_clo_fpx_cases(),
             xav_air_neg_leaf_cases(),
             xav_air_neg_nilm_cases()
         ],

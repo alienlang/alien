@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2321,6 +2321,25 @@ pub fn xav_a64_hdl_elig_m(st: Vec<Val>, trap_p: bool) -> i64 {
 /// which keeps it clear of the far-negative code-address markers.
 pub fn xav_a64_k48_p(c: i64) -> bool {
     ((c >= -281474976710656) && (c < 281474976710656))
+}
+
+/// True when a tracked stack/TC byte offset lies inside `[-10^9, 10^9]`, preventing 61-bit fixnum wraparound.
+pub fn xav_a64_off_ok_p(x: i64) -> bool {
+    ((x >= -1000000000) && (x <= 1000000000))
+}
+
+/// Add signed byte offsets `bo` and `delta`, returning `bo + delta` when both inputs and sum fit `[-10^9, 10^9]`, else nil.
+pub fn xav_a64_off_add(bo: i64, delta: i64) -> Option<i64> {
+    if (al_truthy(&(xav_a64_off_ok_p(bo))) && al_truthy(&(xav_a64_off_ok_p(delta)))) {
+        let s = al_wrap((bo + delta));
+        if al_truthy(&(xav_a64_off_ok_p(s))) {
+            s
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact

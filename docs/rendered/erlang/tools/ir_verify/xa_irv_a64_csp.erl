@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 177 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_noreturn_p/1, xav_a64_csp_pro_p/4, xav_a64_csp_pro_end/5, xav_a64_csp_frame/1, xav_a64_csp_prep/3, xav_a64_csp_prep_form/4, xav_a64_csp_strict_tbls/1, xav_a64_csp_raw_lmod/1, xav_a64_csp_legacy_tbls/1, xav_a64_csp_legacy_p/1, xav_a64_csp_air_fn/1, xav_a64_csp_live_across/4, xav_a64_csp_air_sp/2, xav_a64_csp_eligible_p/4, xav_a64_gc_rt_fix_ret_p/1, xav_a64_gc_mv_call_fix/4, xav_a64_sa_str_len_ld_p/9, xav_a64_gc_andbm_t7_mask/4, xav_a64_gc_orrm_kill/3, xav_a64_gc_om_inter/4, xav_a64_gc_om_call_keep/3, xav_a64_gc_cset_om/4, xav_a64_gc_refine_slot_pfix/2, xav_a64_gc_bcond_slot_pfix/3, xav_a64_gc_andbm_slot_om/6, xav_a64_gc_cmp_slot_om/4, xav_a64_sa_str_pay_ld_p/6, xav_a64_sa_bc_str_read_p/5, xav_a64_gc_bm0_fix_p/2, xav_a64_gc_fxv_addr_p/3, xav_a64_gc_fxv_flag_om/3, xav_a64_gc_fxv_bcond/3, xav_a64_nzcv_cc_eval/2]).
 
@@ -2768,21 +2768,82 @@ xav_a64_csp_gset(St, R, X) ->
         false -> St
     end.
 
-%% Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
-%% multiple of 8 stay `tag0`, others become fresh.
+%% Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+%% bits stay zero, else `fresh`.
+% local
+% -spec xav_a64_csp_kadd_tok(integer(), integer(), boolean(), any()) -> any().
+xav_a64_csp_kadd_tok(A, B, SubP, Fresh) ->
+    case (al_truthy(xav_a64_k48_p(A)) andalso al_truthy(xav_a64_k48_p(B))) of
+        true -> Nv = case al_truthy(SubP) of
+            true -> al_wrap((A - B));
+            false -> al_wrap((A + B))
+        end,
+        case al_truthy(xav_a64_k48_p(Nv)) of
+            true -> al_cons(k, Nv);
+            false -> case ((Nv band 7) =:= 0) of
+                true -> tag0;
+                false -> Fresh
+            end
+        end;
+        false -> case (((A band 7) =:= 0) andalso ((B band 7) =:= 0)) of
+            true -> tag0;
+            false -> Fresh
+        end
+    end.
+
+%% Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+%% or result leaves `[-2^48, 2^48 - 1]`.
+% local
+% -spec xav_a64_csp_lsl_k48(integer(), integer(), integer(), boolean()) -> integer() | nil.
+xav_a64_csp_lsl_k48(A, B, Sh, SubP) ->
+    case (not (al_truthy(xav_a64_k48_p(A)) andalso
+        al_truthy(xav_a64_k48_p(B)) andalso
+        (Sh >= 0) andalso
+        (Sh =< 48))) of
+        true -> nil;
+        false ->
+            Lim = case (Sh =:= 0) of
+                true -> 281474976710656;
+                false -> (281474976710656 bsr (Sh band 63))
+            end,
+            case ((B >= al_wrap((0 - Lim))) andalso (B < Lim)) of
+                true ->
+                    Term = al_wrap((B bsl (Sh band 63))),
+                    Nv = case al_truthy(SubP) of
+                        true -> al_wrap((A - Term));
+                        false -> al_wrap((A + Term))
+                    end,
+                    case al_truthy(xav_a64_k48_p(Nv)) of
+                        true -> Nv;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+%% wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
 % local
 % -spec xav_a64_csp_tadd(any(), integer(), any()) -> any().
 xav_a64_csp_tadd(A, K, Fresh) ->
     case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= f)) of
-        true -> al_cons(f, al_wrap((al_cdr(A) + K)));
+        true -> No = xav_a64_off_add(al_cdr(A), K),
+        case al_truthy(fixnump(No)) of
+            true -> al_cons(f, No);
+            false -> fpu
+        end;
         false -> case (A =:= fpu) of
             true -> fpu;
             false -> case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= tc)) of
-                true -> al_cons(tc, al_wrap((al_cdr(A) + K)));
+                true -> No_1 = xav_a64_off_add(al_cdr(A), K),
+                case al_truthy(fixnump(No_1)) of
+                    true -> al_cons(tc, No_1);
+                    false -> tcu
+                end;
                 false -> case (A =:= tcu) of
                     true -> tcu;
                     false -> case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= k)) of
-                        true -> al_cons(k, al_wrap((al_cdr(A) + K)));
+                        true -> xav_a64_csp_kadd_tok(al_cdr(A), K, nil, Fresh);
                         false -> case ((A =:= tag0) andalso ((K band 7) =:= 0)) of
                             true -> tag0;
                             false -> Fresh
@@ -2793,8 +2854,8 @@ xav_a64_csp_tadd(A, K, Fresh) ->
         end
     end.
 
-%% Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
-%% frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
+%% Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+%% with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
 % local
 % -spec xav_a64_csp_tadd_r(any(), any(), boolean(), any(), map()) -> any().
 xav_a64_csp_tadd_r(A, B, SubP, Fresh, Gcs) ->
@@ -2826,10 +2887,7 @@ xav_a64_csp_tadd_r(A, B, SubP, Fresh, Gcs) ->
                 end
             );
             false -> case (al_truthy(Kc(A)) andalso al_truthy(Kc(B))) of
-                true -> al_cons(k, case al_truthy(SubP) of
-    true -> al_wrap((al_cdr(A) - al_cdr(B)));
-    false -> al_wrap((al_cdr(A) + al_cdr(B)))
-end);
+                true -> xav_a64_csp_kadd_tok(al_cdr(A), al_cdr(B), SubP, Fresh);
                 false -> case (al_truthy(xav_a64_csp_frame_tok_p(A)) orelse al_truthy(xav_a64_csp_frame_tok_p(B))) of
                     true -> fpu;
                     false -> case (al_truthy(xav_a64_csp_tc_tok_p(A)) orelse al_truthy(xav_a64_csp_tc_tok_p(B))) of
@@ -3297,14 +3355,11 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
                     (al_car(A_3) =:= k) andalso
                     (is_list(B_3) andalso B_3 =/= []) andalso
                     (al_car(B_3) =:= k) andalso
-                    (Sh < 60)) of
+                    al_truthy(fixnump(xav_a64_csp_lsl_k48(al_cdr(A_3), al_cdr(B_3), Sh, (Op =:= 'sub-r-lsl'))))) of
                     true -> xav_a64_csp_gset(
                         St,
                         D,
-                        al_cons(k, case (Op =:= 'add-r-lsl') of
-                            true -> al_wrap((al_cdr(A_3) + al_wrap((al_cdr(B_3) bsl (Sh band 63)))));
-                            false -> al_wrap((al_cdr(A_3) - al_wrap((al_cdr(B_3) bsl (Sh band 63)))))
-                        end)
+                        al_cons(k, xav_a64_csp_lsl_k48(al_cdr(A_3), al_cdr(B_3), Sh, (Op =:= 'sub-r-lsl')))
                     );
                     false -> case (((Sh >= 3) orelse al_truthy(xav_a64_csp_tag0_p(B_3, al_at(Cx, 6)))) andalso
                         ((Op =:= 'and-r-lsl') orelse al_truthy(xav_a64_csp_tag0_p(A_3, al_at(Cx, 6))))) of
@@ -3335,10 +3390,11 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             true -> xav_a64_csp_gset(St, D, tag0);
             false -> case ((is_list(C_1) andalso C_1 =/= []) andalso
                 (al_car(C_1) =:= k) andalso
+                al_truthy(fixnump(al_cdr(C_1))) andalso
                 (xav_i3(Ins) =:= 0) andalso
                 al_truthy(fixnump(xav_i4(Ins))) andalso
                 (xav_i4(Ins) >= 0) andalso
-                (xav_i4(Ins) < 60)) of
+                (xav_i4(Ins) < 59)) of
                 true -> M = al_wrap((al_wrap((1 bsl (al_wrap((xav_i4(Ins) + 1)) band 63))) - 1)),
                 xav_a64_csp_gset(
                     St,
