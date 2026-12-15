@@ -189,12 +189,12 @@
     (check-both! sess "bmm_bcast" (ops/t-matmul abc bbbc) (json-f64-list (get-or bbc "out" nil)) 1.0e-5)
     (check-both! sess "matmul_f64" (ops/t-matmul a64 b64) (json-f64-list (get-or m64 "out" nil)) 1.0e-12)
     ;; In this dot, changing accumulation order can round the result to 1.0 rather than 0.0.
-    (let* ((a (ten/tensor-from-f64-list '(1 3) '(1e16 1.0 -1e16)))
-           (b (ten/tensor-ones '(3 1) 'f64)))
-      (assert-eq "packed matmul preserves accumulation order" '(0.0) (ten/tensor-to-list (ops/t-matmul a b))))
-    (let* ((a (ten/tensor-zeros '(2 0) 'f64))
-           (b (ten/tensor-zeros '(0 1) 'f64)))
-      (assert-eq "packed matmul with empty inner dim" '(0.0 0.0) (ten/tensor-to-list (ops/t-matmul a b))))
+    (let* ((a (ten/tensor-from-f64-list (list 1 3) (list 1.0e16 1.0 -1.0e16)))
+           (b (ten/tensor-ones (list 3 1) 'f64)))
+      (assert-eq "packed matmul preserves accumulation order" (list 0.0) (ten/tensor-to-list (ops/t-matmul a b))))
+    (let* ((a (ten/tensor-zeros (list 2 0) 'f64))
+           (b (ten/tensor-zeros (list 0 1) 'f64)))
+      (assert-eq "packed matmul with empty inner dim" (list 0.0 0.0) (ten/tensor-to-list (ops/t-matmul a b))))
     (print "  [PASS] matmul (2d/bmm_3d/bmm_bcast/f64)")))
 
 ;; Tests sum, mean, and reduce-max (full, axis, and keepdim).
@@ -474,7 +474,7 @@
          (concat-rt (car (assert-ok "concat runtime" (xrt/ml-run! sess (list concat) nil))))
          (concat-xs (assert-ok "concat download" (xrt/ml-to-host-list! sess concat-rt))))
     (assert-eq "full keepdim sum shape" '(1 1) (ten/tensor-shape sum))
-    (check-both! sess "full keepdim sum" sum '(0.0) 0.0)
+    (check-both! sess "full keepdim sum" sum (list 0.0) 0.0)
     (check-both! sess "empty-axis softmax" (ops/t-softmax empty 0) nil 0.0)
     (check-both! sess "empty-axis log-softmax" (ops/t-log-softmax empty 0) nil 0.0)
     (check-both! sess "nonempty max axis with empty output" (ops/t-reduce-max empty 1 nil) nil 0.0)
@@ -487,7 +487,7 @@
                    (and (num/f64-nan-p (at values 0)) (num/f64-nan-p (at values 1)))))
     (assert-true "empty mean runtime NaNs"
                  (and (num/f64-nan-p (at mean-xs 0)) (num/f64-nan-p (at mean-xs 1))))
-    (check-both! sess "sum starts from positive zero" (ops/t-sum (ten/tensor-scalar-f64 z) nil nil) '(0.0) 0.0)
+    (check-both! sess "sum starts from positive zero" (ops/t-sum (ten/tensor-scalar-f64 z) nil nil) (list 0.0) 0.0)
     (assert-true "pure sum of negative zero is positive zero"
                  (not (num/f64-neg-zero-p (car (ten/tensor-to-list (ops/t-sum (ten/tensor-scalar-f64 z) nil nil))))))
     (assert-ok "free runtime mean" (rt/rt-free sess (ten/tensor-rt-handle mean-rt)))
@@ -498,15 +498,15 @@
 
 ;; Verifies negative strides via explicit layouts, without extending the public slice API.
 (def test-negative-strides! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((base (ten/tensor-from-f64-list '(2 2) '(1.0 2.0 3.0 4.0)))
-         (view (ten/make-view-tensor 'slice base '(2 2) '(2 -1) 1 '(1 0 2)))
-         (expected '(2.0 1.0 4.0 3.0))
+  (let* ((base (ten/tensor-from-f64-list (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (view (ten/make-view-tensor 'slice base (list 2 2) (list 2 -1) 1 (list 1 0 2)))
+         (expected (list 2.0 1.0 4.0 3.0))
          (uploaded (assert-ok "upload reversed-view base" (xrt/ml-upload-tensor! sess base)))
          (h (ten/tensor-rt-handle uploaded))
          (reversed (assert-ok "runtime negative source stride"
-                     (rt/rt-copy-strided sess h 1 '(2 2) '(2 -1) 4 0 '(2 1))))
+                     (rt/rt-copy-strided sess h 1 (list 2 2) (list 2 -1) 4 0 (list 2 1))))
          (vals (assert-ok "download reversed layout"
-                 (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle reversed 'f64 '(2 2))))))
+                 (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle reversed 'f64 (list 2 2))))))
     (assert-eq "pure negative stride" expected (ten/tensor-to-list view))
     (assert-eq "runtime negative stride" expected vals)
     (assert-ok "free reversed layout" (rt/rt-free sess reversed))
@@ -518,7 +518,7 @@
          (b-ovf (ten/tensor-symbolic "b_ovf" 'f32 '(1000000 1 1000000)))
          (tbl-ovf (ten/tensor-symbolic "tbl_ovf" 'f32 '(1 1000000000)))
          (ids-ovf (ten/tensor-symbolic "ids_ovf" 'i64 '(1000000000)))
-         (big-f (ten/tensor-from-f64-list '(2) '(1e20 -1e20)))
+         (big-f (ten/tensor-from-f64-list (list 2) (list 1.0e20 -1.0e20)))
          (big-i (ops/t-cast big-f 'i64))
          (one-i (ten/tensor-from-i64-list '(2) '(1 1)))
          (zero-i (ten/tensor-from-i64-list '(2) '(0 0)))
@@ -527,11 +527,11 @@
          (eq-big (ops/t-eq big-i big-i))
          (sum-big (ops/t-sum big-i nil nil))
          (max-big (ops/t-reduce-max big-i nil nil))
-         (emb-tbl (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
-         (j-vals (ten/tensor-from-f32-list '(1 4) '(1.0 2.0 3.0 4.0)))
-         (j-offs (ten/tensor-from-i64-list '(2) '(0 1)))
-         (j-idx1 (ten/tensor-from-i64-list '(1) '(0)))
-         (j-dense (ten/tensor-from-f32-list '(1 1 4) '(1.0 2.0 3.0 4.0)))
+         (emb-tbl (ten/tensor-from-f32-list (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (j-vals (ten/tensor-from-f32-list (list 1 4) (list 1.0 2.0 3.0 4.0)))
+         (j-offs (ten/tensor-from-i64-list (list 2) (list 0 1)))
+         (j-idx1 (ten/tensor-from-i64-list (list 1) (list 0)))
+         (j-dense (ten/tensor-from-f32-list (list 1 1 4) (list 1.0 2.0 3.0 4.0)))
          (huge-dim 576460752303423488))
     (assert-err "t-bmm rejects overflowing output shape" (xa-try (lambda () (ops/t-bmm a-ovf b-ovf))))
     (assert-err "t-embedding rejects overflowing output shape" (xa-try (lambda () (ops/t-embedding tbl-ovf ids-ovf))))
@@ -565,12 +565,234 @@
 (def- repeat-tensor-list ((n i64) (t0 ten/Tensor) (acc (list ten/Tensor))) -> (list ten/Tensor)
   (if (fx<= n 0) acc (repeat-tensor-list (fx- n 1) t0 (cons t0 acc))))
 
+;; Tests interleaved RoPE, general SDPA (bias + causal), 1D/2D padding, Conv1d (incl. depthwise),
+;; Conv2d, and ConvTranspose2d on both pure evaluator and runtime backend.
+(def- test-conv-pad-rope-sdpa! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* (;; 1. t-rope-interleaved: (x0, x1) -> (x0*c - x1*s, x0*s + x1*c)
+         (rx (ten/tensor-from-f32-list (list 1 1 2 4) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (rcos (ten/tensor-from-f32-list (list 2 2) (list 1.0 0.0 0.0 -1.0)))
+         (rsin (ten/tensor-from-f32-list (list 2 2) (list 0.0 1.0 1.0 0.0)))
+         ;; pos 0: (1,2)@0deg=(1,2), (3,4)@90deg=(-4,3); pos 1: (5,6)@90deg=(-6,5), (7,8)@180deg=(-7,-8)
+         (_r1 (check-both! sess "t_rope_interleaved" (ops/t-rope-interleaved rx rcos rsin)
+                           (list 1.0 2.0 -4.0 3.0 -6.0 5.0 -7.0 -8.0) 1.0e-5))
+         ;; 2. t-sdpa with additive attention bias (strong bias forces key 1 for q0 and key 0 for q1)
+         (sq (ten/tensor-zeros (list 1 1 2 2) 'f32))
+         (sk (ten/tensor-zeros (list 1 1 2 2) 'f32))
+         (sv (ten/tensor-from-f32-list (list 1 1 2 2) (list 10.0 20.0 30.0 40.0)))
+         (sb (ten/tensor-from-f32-list (list 1 1 2 2) (list -20.0 20.0 20.0 -20.0)))
+         (_s1 (check-both! sess "t_sdpa_biased" (ops/t-sdpa sq sk sv sb nil)
+                           (list 30.0 40.0 10.0 20.0) 1.0e-4))
+         (_s2 (check-both! sess "t_sdpa_causal" (ops/t-sdpa sq sk sv nil t)
+                           (list 10.0 20.0 20.0 30.0) 1.0e-4))
+         ;; 3. t-pad-1d & t-pad-2d ('constant and 'reflect)
+         (p1 (ten/tensor-from-f32-list (list 1 1 4) (list 1.0 2.0 3.0 4.0)))
+         (_p1c (check-both! sess "t_pad_1d_const" (ops/t-pad-1d p1 1 2 'constant)
+                            (list 0.0 1.0 2.0 3.0 4.0 0.0 0.0) 1.0e-5))
+         (_p1r (check-both! sess "t_pad_1d_reflect" (ops/t-pad-1d p1 2 1 'reflect)
+                            (list 3.0 2.0 1.0 2.0 3.0 4.0 3.0) 1.0e-5))
+         (p2 (ten/tensor-from-f32-list (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (_p2c (check-both! sess "t_pad_2d_const" (ops/t-pad-2d p2 1 1 'constant)
+                            (list 0.0 0.0 0.0 0.0
+                                  0.0 1.0 2.0 0.0
+                                  0.0 3.0 4.0 0.0
+                                  0.0 0.0 0.0 0.0) 1.0e-5))
+         (_p2r (check-both! sess "t_pad_2d_reflect" (ops/t-pad-2d p2 1 1 'reflect)
+                            (list 4.0 3.0 4.0 3.0
+                                  2.0 1.0 2.0 1.0
+                                  4.0 3.0 4.0 3.0
+                                  2.0 1.0 2.0 1.0) 1.0e-5))
+         ;; 4. t-conv1d (standard + depthwise groups=2)
+         (c1x (ten/tensor-from-f32-list (list 1 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (c1w (ten/tensor-from-f32-list (list 1 2 2) (list 1.0 -1.0 0.5 0.5)))
+         (c1b (ten/tensor-from-f32-list (list 1) (list 10.0)))
+         ;; t=0: (1-2) + 0.5*(4+5) + 10 = 13.5; t=1: (2-3) + 0.5*(5+6) + 10 = 14.5
+         (_c1a (check-both! sess "t_conv1d_std" (ops/t-conv1d c1x c1w c1b 1 0 1)
+                            (list 13.5 14.5) 1.0e-5))
+         (dw (ten/tensor-from-f32-list (list 2 1 3) (list 1.0 2.0 1.0 -1.0 0.0 1.0)))
+         ;; ch0 pad=1: [0,1,2]->4, [1,2,3]->8, [2,3,0]->8; ch1 pad=1: [0,4,5]->5, [4,5,6]->2, [5,6,0]->-5
+         (_c1b (check-both! sess "t_conv1d_dw" (ops/t-conv1d c1x dw nil 1 1 2)
+                            (list 4.0 8.0 8.0 5.0 2.0 -5.0) 1.0e-5))
+         ;; 5. t-conv2d (3x3 input, 2x2 kernel, stride=1, pad=0 + bias)
+         (c2x (ten/tensor-from-f32-list (list 1 1 3 3) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)))
+         (c2w (ten/tensor-from-f32-list (list 1 1 2 2) (list 1.0 0.0 0.0 1.0)))
+         (c2b (ten/tensor-from-f32-list (list 1) (list 0.5)))
+         ;; diag sums + 0.5: 1+5+0.5=6.5, 2+6+0.5=8.5, 4+8+0.5=12.5, 5+9+0.5=14.5
+         (_c2 (check-both! sess "t_conv2d" (ops/t-conv2d c2x c2w c2b 1 1 0 0)
+                           (list 6.5 8.5 12.5 14.5) 1.0e-5))
+         ;; 6. t-conv-transpose2d (2x2 input, 2x2 kernel, pad=0 -> 3x3 output)
+         (ctx (ten/tensor-from-f32-list (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (ctw (ten/tensor-from-f32-list (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (ctb (ten/tensor-from-f32-list (list 1) (list 1.0)))
+         ;; [1, 2+2, 4; 3+3, 4+6+6+4, 8+8; 9, 12+12, 16] + 1 = [2, 5, 5, 7, 21, 17, 10, 25, 17]
+         (_ct (check-both! sess "t_conv_transpose2d" (ops/t-conv-transpose2d ctx ctw ctb 0 0)
+                           (list 2.0 5.0 5.0 7.0 21.0 17.0 10.0 25.0 17.0) 1.0e-5))
+         ;; 7. Strided t-conv1d (stride=2) and non-overlapping patch t-conv2d (stride==kernel, pad=0)
+         (c1s-x (ten/tensor-from-f32-list (list 1 1 5) (list 1.0 2.0 3.0 4.0 5.0)))
+         (c1s-w (ten/tensor-from-f32-list (list 1 1 2) (list 1.0 2.0)))
+         (_c1s (check-both! sess "t_conv1d_stride2" (ops/t-conv1d c1s-x c1s-w nil 2 0 1)
+                            (list 5.0 11.0) 1.0e-5))
+         (c2p-x (ten/tensor-from-f32-list (list 1 1 4 4)
+                  (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
+         (c2p-w (ten/tensor-from-f32-list (list 1 1 2 2) (list 1.0 1.0 1.0 1.0)))
+         (_c2p (check-both! sess "t_conv2d_patch" (ops/t-conv2d c2p-x c2p-w nil 2 2 0 0)
+                            (list 14.0 22.0 46.0 54.0) 1.0e-5))
+         ;; 7a2. f16 stride-1 vs stride-2 accumulation parity: [60000, 60000] * [2, -2] -> 0.0 (no tap-level Inf-Inf=NaN)
+         ;;      and finite full-precision accumulation across taps -> 0.09765625 (not double-rounded 0.125)
+         (f16-ov-x (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2) (list 60000.0 60000.0)) 'f16))
+         (f16-ov-w (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2) (list 2.0 -2.0)) 'f16))
+         (_f16-c1s1 (check-both! sess "t_conv1d_f16_s1_no_nan" (ops/t-conv1d f16-ov-x f16-ov-w nil 1 0 1) (list 0.0) 0.0))
+         (_f16-c1s2 (check-both! sess "t_conv1d_f16_s2_no_nan" (ops/t-conv1d f16-ov-x f16-ov-w nil 2 0 1) (list 0.0) 0.0))
+         (f16-ov-x2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 2) (list 60000.0 60000.0)) 'f16))
+         (f16-ov-w2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 2) (list 2.0 -2.0)) 'f16))
+         (_f16-c2s1 (check-both! sess "t_conv2d_f16_s1_no_nan" (ops/t-conv2d f16-ov-x2 f16-ov-w2 nil 1 1 0 0) (list 0.0) 0.0))
+         (f16-pr-x (ops/t-cast (ten/tensor-from-f32-list (list 1 1 3) (list 1024.0 0.048828125 -1024.0)) 'f16))
+         (f16-pr-w (ops/t-cast (ten/tensor-from-f32-list (list 1 1 3) (list 1.0 2.0 1.0)) 'f16))
+         (_f16-pr1 (check-both! sess "t_conv1d_f16_s1_prec" (ops/t-conv1d f16-pr-x f16-pr-w nil 1 0 1) (list 0.09765625) 0.0))
+         (_f16-pr2 (check-both! sess "t_conv1d_f16_s2_prec" (ops/t-conv1d f16-pr-x f16-pr-w nil 2 0 1) (list 0.09765625) 0.0))
+         (f16-pr-x2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 3) (list 1024.0 0.048828125 -1024.0)) 'f16))
+         (f16-pr-w2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 3) (list 1.0 2.0 1.0)) 'f16))
+         (_f16-pr2d (check-both! sess "t_conv2d_f16_s1_prec" (ops/t-conv2d f16-pr-x2 f16-pr-w2 nil 1 1 0 0) (list 0.09765625) 0.0))
+         ;; f16 conv2d patch path & conv-transpose2d + bf16 [3e38, 3e38] * [2, -2] -> 0.0 across all conv paths
+         (f16-ov-p2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2 2) (list 60000.0 60000.0 60000.0 60000.0)) 'f16))
+         (f16-ov-pw (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2 2) (list 2.0 -2.0 2.0 -2.0)) 'f16))
+         (_f16-c2p (check-both! sess "t_conv2d_f16_patch_no_nan" (ops/t-conv2d f16-ov-p2 f16-ov-pw nil 2 2 0 0) (list 0.0) 0.0))
+         (_f16-ct (check-both! sess "t_conv_transpose2d_f16_no_nan"
+                               (ops/t-conv-transpose2d f16-ov-x2 f16-ov-w2 nil 0 1) (list 0.0) 0.0))
+         (bf16-ov-x (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2) (list 3.0e38 3.0e38)) 'bf16))
+         (bf16-ov-w (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2) (list 2.0 -2.0)) 'bf16))
+         (_bf16-c1s1 (check-both! sess "t_conv1d_bf16_s1_no_nan" (ops/t-conv1d bf16-ov-x bf16-ov-w nil 1 0 1) (list 0.0) 0.0))
+         (_bf16-c1s2 (check-both! sess "t_conv1d_bf16_s2_no_nan" (ops/t-conv1d bf16-ov-x bf16-ov-w nil 2 0 1) (list 0.0) 0.0))
+         (bf16-dw-x (ops/t-cast (ten/tensor-from-f32-list (list 1 2 2) (list 3.0e38 3.0e38 3.0e38 3.0e38)) 'bf16))
+         (bf16-dw-w (ops/t-cast (ten/tensor-from-f32-list (list 2 1 2) (list 2.0 -2.0 2.0 -2.0)) 'bf16))
+         (_bf16-dw (check-both! sess "t_conv1d_bf16_dw_no_nan" (ops/t-conv1d bf16-dw-x bf16-dw-w nil 1 0 2) (list 0.0 0.0) 0.0))
+         (bf16-ov-x2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 2) (list 3.0e38 3.0e38)) 'bf16))
+         (bf16-ov-w2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 2) (list 2.0 -2.0)) 'bf16))
+         (_bf16-c2s1 (check-both! sess "t_conv2d_bf16_s1_no_nan" (ops/t-conv2d bf16-ov-x2 bf16-ov-w2 nil 1 1 0 0) (list 0.0) 0.0))
+         (bf16-ov-p2 (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2 2) (list 3.0e38 3.0e38 3.0e38 3.0e38)) 'bf16))
+         (bf16-ov-pw (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2 2) (list 2.0 -2.0 2.0 -2.0)) 'bf16))
+         (_bf16-c2p (check-both! sess "t_conv2d_bf16_patch_no_nan" (ops/t-conv2d bf16-ov-p2 bf16-ov-pw nil 2 2 0 0) (list 0.0) 0.0))
+         (bf16-ct-x (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 2) (list 3.0e38 3.0e38)) 'bf16))
+         (bf16-ct-w (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 2) (list 2.0 -2.0)) 'bf16))
+         (_bf16-ct (check-both! sess "t_conv_transpose2d_bf16_no_nan"
+                                (ops/t-conv-transpose2d bf16-ct-x bf16-ct-w nil 0 1) (list 0.0) 0.0))
+         ;; 7b. Multi-channel (C_in=2, C_out=2) t-conv2d and t-conv-transpose2d
+         (mc2-x (ten/tensor-from-f32-list (list 1 2 3 3)
+                  (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0
+                        2.0 0.0 1.0 1.0 3.0 2.0 0.0 1.0 4.0)))
+         (mc2-w (ten/tensor-from-f32-list (list 2 2 2 2)
+                  (list 1.0 0.0 0.0 1.0 1.0 1.0 0.0 0.0
+                        0.0 1.0 1.0 0.0 0.0 0.0 1.0 2.0)))
+         (mc2-b (ten/tensor-from-f32-list (list 2) (list 0.5 -1.0)))
+         (_mc2 (check-both! sess "t_conv2d_multichan" (ops/t-conv2d mc2-x mc2-w mc2-b 1 1 0 0)
+                            (list 8.5 9.5 16.5 19.5 12.0 14.0 13.0 22.0) 1.0e-5))
+         (mct-x (ten/tensor-from-f32-list (list 1 2 2 2)
+                  (list 1.0 2.0 3.0 4.0 2.0 1.0 0.0 1.0)))
+         (mct-w (ten/tensor-from-f32-list (list 2 2 2 2)
+                  (list 1.0 0.0 0.0 1.0 0.0 1.0 1.0 0.0
+                        1.0 1.0 0.0 0.0 0.0 0.0 1.0 1.0)))
+         (mct-b (ten/tensor-from-f32-list (list 2) (list 1.0 -0.5)))
+         (_mct (check-both! sess "t_conv_transpose2d_multichan"
+                            (ops/t-conv-transpose2d mct-x mct-w mct-b 0 0)
+                            (list 4.0 6.0 2.0 4.0 7.0 4.0 1.0 4.0 5.0
+                                  -0.5 0.5 1.5 2.5 7.5 4.5 2.5 4.5 0.5) 1.0e-5))
+         ;; 7c. t-sdpa all-(-Inf) masked row -> finite 0.0 (even when V contains +Inf) and f16 overflow-guard
+         (sdpa-all-neg-inf (ten/tensor-full (list 1 1 2 2) 'f32 (f64/ -1.0 0.0)))
+         (_sdpa-inf (check-both! sess "t_sdpa_all_neginf_row"
+                                 (ops/t-sdpa sq sk sv sdpa-all-neg-inf nil)
+                                 (list 0.0 0.0 0.0 0.0) 1.0e-5))
+         (sdpa-v-pos-inf (ten/tensor-from-f32-list (list 1 1 2 2)
+                           (list (f64/ 1.0 0.0) 1.0 2.0 (f64/ 1.0 0.0))))
+         (_sdpa-inf-v (check-both! sess "t_sdpa_all_neginf_row_with_v_posinf"
+                                   (ops/t-sdpa sq sk sdpa-v-pos-inf sdpa-all-neg-inf nil)
+                                   (list 0.0 0.0 0.0 0.0) 1.0e-5))
+         (sdpa-f16-q (ops/t-cast (ten/tensor-from-f32-list (list 1 1 1 4) (list 300.0 300.0 300.0 300.0)) 'f16))
+         (sdpa-f16-k (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2 4)
+                                   (list 100.0 100.0 100.0 100.0 0.0 0.0 0.0 0.0)) 'f16))
+         (sdpa-f16-v (ops/t-cast (ten/tensor-from-f32-list (list 1 1 2 1) (list 7.0 1.0)) 'f16))
+         (_sdpa-f16 (check-both! sess "t_sdpa_f16_fp32_accum_no_overflow"
+                                 (ops/t-cast (ops/t-sdpa sdpa-f16-q sdpa-f16-k sdpa-f16-v nil nil) 'f32)
+                                 (list 7.0) 1.0e-2))
+         ;; 7d. t-pad-1d / t-pad-2d empty-tensor short-circuit (O(1) memory on [0, 40000000] reflect pad)
+         (empty-big (ten/tensor-zeros (list 0 40000000) 'f32))
+         (empty-p1 (ops/t-pad-1d empty-big 1 1 'reflect))
+         (empty-p2 (ops/t-pad-2d (ten/tensor-zeros (list 0 4 40000000) 'f32) 1 1 'reflect))
+         ;; 8. Negative validation guards across all added ops
+         (bad-b-shape (ten/tensor-from-f32-list (list 2) (list 1.0 2.0)))
+         (bad-b-dt (ten/tensor-from-i64-list (list 1) (list 1)))
+         (bad-i64-2x2 (ten/tensor-from-i64-list (list 2 2) (list 1 0 0 1)))
+         (sdpa-q1 (ten/tensor-zeros (list 1 1 2) 'f32))
+         (sdpa-k2 (ten/tensor-zeros (list 1 2 2) 'f32))
+         (sdpa-v2 (ten/tensor-zeros (list 1 2 2) 'f32))
+         (sdpa-expanding-bias (ten/tensor-zeros (list 4 2) 'f32)))
+    (assert-eq "t-pad-1d empty reflect dim0" 0 (car (ten/tensor-shape empty-p1)))
+    (assert-eq "t-pad-1d empty reflect dim1" 40000002 (cadr (ten/tensor-shape empty-p1)))
+    (assert-eq "t-pad-2d empty reflect dim0" 0 (car (ten/tensor-shape empty-p2)))
+    (assert-eq "t-pad-2d empty reflect dim1" 6 (cadr (ten/tensor-shape empty-p2)))
+    (assert-eq "t-pad-2d empty reflect dim2" 40000002 (car (cdr (cdr (ten/tensor-shape empty-p2)))))
+    (assert-err "t-rope-interleaved rejects odd D"
+                (xa-try (lambda () (ops/t-rope-interleaved (ten/tensor-zeros (list 1 2 3) 'f32) rcos rsin))))
+    (assert-err "t-rope-interleaved rejects rank < 2"
+                (xa-try (lambda () (ops/t-rope-interleaved (ten/tensor-zeros (list 4) 'f32) rcos rsin))))
+    (assert-err "t-rope-interleaved rejects integer cos/sin"
+                (xa-try (lambda () (ops/t-rope-interleaved rx bad-i64-2x2 rsin))))
+    (assert-err "t-sdpa rejects causal Sq != Sk"
+                (xa-try (lambda () (ops/t-sdpa (ten/tensor-zeros (list 1 1 3 2) 'f32) sk sv nil t))))
+    (assert-err "t-sdpa rejects integer attn bias"
+                (xa-try (lambda () (ops/t-sdpa sq sk sv bad-i64-2x2 nil))))
+    (assert-err "t-sdpa rejects expanding attn bias [4,2] on [1,1,2] scores"
+                (xa-try (lambda () (ops/t-sdpa sdpa-q1 sdpa-k2 sdpa-v2 sdpa-expanding-bias nil))))
+    (assert-err "t-pad-1d rejects bogus mode even with 0 pad"
+                (xa-try (lambda () (ops/t-pad-1d p1 0 0 'bogus))))
+    (assert-err "t-pad-1d rejects negative pad"
+                (xa-try (lambda () (ops/t-pad-1d p1 -1 0 'constant))))
+    (assert-err "t-pad-1d rejects reflect pad >= axis len"
+                (xa-try (lambda () (ops/t-pad-1d p1 4 0 'reflect))))
+    (assert-err "t-pad-2d rejects bogus mode even with 0 pad"
+                (xa-try (lambda () (ops/t-pad-2d p2 0 0 'bogus))))
+    (assert-err "t-pad-2d rejects negative pad"
+                (xa-try (lambda () (ops/t-pad-2d p2 -1 0 'constant))))
+    (assert-err "t-conv1d rejects bad bias shape"
+                (xa-try (lambda () (ops/t-conv1d c1x c1w bad-b-shape 1 0 1))))
+    (assert-err "t-conv1d rejects bad bias dtype"
+                (xa-try (lambda () (ops/t-conv1d c1x c1w bad-b-dt 1 0 1))))
+    (assert-err "t-conv1d rejects negative padding"
+                (xa-try (lambda () (ops/t-conv1d c1x c1w nil 1 -1 1))))
+    (assert-err "t-conv1d rejects non-positive stride"
+                (xa-try (lambda () (ops/t-conv1d c1x c1w nil 0 0 1))))
+    (assert-err "t-conv2d rejects bad bias shape"
+                (xa-try (lambda () (ops/t-conv2d c2x c2w bad-b-shape 1 1 0 0))))
+    (assert-err "t-conv2d rejects bad bias dtype"
+                (xa-try (lambda () (ops/t-conv2d c2x c2w bad-b-dt 1 1 0 0))))
+    (assert-err "t-conv2d rejects negative padding"
+                (xa-try (lambda () (ops/t-conv2d c2x c2w nil 1 1 -1 0))))
+    (assert-err "t-conv-transpose2d rejects negative pad-h"
+                (xa-try (lambda () (ops/t-conv-transpose2d ctx ctw ctb -1 0))))
+    (assert-err "t-conv-transpose2d rejects negative pad-w"
+                (xa-try (lambda () (ops/t-conv-transpose2d ctx ctw ctb 0 -1))))
+    (assert-err "t-conv-transpose2d rejects pad > kernel-1"
+                (xa-try (lambda () (ops/t-conv-transpose2d ctx ctw ctb 2 0))))
+    (assert-err "t-conv-transpose2d rejects bad bias shape"
+                (xa-try (lambda () (ops/t-conv-transpose2d ctx ctw bad-b-shape 0 0))))
+    (assert-err "t-conv-transpose2d rejects bad bias dtype"
+                (xa-try (lambda () (ops/t-conv-transpose2d ctx ctw bad-b-dt 0 0))))
+    (print "  [PASS] t-rope-interleaved, t-sdpa, t-pad-1d/2d, t-conv1d, t-conv2d, t-conv-transpose2d (+ negative guards)")
+    t))
+
+;; Resolves the alien-ml-rt daemon from ALIEN_ML_RT / ALIEN_ML_RT_BIN before falling back to rt-build-daemon.
+(def- resolve-m2b-rt-bin! () -> str (!io !fs !fs-ro !exec)
+  (let ((e1 (sh/getenv "ALIEN_ML_RT"))
+        (e2 (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp e1) (fx> (len e1) 0)) e1)
+      ((and (stringp e2) (fx> (len e2) 0)) e2)
+      (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
+
 ;; Runs all M2b tensor op tests on cpu-pure and cpu-rt, checks zero leaked handles, and verifies shape.aln.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (print "=== M2b Tensor Ops Test Suite ===")
   (let* ((raw-json (read-file "tests/ml/fixtures/m2b_golden.json"))
          (g (assert-ok "decode m2b_golden.json" (sjson/decode raw-json)))
-         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (rt-bin (resolve-m2b-rt-bin!))
          (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu"))))
     (test-bcast-binary! sess g)
     (test-unary! sess g)
@@ -580,6 +802,7 @@
     (test-norms-softmax! sess g)
     (test-emb-ce! sess g)
     (test-rope-sdpa! sess g)
+    (test-conv-pad-rope-sdpa! sess)
     (test-structural! sess)
     (test-audit-regressions! sess)
     (test-empty-and-ieee! sess)

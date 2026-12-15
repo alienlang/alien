@@ -1125,7 +1125,11 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
 
     bool has_mmap = weights->is_mmap || row_offs->is_mmap || indices->is_mmap ||
                     bag_offs->is_mmap || (psw && psw->is_mmap);
-    if (has_mmap) rt_sigbus_init();
+    if (has_mmap && !rt_sigbus_init()) {
+        rt_free_slot_idx(st, slot);
+        if (out_h) *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_FWD failed to install SIGBUS guard");
+    }
 
     int64_t work_elems = out_numel, nnz_d = 0;
     if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
@@ -2197,7 +2201,9 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     bool has_mmap = weights->is_mmap || row_acc->is_mmap || dout->is_mmap ||
                     row_offs->is_mmap || indices->is_mmap || bag_offs->is_mmap ||
                     (psw && psw->is_mmap);
-    if (has_mmap) rt_sigbus_init();
+    if (has_mmap && !rt_sigbus_init()) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_BWD_ADAGRAD failed to install SIGBUS guard");
+    }
 
     int64_t work_elems = 0;
     if (__builtin_mul_overflow(active_nnz, D, &work_elems)) work_elems = INT64_MAX;
@@ -2781,7 +2787,9 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
 
     /* Affine integer formats reject non-finites; FP8 has its own policy. */
     const float *wp = (const float *)weights->host_ptr;
-    if (weights->is_mmap) rt_sigbus_init();
+    if (weights->is_mmap && !rt_sigbus_init()) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_QUANT_PACK failed to install SIGBUS guard");
+    }
     if (bits != RT_TBE_FP8 && weights->is_mmap) {
         int fin = rt_tbe_quant_check_finite_guarded(wp, w_needed);
         if (fin < 0) {
@@ -3425,7 +3433,11 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
 
     bool has_mmap = q_data->is_mmap || q_params->is_mmap || row_offs->is_mmap ||
                     indices->is_mmap || bag_offs->is_mmap || (psw && psw->is_mmap);
-    if (has_mmap) rt_sigbus_init();
+    if (has_mmap && !rt_sigbus_init()) {
+        rt_free_slot_idx(st, slot);
+        if (out_h) *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_QUANT_FWD failed to install SIGBUS guard");
+    }
 
     int64_t work_elems = out_numel, nnz_d = 0;
     if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {

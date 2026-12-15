@@ -541,6 +541,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
                               "CUDA synchronization failed while tuning cuBLASLt before graph capture");
     }
+    rt_lt_ensure_cgraph_workspace(st);
     /* Pre-allocate the reusable rejoin event outside capture so abort/forced-restore can rejoin
      * forked side streams without invoking cuEventCreate under thread-local capture mode. */
     if (!st->cu.cap_rejoin_ev && st->cu.cuEventCreate) {
@@ -699,6 +700,7 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         return -1;
     }
     rt_cgraph_drain_deferred_frees(st, slot);
+    if (st->cublaslt && st->cublaslt->reap_pending) rt_cublaslt_reap_retired(st);
     return id;
 }
 

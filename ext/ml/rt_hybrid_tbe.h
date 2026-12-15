@@ -399,6 +399,26 @@ static void ht_shutdown(RtState *st) {
     st->hybrid_tbe_state = NULL;
 }
 
+/* Fork-child host-only hybrid TBE teardown: frees host buffers, mmaps, and fds without flushing
+ * dirty rows to parent files or invoking any CUDA driver API. */
+static inline void rt_hybrid_tbe_fork_drop(RtState *st) {
+    HtState *hs = st ? st->hybrid_tbe_state : NULL;
+    if (!hs) return;
+    for (int i = 0; i < HT_MAX_TABLES; ++i) {
+        HtTable *t = &hs->tables[i];
+        if (!t->id) continue;
+        if (!st->is_cuda) free(t->stage);
+        ht_close_map(&t->weights);
+        ht_close_map(&t->accum);
+        free(t->cpu_cache);
+        free(t->hash);
+        free(t->slots);
+        memset(t, 0, sizeof(*t));
+    }
+    free(hs);
+    st->hybrid_tbe_state = NULL;
+}
+
 static void ht_batch_free(HtBatch *b) {
     free(b->unique);
     free(b->storage);

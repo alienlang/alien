@@ -257,22 +257,31 @@ static _Thread_local sigjmp_buf g_rt_sigbus_jmp;
 static _Thread_local volatile sig_atomic_t g_rt_sigbus_armed = 0;
 
 /* What rt_sigbus_handler chains an unarmed fault to: the replaced handler and the flags that change how
- * it is called. A record is immutable once published and never freed (one per distinct replaced
- * disposition), and the handler reads only the record g_rt_sigbus_chain points at, so an install,
- * uninstall or SA_RESETHAND retirement on another thread never shows it a torn (flags, function) pair. */
+ * it is called. A record is immutable while published (one per distinct replaced disposition), and the
+ * handler snapshots the record under g_rt_sigbus_in_flight before invoking any chained callback. Records
+ * are freed only in rt_sigbus_fini() after restoring the previous disposition and draining in-flight
+ * readers to zero, so an install, uninstall, or unload never races a live handler. */
 typedef struct RtSigbusChain {
     void (*handler)(int);                     /* SIG_DFL, SIG_IGN or a function */
     void (*action)(int, siginfo_t *, void *); /* the same function, called when flags holds SA_SIGINFO */
-    int flags;                                /* the SA_SIGINFO and SA_RESETHAND bits of the replaced action */
+    int flags;                                /* SA_SIGINFO, SA_RESETHAND, SA_NODEFER of the replaced action */
+    sigset_t mask;                            /* sa_mask of the replaced action */
     struct RtSigbusChain *next;               /* every record made so far (g_rt_sigbus_chains) */
 } RtSigbusChain;
-static RtSigbusChain g_rt_sigbus_chain_dfl = {SIG_DFL, NULL, 0, NULL};
+static RtSigbusChain g_rt_sigbus_chain_dfl = {.handler = SIG_DFL, .action = NULL, .flags = 0, .next = NULL};
+static RtSigbusChain g_rt_sigbus_chain_uninstalled = {.handler = SIG_DFL, .action = NULL, .flags = 0, .next = NULL};
 static _Atomic(RtSigbusChain *) g_rt_sigbus_chain = &g_rt_sigbus_chain_dfl;
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "rt_sigbus_handler needs lock-free pointer atomics");
 /* The full replaced action (restored by rt_sigbus_uninstall) and the record list: only under g_rt_sigbus_mu. */
 static struct sigaction g_rt_sigbus_prev;
 static RtSigbusChain *g_rt_sigbus_chains = NULL;
 static _Atomic bool g_rt_sigbus_installed = false;
+static _Atomic int g_rt_sigbus_in_flight = 0;
+static _Thread_local int g_rt_sigbus_tls_depth = 0;
+static _Atomic bool g_rt_sigbus_ever_entered = false;
+#ifdef ALIEN_ML_RT_FFI_SELFTEST
+static _Atomic bool g_rt_sigbus_fail_init = false;
+#endif
 static pthread_mutex_t g_rt_sigbus_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Marks file-scope state a translation unit may include without referencing (standalone header builds). */
@@ -307,31 +316,70 @@ static inline bool rt_sigbus_repeats(const siginfo_t *info) {
     }
 }
 
+/* Reconciles any positive g_rt_sigbus_tls_depth on the current thread left behind when a chained
+ * host handler exited via siglongjmp instead of returning into rt_sigbus_handler. */
+static inline void rt_sigbus_reconcile_tls(void) {
+    if (g_rt_sigbus_tls_depth > 0) {
+        int d = g_rt_sigbus_tls_depth;
+        g_rt_sigbus_tls_depth = 0;
+        atomic_fetch_sub_explicit(&g_rt_sigbus_in_flight, d, memory_order_seq_cst);
+    }
+}
+
 static void rt_sigbus_handler(int sig, siginfo_t *info, void *uctx) {
+    atomic_store_explicit(&g_rt_sigbus_ever_entered, true, memory_order_seq_cst);
     if (g_rt_sigbus_armed) {
         g_rt_sigbus_armed = 0;
         siglongjmp(g_rt_sigbus_jmp, 1);
     }
-    RtSigbusChain *prev = atomic_load_explicit(&g_rt_sigbus_chain, memory_order_acquire);
+    atomic_fetch_add_explicit(&g_rt_sigbus_in_flight, 1, memory_order_seq_cst);
+    g_rt_sigbus_tls_depth++;
+    RtSigbusChain snap;
     for (;;) {
-        void (*h)(int) = prev->handler;
-        if (h == SIG_DFL || h == SIG_IGN) break;
+        RtSigbusChain *prev = atomic_load_explicit(&g_rt_sigbus_chain, memory_order_seq_cst);
+        if (prev == &g_rt_sigbus_chain_uninstalled) {
+            /* Concurrently uninstalled: do not clobber the restored host handler with SIG_DFL. */
+            if (g_rt_sigbus_tls_depth > 0) g_rt_sigbus_tls_depth--;
+            atomic_fetch_sub_explicit(&g_rt_sigbus_in_flight, 1, memory_order_seq_cst);
+            return;
+        }
+        snap = *prev;
+        if (snap.handler == SIG_DFL || snap.handler == SIG_IGN) break;
         /* The kernel resets a one-shot (SA_RESETHAND) handler to SIG_DFL on delivery: only the thread that
          * retires its record calls it, and later unarmed faults take the default action. */
-        if ((prev->flags & SA_RESETHAND) &&
+        if ((snap.flags & SA_RESETHAND) &&
             !atomic_compare_exchange_strong_explicit(&g_rt_sigbus_chain, &prev, &g_rt_sigbus_chain_dfl,
-                                                     memory_order_acq_rel, memory_order_acquire)) {
-            continue; /* prev now holds the record that replaced it */
+                                                     memory_order_seq_cst, memory_order_seq_cst)) {
+            continue; /* retry against the record that replaced it */
         }
-        if (prev->flags & SA_SIGINFO) {
-            prev->action(sig, info, uctx);
+        break;
+    }
+    if (snap.handler != SIG_DFL && snap.handler != SIG_IGN) {
+        sigset_t saved_mask;
+        sigset_t block_mask = snap.mask;
+        (void)sigprocmask(SIG_BLOCK, &block_mask, &saved_mask);
+        if ((snap.flags & SA_NODEFER) && sigismember(&snap.mask, sig) != 1) {
+            sigset_t unblock_sig;
+            sigemptyset(&unblock_sig);
+            sigaddset(&unblock_sig, sig);
+            (void)sigprocmask(SIG_UNBLOCK, &unblock_sig, NULL);
+        }
+        if (snap.flags & SA_SIGINFO) {
+            snap.action(sig, info, uctx);
         } else {
-            h(sig);
+            snap.handler(sig);
         }
+        (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
+        if (g_rt_sigbus_tls_depth > 0) g_rt_sigbus_tls_depth--;
+        atomic_fetch_sub_explicit(&g_rt_sigbus_in_flight, 1, memory_order_seq_cst);
         return;
     }
     bool repeats = rt_sigbus_repeats(info);
-    if (prev->handler == SIG_IGN && !repeats) return;
+    if (snap.handler == SIG_IGN && !repeats) {
+        if (g_rt_sigbus_tls_depth > 0) g_rt_sigbus_tls_depth--;
+        atomic_fetch_sub_explicit(&g_rt_sigbus_in_flight, 1, memory_order_seq_cst);
+        return;
+    }
     /* Default action (a repeating fault cannot be ignored): reinstate SIG_DFL and forget our installation,
      * so a later guarded access installs the guard again should the process survive. A repeating fault then
      * re-executes and dies with its real siginfo; anything else is re-raised (it stays pending until this
@@ -342,64 +390,141 @@ static void rt_sigbus_handler(int sig, siginfo_t *info, void *uctx) {
     sigemptyset(&dfl.sa_mask);
     (void)sigaction(sig, &dfl, NULL);
     atomic_store_explicit(&g_rt_sigbus_installed, false, memory_order_release);
+    if (g_rt_sigbus_tls_depth > 0) g_rt_sigbus_tls_depth--;
+    atomic_fetch_sub_explicit(&g_rt_sigbus_in_flight, 1, memory_order_seq_cst);
     if (!repeats) (void)raise(sig);
+}
+
+/* Copies the canonical signal membership of src into a zero-padded sigset_t so memcmp
+ * deduplication never depends on uninitialized trailing bytes left by glibc sigaction(). */
+static inline void rt_sigbus_normalize_mask(sigset_t *dst, const sigset_t *src) {
+    memset(dst, 0, sizeof(*dst));
+    sigemptyset(dst);
+#if defined(NSIG)
+    const int max_sig = NSIG;
+#elif defined(_NSIG)
+    const int max_sig = _NSIG;
+#else
+    const int max_sig = 65;
+#endif
+    for (int s = 1; s < max_sig; ++s) {
+        if (sigismember(src, s) == 1) (void)sigaddset(dst, s);
+    }
 }
 
 /* Returns the immutable chain record for the action sa (made on first sight), or NULL when out of memory.
  * Our own handler (another install of this code) is never chained to. Caller holds g_rt_sigbus_mu. */
 static inline RtSigbusChain *rt_sigbus_chain_for(const struct sigaction *sa) {
     void (*h)(int) = sa->sa_handler;
-    int flags = sa->sa_flags & (SA_SIGINFO | SA_RESETHAND);
+    int flags = sa->sa_flags & (SA_SIGINFO | SA_RESETHAND | SA_NODEFER);
     if (h == SIG_DFL || ((flags & SA_SIGINFO) && sa->sa_sigaction == rt_sigbus_handler)) {
         return &g_rt_sigbus_chain_dfl;
     }
+    sigset_t norm;
+    rt_sigbus_normalize_mask(&norm, &sa->sa_mask);
     for (RtSigbusChain *c = g_rt_sigbus_chains; c != NULL; c = c->next) {
-        if (c->handler == h && c->flags == flags) return c;
+        if (c->handler == h && c->flags == flags && memcmp(&c->mask, &norm, sizeof(c->mask)) == 0)
+            return c;
     }
     RtSigbusChain *c = (RtSigbusChain *)calloc(1, sizeof(RtSigbusChain));
     if (c == NULL) return NULL;
     c->handler = h;
     c->action = sa->sa_sigaction;
     c->flags = flags;
+    c->mask = norm;
     c->next = g_rt_sigbus_chains;
     g_rt_sigbus_chains = c;
     return c;
 }
 
-static inline void rt_sigbus_init(void) {
-    if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_acquire)) return;
+/* Installs the chaining SIGBUS guard if not already installed, and verifies on every call that our
+ * handler is still live (never clobbering a host replacement handler). Returns true only when our guard
+ * is actively installed and ready to catch faults; callers must fail closed without touching mmap memory
+ * on false. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((warn_unused_result))
+#endif
+static inline bool rt_sigbus_init(void) {
     pthread_mutex_lock(&g_rt_sigbus_mu);
-    if (!atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
-        /* Publish the record of the handler being replaced before ours can run; when sigaction replaced
-         * a different one (another thread changed it in between), publish that one instead. */
+#ifdef ALIEN_ML_RT_FFI_SELFTEST
+    if (atomic_load_explicit(&g_rt_sigbus_fail_init, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_rt_sigbus_mu);
+        return false;
+    }
+#endif
+    if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
         struct sigaction cur;
-        RtSigbusChain *c = sigaction(SIGBUS, NULL, &cur) == 0 ? rt_sigbus_chain_for(&cur) : NULL;
-        if (c != NULL) {
-            atomic_store_explicit(&g_rt_sigbus_chain, c, memory_order_release);
-            struct sigaction sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sa_sigaction = rt_sigbus_handler;
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-            if (sigaction(SIGBUS, &sa, &cur) == 0) {
-                RtSigbusChain *c2 = rt_sigbus_chain_for(&cur);
-                if (c2 != NULL && c2 != c) atomic_store_explicit(&g_rt_sigbus_chain, c2, memory_order_release);
+        memset(&cur, 0, sizeof(cur));
+        bool live = (sigaction(SIGBUS, NULL, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) &&
+                     cur.sa_sigaction == rt_sigbus_handler);
+        pthread_mutex_unlock(&g_rt_sigbus_mu);
+        return live;
+    }
+    /* Publish the record of the handler being replaced before ours can run; when sigaction replaced
+     * a different one (another thread changed it in between), publish that one instead. */
+    struct sigaction cur;
+    memset(&cur, 0, sizeof(cur));
+    RtSigbusChain *c = sigaction(SIGBUS, NULL, &cur) == 0 ? rt_sigbus_chain_for(&cur) : NULL;
+    if (c != NULL) {
+        atomic_store_explicit(&g_rt_sigbus_chain, c, memory_order_seq_cst);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = rt_sigbus_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction(SIGBUS, &sa, &cur) == 0) {
+            RtSigbusChain *c2 = rt_sigbus_chain_for(&cur);
+            if (c2 == NULL) {
+                (void)sigaction(SIGBUS, &cur, NULL);
+            } else {
+                if (c2 != c) atomic_store_explicit(&g_rt_sigbus_chain, c2, memory_order_seq_cst);
                 g_rt_sigbus_prev = cur;
                 atomic_store_explicit(&g_rt_sigbus_installed, true, memory_order_release);
             }
         }
     }
+    bool ok = atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed);
     pthread_mutex_unlock(&g_rt_sigbus_mu);
+    return ok;
+}
+
+static inline bool rt_sigbus_drain_in_flight(void) {
+    struct timespec t0, now;
+    bool has_clk = (clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    for (int spin = 0; spin < 2000; ++spin) {
+        if (atomic_load_explicit(&g_rt_sigbus_in_flight, memory_order_seq_cst) == 0) return true;
+        if (has_clk && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            int64_t elapsed_ns = (int64_t)(now.tv_sec - t0.tv_sec) * 1000000000LL +
+                                 (int64_t)(now.tv_nsec - t0.tv_nsec);
+            if (elapsed_ns >= 25000000LL) break;
+        }
+        if (spin < 256) {
+            sched_yield();
+        } else {
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 200000};
+            (void)nanosleep(&ts, NULL);
+        }
+    }
+    return atomic_load_explicit(&g_rt_sigbus_in_flight, memory_order_seq_cst) == 0;
 }
 
 /* Restores the handler rt_sigbus_init replaced when ours is still the current one (SIG_DFL when that
  * was a one-shot handler that already ran). Returns false when ours stays installed because a later
  * handler replaced it (that handler may chain to ours, so our code must stay mapped). Callers must
- * have quiesced every guarded access. */
-static inline bool rt_sigbus_uninstall(void) {
+ * have quiesced every guarded access. If chained_host_out is non-NULL, sets it to true iff the saved
+ * previous disposition was a real host handler function (neither SIG_DFL nor SIG_IGN). */
+static inline bool rt_sigbus_uninstall_ex(bool *chained_host_out) {
+    rt_sigbus_reconcile_tls();
     bool removed = true;
+    bool chained_host = false;
     pthread_mutex_lock(&g_rt_sigbus_mu);
     if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
+        chained_host = (g_rt_sigbus_prev.sa_flags & SA_SIGINFO)
+            ? (g_rt_sigbus_prev.sa_sigaction != NULL &&
+               (uintptr_t)g_rt_sigbus_prev.sa_sigaction != (uintptr_t)SIG_IGN &&
+               g_rt_sigbus_prev.sa_sigaction != rt_sigbus_handler)
+            : (g_rt_sigbus_prev.sa_handler != SIG_DFL && g_rt_sigbus_prev.sa_handler != SIG_IGN);
         struct sigaction cur, dfl;
         memset(&dfl, 0, sizeof(dfl));
         dfl.sa_handler = SIG_DFL;
@@ -407,13 +532,66 @@ static inline bool rt_sigbus_uninstall(void) {
         bool spent = atomic_load_explicit(&g_rt_sigbus_chain, memory_order_acquire) == &g_rt_sigbus_chain_dfl;
         if (sigaction(SIGBUS, NULL, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) &&
             cur.sa_sigaction == rt_sigbus_handler && sigaction(SIGBUS, spent ? &dfl : &g_rt_sigbus_prev, NULL) == 0) {
-            atomic_store_explicit(&g_rt_sigbus_installed, false, memory_order_release);
+            atomic_store_explicit(&g_rt_sigbus_installed, false, memory_order_seq_cst);
         } else {
             removed = false;
         }
     }
     pthread_mutex_unlock(&g_rt_sigbus_mu);
+    if (chained_host_out) *chained_host_out = chained_host;
     return removed;
+}
+
+static inline bool rt_sigbus_uninstall(void) {
+    return rt_sigbus_uninstall_ex(NULL);
+}
+
+/* Uninstalls the SIGBUS guard and drains any in-flight chained host handler up to 25 ms.
+ * When already_pinned is true, restores the host handler in O(1) without repeating the 25 ms
+ * drain (zero repeated stalls on subsequent last-session destroys). Returns false when the
+ * DSO must be pinned outside dlclose(): when another handler displaced ours, when a real host
+ * handler function was chained, when rt_sigbus_handler was ever entered (closing the
+ * sigaction-restore / fetch_sub-to-ret unload race), or when a callback is still in flight.
+ * When prev was SIG_DFL/SIG_IGN, rt_sigbus_handler was never entered, and sigaction cleanly
+ * restored prev, returns true so normal dlopen/dlclose cycles unload cleanly with 0 leaks. */
+static inline bool rt_sigbus_uninstall_and_drain(bool already_pinned) {
+    bool chained_host = false;
+    bool removed = rt_sigbus_uninstall_ex(&chained_host);
+    if (already_pinned) return false;
+    if (!removed) return false;
+    bool entered = atomic_load_explicit(&g_rt_sigbus_ever_entered, memory_order_seq_cst);
+    if (!chained_host && !entered &&
+        atomic_load_explicit(&g_rt_sigbus_in_flight, memory_order_seq_cst) == 0) {
+        return true;
+    }
+    (void)rt_sigbus_drain_in_flight();
+    return false;
+}
+
+/* Library unload / exit cleanup: restores the previous SIGBUS handler, publishes the uninstalled
+ * sentinel with seq_cst Dekker ordering, drains any in-flight handler callbacks up to a bounded
+ * 25 ms CLOCK_MONOTONIC grace window, and frees all chain records once quiescent. Leaves records
+ * allocated on non-quiescent timeout (e.g. an external thread that siglongjmp'd out of a host
+ * handler) so a late reader never hits a UAF and dlclose never stalls indefinitely. */
+static inline bool rt_sigbus_fini(void) {
+    if (!rt_sigbus_uninstall()) return false;
+    bool quiescent = false;
+    pthread_mutex_lock(&g_rt_sigbus_mu);
+    if (!atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
+        atomic_store_explicit(&g_rt_sigbus_chain, &g_rt_sigbus_chain_uninstalled, memory_order_seq_cst);
+        quiescent = rt_sigbus_drain_in_flight();
+        if (quiescent) {
+            RtSigbusChain *c = g_rt_sigbus_chains;
+            g_rt_sigbus_chains = NULL;
+            while (c != NULL) {
+                RtSigbusChain *next = c->next;
+                free(c);
+                c = next;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_rt_sigbus_mu);
+    return quiescent;
 }
 
 /* Strict C11 7.13.1.1p4 compliant SIGBUS guard: sigsetjmp() is tested directly
@@ -436,7 +614,7 @@ static inline bool rt_sigbus_uninstall(void) {
 
 static inline bool rt_memcpy_sigbus_guarded(void *dst, const void *src, size_t nbytes) {
     if (nbytes == 0) return true;
-    rt_sigbus_init();
+    if (!rt_sigbus_init()) return false;
     volatile bool ok = false;
     RT_SIGBUS_TRY_BEGIN()
         memcpy(dst, src, nbytes);
