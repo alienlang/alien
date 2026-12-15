@@ -1109,15 +1109,15 @@
   (cond ((null xs) nil) ((vp8-bool-step-ok? (car xs)) t) (t (vp8-bool-step-list? (cdr xs)))))
 
 ;; Checks live-argument S-expression caller links for W11 EXIF/D4 (P15) and VP8 lossy encode (P16).
-(def- check-w11-caller-links ((et-raw str) (mf-raw str) (im-raw str) (io-raw str) (ve-raw str) (vb-raw str)) -> (list str)
+(def- check-w11-caller-links ((et-raw str) (d4-raw str) (mf-raw str) (im-raw str) (io-raw str) (ve-raw str) (vb-raw str)) -> (list str)
   (let* ((strip1 (lambda ((raw str)) (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
-         (et (strip1 et-raw)) (mf (strip1 mf-raw)) (im (strip1 im-raw))
+         (et (strip1 et-raw)) (d4 (strip1 d4-raw)) (mf (strip1 mf-raw)) (im (strip1 im-raw))
          (io (strip1 io-raw)) (ve (strip1 ve-raw)) (vb (strip1 vb-raw))
          (f-opt (parse-def-form et "(def exif-parse-tiff-orientation-opt "))
          (f-u8 (parse-def-form et "(def exif-parse-tiff-orientation-u8 "))
+         (f-d4src (def-body-expr (parse-def-form d4 "(def- orient-src-at ")))
+         (f-d4buf (def-body-expr (parse-def-form d4 "(def orient-buf! ")))
          (f-fori (def-body-expr (parse-def-form mf "(def frame-orient ")))
-         (f-fsrc (def-body-expr (parse-def-form mf "(def- orient-src-at ")))
-         (f-fdisp (def-body-expr (parse-def-form mf "(def- orient-dispatch! ")))
          (f-iori (def-body-expr (parse-def-form im "(def image-apply-orientation ")))
          (f-irow (def-body-expr (parse-def-form im "(def- orient-flat-row! ")))
          (f-oori (def-body-expr (parse-def-form io "(def apply-exif-orientation ")))
@@ -1128,6 +1128,7 @@
          (hdr-pat (list "eg/exif-ifd-hdr-ok" "blen" "off" "eff-len" "ifd0-off"))
          (d4-ori (list "sw" "sh" "ori" "dx" "dy"))
          (d4-orient (list "sw" "sh" "orient" "dx" "dy"))
+         (d4-buf-p (list "soff" "sstride" "sw" "sh" "ori" "ch"))
          (checks
            (list
              (list "media_exif_tiff:opt:slice-ok"
@@ -1142,22 +1143,36 @@
                    (ifd-hdr-guard-dominates? f-u8 hdr-pat))
              (list "media_exif_tiff:u8:ifd-entries-ok"
                    (exact-guard-branch? f-u8 (list "eg/exif-ifd-entries-ok" "blen" "off" "eff-len" "ifd0-off" "cnt")))
+             (list "media_d4_buf:orient-src-at:d4-map-x"
+                   (live-exact-unshadowed? f-d4src (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy") d4-ori))
+             (list "media_d4_buf:orient-src-at:d4-map-y"
+                   (live-exact-unshadowed? f-d4src (list "eg/d4-map-y" "sw" "sh" "ori" "dx" "dy") d4-ori))
+             (list "media_d4_buf:orient-buf!:orient-src-at"
+                   (and (live-exact-unshadowed? f-d4buf
+                          (list "orient-src-at" "soff" "sstride" "sw" "sh" "ori" "ch" "0" "0") d4-buf-p)
+                        (live-exact-unshadowed? f-d4buf
+                          (list "orient-src-at" "soff" "sstride" "sw" "sh" "ori" "ch" "1" "0") d4-buf-p)
+                        (live-exact-unshadowed? f-d4buf
+                          (list "orient-src-at" "soff" "sstride" "sw" "sh" "ori" "ch" "0" "1") d4-buf-p)))
              (list "media_frame:frame-orient:d4-dst-w"
                    (live-exact-unshadowed? f-fori (list "eg/d4-dst-w" "sw" "sh" "orientation") (list "orientation")))
              (list "media_frame:frame-orient:d4-dst-h"
                    (live-exact-unshadowed? f-fori (list "eg/d4-dst-h" "sw" "sh" "orientation") (list "orientation")))
-             (list "media_frame:orient-src-at:d4-map-x"
-                   (live-exact-unshadowed? f-fsrc (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy") d4-ori))
-             (list "media_frame:orient-src-at:d4-map-y"
-                   (live-exact-unshadowed? f-fsrc (list "eg/d4-map-y" "sw" "sh" "ori" "dx" "dy") d4-ori))
-             (list "media_frame:orient-dispatch!:orient-src-at"
-                   (live-exact-unshadowed? f-fdisp
-                     (list "orient-src-at" "soff" "sstride" "sw" "sh" "ori" "ch" "0" "0")
-                     (list "soff" "sstride" "sw" "sh" "ori" "ch")))
+             (list "media_frame:frame-orient:orient-buf!"
+                   (live-exact-unshadowed? f-fori
+                     (list "d4/orient-buf!" "sbuf" (list "plane-offset" "p0") (list "plane-row-stride" "p0")
+                           "sw" "sh" "orientation" "ch" (list "u8-vec-make" "nbytes" "0")
+                           "dw" "dh" "dstride" "nbytes")
+                     (list "orientation")))
              (list "image:apply-orientation:d4-dst-w"
                    (live-exact-unshadowed? f-iori (list "eg/d4-dst-w" "sw" "sh" "orient") (list "orient")))
              (list "image:apply-orientation:d4-dst-h"
                    (live-exact-unshadowed? f-iori (list "eg/d4-dst-h" "sw" "sh" "orient") (list "orient")))
+             (list "image:image-apply-orientation:orient-buf!"
+                   (live-exact-unshadowed? f-iori
+                     (list "d4/orient-buf!" (list "image-bytes" "img") "0" "srow" "sw" "sh" "orient" "bpp"
+                           (list "u8-vec-make" "nbytes" "0") "dw" "dh" "drow" "nbytes")
+                     (list "img" "orient")))
              (list "image:orient-flat-row!:d4-map-x"
                    (live-exact-unshadowed? f-irow (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy") d4-ori))
              (list "image:orient-flat-row!:d4-map-y"
@@ -1444,41 +1459,41 @@
     (t (any-starts-with? (cdr xs) pfx))))
 
 ;; Runs W11 EXIF/D4 negative self-tests (cases 26..32): str/u8 removal, late-guard (reversed add), bypass, and D4 shadowing.
-(def- run-self-test-w11-exif ((et str) (mf str) (im str) (io str) (ve str) (vb str)) -> i64 !io
+(def- run-self-test-w11-exif ((et str) (d4 str) (mf str) (im str) (io str) (ve str) (vb str)) -> i64 !io
   (let* ((str-hdr "(let ((magic (rd16-str buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-str buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))\n                 (res/Err \"exif: invalid IFD0 offset\"))")
          (u8-hdr "(let ((magic (rd16-u8 buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))\n                 (res/Err \"exif: invalid IFD0 offset\"))")
          ;; 26) str path: removing exif-ifd-hdr-ok guard
          (et26 (replace-once et str-hdr
                  "(let ((magic (rd16-str buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-str buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))"))
-         (miss26 (check-w11-caller-links et26 mf im io ve vb))
+         (miss26 (check-w11-caller-links et26 d4 mf im io ve vb))
          ;; 27) str path: late guard (count read with reversed operand order hoisted before guard)
          (et27 (replace-once et str-hdr
                  "(let ((magic (rd16-str buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-str buf (fx+ off 4) is-le)))\n              (let ((early (rd16-str buf (fx+ ifd0-off off) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))\n                 (res/Err \"exif: invalid IFD0 offset\"))"))
          (et27b (replace-once et27 "(scan-ifd0-str buf (fx+ (fx+ off ifd0-off) 2) 0 cnt is-le)))))))))))"
                               "(scan-ifd0-str buf (fx+ (fx+ off ifd0-off) 2) 0 cnt is-le))))))))))))"))
-         (miss27 (check-w11-caller-links et27b mf im io ve vb))
+         (miss27 (check-w11-caller-links et27b d4 mf im io ve vb))
          ;; 28) str path: conditional bypass (and (fx= ifd0-off 8) (not (eg/exif-ifd-hdr-ok ...)))
          (et28 (replace-once et str-hdr
                  "(let ((magic (rd16-str buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-str buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((and (fx= ifd0-off 8) (not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off)))\n                 (res/Err \"exif: invalid IFD0 offset\"))"))
-         (miss28 (check-w11-caller-links et28 mf im io ve vb))
+         (miss28 (check-w11-caller-links et28 d4 mf im io ve vb))
          ;; 29) u8-vec path: removing exif-ifd-hdr-ok guard
          (et29 (replace-once et u8-hdr
                  "(let ((magic (rd16-u8 buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))"))
-         (miss29 (check-w11-caller-links et29 mf im io ve vb))
+         (miss29 (check-w11-caller-links et29 d4 mf im io ve vb))
          ;; 30) u8-vec path: late guard (count read with reversed operand order hoisted before guard)
          (et30 (replace-once et u8-hdr
                  "(let ((magic (rd16-u8 buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))\n              (let ((early (rd16-u8 buf (fx+ ifd0-off off) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))\n                 (res/Err \"exif: invalid IFD0 offset\"))"))
          (et30b (replace-once et30 "(scan-ifd0-u8 buf (fx+ (fx+ off ifd0-off) 2) 0 cnt is-le)))))))))))"
                               "(scan-ifd0-u8 buf (fx+ (fx+ off ifd0-off) 2) 0 cnt is-le))))))))))))"))
-         (miss30 (check-w11-caller-links et30b mf im io ve vb))
+         (miss30 (check-w11-caller-links et30b d4 mf im io ve vb))
          ;; 31) u8-vec path: conditional bypass (and (fx= ifd0-off 8) (not (eg/exif-ifd-hdr-ok ...)))
          (et31 (replace-once et u8-hdr
                  "(let ((magic (rd16-u8 buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((and (fx= ifd0-off 8) (not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off)))\n                 (res/Err \"exif: invalid IFD0 offset\"))"))
-         (miss31 (check-w11-caller-links et31 mf im io ve vb))
-         ;; 32) D4 row worker coordinate shadowing: (let ((dx 0)) (eg/d4-map-x sw sh ori dx dy))
-         (mf32 (replace-once mf "(sx (eg/d4-map-x sw sh ori dx dy))"
+         (miss31 (check-w11-caller-links et31 d4 mf im io ve vb))
+         ;; 32) D4 shared kernel coordinate shadowing: (let ((dx 0)) (eg/d4-map-x sw sh ori dx dy))
+         (d432 (replace-once d4 "(sx (eg/d4-map-x sw sh ori dx dy))"
                              "(sx (let ((dx 0)) (eg/d4-map-x sw sh ori dx dy)))"))
-         (miss32 (check-w11-caller-links et mf32 im io ve vb)))
+         (miss32 (check-w11-caller-links et d432 mf im io ve vb)))
     (cond
       ((not (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss26))
        (progn (print-err "[FAIL] media proof self-test: removed exif-ifd-hdr-ok on str path was accepted") 1))
@@ -1492,7 +1507,7 @@
        (progn (print-err "[FAIL] media proof self-test: late exif-ifd-hdr-ok on u8-vec path was accepted") 1))
       ((not (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss31))
        (progn (print-err "[FAIL] media proof self-test: conditional bypass of exif-ifd-hdr-ok on u8-vec path was accepted") 1))
-      ((not (str-in-list? "media_frame:orient-src-at:d4-map-x" miss32))
+      ((not (str-in-list? "media_d4_buf:orient-src-at:d4-map-x" miss32))
        (progn (print-err "[FAIL] media proof self-test: shadowed D4 coordinate dx was accepted") 1))
       (t 0))))
 
@@ -1645,19 +1660,19 @@
       (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=56") 0)))))
 
 ;; Runs W11 VP8 + closure negative self-tests (cases 33..43), then W13 P20..P21 self-tests (cases 44..56).
-(def- run-self-test-w11-vp8 ((et str) (mf str) (im str) (io str) (ve str) (vb str)
+(def- run-self-test-w11-vp8 ((et str) (d4 str) (mf str) (im str) (io str) (ve str) (vb str)
                              (pd str) (jp str) (jt str) (mdc str) (mfw str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
   (let* (;; 33) Weakened VP8 final-caps-ok wrapped in (and (fx= p1-len 0) ...)
          (ve33 (replace-once ve "(not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out))"
                              "(and (fx= p1-len 0) (not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out)))"))
-         (miss33 (check-w11-caller-links et mf im io ve33 vb))
+         (miss33 (check-w11-caller-links et d4 mf im io ve33 vb))
          ;; 34) Weakened VP8 working-bytes-ok wrapped in (and (fx= w 16) ...)
          (ve34 (replace-once ve "(not (eg/vp8-enc-working-bytes-ok w h max-out max-work))"
                              "(and (fx= w 16) (not (eg/vp8-enc-working-bytes-ok w h max-out max-work)))"))
-         (miss34 (check-w11-caller-links et mf im io ve34 vb))
+         (miss34 (check-w11-caller-links et d4 mf im io ve34 vb))
          ;; 35) Mutated VP8 bool-step nonzero-bit range: (rng1 (fx- rng0 sp)) -> (rng1 rng0)
          (vb35 (replace-once vb "(rng1 (fx- rng0 sp))" "(rng1 rng0)"))
-         (miss35 (check-w11-caller-links et mf im io ve vb35))
+         (miss35 (check-w11-caller-links et d4 mf im io ve vb35))
          ;; 36) Bar-escaped transitive import (import |gif_encode| :as enc) in media_decode_core
          (mdc36 (replace-once mdc "(import result :as res)" "(import result :as res)\n  (import |gif_encode| :as enc)"))
          (miss36 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc36 nil))
@@ -1731,6 +1746,7 @@
              (md (read-file "lib/media_decode.aln"))
              (je (read-file "lib/jpeg_enc.aln"))
              (et (read-file "lib/media_exif_tiff.aln"))
+             (d4 (read-file "lib/media_d4_buf.aln"))
              (io (read-file "lib/image_ops.aln"))
              (ve (read-file "lib/webp_vp8_enc.aln"))
              (vb (read-file "lib/webp_vp8_enc_bool.aln"))
@@ -1742,7 +1758,7 @@
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
                                 (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
-                                        (append (check-w11-caller-links et mf im io ve vb)
+                                        (append (check-w11-caller-links et d4 mf im io ve vb)
                                                 (append (check-w13-caller-links jp jt mt vp8)
                                                         (check-decode-import-closure (decode-only-roots) "" "" nil))))))
              ;; 1) Spoof: import Std + trivial True theorem
@@ -1830,8 +1846,8 @@
           (t (let ((rc-l (run-self-test-lanes pf pu pn im mf mr my ml mz)))
                (if (not (fx= rc-l 0))
                  rc-l
-                 (let ((rc-e (run-self-test-w11-exif et mf im io ve vb)))
-                   (if (not (fx= rc-e 0)) rc-e (run-self-test-w11-vp8 et mf im io ve vb pn jp jt mdc mfw mt vp8)))))))))))
+                 (let ((rc-e (run-self-test-w11-exif et d4 mf im io ve vb)))
+                   (if (not (fx= rc-e 0)) rc-e (run-self-test-w11-vp8 et d4 mf im io ve vb pn jp jt mdc mfw mt vp8)))))))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1883,7 +1899,8 @@
                                         (read-file "lib/jpeg_enc.aln"))
                                       (append
                                         (check-w11-caller-links
-                                          (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_frame.aln")
+                                          (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_d4_buf.aln")
+                                          (read-file "lib/media_frame.aln")
                                           (read-file "lib/image.aln") (read-file "lib/image_ops.aln")
                                           (read-file "lib/webp_vp8_enc.aln") (read-file "lib/webp_vp8_enc_bool.aln"))
                                         (append
