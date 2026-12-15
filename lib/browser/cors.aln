@@ -88,6 +88,10 @@
   (def- val-clean? ((s str)) -> bool
     (and (fx<= (len s) 4096) (val-clean-loop s 0 (len s))))
 
+  ;; Reject NUL, CR, LF, and ASCII control bytes in comma-separated list headers without the 4 KiB length cap.
+  (def- list-val-clean? ((s str)) -> bool
+    (val-clean-loop s 0 (len s)))
+
   ;; Validate every request header pair against CRLF/NUL/CTL injection before CORS evaluation.
   (def- all-headers-clean? ((hs (list (pair str str)))) -> bool
     (cond
@@ -319,6 +323,10 @@
                               (str-in-list? meth acam)
                               (and allow-star? (str-in-list? "*" acam)))))
            (cond
+             ((not (list-val-clean? acam-raw))
+              (res/Err "ERR_CORS_PREFLIGHT_METHOD: invalid or duplicate ACAM header"))
+             ((not (list-val-clean? acah-raw))
+              (res/Err "ERR_CORS_PREFLIGHT_HEADERS: invalid or duplicate ACAH header"))
              ((not meth-ok?) (res/Err "ERR_CORS_PREFLIGHT_METHOD: method not allowed by ACAM"))
              ((not (allow-hdrs-cover? need-hdrs acah allow-star?))
               (res/Err "ERR_CORS_PREFLIGHT_HEADERS: request header not allowed by ACAH"))
@@ -406,27 +414,38 @@
         (cat "sha256-" (b64-enc-32-loop raw32 0 (strbuf-new 44)))
         "")))
 
-  (def- b64-chars-ok? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-                (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 47) (fx= b 61))
-          (b64-chars-ok? s (fx+ i 1) n)
-          nil))))
+  ;; Decode one standard RFC 4648 base64 data byte to 0..63, or -1 if invalid (rejects '=' padding).
+  (def- b64-data-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+      ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
+      ((and (fx>= b 48) (fx<= b 57)) (fx+ b 4))
+      ((fx= b 43) 62)
+      ((fx= b 47) 63)
+      (t -1)))
 
+  ;; True when s[i..n) consists solely of standard RFC 4648 base64 data characters [A-Za-z0-9+/] (no '=').
+  (def- b64-chars-ok? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= (b64-data-val (byte s i)) 0) (b64-chars-ok? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when s[i..n) consists solely of ASCII hexadecimal digits.
   (def- hex-chars-ok? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((fx>= (_cu/hexv (byte s i)) 0) (hex-chars-ok? s (fx+ i 1) n))
       (t nil)))
 
-  ;; Validate a single SRI metadata token (`sha256-<44-char-base64>` or `sha256-<64-char-hex>`).
+  ;; Validate a single SRI metadata token (`sha256-<44-char-canonical-base64>` or `sha256-<64-char-hex>`).
   (def sri-token-valid? ((tok str)) -> bool
     (let ((n (len tok)))
       (if (and (fx>= n 8) (equal (sub tok 0 7) "sha256-"))
         (let ((d (sub tok 7 n)))
-          (or (and (fx= (len d) 44) (fx= (byte d 43) 61) (b64-chars-ok? d 0 44))
+          (or (and (fx= (len d) 44) (fx= (byte d 43) 61)
+                   (b64-chars-ok? d 0 43)
+                   (fx= (fxand (b64-data-val (byte d 42)) 3) 0))
               (and (fx= (len d) 64) (hex-chars-ok? d 0 64))))
         nil)))
 

@@ -418,12 +418,34 @@
   ;; Skip optional BWS after chunk-size; only BWS followed by `;` chunk-ext (without CTLs) is valid per RFC 9112.
   (def- chunk-ext-ok-p ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
-      t
+      nil
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) end))
           ((fx= b 59) (http-val-ok-p s (fx+ i 1) end))
           (t nil)))))
+
+  ;; True when s[i..end) is a valid incomplete chunk-ext suffix (optional BWS, optionally followed by `;` and non-CTLs).
+  (def- partial-chunk-ext-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (partial-chunk-ext-ok-p s (fx+ i 1) end))
+          ((fx= b 59) (http-val-ok-p s (fx+ i 1) end))
+          (t nil)))))
+
+  ;; True when s[i..end) is a valid incomplete RFC 9112 chunk-size line prefix (1..6 hex digits + optional BWS/ext).
+  (def- partial-chunk-line-ok-p ((s str) (i i64) (end i64) (cnt i64)) -> bool
+    (if (fx>= i end)
+      (fx> cnt 0)
+      (let ((b (byte s i)))
+        (if (or (fx= b 59) (fx= b 32) (fx= b 9))
+          (and (fx> cnt 0) (partial-chunk-ext-ok-p s i end))
+          (let ((h (_cu/hex-val b)))
+            (if (or (fx< h 0) (fx>= cnt 6))
+              nil
+              (partial-chunk-line-ok-p s (fx+ i 1) end (fx+ cnt 1))))))))
 
   ;; Parse RFC 9112 chunk-size hex digits, rejecting trailing garbage not introduced by BWS `;` chunk-ext.
   (def- parse-hex-chunk ((s str) (i i64) (end i64) (acc i64) (cnt i64)) -> i64
@@ -437,7 +459,7 @@
               (parse-hex-chunk s (fx+ i 1) end (fx+ (fxshl acc 4) h) (fx+ cnt 1))))))))
 
   ;; Validate the terminal chunk trailer section starting at `pos` (after `0[;ext]\r\n`): empty `\r\n` or valid
-  ;; header lines ending at `\r\n\r\n` with zero smuggled trailing bytes.
+  ;; header lines ending at `\r\n\r\n` with zero smuggled trailing bytes and no forbidden framing/routing trailers.
   (def- chunk-trailer-ok-p ((s str) (pos i64) (n i64)) -> bool
     (cond
       ((and (fx= (fx+ pos 2) n) (fx= (byte s pos) 13) (fx= (byte s (fx+ pos 1)) 10)) t)
@@ -447,7 +469,12 @@
          (and (fx> end pos)
               (fx= (fx+ end 4) n)
               (wsw/head-framing-ok-p (sub s pos end))
-              (res/ok-p (parse-http-hdrs-go (sub s pos end) 0 (fx- end pos) 0 (map))))))))
+              (match (parse-http-hdrs-go (sub s pos end) 0 (fx- end pos) 0 (map))
+                ((res/Err _) nil)
+                ((res/Ok hm)
+                 (and (not (has hm "content-length"))
+                      (not (has hm "transfer-encoding"))
+                      (not (has hm "host"))))))))))
 
   ;; Stream-aware RFC 9112 chunked decoder (bounded <= 512 KiB):
   ;; For live streaming SSE responses that stop before `0\r\n\r\n`, returns all complete chunks decoded so far
@@ -463,9 +490,14 @@
       (t
        (let ((eol (string-find s "\r\n" i)))
          (if (fx< eol 0)
-           (if (and allow-partial (fx> (strbuf-len sb) 0))
-             (res/Ok (strbuf-to-str sb))
-             (res/Err "ERR_PROTO: missing CRLF in chunk size line"))
+           (let* ((has-cr (and (fx> n i) (fx= (byte s (fx- n 1)) 13)))
+                  (eff-end (if has-cr (fx- n 1) n))
+                  (pref-ok (if has-cr
+                             (fx>= (parse-hex-chunk s i eff-end 0 0) 0)
+                             (partial-chunk-line-ok-p s i eff-end 0))))
+             (if (and allow-partial (fx> (strbuf-len sb) 0) pref-ok)
+               (res/Ok (strbuf-to-str sb))
+               (res/Err "ERR_PROTO: missing CRLF in chunk size line")))
            (let ((csz (parse-hex-chunk s i eol 0 0))
                  (dat-st (fx+ eol 2)))
              (cond
