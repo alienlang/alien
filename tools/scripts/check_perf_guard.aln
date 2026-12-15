@@ -46,7 +46,35 @@
 ;; modes, "full" only in --full, and "full1" only in --full and only in repetition 1 (large size-matrix compiles whose
 ;; exact instruction counts need no repetition).
 (def- compile-catalog () -> (list any)
-  (append (compile-catalog-v1) (compile-catalog-v2)))
+  (append (compile-catalog-v1) (append (compile-catalog-v2) (compile-catalog-apps))))
+
+;; Real-world application and library compiles (ids app_*): AlienDB, AlienDB Mobile, AlienWeb, crypto, ML retrieval and
+;; the media codecs, on x86-64, AArch64 and Wasm32. Tier "heavy1" runs only with --full --heavy, once.
+(def- compile-catalog-apps () -> (list any)
+  (let ((ret "examples/ml/typed_retrieval_demo.aln")
+        (web "examples/web/starter_api.aln")
+        (dbb "bench/db/bench_aliendb.aln")
+        (cry "examples/crypto_ct_verified.aln")
+        (mf "lib/media_ffi_full_native.aln")
+        (ld (list "--lib-dir" "lib"))
+        (acr (list "--acr" "--strict-types" "--lib-dir" "lib")))
+    (list (vec "app_aliendb_x64" "full1" dbb "-O2" "x86-64-linux" "elf" ld)
+          (vec "app_aliendb_a64" "full1" dbb "-Os" "aarch64-linux" "elf" ld)
+          (vec "app_dbm_wasm32" "full1" "lib/db_mobile/profile_core.aln" "-O1" "wasm32" "obj"
+               (list "--strict-types" "--strict-c-abi" "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact"
+                     "--wasm-min-pages" "16" "--lib-dir" "lib"))
+          (vec "app_db_offline_wasm32" "full1" "examples/db/offline_wasm_app.aln" "-O2" "wasm32" "obj"
+               (list "--lib" "--caps" "none" "--strict-types" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                     "--wasm-min-pages" "16" "--lib-dir" "lib"))
+          (vec "app_web_starter_x64" "full1" web "-O2" "x86-64-linux" "elf" acr)
+          (vec "app_web_starter_a64" "full1" web "-Os" "aarch64-linux" "elf" acr)
+          (vec "app_crypto_x64" "full1" cry "-O2" "x86-64-linux" "elf" ld)
+          (vec "app_crypto_a64" "full1" cry "-O2" "aarch64-linux" "elf" ld)
+          (vec "app_ml_retrieval_x64" "full1" ret "-O2" "x86-64-linux" "elf" ld)
+          (vec "app_ml_retrieval_a64" "full1" ret "-Os" "aarch64-linux" "elf" ld)
+          (vec "app_ml_retrieval_wasm32" "full1" ret "-Os" "wasm32" "obj" ld)
+          (vec "app_media_full_x64" "heavy1" mf "-Os" "x86-64-linux" "obj" (media-flags))
+          (vec "app_media_full_a64" "heavy1" mf "-Os" "aarch64-linux" "obj" (media-flags)))))
 
 ;; The v2 size-matrix compiles: AArch64 -O1/-O2/-Os code size, the media decode bundle (AArch64 -Os, the mobile
 ;; shipping configuration) and the lean live-web browser Wasm32 build.
@@ -88,16 +116,21 @@
   (list "hello_o1_x64" "mini_o1_x64" "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32"
         "mini_o2_x64" "deltablue_o2_x64" "richards_o2_x64" "pc_lib_o1" "pc_lib_o2" "pc_lib_os"
         "mini_o1_a64" "mini_o2_a64" "mini_os_a64" "deltablue_o1_a64" "deltablue_o2_a64" "deltablue_os_a64"
-        "pc_lib_o1_a64" "pc_lib_o2_a64" "pc_lib_os_a64" "media_os_a64" "browser_web_wasm32"))
+        "pc_lib_o1_a64" "pc_lib_o2_a64" "pc_lib_os_a64" "media_os_a64" "browser_web_wasm32"
+        "app_aliendb_x64" "app_aliendb_a64" "app_dbm_wasm32" "app_db_offline_wasm32" "app_web_starter_x64"
+        "app_web_starter_a64" "app_crypto_x64" "app_crypto_a64" "app_ml_retrieval_x64" "app_ml_retrieval_a64"
+        "app_ml_retrieval_wasm32" "app_media_full_x64" "app_media_full_a64"))
 
 ;; Wasm32 outputs whose gzip -9 size is budgeted as size.<id>.gz9.
 (def- gz-outputs () -> (list str)
-  (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "browser_web_wasm32"))
+  (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "browser_web_wasm32" "app_dbm_wasm32"
+        "app_db_offline_wasm32" "app_ml_retrieval_wasm32"))
 
 ;; x86-64 ELF outputs whose PT_LOAD segments are budgeted (size.<id>.text, .data, .bss), so code growth cannot hide
 ;; behind data or padding changes. The compiler binary is measured the same way (size.compiler.*).
 (def- segment-outputs () -> (list str)
-  (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64"))
+  (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64" "app_aliendb_x64" "app_web_starter_x64" "app_crypto_x64"
+        "app_ml_retrieval_x64"))
 
 ;; x86-64 ELF outputs disassembled with objdump for the zero-(bad)-instruction invariant.
 (def- disasm-outputs () -> (list str)
@@ -136,7 +169,26 @@
         (vec "acr_pingpong" "full" "actors" (list "pingpong" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "1")))
         (vec "acr_spawn" "full" "actors" (list "spawn" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "1")))
         (vec "startup_hello" "quick" "hello_elf" nil "plain" nil)
-        (vec "startup_eval" "quick" "tool:alien-eval" (list "--eval" "(+ 1 2)") "plain" nil)))
+        (vec "startup_eval" "quick" "tool:alien-eval" (list "--eval" "(+ 1 2)") "plain" nil)
+        (vec "app_alienpic_aot" "full" "emit_arm64"
+             (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic_a64_aot.o" "alien_touch_aot" "android" "wave3")
+             "emit" nil)
+        (vec "app_alienpic_ambc" "full" "emit_bc" (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.ambc")
+             "emit" nil)))
+
+;; Output file and size metric of an emit entry (an app compiled by its own Alien-written compiler: the AlienPic
+;; AArch64 AOT object and its AMBC bytecode): #(file-name size-id).
+(def- emit-out ((id str)) -> (vec any)
+  (if (equal id "app_alienpic_aot")
+    (vec "alienpic_a64_aot.o" "size.alienpic_a64_aot.bytes")
+    (vec "alienpic.ambc" "size.app_alienpic_ambc.bytes")))
+
+;; Substitutes @ROOT@ and @WORK@ in emit arguments.
+(def- subst-args ((cfg any) (as (list any)) (acc (list str))) -> (list str)
+  (if (null as)
+    (reverse acc)
+    (subst-args cfg (cdr as)
+                (cons (s/replace-all (s/replace-all (car as) "@ROOT@" (get cfg "root")) "@WORK@" (get cfg "work")) acc))))
 
 ;; Output mode of a runtime entry: "result" (a RESULT line with median_us and verify=OK) or "plain" (exit status 0 and
 ;; no RESULT line; startup programs, timed by perf alone).
@@ -147,9 +199,13 @@
 (def- run-env ((r any)) -> (list any)
   (if (fx> (len r) 5) (at r 5) nil))
 
-;; Metric prefix of a runtime entry id: startup_<x> entries report as startup.<x>, the rest as runtime.<id>.
+;; Metric prefix of a runtime entry id: startup_<x> entries report as startup.<x>, emit entries (app compiles by an
+;; Alien-written compiler) as compile.<id>, the rest as runtime.<id>.
 (def- run-base ((id str)) -> str
-  (if (s/starts-with id "startup_") (cat "startup." (sub id 8 (len id))) (cat "runtime." id)))
+  (cond
+    ((s/starts-with id "startup_") (cat "startup." (sub id 8 (len id))))
+    ((s/starts-with id "app_alienpic_") (cat "compile." id))
+    (t (cat "runtime." id))))
 
 ;; Unmeasured -O2 x86-64 builds of the runtime programs: #(binary-key src extra-flags kind reuse-compile-id). When the
 ;; compile id is selected, its repetition-1 output (same source, flags and target) is run instead of a second build.
@@ -164,7 +220,9 @@
         (vec "leaf" "bench/perf_guard/leaf_call.aln" (lib-flags) "obj" "")
         (vec "domain" "bench/perf_guard/domain.aln" (list "--lib-dir" "lib") "elf" "")
         (vec "actors" "bench/perf_guard/actors.aln" (list "--acr") "elf" "")
-        (vec "hello_elf" "examples/hello_pure.aln" nil "elf" "hello_o1_x64" "-O1")))
+        (vec "hello_elf" "examples/hello_pure.aln" nil "elf" "hello_o1_x64" "-O1")
+        (vec "emit_arm64" "examples/touch/emit_arm64.aln" (list "--lib-dir" "lib") "elf" "")
+        (vec "emit_bc" "examples/touch/emit_bytecode.aln" (list "--lib-dir" "lib") "elf" "")))
 
 ;; Optimization level of a runtime build (slot 5, default -O2).
 (def- build-opt ((b any)) -> str
@@ -208,9 +266,17 @@
 ;; Small pure helpers
 ;; ===========================================================================
 
-;; True when tier selects a catalog entry: quick entries run in both modes, full and full1 entries only in --full.
+;; True when tier selects a catalog entry: quick entries always, full and full1 entries in --full, heavy1 entries only
+;; in --full --heavy (selection mode "fullh").
 (def- tier-on-p ((tier str) (mode str)) -> bool
-  (or (equal tier "quick") (equal mode "full")))
+  (cond
+    ((equal tier "quick") t)
+    ((equal tier "heavy1") (equal mode "fullh"))
+    (t (or (equal mode "full") (equal mode "fullh")))))
+
+;; Catalog selection mode for options o: "quick", "full", or "fullh" (--full --heavy).
+(def- sel-mode ((o any)) -> str
+  (if (and (equal (get o "mode") "full") (get o "heavy")) "fullh" (get o "mode")))
 
 ;; True when id passes the --only substring filter (an empty filter keeps everything).
 (def- only-p ((only str) (id str)) -> bool
@@ -602,7 +668,7 @@
 ;; Every host-independent metric id of the catalog (sizes and invariants, every tier).
 (def- all-size-ids () -> (list str)
   (append (list "size.compiler.bytes" "size.src.loc" "size.compiler.text" "size.compiler.data" "size.compiler.bss"
-                "size.alienpic_a64_aot.bytes" "invariant.elf_wx_segments" "invariant.elf_exec_stack"
+                "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes" "invariant.elf_wx_segments" "invariant.elf_exec_stack"
                 "invariant.elf_dynamic" "invariant.elf_unreadable" "invariant.src_files_over_cap" "invariant.disasm_bad"
                 "invariant.browser_web_over_1mib" "invariant.stage2_fixed_point")
           (append (size-id-list (sized-outputs)) (seg-ids (segment-outputs) nil))))
@@ -614,6 +680,14 @@
 ;; Every host metric id of the catalog (every tier): compile, runtime and startup instruction and wall ids, and the
 ;; memory ids.
 (def- all-host-ids () -> (list str)
+  (host-only (all-host-ids-raw) nil))
+
+;; The host-dependent members of ids (expect-runs also lists the size ids of emit entries).
+(def- host-only ((ids (list str)) (acc (list str))) -> (list str)
+  (cond ((null ids) acc) ((host-metric-p (car ids)) (host-only (cdr ids) (cons (car ids) acc))) (t (host-only (cdr ids) acc))))
+
+;; Catalog metric ids before the host filter.
+(def- all-host-ids-raw () -> (list str)
   (expect-pairs (compile-ids (compile-catalog)) "compile." ".wall_us" t
                 (expect-pairs (list "stage2_self") "compile." ".wall_us" t
                               (expect-runs (runtime-catalog) t
@@ -815,18 +889,6 @@
                                (cold-env) nil)
                          acc)))))
 
-;; The AlienPic AArch64 ahead-of-time object build (examples/touch/emit_arm64.aln, the mobile AOT path), unmeasured;
-;; its output size is budgeted as size.alienpic_a64_aot.bytes.
-(def- aot-task ((cfg any)) -> (vec any)
-  (task 3000000 "b:alienpic_aot"
-        (list (cat (get cfg "root") "/build/alien-run") "--lib-dir" "lib" "examples/touch/emit_arm64.aln"
-              "examples/alienpic/alienpic.aln" (aot-out cfg) "alien_touch_aot" "android" "wave3")
-        nil nil))
-
-;; Output path of the AlienPic AOT object.
-(def- aot-out ((cfg any)) -> str
-  (cat (get cfg "work") "/alienpic_a64_aot.o"))
-
 ;; Measured runtime tasks for one repetition (ids "r:<id>:<rep>"), plus the two leaf C-ABI runs when linked.
 (def- run-tasks ((cfg any) (rep i64)) -> (list any)
   (let ((base (run-tasks-loop (get cfg "runs") cfg rep nil)))
@@ -845,7 +907,7 @@
            (env (append (run-env r) (if (member-str (at r 0) (gc-runs)) (list (cons "ALIEN_GC_STATS" "1")) nil))))
       (run-tasks-loop (cdr rs) cfg rep
                       (cons (task (est-cost (get cfg "prof") (cat (run-base (at r 0)) ".median_us"))
-                                  (cat "r:" (at r 0) ":" (str rep)) (cons bin (at r 3)) env t)
+                                  (cat "r:" (at r 0) ":" (str rep)) (cons bin (subst-args cfg (at r 3) nil)) env t)
                             acc)))))
 
 ;; The entry of xs whose key (slot 0) is k, or nil.
@@ -1019,6 +1081,15 @@
                 sm)))
     (absorb-rss cfg (put st1 "samples" sm2) id)))
 
+;; Folds an emit run: its output must exist; perf gives compile.<id>.insns and .wall_us; repetition 1 adds the size.
+(def- absorb-emit ((cfg any) (st any) (tid str) (mb str) (r any) (id str) (rep i64)) -> any (!fs-ro !try)
+  (let* ((eo (emit-out id))
+         (path (cat (get cfg "work") "/" (at eo 0))))
+    (if (not (nonempty-file-p path))
+      (add-err st (cat id " exited 0 without writing " (at eo 0)))
+      (let ((st1 (absorb-perf cfg st tid mb r)))
+        (if (fx= rep 1) (put st1 "samples" (add-sample (get st1 "samples") (at eo 1) (sh/file-size path))) st1)))))
+
 ;; Adds the peak-RSS sample of a compile task that ran under the maxrss helper (a missing or zero value is an error).
 (def- absorb-rss ((cfg any) (st any) (id str)) -> any (!fs-ro !try)
   (if (not (rss-task-p cfg id))
@@ -1101,12 +1172,14 @@
     (let* ((tid (cat "r:" (car ids) ":" (str rep)))
            (r (get res tid))
            (mb (run-base (car ids)))
-           (plain (equal (run-mode (find-build (runtime-catalog) (car ids))) "plain")))
+           (mode (run-mode (find-build (runtime-catalog) (car ids))))
+           (plain (member-str mode (list "plain" "emit"))))
       (absorb-runs cfg
                    (cond
                      ((null r) (add-err st (cat "runtime " (car ids) ": no result")))
                      ((and plain (not (fx= (at r 1) 0)))
                       (add-err st (cat (car ids) " failed rc=" (str (at r 1)) ": " (tail-text (cat (at r 2) (at r 3))))))
+                     ((equal mode "emit") (absorb-emit cfg st tid mb r (car ids) rep))
                      (plain (absorb-perf cfg st tid mb r))
                      ((or (not (fx= (at r 1) 0)) (not (verified-p (at r 2))))
                       (add-err st (cat "runtime " (car ids) " failed rc=" (str (at r 1)) ": " (tail-text (cat (at r 2) (at r 3))))))
@@ -1170,9 +1243,7 @@
          (st2 (absorb-gz cfg st1 (sel-outputs cfg (gz-outputs))))
          (st3 (absorb-segments st2 "compiler" (get cfg "compiler")))
          (st4 (absorb-seg-loop cfg st3 (sel-outputs cfg (segment-outputs))))
-         (st5 (if (and (get cfg "aot") (nonempty-file-p (aot-out cfg)))
-                (put st4 "samples" (add-sample (get st4 "samples") "size.alienpic_a64_aot.bytes" (sh/file-size (aot-out cfg))))
-                st4)))
+         (st5 st4))
     (absorb-invariants cfg st5)))
 
 ;; The members of ids that this run compiled (selected by tier and --only).
@@ -1518,16 +1589,6 @@
              (vec bin st)
              (vec nil (add-err st (cat "leaf_call link failed: " (tail-text (at r 2)))))))))))
 
-;; Checks the AlienPic AOT build when it ran: a missing result, a failure or a missing object is an error.
-(def- check-aot ((cfg any) (st any) (res any)) -> any (!fs-ro !try)
-  (let ((r (get res "b:alienpic_aot")))
-    (cond
-      ((not (get cfg "aot")) st)
-      ((null r) (add-err st "build alienpic_aot: no result"))
-      ((not (fx= (at r 1) 0)) (add-err st (cat "build alienpic_aot failed: " (tail-text (cat (at r 2) (at r 3))))))
-      ((not (nonempty-file-p (aot-out cfg))) (add-err st "build alienpic_aot exited 0 without writing its object"))
-      (t st))))
-
 ;; Checks every unmeasured build: a missing result, a non-zero exit or a missing output is an error.
 (def- check-builds ((cfg any) (st any) (res any) (bs (list any))) -> any (!fs-ro !try)
   (if (null bs)
@@ -1570,20 +1631,19 @@
       ((equal (get cfg "rss-helper") "no-cc") (put st "skips" (cons "mem.*.max_rss_kb: no C compiler (set CC)" (get st "skips"))))
       (t st))))
 
-;; The compiles that repeat after repetition 1 (every tier except full1).
+;; The compiles that repeat after repetition 1 (every tier except full1 and heavy1).
 (def- rep-compiles ((cs (list any)) (acc (list any))) -> (list any)
   (cond
     ((null cs) (reverse acc))
-    ((equal (at (car cs) 1) "full1") (rep-compiles (cdr cs) acc))
+    ((member-str (at (car cs) 1) (list "full1" "heavy1")) (rep-compiles (cdr cs) acc))
     (t (rep-compiles (cdr cs) (cons (car cs) acc)))))
 
 ;; Full measurement: builds plus repetition-1 compiles in one wave set, link, runs, more reps, then sizes.
 (def- measure ((cfg0 any)) -> (vec any) (!io !fs-ro !exec !actors !try)
   (let* ((st0 (rss-status cfg0 (map "samples" (make-map) "errors" nil "skips" nil "notes" nil)))
          (ct (append (compile-tasks cfg0 1) (if (get cfg0 "stage2") (list (stage2-task cfg0 1)) nil)))
-         (res1 (run-waves cfg0 (append ct (append (build-tasks cfg0 (get cfg0 "builds") nil)
-                                                 (if (get cfg0 "aot") (list (aot-task cfg0)) nil)))))
-         (st1 (absorb-compiles cfg0 (check-aot cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) res1) res1
+         (res1 (run-waves cfg0 (append ct (build-tasks cfg0 (get cfg0 "builds") nil))))
+         (st1 (absorb-compiles cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) res1
                                (append (compile-ids (get cfg0 "compiles"))
                                        (if (get cfg0 "stage2") (list "stage2_self") nil)) 1))
          (lk (link-leaf cfg0 st1))
@@ -1616,7 +1676,8 @@
     acc
     (let* ((id (at (car rs) 0))
            (base (run-base id))
-           (a1 (cons (cat base (if (equal (run-mode (car rs)) "plain") ".wall_us" ".median_us")) acc))
+           (a0 (if (equal (run-mode (car rs)) "emit") (cons (at (emit-out id) 1) acc) acc))
+           (a1 (cons (cat base (if (member-str (run-mode (car rs)) (list "plain" "emit")) ".wall_us" ".median_us")) a0))
            (a2 (if perf (cons (cat base ".insns") a1) a1))
            (a3 (if (member-str id (gc-runs))
                  (append (list (cat "mem." id ".alloc_bytes") (cat "mem." id ".gc_count") (cat "mem." id ".peak_live_bytes")) a2)
@@ -1636,7 +1697,7 @@
          (dis (if (and (stringp (get cfg "objdump-bin")) (pairp (keep-strs (disasm-outputs) cids nil))) (list "invariant.disasm_bad") nil))
          (brw (if (member-str "browser_web_wasm32" cids) (list "invariant.browser_web_over_1mib") nil))
          (fp (if (get cfg "stage2") (list "invariant.stage2_fixed_point") nil))
-         (aot (if (get cfg "aot") (list "size.alienpic_a64_aot.bytes") nil)))
+         (aot nil))
     (append base (append segs (append gz (append rss (append dis (append brw (append fp aot)))))))))
 
 ;; size.<id>.text/.data/.bss ids.
@@ -1695,13 +1756,21 @@
                                              (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil))
                                  nil))))
 
-;; Budget ids the orphan check does not expect in this run: Stage-2 ids without --heavy, and ids whose optional tool
+;; True when id names a metric of a heavy1 compile (compile.<id>.* or size.<id>.*).
+(def- heavy1-id-p ((id str) (cs (list any))) -> bool
+  (cond
+    ((null cs) nil)
+    ((and (equal (at (car cs) 1) "heavy1") (s/contains id (cat "." (at (car cs) 0) "."))) t)
+    (t (heavy1-id-p id (cdr cs)))))
+
+;; Budget ids the orphan check does not expect in this run: Stage-2 and heavy1 ids without --heavy, and ids whose optional tool
 ;; (gzip, objdump, the maxrss helper) is missing, which is already reported as a skip.
 (def- drop-exempt ((cfg any) (ids (list any)) (acc (list any))) -> (list any)
   (if (null ids)
     acc
     (let* ((id (str (car ids)))
            (ex (or (and (not (get cfg "stage2")) (or (s/contains id "stage2_self") (equal id "invariant.stage2_fixed_point")))
+                   (and (not (get cfg "heavy")) (heavy1-id-p id (compile-catalog)))
                    (and (not (stringp (get cfg "gzip-bin"))) (s/ends-with id ".gz9"))
                    (and (not (stringp (get cfg "objdump-bin"))) (equal id "invariant.disasm_bad"))
                    (and (not (rss-ok-p cfg)) (s/ends-with id ".max_rss_kb")))))
@@ -1777,11 +1846,11 @@
     ((or (s/ends-with id ".gc_count") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "")
     (t " B")))
 
-;; True for wall ids of compiles that run once per --full run (the Stage-2 self-compile and the full1 tier).
+;; True for wall ids of compiles that run once per run (the Stage-2 self-compile and the full1 and heavy1 tiers).
 (def- once-wall-p ((id str)) -> bool
   (and (s/starts-with id "compile.") (s/ends-with id ".wall_us")
        (let ((c (sub id 8 (fx- (len id) 8))))
-         (or (equal c "stage2_self") (let ((e (find-build (compile-catalog) c))) (and e (equal (at e 1) "full1")))))))
+         (or (equal c "stage2_self") (let ((e (find-build (compile-catalog) c))) (and e (member-str (at e 1) (list "full1" "heavy1"))))))))
 
 ;; Explains how a NEW row gets a budget: wall rows need a 3-sample median, and the Stage-2 wall is measured once.
 (def- new-note ((id str) (n i64)) -> str
@@ -1802,9 +1871,29 @@
       (cat (s/pad-right (cat "[" (at r 5) "]") 11 " ") id " = " (s/fmt-commas (at r 2)) (unit-of id)
            " vs budget " (s/fmt-commas (at r 3)) " (" (fmt-bp (at r 6)) ", limit " (s/fmt-commas (at r 4)) ")" gtxt)))))
 
-;; Prints all rows.
+;; Prints all rows: the real-world applications and libraries first, then microbenchmarks, AWFY and the rest.
 (def- print-rows ((rows (list any)) (goals any)) -> i64 !io
-  (if (null rows) 0 (progn (print (row-line (car rows) goals)) (print-rows (cdr rows) goals))))
+  (progn (print "== Real-world apps and libraries (compiler self-host, browser, AlienPic, AlienDB, web, crypto, ML, media) ==")
+         (print-row-list (filter-rows rows t nil) goals)
+         (print "== Microbenchmarks, AWFY, kernels, memory and invariants ==")
+         (print-row-list (filter-rows rows nil nil) goals)))
+
+;; Prints rows in order.
+(def- print-row-list ((rows (list any)) (goals any)) -> i64 !io
+  (if (null rows) 0 (progn (print (row-line (car rows) goals)) (print-row-list (cdr rows) goals))))
+
+;; Rows whose app-row-p equals want, in order.
+(def- filter-rows ((rows (list any)) (want bool) (acc (list any))) -> (list any)
+  (cond
+    ((null rows) (reverse acc))
+    ((eq (app-row-p (at (car rows) 0)) want) (filter-rows (cdr rows) want (cons (car rows) acc)))
+    (t (filter-rows (cdr rows) want acc))))
+
+;; True for metrics of real-world applications and libraries: app_* entries, the browser bundle, the AlienPic AOT
+;; object, the media decode bundle, the compiler binary and its Stage-2 self-compile.
+(def- app-row-p ((id str)) -> bool
+  (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic") (s/contains id "media_os_a64")
+      (s/contains id "stage2_self") (s/starts-with id "size.compiler.")))
 
 ;; Prints a list of messages with a prefix.
 (def- print-msgs ((pfx str) (ms (list str))) -> i64 !io
@@ -2085,7 +2174,9 @@
       (st-check (equal (clean-env-argv (list (cons "A" "1"))) (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "PATH=/usr/bin:/bin" "A=1"))
         "runtime tasks get a fixed environment")
       (st-check (equal (drop-exempt (map "stage2" nil "gzip-bin" "g" "objdump-bin" "o" "rss-helper" "/x")
-                                    (list "compile.stage2_self.insns" "invariant.stage2_fixed_point" "size.a.gz9") nil)
+                                    (list "compile.stage2_self.insns" "invariant.stage2_fixed_point" "size.a.gz9"
+                                          "size.app_media_full_x64.bytes")
+                                    nil)
                        (list "size.a.gz9"))
         "orphan exemptions without --heavy"))))
 
@@ -2176,14 +2267,14 @@
          (pc (pick-cpus o jobs))
          (cpus (at pc 0))
          (hid (host-id))
-         (runs (select (runtime-catalog) mode (get o "only") nil))
-         (compiles (select (compile-catalog) mode (get o "only") nil)))
+         (runs (select (runtime-catalog) (sel-mode o) (get o "only") nil))
+         (compiles (select (compile-catalog) (sel-mode o) (get o "only") nil)))
     (map "root" root "work" work "mode" mode "perf" perf "perf-bin" perf-bin "taskset-bin" (sh/which "taskset") "cpus" cpus "quiet" (at pc 1) "jobs" (if (pairp cpus) (len cpus) jobs)
          "host" hid "prof" (profile-metrics b hid) "alien" (cat root "/build/alien") "compiler" (cat root "/build/alien-compiler")
          "cc" (let ((e (sh/getenv "CC"))) (if (and (stringp e) (not (equal e ""))) e (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
          "reps" (if (equal mode "full") 3 1)
          "stage2" (and (equal mode "full") (get o "heavy") (only-p (get o "only") "stage2_self"))
-         "aot" (and (equal mode "full") (only-p (get o "only") "alienpic_a64_aot"))
+         "heavy" (and (equal mode "full") (get o "heavy"))
          "gzip-bin" (sh/which "gzip") "objdump-bin" (sh/which "objdump")
          "rss-helper" (build-rss-helper root work (let ((e (sh/getenv "CC"))) (if (and (stringp e) (not (equal e ""))) e (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))))
          "compiles" compiles "reuse-ids" (compile-ids compiles) "runs" runs
@@ -2445,8 +2536,7 @@
   (let ((only (get o "only"))
         (mode (get o "mode")))
     (and (not (equal only ""))
-         (null (select (compile-catalog) mode only nil))
-         (null (select (runtime-catalog) mode only nil))
+         (null (select (compile-catalog) (sel-mode o) only nil))
+         (null (select (runtime-catalog) (sel-mode o) only nil))
          (not (only-p only "leaf_cabi"))
-         (not (and (equal mode "full") (only-p only "alienpic_a64_aot")))
          (not (and (equal mode "full") (get o "heavy") (only-p only "stage2_self"))))))
