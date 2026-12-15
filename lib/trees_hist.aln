@@ -625,9 +625,24 @@
            ((v !f64-vec) (n/fresh-f64 (fx* 4 (nodes root)))))
       (flatten v root 0)))
 
-  ;; Scores a legacy [feature, cut/weight, left, right] tree record for internal clients.
+  ;; Bounded traversal helper for legacy [feature, cut/weight, left, right] tree records (safe on OOB, NaN, or cycles).
+  (def- tree-score-loop ((tree f64-vec) (x f64-vec) (row-base i64) (i i64) (nf f64) (xf f64) (left i64)) -> f64
+    (if (fx<= left 0)
+      0.0
+      (let* ((off (fxshl i 2)) (k (f64-vec-ref tree off)) (v (f64-vec-ref tree (fx+ off 1))))
+        (cond
+          ((f64< k 0.0) v)
+          ((not (f64< k xf)) 0.0)
+          (t
+           (let* ((q (f64-vec-ref x (fx+ row-base (f64->int k))))
+                  (cf (f64-vec-ref tree (fx+ off (if (f64> q v) 3 2)))))
+             (if (and (f64< cf nf) (not (f64< cf 0.0)))
+               (tree-score-loop tree x row-base (f64->int cf) nf xf (fx- left 1))
+               0.0)))))))
+
+  ;; Scores a legacy [feature, cut/weight, left, right] tree record for internal clients (total on bad inputs/cycles).
   (def tree-score ((tree f64-vec) (x f64-vec) (row-base i64) (i i64)) -> f64
-    (let* ((off (fx* i 4)) (k (f64-vec-ref tree off)) (v (f64-vec-ref tree (fx+ off 1))))
-      (if (f64< k 0.0) v
-        (let ((q (f64-vec-ref x (fx+ row-base (f64->int k)))))
-          (tree-score tree x row-base (f64->int (f64-vec-ref tree (fx+ off (if (f64> q v) 3 2))))))))))
+    (let ((nodes (fxshr (f64-vec-len tree) 2)) (xlen (f64-vec-len x)))
+      (if (or (fx<= nodes 0) (fx< i 0) (fx>= i nodes) (fx< row-base 0) (fx> row-base xlen))
+        0.0
+        (tree-score-loop tree x row-base i (f64 nodes) (f64 (fx- xlen row-base)) nodes)))))
