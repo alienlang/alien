@@ -187,11 +187,89 @@
     "    (print (if (fx= r 1) \"OK_P7_SIMD\" \"FAIL_P7_SIMD\"))\n"
     "    (if (fx= r 1) 0 1)))\n"))
 
-;; Minimal Node.js V8 Wasm32 runner for the exported p7_run_all() symbol.
+;; Minimal Node.js V8 Wasm32 runner with fail-closed --assert-no-simd bytecode verification for p7_run_all().
 (def- p7-wasm-js () -> str
   (cat
     "import { readFileSync } from 'node:fs';\n"
     "const bytes = readFileSync(process.argv[2]);\n"
+    "const noSimd = process.argv[3] === '--assert-no-simd';\n"
+    "if (!WebAssembly.validate(bytes)) throw new Error('validate failed');\n"
+    "function verifyNoSimd(b) {\n"
+    "  if (b.length < 8 || b[0] !== 0 || b[1] !== 97 || b[2] !== 115 || b[3] !== 109) throw new Error('bad wasm magic');\n"
+    "  let p = 8, v128 = 0, simd = 0;\n"
+    "  const u = () => { let r = 0, s = 0, x; do { if (p >= b.length) throw new Error('eof'); x = b[p++]; r += (x & 127) * (2 ** s); s += 7; } while (x & 128); return r; };\n"
+    "  const s33 = () => { let r = 0n, s = 0n, x; do { if (p >= b.length) throw new Error('eof'); x = b[p++]; r |= BigInt(x & 127) << s; s += 7n; } while (x & 128); return (x & 64) ? (r | -(1n << s)) : r; };\n"
+    "  const vt = () => { if (p >= b.length) throw new Error('eof'); const t = b[p++]; if (t === 0x7b) v128++; else if (t !== 0x7f && t !== 0x7e && t !== 0x7d && t !== 0x7c && t !== 0x70 && t !== 0x6f) throw new Error('unsupported valtype 0x' + t.toString(16)); };\n"
+    "  const bt = () => { if (p >= b.length) throw new Error('eof'); const t = b[p]; if (t === 0x40) p++; else if (t >= 0x6f && t <= 0x7f) vt(); else if (s33() < 0) throw new Error('unsupported blocktype'); };\n"
+    "  while (p < b.length) {\n"
+    "    const id = b[p++], sz = u(), end = p + sz;\n"
+    "    if (end > b.length) throw new Error('section overrun');\n"
+    "    if (![0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].includes(id)) throw new Error('unsupported section ' + id);\n"
+    "    if (id === 1) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        if (b[p++] !== 0x60) throw new Error('bad functype');\n"
+    "        for (let k = u(); k > 0; k--) vt();\n"
+    "        for (let k = u(); k > 0; k--) vt();\n"
+    "      }\n"
+    "    } else if (id === 6) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        vt();\n"
+    "        const mut = b[p++];\n"
+    "        if (mut !== 0 && mut !== 1) throw new Error('bad global mut');\n"
+    "        while (p < end && b[p] !== 0x0b) {\n"
+    "          const op = b[p++];\n"
+    "          if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd0 || op === 0xd2) s33();\n"
+    "          else if (op === 0x43) p += 4;\n"
+    "          else if (op === 0x44) p += 8;\n"
+    "          else if (op === 0xfd) { simd++; if (u() === 12) p += 16; else throw new Error('bad global 0xfd'); }\n"
+    "          else throw new Error('bad global op 0x' + op.toString(16));\n"
+    "        }\n"
+    "        if (p >= end || b[p++] !== 0x0b) throw new Error('bad global end');\n"
+    "      }\n"
+    "    } else if (id === 10) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        const bsz = u(), bend = p + bsz;\n"
+    "        if (bend > end) throw new Error('body overrun');\n"
+    "        for (let lc = u(); lc > 0; lc--) { u(); vt(); }\n"
+    "        while (p < bend) {\n"
+    "          const op = b[p++];\n"
+    "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+    "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) bt();\n"
+    "          else if ((op >= 0x07 && op <= 0x09) || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x18 || op === 0xd2) u();\n"
+    "          else if (op === 0xd0) s33();\n"
+    "          else if (op === 0x0e) { const m = u(); for (let i = 0; i <= m; i++) u(); }\n"
+    "          else if (op === 0x11 || op === 0x13) { u(); u(); }\n"
+    "          else if (op === 0x1c) { for (let k = u(); k > 0; k--) vt(); }\n"
+    "          else if (op >= 0x20 && op <= 0x26) u();\n"
+    "          else if (op >= 0x28 && op <= 0x3e) { if (u() & 0x40) throw new Error('multi-memory memarg'); u(); }\n"
+    "          else if (op === 0x3f || op === 0x40) { if (b[p++] !== 0) throw new Error('non-zero memidx'); }\n"
+    "          else if (op === 0x41 || op === 0x42) s33();\n"
+    "          else if (op === 0x43) p += 4;\n"
+    "          else if (op === 0x44) p += 8;\n"
+    "          else if (op === 0xfc) {\n"
+    "            const sub = u();\n"
+    "            if (sub <= 7) {}\n"
+    "            else if (sub === 8 || sub === 10 || sub === 12 || sub === 14) { u(); u(); }\n"
+    "            else if (sub <= 17) u();\n"
+    "            else throw new Error('bad 0xfc sub 0x' + sub.toString(16));\n"
+    "          } else if (op === 0xfd) {\n"
+    "            simd++;\n"
+    "            const sub = u();\n"
+    "            if (sub <= 11 || sub === 92 || sub === 93) { if (u() & 0x40) throw new Error('multi-memory simd memarg'); u(); }\n"
+    "            else if (sub === 12 || sub === 13) p += 16;\n"
+    "            else if (sub >= 21 && sub <= 34) p++;\n"
+    "            else if (sub >= 84 && sub <= 91) { if (u() & 0x40) throw new Error('multi-memory simd memarg'); u(); p++; }\n"
+    "          } else throw new Error('unknown op 0x' + op.toString(16));\n"
+    "        }\n"
+    "        if (p !== bend) throw new Error('body length mismatch');\n"
+    "      }\n"
+    "    }\n"
+    "    if ((id === 1 || id === 6 || id === 10) && p !== end) throw new Error('section length mismatch');\n"
+    "    p = end;\n"
+    "  }\n"
+    "  if (v128 !== 0 || simd !== 0) throw new Error(`expected 0 SIMD in --wasm-no-simd, got v128=${v128} simd=${simd}`);\n"
+    "}\n"
+    "if (noSimd) verifyNoSimd(bytes);\n"
     "const { instance } = await WebAssembly.instantiate(bytes, {\n"
     "  env: { alien_host_write: () => 0, alien_host_time_ns: () => 0n, alien_host_exit: (c) => { throw new Error('exit ' + c); } }\n"
     "});\n"
@@ -246,7 +324,7 @@
                      (p7-chk st "aarch64-linux live parity under qemu-aarch64"
                        (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_P7_SIMD\n0"))))
                    (progn (print "  [SKIP] qemu-aarch64 not found") st)))
-             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with --no-experimental-wasm-simd)
+             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with fail-closed 0-SIMD bytecode proof)
              (bwasm (p7-run "build wasm32" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--file" lib-aln "--out-obj" obj-wasm)))
              (st (p7-chk st "wasm32-unknown-unknown --lib build" (fx= (nth 0 bwasm) 0)))
              (node (sh/which "node"))
@@ -255,11 +333,16 @@
                      (p7-chk st "wasm32 live parity under Node V8"
                        (and (fx= (nth 0 rn) 0) (equal (s/trim (nth 1 rn)) "WASM_RES=1"))))
                    (progn (print "  [SKIP] node not found") st)))
+             (st (if (and (fx= (nth 0 bwasm) 0) (not (null node)))
+                   (let ((rneg (sys-exec (list node wasm-js obj-wasm "--assert-no-simd") "")))
+                     (p7-chk st "wasm32 default SIMD build rejected by --assert-no-simd negative control"
+                       (and (not (fx= (nth 0 rneg) 0)) (fx>= (string-find (nth 2 rneg) "expected 0 SIMD" 0) 0))))
+                   (progn (print "  [SKIP] node not found") st)))
              (bwasm-ns (p7-run "build wasm32 no-simd" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-no-simd" "--file" lib-aln "--out-obj" obj-wasm-ns)))
              (st (p7-chk st "wasm32-unknown-unknown --wasm-no-simd --lib build" (fx= (nth 0 bwasm-ns) 0)))
              (st (if (and (fx= (nth 0 bwasm-ns) 0) (not (null node)))
-                   (let ((rn2 (p7-run "node wasm32 no-simd" (list node "--no-experimental-wasm-simd" wasm-js obj-wasm-ns))))
-                     (p7-chk st "wasm32 --wasm-no-simd live parity under node --no-experimental-wasm-simd"
+                   (let ((rn2 (p7-run "node wasm32 no-simd" (list node wasm-js obj-wasm-ns "--assert-no-simd"))))
+                     (p7-chk st "wasm32 --wasm-no-simd live parity + 0-SIMD bytecode proof under Node V8"
                        (and (fx= (nth 0 rn2) 0) (equal (s/trim (nth 1 rn2)) "WASM_RES=1"))))
                    (progn (print "  [SKIP] node not found") st)))
              ;; 5. Win64 COFF --lib build
