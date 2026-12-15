@@ -207,13 +207,16 @@
 ;; Exact FP64 CPU reference for one token's softmax + NaN-safe smallest-id Top-K.
 (def- nan-p ((x f64)) -> bool (not (f64= x x)))
 
+;; Propagate NaN while taking the maximum of two FP64 values (matching PTX softmax max).
 (def- max-nan-f64 ((a f64) (b f64)) -> f64
   (cond ((nan-p a) a) ((nan-p b) b) ((f64> b a) b) (t a)))
 
+;; Compute the NaN-propagating maximum logit across one token's E experts.
 (def- row-max-lp ((g f32-vec) (base i64) (j i64) (e i64) (mx f64)) -> f64
   (if (fx>= j e) mx
     (row-max-lp g base (fx+ j 1) e (max-nan-f64 mx (f32-vec-ref g (fx+ base j))))))
 
+;; Compute shifted exp(g - mx) values and their FP64 sum for one token's softmax row.
 (def- row-exp-lp ((g f32-vec) (base i64) (j i64) (e i64) (mx f64) (p f64-vec) (sm f64)) -> (pair f64-vec f64)
   (if (fx>= j e) (cons p sm)
     (let* ((v (f32-vec-ref g (fx+ base j)))
@@ -223,6 +226,7 @@
                      (t (mp/exp (f64- v mx))))))
       (row-exp-lp g base (fx+ j 1) e mx (f64-vec-set p j ev) (f64+ sm ev)))))
 
+;; Normalize one token's unnormalized exp vector by 1/sum into softmax probabilities.
 (def- row-norm-lp ((p f64-vec) (j i64) (e i64) (inv f64)) -> f64-vec
   (if (fx>= j e) p (row-norm-lp (f64-vec-set p j (f64* (f64-vec-ref p j) inv)) (fx+ j 1) e inv)))
 
@@ -236,6 +240,7 @@
             (better (or (fx< bi 0) (f64> vj bv) (and (not (f64> bv vj)) (fx< j bi)))))
        (argmax-unused-lp p used (fx+ j 1) e (if better vj bv) (if better j bi))))))
 
+;; Select K distinct top experts in deterministic smallest-id tie order and sum their weights.
 (def- pick-topk-lp ((p f64-vec) (used i32-vec) (ti i32-vec) (tw f64-vec)
                     (r i64) (k i64) (e i64) (tsum f64)) -> (list any)
   (if (fx>= r k) (list ti tw tsum)
@@ -275,6 +280,7 @@
         (assert-true (cat lbl " nonfinite w@" (str (fx+ base r)) " got=" (str gw)) (nan-p gw)))
       (chk-tok-topk-lp lbl p ti tw rti rtw (i32-vec-set seen gi 1) base (fx+ r 1) k e ren tsum wtol-rel exact-idx (f64+ wsum gw)))))
 
+;; Accumulate per-expert softmax probability sums across tokens for aux_loss reference.
 (def- add-psum-lp ((ps f64-vec) (p f64-vec) (j i64) (e i64)) -> f64-vec
   (if (fx>= j e) ps (add-psum-lp (f64-vec-set ps j (f64+ (f64-vec-ref ps j) (f64-vec-ref p j))) p (fx+ j 1) e)))
 
@@ -284,6 +290,7 @@
     (let ((ex (i32-vec-ref rti r)))
       (add-rcnt-lp (i32-vec-set rc ex (fx+ (i32-vec-ref rc ex) 1)) rti (fx+ r 1) k))))
 
+;; Validate every token's GPU Top-K outputs against the FP64 CPU reference and return (psum . ref_cnt).
 (def- ref-gate-tokens-lp ((lbl str) (gr f32-vec) (ti i32-vec) (tw f32-vec) (ps f64-vec) (rc i32-vec)
                           (tok i64) (n i64) (e i64) (k i64) (ren bool) (wtol-rel f64) (exact-idx bool)) -> (pair f64-vec i32-vec)
   (if (fx>= tok n) (cons ps rc)
@@ -305,6 +312,7 @@
       (assert-true (cat "ti in [0,E) @" (str i)) (and (fx>= ex 0) (fx< ex e)))
       (build-ref-cnt-lp ti (fx+ i 1) nk e (i32-vec-set cnt ex (fx+ (i32-vec-ref cnt ex) 1))))))
 
+;; Verify GPU counts[E] and exclusive prefix offsets[E+1] match the reference histogram.
 (def- chk-cnt-off-lp ((lbl str) (cnts i32-vec) (offs i32-vec) (rcnt i32-vec) (j i64) (e i64) (acc i64)) -> bool
   (if (fx>= j e)
     (assert-true (cat lbl " off[E]==NK") (fx= (i32-vec-ref offs e) acc))
@@ -313,6 +321,7 @@
       (assert-true (cat lbl " off[" (str j) "]") (fx= (i32-vec-ref offs j) acc))
       (chk-cnt-off-lp lbl cnts offs rcnt (fx+ j 1) e (fx+ acc rc)))))
 
+;; Verify deterministic token-order slot_map[N*K] and W_perm[slot] == topk_w[i] across all slots.
 (def- chk-slot-map-lp ((lbl str) (ti i32-vec) (tw f32-vec) (sm i32-vec) (wp f32-vec)
                        (cur i32-vec) (i i64) (nk i64)) -> bool
   (if (fx>= i nk) t
@@ -325,6 +334,7 @@
                      (or (and (nan-p gw) (nan-p ew)) (f64= gw ew))))
       (chk-slot-map-lp lbl ti tw sm wp (i32-vec-set cur ex (fx+ exp-s 1)) (fx+ i 1) nk))))
 
+;; Copy n i32 elements from src into dst to seed mutable per-expert slot cursors.
 (def- copy-i32-lp ((src i32-vec) (dst i32-vec) (i i64) (n i64)) -> i32-vec
   (if (fx>= i n) dst (copy-i32-lp src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
 
@@ -335,6 +345,7 @@
       (assert-true (cat lbl " x_perm@" (str (fx+ pb c)) " " (str gx) "!=" (str ex)) (f64= gx ex))
       (chk-xperm-row-lp lbl xr xp xb pb (fx+ c 1) d))))
 
+;; Walk dispatched slots at stride step verifying every copied hidden-state row in X_perm.
 (def- chk-xperm-lp ((lbl str) (xr f32-vec) (xp f32-vec) (sm i32-vec) (i i64) (nk i64) (k i64) (d i64) (step i64)) -> bool
   (if (fx>= i nk) t
     (let ((tok (fx/ i k)) (sl (i32-vec-ref sm i)))
@@ -345,6 +356,7 @@
 (def- tok-wsum-lp ((tw f32-vec) (base i64) (r i64) (k i64) (acc f64)) -> f64
   (if (fx>= r k) acc (tok-wsum-lp tw base (fx+ r 1) k (f64+ acc (f32-vec-ref tw (fx+ base r))))))
 
+;; Verify one combined token row Y_out[tok] against exact expected weighted identity sum.
 (def- chk-yout-row-lp ((lbl str) (yo f32-vec) (xr f32-vec) (base i64) (wsum f64) (c i64) (d i64) (tol f64) (ren bool)) -> bool
   (if (fx>= c d) t
     (let* ((xv (f32-vec-ref xr (fx+ base c)))
@@ -356,18 +368,21 @@
         (assert-true (cat lbl " nonfinite yout@" (str (fx+ base c)) " got=" (str gy)) (nan-p gy)))
       (chk-yout-row-lp lbl yo xr base wsum (fx+ c 1) d tol ren))))
 
+;; Walk combined token rows at stride step validating Y_out for both renorm=t and renorm=nil.
 (def- chk-yout-lp ((lbl str) (yo f32-vec) (xr f32-vec) (tw f32-vec) (tok i64) (n i64) (k i64) (d i64) (tol f64) (step i64) (ren bool)) -> bool
   (if (fx>= tok n) t
     (let ((ws (tok-wsum-lp tw (fx* tok k) 0 k 0.0)))
       (chk-yout-row-lp lbl yo xr (fx* tok d) ws 0 d tol ren)
       (chk-yout-lp lbl yo xr tw (fx+ tok step) n k d tol step ren))))
 
+;; Compute Switch-style load-balancing sum_j (f_j * P_j) from independent CPU counts and probability sums.
 (def- ref-aux-lp ((rcnt i32-vec) (psum f64-vec) (j i64) (e i64) (n i64) (k i64) (acc f64)) -> f64
   (if (fx>= j e) acc
     (let ((f (f64/ (f64 (i32-vec-ref rcnt j)) (f64 (fx* n k))))
           (p (f64/ (f64-vec-ref psum j) (f64 n))))
       (ref-aux-lp rcnt psum (fx+ j 1) e n k (f64+ acc (f64* f p))))))
 
+;; Execute one live MoE dispatch+combine GPU case with caller-supplied logits and check all 8 outputs + 0 leaks.
 (def- check-live-with-logits! ((sess rt/RtSession) (lbl str) (c mgd/MoeGateDispatchCfg)
                                (gv f32-vec) (exact-idx bool)) -> bool (!io !fs !net !try)
   (let* ((dt (mgd/moegatedispatchcfg-dt c)) (n (mgd/moegatedispatchcfg-n-tok c))
@@ -429,15 +444,16 @@
     (unwrap "pf2" (mgd/mgd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hc))
     (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
 
+;; Execute one live MoE dispatch+combine GPU case with deterministic pseudo-random logits.
 (def- check-live-case! ((sess rt/RtSession) (lbl str) (c mgd/MoeGateDispatchCfg)) -> bool (!io !fs !net !try)
   (let ((n (mgd/moegatedispatchcfg-n-tok c)) (e (mgd/moegatedispatchcfg-n-experts c)))
     (check-live-with-logits! sess lbl c (det-f32 (fx* n e) 29 1.2) (eq (mgd/moegatedispatchcfg-dt c) 'f32))))
 
-;; Build hostile edge-case logits (N=4, E=37): tok 0=exact ties (all 0.5), tok 1=sparse ties + -Inf,
-;; tok 2=all -Inf, tok 3=NaN at expert 5 + finite elsewhere.
+;; Fill one token row [base, base+e) of an f32-vec with constant value x.
 (def- set-row-val-lp ((v f32-vec) (base i64) (j i64) (e i64) (x f64)) -> f32-vec
   (if (fx>= j e) v (set-row-val-lp (f32-vec-set v (fx+ base j) x) base (fx+ j 1) e x)))
 
+;; Build hostile E=37 edge-case logits: exact ties, sparse ties with -Inf, all -Inf, and single NaN.
 (def- hostile-logits-e37 () -> f32-vec
   (let* ((e 37) (ninf (f64/ -1.0 0.0)) (nanv (f64/ 0.0 0.0))
          (v0 (f32-vec-make (fx* 4 e) 0.0))
