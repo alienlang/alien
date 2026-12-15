@@ -66,33 +66,51 @@
              ((out1 !f32-vec) (export-row-cols (c/dwchunk-cols ch) feat-idxs r base 0 dim out)))
         (export-chunk-rows ch feat-idxs dim (fx+ r 1) nr row-off out1))))
 
-  ;; Export all chunks [ci..nc) across stripes [si..ns) in a single self-tail loop (O(1) Wasm32 stack).
+  ;; True iff every selected column index in feat-idxs[i..d) lies in [0, ncols).
+  (def- feat-idxs-ok-p ((feat-idxs (pvec i64)) (i i64) (d i64) (ncols i64)) -> bool
+    (cond
+      ((fx>= i d) t)
+      (t (let ((ci (pvec-ref feat-idxs i)))
+           (and (fx>= ci 0) (fx< ci ncols) (feat-idxs-ok-p feat-idxs (fx+ i 1) d ncols))))))
+
+  ;; Export all chunks [ci..nc) across stripes [si..ns) in a single self-tail loop (O(1) Wasm32 stack), clamped to max-rows.
   (def- export-stripes-lp ((sts (pvec c/DwStripe)) (si i64) (ns i64)
                            (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                           (feat-idxs (pvec i64)) (dim i64) (row-off i64) (out !f32-vec)) -> f32-vec
+                           (feat-idxs (pvec i64)) (dim i64) (ncols i64) (row-off i64) (max-rows i64)
+                           (out !f32-vec)) -> f32-vec
     (cond
+      ((fx>= row-off max-rows) out)
       ((fx< ci nc)
        (let* ((ch (pvec-ref chs ci))
-              (nr (c/dwchunk-rows ch))
-              ((out1 !f32-vec) (export-chunk-rows ch feat-idxs dim 0 nr row-off out)))
-         (export-stripes-lp sts si ns chs (fx+ ci 1) nc feat-idxs dim (fx+ row-off nr) out1)))
+              (raw-nr (c/dwchunk-rows ch))
+              (rem (fx- max-rows row-off))
+              (nr
+                (cond
+                  ((fx< raw-nr 0) 0)
+                  ((fx> raw-nr rem) rem)
+                  (t raw-nr))))
+         (if (or (fx= nr 0) (fx< (pvec-len (c/dwchunk-cols ch)) ncols))
+           (export-stripes-lp sts si ns chs (fx+ ci 1) nc feat-idxs dim ncols row-off max-rows out)
+           (let (((out1 !f32-vec) (export-chunk-rows ch feat-idxs dim 0 nr row-off out)))
+             (export-stripes-lp sts si ns chs (fx+ ci 1) nc feat-idxs dim ncols (fx+ row-off nr) max-rows out1)))))
       ((fx>= si ns) out)
       (t
        (let ((nchs (c/dwstripe-chunks (pvec-ref sts si))))
-         (export-stripes-lp sts (fx+ si 1) ns nchs 0 (pvec-len nchs) feat-idxs dim row-off out)))))
+         (export-stripes-lp sts (fx+ si 1) ns nchs 0 (pvec-len nchs) feat-idxs dim ncols row-off max-rows out)))))
 
   ;; Explicit 1-copy export of numeric columns feat-idxs into a flat contiguous [N, D] f32 DwMlTensor.
   (def dw-table-export-f32-matrix ((tbl c/DwTable) (feat-idxs (pvec i64))) -> DwMlTensor
     (let* ((n (c/dwtable-total-rows tbl))
            (d (pvec-len feat-idxs))
+           (ncols (s/dw-schema-col-count (c/dwtable-schema tbl)))
            (sts (c/dwtable-stripes tbl)))
       (cond
-        ((or (fx<= n 0) (fx<= d 0))
-         (make-dwmltensor (if (fx> n 0) n 0) d (f32-vec-make 0 0.0)))
+        ((or (fx<= n 0) (fx<= d 0) (not (feat-idxs-ok-p feat-idxs 0 d ncols)))
+         (make-dwmltensor 0 0 (f32-vec-make 0 0.0)))
         ((fx> n (fx/ 134217724 d))
          (error "dw-table-export-f32-matrix: matrix size exceeds f32-vec limit"))
         (t
-         (let ((flat (export-stripes-lp sts 0 (pvec-len sts) (pvec-empty) 0 0 feat-idxs d 0
+         (let ((flat (export-stripes-lp sts 0 (pvec-len sts) (pvec-empty) 0 0 feat-idxs d ncols 0 n
                                         (f32-vec-make (fx* n d) 0.0))))
            (make-dwmltensor n d flat))))))
 
@@ -263,10 +281,13 @@
              (sc (dot-f32-4x flat (fx* r d) q 0 lim4 d 0.0)))
         (if (and (fx>= len-a k) (fx< (s/dw-f64-cmp-total sc min-s) 0))
           (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k min-s len-a acc)
-          (let* ((acc2 (topk-ins (i64-vec-ref ids r) sc acc k))
-                 (nl (if (fx< len-a k) (fx+ len-a 1) k))
-                 (nm (if (fx>= nl k) (list-last-score acc2) min-s)))
-            (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k nm nl acc2))))))
+          (let ((rid (i64-vec-ref ids r)))
+            (if (not (fixnump rid))
+              nil
+              (let* ((acc2 (topk-ins rid sc acc k))
+                     (nl (if (fx< len-a k) (fx+ len-a 1) k))
+                     (nm (if (fx>= nl k) (list-last-score acc2) min-s)))
+                (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k nm nl acc2))))))))
 
   ;; Fast filtered exact Top-K inner-product search over dense [N, D] f32-vec + i32 category filter!
   ;; Validates all array shapes fail-closed (returning nil on empty/mismatched shapes) and prunes via AVX2 first!
@@ -395,22 +416,30 @@
              (lids (pvec-ref (dwannivfindex-list-ids idx) cid))
              (lcats (pvec-ref (dwannivfindex-list-cats idx) cid))
              (lvecs (pvec-ref (dwannivfindex-list-vecs idx) cid))
-             (m (i64-vec-len lids))
-             (sel (if (fx> m 0) (i32-vec-filter-range lcats 0 m cat-lo cat-hi) (i32-vec-make 0 0)))
-             (ns (i32-vec-len sel))
-             (cur-len (length acc))
-             (min-s (if (fx>= cur-len k) (list-last-score acc) (f64/ -1.0 0.0)))
-             (acc2 (if (fx> ns 0)
-                     (exact-sel-loop lids lvecs sel q d lim4 0 ns k min-s cur-len acc)
-                     acc)))
-        (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k acc2))))
+             (m (i64-vec-len lids)))
+        (if (or (fx< (i32-vec-len lcats) m) (fx> m (fx/ (f32-vec-len lvecs) d)))
+          (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k acc)
+          (let* ((sel (if (fx> m 0) (i32-vec-filter-range lcats 0 m cat-lo cat-hi) (i32-vec-make 0 0)))
+                 (ns (i32-vec-len sel))
+                 (cur-len (length acc))
+                 (min-s (if (fx>= cur-len k) (list-last-score acc) (f64/ -1.0 0.0)))
+                 (acc2 (if (fx> ns 0)
+                         (exact-sel-loop lids lvecs sel q d lim4 0 ns k min-s cur-len acc)
+                         acc)))
+            (if (and (fx> ns 0) (null acc2))
+              nil
+              (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k acc2)))))))
 
   ;; Execute Hybrid IVF-Flat Filtered ANN_TOPK (`WHERE cat in [cat-lo..cat-hi] ORDER BY dot(emb, q) DESC LIMIT k`)!
   (def dw-ann-ivf-topk-filtered ((idx DwAnnIvfIndex) (cat-lo i64) (cat-hi i64)
                                  (query f32-vec) (k i64) (nprobe i64)) -> (list (pair i64 f64))
     (let ((d (dwannivfindex-dim idx))
           (nl (dwannivfindex-nlist idx)))
-      (if (or (fx<= k 0) (fx<= nprobe 0) (fx<= d 0) (fx<= nl 0) (fx< (f32-vec-len query) d))
+      (if (or (fx<= k 0) (fx<= nprobe 0) (fx<= d 0) (fx<= nl 0) (fx< (f32-vec-len query) d)
+              (fx> nl (fx/ (f32-vec-len (dwannivfindex-centroids idx)) d))
+              (fx< (pvec-len (dwannivfindex-list-ids idx)) nl)
+              (fx< (pvec-len (dwannivfindex-list-cats idx)) nl)
+              (fx< (pvec-len (dwannivfindex-list-vecs idx)) nl))
         nil
         (let* ((lim4 (fxand d -4))
                (np (if (fx> nprobe nl) nl nprobe))
