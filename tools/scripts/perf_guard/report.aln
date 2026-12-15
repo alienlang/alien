@@ -90,7 +90,7 @@
 
   ;; Explains how a NEW row receives a budget.
   (def- new-note ((cat-name str) (n i64)) -> str
-    (if (and (equal cat-name "wall") (fx< n 3))
+    (if (and (or (equal cat-name "wall") (equal cat-name "rss")) (fx< n 3))
       " (no budget yet; a 3-sample --full --ratchet records it)"
       " (no budget yet; --ratchet records it)"))
 
@@ -104,6 +104,9 @@
          (cat "[INFO]     " id " = " (s/fmt-commas (at r 2)) (unit-of id) " (tracked, not budgeted)" gtxt))
         ((equal (at r 5) "NEW")
          (cat "[NEW]      " id " = " (s/fmt-commas (at r 2)) (unit-of id) (new-note (at r 1) (at r 7)) gtxt))
+        ((fx< (at r 3) 0)
+         (cat (s/pad-right (cat "[" (at r 5) "]") 11 " ") id " = " (s/fmt-commas (at r 2)) (unit-of id)
+              " vs baseline (" (fmt-bp (at r 6)) ", limit " (s/fmt-commas (at r 4)) ")" gtxt))
         (t
          (cat (s/pad-right (cat "[" (at r 5) "]") 11 " ") id " = " (s/fmt-commas (at r 2)) (unit-of id)
               " vs budget " (s/fmt-commas (at r 3)) " (" (fmt-bp (at r 6)) ", limit "
@@ -137,13 +140,13 @@
   (def count-verdict ((rows (list any)) (v str) (acc i64)) -> i64
     (if (null rows) acc (count-verdict (cdr rows) v (if (equal (at (car rows) 5) v) (fx+ acc 1) acc))))
 
-  ;; Counts IMPROVED rows that --ratchet will lock in (wall/cycles/branch_misses rows need >= 3 samples).
+  ;; Counts IMPROVED rows that --ratchet will lock in (wall/rss/cycles/branch_misses rows need >= 3 samples).
   (def count-ratchetable ((rows (list any)) (acc i64)) -> i64
     (if (null rows)
       acc
       (let* ((r (car rows))
              (c (at r 1))
-             (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses"))))
+             (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses") (equal c "rss"))))
         (count-ratchetable (cdr rows)
                            (if (and (equal (at r 5) "IMPROVED") (or (not noisy) (fx>= (at r 7) 3)))
                              (fx+ acc 1)
@@ -294,9 +297,12 @@
                (map "error" (cat path ": cannot compare report with status ERROR")))
               ((not (vecp (get (cdr d) "rows"))) (map "error" (cat path ": missing rows array")))
               ((fx= (len (get (cdr d) "rows")) 0) (map "error" (cat path ": report has zero rows")))
-              (t (fold-report-rows path (vec-to-list (get (cdr d) "rows")) (make-map) (make-map)))))))))
+              (t (let ((m (fold-report-rows path (vec-to-list (get (cdr d) "rows")) (make-map) (make-map))))
+                   (if (has m "error")
+                     m
+                     (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)))))))))))
 
-  ;; Folds non-INFO report rows into a map id -> integer value, rejecting malformed, negative, or duplicate IDs
+  ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs
   ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
   (def- fold-report-rows ((path str) (rs (list any)) (seen any) (acc any)) -> any
     (if (null rs)
@@ -305,13 +311,16 @@
         (cond
           ((or (not (mapp r)) (not (stringp (get r "id"))) (not (fixnump (get r "value"))) (fx< (get r "value") 0))
            (map "error" (cat path ": malformed or negative row in report")))
+          ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
+           (map "error" (cat path ": malformed samples count in report")))
           ((has seen (get r "id"))
            (map "error" (cat path ": duplicate row id " (get r "id"))))
           (t (let* ((id (get r "id"))
                     (seen1 (put seen id t)))
                (if (equal (js/jget-str r "verdict" "") "INFO")
                  (fold-report-rows path (cdr rs) seen1 acc)
-                 (fold-report-rows path (cdr rs) seen1 (put acc id (get r "value"))))))))))
+                 (fold-report-rows path (cdr rs) seen1
+                                   (put acc id (vec (get r "value") (js/jget-int r "samples" 1)))))))))))
 
   ;; Noise threshold (basis points) for classifying regressions/improvements in compare-reports.
   (def- compare-thresh-bp ((id str)) -> i64
@@ -321,6 +330,7 @@
       ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) 30)
       ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m") (s/ends-with id ".branches")) 100)
       ((s/ends-with id ".cycles") 300)
+      ((s/ends-with id ".max_rss_kb") 1000)
       ((or (s/ends-with id ".branch_misses") (s/starts-with id "mem.")) 500)
       (t 1000)))
 
@@ -347,57 +357,89 @@
              (r (fx- bv (fx* q 10000))))
         (fx+ (fx* q bp) (fx/ (fx* r bp) 10000)))))
 
-  ;; Partitions metric ids into #(regressions improvements new-ids missing-ids).
-  (def- classify-diff ((ks (list str)) (bm any) (hm any)
-                       (regs (list str)) (imps (list str)) (news (list str)) (miss (list str))) -> (vec any)
+  ;; True when id is a noisy CPU/wall metric (matching verdict.aln:metric-cat) that only WARNs when
+  ;; both reports have perf instruction counts.
+  (def- noisy-perf-id-p ((id str)) -> bool
+    (or (s/ends-with id ".cycles") (s/ends-with id ".branch_misses")
+        (s/ends-with id ".wall_us") (s/ends-with id ".median_us")
+        (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")))
+
+  ;; Partitions metric ids into #(regressions warnings improvements new-ids missing-ids).
+  ;; Compiler .max_rss_kb requires n >= 3 on both sides to classify as regression/improvement;
+  ;; when both reports have perf instruction counts (both-perf), noisy cycles/branch_misses/wall rows
+  ;; route regressions to warnings (matching the guard's WARN-only contract).
+  (def- classify-diff ((ks (list str)) (bm any) (hm any) (both-perf bool)
+                       (regs (list str)) (warns (list str)) (imps (list str))
+                       (news (list str)) (miss (list str))) -> (vec any)
     (if (null ks)
-      (vec (reverse regs) (reverse imps) (reverse news) (reverse miss))
+      (vec (reverse regs) (reverse warns) (reverse imps) (reverse news) (reverse miss))
       (let* ((k (car ks))
              (hb (has bm k))
              (hh (has hm k)))
         (cond
           ((and hb (not hh))
-           (classify-diff (cdr ks) bm hm regs imps news
-                          (cons (cat k " (was " (s/fmt-commas (get bm k)) (unit-of k) ")") miss)))
+           (classify-diff (cdr ks) bm hm both-perf regs warns imps news
+                          (cons (cat k " (was " (s/fmt-commas (at (get bm k) 0)) (unit-of k) ")") miss)))
           ((and (not hb) hh)
-           (classify-diff (cdr ks) bm hm regs imps
-                          (cons (cat k " = " (s/fmt-commas (get hm k)) (unit-of k)) news) miss))
-          ((info-id-p k) (classify-diff (cdr ks) bm hm regs imps news miss))
-          (t (let* ((bv (get bm k))
-                    (hv (get hm k))
+           (classify-diff (cdr ks) bm hm both-perf regs warns imps
+                          (cons (cat k " = " (s/fmt-commas (at (get hm k) 0)) (unit-of k)) news) miss))
+          ((info-id-p k) (classify-diff (cdr ks) bm hm both-perf regs warns imps news miss))
+          (t (let* ((be (get bm k))
+                    (he (get hm k))
+                    (bv (at be 0))
+                    (bn (at be 1))
+                    (hv (at he 0))
+                    (hn (at he 1))
                     (bp (delta-bp hv bv))
                     (th (compare-thresh-bp k))
                     (allow (bp-allow bv th))
                     (line (cat k ": " (s/fmt-commas bv) " -> " (s/fmt-commas hv) (unit-of k)
                                " (" (fmt-bp bp) ")"))
                     (is-reg (if (fx= th 0) (fx> hv bv) (and (fx> hv bv) (fx> (fx- hv bv) allow))))
-                    (is-imp (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow)))))
-               (classify-diff (cdr ks) bm hm
-                              (if is-reg (cons line regs) regs)
-                              (if is-imp (cons line imps) imps)
+                    (is-imp (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow))))
+                    (rss-short (and (s/ends-with k ".max_rss_kb") (or (fx< bn 3) (fx< hn 3))))
+                    (noisy-warn (and both-perf (noisy-perf-id-p k))))
+               (classify-diff (cdr ks) bm hm both-perf
+                              (if (and is-reg (not rss-short) (not noisy-warn)) (cons line regs) regs)
+                              (cond
+                                ((and is-reg rss-short)
+                                 (cons (cat line " [n=" (str bn) "->" (str hn) " < 3]") warns))
+                                ((and is-reg noisy-warn)
+                                 (cons (cat line " [advisory with perf]") warns))
+                                (t warns))
+                              (if (and is-imp (not rss-short)) (cons line imps) imps)
                               news miss)))))))
 
   ;; Compares two v1/v2 report JSON files, prints diffs and returns 0 (clean), 1 (regressions) or 2 (error).
   (def compare-reports ((base-path str) (head-path str)) -> i64 (!io !fs-ro !try)
-    (let* ((bm (load-report-vals base-path))
-           (hm (load-report-vals head-path)))
+    (let* ((br (load-report-vals base-path))
+           (hr (load-report-vals head-path)))
       (cond
-        ((has bm "error") (progn (print (cat "[ERROR] " (get bm "error"))) 2))
-        ((has hm "error") (progn (print (cat "[ERROR] " (get hm "error"))) 2))
-        (t (let* ((d (classify-diff (union-keys bm hm) bm hm nil nil nil nil))
+        ((has br "error") (progn (print (cat "[ERROR] " (get br "error"))) 2))
+        ((has hr "error") (progn (print (cat "[ERROR] " (get hr "error"))) 2))
+        (t (let* ((bm (get br "vals"))
+                  (hm (get hr "vals"))
+                  (both-perf (and (get br "perf") (get hr "perf")))
+                  (d (classify-diff (union-keys bm hm) bm hm both-perf nil nil nil nil nil))
                   (regs (at d 0))
-                  (imps (at d 1))
-                  (news (at d 2))
-                  (miss (at d 3)))
+                  (warns (at d 1))
+                  (imps (at d 2))
+                  (news (at d 3))
+                  (miss (at d 4)))
              (progn
                (print (cat "== Regressions (" (str (len regs)) ") =="))
                (print-msgs "  [FAIL]     " regs)
+               (if (pairp warns)
+                 (progn (print (cat "== Warnings (" (str (len warns)) ") =="))
+                        (print-msgs "  [WARN]     " warns))
+                 0)
                (print (cat "== Improvements (" (str (len imps)) ") =="))
                (print-msgs "  [IMPROVED] " imps)
                (print (cat "== New metrics (" (str (len news)) ") =="))
                (print-msgs "  [NEW]      " news)
                (print (cat "== Missing metrics (" (str (len miss)) ") =="))
                (print-msgs "  [WARN]     " miss)
-               (print (cat "COMPARE: " (str (len regs)) " regressions, " (str (len imps))
-                           " improvements, " (str (len news)) " new, " (str (len miss)) " missing"))
+               (print (cat "COMPARE: " (str (len regs)) " regressions, " (str (len warns)) " warnings, "
+                           (str (len imps)) " improvements, " (str (len news)) " new, "
+                           (str (len miss)) " missing"))
                (if (pairp regs) 1 0))))))))

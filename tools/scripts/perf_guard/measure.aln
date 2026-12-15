@@ -6,7 +6,7 @@
 ;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str) to avoid circular dependencies.
 
 (module perf_guard.measure
-  (export perf-ok-p valgrind-ok-p host-id host-id-from
+  (export perf-ok-p valgrind-ok-p host-id host-id-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
           quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
           parse-perf-v3 parse-perf parse-cachegrind perf-events-str
           run-dynamic-pool run-solo-task run-cachegrind-tasks
@@ -515,7 +515,272 @@
            (al (parse-cpu-list ln)))
       (one-per-core (cpu0-last al nil nil) nil nil)))
 
-  ;; Resolves CPU pinning list as #(cpus quiet-bool); filters explicit --cpus to allowed online physical cores.
+  ;; Safely tests path existence under xa-try: returns 'yes, 'no, or 'err (never aborts on EACCES).
+  (def- safe-exists-p ((path str)) -> any (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> bool (sh/exists-p path)))))
+      (if (eq (at tr 0) 'ok) (if (at tr 1) 'yes 'no) 'err)))
+
+  ;; Reads regular file safely under a single xa-try (covers both stat and read); returns text or nil.
+  (def- read-file-opt ((path str)) -> any (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> any (if (sh/file-p path) (read-file path) nil)))))
+      (if (and (eq (at tr 0) 'ok) (stringp (at tr 1))) (at tr 1) nil)))
+
+  ;; Strict ASCII decimal byte parser (digits only, no commas, zero 61-bit overflow).
+  ;; Returns >= 0 for values < 10^15, -3 for valid decimal >= 10^15 (e.g. v1 unlimited sentinel), -2 on syntax error.
+  (def- parse-cg-u64-loop ((s str) (i i64) (n i64) (acc i64) (huge bool)) -> i64
+    (if (fx>= i n)
+      (if huge -3 acc)
+      (let ((c (at s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          -2
+          (let ((d (fx- c 48)))
+            (if (or huge (fx> acc 99999999999999))
+              (parse-cg-u64-loop s (fx+ i 1) n acc t)
+              (parse-cg-u64-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) nil)))))))
+
+  ;; Strict decimal byte parser wrapper: >= 0 (< 10^15), -3 (valid decimal >= 10^15), -2 (empty/malformed).
+  (def- parse-cg-bytes ((raw str)) -> i64
+    (let ((t0 (s/trim raw)))
+      (if (fx= (len t0) 0) -2 (parse-cg-u64-loop t0 0 (len t0) 0 nil))))
+
+  ;; Classifies a (limit-text, current-text) cgroup file pair: >= 0 finite KiB, -1 confirmed unlimited, -2 unknown/incomplete.
+  ;; Accepts strict decimal digits only (no commas, no 61-bit wrap); huge v1 limits (>= 10^15) are unlimited (-1),
+  ;; while huge current values or malformed text fail closed (-2).
+  (def cg-avail-from-pair ((lim-raw str) (cur-raw str) (v1-cap bool)) -> i64
+    (let ((lt (s/trim lim-raw)))
+      (cond
+        ((equal lt "") -2)
+        ((and (not v1-cap) (equal lt "max")) -1)
+        (t (let ((lim (parse-cg-bytes lt)))
+             (cond
+               ((fx= lim -2) -2)
+               ((fx= lim -3) (if v1-cap -1 -2))
+               ((fx<= lim 0) -2)
+               (t (let ((cur (parse-cg-bytes cur-raw)))
+                    (if (fx< cur 0)
+                      -2
+                      (if (fx> lim cur) (fx/ (fx- lim cur) 1024) 0))))))))))
+
+  ;; Positive proof that dir is the true kernel cgroup v2 hierarchy root (not a private namespace subtree):
+  ;; cgroup.controllers must exist, and both cgroup.events (present on every non-root cgroup regardless of
+  ;; enabled controllers) and memory.max must be confirmed absent. Any stat error fails closed (nil).
+  (def- cg-v2-true-root-p ((dir str)) -> bool (!fs-ro !try)
+    (and (eq (safe-exists-p (cat dir "/cgroup.controllers")) 'yes)
+         (eq (safe-exists-p (cat dir "/cgroup.events")) 'no)
+         (eq (safe-exists-p (cat dir "/memory.max")) 'no)))
+
+  ;; Evaluates cgroup directory headroom: >= 0 finite KiB, -1 confirmed unlimited, -2 unknown/incomplete.
+  ;; At cgroup v2 root: requires positive proof via cg-v2-true-root-p. Cgroup v1 roots always fail closed
+  ;; (-2 -> serial) because v1 lacks a kernel root sentinel to disprove a private cgroup namespace hiding parent caps.
+  (def- cg-dir-avail-kb ((dir str) (lim-f str) (cur-f str) (v1-cap bool) (is-root bool)) -> i64 (!fs-ro !try)
+    (let ((lp (cat dir "/" lim-f))
+          (cp (cat dir "/" cur-f)))
+      (cond
+        ((and is-root (not v1-cap)) (if (cg-v2-true-root-p dir) -1 -2))
+        ((and is-root v1-cap) -2)
+        (t (let ((lt (read-file-opt lp)))
+             (if (not (stringp lt))
+               -2
+               (let ((ct (read-file-opt cp)))
+                 (cg-avail-from-pair lt (if (stringp ct) ct "") v1-cap))))))))
+
+  ;; Strips the last "/segment" from a cgroup relative path, returning "" at root.
+  (def- cg-parent-rel ((rel str)) -> str
+    (let ((p (s/last-index-of rel "/")))
+      (if (fx<= p 0) "" (sub rel 0 p))))
+
+  ;; True when ASCII code c is an octal digit ('0'..'7').
+  (def- oct-digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 55)))
+
+  ;; Decodes Linux /proc/self/mountinfo \OOO octal escapes (e.g. \040 -> space, \011 -> tab, \134 -> '\').
+  (def- unescape-mount-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (if (and (fx= (at s i) 92) (fx<= (fx+ i 4) n)
+               (oct-digit-p (at s (fx+ i 1))) (oct-digit-p (at s (fx+ i 2))) (oct-digit-p (at s (fx+ i 3))))
+        (let ((b (fx+ (fx* (fx- (at s (fx+ i 1)) 48) 64)
+                      (fx+ (fx* (fx- (at s (fx+ i 2)) 48) 8)
+                           (fx- (at s (fx+ i 3)) 48)))))
+          (unescape-mount-loop s (fx+ i 4) n (strbuf-push-byte! out b)))
+        (unescape-mount-loop s (fx+ i 1) n (strbuf-push-byte! out (at s i))))))
+
+  ;; Parses one mountinfo line into #(mid pid mroot mpoint fstype sopts), or nil if malformed.
+  ;; Splits strictly on ASCII space (byte 32) and decodes kernel \OOO octal escapes on mroot/mpoint.
+  (def- parse-mount-entry ((ln str)) -> any
+    (let ((sep (string-find ln " - " 0)))
+      (if (fx< sep 0)
+        nil
+        (let* ((pre (s/split-char (sub ln 0 sep) 32))
+               (post (s/split-char (sub ln (fx+ sep 3) (len ln)) 32)))
+          (if (or (fx< (len pre) 5) (null post))
+            nil
+            (let* ((r0 (nth 3 pre))
+                   (m0 (nth 4 pre))
+                   (mroot (if (equal r0 "") "" (unescape-mount-loop r0 0 (len r0) (strbuf-new (len r0)))))
+                   (mpoint (if (equal m0 "") "" (unescape-mount-loop m0 0 (len m0) (strbuf-new (len m0)))))
+                   (fstype (car post))
+                   (sopts (if (fx>= (len post) 3) (s/split-char (nth 2 post) 44) nil)))
+              (vec (nth 0 pre) (nth 1 pre) mroot mpoint fstype sopts)))))))
+
+  ;; Parses all mountinfo lines into a list of mount-entry vectors.
+  (def- parse-mounts ((ls (list str)) (acc (list any))) -> (list any)
+    (if (null ls)
+      (reverse acc)
+      (let ((e (parse-mount-entry (car ls))))
+        (parse-mounts (cdr ls) (if (null e) acc (cons e acc))))))
+
+  ;; Builds map mid -> parent-id across parsed mountinfo entries.
+  (def- mount-parent-map ((ms (list any)) (acc any)) -> any
+    (if (null ms) acc (mount-parent-map (cdr ms) (put acc (at (car ms) 0) (at (car ms) 1)))))
+
+  ;; Walks parent_id chain from mid (bounded by depth), returning a map of ancestor mount IDs.
+  (def- ancestor-mids ((mid str) (pmap any) (depth i64) (acc any)) -> any
+    (if (or (fx<= depth 0) (has acc mid))
+      acc
+      (let ((acc1 (put acc mid t)))
+        (if (has pmap mid) (ancestor-mids (get pmap mid) pmap (fx- depth 1) acc1) acc1))))
+
+  ;; Finds the first full-ancestry (mroot == "/") mount entry matching cgroup2 (want-v2) or v1 memory.
+  (def- find-root-mount-entry ((ms (list any)) (want-v2 bool)) -> any
+    (if (null ms)
+      nil
+      (let ((e (car ms)))
+        (cond
+          ((not (equal (at e 2) "/")) (find-root-mount-entry (cdr ms) want-v2))
+          ((and want-v2 (equal (at e 4) "cgroup2") (not (equal (at e 3) ""))) e)
+          ((and (not want-v2) (equal (at e 4) "cgroup") (member-str "memory" (at e 5)) (not (equal (at e 3) ""))) e)
+          (t (find-root-mount-entry (cdr ms) want-v2))))))
+
+  ;; Finds a full-ancestry (mount-root == "/") mount point for cgroup2 (want-v2 = t) or v1 memory in mountinfo,
+  ;; splitting strictly on ASCII space (byte 32) so literal CR bytes survive, and decoding kernel \OOO octal escapes.
+  ;; Subtree mounts (mount-root != "/") fail closed (nil).
+  (def cg-find-root-mount ((ls (list str)) (want-v2 bool)) -> any
+    (let ((e (find-root-mount-entry (parse-mounts ls nil) want-v2)))
+      (if (null e) nil (at e 3))))
+
+  ;; Walks full-ancestry cgroup path up to mount point; returns tightest finite KiB, -1 if confirmed unlimited,
+  ;; or -2 (unknown/incomplete) if any directory along the ancestry lacks a readable valid pair.
+  (def cg-walk-kb ((mpoint str) (rel str) (lim-f str) (cur-f str) (v1-cap bool) (best i64)) -> i64 (!fs-ro !try)
+    (let* ((is-root (or (equal rel "") (equal rel "/")))
+           (dir (if is-root mpoint (cat mpoint rel)))
+           (av (cg-dir-avail-kb dir lim-f cur-f v1-cap is-root)))
+      (if (fx= av -2)
+        -2
+        (let ((b1 (if (fx>= av 0) (if (or (fx< best 0) (fx< av best)) av best) best)))
+          (if is-root b1 (cg-walk-kb mpoint (cg-parent-rel rel) lim-f cur-f v1-cap b1))))))
+
+  ;; Order-independent mount visibility check using mount_id/parent_id ancestry: rejects any mount not on
+  ;; self-mid's parent_id chain that sits at, beneath, or on any ancestor path prefix of target (catching
+  ;; both later stacked mounts and earlier-ID moved mounts over /sys or /sys/fs/cgroup/job).
+  (def- cg-overlap-mount-loop ((ms (list any)) (self-mid str) (target str) (anc-ids any)) -> bool
+    (if (null ms)
+      nil
+      (let* ((e (car ms))
+             (xmid (at e 0))
+             (xmp (at e 3))
+             (pfx (if (equal target "/") "/" (cat target "/")))
+             (xpfx (if (equal xmp "/") "/" (cat xmp "/")))
+             (over-below (and (not (equal xmid self-mid))
+                              (or (equal xmp target) (s/starts-with xmp pfx))))
+             (over-above (and (not (has anc-ids xmid))
+                              (not (equal xmp ""))
+                              (s/starts-with target xpfx))))
+        (if (or over-below over-above)
+          t
+          (cg-overlap-mount-loop (cdr ms) self-mid target anc-ids)))))
+
+  ;; Scans /proc/self/cgroup lines using full-ancestry mounts from /proc/self/mountinfo; returns 0 (fail-closed)
+  ;; when ancestry, mount visibility, or file pairs cannot be established, else tightest finite KiB (-1 if uncapped).
+  ;; Preserves exact path bytes after the second ':' (never trims trailing whitespace on cgroup names).
+  (def cg-lines-avail-kb ((ls (list str)) (mls (list str)) (best i64)) -> i64 (!fs-ro !try)
+    (if (null ls)
+      best
+      (let* ((ln (car ls))
+             (p1 (string-find ln ":" 0))
+             (p2 (if (fx>= p1 0) (string-find ln ":" (fx+ p1 1)) -1)))
+        (if (fx< p2 0)
+          (cg-lines-avail-kb (cdr ls) mls best)
+          (let* ((ctrls (sub ln (fx+ p1 1) p2))
+                 (rel (sub ln (fx+ p2 1) (len ln)))
+                 (is-v2 (equal ctrls ""))
+                 (is-v1 (and (not is-v2) (member-str "memory" (s/split-char ctrls 44)))))
+            (if (not (or is-v2 is-v1))
+              (cg-lines-avail-kb (cdr ls) mls best)
+              (let* ((ms (parse-mounts mls nil))
+                     (me (find-root-mount-entry ms is-v2)))
+                (if (or (null me) (not is-v2))
+                  0
+                  (let* ((mid (at me 0))
+                         (mp (at me 3))
+                         (anc (ancestor-mids mid (mount-parent-map ms (make-map)) 64 (make-map))))
+                    (if (cg-overlap-mount-loop ms mid mp anc)
+                      0
+                      (let ((w (cg-walk-kb mp rel "memory.max" "memory.current" nil best)))
+                        (if (fx= w -2) 0 (cg-lines-avail-kb (cdr ls) mls w)))))))))))))
+
+  ;; Evaluates cgroup headroom directly from raw /proc/self/cgroup and /proc/self/mountinfo texts.
+  ;; Splits strictly on LF (byte 10) so CR bytes inside cgroup directory names are preserved verbatim.
+  (def cgroup-avail-from-text ((txt str) (mtxt str)) -> i64 (!fs-ro !try)
+    (if (or (equal txt "") (equal mtxt ""))
+      0
+      (cg-lines-avail-kb (s/split-char txt 10) (s/split-char mtxt 10) -1)))
+
+  ;; Returns tightest cgroup memory headroom in KiB across /proc/self/cgroup & full-ancestry mountinfo,
+  ;; 0 if cgroup headroom cannot be established (fail-closed), or -1 if confirmed uncapped.
+  (def- cgroup-avail-kb () -> i64 (!fs-ro !try)
+    (let ((txt (read-file-opt "/proc/self/cgroup"))
+          (mtxt (read-file-opt "/proc/self/mountinfo")))
+      (if (or (not (stringp txt)) (not (stringp mtxt)))
+        0
+        (cgroup-avail-from-text txt mtxt))))
+
+  ;; Parses /proc/meminfo MemAvailable in KiB, preserving a real 0 and returning -1 when missing/unreadable.
+  (def- host-mem-avail-kb () -> i64 (!fs-ro !try)
+    (let ((txt (read-file-opt "/proc/meminfo")))
+      (if (not (stringp txt))
+        -1
+        (let ((v (proc-field (s/split-lines txt) "MemAvailable")))
+          (if (equal v "")
+            -1
+            (let ((u (scan-uint v 0 0 0)))
+              (if (fx> (at u 2) 0) (at u 0) -1)))))))
+
+  ;; Combines host MemAvailable (-1 unknown, >= 0 KiB) and cgroup headroom (-1 uncapped, >= 0 KiB), failing closed to 0.
+  (def combine-mem-headroom-kb ((host-kb i64) (cg-kb i64)) -> i64
+    (cond
+      ((fx< host-kb 0) 0)
+      ((fx< cg-kb 0) host-kb)
+      ((fx< cg-kb host-kb) cg-kb)
+      (t host-kb)))
+
+  ;; Returns effective memory headroom in KiB: min(host MemAvailable, cgroup headroom when capped); fails closed to 0.
+  (def mem-available-kb () -> i64 (!fs-ro !try)
+    (combine-mem-headroom-kb (host-mem-avail-kb) (cgroup-avail-kb)))
+
+  ;; Pure allowed-online-physical resolution for an explicit --cpus string (zero sleep).
+  (def resolve-explicit-cpus ((cs str) (max-n i64)) -> (list i64) (!fs-ro !try)
+    (take-n (one-per-core (allowed-cpus (parse-cpu-list (s/trim cs))) nil nil) (clamp-max-cpus max-n) nil))
+
+  ;; True when every CPU in sel (including CPU 0 if explicitly requested) and its SMT siblings are <= 10% busy.
+  (def- explicit-quiet-loop ((sel (list i64)) (bm any)) -> bool (!fs-ro !try)
+    (cond
+      ((null sel) t)
+      ((fx> (max-busy (siblings (car sel)) bm 0) 100) nil)
+      (t (explicit-quiet-loop (cdr sel) bm))))
+
+  ;; Measures 1-second busyness on an explicit CPU list and returns t iff all selected cores and siblings are quiet.
+  (def- selected-quiet-p ((sel (list i64))) -> bool (!io !fs-ro !exec !try)
+    (if (null sel)
+      nil
+      (let* ((a (read-cpu-ticks))
+             (_s (sh/exec-cmd (list "sleep" "1") ""))
+             (b (read-cpu-ticks))
+             (bm (busy-map a b (make-map))))
+        (explicit-quiet-loop sel bm))))
+
+  ;; Resolves CPU pinning list as #(cpus quiet-bool); filters explicit --cpus to allowed online physical cores
+  ;; and measures their actual quietness (never assuming explicit --cpus are idle, and allowing explicit CPU 0).
   (def pick-cpus ((cpus-opt any) (max-n i64)) -> (vec any) (!io !fs-ro !exec !try)
     (let* ((cap (clamp-max-cpus max-n))
            (cs (cond
@@ -524,7 +789,8 @@
                  (t ""))))
       (cond
         ((not (equal cs ""))
-         (vec (take-n (one-per-core (allowed-cpus (parse-cpu-list cs)) nil nil) cap nil) t))
+         (let ((sel (resolve-explicit-cpus cs cap)))
+           (if (null sel) (vec nil nil) (vec sel (selected-quiet-p sel)))))
         ((not (stringp (sh/which "taskset"))) (vec nil nil))
         (t (quiet-cpus cap)))))
 
