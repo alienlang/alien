@@ -2872,7 +2872,12 @@
       (cond
         ((or (fx= op 0) (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-ovf-dead-p r (cdr xs) lt-m call-arity-m ret-mask (fx- fuel 1)))
         ((fx= op 21) (fx= (fxand ret-mask rb) 0))
-        ((fx= op 9) (fx= (fxand (xa-be-x64-lv-call-use-mask (nth 1 ins) call-arity-m) rb) 0))
+        ((fx= op 9)
+         (if (equal (nth 1 ins) "rt_x64_wr_slow")
+           (cond ((fx= r 10) nil)
+                 ((fx= r 11) t)
+                 (t (xa-be-x64-ovf-dead-p r (cdr xs) lt-m call-arity-m ret-mask (fx- fuel 1))))
+           (fx= (fxand (xa-be-x64-lv-call-use-mask (nth 1 ins) call-arity-m) rb) 0)))
         ((and (or (fx= op 7) (fx= op 8)) (has lt-m (nth 1 ins)))
          (xa-be-x64-ovf-dead-p r (get lt-m (nth 1 ins)) lt-m call-arity-m ret-mask (fx- fuel 1)))
         ((or (and (or (fx= op 4) (fx= op 15) (fx= op 16) (fx= op 70)) (fx= (nth 1 ins) r))

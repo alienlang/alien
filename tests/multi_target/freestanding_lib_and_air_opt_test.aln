@@ -6042,6 +6042,24 @@
                              " n2=" (str (s/contains sn2 "(120 14 7 14 11)")) " n3=" (str (s/contains sn3 "(120 6 7 8 11)"))
                              " n4=" (str (s/contains sn4 "(42 3 7 3 11)")) " n5=" (str (s/contains sn5 "(120 7 12 13 11)")))) 1))))
 
+;; Regression tests for `rt_x64_wr_slow` custom-ABI preservation across x86-64 liveness, load sinking, and slam_graph IRV.
+(def- run-awfy-r25-wr-slow-lv-tests () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((comp (tk/resolve-selftest-compiler))
+         (u-lv (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                 "(((0 \"f\") (14 0 9 24) (1 10 7) (9 \"rt_x64_wr_slow\") (28 10 10) (5 \"ne\" 1) (21) (0 1) (4 0 0) (21)) nil nil nil -1000000000 nil)") ""))
+         (u-sl (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-sink-ld32-cmp-ex" "--args"
+                 "(((0 \"f\") (120 0 7 8 11) (22 1 2) (5 \"e\" 99) (21) (0 99) (1 10 7) (9 \"rt_x64_wr_slow\") (21)) sr1 nil)") ""))
+         (uv-sg (sh/exec-cmd (list "build/alien-ir-verify" "--lib-dir" "lib" "--arch" "x86-64" "--file" "lib/slam_graph.aln") ""))
+         (slv (s/trim (at u-lv 1)))
+         (ssl (s/trim (at u-sl 1)))
+         (ok (and (fx= (at u-lv 0) 0) (s/contains slv "(14 0 9 24)")
+                  (fx= (at u-sl 0) 0) (s/contains ssl "(120 0 7 8 11) (22 1 2)")
+                  (fx= (at uv-sg 0) 0))))
+    (if ok
+      (progn (print "[PASS] AWFY R25 rt_x64_wr_slow liveness regressions: lv-preserve-rax+sink-ld32-preserve-rax+irv-slam-graph") 0)
+      (progn (print-err (cat "[FAIL] AWFY R25 rt_x64_wr_slow liveness: lv=" (str (at u-lv 0)) ":" slv
+                             " sl=" (str (at u-sl 0)) ":" ssl " sg=" (str (at uv-sg 0)))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -6101,7 +6119,8 @@
          (r214 (run-swing214-indirect-wdisp-tests work))
          (r214a (run-swing214-audit-regress-tests work))
          (raw37 (run-awfy-r25-soundness-tests work))
+         (raw38 (run-awfy-r25-wr-slow-lv-tests))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a raw37)))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 raw38))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
