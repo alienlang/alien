@@ -663,6 +663,14 @@
                   (want (and (fx= (len k16) 16) (equal k16 k4)) "outlier knn fanout=16 vs fanout=4 mismatch")
                   (want (and (fx= (len k-far) 1) (fx= (i32-vec-ref k-far 0) (fx- n 2))) "outlier far knn mismatch")))))
 
+;; Regression: large GeoLimits must not wrap 61-bit value-budget negative and falsely reject valid GeoJSON.
+(def- check-geojson-budget-wrap () -> str
+  (let* ((lim-max (gio/make-geolimits 67108864 64 1152921504606846975 1152921504606846975 1152921504606846975))
+         (lim-neg (gio/make-geolimits 67108864 64 -5 0 0))
+         (pt "{\"type\":\"Point\",\"coordinates\":[1,2]}"))
+    (all-of (list (want (r/ok-p (gx/geojson-parse-opts pt lim-max)) "large GeoLimits wrapped value-budget negative")
+                  (want (err? (gx/geojson-parse-opts pt lim-neg)) "negative max-coords must still reject")))))
+
 ;; Runs one named check under xa-try ("" on success).
 (def- run-check ((name str)) -> str (!io !fs-ro !try)
   (let ((res (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
@@ -679,6 +687,7 @@
                                       ((equal name "rtree-delaunay-opt") (check-rtree-delaunay-opt))
                                       ((equal name "rtree-degenerate-ysort") (check-rtree-degenerate-ysort))
                                       ((equal name "rtree-outlier-cluster") (check-rtree-outlier-cluster))
+                                      ((equal name "geojson-budget-wrap") (check-geojson-budget-wrap))
                                       (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
@@ -686,7 +695,7 @@
 (def- names () -> (list str)
   (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "rtree-str-stack" "wasm-stack"
         "extreme-scale" "codec-depth-stack" "cross-and-centroid" "rtree-delaunay-opt" "rtree-degenerate-ysort"
-        "rtree-outlier-cluster"))
+        "rtree-outlier-cluster" "geojson-budget-wrap"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)

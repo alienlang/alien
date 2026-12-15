@@ -351,6 +351,69 @@
             ((fx= digits e) "0")
             (t (sub s digits e)))))))
 
+  ;; Accumulates <= 8 ASCII decimal digits s[i, e) as an exact i64 fixnum.
+  (def- exp-digits-fx ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (exp-digits-fx s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Saturated signed decimal exponent value from s[d, e), clamped to [-100000000, 100000000].
+  (def- parse-exp-sat ((s str) (d i64) (e i64)) -> i64
+    (if (fx>= d e) 0
+      (let* ((b1 (byte s (fx+ d 1)))
+             (neg (fx= b1 45))
+             (sg (if (or (fx= b1 43) neg) (fx+ d 2) (fx+ d 1)))
+             (digits (_cu/skip-zeros s sg e))
+             (n (fx- e digits)))
+        (cond
+          ((fx= n 0) 0)
+          ((fx> n 8) (if neg -100000000 100000000))
+          (t (let ((v (exp-digits-fx s digits e 0))) (if neg (fx- 0 v) v)))))))
+
+  ;; True when any byte in s[i, end) is a non-zero ASCII digit ('1'..'9').
+  (def- has-nz-digit? ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) nil)
+      ((not (fx= (byte s i) 48)) t)
+      (t (has-nz-digit? s (fx+ i 1) end))))
+
+  ;; Appends up to rem digits from s[i, end) into sb and returns the updated buffer.
+  (def- push-sig-digits ((s str) (i i64) (end i64) (rem i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx>= i end) (fx<= rem 0))
+      sb
+      (push-sig-digits s (fx+ i 1) end (fx- rem 1) (strbuf-push-byte! sb (byte s i)))))
+
+  ;; Converts an oversized (> 4 KiB) validated decimal literal into an f64 without exceeding the 64 MiB string cap.
+  (def- long-text-f64 ((s str) (neg bool) (sg i64) (d1 i64) (frac bool) (d2 i64) (e2 i64)) -> f64
+    (let* ((ev (parse-exp-sat s d2 e2))
+           (iz (_cu/skip-zeros s sg d1))
+           (fstart (if frac (fx+ d1 1) d2))
+           (fz (if (fx< iz d1) fstart (_cu/skip-zeros s fstart d2))))
+      (cond
+        ((and (fx>= iz d1) (fx>= fz d2)) (if neg (f64* -1.0 0.0) 0.0))
+        (t
+         (let ((adj (if (fx< iz d1) (fx+ (fx- d1 iz) ev) (fx- ev (fx- fz fstart)))))
+           (cond
+             ((fx> adj 320) (f64/ (if neg -1.0 1.0) 0.0))
+             ((fx< adj -330) (if neg (f64* -1.0 0.0) 0.0))
+             (t
+              (let* (((sb1 !strbuf) (if (fx< iz d1) (push-sig-digits s iz d1 800 (strbuf-new 802)) (strbuf-new 802)))
+                     (n1 (strbuf-len sb1))
+                     (rem1 (fx- 800 n1))
+                     ((sb2 !strbuf) (if (fx< iz d1)
+                                      (push-sig-digits s fstart d2 rem1 sb1)
+                                      (push-sig-digits s fz d2 rem1 sb1)))
+                     (n2 (strbuf-len sb2))
+                     (f-used (fx- n2 n1))
+                     (tail-nz (if (fx< iz d1)
+                                (if (fx> (fx- d1 iz) 800)
+                                  (or (has-nz-digit? s (fx+ iz 800) d1) (has-nz-digit? s fstart d2))
+                                  (has-nz-digit? s (fx+ fstart f-used) d2))
+                                (has-nz-digit? s (fx+ fz f-used) d2)))
+                     (sig (strbuf-to-str (if (and (fx= n2 800) tail-nz) (strbuf-push-byte! sb2 49) sb2)))
+                     (slen (len sig)))
+                (f64 (cat (if neg "-" "") (sub sig 0 1) "."
+                          (if (fx> slen 1) (sub sig 1 slen) "0")
+                          "e" (str (fx- adj 1))))))))))))
+
   ;; Numeric value of text under NUMERIC-class affinity (sqlite3AtoF, alsoAnInt, IntegerAffinity): an
   ;; integer when the text is an integer in the int64 range or an integral real, else a REAL; nil when the
   ;; text is not a well-formed number (surrounding whitespace allowed). Exact integers are built only for
@@ -366,9 +429,11 @@
            (e2 (exponent-end s d2)))
       (cond ((or (fx= ndig 0) (not (fx= e2 b))) nil)
             ((and (not frac) (fx= e2 d2) (fx<= (fx- d1 (_cu/skip-zeros s sg d1)) 19))
-             (let* ((v (digits-int s sg d1 0)) (w (if neg (- 0 v) v)))
+             (let* ((iz (_cu/skip-zeros s sg d1)) (v (digits-int s iz d1 0)) (w (if neg (- 0 v) v)))
                (if (and (<= w 9223372036854775807) (>= w -9223372036854775808)) (r/SqlInt w)
-                 (integer-affinity (f64 (cat (if neg "-" "") (sub s sg d1) ".0"))))))
+                 (integer-affinity (f64 (cat (if neg "-" "") (sub s iz d1) ".0"))))))
+            ((fx> (fx- d2 sg) 4096)
+             (integer-affinity (long-text-f64 s neg sg d1 frac d2 e2)))
             (t (integer-affinity
                  (f64 (cat (if neg "-" "") (if (fx= d1 sg) "0" (sub s sg d1)) "."
                            (if (or (not frac) (fx= d2 (fx+ d1 1))) "0" (sub s (fx+ d1 1) d2))
