@@ -42,11 +42,7 @@ function xaAirRtW1dHmacInitRawRoutine(): unknown {
     [
       [sym("scratch"), sym("ptr"), [sym("alloca"), 128n]],
       [sym("opad"), sym("ptr"), [sym("ptr+"), sym("scratch"), 64n]],
-      [
-        sym("shani"),
-        sym("i64"),
-        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
-      ]
+      [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]]
     ],
     [
       sym("if"),
@@ -358,11 +354,7 @@ function xaAirRtW1dHmacMacRawRoutine(): unknown {
       [sym("scratch"), sym("ptr"), [sym("alloca"), 160n]],
       [sym("mblk"), sym("ptr"), [sym("ptr+"), sym("scratch"), 32n]],
       [sym("sptr"), sym("ptr"), [sym("i64->ptr"), sym("stp")]],
-      [
-        sym("shani"),
-        sym("i64"),
-        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
-      ],
+      [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]],
       [sym("pos"), sym("i64"), 0n]
     ],
     [
@@ -852,11 +844,7 @@ function xaAirRtW1dSha256MidstateRoutines(): unknown {
         [
           [sym("h0p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]]]],
           [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("out_obj"), 16n]]],
-          [
-            sym("shani"),
-            sym("i64"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
-          ]
+          [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]]
         ],
         [
           sym("vstore"),
@@ -1009,11 +997,7 @@ function xaAirRtW1dSha256FromMidRawRoutine(): unknown {
       sym("i64"),
       [sym("bswap64"), [sym("shl"), [sym("+"), sym("pfx"), sym("tot_tail")], 3n]]
     ],
-    [
-      sym("shani"),
-      sym("i64"),
-      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
-    ],
+    [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]],
     [sym("wipe_n"), sym("i64"), 96n]
   ], [sym("store"), sym("i64"), sym("scratch"), 0n, [sym("load"), sym("i64"), sym("sptr"), 0n]], [sym("store"), sym("i64"), sym("scratch"), 8n, [sym("load"), sym("i64"), sym("sptr"), 8n]], [sym("store"), sym("i64"), sym("scratch"), 16n, [sym("load"), sym("i64"), sym("sptr"), 16n]], [sym("store"), sym("i64"), sym("scratch"), 24n, [sym("load"), sym("i64"), sym("sptr"), 24n]], [
     sym("if"),

@@ -311,7 +311,7 @@ func xaAirOptHRtProvenFact(_ rtn: Any?) -> Any? {
             return ["kind", "f64"]
         } else if xaWordRtKind(rtn) == "string" {
             return ["kind", "string"]
-        } else if xaWordRtFixresP(rtn) != nil {
+        } else if (xaWordRtFixresP(rtn) != nil || xaWordRtZcFfiP(rtn) != nil) {
             return "fix"
         } else if xaWordNttRtP(rtn) != nil {
             return ["kind", "i64-vec"]

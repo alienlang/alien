@@ -499,7 +499,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 			return []any{"kind", "f64"}
 		} else if alEqual(xaWordRtKind(rtn), "string") {
 			return []any{"kind", "string"}
-		} else if alTruthy(xaWordRtFixresP(rtn)) {
+		} else if (alTruthy(xaWordRtFixresP(rtn)) || alTruthy(xaWordRtZcFfiP(rtn))) {
 			return "fix"
 		} else if alTruthy(xaWordNttRtP(rtn)) {
 			return []any{"kind", "i64-vec"}

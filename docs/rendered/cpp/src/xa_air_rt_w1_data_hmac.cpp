@@ -213,16 +213,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       al_sym("ptr"),
       sexp(al_sym("ptr+"), al_sym("scratch"), int64_t{64})
     ),
-    sexp(
-      al_sym("shani"),
-      al_sym("i64"),
-      sexp(
-        al_sym("load"),
-        al_sym("i64"),
-        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_sha_ni")),
-        int64_t{0}
-      )
-    )
+    sexp(al_sym("shani"), al_sym("i64"), sexp(al_sym("call"), "rt_w1d_sha256_hw_flag"))
   ), sexp(
     al_sym("if"),
     sexp(al_sym("=="), al_sym("klen"), int64_t{32}),
@@ -879,16 +870,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         sexp(al_sym("ptr+"), al_sym("scratch"), int64_t{32})
       ),
       sexp(al_sym("sptr"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("stp"))),
-      sexp(
-        al_sym("shani"),
-        al_sym("i64"),
-        sexp(
-          al_sym("load"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_sha_ni")),
-          int64_t{0}
-        )
-      ),
+      sexp(al_sym("shani"), al_sym("i64"), sexp(al_sym("call"), "rt_w1d_sha256_hw_flag")),
       sexp(al_sym("pos"), al_sym("i64"), int64_t{0})
     ),
     sexp(
@@ -1634,16 +1616,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
             al_sym("ptr"),
             sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("out_obj"), int64_t{16}))
           ),
-          sexp(
-            al_sym("shani"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_sha_ni")),
-              int64_t{0}
-            )
-          )
+          sexp(al_sym("shani"), al_sym("i64"), sexp(al_sym("call"), "rt_w1d_sha256_hw_flag"))
         ),
         sexp(
           al_sym("vstore"),
@@ -1886,16 +1859,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         sexp(al_sym("shl"), sexp(al_sym("+"), al_sym("pfx"), al_sym("tot_tail")), int64_t{3})
       )
     ),
-    sexp(
-      al_sym("shani"),
-      al_sym("i64"),
-      sexp(
-        al_sym("load"),
-        al_sym("i64"),
-        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_sha_ni")),
-        int64_t{0}
-      )
-    ),
+    sexp(al_sym("shani"), al_sym("i64"), sexp(al_sym("call"), "rt_w1d_sha256_hw_flag")),
     sexp(al_sym("wipe_n"), al_sym("i64"), int64_t{96})
   ), sexp(
     al_sym("store"),

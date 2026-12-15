@@ -3827,7 +3827,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["ctx", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", -1]
         ],
         [
@@ -3836,7 +3836,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["st", "i64"], ["blk", "i64"], ["n", "i64"], ["kp", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", 0]
         ],
         [
@@ -3845,7 +3845,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["ctx", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", -1]
         ],
         [
@@ -3854,7 +3854,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["stp", "i64"], ["rcp", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", 0]
         ],
         [
@@ -3863,7 +3863,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["stp", "i64"], ["mp", "i64"], ["nblk", "i64"], ["rate", "i64"], ["rcp", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", 0]
         ],
         [
@@ -3872,7 +3872,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["dstp", "i64"], ["prevp", "i64"], ["refp", "i64"], ["xorp", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", 0]
         ],
         [
@@ -3881,7 +3881,7 @@ func xaAirRtW1dSimdX64Stubs() -> Any? {
             [["dstp", "i64"], ["prevp", "i64"], ["refp", "i64"], ["xorp", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             ["ret", 0]
         ]
     ]

@@ -3223,14 +3223,10 @@ function xaAirRtW1dCryptoPart01() {
       [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("if"),
-        [
-          sym("!="),
-          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n],
-          0n
-        ],
+        [sym("!="), [sym("call"), "rt_w1d_sha256_hw_flag"], 0n],
         [sym("tailcall"), "rt_sha256_blocks_shani", sym("st"), sym("blk"), 1n],
         [sym("tailcall"), "rt_w1d_sha256_blocks_scalar", sym("st"), sym("blk"), 1n]
       ]
@@ -3241,7 +3237,7 @@ function xaAirRtW1dCryptoPart01() {
       [[sym("st"), sym("ptr")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("memcpy"), sym("st"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]]], 32n],
       [sym("store"), sym("i64"), sym("st"), 32n, 0n]
     ],
@@ -3251,7 +3247,7 @@ function xaAirRtW1dCryptoPart01() {
       [[sym("st"), sym("ptr")], [sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let*"),
         [
@@ -3292,11 +3288,7 @@ function xaAirRtW1dCryptoPart01() {
                 [[sym("end_p"), sym("i64"), [sym("+"), sym("pos"), [sym("shl"), sym("rem_b"), 6n]]]],
                 [
                   sym("if"),
-                  [
-                    sym("!="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n],
-                    0n
-                  ],
+                  [sym("!="), [sym("call"), "rt_w1d_sha256_hw_flag"], 0n],
                   [
                     sym("call-void"),
                     "rt_sha256_blocks_shani",
@@ -3339,7 +3331,7 @@ function xaAirRtW1dCryptoPart01() {
       [[sym("st"), sym("ptr")], [sym("out32"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let*"),
         [
@@ -3459,7 +3451,8 @@ function xaAirRtW1dCryptoPart02() {
       [[sym("msg_ptr"), sym("i64")], [sym("mlen"), sym("i64")], [sym("out32_ptr"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [sym("if"), [sym("<"), sym("mlen"), 0n], [sym("ret")]],
       [
         sym("let*"),
         [
@@ -3467,11 +3460,7 @@ function xaAirRtW1dCryptoPart02() {
           [sym("st"), sym("ptr"), sym("scratch")],
           [sym("blk"), sym("ptr"), [sym("ptr+"), sym("scratch"), 32n]],
           [sym("h0p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]]]],
-          [
-            sym("shani"),
-            sym("i64"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
-          ],
+          [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]],
           [sym("pos"), sym("i64"), 0n]
         ],
         [
@@ -3506,13 +3495,14 @@ function xaAirRtW1dCryptoPart02() {
         [
           sym("let"),
           [
-            [sym("rem"), sym("i64"), [sym("-"), sym("mlen"), sym("pos")]],
+            [sym("rem"), sym("i64"), [sym("and"), sym("mlen"), 63n]],
+            [sym("r8"), sym("i64"), [sym("and"), sym("mlen"), 56n]],
             [sym("mptr"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("msg_ptr"), sym("pos")]]],
             [sym("i"), sym("i64"), 0n]
           ],
           [
             sym("while"),
-            [sym("<="), [sym("+"), sym("i"), 8n], sym("rem")],
+            [sym("<"), sym("i"), sym("r8")],
             [sym("store"), sym("i64"), sym("blk"), sym("i"), [sym("load"), sym("i64"), sym("mptr"), sym("i")]],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
           ],
@@ -3746,11 +3736,7 @@ function xaAirRtW1dHmacSha256RawPiece1() {
     sym("let*"),
     [
       [sym("scratch"), sym("ptr"), [sym("alloca"), 288n]],
-      [
-        sym("shani"),
-        sym("i64"),
-        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
-      ]
+      [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]]
     ],
     [
       sym("if"),
@@ -3790,7 +3776,7 @@ function xaAirRtW1dHmacSha256RawPiece1() {
       ],
       [
         sym("if"),
-        [sym(">"), sym("klen"), 64n],
+        [sym("u>"), sym("klen"), 64n],
         [
           sym("progn"),
           [
@@ -3844,11 +3830,12 @@ function xaAirRtW1dHmacSha256RawPiece1() {
             [sym("kptr"), sym("ptr"), [sym("i64->ptr"), sym("kp")]],
             [sym("ipad"), sym("ptr"), [sym("ptr+"), sym("scratch"), 32n]],
             [sym("opad"), sym("ptr"), [sym("ptr+"), sym("scratch"), 160n]],
+            [sym("k8"), sym("i64"), [sym("and"), sym("klen"), -8n]],
             [sym("i"), sym("i64"), 0n]
           ],
           [
             sym("while"),
-            [sym("<="), [sym("+"), sym("i"), 8n], sym("klen")],
+            [sym("<"), sym("i"), sym("k8")],
             [sym("store"), sym("i64"), sym("ipad"), sym("i"), [sym("load"), sym("i64"), sym("kptr"), sym("i")]],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
           ],
@@ -3932,17 +3919,18 @@ function xaAirRtW1dHmacSha256RawPiece2() {
   return [
     [
       sym("if"),
-      [sym("<"), sym("mlen"), 56n],
+      [sym("u<"), sym("mlen"), 56n],
       [
         sym("let"),
         [
           [sym("mptr"), sym("ptr"), [sym("i64->ptr"), sym("mp")]],
           [sym("mblk"), sym("ptr"), [sym("ptr+"), sym("scratch"), 96n]],
+          [sym("m8"), sym("i64"), [sym("and"), sym("mlen"), -8n]],
           [sym("i"), sym("i64"), 0n]
         ],
         [
           sym("while"),
-          [sym("<="), [sym("+"), sym("i"), 8n], sym("mlen")],
+          [sym("<"), sym("i"), sym("m8")],
           [sym("store"), sym("i64"), sym("mblk"), sym("i"), [sym("load"), sym("i64"), sym("mptr"), sym("i")]],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
         ],
@@ -4030,14 +4018,15 @@ function xaAirRtW1dHmacSha256RawPiece2() {
           [
             sym("let"),
             [
-              [sym("rem"), sym("i64"), [sym("-"), sym("mlen"), sym("pos")]],
+              [sym("rem"), sym("i64"), [sym("and"), sym("mlen"), 63n]],
+              [sym("r8"), sym("i64"), [sym("and"), sym("mlen"), 56n]],
               [sym("mptr"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("mp"), sym("pos")]]],
               [sym("mblk"), sym("ptr"), [sym("ptr+"), sym("scratch"), 96n]],
               [sym("i"), sym("i64"), 0n]
             ],
             [
               sym("while"),
-              [sym("<="), [sym("+"), sym("i"), 8n], sym("rem")],
+              [sym("<"), sym("i"), sym("r8")],
               [sym("store"), sym("i64"), sym("mblk"), sym("i"), [sym("load"), sym("i64"), sym("mptr"), sym("i")]],
               [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
             ],
@@ -4333,7 +4322,8 @@ function xaAirRtW1dHmacSha256RawForm() {
         ],
         sym("->"),
         null,
-        [sym("attrs"), sym("noguard")]
+        [sym("attrs"), sym("noguard"), sym("no-tc")],
+        [sym("if"), [sym("or"), [sym("<"), sym("klen"), 0n], [sym("<"), sym("mlen"), 0n]], [sym("ret")]]
       ],
       [xaAirRtW1dConcat([xaAirRtW1dHmacSha256RawPiece1(), xaAirRtW1dHmacSha256RawPiece2()])]
     ]

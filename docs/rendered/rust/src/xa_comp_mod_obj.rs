@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1750,6 +1750,96 @@ fn xa_obj_life_names_opt(lib_pfx: Val, eb_p: Val) -> Val {
     }
 }
 
+/// Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
+// local
+fn xa_obj_x64_prewarm_init_ir(entry_ir: Val, aead_p: Val, sha_p: Val, r15_p: Val, in_init: Val, acc: Val) -> Val {
+    if (entry_ir.is_none() || ((!al_truthy(&(aead_p))) && (!al_truthy(&(sha_p))))) {
+        if acc.is_none() {
+            entry_ir
+        } else {
+            xa_rev_prepend(acc, entry_ir)
+        }
+    } else {
+        let ins = head(entry_ir);
+        let rest = tail(entry_ir);
+        let l0 = if pairp(ins) {
+            if (head(ins) == 0) {
+                if pairp(tail(ins)) {
+                    (if stringp(head(tail(ins))) { head(tail(ins)) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let in1 = (if (ins == vec![0, "rt_lib_run_init_on_tc"]) { true } else { in_init });
+        let calls = xa_append_fast(
+            (if al_truthy(&(aead_p)) { vec![vec![9, "rt_w1d_aead_hw_flags"]] } else { None }),
+            (if al_truthy(&(sha_p)) { vec![vec![9, "rt_w1d_sha256_hw_flag"]] } else { None })
+        );
+        if (al_truthy(&(in_init)) &&
+            ((ins == vec![21]) || (al_truthy(&(l0)) && (!((l0.len() > 0) && (al_at(l0, 0) == 46)))))) {
+            xa_rev_prepend(acc, entry_ir)
+        } else if (al_truthy(&(in1)) && (!al_truthy(&(r15_p))) && (ins == vec![3, 4, 8, 7])) {
+            xa_rev_prepend(cons(ins, acc), xa_append_fast(calls, cons(vec![2, 7, 4, 8], rest)))
+        } else if (al_truthy(&(in1)) && al_truthy(&(r15_p)) && (ins == vec![1, 5, 4])) {
+            xa_rev_prepend(
+                cons(ins, acc),
+                cons(vec![1, 3, 7], xa_append_fast(calls, cons(vec![1, 7, 3], rest)))
+            )
+        } else {
+            xa_obj_x64_prewarm_init_ir(rest, aead_p, sha_p, r15_p, in1, cons(ins, acc))
+        }
+    }
+}
+
+/// Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn).
+// local
+fn xa_obj_a64_prewarm_init_ir(entry_ir: Val, aead_p: Val, sha_p: Val, in_init: Val, acc: Val) -> Val {
+    if (entry_ir.is_none() || ((!al_truthy(&(aead_p))) && (!al_truthy(&(sha_p))))) {
+        if acc.is_none() {
+            entry_ir
+        } else {
+            xa_rev_prepend(acc, entry_ir)
+        }
+    } else {
+        let ins = head(entry_ir);
+        let rest = tail(entry_ir);
+        let l0 = if pairp(ins) {
+            if al_eq(head(ins), sym("lbl")) {
+                if pairp(tail(ins)) {
+                    (if stringp(head(tail(ins))) { head(tail(ins)) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let in1 = (if (ins == vec![sym("lbl"), "rt_lib_run_init_on_tc"]) { true } else { in_init });
+        let calls = xa_append_fast(
+            (if al_truthy(&(aead_p)) { vec![vec![sym("bl"), "rt_w1d_aead_hw_flags"]] } else { None }),
+            (if al_truthy(&(sha_p)) { vec![vec![sym("bl"), "rt_w1d_sha256_hw_flag"]] } else { None })
+        );
+        if (al_truthy(&(in_init)) &&
+            ((ins == vec![sym("ret")]) || (al_truthy(&(l0)) && (!((l0.len() > 0) && (al_at(l0, 0) == 46)))))) {
+            xa_rev_prepend(acc, entry_ir)
+        } else if (al_truthy(&(in1)) && (ins == vec![sym("mov-rr"), 28, 0])) {
+            xa_rev_prepend(
+                acc,
+                cons(vec![sym("mov-rr"), 19, 0], xa_append_fast(calls, cons(vec![sym("mov-rr"), 28, 19], rest)))
+            )
+        } else {
+            xa_obj_a64_prewarm_init_ir(rest, aead_p, sha_p, in1, cons(ins, acc))
+        }
+    }
+}
+
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
@@ -1764,6 +1854,11 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let rt_irs = nth(1, hyb);
     let bclo_refs1 = nth(2, hyb);
     let kept_m = nth(3, hyb);
+    let entry_ir_2 = if al_truthy(&(lib_p)) {
+        xa_obj_x64_prewarm_init_ir(entry_ir, xa_sb_has_p("rt_w1d_aead_hw_flags", kept_m), xa_sb_has_p("rt_w1d_sha256_hw_flag", kept_m), None, None, None)
+    } else {
+        entry_ir
+    };
     let rt_pos = nth(4, hyb);
     let rt_sdefs = nth(5, hyb);
     let rt_cacc = nth(6, hyb);
@@ -1774,7 +1869,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, HashMap::new());
     let code_refs = {
         let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), tmpl_refs);
-        let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+        let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1);
         let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
         let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
         let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
@@ -1795,7 +1890,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let stub_refs = xa_obj_x64_collect_ref_lbls(pthr_ir, xa_obj_x64_collect_ref_lbls(tramp_base, pre_refs));
     let cstubs = xa_obj_x64_compact_stubs_live_m(obj_alts, kept_m, stub_refs, HashMap::new(), None);
     let code_all = xa_obj_flatten_irs_rev(vec![
-        entry_ir,
+        entry_ir_2,
         cb_enter_ir,
         exp_ir,
         cb_ir,
@@ -2049,11 +2144,17 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             let modf = nth(0, ipr);
             let init_ir = nth(1, ipr);
             let qs_data = nth(2, ipr);
+            let rt_fns = xa_air_mod_funcs(rt_mod);
+            let entry_ir_2 = if al_truthy(&(lib_p)) {
+                xa_obj_x64_prewarm_init_ir(entry_ir, xa_obj_a64_has_fn_p(rt_fns, "rt_w1d_aead_hw_flags"), xa_obj_a64_has_fn_p(rt_fns, "rt_w1d_sha256_hw_flag"), (if al_truthy(&(tc_r15_p)) { tc_r15_p } else { win64_p }), None, None)
+            } else {
+                entry_ir
+            };
             let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
             let code_refs_nt = if (qs_data.is_none() && (!kept_fns.is_none())) {
                 {
                     let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), HashMap::new());
-                    let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+                    let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1);
                     let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
                     let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
                     let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
@@ -2079,7 +2180,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
             let pre_refs = {
                 let __th_1 = xa_obj_x64_collect_ref_lbls(udata, HashMap::new());
-                let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+                let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1);
                 let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
                 let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
                 let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
@@ -2088,7 +2189,6 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
                 xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
             };
-            let rt_fns = xa_air_mod_funcs(rt_mod);
             let tramp_base = xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), uses_jit_p, xa_obj_a64_has_fn_p(rt_fns, "rt_gc_run"), xa_rt_ffi_bmi2_needed_p_fns(rt_fns), pre_refs, tail(pswap));
             let pthr_ir = xa_obj_x64_pthr_ir(win64_p, tc_r15_p, uses_jit_p, pre_refs, sa_p);
             let stub_refs = if al_truthy(&(uses_jit_p)) {
@@ -2102,7 +2202,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 xa_obj_x64_compact_stubs_live(obj_alts, rt_fns, stub_refs, HashMap::new(), None)
             };
             let code_all = xa_obj_flatten_irs_rev(vec![
-                entry_ir,
+                entry_ir_2,
                 cb_enter_ir,
                 exp_ir,
                 cb_ir,
@@ -2487,6 +2587,11 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         let rt_sigs = nth(2, raw);
         let rt_lbl_map = nth(3, raw);
         let rt_names_m = xa_air_rt_rform_names_map(rt_rforms0, HashMap::new());
+        let entry_ir_2 = if al_truthy(&(lib_p)) {
+            xa_obj_a64_prewarm_init_ir(entry_ir, xa_sb_has_p("rt_w1d_aead_hw_flags", rt_names_m), xa_sb_has_p("rt_w1d_sha256_hw_flag", rt_names_m), None, None)
+        } else {
+            entry_ir
+        };
         let rt_dm = xa_be_x64_build_data_map_loop(rt_mod_data, HashMap::new());
         let cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2_2);
         let pswap = xa_obj_a64_apple_pthread_swap_rforms((if al_truthy(&(apple_p)) { apple_p } else { xa_tgt_android_p(tgt_desc) }), rt_rforms0, rt_names_m);
@@ -2517,7 +2622,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         } else {
             {
                 let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), t_refs);
-                let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, __th_1);
+                let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir_2, __th_1);
                 let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
                 let __th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, __th_3);
                 let __th_5 = xa_obj_a64_collect_ref_lbls(init_ir, __th_4);
@@ -2574,7 +2679,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         };
         let tramp_ir = xa_append_fast(tramp_base, cstubs);
         let code_all = xa_obj_flatten_irs_rev(vec![
-            entry_ir,
+            entry_ir_2,
             exp_ir,
             cb_ir,
             tramp_ir,

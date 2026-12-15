@@ -5162,7 +5162,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       [[sym("ctx"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), -1n]
     ],
     [
@@ -5171,7 +5171,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), 0n]
     ],
     [
@@ -5180,7 +5180,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       [[sym("ctx"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), -1n]
     ],
     [
@@ -5189,7 +5189,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), 0n]
     ],
     [
@@ -5204,7 +5204,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       ],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), 0n]
     ],
     [
@@ -5218,7 +5218,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       ],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), 0n]
     ],
     [
@@ -5232,7 +5232,7 @@ export function xaAirRtW1dSimdX64Stubs(): unknown {
       ],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("ret"), 0n]
     ]
   ];
