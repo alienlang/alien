@@ -311,7 +311,7 @@ function xaAirOptDceLiveOps(wl, live) {
  * In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
  */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} live @unique live: !map */
+/** @param {readonly unknown[]} blocks @param {ReadonlyMap<unknown, unknown>} live @param {bigint} b @param {bigint} i @unique live: !map */
 function xaAirOptDceLiveSweep(blocks, todo, live, edits, b, insts, i, acc, changed, dstTail) {
   if ((i >= 0n)) {
     const ins = al_vec_ref(insts, i);

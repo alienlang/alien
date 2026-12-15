@@ -562,6 +562,7 @@ function xaAirRaLivWlLoop(q, inWl, blks, nblks, useVec, defVec, paramVec, ecVec,
 }
 
 /** Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs. */
+/** @param {bigint} defBm @param {bigint} useBm @returns {bigint} */
 function xaAirRaLivBmScanUses(opnds, defBm, useBm) {
   if ((opnds === null)) {
     return useBm;
@@ -583,6 +584,7 @@ function xaAirRaLivBmScanUses(opnds, defBm, useBm) {
 }
 
 /** Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs. */
+/** @param {bigint} defBm @returns {bigint} */
 function xaAirRaLivBmScanDefs(opnds, defBm) {
   if ((opnds === null)) {
     return defBm;
@@ -597,6 +599,7 @@ function xaAirRaLivBmScanDefs(opnds, defBm) {
 }
 
 /** Scans one block's instructions into `(use-bm def-bm has-arena)` bitmasks, returning `nil` if any vreg ID >= 60. */
+/** @param {readonly unknown[]} minsts @param {bigint} i @param {bigint} n @param {bigint} useBm @param {bigint} defBm */
 function xaAirRaLivBmBlkUdInsts(minsts, i, n, useBm, defBm, hasA) {
   if ((i >= n)) {
     return [useBm, defBm, hasA];
@@ -618,6 +621,7 @@ function xaAirRaLivBmBlkUdInsts(minsts, i, n, useBm, defBm, hasA) {
 }
 
 /** Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path. */
+/** @param {bigint} acc @returns {bigint} */
 function xaAirRaLivBmEcSrcs(pairs, acc) {
   if ((pairs === null)) {
     return acc;
@@ -733,7 +737,7 @@ function xaAirRaLivStWl(bs, nblks) {
  * scratch slot `st[3n]`.
  */
 // local
-/** @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint} n @param {readonly unknown[]} paramVec @param {bigint} acc @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function xaAirRaLivBmOut(succs, n, paramVec, ecMap, acc, st) {
   if ((succs === null)) {
     return i64VecSet(st, al_wrap((3n * n)), acc);
@@ -841,6 +845,7 @@ function xaAirRaLivVregsLimOkP(vregs, i, n, lim) {
  * 2-word (120-bit) bitmask liveness helpers for functions with 61..120 vregs.
  * Scans instruction use operands into a 2-word `(lo . hi)` use bitmask, skipping vregs already defined in the block.
  */
+/** @param {bigint} d0 @param {bigint} d1 @param {bigint} u0 @param {bigint} u1 */
 function xaAirRaLivBm2ScanUses(opnds, d0, d1, u0, u1) {
   if ((opnds === null)) {
     return cons(u0, u1);
@@ -859,6 +864,7 @@ function xaAirRaLivBm2ScanUses(opnds, d0, d1, u0, u1) {
 }
 
 /** Scans instruction def operands into a 2-word `(lo . hi)` def bitmask. */
+/** @param {bigint} d0 @param {bigint} d1 */
 function xaAirRaLivBm2ScanDefs(opnds, d0, d1) {
   if ((opnds === null)) {
     return cons(d0, d1);
@@ -875,6 +881,7 @@ function xaAirRaLivBm2ScanDefs(opnds, d0, d1) {
 }
 
 /** Computes 2-word `(use-pair def-pair has-arena)` for one block's instructions. */
+/** @param {readonly unknown[]} minsts @param {bigint} i @param {bigint} n @param {bigint} u0 @param {bigint} u1 @param {bigint} d0 @param {bigint} d1 */
 function xaAirRaLivBm2BlkUd(minsts, i, n, u0, u1, d0, d1, hasA) {
   if ((i >= n)) {
     return [cons(u0, u1), cons(d0, d1), hasA];
@@ -896,6 +903,7 @@ function xaAirRaLivBm2BlkUd(minsts, i, n, u0, u1, d0, d1, hasA) {
 }
 
 /** Encodes a list of vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range. */
+/** @param {bigint} w0 @param {bigint} w1 */
 function xaAirRaBm2FromList(xs, w0, w1) {
   if ((xs === null)) {
     return cons(w0, w1);
@@ -912,6 +920,7 @@ function xaAirRaBm2FromList(xs, w0, w1) {
 }
 
 /** Encodes edge-copy source vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range. */
+/** @param {bigint} w0 @param {bigint} w1 */
 function xaAirRaLivBm2EcSrcs(pairs, w0, w1) {
   if ((pairs === null)) {
     return cons(w0, w1);
@@ -989,7 +998,7 @@ function xaAirRaLivBm2Precompute(blks, i, nblks, useAcc, defAcc, paramAcc, ecAcc
  * slots `st[5n]`, `st[5n+1]`.
  */
 // local
-/** @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint} n @param {readonly unknown[]} paramVec @param {bigint} a0 @param {bigint} a1 @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function xaAirRaLivBm2Out(succs, n, paramVec, ecMap, a0, a1, st) {
   if ((succs === null)) {
     return i64VecSet(i64VecSet(st, al_wrap((5n * n)), a0), al_wrap((al_wrap((5n * n)) + 1n)), a1);
@@ -1088,6 +1097,7 @@ function xaAirRaLivBm2Decode(st, base, i, n, acc) {
  * 4-word (240-bit) bitmask liveness helpers for functions with 121..240 vregs (zero inner loops).
  * Scans use operands into a 4-word `(vec u0 u1 u2 u3)` bitmask, skipping vregs already defined in the block.
  */
+/** @param {bigint} d0 @param {bigint} d1 @param {bigint} d2 @param {bigint} d3 @param {bigint} u0 @param {bigint} u1 @param {bigint} u2 @param {bigint} u3 */
 function xaAirRaLivBm4ScanUses(opnds, d0, d1, d2, d3, u0, u1, u2, u3) {
   if ((opnds === null)) {
     return [u0, u1, u2, u3];
@@ -1114,6 +1124,7 @@ function xaAirRaLivBm4ScanUses(opnds, d0, d1, d2, d3, u0, u1, u2, u3) {
 }
 
 /** Scans def operands into a 4-word `(vec d0 d1 d2 d3)` bitmask. */
+/** @param {bigint} d0 @param {bigint} d1 @param {bigint} d2 @param {bigint} d3 */
 function xaAirRaLivBm4ScanDefs(opnds, d0, d1, d2, d3) {
   if ((opnds === null)) {
     return [d0, d1, d2, d3];
@@ -1136,6 +1147,7 @@ function xaAirRaLivBm4ScanDefs(opnds, d0, d1, d2, d3) {
 }
 
 /** Computes 4-word `(use-vec def-vec has-arena)` for one block's instructions. */
+/** @param {readonly unknown[]} minsts @param {bigint} i @param {bigint} n @param {bigint} u0 @param {bigint} u1 @param {bigint} u2 @param {bigint} u3 @param {bigint} d0 @param {bigint} d1 @param {bigint} d2 @param {bigint} d3 */
 function xaAirRaLivBm4BlkUd(minsts, i, n, u0, u1, u2, u3, d0, d1, d2, d3, hasA) {
   if ((i >= n)) {
     return [[u0, u1, u2, u3], [d0, d1, d2, d3], hasA];
@@ -1157,6 +1169,7 @@ function xaAirRaLivBm4BlkUd(minsts, i, n, u0, u1, u2, u3, d0, d1, d2, d3, hasA) 
 }
 
 /** Encodes integer IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range. */
+/** @param {bigint} w0 @param {bigint} w1 @param {bigint} w2 @param {bigint} w3 */
 function xaAirRaBm4FromList(xs, w0, w1, w2, w3) {
   if ((xs === null)) {
     return [w0, w1, w2, w3];
@@ -1179,6 +1192,7 @@ function xaAirRaBm4FromList(xs, w0, w1, w2, w3) {
 }
 
 /** Encodes edge-copy source vreg IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range. */
+/** @param {bigint} w0 @param {bigint} w1 @param {bigint} w2 @param {bigint} w3 */
 function xaAirRaLivBm4EcSrcs(pairs, w0, w1, w2, w3) {
   if ((pairs === null)) {
     return [w0, w1, w2, w3];
@@ -1271,7 +1285,7 @@ function xaAirRaLivBm4Precompute(blks, i, nblks, useAcc, defAcc, paramAcc, ecAcc
  * `st[9n..9n+3]`.
  */
 // local
-/** @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+/** @param {bigint} n @param {readonly unknown[]} paramVec @param {bigint} a0 @param {bigint} a1 @param {bigint} a2 @param {bigint} a3 @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function xaAirRaLivBm4Out(succs, n, paramVec, ecMap, a0, a1, a2, a3, st) {
   if ((succs === null)) {
     const x = al_wrap((9n * n));
@@ -3772,6 +3786,7 @@ function xaAirRaCcRoots(cand, candL, dlist, n) {
 }
 
 /** Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half). */
+/** @param {readonly unknown[]} v @param {bigint} half @param {bigint} i @param {bigint} n */
 function xaAirRaStLevel(v, half, i, n, acc) {
   if ((al_wrap((i + half)) >= n)) {
     return xaAirListToVec(reverse(acc));
@@ -3781,6 +3796,7 @@ function xaAirRaStLevel(v, half, i, n, acc) {
 }
 
 /** Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty. */
+/** @param {readonly unknown[]} prev @param {bigint} half */
 function xaAirRaStBuildLoop(prev, half, acc) {
   if ((half >= al_len(prev))) {
     return reverse(acc);
@@ -3796,6 +3812,7 @@ function xaAirRaStBuild(v) {
 }
 
 /** floor(log2 n) for n >= 1. */
+/** @param {bigint} n @param {bigint} acc @returns {bigint} */
 function xaAirRaIlog2(n, acc) {
   if ((n <= 1n)) {
     return acc;
@@ -3808,6 +3825,7 @@ function xaAirRaIlog2(n, acc) {
  * OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows,
  * fast-pathing lengths 1 and 2 without computing ilog2.
  */
+/** @param {readonly unknown[]} st @param {bigint} lo @param {bigint} hi @returns {bigint} */
 function xaAirRaStQuery(st, lo, hi) {
   const d = al_wrap((hi - lo));
   if ((d === 1n)) {
@@ -3852,17 +3870,18 @@ function xaAirRaXqPosMasks(ipv, k, n, cspV, posMask, caller, acc) {
 
 /**
  * Fills the next-position table in place for positions `p..maxp`: `nv[p]` is the index of the first interesting
- * position of `ipv` above `p`.
+ * position of `ipv` above `p`, caching `np = ipv[k]` (or `maxp + 1` when `k >= n`) in an unboxed `i64`.
  */
 // local
-/** @param {bigint[]} nv @unique nv: !i64-vec, -> !i64-vec @returns {bigint[]} */
-function xaAirRaXqNextFill(nv, ipv, n, k, p, maxp) {
+/** @param {bigint[]} nv @param {readonly unknown[]} ipv @param {bigint} n @param {bigint} k @param {bigint} np @param {bigint} p @param {bigint} maxp @unique nv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaXqNextFill(nv, ipv, n, k, np, p, maxp) {
   if ((p > maxp)) {
     return nv;
-  } else if (((k < n) && (al_vec_ref(ipv, k) <= p))) {
-    return xaAirRaXqNextFill(nv, ipv, n, al_wrap((k + 1n)), p, maxp);
+  } else if ((np <= p)) {
+    const k1 = al_wrap((k + 1n));
+    return xaAirRaXqNextFill(nv, ipv, n, k1, ((k1 < n) ? al_vec_ref(ipv, k1) : al_wrap((maxp + 1n))), p, maxp);
   } else {
-    return xaAirRaXqNextFill(i64VecSet(nv, p, k), ipv, n, k, al_wrap((p + 1n)), maxp);
+    return xaAirRaXqNextFill(i64VecSet(nv, p, k), ipv, n, k, np, al_wrap((p + 1n)), maxp);
   }
 }
 
@@ -3883,7 +3902,8 @@ function xaAirRaXqContext(xpc, clobMap, target, maxp) {
   );
   const cspV = al_vec_ref(clobMap, 1n);
   const caller = xaAirRaTgtCallerMask(target);
-  const nextV = xaAirRaXqNextFill(new Array(al_idx(((maxp < 0n) ? 0n : al_wrap((maxp + 1n))))).fill(0n), ipv, n, 0n, 0n, maxp);
+  const np0 = ((0n < n) ? al_vec_ref(ipv, 0n) : al_wrap((maxp + 1n)));
+  const nextV = xaAirRaXqNextFill(new Array(al_idx(((maxp < 0n) ? 0n : al_wrap((maxp + 1n))))).fill(0n), ipv, n, 0n, np0, 0n, maxp);
   if ((al_len(xaAirRaTgtRegNames(target)) <= 56n)) {
     return [
       ipv,
@@ -3906,6 +3926,7 @@ function xaAirRaXqContext(xpc, clobMap, target, maxp) {
 }
 
 /** Queries the packed `(mask << 4) | kind` sparse table over ascending live ranges, accumulating OR in `acc`. */
+/** @param {bigint[]} nv @param {readonly unknown[]} pt @param {bigint} acc */
 function xaAirRaXqRangesPacked(rs, nv, pt, acc) {
   if ((rs === null)) {
     if ((acc === 0n)) {
@@ -3931,6 +3952,7 @@ function xaAirRaXqRangesPacked(rs, nv, pt, acc) {
  * Queries the kinds and clobber mask strictly inside the live ranges; returns `(bits . mask)` or nil.
  * When `mt` is nil, `kt` is a single packed `(mask << 4) | kind` sparse table.
  */
+/** @param {bigint[]} nv @param {readonly unknown[]} kt @param {bigint} bits @param {bigint} mask */
 function xaAirRaXqRanges(rs, nv, kt, mt, bits, mask) {
   if ((mt === null)) {
     if ((pairp(rs) && (tail(rs) === null))) {
@@ -3989,6 +4011,7 @@ function xaAirRaXqCsps(rs, cv, acc) {
 }
 
 /** Prepends the positions `cv[k..]` below `hi`. */
+/** @param {readonly unknown[]} cv @param {bigint} k @param {bigint} hi */
 function xaAirRaXqCspsScan(cv, k, hi, acc) {
   if (((k >= al_len(cv)) || (al_vec_ref(cv, k) >= hi))) {
     return acc;
