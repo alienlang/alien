@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -508,9 +508,37 @@ func xaBeX64LeafPreInsExP(ins any, frameLo any, frameHi any) any {
 	)
 }
 
+// Decode a private AArch64 SP-relative scaled access `(ldr-x|str-x|ldr-d|str-d _ 31 uoff)` against frame bounds
+// `[flo, fhi)` (frame size `N = -flo` in `(256, 4080]`): returns negative x29 offset `uoff + flo` when `uoff` is in
+// `[0, 4080]` and `uoff + flo` is an aligned private slot strictly `< -256` inside `[flo, fhi)`, else nil.
+func xaBeLeafA64SpPrivOff(ins any, flo any, fhi any) any {
+	n := alWrap((0 - flo))
+	if (pairp(ins) &&
+		(xaListLen(ins) == 4) &&
+		alEqual(nth(2, ins), 31) &&
+		numberp(nth(3, ins)) &&
+		(n > 256) &&
+		(n <= 4080) &&
+		alTruthy(xaBeX64LeafInP(
+			alHead(ins),
+			[]any{alSym("ldr-x"), alSym("str-x"), alSym("ldr-d"), alSym("str-d")},
+		))) {
+		uoff := nth(3, ins)
+		off := alWrap((uoff + flo))
+		if ((uoff >= 0) && (uoff <= 4080) && (off < -256) && alTruthy(xaBeLeafPrivSlotP(off, flo, fhi))) {
+			return off
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // True when AArch64 MIR ins is legal in a prefix range with private GPR spill bounds [frame-lo, frame-hi): GPR ALU /
 // move / flag ops, rbit, clz, rev, smulh / umulh, mul / madd / msub, labels, control flow, and private negative-x29
-// GPR spills/reloads (`ldur-x`/`stur-x`). Positive [x29 + >=0] is handled solely by the caller-stack verifier.
+// (`ldur-x`/`stur-x`) or deep SP-relative (`ldr-x`/`str-x`) GPR spills/reloads. Positive [x29 + >=0] is handled
+// solely by the caller-stack verifier.
 func xaBeA64LeafPreInsExP(ins any, frameLo any, frameHi any) any {
 	return alAnd(
 		pairp(ins),
@@ -614,13 +642,28 @@ func xaBeA64LeafPreInsExP(ins any, frameLo any, frameHi any) any {
 					},
 				),
 				func() any {
-					return alAnd(
-						xaBeX64LeafInP(alHead(ins), []any{alSym("ldur-x"), alSym("stur-x")}),
+					return alOr(
+						alAnd(
+							xaBeX64LeafInP(alHead(ins), []any{alSym("ldur-x"), alSym("stur-x")}),
+							func() any {
+								return alAnd(
+									alEqual(nth(2, ins), 29),
+									func() any {
+										return xaBeLeafPrivSlotP(nth(3, ins), frameLo, frameHi)
+									},
+								)
+							},
+						),
 						func() any {
 							return alAnd(
-								alEqual(nth(2, ins), 29),
+								xaBeX64LeafInP(alHead(ins), []any{alSym("ldr-x"), alSym("str-x")}),
 								func() any {
-									return xaBeLeafPrivSlotP(nth(3, ins), frameLo, frameHi)
+									return alAnd(
+										(!(xaBeLeafA64SpPrivOff(ins, frameLo, frameHi) == nil)),
+										func() any {
+											return func() any { if alEq(alHead(ins), alSym("ldr-x")) { return (!(alTruthy(xaBeLeafA64FpSpP(nth(1, ins))))) }; return (!(alTruthy(xaBeLeafA64FpP(nth(1, ins))))) }()
+										},
+									)
 								},
 							)
 						},
@@ -1026,6 +1069,8 @@ func xaBeLeafA64TouchesFpSpP(ins any) any {
 			alSym("fmsub-d"),
 			alSym("fcmp-d"),
 			alSym("fcsel-d"),
+			alSym("v-movi0"),
+			alSym("fmov-di"),
 		},
 	)) {
 		return nil
@@ -1412,6 +1457,8 @@ func xaBeA64LeafReadsGprP(ins any, r any) any {
 			alSym("fmsub-d"),
 			alSym("fcmp-d"),
 			alSym("fcsel-d"),
+			alSym("v-movi0"),
+			alSym("fmov-di"),
 			alSym("movz"),
 			alSym("movn"),
 			alSym("cset"),
@@ -1855,23 +1902,34 @@ func xaBeLeafA64X16ConvP(ins any) any {
 	)
 }
 
-// Index immediately after `(stur-x 16 29 off)` following 0..fuel straight-line x16 tag-conversion ops, or -1.
-func xaBeLeafA64MemStoreEnd(code any, j any, off any, fuel any) any {
+// Expected AArch64 private spill store of `x16` to negative x29 offset `off` under frame floor `flo = -N`.
+func xaBeLeafA64X16SpillIns(off any, flo any) any {
+	if (off < -256) {
+		return []any{alSym("str-x"), 16, 31, alWrap((off - flo))}
+	} else {
+		return []any{alSym("stur-x"), 16, 29, off}
+	}
+}
+
+// Index immediately after `(stur-x 16 29 off)` (or `(str-x 16 31 off-flo)` when `off < -256`) following 0..fuel
+// straight-line x16 tag-conversion ops, or -1.
+func xaBeLeafA64MemStoreEnd(code any, j any, off any, flo any, fuel any) any {
 	if ((j >= alLen(code)) || (fuel < 0)) {
 		return -1
-	} else if alEqual(alVecRef(code, j), []any{alSym("stur-x"), 16, 29, off}) {
+	} else if (((off >= -256) || (flo >= -4080)) &&
+		alEqual(alVecRef(code, j), xaBeLeafA64X16SpillIns(off, flo))) {
 		return alWrap((j + 1))
 	} else if alTruthy(xaBeLeafA64X16ConvP(alVecRef(code, j))) {
-		return xaBeLeafA64MemStoreEnd(code, alWrap((j + 1)), off, alWrap((fuel - 1)))
+		return xaBeLeafA64MemStoreEnd(code, alWrap((j + 1)), off, flo, alWrap((fuel - 1)))
 	} else {
 		return -1
 	}
 }
 
-// Verify a spilled non-f64 AArch64 caller-stack unit from conversion start j0: exact store `(stur-x 16 29 off)`
-// after 0..3 straight-line x16 conversions AND `x16` provably dead on every path after that store; returns end or -1.
-func xaBeLeafA64MemUnitEnd(code any, j0 any, off any, lbls any, bail any) any {
-	end := xaBeLeafA64MemStoreEnd(code, j0, off, 3)
+// Verify a spilled non-f64 AArch64 caller-stack unit from conversion start j0: exact store of `x16` to private slot
+// `off` after 0..3 straight-line x16 conversions AND `x16` provably dead on every path after that store; returns end or -1.
+func xaBeLeafA64MemUnitEnd(code any, j0 any, off any, flo any, lbls any, bail any) any {
+	end := xaBeLeafA64MemStoreEnd(code, j0, off, flo, 3)
 	if ((end > 0) && alTruthy(xaBeA64LeafRegDeadP(code, end, 16, lbls, bail))) {
 		return end
 	} else {
@@ -2002,7 +2060,18 @@ func xaBeLeafX64StkAt(code any, i any, stkDesc any, flo any, fhi any, win64P any
 func xaBeLeafA64StkAt(code any, i any, stkDesc any, flo any, fhi any, lbls any, bail any) any {
 	ins := alVecRef(code, i)
 	rm := xaBeLeafA64FpMem(ins)
-	if (rm == nil) {
+	spOff := func() any { if (rm == nil) { return xaBeLeafA64SpPrivOff(ins, flo, fhi) }; return nil }()
+	if (!(spOff == nil)) {
+		op := alHead(ins)
+		if ((alEq(op, alSym("ldr-x")) && (!(alTruthy(xaBeLeafA64FpSpP(nth(1, ins)))))) ||
+			(alEq(op, alSym("str-x")) && (!(alTruthy(xaBeLeafA64FpP(nth(1, ins)))))) ||
+			(alTruthy(xaBeX64LeafInP(op, []any{alSym("ldr-d"), alSym("str-d")})) &&
+				alTruthy(xaBeLeafStkFprOkP(nth(1, ins), "aarch64", nil)))) {
+			return 0
+		} else {
+			return alSym("bad")
+		}
+	} else if (rm == nil) {
 		if alTruthy(xaBeLeafA64TouchesFpSpP(ins)) {
 			return alSym("bad")
 		} else {
@@ -2037,7 +2106,8 @@ func xaBeLeafA64StkAt(code any, i any, stkDesc any, flo any, fhi any, lbls any, 
 			if alEqual(tag, "raw-f64") {
 				if (pairp(home) && alEq(alHead(home), alSym("mem"))) {
 					if (alEqual(ins, []any{alSym("ldr-x"), 16, 29, disp}) &&
-						alEqual(nx, []any{alSym("stur-x"), 16, 29, alTail(home)}) &&
+						((alTail(home) >= -256) || (flo >= -4080)) &&
+						alEqual(nx, xaBeLeafA64X16SpillIns(alTail(home), flo)) &&
 						alTruthy(xaBeLeafPrivSlotP(alTail(home), flo, fhi)) &&
 						alTruthy(xaBeA64LeafRegDeadP(code, alWrap((i + 2)), 16, lbls, bail))) {
 						return []any{2, disp, []any{16}, nil}
@@ -2060,7 +2130,7 @@ func xaBeLeafA64StkAt(code any, i any, stkDesc any, flo any, fhi any, lbls any, 
 					alEq(op, alSym("ldr-x")))) {
 				if alTruthy(xaBeLeafStkGprHomeOkP(nth(1, ins), home, "aarch64", 16)) {
 					if (pairp(home) && alEq(alHead(home), alSym("mem"))) {
-						end := xaBeLeafA64MemUnitEnd(code, alWrap((i + 1)), alTail(home), lbls, bail)
+						end := xaBeLeafA64MemUnitEnd(code, alWrap((i + 1)), alTail(home), flo, lbls, bail)
 						if (end > 0) {
 							return []any{alWrap((end - i)), disp, []any{16}, nil}
 						} else {
@@ -2150,34 +2220,126 @@ func xaBeLeafPrefixWlEx(ctx any, wl any, st any) any {
 	}
 }
 
-// True when ins is a pure bit-exact entry-parcopy FPR register move (`movsd-xx` / `movdqa` on x86-64, `fmov-dd` on
-// AArch64) touching only allowed volatile FPRs (changes zero MXCSR/FPSR flags and zero memory; Section 3.5 entry
-// parallel copies, admitted strictly while in the entry unpacking prefix `ie-p` before any NON_PRE op).
-func xaBeLeafEntryFprCopyP(ins any, isa any, win64P any) any {
+// True when ins is a pure bit-exact entry-parcopy FPR register move or private-frame FPR spill/reload
+// (`movsd-xx`/`movdqa` or `movsd [rbp+off], xmm`/`movsd xmm, [rbp+off]` on x86-64; `fmov-dd` or private
+// `stur-d`/`ldur-d`/`str-d`/`ldr-d` on AArch64) touching only allowed volatile FPRs and private slots in `[flo, fhi)`
+// (changes zero MXCSR/FPSR flags and zero caller/arg_save/cs memory; admitted strictly while in the entry unpacking
+// prefix `ie-p` before any NON_PRE op).
+func xaBeLeafEntryFprCopyP(ins any, isa any, win64P any, flo any, fhi any) any {
 	return alAnd(
 		pairp(ins),
 		func() any {
 			return func() any {
 				if alEqual(isa, "x86-64") {
-					return alAnd(
-						xaBeX64LeafInP(alHead(ins), []any{94, 152}),
+					return alOr(
+						alAnd(
+							xaBeX64LeafInP(alHead(ins), []any{94, 152}),
+							func() any {
+								return alAnd(
+									xaBeLeafStkFprOkP(nth(1, ins), isa, win64P),
+									func() any {
+										return xaBeLeafStkFprOkP(nth(2, ins), isa, win64P)
+									},
+								)
+							},
+						),
 						func() any {
-							return alAnd(
-								xaBeLeafStkFprOkP(nth(1, ins), isa, win64P),
+							return alOr(
+								alAnd(
+									(xaListLen(ins) == 4),
+									func() any {
+										return alAnd(
+											alEqual(alHead(ins), 96),
+											func() any {
+												return alAnd(
+													alEqual(nth(1, ins), 5),
+													func() any {
+														return alAnd(
+															xaBeLeafPrivSlotP(nth(2, ins), flo, fhi),
+															func() any {
+																return xaBeLeafStkFprOkP(nth(3, ins), isa, win64P)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								),
 								func() any {
-									return xaBeLeafStkFprOkP(nth(2, ins), isa, win64P)
+									return alAnd(
+										(xaListLen(ins) == 4),
+										func() any {
+											return alAnd(
+												alEqual(alHead(ins), 95),
+												func() any {
+													return alAnd(
+														alEqual(nth(2, ins), 5),
+														func() any {
+															return alAnd(
+																xaBeLeafPrivSlotP(nth(3, ins), flo, fhi),
+																func() any {
+																	return xaBeLeafStkFprOkP(nth(1, ins), isa, win64P)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
 								},
 							)
 						},
 					)
 				} else {
-					return alAnd(
-						alEq(alHead(ins), alSym("fmov-dd")),
+					return alOr(
+						alAnd(
+							alEq(alHead(ins), alSym("fmov-dd")),
+							func() any {
+								return alAnd(
+									xaBeLeafStkFprOkP(nth(1, ins), isa, nil),
+									func() any {
+										return xaBeLeafStkFprOkP(nth(2, ins), isa, nil)
+									},
+								)
+							},
+						),
 						func() any {
-							return alAnd(
-								xaBeLeafStkFprOkP(nth(1, ins), isa, nil),
+							return alOr(
+								alAnd(
+									(xaListLen(ins) == 4),
+									func() any {
+										return alAnd(
+											xaBeX64LeafInP(alHead(ins), []any{alSym("stur-d"), alSym("ldur-d")}),
+											func() any {
+												return alAnd(
+													alEqual(nth(2, ins), 29),
+													func() any {
+														return alAnd(
+															xaBeLeafPrivSlotP(nth(3, ins), flo, fhi),
+															func() any {
+																return xaBeLeafStkFprOkP(nth(1, ins), isa, nil)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								),
 								func() any {
-									return xaBeLeafStkFprOkP(nth(2, ins), isa, nil)
+									return alAnd(
+										xaBeX64LeafInP(alHead(ins), []any{alSym("str-d"), alSym("ldr-d")}),
+										func() any {
+											return alAnd(
+												(!(xaBeLeafA64SpPrivOff(ins, flo, fhi) == nil)),
+												func() any {
+													return xaBeLeafStkFprOkP(nth(1, ins), isa, nil)
+												},
+											)
+										},
+									)
 								},
 							)
 						},
@@ -2267,7 +2429,7 @@ func xaBeLeafPrefixBlkEx(ctx any, i any, tin any, ieP any, loaded any, lgprs any
 								return alAnd(
 									ieP,
 									func() any {
-										return alAnd((!alTruthy(tin)), func() any { return xaBeLeafEntryFprCopyP(ins, isa, win64P) })
+										return alAnd((!alTruthy(tin)), func() any { return xaBeLeafEntryFprCopyP(ins, isa, win64P, flo, fhi) })
 									},
 								)
 							},

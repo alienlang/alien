@@ -1,0 +1,300 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/leaf_cross_target_parity_test.aln -- Cross-target Tier-1/Tier-2 leaf C-ABI parity:
+;;;   1. Fix 1: AArch64 v-movi0 (+0.0) and fmov-di (8-bit VFP immediates) in Tier-1 and Tier-2 leaf MIR,
+;;;   2. Fix 2: AArch64 deep private spill frames (256 B < N <= 4080 B) via SP-relative scaled ldr/str
+;;;             plus safe Tier-0 decline above 4080 B, including deep spilled caller-stack arguments,
+;;;   3. Fix 3: Win64 and AArch64 entry-parcopy private FPR spill/reload in Tier-1 and Tier-2 leaves
+;;;             with >= 7 live f64 parameters, validated with COFF .pdata/.xdata unwind checks and
+;;;             live x86-64 + qemu-aarch64 execution (fast path and Tier-2 overflow bailout parity).
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cross_target_parity_test.aln
+
+(import str :as s)
+(import sh :as sh)
+
+;; Generate K bindings `(t_i (u64* (u64+ r c1) c2))` keeping all K values live simultaneously.
+(def- gen-binds ((i i64) (k i64) (acc str)) -> str
+  (if (fx>= i k)
+    acc
+    (let ((c1 (str (fx+ (fx* i 3) 1)))
+          (c2 (str (fx+ (fx* i 2) 3))))
+      (gen-binds (fx+ i 1) k
+        (cat acc " (t" (str i) " (u64* (u64+ r " c1 ") " c2 "))")))))
+
+;; Fold t_{k-1}..t_0 in reverse order using linear let* bindings so RA keeps all K temps live.
+(def- gen-fold-binds ((i i64) (prev str) (acc str)) -> str
+  (if (fx< i 0)
+    acc
+    (let ((nm (cat "a" (str i))))
+      (gen-fold-binds (fx- i 1) nm
+        (cat acc " (" nm " (u64-xor (u64+ " prev " t" (str i) ") (u64-shr " prev " 5)))")))))
+
+(def- gen-deep-fn ((nm str) (csym str) (k i64) (t2-p bool) (stk-p bool)) -> str
+  (let* ((params (cond
+                   (stk-p "((s int) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (p9 int))")
+                   (t2-p "((s int) (a int) (b int) (c int))")
+                   (t "((a int) (b int) (c int))")))
+         (cparams (cond
+                    (stk-p "((s i64) (a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64) (p9 u64))")
+                    (t2-p "((s i64) (a u64) (b u64) (c u64))")
+                    (t "((a u64) (b u64) (c u64))")))
+         (seed (cond
+                 (stk-p "(u64+ (u64+ (u64+ a b) (u64+ c d)) (u64+ (u64+ e f) (u64+ (u64+ g h) (u64+ p9 (+ s 1)))))")
+                 (t2-p "(u64+ (u64+ a b) (u64+ c (+ s 1)))")
+                 (t "(u64+ (u64+ a b) c)")))
+         (binds (gen-binds 0 k ""))
+         (fbinds (gen-fold-binds (fx- k 1) "r" "")))
+    (cat "(def " nm " " params " -> int\n"
+         "  (let* ((r " seed ")" binds fbinds ")\n"
+         "    a0))\n"
+         "(export-c \"" csym "\" " nm " " cparams " -> u64)\n")))
+
+(def- fixture-src () -> str
+  (cat
+    ;; Fix 1: Tier-1 and Tier-2 f64 constants (+0.0 -> pxor on x86-64, v-movi0 on AArch64;
+    ;; 1.0 and -2.5 -> fmov-di on AArch64, data-pool on x86-64).
+    "(def par-f64-zero-t1 ((a f64)) -> int (if (f64> a 0.0) 1 0))\n"
+    "(export-c \"par_f64_zero_t1\" par-f64-zero-t1 ((a f64)) -> i64)\n"
+    "(def par-f64-zero-t2 ((s int) (a f64)) -> int\n"
+    "  (let ((s1 (+ s 1))) (if (f64> a 0.0) s1 0)))\n"
+    "(export-c \"par_f64_zero_t2\" par-f64-zero-t2 ((s i64) (a f64)) -> i64)\n"
+    "(def par-f64-c0-t1 ((a f64)) -> f64\n"
+    "  (if (f64> a 0.0) (f64+ a 1.0) (f64- a -2.5)))\n"
+    "(export-c \"par_f64_c0_t1\" par-f64-c0-t1 ((a f64)) -> f64)\n"
+    "(def par-f64-c0-t2 ((s int) (a f64)) -> f64\n"
+    "  (let ((s1 (+ s 1)))\n"
+    "    (if (f64> a 0.0) (f64+ a (f64+ 1.0 (f64 s1))) (f64+ (f64- a -2.5) (f64 s1)))))\n"
+    "(export-c \"par_f64_c0_t2\" par-f64-c0-t2 ((s i64) (a f64)) -> f64)\n"
+    ;; Fix 2: Deep private spill frames on AArch64 (~464 B T1, ~512 B T2, ~1152 B T2, deep stack-arg T2, >4080 B T0).
+    (gen-deep-fn "par-deep-t1" "par_deep_t1" 56 nil nil)
+    (gen-deep-fn "par-deep-t2-mid" "par_deep_t2_mid" 56 t nil)
+    (gen-deep-fn "par-deep-t2-1k" "par_deep_t2_1k" 136 t nil)
+    (gen-deep-fn "par-deep-stk-t2" "par_deep_stk_t2" 56 t t)
+    (gen-deep-fn "par-deep-t1-over" "par_deep_t1_over" 530 nil nil)
+    ;; Fix 3: Win64 and AArch64 entry-parcopy private FPR spill/reload (7 live f64 params, 9 total params).
+    "(def par-fpr-spill-t1 ((s int) (a1 f64) (a2 int) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64\n"
+    "  (let* ((x (f64+ (f64+ a4 a5) (f64+ a6 a7)))\n"
+    "         (y (f64* (f64+ a4 a8) (f64+ a5 a6)))\n"
+    "         (z (f64- (f64* a7 a8) (f64+ a4 a7))))\n"
+    "    (if (> s 0)\n"
+    "      (f64+ (f64+ x y) (f64+ z (f64+ a1 a3)))\n"
+    "      (f64+ a4 (f64+ a5 (f64+ a6 (f64+ a7 (f64+ a8 (f64+ a1 (f64+ a3 (f64 a2)))))))))))\n"
+    "(export-c \"par_fpr_spill_t1\" par-fpr-spill-t1\n"
+    "  ((s i64) (a1 f64) (a2 i64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64)\n"
+    "(def par-fpr-spill-t2 ((s int) (a1 f64) (a2 int) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64\n"
+    "  (let* ((s1 (+ s 1))\n"
+    "         (x (f64+ (f64+ a4 a5) (f64+ a6 a7)))\n"
+    "         (y (f64* (f64+ a4 a8) (f64+ a5 a6)))\n"
+    "         (z (f64- (f64* a7 a8) (f64+ a4 a7))))\n"
+    "    (if (> s1 0)\n"
+    "      (f64+ (f64+ x y) (f64+ z (f64+ a1 (f64+ a3 (f64 s1)))))\n"
+    "      (f64+ a4 (f64+ a5 (f64+ a6 (f64+ a7 (f64+ a8 (f64+ a1 (f64+ a3 (f64 a2)))))))))))\n"
+    "(export-c \"par_fpr_spill_t2\" par-fpr-spill-t2\n"
+    "  ((s i64) (a1 f64) (a2 i64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64)\n"))
+
+(def- shared-c-body () -> str
+  (cat
+    "static uint64_t ref_deep(uint64_t r, int k) {\n"
+    "  uint64_t ts[540];\n"
+    "  for (int i = 0; i < k; i++) ts[i] = (r + (uint64_t)(3*i + 1)) * (uint64_t)(2*i + 3);\n"
+    "  uint64_t acc = r;\n"
+    "  for (int i = k - 1; i >= 0; i--) acc = (acc + ts[i]) ^ (acc >> 5);\n"
+    "  return acc;\n"
+    "}\n"
+    "static double ref_c0_t1(double a) { return a > 0.0 ? a + 1.0 : a - (-2.5); }\n"
+    "static double ref_c0_t2(int64_t s, double a) {\n"
+    "  double s1 = (double)s + 1.0;\n"
+    "  return a > 0.0 ? a + (1.0 + s1) : (a - (-2.5)) + s1;\n"
+    "}\n"
+    "static double ref_fpr_t1(int64_t s, double a1, int64_t a2, double a3, double a4, double a5, double a6, double a7, double a8) {\n"
+    "  double x = (a4 + a5) + (a6 + a7), y = (a4 + a8) * (a5 + a6), z = (a7 * a8) - (a4 + a7);\n"
+    "  return s > 0 ? ((x + y) + (z + (a1 + a3)))\n"
+    "               : (a4 + (a5 + (a6 + (a7 + (a8 + (a1 + (a3 + (double)a2)))))));\n"
+    "}\n"
+    "static double ref_fpr_t2(int64_t s, double a1, int64_t a2, double a3, double a4, double a5, double a6, double a7, double a8) {\n"
+    "  double s1 = (double)s + 1.0;\n"
+    "  double x = (a4 + a5) + (a6 + a7), y = (a4 + a8) * (a5 + a6), z = (a7 * a8) - (a4 + a7);\n"
+    "  return s1 > 0.0 ? ((x + y) + (z + (a1 + (a3 + s1))))\n"
+    "                  : (a4 + (a5 + (a6 + (a7 + (a8 + (a1 + (a3 + (double)a2)))))));\n"
+    "}\n"
+    "static int run_checks(void) {\n"
+    "  int64_t ovf = ((int64_t)1 << 60) - 1;\n"
+    "  double as[4] = {-3.5, 0.0, 0.25, 7.5};\n"
+    "  for (int i = 0; i < 4; i++) {\n"
+    "    FAST_U((uint64_t)par_f64_zero_t1(as[i]), (uint64_t)(as[i] > 0.0 ? 1 : 0));\n"
+    "    FAST_U((uint64_t)par_f64_zero_t2(5, as[i]), (uint64_t)(as[i] > 0.0 ? 6 : 0));\n"
+    "    SLOW_U((uint64_t)par_f64_zero_t2(ovf, as[i]), (uint64_t)(as[i] > 0.0 ? (ovf + 1) : 0));\n"
+    "    FAST_D(par_f64_c0_t1(as[i]), ref_c0_t1(as[i]));\n"
+    "    FAST_D(par_f64_c0_t2(5, as[i]), ref_c0_t2(5, as[i]));\n"
+    "    SLOW_D(par_f64_c0_t2(ovf, as[i]), ref_c0_t2(ovf, as[i]));\n"
+    "  }\n"
+    "  FAST_U(par_deep_t1(11, 22, 33), ref_deep(66, 56));\n"
+    "  FAST_U(par_deep_t2_mid(7, 11, 22, 33), ref_deep(74, 56));\n"
+    "  SLOW_U(par_deep_t2_mid(ovf, 11, 22, 33), ref_deep(66ULL + (uint64_t)ovf + 1ULL, 56));\n"
+    "  FAST_U(par_deep_t2_1k(9, 100, 200, 300), ref_deep(610, 136));\n"
+    "  SLOW_U(par_deep_t2_1k(ovf, 100, 200, 300), ref_deep(600ULL + (uint64_t)ovf + 1ULL, 136));\n"
+    "  FAST_U(par_deep_stk_t2(3, 1,2,3,4,5,6,7,8,9), ref_deep(49, 56));\n"
+    "  SLOW_U(par_deep_stk_t2(ovf, 1,2,3,4,5,6,7,8,9), ref_deep(45ULL + (uint64_t)ovf + 1ULL, 56));\n"
+    "  CHECK_U(par_deep_t1_over(5, 7, 11), ref_deep(23, 530));\n"
+    "  FAST_D(par_fpr_spill_t1(1, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t1(1, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
+    "  FAST_D(par_fpr_spill_t1(-2, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t1(-2, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
+    "  FAST_D(par_fpr_spill_t2(4, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t2(4, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
+    "  SLOW_D(par_fpr_spill_t2(ovf, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t2(ovf, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
+    "  return 0;\n"
+    "}\n"))
+
+(def- decls-c () -> str
+  (cat
+    "int32_t alien_lib_init(void);\n"
+    "int64_t par_f64_zero_t1(double);\n"
+    "int64_t par_f64_zero_t2(int64_t, double);\n"
+    "double par_f64_c0_t1(double);\n"
+    "double par_f64_c0_t2(int64_t, double);\n"
+    "uint64_t par_deep_t1(uint64_t, uint64_t, uint64_t);\n"
+    "uint64_t par_deep_t2_mid(int64_t, uint64_t, uint64_t, uint64_t);\n"
+    "uint64_t par_deep_t2_1k(int64_t, uint64_t, uint64_t, uint64_t);\n"
+    "uint64_t par_deep_stk_t2(int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);\n"
+    "uint64_t par_deep_t1_over(uint64_t, uint64_t, uint64_t);\n"
+    "double par_fpr_spill_t1(int64_t, double, int64_t, double, double, double, double, double, double);\n"
+    "double par_fpr_spill_t2(int64_t, double, int64_t, double, double, double, double, double, double);\n"))
+
+(def- x64-host-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    (decls-c)
+    "static uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }\n"
+    "#define CHECK_U(a,b) do { uint64_t _a=(a), _b=(b); if (_a!=_b) { fprintf(stderr, \"FAIL %d: %llu != %llu\\n\", __LINE__, (unsigned long long)_a, (unsigned long long)_b); return __LINE__; } } while(0)\n"
+    "#define CHECK_D(a,b) CHECK_U(d2u(a), d2u(b))\n"
+    "#define FAST_U CHECK_U\n#define SLOW_U CHECK_U\n#define FAST_D CHECK_D\n#define SLOW_D CHECK_D\n"
+    (shared-c-body)
+    "int main(void) { if (alien_lib_init() != 0) return 2; int r = run_checks(); if (r != 0) return r; printf(\"ALL_OK\\n\"); return 0; }\n"))
+
+(def- a64-host-c () -> str
+  (cat
+    "typedef long int64_t; typedef unsigned long uint64_t; typedef int int32_t;\n"
+    "uint64_t entry_sp; static void *tls; static unsigned reads;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "uint64_t pthread_self(void) { return 1; }\n"
+    "int pthread_getattr_np(uint64_t t, void *a) { return 0; }\n"
+    "int pthread_attr_getstack(void *a, void **b, uint64_t *n) { *n=4ul<<20; *b=(void*)((entry_sp&~4095ul)-*n); return 0; }\n"
+    "int pthread_attr_destroy(void *a) { return 0; }\n"
+    "int pthread_key_create(unsigned *k, void(*d)(void*)) { *k=0; return 0; }\n"
+    "int pthread_key_delete(unsigned k) { tls=0; return 0; }\n"
+    "void *pthread_getspecific(unsigned k) { reads++; return tls; }\n"
+    "int pthread_setspecific(unsigned k, const void *p) { tls=(void*)p; return 0; }\n"
+    "int pthread_join(uint64_t t, void **r) { if (r) *r=0; return 0; }\n"
+    (decls-c)
+    "static uint64_t d2u(double d) { union { double f; uint64_t u; } v; v.f = d; return v.u; }\n"
+    "static void report(const char *s, uint64_t n) { register uint64_t x0 __asm__(\"x0\")=1,x1 __asm__(\"x1\")=(uint64_t)s,x2 __asm__(\"x2\")=n,x8 __asm__(\"x8\")=64; __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\"); }\n"
+    "#define CHECK_U(a,b) do { if ((a)!=(b)) { report(\"FAIL_U\\n\",7); return __LINE__; } } while(0)\n"
+    "#define CHECK_D(a,b) do { if (d2u(a)!=d2u(b)) { report(\"FAIL_D\\n\",7); return __LINE__; } } while(0)\n"
+    "#define FAST_U(a,b) do { unsigned _r=reads; CHECK_U(a,b); if (reads!=_r) { report(\"NOT_FAST\\n\",9); return __LINE__; } } while(0)\n"
+    "#define SLOW_U(a,b) do { unsigned _r=reads; CHECK_U(a,b); if (reads<=_r) { report(\"NOT_SLOW\\n\",9); return __LINE__; } } while(0)\n"
+    "#define FAST_D(a,b) do { unsigned _r=reads; CHECK_D(a,b); if (reads!=_r) { report(\"NOT_FAST\\n\",9); return __LINE__; } } while(0)\n"
+    "#define SLOW_D(a,b) do { unsigned _r=reads; CHECK_D(a,b); if (reads<=_r) { report(\"NOT_SLOW\\n\",9); return __LINE__; } } while(0)\n"
+    (shared-c-body)
+    "int main(void) { if (alien_lib_init() != 0) { report(\"INIT\\n\",5); return 2; } int r = run_checks(); if (r != 0) return r; report(\"ALL_OK\\n\",7); return 0; }\n"))
+
+(def- check ((st (pair i64 i64)) (ok bool) (name str) (detail str)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print-err (cat "[FAIL] " name ": " detail)) (cons (car st) (fx+ (cdr st) 1)))))
+
+(def- find-tool ((name str) (fallback str)) -> str (!io !fs-ro !exec)
+  (let ((w (sh/which name)))
+    (cond
+      ((not (null w)) w)
+      ((and (fx> (len fallback) 0) (fx= (at (sh/exec-cmd (list "test" "-x" fallback) "") 0) 0)) fallback)
+      (t ""))))
+
+(def- want-spec ((target str)) -> str
+  (let ((w64 (equal target "x86-64-pc-windows-msvc"))
+        (a64 (s/contains target "aarch64")))
+    (cat "par_f64_zero_t1=1,par_f64_zero_t2=2,"
+         "par_f64_c0_t1=" (if a64 "1" "0") ",par_f64_c0_t2=" (if a64 "2" "0") ","
+         "par_deep_t1=1,par_deep_t2_mid=2,par_deep_t2_1k=" (if w64 "0" "2") ","
+         "par_deep_stk_t2=2,par_deep_t1_over=0,"
+         "par_fpr_spill_t1=1,par_fpr_spill_t2=2")))
+
+(def- run-qualify ((st (pair i64 i64)) (src str) (target str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "build/alien-run" "bench/leaf_cabi/qualify.aln"
+                               "--target-src" src target (want-spec target)) ""))
+         (ok (and (fx= (at r 0) 0) (s/contains (at r 1) "FAIL=0"))))
+    (check st ok (cat "qualify --target-src " target " (tiers, Section 6.3, unwind/CFI)")
+      (cat "rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))))
+
+(def- check-a64-dis ((st (pair i64 i64)) (a64-obj str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((od (find-tool "llvm-objdump" "/opt/llvm/bin/llvm-objdump")))
+    (if (equal od "")
+      (progn (print "[SKIP] AArch64 disassembly pin: llvm-objdump not found") st)
+      (let* ((d1 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_f64_c0_t1" a64-obj) "") 1))
+             (d2 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_deep_t2_mid" a64-obj) "") 1))
+             (d3 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_deep_t2_1k" a64-obj) "") 1))
+             (st1 (check st (and (s/contains d1 "movi") (s/contains d1 "fmov"))
+                    "aarch64-linux: par_f64_c0_t1 fast body uses movi (v-movi0) and fmov (fmov-di)" d1))
+             (st2 (check st1 (and (s/contains d2 "sub\tsp, sp,") (s/contains d2 "[sp"))
+                    "aarch64-linux: par_deep_t2_mid fast body uses SP-relative scaled spills" d2)))
+        (check st2 (and (s/contains d3 "sub\tsp, sp,") (s/contains d3 "[sp"))
+          "aarch64-linux: par_deep_t2_1k fast body uses SP-relative scaled spills" d3)))))
+
+(def- run-x64-live ((st (pair i64 i64)) (wd str) (src str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((o (sh/path-join wd "x64.o"))
+         (hc (sh/path-join wd "x64_host.c"))
+         (hb (sh/path-join wd "x64_host"))
+         (r0 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--caps" "ffi" "--strict-types" "--strict-c-abi"
+                                "--target" "x86-64-linux" "--file" src "--out-obj" o) "")))
+    (if (not (fx= (at r0 0) 0))
+      (check st nil "x86-64-linux: live parity compile" (at r0 2))
+      (progn
+        (write-file hc (x64-host-c))
+        (let ((r1 (sh/exec-cmd (list "gcc" "-O2" hc o "-lpthread" "-lm" "-o" hb) "")))
+          (if (not (fx= (at r1 0) 0))
+            (check st nil "x86-64-linux: live parity link" (at r1 2))
+            (let ((r2 (sh/exec-cmd (list hb) "")))
+              (check st (and (fx= (at r2 0) 0) (s/contains (at r2 1) "ALL_OK"))
+                "x86-64-linux: live host parity (fast path + Tier-2 bailout)"
+                (cat "rc=" (str (at r2 0)) " out=" (at r2 1) " err=" (at r2 2))))))))))
+
+(def- run-a64-live ((st (pair i64 i64)) (wd str) (a64-obj str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((clang (find-tool "clang" "/usr/bin/clang"))
+         (bundled (at (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") "") 1))
+         (lld (find-tool "ld.lld" bundled))
+         (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((or (equal clang "") (equal lld "") (null qemu))
+       (progn (print "[SKIP] aarch64-linux qemu-aarch64 live parity: clang/ld.lld/qemu-aarch64 not found") st))
+      (t
+       (let* ((hc (sh/path-join wd "a64_host.c"))
+              (ho (sh/path-join wd "a64_host.o"))
+              (hb (sh/path-join wd "a64_host")))
+         (write-file hc (a64-host-c))
+         (let ((r1 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding"
+                                      "-fno-stack-protector" "-nostdlib" "-O2" "-c" hc "-o" ho) "")))
+           (if (not (fx= (at r1 0) 0))
+             (check st nil "aarch64-linux: qemu host compile" (at r1 2))
+             (let ((r2 (sh/exec-cmd (list lld "-static" "-o" hb ho a64-obj) "")))
+               (if (not (fx= (at r2 0) 0))
+                 (check st nil "aarch64-linux: qemu host link" (at r2 2))
+                 (let ((r3 (sh/exec-cmd (list "timeout" "60" qemu hb) "")))
+                   (check st (and (fx= (at r3 0) 0) (s/contains (at r3 1) "ALL_OK"))
+                     "aarch64-linux: qemu-aarch64 live parity (0-TLS fast path + Tier-2 bailout)"
+                     (cat "rc=" (str (at r3 0)) " out=" (at r3 1) " err=" (at r3 2)))))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wd (sh/mktemp-dir "leaf-parity-p3"))
+         (src (sh/path-join wd "parity.aln"))
+         (a64-obj (sh/path-join wd "a64.o")))
+    (write-file src (fixture-src))
+    (let* ((st (cons 0 0))
+           (st (run-qualify st src "x86-64-linux"))
+           (st (run-qualify st src "aarch64-linux"))
+           (st (run-qualify st src "aarch64-apple-darwin"))
+           (st (run-qualify st src "x86-64-pc-windows-msvc"))
+           (ra (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--caps" "ffi" "--strict-types" "--strict-c-abi"
+                                  "--target" "aarch64-linux" "--file" src "--out-obj" a64-obj) ""))
+           (st (check st (fx= (at ra 0) 0) "aarch64-linux: compile parity object" (at ra 2)))
+           (st (if (fx= (at ra 0) 0) (check-a64-dis st a64-obj) st))
+           (st (run-x64-live st wd src))
+           (st (if (fx= (at ra 0) 0) (run-a64-live st wd a64-obj) st)))
+      (sh/rm-rf wd)
+      (print (cat "=== leaf_cross_target_parity_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+      (if (fx= (cdr st) 0) 0 1))))

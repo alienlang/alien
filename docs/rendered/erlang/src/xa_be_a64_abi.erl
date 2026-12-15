@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 180 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_tier2_out_bytes/1, xa_be_a64_fr_csp_call_sites/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info_fn/3, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_args_kinds/4, xa_be_a64_term_stage_need/1, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/3, xa_be_a64_fn_uses_tmp_p/5, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/5, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/12, xa_be_a64_mir_build_defs/11, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan_nhr_csp/5, xa_be_a64_build_mir/2, xa_be_a64_lower_inst_op_c/7, xa_be_a64_lower_call_core/7, xa_be_a64_csp_call_op_p/1, xa_be_a64_csp_insts_ok_p/3, xa_be_a64_csp_blks_ok_p/3, xa_be_a64_csp_count_eq/5, xa_be_a64_csp_count_eq_insts/5, xa_be_a64_csp_cold_unshared_p/5, xa_be_a64_csp_blks_unshared_p/3, xa_be_a64_cold_csp_ok_p/1, xa_be_a64_csp_mode_ok_p/3, xa_be_a64_mir_cold_call/2, xa_be_a64_csp_sites_insts/7, xa_be_a64_csp_sites_blks/6, xa_be_a64_csp_call_sites/2, xa_be_a64_t2_collect_ro_lbls/2, xa_be_a64_t2_rodata_scan/4, xa_be_a64_t2_fmt_rodata/2, xa_be_a64_mir_dump_root/0, xa_be_a64_mir_dump_ev_data/3, xa_be_a64_mir_dump_ev/2, xa_be_a64_mir_dump_head/3, xa_be_a64_csp_ev_cut_p/1, xa_be_a64_csp_ev_noreturn_p/1, xa_be_a64_csp_ev_const/5, xa_be_a64_csp_ev_push/3, xa_be_a64_csp_ev_st_span/1, xa_be_a64_csp_ev_fspan/2, xa_be_a64_csp_ev_xb_drop/2, xa_be_a64_csp_ev_xb_drop_acc/3, xa_be_a64_csp_ev_xb_step/2, xa_be_a64_csp_ev_vnil_p/4, xa_be_a64_csp_ev_pro_src_ok/5, xa_be_a64_csp_ev_fpsave_p/1, xa_be_a64_csp_ev_pro_op_p/1, xa_be_a64_csp_ev_pro_p/4, xa_be_a64_csp_ev_pro_end/5, xa_be_a64_csp_ev_hdr/4, xa_be_a64_csp_ev_pend/6, xa_be_a64_csp_ev_hdr_count/3, xa_be_a64_csp_ev_frame_from/3, xa_be_a64_csp_ev_frame/1, xa_be_a64_csp_ev_ret_ahead_p/3, xa_be_a64_csp_ev_fwd_p/3, xa_be_a64_csp_ev_scrub_end/3, xa_be_a64_csp_ev_origin/3, xa_be_a64_csp_ev_calls/4, xa_be_a64_csp_ev_cs_p/2, xa_be_a64_csp_ev_axb/2, xa_be_a64_csp_ev_spans/6, xa_be_a64_csp_ev_mv_cut_p/1, xa_be_a64_csp_ev_scut_p/1, xa_be_a64_csp_ev_acc_ents/4, xa_be_a64_csp_ev_saves/5, xa_be_a64_csp_ev_run_start/2, xa_be_a64_csp_ev_sp_hits_p/3, xa_be_a64_csp_ev_ld_span/1, xa_be_a64_csp_ev_word_src/4, xa_be_a64_csp_ev_last_store/4, xa_be_a64_csp_ev_no_load_p/4, xa_be_a64_csp_ev_first_touch/6, xa_be_a64_csp_ev_site_p/7, xa_be_a64_csp_ev_nil_src_p/4, xa_be_a64_csp_ev_class/2, xa_be_a64_csp_ev_plan/8, xa_be_a64_csp_ev_plan_text/3, xa_be_a64_csp_ev_sites/7, xa_be_a64_csp_ev_text/1]).
+-export([xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_tier2_out_bytes/1, xa_be_a64_fr_csp_call_sites/1, xa_be_a64_fr_sp_rel_p/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info_fn/3, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_args_kinds/4, xa_be_a64_term_stage_need/1, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/3, xa_be_a64_fn_uses_tmp_p/5, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_mem_xloc/2, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/5, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/12, xa_be_a64_mir_build_defs/11, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan_nhr_csp/5, xa_be_a64_build_mir/2, xa_be_a64_lower_inst_op_c/7, xa_be_a64_lower_call_core/7, xa_be_a64_csp_call_op_p/1, xa_be_a64_csp_insts_ok_p/3, xa_be_a64_csp_blks_ok_p/3, xa_be_a64_csp_count_eq/5, xa_be_a64_csp_count_eq_insts/5, xa_be_a64_csp_cold_unshared_p/5, xa_be_a64_csp_blks_unshared_p/3, xa_be_a64_cold_csp_ok_p/1, xa_be_a64_csp_mode_ok_p/3, xa_be_a64_mir_cold_call/2, xa_be_a64_csp_sites_insts/7, xa_be_a64_csp_sites_blks/6, xa_be_a64_csp_call_sites/2, xa_be_a64_t2_collect_ro_lbls/2, xa_be_a64_t2_rodata_scan/4, xa_be_a64_t2_fmt_rodata/2, xa_be_a64_mir_dump_root/0, xa_be_a64_mir_dump_ev_data/3, xa_be_a64_mir_dump_ev/2, xa_be_a64_mir_dump_head/3, xa_be_a64_csp_ev_cut_p/1, xa_be_a64_csp_ev_noreturn_p/1, xa_be_a64_csp_ev_const/5, xa_be_a64_csp_ev_push/3, xa_be_a64_csp_ev_st_span/1, xa_be_a64_csp_ev_fspan/2, xa_be_a64_csp_ev_xb_drop/2, xa_be_a64_csp_ev_xb_drop_acc/3, xa_be_a64_csp_ev_xb_step/2, xa_be_a64_csp_ev_vnil_p/4, xa_be_a64_csp_ev_pro_src_ok/5, xa_be_a64_csp_ev_fpsave_p/1, xa_be_a64_csp_ev_pro_op_p/1, xa_be_a64_csp_ev_pro_p/4, xa_be_a64_csp_ev_pro_end/5, xa_be_a64_csp_ev_hdr/4, xa_be_a64_csp_ev_pend/6, xa_be_a64_csp_ev_hdr_count/3, xa_be_a64_csp_ev_frame_from/3, xa_be_a64_csp_ev_frame/1, xa_be_a64_csp_ev_ret_ahead_p/3, xa_be_a64_csp_ev_fwd_p/3, xa_be_a64_csp_ev_scrub_end/3, xa_be_a64_csp_ev_origin/3, xa_be_a64_csp_ev_calls/4, xa_be_a64_csp_ev_cs_p/2, xa_be_a64_csp_ev_axb/2, xa_be_a64_csp_ev_spans/6, xa_be_a64_csp_ev_mv_cut_p/1, xa_be_a64_csp_ev_scut_p/1, xa_be_a64_csp_ev_acc_ents/4, xa_be_a64_csp_ev_saves/5, xa_be_a64_csp_ev_run_start/2, xa_be_a64_csp_ev_sp_hits_p/3, xa_be_a64_csp_ev_ld_span/1, xa_be_a64_csp_ev_word_src/4, xa_be_a64_csp_ev_last_store/4, xa_be_a64_csp_ev_no_load_p/4, xa_be_a64_csp_ev_first_touch/6, xa_be_a64_csp_ev_site_p/7, xa_be_a64_csp_ev_nil_src_p/4, xa_be_a64_csp_ev_class/2, xa_be_a64_csp_ev_plan/8, xa_be_a64_csp_ev_plan_text/3, xa_be_a64_csp_ev_sites/7, xa_be_a64_csp_ev_text/1]).
 
 %% Identify runtime functions using the variadic `(x0=argc, x1=argv_ptr)` ABI rather than fixed arg regs.
 % -spec xa_be_a64_rt_variadic_p(string()) -> boolean().
@@ -821,6 +821,14 @@ xa_be_a64_fr_csp_call_sites(Fr) ->
         false -> nil
     end.
 
+%% Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+%% `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+xa_be_a64_fr_sp_rel_p(Fr) ->
+    case (al_len(Fr) > 28) of
+        true -> al_at(Fr, 28);
+        false -> nil
+    end.
+
 %% Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 xa_be_a64_attr_flag_p(Attrs, Key) ->
     H = xa_air_v_get_attr(Attrs, Key),
@@ -1413,6 +1421,20 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
             false -> al_wrap((xa_be_a64_align_up(al_wrap((TmpBase + 64)), 16) + T2Out))
         end
     end,
+    SpRelP = case al_truthy(ForceFrameP) of
+        true ->
+            ((not al_truthy(FramelessP)) andalso
+                (not al_truthy(EffCounted)) andalso
+                (not al_truthy(IsrP)) andalso
+                (not al_truthy(HasCall)) andalso
+                (not al_truthy(HasSimd)) andalso
+                (not al_truthy(HasAlloca)) andalso
+                (ProfFid =:= nil orelse ProfFid =:= []) andalso
+                (T2Out =:= 0) andalso
+                (TotalBelow > 256) andalso
+                (TotalBelow =< 4080));
+        false -> nil
+    end,
     Fr = al_vec([
         'a64-frame',
         EffCounted,
@@ -1438,12 +1460,29 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
         ProfOff,
         AllocaBaseFpOff,
         AllocaOffsMap,
-        PosAfterProf,
+        case al_truthy(SpRelP) of
+            true -> nil;
+            false -> PosAfterProf
+        end,
         nil,
         T2Out,
-        xa_be_a64_csp_call_sites(AirFn, RaRes)
+        xa_be_a64_csp_call_sites(AirFn, RaRes),
+        SpRelP
     ]),
     al_put(Fr, 25, xa_be_a64_build_xlocs(Vregs, 0, Nv, LocMap, Fr, nil)).
+
+%% Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+%% holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+xa_be_a64_mem_xloc(Off, Fr) ->
+    case (al_truthy(xa_be_a64_fr_sp_rel_p(Fr)) andalso (Off < -256)) of
+        true ->
+            Uoff = al_wrap((xa_be_a64_fr_tot_below(Fr) + Off)),
+            case ((Uoff >= 0) andalso (Uoff =< 4080) andalso ((Uoff band 7) =:= 0)) of
+                true -> ['mem-sp' | al_cons(Off, Uoff)];
+                false -> al_cons(mem, Off)
+            end;
+        false -> al_cons(mem, Off)
+    end.
 
 %% Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
 xa_be_a64_resolve_loc_typed(Loc, SimdP, Fr) ->
@@ -1461,16 +1500,16 @@ xa_be_a64_resolve_loc_typed(Loc, SimdP, Fr) ->
         false -> case (is_list(Loc) andalso Loc =/= []) of
             true -> Tag = al_car(Loc),
             case (Tag =:= 'gc-slot') of
-                true -> al_cons(mem, al_wrap((-16 - al_wrap((8 * al_nth(1, Loc))))));
+                true -> xa_be_a64_mem_xloc(al_wrap((-16 - al_wrap((8 * al_nth(1, Loc))))), Fr);
                 false -> case (Tag =:= 'raw-slot') of
                     true -> Off = maps:get(al_nth(1, Loc), xa_be_a64_fr_raw_map(Fr), nil),
                     case (Off =:= nil orelse Off =:= []) of
                         true -> error(("Missing raw-slot offset: " ++ al_str(al_nth(1, Loc))));
                         false ->
-                            al_cons(case al_truthy(SimdP) of
-    true -> 'mem-simd';
-    false -> mem
-end, Off)
+                            case al_truthy(SimdP) of
+                                true -> al_cons('mem-simd', Off);
+                                false -> xa_be_a64_mem_xloc(Off, Fr)
+                            end
                     end;
                     false -> case (Tag =:= 'simd-slot') of
                         true -> Off_1 = maps:get(al_nth(1, Loc), xa_be_a64_fr_raw_map(Fr), nil),
@@ -1479,7 +1518,7 @@ end, Off)
                             false -> al_cons('mem-simd', Off_1)
                         end;
                         false -> case (Tag =:= 'scratch-slot') of
-                            true -> al_cons(mem, xa_be_a64_fr_tmp0(Fr));
+                            true -> xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(Fr), Fr);
                             false -> case (Tag =:= 'fp-tmp') of
                                 true -> al_cons('mem-16tmp', xa_be_a64_fr_tmp0(Fr));
                                 false -> case (Tag =:= 'fp-tmp2') of
@@ -1598,23 +1637,26 @@ xa_be_a64_load_gpr(Xloc, Reg, St) ->
             true -> St;
             false -> xa_be_a64_emit(['mov-rr', Reg, Val], St)
         end;
-        false -> case ((Tag =:= mem) orelse (Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
-            true -> xa_be_a64_emit_load_off(
-                x,
-                Reg,
-                29,
-                Val,
-                case (Reg =:= 17) of
-                    true -> 16;
-                    false -> 17
-                end,
-                St
-            );
-            false -> case (Tag =:= fpr) of
-                true -> xa_be_a64_emit(['fmov-xd', Reg, Val], St);
-                false -> case (Tag =:= nil orelse Tag =:= []) of
-                    true -> St;
-                    false -> error(("a64: GPR load from unsupported location " ++ format_sexp(Xloc)))
+        false -> case (Tag =:= 'mem-sp') of
+            true -> xa_be_a64_emit(['ldr-x', Reg, 31, al_cdr(Val)], St);
+            false -> case ((Tag =:= mem) orelse (Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
+                true -> xa_be_a64_emit_load_off(
+                    x,
+                    Reg,
+                    29,
+                    Val,
+                    case (Reg =:= 17) of
+                        true -> 16;
+                        false -> 17
+                    end,
+                    St
+                );
+                false -> case (Tag =:= fpr) of
+                    true -> xa_be_a64_emit(['fmov-xd', Reg, Val], St);
+                    false -> case (Tag =:= nil orelse Tag =:= []) of
+                        true -> St;
+                        false -> error(("a64: GPR load from unsupported location " ++ format_sexp(Xloc)))
+                    end
                 end
             end
         end
@@ -1630,34 +1672,37 @@ xa_be_a64_store_gpr(Xloc, Reg, St) ->
             true -> St;
             false -> xa_be_a64_emit(['mov-rr', Val, Reg], St)
         end;
-        false -> case ((Tag =:= mem) orelse (Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
-            true -> case ((Reg =:= 17) andalso (not al_truthy(xa_be_a64_off_direct_p(Val, 8)))) of
-                true ->
-                    _Th1 = St,
-                    _Th2 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th1),
-                    _Th3 = xa_be_a64_emit(['str-x', 16, 31, 0], _Th2),
-                    _Th4 = xa_be_a64_emit_add_off(16, 29, Val, 16, _Th3),
-                    _Th5 = xa_be_a64_emit(['str-x', 17, 16, 0], _Th4),
-                    _Th6 = xa_be_a64_emit(['ldr-x', 16, 31, 0], _Th5),
-                    xa_be_a64_emit(['add-i', 31, 31, 16], _Th6);
-                false ->
-                    xa_be_a64_emit_store_off(
-                        x,
-                        Reg,
-                        29,
-                        Val,
-                        case (Reg =:= 17) of
-                            true -> 16;
-                            false -> 17
-                        end,
-                        St
-                    )
-            end;
-            false -> case (Tag =:= fpr) of
-                true -> xa_be_a64_emit(['fmov-dx', Val, Reg], St);
-                false -> case (Tag =:= nil orelse Tag =:= []) of
-                    true -> St;
-                    false -> error(("a64: GPR store to unsupported location " ++ format_sexp(Xloc)))
+        false -> case (Tag =:= 'mem-sp') of
+            true -> xa_be_a64_emit(['str-x', Reg, 31, al_cdr(Val)], St);
+            false -> case ((Tag =:= mem) orelse (Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
+                true -> case ((Reg =:= 17) andalso (not al_truthy(xa_be_a64_off_direct_p(Val, 8)))) of
+                    true ->
+                        _Th1 = St,
+                        _Th2 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th1),
+                        _Th3 = xa_be_a64_emit(['str-x', 16, 31, 0], _Th2),
+                        _Th4 = xa_be_a64_emit_add_off(16, 29, Val, 16, _Th3),
+                        _Th5 = xa_be_a64_emit(['str-x', 17, 16, 0], _Th4),
+                        _Th6 = xa_be_a64_emit(['ldr-x', 16, 31, 0], _Th5),
+                        xa_be_a64_emit(['add-i', 31, 31, 16], _Th6);
+                    false ->
+                        xa_be_a64_emit_store_off(
+                            x,
+                            Reg,
+                            29,
+                            Val,
+                            case (Reg =:= 17) of
+                                true -> 16;
+                                false -> 17
+                            end,
+                            St
+                        )
+                end;
+                false -> case (Tag =:= fpr) of
+                    true -> xa_be_a64_emit(['fmov-dx', Val, Reg], St);
+                    false -> case (Tag =:= nil orelse Tag =:= []) of
+                        true -> St;
+                        false -> error(("a64: GPR store to unsupported location " ++ format_sexp(Xloc)))
+                    end
                 end
             end
         end
@@ -1676,15 +1721,18 @@ xa_be_a64_load_fpr(Xloc, Freg, Fr, St) ->
                 false -> xa_be_a64_emit(['fmov-dd', Freg, Val], St)
             end
         end;
-        false -> case (Tag =:= mem) of
-            true -> xa_be_a64_emit_load_off(d, Freg, 29, Val, 17, St);
-            false -> case ((Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
-                true -> xa_be_a64_emit_load_off(q, Freg, 29, Val, 17, St);
-                false -> case (Tag =:= gpr) of
-                    true -> xa_be_a64_emit(['fmov-dx', Freg, Val], St);
-                    false -> case (Tag =:= nil orelse Tag =:= []) of
-                        true -> St;
-                        false -> error(("a64: FPR load from unsupported location " ++ format_sexp(Xloc)))
+        false -> case (Tag =:= 'mem-sp') of
+            true -> xa_be_a64_emit(['ldr-d', Freg, 31, al_cdr(Val)], St);
+            false -> case (Tag =:= mem) of
+                true -> xa_be_a64_emit_load_off(d, Freg, 29, Val, 17, St);
+                false -> case ((Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
+                    true -> xa_be_a64_emit_load_off(q, Freg, 29, Val, 17, St);
+                    false -> case (Tag =:= gpr) of
+                        true -> xa_be_a64_emit(['fmov-dx', Freg, Val], St);
+                        false -> case (Tag =:= nil orelse Tag =:= []) of
+                            true -> St;
+                            false -> error(("a64: FPR load from unsupported location " ++ format_sexp(Xloc)))
+                        end
                     end
                 end
             end
@@ -1732,15 +1780,18 @@ xa_be_a64_store_fpr(Xloc, Freg, Fr, St) ->
                 false -> xa_be_a64_emit(['fmov-dd', Val, Freg], St)
             end
         end;
-        false -> case (Tag =:= mem) of
-            true -> xa_be_a64_emit_store_off(d, Freg, 29, Val, 17, St);
-            false -> case ((Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
-                true -> xa_be_a64_emit_store_off(q, Freg, 29, Val, 17, St);
-                false -> case (Tag =:= gpr) of
-                    true -> xa_be_a64_emit(['fmov-xd', Val, Freg], St);
-                    false -> case (Tag =:= nil orelse Tag =:= []) of
-                        true -> St;
-                        false -> error(("a64: FPR store to unsupported location " ++ format_sexp(Xloc)))
+        false -> case (Tag =:= 'mem-sp') of
+            true -> xa_be_a64_emit(['str-d', Freg, 31, al_cdr(Val)], St);
+            false -> case (Tag =:= mem) of
+                true -> xa_be_a64_emit_store_off(d, Freg, 29, Val, 17, St);
+                false -> case ((Tag =:= 'mem-simd') orelse (Tag =:= 'mem-16tmp')) of
+                    true -> xa_be_a64_emit_store_off(q, Freg, 29, Val, 17, St);
+                    false -> case (Tag =:= gpr) of
+                        true -> xa_be_a64_emit(['fmov-xd', Val, Freg], St);
+                        false -> case (Tag =:= nil orelse Tag =:= []) of
+                            true -> St;
+                            false -> error(("a64: FPR store to unsupported location " ++ format_sexp(Xloc)))
+                        end
                     end
                 end
             end
@@ -1782,17 +1833,22 @@ xa_be_a64_mov_xloc(DstXloc, SrcXloc, Fr, St) ->
                                         _Th6 = xa_be_a64_emit(['ldr-x', 16, 31, 0], _Th5),
                                         xa_be_a64_emit(['add-i', 31, 31, 16], _Th6)
                                 end;
-                                false -> St1 = xa_be_a64_emit_load_off(x, 17, 29, Sv, 17, St),
-                                case al_truthy(xa_be_a64_off_direct_p(Dv, 8)) of
-                                    true -> xa_be_a64_emit_store_off(x, 17, 29, Dv, 17, St1);
-                                    false ->
-                                        _Th1_2 = St1,
+                                false -> St1 = case (ST =:= 'mem-sp') of
+                                    true -> xa_be_a64_emit(['ldr-x', 17, 31, al_cdr(Sv)], St);
+                                    false -> xa_be_a64_emit_load_off(x, 17, 29, Sv, 17, St)
+                                end,
+                                case (Dt =:= 'mem-sp') of
+                                    true -> xa_be_a64_emit(['str-x', 17, 31, al_cdr(Dv)], St1);
+                                    false -> case al_truthy(xa_be_a64_off_direct_p(Dv, 8)) of
+                                        true -> xa_be_a64_emit_store_off(x, 17, 29, Dv, 17, St1);
+                                        false -> _Th1_2 = St1,
                                         _Th2_2 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th1_2),
                                         _Th3_1 = xa_be_a64_emit(['str-x', 16, 31, 0], _Th2_2),
                                         _Th4_1 = xa_be_a64_emit_add_off(16, 29, Dv, 16, _Th3_1),
                                         _Th5_1 = xa_be_a64_emit(['str-x', 17, 16, 0], _Th4_1),
                                         _Th6_1 = xa_be_a64_emit(['ldr-x', 16, 31, 0], _Th5_1),
                                         xa_be_a64_emit(['add-i', 31, 31, 16], _Th6_1)
+                                    end
                                 end
                             end
                         end

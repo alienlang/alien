@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 92 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_leaf_flags_may_write_p/1, xa_be_a64_leaf_nzcv_may_write_p/1, xa_be_leaf_mir_labels/4, xa_be_leaf_mir_preds/4, xa_be_leaf_mir_br_lbl/2, xa_be_leaf_mir_term_p/2, xa_be_leaf_mir_pad_p/1, xa_be_leaf_mir_fall_pred/3, xa_be_leaf_priv_slot_p/3, xa_be_x64_leaf_pre_ins_ex_p/3, xa_be_a64_leaf_pre_ins_ex_p/3, xa_be_leaf_tag_stk_sz/1, xa_be_leaf_stk_entry/2, xa_be_leaf_stk_gpr_ok_p/2, xa_be_leaf_stk_fpr_ok_p/3, xa_be_leaf_stk_overlap_p/3, xa_be_leaf_stk_all_loaded_p/2, xa_be_leaf_mir_has_br_to_p/4, xa_be_leaf_stk_desc_ok_p/5, xa_be_leaf_stk_desc_loop/10, xa_be_leaf_x64_fp_sp_p/1, xa_be_leaf_x64_touches_fp_sp_p/1, xa_be_leaf_a64_fp_p/1, xa_be_leaf_a64_fp_sp_p/1, xa_be_leaf_a64_touches_fp_sp_p/1, xa_be_leaf_x64_rbp_mem/1, xa_be_leaf_a64_fp_mem/1, xa_be_leaf_vec_slice/2, xa_be_leaf_vec_slice_acc/3, xa_be_a64_leaf_reads_gpr_p/2, xa_be_a64_leaf_pure_def_gpr_p/2, xa_be_a64_leaf_reg_dead_p/5, xa_be_a64_leaf_reg_dead_wl/6, xa_be_leaf_stk_gpr_home_ok_p/4, xa_be_leaf_x64_r11_conv_p/1, xa_be_leaf_x64_mem_store_end/4, xa_be_leaf_x64_mem_unit_end/4, xa_be_leaf_a64_x16_conv_p/1, xa_be_leaf_a64_mem_store_end/4, xa_be_leaf_a64_mem_unit_end/5, xa_be_leaf_x64_stk_at/7, xa_be_leaf_a64_stk_at/7, xa_be_leaf_prefix_ok_ex2_p/8, xa_be_leaf_prefix_wl_ex/3, xa_be_leaf_entry_fpr_copy_p/3, xa_be_leaf_prefix_blk_ex/7, xa_be_x64_leaf_writes_p/2, xa_be_x64_leaf_zero_test_p/2, xa_be_leaf_wit_of/2, xa_be_leaf_w2_p/1, xa_be_leaf_sar_ok_p/1, xa_be_leaf_w1_word_ok_p/2, xa_be_x64_leaf_inv_cc/1, xa_be_x64_leaf_reach_flag_any/2, xa_be_x64_leaf_rfa_loop/2, xa_be_x64_leaf_no_write_in/4, xa_be_x64_leaf_nz_at_p/5, xa_be_x64_leaf_nz_branch_p/4, xa_be_x64_leaf_wwalk/10, xa_be_x64_leaf_wpreds/11, xa_be_x64_leaf_zwalk/7, xa_be_x64_leaf_zpreds/8, xa_be_x64_leaf_zdef/10, xa_be_x64_leaf_bind_p/6, xa_be_x64_leaf_bwalk/9, xa_be_x64_leaf_bpreds/10, xa_be_x64_leaf_chain_src/3, xa_be_x64_leaf_copy_into_loc_p/3, xa_be_x64_leaf_slot_written_p/2, xa_be_x64_leaf_loc_written_p/2, xa_be_x64_leaf_div_clobber_p/3, xa_be_x64_leaf_ex_at_p/3, xa_be_x64_leaf_rdx_shadow_p/3, xa_be_x64_leaf_in_shadow_p/3, xa_be_x64_leaf_rax_load/2, xa_be_x64_leaf_no_branch_in/3, xa_be_x64_leaf_rdx_zero/2, xa_be_x64_leaf_same_val_p/4, xa_be_x64_leaf_reach_def/3, xa_be_x64_leaf_sdiv_ex/5, xa_be_x64_leaf_guard_pair/4, xa_be_x64_leaf_guard_div_p/3, xa_be_x64_leaf_guard_min/2, xa_be_x64_leaf_guard_min_cc/3, xa_be_x64_leaf_min_reach/4, xa_be_x64_leaf_reach_wl/5, xa_be_x64_leaf_succs/3, xa_be_x64_leaf_rdx_kill_p/1, xa_be_x64_leaf_div_ok_p/3, xa_be_x64_leaf_div_scan/7]).
+-export([xa_be_x64_leaf_flags_may_write_p/1, xa_be_a64_leaf_nzcv_may_write_p/1, xa_be_leaf_mir_labels/4, xa_be_leaf_mir_preds/4, xa_be_leaf_mir_br_lbl/2, xa_be_leaf_mir_term_p/2, xa_be_leaf_mir_pad_p/1, xa_be_leaf_mir_fall_pred/3, xa_be_leaf_priv_slot_p/3, xa_be_x64_leaf_pre_ins_ex_p/3, xa_be_leaf_a64_sp_priv_off/3, xa_be_a64_leaf_pre_ins_ex_p/3, xa_be_leaf_tag_stk_sz/1, xa_be_leaf_stk_entry/2, xa_be_leaf_stk_gpr_ok_p/2, xa_be_leaf_stk_fpr_ok_p/3, xa_be_leaf_stk_overlap_p/3, xa_be_leaf_stk_all_loaded_p/2, xa_be_leaf_mir_has_br_to_p/4, xa_be_leaf_stk_desc_ok_p/5, xa_be_leaf_stk_desc_loop/10, xa_be_leaf_x64_fp_sp_p/1, xa_be_leaf_x64_touches_fp_sp_p/1, xa_be_leaf_a64_fp_p/1, xa_be_leaf_a64_fp_sp_p/1, xa_be_leaf_a64_touches_fp_sp_p/1, xa_be_leaf_x64_rbp_mem/1, xa_be_leaf_a64_fp_mem/1, xa_be_leaf_vec_slice/2, xa_be_leaf_vec_slice_acc/3, xa_be_a64_leaf_reads_gpr_p/2, xa_be_a64_leaf_pure_def_gpr_p/2, xa_be_a64_leaf_reg_dead_p/5, xa_be_a64_leaf_reg_dead_wl/6, xa_be_leaf_stk_gpr_home_ok_p/4, xa_be_leaf_x64_r11_conv_p/1, xa_be_leaf_x64_mem_store_end/4, xa_be_leaf_x64_mem_unit_end/4, xa_be_leaf_a64_x16_conv_p/1, xa_be_leaf_a64_x16_spill_ins/2, xa_be_leaf_a64_mem_store_end/5, xa_be_leaf_a64_mem_unit_end/6, xa_be_leaf_x64_stk_at/7, xa_be_leaf_a64_stk_at/7, xa_be_leaf_prefix_ok_ex2_p/8, xa_be_leaf_prefix_wl_ex/3, xa_be_leaf_entry_fpr_copy_p/5, xa_be_leaf_prefix_blk_ex/7, xa_be_x64_leaf_writes_p/2, xa_be_x64_leaf_zero_test_p/2, xa_be_leaf_wit_of/2, xa_be_leaf_w2_p/1, xa_be_leaf_sar_ok_p/1, xa_be_leaf_w1_word_ok_p/2, xa_be_x64_leaf_inv_cc/1, xa_be_x64_leaf_reach_flag_any/2, xa_be_x64_leaf_rfa_loop/2, xa_be_x64_leaf_no_write_in/4, xa_be_x64_leaf_nz_at_p/5, xa_be_x64_leaf_nz_branch_p/4, xa_be_x64_leaf_wwalk/10, xa_be_x64_leaf_wpreds/11, xa_be_x64_leaf_zwalk/7, xa_be_x64_leaf_zpreds/8, xa_be_x64_leaf_zdef/10, xa_be_x64_leaf_bind_p/6, xa_be_x64_leaf_bwalk/9, xa_be_x64_leaf_bpreds/10, xa_be_x64_leaf_chain_src/3, xa_be_x64_leaf_copy_into_loc_p/3, xa_be_x64_leaf_slot_written_p/2, xa_be_x64_leaf_loc_written_p/2, xa_be_x64_leaf_div_clobber_p/3, xa_be_x64_leaf_ex_at_p/3, xa_be_x64_leaf_rdx_shadow_p/3, xa_be_x64_leaf_in_shadow_p/3, xa_be_x64_leaf_rax_load/2, xa_be_x64_leaf_no_branch_in/3, xa_be_x64_leaf_rdx_zero/2, xa_be_x64_leaf_same_val_p/4, xa_be_x64_leaf_reach_def/3, xa_be_x64_leaf_sdiv_ex/5, xa_be_x64_leaf_guard_pair/4, xa_be_x64_leaf_guard_div_p/3, xa_be_x64_leaf_guard_min/2, xa_be_x64_leaf_guard_min_cc/3, xa_be_x64_leaf_min_reach/4, xa_be_x64_leaf_reach_wl/5, xa_be_x64_leaf_succs/3, xa_be_x64_leaf_rdx_kill_p/1, xa_be_x64_leaf_div_ok_p/3, xa_be_x64_leaf_div_scan/7]).
 
 %% May x86-64 MIR instruction ins write OR leave undefined any EFLAGS bit? An explicit allowlist of non-writers
 %% answers nil; every other opcode (every shift and rotate with any count form, ALU, compare, test, multiply,
@@ -383,9 +383,35 @@ xa_be_x64_leaf_pre_ins_ex_p(Ins, FrameLo, FrameHi) ->
         false -> nil
     end.
 
+%% Decode a private AArch64 SP-relative scaled access `(ldr-x|str-x|ldr-d|str-d _ 31 uoff)` against frame bounds
+%% `[flo, fhi)` (frame size `N = -flo` in `(256, 4080]`): returns negative x29 offset `uoff + flo` when `uoff` is in
+%% `[0, 4080]` and `uoff + flo` is an aligned private slot strictly `< -256` inside `[flo, fhi)`, else nil.
+xa_be_leaf_a64_sp_priv_off(Ins, Flo, Fhi) ->
+    N = al_wrap((0 - Flo)),
+    case ((is_list(Ins) andalso Ins =/= []) andalso
+        (xa_list_len(Ins) =:= 4) andalso
+        (al_nth(2, Ins) =:= 31) andalso
+        is_number(al_nth(3, Ins)) andalso
+        (N > 256) andalso
+        (N =< 4080) andalso
+        al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), ['ldr-x', 'str-x', 'ldr-d', 'str-d']))) of
+        true ->
+            Uoff = al_nth(3, Ins),
+            Off = al_wrap((Uoff + Flo)),
+            case ((Uoff >= 0) andalso
+                (Uoff =< 4080) andalso
+                (Off < -256) andalso
+                al_truthy(xa_be_leaf_priv_slot_p(Off, Flo, Fhi))) of
+                true -> Off;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% True when AArch64 MIR ins is legal in a prefix range with private GPR spill bounds [frame-lo, frame-hi): GPR ALU /
 %% move / flag ops, rbit, clz, rev, smulh / umulh, mul / madd / msub, labels, control flow, and private negative-x29
-%% GPR spills/reloads (`ldur-x`/`stur-x`). Positive [x29 + >=0] is handled solely by the caller-stack verifier.
+%% (`ldur-x`/`stur-x`) or deep SP-relative (`ldr-x`/`str-x`) GPR spills/reloads. Positive [x29 + >=0] is handled
+%% solely by the caller-stack verifier.
 xa_be_a64_leaf_pre_ins_ex_p(Ins, FrameLo, FrameHi) ->
     case (is_list(Ins) andalso Ins =/= []) of
         true ->
@@ -488,7 +514,7 @@ xa_be_a64_leaf_pre_ins_ex_p(Ins, FrameLo, FrameHi) ->
             ) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), ['ldur-x', 'stur-x'])) of
+                    case case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), ['ldur-x', 'stur-x'])) of
                         true ->
                             case (al_nth(2, Ins) =:= 29) of
                                 true ->
@@ -496,6 +522,21 @@ xa_be_a64_leaf_pre_ins_ex_p(Ins, FrameLo, FrameHi) ->
                                 false -> nil
                             end;
                         false -> nil
+                    end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), ['ldr-x', 'str-x'])) of
+                                true ->
+                                    case (not al_null(xa_be_leaf_a64_sp_priv_off(Ins, FrameLo, FrameHi))) of
+                                        true ->
+                                            case (al_car(Ins) =:= 'ldr-x') of
+                                                true -> (not al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(1, Ins))));
+                                                false -> (not al_truthy(xa_be_leaf_a64_fp_p(al_nth(1, Ins))))
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
                     end
             end;
         false -> nil
@@ -905,7 +946,9 @@ xa_be_leaf_a64_touches_fp_sp_p(Ins) ->
                     'fmadd-d',
                     'fmsub-d',
                     'fcmp-d',
-                    'fcsel-d'
+                    'fcsel-d',
+                    'v-movi0',
+                    'fmov-di'
                 ]
             )) of
                 true -> nil;
@@ -1326,6 +1369,8 @@ xa_be_a64_leaf_reads_gpr_p(Ins, R) ->
                 'fmsub-d',
                 'fcmp-d',
                 'fcsel-d',
+                'v-movi0',
+                'fmov-di',
                 movz,
                 movn,
                 cset,
@@ -1752,23 +1797,32 @@ xa_be_leaf_a64_x16_conv_p(Ins) ->
                 (Ins =:= [cset, 16, "ne"]))
     end.
 
-%% Index immediately after `(stur-x 16 29 off)` following 0..fuel straight-line x16 tag-conversion ops, or -1.
-xa_be_leaf_a64_mem_store_end(Code, J, Off, Fuel) ->
+%% Expected AArch64 private spill store of `x16` to negative x29 offset `off` under frame floor `flo = -N`.
+xa_be_leaf_a64_x16_spill_ins(Off, Flo) ->
+    case (Off < -256) of
+        true -> ['str-x', 16, 31, al_wrap((Off - Flo))];
+        false -> ['stur-x', 16, 29, Off]
+    end.
+
+%% Index immediately after `(stur-x 16 29 off)` (or `(str-x 16 31 off-flo)` when `off < -256`) following 0..fuel
+%% straight-line x16 tag-conversion ops, or -1.
+xa_be_leaf_a64_mem_store_end(Code, J, Off, Flo, Fuel) ->
     case ((J >= al_len(Code)) orelse (Fuel < 0)) of
         true -> -1;
-        false -> case (al_at(Code, J) =:= ['stur-x', 16, 29, Off]) of
+        false -> case (((Off >= -256) orelse (Flo >= -4080)) andalso
+            (al_at(Code, J) =:= xa_be_leaf_a64_x16_spill_ins(Off, Flo))) of
             true -> al_wrap((J + 1));
             false -> case al_truthy(xa_be_leaf_a64_x16_conv_p(al_at(Code, J))) of
-                true -> xa_be_leaf_a64_mem_store_end(Code, al_wrap((J + 1)), Off, al_wrap((Fuel - 1)));
+                true -> xa_be_leaf_a64_mem_store_end(Code, al_wrap((J + 1)), Off, Flo, al_wrap((Fuel - 1)));
                 false -> -1
             end
         end
     end.
 
-%% Verify a spilled non-f64 AArch64 caller-stack unit from conversion start j0: exact store `(stur-x 16 29 off)`
-%% after 0..3 straight-line x16 conversions AND `x16` provably dead on every path after that store; returns end or -1.
-xa_be_leaf_a64_mem_unit_end(Code, J0, Off, Lbls, Bail) ->
-    End = xa_be_leaf_a64_mem_store_end(Code, J0, Off, 3),
+%% Verify a spilled non-f64 AArch64 caller-stack unit from conversion start j0: exact store of `x16` to private slot
+%% `off` after 0..3 straight-line x16 conversions AND `x16` provably dead on every path after that store; returns end or -1.
+xa_be_leaf_a64_mem_unit_end(Code, J0, Off, Flo, Lbls, Bail) ->
+    End = xa_be_leaf_a64_mem_store_end(Code, J0, Off, Flo, 3),
     case ((End > 0) andalso al_truthy(xa_be_a64_leaf_reg_dead_p(Code, End, 16, Lbls, Bail))) of
         true -> End;
         false -> -1
@@ -1904,77 +1958,92 @@ xa_be_leaf_x64_stk_at(Code, I, StkDesc, Flo, Fhi, Win64P, Tails) ->
 xa_be_leaf_a64_stk_at(Code, I, StkDesc, Flo, Fhi, Lbls, Bail) ->
     Ins = al_at(Code, I),
     Rm = xa_be_leaf_a64_fp_mem(Ins),
-    case (Rm =:= nil orelse Rm =:= []) of
-        true -> case al_truthy(xa_be_leaf_a64_touches_fp_sp_p(Ins)) of
-            true -> bad;
-            false -> 0
+    SpOff = case (Rm =:= nil orelse Rm =:= []) of
+        true -> xa_be_leaf_a64_sp_priv_off(Ins, Flo, Fhi);
+        false -> nil
+    end,
+    case (not (SpOff =:= nil orelse SpOff =:= [])) of
+        true -> Op = al_car(Ins),
+        case (((Op =:= 'ldr-x') andalso (not al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(1, Ins))))) orelse
+            ((Op =:= 'str-x') andalso (not al_truthy(xa_be_leaf_a64_fp_p(al_nth(1, Ins))))) orelse
+            (al_truthy(xa_be_x64_leaf_in_p(Op, ['ldr-d', 'str-d'])) andalso
+                al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), "aarch64", nil)))) of
+            true -> 0;
+            false -> bad
         end;
-        false -> case (al_car(Rm) =:= bad) of
-            true -> bad;
-            false -> case ((not is_number(al_cdr(Rm))) orelse (al_cdr(Rm) < 0)) of
-                true -> Op = al_car(Ins),
-                case (is_number(al_cdr(Rm)) andalso
-                    al_truthy(xa_be_leaf_priv_slot_p(al_cdr(Rm), Flo, Fhi)) andalso
-                    (((Op =:= 'ldur-x') andalso (not al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(1, Ins))))) orelse
-                        ((Op =:= 'stur-x') andalso (not al_truthy(xa_be_leaf_a64_fp_p(al_nth(1, Ins))))) orelse
-                        (Op =:= 'ldur-d') orelse
-                        (Op =:= 'stur-d'))) of
-                    true -> 0;
-                    false -> bad
-                end;
-                false -> case (al_car(Rm) =:= store) of
-                    true -> bad;
-                    false -> Op_1 = al_car(Ins),
-                    Disp = al_cdr(Rm),
-                    E = xa_be_leaf_stk_entry(StkDesc, Disp),
-                    case ((E =:= nil orelse E =:= []) orelse (al_nth(3, E) =:= dead)) of
+        false -> case (Rm =:= nil orelse Rm =:= []) of
+            true -> case al_truthy(xa_be_leaf_a64_touches_fp_sp_p(Ins)) of
+                true -> bad;
+                false -> 0
+            end;
+            false -> case (al_car(Rm) =:= bad) of
+                true -> bad;
+                false -> case ((not is_number(al_cdr(Rm))) orelse (al_cdr(Rm) < 0)) of
+                    true -> Op_1 = al_car(Ins),
+                    case (is_number(al_cdr(Rm)) andalso
+                        al_truthy(xa_be_leaf_priv_slot_p(al_cdr(Rm), Flo, Fhi)) andalso
+                        (((Op_1 =:= 'ldur-x') andalso (not al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(1, Ins))))) orelse
+                            ((Op_1 =:= 'stur-x') andalso (not al_truthy(xa_be_leaf_a64_fp_p(al_nth(1, Ins))))) orelse
+                            (Op_1 =:= 'ldur-d') orelse
+                            (Op_1 =:= 'stur-d'))) of
+                        true -> 0;
+                        false -> bad
+                    end;
+                    false -> case (al_car(Rm) =:= store) of
                         true -> bad;
-                        false ->
-                            Tag = al_nth(1, E),
-                            Home = al_nth(3, E),
-                            Nx = case (al_wrap((I + 1)) < al_len(Code)) of
-                                true -> al_at(Code, al_wrap((I + 1)));
-                                false -> nil
-                            end,
-                            case (Tag =:= "raw-f64") of
-                                true -> case ((is_list(Home) andalso Home =/= []) andalso (al_car(Home) =:= mem)) of
-                                    true -> case ((Ins =:= ['ldr-x', 16, 29, Disp]) andalso
-                                        (Nx =:= ['stur-x', 16, 29, al_cdr(Home)]) andalso
-                                        al_truthy(xa_be_leaf_priv_slot_p(al_cdr(Home), Flo, Fhi)) andalso
-                                        al_truthy(xa_be_a64_leaf_reg_dead_p(Code, al_wrap((I + 2)), 16, Lbls, Bail))) of
-                                        true -> [2, Disp, [16], nil];
-                                        false -> bad
+                        false -> Op_2 = al_car(Ins),
+                        Disp = al_cdr(Rm),
+                        E = xa_be_leaf_stk_entry(StkDesc, Disp),
+                        case ((E =:= nil orelse E =:= []) orelse (al_nth(3, E) =:= dead)) of
+                            true -> bad;
+                            false ->
+                                Tag = al_nth(1, E),
+                                Home = al_nth(3, E),
+                                Nx = case (al_wrap((I + 1)) < al_len(Code)) of
+                                    true -> al_at(Code, al_wrap((I + 1)));
+                                    false -> nil
+                                end,
+                                case (Tag =:= "raw-f64") of
+                                    true -> case ((is_list(Home) andalso Home =/= []) andalso (al_car(Home) =:= mem)) of
+                                        true -> case ((Ins =:= ['ldr-x', 16, 29, Disp]) andalso
+                                            ((al_cdr(Home) >= -256) orelse (Flo >= -4080)) andalso
+                                            (Nx =:= xa_be_leaf_a64_x16_spill_ins(al_cdr(Home), Flo)) andalso
+                                            al_truthy(xa_be_leaf_priv_slot_p(al_cdr(Home), Flo, Fhi)) andalso
+                                            al_truthy(xa_be_a64_leaf_reg_dead_p(Code, al_wrap((I + 2)), 16, Lbls, Bail))) of
+                                            true -> [2, Disp, [16], nil];
+                                            false -> bad
+                                        end;
+                                        false -> case ((Op_2 =:= 'ldr-d') andalso
+                                            al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), "aarch64", nil)) andalso
+                                            (Home =:= al_cons(fpr, al_nth(1, Ins)))) of
+                                            true -> [1, Disp, nil, nil];
+                                            false -> bad
+                                        end
                                     end;
-                                    false -> case ((Op_1 =:= 'ldr-d') andalso
-                                        al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), "aarch64", nil)) andalso
-                                        (Home =:= al_cons(fpr, al_nth(1, Ins)))) of
-                                        true -> [1, Disp, nil, nil];
+                                    false -> case (((Tag =:= "raw-i32") andalso (Op_2 =:= 'ldrsw-x')) orelse
+                                        ((Tag =:= "raw-u32") andalso (Op_2 =:= 'ldr-w')) orelse
+                                        ((Tag =:= "raw-bool") andalso (Op_2 =:= 'ldr-b')) orelse
+                                        ((not (Tag =:= "raw-i32")) andalso
+                                            (not (Tag =:= "raw-u32")) andalso
+                                            (not (Tag =:= "raw-bool")) andalso
+                                            (Op_2 =:= 'ldr-x'))) of
+                                        true -> case al_truthy(xa_be_leaf_stk_gpr_home_ok_p(al_nth(1, Ins), Home, "aarch64", 16)) of
+                                            true ->
+                                                case ((is_list(Home) andalso Home =/= []) andalso (al_car(Home) =:= mem)) of
+                                                    true ->
+                                                        End = xa_be_leaf_a64_mem_unit_end(Code, al_wrap((I + 1)), al_cdr(Home), Flo, Lbls, Bail),
+                                                        case (End > 0) of
+                                                            true -> [al_wrap((End - I)), Disp, [16], nil];
+                                                            false -> bad
+                                                        end;
+                                                    false -> [1, Disp, [al_nth(1, Ins)], al_nth(1, Ins)]
+                                                end;
+                                            false -> bad
+                                        end;
                                         false -> bad
                                     end
-                                end;
-                                false -> case (((Tag =:= "raw-i32") andalso (Op_1 =:= 'ldrsw-x')) orelse
-                                    ((Tag =:= "raw-u32") andalso (Op_1 =:= 'ldr-w')) orelse
-                                    ((Tag =:= "raw-bool") andalso (Op_1 =:= 'ldr-b')) orelse
-                                    ((not (Tag =:= "raw-i32")) andalso
-                                        (not (Tag =:= "raw-u32")) andalso
-                                        (not (Tag =:= "raw-bool")) andalso
-                                        (Op_1 =:= 'ldr-x'))) of
-                                    true -> case al_truthy(xa_be_leaf_stk_gpr_home_ok_p(al_nth(1, Ins), Home, "aarch64", 16)) of
-                                        true ->
-                                            case ((is_list(Home) andalso Home =/= []) andalso (al_car(Home) =:= mem)) of
-                                                true ->
-                                                    End = xa_be_leaf_a64_mem_unit_end(Code, al_wrap((I + 1)), al_cdr(Home), Lbls, Bail),
-                                                    case (End > 0) of
-                                                        true -> [al_wrap((End - I)), Disp, [16], nil];
-                                                        false -> bad
-                                                    end;
-                                                false -> [1, Disp, [al_nth(1, Ins)], al_nth(1, Ins)]
-                                            end;
-                                        false -> bad
-                                    end;
-                                    false -> bad
                                 end
-                            end
+                        end
                     end
                 end
             end
@@ -2058,15 +2127,17 @@ xa_be_leaf_prefix_wl_ex(Ctx, Wl, St) ->
         end
     end.
 
-%% True when ins is a pure bit-exact entry-parcopy FPR register move (`movsd-xx` / `movdqa` on x86-64, `fmov-dd` on
-%% AArch64) touching only allowed volatile FPRs (changes zero MXCSR/FPSR flags and zero memory; Section 3.5 entry
-%% parallel copies, admitted strictly while in the entry unpacking prefix `ie-p` before any NON_PRE op).
-xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P) ->
+%% True when ins is a pure bit-exact entry-parcopy FPR register move or private-frame FPR spill/reload
+%% (`movsd-xx`/`movdqa` or `movsd [rbp+off], xmm`/`movsd xmm, [rbp+off]` on x86-64; `fmov-dd` or private
+%% `stur-d`/`ldur-d`/`str-d`/`ldr-d` on AArch64) touching only allowed volatile FPRs and private slots in `[flo, fhi)`
+%% (changes zero MXCSR/FPSR flags and zero caller/arg_save/cs memory; admitted strictly while in the entry unpacking
+%% prefix `ie-p` before any NON_PRE op).
+xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P, Flo, Fhi) ->
     case (is_list(Ins) andalso Ins =/= []) of
         true ->
             case (Isa =:= "x86-64") of
                 true ->
-                    case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), [94, 152])) of
+                    case case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), [94, 152])) of
                         true ->
                             case al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, Win64P)) of
                                 true ->
@@ -2074,9 +2145,49 @@ xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P) ->
                                 false -> nil
                             end;
                         false -> nil
+                    end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case case (xa_list_len(Ins) =:= 4) of
+                                true ->
+                                    case (al_car(Ins) =:= 96) of
+                                        true ->
+                                            case (al_nth(1, Ins) =:= 5) of
+                                                true ->
+                                                    case al_truthy(xa_be_leaf_priv_slot_p(al_nth(2, Ins), Flo, Fhi)) of
+                                                        true ->
+                                                            xa_be_leaf_stk_fpr_ok_p(al_nth(3, Ins), Isa, Win64P);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case (xa_list_len(Ins) =:= 4) of
+                                        true ->
+                                            case (al_car(Ins) =:= 95) of
+                                                true ->
+                                                    case (al_nth(2, Ins) =:= 5) of
+                                                        true ->
+                                                            case al_truthy(xa_be_leaf_priv_slot_p(al_nth(3, Ins), Flo, Fhi)) of
+                                                                true ->
+                                                                    xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, Win64P);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                            end
                     end;
                 false ->
-                    case (al_car(Ins) =:= 'fmov-dd') of
+                    case case (al_car(Ins) =:= 'fmov-dd') of
                         true ->
                             case al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, nil)) of
                                 true ->
@@ -2084,6 +2195,38 @@ xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P) ->
                                 false -> nil
                             end;
                         false -> nil
+                    end of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case case (xa_list_len(Ins) =:= 4) of
+                                true ->
+                                    case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), ['stur-d', 'ldur-d'])) of
+                                        true ->
+                                            case (al_nth(2, Ins) =:= 29) of
+                                                true ->
+                                                    case al_truthy(xa_be_leaf_priv_slot_p(al_nth(3, Ins), Flo, Fhi)) of
+                                                        true ->
+                                                            xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, nil);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case al_truthy(xa_be_x64_leaf_in_p(al_car(Ins), ['str-d', 'ldr-d'])) of
+                                        true ->
+                                            case (not al_null(xa_be_leaf_a64_sp_priv_off(Ins, Flo, Fhi))) of
+                                                true ->
+                                                    xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, nil);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                            end
                     end
             end;
         false -> nil
@@ -2179,7 +2322,7 @@ xa_be_leaf_prefix_blk_ex(Ctx, I, Tin, IeP, Loaded, Lgprs, Wl) ->
                                                 true ->
                                                     case (not al_truthy(Tin)) of
                                                         true ->
-                                                            xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P);
+                                                            xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P, Flo, Fhi);
                                                         false -> nil
                                                     end;
                                                 false -> nil

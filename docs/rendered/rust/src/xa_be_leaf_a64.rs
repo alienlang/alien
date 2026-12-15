@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 93 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -214,6 +214,14 @@ pub fn xa_be_a64_leaf_u_mins(ins: Val, s: Val, amask: Val, mo: Val) -> Val {
         xa_be_a64_leaf_xfer(ins, s, 3, vec![2], None, true, sym("f"), None, 0, amask)
     } else if __xar_case_k == sym("fmov-xd") {
         xa_be_a64_leaf_xfer(ins, s, 3, None, vec![2], None, sym("g"), None, 0, amask)
+    } else if __xar_case_k == sym("v-movi0") {
+        xa_be_a64_leaf_xfer(ins, s, 2, None, None, None, sym("f"), None, 0, amask)
+    } else if __xar_case_k == sym("fmov-di") {
+        if (numberp(nth(2, ins)) && (nth(2, ins) >= 0) && (nth(2, ins) <= 255)) {
+            xa_be_a64_leaf_xfer(ins, s, 3, None, None, None, sym("f"), None, 0, amask)
+        } else {
+            sym("fail")
+        }
     } else if __xar_case_k == sym("fcmp-d") {
         xa_be_a64_leaf_xfer(ins, s, 3, None, vec![1, 2], None, None, None, 15, amask)
     } else if __xar_case_k == sym("fcsel-d") {
@@ -230,16 +238,47 @@ pub fn xa_be_a64_leaf_u_mins(ins: Val, s: Val, amask: Val, mo: Val) -> Val {
     }
 }
 
-/// Handle `[x29, #off]` private RA spill slots (negative, inside `[lo, hi)`) and Wave 4A-3 read-only caller-stack loads
-/// `[x29, #16 + slot]` (positive, declared in `stk-desc`); returns `'none` when ins does not use base x29.
+/// Handle `[x29, #off]` private RA spill slots (`[-256, 0)` inside `[lo, hi)`), deep SP-relative private RA spill
+/// slots `[sp, #uoff]` (`off = uoff - ra-s < -256` inside `[lo, hi)` when `256 < ra-s <= 4080`), and Wave 4A-3
+/// read-only caller-stack loads `[x29, #16 + slot]` (positive, declared in `stk-desc`); returns `'none` otherwise.
 pub fn xa_be_a64_leaf_fp_xfer(ins: Val, s: Val, amask: Val, mo: Val) -> Val {
     let op = head(ins);
-    if (!(vecp(mo) && (xa_list_len(ins) == 4) && (nth(2, ins) == 29) && numberp(nth(3, ins)))) {
+    if (!(vecp(mo) &&
+        (xa_list_len(ins) == 4) &&
+        numberp(nth(3, ins)) &&
+        ((nth(2, ins) == 29) || (nth(2, ins) == 31)))) {
         sym("none")
+    } else if (nth(2, ins) == 31) {
+        let ra_s = (if (mo.len() > 4) { mo[4] } else { 0 });
+        let uoff = nth(3, ins);
+        let off = al_wrap((uoff - ra_s));
+        if ((ra_s > 256) &&
+            (ra_s <= 4080) &&
+            (uoff >= 0) &&
+            (uoff <= 4080) &&
+            ((uoff & 7) == 0) &&
+            (off < -256) &&
+            (off >= mo[1]) &&
+            (al_wrap((off + 8)) <= mo[2])) {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("ldr-x") {
+                xa_be_a64_leaf_xfer(ins, s, 4, None, None, None, sym("g"), None, 0, amask)
+            } else if __xar_case_k == sym("str-x") {
+                xa_be_a64_leaf_xfer(ins, s, 4, vec![1], None, true, None, None, 0, amask)
+            } else if __xar_case_k == sym("ldr-d") {
+                xa_be_a64_leaf_xfer(ins, s, 4, None, None, None, sym("f"), None, 0, amask)
+            } else if __xar_case_k == sym("str-d") {
+                xa_be_a64_leaf_xfer(ins, s, 4, None, vec![1], None, None, None, 0, amask)
+            } else {
+                sym("fail")
+            }
+        } else {
+            sym("fail")
+        }
     } else {
         let off = nth(3, ins);
         if (off < 0) {
-            if (((off & 7) == 0) && (off >= mo[1]) && (al_wrap((off + 8)) <= mo[2])) {
+            if (((off & 7) == 0) && (off >= -256) && (off >= mo[1]) && (al_wrap((off + 8)) <= mo[2])) {
                 let __xar_case_k = op;
                 if __xar_case_k == sym("ldur-x") {
                     xa_be_a64_leaf_xfer(ins, s, 4, None, None, None, sym("g"), None, 0, amask)
@@ -708,11 +747,11 @@ pub fn xa_be_a64_leaf_or_regs(rs: Val, acc: Val) -> Val {
 
 /// Strip the RA-emitted frame of a framed AArch64 clone body: `stp-pre 29 30 31 -2; mov-rr 29 31; [sub-i 31 31 S];
 /// [stur-x 31 29 -8]` at entry and `mov-rr 31 29; ldp-post 29 30 31 2; ret` -> `ret` at every exit. Scans actual
-/// negative `[x29, #off]` spill accesses to compute `#(body h spill-bytes)` (`h = 8`, `spill-bytes = -8 - min-neg`
-/// when negative slots exist, else `h = 0, spill-bytes = 0`), or `'fail`.
+/// negative `[x29, #off]` and deep SP-relative `[sp, #uoff]` spill accesses to compute `#(body h spill-bytes S)`
+/// (`h = 8`, `spill-bytes = -8 - min-neg` when negative slots exist, else `h = 0, spill-bytes = 0`), or `'fail`.
 pub fn xa_be_a64_leaf_ra_unframe(xs: Val) -> Val {
     if (!(pairp(xs) && (head(xs) == vec![sym("stp-pre"), 29, 30, 31, -2]))) {
-        vec![xs, 0, 0]
+        vec![xs, 0, 0, 0]
     } else if (!(pairp(tail(xs)) && (nth(1, xs) == vec![sym("mov-rr"), 29, 31]))) {
         sym("fail")
     } else {
@@ -730,13 +769,13 @@ pub fn xa_be_a64_leaf_ra_unframe(xs: Val) -> Val {
         let r2 = (if (s > 0) { tail(r1) } else { r1 });
         let r3 = (if (pairp(r2) && (head(r2) == vec![sym("stur-x"), 31, 29, -8])) { tail(r2) } else { r2 });
         let body = xa_be_a64_leaf_unframe_exits(r3, None);
-        let mneg = xa_be_a64_leaf_min_neg_fp(body, 0);
-        if ((!((s & 15) == 0)) || (s > 2048) || al_eq(mneg, sym("bad"))) {
+        let mneg = xa_be_a64_leaf_min_neg_fp_s(body, s, 0);
+        if ((!((s & 15) == 0)) || (s > 4080) || al_eq(mneg, sym("bad"))) {
             sym("fail")
         } else if (mneg < 0) {
-            vec![body, 8, al_wrap((-8 - mneg))]
+            vec![body, 8, al_wrap((-8 - mneg)), s]
         } else {
-            vec![body, 0, 0]
+            vec![body, 0, 0, s]
         }
     }
 }
@@ -756,8 +795,9 @@ pub fn xa_be_a64_leaf_unframe_exits(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Minimum negative `[x29, #off]` offset used in xs (0 if none, `'bad` on misaligned or header slot `-8`).
-pub fn xa_be_a64_leaf_min_neg_fp(xs: Val, mn: Val) -> Val {
+/// Minimum negative `[x29, #off]` (or deep SP-relative `[sp, #uoff]` mapped via `uoff - ra-s`) spill offset used in xs
+/// (0 if none, `'bad` on misaligned, header slot `-8`, or out-of-range offsets).
+pub fn xa_be_a64_leaf_min_neg_fp_s(xs: Val, ra_s: Val, mn: Val) -> Val {
     if xs.is_none() {
         mn
     } else {
@@ -768,50 +808,130 @@ pub fn xa_be_a64_leaf_min_neg_fp(xs: Val, mn: Val) -> Val {
             numberp(nth(3, ins)) &&
             (nth(3, ins) < 0)) {
             let off = nth(3, ins);
-            if ((!((off & 7) == 0)) || (off > -16) || (off < -256)) {
+            if ((!((off & 7) == 0)) ||
+                (off > -16) ||
+                (off < -256) ||
+                ((ra_s > 0) && (off < al_wrap((0 - ra_s))))) {
                 sym("bad")
             } else {
-                xa_be_a64_leaf_min_neg_fp(tail(xs), (if (off < mn) { off } else { mn }))
+                xa_be_a64_leaf_min_neg_fp_s(tail(xs), ra_s, (if (off < mn) { off } else { mn }))
+            }
+        } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")]))) &&
+            (nth(2, ins) == 31)) {
+            let uoff = nth(3, ins);
+            if (!((ra_s > 256) &&
+                (ra_s <= 4080) &&
+                numberp(uoff) &&
+                (uoff >= 0) &&
+                (uoff < ra_s) &&
+                ((uoff & 7) == 0))) {
+                sym("bad")
+            } else {
+                let off = al_wrap((uoff - ra_s));
+                if ((off >= -256) || (off < -4080)) {
+                    sym("bad")
+                } else {
+                    xa_be_a64_leaf_min_neg_fp_s(tail(xs), ra_s, (if (off < mn) { off } else { mn }))
+                }
             }
         } else {
-            xa_be_a64_leaf_min_neg_fp(tail(xs), mn)
+            xa_be_a64_leaf_min_neg_fp_s(tail(xs), ra_s, mn)
         }
     }
 }
 
-/// Remap ONLY negative private `[x29, #off]` RA spill slots by `delta`; positive `[x29, #16+slot]` loads stay intact.
-pub fn xa_be_a64_leaf_remap_spills(xs: Val, delta: Val, acc: Val) -> Val {
+/// Wrapper preserving the 2-argument signature when no SP-relative frame size is supplied.
+pub fn xa_be_a64_leaf_min_neg_fp(xs: Val, mn: Val) -> Val {
+    xa_be_a64_leaf_min_neg_fp_s(xs, 0, mn)
+}
+
+/// Map between unscaled `[x29, #off]` and scaled `[sp, #uoff]` 8-byte spill opcodes.
+pub fn xa_be_a64_leaf_sp_op(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldur-x") {
+        sym("ldr-x")
+    } else if __xar_case_k == sym("stur-x") {
+        sym("str-x")
+    } else if __xar_case_k == sym("ldur-d") {
+        sym("ldr-d")
+    } else {
+        sym("str-d")
+    }
+}
+
+pub fn xa_be_a64_leaf_fp_op(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldr-x") {
+        sym("ldur-x")
+    } else if __xar_case_k == sym("str-x") {
+        sym("stur-x")
+    } else if __xar_case_k == sym("ldr-d") {
+        sym("ldur-d")
+    } else {
+        sym("stur-d")
+    }
+}
+
+/// Remap ONLY private RA spill slots (negative `[x29, #off]` and deep `[sp, #uoff]` under RA frame `ra-s`) by `delta`
+/// into the final frame of size `new-n`: offsets in `[-256, 0)` stay `ldur`/`stur` via `x29`, offsets `< -256` use
+/// scaled `ldr`/`str` via `sp` (`uoff = new-n + new-off`). Positive `[x29, #16+slot]` loads stay intact.
+pub fn xa_be_a64_leaf_remap_spills(xs: Val, delta: Val, ra_s: Val, new_n: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
         let ins = head(xs);
         let op = (if pairp(ins) { head(ins) } else { None });
-        xa_be_a64_leaf_remap_spills(tail(xs), delta, cons(
-            if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")]))) &&
-                    (nth(2, ins) == 29) &&
-                    numberp(nth(3, ins)) &&
-                    (nth(3, ins) < 0)) {
-                vec![op, nth(1, ins), 29, al_wrap((nth(3, ins) + delta))]
-            } else {
-                ins
-            },
+        xa_be_a64_leaf_remap_spills(tail(xs), delta, ra_s, new_n, cons(
+            (if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")]))) &&
+                (nth(2, ins) == 29) &&
+                numberp(nth(3, ins)) &&
+                (nth(3, ins) < 0)) { {
+                let noff = al_wrap((nth(3, ins) + delta));
+                if (noff >= -256) {
+                    vec![op, nth(1, ins), 29, noff]
+                } else {
+                    vec![xa_be_a64_leaf_sp_op(op), nth(1, ins), 31, al_wrap((new_n + noff))]
+                }
+            } } else { (if ((ra_s > 256) &&
+                al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")]))) &&
+                (nth(2, ins) == 31) &&
+                numberp(nth(3, ins))) { {
+                let noff = al_wrap((al_wrap((nth(3, ins) - ra_s)) + delta));
+                if (noff >= -256) {
+                    vec![xa_be_a64_leaf_fp_op(op), nth(1, ins), 29, noff]
+                } else {
+                    vec![op, nth(1, ins), 31, al_wrap((new_n + noff))]
+                }
+            } } else { ins }) }),
             acc
         ))
     }
 }
 
-/// True when AArch64 MIR list xs references private slot `[x29, #off]`.
+/// True when AArch64 MIR list xs references private slot `off` (negative `[x29, #off]`, or conservatively any deep
+/// SP-relative spill when `off < -256`).
 pub fn xa_be_a64_leaf_uses_fp_off_p(xs: Val, off: Val) -> Val {
     if xs.is_none() {
         None
     } else if al_truthy(&({
         let ins = head(xs);
         let op = (if pairp(ins) { head(ins) } else { None });
-        if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")]))) {
-            ((nth(2, ins) == 29) && (nth(3, ins) == off))
-        } else {
-            None
-        }
+        al_or(
+            if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")]))) {
+                ((nth(2, ins) == 29) && (nth(3, ins) == off))
+            } else {
+                None
+            },
+            || if (off < -256) {
+                if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")]))) {
+                    (nth(2, ins) == 31)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        )
     })) {
         true
     } else {
@@ -820,7 +940,7 @@ pub fn xa_be_a64_leaf_uses_fp_off_p(xs: Val, off: Val) -> Val {
 }
 
 /// AArch64 MIR clone of a unified leaf body with optional RA spill unframing and Wave 4A-3 `stk-desc`:
-/// returns `#(body tier used-cs spill h)` or nil.
+/// returns `#(body tier used-cs spill h ra-s)` or nil.
 pub fn xa_be_a64_leaf_clone_u_ex(ir: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr: Val, nfpr: Val, ret_ty: Val, cs_p: Val, mem_p: Val, spill_p: Val, stk_desc: Val) -> Val {
     let bail = xa_be_leaf_bail_lbl(c_sym);
     let stk_p = pairp(stk_desc);
@@ -834,11 +954,12 @@ pub fn xa_be_a64_leaf_clone_u_ex(ir: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr
     } else {
         xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(rest0), None)
     };
-    let uf = (if al_eq(body_raw, sym("fail")) { sym("fail") } else { (if (al_truthy(&(spill_p)) || al_truthy(&(stk_p))) { xa_be_a64_leaf_ra_unframe(body_raw) } else { vec![body_raw, 0, 0] }) });
+    let uf = (if al_eq(body_raw, sym("fail")) { sym("fail") } else { (if (al_truthy(&(spill_p)) || al_truthy(&(stk_p))) { xa_be_a64_leaf_ra_unframe(body_raw) } else { vec![body_raw, 0, 0, 0] }) });
     let rest = (if al_eq(uf, sym("fail")) { sym("fail") } else { uf[0] });
     if al_eq(rest, sym("fail")) {
         None
     } else {
+        let ra_s = uf[3];
         let body = xa_be_a64_leaf_strip_head(rest, fixr, None);
         let labels = xa_be_a64_leaf_labels(
             body,
@@ -849,7 +970,7 @@ pub fn xa_be_a64_leaf_clone_u_ex(ir: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr
         let code = xa_air_list_to_vec(body);
         let amask = xa_be_a64_leaf_gmask(cs_p);
         let mo = if ((uf[2] > 0) || al_truthy(&(stk_p))) {
-            vec![mem_p, al_wrap((0 - al_wrap((uf[1] + uf[2])))), al_wrap((0 - uf[1])), stk_desc]
+            vec![mem_p, al_wrap((0 - al_wrap((uf[1] + uf[2])))), al_wrap((0 - uf[1])), stk_desc, ra_s]
         } else {
             mem_p
         };
@@ -863,7 +984,7 @@ pub fn xa_be_a64_leaf_clone_u_ex(ir: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr
             None
         } else {
             let out = xa_be_a64_leaf_u_emit(code, 0, labels, seen, concat(".Llf_a64_", c_sym.len().to_string(), "_", c_sym, "_"), bail, vec![vec![sym("lbl"), concat(".Lleaf_a64_", c_sym)]]);
-            let mneg = (if al_truthy(&(stk_p)) { xa_be_a64_leaf_min_neg_fp(out, 0) } else { 0 });
+            let mneg = (if al_truthy(&(stk_p)) { xa_be_a64_leaf_min_neg_fp_s(out, ra_s, 0) } else { 0 });
             let spill1 = (if (!al_truthy(&(stk_p))) { uf[2] } else { (if (numberp(mneg) && (mneg < 0)) { al_wrap((-8 - mneg)) } else { 0 }) });
             let h1 = (if (!al_truthy(&(stk_p))) { uf[1] } else { (if (numberp(mneg) && (mneg < 0)) { 8 } else { 0 }) });
             if (al_eq(mneg, sym("bad")) || ((!al_truthy(&(spill_p))) && (spill1 > 0))) {
@@ -874,7 +995,8 @@ pub fn xa_be_a64_leaf_clone_u_ex(ir: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr
                     (if (xa_be_a64_leaf_bail_refs(out, bail, 0) > 0) { 2 } else { 1 }),
                     xa_be_leaf_used_cs(vec![19, 20, 21, 22, 23, 24, 25, 26, 27], xa_be_a64_leaf_gw_mask(out, 0), None),
                     spill1,
-                    h1
+                    h1,
+                    ra_s
                 ]
             }
         }
@@ -959,6 +1081,8 @@ pub fn xa_be_a64_leaf_writes_p(ins: Val, r: Val) -> Val {
             sym("fmov-dx"),
             sym("scvtf-dx"),
             sym("fcsel-d"),
+            sym("v-movi0"),
+            sym("fmov-di"),
             sym("ldr-d"),
             sym("ldr-s"),
             sym("ldur-d"),
@@ -1340,8 +1464,9 @@ pub fn xa_be_a64_leaf_nz_bcond_p(test_ins: Val, cc: Val, taken_p: Val, cur: Val)
 /// `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
 /// reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
 /// or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
-/// True when AArch64 instruction ins writes private frame slot `[x29 + off]` (or an unknown x29/sp store).
-pub fn xa_be_a64_leaf_slot_written_p(ins: Val, off: Val) -> Val {
+/// True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
+/// `ra-s`) or an unknown x29/sp store.
+pub fn xa_be_a64_leaf_slot_written_s_p(ins: Val, off: Val, ra_s: Val) -> Val {
     let op = head(ins);
     if al_truthy(&(xa_be_x64_leaf_in_p(
             op,
@@ -1361,22 +1486,33 @@ pub fn xa_be_a64_leaf_slot_written_p(ins: Val, off: Val) -> Val {
                 sym("stp-off")
             ]
         ))) {
-        (
+        (if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("stur-x"), sym("stur-d")]))) { (
+            (nth(2, ins) == 29) &&
             (
-                (nth(2, ins) == 29) &&
-                (
-                    numberp(nth(3, ins)) &&
-                    ((nth(3, ins) < al_wrap((off + 8))) && (off < al_wrap((nth(3, ins) + 8))))
-                )
-            ) ||
-            (!(al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("stur-x"), sym("stur-d")])))))
-        )
+                numberp(nth(3, ins)) &&
+                ((nth(3, ins) < al_wrap((off + 8))) && (off < al_wrap((nth(3, ins) + 8))))
+            )
+        ) } else { (if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("str-x"), sym("str-d")]))) &&
+            (nth(2, ins) == 31) &&
+            (ra_s > 256)) { if (!(numberp(nth(3, ins)))) {
+            true
+        } else {
+            {
+                let so = al_wrap((nth(3, ins) - ra_s));
+                ((so < al_wrap((off + 8))) && (off < al_wrap((so + 8))))
+            }
+        } } else { true }) })
     } else {
         None
     }
 }
 
-pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val, w: Val, zin: Val, seen: Val, fuel: Val) -> Val {
+/// Backward-compatible 2-argument wrapper for `xa-be-a64-leaf-slot-written-s-p`.
+pub fn xa_be_a64_leaf_slot_written_p(ins: Val, off: Val) -> Val {
+    xa_be_a64_leaf_slot_written_s_p(ins, off, 0)
+}
+
+pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val, w: Val, zin: Val, ra_s: Val, seen: Val, fuel: Val) -> Val {
     if ((p < 0) || (fuel <= 0)) {
         None
     } else {
@@ -1391,18 +1527,21 @@ pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val,
             } else if ((p == 0) || ((!preds.contains_key(l)) && (xa_be_leaf_mir_fall_pred(code, p, "aarch64") < 0))) {
                 None
             } else {
-                xa_be_a64_leaf_wpreds(code, preds, (if preds.contains_key(l) { preds.get(l) } else { None }), xa_be_leaf_mir_fall_pred(code, p, "aarch64"), cur, sar_p, w, zin, map_put(seen, l, cons(st, prev)), al_wrap((fuel - 1)))
+                xa_be_a64_leaf_wpreds(code, preds, (if preds.contains_key(l) { preds.get(l) } else { None }), xa_be_leaf_mir_fall_pred(code, p, "aarch64"), cur, sar_p, w, zin, ra_s, map_put(seen, l, cons(st, prev)), al_wrap((fuel - 1)))
             }
         } else if (cur < 0) {
-            if (al_eq(op, sym("stur-x")) &&
-                (nth(2, ins) == 29) &&
-                (nth(3, ins) == cur) &&
-                al_truthy(&(xa_be_a64_leaf_gpr_p(nth(1, ins))))) {
-                xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(1, ins), sar_p, w, zin, seen, al_wrap((fuel - 1)))
-            } else if al_truthy(&(xa_be_a64_leaf_slot_written_p(ins, cur))) {
+            if (al_truthy(&(xa_be_a64_leaf_gpr_p(nth(1, ins)))) &&
+                ((al_eq(op, sym("stur-x")) && (nth(2, ins) == 29) && (nth(3, ins) == cur)) ||
+                    (al_eq(op, sym("str-x")) &&
+                        (nth(2, ins) == 31) &&
+                        (ra_s > 256) &&
+                        numberp(nth(3, ins)) &&
+                        (al_wrap((nth(3, ins) - ra_s)) == cur)))) {
+                xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(1, ins), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
+            } else if al_truthy(&(xa_be_a64_leaf_slot_written_s_p(ins, cur, ra_s))) {
                 None
             } else {
-                xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), cur, sar_p, w, zin, seen, al_wrap((fuel - 1)))
+                xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), cur, sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
             }
         } else if (al_truthy(&(xa_be_leaf_w2_p(w))) &&
             al_eq(op, sym("cbz")) &&
@@ -1420,11 +1559,17 @@ pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val,
         } else if (al_eq(op, sym("cbnz")) && (nth(1, ins) == cur)) {
             None
         } else if (!(al_truthy(&(xa_be_a64_leaf_writes_p(ins, cur))))) {
-            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), cur, sar_p, w, zin, seen, al_wrap((fuel - 1)))
+            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), cur, sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
         } else if (al_eq(op, sym("mov-rr")) && al_truthy(&(xa_be_a64_leaf_gpr_p(nth(2, ins))))) {
-            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(2, ins), sar_p, w, zin, seen, al_wrap((fuel - 1)))
+            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(2, ins), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
         } else if (al_eq(op, sym("ldur-x")) && (nth(2, ins) == 29) && numberp(nth(3, ins)) && (nth(3, ins) < 0)) {
-            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(3, ins), sar_p, w, zin, seen, al_wrap((fuel - 1)))
+            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(3, ins), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
+        } else if (al_eq(op, sym("ldr-x")) &&
+            (nth(2, ins) == 31) &&
+            (ra_s > 256) &&
+            numberp(nth(3, ins)) &&
+            (al_wrap((nth(3, ins) - ra_s)) < 0)) {
+            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), al_wrap((nth(3, ins) - ra_s)), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
         } else if (al_eq(op, sym("sbfm")) &&
             (nth(3, ins) == 3) &&
             (nth(4, ins) == 63) &&
@@ -1432,7 +1577,7 @@ pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val,
             al_truthy(&(xa_be_leaf_sar_ok_p(w))) &&
             al_truthy(&(xa_be_a64_leaf_gpr_p(nth(2, ins)))) &&
             al_truthy(&(xa_be_a64_leaf_zwalk(code, preds, al_wrap((p - 1)), nth(2, ins), zin, HashMap::new(), 256)))) {
-            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(2, ins), true, w, zin, seen, al_wrap((fuel - 1)))
+            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(2, ins), true, w, zin, ra_s, seen, al_wrap((fuel - 1)))
         } else if al_truthy(&(sar_p)) {
             None
         } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("movz"), sym("movn"), sym("movk"), sym("orr-bm"), sym("orr-bm0")]))) {
@@ -1446,10 +1591,10 @@ pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val,
 /// Every predecessor of a label must reach a witness: under W2 a `cbnz cur`, `tbnz cur #63`, or reaching nonzero
 /// `bcond` / `ccmp-i` chain edge is one; a `cbz cur` or zero-test `b.eq` edge into the label is rejected; other
 /// branches (and, under W1, every zero-test edge) and the fallthrough continue the walk.
-pub fn xa_be_a64_leaf_wpreds(code: Val, preds: Val, js: Val, fp: Val, cur: Val, sar_p: Val, w: Val, zin: Val, seen: Val, fuel: Val) -> Val {
+pub fn xa_be_a64_leaf_wpreds(code: Val, preds: Val, js: Val, fp: Val, cur: Val, sar_p: Val, w: Val, zin: Val, ra_s: Val, seen: Val, fuel: Val) -> Val {
     if js.is_none() {
         if (fp >= 0) {
-            xa_be_a64_leaf_wwalk(code, preds, fp, cur, sar_p, w, zin, seen, fuel)
+            xa_be_a64_leaf_wwalk(code, preds, fp, cur, sar_p, w, zin, ra_s, seen, fuel)
         } else {
             true
         }
@@ -1479,8 +1624,8 @@ pub fn xa_be_a64_leaf_wpreds(code: Val, preds: Val, js: Val, fp: Val, cur: Val, 
                     al_eq(head(ti), sym("ccmp-i")) ||
                     (ti == vec![sym("cmp-i"), cur, 0]) ||
                     (ti == vec![sym("cmp-r"), cur, 31]) ||
-                    (ti == vec![sym("cmp-r"), 31, cur]))) { None } else { xa_be_a64_leaf_wwalk(code, preds, al_wrap((j - 1)), cur, sar_p, w, zin, seen, fuel) }) }) }) }) }))) {
-            xa_be_a64_leaf_wpreds(code, preds, tail(js), fp, cur, sar_p, w, zin, seen, fuel)
+                    (ti == vec![sym("cmp-r"), 31, cur]))) { None } else { xa_be_a64_leaf_wwalk(code, preds, al_wrap((j - 1)), cur, sar_p, w, zin, ra_s, seen, fuel) }) }) }) }) }))) {
+            xa_be_a64_leaf_wpreds(code, preds, tail(js), fp, cur, sar_p, w, zin, ra_s, seen, fuel)
         } else {
             None
         }
@@ -1703,12 +1848,16 @@ pub fn xa_be_a64_leaf_bpreds(code: Val, preds: Val, js: Val, fp: Val, cur: Val, 
 /// `(xa-div name aloc bloc)` and name a distinct AIR division whose own record is W1 or W2 (never `'none`); its dividend
 /// and divisor registers must be bound to that division's AIR operand locations; and the divisor must satisfy exactly
 /// that witness. `udiv32` and `bl rt_div_zero` never pass the allowlist.
-pub fn xa_be_a64_leaf_div_ok_p(body: Val, wits: Val, zin: Val) -> Val {
+pub fn xa_be_a64_leaf_div_ok_s_p(body: Val, wits: Val, zin: Val, ra_s: Val) -> Val {
     let code = xa_air_list_to_vec(body);
-    xa_be_a64_leaf_div_scan(code, xa_be_leaf_mir_preds(code, 0, "aarch64", HashMap::new()), 0, wits, zin, HashMap::new())
+    xa_be_a64_leaf_div_scan(code, xa_be_leaf_mir_preds(code, 0, "aarch64", HashMap::new()), 0, wits, zin, ra_s, HashMap::new())
 }
 
-pub fn xa_be_a64_leaf_div_scan(code: Val, preds: Val, i: Val, wits: Val, zin: Val, done: Val) -> Val {
+pub fn xa_be_a64_leaf_div_ok_p(body: Val, wits: Val, zin: Val) -> Val {
+    xa_be_a64_leaf_div_ok_s_p(body, wits, zin, 0)
+}
+
+pub fn xa_be_a64_leaf_div_scan(code: Val, preds: Val, i: Val, wits: Val, zin: Val, ra_s: Val, done: Val) -> Val {
     if (i >= code.len()) {
         true
     } else {
@@ -1728,8 +1877,8 @@ pub fn xa_be_a64_leaf_div_scan(code: Val, preds: Val, i: Val, wits: Val, zin: Va
                     if al_truthy(&(xa_be_a64_leaf_gpr_p(nth(3, ins)))) {
                         if al_truthy(&(xa_be_a64_leaf_bind_p(code, preds, al_wrap((i - 1)), nth(2, ins), nth(2, tag)))) {
                             if al_truthy(&(xa_be_a64_leaf_bind_p(code, preds, al_wrap((i - 1)), nth(3, ins), nth(3, tag)))) {
-                                if al_truthy(&(xa_be_a64_leaf_wwalk(code, preds, al_wrap((i - 1)), nth(3, ins), None, w, zin, HashMap::new(), 512))) {
-                                    xa_be_a64_leaf_div_scan(code, preds, al_wrap((i + 1)), wits, zin, map_put(done, nm, true))
+                                if al_truthy(&(xa_be_a64_leaf_wwalk(code, preds, al_wrap((i - 1)), nth(3, ins), None, w, zin, ra_s, HashMap::new(), 512))) {
+                                    xa_be_a64_leaf_div_scan(code, preds, al_wrap((i + 1)), wits, zin, ra_s, map_put(done, nm, true))
                                 } else {
                                     None
                                 }
@@ -1749,7 +1898,7 @@ pub fn xa_be_a64_leaf_div_scan(code: Val, preds: Val, i: Val, wits: Val, zin: Va
                 None
             }
         } else {
-            xa_be_a64_leaf_div_scan(code, preds, al_wrap((i + 1)), wits, zin, done)
+            xa_be_a64_leaf_div_scan(code, preds, al_wrap((i + 1)), wits, zin, ra_s, done)
         }
     }
 }
@@ -2085,7 +2234,7 @@ pub fn xa_be_a64_leaf_param_homes_loop(params: Val, cls_list: Val, tags: Val, lo
             let vid = (if vh.is_none() { -1 } else { vh });
             let loc = (if ((vid >= 0) && live_m.contains_key(vid)) { xa_be_a64_ra_loc(loc_map, vid) } else { None });
             let xloc = (if loc.is_none() { None } else { xa_be_a64_resolve_loc(loc, fr) });
-            let home = (if xloc.is_none() { sym("dead") } else { (if al_eq(head(xloc), sym("mem")) { cons(sym("mem"), tail(xloc)) } else { (if al_eq(head(xloc), sym("gpr")) { cons(sym("gpr"), tail(xloc)) } else { (if al_eq(head(xloc), sym("fpr")) { cons(sym("fpr"), tail(xloc)) } else { sym("bad") }) }) }) });
+            let home = (if xloc.is_none() { sym("dead") } else { (if al_eq(head(xloc), sym("mem")) { cons(sym("mem"), tail(xloc)) } else { (if al_eq(head(xloc), sym("mem-sp")) { cons(sym("mem"), head(tail(xloc))) } else { (if al_eq(head(xloc), sym("gpr")) { cons(sym("gpr"), tail(xloc)) } else { (if al_eq(head(xloc), sym("fpr")) { cons(sym("fpr"), tail(xloc)) } else { sym("bad") }) }) }) }) });
             xa_be_a64_leaf_param_homes_loop(tail(params), tail(cls_list), tail(tags), loc_map, vmap, live_m, fr, cons(vec![al_wrap((16 + nth(2, e))), tg, nth(3, e), home], acc))
         }
     }
@@ -2280,7 +2429,7 @@ pub fn xa_be_a64_leaf_u_compile_plan(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Va
 
 /// Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
 /// classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
-/// Returns `#(body tier used-cs spill h stk-desc div-ok)` with every division identity tag stripped, or nil.
+/// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
 pub fn xa_be_a64_leaf_u_clone_checked_ex(ir_h: Val, flbl: Val, c_sym: Val, fixr: Val, ngpr: Val, nfpr: Val, ret_ty: Val, cs_p: Val, mem_p: Val, spill_p: Val, wits: Val) -> Val {
     let ir = (if pairp(ir_h) { head(ir_h) } else { None });
     let homes = (if pairp(ir_h) { tail(ir_h) } else { None });
@@ -2289,7 +2438,10 @@ pub fn xa_be_a64_leaf_u_clone_checked_ex(ir_h: Val, flbl: Val, c_sym: Val, fixr:
     } else {
         xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, mem_p, spill_p, homes)
     };
-    let div_ok = (if (!r.is_none()) { xa_be_a64_leaf_div_ok_p(r[0], wits, fixr) } else { None });
+    let ra_s = (if ((!r.is_none()) && (r.len() > 5)) { r[5] } else { 0 });
+    let div_ok = (if (!r.is_none()) { xa_be_a64_leaf_div_ok_s_p(r[0], wits, fixr, ra_s) } else { None });
+    let pflo = (if (ra_s > 0) { al_wrap((0 - ra_s)) } else { -256 });
+    let pfhi = (if (ra_s > 0) { al_wrap((0 - r[4])) } else { 0 });
     if (al_truthy(&(div_ok)) &&
         (pairp(homes) ||
             (r[1] == 1) ||
@@ -2298,12 +2450,12 @@ pub fn xa_be_a64_leaf_u_clone_checked_ex(ir_h: Val, flbl: Val, c_sym: Val, fixr:
                 "aarch64",
                 xa_be_leaf_bail_lbl(c_sym),
                 None,
-                -256,
-                0,
+                pflo,
+                pfhi,
                 None,
                 true
             ))))) {
-        vec![xa_be_leaf_strip_div_tags(r[0], None), r[1], r[2], r[3], r[4], homes, true]
+        vec![xa_be_leaf_strip_div_tags(r[0], None), r[1], r[2], r[3], r[4], homes, true, ra_s]
     } else {
         None
     }
@@ -2446,12 +2598,18 @@ pub fn xa_be_a64_leaf_u_assemble(c_sym: Val, ps: Val, r: Val, tags: Val, stk_cls
     let cs = r[2];
     let spill = r[3];
     let h = r[4];
+    let ra_s = (if (r.len() > 7) { r[7] } else { 0 });
     let desc = xa_be_a64_leaf_mk_desc_ex(cs, raw_p, args, spill, has_stk_p);
+    let n = xa_be_leaf_desc_n(desc);
     let cs_bytes = al_wrap((16 * (al_wrap((xa_list_len(cs) + 1)) >> 1)));
     let ns = xa_list_len(xa_be_leaf_desc_saves(desc));
     let delta = al_wrap((h - al_wrap((cs_bytes + al_wrap((8 * ns))))));
     let body0 = r[0];
-    let body1 = (if (spill > 0) { xa_be_a64_leaf_remap_spills(body0, delta, None) } else { body0 });
+    let body1 = if ((spill > 0) && (n <= 4080)) {
+        xa_be_a64_leaf_remap_spills(body0, delta, ra_s, n, None)
+    } else {
+        body0
+    };
     let stk_desc = if al_truthy(&(has_stk_p)) {
         xa_be_leaf_remap_stk_desc_body_ex(
             r[5],
@@ -2464,12 +2622,10 @@ pub fn xa_be_a64_leaf_u_assemble(c_sym: Val, ps: Val, r: Val, tags: Val, stk_cls
     } else {
         None
     };
-    let flo = al_wrap((0 - xa_be_leaf_desc_n(desc)));
+    let flo = al_wrap((0 - n));
     let fhi = al_wrap((0 - al_wrap((cs_bytes + al_wrap((8 * ns))))));
     let div_ok = (if (r.len() > 6) { r[6] } else { None });
-    let stk_ok = if (!al_truthy(&(has_stk_p))) {
-        true
-    } else {
+    let stk_ok = if al_truthy(&(has_stk_p)) {
         if al_truthy(&(xa_be_leaf_desc_framed_p(desc))) {
             if al_truthy(&(xa_be_leaf_stk_desc_matches_cls_p(stk_desc, stk_cls, tags))) {
                 xa_be_leaf_prefix_ok_ex2_p(
@@ -2488,13 +2644,28 @@ pub fn xa_be_a64_leaf_u_assemble(c_sym: Val, ps: Val, r: Val, tags: Val, stk_cls
         } else {
             None
         }
+    } else {
+        if (!(al_truthy(&(raw_p)) && (n > 256))) {
+            true
+        } else {
+            xa_be_leaf_prefix_ok_ex2_p(
+                xa_air_list_to_vec(body1),
+                "aarch64",
+                xa_be_leaf_bail_lbl(c_sym),
+                None,
+                flo,
+                fhi,
+                None,
+                div_ok
+            )
+        }
     };
     let pack = (if (!al_truthy(&(raw_p))) { None } else { (if al_truthy(&(has_stk_p)) { reverse(xa_be_a64_leaf_tag_cls(stk_cls, tags, None)) } else { reverse(xa_be_a64_leaf_tag_args(eps, 0, None)) }) });
-    let fast = xa_be_a64_leaf_fast_body(c_sym, body1, desc, tier, pack);
-    if (al_truthy(&(stk_ok)) &&
+    let fast = (if (n <= 4080) { xa_be_a64_leaf_fast_body(c_sym, body1, desc, tier, pack) } else { None });
+    if ((n <= 4080) &&
+        al_truthy(&(stk_ok)) &&
         al_truthy(&(xa_be_leaf_desc_ok_p(desc, tier))) &&
-        al_truthy(&(xa_be_a64_leaf_final_ok_p(fast, desc, tier, c_sym))) &&
-        (al_wrap((0 - xa_be_leaf_desc_n(desc))) >= -256)) {
+        al_truthy(&(xa_be_a64_leaf_final_ok_p(fast, desc, tier, c_sym)))) {
         vec![sym("leaf-clone"), fast, desc, tier, tags, stk_cls]
     } else {
         None
