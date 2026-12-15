@@ -3884,10 +3884,11 @@ fn xa_air_rt_core_list_part_1() -> Val {
             vec![vec![sym("col"), sym("val")], vec![sym("idx"), sym("val")]],
             sym("->"),
             vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("if"),
                 vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("idx")], 7], 0],
-                vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                vec![sym("tailcall"), "rt_err_not_num_val"]
             ],
             vec![
                 sym("let*"),
