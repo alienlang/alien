@@ -16,7 +16,7 @@
           McuRowOut mcurowout-state mcurowout-planes
           scan-err-msg decode-baseline-scan decode-baseline-1comp-inplace
           decode-base-mcu-row!
-          decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar assemble-prog-image)
+          decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar ac-u8-span-ok? assemble-prog-image)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -501,6 +501,12 @@
   ;; Specialized 4:2:0 baseline MCU fast loop (hoisted BlkDecs, zero ScanCtx loads, 16 i32 stores/block)
   ;; ---------------------------------------------------------------------------
 
+  ;; Converts scan state st[5] to an error string, mapping budget-clamped EOF (err=1, mk=-1, pos==end<len(data)) to err=5.
+  (def- scan-st-err ((data str) (end i64) (st &i64-vec)) -> str
+    (let ((e (i64-vec-ref st 5)))
+      (scan-err-msg
+        (if (and (fx= e 1) (fx= (i64-vec-ref st 3) -1) (fx= (i64-vec-ref st 0) end) (fx< end (len data))) 5 e))))
+
   ;; Decodes one 4:2:0 MCU (4 Y + 1 Cb + 1 Cr blocks) directly into packed i32-vec planes p0, p1, p2.
   (def- base-mcu-420-loop ((bd0 BlkDec) (bd1 BlkDec) (bd2 BlkDec)
                            (s0 i64) (s1 i64) (s2 i64) (mc i64) (dri i64)
@@ -512,30 +518,30 @@
            (ybase0 (fx+ (fx* (fxshl by0 3) s0) (fxshl bx0 1)))
            ((st1 !i64-vec) (base-decode-blk bd0 0 st)))
       (if (not (fx= (i64-vec-ref st1 5) 0))
-        (res/Err (scan-err-msg (i64-vec-ref st1 5)))
+        (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st1))
         (let* (((q0a !i32-vec) (emit-blk-i32 p0 ybase0 s0 st1))
                ((st2 !i64-vec) (base-decode-blk bd0 0 st1)))
           (if (not (fx= (i64-vec-ref st2 5) 0))
-            (res/Err (scan-err-msg (i64-vec-ref st2 5)))
+            (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st2))
             (let* (((q0b !i32-vec) (emit-blk-i32 q0a (fx+ ybase0 2) s0 st2))
                    ((st3 !i64-vec) (base-decode-blk bd0 0 st2)))
               (if (not (fx= (i64-vec-ref st3 5) 0))
-                (res/Err (scan-err-msg (i64-vec-ref st3 5)))
+                (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st3))
                 (let* ((ybase1 (fx+ ybase0 (fxshl s0 3)))
                        ((q0c !i32-vec) (emit-blk-i32 q0b ybase1 s0 st3))
                        ((st4 !i64-vec) (base-decode-blk bd0 0 st3)))
                   (if (not (fx= (i64-vec-ref st4 5) 0))
-                    (res/Err (scan-err-msg (i64-vec-ref st4 5)))
+                    (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st4))
                     (let* (((q0d !i32-vec) (emit-blk-i32 q0c (fx+ ybase1 2) s0 st4))
                            ((st5 !i64-vec) (base-decode-blk bd1 1 st4)))
                       (if (not (fx= (i64-vec-ref st5 5) 0))
-                        (res/Err (scan-err-msg (i64-vec-ref st5 5)))
+                        (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st5))
                         (let* ((cby (fx- my y-off))
                                (cbbase (fx+ (fx* (fxshl cby 3) s1) (fxshl mx 1)))
                                ((q1 !i32-vec) (emit-blk-i32 p1 cbbase s1 st5))
                                ((st6 !i64-vec) (base-decode-blk bd2 2 st5)))
                           (if (not (fx= (i64-vec-ref st6 5) 0))
-                            (res/Err (scan-err-msg (i64-vec-ref st6 5)))
+                            (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st6))
                             (let* ((crbase (fx+ (fx* (fxshl cby 3) s2) (fxshl mx 1)))
                                    ((q2 !i32-vec) (emit-blk-i32 p2 crbase s2 st6))
                                    (nmcu (fx+ mcu 1)))
@@ -589,7 +595,7 @@
             (t
              (let (((s1 !i64-vec) (base-decode-blk (vec-ref bds sj) ci st)))
                (if (not (fx= (i64-vec-ref s1 5) 0))
-                 (res/Err (scan-err-msg (i64-vec-ref s1 5)))
+                 (res/Err (scan-st-err (scanctx-data ctx) (scanctx-end ctx) s1))
                  (let* ((stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
                         (bxx (fx+ (fx* mx hi) bx))
                         (byy (fx+ (fx* (fx- my y-off) vi) by))
@@ -635,15 +641,15 @@
            (bx2 (fxshl mx 1))
            ((st1 !i64-vec) (base-decode-blk bd0 0 st)))
       (if (not (fx= (i64-vec-ref st1 5) 0))
-        (res/Err (scan-err-msg (i64-vec-ref st1 5)))
+        (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st1))
         (let* (((q0 !i32-vec) (emit-blk-i32 p0 (fx+ (fx* ry s0) bx2) s0 st1))
                ((st2 !i64-vec) (base-decode-blk bd1 1 st1)))
           (if (not (fx= (i64-vec-ref st2 5) 0))
-            (res/Err (scan-err-msg (i64-vec-ref st2 5)))
+            (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st2))
             (let* (((q1 !i32-vec) (emit-blk-i32 p1 (fx+ (fx* ry s1) bx2) s1 st2))
                    ((st3 !i64-vec) (base-decode-blk bd2 2 st2)))
               (if (not (fx= (i64-vec-ref st3 5) 0))
-                (res/Err (scan-err-msg (i64-vec-ref st3 5)))
+                (res/Err (scan-st-err (blkdec-data bd0) (blkdec-end bd0) st3))
                 (let* (((q2 !i32-vec) (emit-blk-i32 p2 (fx+ (fx* ry s2) bx2) s2 st3))
                        (nmcu (fx+ mcu 1)))
                   (if (fx>= nmcu tot-mcu)
@@ -714,7 +720,7 @@
   ;; Each band k is bounded strictly to [starts[k] .. ends[k]), guaranteeing exact parity with sequential DRI decoding.
   (def- scan-rst-bounds ((data str) (p i64) (end i64) (want-rst i64) (need i64)
                          (starts (list i64)) (ends (list i64))) -> (res/Result (tuple (vec i64) (vec i64) i64 i64) str)
-    (let ((ff (bytes-find-byte data p 255)))
+    (let ((ff (find-rst-ff data p end)))
       (if (or (fx< ff 0) (fx>= ff end))
         (if (fx= need 0)
           (res/Ok (vec (apply vec (reverse starts)) (apply vec (reverse (cons end ends))) end -1))
@@ -773,7 +779,8 @@
       (match (run-base-mcu ctx0 zz my0 cnt (vec-ref starts k)
                            (i32-vec-make (funcall sz 0) 0) (i32-vec-make (funcall sz 1) 0)
                            (i32-vec-make (funcall sz 2) 0) (i32-vec-make (funcall sz 3) 0))
-        ((res/Err e) (res/Err e))
+        ((res/Err e)
+         (res/Err (if (equal e "jpeg: work budget exceeded") "jpeg: truncated entropy-coded scan" e)))
         ((res/Ok out) (res/Ok (basescanout-planes out))))))
 
   ;; Merges parallel band i32-vec strips for component ci into affine plane dst.
@@ -837,13 +844,21 @@
         ((fx<= tot 0)
          (res/Ok (make-basescanout pos 0 (vec (freeze-i32 p0) (freeze-i32 p1) (freeze-i32 p2) (freeze-i32 p3)))))
         ((and (fx> ns 1) (fx= ns (scanctx-ncomp ctx)) (fx> dri 0) (fx>= tot 128) (fx> tot dri)
-              (fx> mc 0) (fx= (fxmod dri mc) 0) (fx<= nb 4096))
+              (fx> mc 0) (fx= (fxmod dri mc) 0) (fx<= nb 4096) (fx= (scanctx-end ctx) (len (scanctx-data ctx))))
          (try-parallel-dri ctx zz pos tot p0 p1 p2 p3))
         (t (run-base-mcu ctx zz 0 tot pos p0 p1 p2 p3)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-clone single-component baseline scan decoder (H1 + H3 fix: in-place + safe 1-comp DRI)
   ;; ---------------------------------------------------------------------------
+
+  ;; Maps budget-clamped EOF (err=1, mk=-1, pos==end<len(data)) in trailer slots to work-budget error 5.
+  (def- i32-map-budget-eof ((data str) (end i64) (buf !i32-vec)) -> !i32-vec
+    (let* ((tl (fx- (i32-vec-len buf) 4)) (pos (i32-vec-ref buf tl))
+           (mk (i32-vec-ref buf (fx+ tl 1))) (err (i32-vec-ref buf (fx+ tl 2))))
+      (if (and (fx= err 1) (fx= mk -1) (fx= pos end) (fx< end (len data)))
+        (i32-vec-set buf (fx+ tl 2) 5)
+        buf)))
 
   ;; Stores (pos, mk, err) into the 4 trailing status slots at buf[len-4 .. len-2] and returns affine buf.
   (def- i32-finish ((buf !i32-vec) (pos i64) (mk i64) (err i64)) -> !i32-vec
@@ -919,10 +934,12 @@
            (nb (if (fx> dri 0) (fx/ (fx+ (fx- tot 1) dri) dri) 0)))
       (cond
         ((fx<= tot 0) (i32-finish p pos 0 0))
-        ((and (fx> dri 0) (fx>= tot 128) (fx> tot dri) (fx> cbw 0) (fx= (fxmod dri cbw) 0) (fx<= nb 4096))
+        ((and (fx> dri 0) (fx>= tot 128) (fx> tot dri) (fx> cbw 0) (fx= (fxmod dri cbw) 0) (fx<= nb 4096)
+              (fx= (scanctx-end ctx) (len (scanctx-data ctx))))
          (match (scan-rst-bounds (scanctx-data ctx) pos (scanctx-end ctx) 0 (fx- nb 1) (list pos) nil)
            ((res/Err _)
-            (base-1comp-loop bd ci stride4 cbw dri 0 0 0 0 tot 0 dri (make-scan-st pos) p))
+            (i32-map-budget-eof (scanctx-data ctx) (scanctx-end ctx)
+                                (base-1comp-loop bd ci stride4 cbw dri 0 0 0 0 tot 0 dri (make-scan-st pos) p)))
            ((res/Ok t4)
             (let* ((starts (vec-ref t4 0))
                    (ends (vec-ref t4 1))
@@ -932,7 +949,8 @@
                                                          ci stride4 cbw cbh rows-per k))
                                     (iota-vec 0 nb nil))))
               (merge-1comp-bands bands 0 nb p 0 (vec-ref t4 2) (vec-ref t4 3))))))
-        (t (base-1comp-loop bd ci stride4 cbw dri 0 0 0 0 tot 0 dri (make-scan-st pos) p)))))
+        (t (i32-map-budget-eof (scanctx-data ctx) (scanctx-end ctx)
+                               (base-1comp-loop bd ci stride4 cbw dri 0 0 0 0 tot 0 dri (make-scan-st pos) p))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Progressive DC scan decoder (compact 1-stride flat DC output, libjpeg-tolerant DRI)
@@ -1379,7 +1397,8 @@
                ((p5 !i64-vec) (i64-vec-set p4 5 (scanctx-se ctx)))
                ((p6 !i64-vec) (i64-vec-set p5 6 (scanctx-ah ctx)))
                (pm (i64-vec-set p6 7 (scanctx-al ctx))))
-          (pac-block-loop (scanctx-data ctx) (scanctx-end ctx) ac-tab pm 0 0 0 dri pos 0 0 0 0 coef)))))
+          (i32-map-budget-eof (scanctx-data ctx) (scanctx-end ctx)
+                              (pac-block-loop (scanctx-data ctx) (scanctx-end ctx) ac-tab pm 0 0 0 dri pos 0 0 0 0 coef))))))
 
   ;; Bridges checked R5 coefficient bytes to the scalar decoder's packed signed-i32 workspace.
   (def- ac-u8-load! ((coef &u8-vec) (cf !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -1392,14 +1411,18 @@
     (if (fx>= i n) coef
       (ac-u8-store! cf (u8-vec-set-u32 coef (fxshl i 2) (fxand (i32-vec-ref cf i) 4294967295)) (fx+ i 1) n)))
 
+  ;; True iff AC scan byte range [pos..end) and buffer length dn fit pac-save!'s 27-bit pos mask and R5 128 MiB cap.
+  (def ac-u8-span-ok? ((pos i64) (end i64) (dn i64)) -> bool
+    (and (fx>= pos 0) (fx>= end pos) (fx<= end 134217727) (fx<= dn 134217728) (fx<= end dn)))
+
   ;; Rejects malformed public AC contexts before indexing or allocating either decoder's workspace.
   (def- ac-u8-valid? ((ctx ScanCtx) (pos i64) (coef &u8-vec)) -> bool
     (let* ((so (fx- (len coef) 64)) (end (scanctx-end ctx)) (dn (len (scanctx-data ctx)))
            (nf (scanctx-ncomp ctx)) (ss (scanctx-ss ctx)) (se (scanctx-se ctx))
            (ah (scanctx-ah ctx)) (al (scanctx-al ctx))
-          (idx (scanctx-sc-idx ctx)) (ta (scanctx-sc-ta ctx)))
+           (idx (scanctx-sc-idx ctx)) (ta (scanctx-sc-ta ctx)))
       (and (fx>= so 0) (fx= (fxand so 3) 0) (fx<= (fxshr so 2) 134217720)
-           (fx>= pos 0) (fx>= end pos) (fx<= end 2147483647) (fx<= end dn)
+           (ac-u8-span-ok? pos end dn)
            (fx= (scanctx-ns ctx) 1) (fx= (scanctx-dri ctx) 0)
            (fx>= (len idx) 1) (fx>= (len ta) 1)
            (fx>= ss 1) (fx<= se 63) (fx<= ss se)
@@ -1431,11 +1454,13 @@
         (i64-vec-ref (scanctx-comp-bw ctx) ci) cw
         (fx* cw (i64-vec-ref (scanctx-comp-cbh ctx) ci)) (fx- (len coef) 64) coef)))
 
-  ;; Internal bridge requires checked context/position (end <= 2147483647) and a full 128-byte/block plane plus 64-byte footer.
+  ;; Internal bridge requires checked context/position (end <= 134217727) and a full 128-byte/block plane plus 64-byte footer.
   ;; Rejects short/unaligned workspaces; untrusted callers use decode-prog-ac-u8. Preserves signed coefficients and bounded EOF.
   (def decode-prog-ac-u8-scalar ((ctx ScanCtx) (pos i64) (coef !u8-vec)) -> !u8-vec
     (let* ((so (fx- (len coef) 64)) (words (fxshr so 2)))
-      (if (or (fx< so 128) (not (fx= (fxand so 3) 0)) (fx> words 134217720)) (ac-u8-invalid! coef)
+      (if (or (fx< so 128) (not (fx= (fxand so 3) 0)) (fx> words 134217720)
+              (not (ac-u8-span-ok? pos (scanctx-end ctx) (len (scanctx-data ctx)))))
+        (ac-u8-invalid! coef)
         (let* (((cf !i32-vec) (ac-u8-load! coef (i32-vec-make (fx+ words 4) 0) 0 words))
            ((out !i32-vec) (decode-prog-ac-inplace ctx pos cf))
            (p (i32-vec-ref out words)) (mk (i32-vec-ref out (fx+ words 1)))
