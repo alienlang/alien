@@ -2195,19 +2195,63 @@ xa_be_leaf_rw_r10s(Ref, Bn) ->
             Pbn = al_nth(0, al_car(Rs)),
             As = al_nth(2, al_car(Rs)),
             R1 = xa_be_leaf_rw_r10s_subst(Ref, Ps, As),
-            R2 = xa_be_leaf_rw_r10s_drop(R1, Pbn, Bn, al_wrap((xa_list_len(Ps) - 1))),
-            xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(R2, [r10s, Bn]))
+            R2 = case (R1 =:= fail) of
+                true -> fail;
+                false -> xa_be_leaf_rw_r10s_drop(R1, Pbn, Bn, al_wrap((xa_list_len(Ps) - 1)))
+            end,
+            case (R2 =:= fail) of
+                true -> fail;
+                false -> xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(R2, [r10s, Bn]))
+            end
     end.
 
+%% Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+%% as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+%% a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+%% different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+%% `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 xa_be_leaf_rw_r10s_subst(Ref, Ps, As) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (As =:= nil orelse As =:= [])) of
         true -> Ref;
         false ->
-            xa_be_leaf_rw_r10s_subst(
-                xa_be_leaf_rw_subst(Ref, xa_air_v_param_name(al_car(Ps)), al_car(As)),
-                al_cdr(Ps),
-                al_cdr(As)
-            )
+            Pn = xa_air_v_param_name(al_car(Ps)),
+            An = xa_be_leaf_rw_vname(al_car(As)),
+            Rp = case is_map(maps:get("rp", Ref, nil)) of
+                true -> maps:get("rp", Ref, nil);
+                false -> #{}
+            end,
+            Vb = case al_null(maps:get("vb", Ref, nil)) of
+                true -> #{};
+                false -> maps:get("vb", Ref, nil)
+            end,
+            Prp = case maps:is_key(Pn, Rp) of
+                true -> maps:get(Pn, Rp, nil);
+                false -> nil
+            end,
+            Arp = case (al_truthy(An) andalso maps:is_key(An, Rp)) of
+                true -> maps:get(An, Rp, nil);
+                false -> nil
+            end,
+            case ((al_truthy(Prp) andalso (An =:= nil orelse An =:= [])) orelse
+                (al_truthy(Prp) andalso al_truthy(Arp) andalso (not (Prp =:= Arp)))) of
+                true -> fail;
+                false ->
+                    R1 = xa_be_leaf_rw_subst(Ref, Pn, al_car(As)),
+                    M1 = case al_truthy(Prp) of
+                        true ->
+                            maps:remove(Pn, case (Arp =:= nil orelse Arp =:= []) of
+    true -> al_put(Rp, An, Prp);
+    false -> Rp
+end);
+                        false -> Rp
+                    end,
+                    R2 = al_put(R1, "rp", M1),
+                    R3 = case (al_truthy(An) andalso maps:is_key(Pn, Vb)) of
+                        true -> al_put(R2, "vb", al_put(Vb, An, true));
+                        false -> R2
+                    end,
+                    xa_be_leaf_rw_r10s_subst(R3, al_cdr(Ps), al_cdr(As))
+            end
     end.
 
 xa_be_leaf_rw_r10s_drop(Ref, Pbn, Bn, J) ->
@@ -2451,8 +2495,8 @@ xa_be_leaf_rw_r10m_subst(Ref, Tps, Jargs) ->
                 true -> fail;
                 false ->
                     R1 = xa_be_leaf_rw_subst(Ref, Pnm, al_car(Jargs)),
-                    R2 = case (al_truthy(Prp) andalso (Arp =:= nil orelse Arp =:= [])) of
-                        true -> al_put(R1, "rp", al_put(maps:get("rp", R1, nil), Anm, Prp));
+                    R2 = case al_truthy(Prp) of
+                        true -> al_put(R1, "rp", maps:remove(Pnm, al_put(maps:get("rp", R1, nil), Anm, Prp)));
                         false -> R1
                     end,
                     R3 = case maps:is_key(Pnm, Vb) of

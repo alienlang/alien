@@ -1846,16 +1846,52 @@ pub fn xa_be_leaf_rw_r10s(ref_: Val, bn: Val) -> Val {
         let pbn = nth(0, head(rs));
         let as_ = nth(2, head(rs));
         let r1 = xa_be_leaf_rw_r10s_subst(ref_, ps, as_);
-        let r2 = xa_be_leaf_rw_r10s_drop(r1, pbn, bn, al_wrap((xa_list_len(ps) - 1)));
-        xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, vec![sym("r10s"), bn]))
+        let r2 = if al_eq(r1, sym("fail")) {
+            sym("fail")
+        } else {
+            xa_be_leaf_rw_r10s_drop(r1, pbn, bn, al_wrap((xa_list_len(ps) - 1)))
+        };
+        if al_eq(r2, sym("fail")) {
+            sym("fail")
+        } else {
+            xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, vec![sym("r10s"), bn]))
+        }
     }
 }
 
+/// Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+/// as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+/// a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+/// different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+/// `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 pub fn xa_be_leaf_rw_r10s_subst(ref_: Val, ps: Val, as_: Val) -> Val {
     if (ps.is_none() || as_.is_none()) {
         ref_
     } else {
-        xa_be_leaf_rw_r10s_subst(xa_be_leaf_rw_subst(ref_, xa_air_v_param_name(head(ps)), head(as_)), tail(ps), tail(as_))
+        let pn = xa_air_v_param_name(head(ps));
+        let an = xa_be_leaf_rw_vname(head(as_));
+        let rp = (if mapp(ref_.get("rp")) { ref_.get("rp") } else { HashMap::new() });
+        let vb = (if ref_.get("vb").is_none() { HashMap::new() } else { ref_.get("vb") });
+        let prp = (if rp.contains_key(pn) { rp.get(pn) } else { None });
+        let arp = (if (al_truthy(&(an)) && rp.contains_key(an)) { rp.get(an) } else { None });
+        if ((al_truthy(&(prp)) && an.is_none()) ||
+            (al_truthy(&(prp)) && al_truthy(&(arp)) && (!(al_eq(prp, arp))))) {
+            sym("fail")
+        } else {
+            let r1 = xa_be_leaf_rw_subst(ref_, pn, head(as_));
+            let m1 = if al_truthy(&(prp)) {
+                map_del((if arp.is_none() { map_put(rp, an, prp) } else { rp }), pn)
+            } else {
+                rp
+            };
+            let r2 = map_put(r1, "rp", m1);
+            let r3 = if (al_truthy(&(an)) && vb.contains_key(pn)) {
+                map_put(r2, "vb", map_put(vb, an, true))
+            } else {
+                r2
+            };
+            xa_be_leaf_rw_r10s_subst(r3, tail(ps), tail(as_))
+        }
     }
 }
 
@@ -2019,8 +2055,8 @@ pub fn xa_be_leaf_rw_r10m_subst(ref_: Val, tps: Val, jargs: Val) -> Val {
             sym("fail")
         } else {
             let r1 = xa_be_leaf_rw_subst(ref_, pnm, head(jargs));
-            let r2 = if (al_truthy(&(prp)) && arp.is_none()) {
-                map_put(r1, "rp", map_put(r1.get("rp"), anm, prp))
+            let r2 = if al_truthy(&(prp)) {
+                map_put(r1, "rp", map_del(map_put(r1.get("rp"), anm, prp), pnm))
             } else {
                 r1
             };

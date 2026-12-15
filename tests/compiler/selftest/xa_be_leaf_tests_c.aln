@@ -2747,6 +2747,177 @@
 ;; Index of the first step of rule in script sc, or nil.
 (def xa-be-leaf-stc-w4g-pos (sc rule k) (cond ((null sc) nil) ((eq (nth 1 (car sc)) rule) k) (t (xa-be-leaf-stc-w4g-pos (cdr sc) rule (fx+ k 1)))))
 
+;; `(if (= p 0) (u64 k) (u64 (ffi-read-i64 p 0)))` exported `((p c-ptr) (k u64)) -> u64`, from the `-O2` dump of its
+;; leaf fn-pre: each arm returns the `rt_w1d_val_to_low_u64` R4 join of a parameter or of a signed 8-byte read.
+(def xa-be-leaf-stc-w4j-u64rd-src ()
+  (xa-be-leaf-fx-mod
+    (list
+      "  (func u64rd ((p val) (k val)) -> (val)"
+      "    (attrs (effects read write alloc move hp trap div noreturn) (caps ffi) loop-opt)"
+      "    (block entry ((p val) (k val))"
+      "      (= (l_0 i64) (l.val.bits p))"
+      "      (= (l_1 i64) (l.and l_0 (i 7)))"
+      "      (= (mgk1 b1) (l.eq l_1 (i 0)))"
+      "      (br mgk1 orok_3 orn_1))"
+      "    (block orn_1 ()"
+      "      (= (mgk3 b1) (l.eq l_1 (i 6)))"
+      "      (br mgk3 orok_3 ortr_4))"
+      "    (block ortr_4 ()"
+      "      (attrs cold)"
+      "      (trap (sym type)))"
+      "    (block orok_3 ()"
+      "      (= (l_4 i64) (l.val.bits k))"
+      "      (= (l_5 i64) (l.and l_4 (i 7)))"
+      "      (= (mgk6 b1) (l.eq l_5 (i 0)))"
+      "      (br mgk6 orok_8 orn_6))"
+      "    (block orn_6 ()"
+      "      (= (mgk8 b1) (l.eq l_5 (i 6)))"
+      "      (br mgk8 orok_8 ortr_9))"
+      "    (block ortr_9 ()"
+      "      (attrs cold)"
+      "      (trap (sym type)))"
+      "    (block orok_8 ()"
+      "      (= (l_10 b1) (l.eq l_1 (i 0)))"
+      "      (br l_10 lb_0 lb_1))"
+      "    (block lb_0 ()"
+      "      (= (l_11 b1) (l.eq l_0 (i 0)))"
+      "      (br l_11 thn_10 els_11))"
+      "    (block lb_1 ()"
+      "      (attrs cold)"
+      "      (= (v12 val) (h.const (i 0)) (facts fix))"
+      "      (= (l_12 val) (call.rt (sym rt_b_num_eq) p v12))"
+      "      (= (l_13 i64) (l.val.bits l_12))"
+      "      (= (l_14 b1) (l.ne l_13 (i 7)))"
+      "      (br l_14 thn_10 els_11))"
+      "    (block thn_10 ()"
+      "      (= (l_16 i64) (l.val.bits k))"
+      "      (= (l_17 i64) (l.and l_16 (i 7)))"
+      "      (= (l_18 b1) (l.eq l_17 (i 0)))"
+      "      (br l_18 lb_3 lb_4))"
+      "    (block lb_3 ()"
+      "      (= (l_19 i64) (l.sar l_16 (i 3)))"
+      "      (jump lb_5 l_19))"
+      "    (block lb_4 ()"
+      "      (attrs cold)"
+      "      (= (l_20 i64) (call.rt (sym rt_w1d_val_to_low_u64) k))"
+      "      (jump lb_5 l_20))"
+      "    (block lb_5 ((l_15 i64))"
+      "      (= (r14 val) (call.rt (sym rt_w1d_u64_to_val) l_15))"
+      "      (ret r14))"
+      "    (block els_11 ()"
+      "      (= (sbm16 i64) (l.tc.load (type i64) (sym sandbox)))"
+      "      (= (sbc17 b1) (l.eq sbm16 (i 2)))"
+      "      (br sbc17 ffcl_12 sbo_14))"
+      "    (block sbo_14 ()"
+      "      (= (fpw18 i64) (l.val.bits p))"
+      "      (= (fpt19 i64) (l.and fpw18 (i 7)))"
+      "      (= (fpf20 b1) (l.eq fpt19 (i 0)))"
+      "      (br fpf20 ffp_15 ffcl_12))"
+      "    (block ffp_15 ()"
+      "      (= (fpp21 b1) (l.gt fpw18 (i 0)))"
+      "      (br fpp21 ffo_16 ffcl_12))"
+      "    (block ffo_16 ()"
+      "      (= (ffb27 i64) (l.shr fpw18 (i 3)))"
+      "      (= (ffp28 ptr) (l.i64.to.ptr ffb27) (cap ffi))"
+      "      (= (ffv30 i64) (l.load (type i64) ffp28 (i 0)))"
+      "      (= (ffh31 i64) (l.shl ffv30 (i 3)))"
+      "      (= (ffk32 i64) (l.sar ffh31 (i 3)))"
+      "      (= (ffq33 b1) (l.eq ffk32 ffv30))"
+      "      (br ffq33 ffok_19 ffcl_12))"
+      "    (block ffok_19 ()"
+      "      (= (ffx34 val) (l.fix.word ffh31) (attr tag0 t))"
+      "      (jump ffjn_13 ffx34))"
+      "    (block ffcl_12 ()"
+      "      (attrs cold)"
+      "      (= (v15 val) (h.const (i 0)) (facts fix))"
+      "      (= (ffc35 val) (call.rt (sym rt_ffi_read_i64) p v15) (cap ffi))"
+      "      (jump ffjn_13 ffc35))"
+      "    (block ffjn_13 ((ffr_36 val))"
+      "      (= (l_22 i64) (l.val.bits ffr_36))"
+      "      (= (l_23 i64) (l.and l_22 (i 7)))"
+      "      (= (l_24 b1) (l.eq l_23 (i 0)))"
+      "      (br l_24 lb_6 lb_7))"
+      "    (block lb_6 ()"
+      "      (= (l_25 i64) (l.sar l_22 (i 3)))"
+      "      (jump lb_8 l_25))"
+      "    (block lb_7 ()"
+      "      (attrs cold)"
+      "      (= (l_26 i64) (call.rt (sym rt_w1d_val_to_low_u64) ffr_36))"
+      "      (jump lb_8 l_26))"
+      "    (block lb_8 ((l_21 i64))"
+      "      (= (r37 val) (call.rt (sym rt_w1d_u64_to_val) l_21))"
+      "      (ret r37)))")))
+;; Two-block fixture for the R10s return-provenance cases: mode nil is `entry -> (jump j w)` with j's parameter x
+;; returned, 'imm passes the immediate 5 instead, and 'dup passes w to both parameters x and y of j.
+(def xa-be-leaf-stc-w4j-r10s-src (mode)
+  (xa-be-leaf-fx-mod
+    (list
+      "  (func r10s ((a val)) -> (val)"
+      "    (attrs (effects read write alloc move hp trap div noreturn))"
+      "    (block entry ((a val))"
+      "      (= (w i64) (l.val.bits a))"
+      (cond ((eq mode 'imm) "      (jump j (i 5)))") ((eq mode 'dup) "      (jump j w w))") (t "      (jump j w))"))
+      (if (eq mode 'dup) "    (block j ((x i64) (y i64))" "    (block j ((x i64))")
+      "      (ret x)))")))
+;; R10s on fixture mode with x, y and w carrying return provenances px, py and pw (nil = none): the new `rp` map, or
+;; 'fail.
+(def xa-be-leaf-stc-w4j-r10s-m (mode px py pw)
+  (let* ((r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn (xa-be-leaf-stc-w4j-r10s-src mode) "") '(("a" . "i64")) "u64"))
+         (m1 (if px (put (get r0 "rp") "x" px) (get r0 "rp")))
+         (m2 (if py (put m1 "y" py) m1))
+         (r1 (put r0 "rp" (if pw (put m2 "w" pw) m2)))
+         (r2 (xa-be-leaf-rw-r10s r1 "j")))
+    (if (eq r2 'fail) 'fail (get r2 "rp"))))
+(def xa-be-leaf-stc-w4j-r10s (px pw) (xa-be-leaf-stc-w4j-r10s-m nil px nil pw))
+;; State of the u64rd fixture right after its R3 step: `(rp log)`, or nil when the script has no R3 or replay fails.
+(def xa-be-leaf-stc-w4j-after-r3 (src cps sc)
+  (let* ((k (xa-be-leaf-stc-w4g-pos sc 'R3 0))
+         (ref (if k (xa-be-leaf-ub-replay-n (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn src "") cps "u64") sc (fx+ k 1)) 'fail)))
+    (if (eq ref 'fail) nil (list (get ref "rp") (get ref "log")))))
+(def xa-be-leaf-stc-w4j-has-log-p (lg tag) (cond ((null lg) nil) ((and (pairp (car lg)) (eq (car (car lg)) tag)) t) (t (xa-be-leaf-stc-w4j-has-log-p (cdr lg) tag))))
+;; R3 under C `-> u64`: the R4 join keeps its own unsigned provenance, so the read needs no range check after the load
+;; (Tier 1 on every driver); under C `-> i64` the same low 64 bits would need a range check after the load, a NON_PRE
+;; op, so the whole read arm bails before its load (Tier 2, as before R3 kept the join). R10s never merges a parameter
+;; into an argument of another provenance; scripts or clones that undo the kept join are rejected.
+(def xa-be-leaf-stc-w4j-u64rd-cases ()
+  (let* ((src (xa-be-leaf-stc-w4j-u64rd-src)) (cps '(("p" . "c-ptr") ("k" . "u64")))
+         (u (xa-be-leaf-unify (xa-be-leaf-st-fn src "") cps "u64")) (sc (if (pairp u) (nth 2 u) nil))
+         (a3 (xa-be-leaf-stc-w4j-after-r3 src cps sc))
+         (k3 (xa-be-leaf-stc-w4g-pos sc 'R3 0))
+         (txt (if (pairp u) (xa-be-leaf-fx-mod (list (xa-air-print-fn (nth 1 u)))) ""))
+         (tam (if (fx>= (string-find txt "(ret l_21)" 0) 0) (xa-be-leaf-st-fn (xa-be-leaf-st-mut txt "(ret l_21)" "(ret ffv30)") "") nil))
+         (keep (xa-be-leaf-stc-w4j-r10s 'unsigned nil))
+         (dup (xa-be-leaf-stc-w4j-r10s-m 'dup 'unsigned 'unsigned nil)))
+    (list
+      (list "w4j-u64rd-unify-applies-r3" (and (pairp u) (xa-be-leaf-ub-rule-in-p sc 'R3)) t)
+      (list "w4j-u64rd-unify-no-bailout" (and (pairp u) (not (xa-be-leaf-fn-has-bail-p (nth 0 u)))) t)
+      (list "w4j-u64rd-after-r3-kept-join-unsigned" (and a3 (get (nth 0 a3) "l_21")) 'unsigned)
+      (list "w4j-u64rd-after-r3-word-signed" (and a3 (get (nth 0 a3) "ffv30")) 'signed)
+      (list "w4j-u64rd-after-r3-r4k-logged" (and a3 (xa-be-leaf-stc-w4j-has-log-p (nth 1 a3) 'R4k)) t)
+      (list "w4j-r3-keep-only-signed-read-under-u64"
+        (list (xa-be-leaf-rw-r3-keep-p "rt_ffi_read_i64" "u64") (xa-be-leaf-rw-r3-keep-p "rt_ffi_read_u64_be" "u64")
+              (xa-be-leaf-rw-r3-keep-p "rt_ffi_read_i64" "i64"))
+        '(t nil nil))
+      (list "w4j-u64rd-clone-validates" (and (pairp u) (xa-be-leaf-st-val src cps "u64" (nth 1 u) sc)) t)
+      (list "w4j-u64rd-forged-no-r3-rejects" (and k3 (xa-be-leaf-st-val src cps "u64" (nth 1 u) (xa-be-leaf-st-drop-nth sc k3))) nil)
+      (list "w4j-u64rd-forged-r10s-merge-rejects"
+        (and (pairp u) (xa-be-leaf-st-val src cps "u64" (nth 1 u) (xa-append-fast sc (list (list (nth 0 (car (reverse sc))) 'R10s "lb_8"))))) nil)
+      (list "w4j-u64rd-tampered-clone-found" (not (null tam)) t)
+      (list "w4j-u64rd-tampered-clone-returns-word-rejects" (and tam (xa-be-leaf-st-val src cps "u64" tam sc)) nil)
+      (list "w4j-u64rd-x64-sysv-driver-tier1" (xa-be-leaf-stc-drv-tier src "u64rd" cps "u64" "x86-64-linux") 1)
+      (list "w4j-u64rd-win64-t2-driver-tier1" (xa-be-leaf-stc-drv-tier src "u64rd" cps "u64" "win64-t2") 1)
+      (list "w4j-u64rd-a64-driver-tier1" (xa-be-leaf-stc-w4g-a64-drv src "u64rd" cps "u64") 1)
+      (list "w4j-u64rd-i64-ret-read-arm-bails" (xa-be-leaf-stc-drv-tier src "u64rd" cps "i64" "x86-64-linux") 2)
+      (list "w4j-r10s-rp-conflict-fails" (xa-be-leaf-stc-w4j-r10s 'unsigned 'signed) 'fail)
+      (list "w4j-r10s-rp-same-merges" (not (eq (xa-be-leaf-stc-w4j-r10s 'signed 'signed) 'fail)) t)
+      (list "w4j-r10s-rp-carried-to-arg" (and (mapp keep) (get keep "w")) 'unsigned)
+      (list "w4j-r10s-rp-param-entry-dropped" (and (mapp keep) (has keep "x")) nil)
+      (list "w4j-r10s-no-rp-merges" (not (eq (xa-be-leaf-stc-w4j-r10s nil 'signed) 'fail)) t)
+      (list "w4j-r10s-imm-arg-with-rp-fails" (xa-be-leaf-stc-w4j-r10s-m 'imm 'unsigned nil nil) 'fail)
+      (list "w4j-r10s-imm-arg-no-rp-merges" (not (eq (xa-be-leaf-stc-w4j-r10s-m 'imm nil nil nil) 'fail)) t)
+      (list "w4j-r10s-dup-arg-rp-conflict-fails" (xa-be-leaf-stc-w4j-r10s-m 'dup 'unsigned 'signed nil) 'fail)
+      (list "w4j-r10s-dup-arg-same-rp-merges" (and (mapp dup) (get dup "w")) 'unsigned))))
+
 ;; Part C self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-partc-selftest ()
   (cat "OK " (str (xa-be-leaf-st-loop "xa-be-leaf-partc-selftest"
@@ -2775,5 +2946,5 @@
                                                                 (xa-append-fast (xa-be-leaf-stc-w4e-iv-cases)
                                                                   (xa-append-fast (xa-be-leaf-stc-w4e-rw-cases)
                                                                     (xa-append-fast (xa-be-leaf-stc-w4e-mir-cases)
-                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-be-leaf-stc-w4g-r3-cases))))))))))))))))))))))))))))))))
+                                                                      (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r2-cases) (xa-append-fast (xa-be-leaf-stc-w4g-r3-cases) (xa-be-leaf-stc-w4j-u64rd-cases)))))))))))))))))))))))))))))))))
                     0))))

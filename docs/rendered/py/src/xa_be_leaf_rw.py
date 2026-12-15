@@ -1617,14 +1617,40 @@ def xa_be_leaf_rw_r10s(ref, bn):
         pbn = nth(0, head(rs))
         as_ = nth(2, head(rs))
         r1 = xa_be_leaf_rw_r10s_subst(ref, ps, as_)
-        r2 = xa_be_leaf_rw_r10s_drop(r1, pbn, bn, al_wrap((xa_list_len(ps) - 1)))
-        return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, [sym("r10s"), bn]))
+        r2 = (
+            sym("fail")
+            if al_eq(r1, sym("fail"))
+            else xa_be_leaf_rw_r10s_drop(r1, pbn, bn, al_wrap((xa_list_len(ps) - 1)))
+        )
+        if al_eq(r2, sym("fail")):
+            return sym("fail")
+        else:
+            return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, [sym("r10s"), bn]))
 
+# Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+# as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+# a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+# different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+# `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 def xa_be_leaf_rw_r10s_subst(ref, ps, as_):
     if ((ps is None) or (as_ is None)):
         return ref
     else:
-        return xa_be_leaf_rw_r10s_subst(xa_be_leaf_rw_subst(ref, xa_air_v_param_name(head(ps)), head(as_)), tail(ps), tail(as_))
+        pn = xa_air_v_param_name(head(ps))
+        an = xa_be_leaf_rw_vname(head(as_))
+        rp = (ref.get("rp") if mapp(ref.get("rp")) else {})
+        vb = ({} if (ref.get("vb") is None) else ref.get("vb"))
+        prp = (rp.get(pn) if (pn in rp) else None)
+        arp = (rp.get(an) if (al_truthy(an) and (an in rp)) else None)
+        if ((al_truthy(prp) and (an is None)) or
+            (al_truthy(prp) and al_truthy(arp) and (not al_eq(prp, arp)))):
+            return sym("fail")
+        else:
+            r1 = xa_be_leaf_rw_subst(ref, pn, head(as_))
+            m1 = (map_del((map_put(rp, an, prp) if (arp is None) else rp), pn) if al_truthy(prp) else rp)
+            r2 = map_put(r1, "rp", m1)
+            r3 = (map_put(r2, "vb", map_put(vb, an, True)) if (al_truthy(an) and (pn in vb)) else r2)
+            return xa_be_leaf_rw_r10s_subst(r3, tail(ps), tail(as_))
 
 def xa_be_leaf_rw_r10s_drop(ref, pbn, bn, j):
     if (j < 0):
@@ -1767,11 +1793,7 @@ def xa_be_leaf_rw_r10m_subst(ref, tps, jargs):
             return sym("fail")
         else:
             r1 = xa_be_leaf_rw_subst(ref, pnm, head(jargs))
-            r2 = (
-                map_put(r1, "rp", map_put(r1.get("rp"), anm, prp))
-                if (al_truthy(prp) and (arp is None))
-                else r1
-            )
+            r2 = (map_put(r1, "rp", map_del(map_put(r1.get("rp"), anm, prp), pnm)) if al_truthy(prp) else r1)
             r3 = (map_put(r2, "vb", map_put(vb, anm, True)) if (pnm in vb) else r2)
             return xa_be_leaf_rw_r10m_subst(r3, tail(tps), tail(jargs))
 

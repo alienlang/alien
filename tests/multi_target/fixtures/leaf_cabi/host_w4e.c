@@ -51,6 +51,10 @@ D4(i64, w4e_aligned_tier1, i64, i64, i64, i64)
 i64 w4e_neg_err_stub(void *, i64);
 i64 w4e_neg_mixed_sort(i64, i64);
 i64 w4e_r7b_sib_false(i64);
+D2(u64, w4e_u64_rd_phi, void *, u64)
+D1(u64, w4e_u64_rd, void *)
+u64 w4e_u64_rd_neg(void *, u64);
+u64 w4e_u64_rd_s(void *);
 
 #define CHECK(e) do { if (!(e)) return __LINE__; } while (0)
 #define PAR_FAST(fn, ...) do { \
@@ -178,6 +182,33 @@ int main(void) {
   FAST_MARK();
   CHECK(w4e_r7b_sib_false(0) == 0 && w4e_r7b_sib_false(1) == 1 && w4e_r7b_sib_false(2) == 1 && w4e_r7b_sib_false(99) == 0);
   FAST_CHK();
+
+  /* 11-13. R3 under C u64: the low 64 bits of a signed read (or of k) on the fast path, with exact C results. */
+  {
+    i64 vs[] = {0, 5, -5, -1, (-9223372036854775807l - 1l), 9223372036854775807l, FIX_MAX, FIX_MIN, FIX_MIN - 1, 1l << 60};
+    for (unsigned i = 0; i < sizeof vs / sizeof vs[0]; i++) {
+      PAR_FAST(w4e_u64_rd_phi, &vs[i], 3);
+      CHECK(w4e_u64_rd_phi(&vs[i], 3) == (u64)vs[i]);
+      PAR_FAST(w4e_u64_rd, &vs[i]);
+      CHECK(w4e_u64_rd(&vs[i]) == (u64)vs[i]);
+    }
+    PAR_FAST(w4e_u64_rd_phi, 0, 0);
+    PAR_FAST(w4e_u64_rd_phi, 0, 7);
+    PAR_FAST(w4e_u64_rd_phi, 0, (u64)FIX_MAX);
+    CHECK(w4e_u64_rd_phi(0, 7) == 7 && w4e_u64_rd_phi(0, (u64)FIX_MAX) == (u64)FIX_MAX);
+    PAR_BAIL(w4e_u64_rd_phi, 0, 1ul << 60);
+    CHECK(w4e_u64_rd_phi(0, 1ul << 60) == 1ul << 60 && w4e_u64_rd_phi(0, ~0ul) == ~0ul);
+    PAR_BAIL(w4e_u64_rd, 0);
+    CHECK(alien_last_error() != 0);
+    (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
+    i64 pos = 77, neg = -77;
+    CHECK(w4e_u64_rd_neg(&pos, 3) == 77 && w4e_u64_rd_neg(0, 9) == 9);
+    CHECK(w4e_u64_rd_neg(&neg, 3) == 0 && alien_last_error() != 0);
+    (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
+    CHECK(w4e_u64_rd_s(&pos) == 77 && alien_last_error() == 0 && w4e_u64_rd_s(0) == 0);
+    CHECK(w4e_u64_rd_s(&neg) == 0 && alien_last_error() != 0);
+    (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
+  }
 
   say("W4E_OK\n", 7);
   return 0;
