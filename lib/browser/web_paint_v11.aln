@@ -126,18 +126,23 @@
 
   ;; Zero-alloc width in CSS px of slice s[a, e) in font slot at px.
   (def measure-slice ((f PaintFonts) (slot i64) (px i64) (s str) (a i64) (e i64)) -> i64
-    (let ((adv (adv-of f slot)))
-      (if (null adv)
-        (fx/ (fx* (fx* (ws/utf8-len s a e 0) px) (if (fx= slot 2) 60 55)) 100)
-        (let ((sum (measure-adv-go adv s a e 0)))
-          (if (fx>= sum 0)
-            (fx/ (fx+ (fx* sum px) 500) 1000)
-            (let* ((fp (font-of f slot)) (ap (atlas-of f slot)) (txt0 (sub s a e))
-                   (txt (if (null fp) txt0 (strip-pua fp (shape-ar fp txt0)))))
-              (cond
-                ((null fp) (fx/ (fx* (fx* (ws/utf8-len txt 0 (len txt) 0) px) (if (fx= slot 2) 60 55)) 100))
-                ((and (not (null ap)) (atlas-has? ap fp px txt)) (fx/ (fx+ (ga/glyph-atlas-measure-q4 ap fp px txt) 8) 16))
-                (t (f64->int (f64+ (ttf/ttf-measure-text fp txt (f64 px)) 0.5))))))))))
+    (let* ((sn (len s))
+           (a0 (ws/clampi a 0 sn))
+           (e0 (ws/clampi e a0 sn)))
+      (if (or (fx<= px 0) (fx>= a0 e0))
+        0
+        (let ((adv (adv-of f slot)))
+          (if (or (null adv) (fx< (i64-vec-len adv) 128))
+            (fx/ (fx* (fx* (ws/utf8-len s a0 e0 0) px) (if (fx= slot 2) 60 55)) 100)
+            (let ((sum (measure-adv-go adv s a0 e0 0)))
+              (if (fx>= sum 0)
+                (fx/ (fx+ (fx* sum px) 500) 1000)
+                (let* ((fp (font-of f slot)) (ap (atlas-of f slot)) (txt0 (sub s a0 e0))
+                       (txt (if (null fp) txt0 (strip-pua fp (shape-ar fp txt0)))))
+                  (cond
+                    ((null fp) (fx/ (fx* (fx* (ws/utf8-len txt 0 (len txt) 0) px) (if (fx= slot 2) 60 55)) 100))
+                    ((and (not (null ap)) (atlas-has? ap fp px txt)) (fx/ (fx+ (ga/glyph-atlas-measure-q4 ap fp px txt) 8) 16))
+                    (t (f64->int (f64+ (ttf/ttf-measure-text fp txt (f64 px)) 0.5))))))))))))
 
   ;; Width in CSS px of txt in font slot at px.
   (def measure ((f PaintFonts) (slot i64) (px i64) (txt str)) -> i64
@@ -167,7 +172,7 @@
 
   ;; True when box index i belongs to any fixed-positioned overlay range.
   (def in-fixed? ((fs (vec PaintFixed)) (k i64) (nf i64) (i i64)) -> bool
-    (if (fx>= k nf)
+    (if (or (fx< k 0) (fx>= k nf) (fx>= k (len fs)))
       nil
       (let ((f (at fs k)))
         (if (and (fx>= i (paintfixed-b0 f)) (fx< i (paintfixed-b1 f)))
@@ -176,7 +181,7 @@
 
   ;; Project CSS y-coordinate `by` of box `i` if it belongs to a fixed-position layer in `fs[k, nf)`.
   (def fixed-box-y ((fs (vec PaintFixed)) (i i64) (by i64) (k i64) (nf i64)) -> i64
-    (if (fx>= k nf)
+    (if (or (fx< k 0) (fx>= k nf) (fx>= k (len fs)))
       by
       (let ((f (at fs k)))
         (if (and (fx>= i (paintfixed-b0 f)) (fx< i (paintfixed-b1 f)))
@@ -185,7 +190,7 @@
 
   ;; Shift fixed overlay viewport top-px offsets by `-dy` for multi-strip rasterization.
   (def shift-fixed-top ((fs (vec PaintFixed)) (i i64) (n i64) (dy i64) (acc (list PaintFixed))) -> (vec PaintFixed)
-    (if (fx>= i n)
+    (if (or (fx< i 0) (fx>= i n) (fx>= i (len fs)))
       (apply vec (reverse acc))
       (let ((f (at fs i)))
         (shift-fixed-top fs (fx+ i 1) n dy
@@ -266,11 +271,13 @@
 
   ;; Fill the clipped rectangle [x0, x1) x [y0, y1) (zero-alloc in-place blit when opaque, blended otherwise).
   (def fill-rect! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
-    (let ((a (ws/clampi x0 0 w)) (b (ws/clampi y0 0 h)) (c (ws/clampi x1 0 w)) (d (ws/clampi y1 0 h)) (aa (fxand rgba 255)))
-      (cond
-        ((or (fx>= a c) (fx>= b d) (fx= aa 0)) buf)
-        ((fx= aa 255) (fill-opaque-rows! buf w a b (fx- c a) (fx- d b) rgba))
-        (t (blend-rows! buf w b d a (fx- c a) rgba)))))
+    (if (or (fx<= w 0) (fx<= h 0) (fx> h (fx/ (fxshr (u8-vec-len buf) 2) w)))
+      buf
+      (let ((a (ws/clampi x0 0 w)) (b (ws/clampi y0 0 h)) (c (ws/clampi x1 0 w)) (d (ws/clampi y1 0 h)) (aa (fxand rgba 255)))
+        (cond
+          ((or (fx>= a c) (fx>= b d) (fx= aa 0)) buf)
+          ((fx= aa 255) (fill-opaque-rows! buf w a b (fx- c a) (fx- d b) rgba))
+          (t (blend-rows! buf w b d a (fx- c a) rgba))))))
 
   ;; Fill rectangle intersected strictly with `clip` (for `overflow: hidden/scroll/auto` containers).
   (def fill-rect-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64) (clip r/ClipRect)) -> !u8-vec
@@ -312,47 +319,58 @@
   ;; the viewport, strictly clipped to any enclosing ancestor `PaintClip`.
   (def paint-scrollbars! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (dark bool)
                           (cs (vec w12/PaintClip)) (k i64) (nc i64) (clip r/ClipRect)) -> !u8-vec
-    (if (fx>= k nc)
-      buf
-      (let* ((c (at cs k))
-             (cy (w12/paintclip-y c))
-             (ch (w12/paintclip-h c))
-             (vh (fx/ (fx* h 16) q)))
-        (paint-scrollbars!
-          (if (and (fx< cy (fx+ scroll vh)) (fx> (fx+ cy ch) scroll) (w12/clip-needs-scrollbar? c))
-            (let ((sr (w12/clip-scrollbar-rect c))
-                  (ac (scrollbar-ancestor-clip cs 0 nc k (w12/paintclip-b0 c) (w12/paintclip-b1 c) q scroll clip)))
-              (paint-scrollbar! buf w h q scroll (at sr 0) (at sr 1) (at sr 2) (at sr 3) dark ac))
-            buf)
-          w h q scroll dark cs (fx+ k 1) nc clip))))
+    (let ((lim (ws/imin nc (len cs))))
+      (if (or (fx<= q 0) (fx< k 0) (fx>= k lim))
+        buf
+        (let* ((c (at cs k))
+               (cy (w12/paintclip-y c))
+               (ch (w12/paintclip-h c))
+               (vh (fx/ (fx* h 16) q)))
+          (paint-scrollbars!
+            (if (and (fx< cy (fx+ scroll vh)) (fx> (fx+ cy ch) scroll) (w12/clip-needs-scrollbar? c))
+              (let ((sr (w12/clip-scrollbar-rect c))
+                    (ac (scrollbar-ancestor-clip cs 0 lim k (w12/paintclip-b0 c) (w12/paintclip-b1 c) q scroll clip)))
+                (paint-scrollbar! buf w h q scroll (at sr 0) (at sr 1) (at sr 2) (at sr 3) dark ac))
+              buf)
+            w h q scroll dark cs (fx+ k 1) lim clip)))))
 
   ;; Horizontal inset of row ry (0-based from the top) of a rounded rect of height hh and corner radius rad.
   (def- corner-inset ((ry i64) (hh i64) (rad i64)) -> i64
     (let ((dy (cond ((fx< ry rad) (fx- rad ry)) ((fx>= ry (fx- hh rad)) (fx+ (fx- ry (fx- hh rad)) 1)) (t 0))))
       (if (fx= dy 0) 0 (fx- rad (ws/isqrt (fx- (fx* rad rad) (fx* dy dy)))))))
 
-  ;; Corner rows of a rounded rect strictly clipped to `clip`.
-  (def- rrect-caps-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (hh i64) (rad i64) (rgba i64)
-                          (k i64) (clip r/ClipRect)) -> !u8-vec
-    (if (fx>= k rad)
+  ;; Paint visible rounded-rect cap rows ry in [k, kend) strictly clipped to `clip` (O(visible rows), never O(rad)).
+  (def- rrect-cap-rows-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (hh i64) (rad i64) (rgba i64)
+                              (k i64) (kend i64) (clip r/ClipRect)) -> !u8-vec
+    (if (fx>= k kend)
       buf
-      (let* ((ins (corner-inset k hh rad))
-             ((b1 !u8-vec) (fill-rect-clip! buf w h (fx+ x0 ins) (fx+ y0 k) (fx- x1 ins) (fx+ (fx+ y0 k) 1) rgba clip))
-             (kb (fx- (fx- hh 1) k)))
-        (rrect-caps-clip! (fill-rect-clip! b1 w h (fx+ x0 (corner-inset kb hh rad)) (fx+ y0 kb)
-                                           (fx- x1 (corner-inset kb hh rad)) (fx+ (fx+ y0 kb) 1) rgba clip)
-                          w h x0 y0 x1 hh rad rgba (fx+ k 1) clip))))
+      (let ((ins (corner-inset k hh rad)))
+        (rrect-cap-rows-clip! (fill-rect-clip! buf w h (fx+ x0 ins) (fx+ y0 k) (fx- x1 ins) (fx+ (fx+ y0 k) 1) rgba clip)
+                              w h x0 y0 x1 hh rad rgba (fx+ k 1) kend clip))))
 
   ;; Fill a rounded rectangle strictly clipped to `clip` using CSS Backgrounds 3 §5.5 circular radius normalization.
   (def- fill-rrect-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad0 i64) (rgba i64)
                            (clip r/ClipRect)) -> !u8-vec
-    (let* ((hh (fx- y1 y0))
-           (rr (p18/v18-norm-radii-p x0 y0 (fx- x1 x0) hh rad0 rad0 rad0 rad0))
-           (rad (p18/paintrrectv18-tl rr)))
-      (if (fx<= rad 1)
-        (fill-rect-clip! buf w h x0 y0 x1 y1 rgba clip)
-        (rrect-caps-clip! (fill-rect-clip! buf w h x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba clip)
-                          w h x0 y0 x1 hh rad rgba 0 clip))))
+    (let ((cx0 (ws/imax 0 (r/cliprect-x0 clip)))
+          (cy0 (ws/imax 0 (r/cliprect-y0 clip)))
+          (cx1 (ws/imin w (r/cliprect-x1 clip)))
+          (cy1 (ws/imin h (r/cliprect-y1 clip))))
+      (if (or (fx<= w 0) (fx<= h 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
+              (fx<= x1 cx0) (fx>= x0 cx1) (fx<= y1 cy0) (fx>= y0 cy1)
+              (fx= (fxand rgba 255) 0))
+        buf
+        (let* ((hh (fx- y1 y0))
+               (rr (p18/v18-norm-radii-p x0 y0 (fx- x1 x0) hh rad0 rad0 rad0 rad0))
+               (rad (p18/paintrrectv18-tl rr)))
+          (if (fx<= rad 1)
+            (fill-rect-clip! buf w h x0 y0 x1 y1 rgba clip)
+            (let* (((b0 !u8-vec) (fill-rect-clip! buf w h x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba clip))
+                   (tk0 (ws/imax 0 (fx- cy0 y0)))
+                   (tk1 (ws/imin rad (fx- cy1 y0)))
+                   ((b1 !u8-vec) (rrect-cap-rows-clip! b0 w h x0 y0 x1 hh rad rgba tk0 tk1 clip))
+                   (bk0 (ws/imax (fx- hh rad) (fx- cy0 y0)))
+                   (bk1 (ws/imin hh (fx- cy1 y0))))
+              (rrect-cap-rows-clip! b1 w h x0 y0 x1 hh rad rgba bk0 bk1 clip)))))))
 
   ;; Rounded surface with optional hairline border, strictly clipped to `clip` using true box coordinates.
   (def- surface-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
@@ -374,7 +392,10 @@
 
   ;; Color with alpha scaled by opacity op (0..255).
   (def with-op ((c i64) (op i64)) -> i64
-    (if (fx>= op 255) c (fxor (fxand c (fx- -1 255)) (fx/ (fx* (fxand c 255) op) 255))))
+    (cond
+      ((fx>= op 255) c)
+      ((fx<= op 0) (fxand c (fx- -1 255)))
+      (t (fxor (fxand c (fx- -1 255)) (fx/ (fx* (fxand c 255) op) 255)))))
 
   ;; First non-space suffix of txt (probe for atlas lookups).
   (def- probe ((txt str)) -> str (let ((i (ws/trim-l txt 0 (len txt)))) (sub txt i (len txt))))
@@ -838,8 +859,13 @@
 
   ;; Extract collapsed text slice txt[la, le) with optional ASCII uppercasing.
   (def chunk-text ((txt str) (la i64) (le i64) (up bool)) -> str
-    (let ((s0 (ws/nbsp-fix (if (clean-line-ws? txt la le) (sub txt la le) (collapse-ws-go txt la le nil (strbuf-new (fx- le la)))))))
-      (if up (bytes-ascii-upcase s0) s0)))
+    (let* ((n (len txt))
+           (a (ws/clampi la 0 n))
+           (e (ws/clampi le a n)))
+      (if (fx>= a e)
+        ""
+        (let ((s0 (ws/nbsp-fix (if (clean-line-ws? txt a e) (sub txt a e) (collapse-ws-go txt a e nil (strbuf-new (fx- e a)))))))
+          (if up (bytes-ascii-upcase s0) s0)))))
 
   ;; Format a control hit-test JSON payload, redacting password values to "" across the Wasm/JS boundary.
   (def format-ctl-info-json ((kind str) (id str) (name str) (act str) (val str) (ph str) (x i64) (y i64) (w i64) (h i64)) -> str
