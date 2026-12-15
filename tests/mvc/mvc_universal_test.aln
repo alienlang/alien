@@ -289,7 +289,28 @@
       (chk "desktop refuses non-empty manifest-less dir fail-closed" (err? partial-res))
       (chk "desktop skips pixels on fp hit while updating hit-bindings" desk-ok))))
 
+;; Regression: sync outbox purge wraparound, invalid resync cursor bricking, broker sweep bounds, and dead-broker RPCs.
+(def- test-sync-bounds-and-dead-broker () -> bool (!actors !io !try)
+  (let* ((ob0 (sy/sync-outbox-new 1 1152921504606846975))
+         (ob1 (sy/sync-outbox-purge ob0 2))
+         (c0 (sy/sync-cursor-unhydrated "ch1"))
+         (c1 (car (sy/sync-cursor-advance c0 (sy/SyncWireResync "ch1" 9007199254740991 0))))
+         (snap-ok (match (sy/sync-cursor-apply-snapshot c1 "ch1" 1 0) ((res/Ok _) t) (_ nil)))
+         (brk (sb/sync-broker-start 16))
+         (bad-sw (sb/sync-broker-sweep-watermark brk "ch1" 1152921504606846975 -5))
+         (inf (sb/sync-broker-info brk "ch1"))
+         (_st (sb/sync-broker-stop brk))
+         (_wt (recv-match ((:after 30) nil)))
+         (dead-sw (sb/sync-broker-sweep-watermark brk "ch1" 2 1))
+         (dead-inf (sb/sync-broker-info brk "ch1")))
+    (and (chk "sync-outbox-purge at 2^60-1 stays positive" (fx= (sy/syncoutbox-session-gen ob1) 1))
+         (chk "out-of-range SyncWireResync does not brick cursor snapshot" snap-ok)
+         (chk "sync-broker-sweep rejects out-of-range gen/seq without poisoning"
+           (and (err? bad-sw) (fx= (sb/syncbrokerinfo-gen inf) 1) (fx= (sb/syncbrokerinfo-seq inf) 0)))
+         (chk "dead sync-broker RPCs fast-fail without deadlock"
+           (and (err? dead-sw) (fx= (sb/syncbrokerinfo-gen dead-inf) 0))))))
+
 (def main () -> i64 (!actors !fs !fs-ro !io !try)
-  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-display-and-desktop))
+  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-display-and-desktop) (test-sync-bounds-and-dead-broker))
     (progn (print "ALL MVC UNIVERSAL TESTS PASSED!") 42)
     1))
