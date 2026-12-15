@@ -21,8 +21,8 @@
           dsp-check-signal dsp-check-rate dsp-check-band dsp-check-work dsp-mul-cap
           dsp-zeros dsp-copy dsp-copy-range dsp-copy-into dsp-reverse dsp-sum-sq dsp-gcd dsp-pow2-norm)
 
-  (import result :as res)
   (import common_util :as _cu)
+  (import result :as res)
   (import ml.math_pure :as mp)
 
   ;; Resource limits for every dsp entry point: signal lanes, FIR taps, IIR order, rational resampling
@@ -37,6 +37,7 @@
   ;; 2^32 work units per call (a few seconds of scalar work), so hostile parameters cannot stall a caller.
   (def dsp-default-limits () -> DspLimits
     (make-dsplimits 33554432 262144 16 1024 4294967296))
+
 
   ;; Clamps every field of lim to its hard ceiling (vector lanes, 2^20 taps, order 32, factor 65,536, 2^40 work).
   (def dsp-limits-clamp ((lim DspLimits)) -> DspLimits
@@ -304,11 +305,11 @@
   (def dsp-copy ((v f64-vec)) -> !f64-vec
     (f64-vec-scale v 1.0))
 
-  ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place (single-latch for AVX2 auto-vectorization).
-  (def- copy-loop ((src f64-vec) (so i64) (dst !f64-vec) (d0 i64) (i i64) (count i64)) -> !f64-vec
+  ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place (dst param-0 __pwf, single-latch AVX2).
+  (def- copy-loop ((dst !f64-vec) (src f64-vec) (so i64) (d0 i64) (i i64) (count i64)) -> !f64-vec
     (if (fx>= i count)
       dst
-      (copy-loop src so (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ so i))) d0 (fx+ i 1) count)))
+      (copy-loop (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ so i))) src so d0 (fx+ i 1) count)))
 
   ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place; a range reaching outside either vector copies
   ;; nothing and returns dst unchanged.
@@ -316,7 +317,7 @@
     (if (or (fx< so 0) (fx< d0 0) (fx< i 0) (fx> i count)
             (fx> count (fx- (f64-vec-len src) so)) (fx> count (fx- (f64-vec-len dst) d0)))
       dst
-      (copy-loop src so dst d0 i count)))
+      (copy-loop dst src so d0 i count)))
 
   ;; A fresh vector holding the part of src[off .. off+count) inside src (empty when none); overflow-safe for all 61-bit i64.
   (def dsp-copy-range ((src f64-vec) (off i64) (count i64)) -> !f64-vec
@@ -328,11 +329,11 @@
            (if (fx<= end 0)
              (f64-vec-make 0 0.0)
              (let ((hi (if (fx> end n) n end)))
-               (copy-loop src 0 (f64-vec-make hi 0.0) 0 0 hi)))))
+               (copy-loop (f64-vec-make hi 0.0) src 0 0 0 hi)))))
         (t
          (let* ((rem (fx- n off))
                 (cnt (if (fx> count rem) rem count)))
-           (copy-loop src off (f64-vec-make cnt 0.0) 0 0 cnt))))))
+           (copy-loop (f64-vec-make cnt 0.0) src off 0 0 cnt))))))
 
   ;; Writes src reversed into dst.
   (def- reverse-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
