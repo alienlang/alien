@@ -2683,14 +2683,18 @@ func xaBeWasmTreeRecUses(vs any, bi any, ep any, st any) any {
 
 // True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
 // local
-func xaBeWasmTreeMultievalP(op any) any {
+func xaBeWasmTreeMultievalP(op any, dty any) any {
 	return (alEqual(op, "v.fma") ||
 		alEqual(op, "v.f16.widen") ||
 		alEqual(op, "v.f16.narrow") ||
 		alEqual(op, "v.sdot") ||
 		alEqual(op, "v.reduce") ||
 		alEqual(op, "l.fmin") ||
-		alEqual(op, "l.fmax"))
+		alEqual(op, "l.fmax") ||
+		(alEqual(op, "v.mul") && pairp(dty) && alEqual(alStr(nth(1, dty)), "i8")) ||
+		((alEqual(op, "v.min") || alEqual(op, "v.max")) &&
+			pairp(dty) &&
+			alEqual(alStr(nth(1, dty)), "i64")))
 }
 
 // Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
@@ -2701,16 +2705,17 @@ func xaBeWasmTreeScanInsts(insts any, i any, n any, bi any, ep any, ust any, dst
 	} else {
 		ins := xaAirVInstAt(insts, i)
 		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		dty := func() any { if pairp(ds) { return xaAirVParamType(alHead(ds)) }; return nil }()
 		ep0 := func() any { if alTruthy(xaBeWasmTreePreBarrierP(op)) { return alWrap((ep + 1)) }; return ep }()
 		avs := xaBeWasmOpsVars(xaAirInstArgs(ins), nil)
 		ust0 := xaBeWasmTreeRecUses(avs, bi, ep0, ust)
-		ust1 := func() any { if alTruthy(xaBeWasmTreeMultievalP(op)) { return xaBeWasmTreeRecUses(avs, bi, ep0, ust0) }; return ust0 }()
+		ust1 := func() any { if alTruthy(xaBeWasmTreeMultievalP(op, dty)) { return xaBeWasmTreeRecUses(avs, bi, ep0, ust0) }; return ust0 }()
 		ep1 := func() any { if alTruthy(xaBeWasmTreeBarrierP(op)) { return alWrap((ep0 + 1)) }; return ep0 }()
-		ds := xaAirInstDsts(ins)
 		dst1 := func() any {
 			if (pairp(ds) &&
 				(alTail(ds) == nil) &&
-				alTruthy(xaBeWasmTreeableInstP(op, xaAirVParamType(alHead(ds)))) &&
+				alTruthy(xaBeWasmTreeableInstP(op, dty)) &&
 				(!(alEqual(op, "l.fix.word") &&
 					(!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)) &&
 					(!(alTruthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0"))))))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 108 fns, 0 structs | 6 effectful]
+// [Alien pure view (cpp) | 119 fns, 0 structs | 6 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2019,14 +2019,18 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Resolves a declared binder type (peeling `?` and following container-alias chains) to `#(kind kt vt)` or nil.
+/// Resolves a declared binder type (peeling `?` and following container/record alias chains) to
+/// `#(kind kt vt)` for containers, `#('record is-bang fields)` for records, or nil.
 // local
 [[nodiscard]] AlVal xae_t12e_wr_parts(auto rawt, auto smap, auto tpset, int64_t depth) {
   if (al_is_null(rawt) || (depth > int64_t{16})) {
     return nullptr;
   } else {
     const auto u = xae_t12_unwrap_opt(rawt);
-    if (al_is_sym(u) && (!al_is_null(u)) && (!(al_has(tpset, al_string_downcase(al_str(u)))))) {
+    if (al_truthy(xae_t15_record_form_p(u))) {
+      const auto rec = xae_t15_parse_record(u);
+      return std::vector<AlVal>{al_sym("record"), al_at_c<3>(rec), al_at_c<1>(rec)};
+    } else if (al_is_sym(u) && (!al_is_null(u)) && (!(al_has(tpset, al_string_downcase(al_str(u)))))) {
       const auto arec = xae_lookup_alias(al_string_downcase(al_str(u)), smap);
       if ((!al_is_null(arec)) && al_is_null(al_at_c<0>(arec))) {
         return xae_t12e_wr_parts(al_at_c<1>(arec), smap, tpset, al_fx_add(depth, int64_t{1}));
@@ -2034,7 +2038,20 @@ inline std::string al_string_downcase(std::string s) {
         return nullptr;
       }
     } else {
-      return xae_t12e_ctr_parts(u, smap);
+      const auto cp = xae_t12e_ctr_parts(u, smap);
+      if (!al_is_null(cp)) {
+        return cp;
+      } else if (al_truthy(xae_t15_maybe_rec_p(u, smap, tpset))) {
+        const auto eu = xae_t12_unwrap_opt(xae_expand_type(u, smap, tpset, AlMap{}, AlMap{}));
+        if (al_truthy(xae_t15_record_form_p(eu))) {
+          const auto rec = xae_t15_parse_record(eu);
+          return std::vector<AlVal>{al_sym("record"), al_at_c<3>(rec), al_at_c<1>(rec)};
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
     }
   }
 }
@@ -2051,6 +2068,242 @@ inline std::string al_string_downcase(std::string s) {
     return xae_t12e_wr_recv(al_head(al_reverse(c)));
   } else {
     return c;
+  }
+}
+
+/// Canonical lowercase key string `":k"` of a quoted symbol key `(quote :k)`, or nil for any dynamic expression.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_static_key(auto k) {
+  if (al_is_pair(k) &&
+    al_truthy(xae_case_proper_p(k)) &&
+    (xae_proper_list_len_loop(k, int64_t{0}) == int64_t{2}) &&
+    al_is_sym(al_head(k)) &&
+    (!al_is_null(al_head(k))) &&
+    al_equal(al_string_downcase(al_str(al_head(k))), "quote") &&
+    al_is_sym(al_head(al_tail(k))) &&
+    (!al_is_null(al_head(al_tail(k))))) {
+    return al_string_downcase(al_str(al_head(al_tail(k))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Raw field type of record key `ks` in parsed `fields`, or nil when absent.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_rec_field(auto fields, std::string ks) {
+  if (al_is_null(fields)) {
+    return nullptr;
+  } else if (al_equal(al_at_c<0>(al_head(fields)), ks)) {
+    return al_at_c<2>(al_head(fields));
+  } else {
+    return xae_t12e_wr_rec_field(al_tail(fields), ks);
+  }
+}
+
+/// True when `parts` matches container/record propagation mode `mode`.
+// local
+[[nodiscard]] bool xae_t12e_wr_kind_ok_p(auto parts, std::string mode) {
+  if (al_is_null(parts)) {
+    return false;
+  } else {
+    const auto k = al_at_c<0>(parts);
+    if (al_equal(mode, "vec")) {
+      return al_eq(k, al_sym("vec"));
+    } else if (al_equal(mode, "pvec")) {
+      return al_eq(k, al_sym("pvec"));
+    } else if (al_equal(mode, "list")) {
+      return al_eq(k, al_sym("list"));
+    } else if (al_equal(mode, "map")) {
+      return (al_eq(k, al_sym("map")) || al_eq(k, al_sym("record")));
+    } else if (al_equal(mode, "put")) {
+      return (al_eq(k, al_sym("vec")) || al_eq(k, al_sym("map")) || al_eq(k, al_sym("record")));
+    } else if (al_equal(mode, "seq")) {
+      return (al_eq(k, al_sym("vec")) || al_eq(k, al_sym("pvec")) || al_eq(k, al_sym("list")));
+    } else {
+      return false;
+    }
+  }
+}
+
+/// Underlying binder symbol (or `c` itself) of a receiver expression for diagnostic messages.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_recv_name(auto c, int64_t depth) {
+  const auto c1 = xae_t12e_wr_recv(c);
+  if ((!al_is_pair(c1)) || (!al_truthy(xae_case_proper_p(c1))) || (depth >= int64_t{32})) {
+    return c1;
+  } else if (al_is_sym(al_head(c1)) &&
+    (!al_is_null(al_head(c1))) &&
+    al_equal(al_string_downcase(al_str(al_head(c1))), "let") &&
+    (xae_proper_list_len_loop(c1, int64_t{0}) == int64_t{3}) &&
+    al_is_pair(al_head(al_tail(c1))) &&
+    al_is_pair(al_head(al_head(al_tail(c1)))) &&
+    (al_eq(al_head(al_head(al_head(al_tail(c1)))), al_sym("__xa_rv")) ||
+      al_eq(al_head(al_head(al_head(al_tail(c1)))), al_sym("__xa_rc"))) &&
+    al_is_pair(al_tail(al_head(al_head(al_tail(c1)))))) {
+    return xae_t12e_wr_recv_name(
+      al_head(al_tail(al_head(al_head(al_tail(c1))))),
+      al_fx_add(depth, int64_t{1})
+    );
+  } else if (al_is_sym(al_head(c1)) &&
+    (!al_is_null(al_head(c1))) &&
+    al_equal(al_string_downcase(al_str(al_head(c1))), "funcall") &&
+    al_is_pair(al_tail(c1))) {
+    return xae_t12e_wr_recv_name(al_tail(c1), al_fx_add(depth, int64_t{1}));
+  } else if (al_is_sym(al_head(c1)) &&
+    (!al_is_null(al_head(c1))) &&
+    al_is_pair(al_tail(c1)) &&
+    al_truthy([&]() -> AlVal {
+      const auto h = al_string_downcase(al_str(al_head(c1)));
+      return (al_equal(h, "vec-set") ||
+        al_equal(h, "vec-push") ||
+        al_equal(h, "vec-append") ||
+        al_equal(h, "put") ||
+        al_equal(h, "map-put") ||
+        al_equal(h, "pvec-set") ||
+        al_equal(h, "pvec-push") ||
+        al_equal(h, "map-merge") ||
+        al_equal(h, "del") ||
+        al_equal(h, "map-remove") ||
+        al_equal(h, "at") ||
+        al_equal(h, "vec-ref") ||
+        al_equal(h, "pvec-ref") ||
+        al_equal(h, "get") ||
+        al_equal(h, "map-get") ||
+        al_equal(h, "car") ||
+        al_equal(h, "first") ||
+        al_equal(h, "cdr") ||
+        al_equal(h, "rest"));
+    }())) {
+    return xae_t12e_wr_recv_name(al_head(al_tail(c1)), al_fx_add(depth, int64_t{1}));
+  } else {
+    return c1;
+  }
+}
+
+/// Resolves the tracked refined container/record type of receiver or `let` initializer `e` across `progn`,
+/// generated check wrappers, chained writes, and container/record element reads; returns raw type or nil.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_expr_type(auto e, auto env, auto smap, auto tpset, int64_t depth) {
+  const auto e1 = xae_t12e_wr_recv(e);
+  if (depth >= int64_t{32}) {
+    return nullptr;
+  } else if (al_is_sym(e1) && (!al_is_null(e1))) {
+    const auto ty = al_map_get_or(env, al_string_downcase(al_str(e1)), nullptr);
+    if (al_is_null(ty) || al_eq(ty, al_sym("shadow"))) {
+      return nullptr;
+    } else {
+      return ty;
+    }
+  } else if (!(al_is_pair(e1) &&
+    al_truthy(xae_case_proper_p(e1)) &&
+    al_is_sym(al_head(e1)) &&
+    (!al_is_null(al_head(e1))))) {
+    return nullptr;
+  } else if (al_equal(al_string_downcase(al_str(al_head(e1))), "let") &&
+    (xae_proper_list_len_loop(e1, int64_t{0}) == int64_t{3}) &&
+    al_is_pair(al_head(al_tail(e1))) &&
+    al_is_pair(al_head(al_head(al_tail(e1)))) &&
+    (al_eq(al_head(al_head(al_head(al_tail(e1)))), al_sym("__xa_rv")) ||
+      al_eq(al_head(al_head(al_head(al_tail(e1)))), al_sym("__xa_rc"))) &&
+    al_is_pair(al_tail(al_head(al_head(al_tail(e1)))))) {
+    return xae_t12e_wr_expr_type(
+      al_head(al_tail(al_head(al_head(al_tail(e1))))),
+      env,
+      smap,
+      tpset,
+      al_fx_add(depth, int64_t{1})
+    );
+  } else {
+    const auto h0 = al_string_downcase(al_str(al_head(e1)));
+    const auto call = [&]() -> AlVal {
+      if (al_equal(h0, "funcall") &&
+        al_is_pair(al_tail(e1)) &&
+        al_is_sym(al_head(al_tail(e1))) &&
+        (!al_is_null(al_head(al_tail(e1)))) &&
+        (!(al_has(env, "funcall")))) {
+        return al_tail(e1);
+      } else {
+        return e1;
+      }
+    }();
+    const auto hs = al_string_downcase(al_str(al_head(call)));
+    const auto n = xae_proper_list_len_loop(call, int64_t{0});
+    const auto nd = al_fx_add(depth, int64_t{1});
+    if (al_has(env, hs)) {
+      return nullptr;
+    } else {
+      const auto keep = [=](std::string mode) -> AlVal {
+        const auto tc = xae_t12e_wr_expr_type(al_head(al_tail(call)), env, smap, tpset, nd);
+        const auto ps = al_if(al_is_null(tc), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(tc, smap, tpset, int64_t{0}); });
+        if (xae_t12e_wr_kind_ok_p(ps, mode)) {
+          return tc;
+        } else {
+          return nullptr;
+        }
+      };
+      const auto elem = [=](std::string mode) -> AlVal {
+        const auto tc = xae_t12e_wr_expr_type(al_head(al_tail(call)), env, smap, tpset, nd);
+        const auto ps = al_if(al_is_null(tc), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(tc, smap, tpset, int64_t{0}); });
+        if (xae_t12e_wr_kind_ok_p(ps, mode)) {
+          return al_at_c<2>(ps);
+        } else {
+          return nullptr;
+        }
+      };
+      if (((n == int64_t{4}) && al_equal(hs, "vec-set")) ||
+        ((n == int64_t{3}) && al_equal(hs, "vec-push"))) {
+        return keep("vec");
+      } else if (((n == int64_t{4}) && al_equal(hs, "pvec-set")) ||
+        ((n == int64_t{3}) && al_equal(hs, "pvec-push"))) {
+        return keep("pvec");
+      } else if ((n == int64_t{4}) && al_equal(hs, "put")) {
+        return keep("put");
+      } else if (((n == int64_t{4}) && al_equal(hs, "map-put")) ||
+        ((n == int64_t{3}) && (al_equal(hs, "del") || al_equal(hs, "map-remove")))) {
+        return keep("map");
+      } else if ((n == int64_t{3}) && (al_equal(hs, "vec-append") || al_equal(hs, "map-merge"))) {
+        const auto mode = (al_equal(hs, "vec-append") ? "vec" : "map");
+        const auto ta = keep(mode);
+        if (!al_is_null(ta)) {
+          return ta;
+        } else {
+          const auto tb = xae_t12e_wr_expr_type(al_nth(int64_t{2}, call), env, smap, tpset, nd);
+          const auto ps = al_if(al_is_null(tb), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(tb, smap, tpset, int64_t{0}); });
+          if (xae_t12e_wr_kind_ok_p(ps, mode)) {
+            return tb;
+          } else {
+            return nullptr;
+          }
+        }
+      } else if ((n == int64_t{3}) && (al_equal(hs, "at") || al_equal(hs, "vec-ref"))) {
+        return elem("seq");
+      } else if ((n == int64_t{3}) && al_equal(hs, "pvec-ref")) {
+        return elem("pvec");
+      } else if ((n == int64_t{2}) && (al_equal(hs, "car") || al_equal(hs, "first"))) {
+        return elem("list");
+      } else if ((n == int64_t{2}) && (al_equal(hs, "cdr") || al_equal(hs, "rest"))) {
+        return keep("list");
+      } else if ((n == int64_t{3}) && (al_equal(hs, "get") || al_equal(hs, "map-get"))) {
+        const auto tc = xae_t12e_wr_expr_type(al_head(al_tail(call)), env, smap, tpset, nd);
+        const auto ps = al_if(al_is_null(tc), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(tc, smap, tpset, int64_t{0}); });
+        if (al_is_null(ps)) {
+          return nullptr;
+        } else if (al_eq(al_at_c<0>(ps), al_sym("map"))) {
+          return al_at_c<2>(ps);
+        } else if (al_eq(al_at_c<0>(ps), al_sym("record"))) {
+          const auto ks = xae_t12e_wr_static_key(al_nth(int64_t{2}, call));
+          if (al_is_null(ks)) {
+            return nullptr;
+          } else {
+            return xae_t12e_wr_rec_field(al_at_c<2>(ps), ks);
+          }
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    }
   }
 }
 
@@ -2080,9 +2333,9 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating untyped aliases of tracked vars.
+/// Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating tracked container/record types.
 // local
-[[nodiscard]] AlVal xae_t12e_wr_env_let1(auto b, auto oenv, auto env) {
+[[nodiscard]] AlVal xae_t12e_wr_env_let1(auto b, auto oenv, auto env, auto smap, auto tpset) {
   if (!(al_is_pair(b) && al_is_pair(al_tail(b)) && al_is_null(al_tail(al_tail(b))))) {
     return env;
   } else {
@@ -2093,9 +2346,8 @@ inline std::string al_string_downcase(std::string s) {
       al_is_pair(al_tail(lhs))) {
       return al_put(env, al_string_downcase(al_str(al_head(lhs))), al_head(al_tail(lhs)));
     } else if (al_is_sym(lhs) && (!al_is_null(lhs))) {
-      const auto rc = xae_t12e_wr_recv(al_head(al_tail(b)));
-      const auto ty = al_if((al_is_sym(rc) && (!al_is_null(rc))), [&]() { return al_map_get_or(oenv, al_string_downcase(al_str(rc)), nullptr); }, [&]() { return nullptr; });
-      return al_put(env, al_string_downcase(al_str(lhs)), al_if((al_is_null(ty) || al_eq(ty, al_sym("shadow"))), [&]() { return al_sym("shadow"); }, [&]() { return ty; }));
+      const auto ty = xae_t12e_wr_expr_type(al_head(al_tail(b)), oenv, smap, tpset, int64_t{0});
+      return al_put(env, al_string_downcase(al_str(lhs)), al_if(al_is_null(ty), [&]() { return al_sym("shadow"); }, [&]() { return ty; }));
     } else {
       return env;
     }
@@ -2125,113 +2377,351 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Rewrites a direct container write node (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+/// Marks every parsed record field optional so only keys present in a merged map are checked.
 // local
-[[nodiscard]] AlVal xae_t12e_wr_fix_direct(auto node, auto env, auto smap, auto tpset) {
+[[nodiscard]] AlVal xae_t12e_wr_rec_opt_fields(auto fields, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(fields);
+    return xae_t12e_wr_rec_opt_fields(
+      al_tail(fields),
+      al_cons(std::vector<AlVal>{al_at_c<0>(f), true, al_at_c<2>(f)}, acc)
+    );
+  }
+}
+
+/// Wraps a map merged into (or resulting from merging into) a refined record in a present-fields contract check.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_wrap_rec_merge(auto expr, auto fields, auto smap, auto tpset, std::string hs, auto rc) {
+  const auto ps = xae_t15_rec_field_preds(
+    xae_t12e_wr_rec_opt_fields(fields, nullptr),
+    smap,
+    tpset,
+    al_sym("__xa_rv"),
+    nullptr
+  );
+  if (al_is_null(ps)) {
+    return expr;
+  } else {
+    return al_list(
+      al_sym("let"),
+      al_list(al_list(al_sym("__xa_rv"), expr)),
+      al_list(
+        al_sym("if"),
+        al_list(
+          al_sym("if"),
+          al_list(al_sym("mapp"), al_sym("__xa_rv")),
+          xae_t12_conj(ps),
+          true
+        ),
+        al_sym("__xa_rv"),
+        al_list(
+          al_sym("__xa_b_error"),
+          al_cat("Contract violation: ", hs, " entries merged into ", al_str(rc), " failed refinement check")
+        )
+      )
+    );
+  }
+}
+
+/// Collects dynamic-key record field predicates over `__xa_rk` and `__xa_rv`.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_rec_dyn_preds(auto fields, auto smap, auto tpset, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(fields);
+    const auto fps = xae_t12_preds_for(al_at_c<2>(f), smap, tpset, al_sym("__xa_rv"));
+    if (al_is_null(fps)) {
+      return xae_t12e_wr_rec_dyn_preds(al_tail(fields), smap, tpset, acc);
+    } else {
+      const auto gp = al_list(
+        al_sym("or"),
+        al_list(
+          al_sym("not"),
+          al_list(
+            al_sym("equal"),
+            al_sym("__xa_rk"),
+            al_list(al_sym("quote"), al_sym(al_at_c<0>(f)))
+          )
+        ),
+        xae_t12_conj(fps)
+      );
+      return xae_t12e_wr_rec_dyn_preds(al_tail(fields), smap, tpset, al_cons(gp, acc));
+    }
+  }
+}
+
+/// Re-attaches an outer `funcall` head when `fhead` is non-nil.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_call(auto fhead, auto call) {
+  if (al_is_null(fhead)) {
+    return call;
+  } else {
+    return al_cons(fhead, call);
+  }
+}
+
+/// Rewrites `(put r k v)` or `(map-put r k v)` on a refined record binder (static or dynamic key).
+// local
+[[nodiscard]] AlVal xae_t12e_wr_rec_put(auto node, auto fhead, auto c, auto k, auto v, auto fields, auto rc, std::string hs, auto smap, auto tpset) {
+  const auto ks = xae_t12e_wr_static_key(k);
+  if (!al_is_null(ks)) {
+    const auto ft = xae_t12e_wr_rec_field(fields, ks);
+    return xae_t12e_wr_call(
+      fhead,
+      [&]() -> AlVal {
+        if (al_is_null(ft)) {
+          return node;
+        } else {
+          return al_list(
+            al_head(node),
+            c,
+            k,
+            xae_t12e_wr_wrap(v, ft, smap, tpset, hs, rc, "element written into")
+          );
+        }
+      }()
+    );
+  } else {
+    const auto dps = xae_t12e_wr_rec_dyn_preds(fields, smap, tpset, nullptr);
+    if (al_is_null(dps)) {
+      return xae_t12e_wr_call(fhead, node);
+    } else {
+      return al_list(
+        al_sym("let"),
+        al_list(al_list(al_sym("__xa_rc"), c), al_list(al_sym("__xa_rk"), k)),
+        xae_t12e_wr_call(
+          fhead,
+          al_list(
+            al_head(node),
+            al_sym("__xa_rc"),
+            al_sym("__xa_rk"),
+            al_list(
+              al_sym("let"),
+              al_list(al_list(al_sym("__xa_rv"), v)),
+              al_list(
+                al_sym("if"),
+                xae_t12_conj(dps),
+                al_sym("__xa_rv"),
+                al_list(
+                  al_sym("__xa_b_error"),
+                  al_cat("Contract violation: ", hs, " element written into ", al_str(rc), " failed refinement check")
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+  }
+}
+
+/// Rewrites `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a refined container or record.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_merge_fix(auto node, auto fhead, std::string hs, auto want, auto env, auto smap, auto tpset) {
+  const auto a = al_head(al_tail(node));
+  const auto b = al_nth(int64_t{2}, node);
+  const auto ta = al_if(al_has(env, hs), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_expr_type(a, env, smap, tpset, int64_t{0}); });
+  const auto tb = al_if(al_has(env, hs), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_expr_type(b, env, smap, tpset, int64_t{0}); });
+  const auto pa = al_if(al_is_null(ta), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(ta, smap, tpset, int64_t{0}); });
+  const auto pb = al_if(al_is_null(tb), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(tb, smap, tpset, int64_t{0}); });
+  const auto ak = al_if(al_is_null(pa), [&]() { return nullptr; }, [&]() { return al_at_c<0>(pa); });
+  const auto bk = al_if(al_is_null(pb), [&]() { return nullptr; }, [&]() { return al_at_c<0>(pb); });
+  const auto ra = xae_t12e_wr_recv_name(a, int64_t{0});
+  const auto rb = xae_t12e_wr_recv_name(b, int64_t{0});
+  const auto a_rec = (al_eq(want, al_sym("map")) && al_eq(ak, al_sym("record")));
+  const auto b_rec = (al_eq(want, al_sym("map")) && al_eq(bk, al_sym("record")));
+  const auto b1 = [&]() -> AlVal {
+    if (al_eq(ak, want)) {
+      return xae_t12e_wr_wrap(
+        b,
+        al_if(al_eq(want, al_sym("vec")), [&]() { return al_list(al_sym("vec"), al_at_c<2>(pa)); }, [&]() { return al_list(al_sym("map"), al_at_c<1>(pa), al_at_c<2>(pa)); }),
+        smap,
+        tpset,
+        hs,
+        ra,
+        "entries merged into"
+      );
+    } else if (al_truthy(a_rec)) {
+      return xae_t12e_wr_wrap_rec_merge(b, al_at_c<2>(pa), smap, tpset, hs, ra);
+    } else {
+      return b;
+    }
+  }();
+  const auto a1 = [&]() -> AlVal {
+    if (al_eq(bk, want)) {
+      return xae_t12e_wr_wrap(
+        a,
+        al_if(al_eq(want, al_sym("vec")), [&]() { return al_list(al_sym("vec"), al_at_c<2>(pb)); }, [&]() { return al_list(al_sym("map"), al_at_c<1>(pb), al_at_c<2>(pb)); }),
+        smap,
+        tpset,
+        hs,
+        rb,
+        "entries merged into"
+      );
+    } else if (al_truthy(b_rec) && al_truthy(al_at_c<1>(pb))) {
+      return xae_t12e_wr_wrap_rec_merge(a, al_at_c<2>(pb), smap, tpset, hs, rb);
+    } else {
+      return a;
+    }
+  }();
+  const auto call = xae_t12e_wr_call(fhead, al_list(al_head(node), a1, b1));
+  if (al_truthy(b_rec) && (!al_truthy(al_at_c<1>(pb)))) {
+    return xae_t12e_wr_wrap_rec_merge(call, al_at_c<2>(pb), smap, tpset, hs, rb);
+  } else {
+    return call;
+  }
+}
+
+/// Rewrites a direct container/record write node (`vec-set`, `vec-push`, `vec-append`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+// local
+[[nodiscard]] AlVal xae_t12e_wr_fix_direct(auto node, auto fhead, auto env, auto smap, auto tpset) {
   const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node)) && (!al_is_null(al_head(node)))), [&]() { return al_string_downcase(al_str(al_head(node))); }, [&]() { return ""; });
   const auto is_wr = (al_equal(hs, "vec-set") ||
+    al_equal(hs, "vec-push") ||
+    al_equal(hs, "vec-append") ||
     al_equal(hs, "put") ||
     al_equal(hs, "map-put") ||
     al_equal(hs, "pvec-set") ||
     al_equal(hs, "pvec-push") ||
     al_equal(hs, "map-merge"));
   const auto n = al_if(al_truthy(is_wr), [&]() { return xae_proper_list_len_loop(node, int64_t{0}); }, [&]() { return int64_t{0}; });
-  const auto c = al_if((n > int64_t{2}), [&]() { return al_head(al_tail(node)); }, [&]() { return nullptr; });
-  const auto rc = xae_t12e_wr_recv(c);
-  const auto ty = al_if((al_truthy(is_wr) && al_is_sym(rc) && (!al_is_null(rc)) && (!(al_has(env, hs)))), [&]() { return al_map_get_or(env, al_string_downcase(al_str(rc)), nullptr); }, [&]() { return nullptr; });
-  const auto parts = al_if((al_is_null(ty) || al_eq(ty, al_sym("shadow"))), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(ty, smap, tpset, int64_t{0}); });
-  const auto kind = al_if(al_is_null(parts), [&]() { return nullptr; }, [&]() { return al_at_c<0>(parts); });
-  if ((n == int64_t{4}) &&
-    al_eq(kind, al_sym("vec")) &&
-    (al_equal(hs, "vec-set") || al_equal(hs, "put"))) {
-    return al_list(
-      al_head(node),
-      c,
-      al_nth(int64_t{2}, node),
-      xae_t12e_wr_wrap(
-        al_nth(int64_t{3}, node),
-        al_at_c<2>(parts),
-        smap,
-        tpset,
-        hs,
-        rc,
-        "element written into"
-      )
-    );
-  } else if ((n == int64_t{4}) &&
-    al_eq(kind, al_sym("map")) &&
-    (al_equal(hs, "put") || al_equal(hs, "map-put"))) {
-    return al_list(
-      al_head(node),
-      c,
-      xae_t12e_wr_wrap(
-        al_nth(int64_t{2}, node),
-        al_at_c<1>(parts),
-        smap,
-        tpset,
-        hs,
-        rc,
-        "element written into"
-      ),
-      xae_t12e_wr_wrap(
-        al_nth(int64_t{3}, node),
-        al_at_c<2>(parts),
-        smap,
-        tpset,
-        hs,
-        rc,
-        "element written into"
-      )
-    );
-  } else if ((n == int64_t{4}) && al_eq(kind, al_sym("pvec")) && al_equal(hs, "pvec-set")) {
-    return al_list(
-      al_head(node),
-      c,
-      al_nth(int64_t{2}, node),
-      xae_t12e_wr_wrap(
-        al_nth(int64_t{3}, node),
-        al_at_c<2>(parts),
-        smap,
-        tpset,
-        hs,
-        rc,
-        "element written into"
-      )
-    );
-  } else if ((n == int64_t{3}) && al_eq(kind, al_sym("pvec")) && al_equal(hs, "pvec-push")) {
-    return al_list(
-      al_head(node),
-      c,
-      xae_t12e_wr_wrap(
-        al_nth(int64_t{2}, node),
-        al_at_c<2>(parts),
-        smap,
-        tpset,
-        hs,
-        rc,
-        "element written into"
-      )
-    );
-  } else if ((n == int64_t{3}) && al_eq(kind, al_sym("map")) && al_equal(hs, "map-merge")) {
-    return al_list(
-      al_head(node),
-      c,
-      xae_t12e_wr_wrap(
-        al_nth(int64_t{2}, node),
-        al_list(al_sym("map"), al_at_c<1>(parts), al_at_c<2>(parts)),
-        smap,
-        tpset,
-        hs,
-        rc,
-        "entries merged into"
-      )
-    );
+  if ((n == int64_t{3}) && al_equal(hs, "vec-append")) {
+    return xae_t12e_wr_merge_fix(node, fhead, hs, al_sym("vec"), env, smap, tpset);
+  } else if ((n == int64_t{3}) && al_equal(hs, "map-merge")) {
+    return xae_t12e_wr_merge_fix(node, fhead, hs, al_sym("map"), env, smap, tpset);
+  } else if (n <= int64_t{2}) {
+    return xae_t12e_wr_call(fhead, node);
   } else {
-    return node;
+    const auto c = al_head(al_tail(node));
+    const auto ty = al_if(al_has(env, hs), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_expr_type(c, env, smap, tpset, int64_t{0}); });
+    const auto rc = xae_t12e_wr_recv_name(c, int64_t{0});
+    const auto parts = al_if(al_is_null(ty), [&]() { return nullptr; }, [&]() { return xae_t12e_wr_parts(ty, smap, tpset, int64_t{0}); });
+    const auto kind = al_if(al_is_null(parts), [&]() { return nullptr; }, [&]() { return al_at_c<0>(parts); });
+    if ((n == int64_t{4}) &&
+      al_eq(kind, al_sym("vec")) &&
+      (al_equal(hs, "vec-set") || al_equal(hs, "put"))) {
+      return xae_t12e_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          al_nth(int64_t{2}, node),
+          xae_t12e_wr_wrap(
+            al_nth(int64_t{3}, node),
+            al_at_c<2>(parts),
+            smap,
+            tpset,
+            hs,
+            rc,
+            "element written into"
+          )
+        )
+      );
+    } else if ((n == int64_t{3}) && al_eq(kind, al_sym("vec")) && al_equal(hs, "vec-push")) {
+      return xae_t12e_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          xae_t12e_wr_wrap(
+            al_nth(int64_t{2}, node),
+            al_at_c<2>(parts),
+            smap,
+            tpset,
+            hs,
+            rc,
+            "element written into"
+          )
+        )
+      );
+    } else if ((n == int64_t{4}) &&
+      al_eq(kind, al_sym("map")) &&
+      (al_equal(hs, "put") || al_equal(hs, "map-put"))) {
+      return xae_t12e_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          xae_t12e_wr_wrap(
+            al_nth(int64_t{2}, node),
+            al_at_c<1>(parts),
+            smap,
+            tpset,
+            hs,
+            rc,
+            "element written into"
+          ),
+          xae_t12e_wr_wrap(
+            al_nth(int64_t{3}, node),
+            al_at_c<2>(parts),
+            smap,
+            tpset,
+            hs,
+            rc,
+            "element written into"
+          )
+        )
+      );
+    } else if ((n == int64_t{4}) &&
+      al_eq(kind, al_sym("record")) &&
+      (al_equal(hs, "put") || al_equal(hs, "map-put"))) {
+      return xae_t12e_wr_rec_put(
+        node,
+        fhead,
+        c,
+        al_nth(int64_t{2}, node),
+        al_nth(int64_t{3}, node),
+        al_at_c<2>(parts),
+        rc,
+        hs,
+        smap,
+        tpset
+      );
+    } else if ((n == int64_t{4}) && al_eq(kind, al_sym("pvec")) && al_equal(hs, "pvec-set")) {
+      return xae_t12e_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          al_nth(int64_t{2}, node),
+          xae_t12e_wr_wrap(
+            al_nth(int64_t{3}, node),
+            al_at_c<2>(parts),
+            smap,
+            tpset,
+            hs,
+            rc,
+            "element written into"
+          )
+        )
+      );
+    } else if ((n == int64_t{3}) && al_eq(kind, al_sym("pvec")) && al_equal(hs, "pvec-push")) {
+      return xae_t12e_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          xae_t12e_wr_wrap(
+            al_nth(int64_t{2}, node),
+            al_at_c<2>(parts),
+            smap,
+            tpset,
+            hs,
+            rc,
+            "element written into"
+          )
+        )
+      );
+    } else {
+      return xae_t12e_wr_call(fhead, node);
+    }
   }
 }
 
-/// Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container binder.
+/// Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container/record binder.
 // local
 [[nodiscard]] AlVal xae_t12e_wr_fix(auto node, auto env, auto smap, auto tpset) {
   const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node)) && (!al_is_null(al_head(node)))), [&]() { return al_string_downcase(al_str(al_head(node))); }, [&]() { return ""; });
@@ -2240,9 +2730,9 @@ inline std::string al_string_downcase(std::string s) {
     al_is_sym(al_head(al_tail(node))) &&
     (!al_is_null(al_head(al_tail(node)))) &&
     (!(al_has(env, "funcall")))) {
-    return al_cons(al_head(node), xae_t12e_wr_fix_direct(al_tail(node), env, smap, tpset));
+    return xae_t12e_wr_fix_direct(al_tail(node), al_head(node), env, smap, tpset);
   } else {
-    return xae_t12e_wr_fix_direct(node, env, smap, tpset);
+    return xae_t12e_wr_fix_direct(node, nullptr, env, smap, tpset);
   }
 }
 
@@ -2549,7 +3039,7 @@ inline std::string al_string_downcase(std::string s) {
     return xae_t12e_wr_let_bnds(
       al_tail(bs),
       oenv,
-      xae_t12e_wr_env_let1(b, oenv, cur),
+      xae_t12e_wr_env_let1(b, oenv, cur, smap, tpset),
       smap,
       tpset,
       al_cons(nb, acc)
@@ -2567,7 +3057,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto nb = al_if((al_is_pair(b) && al_is_pair(al_tail(b)) && al_is_null(al_tail(al_tail(b)))), [&]() { return al_list(al_head(b), xae_t12e_wr_expr(al_head(al_tail(b)), env, smap, tpset)); }, [&]() { return b; });
     return xae_t12e_wr_letstar_bnds(
       al_tail(bs),
-      xae_t12e_wr_env_let1(b, env, env),
+      xae_t12e_wr_env_let1(b, env, env, smap, tpset),
       smap,
       tpset,
       al_cons(nb, acc)
@@ -2665,7 +3155,7 @@ inline std::string al_string_downcase(std::string s) {
         al_is_pair(al_tail(bnds)) &&
         al_is_null(al_tail(al_tail(bnds)))) {
         const auto ne = xae_t12e_wr_expr(al_head(al_tail(bnds)), env, smap, tpset);
-        const auto benv = xae_t12e_wr_env_let1(bnds, env, env);
+        const auto benv = xae_t12e_wr_env_let1(bnds, env, env, smap, tpset);
         if (al_equal(hs, "if-some")) {
           if (al_is_pair(al_tail(al_tail(args)))) {
             return al_list(

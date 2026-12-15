@@ -628,8 +628,11 @@ function xaAirR2usB0ConstMap(insts: readonly unknown[], i: bigint, n: bigint, sm
       (
         al_bool((tail(ds) === null)) &&
         (
-          al_bool((xaListLen(as) === 2n)) &&
-          (al_bool((xaAirInstFacts(ins) === null)) && al_bool((xaAirInstAttrs(ins) === null)))
+          al_equal(al_str(xaAirVParamType(head(ds))), "i64") &&
+          (
+            al_bool((xaListLen(as) === 2n)) &&
+            (al_bool((xaAirInstFacts(ins) === null)) && al_bool((xaAirInstAttrs(ins) === null)))
+          )
         )
       )
     );

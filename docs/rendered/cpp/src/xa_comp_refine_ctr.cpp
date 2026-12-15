@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 109 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -368,7 +368,8 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_ref_ctr_scan_loop(auto stk, auto n);
 [[nodiscard]] AlVal xa_ref_ctr_scan_rec(auto items, auto stk);
 [[nodiscard]] AlVal xa_ref_ctr_helpers_for(auto nms, auto used, auto forms, auto acc);
-[[nodiscard]] AlVal xa_ref_wr_fix_direct(auto node, auto env, auto cx);
+[[nodiscard]] AlVal xa_ref_wr_etype_ret(auto ty, auto env, auto cx, auto kstk);
+[[nodiscard]] AlVal xa_ref_wr_fix_direct(auto node, auto fhead, auto env, auto cx);
 [[nodiscard]] AlVal xa_ref_wr_wrap_all(auto expr, auto parts, auto cx, auto hs, auto nm);
 [[nodiscard]] AlVal xa_ref_wr_step(auto cx, auto kstk);
 [[nodiscard]] AlVal xa_ref_wr_cont(auto v, auto cx, auto kstk);
@@ -1067,10 +1068,82 @@ inline std::string al_string_downcase(std::string s) {
   return al_sym("__xa_rv");
 }
 
-/// Container parts `(kind key-type elem-type)` a declared binder type denotes, peeling `(? ...)` and following
-/// container-alias chains; nil when the type is no container.
-[[nodiscard]] AlVal xa_ref_wr_parts(auto rawt, auto rtab, auto tnames) {
-  return xa_ref_ctr_parts(xa_ref_ctab_final(rawt, rtab, int64_t{0}), tnames);
+/// Key variable of a generated dynamic-key record write check; reserved in the `__xa_` namespace.
+[[nodiscard]] AlVal xa_ref_wr_kvar() {
+  return al_sym("__xa_rk");
+}
+
+/// Receiver variable of a generated dynamic-key record write check; preserves left-to-right evaluation order.
+[[nodiscard]] AlVal xa_ref_wr_cvar() {
+  return al_sym("__xa_rc");
+}
+
+/// Container or record parts a declared binder type denotes, peeling `(? ...)` and following container and record
+/// alias chains: `(kind key-type elem-type)` for containers, `("record" unique-p fields)` for records, or nil.
+[[nodiscard]] AlVal xa_ref_wr_parts(auto rawt, auto rtab, auto tnames, auto tpset) {
+  const auto t1 = xa_ref_ctab_final(rawt, rtab, int64_t{0});
+  const auto cp = xa_ref_ctr_parts(t1, tnames);
+  if (!al_is_null(cp)) {
+    return cp;
+  } else {
+    const auto rt = xa_ref_recal_tgt(t1, xa_ref_ratab(rtab, tnames), tpset);
+    if (al_is_null(rt)) {
+      return nullptr;
+    } else {
+      const auto pr = xa_rec_parse(rt);
+      return al_list("record", al_nth(int64_t{3}, pr), xa_rec_p_fields(pr));
+    }
+  }
+}
+
+/// Canonical lowercase key string `":k"` of a quoted symbol key `(quote :k)`, or nil for any dynamic expression.
+[[nodiscard]] AlVal xa_ref_wr_static_key(auto k) {
+  if (al_is_pair(k) &&
+    al_truthy(xa_asm_proper_list_p(k)) &&
+    al_equal(xa_list_len(k), int64_t{2}) &&
+    al_is_sym(al_head(k)) &&
+    al_equal(xa_ref_low(al_head(k)), "quote") &&
+    al_is_sym(al_nth(int64_t{1}, k)) &&
+    (!(al_is_null(al_nth(int64_t{1}, k))))) {
+    return xa_ref_low(al_nth(int64_t{1}, k));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Raw field type of record key `ks` in parsed `fields`, or nil when absent.
+[[nodiscard]] AlVal xa_ref_wr_rec_field(auto fields, auto ks) {
+  if (al_is_null(fields)) {
+    return nullptr;
+  } else if (al_equal(al_nth(int64_t{0}, al_head(fields)), ks)) {
+    return al_nth(int64_t{2}, al_head(fields));
+  } else {
+    return xa_ref_wr_rec_field(al_tail(fields), ks);
+  }
+}
+
+/// True when `parts` from `xa-ref-wr-parts` matches container/record propagation mode `mode`.
+[[nodiscard]] AlVal xa_ref_wr_kind_ok_p(auto parts, auto mode) {
+  if (al_is_null(parts)) {
+    return nullptr;
+  } else {
+    const auto k = al_nth(int64_t{0}, parts);
+    if (al_equal(mode, "vec")) {
+      return al_equal(k, "vec");
+    } else if (al_equal(mode, "pvec")) {
+      return al_equal(k, "pvec");
+    } else if (al_equal(mode, "list")) {
+      return al_equal(k, "list");
+    } else if (al_equal(mode, "map")) {
+      return (al_equal(k, "map") || al_equal(k, "record"));
+    } else if (al_equal(mode, "put")) {
+      return (al_equal(k, "vec") || al_equal(k, "map") || al_equal(k, "record"));
+    } else if (al_equal(mode, "seq")) {
+      return (al_equal(k, "vec") || al_equal(k, "pvec") || al_equal(k, "list"));
+    } else {
+      return nullptr;
+    }
+  }
 }
 
 /// Name a `let` / `let*` binding, `lambda` parameter or `bind` variable entry introduces (`x`, `(x T)`, `(x init)`,
@@ -1122,22 +1195,291 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer names a tracked binder of
-/// `oenv` (directly or through `progn`) inherits that binder's declared type, so `(let ((ys xs)) ...)` keeps the
-/// write check; every other entry goes through `xa-ref-wr-bnd`.
-[[nodiscard]] AlVal xa_ref_wr_let_bnd(auto b, auto oenv) {
-  const auto init = [&]() -> AlVal {
+/// Underlying binder symbol (or `c` itself) of a receiver expression for diagnostic messages, peeling `progn`,
+/// `__xa_contract_check`, generated dynamic-key `let`, and chained container/record update calls.
+[[nodiscard]] AlVal xa_ref_wr_recv_name(auto c, auto depth) {
+  const auto c1 = xa_ref_wr_recv(c);
+  if ((!al_is_pair(c1)) || (!al_truthy(xa_asm_proper_list_p(c1))) || (depth >= int64_t{32})) {
+    return c1;
+  } else if (al_is_sym(al_head(c1)) &&
+    al_equal(xa_ref_low(al_head(c1)), "__xa_contract_check") &&
+    al_is_pair(al_tail(c1))) {
+    return xa_ref_wr_recv_name(al_nth(int64_t{1}, c1), (depth + int64_t{1}));
+  } else if (al_is_sym(al_head(c1)) &&
+    al_equal(xa_ref_low(al_head(c1)), "let") &&
+    al_equal(xa_list_len(c1), int64_t{3}) &&
+    al_is_pair(al_nth(int64_t{1}, c1)) &&
+    al_is_pair(al_head(al_nth(int64_t{1}, c1))) &&
+    al_eq(al_head(al_head(al_nth(int64_t{1}, c1))), xa_ref_wr_cvar()) &&
+    al_is_pair(al_tail(al_head(al_nth(int64_t{1}, c1))))) {
+    return xa_ref_wr_recv_name(
+      al_nth(int64_t{1}, al_head(al_nth(int64_t{1}, c1))),
+      (depth + int64_t{1})
+    );
+  } else if (al_is_sym(al_head(c1)) &&
+    al_equal(xa_ref_low(al_head(c1)), "funcall") &&
+    al_is_pair(al_tail(c1))) {
+    return xa_ref_wr_recv_name(al_tail(c1), (depth + int64_t{1}));
+  } else if (al_is_sym(al_head(c1)) &&
+    al_is_pair(al_tail(c1)) &&
+    al_truthy(xa_str_in(
+      xa_ref_low(al_head(c1)),
+      "vec-set",
+      "vec-push",
+      "vec-append",
+      "put",
+      "map-put",
+      "pvec-set",
+      "pvec-push",
+      "map-merge",
+      "del",
+      "map-remove",
+      "at",
+      "vec-ref",
+      "pvec-ref",
+      "get",
+      "map-get",
+      "car",
+      "first",
+      "cdr",
+      "rest"
+    ))) {
+    return xa_ref_wr_recv_name(al_nth(int64_t{1}, c1), (depth + int64_t{1}));
+  } else {
+    return c1;
+  }
+}
+
+/// Unwraps an unshadowed `(funcall fn args...)` call into `(fn args...)`, leaving every other form unchanged.
+[[nodiscard]] AlVal xa_ref_wr_unfuncall(auto e, auto env) {
+  if (al_is_pair(e) &&
+    al_is_sym(al_head(e)) &&
+    al_equal(xa_ref_low(al_head(e)), "funcall") &&
+    al_is_pair(al_tail(e)) &&
+    al_is_sym(al_nth(int64_t{1}, e)) &&
+    (!(al_is_null(al_nth(int64_t{1}, e)))) &&
+    al_is_null(xa_sb_get_val("funcall", env))) {
+    return al_tail(e);
+  } else {
+    return e;
+  }
+}
+
+/// Tail-recursive tracked-type resolver for receiver and `let` initializer expressions across `progn`,
+/// `__xa_contract_check`, chained writes, and container/record element reads; returns raw type or nil.
+[[nodiscard]] AlVal xa_ref_wr_etype_go(auto e, auto env, auto cx, auto depth, auto kstk) {
+  const auto e1 = xa_ref_wr_recv(e);
+  if (depth >= int64_t{32}) {
+    return xa_ref_wr_etype_ret(nullptr, env, cx, kstk);
+  } else if (al_is_sym(e1) && (!al_is_null(e1))) {
+    const auto ty = xa_sb_get_val(xa_ref_low(e1), env);
+    return xa_ref_wr_etype_ret(
+      al_if((al_is_null(ty) || al_equal(ty, " ?sh")), [&]() { return nullptr; }, [&]() { return ty; }),
+      env,
+      cx,
+      kstk
+    );
+  } else if (!(al_is_pair(e1) && al_truthy(xa_asm_proper_list_p(e1)) && al_is_sym(al_head(e1)))) {
+    return xa_ref_wr_etype_ret(nullptr, env, cx, kstk);
+  } else if (al_equal(xa_ref_low(al_head(e1)), "__xa_contract_check") && al_is_pair(al_tail(e1))) {
+    return xa_ref_wr_etype_go(al_nth(int64_t{1}, e1), env, cx, (depth + int64_t{1}), kstk);
+  } else if (al_equal(xa_ref_low(al_head(e1)), "let") &&
+    al_equal(xa_list_len(e1), int64_t{3}) &&
+    al_is_pair(al_nth(int64_t{1}, e1)) &&
+    al_is_pair(al_head(al_nth(int64_t{1}, e1))) &&
+    al_eq(al_head(al_head(al_nth(int64_t{1}, e1))), xa_ref_wr_cvar()) &&
+    al_is_pair(al_tail(al_head(al_nth(int64_t{1}, e1))))) {
+    return xa_ref_wr_etype_go(
+      al_nth(int64_t{1}, al_head(al_nth(int64_t{1}, e1))),
+      env,
+      cx,
+      (depth + int64_t{1}),
+      kstk
+    );
+  } else {
+    const auto call = xa_ref_wr_unfuncall(e1, env);
+    const auto hs = xa_ref_low(al_head(call));
+    const auto n = xa_list_len(call);
+    const auto nd = (depth + int64_t{1});
+    if (!(al_is_null(xa_sb_get_val(hs, env)))) {
+      return xa_ref_wr_etype_ret(nullptr, env, cx, kstk);
+    } else if ((al_equal(n, int64_t{4}) && al_equal(hs, "vec-set")) ||
+      (al_equal(n, int64_t{3}) && al_equal(hs, "vec-push"))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("keep"), "vec"), kstk)
+      );
+    } else if ((al_equal(n, int64_t{4}) && al_equal(hs, "pvec-set")) ||
+      (al_equal(n, int64_t{3}) && al_equal(hs, "pvec-push"))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("keep"), "pvec"), kstk)
+      );
+    } else if (al_equal(n, int64_t{4}) && al_equal(hs, "put")) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("keep"), "put"), kstk)
+      );
+    } else if ((al_equal(n, int64_t{4}) && al_equal(hs, "map-put")) ||
+      (al_equal(n, int64_t{3}) && al_truthy(xa_str_in(hs, "del", "map-remove")))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("keep"), "map"), kstk)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_equal(hs, "vec-append")) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("or2"), "vec", al_nth(int64_t{2}, call), nd), kstk)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_equal(hs, "map-merge")) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("or2"), "map", al_nth(int64_t{2}, call), nd), kstk)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_truthy(xa_str_in(hs, "at", "vec-ref"))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("elem"), "seq"), kstk)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_equal(hs, "pvec-ref")) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("elem"), "pvec"), kstk)
+      );
+    } else if (al_equal(n, int64_t{2}) && al_truthy(xa_str_in(hs, "car", "first"))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("elem"), "list"), kstk)
+      );
+    } else if (al_equal(n, int64_t{2}) && al_truthy(xa_str_in(hs, "cdr", "rest"))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("keep"), "list"), kstk)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_truthy(xa_str_in(hs, "get", "map-get"))) {
+      return xa_ref_wr_etype_go(
+        al_nth(int64_t{1}, call),
+        env,
+        cx,
+        nd,
+        al_cons(al_list(al_sym("get"), al_nth(int64_t{2}, call)), kstk)
+      );
+    } else {
+      return xa_ref_wr_etype_ret(nullptr, env, cx, kstk);
+    }
+  }
+}
+
+/// Continuation worker of `xa-ref-wr-etype-go`, projecting container/record types through pending frames.
+[[nodiscard]] AlVal xa_ref_wr_etype_ret(auto ty, auto env, auto cx, auto kstk) {
+  if (al_is_null(kstk)) {
+    return ty;
+  } else {
+    const auto fr = al_head(kstk);
+    const auto rem = al_tail(kstk);
+    const auto tag = al_head(fr);
+    const auto parts = [&]() -> AlVal {
+      if (al_is_null(ty)) {
+        return nullptr;
+      } else {
+        return xa_ref_wr_parts(
+          ty,
+          al_nth(int64_t{0}, cx),
+          al_nth(int64_t{1}, cx),
+          al_nth(int64_t{2}, cx)
+        );
+      }
+    }();
+    if (al_eq(tag, al_sym("keep"))) {
+      return xa_ref_wr_etype_ret(
+        al_if(al_truthy(xa_ref_wr_kind_ok_p(parts, al_nth(int64_t{1}, fr))), [&]() { return ty; }, [&]() { return nullptr; }),
+        env,
+        cx,
+        rem
+      );
+    } else if (al_eq(tag, al_sym("or2"))) {
+      if (al_truthy(xa_ref_wr_kind_ok_p(parts, al_nth(int64_t{1}, fr)))) {
+        return xa_ref_wr_etype_ret(ty, env, cx, rem);
+      } else {
+        return xa_ref_wr_etype_go(
+          al_nth(int64_t{2}, fr),
+          env,
+          cx,
+          al_nth(int64_t{3}, fr),
+          al_cons(al_list(al_sym("keep"), al_nth(int64_t{1}, fr)), rem)
+        );
+      }
+    } else if (al_eq(tag, al_sym("elem"))) {
+      return xa_ref_wr_etype_ret(
+        al_if(al_truthy(xa_ref_wr_kind_ok_p(parts, al_nth(int64_t{1}, fr))), [&]() { return al_nth(int64_t{2}, parts); }, [&]() { return nullptr; }),
+        env,
+        cx,
+        rem
+      );
+    } else {
+      const auto k = al_if(al_is_null(parts), [&]() { return ""; }, [&]() { return al_nth(int64_t{0}, parts); });
+      if (al_equal(k, "map")) {
+        return xa_ref_wr_etype_ret(al_nth(int64_t{2}, parts), env, cx, rem);
+      } else if (al_equal(k, "record")) {
+        const auto ks = xa_ref_wr_static_key(al_nth(int64_t{1}, fr));
+        return xa_ref_wr_etype_ret(
+          al_if(al_is_null(ks), [&]() { return nullptr; }, [&]() { return xa_ref_wr_rec_field(al_nth(int64_t{2}, parts), ks); }),
+          env,
+          cx,
+          rem
+        );
+      } else {
+        return xa_ref_wr_etype_ret(nullptr, env, cx, rem);
+      }
+    }
+  }
+}
+
+/// One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer resolves to a tracked
+/// refined container/record type (directly, through `progn`, chained writes, or element/field reads) inherits that
+/// type; every other entry goes through `xa-ref-wr-bnd`.
+[[nodiscard]] AlVal xa_ref_wr_let_bnd(auto b, auto oenv, auto cx) {
+  const auto ty = [&]() -> AlVal {
     if (al_is_pair(b) &&
       al_is_sym(al_head(b)) &&
       al_is_pair(al_tail(b)) &&
       al_is_null(al_tail(al_tail(b)))) {
-      return xa_ref_wr_recv(al_nth(int64_t{1}, b));
+      return xa_ref_wr_etype_go(al_nth(int64_t{1}, b), oenv, cx, int64_t{0}, nullptr);
     } else {
       return nullptr;
     }
   }();
-  const auto ty = al_if((al_is_sym(init) && (!al_is_null(init))), [&]() { return xa_sb_get_val(xa_ref_low(init), oenv); }, [&]() { return nullptr; });
-  if (al_is_null(ty) || al_equal(ty, " ?sh")) {
+  if (al_is_null(ty)) {
     return xa_ref_wr_bnd(b, true);
   } else {
     return al_cons(al_head(b), ty);
@@ -1145,14 +1487,15 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Extends `env` with every binding of a parallel `let` list, initializers read in the outer scope `oenv`.
-[[nodiscard]] AlVal xa_ref_wr_env_lets(auto env, auto bs, auto oenv) {
+[[nodiscard]] AlVal xa_ref_wr_env_lets(auto env, auto bs, auto oenv, auto cx) {
   if (al_is_null(al_is_pair(bs))) {
     return env;
   } else {
     return xa_ref_wr_env_lets(
-      xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(al_head(bs), oenv)),
+      xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(al_head(bs), oenv, cx)),
       al_tail(bs),
-      oenv
+      oenv,
+      cx
     );
   }
 }
@@ -1234,7 +1577,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Plan items of a sequential `let*` binding list: each initializer under the scope its predecessors extend;
 /// returns `(items . body-env)`.
-[[nodiscard]] AlVal xa_ref_wr_letstar_items(auto bs, auto env, auto acc) {
+[[nodiscard]] AlVal xa_ref_wr_letstar_items(auto bs, auto env, auto cx, auto acc) {
   if (al_is_null(bs)) {
     return al_cons(al_reverse(acc), env);
   } else if (al_is_null(al_is_pair(bs))) {
@@ -1244,7 +1587,8 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(xa_list_len(al_head(bs)), int64_t{2})) {
     return xa_ref_wr_letstar_items(
       al_tail(bs),
-      xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(al_head(bs), env)),
+      xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(al_head(bs), env, cx)),
+      cx,
       al_cons(al_list(
         al_sym("s"),
         al_list(
@@ -1257,6 +1601,7 @@ inline std::string al_string_downcase(std::string s) {
     return xa_ref_wr_letstar_items(
       al_tail(bs),
       xa_ref_wr_env_add(env, xa_ref_wr_bnd(al_head(bs), true)),
+      cx,
       al_cons(al_cons(al_sym("r"), al_head(bs)), acc)
     );
   }
@@ -1326,17 +1671,17 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Plan of the binding forms (`let`, `let*`, `par-let`, `lambda`, `bind`, `mv-let`) for the write-check walk.
-[[nodiscard]] AlVal xa_ref_wr_plan_bind(auto x, auto hs, auto env) {
+[[nodiscard]] AlVal xa_ref_wr_plan_bind(auto x, auto hs, auto env, auto cx) {
   if (al_equal(hs, "lambda")) {
     return xa_ref_wr_lam_items(x, env);
   } else if (al_truthy(xa_str_in(hs, "let", "par-let"))) {
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(al_sym("s"), xa_ref_wr_let_items(al_nth(int64_t{1}, x), env, nullptr)), xa_ref_wr_items(
       al_tail(al_tail(x)),
-      xa_ref_wr_env_lets(env, al_nth(int64_t{1}, x), env),
+      xa_ref_wr_env_lets(env, al_nth(int64_t{1}, x), env, cx),
       nullptr
     )));
   } else if (al_equal(hs, "let*")) {
-    const auto r = xa_ref_wr_letstar_items(al_nth(int64_t{1}, x), env, nullptr);
+    const auto r = xa_ref_wr_letstar_items(al_nth(int64_t{1}, x), env, cx, nullptr);
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(al_sym("s"), al_head(r)), xa_ref_wr_items(al_tail(al_tail(x)), al_tail(r), nullptr)));
   } else {
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_cons(al_sym("r"), al_nth(int64_t{1}, x)), al_cons(al_list(al_sym("e"), al_nth(int64_t{2}, x), env), xa_ref_wr_items(
@@ -1349,7 +1694,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
 /// then-branch while keeping the else-branch under the outer scope `env`.
-[[nodiscard]] AlVal xa_ref_wr_plan_some(auto x, auto hs, auto env) {
+[[nodiscard]] AlVal xa_ref_wr_plan_some(auto x, auto hs, auto env, auto cx) {
   const auto bs0 = al_nth(int64_t{1}, x);
   const auto rest = al_tail(al_tail(x));
   const auto is_if = al_equal(hs, "if-some");
@@ -1369,7 +1714,7 @@ inline std::string al_string_downcase(std::string s) {
     al_is_sym(al_head(bs0)) &&
     al_truthy(xa_asm_proper_list_p(bs0)) &&
     al_equal(xa_list_len(bs0), int64_t{2})) {
-    const auto benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env));
+    const auto benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env, cx));
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(
       al_sym("s"),
       al_list(
@@ -1381,7 +1726,7 @@ inline std::string al_string_downcase(std::string s) {
       xa_ref_wr_items(else_es, env, nullptr)
     )));
   } else if (al_is_pair(bs0)) {
-    const auto r = xa_ref_wr_letstar_items(bs0, env, nullptr);
+    const auto r = xa_ref_wr_letstar_items(bs0, env, cx, nullptr);
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(al_sym("s"), al_head(r)), xa_append_fast(
       xa_ref_wr_items(then_es, al_tail(r), nullptr),
       xa_ref_wr_items(else_es, env, nullptr)
@@ -1419,7 +1764,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
 /// walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
-[[nodiscard]] AlVal xa_ref_wr_plan(auto x, auto env) {
+[[nodiscard]] AlVal xa_ref_wr_plan(auto x, auto env, auto cx) {
   const auto hs = al_if(al_is_sym(al_head(x)), [&]() { return xa_ref_low(al_head(x)); }, [&]() { return ""; });
   if (al_is_null(xa_asm_proper_list_p(x))) {
     return xa_ref_wr_items(x, env, nullptr);
@@ -1428,11 +1773,11 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_truthy(xa_str_in(hs, "let", "let*", "par-let", "lambda")) &&
     al_is_pair(al_tail(x)) &&
     al_is_pair(al_tail(al_tail(x)))) {
-    return xa_ref_wr_plan_bind(x, hs, env);
+    return xa_ref_wr_plan_bind(x, hs, env, cx);
   } else if (al_truthy(xa_str_in(hs, "bind", "mv-let")) && (xa_list_len(x) >= int64_t{3})) {
-    return xa_ref_wr_plan_bind(x, hs, env);
+    return xa_ref_wr_plan_bind(x, hs, env, cx);
   } else if (al_truthy(xa_str_in(hs, "if-some", "when-some")) && (xa_list_len(x) >= int64_t{3})) {
-    return xa_ref_wr_plan_some(x, hs, env);
+    return xa_ref_wr_plan_some(x, hs, env, cx);
   } else if (al_truthy(xa_str_in(hs, "if-match", "when-match")) && (xa_list_len(x) >= int64_t{4})) {
     return xa_ref_wr_plan_ifm(x, hs, env);
   } else if (al_truthy(xa_str_in(hs, "match", "case")) && al_is_pair(al_tail(x))) {
@@ -1446,6 +1791,15 @@ inline std::string al_string_downcase(std::string s) {
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_cons(al_sym("r"), al_nth(int64_t{1}, x)), xa_ref_wr_items(al_tail(al_tail(x)), benv, nullptr)));
   } else {
     return xa_ref_wr_items(x, env, nullptr);
+  }
+}
+
+/// Re-attaches an outer `funcall` head when `fhead` is non-nil, returning `call` unchanged otherwise.
+[[nodiscard]] AlVal xa_ref_wr_call(auto fhead, auto call) {
+  if (al_is_null(fhead)) {
+    return call;
+  } else {
+    return al_cons(fhead, call);
   }
 }
 
@@ -1479,10 +1833,134 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Copies parsed record `fields` with every field marked optional so `xa-rec-refine-fields` checks only present keys.
+[[nodiscard]] AlVal xa_ref_wr_rec_opt_fields(auto fields, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(fields);
+    return xa_ref_wr_rec_opt_fields(
+      al_tail(fields),
+      al_cons(al_list(al_nth(int64_t{0}, f), nullptr, al_nth(int64_t{2}, f)), acc)
+    );
+  }
+}
+
+/// Predicate checking every refined field of `fields` that is present on map `__xa_rv`, or nil when none is refined.
+[[nodiscard]] AlVal xa_ref_wr_rec_merge_pred(auto fields, auto cx) {
+  const auto p = xa_rec_refine_fields(
+    xa_ref_wr_rec_opt_fields(fields, nullptr),
+    xa_ref_wr_var(),
+    al_nth(int64_t{0}, cx),
+    al_nth(int64_t{1}, cx),
+    al_nth(int64_t{2}, cx),
+    al_nth(int64_t{3}, cx),
+    xa_ref_ratab(al_nth(int64_t{0}, cx), al_nth(int64_t{1}, cx)),
+    int64_t{1},
+    nullptr
+  );
+  if (al_is_null(p)) {
+    return nullptr;
+  } else {
+    return al_list(al_sym("if"), al_list(al_sym("__xa_b_mapp"), xa_ref_wr_var()), p, true);
+  }
+}
+
+/// Wraps a map merged into (or resulting from merging into) a refined record in a present-fields contract check.
+[[nodiscard]] AlVal xa_ref_wr_wrap_rec_merge(auto expr, auto fields, auto cx, auto hs, auto nm) {
+  const auto p = xa_ref_wr_rec_merge_pred(fields, cx);
+  if (al_is_null(p)) {
+    return expr;
+  } else {
+    return al_list(
+      al_sym("__xa_contract_check"),
+      expr,
+      xa_ref_wr_var(),
+      p,
+      al_cat("Contract violation: ", al_cat(hs, al_cat(" entries merged into ", al_cat(al_str(nm), " failed refinement check"))))
+    );
+  }
+}
+
+/// Conjunction checking written value `rv` against the refinement predicate of whichever field in `fields` matches
+/// dynamic key `rk`, or nil when no field in `fields` is refined.
+[[nodiscard]] AlVal xa_ref_wr_rec_dyn_pred(auto fields, auto rk, auto rv, auto cx, auto acc) {
+  if (al_is_null(fields)) {
+    return acc;
+  } else {
+    const auto f = al_head(fields);
+    const auto r = xa_ref_type_pred(
+      al_nth(int64_t{2}, f),
+      rv,
+      al_nth(int64_t{0}, cx),
+      al_nth(int64_t{1}, cx),
+      al_nth(int64_t{2}, cx),
+      al_nth(int64_t{3}, cx)
+    );
+    const auto gp = [&]() -> AlVal {
+      if (al_is_null(r)) {
+        return nullptr;
+      } else {
+        return al_list(
+          al_sym("or"),
+          al_list(
+            al_sym("__xa_b_not"),
+            al_list(
+              al_sym("__xa_b_equal"),
+              rk,
+              al_list(al_sym("quote"), al_sym(al_nth(int64_t{0}, f)))
+            )
+          ),
+          al_tail(r)
+        );
+      }
+    }();
+    return xa_ref_wr_rec_dyn_pred(al_tail(fields), rk, rv, cx, xa_ref_conj(acc, gp));
+  }
+}
+
+/// Rewrites `(put r k v)` or `(map-put r k v)` on a refined record binder: static quoted keys check only the target
+/// field's type; dynamic keys bind receiver and key left-to-right and check `v` against any matching refined field.
+[[nodiscard]] AlVal xa_ref_wr_rec_put(auto node, auto fhead, auto c, auto k, auto v, auto fields, auto rc, auto hs, auto cx) {
+  const auto ks = xa_ref_wr_static_key(k);
+  if (!al_is_null(ks)) {
+    const auto ft = xa_ref_wr_rec_field(fields, ks);
+    return xa_ref_wr_call(
+      fhead,
+      al_if(al_is_null(ft), [&]() { return node; }, [&]() { return al_list(al_head(node), c, k, xa_ref_wr_wrap(v, ft, cx, hs, rc)); })
+    );
+  } else {
+    const auto dp = xa_ref_wr_rec_dyn_pred(fields, xa_ref_wr_kvar(), xa_ref_wr_var(), cx, nullptr);
+    if (al_is_null(dp)) {
+      return xa_ref_wr_call(fhead, node);
+    } else {
+      return al_list(
+        al_sym("let"),
+        al_list(al_list(xa_ref_wr_cvar(), c), al_list(xa_ref_wr_kvar(), k)),
+        xa_ref_wr_call(
+          fhead,
+          al_list(
+            al_head(node),
+            xa_ref_wr_cvar(),
+            xa_ref_wr_kvar(),
+            al_list(
+              al_sym("__xa_contract_check"),
+              v,
+              xa_ref_wr_var(),
+              dp,
+              al_cat("Contract violation: ", al_cat(hs, al_cat(" element written into ", al_cat(al_str(rc), " failed refinement check"))))
+            )
+          )
+        )
+      );
+    }
+  }
+}
+
 /// Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
 /// `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
-/// `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
-/// key and element are checked; every other node is returned unchanged.
+/// `(funcall vec-set ...)`, whose container or record is tracked in scope with a refined element/field type;
+/// every other node is returned unchanged.
 [[nodiscard]] AlVal xa_ref_wr_fix(auto node, auto env, auto cx) {
   const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node))), [&]() { return xa_ref_low(al_head(node)); }, [&]() { return ""; });
   if (al_equal(hs, "funcall") &&
@@ -1490,55 +1968,74 @@ inline std::string al_string_downcase(std::string s) {
     al_is_sym(al_nth(int64_t{1}, node)) &&
     (!(al_is_null(al_nth(int64_t{1}, node)))) &&
     al_is_null(xa_sb_get_val("funcall", env))) {
-    return al_cons(al_head(node), xa_ref_wr_fix_direct(al_tail(node), env, cx));
+    return xa_ref_wr_fix_direct(al_tail(node), al_head(node), env, cx);
   } else {
-    return xa_ref_wr_fix_direct(node, env, cx);
+    return xa_ref_wr_fix_direct(node, nullptr, env, cx);
   }
 }
 
-/// Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+/// Looks up the container or record parts of receiver expression `c` in scope `env`, returning `(name . parts)` or nil.
 [[nodiscard]] AlVal xa_ref_wr_recv_parts(auto c, auto hs, auto env, auto cx) {
-  const auto rc = xa_ref_wr_recv(c);
-  const auto ty = al_if((al_is_sym(rc) && (!al_is_null(rc)) && al_is_null(xa_sb_get_val(hs, env))), [&]() { return xa_sb_get_val(xa_ref_low(rc), env); }, [&]() { return nullptr; });
-  if (al_is_null(ty) || al_equal(ty, " ?sh")) {
+  if (!(al_is_null(xa_sb_get_val(hs, env)))) {
     return nullptr;
   } else {
-    return al_cons(rc, xa_ref_wr_parts(ty, al_nth(int64_t{0}, cx), al_nth(int64_t{1}, cx)));
+    const auto ty = xa_ref_wr_etype_go(c, env, cx, int64_t{0}, nullptr);
+    if (al_is_null(ty)) {
+      return nullptr;
+    } else {
+      return al_cons(xa_ref_wr_recv_name(c, int64_t{0}), xa_ref_wr_parts(
+        ty,
+        al_nth(int64_t{0}, cx),
+        al_nth(int64_t{1}, cx),
+        al_nth(int64_t{2}, cx)
+      ));
+    }
   }
 }
 
 /// Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
-/// refined binder of matching container kind `want` (`"vec"` or `"map"`).
-[[nodiscard]] AlVal xa_ref_wr_merge_fix(auto node, auto hs, auto want, auto env, auto cx) {
+/// refined container or record of matching kind `want` (`"vec"` or `"map"`).
+[[nodiscard]] AlVal xa_ref_wr_merge_fix(auto node, auto fhead, auto hs, auto want, auto env, auto cx) {
   const auto a = al_nth(int64_t{1}, node);
   const auto b = al_nth(int64_t{2}, node);
   const auto pa = xa_ref_wr_recv_parts(a, hs, env, cx);
   const auto pb = xa_ref_wr_recv_parts(b, hs, env, cx);
-  const auto a_ok = ((!al_is_null(pa)) &&
-    (!al_is_null(al_tail(pa))) &&
-    al_equal(al_nth(int64_t{0}, al_tail(pa)), want));
-  const auto b_ok = ((!al_is_null(pb)) &&
-    (!al_is_null(al_tail(pb))) &&
-    al_equal(al_nth(int64_t{0}, al_tail(pb)), want));
-  if (al_truthy(a_ok) && al_truthy(b_ok)) {
-    return al_list(
-      al_head(node),
-      xa_ref_wr_wrap_all(a, al_tail(pb), cx, hs, al_head(pb)),
-      xa_ref_wr_wrap_all(b, al_tail(pa), cx, hs, al_head(pa))
-    );
-  } else if (al_truthy(a_ok)) {
-    return al_list(al_head(node), a, xa_ref_wr_wrap_all(b, al_tail(pa), cx, hs, al_head(pa)));
-  } else if (al_truthy(b_ok)) {
-    return al_list(al_head(node), xa_ref_wr_wrap_all(a, al_tail(pb), cx, hs, al_head(pb)), b);
+  const auto ak = al_if(((!al_is_null(pa)) && (!al_is_null(al_tail(pa)))), [&]() { return al_nth(int64_t{0}, al_tail(pa)); }, [&]() { return ""; });
+  const auto bk = al_if(((!al_is_null(pb)) && (!al_is_null(al_tail(pb)))), [&]() { return al_nth(int64_t{0}, al_tail(pb)); }, [&]() { return ""; });
+  const auto a_rec = (al_equal(want, "map") && al_equal(ak, "record"));
+  const auto b_rec = (al_equal(want, "map") && al_equal(bk, "record"));
+  const auto a_ok = al_equal(ak, want);
+  const auto b_ok = al_equal(bk, want);
+  const auto b1 = [&]() -> AlVal {
+    if (al_truthy(a_ok)) {
+      return xa_ref_wr_wrap_all(b, al_tail(pa), cx, hs, al_head(pa));
+    } else if (al_truthy(a_rec)) {
+      return xa_ref_wr_wrap_rec_merge(b, al_nth(int64_t{2}, al_tail(pa)), cx, hs, al_head(pa));
+    } else {
+      return b;
+    }
+  }();
+  const auto a1 = [&]() -> AlVal {
+    if (al_truthy(b_ok)) {
+      return xa_ref_wr_wrap_all(a, al_tail(pb), cx, hs, al_head(pb));
+    } else if (al_truthy(b_rec) && al_truthy(al_nth(int64_t{1}, al_tail(pb)))) {
+      return xa_ref_wr_wrap_rec_merge(a, al_nth(int64_t{2}, al_tail(pb)), cx, hs, al_head(pb));
+    } else {
+      return a;
+    }
+  }();
+  const auto call = xa_ref_wr_call(fhead, al_list(al_head(node), a1, b1));
+  if (al_truthy(b_rec) && al_is_null(al_nth(int64_t{1}, al_tail(pb)))) {
+    return xa_ref_wr_wrap_rec_merge(call, al_nth(int64_t{2}, al_tail(pb)), cx, hs, al_head(pb));
   } else {
-    return node;
+    return call;
   }
 }
 
-/// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-/// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-/// see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
-[[nodiscard]] AlVal xa_ref_wr_fix_direct(auto node, auto env, auto cx) {
+/// `xa-ref-wr-fix` of a direct call node (or the callee-and-arguments tail of `(funcall ...)` when `fhead` is non-nil):
+/// checks writes into any tracked refined container or record (directly, through `progn`, `let` aliases, chained
+/// writes, or element/field reads).
+[[nodiscard]] AlVal xa_ref_wr_fix_direct(auto node, auto fhead, auto env, auto cx) {
   const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node))), [&]() { return xa_ref_low(al_head(node)); }, [&]() { return ""; });
   const auto n = [&]() -> AlVal {
     if (al_truthy(xa_str_in(
@@ -1558,11 +2055,11 @@ inline std::string al_string_downcase(std::string s) {
     }
   }();
   if (al_equal(n, int64_t{3}) && al_equal(hs, "vec-append")) {
-    return xa_ref_wr_merge_fix(node, hs, "vec", env, cx);
+    return xa_ref_wr_merge_fix(node, fhead, hs, "vec", env, cx);
   } else if (al_equal(n, int64_t{3}) && al_equal(hs, "map-merge")) {
-    return xa_ref_wr_merge_fix(node, hs, "map", env, cx);
+    return xa_ref_wr_merge_fix(node, fhead, hs, "map", env, cx);
   } else if (n <= int64_t{2}) {
-    return node;
+    return xa_ref_wr_call(fhead, node);
   } else {
     const auto c = al_nth(int64_t{1}, node);
     const auto rp = xa_ref_wr_recv_parts(c, hs, env, cx);
@@ -1572,42 +2069,71 @@ inline std::string al_string_downcase(std::string s) {
     if (al_equal(n, int64_t{4}) &&
       al_equal(kind, "vec") &&
       al_truthy(xa_str_in(hs, "vec-set", "put"))) {
-      return al_list(
-        al_head(node),
-        c,
-        al_nth(int64_t{2}, node),
-        xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      return xa_ref_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          al_nth(int64_t{2}, node),
+          xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+        )
       );
     } else if (al_equal(n, int64_t{3}) && al_equal(kind, "vec") && al_equal(hs, "vec-push")) {
-      return al_list(
-        al_head(node),
-        c,
-        xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      return xa_ref_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+        )
       );
     } else if (al_equal(n, int64_t{4}) &&
       al_equal(kind, "map") &&
       al_truthy(xa_str_in(hs, "put", "map-put"))) {
-      return al_list(
-        al_head(node),
-        c,
-        xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{1}, parts), cx, hs, rc),
-        xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      return xa_ref_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{1}, parts), cx, hs, rc),
+          xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+        )
       );
-    } else if (al_equal(n, int64_t{4}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-set")) {
-      return al_list(
-        al_head(node),
+    } else if (al_equal(n, int64_t{4}) &&
+      al_equal(kind, "record") &&
+      al_truthy(xa_str_in(hs, "put", "map-put"))) {
+      return xa_ref_wr_rec_put(
+        node,
+        fhead,
         c,
         al_nth(int64_t{2}, node),
-        xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+        al_nth(int64_t{3}, node),
+        al_nth(int64_t{2}, parts),
+        rc,
+        hs,
+        cx
+      );
+    } else if (al_equal(n, int64_t{4}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-set")) {
+      return xa_ref_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          al_nth(int64_t{2}, node),
+          xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+        )
       );
     } else if (al_equal(n, int64_t{3}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-push")) {
-      return al_list(
-        al_head(node),
-        c,
-        xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      return xa_ref_wr_call(
+        fhead,
+        al_list(
+          al_head(node),
+          c,
+          xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+        )
       );
     } else {
-      return node;
+      return xa_ref_wr_call(fhead, node);
     }
   }
 }
@@ -1646,7 +2172,7 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     return xa_ref_wr_step(
       cx,
-      al_cons(al_list(al_sym("n"), xa_ref_wr_plan(x, env), nullptr, env, nullptr), kstk)
+      al_cons(al_list(al_sym("n"), xa_ref_wr_plan(x, env, cx), nullptr, env, nullptr), kstk)
     );
   }
 }
@@ -1838,16 +2364,16 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// True when a definition's parameters declare a container type, the cheap gate for the write-check walk.
-[[nodiscard]] AlVal xa_ref_wr_any_ctr_p(auto ps, auto rtab, auto tnames) {
+/// True when a definition's parameters declare a container or record type, the cheap gate for the write-check walk.
+[[nodiscard]] AlVal xa_ref_wr_any_ctr_p(auto ps, auto rtab, auto tnames, auto tpset) {
   if (al_is_null(al_is_pair(ps))) {
     return nullptr;
   } else if (al_is_pair(al_head(ps)) &&
     al_is_pair(al_tail(al_head(ps))) &&
-    (!(al_is_null(xa_ref_wr_parts(al_nth(int64_t{1}, al_head(ps)), rtab, tnames))))) {
+    (!(al_is_null(xa_ref_wr_parts(al_nth(int64_t{1}, al_head(ps)), rtab, tnames, tpset))))) {
     return true;
   } else {
-    return xa_ref_wr_any_ctr_p(al_tail(ps), rtab, tnames);
+    return xa_ref_wr_any_ctr_p(al_tail(ps), rtab, tnames, tpset);
   }
 }
 
@@ -1887,7 +2413,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Write-check walk of one definition body (a list of forms) under the scope of its raw parameter list `ps`.
 [[nodiscard]] AlVal xa_ref_wr_body(auto body, auto ps, auto rtab, auto tnames, auto tpset, auto ctx) {
-  if (al_is_null(xa_ref_wr_any_ctr_p(ps, rtab, tnames)) &&
+  if (al_is_null(xa_ref_wr_any_ctr_p(ps, rtab, tnames, tpset)) &&
     al_is_null(xa_ref_wr_binders_p(al_list(body), int64_t{0}))) {
     return body;
   } else {

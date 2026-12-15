@@ -3326,14 +3326,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
 // local
-[[nodiscard]] AlVal xa_be_wasm_tree_multieval_p(auto op) {
+[[nodiscard]] AlVal xa_be_wasm_tree_multieval_p(auto op, auto dty) {
   return (al_equal(op, "v.fma") ||
     al_equal(op, "v.f16.widen") ||
     al_equal(op, "v.f16.narrow") ||
     al_equal(op, "v.sdot") ||
     al_equal(op, "v.reduce") ||
     al_equal(op, "l.fmin") ||
-    al_equal(op, "l.fmax"));
+    al_equal(op, "l.fmax") ||
+    (al_equal(op, "v.mul") &&
+      al_is_pair(dty) &&
+      al_equal(al_str(al_nth(int64_t{1}, dty)), "i8")) ||
+    ((al_equal(op, "v.min") || al_equal(op, "v.max")) &&
+      al_is_pair(dty) &&
+      al_equal(al_str(al_nth(int64_t{1}, dty)), "i64")));
 }
 
 /// Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
@@ -3344,16 +3350,17 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else {
     const auto ins = xa_air_v_inst_at(insts, i);
     const auto op = al_str(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto dty = al_if(al_is_pair(ds), [&]() { return xa_air_v_param_type(al_head(ds)); }, [&]() { return nullptr; });
     const auto ep0 = al_if(al_truthy(xa_be_wasm_tree_pre_barrier_p(op)), [&]() { return al_fx_add(ep, int64_t{1}); }, [&]() { return ep; });
     const auto avs = xa_be_wasm_ops_vars(xa_air_inst_args(ins), nullptr);
     const auto ust0 = xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust);
-    const auto ust1 = al_if(al_truthy(xa_be_wasm_tree_multieval_p(op)), [&]() { return xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust0); }, [&]() { return ust0; });
+    const auto ust1 = al_if(al_truthy(xa_be_wasm_tree_multieval_p(op, dty)), [&]() { return xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust0); }, [&]() { return ust0; });
     const auto ep1 = al_if(al_truthy(xa_be_wasm_tree_barrier_p(op)), [&]() { return al_fx_add(ep0, int64_t{1}); }, [&]() { return ep0; });
-    const auto ds = xa_air_inst_dsts(ins);
     const auto dst1 = [&]() -> AlVal {
       if (al_is_pair(ds) &&
         al_is_null(al_tail(ds)) &&
-        al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_param_type(al_head(ds)))) &&
+        al_truthy(xa_be_wasm_treeable_inst_p(op, dty)) &&
         (!(al_equal(op, "l.fix.word") &&
           (!(al_is_null(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")))) &&
           (!(al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))))))) {

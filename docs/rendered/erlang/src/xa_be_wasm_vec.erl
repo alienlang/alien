@@ -2600,14 +2600,20 @@ xa_be_wasm_tree_rec_uses(Vs, Bi, Ep, St) ->
 
 %% True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
 % local
-xa_be_wasm_tree_multieval_p(Op) ->
+xa_be_wasm_tree_multieval_p(Op, Dty) ->
     ((Op =:= "v.fma") orelse
         (Op =:= "v.f16.widen") orelse
         (Op =:= "v.f16.narrow") orelse
         (Op =:= "v.sdot") orelse
         (Op =:= "v.reduce") orelse
         (Op =:= "l.fmin") orelse
-        (Op =:= "l.fmax")).
+        (Op =:= "l.fmax") orelse
+        ((Op =:= "v.mul") andalso
+            (is_list(Dty) andalso Dty =/= []) andalso
+            (al_str(al_nth(1, Dty)) =:= "i8")) orelse
+        (((Op =:= "v.min") orelse (Op =:= "v.max")) andalso
+            (is_list(Dty) andalso Dty =/= []) andalso
+            (al_str(al_nth(1, Dty)) =:= "i64"))).
 
 %% Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
 % local
@@ -2617,13 +2623,18 @@ xa_be_wasm_tree_scan_insts(Insts, I, N, Bi, Ep, Ust, Dst) ->
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
+            Ds = xa_air_inst_dsts(Ins),
+            Dty = case (is_list(Ds) andalso Ds =/= []) of
+                true -> xa_air_v_param_type(al_car(Ds));
+                false -> nil
+            end,
             Ep0 = case al_truthy(xa_be_wasm_tree_pre_barrier_p(Op)) of
                 true -> al_wrap((Ep + 1));
                 false -> Ep
             end,
             Avs = xa_be_wasm_ops_vars(xa_air_inst_args(Ins), nil),
             Ust0 = xa_be_wasm_tree_rec_uses(Avs, Bi, Ep0, Ust),
-            Ust1 = case al_truthy(xa_be_wasm_tree_multieval_p(Op)) of
+            Ust1 = case al_truthy(xa_be_wasm_tree_multieval_p(Op, Dty)) of
                 true -> xa_be_wasm_tree_rec_uses(Avs, Bi, Ep0, Ust0);
                 false -> Ust0
             end,
@@ -2631,10 +2642,9 @@ xa_be_wasm_tree_scan_insts(Insts, I, N, Bi, Ep, Ust, Dst) ->
                 true -> al_wrap((Ep0 + 1));
                 false -> Ep0
             end,
-            Ds = xa_air_inst_dsts(Ins),
             Dst1 = case ((is_list(Ds) andalso Ds =/= []) andalso
                 al_null(al_cdr(Ds)) andalso
-                al_truthy(xa_be_wasm_treeable_inst_p(Op, xa_air_v_param_type(al_car(Ds)))) andalso
+                al_truthy(xa_be_wasm_treeable_inst_p(Op, Dty)) andalso
                 (not ((Op =:= "l.fix.word") andalso
                     (not al_null(xa_air_v_get_attr(xa_air_inst_attrs(Ins), "tag0"))) andalso
                     (not al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(Ins), "tag0")))))) of
