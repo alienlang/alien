@@ -3,8 +3,8 @@
 ;;;
 ;;; 100% pure (--caps none, zero C edits, zero dynamic effects, 0 bra.uni, 0 stack, 0 spills, 0 atomics).
 ;;; Kernels (12 kernels x sm_80/sm_90 = 24 PTX modules):
-;;;   * mgd_gate_topk_{bf16,f16,f32}: 1-thread-per-token fused softmax + deterministic Top-K
-;;;     selection (smallest-id tie-break, NaN-safe) + optional Top-K renormalization over E in [2, 64], K in [1, 8].
+;;;   * mgd_gate_topk_{bf16,f16,f32}: 1-warp-per-token (8 tokens/CTA) register-resident softmax +
+;;;     deterministic Top-K selection (smallest-id tie-break, NaN-safe) + optional Top-K renorm over E in [2, 64], K in [1, 8].
 ;;;   * mgd_aux_s1 / mgd_aux_s2 / mgd_aux_s3: S=64 parallel 0-atomic deterministic expert histogram
 ;;;     counts[E], exclusive prefix offsets[E+1], token-order slot_map[N*K], and FP64 aux_loss[1].
 ;;;   * mgd_permute_{bf16,f16,f32}: 128-bit v4.u32 vectorized (with scalar fallback) gather of
@@ -515,6 +515,7 @@
           "  add.u32 %r17, %r17, %r16;"
           "  mul.wide.u32 %rd11, %r20, 4; add.u64 %rd13, %rd4, %rd11; st.global.u32 [%rd13], %r17;"
           "L_S3_NX:"
+          "  bar.sync 0;"
           "  add.u32 %r8, %r8, 256; bra L_S3_LP;"
           "L_S3_DONE:"
           "  ret; }"))))

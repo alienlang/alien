@@ -34275,14 +34275,14 @@ static float rt_vit_gemm_time(RtState *st, VtGemmEntry *e, const RtLtAlgo *algo,
     return ok ? rt_vit_event_ms(st, ev0, ev1) / (float)reps : INFINITY;
 }
 
-/* FP32 configuration sweep beyond the heuristic list: every cuBLASLt algorithm id with each of its tiles, stages,
- * split-K counts {1,2,3,4,6,8} (in-place / compute-type reduction) and CTA swizzles that cublasLtMatmulAlgoCheck
- * accepts within the workspace, screened with 3 timed runs (at most VT_GEMM_SWEEP_MAX configurations); the best few
- * are re-timed with 7 runs against the heuristic winner. Strict IEEE FP32 (COMPUTE_32F) is unchanged: only the
- * kernel tiling / split-K / swizzle choice differs. Bounded per GEMM: a configuration whose second warmup takes more
- * than VT_GEMM_SWEEP_BAIL x the best per-run time so far is dropped after that one run, and screening stops (keeping
- * the best so far) once it has used ALIEN_ML_VIT_GEMM_SWEEP_MS of wall clock (default VT_GEMM_SWEEP_MS_DEFAULT).
- * Disabled with ALIEN_ML_VIT_GEMM_SWEEP=0. */
+/* FP32 / BF16 (and mixed bf16 x bf16 -> f32) configuration sweep beyond the heuristic list: every cuBLASLt algorithm id
+ * with each of its tiles, stages, split-K counts {1,2,3,4,6,8} (in-place / compute-type reduction) and CTA swizzles that
+ * cublasLtMatmulAlgoCheck accepts within the workspace, screened with 3 timed runs (at most VT_GEMM_SWEEP_MAX
+ * configurations); the best few are re-timed with 7 runs against the heuristic winner. COMPUTE_32F accumulation is
+ * unchanged: only the kernel tiling / split-K / swizzle choice differs. Bounded per GEMM: a configuration whose second
+ * warmup takes more than VT_GEMM_SWEEP_BAIL x the best per-run time so far is dropped after that one run, and screening
+ * stops (keeping the best so far) once it has used ALIEN_ML_VIT_GEMM_SWEEP_MS of wall clock (default
+ * VT_GEMM_SWEEP_MS_DEFAULT). Disabled with ALIEN_ML_VIT_GEMM_SWEEP=0. */
 #define VT_GEMM_SWEEP_MAX 768
 #define VT_GEMM_SWEEP_KEEP 6
 #define VT_GEMM_SWEEP_BAIL 3.0f
@@ -34391,8 +34391,8 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
     }
 }
 
-/* Times every heuristic candidate (2 warmups + 7 timed runs each, CUDA events, outside capture), then for FP32
- * the configuration sweep, and keeps the fastest; returns false only when no candidate runs. */
+/* Times every heuristic candidate (2 warmups + 7 timed runs each, CUDA events, outside capture), then runs the
+ * FP32 / BF16 configuration sweep, and keeps the fastest; returns false only when no candidate runs. */
 static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdeviceptr a, CUdeviceptr b,
                              CUdeviceptr d, CUdeviceptr ws, char *errcode, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt;
@@ -34536,7 +34536,8 @@ static VtGemmEntry *rt_vit_gemm_entry(RtState *st, VtGemmEntry key, CUdeviceptr 
 /* VIT_GEMM a b d bias aux ws M N K ta tb epilogue
  * Row-major D[M,N] = op(A) op(B) with epilogue none | bias | gelu_bias | gelu_aux_bias (aux = GELU input,
  * [M,N]) | dgelu_bgrad (aux = saved GELU input, bias = dbias output); A, B, D, bias, aux share one dtype
- * (f32 or bf16), all 256-byte aligned; ws is a caller-owned workspace slot (its byte size bounds split-K). */
+ * (f32 or bf16), except epilogue=none which also allows mixed bf16 x bf16 -> f32 D (wgrad), all 256-byte
+ * aligned; ws is a caller-owned workspace slot (its byte size bounds split-K). */
 static bool rt_vit_gemm(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
     XfArg a[6];
     int m = 0, n = 0, k = 0, ta = 0, tb = 0;
