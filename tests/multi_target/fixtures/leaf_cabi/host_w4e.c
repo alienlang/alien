@@ -57,6 +57,9 @@ u64 w4e_u64_rd_neg(void *, u64);
 u64 w4e_u64_rd_s(void *);
 D2(i64, w4e_rot_loop, void *, i32)
 D2(i64, w4e_rot_acc, void *, i32)
+D3(i64, w4e_ovl, void *, void *, i32)
+D2(i64, w4e_r16_a4, void *, i32)
+D3(i64, w4e_r16_stretch, void *, void *, i32)
 static i64 ref_rot_loop(const u8 *p, i64 n) {
   i64 a = 1, b = 2, c = 3, acc = 0;
   for (i64 i = 0; i < n; i++) { i64 t = a; a = b; b = c; c = t; acc += p[i]; }
@@ -233,6 +236,34 @@ int main(void) {
     PAR_FAST(w4e_rot_loop, rb, 4096); CHECK(w4e_rot_loop(rb, 4096) == ref_rot_loop(rb, 4096));
     PAR_FAST(w4e_rot_loop, rb, 4097); PAR_FAST(w4e_rot_loop, (void *)0, 3); PAR_FAST(w4e_rot_acc, rb, -1);
     CHECK(w4e_rot_loop(rb, 4097) == -1 && w4e_rot_acc((void *)0, 3) == -1);
+  }
+
+  /* 16. Overlap compare returning a byte from either pointer (Tier 1). */
+  {
+    static u8 ob[200];
+    for (int i = 0; i < 200; i++) ob[i] = (u8)(255 - i);
+    for (i32 n = 0; n <= 64; n += 7) {
+      PAR_FAST(w4e_ovl, ob + 100, ob, n); PAR_FAST(w4e_ovl, ob, ob + 100, n); PAR_FAST(w4e_ovl, ob + 30, ob, n);
+      CHECK(w4e_ovl(ob + 100, ob, n) == (ob + 100 > ob + n ? ob[0] : ob[100]));
+      CHECK(w4e_ovl(ob + 30, ob, n) == (ob + 30 > ob + n ? ob[0] : ob[30]));
+    }
+    CHECK(w4e_ovl(ob, ob, 65) == -1 && w4e_ovl((void *)0, ob, 3) == -1 && w4e_ovl(ob, ob, -1) == -1);
+  }
+
+  /* 17-18. R16 no-growth reproducers: exact on every arm. */
+  {
+    static u8 rb4[8] = {9, 70, 3, 200, 5, 6, 7, 8};
+    i32 o32 = 0, o32b = 0;
+    for (i32 n = 1; n <= 64; n++) {
+      PAR_FAST(w4e_r16_a4, rb4, n);
+      i64 a = rb4[0], b = rb4[1], c = rb4[2], d = rb4[3];
+      CHECK(w4e_r16_a4(rb4, n) == (a > n ? a : b > n ? b : c > n ? c + a : d > n ? d : a + b + c + d));
+    }
+    for (i32 n = 0; n <= 9; n++) {
+      i64 r1 = w4e_r16_stretch(rb4, &o32, n), r2 = xa_lf_slow_w4e_r16_stretch(rb4, &o32b, n);
+      CHECK(r1 == r2 && o32 == o32b && r1 == rb4[n >= 1 && n <= 7 ? n - 1 : 7]);
+    }
+    CHECK(w4e_r16_a4(rb4, 0) == -1 && w4e_r16_stretch(rb4, (void *)0, 1) == -1);
   }
 
   say("W4E_OK\n", 7);

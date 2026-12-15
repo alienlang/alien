@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 196 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4808,6 +4808,114 @@ export function xaBeLeafRwR15Bound(ref: unknown, c: unknown): unknown {
     return [xv, sym("lo"), (k + 1n)];
   } else if ((al_equal(sop, "l.lt") && (k > (0n - xaBeLeafIvSmax() - 1n)))) {
     return [xv, sym("hi"), (k - 1n)];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * (R16) A tagged word `(= (w i64) (l.val.bits y))` of a fix.word `(l.fix.word x)` becomes x itself when x's low 3
+ * bits are structurally zero (`xa-be-leaf-rw-r14-zs-p`): the fix.word's bits are then x on every reading. y may also be
+ * the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
+ * the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
+ */
+export function xaBeLeafRwR16(ref: unknown, w: unknown): unknown {
+  const x = xaBeLeafRwR16X(ref, w);
+  if (al_truthy(x)) {
+    return xaBeLeafRwDirty(
+      xaBeLeafRwLog(
+        xaBeLeafRwDelDef(xaBeLeafRwSubst(ref, w, [sym("var"), x]), w, sym("r16")),
+        [sym("r16"), w]
+      )
+    );
+  } else {
+    return sym("fail");
+  }
+}
+
+/** The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter). */
+export function xaBeLeafRwR16X(ref: unknown, w: unknown): unknown {
+  const i = xaBeLeafRwDop(ref, w, "l.val.bits");
+  const wd = xaBeLeafRwDef(ref, w);
+  const wbn = (pairp(wd) ? head(wd) : null);
+  const x = (
+    (al_truthy(i) &&
+      al_truthy(wbn) &&
+      (xaListLen(xaAirInstArgs(i)) === 1n) &&
+      al_equal(xaBeLeafRwDty(i), "i64"))
+      ? xaBeLeafRwR16Src(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 0n)), wbn)
+      : null
+  );
+  if ((al_truthy(x) &&
+    al_truthy(xaBeLeafRwR14ZsP(ref, x)) &&
+    al_truthy(xaBeLeafRwR16RetP(ref, w, wbn, xaBeLeafRwSites(ref, w))))) {
+    return x;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn whose only read is wbn's `ret` (an R6
+ * return conversion).
+ */
+export function xaBeLeafRwR16RetP(ref: unknown, w: unknown, wbn: unknown, ss: unknown): unknown {
+  const s = (
+    (pairp(ss) &&
+      (tail(ss) === null) &&
+      al_eq(nth(1n, head(ss)), sym("inst")) &&
+      al_equal(nth(0n, head(ss)), wbn))
+      ? head(ss)
+      : null
+  );
+  const t1 = (al_truthy(s) ? xaBeLeafRwD0(nth(2n, s)) : null);
+  const s2 = (
+    (al_truthy(t1) && al_truthy(xaBeLeafRwSarAUsesP(ss, w, 3n, null)))
+      ? xaBeLeafRwSites(ref, t1)
+      : null
+  );
+  return (
+    pairp(s2) &&
+    (
+      al_bool((tail(s2) === null)) &&
+      (
+        al_eq(nth(1n, head(s2)), sym("term")) &&
+        (al_equal(nth(0n, head(s2)), wbn) && al_equal(al_str(xaAirTermOp(nth(2n, head(s2)))), "ret"))
+      )
+    )
+  );
+}
+
+/**
+ * The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
+ * in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
+ * edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
+ * wbn and its predecessor.
+ */
+export function xaBeLeafRwR16Src(ref: unknown, y: unknown, wbn: unknown): unknown {
+  const d = (al_truthy(y) ? xaBeLeafRwDef(ref, y) : null);
+  const rs = (al_equal(wbn, head((ref.get("order") ?? null))) ? null : xaBeLeafRwRefsTo(ref, wbn));
+  const pb = (
+    (pairp(rs) && (tail(rs) === null) && (!(al_equal(nth(0n, head(rs)), wbn))))
+      ? nth(0n, head(rs))
+      : null
+  );
+  const j = (
+    (al_truthy(pb) && pairp(d) && al_eq(tail(d), sym("param")) && al_equal(head(d), wbn))
+      ? xaBeLeafRwPidx(xaBeLeafRbParams(xaBeLeafRwBlk(ref, wbn)), y, 0n)
+      : null
+  );
+  const z = (al_truthy(j) ? xaBeLeafRwVname(nth(j, nth(2n, head(rs)))) : ((pairp(d) && (!(al_eq(tail(d), sym("param"))))) ? y : null));
+  const zd = (al_truthy(z) ? xaBeLeafRwDef(ref, z) : null);
+  if ((pairp(zd) &&
+    (xaBeLeafRwNuses(ref, y) === 1n) &&
+    (xaBeLeafRwNuses(ref, z) === 1n) &&
+    al_truthy((
+      al_truthy(j)
+        ? al_equal(head(zd), pb)
+        : (al_equal(head(zd), wbn) ? true : (al_truthy(pb) ? al_equal(head(zd), pb) : null))
+    )))) {
+    return xaBeLeafRwR14Fixw(ref, z);
   } else {
     return null;
   }

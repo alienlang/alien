@@ -2255,3 +2255,41 @@
       ((and (equal sop "l.gt") (< k (xa-be-leaf-iv-smax))) (list xv 'lo (+ k 1)))
       ((and (equal sop "l.lt") (> k (- 0 (xa-be-leaf-iv-smax) 1))) (list xv 'hi (- k 1)))
       (t nil))))
+
+;; (R16) A tagged word `(= (w i64) (l.val.bits y))` of a fix.word `(l.fix.word x)` becomes x itself when x's low 3
+;; bits are structurally zero (`xa-be-leaf-rw-r14-zs-p`): the fix.word's bits are then x on every reading. y may also be
+;; the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
+;; the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
+(def xa-be-leaf-rw-r16 (ref w)
+  (let ((x (xa-be-leaf-rw-r16-x ref w)))
+    (if x
+      (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst ref w (list 'var x)) w 'R16) (list 'R16 w)))
+      'fail)))
+;; The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter).
+(def xa-be-leaf-rw-r16-x (ref w)
+  (let* ((i (xa-be-leaf-rw-dop ref w "l.val.bits")) (wd (xa-be-leaf-rw-def ref w)) (wbn (if (pairp wd) (car wd) nil))
+         (x (if (and i wbn (fx= (xa-list-len (xa-air-inst-args i)) 1) (equal (xa-be-leaf-rw-dty i) "i64"))
+              (xa-be-leaf-rw-r16-src ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 0)) wbn) nil)))
+    (if (and x (xa-be-leaf-rw-r14-zs-p ref x) (xa-be-leaf-rw-r16-ret-p ref w wbn (xa-be-leaf-rw-sites ref w))) x nil)))
+;; True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn whose only read is wbn's `ret` (an R6
+;; return conversion).
+(def xa-be-leaf-rw-r16-ret-p (ref w wbn ss)
+  (let* ((s (if (and (pairp ss) (null (cdr ss)) (eq (nth 1 (car ss)) 'inst) (equal (nth 0 (car ss)) wbn)) (car ss) nil))
+         (t1 (if s (xa-be-leaf-rw-d0 (nth 2 s)) nil))
+         (s2 (if (and t1 (xa-be-leaf-rw-sar-a-uses-p ss w 3 nil)) (xa-be-leaf-rw-sites ref t1) nil)))
+    (and (pairp s2) (null (cdr s2)) (eq (nth 1 (car s2)) 'term) (equal (nth 0 (car s2)) wbn)
+         (equal (str (xa-air-term-op (nth 2 (car s2)))) "ret"))))
+;; The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
+;; in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
+;; edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
+;; wbn and its predecessor.
+(def xa-be-leaf-rw-r16-src (ref y wbn)
+  (let* ((d (if y (xa-be-leaf-rw-def ref y) nil))
+         (rs (if (equal wbn (car (get ref "order"))) nil (xa-be-leaf-rw-refs-to ref wbn)))
+         (pb (if (and (pairp rs) (null (cdr rs)) (not (equal (nth 0 (car rs)) wbn))) (nth 0 (car rs)) nil))
+         (j (if (and pb (pairp d) (eq (cdr d) 'param) (equal (car d) wbn)) (xa-be-leaf-rw-pidx (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref wbn)) y 0) nil))
+         (z (cond (j (xa-be-leaf-rw-vname (nth j (nth 2 (car rs))))) ((and (pairp d) (not (eq (cdr d) 'param))) y) (t nil)))
+         (zd (if z (xa-be-leaf-rw-def ref z) nil)))
+    (if (and (pairp zd) (fx= (xa-be-leaf-rw-nuses ref y) 1) (fx= (xa-be-leaf-rw-nuses ref z) 1)
+             (if j (equal (car zd) pb) (or (equal (car zd) wbn) (and pb (equal (car zd) pb)))))
+      (xa-be-leaf-rw-r14-fixw ref z) nil)))
