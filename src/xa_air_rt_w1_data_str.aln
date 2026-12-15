@@ -329,9 +329,12 @@
         (cons 'let (cons '((a ptr (i64->ptr pa)) (b ptr (i64->ptr bb))) (xa-air-rt-w1d-short-eq 'rlen)))))))
 
 ;; Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-;; `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+;; `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 (def- xa-air-rt-w1d-slice-part-04a ()
-  (let ((a64 (xa-air-rt-w1d-eq-a64-parts)))
+  (let ((a64 (xa-air-rt-w1d-eq-a64-parts))
+        (eq16 '(ret (select (== (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
+                                     (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16))))) 65535)
+                              (true) (nil)))))
     (xa-air-rt-pal-ffi-sub
       '((routine "rt_b_string_eq_at" ((s val) (idx val) (sub val)) -> (val)
           (attrs noguard)
@@ -348,12 +351,13 @@
               (let ((a ptr (i64->ptr (+ ws (+ i 14))))
                     (b ptr (i64->ptr (+ wsub 14))))
                 (if (< n 16) __SHORT_EQ__)
-                (impl __X64__ __A64__)
+                (if (<= n 32)
+                  (impl (x86-64 __EQ16__) (aarch64 __A64_16__)))
                 (tailcall "rt_w1d_eq_bytes_val" (+ ws (+ i 14)) n (+ wsub 14) n))))))
       (list
         (cons '__SHORT_EQ__ (cons 'progn (xa-air-rt-w1d-short-eq 'n)))
-        (cons '__X64__ (cons 'x86-64 (xa-air-rt-w1d-eq-x64-16)))
-        (cons '__A64__ (list 'aarch64 (list 'if '(<= n 32) (car a64)) (cdr a64)))))))
+        (cons '__EQ16__ eq16)
+        (cons '__A64_16__ (car a64))))))
 
 ;; Part 4b of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 ;; `rt_w1d_eq_bytes_val`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
