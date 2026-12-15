@@ -103,6 +103,8 @@
         ((c/ChunkBytes _ _ _)
          (let ((sv (c/dw-col-make-str-view (gather-strs col idxs 0 n (pvec-empty)) nbm)))
            (match sv ((c/ChunkStrView o b _ _) (c/ChunkBytes o b nbm)) (_ sv))))
+        ((c/ChunkFixedF32 dim d _) (au/dw-gather-fixed-f32-opt dim d idxs n nbm))
+        ((c/ChunkListI64 offs vals _) (au/dw-gather-list-i64-opt offs vals idxs n nbm))
         (_ (c/dw-col-make-str-view (gather-strs col idxs 0 n (pvec-empty)) nbm)))))
 
   (def- gather-chunk-all ((cols (pvec c/DwColChunk)) (idxs i32-vec) (n i64)) -> c/DwChunk
@@ -746,6 +748,22 @@
                                       (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1))))
           (grp-cond-bump-cv-nonnull gcol cols ca idx (fx+ i 1) n min0 null-sl na ai cv)))))
 
+  ;; Count non-null CASE WHEN cp THEN fkind ELSE 0.0 rows per group via one two-pointer merge over sorted (idx, s2i).
+  (def- grp-cond-bump-cv-case ((gcol c/DwColChunk) (cols (pvec c/DwColChunk)) (fk av/F64ExprKind)
+                               (idx (? i32-vec)) (i i64) (n i64) (s2i i32-vec) (j i64) (s2n i64)
+                               (min0 i64) (null-sl i64) (na i64) (ai i64) (cv !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cv
+      (let* ((r (if (null idx) i (i32-vec-ref idx i)))
+             (in-s2 (and (fx< j s2n) (fx= (i32-vec-ref s2i j) r)))
+             (nj (if in-s2 (fx+ j 1) j))
+             (ok (if in-s2 (car (eval-fkind-row cols fk r)) t)))
+        (if ok
+          (let* ((sl (if (c/dw-valid-get (c/dw-col-valid gcol) r) (fx- (c/dw-col-i64-at gcol r) min0) null-sl))
+                 (off (fx+ (fx* sl na) ai)))
+            (grp-cond-bump-cv-case gcol cols fk idx (fx+ i 1) n s2i nj s2n min0 null-sl na ai
+                                   (i64-vec-set cv off (fx+ (i64-vec-ref cv off) 1))))
+          (grp-cond-bump-cv-case gcol cols fk idx (fx+ i 1) n s2i nj s2n min0 null-sl na ai cv)))))
+
   (def- grp-cond-run-cv ((sc s/DwSchema) (cas (pvec DwCondAggSpec)) (gci i64) (min0 i64) (null-sl i64) (na i64)
                          (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo0 i64) (lo i64) (hi i64) (ai i64) (cv !i64-vec))
                         -> (res/Result i64-vec s/DwErr)
@@ -770,8 +788,8 @@
                       (grp-cond-run-cv sc cas gci min0 null-sl na items lo0 (fx+ lo 1) hi ai
                                        (grp-cond-bump-cv-nonnull gcol cols ca s2i 0 s2n min0 null-sl na ai cv))
                       (grp-cond-run-cv sc cas gci min0 null-sl na items lo0 (fx+ lo 1) hi ai
-                                       (grp-cond-bump-cv gcol idx 0 n min0 null-sl na ai
-                                                         (grp-cond-bump-cv-nonnull gcol cols ca s2i 0 s2n min0 null-sl na ai cv)))))))))
+                                       (grp-cond-bump-cv-case gcol cols (dwcondaggspec-fkind ca) idx 0 n s2i 0 s2n
+                                                              min0 null-sl na ai cv))))))))
            (grp-cond-run-cv sc cas gci min0 null-sl na items lo0 (fx+ lo 1) hi ai
                             (grp-cond-bump-cv-nonnull gcol cols ca idx 0 n min0 null-sl na ai cv)))))))
 
