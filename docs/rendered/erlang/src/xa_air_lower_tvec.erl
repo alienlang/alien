@@ -5697,34 +5697,23 @@ xa_air_l_r1w_fx_def_p(Insts, J, Fx) ->
                                                                     end;
                                                                 false -> nil
                                                             end;
-                                                            false -> case ((Op =:= "l.add") orelse (Op =:= "l.or") orelse (Op =:= "l.xor")) of
+                                                            false -> case ((Op =:= "l.add") orelse (Op =:= "l.sub") orelse (Op =:= "l.or") orelse (Op =:= "l.xor")) of
                                                                 true -> case al_truthy(xa_air_l_r1w_fx_arg_p(A0, Fx)) of
                                                                     true ->
                                                                         xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx);
                                                                     false -> nil
                                                                 end;
-                                                                false -> case (Op =:= "l.sub") of
-                                                                    true -> case (not ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso (xa_air_v_op_arg1(A0) == 0))) of
+                                                                false -> case (Op =:= "l.select") of
+                                                                    true -> case al_pairp(al_cdr(al_cdr(As))) of
                                                                         true ->
-                                                                            case al_truthy(xa_air_l_r1w_fx_arg_p(A0, Fx)) of
+                                                                            case al_truthy(xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx)) of
                                                                                 true ->
-                                                                                    xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx);
+                                                                                    xa_air_l_r1w_fx_arg_p(al_nth(2, As), Fx);
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil
                                                                     end;
-                                                                    false -> case (Op =:= "l.select") of
-                                                                        true -> case al_pairp(al_cdr(al_cdr(As))) of
-                                                                            true ->
-                                                                                case al_truthy(xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx)) of
-                                                                                    true ->
-                                                                                        xa_air_l_r1w_fx_arg_p(al_nth(2, As), Fx);
-                                                                                    false -> nil
-                                                                                end;
-                                                                            false -> nil
-                                                                        end;
-                                                                        false -> nil
-                                                                    end
+                                                                    false -> nil
                                                                 end
                                                             end
                                                         end
@@ -5742,12 +5731,12 @@ xa_air_l_r1w_fx_def_p(Insts, J, Fx) ->
         false -> nil
     end.
 
-%% Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+%% Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 xa_air_l_r1w_fx_step(Insts, J, Fx) ->
     Ins = al_at(Insts, J),
     case al_truthy(xa_air_l_r1w_fx_call_p(Ins)) of
         true -> #{};
-        false -> case ((al_len(Fx) < 64) andalso al_truthy(xa_air_l_r1w_fx_def_p(Insts, J, Fx))) of
+        false -> case ((al_len(Fx) < 512) andalso al_truthy(xa_air_l_r1w_fx_def_p(Insts, J, Fx))) of
             true -> al_put(Fx, xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))), true);
             false -> Fx
         end

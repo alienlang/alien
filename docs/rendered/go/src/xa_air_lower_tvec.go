@@ -5755,15 +5755,8 @@ func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
 											return alOr(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
 										},
 									)
-								} else if (alEqual(op, "l.add") || alEqual(op, "l.or") || alEqual(op, "l.xor")) {
+								} else if (alEqual(op, "l.add") || alEqual(op, "l.sub") || alEqual(op, "l.or") || alEqual(op, "l.xor")) {
 									return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
-								} else if alEqual(op, "l.sub") {
-									return alAnd(
-										(!(alEq(xaAirVOpTag(a0), alSym("imm-i")) && (xaAirVOpArg1(a0) == 0))),
-										func() any {
-											return alAnd(xaAirLR1wFxArgP(a0, fx_2), func() any { return xaAirLR1wFxArgP(nth(1, as), fx_2) })
-										},
-									)
 								} else if alEqual(op, "l.select") {
 									return alAnd(
 										pairp(alTail(alTail(as))),
@@ -5788,12 +5781,12 @@ func xaAirLR1wFxDefP(insts any, j any, fx_2 any) any {
 	)
 }
 
-// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 func xaAirLR1wFxStep(insts any, j any, fx_2 any) any {
 	ins := alVecRef(insts, j)
 	if alTruthy(xaAirLR1wFxCallP(ins)) {
 		return map[any]any{}
-	} else if ((alLen(fx_2) < 64) && alTruthy(xaAirLR1wFxDefP(insts, j, fx_2))) {
+	} else if ((alLen(fx_2) < 512) && alTruthy(xaAirLR1wFxDefP(insts, j, fx_2))) {
 		return alPut(fx_2, xaAirVDstName(alHead(xaAirInstDsts(ins))), true)
 	} else {
 		return fx_2
