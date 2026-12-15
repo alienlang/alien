@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -503,6 +503,37 @@ func xavA64CspPosCases() []any {
 					[]any{alSym("movz"), 16, 7, 0},
 					[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16},
 					[]any{alSym("stp-q-off"), 31, 31, 29, -3},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-csp-pos-rt-b-str-eq",
+			true,
+			xavA64CspTDump(
+				"xfn_streq_a64",
+				3,
+				[]any{
+					[]any{alSym("lbl"), "xfn_streq_a64"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 48},
+					[]any{alSym("movz"), 16, 3, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stp-off"), 16, 16, 29, -4},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("bl"), "rt_b_str"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_str_eq"},
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
 					[]any{alSym("bl"), "rt_b_cons"},
 					[]any{alSym("ldur-x"), 19, 29, -16},
 					[]any{alSym("mov-rr"), 31, 29},
@@ -6145,6 +6176,93 @@ func xavA64CspPosMovwCases() []any {
 	}
 }
 
+// Negative A-CSP/GC fixtures for Wave S1 `rt_b_str_eq`: enforces arity 2 (rejects dead `x1` and frame-pointer `x0`)
+// and treats `rt_b_str_eq` fail-closed as a GC safepoint (rejects an uninitialized GC-root slot).
+// local
+func xavA64CspNegStrEqCases() []any {
+	return []any{
+		[]any{
+			"a64-csp-neg-rt-b-str-eq-clob-x1",
+			true,
+			xavA64CspTDump(
+				"xfn_streq_a64n1",
+				3,
+				[]any{
+					[]any{alSym("lbl"), "xfn_streq_a64n1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 48},
+					[]any{alSym("movz"), 16, 3, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stp-off"), 16, 16, 29, -4},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("bl"), "rt_b_str"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("bl"), "rt_b_str_eq"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"call-clobbered dead register passed in x1 to rt_b_str_eq",
+		},
+		[]any{
+			"a64-csp-neg-rt-b-str-eq-fp-x0",
+			true,
+			xavA64CspTDump(
+				"xfn_streq_a64n2",
+				3,
+				[]any{
+					[]any{alSym("lbl"), "xfn_streq_a64n2"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 48},
+					[]any{alSym("movz"), 16, 3, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stp-off"), 16, 16, 29, -4},
+					[]any{alSym("mov-rr"), 0, 29},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_str_eq"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"frame/stack/TC pointer passed in x0 to rt_b_str_eq",
+		},
+		[]any{
+			"a64-csp-neg-rt-b-str-eq-uninit-gc-root",
+			true,
+			xavA64CspTDump(
+				"xfn_streq_a64n3",
+				3,
+				[]any{
+					[]any{alSym("lbl"), "xfn_streq_a64n3"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 48},
+					[]any{alSym("movz"), 16, 3, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -32},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_str_eq"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot [x29-24]",
+		},
+	}
+}
+
 // Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
 // local
 func xavA64CspNegMovwCases() []any {
@@ -6718,7 +6836,10 @@ func xavA64NegCspCases() []any {
 												xavA64CspNegR1074Cases(),
 												append(
 													xavA64CspNegTag0Cases(),
-													append(xavA64CspNegMovwCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+													append(
+														xavA64CspNegMovwCases(),
+														append(xavA64CspNegStrEqCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+													),
 												),
 											),
 										),
