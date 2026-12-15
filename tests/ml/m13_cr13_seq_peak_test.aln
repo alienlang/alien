@@ -159,6 +159,8 @@
                                                    (s/contains c1k "setp.lt.u64 %p31, %rd78, %rd3")
                                                    (s/contains c1k (cat "setp.lt.u64 %p31, %rd2, %rd78;\n  setp.lt.u64 %p32, %rd3, %rd77;\n"
                                                                         "  and.pred %p31, %p31, %p32"))))
+    (check "cs1k 4x-unrolled fast loop" (and (s/contains c1k "L_fast4:")
+                                             (s/contains c1k "add.u32 %r30, %r13, 384")))
     (check "ln guard cols == 0" (s/contains ln "setp.eq.u32 %p31, %r101, 0"))
     (check "ln guard rows * cols < 2^31" (s/contains ln "setp.gt.u64 %p31, %rd65, 2147483647"))
     (check "ln guard blockDim 256" (s/contains ln "setp.ne.u32 %p31, %r198, 256"))
@@ -212,7 +214,9 @@
         (cons "colsum_s2" (v8/pk-sr-s2-module 'colsum)) (cons "dwdb_s2" (v8/pk-sr-s2-module 'dwdb))
         (cons "ln_bf16_v3" (lw/ln-pk-module 'bf16 384)) (cons "ln_f16_v3" (lw/ln-pk-module 'f16 384))
         (cons "ln_bf16_v1" (lw/ln-pk-module 'bf16 8)) (cons "ln_f16_v5" (lw/ln-pk-module 'f16 520))
-        (cons "ln_bf16_v8" (lw/ln-pk-module 'bf16 1024)) (cons "ln_f16_v8" (lw/ln-pk-module 'f16 1024))))
+        (cons "ln_bf16_v8" (lw/ln-pk-module 'bf16 1024)) (cons "ln_f16_v8" (lw/ln-pk-module 'f16 1024))
+        (cons "ln_w32_bf16_c128" (lw/ln-pk-warp-module 'bf16 128)) (cons "ln_w32_f16_c128" (lw/ln-pk-warp-module 'f16 128))
+        (cons "ln_w32_bf16_c384" (lw/ln-pk-warp-module 'bf16 384)) (cons "ln_w32_f16_c384" (lw/ln-pk-warp-module 'f16 384))))
 
 ;; ptxas -v certification of every module on sm_80 / 86 / 90 / 100.
 (def- cert-all! ((ptxas str) (dir str) (ms (list any))) -> i64 (!io !fs !exec !try)
@@ -314,13 +318,15 @@
         (sr (lambda ((op sym) (dt sym)) -> any (list (v8/pk-sr-s1-name op dt) 256 (v8/pk-sr-s1-module op dt))))
         (c1k (lambda ((dt sym)) -> any (list (v8/pk-cs-1k-name dt) (car (v8/pk-cs-1k-block)) (v8/pk-cs-1k-module dt))))
         (s2 (lambda ((op sym)) -> any (list (v8/pk-sr-s2-name op) (car (v8/pk-sr-s2-block)) (v8/pk-sr-s2-module op))))
-        (ln (lambda ((dt sym) (cols i64)) -> any (list (lw/ln-pk-name-for dt cols) 256 (lw/ln-pk-module dt cols)))))
+        (ln (lambda ((dt sym) (cols i64)) -> any (list (lw/ln-pk-name-for dt cols) 256 (lw/ln-pk-module dt cols))))
+        (lnw (lambda ((dt sym) (cols i64)) -> any (list (lw/ln-pk-warp-name dt cols) 256 (lw/ln-pk-warp-module dt cols)))))
     (list (funcall ew 'ams 'none 'bf16) (funcall ew 'ams 'none 'f16) (funcall ew 'bar 'silu 'bf16) (funcall ew 'bar 'silu 'f16)
           (funcall ew 'bar 'relu 'bf16) (funcall ew 'bar 'none 'f16) (funcall sr 'colsum 'bf16) (funcall sr 'colsum 'f16)
           (funcall c1k 'bf16) (funcall c1k 'f16)
           (funcall sr 'dwdb 'bf16) (funcall sr 'dwdb 'f16) (funcall s2 'colsum) (funcall s2 'dwdb)
           (funcall ln 'bf16 8) (funcall ln 'bf16 384) (funcall ln 'bf16 520) (funcall ln 'bf16 1024)
-          (funcall ln 'f16 8) (funcall ln 'f16 384) (funcall ln 'f16 520) (funcall ln 'f16 1024))))
+          (funcall ln 'f16 8) (funcall ln 'f16 384) (funcall ln 'f16 520) (funcall ln 'f16 1024)
+          (funcall lnw 'bf16 128) (funcall lnw 'f16 128) (funcall lnw 'bf16 384) (funcall lnw 'f16 384))))
 
 ;; Loads every kernel spec once: map entry name -> kid.
 (def- load-kernels! ((sess rt/RtSession) (specs (list any)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
@@ -376,6 +382,11 @@
 ;; LayerNorm forward launch line (eps 1e-5).
 (def- ln-line ((ks (map str i64)) (dt sym) (x i64) (w i64) (b i64) (y i64) (rows i64) (cols i64)) -> str
   (fru/fmt-cuda-launch (kid ks (lw/ln-pk-name-for dt cols)) (lw/ln-pk-grid rows) '(256 1 1)
+                       (list (ar dt x) (ar dt w) (ar dt b) (aw dt y) (au rows) (au cols) "s:f32:0.00001")))
+
+;; Warp-per-row (G=32) LayerNorm forward launch line (alien_pk_ln_fwd_w32_*, eps 1e-5).
+(def- ln-warp-line ((ks (map str i64)) (dt sym) (x i64) (w i64) (b i64) (y i64) (rows i64) (cols i64)) -> str
+  (fru/fmt-cuda-launch (kid ks (lw/ln-pk-warp-name dt cols)) (lw/ln-pk-warp-grid rows) '(256 1 1)
                        (list (ar dt x) (ar dt w) (ar dt b) (aw dt y) (au rows) (au cols) "s:f32:0.00001")))
 
 ;; ---------------------------------------------------------------------------
@@ -533,17 +544,53 @@
            (and (same-bits g1 g2 0 cols) (same-bits g1k1 g1k2 0 cols) (same-bits gw1 gw2 0 cols) (same-bits gb1 gb2 0 cols)))
     e))
 
-;; Gate 2a over bf16 and f16: [65536, 384] plus odd / tail shapes.
+;; Launches alien_pk_ln_fwd_w32_<dt>_c<cols> on [1, -1, 2^-24, 0, ...] (w[3]=w3, b=0, eps=1e-5) to verify
+;; sequential %f30 mean accumulation preserves 2^-24 without catastrophic cancellation against FP64.
+(def- test-ln-cancel-one! ((sess rt/RtSession) (ks (map str i64)) (dt sym) (cols i64) (w3 f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((kname (lw/ln-pk-warp-name dt cols))
+         (xv (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make cols 0.0) 0 1.0) 1 -1.0) 2 5.960464477539063e-8))
+         (wv (f32-vec-set (f32-vec-make cols 1.0) 3 w3))
+         (bv (f32-vec-make cols 0.0))
+         (st (row-stats xv 0 cols))
+         (ref (f64* (f64* (f64- 0.0 (car st)) (cdr st)) w3))
+         (hx (up! sess dt xv)) (hw (up! sess dt wv)) (hb (up! sess dt bv))
+         (hy (fill! sess dt cols 0.0))
+         (_r (run-lines! sess (list (ln-warp-line ks dt hx hw hb hy 1 cols))))
+         (y (down! sess dt hy))
+         (got (at y 3))
+         (uerr (ulps dt got ref)))
+    (free-all! sess (list hx hw hb hy))
+    (check (cat kname " mean-cancel nonzero y[3]=" (str got)) (f64< got -1.0e-5))
+    (check (cat kname " mean-cancel ulp=" (str uerr) " got=" (str got) " ref=" (str ref)) (f64< uerr 1.0000001))
+    (if (and (eq dt 'bf16) (fx= cols 128))
+      (check (cat kname " exact y[3]=" (str got) " want -0.00390625") (f64< (fabs (f64- got -0.00390625)) 1.0e-6))
+      t)
+    (print (cat "  CR13_LN_CANCEL kernel=" kname " y[3]=" (str got) " ref=" (str ref) " ulp=" (f2 uerr)))
+    t))
+
+;; Regression test for warp-path LN mean cancellation across bf16/f16 x cols {128, 384}.
+(def- test-ln-cancel! ((sess rt/RtSession) (ks (map str i64))) -> bool (!io !fs !fs-ro !net !try)
+  (test-ln-cancel-one! sess ks 'bf16 128 1048576.0)
+  (test-ln-cancel-one! sess ks 'f16 128 32768.0)
+  (test-ln-cancel-one! sess ks 'bf16 384 1048576.0)
+  (test-ln-cancel-one! sess ks 'f16 384 32768.0))
+
+;; Gate 2a over bf16 and f16: [65536, 384] plus odd / L_fast4+L_tail (rem 0,1,2,3) / warp LN cancellation shapes.
 (def- gate-parity! ((sess rt/RtSession) (ks (map str i64))) -> bool (!io !fs !fs-ro !net !try)
   (let ((ew (fmax (fmax (test-ew! sess ks 'bf16 65536 384 'silu) (test-ew! sess ks 'f16 65536 384 'silu))
                   (fmax (fmax (test-ew! sess ks 'bf16 7 13 'silu) (test-ew! sess ks 'f16 3 8 'none))
                         (fmax (test-ew! sess ks 'bf16 33 264 'relu) (test-ew! sess ks 'f16 1 1 'none)))))
         (red (fmax (fmax (test-red! sess ks 'bf16 65536 384) (test-red! sess ks 'f16 65536 384))
-                   (fmax (fmax (test-red! sess ks 'bf16 3 8) (test-red! sess ks 'f16 17 24)) (test-red! sess ks 'bf16 1031 264))))
+                   (fmax (fmax (test-red! sess ks 'bf16 3 8) (test-red! sess ks 'f16 17 24))
+                         (fmax (fmax (test-red! sess ks 'bf16 1031 264) (test-red! sess ks 'f16 513 64))
+                               (fmax (fmax (test-red! sess ks 'bf16 9216 384) (test-red! sess ks 'f16 11520 384))
+                                     (fmax (fmax (test-red! sess ks 'bf16 13824 384) (test-red! sess ks 'f16 16128 384))
+                                           (test-red! sess ks 'bf16 16384 1024)))))))
         (ln (fmax (fmax (test-ln! sess ks 'bf16 65536 384) (test-ln! sess ks 'f16 65536 384))
-                  (fmax (fmax (test-ln! sess ks 'bf16 33 8) (test-ln! sess ks 'f16 17 520)) (fmax (test-ln! sess ks 'bf16 5 1024) (test-ln! sess ks 'f16 1 384))))))
+                  (fmax (fmax (test-ln! sess ks 'bf16 33 8) (test-ln! sess ks 'f16 17 520)) (fmax (test-ln! sess ks 'bf16 5 1024) (test-ln! sess ks 'f16 1 384)))))
+        (_lc (test-ln-cancel! sess ks)))
     (print (cat "  CR13_PARITY ew_max_ulp=" (str ew) " reduction_err=" (str red) " (1 = 1e-5 sum|terms|) ln_max_ulp=" (str ln)))
-    (print "[PASS] Gate 2a: ams / bar / colsum / dwdb / LayerNorm match FP64 (bf16 + f16, [65536, 384] + odd shapes)")
+    (print "[PASS] Gate 2a: ams / bar / colsum / dwdb / LayerNorm match FP64 (bf16 + f16, [65536, 384] + odd / L_fast4+L_tail rem 0..3 / warp LN cancel)")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -943,12 +990,14 @@
 ;; Gate 3: compute-sanitizer (ALIEN_CR13_SANITIZE=1)
 ;; ---------------------------------------------------------------------------
 
-;; Small-shape workload over every kernel (parity checked) plus one untimed DLRM f32 pass for a sanitizer daemon.
+;; Small-shape + L_fast4 workload over every kernel (parity checked) plus one untimed DLRM f32 pass for a sanitizer daemon.
 (def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let ((ks (load-kernels! sess (kernel-specs) (map))))
     (test-ew! sess ks 'bf16 33 264 'silu) (test-ew! sess ks 'f16 7 13 'none) (test-ew! sess ks 'bf16 3 8 'relu)
-    (test-red! sess ks 'bf16 1031 264) (test-red! sess ks 'f16 17 24) (test-red! sess ks 'bf16 4096 384)
+    (test-red! sess ks 'bf16 1031 264) (test-red! sess ks 'f16 17 24)
+    (test-red! sess ks 'bf16 16128 384) (test-red! sess ks 'f16 9216 384)
     (test-ln! sess ks 'bf16 33 8) (test-ln! sess ks 'f16 17 520) (test-ln! sess ks 'bf16 5 1024) (test-ln! sess ks 'f16 257 384)
+    (test-ln-cancel! sess ks)
     (gate-dlrm! sess nil)
     t))
 

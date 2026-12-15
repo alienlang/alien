@@ -12,7 +12,7 @@
 
 - **Parent guide:** [Alien-ML User Guide](ML-GUIDE.md)
 - **Retrieval engine:** [CPU ANN Retrieval Engine (`ml.ann`, `ml.ann_rt`)](ML-ANN.md)
-- **Full benchmark charts:** [Benchmarks & Charts (Section 5.4)](benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)
+- **Full benchmark charts:** [Benchmarks & Charts (Section 5.4)](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)
 - **Formal verification:** [Verification & Security](verification-and-security.md)
 
 ---
@@ -136,8 +136,11 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
   - **Stage C (Calibrated embedding quantization):** INT8 AUC delta `4.5e-5` (`2.83x` compression); INT4 AUC delta `8.1e-6` (`3.78x` compression).
   - **Stage D (2,048-req 16-worker live HTTP soak + zero-downtime `v1 -> v2` hot reload):** `2,048/2,048` OK, `0` failed, `1,028` v1 / `1,020` v2 responses, max logit drift `1.9e-6`, `p50 3.89 ms`, `p99 4.81 ms`, **3,999 req/s** (`serving_backend = cpu`).
 - **43-Cell Core A100 RecSys Scorecard ([`results_a100_recsys.json`](../bench/ml/results_a100_recsys.json)):**
-  - **31 Alien wins, 12 ties, 0 PyTorch wins** (`3.0%` tie rule; `43/43` faster in raw latency, `43/43` numerical parity PASS vs best-of-6 PyTorch `torch.compile + CUDAGraph`), including `10/10` Interleaved DLRM/HSTU (`1.13x-1.42x`), fused `B=4096` DLRM (`1.15x-2.78x`), MMoE (`4/6`, `1.03x-1.06x`), Jagged HSTU (`1.10x-1.22x`), and sparse-Adagrad DLRM training (`8.69x-12.59x`).
-  - All `8` `seq_*` ties (`colsum`, `ln_fwd`, `bar_silu`, `ams_silu`) sit at the verified **90%-100% A100 STREAM HBM2 bandwidth ceiling** (`1.01x-1.03x` faster in raw latency).
+  - **36 Alien wins, 7 timing ties, 0 PyTorch wins** (`3.0%` tie rule; faster in raw latency on all `43/43` cells, `43/43` live parity PASS; `33` fused/seq cells on `A100-80GB` vs PyTorch `2.8.0+cu128`, `10` interleaved retained from `A100-40GB` / PyTorch `2.17.0a0`).
+  - Clean sweeps on `23/23` fused model cells (DLRM `1.23x-2.96x`, DCN-V2 `1.08x-1.25x`, MMoE `1.05x-1.15x`, Jagged HSTU `1.11x-1.26x`, Sparse MoE `1.24x-1.37x`) and `10/10` interleaved DLRM/HSTU (`1.21x-13.37x`), plus `3/10` sequence-op wins (`ln_dwdb` `1.49x-1.53x`, `colsum_f16` `1.07x`).
+  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in `tests/ml/m13_cr13_seq_peak_test.aln`.
+  - Timing ties (`7` cells): all `6` read+write ties (`ln_fwd`, `bar_silu`, `ams_silu`) run at **96.6%-100.3%** of matched PyTorch CUDA-Graph kernel floors, and `seq_colsum_bf16` ties at `1.03x` (`1,355.6 GB/s`: `66.5%` of NVIDIA's published `2,039 GB/s` A100-SXM4-80GB peak, `70.1%` of the `1,935 GB/s` clock-derived HBM2e limit at `1,512 MHz`).
+  - Attribution: same-host A/B gains are in `seq_ams_silu` (`+0.9%`) and `seq_bar_silu` (`+0.4%-0.6%`); `seq_ln_fwd`/`seq_colsum` are within `<= 0.2%` noise and DCN-V2/MMoE are unchanged (`dcnv2_infer_{bf16,f16}`, `mmoe_infer_f16`, `mmoe_train_f32`, `seq_colsum_f16` wins reflect `A100-80GB`/PyTorch `2.8.0+cu128`).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
   - **0 PyTorch wins across all 7 cells**: DCN-V2 `D=1024` fwd **108.6 us** (**1.64x** CG), train **368.4 us** (**1.17x** CG), SiLU train **372.2 us** (**1.57x** CG), `D=2048, R=256` train **657.3 us** (**1.44x** CG); Bilinear-FM `BF16` fwd **27.2 us** (**1.46x** CG, **3.18x** eager), `BF16` train **95.0 us** (**1.80x** CG), `FP32` train **253.9 us** (**1.37x** CG).
