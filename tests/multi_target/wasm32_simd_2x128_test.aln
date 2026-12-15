@@ -453,7 +453,8 @@
                (ck nil "compile wasm32 trap fixtures" (cat (vec-ref tc1 2) (vec-ref tc2 2)))))
          (f8 (check-vlh-nested work node))
          (f9 (check-unrolled-w256 alien js node bun work))
-         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) (fx+ f8 f9))))))
+         (f10 (check-umulhs-tree-nodup alien js node bun work))
+         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) (fx+ f8 (fx+ f9 f10)))))))
     (print (if (fx= tot 0) "wasm32_simd_2x128_test: PASS" (cat "wasm32_simd_2x128_test: FAIL (" (str tot) " check(s))")))
     (if (fx= tot 0) 0 1)))
 
@@ -518,6 +519,58 @@
       (ck (and (fx= (vec-ref c 0) 0) (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "30"))
         "vlh nested-loop shared end-block raw-AIR regression == 30"
         (cat (vec-ref c 2) (vec-ref r 1) (vec-ref r 2))))))
+
+;; Verify Wasm32 `v.umulhs` marks its operands multi-evaluated (never duplicating producer trees into both extmul halves)
+;; and preserves exact signed i32 div/mod parity across SIMD128 and `--wasm-no-simd`.
+(def- check-umulhs-tree-nodup ((alien str) (js str) (node str) (bun str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (jpath work "umulhs_nodup.aln"))
+         (_ (write-file src (cat
+           "(def- fill-s ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+           "  (if (fx>= i n) v\n"
+           "    (fill-s (i32-vec-set v i (cond ((fx= i 0) -2147483648) ((fx= i 1) 2147483647) ((fx= i 2) -101)\n"
+           "      ((fx= i 3) -100) ((fx= i 4) -99) ((fx= i 5) -1) ((fx= i 6) 0) ((fx= i 7) 100)\n"
+           "      (t (fx- (fxmod (fx* i 7919) 400001) 200000)))) (fx+ i 1) n)))\n"
+           "(def- k-div100 ((out !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+           "  (if (fx>= i n) out (k-div100 (i32-vec-set out i (fx/ (i32-vec-ref src i) 100)) src (fx+ i 1) n)))\n"
+           "(def- h32 ((v i32-vec) (i i64) (n i64) (a i64)) -> i64\n"
+           "  (if (fx>= i n) a (h32 v (fx+ i 1) n (fxand (fx+ (fx* a 1315423911) (fx+ (i32-vec-ref v i) (fx* i 31))) 1152921504606846975))))\n"
+           "(let* ((n 67) (s (fill-s (i32-vec-make n 0) 0 n)) (q (k-div100 (i32-vec-make n 0) s 0 n)))\n"
+           "  (print (h32 q 0 n 1)))\n")))
+         (rx (build-run alien src (jpath work "um_x1") (list "-O1" "--out-elf") nil))
+         (want (cdr rx))
+         (w1 (jpath work "um_w2.wasm"))
+         (w2 (jpath work "um_wns.wasm"))
+         (c1 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--out-obj" w1) ""))
+         (c2 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--wasm-no-simd" "--out-obj" w2) ""))
+         (f0 (ck (and (car rx) (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0))
+               "umulhs nodup wasm32 -O2 (simd + no-simd) compile" (cat (vec-ref c1 2) (vec-ref c2 2))))
+         (chk-js (cat
+           "const fs=require('fs'),b=fs.readFileSync(process.argv[1]);"
+           "const u=(i)=>{let v=0,s=0;while(true){const x=b[i++];v|=(x&127)<<s;if(!(x&128))return[v,i];s+=7;}};"
+           "let i=8,imp=0,bodies=[],names={};"
+           "while(i<b.length){const sid=b[i++];let sz;[sz,i]=u(i);const end=i+sz;"
+           "if(sid===2){let n,j;[n,j]=u(i);for(let k=0;k<n;k++){let l;[l,j]=u(j);j+=l;[l,j]=u(j);j+=l;const kd=b[j++];"
+           "if(kd===0){[,j]=u(j);imp++;}else if(kd===1){j++;const fl=b[j++];[,j]=u(j);if(fl&1)[,j]=u(j);}"
+           "else if(kd===2){const fl=b[j++];[,j]=u(j);if(fl&1)[,j]=u(j);}else j+=2;}}"
+           "else if(sid===10){let n,j;[n,j]=u(i);for(let k=0;k<n;k++){let l;[l,j]=u(j);bodies.push(b.subarray(j,j+l));j+=l;}}"
+           "else if(sid===0){let l,j;[l,j]=u(i);const cn=b.subarray(j,j+l).toString();j+=l;if(cn==='name'){while(j<end){const sb=b[j++];let ss;[ss,j]=u(j);const se=j+ss;if(sb===1){let cnt,k;[cnt,k]=u(j);for(let t=0;t<cnt;t++){let fid,fl;[fid,k]=u(k);[fl,k]=u(k);names[fid]=b.subarray(k,k+fl).toString();k+=fl;}}j=se;}}}"
+           "i=end;}"
+           "const cnt=(buf,pat)=>{let c=0,p=0;while((p=buf.indexOf(pat,p))>=0){c++;p+=pat.length;}return c;};"
+           "let seen=0;for(let k=0;k<bodies.length;k++){const nm=names[imp+k]||'';if(nm.includes('k-div100')){const el=cnt(bodies[k],Buffer.from([0xfd,0xde,0x01])),eh=cnt(bodies[k],Buffer.from([0xfd,0xdf,0x01])),xr=cnt(bodies[k],Buffer.from([0xfd,0x51]));if(el>0){seen++;if(el!==eh||xr!==2*el){console.error(nm,'el='+el,'eh='+eh,'xor='+xr);process.exit(1);}}}}"
+           "if(seen===0){console.error('no vectorized k-div100');process.exit(1);}console.log('OK:'+seen);"))
+         (f1 (if (fx= (len node) 0)
+               (progn (print "[SKIP] umulhs nodup wasm32 node run: node not found") 0)
+               (let ((r1 (sh/exec-cmd (list node js "wasi" w1) ""))
+                     (r2 (sh/exec-cmd (list node js "wasi" w2) ""))
+                     (ri (sh/exec-cmd (list node "-e" chk-js w1) "")))
+                 (fx+ (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) want)) "node umulhs wasm32 -O2 == x86-64 -O1" (cat (vec-ref r1 1) (vec-ref r1 2)))
+                      (fx+ (ck (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) want)) "node umulhs wasm32 --wasm-no-simd == x86-64 -O1" (cat (vec-ref r2 1) (vec-ref r2 2)))
+                           (ck (fx= (vec-ref ri 0) 0) "wasm32 v.umulhs multieval nodup (xor == 2 * extmul)" (cat (vec-ref ri 1) (vec-ref ri 2))))))))
+         (f2 (if (fx= (len bun) 0)
+               (progn (print "[SKIP] umulhs nodup wasm32 bun run: bun not found") 0)
+               (let ((r1 (sh/exec-cmd (list bun js "wasi" w1) "")))
+                 (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) want)) "bun umulhs wasm32 -O2 == x86-64 -O1" (cat (vec-ref r1 1) (vec-ref r1 2)))))))
+    (fx+ f0 (fx+ f1 f2))))
 
 ;; Entry point: run suite in a user-provided or temporary scratch directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
