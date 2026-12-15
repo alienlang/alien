@@ -1362,6 +1362,40 @@
     (chk (match wres ((res/Ok s) (and (fx> (len s) 1000) (fx= (byte s 0) 255) (fx= (byte s 1) 216))) ((res/Err _) nil))
          "m4c 65520x8 wide-thin partial-bottom Q100 opt")))
 
+;; Checks byte-exact parity between jpeg-encode/jpeg-encode-fast and zero-copy jpeg-encode-raw/jpeg-encode-fast-raw.
+(def- chk-raw-zero-copy ((w i64) (h i64) (ch i64) (q i64) (tag str)) -> i64
+  (let* ((n (fx* (fx* w h) ch))
+         (pix (m1a-fill-img (u8-vec-make n 0) 0 n))
+         (raw (bytes-from-tvec pix 0 n))
+         (im (match (img/image-make w h ch 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+         (bf (match (je/jpeg-encode-fast im q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (brf (match (je/jpeg-encode-fast-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (bo (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (bro (match (je/jpeg-encode-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (equal brf bf) (cat tag " fast-raw == fast"))
+    (chk (equal bro bo) (cat tag " opt-raw == opt"))
+    0))
+
+;; Verifies zero-copy jpeg-encode-raw / jpeg-encode-fast-raw across aligned, partial-bottom (h%16=8 like 1080p), odd, and gray.
+(def- test-m1e-raw-zero-copy-opt () -> i64
+  (chk-raw-zero-copy 64 48 3 75 "m1e rgb 64x48")
+  (chk-raw-zero-copy 64 56 3 82 "m1e rgb 64x56 partial-bottom h%16=8")
+  (chk-raw-zero-copy 32 24 3 90 "m1e rgb 32x24 partial-bottom h%16=8")
+  (chk-raw-zero-copy 37 29 3 75 "m1e rgb 37x29 odd")
+  (chk-raw-zero-copy 64 48 1 80 "m1e gray 64x48")
+  (chk-raw-zero-copy 32 20 1 85 "m1e gray 32x20 partial-bottom h%8=4")
+  (chk-raw-zero-copy 19 13 1 75 "m1e gray 19x13 odd")
+  ;; Multi-row SW fallback parity (16 MCU rows -> exercises single-build cat-lut propagation under ALIEN_NO_HW_MEDIA=1)
+  (chk-raw-zero-copy 128 256 3 75 "m1e rgb 128x256 multi-row")
+  (chk-raw-zero-copy 128 264 3 75 "m1e rgb 128x264 multi-row partial-bottom")
+  (chk (match (je/jpeg-encode-raw "abc" 1 1 3 0) ((res/Err e) (equal e "jpeg: quality out of range (1..100)")) ((res/Ok _) nil))
+       "m1e raw q=0 rejected")
+  (chk (match (je/jpeg-encode-raw "abcd" 1 1 4 75) ((res/Err e) (equal e "jpeg: unsupported colorspace or channel count")) ((res/Ok _) nil))
+       "m1e raw ch=4 rejected")
+  (chk (match (je/jpeg-encode-raw "ab" 1 1 3 75) ((res/Err e) (equal e "jpeg: image buffer length does not match dimensions")) ((res/Ok _) nil))
+       "m1e raw short len rejected")
+  0)
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -1381,6 +1415,7 @@
   (test-w40-jdec-regressions)
   (test-m1a-subsampling-parity)
   (test-large-direct-r5-parity)
+  (test-m1e-raw-zero-copy-opt)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
