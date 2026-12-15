@@ -103,11 +103,19 @@
                       (inspect-net-rows (map-keys (s/uikernelstate-domains st)) (s/uikernelstate-domains st)
                                         (s/uikernelstate-egress-epochs st) after 16 nil)))))))
 
+  ;; True when a clock regresses or advances past stall without 61-bit subtraction wrap.
+  (def- clock-gap-p ((now i64) (prev i64) (stall i64)) -> bool
+    (cond
+      ((fx< now prev) t)
+      ((fx< stall 0) t)
+      ((fx>= prev 0) (fx> (fx- now stall) prev))
+      ((fx>= now 0) (fx> now (fx+ prev stall)))
+      (t (fx> (fx- now prev) stall))))
+
   ;; Separately committed scheduling-gap prelude run before every kernel entry.
   (def os-ui-svc-check-watchdog-gap ((st s/UiKernelState) (now-ms i64) (wall-ms i64) (present-stall-ms i64)) -> (pair s/UiKernelState bool)
-    (let* ((mono-dt (fx- now-ms (s/uikernelstate-watchdog-ms st)))
-           (wall-dt (fx- wall-ms (s/uikernelstate-watchdog-wall-ms st)))
-           (gap (or (fx> mono-dt present-stall-ms) (fx> wall-dt present-stall-ms) (fx< wall-dt 0))))
+    (let ((gap (or (clock-gap-p now-ms (s/uikernelstate-watchdog-ms st) present-stall-ms)
+                   (clock-gap-p wall-ms (s/uikernelstate-watchdog-wall-ms st) present-stall-ms))))
       (if (not gap)
         (cons (s/st-upd-meta st now-ms now-ms wall-ms wall-ms (s/uikernelstate-page-visible st) (s/uikernelstate-pres-facts st)
                              (s/uikernelstate-egress-epochs st) (s/uikernelstate-inspector-grants st) (s/uikernelstate-next-id st)
@@ -449,12 +457,14 @@
         (if (not (has fc rkey))
           (s/comm-err st "ERR_STALE: unknown or already-revoked supervised-tab handle")
           (let* ((v (get fc rkey)) (tdom (vec-ref v 0)) (tgen (vec-ref v 1)) (thand (vec-ref v 2)) (csid (vec-ref v 3))
+                 (all-sids (collect-descendants (s/uikernelstate-display st) (list csid) nil))
                  (rr (caps/os-ui-caps-revoke (s/uikernelstate-caps st) tdom tgen thand))
                  (ct1 (if (res/ok-p rr) (res/ok-val rr) (s/uikernelstate-caps st)))
-                 (ct2 (caps/os-ui-caps-reclaim-target ct1 csid))
                  (rd (disp/os-display-destroy (s/uikernelstate-display st) csid))
                  (d1 (if (res/ok-p rd) (res/ok-val rd) (s/uikernelstate-display st)))
-                 (st0 (io/os-ui-svc-derive-cancel-all (io/os-ui-svc-pub-destroy st csid) csid))
+                 (sc (scrub-destroyed-surfaces st ct1 all-sids))
+                 (st0 (car sc)) (ct2 (cdr sc))
+                 (w1 (wm-destroy-sids (s/uikernelstate-wm st0) all-sids))
                  (qs1 (del (s/uikernelstate-queues st0) (s/q-key tdom tgen csid)))
                  (tds (if (has (s/uikernelstate-domains st0) tdom) (get (s/uikernelstate-domains st0) tdom) nil))
                  (bump-gen (and (not (null tds)) (fx= (acc/domainstate-gen tds) tgen)))
@@ -467,9 +477,16 @@
                           (put (s/uikernelstate-domains st0) tdom
                                (acc/make-domainstate tdom (acc/domainstate-name tds) new-tgen
                                  t 0 0 2 0))))
-                 (st1 (s/st-upd st0 doms1 ct2 d1 (s/uikernelstate-ledger st0) (s/uikernelstate-media st0)
-                        (s/uikernelstate-focus st0) qs1 (s/uikernelstate-gestures st0)
-                        (s/uikernelstate-next-id st0)))
+                 (foc0 (s/uikernelstate-focus st0))
+                 (foc1 (if (and bump-gen (fx= (s/kernelfocusrecord-dom foc0) tdom) (fx= (s/kernelfocusrecord-gen foc0) tgen))
+                         (s/make-kernelfocusrecord (s/kernelfocusrecord-display-epoch foc0)
+                                                   (fx+ (s/kernelfocusrecord-focus-epoch foc0) 1)
+                                                   0 0 0 0 (fx+ (s/kernelfocusrecord-route-ver foc0) 1)
+                                                   (s/kernelfocusrecord-accepted-evidence-gen foc0)
+                                                   (s/kernelfocusrecord-secure-mode foc0))
+                         foc0))
+                 (st1 (s/st-set-wm (s/st-upd st0 doms1 ct2 d1 (s/uikernelstate-ledger st0) (s/uikernelstate-media st0)
+                                     foc1 qs1 (s/uikernelstate-gestures st0) (s/uikernelstate-next-id st0)) w1))
                  (st2 (s/st-set-fs st1 (del (s/uikernelstate-fs-catalog st1) rkey))))
             (s/ok-out st2 (map "revoked" t "tab_gen" new-tgen)))))))
 
