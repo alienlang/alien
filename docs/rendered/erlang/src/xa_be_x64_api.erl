@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 194 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_tco_rt_ok_p/1, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_nz_ctz_map/1, xa_be_x64_nz_ctz_p/2, xa_be_x64_rmw_map/2, xa_be_x64_rmw_alu_p/1, xa_be_x64_rmw_entry/2, xa_be_x64_rmw_near_p/5, xa_be_x64_emit_rmw/3, xa_be_x64_pred_sets/5, xa_be_x64_pred_add/3, xa_be_x64_ft_align_m/4, xa_be_x64_ft_align_loop/4, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_crf_self_nogc_ok_p/4, xa_be_x64_pp_hoist_bt_mask_ex/3, xa_be_x64_pp_hoist_bt_mask/2, xa_be_x64_pp_dm120_lbl_map/2, xa_be_x64_pp_csf_frame_split_p/2, xa_be_x64_pp_cmov_stlf_fwd/3, xa_be_x64_pp_reloc_bridge/1, xa_be_x64_pp_demote_movsxd_rx32/2, xa_be_x64_pp_thread_cmp_jmp/1, xa_be_x64_pp_abl_scan/4, xa_be_x64_pp_align_back_loops_ex/2, xa_be_x64_pp_align_back_loops/1]).
+-export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_tco_rt_ok_p/1, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_nz_ctz_map/1, xa_be_x64_nz_ctz_p/2, xa_be_x64_rmw_map/2, xa_be_x64_rmw_alu_p/1, xa_be_x64_rmw_entry/2, xa_be_x64_rmw_near_p/5, xa_be_x64_emit_rmw/3, xa_be_x64_pred_sets/5, xa_be_x64_pred_add/3, xa_be_x64_ft_align_m/4, xa_be_x64_ft_align_loop/4, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_crf_self_nogc_ok_p/4, xa_be_x64_pp_hoist_bt_mask_ex/3, xa_be_x64_pp_hoist_bt_mask/2, xa_be_x64_pp_dm120_lbl_map/2, xa_be_x64_pp_csf_frame_split_p/2, xa_be_x64_pp_cmov_stlf_fwd/3, xa_be_x64_pp_reloc_bridge/1, xa_be_x64_pp_demote_movsxd_rx32/2, xa_be_x64_pp_thread_cmp_jmp/1, xa_be_x64_pp_abl_scan/4, xa_be_x64_pp_align_back_loops_ex/2, xa_be_x64_pp_align_back_loops/1, xa_be_x64_lcf_rw_fn/10, xa_be_x64_lcf_build_stubs/2]).
 
 %% Classify a hoistable stub move as `(list kind dst read-key)`: kind 'reg (GPR destination) or 'slot (8-byte
 %% `[rbp + off]` destination below the GC count header), read-key the GPR id or slot offset it reads (nil for an
@@ -4083,29 +4083,65 @@ xa_be_x64_pp_hoist_bt_mask_ex(Ir, NoMvRetP, RelocOkP) ->
             end
     end,
     IrDm0 = xa_be_x64_pp_demote_movsxd_rx32_ex(al_car(Hbm), NoMvRetP, al_cdr(Hbm)),
-    SldR = case (RelocOkP =:= o2) of
-        true -> xa_be_x64_pp_sink_ld32_cmp_ex(IrDm0, NoMvRetP, al_cdr(Hbm));
+    Es32R = case (RelocOkP =:= o2) of
+        true ->
+            xa_be_x64_pp_elim_sext32(
+                IrDm0,
+                NoMvRetP,
+                case (IrDm0 =:= al_car(Hbm)) of
+                    true -> al_cdr(Hbm);
+                    false -> nil
+                end
+            );
         false -> al_cons(IrDm0, al_cdr(Hbm))
     end,
-    IrSld = al_car(SldR),
-    IrLc = case (RelocOkP =:= o2) of
+    IrEs = al_car(Es32R),
+    SldR = case (RelocOkP =:= o2) of
         true ->
-            xa_be_x64_pp_lc_stlf(
+            xa_be_x64_pp_sink_ld32_cmp_ex(
+                IrEs,
+                NoMvRetP,
+                case (IrEs =:= IrDm0) of
+                    true -> al_cdr(Es32R);
+                    false -> nil
+                end
+            );
+        false -> al_cons(IrEs, al_cdr(Es32R))
+    end,
+    IrSld = al_car(SldR),
+    IrLf = case (RelocOkP =:= o2) of
+        true ->
+            xa_be_x64_pp_lc_fma(
                 IrSld,
                 NoMvRetP,
-                case (IrSld =:= IrDm0) of
+                case (IrSld =:= IrEs) of
                     true -> al_cdr(SldR);
                     false -> nil
                 end
             );
         false -> IrSld
     end,
+    IrLc = case (RelocOkP =:= o2) of
+        true ->
+            xa_be_x64_pp_lc_stlf(
+                IrLf,
+                NoMvRetP,
+                case ((IrLf =:= IrSld) andalso (IrSld =:= IrEs)) of
+                    true -> al_cdr(SldR);
+                    false -> nil
+                end
+            );
+        false -> IrLf
+    end,
     IrDm1 = case al_truthy(RelocOkP) of
         true ->
             xa_be_x64_pp_cmov_stlf_fwd(
                 IrLc,
                 NoMvRetP,
-                case ((IrLc =:= IrSld) andalso (IrSld =:= IrDm0)) of
+                case ((IrLc =:= IrLf) andalso
+                    (IrLf =:= IrSld) andalso
+                    (IrSld =:= IrEs) andalso
+                    (IrEs =:= al_car(Hbm))) of
                     true -> al_cdr(Hbm);
                     false -> nil
                 end
@@ -6550,6 +6586,286 @@ xa_be_x64_pp_align_back_loops_ex(Ir, Align64P) ->
 
 xa_be_x64_pp_align_back_loops(Ir) ->
     xa_be_x64_pp_align_back_loops_ex(Ir, nil).
+
+%% Build one fast-loop lane (`step = 0` or `1`) using cached `(ki1 kv1 ki2 kv2)` and scratch `(breg rsrc rdst rv)`.
+%% When `hmw-p` is true, copies `rdst -> rv` before shifting so `rdst` stays unshifted and bit-identical to original.
+% local
+% -spec xa_be_x64_lcf_lane(integer(), boolean(), any(), any(), any(), any(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
+xa_be_x64_lcf_lane(Step, HmwP, Pfx0F, P1Hd, P1Tl, Pfx2, A, Breg, Off1, Off2, Lim, Shk, Disp, Rsrc, Rdst, Rv, Ki1, Kv1, Ki2, Kv2, Bail) ->
+    S0 = xa_be_x64_lcf_rw_pfx(Pfx0F, true, Step, Bail, nil),
+    S1 = xa_be_x64_lcf_rw_pfx(P1Hd, nil, 0, Bail, nil),
+    Chk = [
+        [120, Rsrc, A, Breg, Off1],
+        [22, Rsrc, Ki1],
+        [5, "ne", Bail],
+        [120, Rsrc, A, Breg, Off2],
+        [22, Rsrc, Ki2],
+        [5, "ne", Bail]
+    ],
+    S2 = xa_be_x64_lcf_rw_pfx(Pfx2, nil, 0, Bail, nil),
+    _Th1 = case al_truthy(HmwP) of
+        true -> [[1, Rv, Rdst], [34, Rv, Shk], [43, A, Rv, Rsrc, Disp]];
+        false -> [[34, Rdst, Shk], [43, A, Rdst, Rsrc, Disp]]
+    end,
+    _Th2 = xa_append_fast(
+        [
+            [22, Rsrc, Lim],
+            [5, "ae", Bail],
+            [22, Rdst, Lim],
+            [5, "ae", Bail],
+            [22, Rdst, Ki1],
+            [5, "e", Bail],
+            [22, Rdst, Ki2],
+            [5, "e", Bail],
+            [34, Rsrc, Shk],
+            [120, Rv, A, Rsrc, Disp],
+            [37, Rv, Kv1],
+            [23, Rv, Kv2],
+            [145, 32, Rsrc, Rv],
+            [22, Rsrc, Rv],
+            [5, "ne", Bail]
+        ],
+        _Th1
+    ),
+    _Th3 = xa_append_fast(S2, _Th2),
+    _Th4 = xa_append_fast(P1Tl, _Th3),
+    _Th5 = xa_append_fast(Chk, _Th4),
+    _Th6 = xa_append_fast(S1, _Th5),
+    xa_append_fast(S0, _Th6).
+
+%% Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
+% -spec xa_be_x64_lcf_rw_fn(any(), any(), boolean(), integer(), integer(), string(), any(), any(), any(), any()) -> any().
+xa_be_x64_lcf_rw_fn(Xs, TailInc, ThrP, Iv, End, Cc, ExL, SeedL, Acc, Stubs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> xa_rev_prepend(Acc, Stubs);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (Xs =:= TailInc) of
+                true -> Inc = al_nth(0, Xs),
+                Rest = case al_truthy(ThrP) of
+                    true -> al_cdr(al_cdr(Xs));
+                    false -> al_cdr(al_cdr(al_cdr(al_cdr(Xs))))
+                end,
+                xa_be_x64_lcf_rw_fn(
+                    Rest,
+                    nil,
+                    ThrP,
+                    Iv,
+                    End,
+                    Cc,
+                    ExL,
+                    SeedL,
+                    [[7, ExL] | [[5, Cc, SeedL] | [[22, Iv, End] | al_cons(Inc, Acc)]]],
+                    Stubs
+                );
+                false -> case (Op =:= 6) of
+                    true -> xa_be_x64_lcf_rw_fn(
+                        al_cdr(Xs),
+                        TailInc,
+                        ThrP,
+                        Iv,
+                        End,
+                        Cc,
+                        ExL,
+                        SeedL,
+                        al_cons([5, al_nth(1, Ins), al_nth(2, Ins)], Acc),
+                        Stubs
+                    );
+                    false -> case (Op =:= 8) of
+                        true -> xa_be_x64_lcf_rw_fn(
+                            al_cdr(Xs),
+                            TailInc,
+                            ThrP,
+                            Iv,
+                            End,
+                            Cc,
+                            ExL,
+                            SeedL,
+                            al_cons([7, al_nth(1, Ins)], Acc),
+                            Stubs
+                        );
+                        false -> xa_be_x64_lcf_rw_fn(al_cdr(Xs), TailInc, ThrP, Iv, End, Cc, ExL, SeedL, al_cons(Ins, Acc), Stubs)
+                    end
+                end
+            end
+    end.
+
+%% Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root).
+% -spec xa_be_x64_lcf_build_stubs(any(), string()) -> any().
+xa_be_x64_lcf_build_stubs(Hit, Lp) ->
+    Hdr = al_nth(0, Hit),
+    Pfx0 = al_nth(1, Hit),
+    Cc0 = al_nth(2, Hit),
+    P1Hd = al_nth(3, Hit),
+    P1Tl = al_nth(4, Hit),
+    Pfx2 = al_nth(5, Hit),
+    A = al_nth(6, Hit),
+    Breg = al_nth(7, Hit),
+    Off1 = al_nth(8, Hit),
+    Off2 = al_nth(9, Hit),
+    Lim = al_nth(10, Hit),
+    Shk = al_nth(11, Hit),
+    Disp = al_nth(12, Hit),
+    Rsrc = al_nth(13, Hit),
+    Rdst = al_nth(14, Hit),
+    Rv = al_nth(15, Hit),
+    Iv = al_nth(16, Hit),
+    End = al_nth(17, Hit),
+    Cc = al_nth(18, Hit),
+    ExL = al_nth(19, Hit),
+    Ks = al_nth(21, Hit),
+    Ki1 = al_nth(0, Ks),
+    Kv1 = al_nth(1, Ks),
+    Ki2 = al_nth(2, Ks),
+    Kv2 = al_nth(3, Ks),
+    Zm = al_nth(23, Hit),
+    Zgc = begin
+        Z0 = case (not ((Zm band 32768) =:= 0)) of
+            true -> [[27, 15, 15]];
+            false -> nil
+        end,
+        Z1 = case (not ((Zm band 16384) =:= 0)) of
+            true -> al_cons([27, 14, 14], Z0);
+            false -> Z0
+        end,
+        case (not ((Zm band 8) =:= 0)) of
+            true -> al_cons([27, 3, 3], Z1);
+            false -> Z1
+        end
+    end,
+    HmwP = al_nth(24, Hit),
+    SeedL = (Lp ++ "seed"),
+    LpL = (Lp ++ "lp"),
+    RemL = (Lp ++ "rem"),
+    OvfL = (Lp ++ "ovf"),
+    B0L = (Lp ++ "b0"),
+    B1L = (Lp ++ "b1"),
+    BsL = (Lp ++ "bs"),
+    InvCc = case (Cc =:= "l") of
+        true -> "ge";
+        false -> "ae"
+    end,
+    Rev0 = lists:reverse(Pfx0),
+    P0Last = al_car(Rev0),
+    DropC1 = ((Cc0 =:= "ne") andalso
+        (al_car(P0Last) =:= 10) andalso
+        (is_list(P1Hd) andalso P1Hd =/= []) andalso
+        al_pairp(al_cdr(P1Hd)) andalso
+        (al_car(al_car(P1Hd)) =:= 10) andalso
+        (al_nth(1, al_car(P1Hd)) =:= al_nth(1, P0Last)) andalso
+        (not (al_nth(2, al_car(P1Hd)) =:= al_nth(2, P0Last))) andalso
+        ((al_car(al_car(al_cdr(P1Hd))) =:= 5) orelse (al_car(al_car(al_cdr(P1Hd))) =:= 6)) andalso
+        (al_nth(1, al_car(al_cdr(P1Hd))) =:= "ne")),
+    Pfx0F = case al_truthy(DropC1) of
+        true -> lists:reverse(al_cdr(Rev0));
+        false -> xa_append_fast(Pfx0, [[5, xa_be_x64_lcf_inv_cc(Cc0), BsL]])
+    end,
+    SeedSeq = xa_append_fast(
+        [[0, SeedL]],
+        xa_append_fast(
+            xa_be_x64_lcf_rw_pfx(Pfx0F, true, 0, BsL, nil),
+            xa_append_fast(
+                xa_be_x64_lcf_rw_pfx(P1Hd, nil, 0, BsL, nil),
+                [
+                    [120, Ki1, A, Breg, Off1],
+                    [22, Ki1, Lim],
+                    [5, "ae", BsL],
+                    [1, Rsrc, Ki1],
+                    [34, Rsrc, Shk],
+                    [120, Kv1, A, Rsrc, Disp],
+                    [14, Rsrc, Kv1, 268435456],
+                    [10, Rsrc, 536870912],
+                    [5, "ae", BsL],
+                    [120, Ki2, A, Breg, Off2],
+                    [22, Ki2, Lim],
+                    [5, "ae", BsL],
+                    [1, Rsrc, Ki2],
+                    [34, Rsrc, Shk],
+                    [120, Kv2, A, Rsrc, Disp],
+                    [11, End, -1],
+                    [5, "o", OvfL],
+                    [22, Iv, End],
+                    [5, InvCc, RemL]
+                ]
+            )
+        )
+    ),
+    Lane0 = xa_be_x64_lcf_lane(
+        0,
+        HmwP,
+        Pfx0F,
+        P1Hd,
+        P1Tl,
+        Pfx2,
+        A,
+        Breg,
+        Off1,
+        Off2,
+        Lim,
+        Shk,
+        Disp,
+        Rsrc,
+        Rdst,
+        Rv,
+        Ki1,
+        Kv1,
+        Ki2,
+        Kv2,
+        B0L
+    ),
+    Lane1 = xa_be_x64_lcf_lane(
+        1,
+        HmwP,
+        Pfx0F,
+        P1Hd,
+        P1Tl,
+        Pfx2,
+        A,
+        Breg,
+        Off1,
+        Off2,
+        Lim,
+        Shk,
+        Disp,
+        Rsrc,
+        Rdst,
+        Rv,
+        Ki1,
+        Kv1,
+        Ki2,
+        Kv2,
+        B1L
+    ),
+    TailSeq = xa_append_fast(
+        [[11, Iv, 2], [22, Iv, End], [5, Cc, LpL], [0, RemL], [11, End, 1]],
+        xa_append_fast(
+            Zgc,
+            xa_append_fast(
+                [
+                    [22, Iv, End],
+                    [5, InvCc, ExL],
+                    [7, Hdr],
+                    [0, OvfL],
+                    [11, End, 1],
+                    [7, BsL],
+                    [0, B0L],
+                    [11, End, 1],
+                    [7, BsL],
+                    [0, B1L],
+                    [11, End, 1],
+                    [11, Iv, 1],
+                    [7, BsL],
+                    [0, BsL]
+                ],
+                xa_append_fast(Zgc, [[7, Hdr]])
+            )
+        )
+    ),
+    xa_append_fast(
+        SeedSeq,
+        xa_append_fast([[51], [0, LpL]], xa_append_fast(Lane0, xa_append_fast(Lane1, TailSeq)))
+    ).
 
 %% Alien semantics helpers
 

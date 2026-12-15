@@ -1995,10 +1995,13 @@
                                         (xa-be-x64-pp-hbm-rw rest kreg kv cval lbl-to-bid live-in-m ret-mask nil))
                                       (list lbl-to-bid live-in-m ret-mask kreg))))))))))))
          (ir-dm0 (xa-be-x64-pp-demote-movsxd-rx32-ex (car hbm) no-mv-ret-p (cdr hbm)))
-         (sld-r (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-sink-ld32-cmp-ex ir-dm0 no-mv-ret-p (cdr hbm)) (cons ir-dm0 (cdr hbm))))
+         (es32-r (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-elim-sext32 ir-dm0 no-mv-ret-p (if (eq ir-dm0 (car hbm)) (cdr hbm) nil)) (cons ir-dm0 (cdr hbm))))
+         (ir-es (car es32-r))
+         (sld-r (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-sink-ld32-cmp-ex ir-es no-mv-ret-p (if (eq ir-es ir-dm0) (cdr es32-r) nil)) (cons ir-es (cdr es32-r))))
          (ir-sld (car sld-r))
-         (ir-lc (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-lc-stlf ir-sld no-mv-ret-p (if (eq ir-sld ir-dm0) (cdr sld-r) nil)) ir-sld))
-         (ir-dm1 (if reloc-ok-p (xa-be-x64-pp-cmov-stlf-fwd ir-lc no-mv-ret-p (if (and (eq ir-lc ir-sld) (eq ir-sld ir-dm0)) (cdr hbm) nil)) ir-lc))
+         (ir-lf (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-lc-fma ir-sld no-mv-ret-p (if (eq ir-sld ir-es) (cdr sld-r) nil)) ir-sld))
+         (ir-lc (if (eq reloc-ok-p 'o2) (xa-be-x64-pp-lc-stlf ir-lf no-mv-ret-p (if (and (eq ir-lf ir-sld) (eq ir-sld ir-es)) (cdr sld-r) nil)) ir-lf))
+         (ir-dm1 (if reloc-ok-p (xa-be-x64-pp-cmov-stlf-fwd ir-lc no-mv-ret-p (if (and (eq ir-lc ir-lf) (eq ir-lf ir-sld) (eq ir-sld ir-es) (eq ir-es (car hbm))) (cdr hbm) nil)) ir-lc))
          (ir-dm (xa-be-x64-pp-thread-cmp-jmp ir-dm1))
          (ir-rb (if reloc-ok-p (xa-be-x64-pp-reloc-bridge ir-dm) ir-dm)))
     (xa-be-x64-pp-align-back-loops-ex ir-rb (eq reloc-ok-p 'o2))))
@@ -2843,3 +2846,92 @@
 
 (def xa-be-x64-pp-align-back-loops (ir)
   (xa-be-x64-pp-align-back-loops-ex ir nil))
+
+;; Build one fast-loop lane (`step = 0` or `1`) using cached `(ki1 kv1 ki2 kv2)` and scratch `(breg rsrc rdst rv)`.
+;; When `hmw-p` is true, copies `rdst -> rv` before shifting so `rdst` stays unshifted and bit-identical to original.
+(def- xa-be-x64-lcf-lane ((step i64) (hmw-p bool) pfx0-f p1-hd p1-tl pfx2 (a i64) (breg i64) (off1 i64) (off2 i64) (lim i64) (shk i64) (disp i64) (rsrc i64) (rdst i64) (rv i64) (ki1 i64) (kv1 i64) (ki2 i64) (kv2 i64) bail)
+  (let* ((s0 (xa-be-x64-lcf-rw-pfx pfx0-f t step bail nil))
+         (s1 (xa-be-x64-lcf-rw-pfx p1-hd nil 0 bail nil))
+         (chk (list (list 120 rsrc a breg off1) (list 22 rsrc ki1) (list 5 "ne" bail)
+                    (list 120 rsrc a breg off2) (list 22 rsrc ki2) (list 5 "ne" bail)))
+         (s2 (xa-be-x64-lcf-rw-pfx pfx2 nil 0 bail nil)))
+    (->>
+      (if hmw-p
+        (list (list 1 rv rdst) (list 34 rv shk) (list 43 a rv rsrc disp))
+        (list (list 34 rdst shk) (list 43 a rdst rsrc disp)))
+      (xa-append-fast
+        (list (list 22 rsrc lim) (list 5 "ae" bail)
+              (list 22 rdst lim) (list 5 "ae" bail)
+              (list 22 rdst ki1) (list 5 "e" bail)
+              (list 22 rdst ki2) (list 5 "e" bail)
+              (list 34 rsrc shk) (list 120 rv a rsrc disp)
+              (list 37 rv kv1) (list 23 rv kv2)
+              (list 145 32 rsrc rv) (list 22 rsrc rv) (list 5 "ne" bail)))
+      (xa-append-fast s2)
+      (xa-append-fast p1-tl)
+      (xa-append-fast chk)
+      (xa-append-fast s1)
+      (xa-append-fast s0))))
+
+;; Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
+(def xa-be-x64-lcf-rw-fn (xs tail-inc (thr-p bool) (iv i64) (end i64) (cc str) ex-l seed-l acc stubs)
+  (if (null xs) (xa-rev-prepend acc stubs)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((eq xs tail-inc)
+         (let ((inc (nth 0 xs)) (rest (if thr-p (cddr xs) (cddr (cddr xs)))))
+           (xa-be-x64-lcf-rw-fn rest nil thr-p iv end cc ex-l seed-l
+             (cons (list 7 ex-l) (cons (list 5 cc seed-l) (cons (list 22 iv end) (cons inc acc)))) stubs)))
+        ((fx= op 6) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
+        ((fx= op 8) (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons (list 7 (nth 1 ins)) acc) stubs))
+        (t (xa-be-x64-lcf-rw-fn (cdr xs) tail-inc thr-p iv end cc ex-l seed-l (cons ins acc) stubs))))))
+
+;; Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root).
+(def xa-be-x64-lcf-build-stubs (hit (lp str))
+  (let* ((hdr (nth 0 hit)) (pfx0 (nth 1 hit)) (cc0 (nth 2 hit)) (p1-hd (nth 3 hit)) (p1-tl (nth 4 hit))
+         (pfx2 (nth 5 hit)) (a (nth 6 hit)) (breg (nth 7 hit)) (off1 (nth 8 hit)) (off2 (nth 9 hit))
+         (lim (nth 10 hit)) (shk (nth 11 hit)) (disp (nth 12 hit)) (rsrc (nth 13 hit)) (rdst (nth 14 hit))
+         (rv (nth 15 hit)) (iv (nth 16 hit)) (end (nth 17 hit)) (cc (nth 18 hit)) (ex-l (nth 19 hit))
+         (ks (nth 21 hit)) (ki1 (nth 0 ks)) (kv1 (nth 1 ks)) (ki2 (nth 2 ks)) (kv2 (nth 3 ks))
+         (zm (nth 23 hit))
+         (zgc (let* ((z0 (if (not (fx= (fxand zm 32768) 0)) (list '(27 15 15)) nil))
+                     (z1 (if (not (fx= (fxand zm 16384) 0)) (cons '(27 14 14) z0) z0)))
+                (if (not (fx= (fxand zm 8) 0)) (cons '(27 3 3) z1) z1)))
+         (hmw-p (nth 24 hit))
+         (seed-l (cat lp "seed")) (lp-l (cat lp "lp")) (rem-l (cat lp "rem"))
+         (ovf-l (cat lp "ovf")) (b0-l (cat lp "b0")) (b1-l (cat lp "b1")) (bs-l (cat lp "bs"))
+         (inv-cc (if (equal cc "l") "ge" "ae"))
+         (rev0 (reverse pfx0)) (p0-last (car rev0))
+         (drop-c1 (and (equal cc0 "ne") (fx= (car p0-last) 10) (pairp p1-hd) (pairp (cdr p1-hd))
+                       (fx= (car (car p1-hd)) 10) (fx= (nth 1 (car p1-hd)) (nth 1 p0-last))
+                       (not (equal (nth 2 (car p1-hd)) (nth 2 p0-last)))
+                       (or (fx= (car (cadr p1-hd)) 5) (fx= (car (cadr p1-hd)) 6))
+                       (equal (nth 1 (cadr p1-hd)) "ne")))
+         (pfx0-f (if drop-c1 (reverse (cdr rev0))
+                   (xa-append-fast pfx0 (list (list 5 (xa-be-x64-lcf-inv-cc cc0) bs-l)))))
+         (seed-seq
+           (xa-append-fast (list (list 0 seed-l))
+             (xa-append-fast (xa-be-x64-lcf-rw-pfx pfx0-f t 0 bs-l nil)
+               (xa-append-fast (xa-be-x64-lcf-rw-pfx p1-hd nil 0 bs-l nil)
+                 (list (list 120 ki1 a breg off1) (list 22 ki1 lim) (list 5 "ae" bs-l)
+                       (list 1 rsrc ki1) (list 34 rsrc shk) (list 120 kv1 a rsrc disp)
+                       ;; Guard `-2^28 <= kv1 < 2^28`: guarantees `|val1 * kv1 + kv2| <= 2^59 + 2^31 < 2^60`
+                       ;; for all 32-bit `val1, kv2`, so 61-bit fixnum `shl 3; sar 3` is strictly the identity!
+                       (list 14 rsrc kv1 268435456) (list 10 rsrc 536870912) (list 5 "ae" bs-l)
+                       (list 120 ki2 a breg off2) (list 22 ki2 lim) (list 5 "ae" bs-l)
+                       (list 1 rsrc ki2) (list 34 rsrc shk) (list 120 kv2 a rsrc disp)
+                       (list 11 end -1) (list 5 "o" ovf-l) (list 22 iv end) (list 5 inv-cc rem-l))))))
+         (lane0 (xa-be-x64-lcf-lane 0 hmw-p pfx0-f p1-hd p1-tl pfx2 a breg off1 off2 lim shk disp rsrc rdst rv ki1 kv1 ki2 kv2 b0-l))
+         (lane1 (xa-be-x64-lcf-lane 1 hmw-p pfx0-f p1-hd p1-tl pfx2 a breg off1 off2 lim shk disp rsrc rdst rv ki1 kv1 ki2 kv2 b1-l))
+         (tail-seq
+           (xa-append-fast
+             (list (list 11 iv 2) (list 22 iv end) (list 5 cc lp-l) (list 0 rem-l) (list 11 end 1))
+             (xa-append-fast zgc
+               (xa-append-fast
+                 (list (list 22 iv end) (list 5 inv-cc ex-l) (list 7 hdr)
+                       (list 0 ovf-l) (list 11 end 1) (list 7 bs-l)
+                       (list 0 b0-l) (list 11 end 1) (list 7 bs-l)
+                       (list 0 b1-l) (list 11 end 1) (list 11 iv 1) (list 7 bs-l)
+                       (list 0 bs-l))
+                 (xa-append-fast zgc (list (list 7 hdr))))))))
+    (xa-append-fast seed-seq (xa-append-fast (list '(51) (list 0 lp-l)) (xa-append-fast lane0 (xa-append-fast lane1 tail-seq))))))
