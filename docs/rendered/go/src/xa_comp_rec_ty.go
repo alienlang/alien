@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5217,76 +5217,120 @@ func xaAirR1PropBparams(blocks []any, b int64, nb int64, inM any, swM any) any {
 	}
 }
 
-// Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
+// Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`).
 // local
-func xaAirR1UcntBargs(as any, ucnt any, bm any) any {
-	if (as == nil) {
-		return alCons(ucnt, bm)
-	} else {
-		a := alHead(as)
-		if alEq(xaAirVOpTag(a), alSym("var")) {
-			v := xaAirVOpArg1(a)
-			c := alGet(ucnt, v)
-			return xaAirR1UcntBargs(
-				alTail(as),
-				alPut(ucnt, v, func() any { if (c == nil) { return 1 }; return 2 }()),
-				alPut(bm, v, true),
-			)
-		} else {
-			return xaAirR1UcntBargs(alTail(as), ucnt, bm)
-		}
-	}
-}
-
-// local
-func xaAirR1UcntOps(as any, ucnt any, bm any) any {
-	if (as == nil) {
-		return alCons(ucnt, bm)
-	} else {
-		a := alHead(as)
+// !unique: ucnt: !map, bm: !map, buseM: !map
+func xaAirR1UcntU(blocks []any, b int64, nb int64, curB int64, insts any, i int64, ni int64, tm any, wl any, ucnt map[any]any, bm map[any]any, buseM map[any]any) any {
+	if pairp(wl) {
+		a := alHead(wl)
+		rem := alTail(wl)
 		tg := xaAirVOpTag(a)
 		if alEq(tg, alSym("var")) {
 			v := xaAirVOpArg1(a)
 			c := alGet(ucnt, v)
-			return xaAirR1UcntOps(
-				alTail(as),
+			return xaAirR1UcntU(
+				blocks,
+				b,
+				nb,
+				curB,
+				insts,
+				i,
+				ni,
+				tm,
+				rem,
 				alPut(ucnt, v, func() any { if (c == nil) { return 1 }; return 2 }()),
 				alPut(bm, v, true),
+				buseM,
 			)
 		} else if alEq(tg, alSym("blk-ref")) {
-			r := xaAirR1UcntBargs(xaAirVOpArg2(a), ucnt, bm)
-			return xaAirR1UcntOps(alTail(as), alHead(r), alTail(r))
+			ba := xaAirVOpArg2(a)
+			return xaAirR1UcntU(
+				blocks,
+				b,
+				nb,
+				curB,
+				insts,
+				i,
+				ni,
+				tm,
+				func() any { if (rem == nil) { return ba }; return xaRevPrepend(ba, rem) }(),
+				ucnt,
+				bm,
+				buseM,
+			)
 		} else if alEq(tg, alSym("sw-arm")) {
 			br := xaAirVOpArg2(a)
-			r := func() any { if alEq(xaAirVOpTag(br), alSym("blk-ref")) { return xaAirR1UcntBargs(xaAirVOpArg2(br), ucnt, bm) }; return alCons(ucnt, bm) }()
-			return xaAirR1UcntOps(alTail(as), alHead(r), alTail(r))
+			ba := func() any { if alEq(xaAirVOpTag(br), alSym("blk-ref")) { return xaAirVOpArg2(br) }; return nil }()
+			return xaAirR1UcntU(
+				blocks,
+				b,
+				nb,
+				curB,
+				insts,
+				i,
+				ni,
+				tm,
+				func() any {
+					if (ba == nil) {
+						return rem
+					} else if (rem == nil) {
+						return ba
+					} else {
+						return xaRevPrepend(ba, rem)
+					}
+				}(),
+				ucnt,
+				bm,
+				buseM,
+			)
 		} else {
-			return xaAirR1UcntOps(alTail(as), ucnt, bm)
+			return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, tm, rem, ucnt, bm, buseM)
+		}
+	} else if (i < ni) {
+		return xaAirR1UcntU(
+			blocks,
+			b,
+			nb,
+			curB,
+			insts,
+			alWrap((i + 1)),
+			ni,
+			tm,
+			xaAirInstArgs(alVecRef(insts, i)),
+			ucnt,
+			bm,
+			buseM,
+		)
+	} else if (!(tm == nil)) {
+		return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, nil, xaAirTermArgs(tm), ucnt, bm, buseM)
+	} else {
+		var bmOut map[any]any = func() any { if (curB >= 0) { return alPut(buseM, curB, bm) }; return buseM }() // !unique
+		if (b >= nb) {
+			return alCons(ucnt, bmOut)
+		} else {
+			blk := alVecRef(blocks, b)
+			nis := xaAirBlkInsts(blk)
+			return xaAirR1UcntU(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				b,
+				nis,
+				0,
+				alLen(nis),
+				xaAirBlkTerm(blk),
+				nil,
+				ucnt,
+				map[any]any{},
+				bmOut,
+			)
 		}
 	}
 }
 
-// local
-func xaAirR1UcntInsts(insts []any, i int64, n int64, ucnt any, bm any) any {
-	if (i >= n) {
-		return alCons(ucnt, bm)
-	} else {
-		r := xaAirR1UcntOps(xaAirInstArgs(alVecRef(insts, i)), ucnt, bm)
-		return xaAirR1UcntInsts(insts, alWrap((i + 1)), n, alHead(r), alTail(r))
-	}
-}
-
-func xaAirR1UcntBlks(blocks []any, b int64, nb int64, ucnt any, buseM any) any {
-	if (b >= nb) {
-		return alCons(ucnt, buseM)
-	} else {
-		blk := alVecRef(blocks, b)
-		insts := xaAirBlkInsts(blk)
-		tm := xaAirBlkTerm(blk)
-		r0 := xaAirR1UcntInsts(insts, 0, alLen(insts), ucnt, map[any]any{})
-		r1 := func() any { if (tm == nil) { return r0 }; return xaAirR1UcntOps(xaAirTermArgs(tm), alHead(r0), alTail(r0)) }()
-		return xaAirR1UcntBlks(blocks, alWrap((b + 1)), nb, alHead(r1), alPut(buseM, b, alTail(r1)))
-	}
+// !unique: ucnt: !map, buseM: !map
+func xaAirR1UcntBlks(blocks []any, b int64, nb int64, ucnt map[any]any, buseM map[any]any) any {
+	return xaAirR1UcntU(blocks, b, nb, -1, nil, 0, 0, nil, nil, ucnt, map[any]any{}, buseM)
 }
 
 // Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).

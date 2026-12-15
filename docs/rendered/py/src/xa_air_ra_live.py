@@ -3586,7 +3586,7 @@ def xa_air_ra_lx_reloc_fixed(fi: int, rs, s: int, cx, active, pm, used: int):
                     if (al_num_eq(code, 1) and (xa_air_ra_iv_class(v) in cx[13]))
                     else xa_air_ra_lx_clob_mask(v, cx)
                 )
-                r = xa_air_ra_lx_reloc_pick(vc, fi, v, vrs, vcm, active, pm, (used | cx[10]), True)
+                r = xa_air_ra_lx_reloc_pick(vc, fi, v[2], vrs, vcm, active, pm, (used | cx[10]), True, -1)
                 if (r >= 0):
                     return [fi, ent, r]
                 else:

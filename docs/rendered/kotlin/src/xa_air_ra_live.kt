@@ -5651,7 +5651,7 @@ fun xaAirRaLxRelocFixed(fi: Long, rs: Any?, s: Long, cx: Any?, active: Any?, pm:
                 val vc = cx[6][code.toInt()]
                 val vrs = ent.second.first
                 val vcm = if (code == 1L && cx[13].containsKey(xaAirRaIvClass(v))) xaAirRaLxClobMask(v, cx) or cx[7][0] else xaAirRaLxClobMask(v, cx)
-                val r = xaAirRaLxRelocPick(vc, fi, v, vrs, vcm, active, pm, used or cx[10], true)
+                val r = xaAirRaLxRelocPick(vc, fi, v[2], vrs, vcm, active, pm, used or cx[10], true, -1L)
                 if (r >= 0L) {
                     return listOf(fi, ent, r)
                 } else {

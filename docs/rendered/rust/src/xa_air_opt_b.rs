@@ -2209,30 +2209,39 @@ pub fn xa_air_opt_l_dp_insts(insts: Vec<Val>, i: i64, n: i64, st: Val, gsubst: V
                     )
                 )
             }))) { xa_air_v_op_arg1(nth(1, args)) } else { None }) });
-        let ptr_m0 = xa_air_opt_dp_bind_ref_inst(d0, op, args, ref_src, ptr_m0a, valtbl);
+        let ptr_m0 = if ref_src.is_none() {
+            ptr_m0a
+        } else {
+            xa_air_opt_dp_bind_ref_inst(d0, op, args, ref_src, ptr_m0a, valtbl)
+        };
         let add_m0 = if ((!al_truthy(&(has_add))) || al_truthy(&(keep_add))) {
             add_m
         } else {
             xa_air_opt_dp_keep_vl(add_m)
         };
-        let srng1 = if (al_truthy(&(one)) && (dty == "i64")) {
+        let is_i64 = (if al_truthy(&(one)) { (dty == "i64") } else { None });
+        let srng1 = if al_truthy(&(is_i64)) {
             xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng)
         } else {
             srng
         };
-        let dp_ex = if (al_truthy(&(one)) && (dty == "i64")) {
+        let dp_ex = if al_truthy(&(is_i64)) {
             xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1)
         } else {
             None
         };
         let ptr_m1a = (if dp_ex.is_none() { ptr_m0 } else { head(dp_ex) });
-        let ptr_m1 = if al_truthy(&(one)) {
+        let ptr_m1 = if (al_truthy(&(is_i64)) || (al_truthy(&(one)) && (dty == "val") && (op == "l.fix.word"))) {
             xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m1a)
         } else {
             ptr_m1a
         };
         let srng2 = (if dp_ex.is_none() { srng1 } else { tail(dp_ex) });
-        let fsub = xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m1, add_m0);
+        let fsub = if (al_truthy(&(is_i64)) && facts.is_none() && attrs.is_none()) {
+            xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m1, add_m0)
+        } else {
+            None
+        };
         let keep_acc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
         if (!fsub.is_none()) {
             let ft = head(fsub);

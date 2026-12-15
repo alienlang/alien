@@ -679,98 +679,69 @@
                (fstore1 (if (and (not (null fstore-m)) (xa-air-opt-l-sr-kills-mem-p ins)) nil fstore-m))
                (ext1 (if (eq fstore1 fstore-m) ext (list fit61-m alloc-m fstore1)))
                (acc-keep (xa-air-opt-l-sr-acc insts i ins acc chg sub-chg))
-               (nchg-keep (or chg sub-chg)))
+               (nchg-keep (or chg sub-chg))
+               (dty0 (if (fx= c0 108) (xa-air-v-param-type (car dsts)) ""))
+               (dty (if (stringp dty0) dty0 (str dty0)))
+               (is-i64 (equal dty "i64")))
           (cond
-            ;; h.const / h.case
             ((fx= c0 104)
              (xa-air-opt-l-sr-high insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
-               acc chg acc-keep nchg-keep d0 dsts op opstr c2 args facts isrc attrs ins sub-chg fit61-m alloc-m
-               fstore1))
-
+               acc chg acc-keep nchg-keep d0 dsts op opstr c2 args facts isrc attrs ins sub-chg fit61-m alloc-m fstore1))
             ((not (fx= c0 108))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))
-
-            ;; l.val.bits x
             ((and (fx= c2 118) (equal opstr "l.val.bits") (pairp args))
              (xa-air-opt-l-sr-val-bits insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 dsts args facts isrc attrs ins fit61-m alloc-m fstore1))
-
-            ;; l.fix.word w
             ((and (fx= c2 102) (equal opstr "l.fix.word") (pairp args))
              (xa-air-opt-l-sr-fix-word insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 dsts op args facts isrc attrs ins sub-chg fit61-m))
-
-            ;; l.alloc / l.tag / l.load (f64 box forwarding)
             ((and (fx= c2 97) (equal opstr "l.alloc"))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
                (list fit61-m (put (if (null alloc-m) (map) alloc-m) d0 t) fstore1) tmp-id acc-keep nchg-keep))
-
-            ((and (fx= c2 116) (equal opstr "l.tag") (pairp args) (pairp (cdr args))
-                  (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
-             (let ((ndef (put def-m d0 (list 'tag (nth 0 args) (xa-air-v-op-arg1 (nth 1 args))))))
-               (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id acc-keep nchg-keep)))
-
-            ((and (fx= c2 108) (equal opstr "l.load") (not (null fstore1)) (equal (str (xa-air-v-param-type (car dsts))) "f64") (pairp args))
+            ((and (fx= c2 116) (equal opstr "l.tag") (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
+               (put def-m d0 (list 'tag (nth 0 args) (xa-air-v-op-arg1 (nth 1 args)))) subst ext1 tmp-id acc-keep nchg-keep))
+            ((and (fx= c2 108) (equal opstr "l.load") (not (null fstore1)) (equal dty "f64") (pairp args))
              (xa-air-opt-l-sr-f64-load insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 args ins fit61-m fstore1))
-
-            ((and (fx= c2 108) (equal opstr "l.load") (xa-air-v-type-is-p (xa-air-v-param-type (car dsts)) "i64")
-                  (pairp (cddr args)) (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
+            ((and (fx= c2 108) is-i64 (equal opstr "l.load") (pairp (cddr args)) (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst (list (put fit61-m d0 t) alloc-m fstore1) tmp-id acc-keep nchg-keep))
-
             ((and (fx= c2 108) (equal opstr "l.loadx") (pairp args))
              (let* ((lxf0 (xa-air-opt-l-fold-loadx-inst dsts args facts isrc attrs ci64-m))
                     (lxf (if (null lxf0) (xa-word-l-fold-loadx-add dsts args facts isrc attrs def-m) lxf0)))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                  (if (null lxf) acc-keep (xa-air-opt-l-sr-acc insts i lxf acc chg t)) (or nchg-keep (not (null lxf))))))
-            ;; Unsigned i64 div/rem/umulh by constant
-            ((and (fx= c2 117) (equal (str (xa-air-v-param-type (car dsts))) "i64")
-                  (or (equal opstr "l.udiv") (equal opstr "l.urem") (equal opstr "l.umulh"))
-                  (pairp args) (pairp (cdr args))
-                  (equal (str (xa-air-v-op-type (nth 0 args) valtbl)) "i64"))
+            ((and (fx= c2 117) is-i64 (or (equal opstr "l.udiv") (equal opstr "l.urem") (equal opstr "l.umulh"))
+                  (pairp args) (pairp (cdr args)) (xa-air-v-type-is-p (xa-air-v-op-type (nth 0 args) valtbl) "i64"))
              (xa-air-opt-l-sr-unsigned-divrem insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
                ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts isrc attrs fit61-m alloc-m fstore1))
-
-            ;; Signed i64 div/rem by positive constant
-            ((and (fx= c2 115) (equal (str (xa-air-v-param-type (car dsts))) "i64") (or (equal opstr "l.sdiv") (equal opstr "l.srem"))
-                  (pairp args) (pairp (cdr args))
-                  (equal (str (xa-air-v-op-type (nth 0 args) valtbl)) "i64"))
+            ((and (fx= c2 115) is-i64 (or (equal opstr "l.sdiv") (equal opstr "l.srem"))
+                  (pairp args) (pairp (cdr args)) (xa-air-v-type-is-p (xa-air-v-op-type (nth 0 args) valtbl) "i64"))
              (xa-air-opt-l-sr-signed-divrem insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts isrc attrs fit61-m alloc-m fstore1))
-            ;; Binary raw integer arithmetic / bitwise / shifts
-            ((and (equal (str (xa-air-v-param-type (car dsts))) "i64") (pairp args) (pairp (cdr args)) (xa-air-opt-l-bin-op-p opstr))
+            ((and is-i64 (pairp args) (pairp (cdr args)) (xa-air-opt-l-bin-op-p opstr))
              (xa-air-opt-l-sr-binop insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc chg acc-keep nchg-keep d0 dsts opstr args facts isrc attrs ins fit61-m alloc-m fstore1))
-            ;; Overflow ops constant zero-identity folding and tag0 propagation
-            ((and (or (equal opstr "l.add.ovf") (equal opstr "l.sub.ovf") (equal opstr "l.mul.ovf"))
+            ((and (fx= olen 9) (or (fx= c2 97) (fx= c2 115) (fx= c2 109))
+                  (or (equal opstr "l.add.ovf") (equal opstr "l.sub.ovf") (equal opstr "l.mul.ovf"))
                   (pairp args) (pairp (cdr args)))
              (xa-air-opt-l-sr-overflow insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc chg acc-keep nchg-keep opstr args d0 dsts ins fit61-m alloc-m fstore1))
-            ;; Integer comparisons (incl. l.eq/l.ne (l.val.bits (l.select flag t nil)) 7)
             ((and (pairp args) (pairp (cdr args)) (xa-air-opt-l-cmp-op-p opstr))
              (xa-air-opt-l-sr-compare insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args isrc attrs ins fit61-m))
-
-            ;; l.select on constant b1, or track boolean l.select
-            ((and (fx= c2 115) (equal opstr "l.select") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+            ((and (fx= c2 115) (equal opstr "l.select") (pairp args) (pairp (cdr args)) (pairp (cddr args)))
              (xa-air-opt-l-sr-select insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc chg acc-keep nchg-keep d0 dsts args ins fit61-m alloc-m fstore1))
-
-            ;; l.zext from constant b1 -> 0 / 1, and track fit61 from b1/i8/i16/i32
-            ((and (fx= c2 122) (equal opstr "l.zext") (equal (str (xa-air-v-param-type (car dsts))) "i64") (pairp args))
+            ((and (fx= c2 122) is-i64 (equal opstr "l.zext") (pairp args))
              (xa-air-opt-l-sr-zext insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc chg acc-keep nchg-keep d0 dsts args facts isrc attrs fit61-m alloc-m fstore1))
-
-            ;; l.sext from i8/i16/i32 -> fit61
-            ((and (fx= c2 115) (equal opstr "l.sext") (equal (str (xa-air-v-param-type (car dsts))) "i64") (pairp args))
+            ((and (fx= c2 115) is-i64 (equal opstr "l.sext") (pairp args))
              (xa-air-opt-l-sr-sext insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc-keep nchg-keep d0 args fit61-m alloc-m fstore1))
-
-            ((and (equal (str (xa-air-v-param-type (car dsts))) "i64") (pairp args)
-                  (or (equal opstr "l.ctz") (equal opstr "l.not")))
+            ((and (fx= olen 5) is-i64 (pairp args) (or (equal opstr "l.ctz") (equal opstr "l.not")))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
-               (put def-m d0 (list (if (equal opstr "l.ctz") 'ctz 'not) (nth 0 args))) subst ext1 tmp-id acc-keep nchg-keep))
-
+               (put def-m d0 (list (if (fx= c2 99) 'ctz 'not) (nth 0 args))) subst ext1 tmp-id acc-keep nchg-keep))
             (t
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))))))))
 

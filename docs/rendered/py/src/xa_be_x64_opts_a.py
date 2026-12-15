@@ -126,7 +126,7 @@ def xa_be_x64_lv_get(live_in, bid):
 # Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 # reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 # dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
-def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+def xa_be_x64_lv_step(ins, live: int, lbl_to_bid, live_in_m, call_arity_m, ret_mask: int) -> int:
     op = head(ins)
     __xar_case_k = op
     if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 186):
@@ -258,7 +258,7 @@ def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
 
 # Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 # Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-def xa_be_x64_lv_body_ud(rev_body, u, k, call_arity_m):
+def xa_be_x64_lv_body_ud(rev_body, u: int, k: int, call_arity_m):
     if (rev_body is None):
         return (u | al_wrap((k << 17)))
     else:
@@ -378,7 +378,7 @@ def xa_be_x64_lv_body_ud(rev_body, u, k, call_arity_m):
 # inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 # tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
 # !unique: lbl_map: !map
-def xa_be_x64_lv_split(xs, ref_m, cold_first, bid, cur_lbls, cur_rev, cur_jcc, mv_p, blks_acc, lbl_map: dict[Any, Any]):
+def xa_be_x64_lv_split(xs, ref_m, cold_first, bid: int, cur_lbls, cur_rev, cur_jcc, mv_p, blks_acc, lbl_map: dict[Any, Any]):
     if (xs is None):
         b_final = (
             blks_acc
@@ -389,7 +389,8 @@ def xa_be_x64_lv_split(xs, ref_m, cold_first, bid, cur_lbls, cur_rev, cur_jcc, m
     else:
         ins = head(xs)
         op = head(ins)
-        if al_num_eq(op, 0):
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
             lbl = nth(1, ins)
             if ((not (ref_m is None)) and
                 al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and
@@ -401,24 +402,23 @@ def xa_be_x64_lv_split(xs, ref_m, cold_first, bid, cur_lbls, cur_rev, cur_jcc, m
             else:
                 nbid = al_wrap((bid + 1))
                 return xa_be_x64_lv_split(tail(xs), ref_m, cold_first, nbid, [ins], None, None, mv_p, cons([bid, reverse(cur_lbls), cur_rev, True, cur_jcc], blks_acc), map_put(lbl_map, lbl, nbid))
-        elif (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 21) or al_num_eq(op, 60)):
+        elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 60):
             nbid = al_wrap((bid + 1))
             return xa_be_x64_lv_split(tail(xs), ref_m, cold_first, nbid, None, None, None, mv_p, cons([bid, reverse(cur_lbls), cons(ins, cur_rev), None, cur_jcc], blks_acc), lbl_map)
-        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+        elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
             return xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), True, mv_p, blks_acc, lbl_map)
-        else:
+        elif al_equal(__xar_case_k, 71):
             mv1 = (
                 mv_p
                 if al_truthy(mv_p)
-                else (
-                    (
-                        al_bool(al_num_eq(op, 71)) and
-                        (al_bool(al_num_eq(nth(1, ins), 216)) or al_bool(al_num_eq(nth(1, ins), 224)))
-                    ) or
-                    (al_bool(al_num_eq(op, 70)) and al_bool(al_num_eq(nth(2, ins), 224)))
-                )
+                else (al_bool(al_num_eq(nth(1, ins), 216)) or al_bool(al_num_eq(nth(1, ins), 224)))
             )
             return xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv1, blks_acc, lbl_map)
+        elif al_equal(__xar_case_k, 70):
+            mv1 = (mv_p if al_truthy(mv_p) else al_bool(al_num_eq(nth(2, ins), 224)))
+            return xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv1, blks_acc, lbl_map)
+        else:
+            return xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv_p, blks_acc, lbl_map)
 
 # Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 # The segments are consumed backwards, in the same order as the original instruction transfers.
