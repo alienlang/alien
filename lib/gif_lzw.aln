@@ -6,7 +6,7 @@
   (import result :as res)
 
   ;; Immutable per-stream LZW decode invariants kept in one register to eliminate loop stack spills.
-  (struct DecCtx (s str) (end i64) (init-w i64) (clear i64) (n i64))
+  (struct DecCtx (s str) (end i64) (init-w i64) (clear i64) (n i64) (strict bool))
 
   ;; A new dictionary phrase is the previous phrase plus the current phrase's first byte.
   ;; An entry packs the byte offset and length of that contiguous span in the decoded output.
@@ -39,14 +39,16 @@
                                      (t (i64-vec-ref dict code))))
                        (k (fxshr phrase 23)) (to (fx+ pos k)))
                   (if (fx> to n) (res/Err "gif: too many LZW pixels")
-                    (let* ((add (and (fx>= prev 0) (fx< next 4096)))
-                           (nn (if add (fx+ next 1) next))
-                           (nw (if (and add (fx< width 12) (fx= nn (fxshl 1 width))) (fx+ width 1) width))
-                           ;; This entry is readable only after the current phrase supplies its first byte.
-                           ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict))
-                           ((o1 !strbuf) (if literal (strbuf-push-byte! out code)
+                    (let* (((o1 !strbuf) (if literal (strbuf-push-byte! out code)
                                            (strbuf-push-backref! out (fx- pos (fxand phrase 8388607)) k))))
-                      (decode-loop ctx p edge bb1 (pack-st bits1 nw nn) d1 o1 to (entry pos k)))))))))
+                      (if (and (fx= to n) (not (decctx-strict ctx)))
+                        (res/Ok (strbuf-to-str o1))
+                        (let* ((add (and (fx>= prev 0) (fx< next 4096)))
+                               (nn (if add (fx+ next 1) next))
+                               (nw (if (and add (fx< width 12) (fx= nn (fxshl 1 width))) (fx+ width 1) width))
+                               ;; This entry is readable only after the current phrase supplies its first byte.
+                               ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
+                          (decode-loop ctx p edge bb1 (pack-st bits1 nw nn) d1 o1 to (entry pos k)))))))))))
         ((fx<= (fx+ p 7) edge)
          (decode-loop ctx (fx+ p 6) edge (fxor bb (fxshl (fxand (bytes-u56-at (decctx-s ctx) p) 281474976710655) bits))
                       (fx+ st 48) dict out pos prev))
@@ -56,23 +58,28 @@
         ((fx>= p (decctx-end ctx)) (res/Err "gif: missing LZW end code"))
         ((fx= p edge)
          (let ((k (byte (decctx-s ctx) p)))
-           (if (or (fx= k 0) (fx>= (fx+ (fx+ p 1) k) (decctx-end ctx))) (res/Err "gif: missing LZW end code")
+           (if (or (fx= k 0) (fx>= (fx+ (fx+ p 1) k) (decctx-end ctx)))
+             (res/Err "gif: missing LZW end code")
              (decode-loop ctx (fx+ p 1) (fx+ (fx+ p 1) k) bb st dict out pos prev))))
         (t (decode-loop ctx (fx+ p 1) edge (fxor bb (fxshl (byte (decctx-s ctx) p) bits)) (fx+ st 8) dict out pos prev)))))
 
-  ;; Decodes one already-framed image; n and span were validated by the GIF parser.
-  (def lzw-decode-bytes ((s str) (start i64) (end i64) (n i64) (min-bits i64)) -> (res/Result str str)
+  ;; Decodes one already-framed LZW sub-block span; tolerant mode stops cleanly once all n pixels are emitted.
+  (def- lzw-decode-inner ((s str) (start i64) (end i64) (n i64) (min-bits i64) (strict bool)) -> (res/Result str str)
     (if (or (fx< min-bits 2) (fx> min-bits 8) (fx<= n 0) (fx> n 8388608)
             (fx< start 0) (fx> end (len s)) (fx>= start end))
       (res/Err "gif: invalid LZW parameters")
       (let* ((clear (fxshl 1 min-bits)) (w (fx+ min-bits 1))
-             (ctx (make-decctx s end w clear n)))
+             (ctx (make-decctx s end w clear n strict)))
         (decode-loop ctx start start 0 (pack-st 0 w (fx+ clear 2))
                      (i64-vec-make 4096 0) (strbuf-new (if (fx< n 65536) n 65536)) 0 -1))))
 
-  ;; Preserves the vector-returning helper for callers that need random updates.
+  ;; Decodes one already-framed GIF image, accepting missing EOI and trailing codes after all n pixels are emitted.
+  (def lzw-decode-bytes ((s str) (start i64) (end i64) (n i64) (min-bits i64)) -> (res/Result str str)
+    (lzw-decode-inner s start end n min-bits nil))
+
+  ;; Preserves the strict vector-returning helper for callers that validate exact LZW code streams.
   (def lzw-decode ((s str) (start i64) (end i64) (n i64) (min-bits i64)) -> (res/Result u8-vec str)
-    (match (lzw-decode-bytes s start end n min-bits)
+    (match (lzw-decode-inner s start end n min-bits t)
       ((res/Err e) (res/Err e))
       ((res/Ok pixels) (res/Ok (u8-vec-copy-str (u8-vec-make n 0) 0 pixels)))))
 
