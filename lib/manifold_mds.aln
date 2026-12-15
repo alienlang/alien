@@ -243,15 +243,76 @@
           ((r/Err e) (r/Err e))
           ((r/Ok row) (sources w n (fx+ i 1) (copy-row row (fx* i n) 0 out)))))))
 
-  ;; Returns the exact shortest paths in the symmetric Euclidean kNN graph.
+  ;; Maximum coordinate difference |x[i+t] - x[j+t]| across k dimensions (for underflow-safe Euclidean distance).
+  (def- dist-max-diff ((x &f64-vec) (i i64) (j i64) (k i64) (best f64)) -> f64
+    (if (fx= k 0) best
+      (let* ((v (f64- (f64-vec-ref x i) (f64-vec-ref x j)))
+             (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (dist-max-diff x (fx+ i 1) (fx+ j 1) (fx- k 1) (if (f64> a best) a best)))))
+
+  ;; Accumulates scaled squared differences ((x[i+t] - x[j+t]) / s)^2 in fixed lane order.
+  (def- dist-scaled-sq ((x &f64-vec) (i i64) (j i64) (k i64) (s f64) (acc f64)) -> f64
+    (if (fx= k 0) acc
+      (let ((q (f64/ (f64- (f64-vec-ref x i) (f64-vec-ref x j)) s)))
+        (dist-scaled-sq x (fx+ i 1) (fx+ j 1) (fx- k 1) s (f64+ acc (f64* q q))))))
+
+  ;; Underflow-safe Euclidean distance ||x_i - x_j||_2, matching sqrt(dist2) when dist2 > 1e-280.
+  (def- dist-euclid ((x &f64-vec) (i i64) (j i64) (d i64)) -> f64
+    (let ((q (dist2 x i j d 0.0)))
+      (if (f64> q 1.0e-280) (f64sqrt q)
+        (let ((m (dist-max-diff x i j d 0.0)))
+          (if (f64= m 0.0) 0.0 (f64* m (f64sqrt (dist-scaled-sq x i j d m 0.0))))))))
+
+  ;; Calculates symmetric exact Euclidean distances for mixed-scale point clouds where squared distances underflow.
+  (def- pairs-euclid ((x f64-vec) (n i64) (d i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out)
+          ((fx= j n) (pairs-euclid x n d (fx+ i 1) (fx+ i 2) out))
+          (t (let ((w (dist-euclid x (fx* i d) (fx* j d) d)))
+               (pairs-euclid x n d i (fx+ j 1)
+                 (f64-vec-set (f64-vec-set out (fx+ (fx* i n) j) w) (fx+ (fx* j n) i) w))))))
+
+  ;; Fills symmetric kNN edges directly from an unsquared Euclidean distance matrix; -1 denotes absence.
+  (def- edges-direct ((dist f64-vec) (nn i32-vec) (n i64) (k i64) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx= p (len nn)) out
+      (let* ((i (fx/ p k)) (j (i32-vec-ref nn p)) (a (fx+ (fx* i n) j)) (b (fx+ (fx* j n) i))
+             (w (f64-vec-ref dist a)))
+        (edges-direct dist nn n k (fx+ p 1) (f64-vec-set (f64-vec-set out a w) b w)))))
+
+  ;; True iff any distinct pair has squared distance <= 1e-280 (underflowed or near-subnormal).
+  (def- has-underflow-pair? ((x f64-vec) (sq f64-vec) (n i64) (d i64) (i i64) (j i64)) -> bool
+    (cond ((fx= i n) nil)
+          ((fx= j n) (has-underflow-pair? x sq n d (fx+ i 1) (fx+ i 2)))
+          ((and (not (f64> (f64-vec-ref sq (fx+ (fx* i n) j)) 1.0e-280))
+                (f64> (dist-max-diff x (fx* i d) (fx* j d) d 0.0) 0.0)) t)
+          (t (has-underflow-pair? x sq n d i (fx+ j 1)))))
+
+  ;; Computes exact kNN shortest paths on validated coordinates x, falling back to scaled Euclidean distances on underflow.
+  (def- geodesics-core ((x f64-vec) (n i64) (d i64) (k i64)) -> (r/Result f64-vec str)
+    (let* ((sz (fx* n n))
+           (sq (pairs x n d 0 1 (f64-vec-make sz 0.0))))
+      (if (not (has-underflow-pair? x sq n d 0 1))
+        (let ((nn (knn sq n k 0 (i32-vec-make (fx* n k) 0))))
+          (sources (edges sq nn n k 0 (f64-vec-make sz -1.0)) n 0 (f64-vec-make sz 0.0)))
+        (let* ((dist (pairs-euclid x n d 0 1 (f64-vec-make sz 0.0)))
+               (nn (knn dist n k 0 (i32-vec-make (fx* n k) 0))))
+          (sources (edges-direct dist nn n k 0 (f64-vec-make sz -1.0)) n 0 (f64-vec-make sz 0.0))))))
+
+  ;; Returns the exact shortest paths in the symmetric Euclidean kNN graph, scaling up small coordinates to prevent
+  ;; squared-distance underflow from collapsing edge weights and corrupting neighbor selection.
   (def (manifold-geodesics a) ((x f64-vec) (n int) (d int) (k int) (lim a)) -> (r/Result f64-vec str)
-    (if (not (and (fixnump n) (fixnump d) (fixnump k) (fx>= k 1) (fx< k n)))
-      (r/Err "manifold: invalid graph dimensions")
-      (match (manifold-squared-distances x n d lim)
-        ((r/Err e) (r/Err e))
-        ((r/Ok sq)
-         (let* ((nn (knn sq n k 0 (i32-vec-make (fx* n k) 0))) (sz (fx* n n)))
-           (sources (edges sq nn n k 0 (f64-vec-make sz -1.0)) n 0 (f64-vec-make sz 0.0)))))))
+    (cond
+      ((not (and (fixnump n) (fixnump d) (fixnump k) (fx>= k 1) (fx< k n)))
+       (r/Err "manifold: invalid graph dimensions"))
+      ((not (manifold-points? x n d lim))
+       (r/Err "manifold: invalid samples or budget"))
+      (t
+       (let ((scale (num/max-abs x)))
+         (if (and (f64> scale 0.0) (f64< scale 1.0e-140))
+           (let ((xn (divided x scale 0 (f64-vec-make (len x) 0.0))))
+             (match (geodesics-core xn n d k)
+               ((r/Err e) (r/Err e))
+               ((r/Ok g) (r/Ok (f64-vec-scale g scale)))))
+           (geodesics-core x n d k))))))
 
   ;; Embeds the symmetric kNN geodesics using classical MDS.
   (def (manifold-isomap a) ((x f64-vec) (n int) (d int) (k int) (out int) (lim a)) -> (r/Result f64-vec str)
