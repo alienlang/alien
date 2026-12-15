@@ -1,0 +1,101 @@
+#!/usr/bin/env alien-run
+;;; Generate a responsive light/dark chart of linked AlienPic iOS executable sizes.
+;;; Usage: ./build/alien-run --lib-dir lib bench/touch/gen_clean_aot_chart.aln [--root DIR] [--check]
+
+(import json :as j)
+(import sh :as sh)
+
+;; Erase static type at the heterogeneous JSON boundary before tag checks.
+(def- (j-erase a b) ((v a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 v) k)))
+
+;; Require a nested JSON object at key k, failing closed on missing or wrong type.
+(def- req-obj ((m (map str sym)) (k str)) -> (map str sym)
+  (if (and (has m k) (mapp (get m k)))
+    (j-erase (get m k))
+    (error (cat "missing JSON object: " k))))
+
+;; Locate the linked AlienPic size rows without relying on array order.
+(def- alienpic-sizes ((rows (vec sym)) (i i64)) -> (map str sym)
+  (if (>= i (len rows))
+    (error "missing AlienPic iOS results")
+    (let ((entry (at rows i)))
+      (if (not (mapp entry))
+        (error "invalid iOS workload row")
+        (let ((em (j-erase entry)))
+          (if (and (has em "workload") (equal (get em "workload") "alienpic"))
+            (req-obj em "stripped_release_sizes_no_demo_assets")
+            (alienpic-sizes rows (+ i 1))))))))
+
+;; Reject absent or zero-sized artifacts before generating a chart.
+(def- raw-size ((sizes (map str sym)) (key str)) -> i64
+  (let* ((rec (req-obj sizes key))
+         (v (if (has rec "raw_bytes") (get rec "raw_bytes") nil)))
+    (if (and (fixnump v) (> (j-erase v) 0))
+      (j-erase v)
+      (error (cat "missing linked size: " key)))))
+
+;; Print one bar and an exact raw-byte label, on a shared linear scale.
+(def- row ((label str) (b i64) (max-b i64) (y i64) (fg str) (track str) (fill str)) -> str
+  (cat "  <text x=\"16\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"15\">" label "</text>\n"
+       "  <text x=\"370\" y=\"" (str y) "\" text-anchor=\"end\" fill=\"" fg "\" font-size=\"15\" font-weight=\"700\">" (str b) " B</text>\n"
+       "  <rect x=\"16\" y=\"" (str (+ y 8)) "\" width=\"354\" height=\"9\" rx=\"4\" fill=\"" track "\"/>\n"
+       "  <rect x=\"16\" y=\"" (str (+ y 8)) "\" width=\"" (str (/ (* b 354) max-b)) "\" height=\"9\" rx=\"4\" fill=\"" fill "\"/>\n"))
+
+;; Keep the header and labels readable in a 358 px mobile document column.
+(def- svg ((arm i64) (c11 i64) (swift i64) (dark bool)) -> str
+  (let* ((bg (if dark "#161b22" "#f6f8fa"))
+         (fg (if dark "#f0f6fc" "#1f2328"))
+         (bd (if dark "#484f58" "#b6bec9"))
+         (sub (if dark "#b1bac4" "#57606a"))
+         (track (if dark "#30363d" "#d8dee4"))
+         (native-max (if (> arm c11) arm c11))
+         (max-b (if (> swift native-max) swift native-max)))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 205\" width=\"390\" height=\"205\" role=\"img\" aria-labelledby=\"title desc\">\n"
+         "  <title id=\"title\">AlienPic iOS executable size</title>\n"
+         "  <desc id=\"desc\">Linked and stripped arm64 iOS release executables from the same AlienPic source, excluding demo assets. Bars show raw bytes.</desc>\n"
+         "  <style>text { font-family: system-ui, sans-serif; }</style>\n"
+         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"201\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+         "  <text x=\"16\" y=\"28\" fill=\"" fg "\" font-size=\"17\" font-weight=\"700\">AlienPic iOS executable size</text>\n"
+         "  <text x=\"16\" y=\"49\" fill=\"" sub "\" font-size=\"14\">Stripped, without demo assets</text>\n"
+         (row "Direct ARM64 + UIKit" arm max-b 76 fg track (if dark "#2dd4bf" "#0f766e"))
+         (row "C11 + UIKit" c11 max-b 119 fg track (if dark "#a5b4fc" "#4338ca"))
+         (row "Generated SwiftUI" swift max-b 162 fg track (if dark "#fbbf24" "#a15c06"))
+         "</svg>\n")))
+
+;; In check mode, fail on byte drift and leave the repository unchanged.
+(def- emit-chart ((path str) (content str) (check bool)) -> i64 (!fs !fs-ro !io)
+  (if check
+    (if (equal (read-file path) content) 0
+      (progn (print-err (cat "[DRIFT] " path)) 1))
+    (progn (write-file path content) 0)))
+
+;; Render both themes from the committed target-size snapshot.
+(def- run-chart ((root str) (check bool)) -> i64 (!fs !fs-ro !io)
+  (let ((pr (j/parse-unique (read-file (sh/path-join root "bench/touch/results_clean_aot_compile.json")))))
+    (if (or (not (car pr)) (not (mapp (cdr pr))))
+      (error "invalid clean AOT results JSON")
+      (let* ((mac (req-obj (j-erase (cdr pr)) "macos_arm64_iphoneos"))
+             (wraw (if (has mac "workloads") (get mac "workloads") nil))
+             (_ (if (vecp wraw) 0 (error "missing macOS workloads array")))
+             (sizes (alienpic-sizes (j-erase wraw) 0))
+             (arm (raw-size sizes "alien_direct_arm64_linked_release_os"))
+             (c11 (raw-size sizes "c11_clang_o2_linked_release"))
+             (swift (raw-size sizes "swiftc_osize_stripped"))
+             (stem (sh/path-join root "docs/assets/bench/touch-clean-aot-"))
+             (light (emit-chart (cat stem "light.svg") (svg arm c11 swift nil) check))
+             (dark (emit-chart (cat stem "dark.svg") (svg arm c11 swift t) check)))
+        (if (= (+ light dark) 0) 0 1)))))
+
+;; Accept the doc updater's repository root and optional check-only mode.
+(def- run-chart-args ((args (list str)) (root str) (check bool)) -> i64 (!fs !fs-ro !io)
+  (cond
+    ((null args) (run-chart root check))
+    ((equal (car args) "--check") (run-chart-args (cdr args) root t))
+    ((and (equal (car args) "--root") (not (null (cdr args))))
+     (run-chart-args (cddr args) (cadr args) check))
+    (t (error "usage: gen_clean_aot_chart.aln [--root DIR] [--check]"))))
+
+;; Default to the current repository root for standalone invocation.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io)
+  (run-chart-args (cdr (sys-argv)) "." nil))

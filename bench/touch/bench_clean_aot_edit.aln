@@ -1,0 +1,902 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/bench_clean_aot_edit.aln -- Bounded Linux 1-line edit rebuild
+;;; probe comparing:
+;;;   1. Alien AMBC/AMDP incremental compile (touch.inc_compile) + real C11
+;;;      ext/touch/core live am_bc_apply_delta + am_app_hot_reload_live swap
+;;;   2. Alien Direct ARM64 AOT full clean rebuild (emit_arm64) + perf stat
+;;;   3. Generated Kotlin 1-line edit under warm Gradle 8.11.1 + Kotlin 2.1.21
+;;;      daemon (:app:compileDebugKotlin and :app:assembleDebug) with strict
+;;;      fail-closed incremental proof (Kotlin build report, .class mtime
+;;;      isolation, incremental dexBuilder, JVM HeadlessSession ATOB behavior
+;;;      oracle, and rebuilt APK classes*.dex verification).
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_edit.aln \
+;;;       --out /tmp/edit_probe.json [--work DIR] [--bin-dir DIR] \
+;;;       [--workload pulse_feed|alienpic|all] [--reps N]
+
+(import sh :as sh)
+(import touch.inc_compile :as ic)
+
+;; Specification of one 1-line edit workload across Alien and Kotlin targets.
+(struct EditWorkload
+  (id str)
+  (app-name str)
+  (pkg str)
+  (pkg-path str)
+  (src-path str)
+  (aln-orig str)
+  (aln-edit str)
+  (kt-hex-orig str)
+  (kt-hex-edit str)
+  (txt-orig str)
+  (txt-edit str)
+  (pool-idx i64)
+  (use-sample-req bool))
+
+;; Parsed CLI configuration for the bounded rebuild probe.
+(struct ProbeOpts
+  (out-path str)
+  (work-dir str)
+  (bin-dir str)
+  (workload str)
+  (reps i64)
+  (init-timeout i64)
+  (inc-timeout i64))
+
+;; Resolved host toolchain paths for JDK 21, Gradle, Kotlin, Android SDK, and emitters.
+(struct ToolEnv
+  (java-home str)
+  (javac-bin str)
+  (java-bin str)
+  (gradle-bin str)
+  (kt-stdlib str)
+  (sdk-dir str)
+  (clang-bin str)
+  (perf-bin str)
+  (emit-arm64 str)
+  (emit-kotlin str))
+
+;; Exit status and captured streams from a bounded child process.
+(struct ExecResult
+  (status i64)
+  (stdout str)
+  (stderr str))
+
+;; Summary statistics for a series of elapsed microsecond samples.
+(struct TimeStat
+  (runs i64)
+  (median-us i64)
+  (min-us i64)
+  (max-us i64))
+
+;; Standard edit workloads: PulseFeed ("Pulse " -> "PulseEdit ") and AlienPic ("Europa" -> "Europa Live").
+(def- all-edit-workloads () -> (list EditWorkload)
+  (list
+    (make-editworkload
+      "pulse_feed" "PulseFeed" "com.probe.pulsefeed.gen" "com/probe/pulsefeed/gen"
+      "examples/touch/pulse_feed.aln" "\"Pulse \"" "\"PulseEdit \""
+      "50756c736520" "50756c73654564697420"
+      "Pulse 0" "PulseEdit 0" 0 t)
+    (make-editworkload
+      "alienpic" "AlienPic" "com.probe.alienpic.gen" "com/probe/alienpic/gen"
+      "examples/alienpic/alienpic.aln" "\"Europa\"" "\"Europa Live\""
+      "4575726f7061" "4575726f7061204c697665"
+      "Europa" "Europa Live" 8 nil)))
+
+;; Filter workloads by --workload (all, pulse_feed, or alienpic).
+(def- filter-workloads ((ws (list EditWorkload)) (flt str) (acc (list EditWorkload))) -> (list EditWorkload)
+  (cond
+    ((null ws) (reverse acc))
+    ((or (equal flt "all") (equal flt "") (equal (editworkload-id (car ws)) flt))
+     (filter-workloads (cdr ws) flt (cons (car ws) acc)))
+    (t (filter-workloads (cdr ws) flt acc))))
+
+;; Parse unsigned decimal integer strictly from an ASCII string.
+(def- parse-u64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (>= b 48) (<= b 57) (<= acc (/ (- 9223372036854775807 (- b 48)) 10)))
+        (parse-u64-loop s (+ i 1) n (+ (* acc 10) (- b 48)))
+        (error (cat "bench_clean_aot_edit: invalid integer: " s))))))
+
+;; Trim leading and trailing ASCII whitespace.
+(def- trim-ws ((s str)) -> str
+  (let* ((n (len s))
+         (lo (trim-lo s 0 n))
+         (hi (trim-hi s lo n)))
+    (sub s lo hi)))
+
+;; Locate the first non-whitespace byte.
+(def- trim-lo ((s str) (i i64) (n i64)) -> i64
+  (if (>= i n) n
+    (let ((b (byte s i)))
+      (if (or (= b 32) (= b 9) (= b 10) (= b 13))
+        (trim-lo s (+ i 1) n)
+        i))))
+
+;; Locate one past the last non-whitespace byte.
+(def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+  (if (<= hi lo) lo
+    (let ((b (byte s (- hi 1))))
+      (if (or (= b 32) (= b 9) (= b 10) (= b 13))
+        (trim-hi s lo (- hi 1))
+        hi))))
+
+;; Parse a positive decimal integer after trimming surrounding whitespace.
+(def- parse-int ((s str)) -> i64
+  (let ((t-s (trim-ws s)))
+    (if (= (len t-s) 0)
+      (error "bench_clean_aot_edit: empty integer")
+      (parse-u64-loop t-s 0 (len t-s) 0))))
+
+;; Parse CLI flags into ProbeOpts.
+(def- parse-cli ((args (list str)) (acc ProbeOpts)) -> ProbeOpts
+  (cond
+    ((null args) acc)
+    ((and (equal (car args) "--out") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (cadr args) (probeopts-work-dir acc) (probeopts-bin-dir acc)
+                       (probeopts-workload acc) (probeopts-reps acc)
+                       (probeopts-init-timeout acc) (probeopts-inc-timeout acc))))
+    ((and (equal (car args) "--work") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (probeopts-out-path acc) (cadr args) (probeopts-bin-dir acc)
+                       (probeopts-workload acc) (probeopts-reps acc)
+                       (probeopts-init-timeout acc) (probeopts-inc-timeout acc))))
+    ((and (equal (car args) "--bin-dir") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (probeopts-out-path acc) (probeopts-work-dir acc) (cadr args)
+                       (probeopts-workload acc) (probeopts-reps acc)
+                       (probeopts-init-timeout acc) (probeopts-inc-timeout acc))))
+    ((and (equal (car args) "--workload") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (probeopts-out-path acc) (probeopts-work-dir acc) (probeopts-bin-dir acc)
+                       (cadr args) (probeopts-reps acc)
+                       (probeopts-init-timeout acc) (probeopts-inc-timeout acc))))
+    ((and (equal (car args) "--reps") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (probeopts-out-path acc) (probeopts-work-dir acc) (probeopts-bin-dir acc)
+                       (probeopts-workload acc) (parse-int (cadr args))
+                       (probeopts-init-timeout acc) (probeopts-inc-timeout acc))))
+    ((and (equal (car args) "--init-timeout") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (probeopts-out-path acc) (probeopts-work-dir acc) (probeopts-bin-dir acc)
+                       (probeopts-workload acc) (probeopts-reps acc)
+                       (parse-int (cadr args)) (probeopts-inc-timeout acc))))
+    ((and (equal (car args) "--inc-timeout") (not (null (cdr args))))
+     (parse-cli (cddr args)
+       (make-probeopts (probeopts-out-path acc) (probeopts-work-dir acc) (probeopts-bin-dir acc)
+                       (probeopts-workload acc) (probeopts-reps acc)
+                       (probeopts-init-timeout acc) (parse-int (cadr args)))))
+    (t (error (cat "bench_clean_aot_edit: unknown argument: " (car args))))))
+
+;; Execute argv with explicit stdin under a wall-clock timeout and fail on nonzero exit.
+(def- must-exec-input-to ((secs i64) (argv (list str)) (input str) (label str)) -> str (!exec !io)
+  (let* ((cmd (append (list "timeout" "--kill-after=5" (str secs)) argv))
+         (r (sh/exec-cmd cmd input))
+         (rc (at r 0)))
+    (if (= rc 0)
+      (at r 1)
+      (error (cat "bench_clean_aot_edit: " label " failed (rc=" (str rc) ", timeout=" (str secs) "s):\n"
+                  (at r 1) "\n" (at r 2))))))
+
+;; Execute argv without stdin, treating any failure as a failed probe.
+(def- must-exec-to ((secs i64) (argv (list str)) (label str)) -> str (!exec !io)
+  (must-exec-input-to secs argv "" label))
+
+;; Execute argv under timeout, preserving the status and streams for caller checks.
+(def- run-exec-to ((secs i64) (argv (list str))) -> ExecResult (!exec !io)
+  (let ((r (sh/exec-cmd (append (list "timeout" "--kill-after=5" (str secs)) argv) "")))
+    (make-execresult (at r 0) (at r 1) (at r 2))))
+
+;; Insert an i64 sample into an ascending sorted list.
+(def- ins-sorted ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (ins-sorted x (cdr xs))))))
+
+;; Sort a list of i64 samples ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (ins-sorted (car xs) acc))))
+
+;; Summarize a non-empty list of microsecond samples into TimeStat.
+(def- summarize-us ((xs (list i64))) -> TimeStat
+  (let* ((s (sort-i64 xs nil))
+         (n (len s))
+         (mid (/ n 2))
+         (med (if (= (mod n 2) 0)
+                (/ (+ (nth (- mid 1) s) (nth mid s)) 2)
+                (nth mid s))))
+    (make-timestat n med (car s) (nth (- n 1) s))))
+
+;; Escape quotes, backslashes, and newlines for JSON string serialization.
+(def- json-esc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (byte s i)))
+      (cond
+        ((= b 34) (json-esc-loop s (+ i 1) n (cons "\\\"" acc)))
+        ((= b 92) (json-esc-loop s (+ i 1) n (cons "\\\\" acc)))
+        ((= b 10) (json-esc-loop s (+ i 1) n (cons "\\n" acc)))
+        ((= b 13) (json-esc-loop s (+ i 1) n acc))
+        (t (json-esc-loop s (+ i 1) n (cons (bytes-byte b) acc)))))))
+
+;; Quote an emitted JSON string.
+(def- json-str ((s str)) -> str
+  (cat "\"" (json-esc-loop s 0 (len s) nil) "\""))
+
+;; Render TimeStat as compact JSON.
+(def- stat-json ((st TimeStat)) -> str
+  (cat "{\"runs\": " (str (timestat-runs st))
+       ", \"median_us\": " (str (timestat-median-us st))
+       ", \"min_us\": " (str (timestat-min-us st))
+       ", \"max_us\": " (str (timestat-max-us st)) "}"))
+
+;; Join strings with a separator.
+(def- join-sep ((xs (list str)) (sep str)) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) sep (join-sep (cdr xs) sep)))))
+
+;; Replace the first occurrence of needle in hay with repl.
+(def- replace-once ((hay str) (needle str) (repl str) (i i64)) -> str
+  (let ((nh (len hay)) (nn (len needle)))
+    (cond
+      ((> (+ i nn) nh) hay)
+      ((equal (sub hay i (+ i nn)) needle)
+       (cat (sub hay 0 i) repl (sub hay (+ i nn) nh)))
+      (t (replace-once hay needle repl (+ i 1))))))
+
+;; Check whether hay contains substring needle.
+(def- str-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Require a host command (absolute executable or on PATH) before running probes.
+(def- require-host-tool ((name str)) -> i64 (!fs-ro !exec !io)
+  (let ((p (if (and (> (len name) 0) (= (byte name 0) 47))
+             (if (and (sh/file-p name) (sh/exec-p name)) name nil)
+             (sh/which name))))
+    (if (null p)
+      (error (cat "bench_clean_aot_edit: required tool not found: " name))
+      0)))
+
+;; Preflight a list of required host tools.
+(def- require-host-tools ((tools (list str))) -> i64 (!fs-ro !exec !io)
+  (if (null tools) 0
+    (progn (require-host-tool (car tools)) (require-host-tools (cdr tools)))))
+
+;; Resolve JDK 21 home, Gradle, Kotlin stdlib, Android SDK, clang, perf, and emitters.
+(def- resolve-tools ((work-dir str) (bin-dir str)) -> ToolEnv (!exec !fs-ro !io)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (jh (sh/getenv-or "JAVA_HOME" ""))
+         (_ (if (and (> (len jh) 0) (= (byte jh 0) 47) (sh/exec-p (cat jh "/bin/javac"))) 0
+              (error "bench_clean_aot_edit: set JAVA_HOME to an absolute JDK 21 path")))
+         (javac-version (must-exec-to 10 (list (cat jh "/bin/javac") "-version") "identify JDK"))
+         (_ (if (or (equal (trim-ws javac-version) "javac 21") (= (string-find javac-version "javac 21." 0) 0)) 0
+              (error "bench_clean_aot_edit: JAVA_HOME must refer to JDK 21")))
+         (gradle (sh/getenv-or "GRADLE" (cat home "/.local/opt/gradle-8.11.1/bin/gradle")))
+         (kt-stdlib (sh/getenv-or "KT_STDLIB" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
+         (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
+         (clang (sh/getenv-or "CLANG" "clang"))
+         (perf (if (sh/exists-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (bdir (if (not (equal bin-dir ""))
+                 bin-dir
+                 (let ((d (cat work-dir "/bins")))
+                   (must-exec-to 15 (list "mkdir" "-p" d) "mkdir bins")
+                   (must-exec-to 90 (list "./build/alien" "--lib-dir" "lib" "--strict-types" "-O2"
+                                          "--file" "examples/touch/emit_arm64.aln" "--bin" (cat d "/emit_arm64"))
+                                 "build emit_arm64")
+                   (must-exec-to 90 (list "./build/alien" "--lib-dir" "lib" "-O2"
+                                          "--file" "examples/touch/emit_kotlin.aln" "--bin" (cat d "/emit_kotlin"))
+                                 "build emit_kotlin")
+                   d))))
+    (require-host-tools (list clang "timeout" "find" "unzip" "strings" "awk" "diff" "date" "sleep" "mktemp" "env" "rm" "mkdir"))
+    (if (not (sh/exists-p gradle)) (error (cat "missing gradle: " gradle)) nil)
+    (if (not (sh/exists-p kt-stdlib)) (error (cat "missing kotlin-stdlib.jar: " kt-stdlib)) nil)
+    (if (not (sh/exists-p (cat sdk-dir "/platforms/android-35/android.jar")))
+      (error (cat "missing Android SDK 35: " sdk-dir))
+      nil)
+    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle kt-stdlib sdk-dir
+                  clang perf (cat bdir "/emit_arm64") (cat bdir "/emit_kotlin"))))
+
+;; Split newline-separated string into non-empty lines.
+(def- split-lines ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i n) (reverse (if (> n start) (cons (sub s start n) acc) acc)))
+    ((= (byte s i) 10)
+     (let ((ln (sub s start i)))
+       (split-lines s (+ i 1) n (+ i 1) (if (> (len ln) 0) (cons ln acc) acc))))
+    (t (split-lines s (+ i 1) n start acc))))
+
+;; Split string by a single byte delimiter.
+(def- split-byte ((s str) (d i64) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i n) (reverse (cons (sub s start n) acc)))
+    ((= (byte s i) d) (split-byte s d (+ i 1) n (+ i 1) (cons (sub s start i) acc)))
+    (t (split-byte s d (+ i 1) n start acc))))
+
+;; Measure retired user-space instructions via /usr/bin/perf stat (returns 0 if perf absent).
+(def- perf-insns-u ((te ToolEnv) (secs i64) (argv (list str)) (pfile str) (label str)) -> i64 (!exec !fs-ro !io)
+  (if (equal (toolenv-perf-bin te) "")
+    0
+    (progn
+      (must-exec-to 10 (list "rm" "-f" pfile) "rm perf csv")
+      (must-exec-to secs (append (list "env" "LC_ALL=C" (toolenv-perf-bin te) "stat" "-x" "," "-e" "instructions:u" "-o" pfile "--") argv)
+                    (cat "perf " label))
+      (let* ((raw (read-file pfile))
+             (lines (split-lines raw 0 (len raw) 0 nil)))
+        (find-perf-insns lines raw label 0)))))
+
+;; Require exactly one positive, unscaled hardware counter record.
+(def- find-perf-insns ((lines (list str)) (raw str) (label str) (seen i64)) -> i64
+  (if (null lines)
+    (if (> seen 0) seen (error (cat "bench_clean_aot_edit: missing instructions:u for " label ":\n" raw)))
+    (let* ((ln (car lines))
+           (cols (split-byte ln 44 0 (len ln) 0 nil)))
+      (if (and (>= (len cols) 3) (equal (nth 2 cols) "instructions:u"))
+        (let ((n (parse-int (nth 0 cols))))
+          (if (and (= seen 0) (> n 0) (>= (len cols) 5) (equal (trim-ws (nth 4 cols)) "100.00"))
+            (find-perf-insns (cdr lines) raw label n)
+            (error (cat "bench_clean_aot_edit: invalid or duplicate instructions:u for " label ":\n" raw))))
+        (find-perf-insns (cdr lines) raw label seen)))))
+
+;; Measure Alien AMBC cold compile in-process over k trials (us).
+(def- amdp-cold-loop ((src str) (k i64) (acc (list i64))) -> (list i64) !io
+  (if (<= k 0) acc
+    (let* ((t0 (sys-time-ns))
+           (r (ic/inc-init src))
+           (dt (/ (- (sys-time-ns) t0) 1000)))
+      (match r
+        ((ic/IncOk _ _ _ _) (amdp-cold-loop src (- k 1) (cons dt acc)))
+        ((ic/IncErr c m) (error (cat "inc-init failed (" (str c) "): " m)))))))
+
+;; Measure Alien AMDP 1-fn incremental compile in-process over k alternating trials (us).
+(def- amdp-inc-loop ((sess ic/IncSession) (a str) (b str) (k i64) (acc (list i64))) -> (list i64) !io
+  (if (<= k 0) acc
+    (let* ((nxt (if (= (mod k 2) 1) b a))
+           (t0 (sys-time-ns))
+           (r (ic/inc-update sess nxt))
+           (dt (/ (- (sys-time-ns) t0) 1000)))
+      (match r
+        ((ic/IncOk s2 _ _ st)
+         (if (= (ic/incstats-mode st) (ic/INC-MODE-FAST))
+           (amdp-inc-loop s2 a b (- k 1) (cons dt acc))
+           (error (cat "expected INC-MODE-FAST, got mode=" (str (ic/incstats-mode st))))))
+        ((ic/IncErr c m) (error (cat "inc-update failed (" (str c) "): " m)))))))
+
+;; Measure Alien AMDP no-op comment edit in-process over k trials (us).
+(def- amdp-noop-loop ((sess ic/IncSession) (ws str) (k i64) (acc (list i64))) -> (list i64) !io
+  (if (<= k 0) acc
+    (let* ((t0 (sys-time-ns))
+           (r (ic/inc-update sess ws))
+           (dt (/ (- (sys-time-ns) t0) 1000)))
+      (match r
+        ((ic/IncOk _ _ _ st)
+         (if (= (ic/incstats-mode st) (ic/INC-MODE-NOOP))
+           (amdp-noop-loop sess ws (- k 1) (cons dt acc))
+           (error (cat "expected INC-MODE-NOOP, got mode=" (str (ic/incstats-mode st))))))
+        ((ic/IncErr c m) (error (cat "inc-update noop failed (" (str c) "): " m)))))))
+
+;; Generate the small C11 live AMDP delta-apply and hot-reload verifier source.
+(def- c11-reload-verifier-src () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
+       "#include \"am_mem.h\"\n#include \"am_runtime.h\"\n"
+       "static uint8_t *slurp(const char *p, size_t *out_n) {\n"
+       "  FILE *f = fopen(p, \"rb\"); if (!f) return NULL;\n"
+       "  fseek(f, 0, SEEK_END); long n = ftell(f); if (n < 0) { fclose(f); return NULL; } fseek(f, 0, SEEK_SET);\n"
+       "  uint8_t *b = (uint8_t *)malloc((size_t)(n > 0 ? n : 1));\n"
+       "  if (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return NULL; }\n"
+       "  fclose(f); *out_n = (size_t)n; return b;\n}\n"
+       "static int has_bytes(const uint8_t *h, size_t nh, const char *nd) {\n"
+       "  size_t nn = strlen(nd); if (!nn || nn > nh) return 0;\n"
+       "  for (size_t i = 0; i + nn <= nh; ++i) if (memcmp(h + i, nd, nn) == 0) return 1;\n"
+       "  return 0;\n}\n"
+       "static int build_vp(uint8_t *buf, size_t cap) {\n"
+       "  AmEvRec r; memset(&r, 0, sizeof(r)); r.kind = AM_EV_VIEWPORT; r.arg0 = 16;\n"
+       "  r.arg1 = 390 * AM_Q4_UNIT; r.arg2 = 844 * AM_Q4_UNIT; r.aux_seq = 1;\n"
+       "  int h = am_amev_write_header(buf, cap, 0, 0, 0, 1); if (h < 0) return h;\n"
+       "  int rc = am_amev_write_record(buf + h, cap - (size_t)h, &r);\n"
+       "  return rc < 0 ? rc : h + rc;\n}\n"
+       "static int drain(AmApp *app, AmPatchEnvelope *pe, AmMeasureEnvelope *me, int rc) {\n"
+       "  static uint8_t ammr[65536];\n"
+       "  for (int r = 0; rc == AM_STATUS_MEASURE_PENDING && r < 4; ++r) {\n"
+       "    uint32_t n = am_rd_u32(me->ammq_bytes + 20); uint16_t rnd = am_rd_u16(me->ammq_bytes + 4);\n"
+       "    int hdr = am_ammr_write_header(ammr, sizeof(ammr), rnd, me->pending_token, me->measure_env_gen, n);\n"
+       "    if (hdr < 0) return hdr;\n"
+       "    size_t off = (size_t)hdr, pos = 24U;\n"
+       "    for (uint32_t i = 0; i < n; ++i) {\n"
+       "      if (pos + 20U > me->ammq_len || off + 12U > sizeof(ammr)) return -1;\n"
+       "      uint32_t rid = am_rd_u32(me->ammq_bytes + pos);\n"
+       "      int32_t sz = am_rd_i32(me->ammq_bytes + pos + 8);\n"
+       "      uint16_t tl = am_rd_u16(me->ammq_bytes + pos + 18);\n"
+       "      if (pos + 20U + (size_t)tl > me->ammq_len) return -1;\n"
+       "      int32_t w = (int32_t)(tl ? (uint32_t)tl * 128U : 0), hq = sz > 0 ? sz : 224;\n"
+       "      for (int k = 0; k < 4; ++k) ammr[off+k] = (uint8_t)((rid >> (k*8)) & 0xFF);\n"
+       "      for (int k = 0; k < 4; ++k) ammr[off+4+k] = (uint8_t)(((uint32_t)w >> (k*8)) & 0xFF);\n"
+       "      for (int k = 0; k < 4; ++k) ammr[off+8+k] = (uint8_t)(((uint32_t)hq >> (k*8)) & 0xFF);\n"
+       "      off += 12U; pos += 20U + (size_t)tl;\n"
+       "    }\n"
+       "    rc = am_app_provide_measures(app, me->pending_token, ammr, off, pe, me);\n"
+       "  }\n  return rc;\n}\n"
+       "static int cmp_u64(const void *a, const void *b) {\n"
+       "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y);\n}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc != 6) return 2;\n"
+       "  size_t lb=0, lt=0, ld=0;\n"
+       "  uint8_t *base = slurp(argv[1], &lb), *tgt = slurp(argv[2], &lt), *amdp = slurp(argv[3], &ld);\n"
+       "  if (!base || !tgt || !amdp) return 3;\n"
+       "  static uint8_t reb[AM_BC_MAX_BYTES]; size_t rl = 0;\n"
+       "  if (am_bc_apply_delta(base, lb, amdp, ld, reb, sizeof(reb), &rl) != AM_OK || rl != lt || memcmp(reb, tgt, lt) != 0) return 4;\n"
+       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, 63U, &AM_SLAB_FEED);\n"
+       "  if (!app || am_app_load_bytecode(app, base, lb) != AM_OK) return 5;\n"
+       "  uint8_t vp[256]; int vn = build_vp(vp, sizeof(vp));\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me;\n"
+       "  if (drain(app, &pe, &me, am_app_step(app, vp, (size_t)vn, &pe, &me)) != AM_STATUS_PATCH_PENDING) return 6;\n"
+       "  if (!has_bytes(pe.patch_bytes, pe.patch_len, argv[4]) || has_bytes(pe.patch_bytes, pe.patch_len, argv[5])) return 7;\n"
+       "  if (am_app_commit(app, pe.pending_token) != AM_OK) return 8;\n"
+       "  uint64_t dns[15], rns[15], tns[15]; uint32_t plen = 0;\n"
+       "  for (int t = 0; t < 15; ++t) {\n"
+       "    AmLiveReloadReport rep0, rep1;\n"
+       "    if (drain(app, &pe, &me, am_app_hot_reload_live(app, base, lb, NULL, 0, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep0)) == AM_STATUS_PATCH_PENDING) am_app_commit(app, pe.pending_token);\n"
+       "    struct timespec a, b, c; clock_gettime(CLOCK_MONOTONIC, &a);\n"
+       "    if (am_bc_apply_delta(base, lb, amdp, ld, reb, sizeof(reb), &rl) != AM_OK) return 9;\n"
+       "    clock_gettime(CLOCK_MONOTONIC, &b);\n"
+       "    if (drain(app, &pe, &me, am_app_hot_reload_live(app, reb, rl, NULL, 0, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep1)) != AM_STATUS_PATCH_PENDING) return 10;\n"
+       "    if (am_app_commit(app, pe.pending_token) != AM_OK) return 11;\n"
+       "    clock_gettime(CLOCK_MONOTONIC, &c);\n"
+       "    if (!has_bytes(pe.patch_bytes, pe.patch_len, argv[5]) || rep1.mode != AM_RELOAD_MODE_SAME_SCHEMA || rep1.was_full_reset != 0) return 12;\n"
+       "    dns[t] = (uint64_t)(b.tv_sec - a.tv_sec)*1000000000ULL + (uint64_t)(b.tv_nsec - a.tv_nsec);\n"
+       "    rns[t] = (uint64_t)(c.tv_sec - b.tv_sec)*1000000000ULL + (uint64_t)(c.tv_nsec - b.tv_nsec);\n"
+       "    tns[t] = dns[t] + rns[t]; plen = pe.patch_len;\n"
+       "  }\n"
+       "  qsort(dns, 15, sizeof(uint64_t), cmp_u64); qsort(rns, 15, sizeof(uint64_t), cmp_u64); qsort(tns, 15, sizeof(uint64_t), cmp_u64);\n"
+       "  printf(\"%llu,%llu,%llu,%u\\n\", (unsigned long long)(dns[7]/1000ULL), (unsigned long long)(rns[7]/1000ULL), (unsigned long long)(tns[7]/1000ULL), plen);\n"
+       "  am_app_destroy(app); free(base); free(tgt); free(amdp); return 0;\n}\n"))
+
+;; Build the C11 live AMDP reload verifier once into work-dir.
+(def- build-c11-reload-verifier ((te ToolEnv) (work-dir str)) -> str (!exec !fs !io)
+  (let* ((src-p (cat work-dir "/verify_amdp_reload.c"))
+         (bin-p (cat work-dir "/verify_amdp_reload")))
+    (write-file src-p (c11-reload-verifier-src))
+    (must-exec-to 30
+      (list (toolenv-clang-bin te) "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core"
+            src-p
+            "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+            "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
+            "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+            "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+            "ext/touch/core/am_vm.c"
+            "-o" bin-p)
+      "compile verify_amdp_reload")
+    bin-p))
+
+;; Probe Alien AMBC/AMDP incremental compile + live C11 delta apply and diff-patch reload.
+(def- probe-amdp ((w EditWorkload) (work-dir str) (c11-bin str)) -> str (!exec !fs !fs-ro !io)
+  (let* ((id (editworkload-id w))
+         (src0 (read-file (editworkload-src-path w)))
+         (src1 (replace-once src0 (editworkload-aln-orig w) (editworkload-aln-edit w) 0))
+         (src-ws (cat "; live comment\n" src0)))
+    (if (equal src0 src1)
+      (error (cat "bench_clean_aot_edit: edit needle not found in " (editworkload-src-path w)))
+      nil)
+    (match (ic/inc-init src0)
+      ((ic/IncErr c m) (error (cat "amdp inc-init failed (" (str c) "): " m)))
+      ((ic/IncOk sess0 ambc0 _ _)
+       (let* ((cold-st (summarize-us (amdp-cold-loop src0 7 nil)))
+              (inc-st (summarize-us (amdp-inc-loop sess0 src0 src1 15 nil)))
+              (noop-st (summarize-us (amdp-noop-loop sess0 src-ws 15 nil)))
+              (upd (ic/inc-update sess0 src1)))
+         (match upd
+           ((ic/IncErr c m) (error (cat "amdp inc-update failed (" (str c) "): " m)))
+           ((ic/IncOk _ ambc1 amdp1 st1)
+            (if (not (and (= (ic/incstats-mode st1) (ic/INC-MODE-FAST))
+                          (= (ic/incstats-recompiled-fns st1) 1)))
+              (error (cat "bench_clean_aot_edit: expected FAST 1-fn AMDP update for " id))
+              (let* ((b-p (cat work-dir "/" id "_base.ambc"))
+                   (t-p (cat work-dir "/" id "_target.ambc"))
+                   (d-p (cat work-dir "/" id "_delta.amdp"))
+                   (_ (write-file b-p ambc0))
+                   (_ (write-file t-p ambc1))
+                   (_ (write-file d-p amdp1))
+                   (out (trim-ws (must-exec-to 20
+                                   (list c11-bin b-p t-p d-p
+                                         (editworkload-txt-orig w) (editworkload-txt-edit w))
+                                   (cat id " c11 live AMDP reload"))))
+                   (cols (split-byte out 44 0 (len out) 0 nil))
+                   (delta-us (parse-int (nth 0 cols)))
+                   (reload-us (parse-int (nth 1 cols)))
+                   (rt-tot-us (parse-int (nth 2 cols)))
+                   (diff-b (parse-int (nth 3 cols))))
+              (print (cat "  [amdp " id "] mode=FAST recompiled_fns=" (str (ic/incstats-recompiled-fns st1))
+                          " cold=" (str (timestat-median-us cold-st)) "us inc=" (str (timestat-median-us inc-st))
+                          "us noop=" (str (timestat-median-us noop-st)) "us amdp=" (str (len amdp1))
+                          "B c11_delta=" (str delta-us) "us c11_reload=" (str reload-us)
+                          "us diff_ambp=" (str diff-b) "B (exact+live=PASS)"))
+              (cat "{\n"
+                   "        \"mode\": \"INC_MODE_FAST\",\n"
+                   "        \"total_top_forms\": " (str (len (ic/inc-split-forms src0))) ",\n"
+                   "        \"recompiled_fns\": " (str (ic/incstats-recompiled-fns st1)) ",\n"
+                   "        \"base_ambc_bytes\": " (str (len ambc0)) ",\n"
+                   "        \"target_ambc_bytes\": " (str (len ambc1)) ",\n"
+                   "        \"amdp_delta_bytes\": " (str (len amdp1)) ",\n"
+                   "        \"cold_compile_us\": " (stat-json cold-st) ",\n"
+                   "        \"inc_1fn_compile_us\": " (stat-json inc-st) ",\n"
+                   "        \"noop_comment_us\": " (stat-json noop-st) ",\n"
+                   "        \"c11_live_verify\": \"PASS\",\n"
+                   "        \"c11_apply_delta_exact\": true,\n"
+                   "        \"c11_same_schema_no_reset\": true,\n"
+                   "        \"c11_apply_delta_median_us\": " (str delta-us) ",\n"
+                   "        \"c11_hot_reload_live_median_us\": " (str reload-us) ",\n"
+                   "        \"c11_runtime_total_median_us\": " (str rt-tot-us) ",\n"
+                   "        \"c11_diff_ambp_bytes\": " (str diff-b) "\n"
+                   "      }"))))))))))
+
+;; Measure clean full rebuild of emit_arm64 on the edited .aln file (wall + perf instructions:u).
+(def- arm64-wall-loop ((te ToolEnv) (src str) (out-o str) (k i64) (acc (list i64))) -> (list i64) (!exec !io)
+  (if (<= k 0) acc
+    (progn
+      (must-exec-to 10 (list "rm" "-f" out-o) "rm arm64 .o")
+      (let* ((t0 (sys-time-ns))
+             (_ (must-exec-to 30 (list (toolenv-emit-arm64 te) src out-o "app" "android" "wave3") "emit_arm64"))
+             (dt (/ (- (sys-time-ns) t0) 1000)))
+        (arm64-wall-loop te src out-o (- k 1) (cons dt acc))))))
+
+;; Time and count retired instructions for a full clean emit_arm64 rebuild of the edited source.
+(def- probe-arm64-clean ((w EditWorkload) (te ToolEnv) (work-dir str) (edit-aln str)) -> str (!exec !fs-ro !io)
+  (let* ((id (editworkload-id w))
+         (out-o (cat work-dir "/" id "_edit_android.o"))
+         (pf (cat work-dir "/" id "_arm64.perf"))
+         (st (summarize-us (arm64-wall-loop te edit-aln out-o 5 nil)))
+         (ins (perf-insns-u te 30 (list (toolenv-emit-arm64 te) edit-aln out-o "app" "android" "wave3")
+                            pf (cat id " emit_arm64")))
+         (sz (len (read-file out-o))))
+    (print (cat "  [arm64-clean " id "] full_rebuild_med=" (str (timestat-median-us st))
+                "us insns_u=" (str ins) " obj_bytes=" (str sz)))
+    (cat "{\n"
+         "        \"kind\": \"full_clean_aot_rebuild_no_inc_cache\",\n"
+         "        \"wall_us\": " (stat-json st) ",\n"
+         "        \"perf_instructions_u\": " (str ins) ",\n"
+         "        \"android_arm64_obj_bytes\": " (str sz) "\n"
+         "      }")))
+
+;; Generate the Java HeadlessSession ATOB behavioral oracle for a Kotlin workload.
+(def- java-oracle-src ((w EditWorkload)) -> str
+  (let* ((app (editworkload-app-name w))
+         (pkg (editworkload-pkg w))
+         (cls (cat "Verify" app))
+         (req-line (if (editworkload-use-sample-req w)
+                     (cat "java.util.List<" app "Runtime.SampleReq> reqs = java.util.List.of(new "
+                          app "Runtime.SampleReq(1L, new long[]{0L, 1L}));\n")
+                     (cat "java.util.List<" app "Runtime.SampleReq> reqs = java.util.List.of();\n"))))
+    (cat "import " pkg "." app "Kernel;\n"
+         "import " pkg "." app "Runtime;\n"
+         "import java.nio.charset.StandardCharsets;\n"
+         "public class " cls " {\n"
+         "  public static void main(String[] args) {\n"
+         "    String expect = args[0];\n"
+         "    String forbid = args[1];\n"
+         "    " app "Runtime.AlienBytes[] pool = " app "Kernel.INSTANCE.getSTR_POOL();\n"
+         "    String s = pool[" (str (editworkload-pool-idx w)) "].toUtf8String();\n"
+         "    " app "Runtime.HeadlessSession sess = new " app "Runtime.HeadlessSession("
+         app "Kernel.INSTANCE.callbacks(), 2, 63L, new " app "Runtime.AlienTurnRunner(\"verify\"));\n"
+         "    try {\n"
+         "      " app "Runtime.ByteBuf b = new " app "Runtime.ByteBuf();\n"
+         "      b.u32(0x56454D41L); b.u16(1); b.u16(0); b.u32(0L); b.u32(0L); b.u32(1L);\n"
+         "      b.u8(1); b.u8(0); b.u16(0); b.u32(0L); b.u32(0L); b.u32(1L);\n"
+         "      b.i64(16L); b.i32(6240); b.i32(13504); b.i32(0); b.i32(0); b.u32(1L);\n"
+         "      " req-line
+         "      " app "Runtime.TurnOutput t0 = sess.stepAmev(b.toByteArray(), reqs);\n"
+         "      byte[] atob = " app "Runtime.AtobSerializer.INSTANCE.serializeTrace(java.util.List.of(t0));\n"
+         "      String ascii = new String(atob, StandardCharsets.ISO_8859_1);\n"
+         "      boolean ok = (t0.getStatus() == 0) && ascii.contains(expect) && !ascii.replace(expect, \"\").contains(forbid);\n"
+         "      System.out.println(\"pool=\" + s + \" atob=\" + atob.length + \" ok=\" + ok);\n"
+         "      if (!ok) System.exit(9);\n"
+         "    } finally { sess.close(); }\n"
+         "  }\n}\n")))
+
+;; Run one Gradle command with JDK 21 JAVA_HOME, offline mode, and bounded daemon idle timeout.
+(def- run-gradle ((te ToolEnv) (proj str) (secs i64) (extra (list str)) (log-p str) (label str)) -> i64 (!exec !fs !io)
+  (let* ((t0 (sys-time-ns))
+         (argv (append (list "env" (cat "JAVA_HOME=" (toolenv-java-home te))
+                             (toolenv-gradle-bin te) "-p" proj "--offline"
+                             "-Dorg.gradle.daemon.idletimeout=180000")
+                       extra))
+         (r (run-exec-to secs argv))
+         (rc (execresult-status r))
+         (dt (/ (- (sys-time-ns) t0) 1000)))
+    (write-file log-p (cat (execresult-stdout r) "\n" (execresult-stderr r)))
+    (if (= rc 0)
+      dt
+      (error (cat "bench_clean_aot_edit: gradle " label " failed (rc=" (str rc) ", log=" log-p ")\n"
+                  (execresult-stderr r))))))
+
+;; List files using real argument boundaries and NUL-separated output.
+(def- listed-files ((dir str) (glob str) (label str)) -> (list str) (!exec !io)
+  (let* ((raw (must-exec-to 10 (list "find" dir "-maxdepth" "1" "-type" "f" "-name" glob "-print0") label))
+         (n (len raw)))
+    (if (or (= n 0) (not (= (byte raw (- n 1)) 0)))
+      (error (cat label ": no matching files"))
+      (split-byte raw 0 0 (- n 1) 0 nil))))
+
+;; Require exactly one report in the current trial's fresh report directory.
+(def- single-report ((dir str) (label str)) -> str (!exec !io)
+  (let ((files (listed-files dir "*.txt" label)))
+    (if (null (cdr files)) (car files)
+      (error (cat label ": more than one report for this trial")))))
+
+;; Check the current trial's Kotlin FILE report for one-file incremental compilation proof.
+(def- verify-kotlin-report ((rep-dir str) (kt-path str) (label str)) -> str (!exec !fs-ro !io)
+  (let* ((newest (single-report rep-dir label))
+         (txt (read-file newest))
+         (need-src (cat "Source changes: Known(modified=[" kt-path "], removed=[], forDependencies=false)")))
+    (if (not (str-has txt need-src))
+      (error (cat "bench_clean_aot_edit: " label " report missing Known 1-file source change: " newest))
+      nil)
+    (if (not (str-has txt "Classpath changes info passed from Gradle task: NoChanges"))
+      (error (cat "bench_clean_aot_edit: " label " report missing NoChanges classpath: " newest))
+      nil)
+    (if (not (str-has (cat txt "\n") "Total compiler iteration: 1\n"))
+      (error (cat "bench_clean_aot_edit: " label " report missing single compiler iteration: " newest))
+      nil)
+    newest))
+
+;; Extract integer after "Number of lines analyzed: " from a Kotlin build report.
+(def- extract-analyzed-lines ((rep-path str)) -> i64 (!exec !io)
+  (let ((raw (must-exec-to 10
+               (list "awk" "/Number of lines analyzed:/ { print $5; exit }" rep-path)
+               "parse analyzed lines")))
+    (parse-int raw)))
+
+;; Count top-level non-inner .class files newer than the pre-edit timestamp.
+(def- count-updated-top-classes ((cls-dir str) (base-epoch i64)) -> i64 (!exec !io)
+  (len (must-exec-to 10 (list "find" cls-dir "-maxdepth" "1" "-type" "f" "-name" "*.class"
+                             "!" "-name" "*$*" "-newermt" (cat "@" (str (+ base-epoch 1))) "-printf" ".")
+                          "count updated .class files")))
+
+;; Count physical source lines, including a final unterminated source line.
+(def- source-line-count ((files (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null files) acc
+    (let* ((text (read-file (car files)))
+           (parts (split-byte text 10 0 (len text) 0 nil))
+           (bias (if (or (= (len text) 0) (= (byte text (- (len text) 1)) 10)) 1 0)))
+      (source-line-count (cdr files) (+ acc (- (len parts) bias))))))
+
+;; Extract strings from every successfully read APK DEX payload.
+(def- dex-strings ((apk str) (entries (list str)) (label str) (acc (list str))) -> str (!exec !io)
+  (if (null entries) (join-sep (reverse acc) "\n")
+    (let ((dex (must-exec-to 20 (list "unzip" "-p" apk (car entries)) label)))
+      (if (and (>= (len dex) 112) (equal (sub dex 0 4) "dex\n"))
+        (dex-strings apk (cdr entries) label
+          (cons (must-exec-input-to 20 (list "strings" "-a") dex label) acc))
+        (error (cat label ": invalid DEX payload: " (car entries)))))))
+
+;; Check the exact edited hex string and reject the original in all DEX payloads.
+(def- verify-apk-dex-hex ((apk str) (expect-hex str) (forbid-hex str) (label str)) -> i64 (!exec !io)
+  (let* ((listing (must-exec-to 20 (list "unzip" "-Z1" apk) label))
+         (names (must-exec-input-to 10 (list "awk" "/^classes([2-9]|[1-9][0-9]+)?[.]dex$/") listing label))
+         (entries (split-lines names 0 (len names) 0 nil))
+         (_ (if (null entries) (error (cat "bench_clean_aot_edit: " label " has no classes*.dex in APK")) 0))
+         (all-s (cat "\n" (dex-strings apk entries label nil) "\n"))
+         (has-exp (str-has all-s (cat "\n" expect-hex "\n")))
+         (has-forb (str-has all-s (cat "\n" forbid-hex "\n"))))
+    (if (and has-exp (not has-forb))
+      0
+      (error (cat "bench_clean_aot_edit: " label " APK dex check failed (expect=" expect-hex
+                  " found=" (if has-exp "true" "false") " forbid=" forbid-hex
+                  " found=" (if has-forb "true" "false") ")")))))
+
+;; Extract the Kotlin daemon incremental compilation duration string from a Kotlin build report.
+(def- extract-daemon-ic-str ((rep-path str)) -> str (!exec !io)
+  (trim-ws (must-exec-to 10
+             (list "awk" "/Incremental compilation in daemon:/ { print $5 \" \" $6; exit }" rep-path)
+             "parse daemon ic time")))
+
+;; Run k alternating warm incremental Gradle trials for a given task (compileDebugKotlin or assembleDebug).
+(def- gradle-inc-loop ((w EditWorkload) (te ToolEnv) (proj str) (kt-file str) (rep-dir str)
+                       (task str) (extra-flags (list str)) (secs i64) (k i64)
+                       (expect-edit bool) (acc (list i64))) -> (list i64) (!exec !fs !fs-ro !io)
+  (if (<= k 0) acc
+    (let* ((cur (read-file kt-file))
+           (from-h (if expect-edit (editworkload-kt-hex-orig w) (editworkload-kt-hex-edit w)))
+           (to-h (if expect-edit (editworkload-kt-hex-edit w) (editworkload-kt-hex-orig w)))
+           (nxt (replace-once cur (cat "\"" from-h "\"") (cat "\"" to-h "\"") 0))
+           (_ (if (equal cur nxt) (error (cat "failed to toggle hex in " kt-file)) nil))
+           (_ (write-file kt-file nxt))
+           (report-dir (cat rep-dir "/" (str k)))
+           (log-p (cat proj "/trial_" (str k) ".log"))
+           (args (append (list "-Pkotlin.build.report.output=FILE"
+                               (cat "-Pkotlin.build.report.file.output_dir=" report-dir)
+                               task)
+                         extra-flags))
+           (dt (run-gradle te proj secs args log-p (cat (editworkload-id w) " " task))))
+      (verify-kotlin-report report-dir kt-file (cat (editworkload-id w) " " task))
+      (gradle-inc-loop w te proj kt-file rep-dir task extra-flags secs (- k 1) (not expect-edit) (cons dt acc)))))
+
+;; Probe generated Kotlin 1-line edit under warm Gradle incremental compilation with full verification.
+(def- probe-kotlin-gradle ((w EditWorkload) (te ToolEnv) (opts ProbeOpts) (work-dir str) (edit-aln str)) -> str (!exec !fs !fs-ro !io)
+  (let* ((id (editworkload-id w))
+         (app (editworkload-app-name w))
+         (proj (cat work-dir "/gradle_" id))
+         (proj-v1 (cat work-dir "/gradle_" id "_v1"))
+         (kt-dir (cat proj "/app/src/main/kotlin/" (editworkload-pkg-path w)))
+         (kt-file (cat kt-dir "/" app "Kernel.kt"))
+         (cls-root (cat proj "/app/build/tmp/kotlin-classes/debug"))
+         (cls-pkg (cat cls-root "/" (editworkload-pkg-path w)))
+         (apk (cat proj "/app/build/outputs/apk/debug/app-debug.apk"))
+         (rep-dir (cat work-dir "/kt_reports_" id))
+         (_ (must-exec-to 15 (list "rm" "-rf" proj (cat proj ".eject.lock") proj-v1 (cat proj-v1 ".eject.lock") rep-dir) "clean gradle work"))
+         (_ (must-exec-to 15 (list "mkdir" "-p" rep-dir) "mkdir reports"))
+         ;; Emit baseline and edited projects and assert only *Kernel.kt differs.
+         (_ (must-exec-to 30 (list (toolenv-emit-kotlin te) (editworkload-src-path w) "--app-name" app
+                                   "--package" (editworkload-pkg w) "--mode" "eject" "--release" "--out" proj)
+                          (cat id " emit_kotlin base")))
+         (t0-em (sys-time-ns))
+         (_ (must-exec-to 30 (list (toolenv-emit-kotlin te) edit-aln "--app-name" app
+                                   "--package" (editworkload-pkg w) "--mode" "eject" "--release" "--out" proj-v1)
+                          (cat id " emit_kotlin edit")))
+         (emit-us (/ (- (sys-time-ns) t0-em) 1000))
+         (kt-perf-dir (cat work-dir "/kt_perf_" id))
+         (_ (must-exec-to 15 (list "rm" "-rf" kt-perf-dir (cat kt-perf-dir ".eject.lock")) "clean kt perf dir"))
+         (emit-ins (perf-insns-u te 30
+                     (list (toolenv-emit-kotlin te) edit-aln "--app-name" app
+                           "--package" (editworkload-pkg w) "--mode" "eject" "--release" "--out" kt-perf-dir)
+                     (cat work-dir "/" id "_kt.perf") (cat id " emit_kotlin")))
+         (diff-r (run-exec-to 15 (list "env" "LC_ALL=C" "diff" "-rq" (cat proj "/app/src/main/kotlin") (cat proj-v1 "/app/src/main/kotlin"))))
+         (expected-diff (cat "Files " kt-file " and " proj-v1 "/app/src/main/kotlin/"
+                             (editworkload-pkg-path w) "/" app "Kernel.kt differ"))
+         (_ (if (not (and (= (execresult-status diff-r) 1) (equal (trim-ws (execresult-stdout diff-r)) expected-diff)))
+              (error (cat id ": expected exactly 1 changed .kt file, got:\n" (execresult-stdout diff-r) (execresult-stderr diff-r)))
+              nil))
+         (_ (write-file (cat proj "/local.properties") (cat "sdk.dir=" (toolenv-sdk-dir te) "\n")))
+         (kt-files (listed-files kt-dir "*.kt" "list Kotlin source files"))
+         (total-kt-loc (source-line-count kt-files 0))
+         (total-kt-files (len kt-files))
+         ;; Initial warm assembleDebug to populate Gradle/Kotlin caches and compile all classes.
+         (init-us (run-gradle te proj (probeopts-init-timeout opts) (list ":app:assembleDebug")
+                              (cat work-dir "/" id "_gradle_init.log") (cat id " initial assembleDebug")))
+         ;; Compile and verify baseline JVM oracle + APK dex.
+         (oracle-cls (cat "Verify" app))
+         (oracle-src (cat work-dir "/" oracle-cls ".java"))
+         (_ (write-file oracle-src (java-oracle-src w)))
+         (_ (must-exec-to 20 (list (toolenv-javac-bin te) "-cp" (cat cls-root ":" (toolenv-kt-stdlib te))
+                                   oracle-src "-d" work-dir) (cat id " javac oracle")))
+         (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
+                                   oracle-cls (editworkload-txt-orig w) (editworkload-txt-edit w))
+                          (cat id " baseline JVM oracle")))
+         (_ (verify-apk-dex-hex apk (editworkload-kt-hex-orig w) (editworkload-kt-hex-edit w) (cat id " base APK")))
+         ;; Capture pre-edit epoch, sleep 2s so filesystem second-granularity mtime check is unambiguous.
+         (base-epoch (parse-int (must-exec-to 10 (list "date" "+%s") "epoch")))
+         (_ (must-exec-to 10 (list "sleep" "2") "mtime tick"))
+         ;; Run timed incremental :app:compileDebugKotlin trials (odd reps ends on edited state).
+         (reps (let ((r (probeopts-reps opts))) (if (= (mod r 2) 0) (+ r 1) r)))
+         (ck-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/compile") ":app:compileDebugKotlin" nil
+                                    (probeopts-inc-timeout opts) reps t nil))
+         (ck-stat (summarize-us ck-times))
+         (updated-classes (count-updated-top-classes cls-pkg base-epoch))
+         (_ (if (not (= updated-classes 1))
+              (error (cat id ": expected exactly 1 updated top-level .class, got " (str updated-classes)))
+              nil))
+         (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
+                                   oracle-cls (editworkload-txt-edit w) (editworkload-txt-orig w))
+                          (cat id " edited JVM oracle after compileDebugKotlin")))
+         ;; Revert to base, then run timed incremental :app:assembleDebug trials ending on edited state.
+         (_ (write-file kt-file (replace-once (read-file kt-file)
+                                              (cat "\"" (editworkload-kt-hex-edit w) "\"")
+                                              (cat "\"" (editworkload-kt-hex-orig w) "\"") 0)))
+         (_ (run-gradle te proj (probeopts-inc-timeout opts) (list ":app:assembleDebug")
+                        (cat work-dir "/" id "_gradle_reset.log") (cat id " reset assembleDebug")))
+         (ad-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/assemble") ":app:assembleDebug" (list "--info")
+                                    (probeopts-inc-timeout opts) reps t nil))
+         (ad-stat (summarize-us ad-times))
+         (last-log (read-file (cat proj "/trial_1.log")))
+         (_ (if (not (str-has last-log "Dex builder is incremental : true"))
+              (error (cat id ": assembleDebug did not run incremental dexBuilder"))
+              nil))
+         (_ (if (not (str-has last-log "35 actionable tasks: 4 executed, 31 up-to-date"))
+              (error (cat id ": assembleDebug unexpected task count"))
+              nil))
+         (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
+                                   oracle-cls (editworkload-txt-edit w) (editworkload-txt-orig w))
+                          (cat id " edited JVM oracle after assembleDebug")))
+         (_ (verify-apk-dex-hex apk (editworkload-kt-hex-edit w) (editworkload-kt-hex-orig w) (cat id " edit APK")))
+         (last-rep (single-report (cat rep-dir "/assemble/1") "last assembleDebug report"))
+         (analyzed-lines (extract-analyzed-lines last-rep))
+         (daemon-ic-str (extract-daemon-ic-str last-rep)))
+    (print (cat "  [kotlin-gradle-ic " id "] kt_files=" (str total-kt-files)
+                " total_loc=" (str total-kt-loc) " analyzed_loc=" (str analyzed-lines)
+                " updated_top_classes=" (str updated-classes)
+                " daemon_ic=" daemon-ic-str
+                " compileDebugKotlin_med=" (str (timestat-median-us ck-stat)) "us"
+                " assembleDebug_med=" (str (timestat-median-us ad-stat)) "us (behavior+dex=PASS)"))
+    (cat "{\n"
+         "        \"true_incremental_verified\": true,\n"
+         "        \"kotlin_files_total\": " (str total-kt-files) ",\n"
+         "        \"kotlin_files_modified\": 1,\n"
+         "        \"kotlin_loc_total\": " (str total-kt-loc) ",\n"
+         "        \"kotlin_loc_analyzed\": " (str analyzed-lines) ",\n"
+         "        \"updated_top_level_classes\": " (str updated-classes) ",\n"
+         "        \"dex_builder_incremental\": true,\n"
+         "        \"gradle_tasks_executed\": 4,\n"
+         "        \"gradle_tasks_up_to_date\": 31,\n"
+         "        \"jvm_headless_oracle_verified\": true,\n"
+         "        \"apk_dex_hex_verified\": true,\n"
+         "        \"last_kotlin_daemon_ic_time\": " (json-str daemon-ic-str) ",\n"
+         "        \"emit_kotlin_eject_us\": " (str emit-us) ",\n"
+         "        \"emit_kotlin_eject_perf_instructions_u\": " (str emit-ins) ",\n"
+         "        \"initial_warm_assemble_debug_us\": " (str init-us) ",\n"
+         "        \"inc_compile_debug_kotlin_us\": " (stat-json ck-stat) ",\n"
+         "        \"inc_assemble_debug_us\": " (stat-json ad-stat) ",\n"
+         "        \"perf_stat_note\": \"Omitted for warm Gradle daemon tasks because perf stat on the Gradle CLI client omits the separate Gradle and Kotlin compiler daemon JVMs.\"\n"
+         "      }")))
+
+;; Probe one workload across Alien AMDP+C11, Alien Direct ARM64 AOT, and Kotlin/Gradle IC.
+(def- probe-workload ((w EditWorkload) (te ToolEnv) (opts ProbeOpts) (work-dir str) (c11-bin str)) -> str (!exec !fs !fs-ro !io)
+  (let* ((id (editworkload-id w))
+         (src0 (read-file (editworkload-src-path w)))
+         (src1 (replace-once src0 (editworkload-aln-orig w) (editworkload-aln-edit w) 0))
+         (edit-aln (cat work-dir "/" id "_edit.aln"))
+         (_ (write-file edit-aln src1))
+         (j-amdp (probe-amdp w work-dir c11-bin))
+         (j-arm (probe-arm64-clean w te work-dir edit-aln))
+         (j-kt (probe-kotlin-gradle w te opts work-dir edit-aln)))
+    (cat "    {\n"
+         "      \"workload\": " (json-str id) ",\n"
+         "      \"source\": " (json-str (editworkload-src-path w)) ",\n"
+         "      \"edit\": " (json-str (cat (editworkload-aln-orig w) " -> " (editworkload-aln-edit w))) ",\n"
+         "      \"alien_amdp_and_c11_live_reload\": " j-amdp ",\n"
+         "      \"alien_direct_arm64_clean_rebuild\": " j-arm ",\n"
+         "      \"kotlin_gradle_warm_incremental\": " j-kt "\n"
+         "    }")))
+
+;; Accumulate one complete verified row per selected workload.
+(def- probe-all ((ws (list EditWorkload)) (te ToolEnv) (opts ProbeOpts) (work-dir str)
+                 (c11-bin str) (acc (list str))) -> (list str) (!exec !fs !fs-ro !io)
+  (if (null ws)
+    (reverse acc)
+    (probe-all (cdr ws) te opts work-dir c11-bin
+               (cons (probe-workload (car ws) te opts work-dir c11-bin) acc))))
+
+;; CLI entry point for bounded 1-line edit rebuild probe.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((opts (parse-cli (cdr (sys-argv))
+                 (make-probeopts "" "" "" "all" 5 180 90))))
+    (if (equal (probeopts-out-path opts) "")
+      (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N]") 2)
+      (let* ((_ (if (and (<= 1 (probeopts-reps opts)) (<= (probeopts-reps opts) 49)
+                         (<= 1 (probeopts-init-timeout opts)) (<= (probeopts-init-timeout opts) 900)
+                         (<= 1 (probeopts-inc-timeout opts)) (<= (probeopts-inc-timeout opts) 900)) 0
+                  (error "bench_clean_aot_edit: reps must be 1..49, timeouts 1..900 seconds")))
+             (raw-dir (probeopts-work-dir opts))
+             (work-dir
+               (cond
+                 ((equal raw-dir "")
+                  (trim-ws (must-exec-to 15 (list "mktemp" "-d") "make work directory")))
+                 ((= (byte raw-dir 0) 47) raw-dir)
+                 (t (let ((cwd (sh/cwd)))
+                      (if (null cwd) (error "bench_clean_aot_edit: cannot resolve current directory")
+                        (sh/path-join cwd raw-dir))))))
+             (_ (must-exec-to 15 (list "mkdir" "-p" work-dir) "mkdir work-dir"))
+             (te (resolve-tools work-dir (probeopts-bin-dir opts)))
+             (ws (filter-workloads (all-edit-workloads) (probeopts-workload opts) nil))
+             (_ (if (null ws) (error (cat "unknown --workload: " (probeopts-workload opts))) nil))
+             (load-start (trim-ws (read-file "/proc/loadavg")))
+             (_ (print "=== Bounded Linux 1-Line Edit Rebuild Probe (AMDP + Direct ARM64 + Kotlin/Gradle IC) ==="))
+             (c11-bin (build-c11-reload-verifier te work-dir))
+             (rows (probe-all ws te opts work-dir c11-bin nil))
+             (load-end (trim-ws (read-file "/proc/loadavg")))
+             (json (cat "{\n"
+                        "  \"schema\": \"alientouch.edit_rebuild_probe.v1\",\n"
+                        "  \"platform\": \"linux-x86_64\",\n"
+                        "  \"host_loadavg_start\": " (json-str load-start) ",\n"
+                        "  \"host_loadavg_end\": " (json-str load-end) ",\n"
+                        "  \"wall_time_caveat\": \"Treat wall samples under high shared loadavg as smoke measurements; rely on perf stat instructions:u (where single-process) and Kotlin build-report analyzed line counts for load-invariant work comparisons.\",\n"
+                        "  \"workloads\": [\n" (join-sep rows ",\n") "\n  ]\n"
+                        "}\n")))
+        (write-file (probeopts-out-path opts) json)
+        (print (cat "[PASS] wrote " (probeopts-out-path opts)))
+        0))))

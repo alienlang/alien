@@ -351,6 +351,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienTouch and AlienGames ([`TOUCH.md`](TOUCH.md), [`ALIEN-GAMES-GUIDE.md`](ALIEN-GAMES-GUIDE.md))
 
 - **AlienTouch:**
+  - Direct ARM64 codegen emits the app object without invoking Clang. The [clean compilation benchmark](../bench/touch/README.md) reports object emission separately from builds that link the UI engine or package an APK.
   - Zero-VM direct ARM64 & Wasm32 AOT with register-ABI leaf stubs: **89.8 KB** Android core, **83.7 KiB** iOS AlienPic Mach-O, and **37.5 KB** iOS AlienBrowser-on-AlienTouch Mach-O (**-19.4%** smaller than Apple Clang `-O2`).
   - Apple M4 Pro pinch turn: **9.67 us** p50 (**1.13x** faster than Clang `-O2` `10.88 us`).
   - Cold start & memory vs native SDKs: **119.5 ms** iOS (**1.49x** SwiftUI, **-60.6%** RAM) and **203 ms** Android (**3.64x** Android SDK, **-37.9%** RAM).
