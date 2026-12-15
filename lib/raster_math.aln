@@ -300,17 +300,24 @@
     (let ((c (f64-clamp x -1.0 1.0)))
       (f64-atan2 (f64sqrt (f64-max 0.0 (f64- 1.0 (f64* c c)))) c)))
 
-  ;; Overflow-safe Euclidean norm sqrt(dx^2 + dy^2).
+  ;; Cold helper for f64-hypot on non-finite inputs: returns +Inf when either input is +/-Inf (even with NaN), else NaN.
+  (def- hypot-special ((dx f64) (dy f64)) -> f64
+    (if (or (and (not (fin? dx)) (f64= dx dx)) (and (not (fin? dy)) (f64= dy dy)))
+      (f64/ 1.0 0.0)
+      (f64/ 0.0 0.0)))
+
+  ;; Overflow-safe Euclidean norm sqrt(dx^2 + dy^2), preserving IEEE-754 +Inf, NaN, and +0.0 behavior.
   (def f64-hypot ((dx f64) (dy f64)) -> f64
-    (let ((ax (fabs dx))
-          (ay (fabs dy)))
-      (cond
-        ((or (not (fin? ax)) (not (fin? ay))) 0.0)
-        ((f64= ax 0.0) ay)
-        ((f64= ay 0.0) ax)
-        ((fge ax ay)
-         (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r))))))
-        (t (let ((r (f64/ ax ay))) (f64* ay (f64sqrt (f64+ 1.0 (f64* r r)))))))))
+    (if (f64= (f64+ (f64- dx dx) (f64- dy dy)) 0.0)
+      (let ((ax (fabs dx))
+            (ay (fabs dy)))
+        (cond
+          ((f64= ax 0.0) ay)
+          ((f64= ay 0.0) ax)
+          ((fge ax ay)
+           (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r))))))
+          (t (let ((r (f64/ ax ay))) (f64* ay (f64sqrt (f64+ 1.0 (f64* r r))))))))
+      (f64* (hypot-special dx dy) 1.0)))
 
   ;; 3x2 affine transform matrix following SVG matrix(a, b, c, d, e, f):
   ;; x' = a*x + c*y + e, y' = b*x + d*y + f.
@@ -423,40 +430,42 @@
       ((fx= k 12) 1.0e-12) ((fx= k 13) 1.0e-13) ((fx= k 14) 1.0e-14) (t 1.0e-15)))
 
   ;; Scans one finite SVG/CSS decimal number at s[pos .. end) without raising.
-  ;; Returns (values ok? value next-pos). Rejects non-finite overflow cleanly.
+  ;; Returns (values ok? value next-pos). Clamps end to (len s) and rejects negative pos or non-finite overflow cleanly.
   (def parse-f64-scan ((s str) (pos i64) (end i64)) -> (values bool f64 i64)
-    (if (fx>= pos end)
-      (values nil 0.0 pos)
-      (let* ((b0 (byte s pos))
-             (neg (fx= b0 45))
-             (p1 (if (or neg (fx= b0 43)) (fx+ pos 1) pos))
-             (i1 (scan-digits s p1 end))
-             (has-int (fx> i1 p1))
-             (has-dot (and (fx< i1 end) (fx= (byte s i1) 46)))
-             (f0 (if has-dot (fx+ i1 1) i1))
-             (f1 (if has-dot (scan-digits s f0 end) i1))
-             (has-frac (fx> f1 f0)))
-        (if (not (or has-int has-frac))
-          (values nil 0.0 pos)
-          (let* ((has-e (and (fx< f1 end) (let ((be (byte s f1))) (or (fx= be 101) (fx= be 69)))))
-                 (e0 (if has-e (fx+ f1 1) f1))
-                 (e1 (if (and has-e (fx< e0 end) (let ((bs (byte s e0))) (or (fx= bs 43) (fx= bs 45))))
-                       (fx+ e0 1) e0))
-                 (e2 (if has-e (scan-digits s e1 end) f1))
-                 (valid-e (and has-e (fx> e2 e1)))
-                 (fin (if valid-e e2 f1))
-                 (n-int (fx- i1 p1))
-                 (n-frac (fx- f1 f0)))
-            (cond
-              ((and (not valid-e) (fx<= (fx+ n-int n-frac) 14))
-               (let* ((iv (fast-dec-digits s p1 i1 0))
-                      (fv (if has-frac (fast-dec-digits s f0 f1 iv) iv))
-                      (mag (f64* (f64 fv) (inv-pow10 n-frac)))
-                      (val (if neg (f64- 0.0 mag) mag)))
-                 (values t val fin)))
-              ((fx> (fx- fin pos) 320) (values nil 0.0 fin))
-              (t
-               (let ((v (f64 (sub s pos fin))))
-                 (if (f64-finite? v)
-                   (values t v fin)
-                   (values nil 0.0 fin)))))))))))
+    (let* ((slen (len s))
+           (e (if (fx> end slen) slen end)))
+      (if (or (fx< pos 0) (fx>= pos e))
+        (values nil 0.0 pos)
+        (let* ((b0 (byte s pos))
+               (neg (fx= b0 45))
+               (p1 (if (or neg (fx= b0 43)) (fx+ pos 1) pos))
+               (i1 (scan-digits s p1 e))
+               (has-int (fx> i1 p1))
+               (has-dot (and (fx< i1 e) (fx= (byte s i1) 46)))
+               (f0 (if has-dot (fx+ i1 1) i1))
+               (f1 (if has-dot (scan-digits s f0 e) i1))
+               (has-frac (fx> f1 f0)))
+          (if (not (or has-int has-frac))
+            (values nil 0.0 pos)
+            (let* ((has-e (and (fx< f1 e) (let ((be (byte s f1))) (or (fx= be 101) (fx= be 69)))))
+                   (e0 (if has-e (fx+ f1 1) f1))
+                   (e1 (if (and has-e (fx< e0 e) (let ((bs (byte s e0))) (or (fx= bs 43) (fx= bs 45))))
+                         (fx+ e0 1) e0))
+                   (e2 (if has-e (scan-digits s e1 e) f1))
+                   (valid-e (and has-e (fx> e2 e1)))
+                   (fin (if valid-e e2 f1))
+                   (n-int (fx- i1 p1))
+                   (n-frac (fx- f1 f0)))
+              (cond
+                ((and (not valid-e) (fx<= (fx+ n-int n-frac) 14))
+                 (let* ((iv (fast-dec-digits s p1 i1 0))
+                        (fv (if has-frac (fast-dec-digits s f0 f1 iv) iv))
+                        (mag (f64* (f64 fv) (inv-pow10 n-frac)))
+                        (val (if neg (f64- 0.0 mag) mag)))
+                   (values t val fin)))
+                ((fx> (fx- fin pos) 320) (values nil 0.0 fin))
+                (t
+                 (let ((v (f64 (sub s pos fin))))
+                   (if (f64-finite? v)
+                     (values t v fin)
+                     (values nil 0.0 fin))))))))))))
