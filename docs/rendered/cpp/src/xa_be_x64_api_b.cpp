@@ -1673,7 +1673,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+/// True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 // local
 [[nodiscard]] bool xa_air_ipa_svnm_blks_mv_p(auto blks, int64_t b, int64_t nb) {
   if (b >= nb) {
@@ -1682,7 +1682,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto blk = al_vec_ref(blks, b);
     const auto tm = xa_air_blk_term(blk);
     const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
-    if (al_equal(top, "ret") && (xa_list_len(xa_air_term_args(tm)) > int64_t{1})) {
+    if ((al_equal(top, "ret") || al_equal(top, "h.catch-ret")) &&
+      (xa_list_len(xa_air_term_args(tm)) > int64_t{1})) {
       return true;
     } else {
       const auto ins = xa_air_blk_insts(blk);

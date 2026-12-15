@@ -963,7 +963,7 @@ private func xaAirIpaSvnmInstsMvP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Bool
     }
 }
 
-/// True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+/// True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 private func xaAirIpaSvnmBlksMvP(_ blks: Any?, _ b: Int64, _ nb: Int64) -> Bool {
     if b >= nb {
         return nil
@@ -971,7 +971,7 @@ private func xaAirIpaSvnmBlksMvP(_ blks: Any?, _ b: Int64, _ nb: Int64) -> Bool 
         let blk = blks[Int(b)]
         let tm = xaAirBlkTerm(blk)
         let top = (tm == nil ? "" : String(xaAirTermOp(tm)))
-        if (top == "ret" && xaListLen(xaAirTermArgs(tm)) > 1) {
+        if ((top == "ret" || top == "h.catch-ret") && xaListLen(xaAirTermArgs(tm)) > 1) {
             return true
         } else {
             let ins = xaAirBlkInsts(blk)

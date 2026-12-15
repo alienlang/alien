@@ -2159,7 +2159,9 @@ def xa_air_m4b_sexp_mv_esc_p(stk, m0) -> bool:
                 return xa_air_m4b_sexp_mv_esc_p((cons(head(tl), xa_air_m4b_push_case_bodies(tail(tl), rem)) if pairp(tl) else rem), m0)
             elif al_eq(hd, sym("lambda")):
                 lb = (tail(tl) if pairp(tl) else None)
-                if al_truthy(xa_air_m4b_sexp_has_mv_prod_p(xa_air_m4b_push_all(lb, None))):
+                lbstk = xa_air_m4b_push_all(lb, None)
+                if (al_truthy(xa_air_m4b_sexp_has_mv_prod_p(lbstk)) or
+                    al_truthy(xa_air_m4b_sexp_calls_mvm_p(lbstk, m0))):
                     return True
                 else:
                     return xa_air_m4b_sexp_mv_esc_p(xa_air_m4b_push_all(lb, rem), m0)
@@ -2476,17 +2478,15 @@ def xa_air_m4b_safe_tail_bi_p(nm: str, rt_m) -> bool:
         )
     )
 
-# Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`.
+# Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 # local
 def xa_air_m4b_bvar_name(b):
     if stringp(b):
         return b
     elif symbolp(b):
         return str(b)
-    elif (pairp(b) and stringp(head(b))):
-        return head(b)
-    elif (pairp(b) and symbolp(head(b))):
-        return str(head(b))
+    elif pairp(b):
+        return xa_air_m4b_bvar_name(head(b))
     else:
         return None
 

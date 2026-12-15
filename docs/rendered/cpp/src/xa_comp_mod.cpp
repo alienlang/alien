@@ -3460,7 +3460,8 @@ using XaCompPred = std::function<bool(A)>;
         );
       } else if (al_eq(hd, al_sym("lambda"))) {
         const auto lb = al_if(al_is_pair(tl), [&]() { return al_tail(tl); }, [&]() { return nullptr; });
-        if (xa_air_m4b_sexp_has_mv_prod_p(xa_air_m4b_push_all(lb, nullptr))) {
+        const auto lbstk = xa_air_m4b_push_all(lb, nullptr);
+        if (xa_air_m4b_sexp_has_mv_prod_p(lbstk) || xa_air_m4b_sexp_calls_mvm_p(lbstk, m0)) {
           return true;
         } else {
           return xa_air_m4b_sexp_mv_esc_p(xa_air_m4b_push_all(lb, rem), m0);
@@ -3687,17 +3688,15 @@ using XaCompPred = std::function<bool(A)>;
     al_equal(nm, "f32-vec-ref"));
 }
 
-/// Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`.
+/// Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 // local
 [[nodiscard]] AlVal xa_air_m4b_bvar_name(auto b) {
   if (al_is_str(b)) {
     return b;
   } else if (al_is_sym(b)) {
     return al_str(b);
-  } else if (al_is_pair(b) && al_is_str(al_head(b))) {
-    return al_head(b);
-  } else if (al_is_pair(b) && al_is_sym(al_head(b))) {
-    return al_str(al_head(b));
+  } else if (al_is_pair(b)) {
+    return xa_air_m4b_bvar_name(al_head(b));
   } else {
     return nullptr;
   }

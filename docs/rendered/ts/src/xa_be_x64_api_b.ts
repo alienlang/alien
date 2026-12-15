@@ -1117,7 +1117,7 @@ function xaAirIpaSvnmInstsMvP(insts: unknown, i: bigint, n: bigint): boolean {
   }
 }
 
-/** True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call. */
+/** True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call. */
 // local
 function xaAirIpaSvnmBlksMvP(blks: unknown, b: bigint, nb: bigint): boolean {
   if ((b >= nb)) {
@@ -1126,7 +1126,7 @@ function xaAirIpaSvnmBlksMvP(blks: unknown, b: bigint, nb: bigint): boolean {
     const blk = al_vec_ref(blks, b);
     const tm = xaAirBlkTerm(blk);
     const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
-    if ((al_equal(top, "ret") && (xaListLen(xaAirTermArgs(tm)) > 1n))) {
+    if (((al_equal(top, "ret") || al_equal(top, "h.catch-ret")) && (xaListLen(xaAirTermArgs(tm)) > 1n))) {
       return true;
     } else {
       const ins = xaAirBlkInsts(blk);
