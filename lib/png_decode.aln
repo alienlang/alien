@@ -11,7 +11,6 @@
   (import png_geom :as pg)
   (import png_zlib :as pz)
   (import png_filter :as pf)
-  (import png_unfilter :as pu)
 
   ;; Decoded PNG image plus reported metadata (gamma = raw gAMA u32 or -1; srgb-intent = 0..3 or -1).
   (struct PngDecoded
@@ -100,9 +99,10 @@
     (idats (list (pair i64 i64)))
     (idat-total i64))
 
-  ;; Initial empty chunk parser state.
+  ;; Initial empty chunk parser state (shares one empty u8-vec sentinel).
   (def- init-st () -> PngSt
-    (make-pngst 0 0 0 0 0 nil nil (u8-vec-make 0 0) 0 nil nil (u8-vec-make 0 0) 0 0 0 -1 -1 0 nil 0))
+    (let ((emp (u8-vec-make 0 0)))
+      (make-pngst 0 0 0 0 0 nil nil emp 0 nil nil emp 0 0 0 -1 -1 0 nil 0)))
 
   ;; Ensures an error string carries a single "png: " prefix without doubling.
   (def- png-err ((e str)) -> str
@@ -134,8 +134,8 @@
                     ((res/Ok _)
                      (if (fx< (pf/png-expected-bytes w h ct bd im) 0)
                        (res/Err "png: filtered scanline size exceeds limit")
-                       (res/Ok (make-pngst w h bd ct im t nil (u8-vec-make 0 0) 0 nil nil (u8-vec-make 0 0)
-                                           0 0 0 -1 -1 0 nil 0))))))))))))
+                       (let ((emp (pngst-plte st)))
+                         (res/Ok (make-pngst w h bd ct im t nil emp 0 nil nil emp 0 0 0 -1 -1 0 nil 0)))))))))))))
 
   ;; Parses and validates a PLTE chunk payload.
   (def- handle-plte ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
@@ -199,15 +199,18 @@
              (res/Err "png: invalid sRGB rendering intent")
              (res/Ok (pngst-with-srgb st intent)))))))
 
-  ;; Records one IDAT chunk payload slice, enforcing consecutive IDAT ordering and PLTE presence for indexed color.
+  ;; Records one IDAT chunk payload slice in a single struct allocation, enforcing consecutive IDAT and PLTE ordering.
   (def- handle-idat ((st PngSt) (off i64) (clen i64)) -> (res/Result PngSt str)
     (cond
       ((fx= (pngst-idat-state st) 2) (res/Err "png: non-consecutive IDAT chunks"))
       ((and (fx= (pngst-ct st) 3) (not (pngst-has-plte st))) (res/Err "png: missing PLTE chunk before IDAT"))
       (t (let ((next-idats (if (fx> clen 0) (cons (cons off (fx+ off clen)) (pngst-idats st)) (pngst-idats st))))
-           (res/Ok (pngst-with-idat-total
-                     (pngst-with-idats (pngst-with-idat-state st 1) next-idats)
-                     (fx+ (pngst-idat-total st) clen)))))))
+           (res/Ok (make-pngst (pngst-w st) (pngst-h st) (pngst-bd st) (pngst-ct st) (pngst-interlace st)
+                               (pngst-has-ihdr st) (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
+                               (pngst-saw-trns st) (pngst-has-trns st) (pngst-trns-alpha st)
+                               (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
+                               (pngst-gamma st) (pngst-srgb st) 1 next-idats
+                               (fx+ (pngst-idat-total st) clen)))))))
 
   ;; Closes an open IDAT run when a non-IDAT chunk is encountered.
   (def- close-idat-run ((st PngSt)) -> PngSt
@@ -232,7 +235,7 @@
                     (want-crc (be32 data cend))
                     (got-crc (pz/crc32-range 0 data (fx+ pos 4) cend))
                     (next-pos (fx+ cend 4))
-                    (tag (be32 data (fx+ pos 4))))
+                    (tag (fxor (fxor (fxshl t0 24) (fxshl t1 16)) (fxor (fxshl t2 8) t3))))
                (cond
                  ((not (fx= want-crc got-crc)) (res/Err "png: chunk CRC mismatch"))
                  ((not (pngst-has-ihdr st))
@@ -273,161 +276,6 @@
                         ((fx= (fxand t0 32) 0) (res/Err "png: unknown critical chunk"))
                         (t (scan-chunks data n next-pos st0 lim))))))))))))
 
-  ;; Freezes an affine !u8-vec into an immutable u8-vec without copying.
-  (def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
-
-  ;; Loop-invariant context for direct 1-pass 8-bit palette decoding.
-  (struct Pal8Ctx
-    (raw str)
-    (ptab u8-vec)
-    (has-a bool)
-    (pn i64)
-    (w i64)
-    (h i64)
-    (out-rb i64))
-
-  ;; Builds a 1024-byte (256x4B) packed u8-vec palette for R5 flt=7/8 1-pass expand (RGB24 OOB slots pre-filled 0xFF).
-  ;; Uses a local !i32-vec (inline movl) + AVX2 flt=12 copy to avoid 256 u8-vec-set-u32 writability checks.
-  (def- build-pal8-i32! ((plte u8-vec) (trns u8-vec) (has-a bool) (pn i64) (i i64) (tab !i32-vec)) -> !i32-vec
-    (if (fx>= i pn)
-      tab
-      (let* ((po (fx* i 3))
-             (rgb (fxor (fxor (u8-vec-ref plte po) (fxshl (u8-vec-ref plte (fx+ po 1)) 8))
-                        (fxshl (u8-vec-ref plte (fx+ po 2)) 16)))
-             (v (if has-a
-                  (let ((a (u8-vec-ref trns i)))
-                    (fxor rgb (fxshl (fx- (fxxor a 128) 128) 24)))
-                  rgb)))
-        (build-pal8-i32! plte trns has-a pn (fx+ i 1) (i32-vec-set tab i v)))))
-
-  ;; Materializes the 1024-byte packed u8-vec palette LUT from plte and optional tRNS alpha.
-  (def- build-pal8-tab ((plte u8-vec) (trns u8-vec) (has-a bool) (pn i64) (i i64) (tab !u8-vec)) -> u8-vec
-    (let* (((ti !i32-vec) (build-pal8-i32! plte trns has-a pn i (i32-vec-make 256 (if has-a 0 -1))))
-           (emp (u8-vec-make 0 0)))
-      (freeze-u8 (u8-vec-png-unfilter-row 12 0 tab 0 ti 0 emp 0 256))))
-
-  ;; Validates that every byte in flat string raw[si..end) is strictly less than pn (only called when pn < 256).
-  (def- check-pal8-str ((raw str) (si i64) (end i64) (pn i64)) -> bool
-    (cond
-      ((fx>= si end) t)
-      ((fx>= (byte raw si) pn) nil)
-      (t (check-pal8-str raw (fx+ si 1) end pn))))
-
-  ;; Validates that every byte in borrowed u8-vec rp[si..end) is strictly less than pn (only called when pn < 256).
-  (def- check-pal8-u8 ((rp &u8-vec) (si i64) (end i64) (pn i64)) -> bool
-    (cond
-      ((fx>= si end) t)
-      ((fx>= (u8-vec-ref rp si) pn) nil)
-      (t (check-pal8-u8 rp (fx+ si 1) end pn))))
-
-  ;; Direct 1-pass row loop for non-interlaced 8-bit palette images using R5 flt=7/8 LUT expand.
-  ;; Strictly direct self-recursive so Wasm32 --wasm-no-tail-call runs in O(1) stack on arbitrary heights.
-  (def- decode-pal8-rows ((cx Pal8Ctx) (pos i64) (rowpair !u8-vec) (dst !u8-vec) (y i64)) -> (res/Result u8-vec str)
-    (let ((h (pal8ctx-h cx)))
-      (if (fx>= y h)
-        (res/Ok (freeze-u8 dst))
-        (let* ((raw (pal8ctx-raw cx))
-               (ft (byte raw pos))
-               (si (fx+ pos 1)))
-          (if (fx> ft 4)
-            (res/Err "png: invalid scanline filter type")
-            (let* ((w (pal8ctx-w cx))
-                   (pn (pal8ctx-pn cx))
-                   (doff (fx* y (pal8ctx-out-rb cx)))
-                   (has-prev (fx> y 0))
-                   (is-none (or (fx= ft 0) (and (fx= ft 2) (not has-prev))))
-                   (next-needs-prev (and (fx< (fx+ y 1) h) (fx>= (byte raw (fx+ si w)) 2))))
-              (if (and is-none (not next-needs-prev))
-                (if (pal8ctx-has-a cx)
-                  (if (and (fx< pn 256) (not (check-pal8-str raw si (fx+ si w) pn)))
-                    (res/Err "png: palette index out of range")
-                    (decode-pal8-rows cx (fx+ si w) rowpair
-                                      (u8-vec-png-unfilter-row 8 4 dst doff raw si (pal8ctx-ptab cx) 0 w) (fx+ y 1)))
-                  (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 7 3 dst doff raw si (pal8ctx-ptab cx) 0 w)))
-                    (if (fx= (u8-vec-len d1) 0)
-                      (res/Err "png: palette index out of range")
-                      (decode-pal8-rows cx (fx+ si w) rowpair d1 (fx+ y 1)))))
-                (let* ((cur-off (if (fx= (fxand y 1) 0) 0 w))
-                       (prev-off (fx- w cur-off))
-                       ((rp1 !u8-vec)
-                        (if (and (fx= ft 2) has-prev)
-                          (u8-vec-byte-op 0 rowpair cur-off raw si rowpair prev-off w)
-                          (pu/unfilter-str-to-u8-unchecked! raw pos rowpair cur-off prev-off has-prev w 1))))
-                  (if (pal8ctx-has-a cx)
-                    (if (and (fx< pn 256) (not (check-pal8-u8 rp1 cur-off (fx+ cur-off w) pn)))
-                      (res/Err "png: palette index out of range")
-                      (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 8 4 dst doff rp1 cur-off (pal8ctx-ptab cx) 0 w)))
-                        (decode-pal8-rows cx (fx+ si w) rp1 d1 (fx+ y 1))))
-                    (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 7 3 dst doff rp1 cur-off (pal8ctx-ptab cx) 0 w)))
-                      (if (fx= (u8-vec-len d1) 0)
-                        (res/Err "png: palette index out of range")
-                        (decode-pal8-rows cx (fx+ si w) rp1 d1 (fx+ y 1)))))))))))))
-
-  ;; Direct 1-pass row loop for non-interlaced 8-bit palette images directly from u8-vec raw (zero str copy).
-  (def- decode-pal8-rows-u8 ((raw u8-vec) (ptab u8-vec) (has-a bool) (pn i64) (w i64) (h i64) (out-rb i64)
-                             (pos i64) (rowpair !u8-vec) (dst !u8-vec) (y i64)) -> (res/Result u8-vec str)
-    (if (fx>= y h)
-      (res/Ok (freeze-u8 dst))
-      (let* ((ft (u8-vec-ref raw pos))
-             (si (fx+ pos 1)))
-        (if (fx> ft 4)
-          (res/Err "png: invalid scanline filter type")
-          (let* ((doff (fx* y out-rb))
-                 (has-prev (fx> y 0))
-                 (is-none (or (fx= ft 0) (and (fx= ft 2) (not has-prev))))
-                 (next-needs-prev (and (fx< (fx+ y 1) h) (fx>= (u8-vec-ref raw (fx+ si w)) 2))))
-            (if (and is-none (not next-needs-prev))
-              (if has-a
-                (if (and (fx< pn 256) (not (check-pal8-u8 raw si (fx+ si w) pn)))
-                  (res/Err "png: palette index out of range")
-                  (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rowpair
-                                       (u8-vec-png-unfilter-row 8 4 dst doff raw si ptab 0 w) (fx+ y 1)))
-                (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 7 3 dst doff raw si ptab 0 w)))
-                  (if (fx= (u8-vec-len d1) 0)
-                    (res/Err "png: palette index out of range")
-                    (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rowpair d1 (fx+ y 1)))))
-              (let* ((cur-off (if (fx= (fxand y 1) 0) 0 w))
-                     (prev-off (fx- w cur-off))
-                     (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                                ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                     ((rp1 !u8-vec) (u8-vec-png-unfilter-row flt 1 rowpair cur-off raw si rowpair prev-off w)))
-                (if has-a
-                  (if (and (fx< pn 256) (not (check-pal8-u8 rp1 cur-off (fx+ cur-off w) pn)))
-                    (res/Err "png: palette index out of range")
-                    (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 8 4 dst doff rp1 cur-off ptab 0 w)))
-                      (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rp1 d1 (fx+ y 1))))
-                  (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 7 3 dst doff rp1 cur-off ptab 0 w)))
-                    (if (fx= (u8-vec-len d1) 0)
-                      (res/Err "png: palette index out of range")
-                      (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rp1 d1 (fx+ y 1))))))))))))
-
-  ;; Fast direct 1-pass decoder for flat non-interlaced 8-bit palette PNGs directly from inflated u8-vec.
-  (def- decode-pal8-fast-u8 ((st PngSt) (raw u8-vec) (w i64) (h i64) (och i64)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
-    (let* ((pn (pngst-plte-n st))
-           (has-a (pngst-has-trns st))
-           (ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-a pn 0
-                                 (u8-vec-make 1024 (if has-a 0 255))))
-           (out-rb (fx* w och))
-           ((dst !u8-vec) (u8-vec-make (fx* h out-rb) 0))
-           ((rp !u8-vec) (u8-vec-make (fxshl w 1) 0)))
-      (match (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb 0 rp dst 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pix) (res/Ok (vec pix (vec) 0))))))
-
-  ;; Fast direct 1-pass decoder for flat non-interlaced 8-bit palette PNGs (replaces 4-pass lut256 + interleave).
-  (def- decode-pal8-fast ((st PngSt) (raw str) (w i64) (h i64) (och i64)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
-    (let* ((pn (pngst-plte-n st))
-           (has-a (pngst-has-trns st))
-           (ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-a pn 0
-                                 (u8-vec-make 1024 (if has-a 0 255))))
-           (out-rb (fx* w och))
-           ((dst !u8-vec) (u8-vec-make (fx* h out-rb) 0))
-           ((rp !u8-vec) (u8-vec-make (fxshl w 1) 0))
-           (cx (make-pal8ctx raw ptab has-a pn w h out-rb)))
-      (match (decode-pal8-rows cx 0 rp dst 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pix) (res/Ok (vec pix (vec) 0))))))
-
   ;; Builds a PngSpec descriptor from parsed header and chunk state for pixel decoding.
   (def- build-spec ((st PngSt) (och i64) (od i64) (ocs sym)) -> pf/PngSpec
     (pf/make-pngspec (pngst-w st) (pngst-h st) (pngst-bd st) (pngst-ct st) (pngst-interlace st)
@@ -438,73 +286,126 @@
   (def- inflate-idats ((data str) (st PngSt) (expected i64)) -> (res/Result pz/PngInflated str)
     (pz/zlib-inflate-png-slices data (reverse (pngst-idats st)) (pngst-idat-total st) expected))
 
+  ;; Wraps flat decoded pixel u8-vec into PngDecoded with exact Image validation.
+  (def- wrap-flat-decoded ((w i64) (h i64) (och i64) (od i64) (ocs sym) (pix u8-vec)
+                           (gamma i64) (srgb i64) (ct i64) (bd i64)) -> (res/Result PngDecoded str)
+    (match (img/image-make-cs w h och od ocs pix)
+      ((res/Err e) (res/Err (png-err e)))
+      ((res/Ok im-val) (res/Ok (make-pngdecoded im-val gamma srgb nil ct bd)))))
+
+  ;; Zero-overhead fast path for compact 3-chunk PNGs (IHDR + single IDAT + IEND, direct 8-bit non-interlaced).
+  ;; Returns (Err "") when layout or headers require the general chunk scanner so all error messages remain exact.
+  (def- try-decode-3chunk ((data str) (n i64) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
+    (if (or (fx< n 57) (fx> n 65536))
+      (res/Err "")
+      (let ((clen (be32 data 33))
+            (idat-end (fx- n 16)))
+        (if (or (not (fx= (be32 data 8) 13))
+                (not (fx= (be32 data 12) 1229472850))
+                (not (fx= (be32 data 37) 1229209940))
+                (fx<= clen 0)
+                (not (fx= (fx+ 41 clen) idat-end))
+                (not (fx= (be32 data (fx- n 12)) 0))
+                (not (fx= (be32 data (fx- n 8)) 1229278788))
+                (not (fx= (be32 data (fx- n 4)) 2923585666)))
+          (res/Err "")
+          (let ((w (be32 data 16))
+                (h (be32 data 20))
+                (bd (byte data 24))
+                (ct (byte data 25))
+                (cm (byte data 26))
+                (fm (byte data 27))
+                (im (byte data 28)))
+            (if (or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647)
+                    (not (fx= cm 0)) (not (fx= fm 0)) (not (fx= im 0))
+                    (not (fx= bd 8))
+                    (not (or (fx= ct 0) (fx= ct 2) (fx= ct 4) (fx= ct 6)))
+                    (not (fx= (be32 data 29) (pz/crc32-range 0 data 12 29)))
+                    (not (fx= (be32 data idat-end) (pz/crc32-range 0 data 37 idat-end))))
+              (res/Err "")
+              (let* ((och (out-channels ct nil))
+                     (ocs (out-colorspace ct nil)))
+                (match (img/image-check-dims w h och 8 lim)
+                  ((res/Err _) (res/Err ""))
+                  ((res/Ok _)
+                   (let ((expected (pf/png-expected-bytes w h ct 8 0)))
+                     (if (or (fx<= expected 0) (fx> expected 524288))
+                       (res/Err "")
+                       (match (pz/zlib-inflate-png data 41 idat-end expected)
+                         ((res/Err e) (res/Err (png-err e)))
+                         ((res/Ok inf)
+                          (let ((pr (match inf
+                                      ((pz/PngInfU8 raw raw-len) (pf/png-decode-direct-u8 raw raw-len w h och))
+                                      ((pz/PngInfStr raw) (pf/png-decode-direct-str raw w h och))
+                                      ((pz/PngInfChunks _ _) (res/Err "png: unexpected chunked inflate")))))
+                            (match pr
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok pix) (wrap-flat-decoded w h och 8 ocs pix -1 -1 ct 8)))))))))))))))))
+
+  ;; Decodes non-3-chunk PNGs after scan-chunks succeeds, routing streaming and general pixel reconstruction paths.
+  (def- decode-scanned ((data str) (st PngSt)) -> (res/Result PngDecoded str)
+    (let* ((w (pngst-w st))
+           (h (pngst-h st))
+           (ct (pngst-ct st))
+           (bd (pngst-bd st))
+           (im (pngst-interlace st))
+           (has-t (pngst-has-trns st))
+           (och (out-channels ct has-t))
+           (od (if (fx= bd 16) 16 8))
+           (ocs (out-colorspace ct has-t))
+           (expected (pf/png-expected-bytes w h ct bd im))
+           (obpp (fx* och (fxshr od 3)))
+           (tot (fx* (fx* w h) obpp))
+           (direct-stream-ok (and (fx= im 0) (or (fx= bd 8) (fx= bd 16)) (not has-t) (not (fx= ct 3))
+                                  (fx<= obpp 4) (fx> expected 524288) (fx<= tot 67108864)))
+           (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (fx= ct 3)
+                                (fx> expected 65536) (fx<= tot 67108864))))
+      (match (cond
+               (direct-stream-ok
+                (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h obpp))
+               (pal8-stream-ok
+                (let ((ptab (pf/build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-t (pngst-plte-n st))))
+                  (if has-t
+                    (pz/zlib-inflate-direct-pal8-rgba data (reverse (pngst-idats st)) (pngst-idat-total st)
+                                                      w h ptab (pngst-plte-n st))
+                    (pz/zlib-inflate-direct-pal8 data (reverse (pngst-idats st)) (pngst-idat-total st)
+                                                 w h ptab))))
+               (t (res/Err "")))
+        ((res/Ok pix) (wrap-flat-decoded w h och od ocs pix (pngst-gamma st) (pngst-srgb st) ct bd))
+        ((res/Err _)
+         (match (inflate-idats data st expected)
+           ((res/Err e) (res/Err (png-err e)))
+           ((res/Ok inf)
+            (let* ((sp (build-spec st och od ocs))
+                   (pix-r (match inf
+                            ((pz/PngInfStr raw) (pf/png-decode-pixels-str sp raw))
+                            ((pz/PngInfU8 raw raw-len) (pf/png-decode-pixels-u8 sp raw raw-len))
+                            ((pz/PngInfChunks _ chunks) (pf/png-decode-pixels sp chunks)))))
+              (match pix-r
+                ((res/Err e) (res/Err e))
+                ((res/Ok sto)
+                 (let ((image (if (fx= (vec-ref sto 2) 0)
+                                (img/image-make-cs w h och od ocs (vec-ref sto 0))
+                                (img/image-make-chunked w h och od ocs (vec-ref sto 1) (vec-ref sto 2)))))
+                   (match image
+                     ((res/Err e) (res/Err (png-err e)))
+                     ((res/Ok im-val)
+                      (res/Ok (make-pngdecoded im-val (pngst-gamma st) (pngst-srgb st)
+                                               (fx= im 1) ct bd))))))))))))))
+
   ;; Decodes PNG bytes under explicit resource limits, returning PngDecoded (Image + gAMA/sRGB metadata).
   (def png-decode-opts ((data str) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
     (if (not (valid-png-sig? data))
       (res/Err "png: invalid PNG signature")
-      (match (scan-chunks data (len data) 8 (init-st) lim)
-        ((res/Err e) (res/Err e))
-        ((res/Ok st)
-         (let* ((w (pngst-w st))
-                (h (pngst-h st))
-                (ct (pngst-ct st))
-                (bd (pngst-bd st))
-                (im (pngst-interlace st))
-                (has-t (pngst-has-trns st))
-                (och (out-channels ct has-t))
-                (od (if (fx= bd 16) 16 8))
-                (ocs (out-colorspace ct has-t))
-                (expected (pf/png-expected-bytes w h ct bd im))
-                (obpp (fx* och (fxshr od 3)))
-                (direct-stream-ok (and (fx= im 0) (or (fx= bd 8) (fx= bd 16)) (not has-t) (not (fx= ct 3))
-                                       (fx<= (fx* (fx* w h) obpp) 67108864)))
-                (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (fx= ct 3)
-                                     (fx<= (fx* (fx* w h) och) 67108864))))
-           (match (cond
-                    (direct-stream-ok
-                     (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h obpp))
-                    (pal8-stream-ok
-                     (let ((ptab (build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-t (pngst-plte-n st) 0
-                                                 (u8-vec-make 1024 (if has-t 0 255)))))
-                       (if has-t
-                         (pz/zlib-inflate-direct-pal8-rgba data (reverse (pngst-idats st)) (pngst-idat-total st)
-                                                           w h ptab (pngst-plte-n st))
-                         (pz/zlib-inflate-direct-pal8 data (reverse (pngst-idats st)) (pngst-idat-total st)
-                                                      w h ptab))))
-                    (t (res/Err "")))
-             ((res/Ok pix)
-              (match (img/image-make-cs w h och od ocs pix)
-                ((res/Err e) (res/Err (png-err e)))
-                ((res/Ok im-val)
-                 (res/Ok (make-pngdecoded im-val (pngst-gamma st) (pngst-srgb st) nil ct bd)))))
-             ((res/Err _)
-              (match (inflate-idats data st expected)
-                ((res/Err e) (res/Err (png-err e)))
-                ((res/Ok inf)
-                 (let* ((pix-r (match inf
-                                 ((pz/PngInfStr raw)
-                                  (if (and (fx= ct 3) (fx= bd 8) (fx= im 0)
-                                           (fx<= (fx* (fx* w h) och) 268435456))
-                                    (decode-pal8-fast st raw w h och)
-                                    (pf/png-decode-pixels-str (build-spec st och od ocs) raw)))
-                                 ((pz/PngInfU8 raw raw-len)
-                                  (if (and (fx= ct 3) (fx= bd 8) (fx= im 0)
-                                           (fx<= (fx* (fx* w h) och) 268435456))
-                                    (decode-pal8-fast-u8 st raw w h och)
-                                    (pf/png-decode-pixels-u8 (build-spec st och od ocs) raw raw-len)))
-                                 ((pz/PngInfChunks _ chunks)
-                                  (pf/png-decode-pixels (build-spec st och od ocs) chunks)))))
-                   (match pix-r
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok sto)
-                      (let ((image (if (fx= (vec-ref sto 2) 0)
-                                     (img/image-make-cs w h och od ocs (vec-ref sto 0))
-                                     (img/image-make-chunked w h och od ocs (vec-ref sto 1) (vec-ref sto 2)))))
-                        (match image
-                          ((res/Err e) (res/Err (png-err e)))
-                          ((res/Ok im-val)
-                           (res/Ok (make-pngdecoded im-val (pngst-gamma st) (pngst-srgb st)
-                                                    (fx= im 1) ct bd)))))))))))))))))
+      (let ((n (len data)))
+        (match (try-decode-3chunk data n lim)
+          ((res/Ok d) (res/Ok d))
+          ((res/Err e)
+           (if (fx> (len e) 0)
+             (res/Err e)
+             (match (scan-chunks data n 8 (init-st) lim)
+               ((res/Err e2) (res/Err e2))
+               ((res/Ok st) (decode-scanned data st)))))))))
 
   ;; Decodes PNG bytes under default limits (16384x16384, 256 MP, 1 GiB).
   (def png-decode ((data str)) -> (res/Result PngDecoded str)
