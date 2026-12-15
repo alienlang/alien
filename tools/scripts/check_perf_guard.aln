@@ -1149,7 +1149,8 @@
 ;; an ELF64 executable with in-bounds program headers and a non-empty executable
 ;; PT_LOAD; an ELF64 relocatable with an in-bounds section table after the ELF header, a valid section-name index and
 ;; a non-empty executable section. Wasm32 outputs must be a Wasm module (magic, version 1) whose sections exactly tile
-;; the file and include a non-empty code section with one body per function-section entry.
+;; the file and include a non-empty code section with one body per function-section entry, the bodies exactly filling
+;; it and each ending with the end opcode.
 (def- output-valid-p ((b str) (target str)) -> bool
   (cond
     ((s/starts-with target "wasm32") (wasm-valid-p b))
@@ -1181,7 +1182,18 @@
                   (cnt (if (or (fx= id 3) (fx= id 10)) (leb-u32 b (cdr sz) 0 1 0) nil)))
              (and (fx<= end (len b))
                   (or (not (or (fx= id 3) (fx= id 10))) (and (pairp cnt) (fx<= (cdr cnt) end)))
+                  (or (not (fx= id 10)) (code-bodies-p b (cdr cnt) end (car cnt)))
                   (wasm-sections b end (if (fx= id 3) (car cnt) funcs) (if (fx= id 10) (car cnt) bodies))))))))
+
+;; True when n code bodies starting at offset i exactly fill the code section ending at end, each one a LEB128 size
+;; followed by that many bytes, non-empty and ending with the end opcode (0x0b).
+(def- code-bodies-p ((b str) (i i64) (end i64) (n i64)) -> bool
+  (if (fx<= n 0)
+    (fx= i end)
+    (let ((sz (leb-u32 b i 0 1 0)))
+      (and (pairp sz) (fx> (car sz) 0)
+           (let ((be (fx+ (cdr sz) (car sz))))
+             (and (fx<= be end) (fx= (at b (fx- be 1)) 11) (code-bodies-p b be end (fx- n 1))))))))
 
 ;; Unsigned LEB128 (at most 5 bytes) at offset i: (value . next-offset), or nil when it runs past the end or is too
 ;; long; mult is 128 to the power of the bytes already read.
@@ -2362,6 +2374,8 @@
                      (emit-valid-p "app_alienpic_ambc" (st-ambc 1 80)) (not (emit-valid-p "app_alienpic_ambc" (st-ambc 1 81)))
                      (not (emit-valid-p "app_alienpic_ambc" (st-ambc 2 80)))
                      (emit-valid-p "app_alienpic_wasm" (st-wasm (list 3 2 1 0 10 4 1 2 0 11)))
+                     (not (emit-valid-p "app_alienpic_wasm" (st-wasm (list 3 2 1 0 10 4 1 2 0 1))))
+                     (not (emit-valid-p "app_alienpic_wasm" (st-wasm (list 3 2 1 0 10 5 1 2 0 11 0))))
                      (not (emit-valid-p "app_alienpic_wasm" (st-ambc 1 80))) (equal (magic-bytes "WASM") (sub (st-wasm nil) 0 4))
                      (equal (at (emit-out "app_alienpic_wasm" 2) 0) "alienpic.r2.wasm")
                      (not (rel-valid-p (st-elf (list (vec 1 5 64 64)))))
