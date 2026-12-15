@@ -64,7 +64,7 @@
            (p (f64- 1.0 (f64* u2 p))))
       (f64* u p)))
 
-  ;; Pure f64 atan2(y, x) in [-pi, +pi] (< 1e-11 rad), propagating NaN and handling +/-Inf quadrants.
+  ;; Pure f64 atan2(y, x) in [-pi, +pi] (< 2e-8 rad), propagating NaN and handling signed-zero and +/-Inf quadrants.
   (def atan2-f64 ((y f64) (x f64)) -> f64
     (if (or (not (f64= x x)) (not (f64= y y)))
       (f64/ 0.0 0.0)
@@ -72,7 +72,11 @@
              (ay (fabs y))
              (m (if (f64> ax ay) ax ay)))
         (if (f64= m 0.0)
-          0.0
+          (let ((neg-x (f64< (f64/ 1.0 x) 0.0))
+                (neg-y (f64< (f64/ 1.0 y) 0.0)))
+            (if neg-x
+              (if neg-y (f64- 0.0 (pi64)) (pi64))
+              y))
           (let* ((mn (if (f64< ax ay) ax ay))
                  (t0 (if (and (not (finite-p ax)) (not (finite-p ay))) 1.0 (f64/ mn m)))
                  (hi (f64> t0 0.41421356237309503))
@@ -80,7 +84,10 @@
                  (r0 (f64+ (if hi (f64* 0.25 (pi64)) 0.0) (atan-small u)))
                  (r1 (if (f64> ay ax) (f64- (f64* 0.5 (pi64)) r0) r0))
                  (r2 (if (f64< x 0.0) (f64- (pi64) r1) r1)))
-            (if (f64< y 0.0) (f64- 0.0 r2) r2))))))
+            (cond
+              ((f64< y 0.0) (f64* -1.0 r2))
+              ((and (f64= ay 0.0) (f64< (f64/ 1.0 y) 0.0)) (f64* -1.0 r2))
+              (t r2)))))))
 
   ;; Pure f64 acos(x) on [-1, 1] via atan2(sqrt(1 - x^2), x).
   (def- acos-f64 ((x f64)) -> f64
