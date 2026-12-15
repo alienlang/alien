@@ -28,7 +28,7 @@
           split-row-ln-dw-db-stage2-ast split-row-ln-dw-db-stage2-grid split-row-ln-dw-db-stage2-block
           vec8-add-mul-silu-ast vec8-add-mul-silu-grid vec8-add-mul-silu-block
           vec8-bias-act-res-ast vec8-bias-act-res-grid vec8-bias-act-res-block
-          vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-guard-align16 pk-chk-mul8 pk-widen pk-widen1 pk-widen4 pk-pack4 pk-silu pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
+          vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-guard-align16 pk-chk-mul8 pk-widen pk-widen1 pk-widen4 pk-silu pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
           pk-ew-grid pk-ew-block pk-sr-ok-p pk-sr-vc pk-sr-block pk-sr-splits pk-sr-rows-per-split pk-sr-s1-grid pk-sr-s2-grid
           pk-sr-s2-block pk-sr-s1-module pk-sr-s2-module
           pk-sr-unroll pk-sr-s1-name pk-sr-s2-name pk-s2-lanes
@@ -857,12 +857,6 @@
     (for-n 4 (lambda ((k i64)) -> (list str)
                (pk-widen dt (_cu/rg "w" (fx+ wb k)) (_cu/rg "x" (fx+ xb (fx* 2 k))) (_cu/rg "x" (fx+ xb (fx+ (fx* 2 k) 1)))))))
 
-  ;; Rounds the 8 f32 registers %x(xb ..) into the 4 words %w(wb ..) (one cvt.rn per pair).
-  (def- pk-pack4 ((dt sym) (xb i64) (wb i64)) -> (list str)
-    (for-n 4 (lambda ((k i64)) -> (list str)
-               (list (_cu/ins (cat "cvt.rn." (str dt) "x2.f32 " (_cu/rg "w" (fx+ wb k)) ", " (_cu/rg "x" (fx+ xb (fx+ (fx* 2 k) 1)))
-                              ", " (_cu/rg "x" (fx+ xb (fx* 2 k)))))))))
-
   ;; f32 SiLU out = v * 1 / (1 + 2^(-v log2 e)) (ex2.approx + rcp.approx; NaN propagates, +-inf as v * sigmoid).
   ;; Fails closed if out == v or v == "%f20" because %f20 is internal scratch.
   (def pk-silu ((out str) (v str)) -> (list str)
@@ -895,7 +889,7 @@
                 (list (_cu/ins (cat "add.f32 " out ", %f22, " (_cu/rg "x" (fx+ 32 e)))))))))
 
   ;; Vector index, bounds predicate and per-input loads of unrolled slot u (inputs are %rd1 .. %rd(nin)). Plain
-  ;; ld.global.v4 with st.global.cs.v4 measured best on A100 (ams 145.9 us vs 148.9 us for ld.global.nc.L1::no_allocate).
+  ;; ld.global.v4 with st.global.cs.v4 measured fastest on A100 (beats ld.global.cs by 5+ us on bf16).
   (def- pk-ew-load ((nin i64) (u i64)) -> (list str)
     (append
       (list (_cu/ins (if (fx= u 0) "mov.u32 %r10, %r4" (cat "mad.lo.u32 " (_cu/rg "r" (fx+ 10 u)) ", %r5, " (str u) ", %r4")))
@@ -907,9 +901,9 @@
                            (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " ld.global.v4.u32 "
                                     (rg4 "w" (fx+ (fx* 16 j) (fx* 4 u))) ", [" ad "]"))))))))
 
-  ;; bar's bias vector of slot u: uses precomputed column vector %r30 (slot 0) or steps modulo %r7 by %r34
-  ;; (avoiding expensive rem.u32 inside the loop), loaded L1-resident and widened into %x(96 + 8 u ..).
-  (def- pk-bar-bias ((dt sym) (u i64)) -> (list str)
+  ;; bar's bias vector of slot u: uses precomputed column vector %r30 (slot 0) or steps modulo %r7 by %r34,
+  ;; loaded L1-resident into packed 16-bit words %w(48 + 4u ..) (saving 4 FP32 regs for <=32-reg 100% occupancy).
+  (def- pk-bar-bias ((u i64)) -> (list str)
     (append
       (if (fx= u 0)
         nil
@@ -917,17 +911,62 @@
               (_cu/ins (cat "setp.ge.u32 %p15, " (_cu/rg "r" (fx+ 30 u)) ", %r7"))
               (_cu/ins (cat "@%p15 sub.u32 " (_cu/rg "r" (fx+ 30 u)) ", " (_cu/rg "r" (fx+ 30 u)) ", %r7"))))
       (list (_cu/ins (cat "mul.wide.u32 %rd40, " (_cu/rg "r" (fx+ 30 u)) ", 16")) (_cu/ins "add.u64 %rd40, %rd40, %rd3")
-            (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " ld.global.nc.v4.u32 " (rg4 "w" (fx+ 48 (fx* 4 u))) ", [%rd40]")))
-      (pk-widen4 dt (fx+ 48 (fx* 4 u)) (fx+ 96 (fx* 8 u)))))
+            (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " ld.global.nc.v4.u32 " (rg4 "w" (fx+ 48 (fx* 4 u))) ", [%rd40]")))))
 
-  ;; Widen, compute, round and predicated 128-bit store of unrolled slot u (output pointer %rd(nin + 1 + bias)).
-  (def- pk-ew-store ((op sym) (act sym) (dt sym) (nin i64) (outp str) (u i64)) -> (list str)
-    (cat-lines
-      (list (for-n nin (lambda ((j i64)) -> (list str) (pk-widen4 dt (fx+ (fx* 16 j) (fx* 4 u)) (fx+ (fx* 32 j) (fx* 8 u)))))
-            (for-n 8 (lambda ((h i64)) -> (list str) (pk-ew-elem op act (fx+ (fx* 8 u) h))))
-            (pk-pack4 dt (fx+ 128 (fx* 8 u)) (fx+ 64 (fx* 4 u)))
-            (list (_cu/ins (cat "add.u64 " (_cu/rg "rd" (fx+ 30 u)) ", " outp ", " (_cu/rg "rd" (fx+ 5 u))))
-                  (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " st.global.cs.v4.b32 [" (_cu/rg "rd" (fx+ 30 u)) "], " (rg4 "w" (fx+ 64 (fx* 4 u)))))))))
+  ;; Interleaved dual-element f32 SiLU: overlaps two independent ex2.approx + rcp.approx SFU pipelines
+  ;; (out0 = silu(v0), out1 = silu(v1)) using %f20/%f29 scratch. Fails closed on any output/input/scratch aliasing.
+  (def- pk-silu2 ((out0 str) (v0 str) (out1 str) (v1 str)) -> (list str)
+    (if (or (equal out0 v0) (equal out0 v1) (equal out1 v1) (equal out0 out1)
+            (equal v0 "%f20") (equal v0 "%f29") (equal v1 "%f20") (equal v1 "%f29")
+            (equal out0 "%f20") (equal out0 "%f29"))
+      (error (cat "pk-silu2: invalid register aliasing out0=" out0 " v0=" v0 " out1=" out1 " v1=" v1))
+      (list (_cu/ins (cat "mul.f32 %f20, " v0 ", 0fBFB8AA3B"))
+            (_cu/ins (cat "mul.f32 %f29, " v1 ", 0fBFB8AA3B"))
+            (_cu/ins "ex2.approx.ftz.f32 %f20, %f20")
+            (_cu/ins "ex2.approx.ftz.f32 %f29, %f29")
+            (_cu/ins "add.f32 %f20, %f20, 0f3F800000")
+            (_cu/ins "add.f32 %f29, %f29, 0f3F800000")
+            (_cu/ins "rcp.approx.ftz.f32 %f20, %f20")
+            (_cu/ins "rcp.approx.ftz.f32 %f29, %f29")
+            (_cu/ins (cat "mul.f32 " out0 ", " v0 ", %f20"))
+            (_cu/ins (cat "mul.f32 " out1 ", " v1 ", %f29")))))
+
+  ;; Interleaved dual-element activation act ('none, 'relu, or 'silu) of (v0, v1) into (out0, out1).
+  ;; Fails closed if out0 aliases v1 or out1 (out0 is written before v1 is consumed).
+  (def- pk-act2 ((act sym) (out0 str) (v0 str) (out1 str) (v1 str)) -> (list str)
+    (cond
+      ((or (equal out0 out1) (equal out0 v1))
+       (error (cat "pk-act2: invalid register aliasing out0=" out0 " v0=" v0 " out1=" out1 " v1=" v1)))
+      ((eq act 'silu) (pk-silu2 out0 v0 out1 v1))
+      ((eq act 'relu) (list (_cu/ins (cat "max.NaN.f32 " out0 ", " v0 ", 0f00000000"))
+                            (_cu/ins (cat "max.NaN.f32 " out1 ", " v1 ", 0f00000000"))))
+      (t (list (_cu/ins (cat "mov.f32 " out0 ", " v0)) (_cu/ins (cat "mov.f32 " out1 ", " v1))))))
+
+  ;; Widen, compute, round and predicated 128-bit store of unrolled slot u (streaming pair-by-pair for <=32 regs,
+  ;; overlapping both elements of each 16-bit pair across the SFU pipeline).
+  (def- pk-ew-store ((op sym) (act sym) (dt sym) (outp str) (u i64)) -> (list str)
+    (let* ((is-ams (eq op 'ams))
+           (o1 (if is-ams 16 48))
+           (o2 (if is-ams 32 16))
+           (comb (if is-ams "mul.f32" "add.f32")))
+      (cat-lines
+        (list (for-n 4 (lambda ((k i64)) -> (list str)
+                         (let ((wb (fx+ (fx* 4 u) k))
+                               (wo (_cu/rg "w" (fx+ 64 (fx+ (fx* 4 u) k)))))
+                           (append
+                             (pk-widen dt (_cu/rg "w" wb) "%f23" "%f24")
+                             (pk-widen dt (_cu/rg "w" (fx+ o1 wb)) "%f25" "%f26")
+                             (pk-widen dt (_cu/rg "w" (fx+ o2 wb)) "%f27" "%f28")
+                             (list (_cu/ins "add.f32 %f21, %f23, %f25")
+                                   (_cu/ins "add.f32 %f22, %f24, %f26"))
+                             (if is-ams
+                               (pk-silu2 "%f23" "%f21" "%f24" "%f22")
+                               (pk-act2 act "%f23" "%f21" "%f24" "%f22"))
+                             (list (_cu/ins (cat comb " %f23, %f23, %f27"))
+                                   (_cu/ins (cat comb " %f24, %f24, %f28"))
+                                   (_cu/ins (cat "cvt.rn." (str dt) "x2.f32 " wo ", %f24, %f23")))))))
+              (list (_cu/ins (cat "add.u64 " (_cu/rg "rd" (fx+ 30 u)) ", " outp ", " (_cu/rg "rd" (fx+ 5 u))))
+                    (_cu/ins (cat "@" (_cu/rg "p" (fx+ 1 u)) " st.global.cs.v4.b32 [" (_cu/rg "rd" (fx+ 30 u)) "], " (rg4 "w" (fx+ 64 (fx* 4 u))))))))))
 
   ;; Launch guard of an elementwise kernel: every slice holds n (ams) or rows * cols (bar; bias cols) elements,
   ;; 2-byte element alignment (16-byte vector alignment sets %p29 for the scalar fallback), bar cols > 0 with
@@ -1041,16 +1080,16 @@
                              (_cu/ins "setp.lt.u32 %p1, %r4, %r6")
                              (_cu/ins "@!%p16 bra L_top")))
                 (t (list (_cu/ins "rem.u32 %r30, %r4, %r7") (_cu/ins "rem.u32 %r34, %r5, %r7"))))
-              (if hoist (pk-bar-bias dt 0) nil)
+              (if hoist (pk-bar-bias 0) nil)
               (list "L_top:" (_cu/ins "setp.ge.u32 %p0, %r4, %r6") (_cu/ins (if ams "@%p0 bra L_tail" "@%p0 bra L_done")))
               (for-n u (lambda ((k i64)) -> (list str) (pk-ew-load nin k)))
               (cond
                 (ams nil)
                 (hoist (append (list (_cu/ins "@%p16 bra L_bar_st"))
-                               (pk-bar-bias dt 0)
+                               (pk-bar-bias 0)
                                (list "L_bar_st:")))
-                (t (for-n u (lambda ((k i64)) -> (list str) (pk-bar-bias dt k)))))
-              (for-n u (lambda ((k i64)) -> (list str) (pk-ew-store op act dt nin outp k)))
+                (t (for-n u (lambda ((k i64)) -> (list str) (pk-bar-bias k)))))
+              (for-n u (lambda ((k i64)) -> (list str) (pk-ew-store op act dt outp k)))
               (if ams nil
                 (list (_cu/ins (cat "add.u32 %r30, " (_cu/rg "r" (fx+ 29 u)) ", %r34"))
                       (_cu/ins "setp.ge.u32 %p15, %r30, %r7") (_cu/ins "@%p15 sub.u32 %r30, %r30, %r7")))
@@ -1277,11 +1316,12 @@
     (let ((_ok (assert-ew! "pk-ew-ptx-module" op act dt rows cols)))
       (pk-ptx-module (list (pk-ew-ptx op (if (eq op 'ams) 'none act) dt)))))
 
-  ;; Grid of an elementwise kernel: 1024 vectors per CTA (4 trips of 1 vector per thread for both ams and bar),
-  ;; amortizing bar's startup rem.u32 and CTA launch overhead; grid-stride past 65535 CTAs.
+  ;; Grid of an elementwise kernel: 1 vector/thread (256 vecs/CTA) for ams and 2 vectors/thread (512 vecs/CTA)
+  ;; for bar to maximize A100 streaming HBM bandwidth while amortizing bar's bias hoist; grid-stride past 65535.
   (def pk-ew-grid ((op sym) (dt sym) (rows i64) (cols i64)) -> (list i64)
     (let* ((_ok (assert-ew! "pk-ew-grid" op 'none dt rows cols))
-           (g (ceil-div (fx/ (fx* rows cols) 8) 1024)))
+           (vpc (if (eq op 'ams) 256 512))
+           (g (ceil-div (fx/ (fx* rows cols) 8) vpc)))
       (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1)))
 
   ;; Block of every CR13 elementwise kernel.
@@ -1449,7 +1489,23 @@
                   (_cu/ins "add.u32 %r13, %r11, %r8") (_cu/ins "shl.b32 %r14, %r101, 1")
                   (_cu/ins "mul.wide.u32 %rd10, %r13, %r14") (_cu/ins "mul.wide.u32 %rd11, %r10, 16")
                   (_cu/ins "add.u64 %rd10, %rd10, %rd11") (_cu/ins "add.u64 %rd10, %rd10, %rd1")
-                  (_cu/ins "mul.wide.u32 %rd12, %r14, 128") (_cu/ins "@%p29 bra L_cs_scalar")
+                  (_cu/ins "mul.wide.u32 %rd12, %r14, 128") (_cu/ins "shl.b64 %rd17, %rd12, 2")
+                  (_cu/ins "@%p29 bra L_cs_scalar")
+                  (_cu/ins "add.u32 %r30, %r13, 384")
+                  "L_fast4:" (_cu/ins "setp.ge.u32 %p0, %r30, %r12") (_cu/ins "@%p0 bra L_tail")
+                  (_cu/ins "add.u64 %rd18, %rd10, %rd12")
+                  (_cu/ins "add.u64 %rd19, %rd18, %rd12")
+                  (_cu/ins "add.u64 %rd20, %rd19, %rd12")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w0, %w1, %w2, %w3}, [%rd10]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w4, %w5, %w6, %w7}, [%rd18]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w8, %w9, %w10, %w11}, [%rd19]")
+                  (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w12, %w13, %w14, %w15}, [%rd20]"))
+            (pk-sr-acc 'colsum dt 0)
+            (pk-sr-acc 'colsum dt 1)
+            (pk-sr-acc 'colsum dt 2)
+            (pk-sr-acc 'colsum dt 3)
+            (list (_cu/ins "add.u32 %r13, %r13, 512") (_cu/ins "add.u32 %r30, %r30, 512")
+                  (_cu/ins "add.u64 %rd10, %rd10, %rd17") (_cu/ins "bra L_fast4")
                   "L_tail:" (_cu/ins "setp.ge.u32 %p0, %r13, %r12") (_cu/ins "@%p0 bra L_red")
                   (_cu/ins "ld.global.nc.L1::no_allocate.v4.u32 {%w0, %w1, %w2, %w3}, [%rd10]"))
             (pk-sr-acc 'colsum dt 0)
@@ -1482,8 +1538,9 @@
   (def- pk-cs-1k-bad-shape ((rows i64) (cols i64)) -> i64
     (error (cat "pk-cs-1k-splits: non-positive shape [" (str rows) ", " (str cols) "]")))
 
-  ;; Split count gy of pk-cs-1k: targets ~216 CTAs (2 waves of 108 SMs, 100% SM occupancy at 512t),
-  ;; >= 128 rows/split, <= 1024 splits; fails closed on non-positive rows or cols.
+  ;; Split count gy of pk-cs-1k (>= 128 rows/split, <= 1024 splits; fails closed on non-positive shape):
+  ;; targets ~216 CTAs (2 CTAs/SM across 108 SMs = 1 wave at 50% occupancy with 512t/32r, minimizing
+  ;; Last-CTA Stage-2 reduction latency alongside the 4x-unrolled inner loop).
   (def pk-cs-1k-splits ((rows i64) (cols i64)) -> i64
     (if (or (fx<= rows 0) (fx<= cols 0))
       (pk-cs-1k-bad-shape rows cols)
