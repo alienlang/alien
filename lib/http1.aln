@@ -780,7 +780,7 @@
                  (bind ((name str) (val str) (kind i64) (herr (? str))) (parse-header-line-fast raw pos le)
                    (cond
                      ((not (null herr)) (values 2 "" nil 0 0 herr))
-                     ((and (fx>= kind 1) (fx<= kind 3))
+                     ((or (fx> kind 0) (forbidden-trailer-name? name))
                       (values 2 "" nil 0 0 "http1: forbidden framing or routing header in chunked trailer"))
                      (t (decode-chunked-trailers-mv raw next start n lim1 max-hdrs cnt2 (fx- ext-rem line-cost)
                                                     chunks sb (cons (cons name val) trs))))))))))))))

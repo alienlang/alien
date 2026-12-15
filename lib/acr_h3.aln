@@ -346,19 +346,19 @@
         (equal n "upgrade") (and (equal n "te") (not (equal v "trailers")))))
 
   ;; True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-  ;; and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
-  (def- fields-allowed ((fs (list (pair str str))) (allowed (list str)) (seen (list str))) -> bool
+  ;; and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
+  (def- fields-allowed ((fs (list (pair str str))) (allowed (list str)) (seen (list str)) (allow-te bool)) -> bool
     (if (null fs) t
       (let ((n (car (car fs))))
         (cond
           ((conn-specific n (cdr (car fs))) nil)
           ((equal n "te")
-           (if (not (null (member "te" seen))) nil
-             (fields-allowed (cdr fs) allowed (cons "te" seen))))
+           (if (or (not allow-te) (not (null (member "te" seen)))) nil
+             (fields-allowed (cdr fs) allowed (cons "te" seen) allow-te)))
           ((pseudo-p n)
            (if (or (null (member n allowed)) (not (null (member n seen)))) nil
-             (fields-allowed (cdr fs) allowed (cons n seen))))
-          (t (fields-allowed (cdr fs) allowed seen))))))
+             (fields-allowed (cdr fs) allowed (cons n seen) allow-te)))
+          (t (fields-allowed (cdr fs) allowed seen allow-te))))))
 
   ;; Number of fields named name.
   (def- count-field ((fs (list (pair str str))) (name str) (acc i64)) -> i64
@@ -389,21 +389,21 @@
     (let ((m (h3-header-get fs ":method"))
           (sc (h3-header-get fs ":scheme"))
           (p (h3-header-get fs ":path")))
-      (and (fields-valid fs nil) (fields-allowed fs (list ":method" ":scheme" ":authority" ":path") nil)
+      (and (fields-valid fs nil) (fields-allowed fs (list ":method" ":scheme" ":authority" ":path") nil t)
            (token-ok m 0) (host-authority-ok fs)
            (if (equal m "CONNECT")
              (and (fx= (count-field fs ":scheme" 0) 0) (fx= (count-field fs ":path" 0) 0)
                   (fx= (count-field fs ":authority" 0) 1) (has-port-p (h3-header-get fs ":authority")))
              (and (scheme-ok sc) (path-ok m sc p))))))
 
-  ;; True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+  ;; True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
   (def- response-fields-ok ((fs (list (pair str str)))) -> bool
-    (and (fields-valid fs nil) (fields-allowed fs (list ":status") nil) (fx= (count-field fs ":status" 0) 1)))
+    (and (fields-valid fs nil) (fields-allowed fs (list ":status") nil nil) (fx= (count-field fs ":status" 0) 1)))
 
   ;; True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
   ;; connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
   (def- trailers-fields-ok ((fs (? (list (pair str str))))) -> bool
-    (and (not (null fs)) (fields-valid fs nil) (fields-allowed fs nil nil)
+    (and (not (null fs)) (fields-valid fs nil) (fields-allowed fs nil nil nil)
          (fx= (count-field fs "content-length" 0) 0)
          (fx= (count-field fs "host" 0) 0)
          (fx= (count-field fs "te" 0) 0)))
@@ -451,7 +451,7 @@
         (if (or (fx< a 1) (fx> a 5) (fx< b 0) (fx> b 9) (fx< c 0) (fx> c 9)) -1 (fx+ (fx* a 100) (fx+ (fx* b 10) c))))))
 
   ;; Preserve connection-level framing errors without allocating a frame list.
-  (struct H3Parsed (code i64) (fields (list (pair str str))) (status i64) (body str))
+  (struct H3Parsed (code i64) (fields (list (pair str str))) (status i64) (body str) (has-trailers bool))
 
   ;; Bound work on frames that make no progress on headers or body bytes.
   (def- ignorable-frame-limit () -> i64 8192)
@@ -490,7 +490,8 @@
                            (decode (fn (str) (pair (? (list (pair str str))) bool) !e))
                            (fs (list (pair str str))) (st i64) (body !strbuf) (trailers bool)) -> H3Parsed !e
     (cond
-      ((fx= off (len wire)) (make-h3parsed (if (fx= st -2) -1 0) fs st (if (fx< st 0) "" (strbuf-to-str body))))
+      ((fx= off (len wire))
+       (make-h3parsed (if (fx= st -2) -1 0) fs st (if (fx< st 0) "" (strbuf-to-str body)) trailers))
       (t
        (let* ((size (len wire))
               (type-ok (qw/vlq-ok wire off size))
@@ -503,8 +504,8 @@
               (err (message-frame-error ft (and len-ok (fx<= n (fx- size p))) response))
               (end (if (fx= err 0) (fx+ p n) p)))
          (cond
-           ((fx> err 0) (make-h3parsed err nil -1 ""))
-           ((fx< rem 0) (make-h3parsed 0 nil -1 ""))
+           ((fx> err 0) (make-h3parsed err nil -1 "" nil))
+           ((fx< rem 0) (make-h3parsed 0 nil -1 "" nil))
            ((fx< st 0) (message-loop wire end rem interim response decode nil st body nil))
            ((fx= ft 0)
             (cond ((or (null fs) trailers) (message-loop wire end rem interim response decode nil -1 body nil))
@@ -517,7 +518,7 @@
                       (fields (car dec))
                       (status (if (cdr dec) -2 (message-status fields response))))
                  (if (and (fx= status 1) (fx>= interim (interim-limit)))
-                   (make-h3parsed 0 nil -1 "")
+                   (make-h3parsed 0 nil -1 "" nil)
                    (message-loop wire end rem (if (fx= status 1) (fx+ interim 1) interim) response decode
                      (if (or (fx< status 0) (fx= status 1)) nil fields) status body nil))))
               ((not trailers)
@@ -535,11 +536,14 @@
         (make-h3request (h3-header-get fs ":method") (h3-header-get fs ":path")
           (h3-header-get fs ":authority") (regular-fields fs nil) body))))
 
-  ;; Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+  ;; Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
   (def- parsed-response ((p H3Parsed) (head bool)) -> (? H3Response)
     (let* ((fs (h3parsed-fields p)) (body (h3parsed-body p)) (st (h3parsed-status p))
            (no-content (or head (fx= st 204) (fx= st 304))))
-      (if (or (null fs) (and no-content (fx> (len body) 0)) (not (length-ok fs (len body) (not no-content)))) nil
+      (if (or (null fs)
+              (and no-content (or (fx> (len body) 0) (h3parsed-has-trailers p)))
+              (not (length-ok fs (len body) (not no-content))))
+        nil
         (make-h3response st (regular-fields fs nil) body))))
 
   ;; Parse a complete request with static QPACK, or nil on malformed or excessive framing.
@@ -1294,7 +1298,7 @@
                       (t (read-request c sid owner (list init) ilen grant deadline)))))
                  (t (read-request c sid owner nil 0 0 deadline))))
            (wire (h3body-wire rd))
-           (parsed (if (null wire) (make-h3parsed 0 nil -1 "") (parse-message-opt wire sid owner nil qpack-on deadline)))
+           (parsed (if (null wire) (make-h3parsed 0 nil -1 "" nil) (parse-message-opt wire sid owner nil qpack-on deadline)))
            (code (h3parsed-code parsed))
            (req (parsed-request parsed))
            (_rel (if (fx> (h3body-held rd) 0) (send owner (H3Charge (self) 0 (fx- 0 (h3body-held rd)))) nil)))
@@ -1898,7 +1902,7 @@
   (def- finish-response ((cl H3Client) (sid i64) (rr (pair sym str)) (head bool) (deadline i64))
       -> (res/Result H3Response sym) (!io !actors)
     (let* ((c (h3client-conn cl)) (qon (h3client-qpack cl)) (tag (car rr))
-           (parsed (if (eq tag 'ok) (parse-message-opt (cdr rr) sid (h3client-ctl cl) t qon deadline) (make-h3parsed 0 nil -1 "")))
+           (parsed (if (eq tag 'ok) (parse-message-opt (cdr rr) sid (h3client-ctl cl) t qon deadline) (make-h3parsed 0 nil -1 "" nil)))
            (code (h3parsed-code parsed))
            (pr (parsed-response parsed head)))
       (cond
