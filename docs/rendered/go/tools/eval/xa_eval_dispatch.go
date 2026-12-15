@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 21 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 22 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 package alien
 
@@ -289,7 +289,7 @@ func xaeDispatchPureTail(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-read-i64-fx"), alSym("ffi-write-i64"), alSym("ffi-read-i32"), alSym("ffi-read-u32"), alSym("ffi-write-i32"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-read-f32"), alSym("ffi-write-f32"), alSym("ffi-read-u32-be"), alSym("ffi-write-u32-be"), alSym("ffi-read-u64-be"), alSym("ffi-write-u64-be"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-memeq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-parse-f64-to"), alSym("ffi-read-leb128-to"), alSym("ffi-read-zigzag-to"), alSym("ffi-read-zigzag-array"), alSym("ffi-write-leb128"), alSym("ffi-write-zigzag"), alSym("ffi-write-zigzag-from"), alSym("ffi-write-zigzag-array"), alSym("ffi-write-i64-dec"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-read-i32-vec"), alSym("ffi-read-i32-vec-into!"), alSym("ffi-write-i32-vec"), alSym("ffi-read-bytes-into!"), alSym("ffi-crc32c"), alSym("ffi-xxh64"), alSym("ffi-find-byte"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"), alSym("ffi-state-get"), alSym("ffi-state-set"), alSym("ffi-secret-alloc"), alSym("ffi-zeroize!"), alSym("secret-slot-from-ffi"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-read-i64-fx"), alSym("ffi-write-i64"), alSym("ffi-read-i32"), alSym("ffi-read-u32"), alSym("ffi-write-i32"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-read-f32"), alSym("ffi-write-f32"), alSym("ffi-read-u32-be"), alSym("ffi-write-u32-be"), alSym("ffi-read-u64-be"), alSym("ffi-write-u64-be"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-memeq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-parse-f64-to"), alSym("ffi-read-leb128-to"), alSym("ffi-read-zigzag-to"), alSym("ffi-read-zigzag-array"), alSym("ffi-write-leb128"), alSym("ffi-write-zigzag"), alSym("ffi-write-zigzag-from"), alSym("ffi-write-zigzag-array"), alSym("ffi-write-i64-dec"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-read-i32-vec"), alSym("ffi-read-i32-vec-into!"), alSym("ffi-write-i32-vec"), alSym("ffi-read-bytes-into!"), alSym("ffi-crc32c"), alSym("ffi-xxh64"), alSym("ffi-find-byte"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"), alSym("ffi-state-get"), alSym("ffi-state-set"), alSym("ffi-secret-alloc"), alSym("ffi-zeroize!"), alSym("secret-slot-from-ffi"), alSym("ffi-aes128-gcm-seal"), alSym("ffi-aes128-gcm-open"), alSym("ffi-aes256-gcm-seal"), alSym("ffi-aes256-gcm-open"), alSym("ffi-chacha20-poly1305-seal"), alSym("ffi-chacha20-poly1305-open"), alSym("ffi-sha256"), alSym("ffi-hmac-sha256"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	case alSym("sys-fd-read-ptr"), alSym("sys-fd-read-exact-ptr"), alSym("sys-fd-write-ptr"), alSym("sys-fd-read-bytes"), alSym("sys-fd-write-bytes"):
 		return xaeRaise(alCat("IO error: cannot execute raw-fd I/O builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -866,6 +866,18 @@ func xaeDispatchBuiltinGo(bname any, argVals any, genv any) any {
 	}
 }
 
+// Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
+// local
+// !unique: m: (!map sym any), -> (!map sym any)
+func xaeRegBuiltinsBang(m map[AlSym]any, specs XaeSymList) map[AlSym]any {
+	if (specs == nil) {
+		return m
+	} else {
+		sym := alHead(specs)
+		return xaeRegBuiltinsBang(alPut(m, sym, xaeMakeBuiltin(sym)), alTail(specs))
+	}
+}
+
 // Registers a list of builtin symbol names as descriptor closures in the global binding map.
 func xaeRegBuiltins(m XaeSymMap, specs XaeSymList) XaeSymMap {
 	if (specs == nil) {
@@ -876,9 +888,9 @@ func xaeRegBuiltins(m XaeSymMap, specs XaeSymList) XaeSymMap {
 	}
 }
 
-// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
-// Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+// Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector.
 // local
+// !unique: m: (!map sym i64), -> (!map sym i64)
 func xaePutSymCodes(v []any, i int64, n int64, m map[AlSym]int64) map[AlSym]int64 {
 	if (i >= n) {
 		return m
@@ -931,13 +943,14 @@ func xaeMakeSpecialMap() map[AlSym]int64 {
 		alSym("fxshr"),
 		65,
 	}))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
-	return xaePutSymCodes(v, 0, alLen(v), map[any]any{})
+	var m0 map[AlSym]int64 = map[any]any{} // !unique
+	return xaePutSymCodes(v, 0, alLen(v), m0)
 }
 
 // Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 func xaeMakeEnvEx(isChild bool) []any {
-	m0 := map[any]any{}
-	m1 := xaeRegBuiltins(
+	var m0 map[AlSym]any = map[any]any{} // !unique
+	var m1 map[AlSym]any = xaeRegBuiltinsBang(
 		m0,
 		[]any{
 			alSym("cons"),
@@ -1005,8 +1018,8 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("print-err"),
 			alSym("error"),
 		},
-	)
-	m2 := xaeRegBuiltins(
+	) // !unique
+	var m2 map[AlSym]any = xaeRegBuiltinsBang(
 		m1,
 		[]any{
 			alSym("vec"),
@@ -1273,13 +1286,21 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-secret-alloc"),
 			alSym("ffi-zeroize!"),
 			alSym("secret-slot-from-ffi"),
+			alSym("ffi-aes128-gcm-seal"),
+			alSym("ffi-aes128-gcm-open"),
+			alSym("ffi-aes256-gcm-seal"),
+			alSym("ffi-aes256-gcm-open"),
+			alSym("ffi-chacha20-poly1305-seal"),
+			alSym("ffi-chacha20-poly1305-open"),
+			alSym("ffi-sha256"),
+			alSym("ffi-hmac-sha256"),
 			alSym("sys-fd-read-ptr"),
 			alSym("sys-fd-read-exact-ptr"),
 			alSym("sys-fd-write-ptr"),
 			alSym("sys-fd-read-bytes"),
 			alSym("sys-fd-write-bytes"),
 		},
-	)
+	) // !unique
 	return []any{
 		xaeT21RegBuiltins(xaeWordRegBuiltins(m2)),
 		0,
@@ -1416,6 +1437,14 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-secret-alloc"),
 			alSym("ffi-zeroize!"),
 			alSym("secret-slot-from-ffi"),
+			alSym("ffi-aes128-gcm-seal"),
+			alSym("ffi-aes128-gcm-open"),
+			alSym("ffi-aes256-gcm-seal"),
+			alSym("ffi-aes256-gcm-open"),
+			alSym("ffi-chacha20-poly1305-seal"),
+			alSym("ffi-chacha20-poly1305-open"),
+			alSym("ffi-sha256"),
+			alSym("ffi-hmac-sha256"),
 			alSym("sys-fd-read-ptr"),
 			alSym("sys-fd-read-exact-ptr"),
 			alSym("sys-fd-write-ptr"),
