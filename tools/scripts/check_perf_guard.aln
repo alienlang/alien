@@ -2058,7 +2058,7 @@
 
 ;; Prints all rows: the real-world applications and libraries first, then microbenchmarks, AWFY and the rest.
 (def- print-rows ((rows (list any)) (goals any)) -> i64 !io
-  (progn (print "== Real-world apps and libraries (compiler self-host, browser, AlienPic, AlienDB, web, crypto, ML, media) ==")
+  (progn (print "== Real-world apps and libraries (compiler self-host, browser, AlienPic, AlienDB, AlienWeb, AlienNet, crypto, ML, media) ==")
          (print-row-list (filter-rows rows t nil) goals)
          (print "== Microbenchmarks, AWFY, kernels, memory and invariants ==")
          (print-row-list (filter-rows rows nil nil) goals)))
@@ -2538,7 +2538,8 @@
 ;; True for wall ids that only ever warn: startup programs finish in about a millisecond and the AlienPic emit runs in
 ;; about 10 ms, so the no-perf timing shim's own fork and exec cost (about 25% and 3%) would decide the verdict.
 (def- warn-only-wall-p ((id str)) -> bool
-  (and (or (s/starts-with id "startup.") (s/starts-with id "compile.app_alienpic_")) (s/ends-with id ".wall_us")))
+  (or (and (s/starts-with id "startup.") (s/ends-with id ".wall_us"))
+      (member-str id (list "compile.app_alienpic_aot.wall_us" "compile.app_alienpic_ambc.wall_us" "compile.app_alienpic_wasm.wall_us"))))
 
 ;; Confirms wall regressions when perf is unavailable: re-runs the regressed metrics' tasks twice more and recomputes.
 (def- confirm-walls ((cfg any) (st any) (rows (list any))) -> any (!io !fs-ro !exec !actors !try)
