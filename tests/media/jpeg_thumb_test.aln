@@ -1915,6 +1915,35 @@
       ((res/Ok _) (error "FAIL: audit4 dcref-gray scaled @6017 must fail"))))
   0)
 
+;; Fills a minimal 1-bit EOB AC Huffman table for bounded scanctx-end unit tests.
+(def- fill-ac-eob-tab ((t0 !i64-vec) (i i64)) -> i64-vec
+  (if (fx>= i 1024) t0
+    (fill-ac-eob-tab (i64-vec-set (i64-vec-set t0 i 1) (fx+ 1312 i) 1) (fx+ i 1))))
+
+;; Regression pins for decode-prog-ac-u8 scanctx-end enforcement (bounded=nil) and baseline 4:2:0 MPF trailing EOI budget.
+(def- test-m1c-ac-end-and-mpf-budget () -> i64 (!io)
+  (let* ((lim (img/image-default-limits))
+         (ac-tab (fill-ac-eob-tab (i64-vec-make 2336 0) 0))
+         (data (cat (bytes-from-tvec (u8-vec-make 16 0) 0 16) (bytes-of '(255 217))))
+         (z1 (i64-vec-make 1 0)) (o1 (i64-vec-make 1 1)) (b4 (i64-vec-make 1 4)) (q0 (i64-vec-make 64 16))
+         (ctx-end1 (jscan/make-scanctx data 1 1 1 z1 z1 z1 o1 o1 z1 b4 b4 b4 4 4 0 1 63 0 0
+                                       (vec q0 q0 q0 q0) (vec ac-tab ac-tab ac-tab ac-tab) (vec ac-tab ac-tab ac-tab ac-tab)))
+         (out-b0 (jscan/decode-prog-ac-u8 ctx-end1 0 (u8-vec-make (fx+ (fxshl 16 7) 64) 0) nil))
+         (st-b0 (u8-vec-u32-at out-b0 (fx- (u8-vec-len out-b0) 8)))
+         ;; Trailing 10 KiB MPF-style payload ending in 0xFF 0xD9 must charge exact scan+EOI bytes, not trailing bytes.
+         (j1 (make-test-jpeg 32 32 3 'y420))
+         (trail (bytes-from-tvec (u8-vec-make 10000 65) 0 10000))
+         (j-mpf (cat j1 trail (bytes-of '(255 217))))
+         (j-pad (cat j1 trail "AA"))
+         (p-mpf (unwrap-ok (jth/jpeg-decode-scaled-work j-mpf 8 lim 536870912) "mpf-eoi scale 8"))
+         (p-pad (unwrap-ok (jth/jpeg-decode-scaled-work j-pad 8 lim 536870912) "pad-non-eoi scale 8"))
+         (u-mpf (fx- 536870912 (cdr p-mpf)))
+         (u-pad (fx- 536870912 (cdr p-pad))))
+    (check (fx= st-b0 5) (cat "decode-prog-ac-u8 bounded=nil must honor scanctx-end=1 (status=5), got " (str st-b0)))
+    (check (fx< (fx- u-mpf u-pad) 64)
+           (cat "try-base-fast must debit r5-direct-cost, not trailing MPF bytes: mpf=" (str u-mpf) " pad=" (str u-pad))))
+  0)
+
 ;; Entrypoint executing all Wave 13 Part B + Wave M1B/M1C thumbnail tests and returning "MEDIA_JPEG_THUMB_OK".
 (def main () -> str (!io)
   (test-thumb-geom)
@@ -1942,5 +1971,6 @@
   (test-m1c-r6-non8-dc-budget)
   (test-m1c-final-budget-regressions)
   (test-m1c-audit-seal-regressions)
+  (test-m1c-ac-end-and-mpf-budget)
   (print "MEDIA_JPEG_THUMB_OK")
   "MEDIA_JPEG_THUMB_OK")
