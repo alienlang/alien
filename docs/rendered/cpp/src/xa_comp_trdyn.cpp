@@ -3485,89 +3485,59 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 /// in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 [[nodiscard]] AlVal xa_trdyn_bi_opaque(auto hn, auto arg_vals, auto state, auto dyn) {
-  if (al_truthy(xa_str_in(
+  const auto xar_case_k = xa_kv_code(
     hn,
-    "at",
-    "vec-ref",
-    "elt",
-    "nth",
-    "len",
-    "vec-len",
-    "length",
-    "equal",
-    "eq",
-    "=",
-    "hash",
-    "vec->list",
-    "vec-slice",
-    "vec-sub",
-    "vec-append",
-    "vec-take",
-    "vec-drop",
-    "vec-tail",
-    "vec-copy",
-    "vec-concat",
-    "pvec-ref",
-    "pvec-get",
-    "pvec-get-or",
-    "pvec-len",
-    "slice",
-    "sub",
-    "car",
-    "cdr",
-    "first",
-    "rest",
-    "reverse",
-    "string-length",
-    "aref"
-  ))) {
-    return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{1000});
-  } else if (al_truthy(xa_str_in(
-    hn,
-    "put",
-    "get",
-    "get-or",
-    "map-get",
-    "map-get-or",
-    "map-put",
-    "has",
-    "map-has",
-    "del",
-    "map-del",
-    "vec-set",
-    "vec-get-or"
-  ))) {
-    return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{2});
-  } else if (al_truthy(xa_str_in(hn, "vec-push", "pvec-push", "pvec-set"))) {
-    return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{1});
-  } else if (al_equal(hn, "pmap-vec")) {
-    if (al_is_pair(arg_vals) && al_is_pair(al_tail(arg_vals))) {
-      return xa_trdyn_opaque_chk(
-        hn,
-        xa_gtyp_deref_raw(al_nth(int64_t{1}, arg_vals), al_head(dyn)),
-        state
-      );
-    } else {
-      return true;
+    " at:a vec-ref:a elt:a nth:a len:a vec-len:a length:a equal:a eq:a =:a hash:a vec->list:a vec-slice:a vec-sub:a vec-append:a vec-take:a vec-drop:a vec-tail:a vec-copy:a vec-concat:a pvec-ref:a pvec-get:a pvec-get-or:a pvec-len:a slice:a sub:a car:a cdr:a first:a rest:a reverse:a string-length:a aref:a put:b get:b get-or:b map-get:b map-get-or:b map-put:b has:b map-has:b del:b map-del:b vec-set:b vec-get-or:b vec-push:c pvec-push:c pvec-set:c pmap-vec:p pfold:f map:m "
+  );
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{97}:
+      {
+        return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{1000});
+      }
+      case int64_t{98}:
+      {
+        return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{2});
+      }
+      case int64_t{99}:
+      {
+        return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{1});
+      }
+      case int64_t{112}:
+      {
+        if (al_is_pair(arg_vals) && al_is_pair(al_tail(arg_vals))) {
+          return xa_trdyn_opaque_chk(
+            hn,
+            xa_gtyp_deref_raw(al_nth(int64_t{1}, arg_vals), al_head(dyn)),
+            state
+          );
+        } else {
+          return true;
+        }
+      }
+      case int64_t{102}:
+      {
+        if (al_is_pair(arg_vals) &&
+          al_is_pair(al_tail(arg_vals)) &&
+          al_is_pair(al_tail(al_tail(arg_vals))) &&
+          al_is_pair(al_tail(al_tail(al_tail(arg_vals))))) {
+          return xa_trdyn_opaque_chk(
+            hn,
+            xa_gtyp_deref_raw(al_nth(int64_t{3}, arg_vals), al_head(dyn)),
+            state
+          );
+        } else {
+          return true;
+        }
+      }
+      case int64_t{109}:
+      {
+        return xa_trdyn_opaque_keys(hn, arg_vals, state, dyn);
+      }
+      default: break;
     }
-  } else if (al_equal(hn, "pfold")) {
-    if (al_is_pair(arg_vals) &&
-      al_is_pair(al_tail(arg_vals)) &&
-      al_is_pair(al_tail(al_tail(arg_vals))) &&
-      al_is_pair(al_tail(al_tail(al_tail(arg_vals))))) {
-      return xa_trdyn_opaque_chk(
-        hn,
-        xa_gtyp_deref_raw(al_nth(int64_t{3}, arg_vals), al_head(dyn)),
-        state
-      );
-    } else {
-      return true;
-    }
-  } else if (al_equal(hn, "map")) {
-    return xa_trdyn_opaque_keys(hn, arg_vals, state, dyn);
-  } else {
-    return true;
   }
+  return true;
 }
 
 /// Opacity check of argument positions `i` up to (not including) `lim`.

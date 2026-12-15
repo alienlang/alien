@@ -712,57 +712,36 @@ func xaTrUniformTy(tys any, first any) any {
 
 // Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 func xaTrBuiltinTy(hn any, tys any) any {
-	if alTruthy(xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte")) {
-		return alSym("i64")
-	} else if alTruthy(xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp")) {
-		return alSym("str")
-	} else if alEqual(hn, "sym") {
-		return alSym("sym")
-	} else if alTruthy(xaStrIn(
+	__xar_case_k := xaKvCode(
 		hn,
-		"null",
-		"pairp",
-		"vecp",
-		"mapp",
-		"numberp",
-		"stringp",
-		"symbolp",
-		"f64p",
-		"not",
-		"equal",
-		"eq",
-		"<",
-		">",
-		"<=",
-		">=",
-		"=",
-		"fx<",
-		"fx>",
-		"fx<=",
-		"fx>=",
-		"fx=",
-		"f64<",
-		"f64>",
-		"f64=",
-	)) {
+		" len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a ",
+	)
+	switch __xar_case_k {
+	case 105:
+		return alSym("i64")
+	case 115:
+		return alSym("str")
+	case 121:
+		return alSym("sym")
+	case 98:
 		return alSym("bool")
-	} else if alTruthy(xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float")) {
+	case 102:
 		return alSym("f64")
-	} else if alEqual(hn, "list") {
+	case 108:
 		u := xaTrUniformTy(tys, nil)
 		if (u == nil) {
 			return nil
 		} else {
 			return []any{alSym("list"), u}
 		}
-	} else if alEqual(hn, "vec") {
+	case 118:
 		u := xaTrUniformTy(tys, nil)
 		if (u == nil) {
 			return nil
 		} else {
 			return []any{alSym("vec"), u}
 		}
-	} else if alTruthy(xaStrIn(hn, "+", "-", "*")) {
+	case 97:
 		if alTruthy(xaTrAllTyP(tys, "i64")) {
 			return alSym("i64")
 		} else if alTruthy(xaTrAllTyP(tys, "f64")) {
@@ -770,7 +749,7 @@ func xaTrBuiltinTy(hn any, tys any) any {
 		} else {
 			return nil
 		}
-	} else {
+	default:
 		return nil
 	}
 }

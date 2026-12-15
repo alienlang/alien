@@ -1178,69 +1178,21 @@ xa_vlin_sv_make_subtag(Rtn) ->
 
 %% Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
 xa_vlin_sv_set_subtag(Rtn) ->
-    case ((Rtn =:= "rt_b_f64_vec_set") orelse (Rtn =:= "rt_fbip_f64_vec_set")) of
-        true -> 56;
-        false -> case ((Rtn =:= "rt_b_i64_vec_set") orelse
-            (Rtn =:= "rt_fbip_i64_vec_set") orelse
-            (Rtn =:= "rt_b_i64_vec_jpeg_fdct8x8") orelse
-            (Rtn =:= "rt_fbip_i64_vec_jpeg_fdct8x8")) of
-            true -> 136;
-            false -> case ((Rtn =:= "rt_b_f32_vec_set") orelse (Rtn =:= "rt_fbip_f32_vec_set")) of
-                true -> 88;
-                false -> case ((Rtn =:= "rt_b_i32_vec_set") orelse
-                    (Rtn =:= "rt_fbip_i32_vec_set") orelse
-                    (Rtn =:= "rt_b_u8_vec_resample_h") orelse
-                    (Rtn =:= "rt_fbip_u8_vec_resample_h") orelse
-                    (Rtn =:= "rt_b_i32_vec_argon2_fill_block") orelse
-                    (Rtn =:= "rt_fbip_i32_vec_argon2_fill_block") orelse
-                    (Rtn =:= "rt_b_i32_vec_vp8l_xform") orelse
-                    (Rtn =:= "rt_fbip_i32_vec_vp8l_xform") orelse
-                    (Rtn =:= "rt_b_i32_vec_jpeg_idct8x8") orelse
-                    (Rtn =:= "rt_fbip_i32_vec_jpeg_idct8x8")) of
-                    true -> 184;
-                    false -> case ((Rtn =:= "rt_b_u8_vec_set") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_set") orelse
-                        (Rtn =:= "rt_b_u8_vec_set_u16") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_set_u16") orelse
-                        (Rtn =:= "rt_b_u8_vec_set_u32") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_set_u32") orelse
-                        (Rtn =:= "rt_b_u8_vec_set_u56") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_set_u56") orelse
-                        (Rtn =:= "rt_b_u8_vec_copy") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_copy") orelse
-                        (Rtn =:= "rt_b_u8_vec_fill") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_fill") orelse
-                        (Rtn =:= "rt_b_secret_slot_aead_seal_into") orelse
-                        (Rtn =:= "rt_fbip_secret_slot_aead_seal_into") orelse
-                        (Rtn =:= "rt_b_secret_slot_quic_1rtt_seal_into") orelse
-                        (Rtn =:= "rt_fbip_secret_slot_quic_1rtt_seal_into") orelse
-                        (Rtn =:= "rt_b_u8_vec_lut256") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_lut256") orelse
-                        (Rtn =:= "rt_b_u8_vec_swizzle4") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_swizzle4") orelse
-                        (Rtn =:= "rt_b_u8_vec_deinterleave") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_deinterleave") orelse
-                        (Rtn =:= "rt_b_u8_vec_interleave") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_interleave") orelse
-                        (Rtn =:= "rt_b_u8_vec_macc_u8") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_macc_u8") orelse
-                        (Rtn =:= "rt_b_u8_vec_resample_v16") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_resample_v16") orelse
-                        (Rtn =:= "rt_b_u8_vec_png_unfilter_row") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_png_unfilter_row") orelse
-                        (is_list(Rtn) andalso
-                            (al_truthy(string_eq_at(Rtn, 0, "rt_b_r5_")) orelse
-                                al_truthy(string_eq_at(Rtn, 0, "rt_fbip_r5_")))) orelse
-                        (Rtn =:= "rt_b_u8_vec_vp8_lpf") orelse
-                        (Rtn =:= "rt_fbip_u8_vec_vp8_lpf")) of
-                        true -> 248;
-                        false -> case ((Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
-                            true -> 104;
-                            false -> nil
-                        end
-                    end
-                end
-            end
+    case xa_kv_code(
+    Rtn,
+    " rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f "
+) of
+        97 -> 56;
+        98 -> 136;
+        99 -> 88;
+        100 -> 184;
+        101 -> 248;
+        102 -> 104;
+        _ -> case (is_list(Rtn) andalso
+            (al_truthy(string_eq_at(Rtn, 0, "rt_b_r5_")) orelse
+                al_truthy(string_eq_at(Rtn, 0, "rt_fbip_r5_")))) of
+            true -> 248;
+            false -> nil
         end
     end.
 

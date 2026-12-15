@@ -1230,72 +1230,35 @@ fun xaVlinSvMakeSubtag(rtn: Any?): Any? {
 
 // Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
 fun xaVlinSvSetSubtag(rtn: Any?): Any? {
-    when {
-        (rtn == "rt_b_f64_vec_set" || rtn == "rt_fbip_f64_vec_set") -> {
+    when (xaKvCode(
+        rtn,
+        " rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f "
+    )) {
+        97L -> {
             return 56L
         }
-        (rtn == "rt_b_i64_vec_set" ||
-            rtn == "rt_fbip_i64_vec_set" ||
-            rtn == "rt_b_i64_vec_jpeg_fdct8x8" ||
-            rtn == "rt_fbip_i64_vec_jpeg_fdct8x8") -> {
+        98L -> {
             return 136L
         }
-        (rtn == "rt_b_f32_vec_set" || rtn == "rt_fbip_f32_vec_set") -> {
+        99L -> {
             return 88L
         }
-        (rtn == "rt_b_i32_vec_set" ||
-            rtn == "rt_fbip_i32_vec_set" ||
-            rtn == "rt_b_u8_vec_resample_h" ||
-            rtn == "rt_fbip_u8_vec_resample_h" ||
-            rtn == "rt_b_i32_vec_argon2_fill_block" ||
-            rtn == "rt_fbip_i32_vec_argon2_fill_block" ||
-            rtn == "rt_b_i32_vec_vp8l_xform" ||
-            rtn == "rt_fbip_i32_vec_vp8l_xform" ||
-            rtn == "rt_b_i32_vec_jpeg_idct8x8" ||
-            rtn == "rt_fbip_i32_vec_jpeg_idct8x8") -> {
+        100L -> {
             return 184L
         }
-        (rtn == "rt_b_u8_vec_set" ||
-            rtn == "rt_fbip_u8_vec_set" ||
-            rtn == "rt_b_u8_vec_set_u16" ||
-            rtn == "rt_fbip_u8_vec_set_u16" ||
-            rtn == "rt_b_u8_vec_set_u32" ||
-            rtn == "rt_fbip_u8_vec_set_u32" ||
-            rtn == "rt_b_u8_vec_set_u56" ||
-            rtn == "rt_fbip_u8_vec_set_u56" ||
-            rtn == "rt_b_u8_vec_copy" ||
-            rtn == "rt_fbip_u8_vec_copy" ||
-            rtn == "rt_b_u8_vec_fill" ||
-            rtn == "rt_fbip_u8_vec_fill" ||
-            rtn == "rt_b_secret_slot_aead_seal_into" ||
-            rtn == "rt_fbip_secret_slot_aead_seal_into" ||
-            rtn == "rt_b_secret_slot_quic_1rtt_seal_into" ||
-            rtn == "rt_fbip_secret_slot_quic_1rtt_seal_into" ||
-            rtn == "rt_b_u8_vec_lut256" ||
-            rtn == "rt_fbip_u8_vec_lut256" ||
-            rtn == "rt_b_u8_vec_swizzle4" ||
-            rtn == "rt_fbip_u8_vec_swizzle4" ||
-            rtn == "rt_b_u8_vec_deinterleave" ||
-            rtn == "rt_fbip_u8_vec_deinterleave" ||
-            rtn == "rt_b_u8_vec_interleave" ||
-            rtn == "rt_fbip_u8_vec_interleave" ||
-            rtn == "rt_b_u8_vec_macc_u8" ||
-            rtn == "rt_fbip_u8_vec_macc_u8" ||
-            rtn == "rt_b_u8_vec_resample_v16" ||
-            rtn == "rt_fbip_u8_vec_resample_v16" ||
-            rtn == "rt_b_u8_vec_png_unfilter_row" ||
-            rtn == "rt_fbip_u8_vec_png_unfilter_row" ||
-            (stringp(rtn) &&
-                ((stringEqAt(rtn, 0L, "rt_b_r5_")) != null || (stringEqAt(rtn, 0L, "rt_fbip_r5_")) != null)) ||
-            rtn == "rt_b_u8_vec_vp8_lpf" ||
-            rtn == "rt_fbip_u8_vec_vp8_lpf") -> {
+        101L -> {
             return 248L
         }
-        (rtn == "rt_b_vec_set" || rtn == "rt_fbip_vec_set") -> {
+        102L -> {
             return 104L
         }
         else -> {
-            return null
+            if (stringp(rtn) &&
+                ((stringEqAt(rtn, 0L, "rt_b_r5_")) != null || (stringEqAt(rtn, 0L, "rt_fbip_r5_")) != null)) {
+                return 248L
+            } else {
+                return null
+            }
         }
     }
 }
