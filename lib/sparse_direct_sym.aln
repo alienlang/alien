@@ -27,16 +27,8 @@
     `(let ((hh# ,h) (nn# ,n))
        (cond ((fx< hh# nn#) hh#) ((fx< hh# (fx+ nn# nn#)) (fx- hh# nn#)) (t (fxmod hh# nn#)))))
 
-  ;; Validates square CSR matrix structure in O(1) + O(n) monotonic indptr check for direct shard callers.
-  (def- csr-valid-square? ((a sp/CsrMatrix)) -> bool
-    (csr-square-ok? a nil))
-
-  ;; csr-valid-square? plus strictly ascending columns in every row.
+  ;; Validates square canonical CSR matrix structure: monotone indptr and strictly ascending columns in [0, n).
   (def- csr-canon-square? ((a sp/CsrMatrix)) -> bool
-    (csr-square-ok? a t))
-
-  ;; O(1) shape checks plus one O(n + nnz) indptr and column pass.
-  (def- csr-square-ok? ((a sp/CsrMatrix) (strict bool)) -> bool
     (let* ((n (sp/csrmatrix-nrows a)) (ap (sp/csrmatrix-indptr a))
            (ai (sp/csrmatrix-indices a)) (ad (sp/csrmatrix-data a)))
       (and (fx>= n 0) (fx= (sp/csrmatrix-ncols a) n)
@@ -44,16 +36,16 @@
            (fx= (i32-vec-ref ap 0) 0)
            (let ((nnz (i32-vec-ref ap n)))
              (and (fx>= nnz 0) (fx= (i32-vec-len ai) nnz) (fx= (f64-vec-len ad) nnz)
-                  (csr-rows-ok? ap ai n nnz 0 0 0 -1 strict))))))
+                  (csr-rows-ok? ap ai n nnz 0 0 0 -1))))))
 
-  ;; Row walk: indptr monotone within [0, nnz], columns in (prev, n).
-  (def- csr-rows-ok? ((ap i32-vec) (ai i32-vec) (n i64) (nnz i64) (r i64) (k i64) (e i64) (prev i64) (strict bool)) -> bool
+  ;; Row walk: indptr monotone within [0, nnz], columns strictly ascending in (prev, n).
+  (def- csr-rows-ok? ((ap i32-vec) (ai i32-vec) (n i64) (nnz i64) (r i64) (k i64) (e i64) (prev i64)) -> bool
     (cond
       ((fx< k e) (let ((c (i32-vec-ref ai k)))
-                   (and (fx> c prev) (fx< c n) (csr-rows-ok? ap ai n nnz r (fx+ k 1) e (if strict c -1) strict))))
+                   (and (fx> c prev) (fx< c n) (csr-rows-ok? ap ai n nnz r (fx+ k 1) e c))))
       ((fx>= r n) t)
       (t (let ((e2 (i32-vec-ref ap (fx+ r 1))))
-           (and (fx>= e2 e) (fx<= e2 nnz) (csr-rows-ok? ap ai n nnz (fx+ r 1) k e2 -1 strict))))))
+           (and (fx>= e2 e) (fx<= e2 nnz) (csr-rows-ok? ap ai n nnz (fx+ r 1) k e2 -1))))))
 
   ;; Exact integer square root matching lib/sparse_amd.aln (Newton loop for dense-row threshold).
   (def- isqrt-loop ((n i64) (x i64)) -> i64
@@ -93,7 +85,8 @@
 
   ;; Copies cnt i32 lanes from borrowed src[off..off+cnt) into fresh dst[0..cnt) (bounds-guarded 4x descending-BCE).
   (def sd-copy-slice ((src &i32-vec) (off i64) (dst !i32-vec) (i i64) (cnt i64)) -> i32-vec
-    (if (or (fx< off 0) (fx< i 0) (fx< cnt 0) (fx> cnt (i32-vec-len dst)) (fx> off (fx- (i32-vec-len src) cnt)))
+    (if (or (fx< off 0) (fx< i 0) (fx< cnt 0) (fx>= i cnt)
+            (fx> cnt (i32-vec-len dst)) (fx> off (fx- (i32-vec-len src) cnt)))
       dst
       (sd-copy-slice-go src off dst i cnt)))
 
@@ -126,13 +119,14 @@
       ((fx< i n) (copy-ap-prefix ap (i32-vec-set st i (i32-vec-ref ap i)) (fx+ i 1) n))
       (t st)))
 
-  ;; Fast exact-symmetry + nonzero scan using st[0..n); returns 2 only when exact-sym & zero-free, else 0 (caller falls back!).
+  ;; Fast exact-symmetry + finite nonzero scan using st[0..n); returns 2 only when exact-sym, finite & zero-free, else 0.
   (def- sym-fast-scan ((ap i32-vec) (ai i32-vec) (ad f64-vec) (st !i32-vec)
                        (r i64) (n i64) (k i64) (end i64)) -> !i32-vec
     (if (fx< k end)
       (let ((c (i32-vec-ref ai k)) (v (f64-vec-ref ad k)))
         (cond
-          ((or (fx< c 0) (fx>= c n) (f64= v 0.0)) (let ((last (fx- (i32-vec-len st) 1))) (i32-vec-set st last 0)))
+          ((or (fx< c 0) (fx>= c n) (f64= v 0.0) (not (f64= (f64- v v) 0.0)))
+           (let ((last (fx- (i32-vec-len st) 1))) (i32-vec-set st last 0)))
           ((fx<= c r) (sym-fast-scan ap ai ad st r n (fx+ k 1) end))
           (t
            (let ((p (i32-vec-ref st c)) (ce (i32-vec-ref ap (fx+ c 1))))
@@ -738,9 +732,9 @@
             (perm-onepass ap ai ad perm invp cur bi bd r1 n
               (i32-vec-ref ap old-r) (i32-vec-ref ap (fx+ old-r 1))))))))
 
-  ;; Computes (invp . P A P^T) in one pass for validated symmetric CSR A; returns empty invp on invalid CSR/perm.
+  ;; Computes (invp . P A P^T) in one pass for validated canonical symmetric CSR A; returns empty invp on invalid CSR/perm.
   (def sd-permute-sym ((a sp/CsrMatrix) (perm i32-vec)) -> (pair i32-vec sp/CsrMatrix)
-    (if (or (not (csr-valid-square? a)) (not (fx= (i32-vec-len perm) (sp/csrmatrix-nrows a)))
+    (if (or (not (csr-canon-square? a)) (not (fx= (i32-vec-len perm) (sp/csrmatrix-nrows a)))
             (fx= (sp/csrmatrix-nrows a) 0))
       (cons (i32-vec-make 0 0) a)
       (let* ((n (sp/csrmatrix-nrows a)) (invp (perm-inv-go perm (i32-vec-make n -1) 0 n)))
@@ -886,17 +880,17 @@
       (if (fx>= j n)
         (i32-vec-set (i32-vec-set st (fx+ lpoff n) tot) last 0)
         (let* ((n3 (fx* 3 n)) (poff (fx+ (fxshl n 2) 4)) (ccoff (fx+ (fx* 7 n) 4))
-               (cj (i32-vec-ref st (fx+ n3 j))) (ntot (fx+ tot cj)) (wstep (fxshr (fx* cj (fx- cj 1)) 1)))
+               (cj (i32-vec-ref st (fx+ n3 j))) (pj (i32-vec-ref st (fx+ poff j)))
+               (ntot (fx+ tot cj)) (wstep (fxshr (fx* cj (fx- cj 1)) 1)))
           (cond
-            ((fx<= cj 0) (i32-vec-set st last 1))
+            ((or (fx<= cj 0) (and (fx> cj 1) (fx< pj 0))) (i32-vec-set st last 1))
             ((fx> cj (fx- cap tot)) (i32-vec-set st last 2))
             ((fx> wstep (fx- max-work work)) (i32-vec-set st last 3))
             (t
-             (let* ((pj (i32-vec-ref st (fx+ poff j)))
-                    ((s1 !i32-vec) (if (fx>= pj 0)
-                                     (let ((dp (i32-vec-ref st (fx+ n3 pj))))
-                                       (i32-vec-set st (fx+ n3 pj) (fx+ dp (fx- cj 1))))
-                                     st)))
+             (let (((s1 !i32-vec) (if (fx>= pj 0)
+                                    (let ((dp (i32-vec-ref st (fx+ n3 pj))))
+                                      (i32-vec-set st (fx+ n3 pj) (fx+ dp (fx- cj 1))))
+                                    st)))
                (finish-cc-lp-st (i32-vec-set (i32-vec-set s1 (fx+ ccoff j) cj) (fx+ lpoff j) tot)
                  (fx+ j 1) n ntot (fx+ work wstep) cap max-work))))))))
 
@@ -909,10 +903,11 @@
                    (fx+ 1 (i32-vec-ref st (fx+ snoff i1))) 1)))
         (build-snlen-st (i32-vec-set st (fx+ snoff i) ln) poff ccoff snoff (fx- i 1) n mx1))))
 
-  ;; Runs full symbolic analysis inside st (zero extra allocations!); validates CSR & st size, writes status to st[len-1].
+  ;; Runs full symbolic analysis inside st (zero extra allocations!); validates canonical CSR & st size, writes status to st[len-1].
   (def sd-symbolic-st ((cmat sp/CsrMatrix) (st !i32-vec) (cap i64) (max-work i64)) -> !i32-vec
     (let* ((sl (i32-vec-len st)) (last (fx- sl 1)))
-      (if (or (fx<= sl 0) (not (csr-valid-square? cmat))
+      (if (or (fx<= sl 0) (not (csr-canon-square? cmat))
+              (fx>= (sp/csrmatrix-nrows cmat) 67108864)
               (fx< sl (fx+ (fx* 10 (sp/csrmatrix-nrows cmat)) 16)))
         (if (fx> sl 0) (i32-vec-set st last 1) st)
         (let* ((n (sp/csrmatrix-nrows cmat)) (gp (sp/csrmatrix-indptr cmat)) (gi (sp/csrmatrix-indices cmat))
