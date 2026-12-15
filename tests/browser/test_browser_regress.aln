@@ -3172,11 +3172,13 @@
                        (match (js/js-exec-source src r0 lims)
                          ((res/Err e) (fx>= (string-find e "ERR_VM_DEPTH" 0) 0))
                          (_ nil))))
+         (q-ladder (cat (rep-str "document.querySelector(0 || 1 && 1 < 1 + 2 * " 5 (strbuf-new 256)) "\"div\"" (rep-str ")" 5 (strbuf-new 16))))
          (p (check (and (funcall depth-err? u-alt)
                         (funcall depth-err? g-nest)
                         (funcall depth-err? q-nest)
                         (funcall depth-err? qa-nest)
                         (funcall depth-err? t-nest)
+                        (funcall depth-err? q-ladder)
                         (res/ok-p (js/js-exec-source "var x = -!-!1; x;" r0 lims)))
                    "js-vm-depth-seals-unary-dom-tpl" p0))
          ;; 2. web_media_cold O(1)-stack traversal at depth 90 (discovers media) & depth 100 (bounded cleanly).
