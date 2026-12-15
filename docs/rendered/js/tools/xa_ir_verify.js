@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 44 fns, 0 structs | 18 effectful]
 // effects: sys-exec=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,6 +7,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -702,66 +703,204 @@ function xavCtMergeSegs(segs, acc) {
   }
 }
 
-/** Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil. */
+/** Advance `i` past ASCII whitespace in `s`. */
+// local
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function xavCtSkipWs(s, i) {
+  if (((i < al_len(s)) && al_truthy(xavIsWs(al_at(s, i))))) {
+    return xavCtSkipWs(s, al_wrap((i + 1n)));
+  } else {
+    return i;
+  }
+}
+
+/** Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil. */
 // local
 /** @param {string} ln */
 function xavCtDefName(ln) {
-  const k = (al_truthy(xavStrStartsWithP(ln, "(def ")) ? 5n : (al_truthy(xavStrStartsWithP(ln, "(def- ")) ? 6n : -1n));
-  if (((k < 0n) || (k >= al_len(ln)) || (al_at(ln, k) === 40n))) {
+  const k0 = (al_truthy(xavStrStartsWithP(ln, "(def ")) ? 5n : (al_truthy(xavStrStartsWithP(ln, "(def- ")) ? 6n : -1n));
+  if ((k0 < 0n)) {
     return null;
   } else {
-    const e = xavCtTokEnd(ln, k);
-    if ((e > k)) {
-      return al_sub(ln, k, e);
-    } else {
+    const k = xavCtSkipWs(ln, k0);
+    if (((k >= al_len(ln)) || (al_at(ln, k) === 40n))) {
       return null;
+    } else if ((al_at(ln, k) === 124n)) {
+      const pt = xavCtPipeTok(ln, al_wrap((k + 1n)), al_len(ln), "");
+      if ((stringp(tail(pt)) && (al_len(tail(pt)) > 0n))) {
+        return stringDowncase(tail(pt));
+      } else {
+        return null;
+      }
+    } else {
+      const e = xavCtTokEnd(ln, k);
+      if ((e > k)) {
+        return stringDowncase(al_sub(ln, k, e));
+      } else {
+        return null;
+      }
     }
   }
 }
 
-/** End of the symbol token of s starting at i (stops at whitespace or a paren). */
+/** End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment). */
 // local
 /** @param {string} s @param {bigint} i @returns {bigint} */
 function xavCtTokEnd(s, i) {
-  if (((i >= al_len(s)) ||
-    al_truthy(xavIsWs(al_at(s, i))) ||
-    (al_at(s, i) === 40n) ||
-    (al_at(s, i) === 41n))) {
+  if (((i >= al_len(s)) || al_truthy(xavCtTokSepP(al_at(s, i))) || (al_at(s, i) === 59n))) {
     return i;
   } else {
     return xavCtTokEnd(s, al_wrap((i + 1n)));
   }
 }
 
+/** True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function xavCtTokSepP(c) {
+  return al_or(
+    xavIsWs(c),
+    () => (
+      al_bool((c === 40n)) ||
+      (
+        al_bool((c === 41n)) ||
+        (
+          al_bool((c === 39n)) ||
+          (al_bool((c === 96n)) || (al_bool((c === 44n)) || al_bool((c === 34n))))
+        )
+      )
+    )
+  );
+}
+
 /**
- * Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
- * follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
- * "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
- * empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+ * End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+ * `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
  */
 // local
-/** @param {XaiStrList} lines @param {bigint} no @param {bigint} at @param {string} pend @param {boolean} dc @param {XaiStrList} specs @param {XaiStrList} decl @param {bigint} orph */
-function xavCtAnnots(lines, no, at, pend, dc, specs, decl, orph) {
+/** @param {string} s @param {bigint} i @param {bigint} n @param {string} acc @returns {[bigint, unknown]} */
+function xavCtPipeTok(s, i, n, acc) {
+  if ((i >= n)) {
+    return cons(n, null);
+  } else if (((al_at(s, i) === 92n) && (al_wrap((i + 1n)) < n))) {
+    const nc = al_at(s, al_wrap((i + 1n)));
+    if (((nc === 92n) || (nc === 124n))) {
+      return xavCtPipeTok(s, al_wrap((i + 2n)), n, (acc + al_sub(s, al_wrap((i + 1n)), al_wrap((i + 2n)))));
+    } else {
+      return cons(n, null);
+    }
+  } else if ((al_at(s, i) === 124n)) {
+    return cons(al_wrap((i + 1n)), acc);
+  } else {
+    return xavCtPipeTok(s, al_wrap((i + 1n)), n, (acc + al_sub(s, i, al_wrap((i + 1n)))));
+  }
+}
+
+/**
+ * Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+ * module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+ */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {string} mod @param {bigint} md @param {bigint} delim @param {bigint} wm @param {boolean} tstart @returns {readonly unknown[]} */
+function xavCtScanLine(s, i, n, mod, md, delim, wm, tstart) {
+  if ((i >= n)) {
+    return [mod, md, delim, wm];
+  } else {
+    const c = al_at(s, i);
+    if ((!(delim === 0n))) {
+      if ((c === 92n)) {
+        return xavCtScanLine(s, al_wrap((i + 2n)), n, mod, md, delim, wm, null);
+      } else if ((c === delim)) {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, md, 0n, wm, true);
+      } else {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, md, delim, wm, null);
+      }
+    } else if ((c === 59n)) {
+      return [mod, md, 0n, wm];
+    } else if ((c === 34n)) {
+      return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, md, 34n, ((wm === 1n) ? 0n : wm), null);
+    } else if (((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n))) {
+      return xavCtScanLine(s, al_wrap((i + 2n)), n, mod, md, 0n, ((wm === 1n) ? 0n : wm), true);
+    } else if (((c === 124n) && al_truthy(tstart) && (wm === 1n) && (md === 1n))) {
+      const pt = xavCtPipeTok(s, al_wrap((i + 1n)), n, "");
+      if (stringp(tail(pt))) {
+        return xavCtScanLine(s, head(pt), n, "", 1n, 0n, (al_equal(stringDowncase(tail(pt)), "module") ? 2n : 0n), true);
+      } else {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, "__xa_ct_unsupported_mod", 1n, 124n, 0n, null);
+      }
+    } else if (((c === 124n) && al_truthy(tstart) && (wm === 2n) && (md === 1n))) {
+      const pt = xavCtPipeTok(s, al_wrap((i + 1n)), n, "");
+      if (stringp(tail(pt))) {
+        return xavCtScanLine(s, head(pt), n, stringDowncase(tail(pt)), 1n, 0n, 0n, true);
+      } else {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, "__xa_ct_unsupported_mod", 1n, 124n, 0n, null);
+      }
+    } else if (((c === 124n) && al_truthy(tstart))) {
+      return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, md, 124n, ((wm === 1n) ? 0n : wm), null);
+    } else if ((c === 40n)) {
+      if ((md > 0n)) {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, al_wrap((md + 1n)), 0n, 0n, true);
+      } else {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, "", 1n, 0n, 1n, true);
+      }
+    } else if ((c === 41n)) {
+      if ((md > 1n)) {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, al_wrap((md - 1n)), 0n, 0n, true);
+      } else {
+        return xavCtScanLine(s, al_wrap((i + 1n)), n, "", 0n, 0n, 0n, true);
+      }
+    } else if (al_truthy(xavIsWs(c))) {
+      return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, md, 0n, wm, true);
+    } else if (((wm === 1n) && (md === 1n))) {
+      const e = xavCtTokEnd(s, i);
+      const tok = stringDowncase(al_sub(s, i, e));
+      return xavCtScanLine(s, e, n, "", 1n, 0n, (al_equal(tok, "module") ? 2n : 0n), ((e < n) ? xavCtTokSepP(al_at(s, e)) : null));
+    } else if (((wm === 2n) && (md === 1n))) {
+      const e = xavCtTokEnd(s, i);
+      const tok = stringDowncase(al_sub(s, i, e));
+      return xavCtScanLine(s, e, n, tok, 1n, 0n, 0n, ((e < n) ? xavCtTokSepP(al_at(s, e)) : null));
+    } else {
+      return xavCtScanLine(s, al_wrap((i + 1n)), n, mod, md, 0n, wm, xavCtTokSepP(c));
+    }
+  }
+}
+
+/**
+ * Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+ * follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+ */
+// local
+/** @param {XaiStrList} lines @param {bigint} no @param {bigint} at @param {string} pend @param {boolean} dc @param {readonly unknown[]} specs @param {readonly unknown[]} decl @param {bigint} orph @param {string} mod @param {bigint} md @param {bigint} delim @param {bigint} wm */
+function xavCtAnnots(lines, no, at, pend, dc, specs, decl, orph, mod, md, delim, wm) {
   const openP = (al_truthy(dc) ? dc : al_bool((al_len(pend) > 0n)));
   if ((lines === null)) {
     return [reverse(specs), decl, (((orph === 0n) && al_truthy(openP)) ? at : orph)];
   } else {
-    const ln = xavTrim(head(lines));
+    const raw = head(lines);
+    const ln = xavTrim(raw);
     const n1 = al_wrap((no + 1n));
-    if (al_truthy(xavStrStartsWithP(ln, ";; ct-check:"))) {
+    if (((no === 0n) && al_truthy(xavStrStartsWithP(raw, "#!")))) {
+      return xavCtAnnots(tail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, delim, wm);
+    } else if (((delim === 0n) && al_truthy(xavStrStartsWithP(ln, ";; ct-check:")))) {
       const p = xavTrim(al_sub(ln, 12n, al_len(ln)));
       if (((al_len(p) === 0n) || (al_len(pend) > 0n))) {
         return [null, null, al_wrap((0n - n1))];
       } else {
-        return xavCtAnnots(tail(lines), n1, n1, p, dc, specs, decl, orph);
+        return xavCtAnnots(tail(lines), n1, n1, p, dc, specs, decl, orph, mod, md, 0n, wm);
       }
-    } else if (al_equal(ln, ";; ct-declassify")) {
-      return xavCtAnnots(tail(lines), n1, n1, pend, true, specs, decl, orph);
-    } else if (al_truthy(xavStrStartsWithP(ln, ";"))) {
-      return xavCtAnnots(tail(lines), n1, at, pend, dc, specs, decl, orph);
+    } else if (((delim === 0n) && al_equal(ln, ";; ct-declassify"))) {
+      return xavCtAnnots(tail(lines), n1, n1, pend, true, specs, decl, orph, mod, md, 0n, wm);
+    } else if (((delim === 0n) && al_truthy(xavStrStartsWithP(ln, ";")))) {
+      return xavCtAnnots(tail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, 0n, wm);
     } else {
-      const nm = xavCtDefName(ln);
-      return xavCtAnnots(tail(lines), n1, 0n, "", null, ((stringp(nm) && (al_len(pend) > 0n)) ? cons((nm + ":" + pend), specs) : specs), ((stringp(nm) && al_truthy(dc)) ? cons(nm, decl) : decl), (((orph === 0n) && (nm === null) && al_truthy(openP)) ? at : orph));
+      const nm0 = ((delim === 0n) ? xavCtDefName(ln) : null);
+      const qnm = ((stringp(nm0) && (md > 0n) && (al_len(mod) > 0n)) ? (mod + "/" + nm0) : nm0);
+      const st = xavCtScanLine(raw, 0n, al_len(raw), mod, md, delim, wm, true);
+      return xavCtAnnots(tail(lines), n1, 0n, "", null, (
+        (stringp(qnm) && (al_len(pend) > 0n))
+          ? cons(cons(sym("exact"), (qnm + ":" + pend)), specs)
+          : specs
+      ), ((stringp(qnm) && al_truthy(dc)) ? cons(cons(sym("exact"), qnm), decl) : decl), (((orph === 0n) && (qnm === null) && al_truthy(openP)) ? at : orph), nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st));
     }
   }
 }
@@ -784,7 +923,7 @@ function xavCtAddAnnots(cfg) {
     if ((!(vecp(rf) && al_eq(al_at(rf, 0n), sym("ok"))))) {
       return cons(null, ("--ct-check-all: cannot read " + f + ": " + al_str((vecp(rf) ? al_at(rf, 1n) : rf))));
     } else {
-      const [specs, decl, orph] = xavCtAnnots(xavSplitLines(al_at(rf, 1n)), 0n, 0n, "", null, null, null, 0n);
+      const [specs, decl, orph] = xavCtAnnots(xavSplitLines(al_at(rf, 1n)), 0n, 0n, "", null, null, null, 0n, "", 0n, 0n, 0n);
       if ((orph < 0n)) {
         return cons(
           null,

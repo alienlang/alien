@@ -4450,7 +4450,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     shk,
     xa_air_mt_std_roots(mt_opts, mod1, std_roots),
     has_user_std,
-    mod_info
+    al_if(al_eq(shk, al_sym("keep-mod")), [&]() { return al_list(nullptr, nullptr, xa_air_shake_info_exp(mod_info)); }, [&]() { return mod_info; })
   );
   [[maybe_unused]] const auto _dead = xa_air_check_dropped_user_fns_u(mod1u, mod1s, xa_air_shake_info_exp(mod_info));
   const auto mod1c = xa_check_caps_mod(al_if((al_is_null(shk) || al_is_null(xa_cmod_caps(mod1s))), [&]() { return mod1s; }, [&]() { return xa_check_fn_caps_mod(mod1s, true); }));
@@ -5444,7 +5444,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_a64_mir_sexp_core(auto forms, auto o2) {
-  const auto cmod0 = xa_air_prep_cmod_opts(forms, "all", true, nullptr, true, o2, nullptr, nullptr, true);
+  const auto cmod0 = xa_air_prep_cmod_opts(
+    forms,
+    "all",
+    al_sym("keep-mod"),
+    nullptr,
+    true,
+    o2,
+    nullptr,
+    nullptr,
+    true
+  );
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
   const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
   const auto lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, al_list("module", true, nullptr));
