@@ -707,6 +707,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+/// `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 [[nodiscard]] AlVal xa_nte_call_kind(auto hn, auto e, auto cx) {
   const auto fe = xa_sb_get_val(hn, al_nth(int64_t{1}, cx));
   if (al_equal(hn, "__xa_ntguard")) {
@@ -722,7 +723,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (!(al_is_null(xa_sb_get_val(hn, al_nth(int64_t{0}, cx))))) {
     return nullptr;
   } else {
-    const auto bt = xa_typ_builtin_ret(xa_bi_name(hn), xa_list_len(al_tail(e)));
+    const auto bn = xa_bi_name(hn);
+    const auto bt = al_if((al_equal(bn, "ffi-read-i64") || al_equal(bn, "ffi-ptr-add")), [&]() { return "int"; }, [&]() { return xa_typ_builtin_ret(bn, xa_list_len(al_tail(e))); });
     if (al_equal(bt, int64_t{0}) || al_is_pair(bt)) {
       return nullptr;
     } else {

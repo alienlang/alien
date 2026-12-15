@@ -219,6 +219,7 @@ xa_nte_kind_of(E, Cx) ->
     end.
 
 %% Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+%% `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 xa_nte_call_kind(Hn, E, Cx) ->
     Fe = xa_sb_get_val(Hn, al_nth(1, Cx)),
     case (Hn =:= "__xa_ntguard") of
@@ -232,7 +233,11 @@ xa_nte_call_kind(Hn, E, Cx) ->
                 end;
                 false -> case (not al_null(xa_sb_get_val(Hn, al_nth(0, Cx)))) of
                     true -> nil;
-                    false -> Bt = xa_typ_builtin_ret(xa_bi_name(Hn), xa_list_len(al_cdr(E))),
+                    false -> Bn = xa_bi_name(Hn),
+                    Bt = case ((Bn =:= "ffi-read-i64") orelse (Bn =:= "ffi-ptr-add")) of
+                        true -> "int";
+                        false -> xa_typ_builtin_ret(Bn, xa_list_len(al_cdr(E)))
+                    end,
                     case ((Bt =:= 0) orelse (is_list(Bt) andalso Bt =/= [])) of
                         true -> nil;
                         false -> Bt

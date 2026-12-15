@@ -316807,8 +316807,8 @@ MI U2 ^ !MI0 xA8w
     ;; Allocates in old-gen when `arena-depth > 0`, else nursery; non-`rt_wasm_` name ensures GC liveness sees allocation.
     (routine "rt_intern_str_wasm" ((n i64)) -> (val)
       (if (== (tc-load arena-depth) 0) (tailcall "rt_str_alloc" n))
-      (let* ((sz i64 (and (+ (+ n 16) 7) -8)) (p i64 (call "rt_old_alloc" sz)) (pp ptr (i64->ptr p)))
-        (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 n) (ret (i64->val (or p 2)))))
+      (let* ((sz i64 (and (+ n 24) -8)) (p i64 (call "rt_old_alloc" sz)) (pp ptr (i64->ptr p)))
+        (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 n) (store i64 pp (- sz 8) 0) (ret (i64->val (or p 2)))))
     (routine "rt_intern_link_wasm" ((nm val) (h i64)) -> (val)
       (let* ((in_ar i64 (if (!= (tc-load arena-depth) 0) 1 0))
              (p i64 (if (!= in_ar 0) (call "rt_old_alloc" 32) (call "rt_alloc" 32))) (pp ptr (i64->ptr p))
@@ -377029,6 +377029,7 @@ MI U2 ^ !MI0 xA8w
     (t (xa-nte-call-kind (string-downcase (str (car e))) e cx))))
 
 ;; Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+;; `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 (def xa-nte-call-kind (hn e cx)
   (let ((fe (xa-sb-get-val hn (nth 1 cx))))
     (cond
@@ -377036,7 +377037,10 @@ MI U2 ^ !MI0 xA8w
       ((xa-sb-has-p hn (nth 6 cx)) nil)
       ((pairp fe) (if (equal (cdr fe) 0) nil (cdr fe)))
       ((not (null (xa-sb-get-val hn (nth 0 cx)))) nil)
-      (t (let ((bt (xa-typ-builtin-ret (xa-bi-name hn) (xa-list-len (cdr e)))))
+      (t (let* ((bn (xa-bi-name hn))
+                (bt (if (or (equal bn "ffi-read-i64") (equal bn "ffi-ptr-add"))
+                      "int"
+                      (xa-typ-builtin-ret bn (xa-list-len (cdr e))))))
            (if (or (equal bt 0) (pairp bt)) nil bt))))))
 
 ;; Guard identity for an erased helper operand: the operand itself when its kind is known, else a let-bound

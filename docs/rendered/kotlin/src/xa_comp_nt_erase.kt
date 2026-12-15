@@ -256,6 +256,7 @@ fun xaNteKindOf(e: Any?, cx: Any?): Any? {
 }
 
 // Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+// `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 fun xaNteCallKind(hn: Any?, e: Any?, cx: Any?): Any? {
     val fe = xaSbGetVal(hn, nth(1L, cx))
     when {
@@ -276,7 +277,8 @@ fun xaNteCallKind(hn: Any?, e: Any?, cx: Any?): Any? {
             return null
         }
         else -> {
-            val bt = xaTypBuiltinRet(xaBiName(hn), xaListLen(e.second))
+            val bn = xaBiName(hn)
+            val bt = if (bn == "ffi-read-i64" || bn == "ffi-ptr-add") "int" else xaTypBuiltinRet(bn, xaListLen(e.second))
             if (bt == 0L || pairp(bt)) {
                 return null
             } else {

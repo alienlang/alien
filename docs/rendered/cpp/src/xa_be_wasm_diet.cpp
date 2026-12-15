@@ -1416,11 +1416,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           sexp(
             al_sym("sz"),
             al_sym("i64"),
-            sexp(
-              al_sym("and"),
-              sexp(al_sym("+"), sexp(al_sym("+"), al_sym("n"), int64_t{16}), int64_t{7}),
-              int64_t{-8}
-            )
+            sexp(al_sym("and"), sexp(al_sym("+"), al_sym("n"), int64_t{24}), int64_t{-8})
           ),
           sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("call"), "rt_old_alloc", al_sym("sz"))),
           sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))
@@ -1433,6 +1429,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("sz"), int64_t{8}), int64_t{16})
         ),
         sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, al_sym("n")),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("pp"),
+          sexp(al_sym("-"), al_sym("sz"), int64_t{8}),
+          int64_t{0}
+        ),
         sexp(
           al_sym("ret"),
           sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("p"), int64_t{2}))
