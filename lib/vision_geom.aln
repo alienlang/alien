@@ -734,13 +734,37 @@
                (t h0))))
       (values h s mx)))
 
+  ;; Computes 2^k mod 45 in O(1) using ord_45(2) = 12.
+  (def- pow2-mod45 ((k i64)) -> i64
+    (if (fx<= k 0) 1 (fxmod (fxshl 1 (fxmod k 12)) 45)))
+
+  ;; Reduces (sig * 2^(sh + 3)) mod 360 = 8 * ((sig * 2^sh) mod 45) for finite |h| >= 2^55.
+  (def- sig-shift ((sig i64) (sh i64)) -> i64
+    (fxshl (fxmod (fx* (fxmod sig 45) (pow2-mod45 sh)) 45) 3))
+
+  ;; Exact O(1) reduction of any finite hue with |h| >= 2^55 via raw IEEE-754 bits (keeps normal path unboxed).
+  (def- hue-mod-360-big ((hb int)) -> i64
+    (let* ((e0 (u64-and (u64-shr hb 52) 2047))
+           (f0 (u64-and hb 4503599627370495))
+           (exp (if (fixnump e0) (fx+ e0 0) 0))
+           (frac (if (fixnump f0) (fx+ f0 0) 0)))
+      (if (or (fx< exp 1078) (fx>= exp 2047))
+        0
+        (let* ((r (sig-shift (fxor frac 4503599627370496) (fx- exp 1078)))
+               (neg (not (u64= (u64-shr hb 63) 0))))
+          (if (and neg (fx> r 0)) (fx- 360 r) r)))))
+
   ;; Converts one HSV triple (H degrees, S in [0, 1], V in [0, 1]) back to 8-bit RGB.
   (def hsv-to-rgb-px ((h f64) (s f64) (v f64)) -> (values i64 i64 i64)
     (if (or (not (c/f64-finite? h)) (not (c/f64-finite? s)) (not (c/f64-finite? v)))
       (values 0 0 0)
       (let* ((sc (c/f64-clamp s 0.0 1.0))
              (vc (c/f64-clamp v 0.0 1.0))
-             (h0 (f64- h (f64* 360.0 (c/f64-floor (f64/ h 360.0)))))
+             (h0 (if (and (f64> h -36028797018963968.0) (f64< h 36028797018963968.0))
+                   (let* ((r0 (f64- h (f64* 360.0 (c/f64-floor (f64/ h 360.0)))))
+                          (r1 (if (f64< r0 0.0) 0.0 r0)))
+                     (if (f64< r1 360.0) r1 0.0))
+                   (f64 (hue-mod-360-big (f64->bits h)))))
              (hp (f64/ h0 60.0))
              (sec (fxmod (c/safe-floor-i64 hp 0 6) 6))
              (f (f64- hp (c/f64-floor hp)))
