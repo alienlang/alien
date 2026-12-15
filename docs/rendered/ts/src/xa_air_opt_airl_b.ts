@@ -273,10 +273,14 @@ export function xaAirOptGvnSpecialKeyP(it: unknown): unknown {
 export function xaAirOptTagsHasP(items: unknown, key: unknown): unknown {
   if ((!pairp(items))) {
     return null;
-  } else if (al_equal(al_str((pairp(head(items)) ? head(head(items)) : head(items))), key)) {
-    return true;
   } else {
-    return xaAirOptTagsHasP(tail(items), key);
+    const it = head(items);
+    const h = (pairp(it) ? head(it) : it);
+    if (al_equal((stringp(h) ? h : al_str(h)), key)) {
+      return true;
+    } else {
+      return xaAirOptTagsHasP(tail(items), key);
+    }
   }
 }
 

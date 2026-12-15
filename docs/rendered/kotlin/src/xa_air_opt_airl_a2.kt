@@ -4513,262 +4513,375 @@ fun xaAirIpaLrMergeSite(tgt: Any?, args: Any?, cands: Any?, lm: Any?, vrm: Any?,
     }
 }
 
-// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
+// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA (dispatched by leading char `c0`/`c2`).
 private fun xaAirIpaLrInsts(insts: Any?, i: Long, n: Long, valtbl: Any?, cands: Any?, lpres: Any?, rlenM: Any?, rrngM: Any?, lm: Any?, rm: Any?, vrm: Any?, vbitsM: Any?, addkM: Any?, cmpM: Any?, nplen: Any?, nprng: Any?, widenP: Any?, chg: Any?): Any? {
     if (i >= n) {
         return listOf(lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, chg)
     } else {
         val ins = insts[i.toInt()]
-        val op = xaAirInstOp(ins).toString()
-        val args = xaAirInstArgs(ins)
+        val op0 = xaAirInstOp(ins)
+        val op = if (stringp(op0)) op0 else op0.toString()
+        val olen = op.size
+        val c0 = if (olen > 0L) charCodeAt(op, 0L) else 0L
         val dsts = xaAirInstDsts(ins)
         val one = (pairp(dsts) && dsts.second == null)
-        val d0 = if (one != null) xaAirVDstName(dsts.first) else null
-        val isCall = ((op == "call" || op == "call.u") && pairp(args) && xaAirVOpTag(args.first) == "imm-sym")
-        val tgt = if (isCall != null) xaAirVOpArg1(args.first).toString() else null
-        val cfn = if (tgt == null) null else cands[tgt]
-        val mr = if (tgt == null) listOf(nplen, nprng, chg) else xaAirIpaLrMergeSite(tgt, args.second, cands, lm, vrm, nplen, nprng, widenP, chg)
-        val lm1 = run {
+        if (!(one != null) && !(c0 == 99L)) {
+            return xaAirIpaLrInsts(
+                insts,
+                i + 1L,
+                n,
+                valtbl,
+                cands,
+                lpres,
+                rlenM,
+                rrngM,
+                lm,
+                rm,
+                vrm,
+                vbitsM,
+                addkM,
+                cmpM,
+                nplen,
+                nprng,
+                widenP,
+                chg
+            )
+        } else {
+            val args = xaAirInstArgs(ins)
+            val d0 = if (one != null) xaAirVDstName(dsts.first) else null
+            val c2 = if (olen > 2L) charCodeAt(op, 2L) else 0L
             when {
-                !(one != null) -> {
-                    lm
-                }
-                (op == "call.rt" && pairp(args) && xaAirVOpTag(args.first) == "imm-sym") -> {
-                    val rtn = xaAirVOpArg1(args.first).toString()
-                    when {
-                        (xaAirIpaLrMakeRtP(rtn) != null && pairp(args.second)) -> {
-                            val nr = xaAirIpaLrValRng(nth(1L, args), vrm)
-                            if (pairp(nr) &&
-                                nr.first != null &&
-                                nr.second != null &&
-                                nr.first == nr.second &&
-                                nr.first >= 0L &&
-                                nr.first <= 1048576L) {
-                                (lm + (d0 to Pair("len", nr.first)))
-                            } else {
+                c0 == 99L -> {
+                    val isCall = ((op == "call" || op == "call.u") && pairp(args) && xaAirVOpTag(args.first) == "imm-sym")
+                    val tgt = if (isCall != null) xaAirVOpArg1(args.first).toString() else null
+                    val cfn = if (tgt == null) null else cands[tgt]
+                    val mr = if (tgt == null) listOf(nplen, nprng, chg) else xaAirIpaLrMergeSite(tgt, args.second, cands, lm, vrm, nplen, nprng, widenP, chg)
+                    val lm1 = run {
+                        when {
+                            !(one != null) -> {
+                                lm
+                            }
+                            (op == "call.rt" && pairp(args) && xaAirVOpTag(args.first) == "imm-sym") -> {
+                                val rtn = xaAirVOpArg1(args.first).toString()
+                                when {
+                                    (xaAirIpaLrMakeRtP(rtn) != null && pairp(args.second)) -> {
+                                        val nr = xaAirIpaLrValRng(nth(1L, args), vrm)
+                                        if (pairp(nr) &&
+                                            nr.first != null &&
+                                            nr.second != null &&
+                                            nr.first == nr.second &&
+                                            nr.first >= 0L &&
+                                            nr.first <= 1048576L) {
+                                            (lm + (d0 to Pair("len", nr.first)))
+                                        } else {
+                                            lm
+                                        }
+                                    }
+                                    (xaAirIpaLrSetRtP(rtn) != null && pairp(args.second)) -> {
+                                        val lv = xaAirIpaLrValLen(nth(1L, args), lm)
+                                        if (lv == "top" || (pairp(lv) && lv.first == "len")) {
+                                            (lm + (d0 to lv))
+                                        } else {
+                                            lm
+                                        }
+                                    }
+                                    else -> {
+                                        lm
+                                    }
+                                }
+                            }
+                            (tgt != null && lpres.containsKey(tgt) && pairp(args.second)) -> {
+                                val lv = xaAirIpaLrValLen(nth(1L, args), lm)
+                                if (lv == "top" || (pairp(lv) && lv.first == "len")) {
+                                    (lm + (d0 to lv))
+                                } else {
+                                    lm
+                                }
+                            }
+                            cfn != null -> {
+                                val rl = rlenM[tgt]
+                                when {
+                                    (rl == null || rl == "top") -> {
+                                        (lm + (d0 to "top"))
+                                    }
+                                    (pairp(rl) && rl.first == "len") -> {
+                                        (lm + (d0 to rl))
+                                    }
+                                    else -> {
+                                        lm
+                                    }
+                                }
+                            }
+                            else -> {
                                 lm
                             }
                         }
-                        (xaAirIpaLrSetRtP(rtn) != null && pairp(args.second)) -> {
-                            val lv = xaAirIpaLrValLen(nth(1L, args), lm)
+                    }
+                    val vrm1 = run {
+                        if (one != null && cfn != null) {
+                            val rr = rrngM[tgt]
+                            when {
+                                (rr == null || rr == "bot") -> {
+                                    (vrm + (d0 to "bot"))
+                                }
+                                pairp(rr) -> {
+                                    (vrm + (d0 to rr))
+                                }
+                                else -> {
+                                    vrm
+                                }
+                            }
+                        } else {
+                            vrm
+                        }
+                    }
+                    return xaAirIpaLrInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        valtbl,
+                        cands,
+                        lpres,
+                        rlenM,
+                        rrngM,
+                        lm1,
+                        rm,
+                        vrm1,
+                        vbitsM,
+                        addkM,
+                        cmpM,
+                        nth(0L, mr),
+                        nth(1L, mr),
+                        widenP,
+                        nth(2L, mr)
+                    )
+                }
+                c0 == 104L -> {
+                    val lm1 = run {
+                        if (c2 == 114L && op == "h.refine" && pairp(args)) {
+                            val lv = xaAirIpaLrValLen(args.first, lm)
                             if (lv == "top" || (pairp(lv) && lv.first == "len")) {
                                 (lm + (d0 to lv))
                             } else {
                                 lm
                             }
-                        }
-                        else -> {
+                        } else {
                             lm
                         }
                     }
-                }
-                (op == "h.refine" && pairp(args)) -> {
-                    val lv = xaAirIpaLrValLen(args.first, lm)
-                    if (lv == "top" || (pairp(lv) && lv.first == "len")) {
-                        (lm + (d0 to lv))
-                    } else {
-                        lm
-                    }
-                }
-                (tgt != null && lpres.containsKey(tgt) && pairp(args.second)) -> {
-                    val lv = xaAirIpaLrValLen(nth(1L, args), lm)
-                    if (lv == "top" || (pairp(lv) && lv.first == "len")) {
-                        (lm + (d0 to lv))
-                    } else {
-                        lm
-                    }
-                }
-                cfn != null -> {
-                    val rl = rlenM[tgt]
-                    when {
-                        (rl == null || rl == "top") -> {
-                            (lm + (d0 to "top"))
-                        }
-                        (pairp(rl) && rl.first == "len") -> {
-                            (lm + (d0 to rl))
-                        }
-                        else -> {
-                            lm
-                        }
-                    }
-                }
-                else -> {
-                    lm
-                }
-            }
-        }
-        val vrm1 = run {
-            when {
-                !(one != null) -> {
-                    vrm
-                }
-                (op == "h.const" && pairp(args) && xaAirVOpTag(args.first) == "imm-i") -> {
-                    val k = xaAirVOpArg1(args.first)
-                    if (numberp(k) && !f64p(k) && k >= -1152921504606846976L && k <= 1152921504606846975L) {
-                        (vrm + (d0 to Pair(k, k)))
-                    } else {
-                        vrm
-                    }
-                }
-                (op == "l.fix.word" && pairp(args)) -> {
-                    val ir = xaAirIpaLrI64Rng(args.first, rm, addkM)
-                    when {
-                        ir == "bot" -> {
-                            (vrm + (d0 to "bot"))
-                        }
-                        pairp(ir) -> {
-                            val lo = if (ir.first == null) null else xaAirDpSarExact(ir.first, 3L)
-                            val hi = if (ir.second == null) null else xaAirDpSarExact(ir.second, 3L)
-                            val lo1 = if (lo != null && lo >= -1152921504606846976L && lo <= 1152921504606846975L) lo else null
-                            val hi1 = if (hi != null && hi >= -1152921504606846976L && hi <= 1152921504606846975L) hi else null
-                            if ((xaAirIpaLrRngOkP(lo1, hi1)) != null) {
-                                (vrm + (d0 to Pair(lo1, hi1)))
-                            } else {
+                    val vrm1 = run {
+                        when {
+                            (c2 == 99L && op == "h.const" && pairp(args) && xaAirVOpTag(args.first) == "imm-i") -> {
+                                val k = xaAirVOpArg1(args.first)
+                                if (numberp(k) && !f64p(k) && k >= -1152921504606846976L && k <= 1152921504606846975L) {
+                                    (vrm + (d0 to Pair(k, k)))
+                                } else {
+                                    vrm
+                                }
+                            }
+                            (c2 == 114L && op == "h.refine" && pairp(args)) -> {
+                                val vr = xaAirIpaLrValRng(args.first, vrm)
+                                if (vr == "bot" || pairp(vr)) {
+                                    (vrm + (d0 to vr))
+                                } else {
+                                    vrm
+                                }
+                            }
+                            else -> {
                                 vrm
                             }
                         }
-                        else -> {
-                            vrm
-                        }
                     }
-                }
-                (op == "h.refine" && pairp(args)) -> {
-                    val vr = xaAirIpaLrValRng(args.first, vrm)
-                    if (vr == "bot" || pairp(vr)) {
-                        (vrm + (d0 to vr))
-                    } else {
-                        vrm
-                    }
-                }
-                (op == "l.select" && pairp(args) && pairp(args.second) && pairp(cddr(args))) -> {
-                    val vr = xaAirIpaLrRngJoin(
-                        xaAirIpaLrValRng(nth(1L, args), vrm),
-                        xaAirIpaLrValRng(nth(2L, args), vrm),
-                        null
+                    return xaAirIpaLrInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        valtbl,
+                        cands,
+                        lpres,
+                        rlenM,
+                        rrngM,
+                        lm1,
+                        rm,
+                        vrm1,
+                        vbitsM,
+                        addkM,
+                        cmpM,
+                        nplen,
+                        nprng,
+                        widenP,
+                        chg
                     )
-                    if (vr == "bot" || pairp(vr)) {
-                        (vrm + (d0 to vr))
-                    } else {
-                        vrm
-                    }
                 }
-                cfn != null -> {
-                    val rr = rrngM[tgt]
-                    when {
-                        (rr == null || rr == "bot") -> {
-                            (vrm + (d0 to "bot"))
+                c0 == 108L -> {
+                    val vrm1 = run {
+                        when {
+                            (c2 == 102L && op == "l.fix.word" && pairp(args)) -> {
+                                val ir = xaAirIpaLrI64Rng(args.first, rm, addkM)
+                                when {
+                                    ir == "bot" -> {
+                                        (vrm + (d0 to "bot"))
+                                    }
+                                    pairp(ir) -> {
+                                        val lo = if (ir.first == null) null else xaAirDpSarExact(ir.first, 3L)
+                                        val hi = if (ir.second == null) null else xaAirDpSarExact(ir.second, 3L)
+                                        val lo1 = if (lo != null && lo >= -1152921504606846976L && lo <= 1152921504606846975L) lo else null
+                                        val hi1 = if (hi != null && hi >= -1152921504606846976L && hi <= 1152921504606846975L) hi else null
+                                        if ((xaAirIpaLrRngOkP(lo1, hi1)) != null) {
+                                            (vrm + (d0 to Pair(lo1, hi1)))
+                                        } else {
+                                            vrm
+                                        }
+                                    }
+                                    else -> {
+                                        vrm
+                                    }
+                                }
+                            }
+                            (c2 == 115L && op == "l.select" && pairp(args) && pairp(args.second) && pairp(cddr(args))) -> {
+                                val vr = xaAirIpaLrRngJoin(
+                                    xaAirIpaLrValRng(nth(1L, args), vrm),
+                                    xaAirIpaLrValRng(nth(2L, args), vrm),
+                                    null
+                                )
+                                if (vr == "bot" || pairp(vr)) {
+                                    (vrm + (d0 to vr))
+                                } else {
+                                    vrm
+                                }
+                            }
+                            else -> {
+                                vrm
+                            }
                         }
-                        pairp(rr) -> {
-                            (vrm + (d0 to rr))
+                    }
+                    val vbits1 = run {
+                        if (c2 == 118L &&
+                            op == "l.val.bits" &&
+                            pairp(args) &&
+                            xaAirVOpTag(args.first) == "var" &&
+                            (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(args.first), valtbl), "fix")) != null) {
+                            (vbitsM + (d0 to xaAirVOpArg1(args.first)))
+                        } else {
+                            vbitsM
                         }
-                        else -> {
-                            vrm
+                    }
+                    val addk1 = run {
+                        if ((c2 == 97L || c2 == 115L) &&
+                            (op == "l.add" || op == "l.sub") &&
+                            pairp(args) &&
+                            pairp(args.second)) {
+                            val a0 = nth(0L, args)
+                            val a1 = nth(1L, args)
+                            when {
+                                (xaAirVOpTag(a0) == "var" &&
+                                    xaAirVOpTag(a1) == "imm-i" &&
+                                    numberp(xaAirVOpArg1(a1)) &&
+                                    !f64p(xaAirVOpArg1(a1))) -> {
+                                    val k = xaAirVOpArg1(a1)
+                                    (addkM + (d0 to Pair(xaAirVOpArg1(a0), if (op == "l.add") k else 0L - k)))
+                                }
+                                (op == "l.add" &&
+                                    xaAirVOpTag(a1) == "var" &&
+                                    xaAirVOpTag(a0) == "imm-i" &&
+                                    numberp(xaAirVOpArg1(a0)) &&
+                                    !f64p(xaAirVOpArg1(a0))) -> {
+                                    (addkM + (d0 to Pair(xaAirVOpArg1(a1), xaAirVOpArg1(a0))))
+                                }
+                                else -> {
+                                    addkM
+                                }
+                            }
+                        } else {
+                            addkM
                         }
                     }
-                }
-                else -> {
-                    vrm
-                }
-            }
-        }
-        val vbits1 = run {
-            if (one != null &&
-                op == "l.val.bits" &&
-                pairp(args) &&
-                xaAirVOpTag(args.first) == "var" &&
-                (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(args.first), valtbl), "fix")) != null) {
-                (vbitsM + (d0 to xaAirVOpArg1(args.first)))
-            } else {
-                vbitsM
-            }
-        }
-        val addk1 = run {
-            if (one != null && (op == "l.add" || op == "l.sub") && pairp(args) && pairp(args.second)) {
-                val a0 = nth(0L, args)
-                val a1 = nth(1L, args)
-                when {
-                    (xaAirVOpTag(a0) == "var" &&
-                        xaAirVOpTag(a1) == "imm-i" &&
-                        numberp(xaAirVOpArg1(a1)) &&
-                        !f64p(xaAirVOpArg1(a1))) -> {
-                        val k = xaAirVOpArg1(a1)
-                        (addkM + (d0 to Pair(xaAirVOpArg1(a0), if (op == "l.add") k else 0L - k)))
-                    }
-                    (op == "l.add" &&
-                        xaAirVOpTag(a1) == "var" &&
-                        xaAirVOpTag(a0) == "imm-i" &&
-                        numberp(xaAirVOpArg1(a0)) &&
-                        !f64p(xaAirVOpArg1(a0))) -> {
-                        (addkM + (d0 to Pair(xaAirVOpArg1(a1), xaAirVOpArg1(a0))))
-                    }
-                    else -> {
-                        addkM
-                    }
-                }
-            } else {
-                addkM
-            }
-        }
-        val rm1 = run {
-            when {
-                !(one != null) -> {
-                    rm
-                }
-                (op == "l.val.bits" && pairp(args)) -> {
-                    val vr = xaAirIpaLrValRng(args.first, vrm1)
-                    when {
-                        vr == "bot" -> {
-                            (rm + (d0 to "bot"))
-                        }
-                        pairp(vr) -> {
-                            val lo = if (vr.first == null) null else vr.first * 8L
-                            val hi = if (vr.second == null) null else vr.second * 8L
-                            if ((xaAirIpaLrRngOkP(lo, hi)) != null) {
-                                (rm + (d0 to Pair(lo, hi)))
-                            } else {
+                    val rm1 = run {
+                        when {
+                            (c2 == 118L && op == "l.val.bits" && pairp(args)) -> {
+                                val vr = xaAirIpaLrValRng(args.first, vrm1)
+                                when {
+                                    vr == "bot" -> {
+                                        (rm + (d0 to "bot"))
+                                    }
+                                    pairp(vr) -> {
+                                        val lo = if (vr.first == null) null else vr.first * 8L
+                                        val hi = if (vr.second == null) null else vr.second * 8L
+                                        if ((xaAirIpaLrRngOkP(lo, hi)) != null) {
+                                            (rm + (d0 to Pair(lo, hi)))
+                                        } else {
+                                            rm
+                                        }
+                                    }
+                                    else -> {
+                                        rm
+                                    }
+                                }
+                            }
+                            (c2 == 108L || c2 == 99L || c2 == 112L || c2 == 115L || c2 == 122L || c2 == 97L) -> {
+                                xaAirIpaLrI64Op(d0, op, args, valtbl, lm, rm, addkM)
+                            }
+                            else -> {
                                 rm
                             }
                         }
-                        else -> {
-                            rm
+                    }
+                    val cmp1 = run {
+                        if (olen == 4L &&
+                            (c2 == 108L || c2 == 103L || c2 == 101L || c2 == 110L) &&
+                            pairp(args) &&
+                            pairp(args.second) &&
+                            (op == "l.lt" || op == "l.le" || op == "l.gt" || op == "l.ge" || op == "l.eq" || op == "l.ne")) {
+                            (cmpM + (d0 to listOf(op, nth(0L, args), nth(1L, args))))
+                        } else {
+                            cmpM
                         }
                     }
+                    return xaAirIpaLrInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        valtbl,
+                        cands,
+                        lpres,
+                        rlenM,
+                        rrngM,
+                        lm,
+                        rm1,
+                        vrm1,
+                        vbits1,
+                        addk1,
+                        cmp1,
+                        nplen,
+                        nprng,
+                        widenP,
+                        chg
+                    )
                 }
                 else -> {
-                    xaAirIpaLrI64Op(d0, op, args, valtbl, lm1, rm, addkM)
+                    return xaAirIpaLrInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        valtbl,
+                        cands,
+                        lpres,
+                        rlenM,
+                        rrngM,
+                        lm,
+                        rm,
+                        vrm,
+                        vbitsM,
+                        addkM,
+                        cmpM,
+                        nplen,
+                        nprng,
+                        widenP,
+                        chg
+                    )
                 }
             }
         }
-        val cmp1 = run {
-            if (one != null &&
-                pairp(args) &&
-                pairp(args.second) &&
-                (op == "l.lt" || op == "l.le" || op == "l.gt" || op == "l.ge" || op == "l.eq" || op == "l.ne")) {
-                (cmpM + (d0 to listOf(op, nth(0L, args), nth(1L, args))))
-            } else {
-                cmpM
-            }
-        }
-        return xaAirIpaLrInsts(
-            insts,
-            i + 1L,
-            n,
-            valtbl,
-            cands,
-            lpres,
-            rlenM,
-            rrngM,
-            lm1,
-            rm1,
-            vrm1,
-            vbits1,
-            addk1,
-            cmp1,
-            nth(0L, mr),
-            nth(1L, mr),
-            widenP,
-            nth(2L, mr)
-        )
     }
 }
 

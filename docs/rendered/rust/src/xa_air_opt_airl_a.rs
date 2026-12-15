@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 141 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2782,13 +2782,20 @@ fn xa_air_dbp_inst_tgts_blks(blks: Val, b: i64, nb: i64, m: Val) -> Val {
     }
 }
 
-/// Scan instructions `i..n-1` for instruction-level `blk-ref` targets.
+/// Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 // local
 fn xa_air_dbp_inst_tgts_is(insts: Val, i: i64, n: i64, m: Val) -> Val {
     if (i >= n) {
         m
     } else {
-        xa_air_dbp_inst_tgts_is(insts, al_wrap((i + 1)), n, xa_air_dbp_inst_tgts_ops(xa_air_inst_args(al_vec_ref(insts, i)), m))
+        let ins = al_vec_ref(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        xa_air_dbp_inst_tgts_is(insts, al_wrap((i + 1)), n, if ((op.len() > 1) && (al_at(op, 0) == 104) && ((op == "h.case") || (op == "h.catch.enter"))) {
+            xa_air_dbp_inst_tgts_ops(xa_air_inst_args(ins), m)
+        } else {
+            m
+        })
     }
 }
 
@@ -2960,11 +2967,23 @@ fn xa_air_dbp_rw_ops(ops: Val, drop_m: Val, acc: Val, chg: Val) -> Val {
     }
 }
 
+/// True when any non-entry block in `blks[b..nb)` has at least one block parameter.
+// local
+fn xa_air_dbp_has_bp_p(blks: Val, b: i64, nb: i64) -> bool {
+    if (b >= nb) {
+        None
+    } else if pairp(xa_air_blk_params(al_vec_ref(blks, b))) {
+        true
+    } else {
+        xa_air_dbp_has_bp_p(blks, al_wrap((b + 1)), nb)
+    }
+}
+
 /// Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers.
 pub fn xa_air_opt_drop_dead_bp_fn(fn_: Val) -> Val {
     let blks = xa_air_fn_blocks(fn_);
     let nb = blks.len();
-    if (nb <= 1) {
+    if ((nb <= 1) || (!(al_truthy(&(xa_air_dbp_has_bp_p(blks, 1, nb)))))) {
         fn_
     } else {
         let blkidx = xa_air_fn_blkidx(fn_);

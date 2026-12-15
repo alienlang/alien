@@ -4781,226 +4781,339 @@ func xaAirIpaLrMergeSite(tgt any, args any, cands any, lm any, vrm any, nplen an
 	}
 }
 
-// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
+// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA (dispatched by leading char `c0`/`c2`).
 // local
 func xaAirIpaLrInsts(insts any, i int64, n int64, valtbl any, cands any, lpres any, rlenM any, rrngM any, lm any, rm any, vrm any, vbitsM any, addkM any, cmpM any, nplen any, nprng any, widenP any, chg any) any {
 	if (i >= n) {
 		return []any{lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, chg}
 	} else {
 		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		args := xaAirInstArgs(ins)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		olen := alLen(op)
+		c0 := func() any { if (olen > 0) { return alAt(op, 0) }; return 0 }()
 		dsts := xaAirInstDsts(ins)
 		one := (pairp(dsts) && (alTail(dsts) == nil))
-		d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
-		isCall := ((alEqual(op, "call") || alEqual(op, "call.u")) &&
-			pairp(args) &&
-			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
-		tgt := func() any { if alTruthy(isCall) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
-		cfn := func() any { if (tgt == nil) { return nil }; return alGet(cands, tgt) }()
-		mr := func() any { if (tgt == nil) { return []any{nplen, nprng, chg} }; return xaAirIpaLrMergeSite(tgt, alTail(args), cands, lm, vrm, nplen, nprng, widenP, chg) }()
-		lm1 := func() any {
-			if (!alTruthy(one)) {
-				return lm
-			} else if (alEqual(op, "call.rt") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
-				rtn := alStr(xaAirVOpArg1(alHead(args)))
-				if (alTruthy(xaAirIpaLrMakeRtP(rtn)) && pairp(alTail(args))) {
-					nr := xaAirIpaLrValRng(nth(1, args), vrm)
-					if (pairp(nr) &&
-						(!(alHead(nr) == nil)) &&
-						(!(alTail(nr) == nil)) &&
-						(alHead(nr) == alTail(nr)) &&
-						(alHead(nr) >= 0) &&
-						(alHead(nr) <= 1048576)) {
-						return alPut(lm, d0, alCons(alSym("len"), alHead(nr)))
+		if ((!alTruthy(one)) && (!(c0 == 99))) {
+			return xaAirIpaLrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				cands,
+				lpres,
+				rlenM,
+				rrngM,
+				lm,
+				rm,
+				vrm,
+				vbitsM,
+				addkM,
+				cmpM,
+				nplen,
+				nprng,
+				widenP,
+				chg,
+			)
+		} else {
+			args := xaAirInstArgs(ins)
+			d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+			c2 := func() any { if (olen > 2) { return alAt(op, 2) }; return 0 }()
+			if (c0 == 99) {
+				isCall := ((alEqual(op, "call") || alEqual(op, "call.u")) &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
+				tgt := func() any { if alTruthy(isCall) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
+				cfn := func() any { if (tgt == nil) { return nil }; return alGet(cands, tgt) }()
+				mr := func() any { if (tgt == nil) { return []any{nplen, nprng, chg} }; return xaAirIpaLrMergeSite(tgt, alTail(args), cands, lm, vrm, nplen, nprng, widenP, chg) }()
+				lm1 := func() any {
+					if (!alTruthy(one)) {
+						return lm
+					} else if (alEqual(op, "call.rt") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+						rtn := alStr(xaAirVOpArg1(alHead(args)))
+						if (alTruthy(xaAirIpaLrMakeRtP(rtn)) && pairp(alTail(args))) {
+							nr := xaAirIpaLrValRng(nth(1, args), vrm)
+							if (pairp(nr) &&
+								(!(alHead(nr) == nil)) &&
+								(!(alTail(nr) == nil)) &&
+								(alHead(nr) == alTail(nr)) &&
+								(alHead(nr) >= 0) &&
+								(alHead(nr) <= 1048576)) {
+								return alPut(lm, d0, alCons(alSym("len"), alHead(nr)))
+							} else {
+								return lm
+							}
+						} else if (alTruthy(xaAirIpaLrSetRtP(rtn)) && pairp(alTail(args))) {
+							lv := xaAirIpaLrValLen(nth(1, args), lm)
+							if (alEq(lv, alSym("top")) || (pairp(lv) && alEq(alHead(lv), alSym("len")))) {
+								return alPut(lm, d0, lv)
+							} else {
+								return lm
+							}
+						} else {
+							return lm
+						}
+					} else if ((!(tgt == nil)) && alHas(lpres, tgt) && pairp(alTail(args))) {
+						lv := xaAirIpaLrValLen(nth(1, args), lm)
+						if (alEq(lv, alSym("top")) || (pairp(lv) && alEq(alHead(lv), alSym("len")))) {
+							return alPut(lm, d0, lv)
+						} else {
+							return lm
+						}
+					} else if (!(cfn == nil)) {
+						rl := alGet(rlenM, tgt)
+						if ((rl == nil) || alEq(rl, alSym("top"))) {
+							return alPut(lm, d0, alSym("top"))
+						} else if (pairp(rl) && alEq(alHead(rl), alSym("len"))) {
+							return alPut(lm, d0, rl)
+						} else {
+							return lm
+						}
 					} else {
 						return lm
 					}
-				} else if (alTruthy(xaAirIpaLrSetRtP(rtn)) && pairp(alTail(args))) {
-					lv := xaAirIpaLrValLen(nth(1, args), lm)
-					if (alEq(lv, alSym("top")) || (pairp(lv) && alEq(alHead(lv), alSym("len")))) {
-						return alPut(lm, d0, lv)
-					} else {
-						return lm
-					}
-				} else {
-					return lm
-				}
-			} else if (alEqual(op, "h.refine") && pairp(args)) {
-				lv := xaAirIpaLrValLen(alHead(args), lm)
-				if (alEq(lv, alSym("top")) || (pairp(lv) && alEq(alHead(lv), alSym("len")))) {
-					return alPut(lm, d0, lv)
-				} else {
-					return lm
-				}
-			} else if ((!(tgt == nil)) && alHas(lpres, tgt) && pairp(alTail(args))) {
-				lv := xaAirIpaLrValLen(nth(1, args), lm)
-				if (alEq(lv, alSym("top")) || (pairp(lv) && alEq(alHead(lv), alSym("len")))) {
-					return alPut(lm, d0, lv)
-				} else {
-					return lm
-				}
-			} else if (!(cfn == nil)) {
-				rl := alGet(rlenM, tgt)
-				if ((rl == nil) || alEq(rl, alSym("top"))) {
-					return alPut(lm, d0, alSym("top"))
-				} else if (pairp(rl) && alEq(alHead(rl), alSym("len"))) {
-					return alPut(lm, d0, rl)
-				} else {
-					return lm
-				}
-			} else {
-				return lm
-			}
-		}()
-		vrm1 := func() any {
-			if (!alTruthy(one)) {
-				return vrm
-			} else if (alEqual(op, "h.const") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-i"))) {
-				k := xaAirVOpArg1(alHead(args))
-				if (numberp(k) && (!f64p(k)) && (k >= -1152921504606846976) && (k <= 1152921504606846975)) {
-					return alPut(vrm, d0, alCons(k, k))
-				} else {
-					return vrm
-				}
-			} else if (alEqual(op, "l.fix.word") && pairp(args)) {
-				ir := xaAirIpaLrI64Rng(alHead(args), rm, addkM)
-				if alEq(ir, alSym("bot")) {
-					return alPut(vrm, d0, alSym("bot"))
-				} else if pairp(ir) {
-					lo := func() any { if (alHead(ir) == nil) { return nil }; return xaAirDpSarExact(alHead(ir), 3) }()
-					hi := func() any { if (alTail(ir) == nil) { return nil }; return xaAirDpSarExact(alTail(ir), 3) }()
-					lo1 := func() any { if ((!(lo == nil)) && (lo >= -1152921504606846976) && (lo <= 1152921504606846975)) { return lo }; return nil }()
-					hi1 := func() any { if ((!(hi == nil)) && (hi >= -1152921504606846976) && (hi <= 1152921504606846975)) { return hi }; return nil }()
-					if alTruthy(xaAirIpaLrRngOkP(lo1, hi1)) {
-						return alPut(vrm, d0, alCons(lo1, hi1))
+				}()
+				vrm1 := func() any {
+					if (alTruthy(one) && (!(cfn == nil))) {
+						rr := alGet(rrngM, tgt)
+						if ((rr == nil) || alEq(rr, alSym("bot"))) {
+							return alPut(vrm, d0, alSym("bot"))
+						} else if pairp(rr) {
+							return alPut(vrm, d0, rr)
+						} else {
+							return vrm
+						}
 					} else {
 						return vrm
 					}
-				} else {
-					return vrm
-				}
-			} else if (alEqual(op, "h.refine") && pairp(args)) {
-				vr := xaAirIpaLrValRng(alHead(args), vrm)
-				if (alEq(vr, alSym("bot")) || pairp(vr)) {
-					return alPut(vrm, d0, vr)
-				} else {
-					return vrm
-				}
-			} else if (alEqual(op, "l.select") && pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
-				vr := xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1, args), vrm), xaAirIpaLrValRng(nth(2, args), vrm), nil)
-				if (alEq(vr, alSym("bot")) || pairp(vr)) {
-					return alPut(vrm, d0, vr)
-				} else {
-					return vrm
-				}
-			} else if (!(cfn == nil)) {
-				rr := alGet(rrngM, tgt)
-				if ((rr == nil) || alEq(rr, alSym("bot"))) {
-					return alPut(vrm, d0, alSym("bot"))
-				} else if pairp(rr) {
-					return alPut(vrm, d0, rr)
-				} else {
-					return vrm
-				}
-			} else {
-				return vrm
-			}
-		}()
-		vbits1 := func() any {
-			if (alTruthy(one) &&
-				alEqual(op, "l.val.bits") &&
-				pairp(args) &&
-				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
-				alTruthy(xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(alHead(args)), valtbl), "fix"))) {
-				return alPut(vbitsM, d0, xaAirVOpArg1(alHead(args)))
-			} else {
-				return vbitsM
-			}
-		}()
-		addk1 := func() any {
-			if (alTruthy(one) &&
-				(alEqual(op, "l.add") || alEqual(op, "l.sub")) &&
-				pairp(args) &&
-				pairp(alTail(args))) {
-				a0 := nth(0, args)
-				a1 := nth(1, args)
-				if (alEq(xaAirVOpTag(a0), alSym("var")) &&
-					alEq(xaAirVOpTag(a1), alSym("imm-i")) &&
-					numberp(xaAirVOpArg1(a1)) &&
-					(!f64p(xaAirVOpArg1(a1)))) {
-					k := xaAirVOpArg1(a1)
-					return alPut(addkM, d0, alCons(xaAirVOpArg1(a0), func() any { if alEqual(op, "l.add") { return k }; return (0 - k) }()))
-				} else if (alEqual(op, "l.add") &&
-					alEq(xaAirVOpTag(a1), alSym("var")) &&
-					alEq(xaAirVOpTag(a0), alSym("imm-i")) &&
-					numberp(xaAirVOpArg1(a0)) &&
-					(!f64p(xaAirVOpArg1(a0)))) {
-					return alPut(addkM, d0, alCons(xaAirVOpArg1(a1), xaAirVOpArg1(a0)))
-				} else {
-					return addkM
-				}
-			} else {
-				return addkM
-			}
-		}()
-		rm1 := func() any {
-			if (!alTruthy(one)) {
-				return rm
-			} else if (alEqual(op, "l.val.bits") && pairp(args)) {
-				vr := xaAirIpaLrValRng(alHead(args), vrm1)
-				if alEq(vr, alSym("bot")) {
-					return alPut(rm, d0, alSym("bot"))
-				} else if pairp(vr) {
-					lo := func() any { if (alHead(vr) == nil) { return nil }; return (alHead(vr) * 8) }()
-					hi := func() any { if (alTail(vr) == nil) { return nil }; return (alTail(vr) * 8) }()
-					if alTruthy(xaAirIpaLrRngOkP(lo, hi)) {
-						return alPut(rm, d0, alCons(lo, hi))
+				}()
+				return xaAirIpaLrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					cands,
+					lpres,
+					rlenM,
+					rrngM,
+					lm1,
+					rm,
+					vrm1,
+					vbitsM,
+					addkM,
+					cmpM,
+					nth(0, mr),
+					nth(1, mr),
+					widenP,
+					nth(2, mr),
+				)
+			} else if (c0 == 104) {
+				lm1 := func() any {
+					if ((c2 == 114) && alEqual(op, "h.refine") && pairp(args)) {
+						lv := xaAirIpaLrValLen(alHead(args), lm)
+						if (alEq(lv, alSym("top")) || (pairp(lv) && alEq(alHead(lv), alSym("len")))) {
+							return alPut(lm, d0, lv)
+						} else {
+							return lm
+						}
+					} else {
+						return lm
+					}
+				}()
+				vrm1 := func() any {
+					if ((c2 == 99) &&
+						alEqual(op, "h.const") &&
+						pairp(args) &&
+						alEq(xaAirVOpTag(alHead(args)), alSym("imm-i"))) {
+						k := xaAirVOpArg1(alHead(args))
+						if (numberp(k) && (!f64p(k)) && (k >= -1152921504606846976) && (k <= 1152921504606846975)) {
+							return alPut(vrm, d0, alCons(k, k))
+						} else {
+							return vrm
+						}
+					} else if ((c2 == 114) && alEqual(op, "h.refine") && pairp(args)) {
+						vr := xaAirIpaLrValRng(alHead(args), vrm)
+						if (alEq(vr, alSym("bot")) || pairp(vr)) {
+							return alPut(vrm, d0, vr)
+						} else {
+							return vrm
+						}
+					} else {
+						return vrm
+					}
+				}()
+				return xaAirIpaLrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					cands,
+					lpres,
+					rlenM,
+					rrngM,
+					lm1,
+					rm,
+					vrm1,
+					vbitsM,
+					addkM,
+					cmpM,
+					nplen,
+					nprng,
+					widenP,
+					chg,
+				)
+			} else if (c0 == 108) {
+				vrm1 := func() any {
+					if ((c2 == 102) && alEqual(op, "l.fix.word") && pairp(args)) {
+						ir := xaAirIpaLrI64Rng(alHead(args), rm, addkM)
+						if alEq(ir, alSym("bot")) {
+							return alPut(vrm, d0, alSym("bot"))
+						} else if pairp(ir) {
+							lo := func() any { if (alHead(ir) == nil) { return nil }; return xaAirDpSarExact(alHead(ir), 3) }()
+							hi := func() any { if (alTail(ir) == nil) { return nil }; return xaAirDpSarExact(alTail(ir), 3) }()
+							lo1 := func() any { if ((!(lo == nil)) && (lo >= -1152921504606846976) && (lo <= 1152921504606846975)) { return lo }; return nil }()
+							hi1 := func() any { if ((!(hi == nil)) && (hi >= -1152921504606846976) && (hi <= 1152921504606846975)) { return hi }; return nil }()
+							if alTruthy(xaAirIpaLrRngOkP(lo1, hi1)) {
+								return alPut(vrm, d0, alCons(lo1, hi1))
+							} else {
+								return vrm
+							}
+						} else {
+							return vrm
+						}
+					} else if ((c2 == 115) &&
+						alEqual(op, "l.select") &&
+						pairp(args) &&
+						pairp(alTail(args)) &&
+						pairp(alTail(alTail(args)))) {
+						vr := xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1, args), vrm), xaAirIpaLrValRng(nth(2, args), vrm), nil)
+						if (alEq(vr, alSym("bot")) || pairp(vr)) {
+							return alPut(vrm, d0, vr)
+						} else {
+							return vrm
+						}
+					} else {
+						return vrm
+					}
+				}()
+				vbits1 := func() any {
+					if ((c2 == 118) &&
+						alEqual(op, "l.val.bits") &&
+						pairp(args) &&
+						alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+						alTruthy(xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(alHead(args)), valtbl), "fix"))) {
+						return alPut(vbitsM, d0, xaAirVOpArg1(alHead(args)))
+					} else {
+						return vbitsM
+					}
+				}()
+				addk1 := func() any {
+					if (((c2 == 97) || (c2 == 115)) &&
+						(alEqual(op, "l.add") || alEqual(op, "l.sub")) &&
+						pairp(args) &&
+						pairp(alTail(args))) {
+						a0 := nth(0, args)
+						a1 := nth(1, args)
+						if (alEq(xaAirVOpTag(a0), alSym("var")) &&
+							alEq(xaAirVOpTag(a1), alSym("imm-i")) &&
+							numberp(xaAirVOpArg1(a1)) &&
+							(!f64p(xaAirVOpArg1(a1)))) {
+							k := xaAirVOpArg1(a1)
+							return alPut(addkM, d0, alCons(xaAirVOpArg1(a0), func() any { if alEqual(op, "l.add") { return k }; return (0 - k) }()))
+						} else if (alEqual(op, "l.add") &&
+							alEq(xaAirVOpTag(a1), alSym("var")) &&
+							alEq(xaAirVOpTag(a0), alSym("imm-i")) &&
+							numberp(xaAirVOpArg1(a0)) &&
+							(!f64p(xaAirVOpArg1(a0)))) {
+							return alPut(addkM, d0, alCons(xaAirVOpArg1(a1), xaAirVOpArg1(a0)))
+						} else {
+							return addkM
+						}
+					} else {
+						return addkM
+					}
+				}()
+				rm1 := func() any {
+					if ((c2 == 118) && alEqual(op, "l.val.bits") && pairp(args)) {
+						vr := xaAirIpaLrValRng(alHead(args), vrm1)
+						if alEq(vr, alSym("bot")) {
+							return alPut(rm, d0, alSym("bot"))
+						} else if pairp(vr) {
+							lo := func() any { if (alHead(vr) == nil) { return nil }; return (alHead(vr) * 8) }()
+							hi := func() any { if (alTail(vr) == nil) { return nil }; return (alTail(vr) * 8) }()
+							if alTruthy(xaAirIpaLrRngOkP(lo, hi)) {
+								return alPut(rm, d0, alCons(lo, hi))
+							} else {
+								return rm
+							}
+						} else {
+							return rm
+						}
+					} else if ((c2 == 108) || (c2 == 99) || (c2 == 112) || (c2 == 115) || (c2 == 122) || (c2 == 97)) {
+						return xaAirIpaLrI64Op(d0, op, args, valtbl, lm, rm, addkM)
 					} else {
 						return rm
 					}
-				} else {
-					return rm
-				}
+				}()
+				cmp1 := func() any {
+					if ((olen == 4) &&
+						((c2 == 108) || (c2 == 103) || (c2 == 101) || (c2 == 110)) &&
+						pairp(args) &&
+						pairp(alTail(args)) &&
+						(alEqual(op, "l.lt") ||
+							alEqual(op, "l.le") ||
+							alEqual(op, "l.gt") ||
+							alEqual(op, "l.ge") ||
+							alEqual(op, "l.eq") ||
+							alEqual(op, "l.ne"))) {
+						return alPut(cmpM, d0, []any{op, nth(0, args), nth(1, args)})
+					} else {
+						return cmpM
+					}
+				}()
+				return xaAirIpaLrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					cands,
+					lpres,
+					rlenM,
+					rrngM,
+					lm,
+					rm1,
+					vrm1,
+					vbits1,
+					addk1,
+					cmp1,
+					nplen,
+					nprng,
+					widenP,
+					chg,
+				)
 			} else {
-				return xaAirIpaLrI64Op(d0, op, args, valtbl, lm1, rm, addkM)
+				return xaAirIpaLrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					cands,
+					lpres,
+					rlenM,
+					rrngM,
+					lm,
+					rm,
+					vrm,
+					vbitsM,
+					addkM,
+					cmpM,
+					nplen,
+					nprng,
+					widenP,
+					chg,
+				)
 			}
-		}()
-		cmp1 := func() any {
-			if (alTruthy(one) &&
-				pairp(args) &&
-				pairp(alTail(args)) &&
-				(alEqual(op, "l.lt") ||
-					alEqual(op, "l.le") ||
-					alEqual(op, "l.gt") ||
-					alEqual(op, "l.ge") ||
-					alEqual(op, "l.eq") ||
-					alEqual(op, "l.ne"))) {
-				return alPut(cmpM, d0, []any{op, nth(0, args), nth(1, args)})
-			} else {
-				return cmpM
-			}
-		}()
-		return xaAirIpaLrInsts(
-			insts,
-			alWrap((i + 1)),
-			n,
-			valtbl,
-			cands,
-			lpres,
-			rlenM,
-			rrngM,
-			lm1,
-			rm1,
-			vrm1,
-			vbits1,
-			addk1,
-			cmp1,
-			nth(0, mr),
-			nth(1, mr),
-			widenP,
-			nth(2, mr),
-		)
+		}
 	}
 }
 

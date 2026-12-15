@@ -4803,74 +4803,130 @@ func xaAirR1OpM8P(opnd any, m8M any) any {
 }
 
 // Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
-// `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
+// Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
 // local
-func xaAirR1ScanBlk(insts []any, i int64, n int64, b int64, defM any, dposM any, s3eM any, s3aM any) any {
-	if (i >= n) {
-		return []any{defM, dposM, s3eM, s3aM}
-	} else {
+// !unique: defM: !map, dposM: !map, s3eM: !map, s3aM: !map
+func xaAirR1ScanU(blocks []any, b int64, nb int64, insts any, i int64, ni int64, defM map[any]any, dposM map[any]any, s3eM map[any]any, s3aM map[any]any) any {
+	if (i < ni) {
 		ins := alVecRef(insts, i)
 		ds := xaAirInstDsts(ins)
-		as := xaAirInstArgs(ins)
 		if (!(pairp(ds) && (alTail(ds) == nil))) {
-			return xaAirR1ScanBlk(insts, alWrap((i + 1)), n, b, defM, dposM, s3eM, s3aM)
+			return xaAirR1ScanU(blocks, b, nb, insts, alWrap((i + 1)), ni, defM, dposM, s3eM, s3aM)
 		} else {
-			dn := xaAirVDstName(alHead(ds))
-			op := alStr(xaAirInstOp(ins))
-			isS3 := (alEqual(op, "l.sar") &&
-				(xaListLen(as) == 2) &&
-				alEqual(alStr(xaAirVParamType(alHead(ds))), "i64") &&
-				alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
-				alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
-				alEqual(xaAirVOpArg1(nth(1, as)), 3))
+			d0 := alHead(ds)
+			dn := xaAirVDstName(d0)
+			op0 := xaAirInstOp(ins)
+			op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+			as := xaAirInstArgs(ins)
+			isS3 := alAnd(
+				(alLen(op) == 5),
+				func() any {
+					return alAnd(
+						alEqual(op, "l.sar"),
+						func() any {
+							return alAnd(
+								pairp(as),
+								func() any {
+									return alAnd(
+										pairp(alTail(as)),
+										func() any {
+											return alAnd(
+												(alTail(alTail(as)) == nil),
+												func() any {
+													return alAnd(
+														func() any {
+															ty0 := xaAirVParamType(d0)
+															return alEqual(func() any { if stringp(ty0) { return ty0 }; return alStr(ty0) }(), "i64")
+														}(),
+														func() any {
+															return (alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+																alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+																alEqual(xaAirVOpArg1(nth(1, as)), 3))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 			v0 := func() any { if alTruthy(isS3) { return xaAirVOpArg1(nth(0, as)) }; return nil }()
-			s3e1 := func() any { if alTruthy(isS3) { return alPut(s3eM, v0, alCons([]any{dn, b, i}, alGet(s3eM, v0))) }; return s3eM }()
 			ai := func() any { if alTruthy(isS3) { return alGet(defM, v0) }; return nil }()
 			aas := func() any {
 				if ((!(ai == nil)) &&
-					alEqual(alStr(xaAirInstOp(ai)), "l.add") &&
-					alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(ai)))), "i64")) {
+					alTruthy(func() any {
+						ao := xaAirInstOp(ai)
+						return alEqual(func() any { if stringp(ao) { return ao }; return alStr(ao) }(), "l.add")
+					}()) &&
+					alTruthy(func() any {
+						at0 := xaAirVParamType(alHead(xaAirInstDsts(ai)))
+						return alEqual(func() any { if stringp(at0) { return at0 }; return alStr(at0) }(), "i64")
+					}())) {
 					return xaAirInstArgs(ai)
 				} else {
 					return nil
 				}
 			}()
-			s3a1 := func() any {
-				if ((xaListLen(aas) == 2) &&
-					alEq(xaAirVOpTag(nth(0, aas)), alSym("var")) &&
-					alEq(xaAirVOpTag(nth(1, aas)), alSym("imm-i")) &&
-					alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1, aas)))) &&
-					((xaAirVOpArg1(nth(1, aas)) & 7) == 0) &&
-					(xaAirVOpArg1(nth(1, aas)) >= -1024) &&
-					(xaAirVOpArg1(nth(1, aas)) <= 1024)) {
-					bv := xaAirVOpArg1(nth(0, aas))
-					return alPut(s3aM, bv, alCons([]any{dn, alShr(xaAirVOpArg1(nth(1, aas)), 3), b, i}, alGet(s3aM, bv)))
-				} else {
-					return s3aM
-				}
-			}()
-			return xaAirR1ScanBlk(
+			aok := alAnd(
+				pairp(aas),
+				func() any {
+					return alAnd(
+						pairp(alTail(aas)),
+						func() any {
+							return alAnd(
+								(alTail(alTail(aas)) == nil),
+								func() any {
+									return alAnd(
+										alEq(xaAirVOpTag(nth(0, aas)), alSym("var")),
+										func() any {
+											return alAnd(
+												alEq(xaAirVOpTag(nth(1, aas)), alSym("imm-i")),
+												func() any {
+													return func() any {
+														k := xaAirVOpArg1(nth(1, aas))
+														return alAnd(xaAirS3FixnumP(k), func() any { return (((k & 7) == 0) && (k >= -1024) && (k <= 1024)) })
+													}()
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			bv := func() any { if alTruthy(aok) { return xaAirVOpArg1(nth(0, aas)) }; return nil }()
+			bk := func() any { if alTruthy(aok) { return alShr(xaAirVOpArg1(nth(1, aas)), 3) }; return 0 }()
+			cb := alWrap((b - 1))
+			return xaAirR1ScanU(
+				blocks,
+				b,
+				nb,
 				insts,
 				alWrap((i + 1)),
-				n,
-				b,
+				ni,
 				alPut(defM, dn, ins),
-				alPut(dposM, dn, alCons(b, i)),
-				s3e1,
-				s3a1,
+				alPut(dposM, dn, alCons(cb, i)),
+				func() any { if alTruthy(isS3) { return alPut(s3eM, v0, alCons([]any{dn, cb, i}, alGet(s3eM, v0))) }; return s3eM }(),
+				func() any { if alTruthy(aok) { return alPut(s3aM, bv, alCons([]any{dn, bk, cb, i}, alGet(s3aM, bv))) }; return s3aM }(),
 			)
 		}
+	} else if (b >= nb) {
+		return []any{defM, dposM, s3eM, s3aM}
+	} else {
+		nis := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirR1ScanU(blocks, alWrap((b + 1)), nb, nis, 0, alLen(nis), defM, dposM, s3eM, s3aM)
 	}
 }
 
-func xaAirR1ScanBlks(blocks []any, b int64, nb int64, defM any, dposM any, s3eM any, s3aM any) any {
-	if (b >= nb) {
-		return []any{defM, dposM, s3eM, s3aM}
-	} else {
-		insts := xaAirBlkInsts(alVecRef(blocks, b))
-		r := xaAirR1ScanBlk(insts, 0, alLen(insts), b, defM, dposM, s3eM, s3aM)
-		return xaAirR1ScanBlks(blocks, alWrap((b + 1)), nb, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
-	}
+// !unique: defM: !map, dposM: !map, s3eM: !map, s3aM: !map
+func xaAirR1ScanBlks(blocks []any, b int64, nb int64, defM map[any]any, dposM map[any]any, s3eM map[any]any, s3aM map[any]any) any {
+	return xaAirR1ScanU(blocks, b, nb, nil, 0, 0, defM, dposM, s3eM, s3aM)
 }
 
 // Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction.

@@ -3312,16 +3312,18 @@ def xa_air_opt_idom_pv_loop(preds_m, b: int, nb: int, pv: list[Any]) -> list[Any
     else:
         return xa_air_opt_idom_pv_loop(preds_m, al_wrap((b + 1)), nb, vec_set(pv, b, preds_m.get(b)))
 
-# 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
+# 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
 # local
 # !unique: idv: !i64-vec, -> !i64-vec
-def xa_air_opt_idom_d_inter(f1: int, f2: int, idv: list[int], rnv: list[int], nb: int) -> list[int]:
+def xa_air_opt_idom_d_inter2(f1: int, f2: int, r1: int, r2: int, idv: list[int], rnv: list[int]) -> list[int]:
     if al_num_eq(f1, f2):
-        return i64_vec_set(idv, al_wrap((nb + 1)), f1)
-    elif (al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2)):
-        return xa_air_opt_idom_d_inter(al_vec_ref(idv, f1), f2, idv, rnv, nb)
+        return i64_vec_set(idv, al_wrap((al_len(idv) - 1)), f1)
+    elif (r1 > r2):
+        nf1 = al_vec_ref(idv, f1)
+        return xa_air_opt_idom_d_inter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv)
     else:
-        return xa_air_opt_idom_d_inter(f1, al_vec_ref(idv, f2), idv, rnv, nb)
+        nf2 = al_vec_ref(idv, f2)
+        return xa_air_opt_idom_d_inter2(f1, nf2, r1, al_vec_ref(rnv, nf2), idv, rnv)
 
 # Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
 # local
@@ -3334,7 +3336,7 @@ def xa_air_opt_idom_d_merge(ps, cur: int, idv: list[int], rnv: list[int], nb: in
         if (al_vec_ref(idv, p) < 0):
             return xa_air_opt_idom_d_merge(tail(ps), cur, idv, rnv, nb)
         else:
-            v1: list[int] = xa_air_opt_idom_d_inter(p, cur, idv, rnv, nb)  # !unique
+            v1: list[int] = xa_air_opt_idom_d_inter2(p, cur, al_vec_ref(rnv, p), al_vec_ref(rnv, cur), idv, rnv)  # !unique
             return xa_air_opt_idom_d_merge(tail(ps), al_vec_ref(v1, al_wrap((nb + 1))), v1, rnv, nb)
 
 # Find first processed predecessor in `ps` and merge the rest into `idv[nb + 1]` (-1 if none processed).

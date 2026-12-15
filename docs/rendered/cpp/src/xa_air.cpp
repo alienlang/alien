@@ -3008,23 +3008,11 @@ template <typename A = AlVal>
     return false;
   } else {
     const auto it = al_head(items);
-    if (al_truthy([&]() -> AlVal {
-      if (al_is_pair(it)) {
-        return al_or(
-          al_equal(al_str(al_head(it)), key),
-          [&]() -> AlVal {
-            return al_and(
-              (al_string_eq_at(key, int64_t{0}, "(") || al_string_eq_at(key, int64_t{0}, "'")),
-              [&]() -> AlVal {
-                return al_equal(al_str(it), key);
-              }
-            );
-          }
-        );
-      } else {
-        return al_equal(al_str(it), key);
-      }
-    }())) {
+    const auto h = al_if(al_is_pair(it), [&]() { return al_head(it); }, [&]() { return it; });
+    if (al_equal(al_if(al_is_str(h), [&]() { return h; }, [&]() { return al_str(h); }), key) ||
+      (al_is_pair(it) &&
+        (al_string_eq_at(key, int64_t{0}, "(") || al_string_eq_at(key, int64_t{0}, "'")) &&
+        al_equal(al_str(it), key))) {
       return true;
     } else {
       return xa_air_v_has_tag_p(al_tail(items), key);
@@ -3039,7 +3027,9 @@ template <typename A = AlVal>
   } else {
     const auto it = al_head(items);
     const auto tail = al_if(al_is_pair(it), [&]() { return al_tail(it); }, [&]() { return nullptr; });
-    if (al_is_pair(tail) && al_equal(al_str(al_head(it)), key)) {
+    const auto h = al_if(al_is_pair(tail), [&]() { return al_head(it); }, [&]() { return nullptr; });
+    if (al_is_pair(tail) &&
+      al_equal(al_if(al_is_str(h), [&]() { return h; }, [&]() { return al_str(h); }), key)) {
       return al_cons(true, al_head(tail));
     } else {
       return xa_air_v_get_tag_val(al_tail(items), key);

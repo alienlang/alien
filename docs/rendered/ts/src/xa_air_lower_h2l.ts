@@ -4002,16 +4002,18 @@ function xaAirOptIdomPvLoop(predsM: unknown, b: bigint, nb: bigint, pv: readonly
   }
 }
 
-/** 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills). */
+/** 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`). */
 // local
 /** @unique idv: !i64-vec, -> !i64-vec */
-function xaAirOptIdomDInter(f1: bigint, f2: bigint, idv: bigint[], rnv: bigint[], nb: bigint): bigint[] {
+function xaAirOptIdomDInter2(f1: bigint, f2: bigint, r1: bigint, r2: bigint, idv: bigint[], rnv: bigint[]): bigint[] {
   if ((f1 === f2)) {
-    return i64VecSet(idv, al_wrap((nb + 1n)), f1);
-  } else if ((al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2))) {
-    return xaAirOptIdomDInter(al_vec_ref(idv, f1), f2, idv, rnv, nb);
+    return i64VecSet(idv, al_wrap((al_len(idv) - 1n)), f1);
+  } else if ((r1 > r2)) {
+    const nf1 = al_vec_ref(idv, f1);
+    return xaAirOptIdomDInter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv);
   } else {
-    return xaAirOptIdomDInter(f1, al_vec_ref(idv, f2), idv, rnv, nb);
+    const nf2 = al_vec_ref(idv, f2);
+    return xaAirOptIdomDInter2(f1, nf2, r1, al_vec_ref(rnv, nf2), idv, rnv);
   }
 }
 
@@ -4026,7 +4028,7 @@ function xaAirOptIdomDMerge(ps: unknown, cur: bigint, idv: bigint[], rnv: bigint
     if ((al_vec_ref(idv, p) < 0n)) {
       return xaAirOptIdomDMerge(tail(ps), cur, idv, rnv, nb);
     } else {
-      const v1: bigint[] = xaAirOptIdomDInter(p, cur, idv, rnv, nb); // !unique
+      const v1: bigint[] = xaAirOptIdomDInter2(p, cur, al_vec_ref(rnv, p), al_vec_ref(rnv, cur), idv, rnv); // !unique
       return xaAirOptIdomDMerge(tail(ps), al_vec_ref(v1, al_wrap((nb + 1n))), v1, rnv, nb);
     }
   }

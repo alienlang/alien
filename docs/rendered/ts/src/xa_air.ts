@@ -2444,19 +2444,11 @@ export function xaAirVHasTagP(items: readonly unknown[], key: string): boolean {
     return null;
   } else {
     const it = head(items);
-    if (al_truthy((
-      pairp(it)
-        ? (
-          al_equal(al_str(head(it)), key)
-            ? true
-            : (
-              al_truthy(al_or(stringEqAt(key, 0n, "("), () => stringEqAt(key, 0n, "'")))
-                ? al_equal(al_str(it), key)
-                : null
-            )
-        )
-        : al_equal(al_str(it), key)
-    ))) {
+    const h = (pairp(it) ? head(it) : it);
+    if ((al_equal((stringp(h) ? h : al_str(h)), key) ||
+      (pairp(it) &&
+        (al_truthy(stringEqAt(key, 0n, "(")) || al_truthy(stringEqAt(key, 0n, "'"))) &&
+        al_equal(al_str(it), key)))) {
       return true;
     } else {
       return xaAirVHasTagP(tail(items), key);
@@ -2471,7 +2463,8 @@ export function xaAirVGetTagVal(items: readonly unknown[], key: string): unknown
   } else {
     const it = head(items);
     const tail_2 = (pairp(it) ? tail(it) : null);
-    if ((pairp(tail_2) && al_equal(al_str(head(it)), key))) {
+    const h = (pairp(tail_2) ? head(it) : null);
+    if ((pairp(tail_2) && al_equal((stringp(h) ? h : al_str(h)), key))) {
       return cons(true, head(tail_2));
     } else {
       return xaAirVGetTagVal(tail(items), key);

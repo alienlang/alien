@@ -237,10 +237,13 @@ def xa_air_opt_gvn_special_key_p(it):
 def xa_air_opt_tags_has_p(items, key):
     if (not pairp(items)):
         return None
-    elif al_equal(str((head(head(items)) if pairp(head(items)) else head(items))), key):
-        return True
     else:
-        return xa_air_opt_tags_has_p(tail(items), key)
+        it = head(items)
+        h = (head(it) if pairp(it) else it)
+        if al_equal((h if stringp(h) else str(h)), key):
+            return True
+        else:
+            return xa_air_opt_tags_has_p(tail(items), key)
 
 # True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
 def xa_air_opt_h_fix2_cmp_p(op):
