@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 187 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -878,6 +878,7 @@ function xaBeX64DssPinScan(xs, pinM) {
 
 /** Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live). */
 // local
+/** @param {ReadonlyMap<unknown, unknown>} deadM @unique deadM: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaBeX64DssDelSpan(off, n, deadM) {
   if ((n <= 0n)) {
     return deadM;
@@ -892,6 +893,7 @@ function xaBeX64DssDelSpan(off, n, deadM) {
  * Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
  */
 // local
+/** @param {ReadonlyMap<unknown, unknown>} deadM @unique deadM: !map */
 function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
   if ((rxs === null)) {
     return cons(acc, chg);
@@ -927,8 +929,7 @@ function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
       case 95n:
       case 114n:
       {
-        const d1 = (((nth(2n, ins) === 5n) && deadM.has(nth(3n, ins))) ? mapDel(deadM, nth(3n, ins)) : deadM);
-        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, (((nth(2n, ins) === 5n) && deadM.has(nth(3n, ins))) ? mapDel(deadM, nth(3n, ins)) : deadM), cons(ins, acc), chg);
       }
       case 81n:
       case 97n:
@@ -937,28 +938,24 @@ function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
       case 134n:
       case 171n:
       {
-        const d1 = ((nth(2n, ins) === 5n) ? xaBeX64DssDelSpan(nth(3n, ins), 16n, deadM) : deadM);
-        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, ((nth(2n, ins) === 5n) ? xaBeX64DssDelSpan(nth(3n, ins), 16n, deadM) : deadM), cons(ins, acc), chg);
       }
       case 106n:
       case 121n:
       case 127n:
       {
-        const d1 = ((nth(2n, ins) === 5n) ? xaBeX64DssDelSpan(nth(3n, ins), 32n, deadM) : deadM);
-        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, ((nth(2n, ins) === 5n) ? xaBeX64DssDelSpan(nth(3n, ins), 32n, deadM) : deadM), cons(ins, acc), chg);
       }
       case 98n:
       case 151n:
       {
-        const d1 = ((nth(1n, ins) === 5n) ? xaBeX64DssDelSpan(nth(2n, ins), 16n, deadM) : deadM);
-        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, ((nth(1n, ins) === 5n) ? xaBeX64DssDelSpan(nth(2n, ins), 16n, deadM) : deadM), cons(ins, acc), chg);
       }
       case 107n:
       case 122n:
       case 128n:
       {
-        const d1 = ((nth(1n, ins) === 5n) ? xaBeX64DssDelSpan(nth(2n, ins), 32n, deadM) : deadM);
-        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, ((nth(1n, ins) === 5n) ? xaBeX64DssDelSpan(nth(2n, ins), 32n, deadM) : deadM), cons(ins, acc), chg);
       }
       case 39n:
       case 136n:
@@ -966,8 +963,7 @@ function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
       case 96n:
       case 115n:
       {
-        const d1 = (((nth(1n, ins) === 5n) && deadM.has(nth(2n, ins))) ? mapDel(deadM, nth(2n, ins)) : deadM);
-        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, (((nth(1n, ins) === 5n) && deadM.has(nth(2n, ins))) ? mapDel(deadM, nth(2n, ins)) : deadM), cons(ins, acc), chg);
       }
       case 0n:
       case 5n:
@@ -7748,7 +7744,7 @@ function xaBeX64LrWalk(xs, coldFirst, gcLo, safeMin, initBad, slotOk, lblToBid, 
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if ((pairp(coldFirst) && al_equal(ins, coldFirst))) {
+    if (((op === 0n) && pairp(coldFirst) && al_equal(nth(1n, ins), nth(1n, coldFirst)))) {
       if (al_truthy(chg)) {
         return xaBeX64LrWiden(xaRevPrepend(acc, xs), null);
       } else {
@@ -7804,12 +7800,36 @@ function xaBeX64LrWalk(xs, coldFirst, gcLo, safeMin, initBad, slotOk, lblToBid, 
   }
 }
 
+/** Zero-alloc 1-pass check: true iff `xs` before `cold-first` has `(7|8 lh)` jumping to the immediately preceding numeric `(0 lh)`. */
+// local
+/** @returns {boolean} */
+function xaBeX64LrHasBackP(xs, coldFirst, curLh) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) && pairp(coldFirst) && al_equal(nth(1n, ins), nth(1n, coldFirst)))) {
+      return null;
+    } else if ((op === 0n)) {
+      return xaBeX64LrHasBackP(tail(xs), coldFirst, (numberp(nth(1n, ins)) ? nth(1n, ins) : null));
+    } else if ((((op === 7n) || (op === 8n)) && (!(curLh === null)) && al_equal(nth(1n, ins), curLh))) {
+      return true;
+    } else {
+      return xaBeX64LrHasBackP(tail(xs), coldFirst, curLh);
+    }
+  }
+}
+
 /**
  * Sink exit-only instructions out of top-tested single-block loop headers and invert into bottom-tested loops
  * with exact symbolic translation validation over both loop-body and exit paths.
  */
 function xaBeX64LvSinkRotLoops(irList, coldFirst, safeSlotMin, lblToBid, liveInM, callArityM, retMask) {
-  if (((irList === null) || (lblToBid === null) || (liveInM === null))) {
+  if (((irList === null) ||
+    (lblToBid === null) ||
+    (liveInM === null) ||
+    (!(al_truthy(xaBeX64LrHasBackP(irList, coldFirst, null)))))) {
     return irList;
   } else {
     const pro = (((!(safeSlotMin === null)) && (safeSlotMin < 0n)) ? xaBeX64LvProGcLo(irList, 16n) : null);

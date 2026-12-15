@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -666,7 +666,8 @@ def xa_be_x64_dss_pin_scan(xs, pin_m):
 
 # Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
 # local
-def xa_be_x64_dss_del_span(off, n, dead_m):
+# !unique: dead_m: !map, -> !map
+def xa_be_x64_dss_del_span(off, n, dead_m: dict[Any, Any]) -> dict[Any, Any]:
     if (n <= 0):
         return dead_m
     else:
@@ -676,7 +677,8 @@ def xa_be_x64_dss_del_span(off, n, dead_m):
 # verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
 # Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
 # local
-def xa_be_x64_dss_intra_rev(rxs, gc_floor, safe_slot_min, pin_m, dead_m, acc, chg):
+# !unique: dead_m: !map
+def xa_be_x64_dss_intra_rev(rxs, gc_floor, safe_slot_min, pin_m, dead_m: dict[Any, Any], acc, chg):
     if (rxs is None):
         return cons(acc, chg)
     else:
@@ -697,31 +699,25 @@ def xa_be_x64_dss_intra_rev(rxs, gc_floor, safe_slot_min, pin_m, dead_m, acc, ch
             else:
                 return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114):
-            d1 = (
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (
                 map_del(dead_m, nth(3, ins))
                 if (al_num_eq(nth(2, ins), 5) and (nth(3, ins) in dead_m))
                 else dead_m
-            )
-            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+            ), cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
-            d1 = (xa_be_x64_dss_del_span(nth(3, ins), 16, dead_m) if al_num_eq(nth(2, ins), 5) else dead_m)
-            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (xa_be_x64_dss_del_span(nth(3, ins), 16, dead_m) if al_num_eq(nth(2, ins), 5) else dead_m), cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 127):
-            d1 = (xa_be_x64_dss_del_span(nth(3, ins), 32, dead_m) if al_num_eq(nth(2, ins), 5) else dead_m)
-            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (xa_be_x64_dss_del_span(nth(3, ins), 32, dead_m) if al_num_eq(nth(2, ins), 5) else dead_m), cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 151):
-            d1 = (xa_be_x64_dss_del_span(nth(2, ins), 16, dead_m) if al_num_eq(nth(1, ins), 5) else dead_m)
-            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (xa_be_x64_dss_del_span(nth(2, ins), 16, dead_m) if al_num_eq(nth(1, ins), 5) else dead_m), cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
-            d1 = (xa_be_x64_dss_del_span(nth(2, ins), 32, dead_m) if al_num_eq(nth(1, ins), 5) else dead_m)
-            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (xa_be_x64_dss_del_span(nth(2, ins), 32, dead_m) if al_num_eq(nth(1, ins), 5) else dead_m), cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 115):
-            d1 = (
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (
                 map_del(dead_m, nth(2, ins))
                 if (al_num_eq(nth(1, ins), 5) and (nth(2, ins) in dead_m))
                 else dead_m
-            )
-            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+            ), cons(ins, acc), chg)
         elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 238) or al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
             return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (dead_m if al_num_eq(al_len(dead_m), 0) else {}), cons(ins, acc), chg)
         else:
@@ -5040,7 +5036,7 @@ def xa_be_x64_lr_walk(xs, cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to
     else:
         ins = head(xs)
         op = head(ins)
-        if (pairp(cold_first) and al_equal(ins, cold_first)):
+        if (al_num_eq(op, 0) and pairp(cold_first) and al_equal(nth(1, ins), nth(1, cold_first))):
             if al_truthy(chg):
                 return xa_be_x64_lr_widen(xa_rev_prepend(acc, xs), None)
             else:
@@ -5090,10 +5086,32 @@ def xa_be_x64_lr_walk(xs, cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to
         else:
             return xa_be_x64_lr_walk(tail(xs), cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to_bid, live_in_m, call_arity_m, ret_mask, chg, cons(ins, acc))
 
+# Zero-alloc 1-pass check: true iff `xs` before `cold-first` has `(7|8 lh)` jumping to the immediately preceding numeric `(0 lh)`.
+# local
+def xa_be_x64_lr_has_back_p(xs, cold_first, cur_lh) -> bool:
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) and pairp(cold_first) and al_equal(nth(1, ins), nth(1, cold_first))):
+            return None
+        elif al_num_eq(op, 0):
+            return xa_be_x64_lr_has_back_p(tail(xs), cold_first, (nth(1, ins) if numberp(nth(1, ins)) else None))
+        elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and
+            (not (cur_lh is None)) and
+            al_equal(nth(1, ins), cur_lh)):
+            return True
+        else:
+            return xa_be_x64_lr_has_back_p(tail(xs), cold_first, cur_lh)
+
 # Sink exit-only instructions out of top-tested single-block loop headers and invert into bottom-tested loops
 # with exact symbolic translation validation over both loop-body and exit paths.
 def xa_be_x64_lv_sink_rot_loops(ir_list, cold_first, safe_slot_min, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
-    if ((ir_list is None) or (lbl_to_bid is None) or (live_in_m is None)):
+    if ((ir_list is None) or
+        (lbl_to_bid is None) or
+        (live_in_m is None) or
+        (not al_truthy(xa_be_x64_lr_has_back_p(ir_list, cold_first, None)))):
         return ir_list
     else:
         pro = (

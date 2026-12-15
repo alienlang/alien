@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -990,7 +990,8 @@ func xaBeX64DssPinScan(xs any, pinM any) any {
 
 // Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
 // local
-func xaBeX64DssDelSpan(off any, n any, deadM any) any {
+// !unique: deadM: !map, -> !map
+func xaBeX64DssDelSpan(off any, n any, deadM map[any]any) map[any]any {
 	if (n <= 0) {
 		return deadM
 	} else {
@@ -1006,7 +1007,8 @@ func xaBeX64DssDelSpan(off any, n any, deadM any) any {
 // verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
 // Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
 // local
-func xaBeX64DssIntraRev(rxs any, gcFloor any, safeSlotMin any, pinM any, deadM any, acc any, chg any) any {
+// !unique: deadM: !map
+func xaBeX64DssIntraRev(rxs any, gcFloor any, safeSlotMin any, pinM any, deadM map[any]any, acc any, chg any) any {
 	if (rxs == nil) {
 		return alCons(acc, chg)
 	} else {
@@ -1039,23 +1041,65 @@ func xaBeX64DssIntraRev(rxs any, gcFloor any, safeSlotMin any, pinM any, deadM a
 				return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, alCons(ins, acc), chg)
 			}
 		case 2, 38, 135, 143, 245, 261, 95, 114:
-			d1 := func() any { if ((nth(2, ins) == 5) && alHas(deadM, nth(3, ins))) { return alDel(deadM, nth(3, ins)) }; return deadM }()
-			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if ((nth(2, ins) == 5) && alHas(deadM, nth(3, ins))) { return alDel(deadM, nth(3, ins)) }; return deadM }(),
+				alCons(ins, acc),
+				chg,
+			)
 		case 81, 97, 111, 126, 134, 171:
-			d1 := func() any { if (nth(2, ins) == 5) { return xaBeX64DssDelSpan(nth(3, ins), 16, deadM) }; return deadM }()
-			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if (nth(2, ins) == 5) { return xaBeX64DssDelSpan(nth(3, ins), 16, deadM) }; return deadM }(),
+				alCons(ins, acc),
+				chg,
+			)
 		case 106, 121, 127:
-			d1 := func() any { if (nth(2, ins) == 5) { return xaBeX64DssDelSpan(nth(3, ins), 32, deadM) }; return deadM }()
-			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if (nth(2, ins) == 5) { return xaBeX64DssDelSpan(nth(3, ins), 32, deadM) }; return deadM }(),
+				alCons(ins, acc),
+				chg,
+			)
 		case 98, 151:
-			d1 := func() any { if (nth(1, ins) == 5) { return xaBeX64DssDelSpan(nth(2, ins), 16, deadM) }; return deadM }()
-			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if (nth(1, ins) == 5) { return xaBeX64DssDelSpan(nth(2, ins), 16, deadM) }; return deadM }(),
+				alCons(ins, acc),
+				chg,
+			)
 		case 107, 122, 128:
-			d1 := func() any { if (nth(1, ins) == 5) { return xaBeX64DssDelSpan(nth(2, ins), 32, deadM) }; return deadM }()
-			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if (nth(1, ins) == 5) { return xaBeX64DssDelSpan(nth(2, ins), 32, deadM) }; return deadM }(),
+				alCons(ins, acc),
+				chg,
+			)
 		case 39, 136, 144, 96, 115:
-			d1 := func() any { if ((nth(1, ins) == 5) && alHas(deadM, nth(2, ins))) { return alDel(deadM, nth(2, ins)) }; return deadM }()
-			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if ((nth(1, ins) == 5) && alHas(deadM, nth(2, ins))) { return alDel(deadM, nth(2, ins)) }; return deadM }(),
+				alCons(ins, acc),
+				chg,
+			)
 		case 0, 5, 6, 7, 8, 9, 15, 20, 21, 51, 53, 54, 55, 59, 60, 63, 64, 65, 66, 67, 68, 71, 72, 73, 74, 75, 186, 191, 267, 238, 243, 244:
 			return xaBeX64DssIntraRev(
 				rest,
@@ -6423,7 +6467,7 @@ func xaBeX64LrWalk(xs any, coldFirst any, gcLo any, safeMin any, initBad any, sl
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
-		if (pairp(coldFirst) && alEqual(ins, coldFirst)) {
+		if ((op == 0) && pairp(coldFirst) && alEqual(nth(1, ins), nth(1, coldFirst))) {
 			if alTruthy(chg) {
 				return xaBeX64LrWiden(xaRevPrepend(acc, xs), nil)
 			} else {
@@ -6539,10 +6583,37 @@ func xaBeX64LrWalk(xs any, coldFirst any, gcLo any, safeMin any, initBad any, sl
 	}
 }
 
+// Zero-alloc 1-pass check: true iff `xs` before `cold-first` has `(7|8 lh)` jumping to the immediately preceding numeric `(0 lh)`.
+// local
+func xaBeX64LrHasBackP(xs any, coldFirst any, curLh any) bool {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) && pairp(coldFirst) && alEqual(nth(1, ins), nth(1, coldFirst))) {
+			return nil
+		} else if (op == 0) {
+			return xaBeX64LrHasBackP(
+				alTail(xs),
+				coldFirst,
+				func() any { if numberp(nth(1, ins)) { return nth(1, ins) }; return nil }(),
+			)
+		} else if (((op == 7) || (op == 8)) && (!(curLh == nil)) && alEqual(nth(1, ins), curLh)) {
+			return true
+		} else {
+			return xaBeX64LrHasBackP(alTail(xs), coldFirst, curLh)
+		}
+	}
+}
+
 // Sink exit-only instructions out of top-tested single-block loop headers and invert into bottom-tested loops
 // with exact symbolic translation validation over both loop-body and exit paths.
 func xaBeX64LvSinkRotLoops(irList any, coldFirst any, safeSlotMin any, lblToBid any, liveInM any, callArityM any, retMask any) any {
-	if ((irList == nil) || (lblToBid == nil) || (liveInM == nil)) {
+	if ((irList == nil) ||
+		(lblToBid == nil) ||
+		(liveInM == nil) ||
+		(!(alTruthy(xaBeX64LrHasBackP(irList, coldFirst, nil))))) {
 		return irList
 	} else {
 		pro := func() any { if ((!(safeSlotMin == nil)) && (safeSlotMin < 0)) { return xaBeX64LvProGcLo(irList, 16) }; return nil }()

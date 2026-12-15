@@ -4776,62 +4776,60 @@ func xaBeX64PpI32DecTry(xs any, ltM any, noMvRetP any) any {
 			)
 			if (!alTruthy(trOk)) {
 				return nil
+			} else if (pairp(r5) &&
+				pairp(alTail(r5)) &&
+				alEqual(alHead(r5), []any{10, d, 1}) &&
+				(alHead(alHead(alTail(r5))) == 5) &&
+				(alEqual(nth(1, alHead(alTail(r5))), "e") || alEqual(nth(1, alHead(alTail(r5))), "ne")) &&
+				alTruthy(func() any {
+					j2 := alHead(alTail(r5))
+					r7 := alTail(alTail(r5))
+					tl2 := alGet(ltM, nth(2, j2))
+					return alAnd(
+						(!(tl2 == nil)),
+						func() any {
+							return alAnd(
+								xaBeX64PpR2DeadSrP(d, tl2, ltM, noMvRetP, 96),
+								func() any {
+									return alAnd(
+										xaBeX64PpR2DeadSrP(r, tl2, ltM, noMvRetP, 96),
+										func() any {
+											return alAnd(
+												xaBeX64PpR2FlagsDeadLtP(tl2, ltM, 16),
+												func() any {
+													return alAnd(
+														xaBeX64PpR2DeadSrP(d, r7, ltM, noMvRetP, 96),
+														func() any {
+															return alAnd(
+																xaBeX64PpR2DeadSrP(r, r7, ltM, noMvRetP, 96),
+																func() any {
+																	return xaBeX64PpR2FlagsDeadLtP(r7, ltM, 16)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				}())) {
+				return alCons([]any{
+					[]any{42, d, b, ix, disp},
+					[]any{266, d, -1},
+					[]any{5, "o", nth(2, i3)},
+					stD,
+					alHead(alTail(r5)),
+				}, alTail(alTail(r5)))
+			} else if (alTruthy(xaBeX64PpR2DeadSrP(d, r5, ltM, noMvRetP, 96)) &&
+				alTruthy(xaBeX64PpR2DeadSrP(r, r5, ltM, noMvRetP, 96)) &&
+				alTruthy(xaBeX64PpR2FlagsDeadLtP(r5, ltM, 16))) {
+				return alCons([]any{[]any{42, d, b, ix, disp}, []any{266, d, -1}, []any{5, "o", nth(2, i3)}, stD}, r5)
 			} else {
-				if (pairp(r5) &&
-					pairp(alTail(r5)) &&
-					alEqual(alHead(r5), []any{10, d, 1}) &&
-					(alHead(alHead(alTail(r5))) == 5) &&
-					(alEqual(nth(1, alHead(alTail(r5))), "e") || alEqual(nth(1, alHead(alTail(r5))), "ne")) &&
-					alTruthy(func() any {
-						j2 := alHead(alTail(r5))
-						r7 := alTail(alTail(r5))
-						tl2 := alGet(ltM, nth(2, j2))
-						return alAnd(
-							(!(tl2 == nil)),
-							func() any {
-								return alAnd(
-									xaBeX64PpR2DeadSrP(d, tl2, ltM, noMvRetP, 96),
-									func() any {
-										return alAnd(
-											xaBeX64PpR2DeadSrP(r, tl2, ltM, noMvRetP, 96),
-											func() any {
-												return alAnd(
-													xaBeX64PpR2FlagsDeadLtP(tl2, ltM, 16),
-													func() any {
-														return alAnd(
-															xaBeX64PpR2DeadSrP(d, r7, ltM, noMvRetP, 96),
-															func() any {
-																return alAnd(
-																	xaBeX64PpR2DeadSrP(r, r7, ltM, noMvRetP, 96),
-																	func() any {
-																		return xaBeX64PpR2FlagsDeadLtP(r7, ltM, 16)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					}())) {
-					return alCons([]any{
-						[]any{42, d, b, ix, disp},
-						[]any{266, d, -1},
-						[]any{5, "o", nth(2, i3)},
-						stD,
-						alHead(alTail(r5)),
-					}, alTail(alTail(r5)))
-				} else if (alTruthy(xaBeX64PpR2DeadSrP(d, r5, ltM, noMvRetP, 96)) &&
-					alTruthy(xaBeX64PpR2DeadSrP(r, r5, ltM, noMvRetP, 96)) &&
-					alTruthy(xaBeX64PpR2FlagsDeadLtP(r5, ltM, 16))) {
-					return alCons([]any{[]any{42, d, b, ix, disp}, []any{266, d, -1}, []any{5, "o", nth(2, i3)}, stD}, r5)
-				} else {
-					return nil
-				}
+				return nil
 			}
 		} else {
 			return nil
@@ -5244,52 +5242,32 @@ func xaBeX64PpDm120Rw(xs any, ltM any, refM any, hasInd bool, noMvRetP any, lvCt
 		return reverse(acc)
 	} else {
 		ins := alHead(xs)
+		op := alHead(ins)
 		r1 := alTail(xs)
-		incHit := xaBeX64PpI32IncTry(xs, ltM, refM, hasInd, noMvRetP)
-		decHit := func() any { if (incHit == nil) { return xaBeX64PpI32DecTry(xs, ltM, noMvRetP) }; return nil }()
-		scHit := func() any { if ((incHit == nil) && (decHit == nil)) { return xaBeX64PpSetccZTry(xs, ltM, noMvRetP, lvCtx) }; return nil }()
-		shHit := func() any { if ((incHit == nil) && (decHit == nil) && (scHit == nil)) { return xaBeX64PpSinkShlTry(xs, ltM, refM, hasInd, noMvRetP, lvCtx) }; return nil }()
-		if (!(incHit == nil)) {
+		hit := func() any {
+			if (op == 135) {
+				return xaBeX64PpI32IncTry(xs, ltM, refM, hasInd, noMvRetP)
+			} else if (op == 120) {
+				return xaBeX64PpI32DecTry(xs, ltM, noMvRetP)
+			} else if (((op == 10) || (op == 22)) && pairp(r1) && (alHead(alHead(r1)) == 140)) {
+				return xaBeX64PpSetccZTry(xs, ltM, noMvRetP, lvCtx)
+			} else if ((op == 1) && pairp(r1) && (alHead(alHead(r1)) == 34)) {
+				return xaBeX64PpSinkShlTry(xs, ltM, refM, hasInd, noMvRetP, lvCtx)
+			} else {
+				return nil
+			}
+		}()
+		if (!(hit == nil)) {
 			return xaBeX64PpDm120Rw(
-				alTail(incHit),
+				alTail(hit),
 				ltM,
 				refM,
 				hasInd,
 				noMvRetP,
 				lvCtx,
-				xaRevPrepend(alHead(incHit), acc),
+				xaRevPrepend(alHead(hit), acc),
 			)
-		} else if (!(decHit == nil)) {
-			return xaBeX64PpDm120Rw(
-				alTail(decHit),
-				ltM,
-				refM,
-				hasInd,
-				noMvRetP,
-				lvCtx,
-				xaRevPrepend(alHead(decHit), acc),
-			)
-		} else if (!(scHit == nil)) {
-			return xaBeX64PpDm120Rw(
-				alTail(scHit),
-				ltM,
-				refM,
-				hasInd,
-				noMvRetP,
-				lvCtx,
-				xaRevPrepend(alHead(scHit), acc),
-			)
-		} else if (!(shHit == nil)) {
-			return xaBeX64PpDm120Rw(
-				alTail(shHit),
-				ltM,
-				refM,
-				hasInd,
-				noMvRetP,
-				lvCtx,
-				xaRevPrepend(alHead(shHit), acc),
-			)
-		} else if ((alHead(ins) == 145) &&
+		} else if ((op == 145) &&
 			(nth(1, ins) == 32) &&
 			(nth(2, ins) == nth(3, ins)) &&
 			pairp(r1) &&
