@@ -1487,6 +1487,11 @@ private func xaireTests25Harden(_ acc: XaaeStList) -> XaaeStList {
     let mCln = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_length c)) (ret r))))"
     let mCrv = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_reverse c)) (ret r))))"
     let mCnt = "(air-module m (func main () -> (val) (block entry () (= k (h.const 999999)) (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_nth k c)) (ret r))))"
+    let mUm = "(air-module m (func main () -> (i64 i64) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1000))) (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 1374389535))) (= (c (v i32 4)) (v.umulhs a b (i 5))) (= (d (v i32 4)) (v.shr c (i 1))) (= (e (v i32 4)) (v.shl d (i 1))) (= (r0 i32) (v.extract (type i32) c (i 0))) (= (r1 i32) (v.extract (type i32) e (i 0))) (= (w0 i64) (l.sext i64 r0)) (= (w1 i64) (l.sext i64 r1)) (ret w0 w1))))"
+    let mUb1 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 32))) (ret r))))"
+    let mUb2 = "(air-module m (func main () -> ((v f64 2)) (block entry () (= (a (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.0))) (= (r (v f64 2)) (v.shl a (i 1))) (ret r))))"
+    let mUb3 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 18446744073709551647))) (ret r))))"
+    let mUb4 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i -18446744073709551615))) (ret r))))"
     let __th_1 = acc
     let __th_2 = xaireStCheck(
         "70a.reify_cdr_cycle",
@@ -1548,7 +1553,22 @@ private func xaireTests25Harden(_ acc: XaaeStList) -> XaaeStList {
     let __th_9 = xaireStCheck("70h.cyclic_equal_trap", mCeq, "main", nil, 500, nil, "trap", "fuel", __th_8)
     let __th_10 = xaireStCheck("70i.cyclic_length_trap", mCln, "main", nil, 500, nil, "trap", "fuel", __th_9)
     let __th_11 = xaireStCheck("70j.cyclic_reverse_trap", mCrv, "main", nil, 500, nil, "trap", "fuel", __th_10)
-    return xaireStCheck("70k.cyclic_nth_trap", mCnt, "main", nil, 500, nil, "trap", "fuel", __th_11)
+    let __th_12 = xaireStCheck("70k.cyclic_nth_trap", mCnt, "main", nil, 500, nil, "trap", "fuel", __th_11)
+    let __th_13 = xaireStCheck(
+        "70l.simd_umulhs_shr_shl",
+        mUm,
+        "main",
+        nil,
+        500,
+        nil,
+        "done",
+        "(values 10 10)",
+        __th_12
+    )
+    let __th_14 = xaireStCheck("70m.simd_shr_oob_trap", mUb1, "main", nil, 500, nil, "trap", "type", __th_13)
+    let __th_15 = xaireStCheck("70n.simd_shl_f64_trap", mUb2, "main", nil, 500, nil, "trap", "type", __th_14)
+    let __th_16 = xaireStCheck("70o.simd_shr_bigpos_trap", mUb3, "main", nil, 500, nil, "trap", "type", __th_15)
+    return xaireStCheck("70p.simd_shr_bigneg_trap", mUb4, "main", nil, 500, nil, "trap", "type", __th_16)
 }
 
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,

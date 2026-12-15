@@ -2280,6 +2280,12 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.fma") {
 		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.umulhs") {
+		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.shr") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.shl") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.sdot") {
 		return []any{"l", "op", 3, 3, 0, 0}
 	} else if alEqual(op, "v.f16.widen") {

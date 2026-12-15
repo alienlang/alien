@@ -2476,33 +2476,42 @@ xa_air_op_info_v(Op) ->
                                                     true -> ["l", "op", 2, 2, 0, 0];
                                                     false -> case (Op =:= "v.fma") of
                                                         true -> ["l", "op", 3, 3, 0, 0];
-                                                        false -> case (Op =:= "v.sdot") of
+                                                        false -> case (Op =:= "v.umulhs") of
                                                             true -> ["l", "op", 3, 3, 0, 0];
-                                                            false -> case (Op =:= "v.f16.widen") of
+                                                            false -> case (Op =:= "v.shr") of
                                                                 true -> ["l", "op", 2, 2, 0, 0];
-                                                                false -> case (Op =:= "v.f16.narrow") of
+                                                                false -> case (Op =:= "v.shl") of
                                                                     true -> ["l", "op", 2, 2, 0, 0];
-                                                                    false -> case (Op =:= "v.broadcast") of
-                                                                        true -> ["l", "op", 1, 2, 0, 0];
-                                                                        false -> case (Op =:= "v.pack") of
-                                                                            true -> ["l", "op", 3, 3, 0, 0];
-                                                                            false -> case (Op =:= "v.packh") of
-                                                                                true -> ["l", "op", 3, 3, 0, 0];
-                                                                                false -> case (Op =:= "v.cmpeq") of
-                                                                                    true -> ["l", "op", 2, 2, 0, 0];
-                                                                                    false -> case (Op =:= "v.cmpgt") of
-                                                                                        true -> ["l", "op", 2, 2, 0, 0];
-                                                                                        false -> case (Op =:= "v.movemask") of
-                                                                                            true -> ["l", "op", 1, 2, 0, 0];
-                                                                                            false -> case (Op =:= "v.reduce") of
-                                                                                                true -> ["l", "op", 1, 3, 0, 0];
-                                                                                                false -> case (Op =:= "v.widen") of
-                                                                                                    true -> ["l", "op", 1, 2, 0, 0];
-                                                                                                    false -> case (Op =:= "v.extract") of
-                                                                                                        true -> ["l", "op", 3, 3, 0, 0];
-                                                                                                        false -> case (Op =:= "v.zeroupper") of
-                                                                                                            true -> ["l", "op", 0, 0, 128, 0];
-                                                                                                            false -> nil
+                                                                    false -> case (Op =:= "v.sdot") of
+                                                                        true -> ["l", "op", 3, 3, 0, 0];
+                                                                        false -> case (Op =:= "v.f16.widen") of
+                                                                            true -> ["l", "op", 2, 2, 0, 0];
+                                                                            false -> case (Op =:= "v.f16.narrow") of
+                                                                                true -> ["l", "op", 2, 2, 0, 0];
+                                                                                false -> case (Op =:= "v.broadcast") of
+                                                                                    true -> ["l", "op", 1, 2, 0, 0];
+                                                                                    false -> case (Op =:= "v.pack") of
+                                                                                        true -> ["l", "op", 3, 3, 0, 0];
+                                                                                        false -> case (Op =:= "v.packh") of
+                                                                                            true -> ["l", "op", 3, 3, 0, 0];
+                                                                                            false -> case (Op =:= "v.cmpeq") of
+                                                                                                true -> ["l", "op", 2, 2, 0, 0];
+                                                                                                false -> case (Op =:= "v.cmpgt") of
+                                                                                                    true -> ["l", "op", 2, 2, 0, 0];
+                                                                                                    false -> case (Op =:= "v.movemask") of
+                                                                                                        true -> ["l", "op", 1, 2, 0, 0];
+                                                                                                        false -> case (Op =:= "v.reduce") of
+                                                                                                            true -> ["l", "op", 1, 3, 0, 0];
+                                                                                                            false -> case (Op =:= "v.widen") of
+                                                                                                                true -> ["l", "op", 1, 2, 0, 0];
+                                                                                                                false -> case (Op =:= "v.extract") of
+                                                                                                                    true -> ["l", "op", 3, 3, 0, 0];
+                                                                                                                    false -> case (Op =:= "v.zeroupper") of
+                                                                                                                        true -> ["l", "op", 0, 0, 128, 0];
+                                                                                                                        false -> nil
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end

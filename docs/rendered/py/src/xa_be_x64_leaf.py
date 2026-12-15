@@ -1677,7 +1677,8 @@ def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.xor") or
-        al_equal(opstr, "v.or")):
+        al_equal(opstr, "v.or") or
+        al_equal(opstr, "v.and")):
         return (
             al_bool((not pairp(tail(args)))) or
             (
@@ -1686,6 +1687,25 @@ def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
                     al_bool((xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0)) or
                     al_bool((xa_be_x64_v_binop_opc(opstr, nth(0, xa_be_x64_vec_info(d0_ty)), 32) is None))
                 )
+            )
+        )
+    elif al_equal(opstr, "v.umulhs"):
+        return (
+            al_bool((not al_num_eq(xa_list_len(args), 3))) or
+            (
+                al_bool((xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0)) or
+                (
+                    al_bool((xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0)) or
+                    al_bool((not al_equal(nth(0, xa_be_x64_vec_info(d0_ty)), "i32")))
+                )
+            )
+        )
+    elif (al_equal(opstr, "v.shr") or al_equal(opstr, "v.shl")):
+        return (
+            al_bool((not al_num_eq(xa_list_len(args), 2))) or
+            (
+                al_bool((xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0)) or
+                al_bool((not al_equal(nth(0, xa_be_x64_vec_info(d0_ty)), "i32")))
             )
         )
     elif al_equal(opstr, "v.fma"):

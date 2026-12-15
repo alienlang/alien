@@ -2210,6 +2210,9 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     sexp("v.and", int64_t{2}, int64_t{2}, nullptr),
     sexp("v.xor", int64_t{2}, int64_t{2}, nullptr),
     sexp("v.fma", int64_t{3}, int64_t{3}, nullptr),
+    sexp("v.umulhs", int64_t{3}, int64_t{3}, nullptr),
+    sexp("v.shr", int64_t{2}, int64_t{2}, nullptr),
+    sexp("v.shl", int64_t{2}, int64_t{2}, nullptr),
     sexp("v.broadcast", int64_t{1}, int64_t{2}, nullptr),
     sexp("v.pack", int64_t{3}, int64_t{3}, nullptr),
     sexp("v.packh", int64_t{3}, int64_t{3}, nullptr),
@@ -4307,6 +4310,39 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
         return xav_air_opnd_in_err(xav_air_nth_opnd(rem, int64_t{0}), "vec", val_ty, "v.widen operand");
       }
     );
+  } else if (al_equal(op, "v.umulhs")) {
+    const auto k = xav_air_nth_opnd(args, int64_t{2});
+    const auto t0 = xav_air_opnd_ty(xav_air_nth_opnd(args, int64_t{0}), val_ty);
+    const auto t1 = xav_air_opnd_ty(xav_air_nth_opnd(args, int64_t{1}), val_ty);
+    if (!(al_is_pair(dsts) &&
+      al_is_null(al_tail(dsts)) &&
+      (al_equal(d0, "vec:i32:4") || al_equal(d0, "vec:i32:8")))) {
+      return "v.umulhs requires one (vec i32 4|8) destination";
+    } else if (!(al_equal(t0, d0) && al_equal(t1, d0))) {
+      return "v.umulhs requires two operands matching its destination type";
+    } else if (!(xav_air_int_imm_p(k) &&
+      (al_nth(int64_t{1}, k) >= int64_t{0}) &&
+      (al_nth(int64_t{1}, k) <= int64_t{31}))) {
+      return "v.umulhs expects immediate shift 0..31";
+    } else {
+      return std::nullopt;
+    }
+  } else if (al_equal(op, "v.shr") || al_equal(op, "v.shl")) {
+    const auto k = xav_air_nth_opnd(args, int64_t{1});
+    const auto t0 = xav_air_opnd_ty(xav_air_nth_opnd(args, int64_t{0}), val_ty);
+    if (!(al_is_pair(dsts) &&
+      al_is_null(al_tail(dsts)) &&
+      (al_equal(d0, "vec:i32:4") || al_equal(d0, "vec:i32:8")))) {
+      return al_cat(op, " requires one (vec i32 4|8) destination");
+    } else if (!(al_equal(t0, d0))) {
+      return al_cat(op, " requires an operand matching its destination type");
+    } else if (!(xav_air_int_imm_p(k) &&
+      (al_nth(int64_t{1}, k) >= int64_t{0}) &&
+      (al_nth(int64_t{1}, k) <= int64_t{31}))) {
+      return al_cat(op, " expects immediate shift 0..31");
+    } else {
+      return std::nullopt;
+    }
   } else if (al_equal(op, "v.movemask")) {
     return al_or(
       xav_air_dst1_err(dsts, "i64", op),

@@ -2690,24 +2690,33 @@ def xa_be_wasm_simd_op_p(op):
                                             (
                                                 al_equal(op, "v.fma") or
                                                 (
-                                                    al_equal(op, "v.sdot") or
+                                                    al_equal(op, "v.umulhs") or
                                                     (
-                                                        al_equal(op, "v.broadcast") or
+                                                        al_equal(op, "v.shr") or
                                                         (
-                                                            al_equal(op, "v.pack") or
+                                                            al_equal(op, "v.shl") or
                                                             (
-                                                                al_equal(op, "v.packh") or
+                                                                al_equal(op, "v.sdot") or
                                                                 (
-                                                                    al_equal(op, "v.extract") or
+                                                                    al_equal(op, "v.broadcast") or
                                                                     (
-                                                                        al_equal(op, "v.movemask") or
+                                                                        al_equal(op, "v.pack") or
                                                                         (
-                                                                            al_equal(op, "v.widen") or
+                                                                            al_equal(op, "v.packh") or
                                                                             (
-                                                                                al_equal(op, "v.reduce") or
+                                                                                al_equal(op, "v.extract") or
                                                                                 (
-                                                                                    al_equal(op, "v.div") or
-                                                                                    (al_equal(op, "v.sqrt") or (al_equal(op, "v.f16.widen") or al_equal(op, "v.f16.narrow")))
+                                                                                    al_equal(op, "v.movemask") or
+                                                                                    (
+                                                                                        al_equal(op, "v.widen") or
+                                                                                        (
+                                                                                            al_equal(op, "v.reduce") or
+                                                                                            (
+                                                                                                al_equal(op, "v.div") or
+                                                                                                (al_equal(op, "v.sqrt") or (al_equal(op, "v.f16.widen") or al_equal(op, "v.f16.narrow")))
+                                                                                            )
+                                                                                        )
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )

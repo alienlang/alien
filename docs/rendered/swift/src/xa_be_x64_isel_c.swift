@@ -2061,6 +2061,8 @@ func xaBeX64LowerInstOpV(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?, 
         return xaBeX64EmitF16(ins, d0Xloc, locMap, vmap, fr, dataMap, st)
     } else if opstr == "v.fma" {
         return xaBeX64EmitVFma(ins, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+    } else if (opstr == "v.umulhs" || opstr == "v.shr" || opstr == "v.shl") {
+        return xaBeX64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st)
     } else if opstr == "v.movemask" {
         let hasTy = (pairp(args) && xaAirVOpTag(args.0) == "imm-type")
         let srcOp = (hasTy != nil ? nth(1, args) : args.0)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -60,6 +60,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -5725,6 +5726,532 @@ func xaAirOptLhLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, 
 					)
 				}
 			}
+		}
+	}
+}
+
+// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+// local
+func xaAirOptLvBcKey(ins any) any {
+	as := xaAirInstArgs(ins)
+	if (alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "v.broadcast") &&
+		(xaListLen(as) == 2) &&
+		pairp(nth(1, as)) &&
+		alEq(alHead(nth(1, as)), alSym("imm-i")) &&
+		pairp(xaAirInstDsts(ins))) {
+		return alStr(nth(1, as))
+	} else {
+		return nil
+	}
+}
+
+// Scan `insts[i..n)` collecting constant `v.broadcast` counts in `cnt`, first instruction in `fst`, and order `ord`.
+// local
+func xaAirOptLvBcScan(insts any, i int64, n int64, cnt any, fst any, ord any) any {
+	if (i >= n) {
+		return []any{cnt, fst, ord}
+	} else {
+		ins := alVecRef(insts, i)
+		k := xaAirOptLvBcKey(ins)
+		if (k == nil) {
+			return xaAirOptLvBcScan(insts, alWrap((i + 1)), n, cnt, fst, ord)
+		} else {
+			return xaAirOptLvBcScan(
+				insts,
+				alWrap((i + 1)),
+				n,
+				alPut(cnt, k, alWrap((func() any { if alHas(cnt, k) { return alGet(cnt, k) }; return 0 }() + 1))),
+				func() any { if alHas(fst, k) { return fst }; return alPut(fst, k, ins) }(),
+				func() any { if alHas(fst, k) { return ord }; return alCons(k, ord) }(),
+			)
+		}
+	}
+}
+
+// Pick up to `cap` keys from `ks` not already in `sub` (all if `all-p`, else `count >= 2` or `(imm-i 0)`).
+// Returns `(list hlist sub bm rem-cap)`.
+// local
+func xaAirOptLvBcPick(ks any, cnt any, fst any, cap_2 int64, allP any, hlist any, sub any, bm any) any {
+	if ((ks == nil) || (cap_2 <= 0)) {
+		return []any{hlist, sub, bm, cap_2}
+	} else {
+		k := alHead(ks)
+		ins := alGet(fst, k)
+		nm := nth(0, alHead(xaAirInstDsts(ins)))
+		if ((!(alHas(sub, k))) && (alTruthy(allP) || (alGet(cnt, k) >= 2) || alEqual(k, "(imm-i 0)"))) {
+			return xaAirOptLvBcPick(
+				alTail(ks),
+				cnt,
+				fst,
+				alWrap((cap_2 - 1)),
+				allP,
+				alCons(ins, hlist),
+				alPut(sub, k, []any{alSym("var"), nm}),
+				alPut(bm, alCat("bc:", nm), true),
+			)
+		} else {
+			return xaAirOptLvBcPick(alTail(ks), cnt, fst, cap_2, allP, hlist, sub, bm)
+		}
+	}
+}
+
+// Rewrite block `blk` dropping hoisted constant `v.broadcast`s (`sub`: key -> var) threading rename map `env`: `(blk . env)`.
+// local
+func xaAirOptLvBcRw(blk any, sub any, env any) any {
+	insts := xaAirBlkInsts(blk)
+	r := xaAirOptLvBcRwGo(insts, 0, alLen(insts), sub, env, nil)
+	return alCons(xaAirMkBlk(
+		xaAirBlkId(blk),
+		xaAirBlkName(blk),
+		xaAirBlkParams(blk),
+		xaAirListToVec(reverse(alHead(r))),
+		xaAirOptSubstTerm(xaAirBlkTerm(blk), alTail(r)),
+		xaAirBlkAttrs(blk),
+	), alTail(r))
+}
+
+// Instruction loop for `xa-air-opt-lv-bc-rw`.
+// local
+func xaAirOptLvBcRwGo(insts any, i int64, n int64, sub any, env any, acc any) any {
+	if (i >= n) {
+		return alCons(acc, env)
+	} else {
+		ins := alVecRef(insts, i)
+		k := xaAirOptLvBcKey(ins)
+		if ((!(k == nil)) && alHas(sub, k)) {
+			return xaAirOptLvBcRwGo(
+				insts,
+				alWrap((i + 1)),
+				n,
+				sub,
+				alPut(env, nth(0, alHead(xaAirInstDsts(ins))), alGet(sub, k)),
+				acc,
+			)
+		} else {
+			return xaAirOptLvBcRwGo(insts, alWrap((i + 1)), n, sub, env, alCons(xaAirOptSubstInst(ins, env), acc))
+		}
+	}
+}
+
+// Hoist up to `cap` constant `v.broadcast` instructions from `vb` (and optional `vbst`) into preheader list `pre-rev`.
+// Repeated and zero constants are hoisted first; remaining capacity fills with single-use constants.
+func xaAirOptLvHoistBc(preRev any, vb any, vbst any, cap_2 int64, bm any) any {
+	if (cap_2 <= 0) {
+		return []any{preRev, vb, vbst, bm}
+	} else {
+		s1 := xaAirOptLvBcScan(
+			xaAirBlkInsts(vb),
+			0,
+			alLen(xaAirBlkInsts(vb)),
+			map[any]any{},
+			map[any]any{},
+			nil,
+		)
+		s2 := func() any {
+			if (vbst == nil) {
+				return s1
+			} else {
+				return xaAirOptLvBcScan(
+					xaAirBlkInsts(vbst),
+					0,
+					alLen(xaAirBlkInsts(vbst)),
+					nth(0, s1),
+					nth(1, s1),
+					nth(2, s1),
+				)
+			}
+		}()
+		ord := reverse(nth(2, s2))
+		if (ord == nil) {
+			return []any{preRev, vb, vbst, bm}
+		} else {
+			p1 := xaAirOptLvBcPick(ord, nth(0, s2), nth(1, s2), cap_2, nil, nil, map[any]any{}, bm)
+			pk := xaAirOptLvBcPick(
+				ord,
+				nth(0, s2),
+				nth(1, s2),
+				nth(3, p1),
+				true,
+				nth(0, p1),
+				nth(1, p1),
+				nth(2, p1),
+			)
+			if (nth(0, pk) == nil) {
+				return []any{preRev, vb, vbst, bm}
+			} else {
+				r1 := xaAirOptLvBcRw(vb, nth(1, pk), map[any]any{})
+				r2 := func() any { if (vbst == nil) { return nil }; return xaAirOptLvBcRw(vbst, nth(1, pk), alTail(r1)) }()
+				return []any{
+					append(nth(0, pk), preRev),
+					alHead(r1),
+					func() any { if (r2 == nil) { return nil }; return alHead(r2) }(),
+					nth(2, pk),
+				}
+			}
+		}
+	}
+}
+
+// Try descending broadcast hoist capacities `caps` and return the first `(list pre-rev vb vbst bm)` that passes
+// `xa-air-opt-lv-press-ok-p`, or nil if none fits the register budget.
+func xaAirOptLvHoistFit(preRev any, vb any, vbst any, vh any, bm any, fx_2 any, wideP any, multi any, caps any) any {
+	if (caps == nil) {
+		return nil
+	} else {
+		hb := xaAirOptLvHoistBc(preRev, vb, vbst, alHead(caps), bm)
+		vb1 := nth(1, hb)
+		vst1 := nth(2, hb)
+		bm1 := nth(3, hb)
+		if alTruthy(xaAirOptLvPressOkP(
+			func() any { if (vst1 == nil) { return vb1 }; return vst1 }(),
+			vh,
+			bm1,
+			fx_2,
+			alOr(wideP, func() any { return alHas(bm1, "cm") }),
+			multi,
+			func() any { if (vst1 == nil) { return nil }; return vb1 }(),
+		)) {
+			return hb
+		} else {
+			return xaAirOptLvHoistFit(preRev, vb, vbst, vh, bm, fx_2, wideP, multi, alTail(caps))
+		}
+	}
+}
+
+// Exact BigInt-safe interval `[lo . hi]` evaluator for an `i32` DAG node under load/invariant bound `B` (`[-B, B-1]`).
+// local
+func xaAirOptLvI32Iv(nd any, b any, ivm any) any {
+	tag := alHead(nd)
+	if (alEq(tag, alSym("l")) || alEq(tag, alSym("ii32"))) {
+		return alCons(alCons((0 - b), (b - 1)), ivm)
+	} else if alEq(tag, alSym("ic")) {
+		return alCons(alCons(nth(1, nd), nth(1, nd)), ivm)
+	} else {
+		return xaAirOptLvI32IvOp(nd, b, ivm)
+	}
+}
+
+// Tightened interval for `v.sub` of non-negative `x` minus `fdiv(x, d)` (or `(x - fdiv(x, d1)) - fdiv(x, d2)`).
+// local
+func xaAirOptLvI32SubIv(nx any, ny any, a0 any, a1 any, b0 any, b1 any, ivm any) any {
+	uy := xaAirOptLvI32Unwrap(ny)
+	ux := xaAirOptLvI32Unwrap(nx)
+	if ((a0 >= 0) &&
+		alEq(alHead(uy), alSym("idv")) &&
+		alEq(nth(1, uy), alSym("fdiv")) &&
+		(nth(3, uy) >= 2) &&
+		alTruthy(xaAirOptLvVtEq([]any{alCons(nx, nth(2, uy))}, 0, 4))) {
+		return alCons((a0 - alDiv(a0, nth(3, uy))), (a1 - alDiv(a1, nth(3, uy))))
+	} else if ((a0 >= 0) &&
+		alEq(alHead(uy), alSym("idv")) &&
+		alEq(nth(1, uy), alSym("fdiv")) &&
+		(nth(3, uy) >= 2) &&
+		alEq(alHead(ux), alSym("o")) &&
+		alEqual(nth(1, ux), "v.sub") &&
+		alTruthy(func() any {
+			uxy := xaAirOptLvI32Unwrap(nth(3, ux))
+			return alAnd(
+				alEq(alHead(uxy), alSym("idv")),
+				func() any {
+					return alAnd(
+						alEq(nth(1, uxy), alSym("fdiv")),
+						func() any {
+							return alAnd(
+								(nth(3, uxy) >= 2),
+								func() any {
+									return alAnd(
+										(alHead(xaAirOptLvI32GetIv(nth(2, ux), ivm)) >= 0),
+										func() any {
+											return alAnd(
+												xaAirOptLvVtEq([]any{alCons(nth(2, ux), nth(2, uy))}, 0, 4),
+												func() any {
+													return xaAirOptLvVtEq([]any{alCons(nth(2, ux), nth(2, uxy))}, 0, 4)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}())) {
+		return alCons(0, a1)
+	} else {
+		return alCons((a0 - b1), (a1 - b0))
+	}
+}
+
+// Mutual helper evaluating interval bounds of `'idg`, `'o`, `'ish`, `'idv`, `'isl` nodes.
+// local
+func xaAirOptLvI32IvOp(nd any, b any, ivm any) any {
+	tag := alHead(nd)
+	if alEq(tag, alSym("idg")) {
+		if alHas(ivm, nth(1, nd)) {
+			return alCons(alGet(ivm, nth(1, nd)), ivm)
+		} else {
+			r := xaAirOptLvI32Iv(nth(2, nd), b, ivm)
+			if alTruthy(r) {
+				return alCons(alHead(r), alPut(alTail(r), nth(1, nd), alHead(r)))
+			} else {
+				return nil
+			}
+		}
+	} else if alEq(tag, alSym("idv")) {
+		rx := xaAirOptLvI32Iv(nth(2, nd), b, ivm)
+		d := nth(3, nd)
+		k := nth(1, nd)
+		if (rx == nil) {
+			return nil
+		} else {
+			lo := alHead(alHead(rx))
+			hi := alTail(alHead(rx))
+			iv := func() any {
+				if alEq(k, alSym("fmod")) {
+					return alCons(0, (d - 1))
+				} else if alEq(k, alSym("fdiv")) {
+					return alCons(alDiv(lo, d), alDiv(hi, d))
+				} else {
+					return alCons(func() any { if (lo < 0) { return (0 - alDiv((0 - lo), d)) }; return alDiv(lo, d) }(), func() any { if (hi < 0) { return (0 - alDiv((0 - hi), d)) }; return alDiv(hi, d) }())
+				}
+			}()
+			return alCons(iv, alPut(alTail(rx), alCat("iv:", alStr(nd)), iv))
+		}
+	} else if alEq(tag, alSym("ish")) {
+		rx := xaAirOptLvI32Iv(nth(2, nd), b, ivm)
+		sop := nth(1, nd)
+		k := nth(3, nd)
+		if (rx == nil) {
+			return nil
+		} else {
+			lo := alHead(alHead(rx))
+			hi := alTail(alHead(rx))
+			p := alWrap(alShl(1, k))
+			iv := func() any {
+				if alEqual(sop, "v.shl") {
+					return alCons((lo * p), (hi * p))
+				} else if alEqual(sop, "v.sar") {
+					return alCons(alDiv(lo, p), alDiv(hi, p))
+				} else if alEqual(sop, "v.shr63") {
+					return alCons(0, 1)
+				} else if (lo >= 0) {
+					return alCons(alDiv(lo, p), alDiv(hi, p))
+				} else {
+					return nil
+				}
+			}()
+			if (pairp(iv) && (alHead(iv) >= -2147483648) && (alTail(iv) <= 2147483647)) {
+				return alCons(iv, alPut(alTail(rx), alCat("iv:", alStr(nd)), iv))
+			} else {
+				return nil
+			}
+		}
+	} else if alEq(tag, alSym("isl")) {
+		ra := xaAirOptLvI32Iv(nth(2, nd), b, ivm)
+		rb := func() any { if alTruthy(ra) { return xaAirOptLvI32Iv(nth(3, nd), b, alTail(ra)) }; return nil }()
+		rt := func() any { if alTruthy(rb) { return xaAirOptLvI32Iv(nth(4, nd), b, alTail(rb)) }; return nil }()
+		rf := func() any { if alTruthy(rt) { return xaAirOptLvI32Iv(nth(5, nd), b, alTail(rt)) }; return nil }()
+		if (rf == nil) {
+			return nil
+		} else {
+			return alCons(alCons(func() any { if (alHead(alHead(rt)) < alHead(alHead(rf))) { return alHead(alHead(rt)) }; return alHead(alHead(rf)) }(), func() any { if (alTail(alHead(rt)) > alTail(alHead(rf))) { return alTail(alHead(rt)) }; return alTail(alHead(rf)) }()), alTail(rf))
+		}
+	} else if alEq(tag, alSym("o")) {
+		rx := xaAirOptLvI32Iv(nth(2, nd), b, ivm)
+		ry := func() any { if alTruthy(rx) { return xaAirOptLvI32Iv(nth(3, nd), b, alTail(rx)) }; return nil }()
+		vop := nth(1, nd)
+		if (ry == nil) {
+			return nil
+		} else {
+			a0 := alHead(alHead(rx))
+			a1 := alTail(alHead(rx))
+			b0 := alHead(alHead(ry))
+			b1 := alTail(alHead(ry))
+			iv := func() any {
+				if alEqual(vop, "v.add") {
+					return alCons((a0 + b0), (a1 + b1))
+				} else if alEqual(vop, "v.sub") {
+					return xaAirOptLvI32SubIv(nth(2, nd), nth(3, nd), a0, a1, b0, b1, alTail(ry))
+				} else if alEqual(vop, "v.mul") {
+					p0 := (a0 * b0)
+					p1 := (a0 * b1)
+					p2 := (a1 * b0)
+					p3 := (a1 * b1)
+					lo0 := func() any { if (p0 < p1) { return p0 }; return p1 }()
+					lo1 := func() any { if (p2 < p3) { return p2 }; return p3 }()
+					hi0 := func() any { if (p0 > p1) { return p0 }; return p1 }()
+					hi1 := func() any { if (p2 > p3) { return p2 }; return p3 }()
+					return alCons(func() any { if (lo0 < lo1) { return lo0 }; return lo1 }(), func() any { if (hi0 > hi1) { return hi0 }; return hi1 }())
+				} else if (alEqual(vop, "v.and") && alEq(alHead(nth(3, nd)), alSym("ic")) && (nth(1, nth(3, nd)) >= 0)) {
+					return alCons(0, nth(1, nth(3, nd)))
+				} else if (alEqual(vop, "v.and") && alEq(alHead(nth(2, nd)), alSym("ic")) && (nth(1, nth(2, nd)) >= 0)) {
+					return alCons(0, nth(1, nth(2, nd)))
+				} else {
+					return alCons(-2147483648, 2147483647)
+				}
+			}()
+			if ((alHead(iv) >= -2147483648) && (alTail(iv) <= 2147483647)) {
+				return alCons(iv, alTail(ry))
+			} else {
+				return nil
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Evaluate intervals of all trees `ts` under bound `b`: returns `ivm` if all fit in `i32`, else nil.
+// local
+func xaAirOptLvI32IvAll(ts any, b any, ivm any) any {
+	if (ts == nil) {
+		return ivm
+	} else {
+		r := xaAirOptLvI32Iv(alHead(ts), b, ivm)
+		if (r == nil) {
+			return nil
+		} else {
+			return xaAirOptLvI32IvAll(alTail(ts), b, alTail(r))
+		}
+	}
+}
+
+// Pick the largest safe symmetric input bound `B` from `(2^31, 2^30, 2^22, 2^15, 2^10)` where all trees `ts` never
+// overflow signed `i32`: returns `(list B ivm load-names)` or nil.
+func xaAirOptLvI32Meta(ts any, bs any, ldsList any) any {
+	if (bs == nil) {
+		return nil
+	} else {
+		ivm := xaAirOptLvI32IvAll(ts, alHead(bs), map[any]any{})
+		if (!(ivm == nil)) {
+			return []any{alHead(bs), ivm, xaAirOptLvI32Lnames(ldsList, nil, map[any]any{})}
+		} else {
+			return xaAirOptLvI32Meta(ts, alTail(bs), ldsList)
+		}
+	}
+}
+
+// Strip trailing power-of-2 factors from `d`: returns `(tz . d_odd)`.
+// local
+func xaAirOptLvCtzDiv(d any, tz int64) any {
+	if ((d < 2) || (!(alMod(d, 2) == 0))) {
+		return alCons(tz, d)
+	} else {
+		return xaAirOptLvCtzDiv(alDiv(d, 2), alWrap((tz + 1)))
+	}
+}
+
+// Check whether `(x * M) >>> k` is exact for all `x in [0, hi]` and divisor `d` over shifts `ks`: returns `(k . m)` or nil.
+// local
+func xaAirOptLvFindSdiv(hi any, d any, ks any) any {
+	if (ks == nil) {
+		return nil
+	} else {
+		k := alHead(ks)
+		p2 := alWrap(alShl(1, k))
+		m := alDiv((p2 + (d - 1)), d)
+		rem := ((m * d) - p2)
+		if (((hi * m) < 4294967296) && ((hi * rem) < p2)) {
+			return alCons(k, m)
+		} else {
+			return xaAirOptLvFindSdiv(hi, d, alTail(ks))
+		}
+	}
+}
+
+// Emit unsigned `floor(x / d)` via `(x * M) >>> k` (or `((x >>> tz) * M) >>> k` for even `d`) when exact on `[0, hi]`.
+func xaAirOptLvSvSmallDivAny(vx any, hi any, d any, vty any, ms any, fx_2 any) any {
+	sm := xaAirOptLvSvSmallDiv(vx, hi, d, []any{12, 16, 20, 24}, vty, ms, fx_2)
+	if (!(sm == nil)) {
+		return sm
+	} else {
+		cd := xaAirOptLvCtzDiv(d, 0)
+		tz := alHead(cd)
+		do := alTail(cd)
+		hi2 := func() any { if (tz >= 1) { return alDiv(hi, alWrap(alShl(1, tz))) }; return 0 }()
+		km := func() any { if ((tz >= 1) && (do >= 3)) { return xaAirOptLvFindSdiv(hi2, do, []any{12, 16, 20, 24}) }; return nil }()
+		if (km == nil) {
+			return nil
+		} else {
+			sh := xaAirOptLoopEmit(ms, "lv_dt", vty, "v.shr", []any{vx, []any{alSym("imm-i"), tz}}, fx_2)
+			cm := xaAirOptLvSvIc(alTail(km), vty, alTail(sh), fx_2)
+			pr := xaAirOptLoopEmit(alTail(cm), "lv_dm", vty, "v.mul", []any{alHead(sh), alHead(cm)}, fx_2)
+			return xaAirOptLoopEmit(
+				alTail(pr),
+				"lv_ds",
+				vty,
+				"v.shr",
+				[]any{alHead(pr), []any{alSym("imm-i"), alHead(km)}},
+				fx_2,
+			)
+		}
+	}
+}
+
+// Extract `(base . c)` when `nd` unwraps to `(v.add base (ic c))` or `(v.add (ic c) base)`, else nil.
+// local
+func xaAirOptLvI32SplitC(nd any) any {
+	u := xaAirOptLvI32Unwrap(nd)
+	if (!(pairp(u) && alEq(alHead(u), alSym("o")) && alEqual(nth(1, u), "v.add"))) {
+		return nil
+	} else {
+		u2 := xaAirOptLvI32Unwrap(nth(2, u))
+		u3 := xaAirOptLvI32Unwrap(nth(3, u))
+		if alEq(alHead(u3), alSym("ic")) {
+			return alCons(nth(2, u), nth(1, u3))
+		} else if alEq(alHead(u2), alSym("ic")) {
+			return alCons(nth(3, u), nth(1, u2))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Combine `base + c` (dropping `+ 0` and folding nested constant addends within signed `i32`).
+// local
+func xaAirOptLvI32AddC(base any, c any) any {
+	sp := xaAirOptLvI32SplitC(base)
+	if (c == 0) {
+		return base
+	} else if (pairp(sp) && ((alTail(sp) + c) >= -2147483648) && ((alTail(sp) + c) <= 2147483647)) {
+		s := (alTail(sp) + c)
+		if (s == 0) {
+			return alHead(sp)
+		} else {
+			return []any{alSym("o"), "v.add", alHead(sp), []any{alSym("ic"), s}}
+		}
+	} else {
+		return []any{alSym("o"), "v.add", base, []any{alSym("ic"), c}}
+	}
+}
+
+// Normalize `v.sub x (ic c)` to `v.add x (ic -c)` and float/combine constant addends in `i32` add chains.
+func xaAirOptLvI32FoldAdd(vop any, nx any, ny any) any {
+	ux := xaAirOptLvI32Unwrap(nx)
+	uy := xaAirOptLvI32Unwrap(ny)
+	if (alEqual(vop, "v.sub") && alEq(alHead(uy), alSym("ic")) && (nth(1, uy) > -2147483648)) {
+		return xaAirOptLvI32AddC(nx, (0 - nth(1, uy)))
+	} else if (!(alEqual(vop, "v.add"))) {
+		return []any{alSym("o"), vop, nx, ny}
+	} else if alEq(alHead(uy), alSym("ic")) {
+		return xaAirOptLvI32AddC(nx, nth(1, uy))
+	} else if alEq(alHead(ux), alSym("ic")) {
+		return xaAirOptLvI32AddC(ny, nth(1, ux))
+	} else {
+		sx := xaAirOptLvI32SplitC(nx)
+		sy := xaAirOptLvI32SplitC(ny)
+		if (pairp(sx) &&
+			pairp(sy) &&
+			((alTail(sx) + alTail(sy)) >= -2147483648) &&
+			((alTail(sx) + alTail(sy)) <= 2147483647)) {
+			return xaAirOptLvI32AddC([]any{alSym("o"), "v.add", alHead(sx), alHead(sy)}, (alTail(sx) + alTail(sy)))
+		} else if pairp(sx) {
+			return xaAirOptLvI32AddC([]any{alSym("o"), "v.add", alHead(sx), ny}, alTail(sx))
+		} else if pairp(sy) {
+			return xaAirOptLvI32AddC([]any{alSym("o"), "v.add", nx, alHead(sy)}, alTail(sy))
+		} else {
+			return []any{alSym("o"), vop, nx, ny}
 		}
 	}
 }

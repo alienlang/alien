@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 183 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
+-export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
 
 %% Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
 % local
@@ -181,12 +181,15 @@ xa_be_wasm_sdot_byte_half(A, B, Extend, Fx, Mc, Acc) ->
     Rb = xa_be_wasm_op(B, 123, nil, Fx, al_cdr(Ra), xa_obj_wasm_simd(Extend, al_car(Ra))),
     al_cons(xa_obj_wasm_simd(186, xa_obj_wasm_simd(Extend, al_car(Rb))), al_cdr(Rb)).
 
-%% True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
+%% True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 % local
 xa_be_wasm_insts_has_sdot_p(Insts, I, N) ->
     case (I >= N) of
         true -> nil;
-        false -> case (al_str(xa_air_inst_op(xa_air_v_inst_at(Insts, I))) =:= "v.sdot") of
+        false -> case al_truthy(begin
+            Op = al_str(xa_air_inst_op(xa_air_v_inst_at(Insts, I))),
+            ((Op =:= "v.sdot") orelse (Op =:= "v.umulhs"))
+        end) of
             true -> true;
             false -> xa_be_wasm_insts_has_sdot_p(Insts, al_wrap((I + 1)), N)
         end
@@ -240,6 +243,38 @@ xa_be_wasm_emit_vsdot(Ins, Fx, Mc, Acc) ->
                 Ev
             ),
             al_cons(xa_be_wasm_set(D0, 123, Fx, xa_obj_wasm_simd(174, xa_obj_wasm_simd(174, Od))), al_cdr(R0_1))
+    end.
+
+%% Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+xa_be_wasm_emit_vi32ext(Ins, Op, Fx, Mc, Acc) ->
+    Args = xa_air_inst_args(Ins),
+    D0 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))),
+    case (Op =:= "v.umulhs") of
+        true ->
+            A = al_nth(0, Args),
+            B = al_nth(1, Args),
+            Sh = al_wrap((32 + xa_air_v_op_arg1(al_nth(2, Args)))),
+            Tv0 = maps:get("tv0", Fx, nil),
+            Tv1 = maps:get("tv1", Fx, nil),
+            R0 = xa_be_wasm_vpush2(A, B, 222, Fx, Mc, Acc),
+            C0 = xa_obj_wasm_local_set(Tv0, xa_obj_wasm_simd(205, xa_obj_wasm_i32_const(Sh, al_car(R0)))),
+            R1 = xa_be_wasm_vpush2(A, B, 223, Fx, al_cdr(R0), C0),
+            C1 = xa_obj_wasm_local_set(Tv1, xa_obj_wasm_simd(205, xa_obj_wasm_i32_const(Sh, al_car(R1)))),
+            Shuf = xa_be_wasm_sdot_shuf_locals(
+                Tv0,
+                Tv1,
+                [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27],
+                C1
+            ),
+            al_cons(xa_be_wasm_set(D0, 123, Fx, Shuf), al_cdr(R1));
+        false ->
+            R = xa_be_wasm_op(al_nth(0, Args), 123, nil, Fx, Mc, Acc),
+            K = xa_air_v_op_arg1(al_nth(1, Args)),
+            Code = case (Op =:= "v.shr") of
+                true -> 173;
+                false -> 171
+            end,
+            al_cons(xa_be_wasm_set(D0, 123, Fx, xa_obj_wasm_simd(Code, xa_obj_wasm_i32_const(K, al_car(R)))), al_cdr(R))
     end.
 
 %% Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.

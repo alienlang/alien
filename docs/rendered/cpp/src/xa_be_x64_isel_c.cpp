@@ -2966,6 +2966,8 @@ inline std::string al_string_downcase(std::string s) {
     return xa_be_x64_emit_f16(ins, d0_xloc, loc_map, vmap, fr, data_map, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xa_be_x64_emit_v_fma(ins, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st);
+  } else if (al_equal(opstr, "v.umulhs") || al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")) {
+    return xa_be_x64_emit_v_i32_ext(opstr, d0_xloc, d0_ty, args, loc_map, vmap, fr, data_map, st);
   } else if (al_equal(opstr, "v.movemask")) {
     const auto has_ty = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
     const auto src_op = al_if(al_truthy(has_ty), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return al_head(args); });

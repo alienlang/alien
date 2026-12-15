@@ -2341,7 +2341,10 @@ func xaAirVTypingVecAOpP(_ opstr: Any?) -> Bool {
         opstr == "v.packh" ||
         opstr == "v.widen" ||
         opstr == "v.div" ||
-        opstr == "v.sqrt")
+        opstr == "v.sqrt" ||
+        opstr == "v.umulhs" ||
+        opstr == "v.shr" ||
+        opstr == "v.shl")
 }
 
 /// SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -2429,6 +2432,49 @@ func xaAirVCheckInstTypingVecA(_ inst: Any?, _ valtbl: Any?, _ blocks: Any?, _ d
             return e1
         } else {
             return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type")
+        }
+    } else if opstr == "v.umulhs" {
+        let k = (xaListLen(args) == 3 ? nth(2, args) : nil)
+        let kv = (xaAirVOpTag(k) == "imm-i" ? xaAirVOpArg1(k) : nil)
+        let ok = (ndsts == 1 &&
+            xaAirVVecTypeP(d0ty) != nil &&
+            String(nth(1, d0ty)) == "i32" &&
+            (nth(2, d0ty) == 4 || nth(2, d0ty) == 8) &&
+            xaListLen(args) == 3 &&
+            (xaAirTypeEqP(xaAirVOpType(nth(0, args), valtbl), d0ty)) != nil &&
+            (xaAirTypeEqP(xaAirVOpType(nth(1, args), valtbl), d0ty)) != nil &&
+            numberp(kv) &&
+            !f64p(kv) &&
+            kv >= 0 &&
+            kv <= 31)
+        if ok != nil {
+            return errs
+        } else {
+            return xaAirVPushErr(
+                errs,
+                fnName,
+                blkName,
+                src,
+                "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"
+            )
+        }
+    } else if (opstr == "v.shr" || opstr == "v.shl") {
+        let k = (xaListLen(args) == 2 ? nth(1, args) : nil)
+        let kv = (xaAirVOpTag(k) == "imm-i" ? xaAirVOpArg1(k) : nil)
+        let ok = (ndsts == 1 &&
+            xaAirVVecTypeP(d0ty) != nil &&
+            String(nth(1, d0ty)) == "i32" &&
+            (nth(2, d0ty) == 4 || nth(2, d0ty) == 8) &&
+            xaListLen(args) == 2 &&
+            (xaAirTypeEqP(xaAirVOpType(nth(0, args), valtbl), d0ty)) != nil &&
+            numberp(kv) &&
+            !f64p(kv) &&
+            kv >= 0 &&
+            kv <= 31)
+        if ok != nil {
+            return errs
+        } else {
+            return xaAirVPushErr(errs, fnName, blkName, src, opstr + " expects (vec i32 4|8), imm 0..31")
         }
     } else if opstr == "v.widen" {
         let hasTy = (pairp(args) && xaAirVOpTag(args.0) == "imm-type")

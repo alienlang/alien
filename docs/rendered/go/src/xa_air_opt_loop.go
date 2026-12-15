@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5897,6 +5897,111 @@ func xaAirOptLvMmtI32(b any, d int64, tagP any, lp any, iv any, fx any) any {
 		} else {
 			return xaAirOptLvMapLeaf(b, "i32", "i32-vec", 4, true, lp, iv, fx)
 		}
+	}
+}
+
+// Preload all `i32` input vectors in `lnames` and build the combined per-chunk range-guard mask for `[-B, B - 1]`.
+// Uses `u_all = OR_i (x_i + B)` and (when `B < 2^30`) `u_all | (u_all > 2*B - 1)`: sign bit is 0 iff all `x_i in [-B, B-1]`.
+func xaAirOptLvI32GuardLoads(lnames any, b any, cx any, env any, lds any, vty any, ms any, bad any) any {
+	fx := alVecRef(cx, 1)
+	if (lnames == nil) {
+		if ((bad == nil) || (b == 1073741824)) {
+			return []any{bad, ms}
+		} else {
+			ch := xaAirOptLvSvIc(((2 * b) - 1), vty, ms, fx)
+			gt := xaAirOptLoopEmit(alTail(ch), "lv_g1", vty, "v.cmpgt", []any{bad, alHead(ch)}, fx)
+			fn := xaAirOptLoopEmit(alTail(gt), "lv_gf", vty, "v.or", []any{bad, alHead(gt)}, fx)
+			return []any{alHead(fn), alTail(fn)}
+		}
+	} else {
+		lnm := alHead(lnames)
+		args := xaAirInstArgs(alTail(alGet(lds, lnm)))
+		bo := xaAirOptLvSvBoff(
+			nth(2, args),
+			xaAirOptLoopImm(nth(3, args)),
+			xaAirOptLoopImm(nth(4, args)),
+			env,
+			alVecRef(cx, 3),
+			ms,
+			fx,
+		)
+		vb := xaAirOptSubstOp(xaAirOptLvURes(nth(1, args), alVecRef(cx, 3), 0), env)
+		ld := xaAirOptLoopEmit(
+			alTail(bo),
+			"lv_vl",
+			vty,
+			"v.load",
+			[]any{[]any{alSym("imm-type"), vty}, vb, alHead(bo)},
+			fx,
+		)
+		ms1 := []any{
+			alVecRef(alTail(ld), 0),
+			alVecRef(alTail(ld), 1),
+			alPut(alVecRef(alTail(ld), 2), lnm, alHead(ld)),
+		}
+		cb := xaAirOptLvSvIc(b, vty, ms1, fx)
+		bd := xaAirOptLoopEmit(alTail(cb), "lv_gb", vty, "v.add", []any{alHead(ld), alHead(cb)}, fx)
+		cb2 := func() any { if (bad == nil) { return bd }; return xaAirOptLoopEmit(alTail(bd), "lv_go", vty, "v.or", []any{bad, alHead(bd)}, fx) }()
+		return xaAirOptLvI32GuardLoads(alTail(lnames), b, cx, env, lds, vty, alTail(cb2), alHead(cb2))
+	}
+}
+
+// True when `v` matches a stored untagged `i32` value of `plan` (so its `'r32-lo`/`'r32-hi`/`'r32-eq` check is proven by `plan[7]`).
+func xaAirOptLvI32StValP(v any, gs any, cx any) any {
+	if (gs == nil) {
+		return nil
+	} else {
+		fx := alVecRef(cx, 1)
+		pb := alVecRef(cx, 3)
+		e := alGet(alVecRef(alHead(gs), 1), 0)
+		sv := xaAirOptLvURes(nth(8, e), pb, 0)
+		tr := func() any { if (alTruthy(xaAirOptLicmVarP(sv)) && alEqual(xaAirOptLoopDefOp(sv, fx), "l.trunc")) { return xaAirOptLvURes(nth(1, xaAirOptLoopDefArgs(sv, fx)), pb, 0) }; return nil }()
+		if ((!(tr == nil)) && alEqual(v, tr)) {
+			return true
+		} else {
+			return xaAirOptLvI32StValP(v, alTail(gs), cx)
+		}
+	}
+}
+
+// Exact power `2^n` (BigInt-safe for `n >= 0`).
+func xaAirOptLvPow2(n int64, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaAirOptLvPow2(alWrap((n - 1)), (acc * 2))
+	}
+}
+
+// Exact integer value (including full 64-bit magic immediates) of `op` or hoisted `(l.add (imm-i C) (imm-i 0))`.
+func xaAirOptLvI64Const(op any, cx any) any {
+	r := xaAirOptLvURes(op, alVecRef(cx, 3), 0)
+	c := func() any {
+		if (pairp(r) &&
+			alEq(alHead(r), alSym("imm-i")) &&
+			pairp(alTail(r)) &&
+			numberp(nth(1, r)) &&
+			(!(f64p(nth(1, r))))) {
+			return nth(1, r)
+		} else {
+			return nil
+		}
+	}()
+	if numberp(c) {
+		return c
+	} else if (alTruthy(xaAirOptLicmVarP(r)) && alEqual(xaAirOptLoopDefOp(r, alVecRef(cx, 1)), "l.add")) {
+		as := xaAirOptLoopDefArgs(r, alVecRef(cx, 1))
+		a0 := func() any { if (xaListLen(as) == 2) { return nth(0, as) }; return nil }()
+		a1 := func() any { if (xaListLen(as) == 2) { return nth(1, as) }; return nil }()
+		c0 := func() any { if (pairp(a0) && alEq(alHead(a0), alSym("imm-i")) && numberp(nth(1, a0)) && (!(f64p(nth(1, a0))))) { return nth(1, a0) }; return nil }()
+		c1 := func() any { if (pairp(a1) && alEq(alHead(a1), alSym("imm-i")) && numberp(nth(1, a1)) && (!(f64p(nth(1, a1))))) { return nth(1, a1) }; return nil }()
+		if (numberp(c0) && numberp(c1)) {
+			return (c0 + c1)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
 	}
 }
 

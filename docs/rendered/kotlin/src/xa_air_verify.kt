@@ -2498,7 +2498,10 @@ fun xaAirVTypingVecAOpP(opstr: Any?): Boolean {
         opstr == "v.packh" ||
         opstr == "v.widen" ||
         opstr == "v.div" ||
-        opstr == "v.sqrt")
+        opstr == "v.sqrt" ||
+        opstr == "v.umulhs" ||
+        opstr == "v.shr" ||
+        opstr == "v.shl")
 }
 
 // SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -2600,6 +2603,51 @@ fun xaAirVCheckInstTypingVecA(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type")
+            }
+        }
+        opstr == "v.umulhs" -> {
+            val k = if (xaListLen(args) == 3L) nth(2L, args) else null
+            val kv = if (xaAirVOpTag(k) == "imm-i") xaAirVOpArg1(k) else null
+            val ok = (ndsts == 1L &&
+                xaAirVVecTypeP(d0ty) != null &&
+                (nth(1L, d0ty)).toString() == "i32" &&
+                (nth(2L, d0ty) == 4L || nth(2L, d0ty) == 8L) &&
+                xaListLen(args) == 3L &&
+                (xaAirTypeEqP(xaAirVOpType(nth(0L, args), valtbl), d0ty)) != null &&
+                (xaAirTypeEqP(xaAirVOpType(nth(1L, args), valtbl), d0ty)) != null &&
+                numberp(kv) &&
+                !f64p(kv) &&
+                kv >= 0L &&
+                kv <= 31L)
+            if (ok != null) {
+                return errs
+            } else {
+                return xaAirVPushErr(
+                    errs,
+                    fnName,
+                    blkName,
+                    src,
+                    "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"
+                )
+            }
+        }
+        (opstr == "v.shr" || opstr == "v.shl") -> {
+            val k = if (xaListLen(args) == 2L) nth(1L, args) else null
+            val kv = if (xaAirVOpTag(k) == "imm-i") xaAirVOpArg1(k) else null
+            val ok = (ndsts == 1L &&
+                xaAirVVecTypeP(d0ty) != null &&
+                (nth(1L, d0ty)).toString() == "i32" &&
+                (nth(2L, d0ty) == 4L || nth(2L, d0ty) == 8L) &&
+                xaListLen(args) == 2L &&
+                (xaAirTypeEqP(xaAirVOpType(nth(0L, args), valtbl), d0ty)) != null &&
+                numberp(kv) &&
+                !f64p(kv) &&
+                kv >= 0L &&
+                kv <= 31L)
+            if (ok != null) {
+                return errs
+            } else {
+                return xaAirVPushErr(errs, fnName, blkName, src, opstr + " expects (vec i32 4|8), imm 0..31")
             }
         }
         opstr == "v.widen" -> {

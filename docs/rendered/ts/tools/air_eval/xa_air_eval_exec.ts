@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 88 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 91 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2869,6 +2869,69 @@ function xaireSdotLanes(cs: unknown, xs: unknown, ys: unknown, count: unknown, o
   }
 }
 
+/** Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`. */
+// local
+function xaireUmulhsLanes(xs: unknown, ys: unknown, sh: bigint, out: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(out);
+  } else {
+    const a = al_mod(head(xs), 4294967296n);
+    const b = al_mod(head(ys), 4294967296n);
+    const q = al_div((a * b), (4294967296n * al_wrap((1n << (al_wrap((sh - 32n)) & 63n)))));
+    return xaireUmulhsLanes(tail(xs), tail(ys), sh, cons(xaireIntWrap(q, 32n), out));
+  }
+}
+
+/** Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`. */
+// local
+function xaireShift32Lanes(xs: unknown, k: bigint, shrP: unknown, out: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(out);
+  } else {
+    const u = al_mod(head(xs), 4294967296n);
+    const r = (al_truthy(shrP) ? (u >> (k & 63n)) : (u * al_wrap((1n << (k & 63n)))));
+    return xaireShift32Lanes(tail(xs), k, shrP, cons(xaireIntWrap(r, 32n), out));
+  }
+}
+
+/** Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`. */
+// local
+function xaireEvalVI32Ext(op: string, args: XaaeAnyList, env: unknown, mdata: unknown, vt: unknown): unknown {
+  const umP = al_equal(op, "v.umulhs");
+  const need = (al_truthy(umP) ? 3n : 2n);
+  if ((!(xaireListLen(args) === need))) {
+    return xaireTrap("arity", (op + " expects " + al_str(need) + " operands"));
+  } else {
+    const kOp = nth(al_wrap((need - 1n)), args);
+    const k = ((pairp(kOp) && al_eq(head(kOp), sym("imm-i"))) ? nth(1n, kOp) : -1n);
+    if ((!(numberp(k) && (!f64p(k)) && (k >= 0n) && (k <= 31n)))) {
+      return xaireTrap("type", (op + " expects immediate shift 0..31"));
+    } else {
+      return xaireOkStar(
+        (xs(xaireEvalOps(args, env, mdata, vt)))(),
+        (() => {
+          const v0 = nth(0n, xs);
+          const v1 = (al_truthy(umP) ? nth(1n, xs) : v0);
+          const n0 = (al_truthy(xaireTagHeadP(v0, sym("xaire-vec"))) ? xaireListLen(nth(2n, v0)) : 0n);
+          const n1 = (al_truthy(xaireTagHeadP(v1, sym("xaire-vec"))) ? xaireListLen(nth(2n, v1)) : 0n);
+          if (((!(al_truthy(xaireTagHeadP(v0, sym("xaire-vec"))))) ||
+            (!(al_truthy(xaireTagHeadP(v1, sym("xaire-vec"))))) ||
+            (!(al_equal(nth(1n, v0), "i32"))) ||
+            (!(al_equal(nth(1n, v1), "i32"))) ||
+            (!(n0 === n1)) ||
+            (!((n0 === 4n) || (n0 === 8n))))) {
+            return xaireTrap("type", (op + " expects matching (vec i32 4|8) operands"));
+          } else if (al_truthy(umP)) {
+            return [true, xaireMkVec("i32", xaireUmulhsLanes(nth(2n, v0), nth(2n, v1), al_wrap((32n + k)), null))];
+          } else {
+            return [true, xaireMkVec("i32", xaireShift32Lanes(nth(2n, v0), k, al_equal(op, "v.shr"), null))];
+          }
+        })()
+      );
+    }
+  }
+}
+
 /** Check operand lane kinds and widths before interpreting the signed-dot groups. */
 // local
 function xaireSdot(cs: unknown, xs: unknown, ys: unknown): unknown {
@@ -3070,6 +3133,12 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
           (vs(xaireEvalOps(args, env, mdata, vt)))(v(xaireSdot(nth(0n, vs), nth(1n, vs), nth(2n, vs)))),
           xaireFinish1(st, dsts, v, facts)
         );
+      }
+      case "v.umulhs":
+      case "v.shr":
+      case "v.shl":
+      {
+        return xaireOkStar((v(xaireEvalVI32Ext(op, args, env, mdata, vt)))(), xaireFinish1(st, dsts, v, facts));
       }
       case "v.fma":
       {

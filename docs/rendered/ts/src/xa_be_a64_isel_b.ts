@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 101 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1499,6 +1499,97 @@ export function xaBeA64SimdLaneLoop(opstr: unknown, idx: unknown, lanes: unknown
   }
 }
 
+/** Unroll 8-byte paired-lane emulation for `v.umulhs` and `v.shl` (`k > 0`) across `i32` lanes `idx..lanes-1`. */
+// local
+function xaBeA64VI32ExtLoop(umP: unknown, k: unknown, idx: unknown, lanes: unknown, tmp0: unknown, tmp1: unknown, t0: unknown, t1: unknown, st: unknown): unknown {
+  if ((idx >= lanes)) {
+    return st;
+  } else {
+    const off = al_wrap((idx * 4n));
+    const dA = al_wrap((tmp0 + off));
+    const s1 = (
+      al_truthy(umP)
+        ? (() => {
+          const __th_1 = st;
+          const __th_2 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, dA, 17n, __th_1);
+          const __th_3 = xaBeA64EmitLoadOff(sym("x"), t1, 29n, al_wrap((tmp1 + off)), 17n, __th_2);
+          const __th_4 = xaBeA64Emit([sym("ubfm"), 16n, t0, 0n, 31n], __th_3);
+          const __th_5 = xaBeA64Emit([sym("ubfm"), 17n, t1, 0n, 31n], __th_4);
+          const __th_6 = xaBeA64Emit([sym("mul"), 16n, 16n, 17n], __th_5);
+          const __th_7 = xaBeA64Emit([sym("ubfm"), 16n, 16n, al_wrap((32n + k)), 63n], __th_6);
+          const __th_8 = xaBeA64Emit([sym("ubfm"), t0, t0, 32n, 63n], __th_7);
+          const __th_9 = xaBeA64Emit([sym("ubfm"), t1, t1, 32n, 63n], __th_8);
+          const __th_10 = xaBeA64Emit([sym("mul"), t0, t0, t1], __th_9);
+          const __th_11 = xaBeA64Emit([sym("ubfm"), t0, t0, al_wrap((32n + k)), 63n], __th_10);
+          return xaBeA64Emit([sym("orr-r-lsl"), 16n, 16n, t0, 32n], __th_11);
+        })()
+        : (() => {
+          const __th_1 = st;
+          const __th_2 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, dA, 17n, __th_1);
+          const __th_3 = xaBeA64Emit([sym("ubfm"), t0, 16n, 32n, 63n], __th_2);
+          const __th_4 = xaBeA64Emit([sym("ubfm"), t0, t0, al_wrap((64n - k)), al_wrap((63n - k))], __th_3);
+          const __th_5 = xaBeA64Emit([sym("ubfm"), 16n, 16n, al_wrap((64n - k)), al_wrap((31n - k))], __th_4);
+          return xaBeA64Emit([sym("orr-r-lsl"), 16n, 16n, t0, 32n], __th_5);
+        })()
+    );
+    return xaBeA64VI32ExtLoop(umP, k, al_wrap((idx + 2n)), lanes, tmp0, tmp1, t0, t1, xaBeA64EmitStoreOff(sym("x"), 16n, 29n, dA, 17n, s1));
+  }
+}
+
+/** Lower `v.shr` (native NEON `ushr.4s`), `v.shl`, and `v.umulhs` on `(vec i32 4)`. */
+// local
+function xaBeA64EmitVI32Ext(opstr: unknown, d0Xloc: unknown, d0Ty: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const umP = al_equal(opstr, "v.umulhs");
+  const opA = nth(0n, args);
+  const k = xaAirVOpArg1(nth((al_truthy(umP) ? 2n : 1n), args));
+  if ((al_equal(opstr, "v.shr") || (al_equal(opstr, "v.shl") && (k === 0n)))) {
+    const rd = xaBeA64VDstReg(d0Xloc, 30n);
+    const pa = xaBeA64VSrc(opA, 30n, locMap, vmap, fr, dataMap, st);
+    const s1 = (
+      (k === 0n)
+        ? ((rd === head(pa)) ? tail(pa) : xaBeA64Emit([sym("v-mov"), rd, head(pa)], tail(pa)))
+        : xaBeA64Emit([sym("v-ushr"), xaBeA64VArrOf(d0Ty), rd, head(pa), k], tail(pa))
+    );
+    return xaBeA64VPut(d0Xloc, rd, fr, s1);
+  } else {
+    const lanes = nth(1n, xaBeX64VecInfo(d0Ty));
+    const tmp0 = xaBeA64FrTmp0(fr);
+    const tmp1 = xaBeA64FrTmp1(fr);
+    const tmp2 = xaBeA64FrTmp2(fr);
+    const tmp3 = xaBeA64FrTmp3(fr);
+    const t0 = xaBeA64PickGprTemp(null);
+    const t1 = xaBeA64PickGprTemp([t0]);
+    const s0 = (() => {
+      const __th_1 = st;
+      const __th_2 = xaBeA64LoadOpFpr(opA, 30n, locMap, vmap, fr, dataMap, __th_1);
+      return xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp0, 17n, __th_2);
+    })();
+    const s1 = (
+      (!al_truthy(umP))
+        ? s0
+        : (() => {
+          const __th_1 = s0;
+          const __th_2 = xaBeA64LoadOpFpr(nth(1n, args), 30n, locMap, vmap, fr, dataMap, __th_1);
+          const __th_3 = xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp1, 17n, __th_2);
+          return xaBeA64EmitStoreOff(sym("x"), t1, 29n, tmp2, 17n, __th_3);
+        })()
+    );
+    const s2 = (() => {
+      const __th_1 = s1;
+      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, __th_1);
+      const __th_3 = xaBeA64VI32ExtLoop(umP, k, 0n, lanes, tmp0, tmp1, t0, t1, __th_2);
+      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp3, 17n, __th_3);
+    })();
+    const s3 = ((!al_truthy(umP)) ? s2 : xaBeA64EmitLoadOff(sym("x"), t1, 29n, tmp2, 17n, s2));
+    const dx = xaBeA64OpFprId(d0Xloc);
+    if ((dx >= 0n)) {
+      return xaBeA64EmitLoadOff(sym("q"), dx, 29n, tmp0, 17n, s3);
+    } else {
+      return xaBeA64MovXloc(d0Xloc, cons(sym("mem-simd"), tmp0), fr, s3);
+    }
+  }
+}
+
 /**
  * Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
  * keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
@@ -2852,6 +2943,8 @@ function xaBeA64LowerInstPortable(ins: unknown, ipos: unknown, airFn: unknown, c
       return xaBeA64EmitVNeonUn(sym("v-fsqrt"), xaBeA64VArrOf(d0Ty), d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "v.sdot")) {
       return xaBeA64EmitVsdot(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+    } else if ((al_equal(opstr, "v.umulhs") || al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl"))) {
+      return xaBeA64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "v.f16.widen")) {
       return xaBeA64EmitVf16Widen(d0Xloc, args, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "v.f16.narrow")) {

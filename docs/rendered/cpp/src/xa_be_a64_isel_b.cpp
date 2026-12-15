@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 101 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 103 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2356,6 +2356,189 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Unroll 8-byte paired-lane emulation for `v.umulhs` and `v.shl` (`k > 0`) across `i32` lanes `idx..lanes-1`.
+// local
+[[nodiscard]] AlVal xa_be_a64_v_i32_ext_loop(auto um_p, auto k, auto idx, auto lanes, auto tmp0, auto tmp1, auto t0, auto t1, auto st) {
+  if (idx >= lanes) {
+    return st;
+  } else {
+    const auto off = al_fx_mul(idx, int64_t{4});
+    const auto d_a = al_fx_add(tmp0, off);
+    const auto s1 = [&]() -> AlVal {
+      if (al_truthy(um_p)) {
+        [[maybe_unused]] const auto _x_th_1 = st;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off(al_sym("x"), t0, int64_t{29}, d_a, int64_t{17}, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_load_off(
+          al_sym("x"),
+          t1,
+          int64_t{29},
+          al_fx_add(tmp1, off),
+          int64_t{17},
+          _x_th_2
+        );
+        [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(
+          al_list(al_sym("ubfm"), int64_t{16}, t0, int64_t{0}, int64_t{31}),
+          _x_th_3
+        );
+        [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(
+          al_list(al_sym("ubfm"), int64_t{17}, t1, int64_t{0}, int64_t{31}),
+          _x_th_4
+        );
+        [[maybe_unused]] const auto _x_th_6 = xa_be_a64_emit(al_list(al_sym("mul"), int64_t{16}, int64_t{16}, int64_t{17}), _x_th_5);
+        [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit(
+          al_list(
+            al_sym("ubfm"),
+            int64_t{16},
+            int64_t{16},
+            al_fx_add(int64_t{32}, k),
+            int64_t{63}
+          ),
+          _x_th_6
+        );
+        [[maybe_unused]] const auto _x_th_8 = xa_be_a64_emit(al_list(al_sym("ubfm"), t0, t0, int64_t{32}, int64_t{63}), _x_th_7);
+        [[maybe_unused]] const auto _x_th_9 = xa_be_a64_emit(al_list(al_sym("ubfm"), t1, t1, int64_t{32}, int64_t{63}), _x_th_8);
+        [[maybe_unused]] const auto _x_th_10 = xa_be_a64_emit(al_list(al_sym("mul"), t0, t0, t1), _x_th_9);
+        [[maybe_unused]] const auto _x_th_11 = xa_be_a64_emit(
+          al_list(al_sym("ubfm"), t0, t0, al_fx_add(int64_t{32}, k), int64_t{63}),
+          _x_th_10
+        );
+        return xa_be_a64_emit(
+          al_list(al_sym("orr-r-lsl"), int64_t{16}, int64_t{16}, t0, int64_t{32}),
+          _x_th_11
+        );
+      } else {
+        [[maybe_unused]] const auto _x_th_1 = st;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off(
+          al_sym("x"),
+          int64_t{16},
+          int64_t{29},
+          d_a,
+          int64_t{17},
+          _x_th_1
+        );
+        [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
+          al_list(al_sym("ubfm"), t0, int64_t{16}, int64_t{32}, int64_t{63}),
+          _x_th_2
+        );
+        [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(
+          al_list(al_sym("ubfm"), t0, t0, al_fx_sub(int64_t{64}, k), al_fx_sub(int64_t{63}, k)),
+          _x_th_3
+        );
+        [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(
+          al_list(
+            al_sym("ubfm"),
+            int64_t{16},
+            int64_t{16},
+            al_fx_sub(int64_t{64}, k),
+            al_fx_sub(int64_t{31}, k)
+          ),
+          _x_th_4
+        );
+        return xa_be_a64_emit(
+          al_list(al_sym("orr-r-lsl"), int64_t{16}, int64_t{16}, t0, int64_t{32}),
+          _x_th_5
+        );
+      }
+    }();
+    return xa_be_a64_v_i32_ext_loop(
+      um_p,
+      k,
+      al_fx_add(idx, int64_t{2}),
+      lanes,
+      tmp0,
+      tmp1,
+      t0,
+      t1,
+      xa_be_a64_emit_store_off(al_sym("x"), int64_t{16}, int64_t{29}, d_a, int64_t{17}, s1)
+    );
+  }
+}
+
+/// Lower `v.shr` (native NEON `ushr.4s`), `v.shl`, and `v.umulhs` on `(vec i32 4)`.
+// local
+[[nodiscard]] AlVal xa_be_a64_emit_v_i32_ext(auto opstr, auto d0_xloc, auto d0_ty, auto args, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+  const auto um_p = al_equal(opstr, "v.umulhs");
+  const auto op_a = al_nth(int64_t{0}, args);
+  const auto k = xa_air_v_op_arg1(al_nth((al_truthy(um_p) ? int64_t{2} : int64_t{1}), args));
+  if (al_equal(opstr, "v.shr") || (al_equal(opstr, "v.shl") && (k == int64_t{0}))) {
+    const auto rd = xa_be_a64_v_dst_reg(d0_xloc, int64_t{30});
+    const auto pa = xa_be_a64_v_src(op_a, int64_t{30}, loc_map, vmap, fr, data_map, st);
+    const auto s1 = [&]() -> AlVal {
+      if (k == int64_t{0}) {
+        if (rd == al_head(pa)) {
+          return al_tail(pa);
+        } else {
+          return xa_be_a64_emit(al_list(al_sym("v-mov"), rd, al_head(pa)), al_tail(pa));
+        }
+      } else {
+        return xa_be_a64_emit(
+          al_list(al_sym("v-ushr"), xa_be_a64_v_arr_of(d0_ty), rd, al_head(pa), k),
+          al_tail(pa)
+        );
+      }
+    }();
+    return xa_be_a64_v_put(d0_xloc, rd, fr, s1);
+  } else {
+    const auto lanes = al_nth(int64_t{1}, xa_be_x64_vec_info(d0_ty));
+    const auto tmp0 = xa_be_a64_fr_tmp0(fr);
+    const auto tmp1 = xa_be_a64_fr_tmp1(fr);
+    const auto tmp2 = xa_be_a64_fr_tmp2(fr);
+    const auto tmp3 = xa_be_a64_fr_tmp3(fr);
+    const auto t0 = xa_be_a64_pick_gpr_temp(nullptr);
+    const auto t1 = xa_be_a64_pick_gpr_temp(al_list(t0));
+    const auto s0 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = st;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_fpr(op_a, int64_t{30}, loc_map, vmap, fr, data_map, _x_th_1);
+      return xa_be_a64_emit_store_off(
+        al_sym("q"),
+        int64_t{30},
+        int64_t{29},
+        tmp0,
+        int64_t{17},
+        _x_th_2
+      );
+    }();
+    const auto s1 = [&]() -> AlVal {
+      if (!al_truthy(um_p)) {
+        return s0;
+      } else {
+        [[maybe_unused]] const auto _x_th_1 = s0;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_fpr(
+          al_nth(int64_t{1}, args),
+          int64_t{30},
+          loc_map,
+          vmap,
+          fr,
+          data_map,
+          _x_th_1
+        );
+        [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_store_off(
+          al_sym("q"),
+          int64_t{30},
+          int64_t{29},
+          tmp1,
+          int64_t{17},
+          _x_th_2
+        );
+        return xa_be_a64_emit_store_off(al_sym("x"), t1, int64_t{29}, tmp2, int64_t{17}, _x_th_3);
+      }
+    }();
+    const auto s2 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = s1;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_store_off(al_sym("x"), t0, int64_t{29}, tmp3, int64_t{17}, _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_v_i32_ext_loop(um_p, k, int64_t{0}, lanes, tmp0, tmp1, t0, t1, _x_th_2);
+      return xa_be_a64_emit_load_off(al_sym("x"), t0, int64_t{29}, tmp3, int64_t{17}, _x_th_3);
+    }();
+    const auto s3 = al_if((!al_truthy(um_p)), [&]() { return s2; }, [&]() { return xa_be_a64_emit_load_off(al_sym("x"), t1, int64_t{29}, tmp2, int64_t{17}, s2); });
+    const auto dx = xa_be_a64_op_fpr_id(d0_xloc);
+    if (dx >= int64_t{0}) {
+      return xa_be_a64_emit_load_off(al_sym("q"), dx, int64_t{29}, tmp0, int64_t{17}, s3);
+    } else {
+      return xa_be_a64_mov_xloc(d0_xloc, al_cons(al_sym("mem-simd"), tmp0), fr, s3);
+    }
+  }
+}
+
 /// Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
 /// keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 [[nodiscard]] AlVal xa_be_a64_emit_v_lane_op(auto opstr, auto d0_xloc, auto vty, auto op_a, auto op_b, auto op_c, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
@@ -4280,6 +4463,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       );
     } else if (al_equal(opstr, "v.sdot")) {
       return xa_be_a64_emit_vsdot(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st);
+    } else if (al_equal(opstr, "v.umulhs") || al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl")) {
+      return xa_be_a64_emit_v_i32_ext(opstr, d0_xloc, d0_ty, args, loc_map, vmap, fr, data_map, st);
     } else if (al_equal(opstr, "v.f16.widen")) {
       return xa_be_a64_emit_vf16_widen(d0_xloc, args, loc_map, vmap, fr, data_map, st);
     } else if (al_equal(opstr, "v.f16.narrow")) {

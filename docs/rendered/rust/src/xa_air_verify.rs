@@ -3039,7 +3039,16 @@ pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
                                                             (opstr == "v.broadcast") ||
                                                             (
                                                                 (opstr == "v.pack") ||
-                                                                ((opstr == "v.packh") || ((opstr == "v.widen") || ((opstr == "v.div") || (opstr == "v.sqrt"))))
+                                                                (
+                                                                    (opstr == "v.packh") ||
+                                                                    (
+                                                                        (opstr == "v.widen") ||
+                                                                        (
+                                                                            (opstr == "v.div") ||
+                                                                            ((opstr == "v.sqrt") || ((opstr == "v.umulhs") || ((opstr == "v.shr") || (opstr == "v.shl"))))
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -3192,6 +3201,82 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
             e1
         } else {
             xa_air_v_push_err(e1, fn_name, blk_name, src, "v.broadcast arg must match vec element type")
+        }
+    } else if (opstr == "v.umulhs") {
+        let k = (if (xa_list_len(args) == 3) { nth(2, args) } else { None });
+        let kv = (if al_eq(xa_air_v_op_tag(k), sym("imm-i")) { xa_air_v_op_arg1(k) } else { None });
+        let ok = if (ndsts == 1) {
+            if al_truthy(&(xa_air_v_vec_type_p(d0ty))) {
+                if ((nth(1, d0ty)).to_string() == "i32") {
+                    if ((nth(2, d0ty) == 4) || (nth(2, d0ty) == 8)) {
+                        if (xa_list_len(args) == 3) {
+                            if al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(0, args), valtbl), d0ty))) {
+                                if al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(1, args), valtbl), d0ty))) {
+                                    (numberp(kv) && ((!f64p(kv)) && ((kv >= 0) && (kv <= 31))))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            errs
+        } else {
+            xa_air_v_push_err(
+                errs,
+                fn_name,
+                blk_name,
+                src,
+                "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"
+            )
+        }
+    } else if ((opstr == "v.shr") || (opstr == "v.shl")) {
+        let k = (if (xa_list_len(args) == 2) { nth(1, args) } else { None });
+        let kv = (if al_eq(xa_air_v_op_tag(k), sym("imm-i")) { xa_air_v_op_arg1(k) } else { None });
+        let ok = if (ndsts == 1) {
+            if al_truthy(&(xa_air_v_vec_type_p(d0ty))) {
+                if ((nth(1, d0ty)).to_string() == "i32") {
+                    if ((nth(2, d0ty) == 4) || (nth(2, d0ty) == 8)) {
+                        if (xa_list_len(args) == 2) {
+                            if al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(0, args), valtbl), d0ty))) {
+                                (numberp(kv) && ((!f64p(kv)) && ((kv >= 0) && (kv <= 31))))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " expects (vec i32 4|8), imm 0..31"))
         }
     } else if (opstr == "v.widen") {
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
