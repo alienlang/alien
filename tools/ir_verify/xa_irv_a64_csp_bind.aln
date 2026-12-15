@@ -919,7 +919,7 @@
              (let ((v (xav-a64-csp-fix-guard-var b cn "l.ne")))
                (xav-a64-csp-entry-fix-names af eqv t1 (fx- fuel 1)
                  (if (stringp v) (put m (xav-a64-csp-root eqv v 16) 'tag0) m))))
-            (t m)))
+            (t (if (fx= bid 0) (xav-a64-csp-entry-fix-ptw af eqv m) m))))
         m))))
 
 ;; Token of `(csel rd rn rm cc)` from operand tokens `a` and `b` (depth-1 `csel` token only when at least one operand
