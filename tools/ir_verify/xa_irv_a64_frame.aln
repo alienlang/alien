@@ -1384,6 +1384,30 @@
 (def xav-a64-movw-hi (op (imm i64) (hw i64)) -> i64
   (let ((w (if (fx<= hw 2) 0 imm))) (if (eq op 'movn) (fxxor w 65535) w)))
 
+;; Exact signed 48-bit constant (`[-2^48, 2^48 - 1]`) written by `movz`/`movn` (`imm` in 0..65535, `hw` in 0..3),
+;; or nil when bits 48..63 are neither all-0 nor all-1 (preventing 61-bit `fxshl` wrap on `hw = 3`).
+(def xav-a64-movw-k48 (op (imm i64) (hw i64)) -> (? i64)
+  (if (not (and (fx>= imm 0) (fx<= imm 65535) (fx>= hw 0) (fx<= hw 3)))
+    nil
+    (let ((lo (xav-a64-movw-lo op imm hw))
+          (hi (xav-a64-movw-hi op imm hw)))
+      (cond ((fx= hi 0) lo) ((fx= hi 65535) (fx- lo 281474976710656)) (t nil)))))
+
+;; Exact signed 48-bit constant after `movk` (`imm` in 0..65535, `hw` in 0..3) onto prior `k48` value `old`, or nil
+;; when the resulting 64-bit word leaves `[-2^48, 2^48 - 1]` (preventing 61-bit `fxshl` wrap on `hw = 3`).
+(def xav-a64-movk-k48 ((old i64) (imm i64) (hw i64)) -> (? i64)
+  (if (not (and (xav-a64-k48-p old) (fx>= imm 0) (fx<= imm 65535) (fx>= hw 0) (fx<= hw 3)))
+    nil
+    (let ((lo0 (fxand old 281474976710655)))
+      (cond
+        ((fx<= hw 2)
+         (let* ((sh (fx* hw 16))
+                (lo (fxor (fxand lo0 (fxxor (fxshl 65535 sh) 281474976710655)) (fxshl imm sh))))
+           (if (fx< old 0) (fx- lo 281474976710656) lo)))
+        ((fx= imm 0) lo0)
+        ((fx= imm 65535) (fx- lo0 281474976710656))
+        (t nil)))))
+
 ;; True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
 ;; tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
 (def- xav-a64-forged-clo-const-p ((r i64) (st vec)) -> bool
