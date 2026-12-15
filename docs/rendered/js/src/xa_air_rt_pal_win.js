@@ -4482,7 +4482,12 @@ function xaAirRtPalLibTrimRoutines() {
     [
       sym("routine"),
       "rt_lib_trim_tc_unused",
-      [[sym("tc"), sym("i64")], [sym("hp"), sym("i64")], [sym("keep_floor"), sym("i64")]],
+      [
+        [sym("tc"), sym("i64")],
+        [sym("hp"), sym("i64")],
+        [sym("old_floor"), sym("i64")],
+        [sym("nur_floor"), sym("i64")]
+      ],
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard"), sym("no-tc")],
@@ -4556,7 +4561,7 @@ function xaAirRtPalLibTrimRoutines() {
           [
             sym("let*"),
             [
-              [sym("ofl"), sym("i64"), [sym("+"), sym("os"), sym("keep_floor")]],
+              [sym("ofl"), sym("i64"), [sym("+"), sym("os"), sym("old_floor")]],
               [
                 sym("olo"),
                 sym("i64"),
@@ -4594,7 +4599,7 @@ function xaAirRtPalLibTrimRoutines() {
           [
             sym("let*"),
             [
-              [sym("nfl"), sym("i64"), [sym("+"), sym("ns"), sym("keep_floor")]],
+              [sym("nfl"), sym("i64"), [sym("+"), sym("ns"), sym("nur_floor")]],
               [
                 sym("nlo"),
                 sym("i64"),
@@ -4680,7 +4685,11 @@ function xaAirRtPalLibTrimRoutines() {
                   sym("i64"),
                   [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70016n]], 0n]
                 ],
-                [sym("advised"), sym("i64"), [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576n]]
+                [
+                  sym("advised"),
+                  sym("i64"),
+                  [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576n, 1048576n]
+                ]
               ],
               [
                 sym("impl"),

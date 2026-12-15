@@ -4985,7 +4985,12 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
         vec![
             sym("routine"),
             "rt_lib_trim_tc_unused",
-            vec![vec![sym("tc"), sym("i64")], vec![sym("hp"), sym("i64")], vec![sym("keep_floor"), sym("i64")]],
+            vec![
+                vec![sym("tc"), sym("i64")],
+                vec![sym("hp"), sym("i64")],
+                vec![sym("old_floor"), sym("i64")],
+                vec![sym("nur_floor"), sym("i64")]
+            ],
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard"), sym("no-tc")],
@@ -5063,7 +5068,7 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![sym("ofl"), sym("i64"), vec![sym("+"), sym("os"), sym("keep_floor")]],
+                            vec![sym("ofl"), sym("i64"), vec![sym("+"), sym("os"), sym("old_floor")]],
                             vec![
                                 sym("olo"),
                                 sym("i64"),
@@ -5101,7 +5106,7 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![sym("nfl"), sym("i64"), vec![sym("+"), sym("ns"), sym("keep_floor")]],
+                            vec![sym("nfl"), sym("i64"), vec![sym("+"), sym("ns"), sym("nur_floor")]],
                             vec![
                                 sym("nlo"),
                                 sym("i64"),
@@ -5203,7 +5208,7 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
                                 vec![
                                     sym("advised"),
                                     sym("i64"),
-                                    vec![sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576]
+                                    vec![sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576, 1048576]
                                 ]
                             ],
                             vec![
