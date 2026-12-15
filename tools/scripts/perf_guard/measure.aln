@@ -60,17 +60,24 @@
       ((fx> (at x 0) (at (car xs) 0)) (cons x xs))
       (t (cons (car xs) (insert-desc-stable x (cdr xs))))))
 
-  ;; Parses decimal digits starting at i, skipping thousands commas; returns #(value next-index digits).
-  (def scan-uint ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec any)
+  ;; Parses decimal digits starting at i, skipping single internal thousands commas (caps at <= 10^18+9, below 61-bit fixnum max).
+  (def- scan-uint-loop ((t0 str) (i i64) (acc i64) (nd i64) (prev-comma bool)) -> (vec i64)
     (if (fx>= i (len t0))
-      (vec acc i nd)
+      (if prev-comma (vec -1 i 0) (vec acc i nd))
       (let ((c (at t0 i)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
-           (scan-uint t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ nd 1)))
-          ((and (fx= c 44) (fx> nd 0))
-           (scan-uint t0 (fx+ i 1) acc nd))
+           (if (fx> acc 100000000000000000)
+             (vec -1 i 0)
+             (scan-uint-loop t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ nd 1) nil)))
+          ((and (fx= c 44) (fx> nd 0) (not prev-comma))
+           (scan-uint-loop t0 (fx+ i 1) acc nd t))
+          (prev-comma (vec -1 i 0))
           (t (vec acc i nd))))))
+
+  ;; Parses decimal digits starting at i, skipping thousands commas; returns #(value next-index digits) or #(-1 idx 0) on error.
+  (def scan-uint ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec i64)
+    (scan-uint-loop t0 i acc nd nil))
 
   ;; Parses plain decimal digits from i (no separators, capped at 18 digits); returns #(value next-index digits).
   (def scan-digits ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec any)
@@ -78,15 +85,27 @@
       (scan-digits t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- (at t0 i) 48)) (fx+ nd 1))
       (vec acc i nd)))
 
+  ;; Advances past consecutive ASCII digits starting at i.
+  (def- skip-digits ((t0 str) (i i64)) -> i64
+    (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57))
+      (skip-digits t0 (fx+ i 1))
+      i))
+
   ;; Parses "<int>[.<frac>]" seconds into whole microseconds (truncated to 6 fraction digits), or -1 on error.
   (def secs-to-us ((t0 str)) -> i64
     (let* ((a (scan-uint t0 0 0 0))
            (i (at a 1)))
       (cond
-        ((fx= (at a 2) 0) -1)
+        ((or (fx= (at a 2) 0) (fx> (at a 0) 100000000000)) -1)
         ((and (fx< i (len t0)) (fx= (at t0 i) 46))
-         (fx+ (fx* (at a 0) 1000000) (frac-us t0 (fx+ i 1) 0 0)))
-        (t (fx* (at a 0) 1000000)))))
+         (let ((fe (skip-digits t0 (fx+ i 1))))
+           (if (and (fx> fe (fx+ i 1))
+                    (or (fx= fe (len t0)) (fx= (at t0 fe) 32) (fx= (at t0 fe) 9)))
+             (fx+ (fx* (at a 0) 1000000) (frac-us t0 (fx+ i 1) 0 0))
+             -1)))
+        ((or (fx= i (len t0)) (fx= (at t0 i) 32) (fx= (at t0 i) 9))
+         (fx* (at a 0) 1000000))
+        (t -1))))
 
   ;; Reads up to 6 fractional digits as microseconds (missing trailing digits count as 0).
   (def- frac-us ((t0 str) (i i64) (k i64) (acc i64)) -> i64
@@ -200,8 +219,15 @@
   (def- str-in-list-p ((u str) (us (list str))) -> bool
     (cond ((null us) nil) ((equal u (car us)) t) (t (str-in-list-p u (cdr us)))))
 
+  ;; True when scan-uint result a parsed a whole whitespace-delimited integer token at the start of ln.
+  (def- perf-int-tok-p ((ln str) (a (vec i64))) -> bool
+    (let ((ni (at a 1)))
+      (and (fx> (at a 2) 0) (fx>= (at a 0) 0) (fx< ni (len ln))
+           (or (fx= (at ln ni) 32) (fx= (at ln ni) 9)))))
+
   ;; Updates #(v0 v1 v2 v3 b0 b1 b2 b3 u0 u1 u2 u3) for one perf stat counter line on slot k.
-  ;; Sums ONLY distinct non-empty hybrid PMU units (e.g. cpu_core + cpu_atom, armv8_*); rejects plain+hybrid or duplicates.
+  ;; Sums ONLY distinct non-empty hybrid PMU units (e.g. cpu_core + cpu_atom, armv8_*); rejects plain+hybrid,
+  ;; duplicates, malformed/float/overflow tokens, unsupported counters, and scaled (< 100%) counters.
   (def- perf-apply-slot ((st (vec any)) (k i64) (ln str) (a (vec any))) -> (vec any)
     (let* ((bi (fx+ k 4))
            (ui (fx+ k 8))
@@ -211,16 +237,16 @@
       (cond
         ((s/contains ln "<not counted>") st)
         ((or (s/contains ln "<not") (scaled-line-p ln)) (put st bi t))
-        ((fx> (at a 2) 0)
+        ((perf-int-tok-p ln a)
          (cond
            ((fx< cur 0) (put (put st k (at a 0)) ui (list unit)))
            ((and (not (equal unit "")) (not (str-in-list-p "" seen)) (not (str-in-list-p unit seen)))
             (put (put st k (fx+ cur (at a 0))) ui (cons unit seen)))
            (t (put st bi t))))
-        (t st))))
+        (t (put st bi t)))))
 
   ;; Parses perf stat default-format output into #(insns cycles branches branch_misses elapsed_us).
-  ;; Sums distinct hybrid PMU sub-units; missing, unsupported, duplicate, or scaled (< 100%) counters become -1.
+  ;; Sums distinct hybrid PMU sub-units; missing, unsupported, duplicate, malformed, or scaled (< 100%) counters become -1.
   (def parse-perf-v3 ((text str)) -> (vec any)
     (parse-perf-v3-lines (s/split-lines text) (vec -1 -1 -1 -1 nil nil nil nil nil nil nil nil) -1))
 
@@ -234,7 +260,8 @@
            us)
       (let* ((ln (s/trim (car ls)))
              (a (scan-uint ln 0 0 0))
-             (is-ctr (or (fx> (at a 2) 0) (s/starts-with ln "<not ")))
+             (starts-digit (and (fx> (len ln) 0) (fx>= (at ln 0) 48) (fx<= (at ln 0) 57)))
+             (is-ctr (or starts-digit (s/starts-with ln "<not ")))
              (slot (if is-ctr (perf-event-slot (before-hash ln)) -1)))
         (cond
           ((fx>= slot 0)
@@ -551,15 +578,18 @@
       (cond
         ((equal lt "") -2)
         ((and (not v1-cap) (equal lt "max")) -1)
-        (t (let ((lim (parse-cg-bytes lt)))
-             (cond
-               ((fx= lim -2) -2)
-               ((fx= lim -3) (if v1-cap -1 -2))
-               ((fx<= lim 0) -2)
-               (t (let ((cur (parse-cg-bytes cur-raw)))
-                    (if (fx< cur 0)
-                      -2
-                      (if (fx> lim cur) (fx/ (fx- lim cur) 1024) 0))))))))))
+        (t
+         (let ((lim (parse-cg-bytes lt)))
+           (cond
+             ((fx= lim -2) -2)
+             ((fx= lim -3) (if v1-cap -1 -2))
+             ((fx<= lim 0) -2)
+             (t
+              (let ((cur (parse-cg-bytes cur-raw)))
+                (cond
+                  ((fx< cur 0) -2)
+                  ((fx> lim cur) (fx/ (fx- lim cur) 1024))
+                  (t 0))))))))))
 
   ;; Positive proof that dir is the true kernel cgroup v2 hierarchy root (not a private namespace subtree):
   ;; cgroup.controllers must exist, and both cgroup.events (present on every non-root cgroup regardless of
@@ -595,15 +625,15 @@
 
   ;; Decodes Linux /proc/self/mountinfo \OOO octal escapes (e.g. \040 -> space, \011 -> tab, \134 -> '\').
   (def- unescape-mount-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str out)
-      (if (and (fx= (at s i) 92) (fx<= (fx+ i 4) n)
-               (oct-digit-p (at s (fx+ i 1))) (oct-digit-p (at s (fx+ i 2))) (oct-digit-p (at s (fx+ i 3))))
-        (let ((b (fx+ (fx* (fx- (at s (fx+ i 1)) 48) 64)
-                      (fx+ (fx* (fx- (at s (fx+ i 2)) 48) 8)
-                           (fx- (at s (fx+ i 3)) 48)))))
-          (unescape-mount-loop s (fx+ i 4) n (strbuf-push-byte! out b)))
-        (unescape-mount-loop s (fx+ i 1) n (strbuf-push-byte! out (at s i))))))
+    (cond
+      ((fx>= i n) (strbuf-to-str out))
+      ((and (fx= (at s i) 92) (fx<= (fx+ i 4) n)
+            (oct-digit-p (at s (fx+ i 1))) (oct-digit-p (at s (fx+ i 2))) (oct-digit-p (at s (fx+ i 3))))
+       (let ((b (fx+ (fx* (fx- (at s (fx+ i 1)) 48) 64)
+                     (fx+ (fx* (fx- (at s (fx+ i 2)) 48) 8)
+                          (fx- (at s (fx+ i 3)) 48)))))
+         (unescape-mount-loop s (fx+ i 4) n (strbuf-push-byte! out b))))
+      (t (unescape-mount-loop s (fx+ i 1) n (strbuf-push-byte! out (at s i))))))
 
   ;; Parses one mountinfo line into #(mid pid mroot mpoint fstype sopts), or nil if malformed.
   ;; Splits strictly on ASCII space (byte 32) and decodes kernel \OOO octal escapes on mroot/mpoint.
@@ -808,15 +838,16 @@
              (p4 (if (and (fx= (at r4 0) 0) (sh/file-p f4))
                    (parse-perf-v3 (read-file f4))
                    (vec -1 -1 -1 -1 -1))))
-        (if (and (fx> (at p4 0) 0) (fx> (at p4 1) 0) (fx> (at p4 2) 0) (fx>= (at p4 3) 0))
-          (vec t t)
-          (if (fx> (at p4 0) 0)
-            (vec t nil)
-            (let* ((f1 (cat work "/probe_i.perf"))
-                   (r1 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" "instructions:u" "-o" f1 "--" "true") "")))
-              (if (and (fx= (at r1 0) 0) (sh/file-p f1) (fx> (at (parse-perf (read-file f1)) 0) 0))
-                (vec t nil)
-                (vec nil nil))))))))
+        (cond
+          ((and (fx> (at p4 0) 0) (fx> (at p4 1) 0) (fx> (at p4 2) 0) (fx>= (at p4 3) 0))
+           (vec t t))
+          ((fx> (at p4 0) 0) (vec t nil))
+          (t
+           (let* ((f1 (cat work "/probe_i.perf"))
+                  (r1 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" "instructions:u" "-o" f1 "--" "true") "")))
+             (if (and (fx= (at r1 0) 0) (sh/file-p f1) (fx> (at (parse-perf (read-file f1)) 0) 0))
+               (vec t nil)
+               (vec nil nil))))))))
 
   ;; Probes valgrind cachegrind with cache simulation enabled on /bin/true, verifying real Ir/D1 counters.
   (def valgrind-ok-p ((vg-bin str) (work str)) -> bool (!io !fs-ro !exec !try)
@@ -1148,12 +1179,16 @@
            (argv (if by-bin
                    (cons (at ct 1) (if (fx> (len ct) 2) (at ct 2) nil))
                    (at ct 1)))
-           (env (if by-bin
-                  (if (fx> (len ct) 3) (at ct 3) nil)
-                  (if (fx> (len ct) 2) (at ct 2) nil)))
-           (cwd (if by-bin
-                  (if (fx> (len ct) 4) (at ct 4) (get cfg "work"))
-                  (if (fx> (len ct) 3) (at ct 3) (get cfg "work"))))
+           (env
+             (cond
+               (by-bin (if (fx> (len ct) 3) (at ct 3) nil))
+               ((fx> (len ct) 2) (at ct 2))
+               (t nil)))
+           (cwd
+             (cond
+               (by-bin (if (fx> (len ct) 4) (at ct 4) (get cfg "work")))
+               ((fx> (len ct) 3) (at ct 3))
+               (t (get cfg "work"))))
            (outf (cat (get cfg "work") "/cg_" id ".out"))
            (vg-argv (append (list vg-bin "--tool=cachegrind" "--cache-sim=yes"
                                   "--I1=32768,8,64" "--D1=32768,8,64" "--LL=8388608,16,64"
@@ -1184,12 +1219,18 @@
           (cg-parse-results wdir (cdr cts) raw (put acc id (vec -1 -1 127 "cachegrind: no result")))
           (let* ((rc (at r 1))
                  (err (at r 3))
-                 (cg (if (and (fx= rc 0) (sh/file-p outf))
+                 (vok (verified-p (at r 2)))
+                 (cg (if (and (fx= rc 0) vok (sh/file-p outf))
                        (parse-cg-outfile (read-file outf))
                        (vec -1 -1)))
-                 (ok (and (fx= rc 0) (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))
+                 (ok (and (fx= rc 0) vok (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))
+                 (erc
+                   (cond
+                     (ok 0)
+                     ((fx= rc 0) 1)
+                     (t rc)))
                  (msg (if ok "" (tail-text (cat (at r 2) "\n" err)))))
-            (cg-parse-results wdir (cdr cts) raw (put acc id (vec (at cg 0) (at cg 1) rc msg))))))))
+            (cg-parse-results wdir (cdr cts) raw (put acc id (vec (at cg 0) (at cg 1) erc msg))))))))
 
   ;; Runs cachegrind tasks across up to min(8, len(cpus)) pinned workers; returns map id -> #(ir d1_misses rc err-tail).
   (def run-cachegrind-tasks ((cfg any) (cg-tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
@@ -1204,7 +1245,11 @@
           (let* ((cpus (get cfg "cpus"))
                  (cg-cpus (if (pairp cpus) (take-n cpus 8 nil) nil))
                  (jobs0 (if (and (has cfg "jobs") (fixnump (get cfg "jobs"))) (get cfg "jobs") 8))
-                 (cg-jobs (if (fx> jobs0 8) 8 (if (fx< jobs0 1) 1 jobs0)))
+                 (cg-jobs
+                   (cond
+                     ((fx> jobs0 8) 8)
+                     ((fx< jobs0 1) 1)
+                     (t jobs0)))
                  (cg-cfg (put (put cfg "cpus" cg-cpus) "jobs" cg-jobs))
                  (raw (run-dynamic-pool cg-cfg (cg-pool-tasks cfg vg-bin cg-tasks nil))))
             (cg-parse-results (get cfg "work") cg-tasks raw (make-map)))))))
@@ -1241,29 +1286,28 @@
                            -1))
                   (p1 (result-field (at ra 2) "add1_ps"))
                   (p2 (result-field (at ra 2) "mix_ps"))
-                  (ps (if (and (fx>= p1 0) (fx>= p2 0)) (fx/ (fx+ p1 p2) 2) -1))
+                  (ps (if (and (fx> p1 0) (fx> p2 0)) (fx/ (fx+ p1 p2) 2) -1))
                   (st1a (if (and perf-on (fx< delta 0))
                           (add-err st "runtime leaf_cabi: no valid instruction counts")
                           st))
                   (st1 (if (and perf-on (get cfg "perf-full")
-                                (or (fx< (at pa 1) 0) (fx< (at pa 2) 0) (fx< (at pa 3) 0)
-                                    (fx< (at pc 1) 0) (fx< (at pc 2) 0) (fx< (at pc 3) 0)))
+                                (or (fx<= (at pa 1) 0) (fx<= (at pa 2) 0) (fx< (at pa 3) 0)
+                                    (fx<= (at pc 1) 0) (fx<= (at pc 2) 0) (fx< (at pc 3) 0)))
                          (add-err st1a (cat "runtime leaf_cabi: incomplete 4-counter PMU sample (" ia "/" ic ")"))
                          st1a))
-                  (st2 (if (fx< ps 0)
-                         (add-err st1 "runtime leaf_cabi: no add1_ps/mix_ps in output")
+                  (st2 (if (fx<= ps 0)
+                         (add-err st1 "runtime leaf_cabi: no valid positive add1_ps/mix_ps in output")
                          st1))
                   (sm0 (get st2 "samples"))
                   (sm1 (add-sample (add-sample sm0 "runtime.leaf_cabi.insns" delta)
                                    "runtime.leaf_cabi.alien_insns"
                                    (if (fx> ia-ins 0) ia-ins -1)))
-                  (sm2 (add-sample (add-sample (add-sample sm1 "runtime.leaf_cabi.add1_ps" p1)
-                                               "runtime.leaf_cabi.mix_ps" p2)
+                  (sm2 (add-sample (add-sample (add-sample sm1 "runtime.leaf_cabi.add1_ps" (if (fx> p1 0) p1 -1))
+                                               "runtime.leaf_cabi.mix_ps" (if (fx> p2 0) p2 -1))
                                    "runtime.leaf_cabi.ps_per_call" ps))
                   (sm3 (if (and perf-on (get cfg "perf-full"))
-                         (add-sample (add-sample (add-sample sm2 "runtime.leaf_cabi.cycles" (at pa 1))
-                                                 "runtime.leaf_cabi.branches" (at pa 2))
+                         (add-sample (add-sample (add-sample sm2 "runtime.leaf_cabi.cycles" (if (fx> (at pa 1) 0) (at pa 1) -1))
+                                                 "runtime.leaf_cabi.branches" (if (fx> (at pa 2) 0) (at pa 2) -1))
                                      "runtime.leaf_cabi.branch_misses" (at pa 3))
                          sm2)))
-             (put st2 "samples" sm3))))))
-)
+             (put st2 "samples" sm3)))))))
