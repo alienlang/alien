@@ -1,0 +1,172 @@
+#!/usr/bin/env alien-run
+;;; bench/perf_guard/mem_rss.aln -- Live Linux process residency (/proc/self) guard workloads.
+;;; Built with -O2 --acr --lib-dir lib into a standalone ELF.
+;;; Usage: mem_rss <arena_stream|acr_churn>
+;;; Reads /proc/self/status (VmHWM, VmRSS) and /proc/self/smaps_rollup (Rss, Private_Dirty) directly in pure Alien.
+;;; Prints `RESULT rss_<mode> peak_hwm_kb=<N> steady_rss_kb=<N> private_dirty_kb=<N> check=<H> verify=OK|FAIL`.
+
+;; Finds the index of the next newline byte at or after pos, or n if none exists.
+(def- find-eol ((txt str) (pos i64) (n i64)) -> i64
+  (if (or (fx>= pos n) (fx= (byte txt pos) 10))
+    pos
+    (find-eol txt (fx+ pos 1) n)))
+
+;; Advances past ASCII spaces and tabs starting at pos up to end.
+(def- skip-ws ((txt str) (pos i64) (end i64)) -> i64
+  (if (fx>= pos end)
+    pos
+    (let ((b (byte txt pos)))
+      (if (or (fx= b 32) (fx= b 9))
+        (skip-ws txt (fx+ pos 1) end)
+        pos))))
+
+;; Parses a non-negative decimal integer starting at pos up to end; returns -1 when no digits are present.
+(def- parse-uint ((txt str) (pos i64) (end i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= pos end)
+    (if seen acc -1)
+    (let ((b (byte txt pos)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-uint txt (fx+ pos 1) end (fx+ (fx* acc 10) (fx- b 48)) t)
+        (if seen acc -1)))))
+
+;; Extracts the KiB integer following a line-start key in a /proc text blob, or -1 if absent.
+(def- parse-proc-kb-at ((txt str) (key str) (pos i64) (n i64) (klen i64)) -> i64
+  (if (fx>= pos n)
+    -1
+    (let ((eol (find-eol txt pos n)))
+      (if (and (fx<= (fx+ pos klen) eol) (string-eq-at txt pos key))
+        (let ((d0 (skip-ws txt (fx+ pos klen) eol)))
+          (parse-uint txt d0 eol 0 nil))
+        (parse-proc-kb-at txt key (fx+ eol 1) n klen)))))
+
+;; Parses a KiB field by exact line prefix from a /proc file string.
+(def- parse-proc-kb ((txt str) (key str)) -> i64
+  (parse-proc-kb-at txt key 0 (len txt) (len key)))
+
+;; Reads /proc/self/status and /proc/self/smaps_rollup, returning (values hwm steady-rss private-dirty).
+(def- sample-proc-rss () -> (values i64 i64 i64) !fs-ro
+  (let* ((st (read-file "/proc/self/status"))
+         (sm (read-file "/proc/self/smaps_rollup"))
+         (hwm (parse-proc-kb st "VmHWM:"))
+         (vmrss (parse-proc-kb st "VmRSS:"))
+         (srss (parse-proc-kb sm "Rss:"))
+         (pdirty (parse-proc-kb sm "Private_Dirty:"))
+         (steady (if (fx>= srss 0) srss vmrss)))
+    (values hwm steady pdirty)))
+
+;; Writes deterministic bytes at 256-byte strides across a 1 MiB chunk so every 4 KiB page is dirtied.
+(def- fill-chunk-strides! ((v !u8-vec) (iter i64) (idx i64) (nstrides i64)) -> !u8-vec
+  (if (fx>= idx nstrides)
+    v
+    (let ((pos (fxshl idx 8))
+          (b (fxand (fx+ (fx* iter 31) (fx* idx 17)) 255)))
+      (fill-chunk-strides! (u8-vec-set v pos b) iter (fx+ idx 1) nstrides))))
+
+;; Computes a deterministic rolling hash over every 256th byte plus first and last byte of a 1 MiB chunk.
+(def- hash-chunk-strides ((v &u8-vec) (idx i64) (nstrides i64) (acc i64)) -> i64
+  (if (fx>= idx nstrides)
+    (let* ((b0 (u8-vec-ref v 0))
+           (bl (u8-vec-ref v (fx- (u8-vec-len v) 1)))
+           (h1 (fxmod (fx+ (fx* acc 131) (fx+ 1 b0)) 2147483647)))
+      (fxmod (fx+ (fx* h1 131) (fx+ 1 bl)) 2147483647))
+    (let ((b (u8-vec-ref v (fxshl idx 8))))
+      (hash-chunk-strides v (fx+ idx 1) nstrides (fxmod (fx+ (fx* acc 131) (fx+ 1 b)) 2147483647)))))
+
+;; Allocates, dirties, and hashes one 1 MiB u8-vec inside a with-arena region, returning only its i64 hash.
+(def- arena-chunk-once ((iter i64)) -> i64
+  (with-arena
+    (let* ((fill-b (fxand (fx+ iter 37) 255))
+           ((v0 !u8-vec) (u8-vec-make 1048576 fill-b))
+           ((v1 !u8-vec) (fill-chunk-strides! v0 iter 0 4096)))
+      (hash-chunk-strides v1 0 4096 7))))
+
+;; Streams 64 x 1 MiB (64 MiB total) arena chunks and folds their per-chunk hashes.
+(def- arena-stream-loop ((iter i64) (n i64) (acc i64)) -> i64
+  (if (fx>= iter n)
+    acc
+    (let ((h (arena-chunk-once iter)))
+      (arena-stream-loop (fx+ iter 1) n (fxmod (fx+ (fx* acc 131) h) 2147483647)))))
+
+;; Writes deterministic bytes at 256-byte strides across a 16 KiB actor payload buffer.
+(def- fill-actor-buf! ((v !u8-vec) (rnd i64) (id i64) (k i64) (nstrides i64)) -> !u8-vec
+  (if (fx>= k nstrides)
+    v
+    (let ((pos (fxshl k 8))
+          (b (fxand (fx+ (fx* rnd 29) (fx+ (fx* id 17) (fx* k 11))) 255)))
+      (fill-actor-buf! (u8-vec-set v pos b) rnd id (fx+ k 1) nstrides))))
+
+;; Hashes 64 stride positions plus boundary bytes of an actor's 16 KiB payload modulo 1000000007.
+(def- hash-actor-buf ((v &u8-vec) (k i64) (nstrides i64) (acc i64)) -> i64
+  (if (fx>= k nstrides)
+    (let ((bl (u8-vec-ref v (fx- (u8-vec-len v) 1))))
+      (fxmod (fx+ (fx* acc 131) (fx+ 1 bl)) 1000000007))
+    (let ((b (u8-vec-ref v (fxshl k 8))))
+      (hash-actor-buf v (fx+ k 1) nstrides (fxmod (fx+ (fx* acc 131) (fx+ 1 b)) 1000000007)))))
+
+;; Short-lived ACR worker actor: allocates and hashes a 16 KiB buffer, replies to parent, and exits.
+(def- churn-worker ((parent pid) (rnd i64) (id i64)) !actors
+  (let* ((fill-b (fxand (fx+ (fx* rnd 13) (fx+ id 7)) 255))
+         ((v0 !u8-vec) (u8-vec-make 16384 fill-b))
+         ((v1 !u8-vec) (fill-actor-buf! v0 rnd id 0 64))
+         (h (hash-actor-buf v1 0 64 19)))
+    (send parent h)))
+
+;; Spawns actors id = lo..hi-1 for round rnd.
+(def- spawn-churn-batch ((parent pid) (rnd i64) (lo i64) (hi i64)) -> i64 !actors
+  (if (fx>= lo hi)
+    0
+    (progn
+      (spawn churn-worker (list parent rnd lo))
+      (spawn-churn-batch parent rnd (fx+ lo 1) hi))))
+
+;; Receives k actor hashes and sums them commutatively so multi-worker scheduling order never alters the total.
+(def- collect-hashes ((k i64) (acc i64)) -> i64 !actors
+  (if (fx<= k 0)
+    acc
+    (collect-hashes (fx- k 1) (fx+ acc (recv)))))
+
+;; Runs rounds r..nrounds-1 of 32 short-lived actors each, returning the total checksum.
+(def- churn-rounds ((r i64) (nrounds i64) (acc i64)) -> i64 !actors
+  (if (fx>= r nrounds)
+    acc
+    (progn
+      (spawn-churn-batch (self) r 0 32)
+      (churn-rounds (fx+ r 1) nrounds (collect-hashes 32 acc)))))
+
+;; Green driver actor executing the 16 x 32 ACR churn loop across configured workers.
+(def- churn-driver ((parent pid)) !actors
+  (send parent (churn-rounds 0 16 0)))
+
+;; Launches the ACR churn driver and waits for its total checksum (-1 on timeout or error).
+(def- run-acr-churn () -> i64 !actors
+  (let* ((_d (spawn churn-driver (list (self))))
+         (r (recv-timeout 60000)))
+    (if (and (pairp r) (eq (car r) 'ok) (fixnump (cdr r))) (cdr r) -1)))
+
+;; Known deterministic checksum per scenario (-1 when unknown).
+(def- expected-check ((mode str)) -> i64
+  (cond
+    ((equal mode "arena_stream") 68064415)
+    ((equal mode "acr_churn") 251055789046)
+    (t -1)))
+
+;; Entry point: runs arena_stream or acr_churn, samples /proc/self RSS, verifies checksum, and prints RESULT.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let* ((args (sys-argv))
+         (mode (if (fx> (len args) 1) (at args 1) "arena_stream"))
+         (chk (cond
+                ((equal mode "arena_stream") (arena-stream-loop 0 64 11))
+                ((equal mode "acr_churn") (run-acr-churn))
+                (t -1)))
+         (want (expected-check mode)))
+    (bind ((hwm i64) (steady i64) (pdirty i64)) (sample-proc-rss)
+      (let* ((proc-ok (and (fx> hwm 0) (fx> steady 0) (fx>= pdirty 0)))
+             (chk-ok (and (fx> want 0) (fx= chk want)))
+             (ok (and proc-ok chk-ok)))
+        (print (cat "RESULT rss_" mode
+                    " peak_hwm_kb=" (str hwm)
+                    " steady_rss_kb=" (str steady)
+                    " private_dirty_kb=" (str pdirty)
+                    " check=" (str chk)
+                    " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))

@@ -1,0 +1,727 @@
+;;; tools/scripts/perf_guard/catalog.aln -- Declarative Perf-Guard v3.0 workload, target, and metric catalog.
+;;; Imports only `str` to guarantee zero circular dependencies across tools/scripts/perf_guard/*.aln.
+
+(module perf_guard.catalog
+  (export compile-catalog runtime-catalog runtime-builds
+          sized-outputs gz-outputs segment-outputs macho-outputs coff-outputs wasm-section-outputs
+          codec-targets disasm-outputs rss-compiles gc-runs rss-runs cachegrind-runs devloop-runs
+          once-wall-p warn-only-wall-p app-row-p tier-on-p sel-mode only-p
+          run-mode run-env run-base emit-out subst-args build-opt
+          leaf-calls browser-web-ceiling src-file-cap lib-file-cap tools-file-cap
+          all-size-ids all-host-ids expected-metrics frozen-workloads abs-limit-defaults
+          multi-worker-env-p mw-ok-p
+          find-build compile-ids run-ids keep-strs member-str)
+
+  (import str :as s)
+
+  ;; ===========================================================================
+  ;; Shared compiler flag bundles
+  ;; ===========================================================================
+
+  ;; Leaf C-ABI library flags (docs/ALIEN-LEAF-CABI-DESIGN.md Section 6.1).
+  (def- lib-flags () -> (list str)
+    (list "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"))
+
+  ;; Media FFI native library flags (decode/full bundles behind the amm_ C ABI).
+  (def- media-flags () -> (list str)
+    (list "--lib" "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"))
+
+  ;; Isolated single-codec AArch64 Android --lib flags for tree-shaking leak checks.
+  (def- codec-lib-flags () -> (list str)
+    (list "--lib" "--strict-types" "--strict-c-abi" "--lib-dir" "lib"))
+
+  ;; Wasm32 media FFI module flags (matching examples/media/studio/build_studio.aln).
+  (def- media-wasm-flags () -> (list str)
+    (list "--lib" "--strict-types" "--strict-c-abi" "--wasm-min-pages" "16" "--wasm-max-pages" "8192"
+          "--wasm-strip" "--wasm-compact" "--lib-dir" "lib"))
+
+  ;; Lean live-web browser Wasm32 flags (examples/alien_browser/browser_wasm*.aln).
+  (def- browser-flags () -> (list str)
+    (list "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--lib-dir" "lib"))
+
+  ;; ===========================================================================
+  ;; Compile catalogs: #(id tier src opt target kind extra-flags)
+  ;; ===========================================================================
+
+  ;; Full list of measured cold compiles across v1, v2, apps, cross-targets, codecs, pillars, and dev-loop.
+  (def compile-catalog () -> (list any)
+    (append (compile-catalog-v1)
+            (append (compile-catalog-v2)
+                    (append (compile-catalog-apps)
+                            (append (compile-catalog-cross)
+                                    (append (compile-catalog-codecs)
+                                            (append (compile-catalog-pillars) (compile-catalog-devloop))))))))
+
+  ;; Core v1 compiles (keys kept stable for continuous budget history).
+  (def- compile-catalog-v1 () -> (list any)
+    (let ((pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
+          (db "bench/awfy/aln/DeltaBlue.aln")
+          (mini "bench/mini_alien.aln"))
+      (list (vec "hello_o1_x64" "quick" "examples/hello_pure.aln" "-O1" "x86-64-linux" "elf" nil)
+            (vec "mini_o1_x64" "quick" mini "-O1" "x86-64-linux" "elf" nil)
+            (vec "mini_o2_x64" "quick" mini "-O2" "x86-64-linux" "elf" nil)
+            (vec "mini_o1_a64" "full" mini "-O1" "aarch64-linux" "elf" nil)
+            (vec "mini_o2_a64" "full" mini "-O2" "aarch64-linux" "elf" nil)
+            (vec "hello_o1_wasm32" "quick" "examples/hello_pure.aln" "-O1" "wasm32" "obj" nil)
+            (vec "queens_o1_wasm32" "quick" "bench/awfy/aln/Queens.aln" "-O1" "wasm32" "obj" nil)
+            (vec "richards_o2_x64" "quick" "bench/awfy/aln/Richards.aln" "-O2" "x86-64-linux" "elf" nil)
+            (vec "deltablue_o2_x64" "quick" db "-O2" "x86-64-linux" "elf" nil)
+            (vec "deltablue_o2_a64" "full" db "-O2" "aarch64-linux" "elf" nil)
+            (vec "deltablue_o2_wasm32" "full" db "-O2" "wasm32" "obj" nil)
+            (vec "pc_lib_o1" "full" pc "-O1" "x86-64-linux" "obj" (lib-flags))
+            (vec "pc_lib_o2" "quick" pc "-O2" "x86-64-linux" "obj" (lib-flags))
+            (vec "pc_lib_os" "full" pc "-Os" "x86-64-linux" "obj" (lib-flags)))))
+
+  ;; v2 size-matrix compiles: AArch64 -O1/-O2/-Os, mobile media decode, and lean web browser Wasm32.
+  (def- compile-catalog-v2 () -> (list any)
+    (let ((pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
+          (media "lib/media_ffi_decode_native.aln"))
+      (list (vec "pc_lib_o1_a64" "full1" pc "-O1" "aarch64-linux" "obj" (lib-flags))
+            (vec "pc_lib_o2_a64" "full1" pc "-O2" "aarch64-linux" "obj" (lib-flags))
+            (vec "pc_lib_os_a64" "full1" pc "-Os" "aarch64-linux" "obj" (lib-flags))
+            (vec "mini_os_a64" "full1" "bench/mini_alien.aln" "-Os" "aarch64-linux" "elf" nil)
+            (vec "deltablue_o1_a64" "full1" "bench/awfy/aln/DeltaBlue.aln" "-O1" "aarch64-linux" "elf" nil)
+            (vec "deltablue_os_a64" "full1" "bench/awfy/aln/DeltaBlue.aln" "-Os" "aarch64-linux" "elf" nil)
+            (vec "media_os_a64" "full1" media "-Os" "aarch64-linux" "obj" (media-flags))
+            (vec "browser_web_wasm32" "full1" "examples/alien_browser/browser_wasm_web.aln" "-O1" "wasm32-web" "obj"
+                 (browser-flags)))))
+
+  ;; v2.2 real-world applications and libraries across x86-64, AArch64, and Wasm32.
+  (def- compile-catalog-apps () -> (list any)
+    (let ((ret "examples/ml/typed_retrieval_demo.aln")
+          (web "examples/web/starter_api.aln")
+          (dbb "bench/db/bench_aliendb.aln")
+          (cry "examples/crypto_ct_verified.aln")
+          (mf "lib/media_ffi_full_native.aln")
+          (ta "examples/alienpic/mvc/touch_app.aln")
+          (osn "bench/os_net/baselines/alien_os_net_bench_bin.aln")
+          (st (list "--strict-types" "--lib-dir" "lib"))
+          (dbn (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" "lib"))
+          (ld (list "--lib-dir" "lib"))
+          (acr (list "--acr" "--strict-types" "--lib-dir" "lib")))
+      (list (vec "app_aliendb_x64" "full1" dbb "-O2" "x86-64-linux" "elf" ld)
+            (vec "app_aliendb_a64" "full1" dbb "-Os" "aarch64-linux" "elf" ld)
+            (vec "app_dbm_native_x64" "full1" "lib/db_mobile/profile_core_native.aln" "-O2" "x86-64-linux" "obj" dbn)
+            (vec "app_dbm_native_a64" "full1" "lib/db_mobile/profile_core_native.aln" "-Os" "aarch64-linux" "obj" dbn)
+            (vec "app_dbm_wasm32" "full1" "lib/db_mobile/profile_core.aln" "-O1" "wasm32" "obj"
+                 (list "--strict-types" "--strict-c-abi" "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact"
+                       "--wasm-min-pages" "16" "--lib-dir" "lib"))
+            (vec "app_db_offline_wasm32" "full1" "examples/db/offline_wasm_app.aln" "-O2" "wasm32" "obj"
+                 (list "--lib" "--caps" "none" "--strict-types" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                       "--wasm-min-pages" "16" "--lib-dir" "lib"))
+            (vec "app_web_starter_x64" "full1" web "-O2" "x86-64-linux" "elf" acr)
+            (vec "app_web_starter_a64" "full1" web "-Os" "aarch64-linux" "elf" acr)
+            (vec "app_crypto_x64" "full1" cry "-O2" "x86-64-linux" "elf" ld)
+            (vec "app_crypto_a64" "full1" cry "-O2" "aarch64-linux" "elf" ld)
+            (vec "app_ml_retrieval_x64" "full1" ret "-O2" "x86-64-linux" "elf" ld)
+            (vec "app_ml_retrieval_a64" "full1" ret "-Os" "aarch64-linux" "elf" ld)
+            (vec "app_ml_retrieval_wasm32" "full1" ret "-Os" "wasm32" "obj" ld)
+            (vec "app_media_full_x64" "full1" mf "-Os" "x86-64-linux" "obj" (media-flags))
+            (vec "app_media_full_a64" "full1" mf "-Os" "aarch64-linux" "obj" (media-flags))
+            (vec "app_alienpic_touch_x64" "full1" ta "-O2" "x86-64-linux" "elf" st)
+            (vec "app_alienpic_touch_a64" "full1" ta "-Os" "aarch64-linux" "elf" st)
+            (vec "app_alienpic_db_wasm32" "full1" "examples/alienpic/mvc/alienpic_db_wasm.aln" "-O1" "wasm32-web" "obj"
+                 (list "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "8" "--lib-dir" "lib"))
+            (vec "app_alienpic_backend_wasm32" "full1" "examples/alienpic/playground/backend_wasm.aln" "-O1" "wasm32-web" "obj"
+                 (list "--verify-ir" "--warn=non-exhaustive" "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16"
+                       "--wasm-stack-size" "512" "--lib-dir" "lib"))
+            (vec "app_os_net_x64" "full1" osn "-O2" "x86-64-linux" "elf" ld)
+            (vec "app_os_net_a64" "full1" osn "-Os" "aarch64-linux" "elf" ld))))
+
+  ;; v3.0 cross-target compiles covering Mach-O64 (macOS/iOS), Android AArch64, COFF/PE64 (Win64), and WASI.
+  (def- compile-catalog-cross () -> (list any)
+    (let ((pc "tests/multi_target/fixtures/leaf_cabi/pc.aln"))
+      (list (vec "hello_darwin_a64" "full1" "examples/hello_pure.aln" "-O2" "aarch64-apple-darwin" "obj" nil)
+            (vec "pc_lib_ios_a64" "full1" pc "-Os" "aarch64-apple-ios" "obj" (lib-flags))
+            (vec "pc_lib_android_a64" "full1" pc "-Os" "aarch64-linux-android" "obj" (lib-flags))
+            (vec "pc_lib_win64" "full1" pc "-O2" "x86-64-pc-windows-msvc" "obj" (lib-flags))
+            (vec "hello_wasi" "full1" "examples/hello_pure.aln" "-O1" "wasm32-wasi" "obj" nil))))
+
+  ;; v3.0 isolated single-codec --lib -Os targets (tree-shaking and cross-codec symbol-leak guards).
+  (def- compile-catalog-codecs () -> (list any)
+    (let ((fl (codec-lib-flags)))
+      (list (vec "codec_webp_only_a64" "quick" "bench/perf_guard/codecs/webp_only.aln" "-Os" "aarch64-linux-android" "obj" fl)
+            (vec "codec_jpeg_only_a64" "full1" "bench/perf_guard/codecs/jpeg_only.aln" "-Os" "aarch64-linux-android" "obj" fl)
+            (vec "codec_png_only_a64" "full1" "bench/perf_guard/codecs/png_only.aln" "-Os" "aarch64-linux-android" "obj" fl)
+            (vec "codec_gif_only_a64" "full1" "bench/perf_guard/codecs/gif_only.aln" "-Os" "aarch64-linux-android" "obj" fl)
+            (vec "codec_yuv_only_a64" "full1" "bench/perf_guard/codecs/yuv_only.aln" "-Os" "aarch64-linux-android" "obj" fl))))
+
+  ;; v3.0 Wasm32 media bundles and previously uncovered pillar applications.
+  (def- compile-catalog-pillars () -> (list any)
+    (let ((ld (list "--lib-dir" "lib"))
+          (mw (media-wasm-flags)))
+      (list (vec "media_decode_wasm32" "full1" "lib/media_ffi_decode_wasm.aln" "-O1" "wasm32-web" "obj" mw)
+            (vec "media_full_wasm32" "full1" "lib/media_ffi_full_wasm.aln" "-O1" "wasm32-web" "obj" mw)
+            (vec "app_dw_x64" "full1" "bench/dw/bench_dw.aln" "-O2" "x86-64-linux" "elf" ld)
+            (vec "app_audio_opus_wasm32" "full1" "examples/audio_rt/studio/opus_audition_wasm.aln" "-O1" "wasm32-web" "obj"
+                 (list "--lib" "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"))
+            (vec "app_os_fs_wasm32" "full1" "examples/alien_os/fs_wasm.aln" "-O1" "wasm32-web" "obj"
+                 (list "--lib" "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--caps" "ffi" "--lib-dir" "lib"))
+            (vec "app_os_fs_x64" "full1" "bench/alien_os/alienfs_bench.aln" "-O2" "x86-64-linux" "elf" ld)
+            (vec "app_games_hyperion_wasm32" "full1" "examples/games/hyperion_3d/hyperion_3d_wasm.aln" "-O1" "wasm32-web" "obj"
+                 (list "--lib" "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--wasm-no-simd"
+                       "--wasm-min-pages" "16" "--wasm-max-pages" "512" "--lib-dir" "lib"))
+            (vec "app_browser_full_wasm32" "full1" "examples/alien_browser/browser_wasm.aln" "-O1" "wasm32-web" "obj"
+                 (browser-flags))
+            (vec "app_browser_slim_wasm32" "full1" "examples/alien_browser/browser_wasm_slim.aln" "-O1" "wasm32-web" "obj"
+                 (browser-flags))
+            (vec "app_ml_mobile_x64" "full1" "lib/ml_mobile/kernels_q8.aln" "-O2" "x86-64-linux" "obj"
+                 (list "--strict-types" "--caps" "none" "--lib-dir" "lib"))
+            (vec "app_scicomp_x64" "full1" "bench/scicomp/bench_scicomp.aln" "-O2" "x86-64-linux" "elf"
+                 (list "--strict-types" "--lib-dir" "lib")))))
+
+  ;; v3.0 developer-loop -O0 quick compiles.
+  (def- compile-catalog-devloop () -> (list any)
+    (list (vec "hello_o0_x64" "quick" "examples/hello_pure.aln" "-O0" "x86-64-linux" "elf" nil)
+          (vec "deltablue_o0_x64" "quick" "bench/awfy/aln/DeltaBlue.aln" "-O0" "x86-64-linux" "elf" nil)))
+
+  ;; ===========================================================================
+  ;; Output format, size, memory, and invariant target lists
+  ;; ===========================================================================
+
+  ;; Every compile output whose raw byte size is budgeted as size.<id>.bytes.
+  (def sized-outputs () -> (list str)
+    (compile-ids (compile-catalog)))
+
+  ;; Wasm32 compile outputs whose gzip -9 size is budgeted as size.<id>.gz9.
+  (def gz-outputs () -> (list str)
+    (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "hello_wasi"
+          "browser_web_wasm32" "media_decode_wasm32" "media_full_wasm32"
+          "app_dbm_wasm32" "app_db_offline_wasm32" "app_ml_retrieval_wasm32"
+          "app_alienpic_db_wasm32" "app_alienpic_backend_wasm32"
+          "app_audio_opus_wasm32" "app_os_fs_wasm32" "app_games_hyperion_wasm32"
+          "app_browser_full_wasm32" "app_browser_slim_wasm32"))
+
+  ;; Wasm32 compile outputs whose .code, .data, and .custom section sizes are budgeted.
+  (def wasm-section-outputs () -> (list str)
+    (gz-outputs))
+
+  ;; ELF64 x86-64 and AArch64 outputs whose .text/.rodata/.data/.bss/.rela/.dirty_pages are budgeted.
+  (def segment-outputs () -> (list str)
+    (list "hello_o1_x64" "hello_o0_x64" "mini_o1_x64" "deltablue_o2_x64" "deltablue_o0_x64"
+          "pc_lib_android_a64" "codec_webp_only_a64" "codec_jpeg_only_a64" "codec_png_only_a64"
+          "codec_gif_only_a64" "codec_yuv_only_a64" "media_os_a64"
+          "app_aliendb_x64" "app_aliendb_a64" "app_web_starter_x64" "app_web_starter_a64"
+          "app_crypto_x64" "app_crypto_a64" "app_ml_retrieval_x64" "app_ml_retrieval_a64"
+          "app_media_full_x64" "app_media_full_a64" "app_alienpic_touch_x64" "app_alienpic_touch_a64"
+          "app_os_net_x64" "app_os_net_a64" "app_dbm_native_x64" "app_dbm_native_a64"
+          "app_dw_x64" "app_os_fs_x64" "app_ml_mobile_x64" "app_scicomp_x64"))
+
+  ;; Mach-O64 outputs whose .text/.const/.data/.data_const section sizes are budgeted.
+  (def macho-outputs () -> (list str)
+    (list "hello_darwin_a64" "pc_lib_ios_a64"))
+
+  ;; COFF/PE64 outputs whose .text/.rdata/.data/.pdata/.xdata/.bss section sizes are budgeted.
+  (def coff-outputs () -> (list str)
+    (list "pc_lib_win64"))
+
+  ;; Isolated single-codec targets: #(compile-id codec-name) audited by check-codec-shake-leaks.
+  (def codec-targets () -> (list any)
+    (list (vec "codec_webp_only_a64" "webp")
+          (vec "codec_jpeg_only_a64" "jpeg")
+          (vec "codec_png_only_a64" "png")
+          (vec "codec_gif_only_a64" "gif")
+          (vec "codec_yuv_only_a64" "yuv")))
+
+  ;; x86-64 ELF outputs disassembled with objdump for the zero-(bad)-instruction invariant.
+  (def disasm-outputs () -> (list str)
+    (list "hello_o1_x64" "mini_o1_x64"))
+
+  ;; Compiles whose compiler-process peak RSS is budgeted as mem.<id>.max_rss_kb.
+  (def rss-compiles () -> (list str)
+    (list "deltablue_o2_x64" "deltablue_o2_x64_par" "pc_lib_os" "media_os_a64"
+          "app_dbm_native_x64" "app_os_net_x64" "app_media_full_a64" "browser_web_wasm32" "stage2_self"))
+
+  ;; Runtime workloads whose ALIEN_GC_STATS counters are budgeted (.alloc_bytes, .gc_count, .peak_live_bytes).
+  (def gc-runs () -> (list str)
+    (list "awfy_deltablue" "hot_json" "dom_png" "dom_jpeg"))
+
+  ;; Live /proc/self RSS scenarios: #(id tier binary-key args env metric-fields).
+  (def rss-runs () -> (list any)
+    (list (vec "rss_arena_stream" "quick" "mem_rss" (list "arena_stream") nil
+               (list "peak_hwm_kb" "steady_rss_kb" "private_dirty_kb"))
+          (vec "rss_lib_trim" "quick" "lib_trim_host" (list "lib_trim") nil
+               (list "peak_hwm_kb" "post_exit_rss_kb" "private_dirty_kb"))
+          (vec "rss_jpeg_12mp" "full" "lib_rss_host" (list "jpeg_12mp") nil
+               (list "peak_hwm_kb" "mid_rss_kb" "idle_rss_kb" "private_dirty_kb"))
+          (vec "rss_acr_churn" "full" "mem_rss" (list "acr_churn") (list (cons "ALIEN_ACR_WORKERS" "4"))
+               (list "peak_hwm_kb" "steady_rss_kb" "private_dirty_kb"))))
+
+  ;; Deterministic Cachegrind copy/hot kernels: #(id tier binary-key args).
+  (def cachegrind-runs () -> (list any)
+    (list (vec "copy_concat" "quick" "copy_kern" (list "copy_concat" "1"))
+          (vec "copy_slice" "full" "copy_kern" (list "copy_slice" "1"))
+          (vec "hot_json" "full" "hot" (list "json" "1" "200"))))
+
+  ;; Developer-loop solo/warm compile probes: #(id tier kind src opt target extra-flags).
+  (def devloop-runs () -> (list any)
+    (list (vec "deltablue_o2_x64_par" "full1" "par-compile" "bench/awfy/aln/DeltaBlue.aln" "-O2" "x86-64-linux" nil)
+          (vec "deltablue_o2_x64_warm" "full1" "warm-compile" "bench/awfy/aln/DeltaBlue.aln" "-O2" "x86-64-linux" nil)))
+
+  ;; ===========================================================================
+  ;; Constants, ceilings, frozen workloads, and absolute byte-growth overrides
+  ;; ===========================================================================
+
+  ;; Calls per export in the leaf C-ABI measurement (two exports, 2x this many total calls).
+  (def leaf-calls () -> i64 10000000)
+
+  ;; Hard byte ceiling for the lean live-web browser Wasm32 bundle (1 MiB).
+  (def browser-web-ceiling () -> i64 1048576)
+
+  ;; Physical line cap for hand-written src/*.aln modules (Phase 0).
+  (def src-file-cap () -> i64 3000)
+
+  ;; Physical line cap for lib/**/*.aln modules (Phase 0).
+  (def lib-file-cap () -> i64 2000)
+
+  ;; Physical line cap for tools/**/*.aln modules (Phase 0).
+  (def tools-file-cap () -> i64 3000)
+
+  ;; Frozen guard workload and catalog files tracked by SHA-256 in budgets.json `workloads`.
+  (def frozen-workloads () -> (list str)
+    (list "tools/scripts/perf_guard/catalog.aln"
+          "bench/perf_guard/maxrss.c"
+          "bench/perf_guard/hot.aln"
+          "bench/perf_guard/domain.aln"
+          "bench/perf_guard/actors.aln"
+          "bench/perf_guard/leaf_call.aln"
+          "bench/perf_guard/leaf_call.c"
+          "bench/perf_guard/scicomp.aln"
+          "bench/perf_guard/amdp_guard.aln"
+          "bench/perf_guard/copy_kern.aln"
+          "bench/perf_guard/mem_rss.aln"
+          "bench/perf_guard/lib_trim_mod.aln"
+          "bench/perf_guard/lib_rss_mod.aln"
+          "bench/perf_guard/lib_rss_host.c"
+          "bench/perf_guard/codecs/webp_only.aln"
+          "bench/perf_guard/codecs/jpeg_only.aln"
+          "bench/perf_guard/codecs/png_only.aln"
+          "bench/perf_guard/codecs/gif_only.aln"
+          "bench/perf_guard/codecs/yuv_only.aln"))
+
+  ;; Default exact maximum byte growth overrides for isolated single-codec targets (catches < 8.1 KB leaks).
+  (def abs-limit-defaults () -> (map str i64)
+    (put (put (put (put (put (map)
+                             "size.codec_webp_only_a64.bytes" 4096)
+                        "size.codec_jpeg_only_a64.bytes" 4096)
+                   "size.codec_png_only_a64.bytes" 4096)
+              "size.codec_gif_only_a64.bytes" 4096)
+         "size.codec_yuv_only_a64.bytes" 4096))
+
+  ;; ===========================================================================
+  ;; Runtime catalogs and unmeasured runtime builds
+  ;; ===========================================================================
+
+  ;; Runtime workloads: #(id tier binary-key args [mode [env]]).
+  (def runtime-catalog () -> (list any)
+    (append (runtime-catalog-awfy) (append (runtime-catalog-kernels) (runtime-catalog-tools-and-emit))))
+
+  ;; All 11/11 AWFY benchmarks (core 6 in quick, remaining 5 in full).
+  (def- runtime-catalog-awfy () -> (list any)
+    (list (vec "awfy_permute" "quick" "Permute" (list "5" "1000"))
+          (vec "awfy_queens" "quick" "Queens" (list "5" "1000"))
+          (vec "awfy_richards" "quick" "Richards" (list "5" "10"))
+          (vec "awfy_deltablue" "quick" "DeltaBlue" (list "5" "12000"))
+          (vec "awfy_nbody" "quick" "NBody" (list "5" "250000"))
+          (vec "awfy_sieve" "quick" "Sieve" (list "5" "3000"))
+          (vec "awfy_bounce" "full" "Bounce" (list "5" "1500"))
+          (vec "awfy_list" "full" "List" (list "5" "1500"))
+          (vec "awfy_mandelbrot" "full" "Mandelbrot" (list "5" "500"))
+          (vec "awfy_storage" "full" "Storage" (list "5" "500"))
+          (vec "awfy_towers" "full" "Towers" (list "5" "600"))))
+
+  ;; Stdlib, copy, domain, SciComp, AMDP, and single-/multi-worker actor workloads.
+  (def- runtime-catalog-kernels () -> (list any)
+    (list (vec "hot_json" "quick" "hot" (list "json" "5"))
+          (vec "hot_hpack" "quick" "hot" (list "hpack" "5"))
+          (vec "hot_sha256" "quick" "hot" (list "sha256" "5"))
+          (vec "copy_concat" "quick" "copy_kern" (list "copy_concat" "5"))
+          (vec "amdp_patch" "quick" "amdp_guard" (list "5"))
+          (vec "dom_fft" "full" "domain" (list "fft" "5"))
+          (vec "dom_html5" "full" "domain" (list "html5" "5"))
+          (vec "dom_png" "full" "domain" (list "png" "5"))
+          (vec "dom_jpeg" "full" "domain" (list "jpeg" "5"))
+          (vec "dom_scicomp" "full" "scicomp" (list "5"))
+          (vec "acr_pingpong" "full" "actors" (list "pingpong" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "1")))
+          (vec "acr_spawn" "full" "actors" (list "spawn" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "1")))
+          (vec "acr_ring_mw" "full" "actors" (list "ring_mw" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "4")))))
+
+  ;; Startup, IR-verifier tool, and AlienPic native/bytecode/Wasm/Swift/Kotlin emit runs.
+  ;; Note: emit_swift and emit_kotlin read examples/touch/native_eject_fs.c relative to cwd (run from @ROOT@).
+  (def- runtime-catalog-tools-and-emit () -> (list any)
+    (list (vec "startup_hello" "quick" "hello_elf" nil "plain" nil)
+          (vec "startup_eval" "quick" "tool:alien-eval" (list "--eval" "(+ 1 2)") "plain" nil)
+          (vec "ir_verify_richards" "quick" "tool:alien-ir-verify" (list "--file" "@ROOT@/bench/awfy/aln/Richards.aln")
+               "plain" nil)
+          (vec "app_alienpic_aot" "full" "emit_arm64"
+               (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic_a64_aot.r@REP@.o"
+                     "alien_touch_aot" "android" "wave3") "emit" nil)
+          (vec "app_alienpic_ambc" "full" "emit_bc"
+               (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.r@REP@.ambc") "emit" nil)
+          (vec "app_alienpic_wasm" "full" "emit_wasm"
+               (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.r@REP@.wasm") "emit" nil)
+          (vec "app_alienpic_swift" "full" "emit_swift"
+               (list "@ROOT@/examples/alienpic/alienpic.aln" "--out" "@WORK@/alienpic.r@REP@.swift"
+                     "--app-name" "AlienPic" "--profile" "ui-v1" "--force") "emit" nil)
+          (vec "app_alienpic_kotlin" "full" "emit_kotlin"
+               (list "@ROOT@/examples/alienpic/alienpic.aln" "--out" "@WORK@/alienpic_kt.r@REP@"
+                     "--app-name" "AlienPic" "--profile" "ui-v1" "--force") "emit" nil)))
+
+  ;; Unmeasured x86-64 builds for runtime, RSS, cachegrind, and emit programs:
+  ;; #(binary-key src extra-flags kind reuse-compile-id [opt]).
+  (def runtime-builds () -> (list any)
+    (append (runtime-builds-awfy) (runtime-builds-apps)))
+
+  ;; AWFY runtime builds (reusing repetition-1 outputs where compile-catalog already builds the exact binary).
+  (def- runtime-builds-awfy () -> (list any)
+    (list (vec "Permute" "bench/awfy/aln/Permute.aln" nil "elf" "")
+          (vec "Queens" "bench/awfy/aln/Queens.aln" nil "elf" "")
+          (vec "Richards" "bench/awfy/aln/Richards.aln" nil "elf" "richards_o2_x64")
+          (vec "DeltaBlue" "bench/awfy/aln/DeltaBlue.aln" nil "elf" "deltablue_o2_x64")
+          (vec "NBody" "bench/awfy/aln/NBody.aln" nil "elf" "")
+          (vec "Sieve" "bench/awfy/aln/Sieve.aln" nil "elf" "")
+          (vec "Bounce" "bench/awfy/aln/Bounce.aln" nil "elf" "")
+          (vec "List" "bench/awfy/aln/List.aln" nil "elf" "")
+          (vec "Mandelbrot" "bench/awfy/aln/Mandelbrot.aln" nil "elf" "")
+          (vec "Storage" "bench/awfy/aln/Storage.aln" nil "elf" "")
+          (vec "Towers" "bench/awfy/aln/Towers.aln" nil "elf" "")))
+
+  ;; Kernel, RSS, actor, startup, and emit tool builds.
+  (def- runtime-builds-apps () -> (list any)
+    (let ((ld (list "--lib-dir" "lib")))
+      (list (vec "hot" "bench/perf_guard/hot.aln" ld "elf" "")
+            (vec "copy_kern" "bench/perf_guard/copy_kern.aln" ld "elf" "")
+            (vec "leaf" "bench/perf_guard/leaf_call.aln" (lib-flags) "obj" "")
+            (vec "domain" "bench/perf_guard/domain.aln" ld "elf" "")
+            (vec "scicomp" "bench/perf_guard/scicomp.aln" ld "elf" "")
+            (vec "amdp_guard" "bench/perf_guard/amdp_guard.aln" ld "elf" "")
+            (vec "actors" "bench/perf_guard/actors.aln" (list "--acr") "elf" "")
+            (vec "mem_rss" "bench/perf_guard/mem_rss.aln" (list "--acr" "--lib-dir" "lib") "elf" "")
+            (vec "lib_trim_mod" "bench/perf_guard/lib_trim_mod.aln" (codec-lib-flags) "obj" "")
+            (vec "lib_rss_mod" "bench/perf_guard/lib_rss_mod.aln" (codec-lib-flags) "obj" "")
+            (vec "hello_elf" "examples/hello_pure.aln" nil "elf" "hello_o1_x64" "-O1")
+            (vec "emit_arm64" "examples/touch/emit_arm64.aln" ld "elf" "")
+            (vec "emit_bc" "examples/touch/emit_bytecode.aln" ld "elf" "")
+            (vec "emit_wasm" "examples/touch/emit_wasm.aln" ld "elf" "")
+            (vec "emit_swift" "examples/touch/emit_swift.aln" ld "elf" "")
+            (vec "emit_kotlin" "examples/touch/emit_kotlin.aln" ld "elf" ""))))
+
+  ;; ===========================================================================
+  ;; Catalog accessors, selectors, and argument expansion
+  ;; ===========================================================================
+
+  ;; Output file relative to work, size metric id, and 4-byte format magic of an emit entry.
+  (def emit-out ((id str) (rep i64)) -> (vec any)
+    (cond
+      ((equal id "app_alienpic_aot")
+       (vec (cat "alienpic_a64_aot.r" (str rep) ".o") "size.alienpic_a64_aot.bytes" "\x7fELF"))
+      ((equal id "app_alienpic_wasm")
+       (vec (cat "alienpic.r" (str rep) ".wasm") "size.app_alienpic_wasm.bytes" "WASM"))
+      ((equal id "app_alienpic_swift")
+       (vec (cat "alienpic.r" (str rep) ".swift") "size.app_alienpic_swift.bytes" "// G"))
+      ((equal id "app_alienpic_kotlin")
+       (vec (cat "alienpic_kt.r" (str rep) "/src/main/kotlin/com/example/alienapp/AlienPicUi.kt")
+            "size.app_alienpic_kotlin.bytes" "pack"))
+      (t (vec (cat "alienpic.r" (str rep) ".ambc") "size.app_alienpic_ambc.bytes" "AMBC"))))
+
+  ;; Expands leading @ROOT@/@WORK@ and @REP@ placeholders in runtime/emit argument lists.
+  (def subst-args ((cfg any) (as (list any)) (rep i64) (acc (list str))) -> (list str)
+    (if (null as)
+      (reverse acc)
+      (let* ((a (car as))
+             (x (cond
+                  ((s/starts-with a "@ROOT@") (cat (get cfg "root") (s/replace-all (sub a 6 (len a)) "@REP@" (str rep))))
+                  ((s/starts-with a "@WORK@") (cat (get cfg "work") (s/replace-all (sub a 6 (len a)) "@REP@" (str rep))))
+                  (t (s/replace-all a "@REP@" (str rep))))))
+        (subst-args cfg (cdr as) rep (cons x acc)))))
+
+  ;; Output mode of a runtime entry ("result", "plain", or "emit").
+  (def run-mode ((r any)) -> str
+    (if (fx> (len r) 4) (at r 4) "result"))
+
+  ;; Extra environment pairs of a runtime entry, or nil.
+  (def run-env ((r any)) -> (list any)
+    (if (fx> (len r) 5) (at r 5) nil))
+
+  ;; Metric prefix of a runtime entry id (startup.*, tools.*, compile.app_alienpic_*, or runtime.*).
+  (def run-base ((id str)) -> str
+    (cond
+      ((s/starts-with id "startup_") (cat "startup." (sub id 8 (len id))))
+      ((s/starts-with id "ir_verify_") (cat "tools." id))
+      ((s/starts-with id "app_alienpic_") (cat "compile." id))
+      (t (cat "runtime." id))))
+
+  ;; Optimization level of a runtime build entry (slot 5, default -O2).
+  (def build-opt ((b any)) -> str
+    (if (fx> (len b) 5) (at b 5) "-O2"))
+
+  ;; True when tier is active under selection mode ("quick", "full", or "fullh").
+  (def tier-on-p ((tier str) (mode str)) -> bool
+    (cond
+      ((equal tier "quick") t)
+      ((equal tier "heavy1") (equal mode "fullh"))
+      (t (or (equal mode "full") (equal mode "fullh")))))
+
+  ;; Selection mode derived from CLI options ("quick", "full", or "fullh" for --full --heavy).
+  (def sel-mode ((o any)) -> str
+    (if (and (equal (get o "mode") "full") (get o "heavy")) "fullh" (get o "mode")))
+
+  ;; True when id matches the --only substring filter (empty filter matches everything).
+  (def only-p ((only str) (id str)) -> bool
+    (or (equal only "") (s/contains id only)))
+
+  ;; True for string membership in xs.
+  (def member-str ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str x (cdr xs)))))
+
+  ;; Returns the first entry in xs whose slot 0 equals k, or nil.
+  (def find-build ((xs (list any)) (k str)) -> any
+    (cond ((null xs) nil) ((equal (at (car xs) 0) k) (car xs)) (t (find-build (cdr xs) k))))
+
+  ;; Keeps elements of xs that appear in ys, preserving order.
+  (def keep-strs ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((member-str (car xs) ys) (keep-strs (cdr xs) ys (cons (car xs) acc)))
+      (t (keep-strs (cdr xs) ys acc))))
+
+  ;; Extracts slot-0 compile ids from a compile catalog list.
+  (def compile-ids ((cs (list any))) -> (list str)
+    (if (null cs) nil (cons (at (car cs) 0) (compile-ids (cdr cs)))))
+
+  ;; Extracts slot-0 runtime ids from a runtime catalog list.
+  (def run-ids ((rs (list any))) -> (list str)
+    (if (null rs) nil (cons (at (car rs) 0) (run-ids (cdr rs)))))
+
+  ;; True for wall-time metrics measured only once per run (classified as [INFO] rather than [NEW]).
+  (def once-wall-p ((id str)) -> bool
+    (and (s/starts-with id "compile.") (s/ends-with id ".wall_us")
+         (let ((c (sub id 8 (fx- (len id) 8))))
+           (or (equal c "stage2_self")
+               (equal c "deltablue_o2_x64_par")
+               (equal c "deltablue_o2_x64_warm")
+               (let ((e (find-build (compile-catalog) c)))
+                 (and e (member-str (at e 1) (list "full1" "heavy1"))))))))
+
+  ;; True for fast emit walls that only ever warn; v3.0 enforces startup.* wall/instruction budgets.
+  (def warn-only-wall-p ((id str)) -> bool
+    (member-str id (list "compile.app_alienpic_aot.wall_us"
+                         "compile.app_alienpic_ambc.wall_us"
+                         "compile.app_alienpic_wasm.wall_us"
+                         "compile.app_alienpic_swift.wall_us"
+                         "compile.app_alienpic_kotlin.wall_us")))
+
+  ;; True for real-world application and library rows (displayed first in human and JSON reports).
+  (def app-row-p ((id str)) -> bool
+    (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic")
+        (s/contains id "media_os_a64") (s/contains id "media_decode_wasm32") (s/contains id "media_full_wasm32")
+        (s/contains id "codec_") (s/contains id "stage2") (s/starts-with id "size.compiler.")))
+
+  ;; ===========================================================================
+  ;; Exhaustive metric ID derivation (all-size-ids, all-host-ids, expected-metrics)
+  ;; ===========================================================================
+
+  ;; Appends size.<id><sfx> for each suffix in sfxs onto acc.
+  (def- push-size-sfxs ((id str) (sfxs (list str)) (acc (list str))) -> (list str)
+    (if (null sfxs) acc (push-size-sfxs id (cdr sfxs) (cons (cat "size." id (car sfxs)) acc))))
+
+  ;; Expands a list of ids across a fixed list of size suffixes.
+  (def- size-matrix-ids ((ids (list str)) (sfxs (list str)) (acc (list str))) -> (list str)
+    (if (null ids) acc (size-matrix-ids (cdr ids) sfxs (push-size-sfxs (car ids) sfxs acc))))
+
+  ;; Every host-independent metric id in the catalog (sizes, sections, and zero-budget invariants).
+  (def all-size-ids () -> (list str)
+    (let* ((base (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
+                       "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
+                       "size.src.loc" "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes"
+                       "size.app_alienpic_wasm.bytes" "size.app_alienpic_swift.bytes" "size.app_alienpic_kotlin.bytes"
+                       "invariant.elf_wx_segments" "invariant.elf_exec_stack" "invariant.elf_dynamic"
+                       "invariant.elf_unreadable" "invariant.disasm_bad" "invariant.src_files_over_cap"
+                       "invariant.lib_files_over_cap" "invariant.tools_files_over_cap"
+                       "invariant.browser_web_over_1mib" "invariant.codec_shake_leaks"
+                       "invariant.stage2_fixed_point"))
+           (a1 (size-matrix-ids (sized-outputs) (list ".bytes") base))
+           (a2 (size-matrix-ids (segment-outputs) (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") a1))
+           (a3 (size-matrix-ids (macho-outputs) (list ".text" ".const" ".data" ".data_const") a2))
+           (a4 (size-matrix-ids (coff-outputs) (list ".text" ".rdata" ".data" ".pdata" ".xdata" ".bss") a3)))
+      (size-matrix-ids (wasm-section-outputs) (list ".code" ".data" ".custom") a4)))
+
+  ;; Adds PMU counter + wall metric ids for each id in ids (4 counters when perf-full, else insns only).
+  (def- expect-pmu-ids ((ids (list str)) (pfx str) (wall str) (perf bool) (perf-full bool) (acc (list str))) -> (list str)
+    (if (null ids)
+      acc
+      (let* ((b (cat pfx (car ids)))
+             (a1 (cons (cat b wall) acc))
+             (a2 (cond
+                   ((and perf perf-full)
+                    (append (list (cat b ".insns") (cat b ".cycles") (cat b ".branches") (cat b ".branch_misses")) a1))
+                   (perf (cons (cat b ".insns") a1))
+                   (t a1))))
+        (expect-pmu-ids (cdr ids) pfx wall perf perf-full a2))))
+
+  ;; Adds mem.<id>.max_rss_kb for each compile id.
+  (def- rss-compile-ids ((ids (list str)) (acc (list str))) -> (list str)
+    (if (null ids) acc (rss-compile-ids (cdr ids) (cons (cat "mem." (car ids) ".max_rss_kb") acc))))
+
+  ;; Adds mem.<id>.<field> for every RSS scenario entry.
+  (def- rss-run-ids ((rs (list any)) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (rss-run-ids (cdr rs) (rss-fields-ids (at (car rs) 0) (at (car rs) 5) acc))))
+
+  ;; Helper pushing mem.<id>.<f> for each field in fs.
+  (def- rss-fields-ids ((id str) (fs (list str)) (acc (list str))) -> (list str)
+    (if (null fs) acc (rss-fields-ids id (cdr fs) (cons (cat "mem." id "." (car fs)) acc))))
+
+  ;; Adds runtime.<id>.cg_ir and runtime.<id>.cg_d1m for every cachegrind entry.
+  (def- cg-run-ids ((cs (list any)) (acc (list str))) -> (list str)
+    (if (null cs)
+      acc
+      (let ((id (at (car cs) 0)))
+        (cg-run-ids (cdr cs) (append (list (cat "runtime." id ".cg_ir") (cat "runtime." id ".cg_d1m")) acc)))))
+
+  ;; Expected metrics of runtime entries (PMU + wall/median + GC + emit size).
+  (def- expect-runs ((rs (list any)) (perf bool) (perf-full bool) (include-v2-gc bool) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (id (at r 0))
+             (base (run-base id))
+             (mode (run-mode r))
+             (a0 (if (equal mode "emit") (cons (at (emit-out id 1) 1) acc) acc))
+             (wall (if (member-str mode (list "plain" "emit")) ".wall_us" ".median_us"))
+             (a1 (cons (cat base wall) a0))
+             (a2 (cond
+                   ((and perf perf-full)
+                    (append (list (cat base ".insns") (cat base ".cycles")
+                                  (cat base ".branches") (cat base ".branch_misses")) a1))
+                   (perf (cons (cat base ".insns") a1))
+                   (t a1)))
+             (a3 (if (member-str id (gc-runs))
+                   (append (list (cat "mem." id ".alloc_bytes") (cat "mem." id ".gc_count")
+                                 (cat "mem." id ".peak_live_bytes"))
+                           a2)
+                   a2)))
+        (expect-runs (cdr rs) perf perf-full include-v2-gc a3))))
+
+  ;; Host-dependent leaf C-ABI metric ids.
+  (def- leaf-metric-ids ((perf bool) (perf-full bool)) -> (list str)
+    (let ((base (list "runtime.leaf_cabi.ps_per_call" "runtime.leaf_cabi.add1_ps" "runtime.leaf_cabi.mix_ps")))
+      (cond
+        ((and perf perf-full)
+         (append (list "runtime.leaf_cabi.insns" "runtime.leaf_cabi.alien_insns"
+                       "runtime.leaf_cabi.cycles" "runtime.leaf_cabi.branches" "runtime.leaf_cabi.branch_misses")
+                 base))
+        (perf (append (list "runtime.leaf_cabi.insns" "runtime.leaf_cabi.alien_insns") base))
+        (t base))))
+
+  ;; Filters out host-independent size.* ids (keeping .gz9 and all host-dependent metrics).
+  (def- host-only ((ids (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ids) acc)
+      ((and (s/starts-with (car ids) "size.") (not (s/ends-with (car ids) ".gz9"))) (host-only (cdr ids) acc))
+      (t (host-only (cdr ids) (cons (car ids) acc)))))
+
+  ;; Every host-dependent metric id across all tiers (for profile schema validation).
+  (def all-host-ids () -> (list str)
+    (let* ((dids (compile-ids (devloop-runs)))
+           (cids (append (compile-ids (compile-catalog)) (cons "stage2_self" dids)))
+           (a0 (size-matrix-ids (gz-outputs) (list ".gz9") nil))
+           (a1 (rss-compile-ids (rss-compiles) a0))
+           (a2 (rss-run-ids (rss-runs) a1))
+           (a3 (cg-run-ids (cachegrind-runs) a2))
+           (a4 (append (leaf-metric-ids t t) a3))
+           (a5 (expect-runs (runtime-catalog) t t t a4))
+           (a6 (expect-pmu-ids cids "compile." ".wall_us" t t a5)))
+      (host-only a6 nil)))
+
+  ;; True when maxrss helper was built cleanly in cfg.
+  (def- cfg-rss-ok-p ((cfg any)) -> bool
+    (let ((h (get cfg "rss-helper")))
+      (and (stringp h) (not (equal h "no-cc")) (not (equal h "failed")))))
+
+  ;; Expected static size, format-section, gzip, RSS, and invariant metric ids for this run.
+  (def- static-expected ((cfg any) (cids (list str))) -> (list str)
+    (let* ((base (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
+                       "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
+                       "size.src.loc" "invariant.elf_wx_segments" "invariant.elf_exec_stack"
+                       "invariant.elf_dynamic" "invariant.elf_unreadable"
+                       "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
+                       "invariant.tools_files_over_cap"))
+           (s1 (size-matrix-ids (keep-strs (sized-outputs) cids nil) (list ".bytes") base))
+           (s2 (size-matrix-ids (keep-strs (segment-outputs) cids nil)
+                                (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") s1))
+           (s3 (size-matrix-ids (keep-strs (macho-outputs) cids nil)
+                                (list ".text" ".const" ".data" ".data_const") s2))
+           (s4 (size-matrix-ids (keep-strs (coff-outputs) cids nil)
+                                (list ".text" ".rdata" ".data" ".pdata" ".xdata" ".bss") s3))
+           (s5 (size-matrix-ids (keep-strs (wasm-section-outputs) cids nil) (list ".code" ".data" ".custom") s4))
+           (s6 (if (stringp (get cfg "gzip-bin"))
+                 (size-matrix-ids (keep-strs (gz-outputs) cids nil) (list ".gz9") s5)
+                 s5))
+           (dids (if (pairp (get cfg "devloop-runs")) (compile-ids (get cfg "devloop-runs")) nil))
+           (rcids (append (if (get cfg "stage2") (cons "stage2_self" cids) cids) dids))
+           (s7 (if (cfg-rss-ok-p cfg) (rss-compile-ids (keep-strs (rss-compiles) rcids nil) s6) s6))
+           (s8 (if (and (stringp (get cfg "objdump-bin")) (pairp (keep-strs (disasm-outputs) cids nil)))
+                 (cons "invariant.disasm_bad" s7) s7))
+           (s9 (if (member-str "browser_web_wasm32" cids) (cons "invariant.browser_web_over_1mib" s8) s8))
+           (s10 (if (pairp (keep-strs (compile-ids (codec-targets)) cids nil))
+                  (cons "invariant.codec_shake_leaks" s9) s9)))
+      (if (get cfg "stage2") (cons "invariant.stage2_fixed_point" s10) s10)))
+
+  ;; True when env pairs include ALIEN_ACR_WORKERS > 1 (requires 4 distinct physical cores).
+  (def multi-worker-env-p ((env (list any))) -> bool
+    (cond
+      ((null env) nil)
+      ((and (equal (car (car env)) "ALIEN_ACR_WORKERS") (not (equal (cdr (car env)) "1"))) t)
+      (t (multi-worker-env-p (cdr env)))))
+
+  ;; True when cfg has at least 4 distinct physical CPUs available for multi-worker ACR workloads.
+  (def mw-ok-p ((cfg any)) -> bool
+    (let* ((cs (get cfg "cpus"))
+           (ps (get cfg "phys-cpus"))
+           (mw (if (and (pairp cs) (fx>= (len cs) 4)) cs (if (pairp ps) ps nil))))
+      (fx>= (len mw) 4)))
+
+  ;; Filters runtime runs to exclude multi-worker ACR entries when fewer than 4 physical cores exist.
+  (def- active-runs ((cfg any) (rs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null rs) (reverse acc))
+      ((and (not (mw-ok-p cfg)) (multi-worker-env-p (run-env (car rs))))
+       (active-runs cfg (cdr rs) acc))
+      (t (active-runs cfg (cdr rs) (cons (car rs) acc)))))
+
+  ;; Filters rss-runs to entries whose host binary is available in cfg and whose core count is satisfied.
+  (def- active-rss-runs ((cfg any) (rs (list any)) (acc (list any))) -> (list any)
+    (if (null rs)
+      (reverse acc)
+      (let* ((r (car rs))
+             (bk (at r 2))
+             (keep (and (or (mw-ok-p cfg) (not (multi-worker-env-p (at r 4))))
+                        (cond
+                          ((equal bk "lib_trim_host") (nonempty-str-p (get cfg "lib-trim-bin")))
+                          ((equal bk "lib_rss_host") (nonempty-str-p (get cfg "lib-rss-bin")))
+                          (t t)))))
+        (active-rss-runs cfg (cdr rs) (if keep (cons r acc) acc)))))
+
+  ;; True when x is a non-empty string.
+  (def- nonempty-str-p ((x any)) -> bool
+    (and (stringp x) (not (equal x ""))))
+
+  ;; Every metric id that the selected run configuration cfg must produce (coverage gate).
+  (def expected-metrics ((cfg any)) -> (list str)
+    (let* ((perf (if (get cfg "perf") t nil))
+           (pfull (if (and perf (get cfg "perf-full")) t nil))
+           (cids (compile-ids (get cfg "compiles")))
+           (dids (if (pairp (get cfg "devloop-runs")) (compile-ids (get cfg "devloop-runs")) nil))
+           (a0 (static-expected cfg cids))
+           (a1 (expect-pmu-ids cids "compile." ".wall_us" perf pfull a0))
+           (a2 (if (get cfg "stage2") (expect-pmu-ids (list "stage2_self") "compile." ".wall_us" perf pfull a1) a1))
+           (a3 (expect-pmu-ids dids "compile." ".wall_us" perf pfull a2))
+           (a4 (expect-runs (active-runs cfg (get cfg "runs") nil) perf pfull nil a3))
+           (a5 (if (get cfg "leaf-bin") (append (leaf-metric-ids perf pfull) a4) a4))
+           (rr (if (pairp (get cfg "rss-runs")) (active-rss-runs cfg (get cfg "rss-runs") nil) nil))
+           (a6 (if (pairp rr) (rss-run-ids rr a5) a5)))
+      (if (and (stringp (get cfg "valgrind-bin")) (pairp (get cfg "cg-runs")))
+        (cg-run-ids (get cfg "cg-runs") a6)
+        a6))))

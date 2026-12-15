@@ -1,0 +1,139 @@
+#!/usr/bin/env alien-run
+;;; bench/perf_guard/amdp_guard.aln -- Fixed AMDP v1 incremental edit and delta emit latency guard.
+;;; Exercises lib/touch/inc_compile.aln on a realistic multi-widget AlienTouch view tree, mutating
+;;; a counter/style/text node and verifying the emitted AMDP v1 binary delta header, size, and checksum.
+;;; Usage: amdp_guard [outer] [inner]
+;;; Prints `RESULT amdp_patch median_us=<us> min_us=<us> delta_bytes=<B> check=<H> verify=OK|FAIL`.
+
+(import touch.inc_compile :as ic)
+
+;; Generates one deterministic widget helper function for the synthetic AlienTouch app.
+(def- gen-card-fn ((idx i64) (seed i64)) -> str
+  (let ((n (str idx))
+        (s (str seed)))
+    (cat "(def- card-metric-" n " ((x i64) (k i64)) -> i64\n"
+         "  (let* ((a (+ x " s "))\n"
+         "         (b (+ a k))\n"
+         "         (c (* b 3))\n"
+         "         (d (- c " n "))\n"
+         "         (e (+ d (if (> a 50) 17 29)))\n"
+         "         (f (if (> e 400) (- e 120) (+ e 41))))\n"
+         "    (+ f (+ x k))))\n\n")))
+
+;; Concatenates n widget helper functions into a single source string.
+(def- gen-cards ((i i64) (n i64) (edit-idx i64) (edit-seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((seed (if (fx= i edit-idx) edit-seed (fx+ i 11))))
+      (gen-cards (fx+ i 1) n edit-idx edit-seed (strbuf-push-str! sb (gen-card-fn i seed))))))
+
+;; Builds a realistic AlienTouch app source with State, helpers, init, update, and a nested view tree.
+(def- gen-app ((n-fns i64) (edit-seed i64) (badge str) (pad i64)) -> str
+  (let* ((last-fn (str (fx- n-fns 1)))
+         (helpers (gen-cards 0 n-fns (fx- n-fns 1) edit-seed (strbuf-new (fx* n-fns 320)))))
+    (cat "(struct State (count i64) (likes i64) (label str))\n\n"
+         helpers
+         "(def init () -> State (make-State 0 1285 \"Mars\"))\n\n"
+         "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+         "  (cons (make-State (+ (State-count st) 1) (+ (State-likes st) 1) (State-label st)) nil))\n\n"
+         "(def view ((st State)) -> VNode\n"
+         "  (let ((score (card-metric-" last-fn " (State-count st) (State-likes st))))\n"
+         "    (v-vstack 1 (make-style -1 704 0 536870911 0 536870911 " (str pad) " " (str pad) " " (str pad) " " (str pad) " 64 0 1 -1 1 0 255)\n"
+         "      (vec (v-text 2 (default-style) (str-cat (State-label st) \"" badge "\" (int->str score)))\n"
+         "           (v-text 3 (default-style) (int->str (+ score (State-count st))))))))\n")))
+
+;; Reads a 4-byte little-endian unsigned integer from bytes at offset off.
+(def- le-u32 ((b str) (off i64)) -> i64
+  (fx+ (byte b off)
+       (fx+ (fxshl (byte b (fx+ off 1)) 8)
+            (fx+ (fxshl (byte b (fx+ off 2)) 16)
+                 (fxshl (byte b (fx+ off 3)) 24)))))
+
+;; Polynomial checksum over every byte of b modulo 2^31 - 1.
+(def- poly-hash ((b str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (poly-hash b (fx+ i 1) n (fxmod (fx+ (fx* acc 131) (fx+ 1 (byte b i))) 2147483647))))
+
+;; Validates AMDP v1 binary delta header (magic "AMDP", version 1, >= 84 B, 2 patched functions).
+(def- amdp-valid-p ((b str)) -> bool
+  (let ((n (len b)))
+    (and (fx>= n 84)
+         (string-eq-at b 0 "AMDP")
+         (fx= (le-u32 b 4) 1)
+         (fx= (le-u32 b 80) 2))))
+
+;; Executes `k` immutable incremental fast-path edits against base session; returns (values delta-bytes checksum).
+(def- patch-loop ((sess ic/IncSession) (src-edit str) (k i64) (last-bytes i64) (last-ck i64) (want-bc-len i64)) -> (values i64 i64)
+  (if (fx<= k 0)
+    (values last-bytes last-ck)
+    (match (ic/inc-update sess src-edit)
+      ((ic/IncOk _ bc1 amdp st)
+       (if (and (fx= (ic/incstats-mode st) (ic/INC-MODE-FAST))
+                (fx= (ic/incstats-recompiled-fns st) 2)
+                (amdp-valid-p amdp)
+                (fx>= (len bc1) 32)
+                (string-eq-at bc1 0 "AMBC")
+                (or (fx<= want-bc-len 0) (fx>= (len bc1) want-bc-len)))
+         (patch-loop sess src-edit (fx- k 1) (len amdp)
+                     (poly-hash amdp 0 (len amdp) (poly-hash bc1 0 32 17)) want-bc-len)
+         (values -1 -1)))
+      ((ic/IncErr _ _) (values -1 -1)))))
+
+;; Default number of incremental patch emits per timed round (~2 ms per round).
+(def- default-inner () -> i64 40)
+
+;; Known AMDP v1 delta byte size at the default app shape.
+(def- expected-bytes () -> i64 537)
+
+;; Known AMDP v1 delta+AMBC-header checksum at the default app shape.
+(def- expected-check () -> i64 1036445907)
+
+;; Times `outer` rounds in microseconds; returns timings, delta bytes, and whether every check matched.
+(def- measure ((sess ic/IncSession) (src-edit str) (i i64) (outer i64) (inner i64)
+               (ts i64-vec) (want-b i64) (want-ck i64) (want-bc-len i64) (ok bool)) -> (values i64-vec i64 bool) !io
+  (if (fx>= i outer)
+    (values ts want-b ok)
+    (let ((t0 (sys-time-ns)))
+      (bind (nb ck) (patch-loop sess src-edit inner 0 0 want-bc-len)
+        (let ((t1 (sys-time-ns)))
+          (measure sess src-edit (fx+ i 1) outer inner
+                   (i64-vec-set ts i (fx/ (fx- t1 t0) 1000))
+                   want-b want-ck want-bc-len (and ok (fx= nb want-b) (fx= ck want-ck))))))))
+
+;; Insertion sort of an i64-vec prefix for median and min selection.
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (sort-vec (insert-at v (fx- i 1) (i64-vec-ref v i)) (fx+ i 1) n)))
+
+;; Shifts larger elements right and places key in one insertion step.
+(def- insert-at ((v i64-vec) (j i64) (key i64)) -> i64-vec
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (insert-at (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (i64-vec-set v (fx+ j 1) key)))
+
+;; Entry point: initializes an AlienTouch session, runs warmups and measured rounds, and prints one RESULT line.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 5))
+         (inner (if (fx> (len args) 2) (int (at args 2)) (default-inner)))
+         (src-a (gen-app 32 42 ": " 12))
+         (src-b (gen-app 32 9991 " [live]: " 16)))
+    (match (ic/inc-init src-a)
+      ((ic/IncErr c m)
+       (progn (print (cat "RESULT amdp_patch median_us=0 min_us=0 delta_bytes=0 check=-1 verify=FAIL err=" (str c) ":" m)) 1))
+      ((ic/IncOk sess0 _ _ _)
+       (let ((clean-len (match (ic/inc-init src-b)
+                          ((ic/IncOk _ bc-clean _ _) (len bc-clean))
+                          ((ic/IncErr _ _) -1))))
+         (bind (b1 c1) (patch-loop sess0 src-b inner 0 0 clean-len)
+           (bind (b2 c2) (patch-loop sess0 src-b inner 0 0 clean-len)
+             (let* ((init-ok (and (fx> clean-len 32)
+                                  (fx= b1 (expected-bytes)) (fx= c1 (expected-check))
+                                  (fx= b1 b2) (fx= c1 c2))))
+               (bind (ts db ok) (measure sess0 src-b 0 outer inner (i64-vec-make outer 0) b1 c1 clean-len init-ok)
+                 (let* ((sv (sort-vec ts 1 outer))
+                        (med (i64-vec-ref sv (fx/ outer 2)))
+                        (mn (i64-vec-ref sv 0)))
+                   (print (cat "RESULT amdp_patch median_us=" (str med) " min_us=" (str mn)
+                               " delta_bytes=" (str db) " check=" (str c1) " verify=" (if ok "OK" "FAIL")))
+                   (if ok 0 1)))))))))))

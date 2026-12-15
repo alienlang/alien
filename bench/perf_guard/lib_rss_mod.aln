@@ -1,0 +1,132 @@
+;;; bench/perf_guard/lib_rss_mod.aln -- Persistent --lib C-FFI RSS guard exports (12MP JPEG + 48 MiB transient).
+;;; Compiled with: -O2 --lib --strict-types --strict-c-abi --lib-dir lib --out-obj
+;;; Linked with bench/perf_guard/lib_rss_host.c. Pure + !ffi only (worker-thread safe, zero !io/!fs/!actors).
+
+(import result :as res)
+(import image :as img)
+(import jpeg :as jpg)
+(import jpeg_enc :as jenc)
+(import media_frame :as mf)
+(import media_image :as mi)
+(import media_resize :as mr)
+
+;; Host callback invoked mid-call immediately after 12MP decode+resize to capture live working RSS.
+(extern-c host-sample-mid-rss "pg_sample_mid_rss" () -> i64)
+
+;; Narrows a validated fixnum int to i64.
+(def- to-fx ((x int)) -> i64
+  (if (fixnump x) (fx+ x 0) 0))
+
+;; Builds one deterministic 4000-pixel (12,000-byte) smooth RGB row with gentle gradients and soft 64x64 bands.
+(def- build-rgb-row ((w i64) (phase i64) (x i64) (sb !strbuf)) -> str
+  (if (fx>= x w)
+    (strbuf-to-str sb)
+    (let* ((xr (fx/ (fx* x 200) w))
+           (yr (fx* phase 12))
+           (blk (fxand (fx+ (fxshr x 6) (fxshr phase 1)) 1))
+           (boost (if (fx= blk 0) 20 0))
+           (r (fx+ 20 (fx+ xr (if (fx= blk 0) 16 0))))
+           (g (fx+ 20 (fx+ yr boost)))
+           (b (fx+ 30 (fxshr (fx+ xr yr) 1)))
+           ((s1 !strbuf) (strbuf-push-byte! sb r))
+           ((s2 !strbuf) (strbuf-push-byte! s1 g))
+           ((s3 !strbuf) (strbuf-push-byte! s2 b)))
+      (build-rgb-row w phase (fx+ x 1) s3))))
+
+;; Precomputes 16 smooth 4000-pixel RGB rows so assembling a 36 MiB 4000x3000 raster takes milliseconds.
+(def- build-row-bank ((w i64) (i i64) (acc (vec str))) -> (vec str)
+  (if (fx>= i 16)
+    acc
+    (build-row-bank w (fx+ i 1) (vec-push acc (build-rgb-row w i 0 (strbuf-new (fx* w 3)))))))
+
+;; Appends h rows from the 16-row bank into a 36 MiB strbuf in smooth vertical bands.
+(def- assemble-12mp-raw ((bank (vec str)) (y i64) (h i64) (sb !strbuf)) -> str
+  (if (fx>= y h)
+    (strbuf-to-str sb)
+    (let ((row-idx (fxand (fx/ (fx* y 16) h) 15)))
+      (assemble-12mp-raw bank (fx+ y 1) h (strbuf-push-str! sb (at bank row-idx))))))
+
+;; Generates a deterministic 4000x3000 RGB JPEG bitstream into out-ptr[0..out-cap); returns byte length or <0.
+(def pg-make-12mp-jpeg ((out-ptr int) (out-cap int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? out-ptr) (not (fixnump out-cap)) (fx<= (to-fx out-cap) 0))
+    -1
+    (let* ((cap (to-fx out-cap))
+           (bank (build-row-bank 4000 0 (vec)))
+           (raw (assemble-12mp-raw bank 0 3000 (strbuf-new 36000000))))
+      (match (jenc/jpeg-encode-fast-raw raw 4000 3000 3 75)
+        ((res/Err _e) -2)
+        ((res/Ok bs)
+         (let ((n (len bs)))
+           (if (or (fx<= n 0) (fx> n cap))
+             -3
+             (progn
+               (ffi-write-bytes out-ptr n bs)
+               n))))))))
+
+;; Deterministic polynomial hash over every 64th byte plus corners of a resized pixel buffer.
+(def- hash-pixels ((v &u8-vec) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    (let* ((b0 (u8-vec-ref v 0))
+           (bl (u8-vec-ref v (fx- n 1)))
+           (h1 (fxmod (fx+ (fx* acc 131) (fx+ 1 b0)) 2147483647)))
+      (fxmod (fx+ (fx* h1 131) (fx+ 1 bl)) 2147483647))
+    (let ((b (u8-vec-ref v pos)))
+      (hash-pixels v (fx+ pos 64) n (fxmod (fx+ (fx* acc 131) (fx+ 1 b)) 2147483647)))))
+
+;; Decodes a 12MP JPEG from C memory, resizes to dst-w x dst-h, samples mid-call RSS via callback, returns checksum.
+(def pg-decode-resize-12mp ((jpeg-ptr int) (jpeg-len int) (dst-w int) (dst-h int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? jpeg-ptr) (not (fixnump jpeg-len))
+          (not (fixnump dst-w)) (not (fixnump dst-h)))
+    -1
+    (let ((n (to-fx jpeg-len))
+          (dw (to-fx dst-w))
+          (dh (to-fx dst-h)))
+      (if (or (fx<= n 0) (fx> n 67108864) (fx<= dw 0) (fx<= dh 0))
+        -2
+        (let ((data (ffi-read-str jpeg-ptr n))
+              (flim (mf/frame-default-limits))
+              (plim (mf/pipeline-default-limits)))
+          (match (jpg/jpeg-decode-image data)
+            ((res/Err _e) -3)
+            ((res/Ok im)
+             (if (or (not (fx= (img/image-width im) 4000)) (not (fx= (img/image-height im) 3000)))
+               -4
+               (match (mi/image-to-frame im flim)
+                 ((res/Err _e) -5)
+                 ((res/Ok fr)
+                  (match (mr/resize-frame fr dw dh (mr/ResizeBilinear) flim plim)
+                    ((res/Err _e) -6)
+                    ((res/Ok out-fr)
+                     (let* ((buf (mf/frame-buffer out-fr 0))
+                            (chk (hash-pixels buf 0 (u8-vec-len buf) 23))
+                            (_mid (host-sample-mid-rss)))
+                       (fx+ chk (fxand (fx- (u8-vec-len buf) (u8-vec-len buf)) 0)))))))))))))))
+
+;; Touches and hashes every 4 KiB page of a 24 MiB buffer so all pages fault in and cannot be DCE'd.
+(def- touch-pages! ((v !u8-vec) (off i64) (n i64) (seed i64) (acc i64)) -> i64
+  (if (fx>= off n)
+    acc
+    (let* ((b (fxand (fx+ (fxshr off 12) seed) 255))
+           ((v1 !u8-vec) (u8-vec-set v off b))
+           (rd (u8-vec-ref v1 off)))
+      (touch-pages! v1 (fx+ off 4096) n seed (fxmod (fx+ (fx* acc 131) (fx+ 1 rd)) 2147483647)))))
+
+;; Allocates and touches 48 MiB (4 x 8 MiB pool-eligible + 1 x 16 MiB) of transient u8-vec memory.
+(def pg-transient-48m () -> i64
+  (let* ((s8 8388608)
+         (s16 16777216)
+         ((v1 !u8-vec) (u8-vec-make s8 65))
+         ((v2 !u8-vec) (u8-vec-make s8 66))
+         ((v3 !u8-vec) (u8-vec-make s8 67))
+         ((v4 !u8-vec) (u8-vec-make s8 68))
+         ((v5 !u8-vec) (u8-vec-make s16 69))
+         (h1 (touch-pages! v1 0 s8 13 7))
+         (h2 (touch-pages! v2 0 s8 19 h1))
+         (h3 (touch-pages! v3 0 s8 23 h2))
+         (h4 (touch-pages! v4 0 s8 29 h3)))
+    (touch-pages! v5 0 s16 31 h4)))
+
+(export-c "pg_make_12mp_jpeg" pg-make-12mp-jpeg ((out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "pg_decode_resize_12mp" pg-decode-resize-12mp
+          ((jpeg-ptr c-ptr) (jpeg-len i64) (dst-w i64) (dst-h i64)) -> i64)
+(export-c "pg_transient_48m" pg-transient-48m () -> i64)
