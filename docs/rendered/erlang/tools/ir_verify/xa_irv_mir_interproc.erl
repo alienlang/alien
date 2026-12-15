@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 223 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 224 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_env_a_clo_use/5, xav_a64_env_extents/3, xav_a64_blk_reg_src/5, xav_a64_arena_uw_bracket_p/3, xav_a64_cg_order_callers/2, xav_a64_arg_masks/1, xav_a64_alloc_roots_am/5, xav_a64_arg_mask_for/2, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/3, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3, xav_a64_tc_wr_overlap_p/2, xav_a64_tcf_has_sa_p/1, xav_a64_sa_sink_msg/4, xav_a64_tcf_clr_ovr/1, xav_a64_sa_tr_or/2, xav_a64_tcf_hits_rd_p/2, xav_a64_p_get/7, xav_a64_p_put_w/3, xav_a64_p_set/8, xav_a64_p_read_mask/8, xav_a64_p_set_mask/8, xav_a64_fp_get/4, xav_a64_fp_read_mask/5, xav_a64_fp_set/5, xav_a64_fp_set_mask/5, xav_a64_fp_caller_union/3, xav_a64_sa_apply_dep/5, xav_a64_sa_stk_read/4, xav_a64_sa_stk_all/2, xav_a64_sa_stk_put/3, xav_a64_sa_stk_join/2, xav_a64_sa_stk_eq_p/2, xav_a64_sa_acc_gpr/5, xav_a64_sa_acc_fp/5, xav_a64_sa_tc_out/1, xav_a64_sa_tc_rd_bit/2, xav_a64_sa_tc_arg_for/5, xav_a64_sa_tc_read_info/4, xav_a64_sa_tc_put/3, xav_a64_sa_tc_or_unk/2, xav_a64_sa_tc_join/2, xav_a64_sa_tc_eq_p/2, xav_a64_sa_errk_join/2, xav_a64_sa_step_x0k/3]).
 
@@ -637,59 +637,6 @@ end, nil}
         end
     end.
 
-%% True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
-% local
-% -spec xav_amir_isr_epi_tail_p(xai_inst_vec(), integer(), integer()) -> boolean().
-xav_amir_isr_epi_tail_p(Imap, I, N) ->
-    case (I >= N) of
-        true -> nil;
-        false ->
-            Ins = al_at(Imap, I),
-            Op = al_car(Ins),
-            case ((Ins =:= [1, 4, 5]) andalso
-                (al_wrap((I + 2)) < N) andalso
-                (al_at(Imap, al_wrap((I + 1))) =:= [19, 5]) andalso
-                (al_at(Imap, al_wrap((I + 2))) =:= [21])) of
-                true -> true;
-                false -> case ((Op =:= 2) andalso (xav_i2(Ins) =:= 5)) of
-                    true -> xav_amir_isr_epi_tail_p(Imap, al_wrap((I + 1)), N);
-                    false -> nil
-                end
-            end
-    end.
-
-%% True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to negative slots distinct
-%% from `slot`.
-% local
-% -spec xav_amir_isr_pro_saves_p(xai_inst_vec(), integer(), integer(), integer()) -> boolean().
-xav_amir_isr_pro_saves_p(Imap, I, SaveIdx, Slot) ->
-    case (I >= SaveIdx) of
-        true -> true;
-        false ->
-            Ins = al_at(Imap, I),
-            case (al_car(Ins) =:= 3) of
-                true ->
-                    case (xav_i1(Ins) =:= 5) of
-                        true ->
-                            case al_truthy(fixnump(xav_i2(Ins))) of
-                                true ->
-                                    case (xav_i2(Ins) =< -16) of
-                                        true ->
-                                            case (not (xav_i2(Ins) =:= Slot)) of
-                                                true ->
-                                                    xav_amir_isr_pro_saves_p(Imap, al_wrap((I + 1)), SaveIdx, Slot);
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end
-    end.
-
 %% True when `imap[0..save-idx)` matches the exact uncounted ISR prologue: entry label(s) `(0 lbl)`, `push rbp`,
 %% `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and contiguous prologue saves.
 % local
@@ -721,7 +668,7 @@ xav_amir_isr_pro_ok_p(Imap, I, SaveIdx, Slot) ->
                                                                     true ->
                                                                         case (xav_i2(I3) >= al_wrap((al_wrap((0 - Slot)) - 8))) of
                                                                             true ->
-                                                                                xav_amir_isr_pro_saves_p(Imap, al_wrap((I + 4)), SaveIdx, Slot);
+                                                                                xav_amir_cs_pro_saves_p(Imap, al_wrap((I + 4)), SaveIdx, Slot);
                                                                             false -> nil
                                                                         end;
                                                                     false -> nil
@@ -1227,16 +1174,41 @@ xav_amir_tsv_lbl_idx(Imap, I, N, M) ->
             )
     end.
 
+%% Walk every verified jump-table target block id in `bids` for `xav-amir-tsv-dead-p`.
+% local
+% -spec xav_amir_tsv_dead_jtbl(xai_inst_vec(), integer(), xai_str_int_map(), integer(), integer(), any(), xai_int_list(), xai_int_set(), integer()) -> {boolean(), xai_int_set(), integer()}.
+xav_amir_tsv_dead_jtbl(Imap, N, Lmap, Rb, Rret, Jctx, Bids, Seen, Fuel) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> {values, true, Seen, Fuel};
+        false ->
+            {values, Ok, S2, F2} = xav_amir_tsv_dead_p(
+                Imap,
+                N,
+                Lmap,
+                Rb,
+                Rret,
+                Jctx,
+                al_car(al_at(al_car(Jctx), al_car(Bids))),
+                Seen,
+                Fuel
+            ),
+            case al_truthy(Ok) of
+                true -> xav_amir_tsv_dead_jtbl(Imap, N, Lmap, Rb, Rret, Jctx, al_cdr(Bids), S2, F2);
+                false -> {values, nil, S2, F2}
+            end
+    end.
+
 %% True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
 %% partial write) or ends in `ud2`, a `ret` that returns no register of `rret` (xav-amir-tsv-ret-mask), or a runtime
 %% tail transfer whose xav-amir-rt-use-mask omits it, before any read. A store that may write the multi-value count or
 %% marker (xav-amir-tsv-mv-store-p) reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
-%% call or transfer, an indirect one, a jump table, any transfer to rt_unwind_return (which hands the unwind target the
-%% multi-value registers too), an unknown label or running out of `fuel` fails closed. Labels already walked (`seen`)
-%% count as covered, which closes loops. Returns `(values dead seen fuel)`.
+%% call or transfer, an unverified indirect transfer, any transfer to rt_unwind_return (which hands the unwind target
+%% the multi-value registers too), an unknown label or running out of `fuel` fails closed. Verified jump-table
+%% dispatches (`op 60` resolving in `jctx` = `(bmap . jmap)` when `rb` is not the target register) check every arm.
+%% Labels already walked (`seen`) count as covered, which closes loops. Returns `(values dead seen fuel)`.
 % local
-% -spec xav_amir_tsv_dead_p(xai_inst_vec(), integer(), xai_str_int_map(), integer(), integer(), integer(), xai_int_set(), integer()) -> {boolean(), xai_int_set(), integer()}.
-xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, I, Seen, Fuel) ->
+% -spec xav_amir_tsv_dead_p(xai_inst_vec(), integer(), xai_str_int_map(), integer(), integer(), any(), integer(), xai_int_set(), integer()) -> {boolean(), xai_int_set(), integer()}.
+xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Jctx, I, Seen, Fuel) ->
     case ((I >= N) orelse (Fuel =< 0)) of
         true -> {values, nil, Seen, 0};
         false ->
@@ -1252,6 +1224,7 @@ xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, I, Seen, Fuel) ->
                             Lmap,
                             Rb,
                             Rret,
+                            Jctx,
                             al_wrap((I + 1)),
                             al_put(Seen, I, true),
                             al_wrap((Fuel - 1))
@@ -1262,20 +1235,45 @@ xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, I, Seen, Fuel) ->
                     false -> case (Op =:= 75) of
                         true -> {values, true, Seen, Fuel};
                         false -> case ((Op =:= 5) orelse (Op =:= 7) orelse (Op =:= 9)) of
-                            true -> xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, I, Ins, Op, Seen, Fuel);
-                            false -> case ((Op =:= 6) orelse (Op =:= 8) orelse (Op =:= 59) orelse (Op =:= 60)) of
-                                true -> {values, nil, Seen, Fuel};
-                                false -> {values, Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
-                                Rm1 = case al_truthy(xav_amir_tsv_mv_store_p(Ins, Rret)) of
-                                    true -> (Rm bor 262);
-                                    false -> Rm
-                                end,
-                                case (not ((Rm1 band Rb) =:= 0)) of
+                            true -> xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, Jctx, I, Ins, Op, Seen, Fuel);
+                            false -> case (Op =:= 60) of
+                                true -> Treg = xav_i1(Ins),
+                                case ((Jctx =:= nil orelse Jctx =:= []) orelse
+                                    (not al_truthy(fixnump(Treg))) orelse
+                                    (not ((Rb band xav_bitm(Treg)) =:= 0))) of
                                     true -> {values, nil, Seen, Fuel};
-                                    false -> case ((not ((Wm band Rb) =:= 0)) andalso
-                                        (not ((Op =:= 76) orelse (Op =:= 140) orelse (Op =:= 78) orelse (Op =:= 139) orelse (Op =:= 53)))) of
-                                        true -> {values, true, Seen, Fuel};
-                                        false -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, al_wrap((I + 1)), Seen, al_wrap((Fuel - 1)))
+                                    false ->
+                                        {values, _Jl, Tlbl} = xav_amir_jtbl_load_site(Imap, 0, al_wrap((I - 1)), Treg, 3),
+                                        case (is_list(Tlbl) andalso maps:is_key(Tlbl, al_cdr(Jctx))) of
+                                            true ->
+                                                xav_amir_tsv_dead_jtbl(
+                                                    Imap,
+                                                    N,
+                                                    Lmap,
+                                                    Rb,
+                                                    Rret,
+                                                    Jctx,
+                                                    maps:get(Tlbl, al_cdr(Jctx), nil),
+                                                    Seen,
+                                                    al_wrap((Fuel - 1))
+                                                );
+                                            false -> {values, nil, Seen, Fuel}
+                                        end
+                                end;
+                                false -> case ((Op =:= 6) orelse (Op =:= 8) orelse (Op =:= 59)) of
+                                    true -> {values, nil, Seen, Fuel};
+                                    false -> {values, Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+                                    Rm1 = case al_truthy(xav_amir_tsv_mv_store_p(Ins, Rret)) of
+                                        true -> (Rm bor 262);
+                                        false -> Rm
+                                    end,
+                                    case (not ((Rm1 band Rb) =:= 0)) of
+                                        true -> {values, nil, Seen, Fuel};
+                                        false -> case ((not ((Wm band Rb) =:= 0)) andalso
+                                            (not ((Op =:= 76) orelse (Op =:= 140) orelse (Op =:= 78) orelse (Op =:= 139) orelse (Op =:= 53)))) of
+                                            true -> {values, true, Seen, Fuel};
+                                            false -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Jctx, al_wrap((I + 1)), Seen, al_wrap((Fuel - 1)))
+                                        end
                                     end
                                 end
                             end
@@ -1287,8 +1285,8 @@ xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, I, Seen, Fuel) ->
 
 %% xav-amir-tsv-dead-p step for a direct call `(9 tgt)`, jump `(7 tgt)` or conditional jump `(5 cc tgt)` at `i`.
 % local
-% -spec xav_amir_tsv_dead_xfer(xai_inst_vec(), integer(), xai_str_int_map(), integer(), integer(), integer(), list(), integer(), xai_int_set(), integer()) -> {boolean(), xai_int_set(), integer()}.
-xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, I, Ins, Op, Seen, Fuel) ->
+% -spec xav_amir_tsv_dead_xfer(xai_inst_vec(), integer(), xai_str_int_map(), integer(), integer(), any(), integer(), list(), integer(), xai_int_set(), integer()) -> {boolean(), xai_int_set(), integer()}.
+xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, Jctx, I, Ins, Op, Seen, Fuel) ->
     Tgt = case (Op =:= 5) of
         true -> xav_i2(Ins);
         false -> xav_i1(Ins)
@@ -1298,11 +1296,11 @@ xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, I, Ins, Op, Seen, Fuel) ->
         false -> -1
     end,
     case ((Li >= 0) andalso (Op =:= 7)) of
-        true -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Li, Seen, al_wrap((Fuel - 1)));
+        true -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Jctx, Li, Seen, al_wrap((Fuel - 1)));
         false -> case (Li >= 0) of
-            true -> {values, Ok, S2, F2} = xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Li, Seen, al_wrap((Fuel - 1))),
+            true -> {values, Ok, S2, F2} = xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Jctx, Li, Seen, al_wrap((Fuel - 1))),
             case al_truthy(Ok) of
-                true -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, al_wrap((I + 1)), S2, F2);
+                true -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Jctx, al_wrap((I + 1)), S2, F2);
                 false -> {values, nil, S2, F2}
             end;
             false -> case (not (is_list(Tgt) andalso al_truthy(string_eq_at(Tgt, 0, "rt_")))) of
@@ -1315,7 +1313,7 @@ xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, I, Ins, Op, Seen, Fuel) ->
                             true -> {values, nil, Seen, Fuel};
                             false -> case (Op =:= 7) of
                                 true -> {values, true, Seen, Fuel};
-                                false -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, al_wrap((I + 1)), Seen, al_wrap((Fuel - 1)))
+                                false -> xav_amir_tsv_dead_p(Imap, N, Lmap, Rb, Rret, Jctx, al_wrap((I + 1)), Seen, al_wrap((Fuel - 1)))
                             end
                         end
                     end
@@ -1327,8 +1325,8 @@ xav_amir_tsv_dead_xfer(Imap, N, Lmap, Rb, Rret, I, Ins, Op, Seen, Fuel) ->
 %% True when `imap[i..n)` has an exact reload `(2 r 5 off)` (or `seen` one already) and every one leaves `r` dead
 %% (xav-amir-tsv-dead-p, `ret` returning the registers of `rret`).
 % local
-% -spec xav_amir_tsv_reloads_dead_p(xai_inst_vec(), integer(), integer(), integer(), integer(), xai_str_int_map(), integer(), boolean()) -> boolean().
-xav_amir_tsv_reloads_dead_p(Imap, I, N, Off, R, Lmap, Rret, Seen) ->
+% -spec xav_amir_tsv_reloads_dead_p(xai_inst_vec(), integer(), integer(), integer(), integer(), xai_str_int_map(), integer(), any(), boolean()) -> boolean().
+xav_amir_tsv_reloads_dead_p(Imap, I, N, Off, R, Lmap, Rret, Jctx, Seen) ->
     case (I >= N) of
         true -> Seen;
         false -> case al_truthy(begin
@@ -1338,13 +1336,13 @@ xav_amir_tsv_reloads_dead_p(Imap, I, N, Off, R, Lmap, Rret, Seen) ->
                 (xav_i2(Ins) =:= 5) andalso
                 (xav_i3(Ins) =:= Off))
         end) of
-            true -> {values, Ok, _S, _F} = xav_amir_tsv_dead_p(Imap, N, Lmap, xav_bitm(R), Rret, al_wrap((I + 1)), #{}, 16384),
+            true -> {values, Ok, _S, _F} = xav_amir_tsv_dead_p(Imap, N, Lmap, xav_bitm(R), Rret, Jctx, al_wrap((I + 1)), #{}, 16384),
             case al_truthy(Ok) of
                 true ->
-                    xav_amir_tsv_reloads_dead_p(Imap, al_wrap((I + 1)), N, Off, R, Lmap, Rret, true);
+                    xav_amir_tsv_reloads_dead_p(Imap, al_wrap((I + 1)), N, Off, R, Lmap, Rret, Jctx, true);
                 false -> nil
             end;
-            false -> xav_amir_tsv_reloads_dead_p(Imap, al_wrap((I + 1)), N, Off, R, Lmap, Rret, Seen)
+            false -> xav_amir_tsv_reloads_dead_p(Imap, al_wrap((I + 1)), N, Off, R, Lmap, Rret, Jctx, Seen)
         end
     end.
 
@@ -1352,14 +1350,12 @@ xav_amir_tsv_reloads_dead_p(Imap, I, N, Off, R, Lmap, Rret, Seen) ->
 %% an aligned frame word below every GC slot a collection may scan (xav-amir-tsv-gc-hi from the declared `ngc`, so the
 %% parked word, which may be any caller's dead, frame or thread-context value, is never a root), nothing else can
 %% observe `[rbp + off]` (xav-amir-tsv-slot-ok-p), at least one exact reload exists after the frame setup
-%% (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload, so the parked
-%% value reaches no use and the spill reads nothing that matters, in whichever block it sits. The x86-64 RA emits such a
-%% temporary save around a hoisted computation (the `lib/sat_gen.aln` `shuffle` loop preheader parks rcx in `[rbp-80]`
-%% below its 5 GC slots, just after the stack-guard block), and counting it as a read made a tail caller's dead,
-%% clobbered rcx an argument.
+%% (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload (with `rax` bit 0
+%% always live at `ret`), so the parked value reaches no use and the spill reads nothing that matters, in whichever block
+%% it sits.
 % local
-% -spec xav_amir_tsv_save_p(xai_inst_vec(), integer(), integer(), integer(), integer()) -> boolean().
-xav_amir_tsv_save_p(Imap, Si, Off, R, Ngc) ->
+% -spec xav_amir_tsv_save_p(xai_inst_vec(), integer(), integer(), integer(), integer(), any()) -> boolean().
+xav_amir_tsv_save_p(Imap, Si, Off, R, Ngc, Jctx) ->
     N = al_len(Imap),
     Hi = xav_amir_tsv_gc_hi(Imap, 0, N, Ngc),
     case (Hi >= 0) of
@@ -1382,7 +1378,8 @@ xav_amir_tsv_save_p(Imap, Si, Off, R, Ngc) ->
                                                     Off,
                                                     R,
                                                     Lmap,
-                                                    xav_amir_tsv_ret_mask(Imap, 0, N, 0),
+                                                    (1 bor xav_amir_tsv_ret_mask(Imap, 0, N, 0)),
+                                                    Jctx,
                                                     nil
                                                 );
                                             false -> nil
@@ -1397,18 +1394,116 @@ xav_amir_tsv_save_p(Imap, Si, Off, R, Ngc) ->
         false -> nil
     end.
 
+%% True when every instruction in `imap[i..n)` other than `si` keeps `[rbp + off]` isolated (`xav-amir-tsv-ins-ok-p`,
+%% disjoint `rbp` loads/stores via `xav-amir-cs-rbp-disjoint-p`, or a straight-line paired scratch `push`/`pop` below
+%% `[rbp + off]` tracked by `pbal`) and any exact reload `(2 r 5 off)` sits strictly after `si` in a `ret`-ending
+%% epilogue tail (`xav-amir-isr-epi-tail-p`).
+% local
+% -spec xav_amir_cs_slot_ok_p(xai_inst_vec(), integer(), integer(), integer(), integer(), integer(), xai_str_int_map(), integer()) -> boolean().
+xav_amir_cs_slot_ok_p(Imap, I, N, Si, Off, R, Lmap, Pbal) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            Rst = ((Op =:= 0) orelse
+                (Op =:= 5) orelse
+                (Op =:= 6) orelse
+                (Op =:= 7) orelse
+                (Op =:= 8) orelse
+                (Op =:= 9) orelse
+                (Op =:= 21) orelse
+                (Op =:= 59) orelse
+                (Op =:= 60)),
+            case (I =:= Si) of
+                true -> xav_amir_cs_slot_ok_p(Imap, al_wrap((I + 1)), N, Si, Off, R, Lmap, 0);
+                false -> case ((Op =:= 19) andalso
+                    (Pbal > 0) andalso
+                    (I > Si) andalso
+                    al_truthy(fixnump(xav_i1(Ins))) andalso
+                    (not (xav_i1(Ins) =:= 4)) andalso
+                    (not (xav_i1(Ins) =:= 5))) of
+                    true -> xav_amir_cs_slot_ok_p(Imap, al_wrap((I + 1)), N, Si, Off, R, Lmap, al_wrap((Pbal - 1)));
+                    false -> case ((Op =:= 2) andalso
+                        (xav_i1(Ins) =:= R) andalso
+                        (xav_i2(Ins) =:= 5) andalso
+                        (xav_i3(Ins) =:= Off)) of
+                        true -> case (I > Si) of
+                            true ->
+                                case al_truthy(xav_amir_isr_epi_tail_p(Imap, al_wrap((I + 1)), N)) of
+                                    true ->
+                                        xav_amir_cs_slot_ok_p(Imap, al_wrap((I + 1)), N, Si, Off, R, Lmap, 0);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> case (al_truthy(xav_amir_tsv_ins_ok_p(Imap, I, Si, Off, R, Lmap)) orelse
+                            al_truthy(xav_amir_cs_rbp_disjoint_p(Ins, Off))) of
+                            true -> Nb = case al_truthy(Rst) of
+                                true -> 0;
+                                false -> case ((Op =:= 18) andalso (I > Si)) of
+                                    true -> al_wrap((Pbal + 1));
+                                    false -> Pbal
+                                end
+                            end,
+                            xav_amir_cs_slot_ok_p(Imap, al_wrap((I + 1)), N, Si, Off, R, Lmap, Nb);
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True when `(3 5 off r)` at entry-block index `si` is a pure SysV callee-save of `rbx`/`r14`/`r15` to an un-scanned
+%% frame slot (either an NHR header slot distinct from declared r12/r13 save slots with no other header write, or strictly
+%% below every GC slot) that is only ever read by `ret`-ending epilogue restores.
+% local
+% -spec xav_amir_cs_pro_save_p(xai_inst_vec(), integer(), integer(), integer(), integer()) -> boolean().
+xav_amir_cs_pro_save_p(Imap, Si, Off, R, Ngc) ->
+    Ph = xav_amir_cs_pro_hdr(Imap, 0, Si, Off),
+    case (is_list(Ph) andalso Ph =/= []) of
+        true ->
+            begin
+                N = al_len(Imap),
+                HdrIdx = al_car(Ph),
+                Hdr = al_cdr(Ph),
+                Hm = xav_amir_nhr_hdr_meta(Hdr),
+                Nogc = case ((Hm > 0) andalso (Ngc =:= 0)) of
+                    true ->
+                        case (not (Off =:= al_wrap((-8 * ((Hm bsr 4) band 15))))) of
+                            true ->
+                                case (not (Off =:= al_wrap((-8 * (Hm band 15))))) of
+                                    true ->
+                                        xav_amir_cs_no_other_hdr_p(Imap, 0, N, HdrIdx);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false ->
+                        Hi = xav_amir_tsv_gc_hi(Imap, 0, N, Ngc),
+                        ((Hi >= 0) andalso (Off =< al_wrap((-8 * al_wrap((Hi + 2))))))
+                end,
+                case al_truthy(Nogc) of
+                    true ->
+                        xav_amir_cs_slot_ok_p(Imap, 0, N, Si, Off, R, xav_amir_tsv_lbl_idx(Imap, 0, N, #{}), 0);
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
 %% Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 %% `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
 %% block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
 %% implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
-%% cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR prologue
-%% callee-save restored only in epilogue tails, or a spill whose reloads all leave the register dead
-%% (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+%% cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR or SysV
+%% callee-save prologue spill restored only in `ret`-ending epilogue tails, or a spill whose reloads all leave the
+%% register dead (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 %% rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 %% them as values after the call.
 % local
-% -spec xav_amir_blk_arg_sum(xai_inst_vec(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), integer(), integer(), list()) -> any().
-xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, Defd, Callees) ->
+% -spec xav_amir_blk_arg_sum(xai_inst_vec(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), any(), integer(), integer(), list()) -> any().
+xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Jctx, Used, Defd, Callees) ->
     case (Idx >= End) of
         true -> {values, Used, Defd, Callees};
         false ->
@@ -1432,6 +1527,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees
@@ -1447,6 +1543,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1463,6 +1560,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                     TrapSucc,
                     EntryP,
                     Ngc,
+                    Jctx,
                     Used,
                     Defd,
                     Callees,
@@ -1477,6 +1575,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                     TrapSucc,
                     EntryP,
                     Ngc,
+                    Jctx,
                     (Used bor (1 band Avail)),
                     Defd,
                     Callees
@@ -1495,6 +1594,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1524,6 +1624,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1554,6 +1655,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             (Used bor (Rm_1 band Avail)),
                             Defd,
                             Callees
@@ -1570,6 +1672,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1594,6 +1697,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             (Used bor (Rm_2 band Avail)),
                             Defd,
                             Callees
@@ -1610,6 +1714,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1628,6 +1733,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             (Defd bor (xav_bitm(xav_i2(Ins)) band 53199)),
                             Callees
@@ -1644,6 +1750,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1663,6 +1770,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             (Used bor (Rm_3 band Avail)),
                             (Defd bor (xav_bitm(xav_i1(Ins)) band 53199)),
                             Callees
@@ -1679,6 +1787,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1689,12 +1798,46 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                     (al_truthy(TrapSucc) orelse
                         (al_truthy(fixnump(xav_i2(Ins))) andalso
                             al_truthy(fixnump(xav_i3(Ins))) andalso
-                            (not ((xav_bitm(xav_i3(Ins)) band 4038) =:= 0)) andalso
-                            ((al_truthy(EntryP) andalso
-                                    al_truthy(xav_amir_isr_pro_ok_p(Imap, 0, Idx, xav_i2(Ins))) andalso
-                                    al_truthy(xav_amir_isr_slot_ok_p(Imap, al_wrap((Idx + 1)), al_len(Imap), Idx, xav_i2(Ins), xav_i3(Ins), nil))) orelse
-                                ((not ((xav_bitm(xav_i3(Ins)) band Avail) =:= 0)) andalso
-                                    al_truthy(xav_amir_tsv_save_p(Imap, Idx, xav_i2(Ins), xav_i3(Ins), Ngc))))))) of
+                            al_truthy(begin
+                                Rb = xav_bitm(xav_i3(Ins)),
+                                case case al_truthy(EntryP) of
+                                    true ->
+                                        case (not ((Rb band 4038) =:= 0)) of
+                                            true ->
+                                                case al_truthy(xav_amir_isr_pro_ok_p(Imap, 0, Idx, xav_i2(Ins))) of
+                                                    true ->
+                                                        xav_amir_isr_slot_ok_p(Imap, al_wrap((Idx + 1)), al_len(Imap), Idx, xav_i2(Ins), xav_i3(Ins), nil);
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case case (Idx < 24) of
+                                            true ->
+                                                case (not ((Rb band 49160) =:= 0)) of
+                                                    true ->
+                                                        xav_amir_cs_pro_save_p(Imap, Idx, xav_i2(Ins), xav_i3(Ins), Ngc);
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end of
+                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            _ ->
+                                                case (not ((Rb band 4039) =:= 0)) of
+                                                    true ->
+                                                        case (not ((Rb band Avail) =:= 0)) of
+                                                            true ->
+                                                                xav_amir_tsv_save_p(Imap, Idx, xav_i2(Ins), xav_i3(Ins), Ngc, Jctx);
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end
+                                        end
+                                end
+                            end)))) of
                     true ->
                         xav_amir_blk_arg_sum(
                             Imap,
@@ -1705,6 +1848,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees
@@ -1721,6 +1865,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                             TrapSucc,
                             EntryP,
                             Ngc,
+                            Jctx,
                             Used,
                             Defd,
                             Callees,
@@ -1738,6 +1883,7 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
                     TrapSucc,
                     EntryP,
                     Ngc,
+                    Jctx,
                     Used,
                     Defd,
                     Callees,
@@ -1749,8 +1895,8 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, D
 %% xav-amir-blk-arg-sum step for a non-local transfer (xav-amir-xfer-arg-use): its argument uses, return-register
 %% definitions and user callee edge.
 % local
-% -spec xav_amir_blk_arg_xfer(xai_inst_vec(), list(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), integer(), integer(), list(), integer()) -> any().
-xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, Defd, Callees, Avail) ->
+% -spec xav_amir_blk_arg_xfer(xai_inst_vec(), list(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), any(), integer(), integer(), list(), integer()) -> any().
+xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Jctx, Used, Defd, Callees, Avail) ->
     {values, Rm, Dm, Callee} = xav_amir_xfer_arg_use(Imap, Ins, Idx, IsJtbl),
     xav_amir_blk_arg_sum(
         Imap,
@@ -1761,6 +1907,7 @@ xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, U
         TrapSucc,
         EntryP,
         Ngc,
+        Jctx,
         (Used bor (Rm band Avail)),
         (Defd bor (Dm band 53199)),
         case (Callee =:= nil orelse Callee =:= []) of
@@ -1772,8 +1919,8 @@ xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, U
 %% xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
 %% setcc, bsf/bsr or syscall) defines its destination.
 % local
-% -spec xav_amir_blk_arg_plain(xai_inst_vec(), list(), integer(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), integer(), integer(), list(), integer()) -> any().
-xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Used, Defd, Callees, Avail) ->
+% -spec xav_amir_blk_arg_plain(xai_inst_vec(), list(), integer(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), any(), integer(), integer(), list(), integer()) -> any().
+xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Ngc, Jctx, Used, Defd, Callees, Avail) ->
     {values, Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
     FullW = (not ((Op =:= 76) orelse (Op =:= 140) orelse (Op =:= 78) orelse (Op =:= 139) orelse (Op =:= 53))),
     xav_amir_blk_arg_sum(
@@ -1785,6 +1932,7 @@ xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, N
         TrapSucc,
         EntryP,
         Ngc,
+        Jctx,
         (Used bor (Rm band Avail)),
         case al_truthy(FullW) of
             true -> (Defd bor (Wm band 53199));
@@ -1833,7 +1981,24 @@ xav_amir_fn_arg_blks(B, Nb, Bmap, Imap, Llist, L2b, FnName, Ngc, HasJtbl, JtblMa
                             end;
                         false -> nil
                     end,
-                    {values, U, D, Cs} = xav_amir_blk_arg_sum(Imap, al_car(Br), al_cdr(Br), L2b, IsJtbl, TrapSucc, (B =:= 0), Ngc, 0, 0, nil),
+                    Jctx = case al_truthy(HasJtbl) of
+                        true -> al_cons(Bmap, JtblMap);
+                        false -> nil
+                    end,
+                    {values, U, D, Cs} = xav_amir_blk_arg_sum(
+                        Imap,
+                        al_car(Br),
+                        al_cdr(Br),
+                        L2b,
+                        IsJtbl,
+                        TrapSucc,
+                        (B =:= 0),
+                        Ngc,
+                        Jctx,
+                        0,
+                        0,
+                        nil
+                    ),
                     xav_amir_fn_arg_blks(
                         al_wrap((B + 1)),
                         Nb,

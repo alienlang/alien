@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_rt_allow_priv_isa_p/1, xav_rt_with_allow_priv_isa/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_bsx_nz_p/2, xav_amir_nz_step/6, xav_amir_nz_step_call/3, xav_nz_guard_edge/6, xav_amir_mark_nz_edges/4, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_amir_transfer_adr_err/8, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
+-export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_rt_allow_priv_isa_p/1, xav_rt_with_allow_priv_isa/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_bsx_nz_p/2, xav_amir_nz_step/6, xav_amir_nz_step_call/3, xav_nz_guard_edge/6, xav_amir_mark_nz_edges/4, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_amir_isr_epi_tail_p/3, xav_amir_cs_pro_saves_p/4, xav_amir_cs_pro_hdr/4, xav_amir_cs_no_other_hdr_p/4, xav_amir_cs_rbp_disjoint_p/2, xav_amir_transfer_adr_err/8, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
 %% Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 % -spec xav_rt_strict_unpriv_p(any()) -> boolean().
@@ -3522,6 +3522,177 @@ end)
             end
     end.
 
+%% True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+% -spec xav_amir_isr_epi_tail_p(xai_inst_vec(), integer(), integer()) -> boolean().
+xav_amir_isr_epi_tail_p(Imap, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case ((Ins =:= [1, 4, 5]) andalso
+                (al_wrap((I + 2)) < N) andalso
+                (al_at(Imap, al_wrap((I + 1))) =:= [19, 5]) andalso
+                (al_at(Imap, al_wrap((I + 2))) =:= [21])) of
+                true -> true;
+                false -> case ((Op =:= 2) andalso (xav_i2(Ins) =:= 5)) of
+                    true -> xav_amir_isr_epi_tail_p(Imap, al_wrap((I + 1)), N);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to slots <= -16 distinct from `slot`.
+% -spec xav_amir_cs_pro_saves_p(xai_inst_vec(), integer(), integer(), integer()) -> boolean().
+xav_amir_cs_pro_saves_p(Imap, I, SaveIdx, Slot) ->
+    case (I >= SaveIdx) of
+        true -> true;
+        false ->
+            Ins = al_at(Imap, I),
+            case (al_car(Ins) =:= 3) of
+                true ->
+                    case (xav_i1(Ins) =:= 5) of
+                        true ->
+                            case al_truthy(fixnump(xav_i2(Ins))) of
+                                true ->
+                                    case (xav_i2(Ins) =< -16) of
+                                        true ->
+                                            case (not (xav_i2(Ins) =:= Slot)) of
+                                                true ->
+                                                    xav_amir_cs_pro_saves_p(Imap, al_wrap((I + 1)), SaveIdx, Slot);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Verify `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` at `i` covering `[rbp + slot]` followed by contiguous
+%% prologue saves up to `save-idx`, returning `(cons hdr-idx hdr)` on match or nil.
+% local
+% -spec xav_amir_cs_pro_hdr_body(xai_inst_vec(), integer(), integer(), integer()) -> any().
+xav_amir_cs_pro_hdr_body(Imap, I, SaveIdx, Slot) ->
+    case (al_wrap((SaveIdx - I)) < 4) of
+        true -> nil;
+        false ->
+            I0 = al_at(Imap, I),
+            I1 = al_at(Imap, al_wrap((I + 1))),
+            I2 = al_at(Imap, al_wrap((I + 2))),
+            I3 = al_at(Imap, al_wrap((I + 3))),
+            case ((I0 =:= [18, 5]) andalso
+                (I1 =:= [1, 5, 4]) andalso
+                (al_car(I2) =:= 20) andalso
+                al_truthy(fixnump(xav_i1(I2))) andalso
+                (al_car(I3) =:= 12) andalso
+                (xav_i1(I3) =:= 4) andalso
+                al_truthy(fixnump(xav_i2(I3))) andalso
+                (xav_i2(I3) >= al_wrap((al_wrap((0 - Slot)) - 8))) andalso
+                al_truthy(xav_amir_cs_pro_saves_p(Imap, al_wrap((I + 4)), SaveIdx, Slot))) of
+                true -> al_cons(al_wrap((I + 2)), xav_i1(I2));
+                false -> nil
+            end
+    end.
+
+%% Return `(cons hdr-idx hdr)` for a callee-saved prologue before `save-idx` (leading labels, optional standard stack
+%% guard, then `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` and contiguous saves), or nil.
+% -spec xav_amir_cs_pro_hdr(xai_inst_vec(), integer(), integer(), integer()) -> any().
+xav_amir_cs_pro_hdr(Imap, I, SaveIdx, Slot) ->
+    case ((Slot > -16) orelse (not ((Slot band 7) =:= 0))) of
+        true -> nil;
+        false -> case ((I < SaveIdx) andalso (al_car(al_at(Imap, I)) =:= 0)) of
+            true -> xav_amir_cs_pro_hdr(Imap, al_wrap((I + 1)), SaveIdx, Slot);
+            false -> case ((I > 0) andalso
+                (al_wrap((I + 3)) =< SaveIdx) andalso
+                (al_at(Imap, I) =:= [70, 11, 504]) andalso
+                (al_at(Imap, al_wrap((I + 1))) =:= [22, 4, 11]) andalso
+                (al_at(Imap, al_wrap((I + 2))) =:= [5, "be", "rt_sb_stack_err"])) of
+                true -> xav_amir_cs_pro_hdr_body(Imap, al_wrap((I + 3)), SaveIdx, Slot);
+                false -> case (I > 0) of
+                    true -> xav_amir_cs_pro_hdr_body(Imap, I, SaveIdx, Slot);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when no instruction in `imap[i..n)` other than `hdr-idx` is a `push-i` or a frame store overlapping `[-8, 0)`.
+% -spec xav_amir_cs_no_other_hdr_p(xai_inst_vec(), integer(), integer(), integer()) -> boolean().
+xav_amir_cs_no_other_hdr_p(Imap, I, N, HdrIdx) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case (I =:= HdrIdx) of
+                true -> xav_amir_cs_no_other_hdr_p(Imap, al_wrap((I + 1)), N, HdrIdx);
+                false -> case (Op =:= 20) of
+                    true -> nil;
+                    false -> {values, Mk, B, D, W} = xav_amir_mem_info(Ins),
+                    case (((Mk =:= 3) orelse (Mk =:= 4) orelse (Mk =:= 5)) andalso
+                        (B =:= 5) andalso
+                        ((not al_truthy(fixnump(D))) orelse
+                            (not al_truthy(fixnump(W))) orelse
+                            ((D < 0) andalso (al_wrap((D + W)) > -8)))) of
+                        true -> nil;
+                        false -> xav_amir_cs_no_other_hdr_p(Imap, al_wrap((I + 1)), N, HdrIdx)
+                    end
+                end
+            end
+    end.
+
+%% True when `[rbp + off, rbp + off + 8)` is disjoint from a non-atomic, non-escaping `rbp`-based load/store `ins`
+%% (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
+% -spec xav_amir_cs_rbp_disjoint_p(list(), integer()) -> boolean().
+xav_amir_cs_rbp_disjoint_p(Ins, Off) ->
+    Op = al_car(Ins),
+    case (not ((Op =:= 3) orelse (Op =:= 72) orelse (Op =:= 73) orelse (Op =:= 74))) of
+        true ->
+            case ((not ((Op =:= 39) orelse (Op =:= 136) orelse (Op =:= 144))) orelse
+                (al_truthy(fixnump(xav_i3(Ins))) andalso
+                    (not (xav_i3(Ins) =:= 4)) andalso
+                    (not (xav_i3(Ins) =:= 5)))) of
+                true ->
+                    begin
+                        {values, Mk, B, D, W} = xav_amir_mem_info(Ins),
+                        case (Mk >= 1) of
+                            true ->
+                                case (Mk =< 5) of
+                                    true ->
+                                        case (B =:= 5) of
+                                            true ->
+                                                case al_truthy(fixnump(D)) of
+                                                    true ->
+                                                        case al_truthy(fixnump(W)) of
+                                                            true ->
+                                                                case ((D >= al_wrap((Off + 8))) orelse (al_wrap((D + W)) =< Off)) of
+                                                                    true ->
+                                                                        begin
+                                                                            {values, Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+                                                                            (((Rm band 16) =:= 0) andalso ((Wm band 48) =:= 0))
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Reject R2-03 address-derived or raw allocation pointers (`amask`, `aux.untag`, `cd.adr`) across interprocedural
 %% transfers (`ret`, direct user calls/tail-jumps, indirect `call-r`/`jmp-r`, and closure/tail-guard dispatchers).
 % -spec xav_amir_transfer_adr_err(list(), integer(), xai_amir_st(), xai_inst_vec(), boolean(), any(), string(), integer()) -> string().
@@ -3534,7 +3705,7 @@ xav_amir_transfer_adr_err(Ins, Op, St, Imap, Jtl, RtTbls, FnName, Idx) ->
         true -> "";
         false ->
             AdrM = xav_amir_transfer_adr_mask(St),
-            case ((AdrM band 4095) =:= 0) of
+            case ((AdrM band 53199) =:= 0) of
                 true -> "";
                 false -> case (Op =:= 21) of
                     true -> Mvk = (xav_cd_mv(al_at(St, 13)) band 7),
