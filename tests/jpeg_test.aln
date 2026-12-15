@@ -619,6 +619,138 @@
                        ((res/Err _) nil))))
     (and p10-ok pzrl-ok dry-k48-ok dry-k49-rej dry-dri-ok)))
 
+;; Strips trailing 2-byte EOI (0xFF 0xD9) from a valid JPEG fixture.
+(def- strip-eoi ((j str)) -> str (sub j 0 (fx- (len j) 2)))
+
+;; Verifies strict decode rejects variant while lenient decode succeeds with byte-identical pixels to ref-im.
+(def- check-lenient-eq ((variant str) (ref-im img/Image)) -> bool
+  (let* ((strict-rej (jerr? (jpeg/jpeg-decode variant)))
+         (lenient-ok
+           (match (jpeg/jpeg-decode-lenient variant)
+             ((res/Err _) nil)
+             ((res/Ok d)
+              (let ((im (jpeg/jpegdecoded-image d)))
+                (and (fx= (img/image-width im) (img/image-width ref-im))
+                     (fx= (img/image-height im) (img/image-height ref-im))
+                     (fx= (img/image-channels im) (img/image-channels ref-im))
+                     (equal (img/image-bytes im) (img/image-bytes ref-im))))))))
+    (and strict-rej lenient-ok)))
+
+;; Tests opt-in missing-EOI / trailing-marker lenient decoding across baseline, gray, progressive, and hostile cases.
+(def- test-lenient-missing-eoi () -> bool
+  (let* ((lim (img/image-default-limits))
+         (dopts (jpeg/jpeg-default-opts))
+         (lopts (jpeg/jpeg-opts-lenient lim nil))
+         (wopts (jpeg/jpegopts-with-allow-missing-eoi dopts t))
+         (opts-ok (and (not (jpeg/jpegopts-allow-missing-eoi dopts))
+                       (jpeg/jpegopts-allow-missing-eoi lopts)
+                       (jpeg/jpegopts-allow-missing-eoi wopts)))
+         ;; Baseline RGB 4:2:0 (fx-odd-3x19), baseline Grayscale+DRI (fx-gray-dri), progressive 4:2:0 (fx-prog-420-10scan-al2)
+         (b420 (fx-odd-3x19))
+         (bgray (fx-gray-dri))
+         (p420 (fx-prog-420-10scan-al2))
+         (im-b420 (match (jpeg/jpeg-decode-image b420) ((res/Ok im) im) ((res/Err e) (error e))))
+         (im-gray (match (jpeg/jpeg-decode-image bgray) ((res/Ok im) im) ((res/Err e) (error e))))
+         (im-p420 (match (jpeg/jpeg-decode-image p420) ((res/Ok im) im) ((res/Err e) (error e))))
+         (b420-no (strip-eoi b420))
+         (gray-no (strip-eoi bgray))
+         (p420-no (strip-eoi p420))
+         ;; Trailing-marker variants: EOF, 0xFF 0x42, 0xFF 0x42 + payload, 0xFF 0x00 padding, dangling 0xFF, non-0xFF garbage, truncated COM
+         (v-ok (and (check-lenient-eq b420-no im-b420)
+                    (check-lenient-eq (cat b420-no (unhex "ff42")) im-b420)
+                    (check-lenient-eq (cat b420-no (unhex "ff420001aabb")) im-b420)
+                    (check-lenient-eq (cat b420-no (unhex "ff00ff00")) im-b420)
+                    (check-lenient-eq (cat b420-no (unhex "ff")) im-b420)
+                    (check-lenient-eq (cat b420-no (unhex "123456")) im-b420)
+                    (check-lenient-eq (cat b420-no (unhex "fffe0020")) im-b420)
+                    (check-lenient-eq gray-no im-gray)
+                    (check-lenient-eq (cat gray-no (unhex "ff42")) im-gray)
+                    (check-lenient-eq p420-no im-p420)
+                    (check-lenient-eq (cat p420-no (unhex "ff42")) im-p420)
+                    (check-lenient-eq (cat p420-no (unhex "ff00")) im-p420)))
+         ;; Hostile / genuinely truncated cases MUST STILL BE REJECTED even under lenient mode:
+         (trunc-scan (sub b420 0 (fx- (len b420) 24)))
+         (trunc-prog (sub p420 0 (fx- (len p420) 40)))
+         (trunc-hdr (sub b420 0 20))
+         (no-scan (unhex "ffd8ffd9"))
+         (dup-soi (cat b420-no (unhex "ffd8")))
+         (bad-sof (cat b420-no (unhex "ffc000040800")))
+         (tiny-lim (img/image-limits 2 2 1024 4))
+         (rej-ok (and (jerr? (jpeg/jpeg-decode-lenient trunc-scan))
+                      (jerr? (jpeg/jpeg-decode-lenient trunc-prog))
+                      (jerr? (jpeg/jpeg-decode-lenient trunc-hdr))
+                      (jerr? (jpeg/jpeg-decode-lenient no-scan))
+                      (jerr? (jpeg/jpeg-decode-lenient dup-soi))
+                      (jerr? (jpeg/jpeg-decode-lenient bad-sof))
+                      (jerr? (jpeg/jpeg-decode-opts b420-no (jpeg/jpeg-opts-lenient tiny-lim nil)))
+                      (match (jpeg/jpeg-decode-image-opts-work b420-no lopts 16)
+                        ((res/Err e) (equal e "jpeg: work budget exceeded"))
+                        ((res/Ok _) nil))
+                      ;; Partial multi-scan baseline (only 1 of 3 components decoded) must fail leniently!
+                      (let* ((soi (unhex "ffd8ffe000104a46494600010100000100010000"))
+                             (dqt (mk-const-dqt 1))
+                             (sof0 (unhex "ffc00011080008000803011100021100031100"))
+                             (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+                             (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+                             (sos1 (unhex "ffda0008010100003f0000"))
+                             (partial3 (cat soi (cat dqt (cat sof0 (cat dht-dc (cat dht-ac sos1)))))))
+                        (jerr? (jpeg/jpeg-decode-lenient partial3))))))
+    (and opts-ok v-ok rej-ok)))
+
+;; Helper: verifies progressive truncation, malformed post-scan tables, 0xC8, and MPF trailer parity under lenient mode.
+(def- test-lenient-audit-regressions () -> bool
+  (let* ((lim (img/image-default-limits))
+         (lopts (jpeg/jpeg-opts-lenient lim nil))
+         (b420 (fx-odd-3x19))
+         (b420-no (strip-eoi b420))
+         (p420 (fx-prog-420-10scan-al2))
+         (p420-no (strip-eoi p420))
+         (im-p420 (match (jpeg/jpeg-decode-image p420) ((res/Ok im) im) ((res/Err e) (error e))))
+         ;; 1. Progressive truncated after scan 1 (DC-only, Al=1) -> Err leniently; WITH explicit EOI -> Ok strictly & leniently!
+         (s2-off (string-find p420 (unhex "ffc4001b100003") 0))
+         (prog-dc-only (sub p420 0 s2-off))
+         (prog-dc-eoi (cat prog-dc-only (unhex "ffd9")))
+         ;; 2. Progressive truncated before final Y AC refinement scan (scan 10, Al=1 -> Al=0) -> Err leniently!
+         (s10-off (string-find p420 (unhex "ffc40023100101") 0))
+         (prog-pre-final (sub p420 0 s10-off))
+         ;; 3. Truncated inter-scan DHT / DQT / DRI -> Err leniently!
+         (trunc-dht (cat p420-no (unhex "ffc40010")))
+         (trunc-dqt (cat b420-no (unhex "ffdb0020")))
+         (trunc-dri (cat b420-no (unhex "ffdd0004")))
+         ;; 4. Reserved 0xC8 and malformed post-scan DRI/DQT/DHT -> Err leniently!
+         (bad-c8 (cat b420-no (unhex "ffc8")))
+         (bad-dri (cat b420-no (unhex "ffdd000300")))
+         (bad-dqt (cat b420-no (unhex "ffdb000300")))
+         (bad-dht (cat b420-no (unhex "ffc4000399")))
+         ;; 5. Valid progressive + MPF trailer after primary EOI -> Ok leniently with identical pixels!
+         (mpf-p420 (cat p420 "MPF_TRAILER_BYTES_1234567890"))
+         (mpf-ok (match (jpeg/jpeg-decode-lenient mpf-p420)
+                   ((res/Err _) nil)
+                   ((res/Ok d) (equal (img/image-bytes (jpeg/jpegdecoded-image d)) (img/image-bytes im-p420)))))
+         ;; 6. Exact work debit on truncated trailing COM segment (40 trailing bytes charged against max-work).
+         (tcom40 (cat b420-no (unhex "fffe0080") (rep-s "X" 40)))
+         (p-base (jpeg/jpeg-decode-image-opts-work b420-no lopts 100000))
+         (p-com (jpeg/jpeg-decode-image-opts-work tcom40 lopts 100000))
+         (debit-ok (match p-base
+                     ((res/Err _) nil)
+                     ((res/Ok bpr)
+                      (match p-com
+                        ((res/Err _) nil)
+                        ((res/Ok cpr) (fx>= (fx- (cdr bpr) (cdr cpr)) 42)))))))
+    (and (fx> s2-off 0) (fx> s10-off s2-off)
+         (jerr? (jpeg/jpeg-decode-lenient prog-dc-only))
+         (not (jerr? (jpeg/jpeg-decode prog-dc-eoi)))
+         (not (jerr? (jpeg/jpeg-decode-lenient prog-dc-eoi)))
+         (jerr? (jpeg/jpeg-decode-lenient prog-pre-final))
+         (jerr? (jpeg/jpeg-decode-lenient trunc-dht))
+         (jerr? (jpeg/jpeg-decode-lenient trunc-dqt))
+         (jerr? (jpeg/jpeg-decode-lenient trunc-dri))
+         (jerr? (jpeg/jpeg-decode-lenient bad-c8))
+         (jerr? (jpeg/jpeg-decode-lenient bad-dri))
+         (jerr? (jpeg/jpeg-decode-lenient bad-dqt))
+         (jerr? (jpeg/jpeg-decode-lenient bad-dht))
+         mpf-ok debit-ok)))
+
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
@@ -632,4 +764,6 @@
     ((not (test-sof2-lazy-alloc-and-huff-wrap)) "FAIL: test-sof2-lazy-alloc-and-huff-wrap")
     ((not (test-sos-prealloc-bombs)) "FAIL: test-sos-prealloc-bombs")
     ((not (test-prog-al2-ah2-and-dry-zrl)) "FAIL: test-prog-al2-ah2-and-dry-zrl")
+    ((not (test-lenient-missing-eoi)) "FAIL: test-lenient-missing-eoi")
+    ((not (test-lenient-audit-regressions)) "FAIL: test-lenient-audit-regressions")
     (t "ALL_TESTS_PASSED")))
