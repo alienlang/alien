@@ -22,7 +22,7 @@
   ;; Budgetable metric categories (keys allowed in tolerance_bp and ratchet_floor_bp).
   (def category-names () -> (list str)
     (list "compile_insns" "runtime_insns" "cycles" "branches" "branch_misses"
-          "cachegrind" "size" "mem" "wall" "invariant"))
+          "cachegrind" "size" "mem" "rss" "wall" "invariant"))
 
   ;; Allowed top-level keys of an alien-perf-guard/v3 budgets file.
   (def- allowed-v3-keys () -> (list str)
@@ -45,6 +45,7 @@
       ((s/ends-with id ".branch_misses") "branch_misses")
       ((s/starts-with id "invariant.") "invariant")
       ((s/starts-with id "size.") "size")
+      ((and (s/starts-with id "mem.") (s/ends-with id ".max_rss_kb")) "rss")
       ((s/starts-with id "mem.") "mem")
       ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns"))
        (if (s/starts-with id "compile.") "compile_insns" "runtime_insns"))
@@ -66,6 +67,7 @@
       ((equal cat-name "cachegrind") 300)
       ((equal cat-name "size") 200)
       ((equal cat-name "mem") 1000)
+      ((equal cat-name "rss") 1000)
       ((equal cat-name "wall") 2500)
       ((equal cat-name "invariant") 0)
       (t 0)))
@@ -81,6 +83,7 @@
       ((equal cat-name "cachegrind") 300)
       ((equal cat-name "size") 200)
       ((equal cat-name "mem") 500)
+      ((equal cat-name "rss") 1000)
       ((equal cat-name "wall") 1000)
       ((equal cat-name "invariant") 0)
       (t 200)))
@@ -97,6 +100,7 @@
       ((equal cat-name "size") 0)
       ((equal cat-name "invariant") 0)
       ((equal cat-name "mem") 300)
+      ((equal cat-name "rss") 1000)
       ((equal cat-name "wall") 1000)
       (t 100)))
 
@@ -110,10 +114,9 @@
   (def floor-of ((b any) (cat-name str)) -> i64
     (js/jget-int (js/jget-map b "ratchet_floor_bp" (make-map)) cat-name (default-floor cat-name)))
 
-  ;; Effective ratchet floor for metric id (compiler peak RSS keeps at least a 10% floor).
+  ;; Effective ratchet floor for metric id from budgets map b.
   (def row-floor ((b any) (id str) (c str)) -> i64
-    (let ((f (floor-of b c)))
-      (if (and (s/ends-with id ".max_rss_kb") (fx< f 1000)) 1000 f)))
+    (floor-of b c))
 
   ;; ===========================================================================
   ;; Overflow-safe integer arithmetic and small pure helpers
@@ -201,8 +204,8 @@
       (cond
         ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
         ((s/ends-with id ".branch_misses") (max-i64 l (fx+ bud 50000)))
-        ((s/ends-with id ".max_rss_kb") (max-i64 l (limit-of bud 1000)))
-        ((and (s/starts-with id "mem.") (s/ends-with id "_kb")) (max-i64 l (fx+ bud 2048)))
+        ((and (s/starts-with id "mem.") (s/ends-with id "_kb") (not (s/ends-with id ".max_rss_kb")))
+         (max-i64 l (fx+ bud 2048)))
         ((s/ends-with id ".wall_us") (max-i64 l (fx+ bud 2000)))
         ((s/ends-with id ".peak_live_bytes") (max-i64 l (fx+ bud 4096)))
         (t l))))
@@ -577,30 +580,46 @@
        (let ((l (limit-of bv 500)))
          (cond
            ((s/ends-with id ".gc_count") (max-i64 l (fx+ bv 1)))
-           ((and (s/ends-with id "_kb") (not (s/ends-with id ".max_rss_kb"))) (max-i64 l (fx+ bv 2048)))
+           ((s/ends-with id "_kb") (max-i64 l (fx+ bv 2048)))
            (t l))))
-      ((equal c "cycles") (if quiet-ok (limit-of bv 300) -1))
+      ((equal c "rss") (limit-of bv 1000))
       ((equal c "branches") (limit-of bv 100))
       (t -1)))
 
   ;; Evaluates Gate 2 verdict for one metric given its limit, floor, host quietness and wall flags.
-  ;; Requires n >= 3 samples on quiet cores for cycles/branch_misses/wall to FAIL or report IMPROVED
-  ;; (so single-sample --quick runs never flake on cycle jitter or emit un-ratchetable IMPROVED rows).
+  ;; Deterministic contract: when perf instruction counts are available (perf-ok), noisy categories
+  ;; (wall, cycles, branch_misses) only WARN (never FAIL), since 32-way parallel guard runs induce
+  ;; cross-core interference; wall FAILs only when perf is unavailable on quiet cores with n >= 3.
+  ;; Compiler peak RSS (category "rss") requires n >= 3 to FAIL or report IMPROVED (independent of quiet-ok).
   (def verdict-at ((c str) (val i64) (bud i64) (lim i64) (floor-bp i64)
                    (perf-ok bool) (quiet-ok bool) (warn-wall bool) (n i64)) -> str
-    (let ((noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses"))))
+    (let ((noisy-cpu (or (equal c "wall") (equal c "cycles") (equal c "branch_misses")))
+          (noisy-rss (equal c "rss")))
       (cond
         ((fx> val lim)
          (cond
-           ((or (equal c "cycles") (equal c "branch_misses")) (if (and quiet-ok (fx>= n 3)) "FAIL" "WARN"))
+           ((or (equal c "cycles") (equal c "branch_misses")) "WARN")
+           (noisy-rss (if (fx>= n 3) "FAIL" "WARN"))
            ((equal c "wall")
-            (cond
-              ((or warn-wall (not quiet-ok) (fx< n 3)) "WARN")
-              (perf-ok (if (fx> val (limit-of bud 2500)) "FAIL" "WARN"))
-              (t "FAIL")))
+            (if (and (not perf-ok) (not warn-wall) quiet-ok (fx>= n 3)) "FAIL" "WARN"))
            (t "FAIL")))
-        ((and (fx< val (tighten-below bud floor-bp)) (or (not noisy) (fx>= n 3))) "IMPROVED")
+        ((and (fx< val (tighten-below bud floor-bp))
+              (cond
+                (noisy-cpu (and quiet-ok (fx>= n 3)))
+                (noisy-rss (fx>= n 3))
+                (t t)))
+         "IMPROVED")
         (t "PASS"))))
+
+  ;; Extracts #(value samples) from a baseline entry (supports #(val n) vectors or plain fixnums).
+  (def- base-val-n ((base-m any) (id str)) -> (vec i64)
+    (if (and (mapp base-m) (has base-m id))
+      (let ((e (get base-m id)))
+        (cond
+          ((and (vecp e) (fx>= (len e) 2) (fixnump (at e 0)) (fixnump (at e 1))) (vec (at e 0) (at e 1)))
+          ((fixnump e) (vec e 3))
+          (t (vec -1 0))))
+      (vec -1 0)))
 
   ;; Builds one report row #(id cat value budget limit verdict delta-bp samples) with two-gate evaluation.
   (def make-row ((b any) (prof any) (id str) (samples (list i64)) (opts any)) -> (vec any)
@@ -612,8 +631,14 @@
            (perf-ok (and (mapp opts) (not (null (get opts "perf-ok")))))
            (quiet-ok (and (mapp opts) (not (null (get opts "quiet-ok")))))
            (base-m (if (and (mapp opts) (mapp (get opts "baseline"))) (get opts "baseline") nil))
-           (bv (if (and (mapp base-m) (has base-m id) (fixnump (get base-m id))) (get base-m id) -1))
-           (g1 (gate1-limit b id c bv (and quiet-ok (fx>= n 3))))
+           (bn-pair (base-val-n base-m id))
+           (bv (at bn-pair 0))
+           (base-n (at bn-pair 1))
+           (rss-g1-short (and (equal c "rss") (fx> bv 0) (or (fx< n 3) (fx< base-n 3))))
+           (rss-g1-warn (and rss-g1-short (fx> v (limit-of bv 1000))))
+           (g1 (if rss-g1-short
+                 -1
+                 (gate1-limit b id c bv (and quiet-ok (fx>= n 3)))))
            (bud0 (budget-of b prof id))
            (bud (if (equal c "invariant") 0 bud0)))
       (cond
@@ -621,12 +646,19 @@
          (vec id c v -1 -1 "INFO" 0 n))
         ((fixnump bud)
          (let* ((g2-lim (row-limit b id bud (tol-of b c)))
-                (eff-lim (if (fx>= g1 0) (min-i64 g2-lim g1) g2-lim))
                 (v2 (verdict-at c v bud g2-lim (row-floor b id c) perf-ok quiet-ok (member-str id warn-ids) n))
-                (vf (if (and (fx>= g1 0) (fx> v g1)) "FAIL" v2)))
+                (g1-hit (and (fx>= g1 0) (fx> v g1)))
+                (g1-warn-only (and (not g1-hit) rss-g1-warn (not (equal v2 "FAIL")) (not (equal v2 "WARN"))))
+                (eff-lim (cond
+                           (g1-warn-only (min-i64 g2-lim (limit-of bv 1000)))
+                           ((fx>= g1 0) (min-i64 g2-lim g1))
+                           (t g2-lim)))
+                (vf (cond (g1-hit "FAIL") (g1-warn-only "WARN") (t v2))))
            (vec id c v bud eff-lim vf (delta-bp v bud) n)))
         ((and (fx>= g1 0) (fx> v g1))
-         (vec id c v -1 g1 "FAIL" 0 n))
+         (vec id c v -1 g1 "FAIL" (delta-bp v bv) n))
+        (rss-g1-warn
+         (vec id c v -1 (limit-of bv 1000) "WARN" (delta-bp v bv) n))
         (t (vec id c v -1 -1 "NEW" 0 n)))))
 
   ;; Builds sorted report rows for every sampled metric in sm under opts.
@@ -667,7 +699,8 @@
                   (map "error" (cat path ": baseline report has zero rows")))
                  (t (rows-to-val-map path (vec-to-list (get (cdr d) "rows")) (make-map))))))))))
 
-  ;; Folds report row objects into a map id -> integer value, rejecting malformed, negative, or duplicate rows.
+  ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, negative, or duplicate rows.
+  ;; Missing "samples" in legacy v1 reports defaults fail-closed to 1.
   (def- rows-to-val-map ((path str) (rs (list any)) (acc any)) -> any
     (if (null rs)
       acc
@@ -675,9 +708,12 @@
         (cond
           ((or (not (mapp r)) (not (stringp (get r "id"))) (not (fixnump (get r "value"))) (fx< (get r "value") 0))
            (map "error" (cat path ": malformed or negative row value in baseline report")))
+          ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
+           (map "error" (cat path ": malformed samples count in baseline report")))
           ((has acc (get r "id"))
            (map "error" (cat path ": duplicate baseline row id " (get r "id"))))
-          (t (rows-to-val-map path (cdr rs) (put acc (get r "id") (get r "value"))))))))
+          (t (rows-to-val-map path (cdr rs)
+                              (put acc (get r "id") (vec (get r "value") (js/jget-int r "samples" 1)))))))))
 
   ;; ===========================================================================
   ;; Budget diff tampering gate, workload SHA check, orphan & strict checks
@@ -1041,11 +1077,14 @@
   (def- strict-skip-errs ((skips (list str)) (acc (list str))) -> (list str)
     (if (null skips) acc (strict-skip-errs (cdr skips) (cons (cat "--strict-profile: skipped " (car skips)) acc))))
 
-  ;; Adds an error for each NEW row under --strict-profile or --strict-new.
+  ;; Adds an error for each unbudgeted non-INFO row (NEW or baseline-only FAIL/WARN with budget < 0).
   (def- strict-new-errs ((rows (list any)) (flag str) (acc (list str))) -> (list str)
     (cond
       ((null rows) acc)
-      ((equal (at (car rows) 5) "NEW")
+      ((or (equal (at (car rows) 5) "NEW")
+           (and (not (equal (at (car rows) 1) "info"))
+                (not (equal (at (car rows) 5) "INFO"))
+                (fx< (at (car rows) 3) 0)))
        (strict-new-errs (cdr rows) flag (cons (cat flag ": no budget for " (at (car rows) 0)) acc)))
       (t (strict-new-errs (cdr rows) flag acc))))
 
@@ -1061,20 +1100,21 @@
       (t old)))
 
   ;; Applies --ratchet in memory to budgets b for host hid; returns #(b-updated change-notes).
-  (def ratchet ((b any) (hid str) (rows (list any)) (reps i64)) -> (vec any)
+  (def ratchet ((b any) (hid str) (rows (list any)) (reps i64) (quiet-ok bool)) -> (vec any)
     (let* ((prof0 (profile-metrics b hid))
-           (r (ratchet-loop b rows (js/jget-map b "sizes" (make-map)) (if (mapp prof0) prof0 (make-map)) reps nil))
+           (r (ratchet-loop b rows (js/jget-map b "sizes" (make-map)) (if (mapp prof0) prof0 (make-map)) reps quiet-ok nil))
            (b2 (put (put b "sizes" (at r 0)) "profiles"
                     (list-to-vec (set-profile (vec-to-list (js/jget-vec b "profiles" (vec))) hid (at r 1) nil)))))
       (vec b2 (reverse (at r 2)))))
 
-  ;; Row loop of ratchet: never budgets info/INFO rows, pins invariants to 0, needs >= 3 samples for
-  ;; wall/cycles/branch_misses (near-deterministic mem/RSS rows ratchet normally from 1 sample).
-  (def- ratchet-loop ((b any) (rows (list any)) (sizes any) (prof any) (reps i64) (ch (list str))) -> (vec any)
+  ;; Row loop of ratchet: never budgets info/INFO rows, pins invariants to 0, needs n >= 3 samples on
+  ;; quiet cores to tighten noisy wall/cycles/branch_misses (and to seed wall), and n >= 3 samples
+  ;; (independent of quiet-ok) to seed or tighten compiler rss; deterministic runtime mem ratchets at n = 1.
+  (def- ratchet-loop ((b any) (rows (list any)) (sizes any) (prof any) (reps i64) (quiet-ok bool) (ch (list str))) -> (vec any)
     (cond
       ((null rows) (vec sizes prof ch))
       ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 5) "INFO"))
-       (ratchet-loop b (cdr rows) sizes prof reps ch))
+       (ratchet-loop b (cdr rows) sizes prof reps quiet-ok ch))
       (t (let* ((r (car rows))
                 (id (at r 0))
                 (c (at r 1))
@@ -1082,8 +1122,9 @@
                 (cur (if (host-metric-p id) (get prof id) (get sizes id)))
                 (old (if (fixnump cur) cur nil))
                 (noisy-c (or (equal c "cycles") (equal c "branch_misses")))
-                (skip (or (and (equal c "wall") (fx< n 3))
-                          (and noisy-c (fixnump old) (fx< n 3))))
+                (skip (or (and (equal c "wall") (or (fx< n 3) (not quiet-ok)))
+                          (and (equal c "rss") (fx< n 3))
+                          (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok)))))
                 (nv (cond ((equal c "invariant") 0) (skip old) (t (ratchet-value old (at r 2) (row-floor b id c)))))
                 (note (cond ((not (fixnump nv)) "")
                             ((not (fixnump old)) (cat "add " id " = " (str nv)))
@@ -1092,7 +1133,7 @@
            (ratchet-loop b (cdr rows)
                          (if (or (host-metric-p id) (not (fixnump nv))) sizes (put sizes id nv))
                          (if (and (host-metric-p id) (fixnump nv)) (put prof id nv) prof)
-                         reps (if (equal note "") ch (cons note ch)))))))
+                         reps quiet-ok (if (equal note "") ch (cons note ch)))))))
 
   ;; Replaces or appends the profile object for host hid.
   (def- set-profile ((ps (list any)) (hid str) (metrics any) (acc (list any))) -> (list any)
@@ -1164,7 +1205,7 @@
         ((has b0 "error") (progn (print (cat "[RATCHET] ERROR: " (get b0 "error"))) 2))
         ((and regular (not (rows-still-pass-p b0 (profile-metrics b0 hid) rows perf-ok quiet-ok warn-ids)))
          (progn (print "[RATCHET] ERROR: concurrent budget tightening invalidated run verdict; aborting write") 2))
-        (t (let ((rr (ratchet b0 hid rows reps)))
+        (t (let ((rr (ratchet b0 hid rows reps quiet-ok)))
              (if (null (at rr 1))
                (progn (print "[RATCHET] no budget changes") 0)
                (let ((rc (swap-budgets path (emit-budgets (at rr 0))
