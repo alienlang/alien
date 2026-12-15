@@ -635,8 +635,14 @@ xal_run_alien_s(Opts) ->
                             false -> case al_truthy(EmitPre) of
                                 true -> case ((not (InFile =:= nil orelse InFile =:= [])) orelse
                                     (not (Sources =:= nil orelse Sources =:= [])) orelse
-                                    al_truthy(ImportPre)) of
-                                    true -> xal_err("--emit-prelude cannot be combined with --file, --source, or --import-prelude");
+                                    al_truthy(ImportPre) orelse
+                                    (not al_null(al_map_get_or(Opts, "roots", nil))) orelse
+                                    (not (QdefsRaw =:= nil orelse QdefsRaw =:= [])) orelse
+                                    al_truthy(StandaloneP) orelse
+                                    (not al_null(al_map_get_or(Opts, "mmio-model", nil))) orelse
+                                    (not (IsaOracle =:= nil orelse IsaOracle =:= [])) orelse
+                                    al_truthy(al_map_get_or(Opts, "model-unchecked", nil))) of
+                                    true -> xal_err("--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked");
                                     false -> xal_as_finish_output(Opts, ModName, xal_as_emit_prelude_standalone(ModName), nil, PreMod, nil, T0)
                                 end;
                                 false -> case ((not (InFile =:= nil orelse InFile =:= [])) andalso
@@ -1016,23 +1022,31 @@ xal_run_extract_file(Opts) ->
         end
     end.
 
-%% Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+%% Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 % local
 % !caps: (!io !fs !exec !try)
 % -spec xal_run_emit_prelude(#{string() => any()}) -> integer().
 xal_run_emit_prelude(Opts) ->
-    OutPath = al_map_get_or(Opts, "out", nil),
-    Res = xal_emit_prelude_standalone(),
-    case (not (OutPath =:= nil orelse OutPath =:= [])) of
-        true ->
-            Werr = xal_safe_write_out(OutPath, Res, nil),
-            case (not (Werr =:= nil orelse Werr =:= [])) of
-                true -> xal_err(Werr);
-                false -> 0
-            end;
+    case ((not al_null(al_map_get_or(Opts, "file", nil))) orelse
+        al_truthy(al_map_get_or(Opts, "import-prelude", nil)) orelse
+        (not al_null(al_map_get_or(Opts, "roots", nil))) orelse
+        al_truthy(al_map_get_or(Opts, "module-set", nil)) orelse
+        al_truthy(al_map_get_or(Opts, "stats", nil))) of
+        true -> xal_err("--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats");
         false ->
-            xal_write_stdout(Res),
-            0
+            OutPath = al_map_get_or(Opts, "out", nil),
+            Res = xal_emit_prelude_standalone(),
+            case (not (OutPath =:= nil orelse OutPath =:= [])) of
+                true ->
+                    Werr = xal_safe_write_out(OutPath, Res, nil),
+                    case (not (Werr =:= nil orelse Werr =:= [])) of
+                        true -> xal_err(Werr);
+                        false -> 0
+                    end;
+                false ->
+                    xal_write_stdout(Res),
+                    0
+            end
     end.
 
 %% Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.

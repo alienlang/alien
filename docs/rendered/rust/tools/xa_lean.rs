@@ -613,8 +613,16 @@ fn xal_run_alien_s(opts: HashMap<String, Val>) -> i64 {
     } else if ((!isa_oracle.is_none()) && (!((isa_oracle == "x86-64") || (isa_oracle == "aarch64")))) {
         xal_err(concat("invalid --isa-oracle (expected x86-64 or aarch64): ", isa_oracle))
     } else if al_truthy(&(emit_pre)) {
-        if ((!in_file.is_none()) || (!sources.is_none()) || al_truthy(&(import_pre))) {
-            xal_err("--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+        if ((!in_file.is_none()) ||
+            (!sources.is_none()) ||
+            al_truthy(&(import_pre)) ||
+            (!((al_map_get_or(opts, "roots", None)).is_none())) ||
+            (!qdefs_raw.is_none()) ||
+            al_truthy(&(standalone_p)) ||
+            (!((al_map_get_or(opts, "mmio-model", None)).is_none())) ||
+            (!isa_oracle.is_none()) ||
+            al_truthy(&(al_map_get_or(opts, "model-unchecked", None)))) {
+            xal_err("--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked")
         } else {
             xal_as_finish_output(opts, mod_name, xal_as_emit_prelude_standalone(mod_name), None, pre_mod, None, t0)
         }
@@ -967,22 +975,30 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
     }
 }
 
-/// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+/// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 // local
 // !caps: (!io !fs !exec !try)
 fn xal_run_emit_prelude(opts: HashMap<String, Val>) -> i64 {
-    let out_path = al_map_get_or(opts, "out", None);
-    let res = xal_emit_prelude_standalone();
-    if (!out_path.is_none()) {
-        let werr = xal_safe_write_out(out_path, res, None);
-        if (!werr.is_none()) {
-            xal_err(werr)
+    if ((!((al_map_get_or(opts, "file", None)).is_none())) ||
+        al_truthy(&(al_map_get_or(opts, "import-prelude", None))) ||
+        (!((al_map_get_or(opts, "roots", None)).is_none())) ||
+        al_truthy(&(al_map_get_or(opts, "module-set", None))) ||
+        al_truthy(&(al_map_get_or(opts, "stats", None)))) {
+        xal_err("--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats")
+    } else {
+        let out_path = al_map_get_or(opts, "out", None);
+        let res = xal_emit_prelude_standalone();
+        if (!out_path.is_none()) {
+            let werr = xal_safe_write_out(out_path, res, None);
+            if (!werr.is_none()) {
+                xal_err(werr)
+            } else {
+                0
+            }
         } else {
+            xal_write_stdout(res);
             0
         }
-    } else {
-        xal_write_stdout(res);
-        0
     }
 }
 

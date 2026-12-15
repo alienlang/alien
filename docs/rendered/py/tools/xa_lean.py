@@ -570,8 +570,16 @@ def xal_run_alien_s(opts: dict[str, Any]) -> int:
         (not (al_equal(isa_oracle, "x86-64") or al_equal(isa_oracle, "aarch64")))):
         return xal_err(("invalid --isa-oracle (expected x86-64 or aarch64): " + isa_oracle))
     elif al_truthy(emit_pre):
-        if ((not (in_file is None)) or (not (sources is None)) or al_truthy(import_pre)):
-            return xal_err("--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+        if ((not (in_file is None)) or
+            (not (sources is None)) or
+            al_truthy(import_pre) or
+            (not (al_map_get_or(opts, "roots", None) is None)) or
+            (not (qdefs_raw is None)) or
+            al_truthy(standalone_p) or
+            (not (al_map_get_or(opts, "mmio-model", None) is None)) or
+            (not (isa_oracle is None)) or
+            al_truthy(al_map_get_or(opts, "model-unchecked", None))):
+            return xal_err("--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked")
         else:
             return xal_as_finish_output(opts, mod_name, xal_as_emit_prelude_standalone(mod_name), None, pre_mod, None, t0)
     elif ((not (in_file is None)) and (not (sources is None))):
@@ -845,21 +853,28 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
                                 xal_write_stderr((st_line + "\n"))
                             return 0
 
-# Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+# Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 # local
 # !caps: (!io !fs !exec !try)
 def xal_run_emit_prelude(opts: dict[str, Any]) -> int:
-    out_path = al_map_get_or(opts, "out", None)
-    res = xal_emit_prelude_standalone()
-    if (not (out_path is None)):
-        werr = xal_safe_write_out(out_path, res, None)
-        if (not (werr is None)):
-            return xal_err(werr)
-        else:
-            return 0
+    if ((not (al_map_get_or(opts, "file", None) is None)) or
+        al_truthy(al_map_get_or(opts, "import-prelude", None)) or
+        (not (al_map_get_or(opts, "roots", None) is None)) or
+        al_truthy(al_map_get_or(opts, "module-set", None)) or
+        al_truthy(al_map_get_or(opts, "stats", None))):
+        return xal_err("--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats")
     else:
-        xal_write_stdout(res)
-        return 0
+        out_path = al_map_get_or(opts, "out", None)
+        res = xal_emit_prelude_standalone()
+        if (not (out_path is None)):
+            werr = xal_safe_write_out(out_path, res, None)
+            if (not (werr is None)):
+                return xal_err(werr)
+            else:
+                return 0
+        else:
+            xal_write_stdout(res)
+            return 0
 
 # Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 # !caps: (!io !fs !exec !actors !try)
