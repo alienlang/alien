@@ -53,6 +53,7 @@
   (gradle-home str)
   (probe-home str)
   (probe-xdg str)
+  (probe-android str)
   (kt-stdlib str)
   (sdk-dir str)
   (dexdump-bin str)
@@ -275,8 +276,10 @@
 
 ;; Prepare an isolated GRADLE_USER_HOME sharing the offline dependency cache via an absolute symlink.
 (def- setup-gradle-home ((work-dir str) (home str)) -> str (!exec !fs-ro !io)
-  (let* ((raw-gh (sh/getenv-or "GRADLE_USER_HOME" (cat home "/.gradle")))
+  (let* ((env-gh (sh/getenv-or "GRADLE_USER_HOME" ""))
+         (raw-gh (if (equal env-gh "") (cat home "/.gradle") env-gh))
          (base-gh (sh/abs-path raw-gh))
+         (_ (if (null base-gh) (error (cat "bench_clean_aot_edit: invalid GRADLE_USER_HOME: " raw-gh)) 0))
          (gh (cat work-dir "/gradle_user_home"))
          (src-caches (cat base-gh "/caches"))
          (dst-caches (cat gh "/caches")))
@@ -286,13 +289,22 @@
       "")
     gh))
 
+;; Build JAVA_TOOL_OPTIONS with an isolated user.home while preserving any caller-supplied JVM options.
+(def- gradle-java-tool-opts ((probe-home str)) -> str (!exec !fs-ro)
+  (let ((cur (trim-ws (sh/getenv-or "JAVA_TOOL_OPTIONS" "")))
+        (opt (cat "\"-Duser.home=" probe-home "\"")))
+    (if (equal cur "") opt (cat cur " " opt))))
+
 ;; Stop Gradle and Kotlin compiler daemons belonging solely to this probe's isolated homes.
-(def- stop-gradle-daemons ((te ToolEnv)) -> i64 (!exec !io)
+(def- stop-gradle-daemons ((te ToolEnv)) -> i64 (!exec !fs-ro !io)
   (run-exec-to 30 (list "env"
+                        "LC_ALL=C"
                         (cat "HOME=" (toolenv-probe-home te))
                         (cat "XDG_DATA_HOME=" (toolenv-probe-xdg te))
+                        (cat "ANDROID_USER_HOME=" (toolenv-probe-android te))
                         (cat "JAVA_HOME=" (toolenv-java-home te))
                         (cat "GRADLE_USER_HOME=" (toolenv-gradle-home te))
+                        (cat "JAVA_TOOL_OPTIONS=" (gradle-java-tool-opts (toolenv-probe-home te)))
                         (toolenv-gradle-bin te) "--stop"))
   (run-exec-to 5 (list "sleep" "2"))
   0)
@@ -329,7 +341,8 @@
          (gh (setup-gradle-home work-dir home))
          (p-home (cat work-dir "/probe_home"))
          (p-xdg (cat work-dir "/probe_xdg"))
-         (_ (must-exec-to 15 (list "mkdir" "-p" p-home p-xdg) "mkdir probe home/xdg"))
+         (p-and (cat work-dir "/probe_android"))
+         (_ (must-exec-to 15 (list "mkdir" "-p" p-home p-xdg p-and) "mkdir probe isolated homes"))
          (bdir (if (not (equal bin-dir ""))
                  bin-dir
                  (let ((d (cat work-dir "/bins")))
@@ -341,7 +354,7 @@
                                           "--file" "examples/touch/emit_kotlin.aln" "--bin" (cat d "/emit_kotlin"))
                                  "build emit_kotlin")
                    d))))
-    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle gh p-home p-xdg
+    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle gh p-home p-xdg p-and
                   kt-stdlib sdk-dir dexdump clang perf (cat bdir "/emit_arm64") (cat bdir "/emit_kotlin"))))
 
 ;; Split newline-separated string into non-empty lines.
@@ -643,14 +656,17 @@
          "    } finally { sess.close(); }\n"
          "  }\n}\n")))
 
-;; Run one Gradle command with isolated HOME/XDG/GRADLE_USER_HOME, JDK 21, and offline mode.
-(def- run-gradle ((te ToolEnv) (proj str) (secs i64) (extra (list str)) (log-p str) (label str)) -> i64 (!exec !fs !io)
+;; Run one Gradle command with isolated HOME/user.home/XDG/ANDROID/GRADLE homes, LC_ALL=C, JDK 21, offline mode.
+(def- run-gradle ((te ToolEnv) (proj str) (secs i64) (extra (list str)) (log-p str) (label str)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((t0 (sys-time-ns))
          (argv (append (list "env"
+                             "LC_ALL=C"
                              (cat "HOME=" (toolenv-probe-home te))
                              (cat "XDG_DATA_HOME=" (toolenv-probe-xdg te))
+                             (cat "ANDROID_USER_HOME=" (toolenv-probe-android te))
                              (cat "JAVA_HOME=" (toolenv-java-home te))
                              (cat "GRADLE_USER_HOME=" (toolenv-gradle-home te))
+                             (cat "JAVA_TOOL_OPTIONS=" (gradle-java-tool-opts (toolenv-probe-home te)))
                              (toolenv-gradle-bin te) "-p" proj "--offline"
                              "-Dorg.gradle.daemon.idletimeout=180000")
                        extra))
@@ -830,38 +846,68 @@
            (b1 (mod (+ b a1) 65521)))
       (adler32-loop s (+ i 1) n a1 b1))))
 
-;; Check whether a 3-byte DEX version string is an official Android DEX format version.
+;; Check whether a 3-byte DEX version string is a supported 112-byte-header DEX format version.
 (def- valid-dex-version? ((v str)) -> bool
   (or (equal v "035") (equal v "037") (equal v "038")
-      (equal v "039") (equal v "040") (equal v "041")))
+      (equal v "039") (equal v "040")))
 
-;; Check whether a 16-bit map item type code is defined by the Android DEX specification.
-(def- valid-dex-map-type? ((tp i64)) -> bool
-  (or (and (>= tp 0) (<= tp 8))
-      (and (>= tp 4096) (<= tp 4099))
-      (and (>= tp 8192) (<= tp 8198))
-      (= tp 61440)))
+;; Return the minimum encoded byte size per item for an official DEX map_list type code, or 0 if unknown.
+(def- dex-map-min-item-bytes ((tp i64)) -> i64
+  (cond
+    ((= tp 0) 112)
+    ((or (= tp 1) (= tp 2) (= tp 7)) 4)
+    ((= tp 3) 12)
+    ((or (= tp 4) (= tp 5) (= tp 8)) 8)
+    ((= tp 6) 32)
+    ((and (>= tp 4096) (<= tp 4099)) 4)
+    ((= tp 8192) 4)
+    ((or (= tp 8193) (= tp 8198)) 16)
+    ((or (= tp 8194) (= tp 8196)) 2)
+    ((= tp 8195) 3)
+    ((or (= tp 8197) (= tp 61440)) 1)
+    (t 0)))
 
-;; Validate every DEX map_list entry for known type, zero padding, bounds, uniqueness, and required items.
-(def- validate-dex-map-loop ((dex str) (base i64) (i i64) (cnt i64) (n i64) (map-off i64)
-                             (seen (map i64 bool)) (saw-hdr bool) (saw-map bool)) -> bool
+;; Verify a DEX map_list item matches header-indexed table counts/offsets and fits within section bounds.
+(def- dex-map-item-ok? ((dex str) (tp i64) (sz i64) (ioff i64) (n i64)
+                        (map-off i64) (data-off i64) (data-end i64)) -> bool
+  (let* ((min-b (dex-map-min-item-bytes tp))
+         (sec-end (if (>= tp 4096) data-end n))
+         (in-sec (if (>= tp 4096)
+                   (and (>= ioff data-off) (< ioff data-end))
+                   (and (>= ioff 0) (< ioff n))))
+         (fits (and (> min-b 0) in-sec (<= sz (/ (- sec-end ioff) min-b)))))
+    (and fits
+         (cond
+           ((= tp 0) (and (= sz 1) (= ioff 0)))
+           ((= tp 4096) (and (= sz 1) (= ioff map-off)))
+           ((= tp 1) (and (= sz (load-u32le dex 56)) (= ioff (load-u32le dex 60))))
+           ((= tp 2) (and (= sz (load-u32le dex 64)) (= ioff (load-u32le dex 68))))
+           ((= tp 3) (and (= sz (load-u32le dex 72)) (= ioff (load-u32le dex 76))))
+           ((= tp 4) (and (= sz (load-u32le dex 80)) (= ioff (load-u32le dex 84))))
+           ((= tp 5) (and (= sz (load-u32le dex 88)) (= ioff (load-u32le dex 92))))
+           ((= tp 6) (and (= sz (load-u32le dex 96)) (= ioff (load-u32le dex 100))))
+           ((= tp 8194) (= sz (load-u32le dex 56)))
+           (t t)))))
+
+;; Validate every DEX map_list entry for known type, zero padding, header agreement, extents, and required items.
+(def- validate-dex-map-loop ((dex str) (base i64) (i i64) (cnt i64) (n i64)
+                             (map-off i64) (data-off i64) (data-end i64)
+                             (seen (map i64 bool)) (saw-hdr bool) (saw-map bool)
+                             (saw-sids bool) (saw-sdat bool)) -> bool
   (if (>= i cnt)
-    (and saw-hdr saw-map)
+    (and saw-hdr saw-map saw-sids saw-sdat)
     (let* ((p (+ base (* i 12)))
            (tp (load-u16le dex p))
            (unused (load-u16le dex (+ p 2)))
            (sz (load-u32le dex (+ p 4)))
            (ioff (load-u32le dex (+ p 8))))
-      (if (and (valid-dex-map-type? tp)
-               (= unused 0)
+      (if (and (= unused 0)
                (> sz 0)
-               (>= ioff 0)
-               (< ioff n)
                (not (has seen tp))
-               (if (= tp 0) (and (= sz 1) (= ioff 0)) t)
-               (if (= tp 4096) (and (= sz 1) (= ioff map-off)) t))
-        (validate-dex-map-loop dex base (+ i 1) cnt n map-off
-                               (put seen tp t) (or saw-hdr (= tp 0)) (or saw-map (= tp 4096)))
+               (dex-map-item-ok? dex tp sz ioff n map-off data-off data-end))
+        (validate-dex-map-loop dex base (+ i 1) cnt n map-off data-off data-end
+                               (put seen tp t) (or saw-hdr (= tp 0)) (or saw-map (= tp 4096))
+                               (or saw-sids (= tp 1)) (or saw-sdat (= tp 8194)))
         nil))))
 
 ;; Decode an unsigned LEB128 integer within [p, lim), returning (next-pos . value) or (-1 . 0).
@@ -876,7 +922,7 @@
             (cons (+ p 1) val)
             (decode-uleb128 dex (+ p 1) lim (* shift 128) (+ steps 1) val)))))))
 
-;; Verify NUL-terminated MUTF-8 string bytes in [p, lim) have exactly want UTF-16 code units.
+;; Verify NUL-terminated canonical MUTF-8 bytes in [p, lim) have exactly want UTF-16 code units.
 (def- validate-mutf8-len ((dex str) (p i64) (lim i64) (units i64) (want i64)) -> bool
   (if (>= p lim)
     nil
@@ -885,16 +931,24 @@
         ((= b 0) (= units want))
         ((< b 128) (validate-mutf8-len dex (+ p 1) lim (+ units 1) want))
         ((and (>= b 192) (< b 224))
-         (if (and (< (+ p 1) lim) (= (/ (byte dex (+ p 1)) 64) 2))
-           (validate-mutf8-len dex (+ p 2) lim (+ units 1) want)
+         (if (< (+ p 1) lim)
+           (let ((b1 (byte dex (+ p 1))))
+             (if (and (= (/ b1 64) 2)
+                      (or (and (= b 192) (= b1 128)) (>= b 194)))
+               (validate-mutf8-len dex (+ p 2) lim (+ units 1) want)
+               nil))
            nil))
         ((and (>= b 224) (< b 240))
-         (if (and (< (+ p 2) lim) (= (/ (byte dex (+ p 1)) 64) 2) (= (/ (byte dex (+ p 2)) 64) 2))
-           (validate-mutf8-len dex (+ p 3) lim (+ units 1) want)
+         (if (< (+ p 2) lim)
+           (let ((b1 (byte dex (+ p 1))) (b2 (byte dex (+ p 2))))
+             (if (and (= (/ b1 64) 2) (= (/ b2 64) 2)
+                      (or (> b 224) (>= b1 160)))
+               (validate-mutf8-len dex (+ p 3) lim (+ units 1) want)
+               nil))
            nil))
         (t nil)))))
 
-;; Validate every DEX string_ids entry lies within data and matches its declared MUTF-8 length.
+;; Validate every DEX string_ids entry lies within data and matches its declared canonical MUTF-8 length.
 (def- validate-dex-strings-loop ((dex str) (str-off i64) (i i64) (cnt i64)
                                  (data-off i64) (data-end i64)) -> bool
   (if (>= i cnt)
@@ -909,9 +963,15 @@
 
 ;; Verify a required non-empty 4-byte-aligned DEX table lies within [112, n].
 (def- dex-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
-  (and (> cnt 0) (>= off 112) (= (mod off 4) 0) (<= (+ off (* cnt elem-bytes)) n)))
+  (and (> cnt 0) (>= off 112) (< off n) (= (mod off 4) 0) (<= cnt (/ (- n off) elem-bytes))))
 
-;; Validate DEX magic, supported version, header invariants, Adler-32, map, and string tables.
+;; Verify an optional 4-byte-aligned DEX header table is either (0, 0) or strictly within [112, n].
+(def- dex-opt-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
+  (if (= cnt 0)
+    (= off 0)
+    (dex-table-ok? cnt off elem-bytes n)))
+
+;; Validate DEX magic, supported 112-byte-header version, Adler-32, map, and string tables.
 (def- validate-dex-bytes ((dex str) (label str)) -> i64
   (let ((n (len dex)))
     (if (and (>= n 112)
@@ -923,20 +983,26 @@
              (= (load-u32le dex 40) 305419896)
              (= (load-u32le dex 8) (adler32-loop dex 12 n 1 0)))
       (let* ((map-off (load-u32le dex 52))
-             (map-ok (and (>= map-off 112) (= (mod map-off 4) 0) (<= (+ map-off 4) n)
-                          (let ((msz (load-u32le dex map-off)))
-                            (and (> msz 0) (<= msz 64) (<= (+ map-off 4 (* msz 12)) n)
-                                 (validate-dex-map-loop dex (+ map-off 4) 0 msz n map-off (map) nil nil)))))
              (str-cnt (load-u32le dex 56))
              (str-off (load-u32le dex 60))
              (str-ok (dex-table-ok? str-cnt str-off 4 n))
              (typ-ok (dex-table-ok? (load-u32le dex 64) (load-u32le dex 68) 4 n))
+             (pro-ok (dex-opt-table-ok? (load-u32le dex 72) (load-u32le dex 76) 12 n))
+             (fld-ok (dex-opt-table-ok? (load-u32le dex 80) (load-u32le dex 84) 8 n))
+             (mth-ok (dex-opt-table-ok? (load-u32le dex 88) (load-u32le dex 92) 8 n))
              (cls-ok (dex-table-ok? (load-u32le dex 96) (load-u32le dex 100) 32 n))
              (data-sz (load-u32le dex 104))
              (data-off (load-u32le dex 108))
-             (data-ok (and (> data-sz 0) (>= data-off 112) (<= (+ data-off data-sz) n))))
-        (if (and map-ok str-ok typ-ok cls-ok data-ok
-                 (validate-dex-strings-loop dex str-off 0 str-cnt data-off (+ data-off data-sz)))
+             (data-end (+ data-off data-sz))
+             (data-ok (and (> data-sz 0) (>= data-off 112) (= (mod data-off 4) 0)
+                           (= (mod data-sz 4) 0) (<= data-end n)))
+             (map-ok (and data-ok (>= map-off data-off) (= (mod map-off 4) 0) (<= (+ map-off 4) data-end)
+                          (let ((msz (load-u32le dex map-off)))
+                            (and (> msz 0) (<= msz 64) (<= (+ map-off 4 (* msz 12)) data-end)
+                                 (validate-dex-map-loop dex (+ map-off 4) 0 msz n map-off data-off data-end
+                                                        (map) nil nil nil nil))))))
+        (if (and map-ok str-ok typ-ok pro-ok fld-ok mth-ok cls-ok data-ok
+                 (validate-dex-strings-loop dex str-off 0 str-cnt data-off data-end))
           0
           (error (cat label ": invalid DEX section, map, or string table layout"))))
       (error (cat label ": invalid DEX magic, version, header, or Adler-32 checksum")))))
@@ -1206,25 +1272,32 @@
 (def- push-ascii-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
   (if (>= i n) sb (push-ascii-loop (strbuf-push-byte! sb (byte s i)) s (+ i 1) n)))
 
-;; Build a 208-byte DEX fixture with explicit version, map item type, string count/second-offset, and declared length.
-(def- make-edit-dex-fixture ((ver str) (map-tp0 i64) (str-cnt i64) (str1-off i64)
+;; Build a structurally faithful 272-byte DEX fixture with configurable version, map type/count, and string payload.
+(def- make-edit-dex-fixture ((ver str) (map-tp0 i64) (sdat-cnt i64) (str-cnt i64) (str1-off i64)
                              (payload str) (decl-len i64)) -> str
   (let* ((pl (len payload))
-         (pad (- 36 (+ 2 pl)))
-         (fields (list 208 112 305419896 0 0 180 str-cnt 112 1 112 0 0 0 0 0 0 1 112 96 112
-                       144 str1-off 0 0 0 0 0 0))
+         (pad (- 40 (+ 2 pl)))
+         (fields (list 272 112 305419896 0 0 196
+                       str-cnt 112 1 120 0 0 0 0 0 0 1 124 116 156
+                       156 str1-off 0 0 0 0 0 0 0 0 0))
          (tail (strbuf-to-str
                  (push-u32le-list
                    (push-zeros
                      (strbuf-push-byte!
                        (push-ascii-loop
                          (strbuf-push-byte!
-                           (push-u32le-list (push-zeros (strbuf-new 208) 20) fields)
+                           (push-u32le-list (push-zeros (strbuf-new 272) 20) fields)
                            decl-len)
                          payload 0 pl)
                        0)
                      pad)
-                   (list 2 map-tp0 1 0 4096 1 180))))
+                   (list 6
+                         map-tp0 1 0
+                         1 str-cnt 112
+                         2 1 120
+                         6 1 124
+                         8194 sdat-cnt 156
+                         4096 1 196))))
          (ck (adler32-loop tail 0 (len tail) 1 0))
          (hdr (strbuf-to-str
                 (push-u32le
@@ -1239,6 +1312,10 @@
                             (byte ver 0)) (byte ver 1)) (byte ver 2)) 0)
                   ck))))
     (cat hdr tail)))
+
+;; Build a 2-byte raw string payload for MUTF-8 regression fixtures.
+(def- pair-bytes ((b0 i64) (b1 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
 
 ;; Exercise Kotlin report, assemble log, and DEX structure/string_ids validators offline.
 (def- edit-self-check () -> i64 (!io !try)
@@ -1256,18 +1333,25 @@
          (bad-log "Dex builder is incremental : false\n35 actionable tasks: 4 executed, 31 up-to-date\n")
          (bad-log-135 "Dex builder is incremental : true\n135 actionable tasks: 4 executed, 31 up-to-date\n")
          (tok "50756c736545646974")
-         (dex (make-edit-dex-fixture "035" 0 1 0 tok (len tok)))
-         (bad-ver999 (make-edit-dex-fixture "999" 0 1 0 tok (len tok)))
-         (bad-maptp (make-edit-dex-fixture "035" 39321 1 0 tok (len tok)))
-         (bad-len1 (make-edit-dex-fixture "035" 0 1 0 tok 1))
-         (bad-oob2 (make-edit-dex-fixture "035" 0 2 99999 tok (len tok)))
-         (bad-ck (cat (sub dex 0 207) "X"))
+         (dex (make-edit-dex-fixture "035" 0 1 1 0 tok (len tok)))
+         (dex-nul (make-edit-dex-fixture "035" 0 1 1 0 (pair-bytes 192 128) 1))
+         (bad-ver999 (make-edit-dex-fixture "999" 0 1 1 0 tok (len tok)))
+         (bad-ver041 (make-edit-dex-fixture "041" 0 1 1 0 tok (len tok)))
+         (bad-maptp (make-edit-dex-fixture "035" 39321 1 1 0 tok (len tok)))
+         (bad-mapcnt (make-edit-dex-fixture "035" 0 4294967295 1 0 tok (len tok)))
+         (bad-overlong (make-edit-dex-fixture "035" 0 1 1 0 (pair-bytes 193 129) 1))
+         (bad-len1 (make-edit-dex-fixture "035" 0 1 1 0 tok 1))
+         (bad-oob2 (make-edit-dex-fixture "035" 0 2 2 99999 tok (len tok)))
+         (bad-ck (cat (sub dex 0 271) "X"))
          (r-bad-rep (xa-try (lambda () (verify-kotlin-report-text bad-rep kt "fx" "fx.txt"))))
          (r-bad-false (xa-try (lambda () (verify-kotlin-report-text bad-rep-false kt "fx" "fx.txt"))))
          (r-bad-log (xa-try (lambda () (verify-assemble-log-text bad-log "fx"))))
          (r-bad-135 (xa-try (lambda () (verify-assemble-log-text bad-log-135 "fx"))))
          (r-bad-ver (xa-try (lambda () (validate-dex-bytes bad-ver999 "fx"))))
+         (r-bad-041 (xa-try (lambda () (validate-dex-bytes bad-ver041 "fx"))))
          (r-bad-map (xa-try (lambda () (validate-dex-bytes bad-maptp "fx"))))
+         (r-bad-cnt (xa-try (lambda () (validate-dex-bytes bad-mapcnt "fx"))))
+         (r-bad-ovl (xa-try (lambda () (validate-dex-bytes bad-overlong "fx"))))
          (r-bad-len (xa-try (lambda () (validate-dex-bytes bad-len1 "fx"))))
          (r-bad-str-len (xa-try (lambda () (dex-has-string? bad-len1 tok))))
          (r-bad-str-oob (xa-try (lambda () (dex-has-string? bad-oob2 tok))))
@@ -1275,13 +1359,16 @@
     (if (and (= (verify-kotlin-report-text good-rep kt "fx" "fx.txt") 0)
              (= (verify-assemble-log-text good-log "fx") 0)
              (= (validate-dex-bytes dex "fx") 0)
+             (= (validate-dex-bytes dex-nul "fx") 0)
              (dex-has-string? dex tok)
              (not (dex-has-string? dex "50756c736520"))
              (eq (at r-bad-rep 0) 'err) (eq (at r-bad-false 0) 'err)
              (eq (at r-bad-log 0) 'err) (eq (at r-bad-135 0) 'err)
-             (eq (at r-bad-ver 0) 'err) (eq (at r-bad-map 0) 'err)
-             (eq (at r-bad-len 0) 'err) (eq (at r-bad-str-len 0) 'err)
-             (eq (at r-bad-str-oob 0) 'err) (eq (at r-bad-ck 0) 'err))
+             (eq (at r-bad-ver 0) 'err) (eq (at r-bad-041 0) 'err)
+             (eq (at r-bad-map 0) 'err) (eq (at r-bad-cnt 0) 'err)
+             (eq (at r-bad-ovl 0) 'err) (eq (at r-bad-len 0) 'err)
+             (eq (at r-bad-str-len 0) 'err) (eq (at r-bad-str-oob 0) 'err)
+             (eq (at r-bad-ck 0) 'err))
       (progn (print "[PASS] bench_clean_aot_edit self-check fixtures") 0)
       (error "bench_clean_aot_edit: self-check fixture accepted invalid input"))))
 
