@@ -1264,6 +1264,13 @@ xa_air_rt_core_gc_part_1() ->
             [attrs, noguard],
             ['if', ['u>', nbytes, 536870912], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
             [
+                impl,
+                [
+                    apple,
+                    ['if', ['!=', [call, "rt_pal_darwin_reuse_nur"], 0], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]]
+                ]
+            ],
+            [
                 'let*',
                 [
                     [sz, i64, ['if', ['==', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],
@@ -1523,6 +1530,13 @@ xa_air_rt_core_gc_part_2() ->
             nil,
             [attrs, noguard],
             [
+                impl,
+                [
+                    apple,
+                    ['if', ['!=', [call, "rt_pal_darwin_reuse_all"], 0], [progn, ['call-void', "rt_gc_oom"], [ret]]]
+                ]
+            ],
+            [
                 'let*',
                 [
                     [tc, i64, ['tc-load', base]],
@@ -1676,6 +1690,13 @@ xa_air_rt_core_gc_part_2() ->
             '->',
             nil,
             [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    ['if', ['!=', [call, "rt_pal_darwin_reuse_all"], 0], [progn, ['call-void', "rt_gc_oom"], [ret]]]
+                ]
+            ],
             [
                 'let*',
                 [

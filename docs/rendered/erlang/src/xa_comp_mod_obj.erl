@@ -245,6 +245,8 @@ xa_obj_rt_extra_roots_opts(LibP, HasFfiP, ExactFfiP, BcloFlbls) ->
                 "rt_lib_init",
                 "rt_lib_attach_tc",
                 "rt_lib_thread_detach",
+                "rt_lib_thread_trim",
+                "rt_lib_exit_maybe_trim",
                 "rt_lib_shutdown",
                 "rt_lib_last_error",
                 "rt_lib_init_globals_on_tc",
@@ -740,8 +742,8 @@ xa_obj_a64_emit_tramps_indexed_loop(Exps, LibPfx, TgtDesc, FnLblMap, LibP, Idx, 
                 true -> xa_append_fast(Base, xa_be_a64_tramp_shared_helpers_os(LibP, TgtDesc, LseP));
                 false -> case (al_truthy(OutP) andalso
                     (not (OutP =:= size)) andalso
-                    al_truthy(xa_obj_a64_ir_uses_bl_p(Base, "__xa_a64_tramp_tc_save"))) of
-                    true -> xa_append_fast(Base, xa_be_a64_tramp_shared_helpers());
+                    al_truthy(xa_obj_a64_ir_uses_bl_p(Base, "__xa_a64_tramp_entry"))) of
+                    true -> xa_append_fast(Base, xa_be_a64_tramp_shared_helpers_o2(LibP, TgtDesc, LseP));
                     false -> Base
                 end
             end;
@@ -763,22 +765,15 @@ xa_obj_a64_emit_tramps_indexed_loop(Exps, LibPfx, TgtDesc, FnLblMap, LibP, Idx, 
     end.
 
 %% Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+%% Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 xa_obj_a64_emit_tramps_indexed(Exps, LibPfx, TgtDesc, FnLblMap, LibP, Idx, LseP, Acc) ->
-    xa_obj_a64_emit_tramps_indexed_loop(
-        Exps,
-        LibPfx,
-        TgtDesc,
-        FnLblMap,
-        LibP,
-        Idx,
-        LseP,
-        (is_list(Exps) andalso Exps =/= []),
-        Acc
-    ).
+    OutP = ((is_list(Exps) andalso Exps =/= []) andalso
+        (not al_truthy(xa_obj_leaf_short_catch_p(TgtDesc)))),
+    xa_obj_a64_emit_tramps_indexed_loop(Exps, LibPfx, TgtDesc, FnLblMap, LibP, Idx, LseP, OutP, Acc).
 
 %% Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 xa_obj_a64_emit_tramps_indexed_size(Exps, LibPfx, TgtDesc, FnLblMap, LibP, Idx, LseP, SizeP, Acc) ->
-    OutP = case (not (is_list(Exps) andalso Exps =/= [])) of
+    OutP = case ((not (is_list(Exps) andalso Exps =/= [])) orelse al_truthy(xa_obj_leaf_short_catch_p(TgtDesc))) of
         true -> nil;
         false -> case al_truthy(SizeP) of
             true -> size;

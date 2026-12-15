@@ -1959,6 +1959,33 @@ def xa_air_rt_w2p_pool_part_08():
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768]], 0]
         ],
         [
+            sym("impl"),
+            [
+                sym("apple"),
+                [
+                    sym("store"),
+                    sym("i64"),
+                    sym("sb"),
+                    2912,
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73776]], 0]
+                ],
+                [
+                    sym("store"),
+                    sym("i64"),
+                    sym("sb"),
+                    2920,
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73784]], 0]
+                ],
+                [
+                    sym("store"),
+                    sym("i64"),
+                    sym("sb"),
+                    2928,
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73792]], 0]
+                ]
+            ]
+        ],
+        [
             sym("let"),
             [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
             [
@@ -2022,6 +2049,15 @@ def xa_air_rt_w2p_pool_part_08():
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69784]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69792]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768]], 0, 0],
+            [
+                sym("impl"),
+                [
+                    sym("apple"),
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73776]], 0, 0],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73784]], 0, 0],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73792]], 0, 0]
+                ]
+            ],
             [sym("tc-store"), sym("catch-top"), 0],
             [sym("tc-store"), sym("mv-count"), 0],
             [sym("tc-store"), sym("mv-marker"), 0],
@@ -2244,6 +2280,33 @@ def xa_air_rt_w2p_pool_part_09():
             [sym("i64->ptr"), [sym("+"), sym("tc"), 73768]],
             0,
             [sym("load"), sym("i64"), sym("sb"), 2904]
+        ],
+        [
+            sym("impl"),
+            [
+                sym("apple"),
+                [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), sym("tc"), 73776]],
+                    0,
+                    [sym("load"), sym("i64"), sym("sb"), 2912]
+                ],
+                [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), sym("tc"), 73784]],
+                    0,
+                    [sym("load"), sym("i64"), sym("sb"), 2920]
+                ],
+                [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), sym("tc"), 73792]],
+                    0,
+                    [sym("load"), sym("i64"), sym("sb"), 2928]
+                ]
+            ]
         ]
     ]], [
         sym("routine"),

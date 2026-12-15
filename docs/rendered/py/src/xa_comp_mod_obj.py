@@ -230,6 +230,8 @@ def xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls):
             "rt_lib_init",
             "rt_lib_attach_tc",
             "rt_lib_thread_detach",
+            "rt_lib_thread_trim",
+            "rt_lib_exit_maybe_trim",
             "rt_lib_shutdown",
             "rt_lib_last_error",
             "rt_lib_init_globals_on_tc",
@@ -606,8 +608,8 @@ def xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib
             return xa_append_fast(base, xa_be_a64_tramp_shared_helpers_os(lib_p, tgt_desc, lse_p))
         elif (al_truthy(out_p) and
             (not al_eq(out_p, sym("size"))) and
-            al_truthy(xa_obj_a64_ir_uses_bl_p(base, "__xa_a64_tramp_tc_save"))):
-            return xa_append_fast(base, xa_be_a64_tramp_shared_helpers())
+            al_truthy(xa_obj_a64_ir_uses_bl_p(base, "__xa_a64_tramp_entry"))):
+            return xa_append_fast(base, xa_be_a64_tramp_shared_helpers_o2(lib_p, tgt_desc, lse_p))
         else:
             return base
     else:
@@ -617,12 +619,14 @@ def xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib
         return xa_obj_a64_emit_tramps_indexed_loop(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, cons(xa_be_a64_leaf_tramp_td(d, flbl, idx, tir, tgt_desc), acc))
 
 # Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+# Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, acc):
-    return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, pairp(exps), acc)
+    out_p = (pairp(exps) and al_bool((not al_truthy(xa_obj_leaf_short_catch_p(tgt_desc)))))
+    return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
 
 # Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 def xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, size_p, acc):
-    out_p = (None if (not pairp(exps)) else (sym("size") if al_truthy(size_p) else True))
+    out_p = (None if ((not pairp(exps)) or al_truthy(xa_obj_leaf_short_catch_p(tgt_desc))) else (sym("size") if al_truthy(size_p) else True))
     return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
 
 # Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline

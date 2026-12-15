@@ -3657,6 +3657,48 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       )
     ),
     sexp(
+      al_sym("impl"),
+      sexp(
+        al_sym("apple"),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("sb"),
+          int64_t{2912},
+          sexp(
+            al_sym("load"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73776})),
+            int64_t{0}
+          )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("sb"),
+          int64_t{2920},
+          sexp(
+            al_sym("load"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73784})),
+            int64_t{0}
+          )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("sb"),
+          int64_t{2928},
+          sexp(
+            al_sym("load"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73792})),
+            int64_t{0}
+          )
+        )
+      )
+    ),
+    sexp(
       al_sym("let"),
       sexp(sexp(al_sym("ad"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-depth")))),
       sexp(
@@ -3850,6 +3892,33 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73768})),
         int64_t{0},
         int64_t{0}
+      ),
+      sexp(
+        al_sym("impl"),
+        sexp(
+          al_sym("apple"),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73776})),
+            int64_t{0},
+            int64_t{0}
+          ),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73784})),
+            int64_t{0},
+            int64_t{0}
+          ),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73792})),
+            int64_t{0},
+            int64_t{0}
+          )
+        )
       ),
       sexp(al_sym("tc-store"), al_sym("catch-top"), int64_t{0}),
       sexp(al_sym("tc-store"), al_sym("mv-count"), int64_t{0}),
@@ -4288,6 +4357,33 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73768})),
       int64_t{0},
       sexp(al_sym("load"), al_sym("i64"), al_sym("sb"), int64_t{2904})
+    ),
+    sexp(
+      al_sym("impl"),
+      sexp(
+        al_sym("apple"),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73776})),
+          int64_t{0},
+          sexp(al_sym("load"), al_sym("i64"), al_sym("sb"), int64_t{2912})
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73784})),
+          int64_t{0},
+          sexp(al_sym("load"), al_sym("i64"), al_sym("sb"), int64_t{2920})
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73792})),
+          int64_t{0},
+          sexp(al_sym("load"), al_sym("i64"), al_sym("sb"), int64_t{2928})
+        )
+      )
     )
   )), sexp(
     al_sym("routine"),

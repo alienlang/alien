@@ -525,11 +525,11 @@
              (ns i64 (tc-load nursery-start))
              (ne i64 (tc-load nursery-end))
              (se i64 (call "rt_w1s_nursery_soft_end" ns ne)))
-        (if (and (u< se ne) (u<= (hp-get) se) (== (hl-get) ne))
+        (if (and (u< se ne) (u<= (hp-get) se))
           (progn
-            (tc-store nursery-end se)
-            (hl-set se)
-            (store i64 (i64->ptr (+ tc 73768)) 0 0))
+            (impl (apple (if (!= (call "rt_pal_darwin_reuse_nur") 0) (ret))))
+            (if (== (hl-get) ne)
+              (progn (tc-store nursery-end se) (hl-set se) (store i64 (i64->ptr (+ tc 73768)) 0 0))))
           (if (and (u<= ne se) (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0))
             (store i64 (i64->ptr (+ tc 73768)) 0 0)))))
     ;; Unmap the nursery [ns, ne) a GC is replacing with a staged larger one. The reservation's base unmaps the whole
@@ -607,6 +607,7 @@
         (if (== os 0)
           (let* ((alt_s i64 (tc-load old-alt-start))
                  (alt_e i64 (tc-load old-alt-end)))
+            (impl (apple (store i64 (i64->ptr (+ (tc-load base) 73792)) 0 0)))
             (if (!= (and alt_s 1) 0)
               (call-void "rt_w1s_ring_leave" 0 0)
               (if (and (!= alt_s 0) (u> alt_e alt_s))
@@ -652,6 +653,7 @@
               (set! oe (tc-load old-end))
               (if (u> (+ ob sz) oe)
                 (progn (call-void "rt_gc_oom") (ret 0)))))
+          (impl (apple (if (!= (call "rt_pal_darwin_reuse_old") 0) (progn (call-void "rt_gc_oom") (ret 0)))))
           (tc-store old-bump (+ ob sz))
           (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
           ;; Ring regions are recycled to-spaces, so unlike fresh mmap memory their free tail holds stale words; callers
@@ -714,6 +716,7 @@
     ;; old-bump not yet past the copies; a failed growth undoes the evacuation (rt_w1s_arena_evac_abort) and raises.
     (routine "rt_w1s_arena_evac_val" ((v_i i64) (a_s i64) (a_e i64)) -> (i64)
       (attrs noguard)
+      (impl (apple (if (!= (call "rt_pal_darwin_reuse_old") 0) (progn (call-void "rt_gc_oom") (ret v_i)))))
       (let* ((tc i64 (tc-load base))
              (ob0 i64 (tc-load old-bump))
              (root_i i64 (call "rt_w1s_arena_evac_copy" v_i a_s a_e))
@@ -940,6 +943,7 @@
         (if (== os 0)
           (let* ((alt_s i64 (tc-load old-alt-start))
                  (alt_e i64 (tc-load old-alt-end)))
+            (impl (apple (store i64 (i64->ptr (+ tc 73792)) 0 0)))
             (if (!= (and alt_s 1) 0)
               (call-void "rt_w1s_ring_leave" 0 0)
               (if (and (!= alt_s 0) (u> alt_e alt_s))
@@ -1966,11 +1970,14 @@
              (ne i64 (tc-load nursery-end))
              (full i64 (+ ns (call "rt_w1s_clamp_cap" (tc-load nursery-size))))
              (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
-        (if (and (!= rb 0) (== ns rb) (!= (tc-load sandbox) 2) (== (hl-get) ne) (u< ne full))
+        (if (and (!= rb 0) (== ns rb) (!= (tc-load sandbox) 2) (u< ne full))
           (progn
-            (store i64 (i64->ptr (+ (tc-load base) 73768)) 0 0)
-            (tc-store nursery-end full)
-            (hl-set full)))
+            (impl (apple (if (!= (call "rt_pal_darwin_reuse_nur") 0) (ret (hl-get)))))
+            (if (== (hl-get) ne)
+              (progn
+                (store i64 (i64->ptr (+ (tc-load base) 73768)) 0 0)
+                (tc-store nursery-end full)
+                (hl-set full)))))
         (ret (hl-get))))
 
     ;; A soft main nursery just grew to cover [lo, hi): when that adds at least 4 MiB and the program's startup

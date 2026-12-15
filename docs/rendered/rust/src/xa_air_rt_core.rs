@@ -1968,6 +1968,17 @@ fn xa_air_rt_core_gc_part_1() -> Val {
                 vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), 0]]
             ],
             vec![
+                sym("impl"),
+                vec![
+                    sym("apple"),
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_nur"], 0],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), 0]]
+                    ]
+                ]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![
@@ -2372,7 +2383,17 @@ fn xa_air_rt_core_gc_part_1() -> Val {
 /// Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 // local
 fn xa_air_rt_core_gc_part_2() -> Val {
-    vec![vec![sym("routine"), "rt_gc_run", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("let*"), vec![
+    vec![vec![sym("routine"), "rt_gc_run", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![
+        sym("impl"),
+        vec![
+            sym("apple"),
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_all"], 0],
+                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+            ]
+        ]
+    ], vec![sym("let*"), vec![
         vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
         vec![sym("from_s"), sym("i64"), vec![sym("tc-load"), sym("nursery-start")]],
         vec![sym("from_e"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]],
@@ -2653,6 +2674,17 @@ fn xa_air_rt_core_gc_part_2() -> Val {
         sym("->"),
         None,
         vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("impl"),
+            vec![
+                sym("apple"),
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("call"), "rt_pal_darwin_reuse_all"], 0],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]
+                ]
+            ]
+        ],
         vec![
             sym("let*"),
             vec![

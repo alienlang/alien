@@ -4673,6 +4673,19 @@ function xaAcrRtAbiMoveOldSpace(): unknown {
             [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]
           ],
           [
+            sym("impl"),
+            [
+              sym("apple"),
+              [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73792n]],
+                0n,
+                0n
+              ]
+            ]
+          ],
+          [
             sym("if"),
             [sym("!="), [sym("and"), sym("alt_s"), 1n], 0n],
             [sym("call-void"), "rt_w1s_ring_leave", 0n, 0n],
@@ -4857,6 +4870,13 @@ function xaAcrRtAbiMoveOldSpace(): unknown {
               ],
               [sym("ret"), 0n]
             ]
+          ]
+        ],
+        [
+          sym("impl"),
+          [
+            sym("apple"),
+            [sym("if"), [sym("!="), [sym("call"), "rt_pal_darwin_reuse_old"], 0n], [sym("ret"), 0n]]
           ]
         ],
         [sym("tc-store"), sym("old-bump"), [sym("+"), sym("ob"), sym("sz")]],

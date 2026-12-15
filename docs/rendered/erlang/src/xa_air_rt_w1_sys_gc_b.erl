@@ -387,70 +387,76 @@ xa_air_rt_w1s_acr_return_arena_form() ->
 %% lazily initialize the 2-gen old-gen on the first GC.
 % local
 xa_air_rt_w1s_rt_gc_run_preamble_stmts(AcrPoolP) ->
-    append(
-        case al_truthy(AcrPoolP) of
-            true -> [['if', ['!=', want_sz, 0], [progn, [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0], ['if', ['==', want_sz, -1], [progn, [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 1048575]], ['if', ['and', ['==', maj_req, 0], ['==', used_n, 0], ['==', ['tc-load', 'remset-count'], 0]], [progn, xa_air_rt_w1s_acr_return_arena_form(), ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns], [ret]]]]], ['if', ['and', ['>', want_sz, 0], ['!=', ns, 0], ['==', maj_req, 0], ['==', used_n, 0], ['==', ['tc-load', 'remset-count'], 0], ['==', alt_s, 0], ['u>=', nsz, 16384], ['u>=', want_sz, [shr, nsz, 1]], ['u<=', want_sz, 131072]], ['let*', [[gw, i64, ['if', ['and', ['>', ['tc-load', 'arena-depth'], 0], ['u>=', want_sz, 16384]], ['if', ['u<=', want_sz, 49152], 24576, ['if', ['u<=', want_sz, 98304], 49152, want_sz]], want_sz]], [tgt, i64, ['if', ['u<=', want_sz, 49152], 65536, ['if', ['u<=', want_sz, 98304], 131072, 262144]]], [storm, i64, ['if', ['and', ['>', ['tc-load', 'arena-depth'], 0], ['>', ['*', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0], tgt], ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_budget"]], 0]]], 1, 0]], [next, i64, ['if', ['!=', storm, 0], 0, [call, "rt_acr_nursery_grow", ns, nsz, gw, 0]]]], ['if', ['!=', next, 0], ['let', [[nne, i64, ['tc-load', 'nursery-end']]], ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]], ['hp-set', next], ['hl-set', nne], ['call-void', "rt_w1s_sync_arenas", tc, next], [ret]], [progn, xa_air_rt_w1s_acr_borrow_arena_form(want_sz), ['if', ['!=', ns, ['tc-load', 'nursery-start']], [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, nsz], ['if', ['u>', ['tc-load', 'nursery-size'], nsz], [progn, ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]], ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns]], [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, nsz]]], [ret]]]]]]]];
-            false -> nil
-        end,
+    al_cons([
+    impl,
+    [
+        apple,
+        ['if', ['!=', [call, "rt_pal_darwin_reuse_all"], 0], [progn, ['call-void', "rt_gc_oom"], [ret]]]
+    ]
+], append(
+    case al_truthy(AcrPoolP) of
+        true -> [['if', ['!=', want_sz, 0], [progn, [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0], ['if', ['==', want_sz, -1], [progn, [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 1048575]], ['if', ['and', ['==', maj_req, 0], ['==', used_n, 0], ['==', ['tc-load', 'remset-count'], 0]], [progn, xa_air_rt_w1s_acr_return_arena_form(), ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns], [ret]]]]], ['if', ['and', ['>', want_sz, 0], ['!=', ns, 0], ['==', maj_req, 0], ['==', used_n, 0], ['==', ['tc-load', 'remset-count'], 0], ['==', alt_s, 0], ['u>=', nsz, 16384], ['u>=', want_sz, [shr, nsz, 1]], ['u<=', want_sz, 131072]], ['let*', [[gw, i64, ['if', ['and', ['>', ['tc-load', 'arena-depth'], 0], ['u>=', want_sz, 16384]], ['if', ['u<=', want_sz, 49152], 24576, ['if', ['u<=', want_sz, 98304], 49152, want_sz]], want_sz]], [tgt, i64, ['if', ['u<=', want_sz, 49152], 65536, ['if', ['u<=', want_sz, 98304], 131072, 262144]]], [storm, i64, ['if', ['and', ['>', ['tc-load', 'arena-depth'], 0], ['>', ['*', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0], tgt], ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_budget"]], 0]]], 1, 0]], [next, i64, ['if', ['!=', storm, 0], 0, [call, "rt_acr_nursery_grow", ns, nsz, gw, 0]]]], ['if', ['!=', next, 0], ['let', [[nne, i64, ['tc-load', 'nursery-end']]], ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]], ['hp-set', next], ['hl-set', nne], ['call-void', "rt_w1s_sync_arenas", tc, next], [ret]], [progn, xa_air_rt_w1s_acr_borrow_arena_form(want_sz), ['if', ['!=', ns, ['tc-load', 'nursery-start']], [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, nsz], ['if', ['u>', ['tc-load', 'nursery-size'], nsz], [progn, ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]], ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns]], [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, nsz]]], [ret]]]]]]]];
+        false -> nil
+    end,
+    [
+        ['tc-store', 'is-major', 0],
         [
-            ['tc-store', 'is-major', 0],
+            'if',
             [
-                'if',
-                [
-                    'and',
-                    ['!=', ['and', alt_s, 1], 0],
-                    ['or', ['==', os, 0], ['==', [call, "rt_w1s_ring_ok", ns], 0]]
-                ],
-                [progn, ['call-void', "rt_w1s_ring_leave", os, oe], ['set!', alt_s, 0], ['set!', alt_e, 0]]
+                'and',
+                ['!=', ['and', alt_s, 1], 0],
+                ['or', ['==', os, 0], ['==', [call, "rt_w1s_ring_ok", ns], 0]]
             ],
+            [progn, ['call-void', "rt_w1s_ring_leave", os, oe], ['set!', alt_s, 0], ['set!', alt_e, 0]]
+        ],
+        [
+            'if',
+            ['==', maj_req, 0],
             [
-                'if',
-                ['==', maj_req, 0],
+                progn,
                 [
-                    progn,
+                    'if',
+                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
+                    [
+                        'let*',
+                        [
+                            [sb_bytes, i64, [load, i64, ['i64->ptr', ['+', tc, 69704]], 0]],
+                            [sb_cnt, i64, [load, i64, ['i64->ptr', ['+', tc, 69712]], 0]],
+                            [old_live, i64, ['if', ['and', ['!=', os, 0], ['u>', ob, os]], ['-', ob, os], 0]],
+                            [half_old, i64, [shr, old_live, 1]],
+                            [t0, i64, ['if', ['u>', nsz, 16777216], nsz, 16777216]],
+                            [sb_thresh, i64, ['if', ['u>', half_old, t0], half_old, t0]]
+                        ],
+                        ['if', ['or', ['u>=', sb_bytes, sb_thresh], ['u>=', sb_cnt, 128]], ['set!', maj_req, 1]]
+                    ]
+                ],
+                [
+                    'let',
+                    [[ftab, i64, [load, i64, ['i64->ptr', ['+', tc, 69720]], 0]]],
                     [
                         'if',
-                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
+                        ['and', ['==', maj_req, 0], ['!=', ftab, 0]],
                         [
-                            'let*',
+                            'let',
+                            [[flen, i64, [load, i64, ['i64->ptr', ftab], 8]], [fhd, i64, [load, i64, ['i64->ptr', ftab], 24]]],
                             [
-                                [sb_bytes, i64, [load, i64, ['i64->ptr', ['+', tc, 69704]], 0]],
-                                [sb_cnt, i64, [load, i64, ['i64->ptr', ['+', tc, 69712]], 0]],
-                                [old_live, i64, ['if', ['and', ['!=', os, 0], ['u>', ob, os]], ['-', ob, os], 0]],
-                                [half_old, i64, [shr, old_live, 1]],
-                                [t0, i64, ['if', ['u>', nsz, 16777216], nsz, 16777216]],
-                                [sb_thresh, i64, ['if', ['u>', half_old, t0], half_old, t0]]
-                            ],
-                            ['if', ['or', ['u>=', sb_bytes, sb_thresh], ['u>=', sb_cnt, 128]], ['set!', maj_req, 1]]
-                        ]
-                    ],
-                    [
-                        'let',
-                        [[ftab, i64, [load, i64, ['i64->ptr', ['+', tc, 69720]], 0]]],
-                        [
-                            'if',
-                            ['and', ['==', maj_req, 0], ['!=', ftab, 0]],
-                            [
-                                'let',
-                                [[flen, i64, [load, i64, ['i64->ptr', ftab], 8]], [fhd, i64, [load, i64, ['i64->ptr', ftab], 24]]],
+                                'if',
                                 [
-                                    'if',
-                                    [
-                                        'or',
-                                        ['and', ['>=', flen, 64], ['>=', flen, [shl, [shr, fhd, 32], 1]]],
-                                        ['>=', ['and', fhd, 4294967295], 64]
-                                    ],
-                                    ['set!', maj_req, 1]
-                                ]
+                                    'or',
+                                    ['and', ['>=', flen, 64], ['>=', flen, [shl, [shr, fhd, 32], 1]]],
+                                    ['>=', ['and', fhd, 4294967295], 64]
+                                ],
+                                ['set!', maj_req, 1]
                             ]
                         ]
                     ]
                 ]
-            ],
-            ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]]
+            ]
         ],
-        [xa_air_rt_w1s_rt_gc_run_init_old_stmt(AcrPoolP)]
-    ).
+        ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]]
+    ],
+    [xa_air_rt_w1s_rt_gc_run_init_old_stmt(AcrPoolP)]
+)).
 
 %% Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
 % local
@@ -3017,6 +3023,13 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
             '->',
             nil,
             [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    ['if', ['!=', [call, "rt_pal_darwin_reuse_all"], 0], [progn, ['call-void', "rt_gc_oom"], [ret]]]
+                ]
+            ],
             [
                 'let*',
                 [

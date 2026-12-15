@@ -793,7 +793,17 @@ func xaAirRtW1sAcrReturnArenaForm() any {
 // lazily initialize the 2-gen old-gen on the first GC.
 // local
 func xaAirRtW1sRtGcRunPreambleStmts(acrPoolP any) any {
-	return append(
+	return alCons([]any{
+		alSym("impl"),
+		[]any{
+			alSym("apple"),
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_all"}, 0},
+				[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+			},
+		},
+	}, append(
 		func() any { if alTruthy(acrPoolP) { return alQuasiquote(alList(alList(alSym("if"), alList(alSym("!="), alSym("want_sz"), 0), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 123000)), 0, 0), alList(alSym("if"), alList(alSym("=="), alSym("want_sz"), -1), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 122992)), 0, alList(alSym("and"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 122992)), 0), 1048575)), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alSym("maj_req"), 0), alList(alSym("=="), alSym("used_n"), 0), alList(alSym("=="), alList(alSym("tc-load"), alSym("remset-count")), 0)), alList(alSym("progn"), alUnquote(xaAirRtW1sAcrReturnArenaForm()), alList(alSym("hp-set"), alSym("ns")), alList(alSym("hl-set"), alSym("ne")), alList(alSym("call-void"), "rt_w1s_sync_arenas", alSym("tc"), alSym("ns")), alList(alSym("ret")))))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("want_sz"), 0), alList(alSym("!="), alSym("ns"), 0), alList(alSym("=="), alSym("maj_req"), 0), alList(alSym("=="), alSym("used_n"), 0), alList(alSym("=="), alList(alSym("tc-load"), alSym("remset-count")), 0), alList(alSym("=="), alSym("alt_s"), 0), alList(alSym("u>="), alSym("nsz"), 16384), alList(alSym("u>="), alSym("want_sz"), alList(alSym("shr"), alSym("nsz"), 1)), alList(alSym("u<="), alSym("want_sz"), 131072)), alList(alSym("let*"), alList(alList(alSym("gw"), alSym("i64"), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alList(alSym("tc-load"), alSym("arena-depth")), 0), alList(alSym("u>="), alSym("want_sz"), 16384)), alList(alSym("if"), alList(alSym("u<="), alSym("want_sz"), 49152), 24576, alList(alSym("if"), alList(alSym("u<="), alSym("want_sz"), 98304), 49152, alSym("want_sz"))), alSym("want_sz"))), alList(alSym("tgt"), alSym("i64"), alList(alSym("if"), alList(alSym("u<="), alSym("want_sz"), 49152), 65536, alList(alSym("if"), alList(alSym("u<="), alSym("want_sz"), 98304), 131072, 262144))), alList(alSym("storm"), alSym("i64"), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alList(alSym("tc-load"), alSym("arena-depth")), 0), alList(alSym(">"), alList(alSym("*"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_live_actors")), 0), alSym("tgt")), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_nur_budget")), 0))), 1, 0)), alList(alSym("next"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("storm"), 0), 0, alList(alSym("call"), "rt_acr_nursery_grow", alSym("ns"), alSym("nsz"), alSym("gw"), 0)))), alList(alSym("if"), alList(alSym("!="), alSym("next"), 0), alList(alSym("let"), alList(alList(alSym("nne"), alSym("i64"), alList(alSym("tc-load"), alSym("nursery-end")))), alList(alSym("tc-store"), alSym("gc-minor-cnt"), alList(alSym("+"), alList(alSym("tc-load"), alSym("gc-minor-cnt")), 1)), alList(alSym("hp-set"), alSym("next")), alList(alSym("hl-set"), alSym("nne")), alList(alSym("call-void"), "rt_w1s_sync_arenas", alSym("tc"), alSym("next")), alList(alSym("ret"))), alList(alSym("progn"), alUnquote(xaAirRtW1sAcrBorrowArenaForm(alSym("want_sz"))), alList(alSym("if"), alList(alSym("!="), alSym("ns"), alList(alSym("tc-load"), alSym("nursery-start"))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 122992)), 0, alSym("nsz")), alList(alSym("if"), alList(alSym("u>"), alList(alSym("tc-load"), alSym("nursery-size")), alSym("nsz")), alList(alSym("progn"), alList(alSym("tc-store"), alSym("gc-minor-cnt"), alList(alSym("+"), alList(alSym("tc-load"), alSym("gc-minor-cnt")), 1)), alList(alSym("hp-set"), alSym("ns")), alList(alSym("hl-set"), alSym("ne")), alList(alSym("call-void"), "rt_w1s_sync_arenas", alSym("tc"), alSym("ns"))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 122992)), 0, alSym("nsz")))), alList(alSym("ret")))))))))) }; return nil }(),
 		[]any{
 			[]any{alSym("tc-store"), alSym("is-major"), 0},
@@ -957,7 +967,7 @@ func xaAirRtW1sRtGcRunPreambleStmts(acrPoolP any) any {
 			},
 		},
 		[]any{xaAirRtW1sRtGcRunInitOldStmt(acrPoolP)},
-	)
+	))
 }
 
 // Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -6084,6 +6094,17 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_all"}, 0},
+						[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+					},
+				},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{

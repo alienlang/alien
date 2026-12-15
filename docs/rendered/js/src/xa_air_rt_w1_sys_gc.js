@@ -1608,17 +1608,23 @@ function xaAirRtW1sGcArenaRoutinesPart03() {
         ],
         [
           sym("if"),
-          [
-            sym("and"),
-            [sym("u<"), sym("se"), sym("ne")],
-            [sym("u<="), [sym("hp-get")], sym("se")],
-            [sym("=="), [sym("hl-get")], sym("ne")]
-          ],
+          [sym("and"), [sym("u<"), sym("se"), sym("ne")], [sym("u<="), [sym("hp-get")], sym("se")]],
           [
             sym("progn"),
-            [sym("tc-store"), sym("nursery-end"), sym("se")],
-            [sym("hl-set"), sym("se")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768n]], 0n, 0n]
+            [
+              sym("impl"),
+              [sym("apple"), [sym("if"), [sym("!="), [sym("call"), "rt_pal_darwin_reuse_nur"], 0n], [sym("ret")]]]
+            ],
+            [
+              sym("if"),
+              [sym("=="), [sym("hl-get")], sym("ne")],
+              [
+                sym("progn"),
+                [sym("tc-store"), sym("nursery-end"), sym("se")],
+                [sym("hl-set"), sym("se")],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768n]], 0n, 0n]
+              ]
+            ]
           ],
           [
             sym("if"),
@@ -1864,6 +1870,19 @@ function xaAirRtW1sGcArenaRoutinesPart04() {
               [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]
             ],
             [
+              sym("impl"),
+              [
+                sym("apple"),
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73792n]],
+                  0n,
+                  0n
+                ]
+              ]
+            ],
+            [
               sym("if"),
               [sym("!="), [sym("and"), sym("alt_s"), 1n], 0n],
               [sym("call-void"), "rt_w1s_ring_leave", 0n, 0n],
@@ -2015,6 +2034,17 @@ function xaAirRtW1sGcArenaRoutinesPart04() {
               [
                 sym("if"),
                 [sym("u>"), [sym("+"), sym("ob"), sym("sz")], sym("oe")],
+                [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0n]]
+              ]
+            ]
+          ],
+          [
+            sym("impl"),
+            [
+              sym("apple"),
+              [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_pal_darwin_reuse_old"], 0n],
                 [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0n]]
               ]
             ]
@@ -2201,7 +2231,17 @@ function xaAirRtW1sGcArenaRoutinesPart04() {
 /** Part 5 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 2 routines. */
 // local
 function xaAirRtW1sGcArenaRoutinesPart05() {
-  return [[sym("routine"), "rt_w1s_arena_evac_val", [[sym("v_i"), sym("i64")], [sym("a_s"), sym("i64")], [sym("a_e"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [sym("let*"), [
+  return [[sym("routine"), "rt_w1s_arena_evac_val", [[sym("v_i"), sym("i64")], [sym("a_s"), sym("i64")], [sym("a_e"), sym("i64")]], sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")], [
+    sym("impl"),
+    [
+      sym("apple"),
+      [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_pal_darwin_reuse_old"], 0n],
+        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), sym("v_i")]]
+      ]
+    ]
+  ], [sym("let*"), [
     [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
     [sym("ob0"), sym("i64"), [sym("tc-load"), sym("old-bump")]],
     [
@@ -2869,6 +2909,10 @@ function xaAirRtW1sGcArenaRoutinesPart07() {
             [
               [sym("alt_s"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]],
               [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]]
+            ],
+            [
+              sym("impl"),
+              [sym("apple"), [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73792n]], 0n, 0n]]
             ],
             [
               sym("if"),
@@ -6062,20 +6106,37 @@ function xaAirRtW1sNurseryRoutines() {
             [sym("!="), sym("rb"), 0n],
             [sym("=="), sym("ns"), sym("rb")],
             [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
-            [sym("=="), [sym("hl-get")], sym("ne")],
             [sym("u<"), sym("ne"), sym("full")]
           ],
           [
             sym("progn"),
             [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73768n]],
-              0n,
-              0n
+              sym("impl"),
+              [
+                sym("apple"),
+                [
+                  sym("if"),
+                  [sym("!="), [sym("call"), "rt_pal_darwin_reuse_nur"], 0n],
+                  [sym("ret"), [sym("hl-get")]]
+                ]
+              ]
             ],
-            [sym("tc-store"), sym("nursery-end"), sym("full")],
-            [sym("hl-set"), sym("full")]
+            [
+              sym("if"),
+              [sym("=="), [sym("hl-get")], sym("ne")],
+              [
+                sym("progn"),
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 73768n]],
+                  0n,
+                  0n
+                ],
+                [sym("tc-store"), sym("nursery-end"), sym("full")],
+                [sym("hl-set"), sym("full")]
+              ]
+            ]
           ]
         ],
         [sym("ret"), [sym("hl-get")]]

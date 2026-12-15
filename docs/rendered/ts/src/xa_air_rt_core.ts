@@ -1744,6 +1744,17 @@ function xaAirRtCoreGcPart1(): unknown {
         [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n]]
       ],
       [
+        sym("impl"),
+        [
+          sym("apple"),
+          [
+            sym("if"),
+            [sym("!="), [sym("call"), "rt_pal_darwin_reuse_nur"], 0n],
+            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0n]]
+          ]
+        ]
+      ],
+      [
         sym("let*"),
         [
           [
@@ -2106,6 +2117,16 @@ function xaAirRtCoreGcPart1(): unknown {
 // local
 function xaAirRtCoreGcPart2(): unknown {
   return [[sym("routine"), "rt_gc_run", null, sym("->"), null, [sym("attrs"), sym("noguard")], [
+    sym("impl"),
+    [
+      sym("apple"),
+      [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_pal_darwin_reuse_all"], 0n],
+        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+      ]
+    ]
+  ], [
     sym("let*"),
     [
       [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
@@ -2353,6 +2374,17 @@ function xaAirRtCoreGcPart2(): unknown {
     sym("->"),
     null,
     [sym("attrs"), sym("noguard")],
+    [
+      sym("impl"),
+      [
+        sym("apple"),
+        [
+          sym("if"),
+          [sym("!="), [sym("call"), "rt_pal_darwin_reuse_all"], 0n],
+          [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+        ]
+      ]
+    ],
     [
       sym("let*"),
       [

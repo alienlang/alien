@@ -9703,6 +9703,22 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
         sexp(al_sym("alt_e"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("old-alt-end")))
       ),
       sexp(
+        al_sym("impl"),
+        sexp(
+          al_sym("apple"),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(
+              al_sym("i64->ptr"),
+              sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{73792})
+            ),
+            int64_t{0},
+            int64_t{0}
+          )
+        )
+      ),
+      sexp(
         al_sym("if"),
         sexp(al_sym("!="), sexp(al_sym("and"), al_sym("alt_s"), int64_t{1}), int64_t{0}),
         sexp(al_sym("call-void"), "rt_w1s_ring_leave", int64_t{0}, int64_t{0}),
@@ -10027,6 +10043,17 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
             sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("old-start")), int64_t{0}),
             sexp(al_sym("u>"), sexp(al_sym("+"), al_sym("ob"), al_sym("sz")), al_sym("oe"))
           ),
+          sexp(al_sym("ret"), int64_t{0})
+        )
+      )
+    ),
+    sexp(
+      al_sym("impl"),
+      sexp(
+        al_sym("apple"),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_old"), int64_t{0}),
           sexp(al_sym("ret"), int64_t{0})
         )
       )

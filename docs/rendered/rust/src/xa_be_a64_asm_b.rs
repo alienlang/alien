@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4871,28 +4871,9 @@ pub fn xa_be_a64_tramp_rest_tc_x9(specs: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
-pub fn xa_be_a64_tramp_shared_helpers() -> Val {
-    let specs = xa_be_a64_tramp_tc_specs();
-    let __th_1 = cons(
-        vec![sym("ret")],
-        xa_be_a64_tramp_save_tc_x9_body(specs, vec![vec![sym("lbl"), "__xa_a64_tramp_tc_save"]])
-    );
-    let __th_2 = cons(vec![sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1);
-    let __th_3 = xa_be_a64_tramp_rest_tc_x9(specs, __th_2);
-    reverse(__th_3)
-}
-
-/// Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+/// Emit inline AArch64 15-slot TC save onto `acc` (non-outlined `out-p=nil` callback/inline paths).
 pub fn xa_be_a64_tramp_save_tc_opt(tc_specs: Val, base: Val, out_p: Val, acc: Val) -> Val {
-    if al_truthy(&(out_p)) {
-        cons(
-            vec![sym("bl"), "__xa_a64_tramp_tc_save"],
-            xa_be_a64_emit_add_off_onto(9, 31, al_wrap((base + 288)), 17, acc)
-        )
-    } else {
-        xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc)
-    }
+    xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc)
 }
 
 /// Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
