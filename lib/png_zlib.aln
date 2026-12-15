@@ -6,7 +6,7 @@
 (module png_zlib
   (export PngInflated PngInfStr PngInfU8 PngInfChunks
           crc32-range adler32-update-u8 zlib-inflate-png zlib-inflate-png-slices
-          zlib-inflate-direct-stream zlib-inflate-direct-pal8
+          zlib-inflate-direct-stream zlib-inflate-direct-pal8 zlib-inflate-direct-pal8-rgba
           png-zlib-check-selftest)
   (import result :as res)
   (import deflate :as z)
@@ -1173,31 +1173,85 @@
                     (i32-vec-make 4096 0) 0 expected)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 256 KiB L2-resident streaming R5 inflate + inline direct 8-bit unfilter (zero intermediate multi-MB buffer)
+  ;; 256 KiB L2-resident streaming R5 inflate + inline direct 8/16-bit & pal8 unfilter (zero multi-MB raw buffer)
   ;; ---------------------------------------------------------------------------
 
-  ;; Unfilters nr complete direct 8-bit (or ft=0 pal8 RGB24 when ptab len==1024) scanlines from win[rpos..] straight into dst.
-  (def- stream-unfilt-rows ((win &u8-vec) (rpos i64) (dst !u8-vec) (y i64) (y-end i64)
-                            (rb i64) (bpp i64) (ptab u8-vec)) -> !u8-vec
+  ;; True iff bpp is a valid R5 PNG unfilter pixel stride (1, 2, 3, 4, 6, or 8 bytes).
+  (def- valid-stream-bpp? ((bpp i64)) -> bool
+    (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8)))
+
+  ;; Validates that every palette index in buf[si..end) is strictly below pn (used for pal8+tRNS when pn < 256).
+  (def- stream-pal8-ok? ((buf &u8-vec) (si i64) (end i64) (pn i64)) -> bool
+    (cond
+      ((fx>= si end) t)
+      ((fx>= (u8-vec-ref buf si) pn) nil)
+      (t (stream-pal8-ok? buf (fx+ si 1) end pn))))
+
+  ;; True iff every one of the nr scanlines starting at win[rpos..] has filter type 0 (None).
+  (def- stream-all-ft0? ((win &u8-vec) (rpos i64) (rstep i64) (k i64) (nr i64)) -> bool
+    (cond
+      ((fx>= k nr) t)
+      ((not (fx= (u8-vec-ref win rpos) 0)) nil)
+      (t (stream-all-ft0? win (fx+ rpos rstep) rstep (fx+ k 1) nr))))
+
+  ;; Validates and expands nr filter-0 pal8+tRNS rows directly from win into dst via R5 flt=8 bpp=4.
+  (def- stream-pal8-ft0-rgba ((win &u8-vec) (rpos i64) (dst !u8-vec) (y i64) (y-end i64)
+                              (rb i64) (ptab u8-vec) (pn i64)) -> !u8-vec
+    (if (fx>= y y-end)
+      dst
+      (let ((si (fx+ rpos 1)))
+        (if (and (fx< pn 256) (not (stream-pal8-ok? win si (fx+ si rb) pn)))
+          (u8-vec-make 0 0)
+          (stream-pal8-ft0-rgba win (fx+ si rb)
+                                (u8-vec-png-unfilter-row 8 4 dst (fx* y (fxshl rb 2)) win si ptab 0 rb)
+                                (fx+ y 1) y-end rb ptab pn)))))
+
+  ;; Unfilters nr pal8 scanlines from win[rpos..] into ubuf[rb..rb+nr*rb), using ubuf[0..rb) as prev for k=0.
+  ;; Returns empty u8-vec on any invalid filter byte (> 4); otherwise copies last unfiltered row to ubuf[0..rb).
+  (def- stream-unfilt-pal8-buf ((win &u8-vec) (rpos i64) (ubuf !u8-vec) (y i64) (k i64) (nr i64) (rb i64)) -> !u8-vec
+    (if (fx>= k nr)
+      (u8-vec-copy ubuf 0 ubuf (fx* nr rb) rb)
+      (let ((ft (u8-vec-ref win rpos)))
+        (if (fx> ft 4)
+          (u8-vec-make 0 0)
+          (let* ((has-prev (fx> (fx+ y k) 0))
+                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
+                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
+                 (cur-off (fx* (fx+ k 1) rb))
+                 (prev-off (if has-prev (fx* k rb) 0))
+                 ((u1 !u8-vec) (u8-vec-png-unfilter-row flt 1 ubuf cur-off win (fx+ rpos 1) ubuf prev-off rb)))
+            (stream-unfilt-pal8-buf win (fx+ (fx+ rpos 1) rb) u1 y (fx+ k 1) nr rb))))))
+
+  ;; Prepares reusable pal8 row buffer ubuf for a flush of nr rows (skips full copy when all rows are ft=0).
+  (def- stream-prep-pal8 ((win &u8-vec) (rpos i64) (ubuf !u8-vec) (y i64) (nr i64) (rb i64) (pal-ch i64)) -> !u8-vec
+    (if (or (fx<= pal-ch 0) (fx<= nr 0))
+      ubuf
+      (let ((rstep (fx+ rb 1)))
+        (if (stream-all-ft0? win rpos rstep 0 nr)
+          (u8-vec-copy ubuf 0 win (fx+ (fx+ rpos (fx* (fx- nr 1) rstep)) 1) rb)
+          (stream-unfilt-pal8-buf win rpos ubuf y 0 nr rb)))))
+
+  ;; Unfilters nr complete direct 8/16-bit scanlines from win[rpos..] straight into dst.
+  (def- stream-unfilt-direct ((win &u8-vec) (rpos i64) (dst !u8-vec) (y i64) (y-end i64)
+                              (rb i64) (bpp i64)) -> !u8-vec
     (if (fx>= y y-end)
       dst
       (let ((ft (u8-vec-ref win rpos)))
-        (cond
-          ((fx= (u8-vec-len ptab) 1024)
-           (u8-vec-png-unfilter-row 7 11 dst (fx* y (fx* rb 3)) win rpos ptab (fx- y-end y) rb))
-          ((fx> ft 4) (u8-vec-make 0 0))
-          (t
-           (let* ((row-off (fx* y rb))
-                  (has-prev (fx> y 0))
-                  (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                             ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                  (poff (if has-prev (fx- row-off rb) 0))
-                  ((d1 !u8-vec) (u8-vec-png-unfilter-row flt bpp dst row-off win (fx+ rpos 1) dst poff rb)))
-             (stream-unfilt-rows win (fx+ (fx+ rpos 1) rb) d1 (fx+ y 1) y-end rb bpp ptab)))))))
+        (if (fx> ft 4)
+          (u8-vec-make 0 0)
+          (let* ((row-off (fx* y rb))
+                 (has-prev (fx> y 0))
+                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
+                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
+                 (poff (if has-prev (fx- row-off rb) 0))
+                 ((d1 !u8-vec) (u8-vec-png-unfilter-row flt bpp dst row-off win (fx+ rpos 1) dst poff rb)))
+            (stream-unfilt-direct win (fx+ (fx+ rpos 1) rb) d1 (fx+ y 1) y-end rb bpp))))))
 
   ;; Streaming window context immutable fields (keeps loop argument count compact and spill-free).
+  ;; pal-ch: 0 = direct non-palette (bpp in {1,2,3,4,6,8}), 3 = pal8 RGB24, 4 = pal8 RGBA32 (+tRNS).
   ;; win-cap is 131072 for small pal8 (fits 2 MiB L3-hot soft nursery alongside dst) or 262144 for large RGB/RGBA.
-  (struct StreamSpec (src str) (end i64) (expected i64) (h i64) (rb i64) (bpp i64) (ptab u8-vec) (win-cap i64) (out-bytes i64))
+  (struct StreamSpec (src str) (end i64) (expected i64) (h i64) (rb i64) (bpp i64)
+                     (ptab u8-vec) (pal-ch i64) (pal-pn i64) (win-cap i64) (out-bytes i64))
 
   ;; Lazily allocates the final pixel buffer once at least one valid scanline is ready to unfilter.
   (def- ensure-stream-dst ((win &u8-vec) (rpos i64) (dst !u8-vec) (out-bytes i64) (nr i64)) -> !u8-vec
@@ -1206,6 +1260,31 @@
       ((fx<= nr 0) dst)
       ((fx> (u8-vec-ref win rpos) 4) dst)
       (t (u8-vec-make out-bytes 0))))
+
+  ;; Flushes nr complete scanlines [y..y1) into dst (handling direct 8/16-bit, ft=0 pal8, and filtered/tRNS pal8).
+  (def- stream-flush-dst ((sp StreamSpec) (win &u8-vec) (rpos i64) (ubuf &u8-vec) (dst !u8-vec)
+                          (y i64) (y1 i64) (nr i64)) -> !u8-vec
+    (if (fx<= nr 0)
+      dst
+      (let ((pal-ch (streamspec-pal-ch sp))
+            (rb (streamspec-rb sp)))
+        (if (and (fx> pal-ch 0) (fx= (u8-vec-len ubuf) 0))
+          (u8-vec-make 0 0)
+          (let (((d0 !u8-vec) (ensure-stream-dst win rpos dst (streamspec-out-bytes sp) nr)))
+            (cond
+              ((fx= (u8-vec-len d0) 0) d0)
+              ((fx= pal-ch 0) (stream-unfilt-direct win rpos d0 y y1 rb (streamspec-bpp sp)))
+              ((stream-all-ft0? win rpos (fx+ rb 1) 0 nr)
+               (if (fx= pal-ch 3)
+                 (u8-vec-png-unfilter-row 7 11 d0 (fx* y (fx* rb 3)) win rpos (streamspec-ptab sp) nr rb)
+                 (stream-pal8-ft0-rgba win rpos d0 y y1 rb (streamspec-ptab sp) (streamspec-pal-pn sp))))
+              ((fx= pal-ch 3)
+               (u8-vec-png-unfilter-row 7 3 d0 (fx* y (fx* rb 3)) ubuf rb (streamspec-ptab sp) 0 (fx* nr rb)))
+              (t
+               (let ((pn (streamspec-pal-pn sp)) (cnt (fx* nr rb)))
+                 (if (and (fx< pn 256) (not (stream-pal8-ok? ubuf rb (fx+ rb cnt) pn)))
+                   (u8-vec-make 0 0)
+                   (u8-vec-png-unfilter-row 8 4 d0 (fx* y (fxshl rb 2)) ubuf rb (streamspec-ptab sp) 0 cnt))))))))))
 
   ;; Active DEFLATE Huffman block state for streaming inflate+unfilter (tab is reused in place; cd enables zero-hb-build >10b dist!).
   (struct StreamHuff (lv i64-vec) (nlen i64) (ndist i64) (fin bool) (lt i64-vec) (dt i64-vec) (cd i64-vec))
@@ -1299,7 +1378,7 @@
 
   ;; Strictly self-tail-recursive DEFLATE block and window-flush driver (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- stream-block ((sp StreamSpec) (pos i64) (bb i64) (bc i64) (win !u8-vec) (dst !u8-vec)
-                      (tab !u8-vec) (tbuf !i32-vec)
+                      (ubuf !u8-vec) (tab !u8-vec) (tbuf !i32-vec)
                       (olen i64) (adpos i64) (rpos i64) (y i64) (tot i64) (adler i64)
                       (in-huff bool) (sh StreamHuff)) -> R5InfRes
     (let ((wcap (streamspec-win-cap sp)))
@@ -1325,17 +1404,17 @@
                         (p2 (get-i64-le w2 wcap)) (b2 (get-i64-le w2 (fx+ wcap 8)))
                         (c2 (get-i64-le w2 (fx+ wcap 16))) (ol2 (get-i64-le w2 (fx+ wcap 24))))
                    (cond
-                     ((fx= st2 2) (stream-block sp p2 b2 c2 w2 dst tab tbuf ol2 adpos rpos y tot adler t sh1))
+                     ((fx= st2 2) (stream-block sp p2 b2 c2 w2 dst ubuf tab tbuf ol2 adpos rpos y tot adler t sh1))
                      ((fx= st2 1)
                       (if (streamhuff-fin sh1)
-                        (stream-finish sp p2 b2 c2 w2 dst ol2 adpos rpos y tot adler)
-                        (stream-block sp p2 b2 c2 w2 dst tab tbuf ol2 adpos rpos y tot adler nil sh1)))
-                     ((fx= st2 3) (stream-block sp p2 b2 c2 w2 dst tab tbuf ol2 adpos rpos y tot adler t sh1))
+                        (stream-finish sp p2 b2 c2 w2 dst ubuf ol2 adpos rpos y tot adler)
+                        (stream-block sp p2 b2 c2 w2 dst ubuf tab tbuf ol2 adpos rpos y tot adler nil sh1)))
+                     ((fx= st2 3) (stream-block sp p2 b2 c2 w2 dst ubuf tab tbuf ol2 adpos rpos y tot adler t sh1))
                      (t (R5InfFallback)))))))
             ((fx= st 1)
              (if (streamhuff-fin sh)
-               (stream-finish sp p1 b1 c1 w1 dst ol1 adpos rpos y tot adler)
-               (stream-block sp p1 b1 c1 w1 dst tab tbuf ol1 adpos rpos y tot adler nil sh)))
+               (stream-finish sp p1 b1 c1 w1 dst ubuf ol1 adpos rpos y tot adler)
+               (stream-block sp p1 b1 c1 w1 dst ubuf tab tbuf ol1 adpos rpos y tot adler nil sh)))
             (t
              (let* ((nw (fx- ol1 adpos))
                     (tot1 (fx+ tot nw)))
@@ -1351,17 +1430,16 @@
                         (rp1 (fx+ rpos (fx* nr rstep)))
                         (rem (fx- ol1 rp1))
                         (keep (if (fx< ol1 32768) ol1 32768))
-                        ((d0 !u8-vec) (ensure-stream-dst w1 rpos dst (streamspec-out-bytes sp) nr))
-                        ((d1 !u8-vec) (if (and (fx> nr 0) (fx= (u8-vec-len d0) 0)) d0
-                                        (stream-unfilt-rows w1 rpos d0 y y1 rb (streamspec-bpp sp) (streamspec-ptab sp)))))
+                        ((u1 !u8-vec) (stream-prep-pal8 w1 rpos ubuf y nr rb (streamspec-pal-ch sp)))
+                        ((d1 !u8-vec) (stream-flush-dst sp w1 rpos u1 dst y y1 nr)))
                    (cond
                      ((or (and (fx> nr 0) (fx= (u8-vec-len d1) 0)) (fx> rem keep))
                       (R5InfFallback))
                      ((fx< ol1 (fx- wcap 544))
-                      (stream-block sp p1 b1 c1 w1 d1 tab tbuf ol1 ol1 rp1 y1 tot1 ad1 t sh))
+                      (stream-block sp p1 b1 c1 w1 d1 u1 tab tbuf ol1 ol1 rp1 y1 tot1 ad1 t sh))
                      (t
                       (let (((w2 !u8-vec) (if (fx> keep 0) (u8-vec-copy w1 0 w1 (fx- ol1 keep) keep) w1)))
-                        (stream-block sp p1 b1 c1 w2 d1 tab tbuf keep keep (fx- keep rem) y1 tot1 ad1 t sh))))))))))
+                        (stream-block sp p1 b1 c1 w2 d1 u1 tab tbuf keep keep (fx- keep rem) y1 tot1 ad1 t sh))))))))))
         (let ((src (streamspec-src sp))
               (end (streamspec-end sp)))
           (bind ((p1 i64) (b1 i64) (c1 i64)) (r5-refill src end pos bb bc)
@@ -1393,21 +1471,20 @@
                                    (nr (if (fx< av rh) av rh))
                                    (y1 (fx+ y nr)) (rp1 (fx+ rpos (fx* nr rstep)))
                                    (rem (fx- olen rp1)) (keep (if (fx< olen 32768) olen 32768))
-                                   ((d0 !u8-vec) (ensure-stream-dst win rpos dst (streamspec-out-bytes sp) nr))
-                                   ((d1 !u8-vec) (if (and (fx> nr 0) (fx= (u8-vec-len d0) 0)) d0
-                                                   (stream-unfilt-rows win rpos d0 y y1 rb (streamspec-bpp sp) (streamspec-ptab sp)))))
+                                   ((u1 !u8-vec) (stream-prep-pal8 win rpos ubuf y nr rb (streamspec-pal-ch sp)))
+                                   ((d1 !u8-vec) (stream-flush-dst sp win rpos u1 dst y y1 nr)))
                               (if (or (and (fx> nr 0) (fx= (u8-vec-len d1) 0)) (fx> rem keep) (fx> (fx+ keep ln) wcap))
                                 (R5InfFallback)
                                 (let* (((w1 !u8-vec) (if (fx> keep 0) (u8-vec-copy win 0 win (fx- olen keep) keep) win))
                                        ((w2 !u8-vec) (if (fx= ln 0) w1 (u8-vec-copy-str w1 keep (sub src d (fx+ d ln))))))
                                   (if fin
-                                    (stream-finish sp (fx+ d ln) 0 0 w2 d1 (fx+ keep ln) keep (fx- keep rem) y1 tot1 ad1)
-                                    (stream-block sp (fx+ d ln) 0 0 w2 d1 tab tbuf (fx+ keep ln) keep (fx- keep rem) y1 tot1 ad1 nil sh))))))
+                                    (stream-finish sp (fx+ d ln) 0 0 w2 d1 u1 (fx+ keep ln) keep (fx- keep rem) y1 tot1 ad1)
+                                    (stream-block sp (fx+ d ln) 0 0 w2 d1 u1 tab tbuf (fx+ keep ln) keep (fx- keep rem) y1 tot1 ad1 nil sh))))))
                            (t
                             (let (((w1 !u8-vec) (if (fx= ln 0) win (u8-vec-copy-str win olen (sub src d (fx+ d ln))))))
                               (if fin
-                                (stream-finish sp (fx+ d ln) 0 0 w1 dst (fx+ olen ln) adpos rpos y tot adler)
-                                (stream-block sp (fx+ d ln) 0 0 w1 dst tab tbuf (fx+ olen ln) adpos rpos y tot adler nil sh)))))))))
+                                (stream-finish sp (fx+ d ln) 0 0 w1 dst ubuf (fx+ olen ln) adpos rpos y tot adler)
+                                (stream-block sp (fx+ d ln) 0 0 w1 dst ubuf tab tbuf (fx+ olen ln) adpos rpos y tot adler nil sh)))))))))
                   ((fx= ty 1)
                    (let* ((fl (freeze-i64 (fill-lens (fixed-lens (i64-vec-make 320 0) 0 nil) 288 32 5)))
                           (cl (hb-count fl 0 0 288 (i64-vec-make 16 0)))
@@ -1415,7 +1492,7 @@
                           ((tb1 !i32-vec) (r5-fill-tab-i32! fl 288 32 cl cd 0 0 tbuf))
                           ((tab1 !u8-vec) (u8-vec-png-unfilter-row 12 0 tab 0 tb1 0 (u8-vec-make 0 0) 0 4096))
                           (emp (i64-vec-make 0 0)))
-                     (stream-block sp p1 b2 c2 win dst tab1 tb1 olen adpos rpos y tot adler t
+                     (stream-block sp p1 b2 c2 win dst ubuf tab1 tb1 olen adpos rpos y tot adler t
                                    (make-streamhuff fl 288 32 fin emp emp cd))))
                   ((fx= ty 2)
                    (bind ((p2 i64) (b3 i64) (c3 i64)) (r5-refill src end p1 b2 c2)
@@ -1433,12 +1510,12 @@
                                (let* (((tb1 !i32-vec) (r5-fill-tab-i32! lv nlen ndist cl cd (fxand st 65535) (fxshr st 16) tbuf))
                                       ((tab1 !u8-vec) (u8-vec-png-unfilter-row 12 0 tab 0 tb1 0 (u8-vec-make 0 0) 0 4096))
                                       (emp (i64-vec-make 0 0)))
-                                 (stream-block sp p3 b4 c4 win dst tab1 tb1 olen adpos rpos y tot adler t
+                                 (stream-block sp p3 b4 c4 win dst ubuf tab1 tb1 olen adpos rpos y tot adler t
                                                (make-streamhuff lv nlen ndist fin emp emp cd))))))))))
                   (t (R5InfFallback))))))))))
 
   ;; Finalizes streaming inflate+unfilter: flushes final rows, verifies exact length, Adler-32, and zero trailing bytes.
-  (def- stream-finish ((sp StreamSpec) (pos i64) (bb i64) (bc i64) (win !u8-vec) (dst !u8-vec)
+  (def- stream-finish ((sp StreamSpec) (pos i64) (bb i64) (bc i64) (win !u8-vec) (dst !u8-vec) (ubuf !u8-vec)
                        (olen i64) (adpos i64) (rpos i64) (y i64) (tot i64) (adler i64)) -> R5InfRes
     (let* ((src (streamspec-src sp))
            (end (streamspec-end sp))
@@ -1459,15 +1536,15 @@
                    (want-bytes (fx* rem-h rstep)))
               (if (not (fx= (fx- olen rpos) want-bytes))
                 (R5InfFallback)
-                (let* (((d0 !u8-vec) (ensure-stream-dst win rpos dst (streamspec-out-bytes sp) rem-h))
-                       ((d1 !u8-vec) (if (and (fx> rem-h 0) (fx= (u8-vec-len d0) 0)) d0
-                                       (stream-unfilt-rows win rpos d0 y h rb (streamspec-bpp sp) (streamspec-ptab sp)))))
+                (let* (((u1 !u8-vec) (stream-prep-pal8 win rpos ubuf y rem-h rb (streamspec-pal-ch sp)))
+                       ((d1 !u8-vec) (stream-flush-dst sp win rpos u1 dst y h rem-h)))
                   (if (fx= (u8-vec-len d1) 0) (R5InfFallback) (R5InfOk (freeze-u8 d1)))))))))))
 
-  ;; Internal 256 KiB streaming zlib inflate + direct unfilter (or pal8 RGB24 expansion when ptab len == 1024).
+  ;; Internal 256 KiB streaming zlib inflate + direct unfilter (or pal8 RGB24/RGBA32 expansion when pal-ch in {3,4}).
   (def- zlib-inflate-stream-core ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
-                                  (w i64) (h i64) (bpp i64) (ptab u8-vec) (out-bytes i64) (min-exp i64)) -> (res/Result u8-vec str)
-    (if (or (fx<= w 0) (fx<= h 0) (fx< bpp 1) (fx> bpp 4) (fx> w 32767)
+                                  (w i64) (h i64) (bpp i64) (ptab u8-vec) (pal-ch i64) (pal-pn i64)
+                                  (out-bytes i64) (min-exp i64)) -> (res/Result u8-vec str)
+    (if (or (fx<= w 0) (fx<= h 0) (not (valid-stream-bpp? bpp)) (fx> w 32767)
             (fx> tot-idat 67108864) (fx< tot-idat 14) (fx<= out-bytes 0) (fx> out-bytes 67108864))
       (res/Err "")
       (let* ((rb (fx* w bpp))
@@ -1499,31 +1576,40 @@
                                         s0))
                                   (st (if (fx= ne 1) (car fsl) 0))
                                   (en (if (fx= ne 1) (cdr fsl) (len s1)))
-                                  (wcap (if (and (fx= (u8-vec-len ptab) 1024) (fx<= rstep 4096)) 131072 262144))
-                                  (sp (make-streamspec s1 en expected h rb bpp ptab wcap out-bytes))
+                                  (wcap (if (and (fx> pal-ch 0) (fx<= rstep 4096)) 131072 262144))
+                                  (sp (make-streamspec s1 en expected h rb bpp ptab pal-ch pal-pn wcap out-bytes))
                                   (emp (i64-vec-make 0 0))
                                   (init-sh (make-streamhuff emp 0 0 nil emp emp emp))
                                   ((win0 !u8-vec) (u8-vec-make (fx+ wcap 40) 0))
+                                  ((ubuf0 !u8-vec) (u8-vec-make (if (fx> pal-ch 0) (fx+ wcap rb) 0) 0))
                                   ((tab0 !u8-vec) (u8-vec-make 16384 0))
                                   ((tbuf0 !i32-vec) (i32-vec-make 4096 0)))
-                             (match (stream-block sp (fx+ st 2) 0 0 win0 dst0 tab0 tbuf0 0 0 0 0 0 1 nil init-sh)
+                             (match (stream-block sp (fx+ st 2) 0 0 win0 dst0 ubuf0 tab0 tbuf0 0 0 0 0 0 1 nil init-sh)
                                ((R5InfOk pix) (res/Ok pix))
                                ((R5InfFallback) (res/Err "")))))))))))))))))
 
-  ;; Single-pass 256 KiB L2-resident streaming zlib inflate + direct 8-bit PNG unfilter directly into final pixel buffer.
+  ;; Single-pass 256 KiB L2-resident streaming zlib inflate + direct 8/16-bit PNG unfilter directly into final pixel buffer.
   ;; Returns (Ok pix) on success or (Err "") to signal caller to use standard inflate-idats fallback cleanly.
   (def zlib-inflate-direct-stream ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                    (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
-    (if (or (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx< bpp 1) (fx> bpp 4) (fx> w (fx/ 67108864 (fx* h bpp))))
+    (if (or (fx<= w 0) (fx<= h 0) (fx> h 67108864) (not (valid-stream-bpp? bpp)) (fx> w (fx/ 67108864 (fx* h bpp))))
       (res/Err "")
-      (zlib-inflate-stream-core src slices tot-idat w h bpp (u8-vec-make 0 0) (fx* h (fx* w bpp)) 524288)))
+      (zlib-inflate-stream-core src slices tot-idat w h bpp (u8-vec-make 0 0) 0 0 (fx* h (fx* w bpp)) 524288)))
 
-  ;; Single-pass 256 KiB streaming zlib inflate + direct pal8 RGB24 LUT expansion (zero intermediate scanline buffer).
+  ;; Single-pass streaming zlib inflate + direct pal8 RGB24 unfilter & LUT expansion (all filters 0..4, zero raw buffer).
   (def zlib-inflate-direct-pal8 ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                  (w i64) (h i64) (ptab u8-vec)) -> (res/Result u8-vec str)
     (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx> w (fx/ 67108864 (fx* h 3))))
       (res/Err "")
-      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab (fx* h (fx* w 3)) 65536)))
+      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 3 256 (fx* h (fx* w 3)) 65536)))
+
+  ;; Single-pass streaming zlib inflate + direct pal8+tRNS RGBA32 unfilter & LUT expansion (all filters 0..4).
+  (def zlib-inflate-direct-pal8-rgba ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
+                                      (w i64) (h i64) (ptab u8-vec) (pn i64)) -> (res/Result u8-vec str)
+    (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx< pn 1) (fx> pn 256)
+            (fx> w (fx/ 67108864 (fx* h 4))))
+      (res/Err "")
+      (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 4 pn (fx* h (fx* w 4)) 65536)))
 
   ;; Parameterized IDAT slice inflater (enforces range/total/expected checks before routing and packed-span cap on large path).
   (def- zlib-inflate-png-slices-with ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
