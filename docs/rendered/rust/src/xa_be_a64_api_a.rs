@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3600,22 +3600,62 @@ fn xa_be_a64_w256_var_idx(op: Val, vars: Val, k: i64) -> Val {
     }
 }
 
-/// True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
-/// or the same outside invariant operands to their shared remainder block.
+/// Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+/// `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
 // local
-fn xa_be_a64_w256_exits_match_p(as4: Val, as2: Val, h4vs: Val, h2vs: Val) -> Val {
+fn xa_be_a64_w256_hdr_proj(insts: Val, i: i64, n: i64, hvs: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+        let ds = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        let m1 = if (((op == "l.val.bits") || (op == "l.copy")) &&
+                pairp(ds) &&
+                tail(ds).is_none() &&
+                pairp(args) &&
+                tail(args).is_none()) {
+            {
+                let idx = xa_be_a64_w256_var_idx(head(args), hvs, 0);
+                if (idx >= 0) {
+                    map_put(m, xa_air_v_dst_name(head(ds)), vec![sym("proj"), op, idx, xa_air_v_param_type(head(ds))])
+                } else {
+                    m
+                }
+            }
+        } else {
+            m
+        };
+        xa_be_a64_w256_hdr_proj(insts, al_wrap((i + 1)), n, hvs, m1)
+    }
+}
+
+/// Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`.
+// local
+fn xa_be_a64_w256_exit_key(op: Val, hvs: Val, hm: Val) -> Val {
+    let p = xa_be_a64_w256_var_idx(op, hvs, 0);
+    if (p >= 0) {
+        vec![sym("param"), p]
+    } else if (pairp(op) && al_eq(xa_air_v_op_tag(op), sym("var")) && hm.contains_key(xa_air_v_op_arg1(op))) {
+        hm.get(xa_air_v_op_arg1(op))
+    } else {
+        vec![sym("inv"), op]
+    }
+}
+
+/// True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+/// pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+// local
+fn xa_be_a64_w256_exits_match_p(as4: Val, as2: Val, h4vs: Val, h2vs: Val, h4m: Val, h2m: Val) -> Val {
     if (as4.is_none() && as2.is_none()) {
         true
     } else if (as4.is_none() || as2.is_none()) {
         None
+    } else if (xa_be_a64_w256_exit_key(head(as4), h4vs, h4m) == xa_be_a64_w256_exit_key(head(as2), h2vs, h2m)) {
+        xa_be_a64_w256_exits_match_p(tail(as4), tail(as2), h4vs, h2vs, h4m, h2m)
     } else {
-        let p4 = xa_be_a64_w256_var_idx(head(as4), h4vs, 0);
-        let p2 = xa_be_a64_w256_var_idx(head(as2), h2vs, 0);
-        if al_truthy(&((if ((p4 >= 0) || (p2 >= 0)) { (p4 == p2) } else { (head(as4) == head(as2)) }))) {
-            xa_be_a64_w256_exits_match_p(tail(as4), tail(as2), h4vs, h2vs)
-        } else {
-            None
-        }
+        None
     }
 }
 
@@ -3762,9 +3802,13 @@ fn xa_be_a64_w256_one_sel(b: i64, blocks: Val, blkidx: Val, preds_m: Val) -> Val
             let h2ps = xa_air_blk_params(h2);
             let h4vs = xa_air_sroa_param_vars(h4ps, None);
             let h2vs = xa_air_sroa_param_vars(h2ps, None);
+            let h4is = xa_air_blk_insts(h4);
+            let h2is = xa_air_blk_insts(h2);
+            let h4m = xa_be_a64_w256_hdr_proj(h4is, 0, h4is.len(), h4vs, HashMap::new());
+            let h2m = xa_be_a64_w256_hdr_proj(h2is, 0, h2is.len(), h2vs, HashMap::new());
             let ex_ok = if (!ex2.is_none()) {
                 if (head(jvz) == nth(1, ex2)) {
-                    xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs)
+                    xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs, h4m, h2m)
                 } else {
                     None
                 }

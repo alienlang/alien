@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4272,22 +4272,62 @@ func xaBeA64W256VarIdx(op any, vars any, k int64) any {
 	}
 }
 
-// True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
-// or the same outside invariant operands to their shared remainder block.
+// Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+// `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
 // local
-func xaBeA64W256ExitsMatchP(as4 any, as2 any, h4vs any, h2vs any) any {
+func xaBeA64W256HdrProj(insts any, i int64, n int64, hvs any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := alVecRef(insts, i)
+		op := xaAirOptLicmOpstr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		m1 := func() any {
+			if ((alEqual(op, "l.val.bits") || alEqual(op, "l.copy")) &&
+				pairp(ds) &&
+				(alTail(ds) == nil) &&
+				pairp(args) &&
+				(alTail(args) == nil)) {
+				idx := xaBeA64W256VarIdx(alHead(args), hvs, 0)
+				if (idx >= 0) {
+					return alPut(m, xaAirVDstName(alHead(ds)), []any{alSym("proj"), op, idx, xaAirVParamType(alHead(ds))})
+				} else {
+					return m
+				}
+			} else {
+				return m
+			}
+		}()
+		return xaBeA64W256HdrProj(insts, alWrap((i + 1)), n, hvs, m1)
+	}
+}
+
+// Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`.
+// local
+func xaBeA64W256ExitKey(op any, hvs any, hm any) any {
+	p := xaBeA64W256VarIdx(op, hvs, 0)
+	if (p >= 0) {
+		return []any{alSym("param"), p}
+	} else if (pairp(op) && alEq(xaAirVOpTag(op), alSym("var")) && alHas(hm, xaAirVOpArg1(op))) {
+		return alGet(hm, xaAirVOpArg1(op))
+	} else {
+		return []any{alSym("inv"), op}
+	}
+}
+
+// True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+// pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+// local
+func xaBeA64W256ExitsMatchP(as4 any, as2 any, h4vs any, h2vs any, h4m any, h2m any) any {
 	if ((as4 == nil) && (as2 == nil)) {
 		return true
 	} else if ((as4 == nil) || (as2 == nil)) {
 		return nil
+	} else if alEqual(xaBeA64W256ExitKey(alHead(as4), h4vs, h4m), xaBeA64W256ExitKey(alHead(as2), h2vs, h2m)) {
+		return xaBeA64W256ExitsMatchP(alTail(as4), alTail(as2), h4vs, h2vs, h4m, h2m)
 	} else {
-		p4 := xaBeA64W256VarIdx(alHead(as4), h4vs, 0)
-		p2 := xaBeA64W256VarIdx(alHead(as2), h2vs, 0)
-		if alTruthy(func() any { if ((p4 >= 0) || (p2 >= 0)) { return (p4 == p2) }; return alEqual(alHead(as4), alHead(as2)) }()) {
-			return xaBeA64W256ExitsMatchP(alTail(as4), alTail(as2), h4vs, h2vs)
-		} else {
-			return nil
-		}
+		return nil
 	}
 }
 
@@ -4473,13 +4513,17 @@ func xaBeA64W256OneSel(b int64, blocks any, blkidx any, predsM any) any {
 			h2ps := xaAirBlkParams(h2)
 			h4vs := xaAirSroaParamVars(h4ps, nil)
 			h2vs := xaAirSroaParamVars(h2ps, nil)
+			h4is := xaAirBlkInsts(h4)
+			h2is := xaAirBlkInsts(h2)
+			h4m := xaBeA64W256HdrProj(h4is, 0, alLen(h4is), h4vs, map[any]any{})
+			h2m := xaBeA64W256HdrProj(h2is, 0, alLen(h2is), h2vs, map[any]any{})
 			exOk := alAnd(
 				(!(ex2 == nil)),
 				func() any {
 					return alAnd(
 						alEqual(alHead(jvz), nth(1, ex2)),
 						func() any {
-							return xaBeA64W256ExitsMatchP(alTail(jvz), nth(2, ex2), h4vs, h2vs)
+							return xaBeA64W256ExitsMatchP(alTail(jvz), nth(2, ex2), h4vs, h2vs, h4m, h2m)
 						},
 					)
 				},

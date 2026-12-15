@@ -58,8 +58,8 @@
                (let* ((js (cat "const fs=require('fs');"
                                "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{}).then(({instance:i})=>{"
                                "const e=i.exports; if(e.alien_lib_init()!==0) process.exit(2);"
-                               "const h=e.cw_hot(), c=e.cw_cold(), o=e.cw_rec(200000), m=e.cw_mix(200000), rg=e.cw_retg(200000), ok=e.cw_hot();"
-                               "console.log('CW:'+h+':'+c+':'+o+':'+m+':'+rg+':'+ok);});"))
+                               "const h=e.cw_hot(), c=e.cw_cold(), o=e.cw_rec(200000), m=e.cw_mix(200000), rg=e.cw_retg(200000), rgg=e.cw_retg_g(-200), ok=e.cw_hot();"
+                               "console.log('CW:'+h+':'+c+':'+o+':'+m+':'+rg+':'+rgg+':'+ok);});"))
                       (r1 (sh/exec-cmd (list node "-e" js bw) ""))
                       (r1b (sh/exec-cmd (list node "-e" js bw-o1) ""))
                       (r2 (sh/exec-cmd (list node "-e" js bw-ntc) ""))
@@ -67,8 +67,10 @@
                       (o1b (s/trim (vec-ref r1b 1)))
                       (o2 (s/trim (vec-ref r2 1))))
                  (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r1b 0) 0) (fx= (vec-ref r2 0) 0)
-                              (equal o1 "CW:400:202:-77:-88:-99:400") (equal o1b o1) (equal o2 o1))
-                         "wasm32 nogc/cold-wrap hot/cold GC + recursion & retguard-tailcall overflow recovery under Node"
+                              (equal o1 "CW:400:202:-77:-88:0:-99:400")
+                              (equal o1b o1)
+                              (equal o2 "CW:400:202:-77:-88:-99:-99:400"))
+                         "wasm32 nogc/cold-wrap hot/cold GC + recursion & O(1) retguard-tailcall parity under Node"
                          (cat "o1=" o1 " o1b=" o1b " o2=" o2 " e1=" (vec-ref r1 2) " e1b=" (vec-ref r1b 2)))))))
     (fx+ f1 f2)))
 

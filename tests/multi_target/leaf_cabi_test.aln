@@ -235,9 +235,19 @@
   (let* ((s0 (lc-ir-negatives st))
          (s1 (lc-ir-chk s0 "2a tc-r15 generic xa-be-x64-emit-export-c-tramp-sysv-v2-err: fast + reentrant entry/exit clears"
                (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-sysv-v2-err" "(\"lc2_x\" \"xfn_x\" ((a . i64)) \"i64\" t -9)") 4 2))
-         (s2 (lc-ir-chk s1 "2a tc-r15 outlined-helper export (sysv-v2-opt out-p)"
-               (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-sysv-v2-opt"
-                 "(\"lc2_o\" \"xfn_o\" ((a . i64) (b . f64)) \"f64\" t 0 t)") 4 2))
+         (s2a (let* ((ro (lc-call comp "xa-be-x64-emit-export-c-tramp-sysv-v2-opt"
+                           "(\"lc2_o\" \"xfn_o\" ((a . i64) (b . f64)) \"f64\" t 0 t)"))
+                     (iro (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-sysv-v2-opt"
+                            "(\"lc2_o\" \"xfn_o\" ((a . i64) (b . f64)) \"f64\" t 0 t)")))
+                (lc-chk s1 "2a tc-r15 outlined-helper export (sysv-v2-opt out-p) calls all 4 shared helpers with 0 raw clears"
+                  (and (fx= (at ro 0) 0)
+                       (s/contains (at ro 1) "(9 \"__xa_x64_tramp_sysv_entry\")")
+                       (s/contains (at ro 1) "(9 \"__xa_x64_tramp_sysv_exit\")")
+                       (s/contains (at ro 1) "(9 \"__xa_x64_tramp_sysv_catch_f\")")
+                       (s/contains (at ro 1) "(9 \"__xa_x64_tramp_sysv_catch_r\")")
+                       (lc-ir-ok-p (lc-ir-result iro) 0 0)))))
+         (s2 (lc-ir-chk s2a "2a tc-r15 shared outlined helpers (xa-be-x64-tramp-shared-helpers t)"
+               (lc-call-ir comp "xa-be-x64-tramp-shared-helpers" "(t)") 4 2))
          (s3 (lc-ir-chk s2 "2a tc-r15 declined export via xa-be-x64-emit-export-c-tramp-lbl-td"
                (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-lbl-td"
                  (cat "((export-c \"lc2_d\" lc2-d ((x . i64)) \"i64\") \"\" \"xfn_d\" " (lc-td-android) ")")) 4 2))
@@ -456,7 +466,25 @@
            (nm (if (pairp ts) (nth (fx- (len ts) 1) ts) "")))
       (lc-cb-syms (cdr rows) (if (s/starts-with nm "__alien_cb_") (cons nm acc) acc)))))
 
-;; Audit each symbol in syms with `lc-dis-ok-p` for `want` balanced clears and `ncat` catch accounting calls.
+;; True when symbol body `body` contains a call to `sym` (resolved target or PLT32/PC32 relocation).
+(def- lc-dis-calls-sym-p ((body (list any)) (sym str)) -> bool
+  (cond
+    ((null body) nil)
+    ((let ((tx (nth 1 (car body))))
+       (or (s/contains tx (cat "<" sym ">"))
+           (s/contains tx (cat " " sym "-0x4"))))
+     t)
+    (t (lc-dis-calls-sym-p (cdr body) sym))))
+
+;; True when symbol body `body` delegates entry/exit/catch accounting to all 4 Wave S4 outlined SysV helpers.
+(def- lc-dis-outlined-p ((body (list any))) -> bool
+  (and (lc-dis-calls-sym-p body "__xa_x64_tramp_sysv_entry")
+       (lc-dis-calls-sym-p body "__xa_x64_tramp_sysv_exit")
+       (lc-dis-calls-sym-p body "__xa_x64_tramp_sysv_catch_f")
+       (lc-dis-calls-sym-p body "__xa_x64_tramp_sysv_catch_r")))
+
+;; Audit each symbol in `syms`: inline trampolines carry `want/0/0/ncat`; Wave S4 outlined exports call all 4 shared
+;; SysV helpers with `0/0/0/0` inline clears (the shared helpers themselves are audited once per object).
 (def- lc-dis-syms ((st (list i64)) (tag str) (rows (list str)) (syms (list str)) (tc str) (relocs (list str)) (want i64)
                    (ncat i64))
     -> (list i64) !io
@@ -464,11 +492,45 @@
     st
     (let* ((body (lc-dis-body rows (car syms) nil nil))
            (r (lc-dis-audit body tc relocs))
+           (out-p (lc-dis-outlined-p body))
+           (ok (and (pairp body) (if out-p (lc-dis-ok-p r 0 0) (lc-dis-ok-p r want ncat))))
            (s1 (lc-chk st (cat "2c " tag " " (car syms) ": balanced=" (str (nth 0 r)) " stray=" (str (nth 1 r))
-                               " unpaired-set=" (str (nth 2 r)) " catch-calls=" (str (nth 3 r)) " (want " (str want)
-                               "/0/0/" (str ncat) ")")
-                 (and (pairp body) (lc-dis-ok-p r want ncat)))))
+                               " unpaired-set=" (str (nth 2 r)) " catch-calls=" (str (nth 3 r))
+                               (if out-p " (outlined -> 4 shared helpers)"
+                                 (cat " (want " (str want) "/0/0/" (str ncat) ")")))
+                 ok)))
       (lc-dis-syms s1 tag rows (cdr syms) tc relocs want ncat))))
+
+;; True when any export in `syms` delegates entry/exit/catch accounting to the 4 Wave S4 outlined helpers.
+(def- lc-dis-any-outlined-p ((rows (list str)) (syms (list str))) -> bool
+  (cond
+    ((null syms) nil)
+    ((lc-dis-outlined-p (lc-dis-body rows (car syms) nil nil)) t)
+    (t (lc-dis-any-outlined-p rows (cdr syms)))))
+
+;; Audit the 4 Wave S4 shared outlined SysV trampoline helpers when present or required by any outlined export.
+(def- lc-dis-shared-helpers ((st (list i64)) (tag str) (rows (list str)) (exps (list str)) (tc str) (relocs (list str))
+                             (want i64) (ncat i64))
+    -> (list i64) !io
+  (let ((eb (lc-dis-body rows "__xa_x64_tramp_sysv_entry" nil nil))
+        (need (lc-dis-any-outlined-p rows exps)))
+    (if (and (null eb) (not need))
+      st
+      (let* ((xb (lc-dis-body rows "__xa_x64_tramp_sysv_exit" nil nil))
+             (cf (lc-dis-body rows "__xa_x64_tramp_sysv_catch_f" nil nil))
+             (cr (lc-dis-body rows "__xa_x64_tramp_sysv_catch_r" nil nil))
+             (r0 (lc-dis-audit eb tc relocs))
+             (r1 (lc-dis-audit xb tc relocs))
+             (r2 (lc-dis-audit cf tc relocs))
+             (r3 (lc-dis-audit cr tc relocs))
+             (tot (list (fx+ (fx+ (nth 0 r0) (nth 0 r1)) (fx+ (nth 0 r2) (nth 0 r3)))
+                        (fx+ (fx+ (nth 1 r0) (nth 1 r1)) (fx+ (nth 1 r2) (nth 1 r3)))
+                        (fx+ (fx+ (nth 2 r0) (nth 2 r1)) (fx+ (nth 2 r2) (nth 2 r3)))
+                        (fx+ (fx+ (nth 3 r0) (nth 3 r1)) (fx+ (nth 3 r2) (nth 3 r3))))))
+        (lc-chk st (cat "2c " tag " __xa_x64_tramp_sysv_{entry,exit,catch_f,catch_r}: balanced=" (str (nth 0 tot))
+                        " stray=" (str (nth 1 tot)) " unpaired-set=" (str (nth 2 tot)) " catch-calls="
+                        (str (nth 3 tot)) " (want " (str want) "/0/0/" (str ncat) ")")
+          (and (pairp eb) (pairp xb) (pairp cf) (pairp cr) (lc-dis-ok-p tot want ncat)))))))
 
 ;; Index of the first item of xs whose mnemonic is in `mns`, or -1.
 (def- lc-dis-find-mn ((xs (list any)) (mns (list str)) (i i64)) -> i64
@@ -645,7 +707,7 @@
                (lc-chk s1 (cat "2c " tag " lc2_leaf_add1: leaf declined; general trampoline from the entry (`pushq %rbx`),"
                                " matching -DLC2_NO_LEAF")
                  (and (fx< slow 0) (equal (lc-tx-at lbody 0) "I pushq %rbx"))))))
-    (lc-dis-syms s2 tag rows (append exps cbs) tc relocs want ncat)))
+    (lc-dis-syms (lc-dis-shared-helpers s2 tag rows exps tc relocs want ncat) tag rows (append exps cbs) tc relocs want ncat)))
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 2d. Live C host
 ;; ---------------------------------------------------------------------------------------------------------------

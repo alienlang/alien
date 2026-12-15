@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_tc_ovf_leaf_fwd/1, xa_be_a64_strip_sv_nomv/2, xa_air_fn_no_sv_clear_p/1, xa_be_x64_strip_sv_nomv/2, xa_air_ipa_mark_sv_nomv/1, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_neon_w256_fn/1, xa_be_a64_neon_f32_quiet_fn/1]).
 
@@ -4124,21 +4124,58 @@ xa_be_a64_w256_var_idx(Op, Vars, K) ->
         end
     end.
 
-%% True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
-%% or the same outside invariant operands to their shared remainder block.
+%% Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+%% `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
 % local
-xa_be_a64_w256_exits_match_p(As4, As2, H4vs, H2vs) ->
+% -spec xa_be_a64_w256_hdr_proj(any(), integer(), integer(), any(), any()) -> any().
+xa_be_a64_w256_hdr_proj(Insts, I, N, Hvs, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
+            Ds = xa_air_inst_dsts(Ins),
+            Args = xa_air_inst_args(Ins),
+            M1 = case (((Op =:= "l.val.bits") orelse (Op =:= "l.copy")) andalso
+                (is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)) andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                al_null(al_cdr(Args))) of
+                true ->
+                    Idx = xa_be_a64_w256_var_idx(al_car(Args), Hvs, 0),
+                    case (Idx >= 0) of
+                        true -> al_put(M, xa_air_v_dst_name(al_car(Ds)), [proj, Op, Idx, xa_air_v_param_type(al_car(Ds))]);
+                        false -> M
+                    end;
+                false -> M
+            end,
+            xa_be_a64_w256_hdr_proj(Insts, al_wrap((I + 1)), N, Hvs, M1)
+    end.
+
+%% Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`.
+% local
+xa_be_a64_w256_exit_key(Op, Hvs, Hm) ->
+    P = xa_be_a64_w256_var_idx(Op, Hvs, 0),
+    case (P >= 0) of
+        true -> [param, P];
+        false -> case ((is_list(Op) andalso Op =/= []) andalso
+            (xa_air_v_op_tag(Op) =:= var) andalso
+            maps:is_key(xa_air_v_op_arg1(Op), Hm)) of
+            true -> maps:get(xa_air_v_op_arg1(Op), Hm, nil);
+            false -> [inv, Op]
+        end
+    end.
+
+%% True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+%% pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+% local
+xa_be_a64_w256_exits_match_p(As4, As2, H4vs, H2vs, H4m, H2m) ->
     case ((As4 =:= nil orelse As4 =:= []) andalso (As2 =:= nil orelse As2 =:= [])) of
         true -> true;
         false -> case ((As4 =:= nil orelse As4 =:= []) orelse (As2 =:= nil orelse As2 =:= [])) of
             true -> nil;
-            false -> P4 = xa_be_a64_w256_var_idx(al_car(As4), H4vs, 0),
-            P2 = xa_be_a64_w256_var_idx(al_car(As2), H2vs, 0),
-            case al_truthy(case ((P4 >= 0) orelse (P2 >= 0)) of
-                true -> (P4 =:= P2);
-                false -> (al_car(As4) =:= al_car(As2))
-            end) of
-                true -> xa_be_a64_w256_exits_match_p(al_cdr(As4), al_cdr(As2), H4vs, H2vs);
+            false -> case (xa_be_a64_w256_exit_key(al_car(As4), H4vs, H4m) =:= xa_be_a64_w256_exit_key(al_car(As2), H2vs, H2m)) of
+                true -> xa_be_a64_w256_exits_match_p(al_cdr(As4), al_cdr(As2), H4vs, H2vs, H4m, H2m);
                 false -> nil
             end
         end
@@ -4340,11 +4377,15 @@ xa_be_a64_w256_one_sel(B, Blocks, Blkidx, PredsM) ->
                     H2ps = xa_air_blk_params(H2),
                     H4vs = xa_air_sroa_param_vars(H4ps, nil),
                     H2vs = xa_air_sroa_param_vars(H2ps, nil),
+                    H4is = xa_air_blk_insts(H4),
+                    H2is = xa_air_blk_insts(H2),
+                    H4m = xa_be_a64_w256_hdr_proj(H4is, 0, al_len(H4is), H4vs, #{}),
+                    H2m = xa_be_a64_w256_hdr_proj(H2is, 0, al_len(H2is), H2vs, #{}),
                     ExOk = case (not (Ex2 =:= nil orelse Ex2 =:= [])) of
                         true ->
                             case (al_car(Jvz) =:= al_nth(1, Ex2)) of
                                 true ->
-                                    xa_be_a64_w256_exits_match_p(al_cdr(Jvz), al_nth(2, Ex2), H4vs, H2vs);
+                                    xa_be_a64_w256_exits_match_p(al_cdr(Jvz), al_nth(2, Ex2), H4vs, H2vs, H4m, H2m);
                                 false -> nil
                             end;
                         false -> nil
