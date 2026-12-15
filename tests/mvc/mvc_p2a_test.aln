@@ -1293,6 +1293,20 @@
                                              (equal app-max "mvc: job supervisor did not start")))
       (chk "r66-pool-repo-stop" _stop))))
 
+;; Regression: cron-next, cron-prev, and cron-matches-p reject timestamps beyond CRON-MAX-UNIX-S without 61-bit wraparound.
+(def- test-cron-upper-bounds () -> bool
+  (match (job/cron-parse "* * * * *")
+    ((res/Err _) nil)
+    ((res/Ok ce)
+     (and (chk "cron-next rejects > CRON-MAX-UNIX-S"
+            (match (job/cron-next ce 2000000000000000) ((res/Err _) t) (_ nil)))
+          (chk "cron-next rejects near 2^60-1"
+            (match (job/cron-next ce 1152921504606846970) ((res/Err _) t) (_ nil)))
+          (chk "cron-prev rejects > CRON-MAX-UNIX-S + 1"
+            (match (job/cron-prev ce 2000000000000000) ((res/Err _) t) (_ nil)))
+          (chk "cron-matches-p rejects > CRON-MAX-UNIX-S"
+            (not (job/cron-matches-p ce 2000000000000040)))))))
+
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
   (if (and (test-migrations-core)
            (test-migrations-disk-reopen)
@@ -1313,6 +1327,7 @@
            (test-r66-immediate-backlog-real-clock)
            (test-r66-lease-and-clock-bounds)
            (test-r66-pool-config)
-           (test-audit-rowpack-hostile-bytes))
+           (test-audit-rowpack-hostile-bytes)
+           (test-cron-upper-bounds))
     42
     1))
