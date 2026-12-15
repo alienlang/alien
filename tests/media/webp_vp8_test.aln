@@ -14,6 +14,7 @@
 (import webp_vp8_loop :as lf)
 (import webp_vp8_decode :as vd)
 (import webp_vp8_yuv :as vy)
+(import webp_lossless :as wl)
 
 ;; ---------------------------------------------------------------------------
 ;; Minimal pure-Alien RFC 6386 Boolean encoder & RIFF/VP8X/ALPH/ANMF builders
@@ -1376,8 +1377,121 @@
                           (not (bd/vp8-parts-nonempty? ps pe -1 1)))
                      "vp8-parts-nonempty? guards negative i and active > len")))))
 
+;; ---------------------------------------------------------------------------
+;; Group 16: libwebp 1.2 WebPDecodeRGBA / WebPAnimDecoder goldens for VP8X + ALPH + VP8 lossy alpha
+;; ---------------------------------------------------------------------------
+
+;; Directory of the libwebp-encoded VP8X + ALPH (filters 0..3, raw and lossless, header 0x0d included), lossy-alpha
+;; ANMF and VP8L fixtures.
+(def- alph-dir () -> str "tests/data/webp/")
+
+;; FNV-1a 32-bit digest of v[i..n), matching the digests recorded from libwebp's straight-alpha RGBA output.
+(def- fnv32 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (fnv32 v (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref v i)) 16777619) 4294967295))))
+
+;; One still fixture: file stem, expected size and the libwebp WebPDecodeRGBA FNV-1a 32 digest.
+(struct AlphGolden (name str) (w i64) (h i64) (digest i64))
+
+;; libwebp WebPDecodeRGBA digests of each still fixture.
+(def- alph-goldens () -> (list AlphGolden)
+  (list
+    (make-alphgolden "w192_alph_f0_lossless" 192 192 958496089)
+    (make-alphgolden "w192_alph_f1_lossless" 192 192 958496089)
+    (make-alphgolden "w192_alph_f2_lossless" 192 192 958496089)
+    (make-alphgolden "w192_alph_f3_lossless" 192 192 958496089)
+    (make-alphgolden "w192_native_grad_alph" 192 192 2297857071)
+    (make-alphgolden "w192_lossy_grad_alph" 192 192 1786816744)
+    (make-alphgolden "w192_lossy_radial_alph" 192 192 2476318971)
+    (make-alphgolden "w192_lossy_radial_alph_q" 192 192 4116767911)
+    (make-alphgolden "w320x240_lossy_wave_alph" 320 240 933367545)
+    (make-alphgolden "w17_alph_f3_raw" 17 17 3925638838)
+    (make-alphgolden "w64x48_alph_f1_raw" 64 48 1212772847)
+    (make-alphgolden "w64x48_alph_f2_raw" 64 48 4232510041)))
+
+;; Counts still fixtures whose fancy-upsampled straight RGBA differs from the recorded libwebp digest.
+(def- check-alph-goldens ((gs (list AlphGolden)) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null gs)
+    fails
+    (let* ((g (car gs)) (name (alphgolden-name g))
+           (ok (match (webp/webp-decode (read-file (cat (alph-dir) name ".webp")))
+                 ((res/Err _e) nil)
+                 ((res/Ok im) (and (fx= (img/image-width im) (alphgolden-w g)) (fx= (img/image-height im) (alphgolden-h g))
+                                   (fx= (fnv32 (img/image-bytes im) 0 (u8-vec-len (img/image-bytes im)) 2166136261)
+                                        (alphgolden-digest g)))))))
+      (check-alph-goldens (cdr gs) (fx+ fails (check ok (cat "libwebp ALPH golden " name)))))))
+
+;; Lists the FNV-1a 32 digest of every composited canvas in fs, in frame order.
+(def- frame-digests ((fs (list webp/WebpFrame))) -> (list i64)
+  (if (null fs)
+    nil
+    (let ((v (img/image-bytes (webp/webpframe-image (car fs)))))
+      (cons (fnv32 v 0 (u8-vec-len v) 2166136261) (frame-digests (cdr fs))))))
+
+;; Compares every composited ANMF canvas of a lossy-alpha animation with libwebp WebPAnimDecoder digests.
+(def- check-anim-golden ((name str) (want (list i64))) -> i64 (!io !fs-ro)
+  (match (webp/webp-decode-anim (read-file (cat (alph-dir) name ".webp")) (webp/webp-anim-default-limits))
+    ((res/Err e) (check nil (cat "libwebp ANMF golden " name ": " e)))
+    ((res/Ok an) (check (equal (frame-digests (webp/webpanimation-frames an)) want) (cat "libwebp ANMF golden " name)))))
+
+;; True iff some pixel of v[i..n) is fully transparent but keeps non-zero straight RGB (never premultiplied).
+(def- straight-alpha-rgb? ((v u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (fx= (u8-vec-ref v (fx+ i 3)) 0)
+          (fx> (fx+ (u8-vec-ref v i) (fx+ (u8-vec-ref v (fx+ i 1)) (u8-vec-ref v (fx+ i 2)))) 0)) t)
+    (t (straight-alpha-rgb? v (fx+ i 4) n))))
+
+;; libwebp WebPDecodeRGBA digests of >= 16384-pixel VP8L stills (gray, opaque RGB, palette, LZ77/cache, narrow).
+(def- vp8l-goldens () -> (list AlphGolden)
+  (list
+    (make-alphgolden "vp8l_k2_362x194" 362 194 1290829421)
+    (make-alphgolden "vp8l_k0_142x141" 142 141 606126828)
+    (make-alphgolden "vp8l_k1_161x144" 161 144 3547199469)
+    (make-alphgolden "vp8l_k5_135x138" 135 138 1577698573)
+    (make-alphgolden "vp8l_k5_18x923" 18 923 332234056)
+    (make-alphgolden "vp8l_k0_2x8241" 2 8241 1598501765)))
+
+;; Counts VP8L fixtures whose R5 flt=17 pixel-stream decode (webp-lossless-decode: x86-64 leaf, AArch64 port or
+;; exact library fallback) differs from the libwebp digest.
+(def- check-vp8l-r5-goldens ((gs (list AlphGolden)) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null gs)
+    fails
+    (let* ((g (car gs)) (name (alphgolden-name g))
+           (ok (match (wl/webp-lossless-decode (read-file (cat (alph-dir) name ".webp")))
+                 ((res/Err _e) nil)
+                 ((res/Ok im) (fx= (fnv32 (img/image-bytes im) 0 (u8-vec-len (img/image-bytes im)) 2166136261)
+                                   (alphgolden-digest g))))))
+      (check-vp8l-r5-goldens (cdr gs) (fx+ fails (check ok (cat "libwebp VP8L R5 golden " name)))))))
+
+;; Pins the 192x192 VP8X + gradient lossless ALPH (0x0d) + VP8 class bit-exact to libwebp on every target and
+;; dispatch level, plus lossy-alpha ANMF blending, and the straight-alpha contract (a premultiplied reference
+;; differs from WebPDecodeRGBA by up to 255 on transparent pixels, so it is not a valid parity oracle).
+(def- test-libwebp-alph-goldens () -> i64 (!io !fs-ro)
+  (let* ((f-still (fx+ (check-alph-goldens (alph-goldens) 0)
+                      (fx+ (check-alph-goldens (vp8l-goldens) 0) (check-vp8l-r5-goldens (vp8l-goldens) 0))))
+         (f-anim (fx+ (check-anim-golden "anim64x48_a" (list 2265451489 3238066210 2894018805 2560871571 212499533))
+                      (check-anim-golden "anim64x48_b" (list 3312810769 437543925 1033252306 2965916070 2071541528))))
+         (f-straight (check (match (webp/webp-decode (read-file (cat (alph-dir) "w192_lossy_radial_alph.webp")))
+                              ((res/Err _e) nil)
+                              ((res/Ok im) (straight-alpha-rgb? (img/image-bytes im) 0 (u8-vec-len (img/image-bytes im)))))
+                            "VP8X + ALPH keeps straight RGB under alpha 0"))
+         (vp8-file (read-file (cat (alph-dir) "w192_lossy_grad_alph.webp")))
+         (vp8-off (fx+ (string-find vp8-file "VP8 " 0) 8))
+         (vp8-len (fxor (byte vp8-file (fx- vp8-off 4))
+                        (fxor (fxshl (byte vp8-file (fx- vp8-off 3)) 8)
+                              (fxor (fxshl (byte vp8-file (fx- vp8-off 2)) 16) (fxshl (byte vp8-file (fx- vp8-off 1)) 24)))))
+         (f-api (fx+ (check (match (vd/vp8-decode-rgba-stream-opts vp8-file vp8-off (fx+ vp8-off vp8-len) 16383 16383 16777216 67108864 t)
+                              ((res/Ok p) (and (fx= (car (cdr p)) 192) (fx= (cdr (cdr p)) 192)))
+                              ((res/Err e) (equal e "")))
+                            "vp8-decode-rgba-stream-opts 8-arg API preserved")
+                     (check (match (vd/vp8-decode-rgba-stream-alpha vp8-file vp8-off (fx+ vp8-off vp8-len) 16383 16383 16777216 67108864 t (u8-vec-make 5 128))
+                              ((res/Err e) (equal e "webp: invalid alpha plane length"))
+                              ((res/Ok _) nil))
+                            "vp8-decode-rgba-stream-alpha rejects short alpha cleanly"))))
+    (fx+ f-still (fx+ f-anim (fx+ f-straight f-api)))))
+
 ;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
-(def- run-suite ((n-mut i64)) -> str (!io)
+(def- run-suite ((n-mut i64)) -> str (!io !fs-ro)
   (let ((fails (fx+ (test-bool-and-geom)
                     (fx+ (test-vp8-get-signed-range255)
                          (fx+ (test-vp8-synthetic)
@@ -1392,15 +1506,16 @@
                                                                       (fx+ (test-w42-hasnz-wrap-parity)
                                                                            (fx+ (test-vp8-dense-ge2-o1-stack)
                                                                                 (fx+ (test-vp8-tiny-p0-bomb)
-                                                                                     (test-vp8-bool-entry-guards)))))))))))))))))
+                                                                                     (fx+ (test-vp8-bool-entry-guards)
+                                                                                          (test-libwebp-alph-goldens))))))))))))))))))
     (if (fx= fails 0)
       (cat "MEDIA_WEBP_VP8_OK n=" (str n-mut) " transcript=" (run-mutants n-mut))
       (error (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))))))
 
 ;; Presubmit tier (2,000 seeded mutants).
-(def main () -> str (!io)
+(def main () -> str (!io !fs-ro)
   (run-suite 2000))
 
 ;; Full tier (100,000 seeded mutants).
-(def main-full () -> str (!io)
+(def main-full () -> str (!io !fs-ro)
   (run-suite 100000))

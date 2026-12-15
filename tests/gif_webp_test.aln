@@ -212,6 +212,33 @@
            (raster? (webp/webp-lossless-decode green) 37 11 4 8 src)
            (vp8l-roundtrips (cdr sizes))))))
 
+;; Builds an n-pixel RGBA source of width w: kind 0 gray ramp (G-only prefix groups), 1 opaque RGB waves (G+R and
+;; constant-alpha groups), 2 sparse noise over a flat field (long Huffman codes through secondary tables), 3 tiles (LZ77).
+(def- r5-src ((kind i64) (w i64) (i i64) (n i64) (seed i64) (out !strbuf)) -> str
+  (if (fx= i n)
+    (strbuf-to-str out)
+    (let* ((x (fx- i (fx* (fx/ i w) w))) (y (fx/ i w))
+           (s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (cond
+                ((fx= kind 0) (let ((g (fxand (fx+ x (fx* 3 y)) 255))) (fxor g (fxor (fxshl g 8) (fxor (fxshl g 16) 4278190080)))))
+                ((fx= kind 1) (fxor (fxand (fx* x 5) 255) (fxor (fxshl (fxand (fx+ x y) 255) 8)
+                                                                 (fxor (fxshl (fxand (fx* y 7) 255) 16) 4278190080))))
+                ((fx= kind 2) (if (fx= (fxand s1 15) 0) (fxand (fxshr s1 3) 4294967295) 2155905152))
+                (t (let ((k (fxand (fx+ (fx/ x 4) (fx/ y 4)) 7)))
+                     (fxor (fx* k 31) (fxor (fxshl (fx* k 57) 8) (fxshl (fxand (fx* k 91) 255) 24))))))))
+      (r5-src kind w (fx+ i 1) n s1 (c/push-u32le out v)))))
+
+;; The R5 flt=17 whole-image pixel-stream decoder (x86-64 leaf, AArch64 port, or exact library fallback) must round-trip
+;; >= 16384-pixel lossless images of every prefix-group kind, with and without the palette transform, byte for byte.
+(def- vp8l-r5-roundtrips ((kinds (list i64))) -> bool
+  (if (null kinds)
+    t
+    (let* ((src (r5-src (car kinds) 160 0 20480 (fx+ 7 (car kinds)) (strbuf-new 81920)))
+           (im (rgba 160 128 src)) (lim (c/codec-default-limits)))
+      (and (raster? (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts im t lim))) 160 128 4 8 src)
+           (raster? (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts im nil lim))) 160 128 4 8 src)
+           (vp8l-r5-roundtrips (cdr kinds))))))
+
 ;; Writes up to 24 LSB-first bits into a small fixture buffer.
 (def- put-bits ((out !u8-vec) (p i64) (word i64) (n i64)) -> !u8-vec
   (if (fx<= n 0) out
@@ -1668,6 +1695,7 @@
         ((not (gif-lzw-cap-and-quant-o1-stack)) "FAIL: GIF LZW pixel cap and 256-color quant stack safety")
         ((not (gif-lzw-out-of-range-indices)) "FAIL: GIF LZW out-of-range index validation")
         ((not (vp8l-roundtrips (list 2 4 16 256 257))) "FAIL: VP8L transform round trips")
+        ((not (vp8l-r5-roundtrips (list 0 1 2 3))) "FAIL: VP8L R5 pixel-stream round trips")
         ((not (vp8l-predictors 0 (list 0 90 110 60 100 92 95 100 105 85 90 110 100 100))) "FAIL: VP8L 14 predictors")
         ((not (vp8l-color-transform)) "FAIL: VP8L color transform")
         ((not (vp8l-cache-and-2d)) "FAIL: VP8L color cache")

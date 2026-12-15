@@ -4653,7 +4653,10 @@ private func xaAirRtW1r5Vp8lDecExtRoutine() -> Any? {
                         "impl",
                         ["wasm32", ["progn"]],
                         ["windows", ["progn"]],
-                        ["aarch64", ["progn"]],
+                        [
+                            "aarch64",
+                            ["if", ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 4], 0], xaR5aVp8lPortBody()]
+                        ],
                         [
                             "portable",
                             [

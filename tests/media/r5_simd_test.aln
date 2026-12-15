@@ -1681,9 +1681,67 @@
       (chk (or (fx= st-ok 0) (fx= zst 1)) "flt19 mode=0 terminal ZRL k=se+1 accepted")
       (sha256 (cat (u8->str o6) (cat (u8->str o7) (u8->str o8)))))))
 
+;; Fills the 1024-entry 10-bit G table at off with 1-bit codes: even index -> green 10, odd index -> green 200.
+(def- flt17-g-tab ((v !u8-vec) (off i64) (k i64)) -> !u8-vec
+  (if (fx>= k 1024)
+    v
+    (flt17-g-tab (u8-vec-set-u32 v (fx+ off (fxshl k 2)) (if (fx= (fxand k 1) 0) 161 3201)) off (fx+ k 1))))
+
+;; Counts pixels of the decoded 1-bit-per-pixel G-only image that differ from const 0xFF0000AA | (green << 8).
+(def- flt17-bad-px ((out u8-vec) (raw str) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n)
+    bad
+    (let* ((bit (fxand (fxshr (byte raw (fxshr i 3)) (fxand i 7)) 1))
+           (want (fxor 4278190250 (fxshl (if (fx= bit 0) 10 200) 8))))
+      (flt17-bad-px out raw (fx+ i 1) n (if (fx= (u8-vec-u32-at out (fxshl i 2)) want) bad (fx+ bad 1))))))
+
+;; Drives the flt=17 VP8L pixel-stream builtin directly on a hand-built 128x128 mode-1 (G-only + const) stream:
+;; a hardware leaf (x86-64 asm or the AArch64 port) must finish with status 1, i = p = n and every pixel exact;
+;; status 0 (portable fallback, ALIEN_NO_HW_MEDIA=1 or no leaf) leaves the work to the library. Errors on mismatch.
+(def- test-flt17-port () -> i64 (!io !try)
+  (let* ((n 16384) (st-off (fxshl n 2))
+         (raw (bytes-from-tvec (make-rand-u8 2112 1717) 0 2112))
+         ((v0 !u8-vec) (u8-vec-make (fx+ 136 20480) 0))
+         ((v1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 v0 120 1) 124 136))
+         ((v2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 v1 128 1) 132 4278190250))
+         (vt (flt17-g-tab v2 136 0))
+         ((d0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
+         ((d1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 d0 (fx+ st-off 32) n) (fx+ st-off 48) 128))
+         ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ st-off 64) 128))
+         (out (u8-vec-png-unfilter-row 17 0 d2 st-off raw 2112 vt 136 0))
+         (st (u8-vec-u32-at out (fx+ st-off 72)))
+         (i1 (u8-vec-u32-at out (fx+ st-off 8)))
+         (p1 (u8-vec-u32-at out st-off)))
+    (cond
+      ((fx= st 0) (progn (print "R5_FLT17 hw=0 (portable fallback)") 0))
+      ((and (fx= st 1) (fx= i1 n) (fx= p1 n) (fx= (flt17-bad-px out raw 0 n 0) 0))
+       (progn (print "R5_FLT17 hw=1 status=1 exact") 1))
+      (t (error (cat "flt17 port mismatch: status=" (str st) " i=" (str i1) " p=" (str p1)))))))
+
+;; Fills 1024 u32 entries at off in affine v with constant val.
+(def- flt17-fill-tab ((v !u8-vec) (off i64) (val i64) (k i64)) -> !u8-vec
+  (if (fx>= k 1024) v (flt17-fill-tab (u8-vec-set-u32 v (fx+ off (fxshl k 2)) val) off val (fx+ k 1))))
+
+;; Regression for crafted Mode-0 entries: bit31+sym<256 (0x80000FF0) must return st=2 immediately (zero hang!),
+;; and secondary-pool bit24 (0x01000000) must not fuse R (matches x86-64 primary-only R fusion).
+(def- test-flt17-m0-guards () -> i64 (!io)
+  (let* ((st-off 64) (raw (bytes-from-tvec (u8-vec-make 32 0) 0 32))
+         ((v0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ 136 20480) 0) 120 1) 124 136))
+         ((v1 !u8-vec) (u8-vec-set v0 0 7))
+         ((v2 !u8-vec) (flt17-fill-tab (flt17-fill-tab v1 136 2147487728 0) (fx+ 136 16384) 65536 0))
+         ((d0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
+         ((d1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 d0 (fx+ st-off 8) 1) (fx+ st-off 16) 1))
+         ((d2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ st-off 32) 16) (fx+ st-off 48) 16) (fx+ st-off 64) 16))
+         (out (u8-vec-png-unfilter-row 17 0 d2 st-off raw 32 v2 136 0))
+         (st (u8-vec-u32-at out (fx+ st-off 72))) (i1 (u8-vec-u32-at out (fx+ st-off 8))) (p1 (u8-vec-u32-at out st-off)))
+    (chk (or (fx= st 0) (and (fx= st 2) (fx= i1 1) (fx= p1 0))) "flt17 mode0 crafted bit31+sym<256 returns st=2")
+    0))
+
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40 NEON regressions + GC clone stress and returns hex digest.
 (def main () -> str (!io !try)
   (test-flt16-scaled-oob)
+  (test-flt17-port)
+  (test-flt17-m0-guards)
   (let* ((d1 (test-png))
          (d2 (test-vp8l))
          (d3 (test-idct))
