@@ -838,122 +838,34 @@ def xa_air_rt_target_pal_sys_p(target):
 
 # Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 def xa_air_rt_sys_pal_name(sname):
-    if al_equal(sname, "mmap"):
-        return "rt_pal_sys_mmap"
-    elif al_equal(sname, "munmap"):
-        return "rt_pal_munmap"
-    elif al_equal(sname, "mprotect"):
-        return "rt_pal_mprotect"
-    elif al_equal(sname, "madvise"):
-        return "rt_pal_madvise"
-    elif al_equal(sname, "close"):
-        return "rt_pal_close"
-    elif al_equal(sname, "read"):
-        return "rt_pal_read"
-    elif al_equal(sname, "write"):
-        return "rt_pal_write"
-    elif al_equal(sname, "openat"):
-        return "rt_pal_sys_openat"
-    elif al_equal(sname, "exit_group"):
-        return "rt_pal_exit"
-    elif al_equal(sname, "sched_yield"):
-        return "rt_pal_sched_yield"
-    elif al_equal(sname, "gettid"):
-        return "rt_pal_tid"
-    elif al_equal(sname, "getrandom"):
-        return "rt_pal_sys_getrandom"
-    elif al_equal(sname, "clock_gettime"):
-        return "rt_pal_sys_clock_gettime"
-    elif al_equal(sname, "nanosleep"):
-        return "rt_pal_sys_nanosleep"
-    elif al_equal(sname, "futex"):
-        return "rt_pal_sys_futex"
-    elif al_equal(sname, "fcntl"):
-        return "rt_pal_sys_fcntl"
-    elif al_equal(sname, "socket"):
-        return "rt_pal_socket"
-    elif al_equal(sname, "bind"):
-        return "rt_pal_bind"
-    elif al_equal(sname, "listen"):
-        return "rt_pal_listen"
-    elif al_equal(sname, "accept4"):
-        return "rt_pal_sys_accept4"
-    elif al_equal(sname, "connect"):
-        return "rt_pal_connect"
-    elif al_equal(sname, "sendto"):
-        return "rt_pal_sendto"
-    elif al_equal(sname, "recvfrom"):
-        return "rt_pal_recvfrom"
-    elif al_equal(sname, "setsockopt"):
-        return "rt_pal_setsockopt"
-    elif al_equal(sname, "shutdown"):
-        return "rt_pal_shutdown"
-    elif al_equal(sname, "ppoll"):
-        return "rt_pal_sys_ppoll"
-    elif al_equal(sname, "pipe2"):
-        return "rt_pal_sys_pipe2"
-    elif al_equal(sname, "mkdirat"):
-        return "rt_pal_sys_mkdirat"
-    elif al_equal(sname, "unlinkat"):
-        return "rt_pal_sys_unlinkat"
-    elif al_equal(sname, "renameat"):
-        return "rt_pal_sys_renameat"
-    elif al_equal(sname, "readlinkat"):
-        return "rt_pal_sys_readlinkat"
-    elif al_equal(sname, "getcwd"):
-        return "rt_pal_getcwd"
-    elif al_equal(sname, "fchmod"):
-        return "rt_pal_sys_fchmod"
-    elif al_equal(sname, "fchmodat"):
-        return "rt_pal_sys_fchmodat"
-    elif al_equal(sname, "wait4"):
-        return "rt_pal_sys_wait4"
-    elif al_equal(sname, "kill"):
-        return "rt_pal_sys_kill"
-    elif al_equal(sname, "dup3"):
-        return "rt_pal_sys_dup3"
-    elif al_equal(sname, "ioctl"):
-        return "rt_pal_sys_ioctl"
-    elif al_equal(sname, "rt_sigaction"):
-        return "rt_pal_sys_sigaction"
-    elif al_equal(sname, "prlimit64"):
-        return "rt_pal_sys_prlimit64"
-    elif al_equal(sname, "getrlimit"):
-        return "rt_pal_sys_getrlimit"
-    elif al_equal(sname, "prctl"):
-        return "rt_pal_sys_enosys5"
-    elif al_equal(sname, "seccomp"):
-        return "rt_pal_sys_enosys3"
-    elif al_equal(sname, "close_range"):
-        return "rt_pal_sys_enosys3"
-    elif al_equal(sname, "clone"):
-        return "rt_pal_sys_enosys5"
-    elif al_equal(sname, "execve"):
-        return "rt_pal_sys_enosys3"
-    elif al_equal(sname, "statx"):
-        return "rt_pal_sys_statx"
-    elif al_equal(sname, "newfstatat"):
-        return "rt_pal_sys_fstatat"
-    elif al_equal(sname, "getdents64"):
-        return "rt_pal_sys_enosys3"
-    elif al_equal(sname, "pread64"):
-        return "rt_pal_sys_enosys4"
-    elif al_equal(sname, "pwrite64"):
-        return "rt_pal_sys_enosys4"
-    elif al_equal(sname, "fdatasync"):
+    __xar_case_k = xa_kv_code(
+    sname,
+    " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:4 pwrite64:4 fdatasync:1 ftruncate:2 fallocate:4 fsync:1 flock:2 io_uring_setup:2 io_uring_enter:6 "
+)
+    if al_equal(__xar_case_k, 112):
+        return ("rt_pal_" + sname)
+    elif al_equal(__xar_case_k, 115):
+        return ("rt_pal_sys_" + sname)
+    elif al_equal(__xar_case_k, 49):
         return "rt_pal_sys_enosys1"
-    elif al_equal(sname, "ftruncate"):
+    elif al_equal(__xar_case_k, 50):
         return "rt_pal_sys_enosys2"
-    elif al_equal(sname, "fallocate"):
+    elif al_equal(__xar_case_k, 51):
+        return "rt_pal_sys_enosys3"
+    elif al_equal(__xar_case_k, 52):
         return "rt_pal_sys_enosys4"
-    elif al_equal(sname, "fsync"):
-        return "rt_pal_sys_enosys1"
-    elif al_equal(sname, "flock"):
-        return "rt_pal_sys_enosys2"
-    elif al_equal(sname, "io_uring_setup"):
-        return "rt_pal_sys_enosys2"
-    elif al_equal(sname, "io_uring_enter"):
+    elif al_equal(__xar_case_k, 53):
+        return "rt_pal_sys_enosys5"
+    elif al_equal(__xar_case_k, 54):
         return "rt_pal_sys_enosys6"
+    elif al_equal(__xar_case_k, 101):
+        return "rt_pal_exit"
+    elif al_equal(__xar_case_k, 116):
+        return "rt_pal_tid"
+    elif al_equal(__xar_case_k, 97):
+        return "rt_pal_sys_sigaction"
+    elif al_equal(__xar_case_k, 102):
+        return "rt_pal_sys_fstatat"
     else:
         return "rt_pal_sys_enosys0"
 

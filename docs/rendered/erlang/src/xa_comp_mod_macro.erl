@@ -258,67 +258,30 @@ xa_umac_cap_spec_p(X) ->
 
 %% Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 xa_umac_reserved_p(Hn) ->
-    ((Hn =:= "nil") orelse
-        (Hn =:= "t") orelse
-        (Hn =:= "quote") orelse
-        (Hn =:= "quasiquote") orelse
-        (Hn =:= "dyn") orelse
-        (Hn =:= "pack-dyn") orelse
-        (Hn =:= "unquote") orelse
-        (Hn =:= "unquote-splicing") orelse
-        (Hn =:= "if") orelse
-        (Hn =:= "cond") orelse
-        (Hn =:= "case") orelse
-        (Hn =:= "match") orelse
-        (Hn =:= "recv-match") orelse
-        (Hn =:= "let") orelse
-        (Hn =:= "let*") orelse
-        (Hn =:= "par-let") orelse
-        (Hn =:= "mv-let") orelse
-        (Hn =:= "bind") orelse
-        (Hn =:= "lambda") orelse
-        (Hn =:= "progn") orelse
-        (Hn =:= "and") orelse
-        (Hn =:= "or") orelse
-        (Hn =:= "def") orelse
-        (Hn =:= "defun") orelse
-        (Hn =:= "def-") orelse
-        (Hn =:= "defun-local") orelse
-        (Hn =:= "defmacro") orelse
-        (Hn =:= "struct") orelse
-        (Hn =:= "defstruct") orelse
-        (Hn =:= "data") orelse
-        (Hn =:= "type") orelse
-        (Hn =:= "trait") orelse
-        (Hn =:= "impl") orelse
-        (Hn =:= "module") orelse
-        (Hn =:= "import") orelse
-        (Hn =:= "export") orelse
-        (Hn =:= "law") orelse
-        (Hn =:= "bidi-law") orelse
-        (Hn =:= "verify-theorem") orelse
-        (Hn =:= "requires") orelse
-        (Hn =:= "ensures") orelse
-        (Hn =:= "decreases") orelse
-        (Hn =:= "setq") orelse
-        (Hn =:= "defvar") orelse
-        (Hn =:= "while") orelse
-        (Hn =:= "with-arena") orelse
-        (Hn =:= "catch-return") orelse
-        (Hn =:= "return-val") orelse
-        (Hn =:= "values") orelse
-        (Hn =:= "future") orelse
-        (Hn =:= "map") orelse
-        (Hn =:= "->>") orelse
-        (Hn =:= "if-some") orelse
-        (Hn =:= "when-some") orelse
-        (Hn =:= "if-match") orelse
-        (Hn =:= "when-match") orelse
-        (Hn =:= "newtype") orelse
-        ((al_len(Hn) >= 5) andalso (al_sub(Hn, 0, 5) =:= "__xa_")) orelse
-        ((al_len(Hn) >= 6) andalso (al_sub(Hn, 0, 6) =:= "__xam_")) orelse
-        ((al_len(Hn) >= 7) andalso (al_sub(Hn, 0, 7) =:= "xa-std-")) orelse
-        ((al_len(Hn) >= 8) andalso (al_sub(Hn, 0, 8) =:= "xa-pvec-"))).
+    case (xa_kv_code(
+    Hn,
+    " nil:1 t:1 quote:1 quasiquote:1 dyn:1 pack-dyn:1 unquote:1 unquote-splicing:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 defmacro:1 struct:1 defstruct:1 data:1 type:1 trait:1 impl:1 module:1 import:1 export:1 law:1 bidi-law:1 verify-theorem:1 requires:1 ensures:1 decreases:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 if-some:1 when-some:1 if-match:1 when-match:1 newtype:1 "
+) > 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case is_list(Hn) of
+                true ->
+                    case string_eq_at(Hn, 0, "__xa_") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case string_eq_at(Hn, 0, "__xam_") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case string_eq_at(Hn, 0, "xa-std-") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            string_eq_at(Hn, 0, "xa-pvec-")
+                                    end
+                            end
+                    end;
+                false -> nil
+            end
+    end.
 
 %% Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
 xa_umac_parse_params_loop(Ps, Seen, Fixed, Mname) ->

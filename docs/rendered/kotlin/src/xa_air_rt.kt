@@ -898,180 +898,45 @@ fun xaAirRtTargetPalSysP(target: Any?): Any? {
 
 // Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 fun xaAirRtSysPalName(sname: Any?): Any? {
-    when {
-        sname == "mmap" -> {
-            return "rt_pal_sys_mmap"
+    when (xaKvCode(
+        sname,
+        " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:4 pwrite64:4 fdatasync:1 ftruncate:2 fallocate:4 fsync:1 flock:2 io_uring_setup:2 io_uring_enter:6 "
+    )) {
+        112L -> {
+            return "rt_pal_" + sname
         }
-        sname == "munmap" -> {
-            return "rt_pal_munmap"
+        115L -> {
+            return "rt_pal_sys_" + sname
         }
-        sname == "mprotect" -> {
-            return "rt_pal_mprotect"
+        49L -> {
+            return "rt_pal_sys_enosys1"
         }
-        sname == "madvise" -> {
-            return "rt_pal_madvise"
+        50L -> {
+            return "rt_pal_sys_enosys2"
         }
-        sname == "close" -> {
-            return "rt_pal_close"
+        51L -> {
+            return "rt_pal_sys_enosys3"
         }
-        sname == "read" -> {
-            return "rt_pal_read"
+        52L -> {
+            return "rt_pal_sys_enosys4"
         }
-        sname == "write" -> {
-            return "rt_pal_write"
+        53L -> {
+            return "rt_pal_sys_enosys5"
         }
-        sname == "openat" -> {
-            return "rt_pal_sys_openat"
+        54L -> {
+            return "rt_pal_sys_enosys6"
         }
-        sname == "exit_group" -> {
+        101L -> {
             return "rt_pal_exit"
         }
-        sname == "sched_yield" -> {
-            return "rt_pal_sched_yield"
-        }
-        sname == "gettid" -> {
+        116L -> {
             return "rt_pal_tid"
         }
-        sname == "getrandom" -> {
-            return "rt_pal_sys_getrandom"
-        }
-        sname == "clock_gettime" -> {
-            return "rt_pal_sys_clock_gettime"
-        }
-        sname == "nanosleep" -> {
-            return "rt_pal_sys_nanosleep"
-        }
-        sname == "futex" -> {
-            return "rt_pal_sys_futex"
-        }
-        sname == "fcntl" -> {
-            return "rt_pal_sys_fcntl"
-        }
-        sname == "socket" -> {
-            return "rt_pal_socket"
-        }
-        sname == "bind" -> {
-            return "rt_pal_bind"
-        }
-        sname == "listen" -> {
-            return "rt_pal_listen"
-        }
-        sname == "accept4" -> {
-            return "rt_pal_sys_accept4"
-        }
-        sname == "connect" -> {
-            return "rt_pal_connect"
-        }
-        sname == "sendto" -> {
-            return "rt_pal_sendto"
-        }
-        sname == "recvfrom" -> {
-            return "rt_pal_recvfrom"
-        }
-        sname == "setsockopt" -> {
-            return "rt_pal_setsockopt"
-        }
-        sname == "shutdown" -> {
-            return "rt_pal_shutdown"
-        }
-        sname == "ppoll" -> {
-            return "rt_pal_sys_ppoll"
-        }
-        sname == "pipe2" -> {
-            return "rt_pal_sys_pipe2"
-        }
-        sname == "mkdirat" -> {
-            return "rt_pal_sys_mkdirat"
-        }
-        sname == "unlinkat" -> {
-            return "rt_pal_sys_unlinkat"
-        }
-        sname == "renameat" -> {
-            return "rt_pal_sys_renameat"
-        }
-        sname == "readlinkat" -> {
-            return "rt_pal_sys_readlinkat"
-        }
-        sname == "getcwd" -> {
-            return "rt_pal_getcwd"
-        }
-        sname == "fchmod" -> {
-            return "rt_pal_sys_fchmod"
-        }
-        sname == "fchmodat" -> {
-            return "rt_pal_sys_fchmodat"
-        }
-        sname == "wait4" -> {
-            return "rt_pal_sys_wait4"
-        }
-        sname == "kill" -> {
-            return "rt_pal_sys_kill"
-        }
-        sname == "dup3" -> {
-            return "rt_pal_sys_dup3"
-        }
-        sname == "ioctl" -> {
-            return "rt_pal_sys_ioctl"
-        }
-        sname == "rt_sigaction" -> {
+        97L -> {
             return "rt_pal_sys_sigaction"
         }
-        sname == "prlimit64" -> {
-            return "rt_pal_sys_prlimit64"
-        }
-        sname == "getrlimit" -> {
-            return "rt_pal_sys_getrlimit"
-        }
-        sname == "prctl" -> {
-            return "rt_pal_sys_enosys5"
-        }
-        sname == "seccomp" -> {
-            return "rt_pal_sys_enosys3"
-        }
-        sname == "close_range" -> {
-            return "rt_pal_sys_enosys3"
-        }
-        sname == "clone" -> {
-            return "rt_pal_sys_enosys5"
-        }
-        sname == "execve" -> {
-            return "rt_pal_sys_enosys3"
-        }
-        sname == "statx" -> {
-            return "rt_pal_sys_statx"
-        }
-        sname == "newfstatat" -> {
+        102L -> {
             return "rt_pal_sys_fstatat"
-        }
-        sname == "getdents64" -> {
-            return "rt_pal_sys_enosys3"
-        }
-        sname == "pread64" -> {
-            return "rt_pal_sys_enosys4"
-        }
-        sname == "pwrite64" -> {
-            return "rt_pal_sys_enosys4"
-        }
-        sname == "fdatasync" -> {
-            return "rt_pal_sys_enosys1"
-        }
-        sname == "ftruncate" -> {
-            return "rt_pal_sys_enosys2"
-        }
-        sname == "fallocate" -> {
-            return "rt_pal_sys_enosys4"
-        }
-        sname == "fsync" -> {
-            return "rt_pal_sys_enosys1"
-        }
-        sname == "flock" -> {
-            return "rt_pal_sys_enosys2"
-        }
-        sname == "io_uring_setup" -> {
-            return "rt_pal_sys_enosys2"
-        }
-        sname == "io_uring_enter" -> {
-            return "rt_pal_sys_enosys6"
         }
         else -> {
             return "rt_pal_sys_enosys0"
