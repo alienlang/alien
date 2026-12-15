@@ -819,10 +819,11 @@ struct H3Parsed {
   std::vector<std::pair<std::string, std::string>> fields;
   int64_t status;
   std::string body;
+  bool has_trailers;
 };
 
-[[nodiscard]] inline H3Parsed make_h3parsed(int64_t code, std::vector<std::pair<std::string, std::string>> fields, int64_t status, std::string body) {
-  return H3Parsed{std::move(code), std::move(fields), std::move(status), std::move(body)};
+[[nodiscard]] inline H3Parsed make_h3parsed(int64_t code, std::vector<std::pair<std::string, std::string>> fields, int64_t status, std::string body, bool has_trailers) {
+  return H3Parsed{std::move(code), std::move(fields), std::move(status), std::move(body), std::move(has_trailers)};
 }
 
 /// Incremental response scan for the wire/body caps. Negative ft marks start (-1), a framing error (-2),
@@ -1503,9 +1504,9 @@ struct H3Budget;
 }
 
 /// True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-/// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
+/// and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
 // local
-[[nodiscard]] bool fields_allowed(std::vector<std::pair<std::string, std::string>> fs, std::vector<std::string> allowed, std::vector<std::string> seen) {
+[[nodiscard]] bool fields_allowed(std::vector<std::pair<std::string, std::string>> fs, std::vector<std::string> allowed, std::vector<std::string> seen, bool allow_te) {
   if (al_list_empty(fs)) {
     return true;
   } else {
@@ -1513,19 +1514,19 @@ struct H3Budget;
     if (conn_specific(n, al_tail(al_head(fs)))) {
       return false;
     } else if (al_equal(n, "te")) {
-      if (!(al_is_null(al_member("te", seen)))) {
+      if ((!allow_te) || (!(al_is_null(al_member("te", seen))))) {
         return false;
       } else {
-        return fields_allowed(al_tail(fs), allowed, al_cons("te", seen));
+        return fields_allowed(al_tail(fs), allowed, al_cons("te", seen), allow_te);
       }
     } else if (pseudo_p(n)) {
       if (al_is_null(al_member(n, allowed)) || (!(al_is_null(al_member(n, seen))))) {
         return false;
       } else {
-        return fields_allowed(al_tail(fs), allowed, al_cons(n, seen));
+        return fields_allowed(al_tail(fs), allowed, al_cons(n, seen), allow_te);
       }
     } else {
-      return fields_allowed(al_tail(fs), allowed, seen);
+      return fields_allowed(al_tail(fs), allowed, seen, allow_te);
     }
   }
 }
@@ -1581,7 +1582,8 @@ struct H3Budget;
     fields_allowed(
       fs,
       std::vector<std::string>{":method", ":scheme", ":authority", ":path"},
-      {}
+      {},
+      true
     ) &&
     token_ok(m, int64_t{0}) &&
     host_authority_ok(fs) &&
@@ -1597,11 +1599,11 @@ struct H3Budget;
     }()));
 }
 
-/// True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+/// True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
 // local
 [[nodiscard]] bool response_fields_ok(std::vector<std::pair<std::string, std::string>> fs) {
   return (fields_valid(fs, false) &&
-    fields_allowed(fs, std::vector<std::string>{":status"}, {}) &&
+    fields_allowed(fs, std::vector<std::string>{":status"}, {}, false) &&
     (count_field(fs, ":status", int64_t{0}) == int64_t{1}));
 }
 
@@ -1611,7 +1613,7 @@ struct H3Budget;
 [[nodiscard]] bool trailers_fields_ok(std::optional<std::vector<std::pair<std::string, std::string>>> fs) {
   return ((!al_list_empty(fs)) &&
     fields_valid((*fs), false) &&
-    fields_allowed((*fs), {}, {}) &&
+    fields_allowed((*fs), {}, {}, false) &&
     (count_field((*fs), "content-length", int64_t{0}) == int64_t{0}) &&
     (count_field((*fs), "host", int64_t{0}) == int64_t{0}) &&
     (count_field((*fs), "te", int64_t{0}) == int64_t{0}));
@@ -1785,7 +1787,8 @@ struct H3Budget;
       ((st == int64_t{-2}) ? int64_t{-1} : int64_t{0}),
       fs,
       st,
-      al_if((st < int64_t{0}), [&]() { return ""; }, [&]() { return strbuf_to_str(body); })
+      al_if((st < int64_t{0}), [&]() { return ""; }, [&]() { return strbuf_to_str(body); }),
+      trailers
     );
   } else {
     const auto size = al_len(wire);
@@ -1799,9 +1802,9 @@ struct H3Budget;
     const auto err = message_frame_error(ft, (al_truthy(len_ok) && (n <= al_fx_sub(size, p))), response);
     const auto end = al_if((err == int64_t{0}), [&]() { return al_fx_add(p, n); }, [&]() { return p; });
     if (err > int64_t{0}) {
-      return make_h3parsed(err, nullptr, int64_t{-1}, "");
+      return make_h3parsed(err, nullptr, int64_t{-1}, "", nullptr);
     } else if (rem < int64_t{0}) {
-      return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "");
+      return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "", nullptr);
     } else if (st < int64_t{0}) {
       return message_loop(wire, end, rem, interim, response, decode, {}, st, body, false);
     } else if (ft == int64_t{0}) {
@@ -1829,7 +1832,7 @@ struct H3Budget;
         const auto fields = al_head(dec);
         const auto status = al_if(al_truthy(al_tail(dec)), [&]() { return int64_t{-2}; }, [&]() { return message_status(fields, response); });
         if ((status == int64_t{1}) && (interim >= interim_limit())) {
-          return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "");
+          return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "", nullptr);
         } else {
           return message_loop(
             wire,
@@ -1880,7 +1883,7 @@ struct H3Budget;
   }
 }
 
-/// Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+/// Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
 // local
 [[nodiscard]] std::optional<H3Response> parsed_response(H3Parsed p, bool head) {
   const auto fs = p.fields;
@@ -1888,7 +1891,7 @@ struct H3Budget;
   const auto st = p.status;
   const auto no_content = al_or(head, [&]() -> AlVal { return ((st == int64_t{204}) || (st == int64_t{304})); });
   if (al_is_null(fs) ||
-    (al_truthy(no_content) && (al_len(body) > int64_t{0})) ||
+    (al_truthy(no_content) && ((al_len(body) > int64_t{0}) || al_truthy(p.has_trailers))) ||
     (!(length_ok(fs, al_len(body), (!al_truthy(no_content)))))) {
     return std::nullopt;
   } else {
@@ -3414,7 +3417,7 @@ template <typename M = AlVal>
     }
   }();
   const auto wire = rd.wire;
-  const auto parsed = al_if(al_is_null(wire), [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, ""); }, [&]() { return parse_message_opt(wire, sid, owner, false, qpack_on, deadline); });
+  const auto parsed = al_if(al_is_null(wire), [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "", nullptr); }, [&]() { return parse_message_opt(wire, sid, owner, false, qpack_on, deadline); });
   const auto code = parsed.code;
   const auto req = parsed_request(parsed);
   [[maybe_unused]] const auto _rel = al_if((rd.held > int64_t{0}), [&]() { return al_send(owner, H3Charge{al_self(), int64_t{0}, al_fx_sub(int64_t{0}, rd.held)}); }, [&]() { return nullptr; });
@@ -4926,7 +4929,7 @@ template <typename M = AlVal>
   const auto c = cl.conn;
   const auto qon = cl.qpack;
   const auto tag = al_head(rr);
-  const auto parsed = al_if(al_eq(tag, al_sym("ok")), [&]() { return parse_message_opt(al_tail(rr), sid, cl.ctl, true, al_truthy(qon), deadline); }, [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, ""); });
+  const auto parsed = al_if(al_eq(tag, al_sym("ok")), [&]() { return parse_message_opt(al_tail(rr), sid, cl.ctl, true, al_truthy(qon), deadline); }, [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "", nullptr); });
   const auto code = parsed.code;
   const auto pr = parsed_response(parsed, head);
   if (code > int64_t{0}) {

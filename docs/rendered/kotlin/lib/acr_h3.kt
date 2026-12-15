@@ -624,8 +624,8 @@ object AcrH3 {
     }
 
     // True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-    // and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
-    private fun fieldsAllowed(fs: List<Pair<String, String>>, allowed: List<String>, seen: List<String>): Boolean {
+    // and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
+    private fun fieldsAllowed(fs: List<Pair<String, String>>, allowed: List<String>, seen: List<String>, allowTe: Boolean): Boolean {
         if (fs == null) {
             return true
         } else {
@@ -635,21 +635,21 @@ object AcrH3 {
                     return null
                 }
                 n == "te" -> {
-                    if ((member("te", seen)) != null) {
+                    if (!allowTe || (member("te", seen)) != null) {
                         return null
                     } else {
-                        return fieldsAllowed(fs.second, allowed, Pair("te", seen))
+                        return fieldsAllowed(fs.second, allowed, Pair("te", seen), allowTe)
                     }
                 }
                 pseudoP(n) -> {
                     if ((member(n, allowed)) == null || (member(n, seen)) != null) {
                         return null
                     } else {
-                        return fieldsAllowed(fs.second, allowed, Pair(n, seen))
+                        return fieldsAllowed(fs.second, allowed, Pair(n, seen), allowTe)
                     }
                 }
                 else -> {
-                    return fieldsAllowed(fs.second, allowed, seen)
+                    return fieldsAllowed(fs.second, allowed, seen, allowTe)
                 }
             }
         }
@@ -691,7 +691,7 @@ object AcrH3 {
         val sc = h3HeaderGet(fs, ":scheme")
         val p = h3HeaderGet(fs, ":path")
         return (fieldsValid(fs, null) &&
-            fieldsAllowed(fs, listOf(":method", ":scheme", ":authority", ":path"), null) &&
+            fieldsAllowed(fs, listOf(":method", ":scheme", ":authority", ":path"), null, true) &&
             tokenOk(m, 0L) &&
             hostAuthorityOk(fs) &&
             (run {
@@ -706,10 +706,10 @@ object AcrH3 {
             }) != null)
     }
 
-    // True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+    // True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
     private fun responseFieldsOk(fs: List<Pair<String, String>>): Boolean {
         return (fieldsValid(fs, null) &&
-            fieldsAllowed(fs, listOf(":status"), null) &&
+            fieldsAllowed(fs, listOf(":status"), null, null) &&
             countField(fs, ":status", 0L) == 1L)
     }
 
@@ -718,7 +718,7 @@ object AcrH3 {
     private fun trailersFieldsOk(fs: List<Pair<String, String>>?): Boolean {
         return (fs != null &&
             fieldsValid(fs, null) &&
-            fieldsAllowed(fs, null, null) &&
+            fieldsAllowed(fs, null, null, null) &&
             countField(fs, "content-length", 0L) == 0L &&
             countField(fs, "host", 0L) == 0L &&
             countField(fs, "te", 0L) == 0L)
@@ -809,7 +809,8 @@ object AcrH3 {
         val code: Long,
         val fields: List<Pair<String, String>>,
         val status: Long,
-        val body: String
+        val body: String,
+        val hasTrailers: Boolean
     )
 
     // Bound work on frames that make no progress on headers or body bytes.
@@ -901,7 +902,7 @@ object AcrH3 {
     private fun messageLoop(wire: String, off: Long, left: Long, interim: Long, response: Boolean, decode: (String) -> Pair<List<Pair<String, String>>?, Boolean>, fs: List<Pair<String, String>>, st: Long, body: Strbuf, trailers: Boolean): H3Parsed {
         when {
             off == wire.length -> {
-                return H3Parsed(if (st == -2L) -1L else 0L, fs, st, if (st < 0L) "" else strbufToStr(body))
+                return H3Parsed(if (st == -2L) -1L else 0L, fs, st, if (st < 0L) "" else strbufToStr(body), trailers)
             }
             else -> {
                 val size = wire.length
@@ -916,10 +917,10 @@ object AcrH3 {
                 val end = if (err == 0L) p + n else p
                 when {
                     err > 0L -> {
-                        return H3Parsed(err, null, -1L, "")
+                        return H3Parsed(err, null, -1L, "", null)
                     }
                     rem < 0L -> {
-                        return H3Parsed(0L, null, -1L, "")
+                        return H3Parsed(0L, null, -1L, "", null)
                     }
                     st < 0L -> {
                         return messageLoop(wire, end, rem, interim, response, decode, null, st, body, null)
@@ -955,7 +956,7 @@ object AcrH3 {
                                 val fields = dec.first
                                 val status = if (dec.second != null) -2L else messageStatus(fields, response)
                                 if (status == 1L && interim >= interimLimit()) {
-                                    return H3Parsed(0L, null, -1L, "")
+                                    return H3Parsed(0L, null, -1L, "", null)
                                 } else {
                                     return messageLoop(
                                         wire,
@@ -1009,14 +1010,14 @@ object AcrH3 {
         }
     }
 
-    // Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+    // Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
     private fun parsedResponse(p: H3Parsed, head: Boolean): H3Response? {
         val fs = p.fields
         val body = p.body
         val st = p.status
         val noContent = (head || st == 204L || st == 304L)
         if (fs == null ||
-            (noContent != null && body.length > 0L) ||
+            (noContent != null && (body.length > 0L || p.hasTrailers != null)) ||
             !(lengthOk(fs, body.length, !(noContent != null)))) {
             return null
         } else {
@@ -2542,7 +2543,7 @@ object AcrH3 {
             }
         }
         val wire = rd.wire
-        val parsed = if (wire == null) H3Parsed(0L, null, -1L, "") else parseMessageOpt(wire, sid, owner, null, qpackOn, deadline)
+        val parsed = if (wire == null) H3Parsed(0L, null, -1L, "", null) else parseMessageOpt(wire, sid, owner, null, qpackOn, deadline)
         val code = parsed.code
         val req = parsedRequest(parsed)
         val _rel = if (rd.held > 0L) send(owner, H3Ctl.H3charge(self(), 0L, 0L - rd.held)) else null
@@ -4010,7 +4011,7 @@ object AcrH3 {
         val c = cl.conn
         val qon = cl.qpack
         val tag = rr.first
-        val parsed = if (tag == "ok") parseMessageOpt(rr.second, sid, cl.ctl, true, qon, deadline) else H3Parsed(0L, null, -1L, "")
+        val parsed = if (tag == "ok") parseMessageOpt(rr.second, sid, cl.ctl, true, qon, deadline) else H3Parsed(0L, null, -1L, "", null)
         val code = parsed.code
         val pr = parsedResponse(parsed, head)
         when {
